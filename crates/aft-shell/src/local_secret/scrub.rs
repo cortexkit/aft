@@ -5,7 +5,8 @@ use secret_rules::scrub::{MatcherSet, Scrubber};
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub struct Sessions {
@@ -17,7 +18,7 @@ pub struct Sessions {
 struct PipeReaders {
     remaining: std::sync::atomic::AtomicUsize,
     stop: AtomicBool,
-    deadline: Mutex<Option<std::time::Instant>>,
+    deadline: OnceLock<Instant>,
 }
 
 struct Session {
@@ -234,20 +235,36 @@ impl Sessions {
     }
 
     pub(crate) fn pipes_done(&self, task_id: &str) -> bool {
+        self.poll_pipes(task_id, None)
+    }
+
+    /// Begin draining once, then poll for both scrubber tails. Success is also
+    /// reported after a bounded settle allowance if a reader stalls writing.
+    pub(crate) fn poll_pipe_drain(&self, task_id: &str, grace: Duration) -> bool {
+        self.poll_pipes(task_id, Some(grace))
+    }
+
+    fn poll_pipes(&self, task_id: &str, grace: Option<Duration>) -> bool {
+        const READER_SETTLE: Duration = Duration::from_secs(1);
         let mut pipes = self.pipes.lock().unwrap();
-        if pipes
-            .get(task_id)
-            .is_some_and(|readers| readers.remaining.load(Ordering::Acquire) != 0)
-        {
-            return false;
+        if let Some(readers) = pipes.get(task_id) {
+            if readers.remaining.load(Ordering::Acquire) != 0 {
+                let Some(grace) = grace else { return false };
+                let deadline = *readers.deadline.get_or_init(|| Instant::now() + grace);
+                if Instant::now() < deadline + READER_SETTLE {
+                    return false;
+                }
+                readers.stop.store(true, Ordering::Release);
+                crate::slog_warn!("output mask reader did not settle before drain deadline");
+            }
         }
         pipes.remove(task_id);
         true
     }
 
-    pub(crate) fn drain_pipes(&self, task_id: &str, grace: std::time::Duration) {
-        if let Some(readers) = self.pipes.lock().unwrap().get(task_id) {
-            *readers.deadline.lock().unwrap() = Some(std::time::Instant::now() + grace);
+    pub(crate) fn finish_pipe_drain(&self, task_id: &str, grace: Duration) {
+        while !self.poll_pipe_drain(task_id, grace) {
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 
@@ -265,7 +282,7 @@ impl Sessions {
         let readers = Arc::new(PipeReaders {
             remaining: std::sync::atomic::AtomicUsize::new(2),
             stop: AtomicBool::new(false),
-            deadline: Mutex::new(None),
+            deadline: OnceLock::new(),
         });
         let out_sink = self
             .task_sink(session_id, task_id)
@@ -370,9 +387,8 @@ fn start_pipe_reader(
                         || sink.ended()
                         || readers
                             .deadline
-                            .lock()
-                            .unwrap()
-                            .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+                            .get()
+                            .is_some_and(|deadline| Instant::now() >= *deadline)
                     {
                         break;
                     }
@@ -760,12 +776,11 @@ mod pipe_lifetime_tests {
             )
             .unwrap();
         writer.write_all(b"drain-password").unwrap();
-        sessions.drain_pipes(
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !sessions.poll_pipe_drain(
             "held-pipe",
             crate::bash_background::process::TERMINATE_GRACE,
-        );
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !sessions.pipes_done("held-pipe") {
+        ) {
             assert!(std::time::Instant::now() < until);
             std::thread::sleep(std::time::Duration::from_millis(5));
         }

@@ -59,19 +59,23 @@ impl Drop for ReleaseIoHandlesOnExit<'_> {
     }
 }
 
-/// Reap an exited direct child handle, then clear the slot. The wrapper writes
-/// its exit marker as its final statement, so waiting after observing that
-/// marker should be brief. Waiting also makes Windows child handles on stdout
-/// and stderr close before finished-task cleanup tries to remove those files.
-/// Callers hold the task state mutex, which serializes this with `reap_child`.
+/// Reap an exited direct child. A marker can precede actual process exit, so
+/// leave a live handle for the watchdog rather than waiting under the state
+/// lock. Cleanup retains Windows output files until that handle is reaped.
 pub(super) fn reap_piped_child(child_slot: &mut Option<Child>) -> bool {
-    let Some(mut child) = child_slot.take() else {
+    let Some(child) = child_slot.as_mut() else {
         return false;
     };
     match child.try_wait() {
-        Ok(Some(_)) => true,
-        Ok(None) => child.wait().is_ok(),
-        Err(_) => false,
+        Ok(Some(_)) => {
+            *child_slot = None;
+            true
+        }
+        Ok(None) => false,
+        Err(_) => {
+            *child_slot = None;
+            false
+        }
     }
 }
 
@@ -132,8 +136,11 @@ impl BgTaskRegistry {
                         self.inner.child_polls.fetch_add(1, Ordering::Relaxed);
                         if let Ok(Some(status)) = child.try_wait() {
                             #[cfg(unix)]
-                            let sudo_refusal =
-                                crate::local_secret::sudo::finish_capture(child.id());
+                            let std::task::Poll::Ready(sudo_refusal) =
+                                crate::local_secret::sudo::poll_capture_drain(child.id())
+                            else {
+                                return;
+                            };
                             *child_slot = None;
                             #[cfg(unix)]
                             if let Some(refusal) = sudo_refusal {
@@ -357,7 +364,11 @@ impl BgTaskRegistry {
     ) -> Result<(), String> {
         // A marker only proves the leader exited. Its pipes may still carry
         // teardown output, and the final scrubber tail belongs in the reply.
-        if !self.inner.local_secret_masks.pipes_done(&task.task_id) {
+        if !self
+            .inner
+            .local_secret_masks
+            .poll_pipe_drain(&task.task_id, super::super::process::TERMINATE_GRACE)
+        {
             return Ok(());
         }
         #[cfg(any(windows, test, feature = "test-support"))]
@@ -473,10 +484,8 @@ impl BgTaskRegistry {
             // A reader waiting out an in-flight kill can answer now.
             task.kill_settled.notify_all();
             match &mut state.runtime {
-                // Reap the exited direct child instead of dropping it, so it
-                // does not linger as a `<defunct>` zombie (issue #91). The
-                // wrapper writes the exit marker as its final act, so the
-                // child is already exiting and `wait()` returns immediately.
+                // Reap the exited child instead of dropping it and leaving a
+                // zombie. If it is still exiting, the watchdog will reap it.
                 TaskRuntime::Piped(child_slot) => {
                     if reap_piped_child(child_slot) {
                         state.child_exit_observed = true;

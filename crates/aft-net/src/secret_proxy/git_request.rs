@@ -164,7 +164,7 @@ pub(super) async fn forward(
                                     .install("git", credential.password.expose())
                                     .map_err(|_| Refusal::SecretNotMaskable)?;
                                 state
-                                    .install("git", &header[6..])
+                                    .install_basic_payload("git", &header[6..])
                                     .map_err(|_| Refusal::SecretNotMaskable)?;
                                 let reply = dispatch(
                                     upstream,

@@ -439,12 +439,14 @@ fn valid_proxy_target(target: &ProxyTarget) -> bool {
             .all(|part| !matches!(part, "" | "." | ".."))
 }
 
+pub(crate) const MAX_BASIC_USERNAME_BYTES: usize = 128;
+
 /// RFC 7617's user-id must not contain the colon separating it from the token.
 pub fn authorization_basic_user(location: &str) -> Result<&str, Refusal<'static>> {
     let user = location
         .strip_prefix("authorization_basic:")
         .ok_or_else(invalid)?;
-    if !(1..=128).contains(&user.len())
+    if !(1..=MAX_BASIC_USERNAME_BYTES).contains(&user.len())
         || !user
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._@+-".contains(&b))

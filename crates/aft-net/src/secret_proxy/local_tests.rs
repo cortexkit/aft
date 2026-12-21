@@ -512,7 +512,7 @@ fn local_proxy_masks_basic_payload_for_the_largest_token_and_rejects_one_more_by
         proxy.state.install("git", &token).unwrap();
         proxy
             .state
-            .install("git", payload)
+            .install_basic_payload("git", payload)
             .expect("Basic payload must be maskable");
         proxy.state.refresh(&mut live_scrubber).unwrap();
         let mut output = live_scrubber.push(&header[..2000]);
@@ -520,7 +520,10 @@ fn local_proxy_masks_basic_payload_for_the_largest_token_and_rejects_one_more_by
         output.extend(live_scrubber.finish());
         assert_eq!(output, b"Basic {{ck-secret:git}}");
     }
-    assert!(proxy.state.install("git", &vec![b'x'; 5637]).is_err());
+    assert!(proxy
+        .state
+        .install_basic_payload("git", &vec![b'x'; 5637])
+        .is_err());
 }
 
 #[test]

@@ -438,11 +438,28 @@ mod execution {
     use std::process::{Command, Stdio};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, OnceLock};
+    use std::task::Poll;
     use std::time::{Duration, Instant};
 
     struct Capture {
         done: AtomicBool,
+        drain_deadline: OnceLock<Instant>,
+        stop_delivery: tokio::sync::Notify,
         refusal: Mutex<Option<super::super::refusal::SudoRefusal>>,
+    }
+
+    impl Capture {
+        fn draining(&self) -> bool {
+            self.drain_deadline.get().is_some()
+        }
+
+        fn request_drain(&self) -> Instant {
+            let deadline = Instant::now() + crate::bash_background::process::TERMINATE_GRACE;
+            if self.drain_deadline.set(deadline).is_ok() {
+                self.stop_delivery.notify_one();
+            }
+            *self.drain_deadline.get().expect("drain requested")
+        }
     }
     static CAPTURES: OnceLock<Mutex<std::collections::HashMap<u32, Arc<Capture>>>> =
         OnceLock::new();
@@ -474,27 +491,41 @@ mod execution {
             .unwrap()
     }
 
-    pub(crate) fn finish_capture(pid: u32) -> Option<super::super::refusal::SudoRefusal> {
-        let done = CAPTURES
-            .get()
-            .and_then(|captures| captures.lock().ok()?.get(&pid).cloned());
-        if let Some(done) = done {
-            while !done.done.load(Ordering::Acquire) {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            CAPTURES
-                .get()
-                .unwrap()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&pid);
-            return done
-                .refusal
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take();
+    pub(crate) fn poll_capture_drain(pid: u32) -> Poll<Option<super::super::refusal::SudoRefusal>> {
+        let Some(captures) = CAPTURES.get() else {
+            return Poll::Ready(None);
+        };
+        let mut captures = captures
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(capture) = captures.get(&pid) else {
+            return Poll::Ready(None);
+        };
+        let done = capture.done.load(Ordering::Acquire);
+        if !done && Instant::now() < capture.request_drain() {
+            return Poll::Pending;
         }
-        None
+        let capture = captures.remove(&pid).expect("capture is registered");
+        drop(captures);
+        // A monitor delayed by I/O cannot hold up the exit or stop reply.
+        if !done {
+            return Poll::Ready(None);
+        }
+        let refusal = capture
+            .refusal
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        Poll::Ready(refusal)
+    }
+
+    pub(crate) fn finish_capture(pid: u32) -> Option<super::super::refusal::SudoRefusal> {
+        loop {
+            match poll_capture_drain(pid) {
+                Poll::Ready(refusal) => return refusal,
+                Poll::Pending => std::thread::sleep(Duration::from_millis(1)),
+            }
+        }
     }
 
     pub fn run_async<F: std::future::Future>(future: F) -> F::Output {
@@ -659,6 +690,8 @@ mod execution {
         let latch = Arc::new(Mutex::new(initial_latch));
         let capture = Arc::new(Capture {
             done: AtomicBool::new(false),
+            drain_deadline: OnceLock::new(),
+            stop_delivery: tokio::sync::Notify::new(),
             refusal: Mutex::new(None),
         });
         CAPTURES
@@ -666,12 +699,11 @@ mod execution {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(pid, capture.clone());
-        let done = Arc::new(AtomicBool::new(false));
         let watch_latch = latch.clone();
-        let watch_done = done.clone();
+        let watch_capture = capture.clone();
         let watch_observer = observer.clone();
         std::thread::spawn(move || {
-            while !watch_done.load(Ordering::Acquire) {
+            while !watch_capture.done.load(Ordering::Acquire) && !watch_capture.draining() {
                 watch_latch
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -687,7 +719,7 @@ mod execution {
                 error,
                 stderr_output,
                 latch,
-                &done,
+                &capture,
                 &*observer,
                 #[cfg(test)]
                 writes,
@@ -697,7 +729,6 @@ mod execution {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) =
                 refusal.map(super::super::refusal::SudoRefusal::from_refusal);
-            done.store(true, Ordering::Release);
             capture.done.store(true, Ordering::Release);
         });
         // Only the monitor owns stdin; no other task-startup code can write it.
@@ -711,7 +742,7 @@ mod execution {
         mut error: std::process::ChildStderr,
         mut output: File,
         latch: Arc<Mutex<Latch>>,
-        done: &AtomicBool,
+        capture: &Capture,
         observer: &dyn ProcessObserver,
         #[cfg(test)] writes: Arc<std::sync::atomic::AtomicUsize>,
     ) -> Option<Refusal<'static>> {
@@ -732,11 +763,18 @@ mod execution {
         let mut chunk = [0u8; 4096];
         let mut failure = None;
         loop {
+            if capture
+                .drain_deadline
+                .get()
+                .is_some_and(|deadline| Instant::now() >= *deadline)
+            {
+                break;
+            }
             let safe = latch
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .check(observer);
-            if !safe {
+            if !safe || capture.draining() {
                 drop(approved.take());
                 drop(input.take());
             }
@@ -764,7 +802,7 @@ mod execution {
                         }
                     }
                     let (markers, tail) = parser.feed(&chunk[..n]);
-                    if markers > 0 {
+                    if markers > 0 && (prompted || !capture.draining()) {
                         if prompted || markers > 1 {
                             failure = Some(Refusal::SudoPasswordRejected);
                             break;
@@ -775,7 +813,7 @@ mod execution {
                             failure = Some(Refusal::SecretNotDelivered);
                             break;
                         };
-                        let result = run_async(approval.deliver(|password| {
+                        let delivery = approval.deliver(|password| {
                             crate::local_secret::approval::validate_sudo_password(&password)?;
                             // Recheck immediately before hand-off as well as in
                             // the continuous watcher (which stays live in fetch).
@@ -794,6 +832,9 @@ mod execution {
                                     password.expose(),
                                 )?;
                             }
+                            if capture.draining() {
+                                return Err(Refusal::SecretNotDelivered);
+                            }
                             let mut pipe = input.take().ok_or(Refusal::SecretNotDelivered)?;
                             pipe.write_all(password.expose())
                                 .and_then(|()| pipe.write_all(b"\n"))
@@ -807,10 +848,20 @@ mod execution {
                             drop(pipe);
                             drop(password);
                             Ok(())
-                        }));
-                        match result {
-                            Ok(Ok(())) => {}
-                            Ok(Err(e)) | Err(e) => {
+                        });
+                        match run_async(async {
+                            tokio::select! {
+                                biased;
+                                _ = capture.stop_delivery.notified() => None,
+                                result = delivery => Some(result),
+                            }
+                        }) {
+                            Some(Ok(Ok(()))) => {}
+                            None => break,
+                            Some(Ok(Err(e)) | Err(e)) => {
+                                if capture.draining() {
+                                    break;
+                                }
                                 failure = Some(e);
                                 break;
                             }
@@ -821,14 +872,15 @@ mod execution {
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if capture.draining() {
+                        std::thread::sleep(Duration::from_millis(1));
+                        continue;
+                    }
                     // A code/PIN prompt cannot be answered. Thirty seconds is
                     // deliberately shorter than the ten-minute card lifetime,
                     // avoiding an unattended authentication conversation.
                     if !prompted && safe && started.elapsed() >= Duration::from_secs(30) {
                         failure = Some(Refusal::SudoNonPasswordPrompt);
-                        break;
-                    }
-                    if done.load(Ordering::Acquire) {
                         break;
                     }
                     let pid = latch
@@ -872,7 +924,9 @@ mod execution {
 }
 
 #[cfg(unix)]
-pub(crate) use execution::{finish_capture, pending, record_spawn_refusal, spawn};
+pub(crate) use execution::{
+    finish_capture, pending, poll_capture_drain, record_spawn_refusal, spawn,
+};
 #[cfg(unix)]
 pub use execution::{run_async, with_handoff, Handoff};
 

@@ -1141,7 +1141,13 @@ fn local_secret_scrub_natural_exit_drains_inherited_pipes_without_changing_exit_
                 .parse()
                 .unwrap(),
         );
-        registry.poll_task(&task).unwrap();
+        wait(
+            &mut || {
+                registry.poll_task(&task).unwrap();
+                task.lock_state().unwrap().child_exit_observed
+            },
+            "registry did not observe the shell exit",
+        );
         fs::write(root.path().join("release"), b"").unwrap();
         wait(
             &mut || {
