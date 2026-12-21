@@ -1033,6 +1033,10 @@ pub(crate) fn language_id_for_extension(ext: &str) -> &'static str {
         "kt" | "kts" => "kotlin",
         "sv" | "svh" => "systemverilog",
         "v" | "vh" => "verilog",
+        "hlsl" | "hlsli" | "fx" | "fxh" | "ush" | "usf" => "hlsl",
+        "glsl" | "vert" | "frag" | "geom" | "comp" | "tesc" | "tese" | "mesh" | "task" | "rgen"
+        | "rchit" | "rmiss" | "rahit" | "rint" | "rcall" => "glsl",
+        "wgsl" => "wgsl",
         "tex" => "latex",
         "bib" => "bibtex",
         "tf" => "terraform",
@@ -3064,6 +3068,38 @@ mod tests {
         assert!(
             kinds.contains(&ServerKind::TypeScript(None)),
             "expected TypeScript in {kinds:?}",
+        );
+    }
+
+    #[test]
+    fn shader_extensions_have_language_ids() {
+        for (extensions, expected) in [
+            (&["hlsl", "hlsli", "fx", "fxh", "ush", "usf"][..], "hlsl"),
+            (
+                &[
+                    "glsl", "vert", "frag", "geom", "comp", "tesc", "tese", "mesh", "task", "rgen",
+                    "rchit", "rmiss", "rahit", "rint", "rcall",
+                ][..],
+                "glsl",
+            ),
+            (&["wgsl"][..], "wgsl"),
+        ] {
+            for extension in extensions {
+                assert_eq!(
+                    super::language_id_for_extension(extension),
+                    expected,
+                    "{extension}"
+                );
+                assert_eq!(
+                    super::language_id_for_extension(&extension.to_ascii_uppercase()),
+                    expected,
+                    "{extension}"
+                );
+            }
+        }
+        assert_eq!(
+            super::language_id_for_extension("unknown_shader"),
+            "plaintext"
         );
     }
 
