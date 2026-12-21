@@ -309,6 +309,10 @@ async fn sandbox_escape_refuses_powershell_relative_folder_change_in_loop() {
         "workdir": "a/b",
     })];
     let mut mismatches = Vec::new();
+    expect_code(&f, &cases, "path_access_denied", &mut mismatches);
+    // The known protected path wins over the unknown-folder refusal. Without
+    // that match, the repeated relative change must still prevent a Run once offer.
+    f.ctx.update_config(|cfg| cfg.sandbox.read_deny.clear());
     expect_code(&f, &cases, "sandbox_escape_unavailable", &mut mismatches);
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
     assert!(f.fake.calls("consent.request").is_empty());

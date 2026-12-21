@@ -216,8 +216,13 @@ impl<'tree> Placements<'tree> {
             if is_function(&head) {
                 return None;
             }
-            let scope = repeating_shell(root, node, &child_shells)?;
+            let (scope, in_function) = repeating_shell(root, node, &child_shells)?;
             let change = repeated_directory_change(node, source, &head)?;
+            // A function's unfollowable effects are already accounted
+            // for at its calls. Defining it does not move the caller.
+            if in_function && matches!(change, RepeatedChange::Unfollowable) {
+                return None;
+            }
             Some((scope, change))
         }) {
             let placement = repeated.entry(scope.id()).or_default();
@@ -429,18 +434,19 @@ fn repeating_shell<'tree>(
     root: Node<'tree>,
     mut node: Node<'tree>,
     child_shells: &std::collections::HashSet<usize>,
-) -> Option<Node<'tree>> {
-    let mut repeats = false;
+) -> Option<(Node<'tree>, bool)> {
+    let mut in_loop = false;
+    let mut in_function = false;
     while !child_shells.contains(&node.id()) {
         let Some(parent) = node.parent() else {
-            return repeats.then_some(root);
+            return (in_loop || in_function).then_some((root, in_function));
         };
-        repeats |= super::super::tracked_cwd::is_loop(parent)
-            || (parent.kind() == "function_definition"
-                && parent.child_by_field_name("body") == Some(node));
+        in_loop |= super::super::tracked_cwd::is_loop(parent);
+        in_function |= parent.kind() == "function_definition"
+            && parent.child_by_field_name("body") == Some(node);
         node = parent;
     }
-    repeats.then_some(node)
+    (in_loop || in_function).then_some((node, in_function))
 }
 
 fn repeated_directory_change(node: Node<'_>, source: &str, head: &str) -> Option<RepeatedChange> {
