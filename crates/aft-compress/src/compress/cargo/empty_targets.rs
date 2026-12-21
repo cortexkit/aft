@@ -221,8 +221,9 @@ test result: ok. 0 passed; 0 failed; unknown ignored; 0 measured; 2 filtered out
             super::fold(&format!("{parent}\n{empty}")),
             format!("{parent}\n\n{folded}")
         );
-        // A child that died before its result must not hide the parent's.
-        let parent = shown("running 7 tests");
+        // A child that died before its result must not hide the parent's,
+        // even when both ran the same number of tests.
+        let parent = shown("running 1 test");
         assert_eq!(
             super::fold(&format!("{parent}\n{empty}")),
             format!("{parent}\n\n{folded}")
