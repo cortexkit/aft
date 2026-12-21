@@ -105,6 +105,53 @@ async fn standalone_reply(replies: &mut mpsc::Receiver<WriterFrame>) -> Value {
     serde_json::from_slice(&reply.body).unwrap()
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn standalone_plugin_permission_reply_survives_slow_directory_scope_probe() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let production_budget = directory_scope_probe_budget();
+
+    for (use_fixture_budget, expected_code) in [(false, "read_blocked"), (true, "permission_required")] {
+        let f = fixture_in(
+            FakeCingulate::up(),
+            tempfile::tempdir_in(aft_base::test_support::manifest_dir()).unwrap(),
+        );
+        let f = if use_fixture_budget {
+            f
+        } else {
+            f.with_production_directory_scope_probe_budget()
+        };
+        let mut route = identity(&f.worker.project_root, None);
+        let inner = Arc::get_mut(&mut route.0).unwrap();
+        inner.harness = "opencode".into();
+        inner.role = tool_provider::RouteRole::Legacy;
+        let gate = aft_base::bounded_io::stall_running_helper(&f.head_root);
+        let mut replies = f.send_read(&route, &f.head_root.join("shared.txt"), 80).await;
+        let gate = tokio::task::spawn_blocking(move || {
+            gate.reached.recv_timeout(Duration::from_secs(30)).unwrap();
+            gate
+        })
+        .await
+        .unwrap();
+        assert!(DIRECTORY_SCOPE_PROBES.lock().unwrap().probes.contains_key(&f.head_root));
+
+        let reply = if use_fixture_budget {
+            // Count from the running probe, not request submission. The probe
+            // must block longer than production permits before it is released.
+            tokio::time::sleep(production_budget + Duration::from_millis(50)).await;
+            drop(gate);
+            standalone_reply(&mut replies).await
+        } else {
+            // Do not release at all until the real deadline produces a reply.
+            let reply = standalone_reply(&mut replies).await;
+            drop(gate);
+            reply
+        };
+        assert_eq!(code(&reply), expected_code, "{reply}");
+        wait_for_scope_probe_idle().await;
+    }
+}
+
 #[tokio::test]
 async fn standalone_plugin_tokens_reject_forgery_replay_and_different_capabilities() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
