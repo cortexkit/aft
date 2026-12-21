@@ -17,22 +17,6 @@ impl BackupStore {
         session: &str,
         save_external: &mut ExternalChangeSaver<'_>,
     ) -> Result<RestoredOperation, AftError> {
-        match self.restore_last_in_namespace(session, save_external) {
-            Err(AftError::NoUndoHistory { .. }) if namespace::request_legacy().is_some() => {
-                let legacy = namespace::request_legacy().expect("legacy request");
-                namespace::with_legacy_saver(&legacy, save_external, |session, save| {
-                    self.restore_last_in_namespace(session, save)
-                })
-            }
-            result => result,
-        }
-    }
-
-    fn restore_last_in_namespace(
-        &mut self,
-        session: &str,
-        save_external: &mut ExternalChangeSaver<'_>,
-    ) -> Result<RestoredOperation, AftError> {
         let session = &*request_session(session)?;
         self.run_restore_maintenance()?;
         let (disk_locks, plan) = self.select_last_operation_locked(session)?;
@@ -46,16 +30,6 @@ impl BackupStore {
     /// are released before this returns, so the caller can authorize the plan
     /// (which may wait for a person) without blocking other edits or undos.
     pub fn plan_last_operation(&mut self, session: &str) -> Result<OperationPlan, AftError> {
-        let primary = self.plan_in_namespace(session);
-        if matches!(primary, Err(AftError::NoUndoHistory { .. })) {
-            if let Some(legacy) = namespace::request_legacy() {
-                return namespace::with_legacy(&legacy, |session| self.plan_in_namespace(session));
-            }
-        }
-        primary
-    }
-
-    fn plan_in_namespace(&mut self, session: &str) -> Result<OperationPlan, AftError> {
         let session = &*request_session(session)?;
         self.run_restore_maintenance()?;
         let (disk_locks, plan) = self.select_last_operation_locked(session)?;
@@ -69,34 +43,6 @@ impl BackupStore {
     /// anything changed since the plan was made; the caller must authorize
     /// the new plan before trying again.
     pub fn restore_planned_operation(
-        &mut self,
-        session: &str,
-        plan: &OperationPlan,
-        save_external: &mut ExternalChangeSaver<'_>,
-    ) -> Result<Option<RestoredOperation>, AftError> {
-        match self.restore_plan_in_namespace(session, plan, save_external) {
-            Err(AftError::NoUndoHistory { .. }) => {
-                if let Some(legacy) = namespace::request_legacy() {
-                    if plan.namespace.as_deref() != Some(&legacy.segment)
-                        || plan.session != legacy.session
-                    {
-                        return Ok(None);
-                    }
-                    return namespace::with_legacy_saver(
-                        &legacy,
-                        save_external,
-                        |session, save| self.restore_plan_in_namespace(session, plan, save),
-                    );
-                }
-                Err(AftError::NoUndoHistory {
-                    path: "operation".to_string(),
-                })
-            }
-            result => result,
-        }
-    }
-
-    fn restore_plan_in_namespace(
         &mut self,
         session: &str,
         plan: &OperationPlan,

@@ -344,7 +344,7 @@ pub fn purge_backups(
     db: Option<Arc<DbMutex>>,
     live_stores: &[LiveStore<'_>],
 ) -> PurgeReport {
-    purge_backups_inner(request, db, live_stores, true, None)
+    purge_backups_inner(request, db, live_stores, true)
 }
 
 fn purge_backups_inner(
@@ -352,7 +352,6 @@ fn purge_backups_inner(
     db: Option<Arc<DbMutex>>,
     live_stores: &[LiveStore<'_>],
     include_agent: bool,
-    legacy: Option<super::namespace::Namespace>,
 ) -> PurgeReport {
     let storage_dir = request.storage_dir.as_path();
     let path_filter = request.path.as_deref().map(PurgeTarget::new);
@@ -374,8 +373,7 @@ fn purge_backups_inner(
 
     let domains = namespaces(storage_dir, db.as_ref(), request.harness.as_deref())
         .into_iter()
-        .map(|namespace| (namespace, request.session.clone()))
-        .chain(legacy.map(|ns| (Some(ns.segment), Some(ns.session))));
+        .map(|namespace| (namespace, request.session.as_deref()));
     for (namespace, session) in domains {
         if !include_agent && namespace.as_deref() == Some(super::namespace::AGENT_SEGMENT) {
             continue;
@@ -403,7 +401,7 @@ fn purge_backups_inner(
         let candidates = collect_candidates(
             &working,
             &namespace_stores,
-            session.as_deref(),
+            session,
             path_filter.as_ref(),
             &mut report.examined,
         );
@@ -609,7 +607,6 @@ pub fn purge_session_path(
         resolved
             .as_ref()
             .is_some_and(|ns| ns.segment == super::namespace::AGENT_SEGMENT),
-        super::namespace::request_legacy(),
     ))
 }
 
@@ -686,8 +683,7 @@ pub fn session_path_keys(
     let segment = resolved.as_ref().map(|ns| ns.segment.as_str());
     let domains = namespaces(&storage_dir, db.as_ref(), segment)
         .into_iter()
-        .map(|namespace| (namespace, session.to_owned()))
-        .chain(super::namespace::request_legacy().map(|ns| (Some(ns.segment), ns.session)));
+        .map(|namespace| (namespace, session));
     for (namespace, session) in domains {
         if resolved.is_none() && namespace.as_deref() == Some(super::namespace::AGENT_SEGMENT) {
             continue;
@@ -704,7 +700,7 @@ pub fn session_path_keys(
         let candidates = collect_candidates(
             &working,
             &live_stores,
-            Some(&session),
+            Some(session),
             Some(&target),
             &mut examined,
         );
@@ -966,28 +962,6 @@ fn dir_file_totals(dir: &Path) -> (usize, u64) {
 }
 
 impl BackupStore {
-    pub(super) fn evict_legacy_path(&self, legacy: &super::namespace::Namespace, key: &Path) {
-        let Some(storage_dir) = &self.storage_dir else {
-            return;
-        };
-        let db = self.db_pool.read().ok().and_then(|slot| slot.clone());
-        let mut working = namespace_working_store(storage_dir, Some(&legacy.segment), db.as_ref());
-        let removed = working
-            .acquire_stack_disk_lock(&legacy.session, key)
-            .map_err(|error| error.to_string())
-            .and_then(|_lock| {
-                working
-                    .purge_stack_locked(&legacy.session, key)
-                    .map_err(|error| error.message)
-            });
-        if let Err(error) = removed {
-            crate::slog_warn!(
-                "could not evict legacy undo stack for {}: {error}",
-                key.display()
-            );
-        }
-    }
-
     fn set_db_harness_segment(&self, segment: String) {
         if let Ok(mut slot) = self.db_harness.write() {
             *slot = Some(segment);

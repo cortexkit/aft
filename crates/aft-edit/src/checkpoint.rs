@@ -803,8 +803,7 @@ impl CheckpointStore {
             .or_default()
             .insert(name.to_string(), checkpoint);
 
-        let mut evicted = self.evict_legacy_checkpoints_locked(session, name)?;
-        evicted.extend(self.evict_excess_checkpoints_locked(session)?);
+        let evicted = self.evict_excess_checkpoints_locked(session)?;
 
         if skipped.is_empty() {
             crate::slog_info!("checkpoint created: {} ({} files)", name, file_count);
@@ -831,16 +830,6 @@ impl CheckpointStore {
 
     /// Restore a checkpoint by overwriting files with stored content.
     pub fn restore(&mut self, session: &str, name: &str) -> Result<CheckpointInfo, AftError> {
-        self.read_through_checkpoint(|store, legacy| {
-            store.restore_in_namespace(legacy.unwrap_or(session), name)
-        })
-    }
-
-    fn restore_in_namespace(
-        &mut self,
-        session: &str,
-        name: &str,
-    ) -> Result<CheckpointInfo, AftError> {
         let session = &*crate::backup::namespace::request_session(session)?;
         let _mutation_lock = self.acquire_mutation_lock()?;
         self.run_process_maintenance_once_locked()?;
@@ -870,17 +859,6 @@ impl CheckpointStore {
 
     /// Restore a checkpoint using a caller-validated path list.
     pub fn restore_validated(
-        &mut self,
-        session: &str,
-        name: &str,
-        validated_paths: &[PathBuf],
-    ) -> Result<CheckpointInfo, AftError> {
-        self.read_through_checkpoint(|store, legacy| {
-            store.restore_validated_in_namespace(legacy.unwrap_or(session), name, validated_paths)
-        })
-    }
-
-    fn restore_validated_in_namespace(
         &mut self,
         session: &str,
         name: &str,
@@ -929,29 +907,6 @@ impl CheckpointStore {
 
     /// Return the file paths stored for a checkpoint.
     pub fn file_paths(&mut self, session: &str, name: &str) -> Result<Vec<PathBuf>, AftError> {
-        self.read_through_checkpoint(|store, legacy| {
-            store.file_paths_in_namespace(legacy.unwrap_or(session), name)
-        })
-    }
-
-    fn read_through_checkpoint<T>(
-        &mut self,
-        mut run: impl FnMut(&mut Self, Option<&str>) -> Result<T, AftError>,
-    ) -> Result<T, AftError> {
-        let primary = run(self, None);
-        if matches!(primary, Err(AftError::CheckpointNotFound { .. })) {
-            if let Some(legacy) = namespace::request_legacy() {
-                return namespace::with_legacy(&legacy, |session| run(self, Some(session)));
-            }
-        }
-        primary
-    }
-
-    fn file_paths_in_namespace(
-        &mut self,
-        session: &str,
-        name: &str,
-    ) -> Result<Vec<PathBuf>, AftError> {
         let session = &*crate::backup::namespace::request_session(session)?;
         let _mutation_lock = self.acquire_mutation_lock()?;
         self.hydrate_for_read(session)?;
@@ -978,21 +933,6 @@ impl CheckpointStore {
     /// absolute path)` pairs sorted by name then path, without changing any
     /// checkpoint.
     pub fn session_file_paths(
-        &mut self,
-        session: &str,
-    ) -> Result<Vec<(String, PathBuf)>, AftError> {
-        let mut paths = self.session_file_paths_in_namespace(session)?;
-        if let Some(legacy) = namespace::request_legacy() {
-            paths.extend(namespace::with_legacy(&legacy, |session| {
-                self.session_file_paths_in_namespace(session)
-            })?);
-            paths.sort();
-            paths.dedup();
-        }
-        Ok(paths)
-    }
-
-    fn session_file_paths_in_namespace(
         &mut self,
         session: &str,
     ) -> Result<Vec<(String, PathBuf)>, AftError> {
@@ -1044,17 +984,6 @@ impl CheckpointStore {
     fn delete_from_history(&mut self, session: &str, name: &str) -> Result<bool, AftError> {
         let session = &*namespace::request_session(session)?;
         let _mutation_lock = self.acquire_mutation_lock()?;
-        let mut removed = false;
-        if let Some(legacy) = namespace::request_legacy() {
-            // Delete the hidden copy first so a failed deletion cannot expose it.
-            removed = namespace::with_legacy(&legacy, |session| {
-                self.delete_in_namespace_locked(session, name)
-            })?;
-        }
-        Ok(self.delete_in_namespace_locked(session, name)? || removed)
-    }
-
-    fn delete_in_namespace_locked(&mut self, session: &str, name: &str) -> Result<bool, AftError> {
         self.run_process_maintenance_once_locked()?;
         self.hydrate_session_locked(session)?;
         if self
@@ -1085,35 +1014,6 @@ impl CheckpointStore {
     /// an incomplete purge rather than deleting unrelated saved files. Other
     /// sessions' checkpoints are never read.
     pub fn purge_paths(
-        &mut self,
-        session: &str,
-        matches: &dyn Fn(&Path) -> bool,
-    ) -> Result<CheckpointPurge, AftError> {
-        let primary = self.purge_paths_in_namespace(session, matches);
-        let Some(legacy) = namespace::request_legacy() else {
-            return primary;
-        };
-        let native = namespace::with_legacy(&legacy, |session| {
-            self.purge_paths_in_namespace(session, matches)
-        });
-        let mut report = CheckpointPurge::default();
-        for result in [primary, native] {
-            match result {
-                Ok(other) => {
-                    report.pruned.extend(other.pruned);
-                    report.dropped.extend(other.dropped);
-                    report.paths.extend(other.paths);
-                    report.failures.extend(other.failures);
-                }
-                Err(error) => report.failures.push((String::new(), error.to_string())),
-            }
-        }
-        report.paths.sort();
-        report.paths.dedup();
-        Ok(report)
-    }
-
-    fn purge_paths_in_namespace(
         &mut self,
         session: &str,
         matches: &dyn Fn(&Path) -> bool,
@@ -1318,26 +1218,8 @@ impl CheckpointStore {
     /// List all checkpoints for this session with metadata, hydrating from the
     /// authoritative durable tree before returning.
     pub fn list(&mut self, session: &str) -> Result<Vec<CheckpointInfo>, AftError> {
-        let legacy = namespace::request_legacy();
-        let agent_order =
+        let newest_first =
             namespace::request_harness_segment().as_deref() == Some(namespace::AGENT_SEGMENT);
-        let mut list = self.list_in_namespace(session, agent_order)?;
-        if let Some(legacy) = legacy {
-            let names: HashSet<_> = list.iter().map(|info| info.name.clone()).collect();
-            list.extend(
-                namespace::with_legacy(&legacy, |session| self.list_in_namespace(session, true))?
-                    .into_iter()
-                    .filter(|info| !names.contains(&info.name)),
-            );
-        }
-        Ok(list)
-    }
-
-    fn list_in_namespace(
-        &mut self,
-        session: &str,
-        newest_first: bool,
-    ) -> Result<Vec<CheckpointInfo>, AftError> {
         let session = &*crate::backup::namespace::request_session(session)?;
         let _mutation_lock = self.acquire_mutation_lock()?;
         self.hydrate_for_read(session)?;
@@ -1872,42 +1754,13 @@ impl CheckpointStore {
         }
     }
 
-    fn evict_legacy_checkpoints_locked(
-        &mut self,
-        session: &str,
-        name: &str,
-    ) -> Result<Vec<String>, AftError> {
-        let Some(legacy) = namespace::request_legacy() else {
-            return Ok(Vec::new());
-        };
-        let primary_count = self.checkpoints.get(session).map_or(0, HashMap::len);
-        let evicted = namespace::with_legacy(&legacy, |session| {
-            self.delete_in_namespace_locked(session, name)?;
-            self.evict_to_limit_locked(
-                session,
-                MAX_NAMED_CHECKPOINTS_PER_SESSION.saturating_sub(primary_count),
-            )
-        });
-        self.apply_namespace_request();
-        evicted.and_then(|names| {
-            self.hydrate_session(session, false)?;
-            Ok(names)
-        })
-    }
-
     fn evict_excess_checkpoints_locked(&mut self, session: &str) -> Result<Vec<String>, AftError> {
-        self.evict_to_limit_locked(session, MAX_NAMED_CHECKPOINTS_PER_SESSION)
-    }
-
-    fn evict_to_limit_locked(
-        &mut self,
-        session: &str,
-        limit: usize,
-    ) -> Result<Vec<String>, AftError> {
         let Some(checkpoints) = self.checkpoints.get(session) else {
             return Ok(Vec::new());
         };
-        let overflow = checkpoints.len().saturating_sub(limit);
+        let overflow = checkpoints
+            .len()
+            .saturating_sub(MAX_NAMED_CHECKPOINTS_PER_SESSION);
         let mut checkpoints = checkpoints
             .values()
             .map(|checkpoint| (checkpoint.created_order, checkpoint.name.clone()))

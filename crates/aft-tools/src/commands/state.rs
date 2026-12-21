@@ -596,12 +596,7 @@ mod tests {
     fn db_set_state_refuses_internal_undo_keys() {
         let ctx = test_context();
         ctx.set_harness(Harness::Opencode);
-        for key in [
-            "undo.binding.a",
-            "undo.alias.pi:chat",
-            "undo.legacy.a",
-            "undo.scope.a",
-        ] {
+        for key in ["undo.binding.a", "undo.alias.pi:chat", "undo.scope.a"] {
             let params = json!({"key": key, "value": "replacement"});
             let request = state_request("db_set_state", params.clone());
             let host_request = state_request("db_set_host_state", params);

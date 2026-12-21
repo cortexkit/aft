@@ -2047,23 +2047,6 @@ impl BackupStore {
         path: &Path,
         save_external: &mut ExternalChangeSaver<'_>,
     ) -> Result<RestoredLatest, AftError> {
-        let primary = self.restore_latest_in_namespace(session, path, save_external);
-        if matches!(primary, Err(AftError::NoUndoHistory { .. })) {
-            if let Some(legacy) = namespace::request_legacy() {
-                return namespace::with_legacy_saver(&legacy, save_external, |session, save| {
-                    self.restore_latest_in_namespace(session, path, save)
-                });
-            }
-        }
-        primary
-    }
-
-    fn restore_latest_in_namespace(
-        &mut self,
-        session: &str,
-        path: &Path,
-        save_external: &mut ExternalChangeSaver<'_>,
-    ) -> Result<RestoredLatest, AftError> {
         let session = &*request_session(session)?;
         refuse_storage_path(path)?;
         self.run_restore_maintenance()?;
@@ -2247,18 +2230,6 @@ impl BackupStore {
 
     /// Return the backup history for `(session, path)` (oldest first).
     pub fn history(&self, session: &str, path: &Path) -> Vec<BackupEntry> {
-        let primary = self.history_in_namespace(session, path);
-        let Some(legacy) = namespace::request_legacy() else {
-            return primary;
-        };
-        // The history API returns oldest first; edit_history reverses the stack.
-        let mut history =
-            namespace::with_legacy(&legacy, |session| self.history_in_namespace(session, path));
-        history.extend(primary);
-        history
-    }
-
-    fn history_in_namespace(&self, session: &str, path: &Path) -> Vec<BackupEntry> {
         let Ok(session) = request_session(session) else {
             return Vec::new();
         };
@@ -2342,20 +2313,10 @@ impl BackupStore {
     /// Return the complete session path inventory or the discovery failure;
     /// never let an incomplete scan become an empty or partial checkpoint.
     pub fn try_tracked_files(&self, session: &str) -> Result<Vec<PathBuf>, AftError> {
-        let mut files = self.tracked_files_in_namespace(session)?;
-        if let Some(legacy) = namespace::request_legacy() {
-            files.extend(namespace::with_legacy(&legacy, |session| {
-                self.tracked_files_in_namespace(session)
-            })?);
-        }
-        Ok(files.into_iter().collect())
-    }
-
-    fn tracked_files_in_namespace(&self, session: &str) -> Result<HashSet<PathBuf>, AftError> {
         let session = &*request_session(session)?;
         let mut files = self.cached_tracked_files(session);
         files.extend(self.read_session_disk_index(session)?.into_keys());
-        Ok(files)
+        Ok(files.into_iter().collect())
     }
 
     fn cached_tracked_files(&self, session: &str) -> HashSet<PathBuf> {
@@ -2380,18 +2341,6 @@ impl BackupStore {
     /// This is intentionally read-only: it inspects DB/disk/in-memory backup metadata
     /// without popping the undo stack or writing restored file contents.
     pub fn preview_latest_path(&self, session: &str, path: &Path) -> Result<PathBuf, AftError> {
-        let primary = self.preview_path_in_namespace(session, path);
-        if matches!(primary, Err(AftError::NoUndoHistory { .. })) {
-            if let Some(legacy) = namespace::request_legacy() {
-                return namespace::with_legacy(&legacy, |session| {
-                    self.preview_path_in_namespace(session, path)
-                });
-            }
-        }
-        primary
-    }
-
-    fn preview_path_in_namespace(&self, session: &str, path: &Path) -> Result<PathBuf, AftError> {
         let session = &*request_session(session)?;
         let key = canonicalize_key(path);
         if self.latest_head_for_key(session, &key).is_some() {
@@ -2409,18 +2358,6 @@ impl BackupStore {
     /// backup metadata. It includes tombstone targets because undoing a create
     /// operation deletes those paths and therefore still requires write permission.
     pub fn preview_last_operation_paths(&self, session: &str) -> Result<Vec<PathBuf>, AftError> {
-        let primary = self.preview_operation_in_namespace(session);
-        if matches!(primary, Err(AftError::NoUndoHistory { .. })) {
-            if let Some(legacy) = namespace::request_legacy() {
-                return namespace::with_legacy(&legacy, |session| {
-                    self.preview_operation_in_namespace(session)
-                });
-            }
-        }
-        primary
-    }
-
-    fn preview_operation_in_namespace(&self, session: &str) -> Result<Vec<PathBuf>, AftError> {
         let session = &*request_session(session)?;
         let mut heads_by_path: HashMap<PathBuf, BackupEntryHead> = self
             .resident_matches_request()
@@ -2995,11 +2932,6 @@ impl BackupStore {
             self.restore_in_memory_stack(session, key, Some(evicted));
             return Err(error);
         }
-        if !evicted_orders.is_empty() || max_depth == 0 {
-            if let Some(legacy) = namespace::request_legacy() {
-                self.evict_legacy_path(&legacy, key);
-            }
-        }
 
         if restamped_previous {
             if let Some(previous_id) = previous_id {
@@ -3572,13 +3504,6 @@ impl BackupStore {
             .or_default()
             .last_accessed = now;
         self.write_session_marker(session, now);
-        if let Some(legacy) = namespace::request_legacy() {
-            namespace::with_legacy(&legacy, |session| {
-                if self.session_dir(session).is_some_and(|dir| dir.is_dir()) {
-                    self.write_session_marker(session, now);
-                }
-            });
-        }
     }
 
     // ---- Internal helpers ----

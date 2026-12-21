@@ -229,65 +229,6 @@ pub struct SessionSnapshot {
 pub(crate) type ProjectedGroups<P> = Vec<(SnapshotGroup<P>, Vec<std::path::PathBuf>)>;
 
 impl SessionSnapshot {
-    pub(crate) fn combine_history(
-        mut primary: Vec<SnapshotGroup>,
-        mut legacy: Vec<SnapshotGroup>,
-        drops: &mut super::DropCounts,
-    ) -> Result<Self, String> {
-        fn order(group: &SnapshotGroup) -> u128 {
-            match group {
-                SnapshotGroup::Undo { files, .. } => {
-                    files.iter().map(|file| file.order).min().unwrap_or(0)
-                }
-                SnapshotGroup::Checkpoint { created_order, .. } => u128::from(*created_order) << 32,
-            }
-        }
-        primary.sort_by_key(order);
-        legacy.sort_by_key(order);
-        let mut bytes = MAGIC.len() + 8;
-        let mut entries = 0;
-        let mut checkpoints = 0;
-        let mut cut = None;
-        let mut groups = Vec::new();
-        for group in primary.into_iter().rev().chain(legacy.into_iter().rev()) {
-            let count = group.files().len().max(1);
-            if let Some(reason) = cut {
-                drops.add(reason, count as u64);
-                continue;
-            }
-            let checkpoint = matches!(&group, SnapshotGroup::Checkpoint { .. });
-            if checkpoint && checkpoints == crate::checkpoint::MAX_NAMED_CHECKPOINTS_PER_SESSION {
-                drops.add("entry_limit", count as u64);
-                continue;
-            }
-            if entries + count > ENTRY_LIMIT {
-                drops.add("entry_limit", count as u64);
-                cut = Some("entry_limit");
-                continue;
-            }
-            let mut frame = BoundedFrame {
-                bytes: Vec::new(),
-                cap: (SESSION_LIMIT as usize).saturating_sub(bytes + 4),
-            };
-            if let Err(error) = serde_json::to_writer(&mut frame, &group) {
-                if !error.is_io() {
-                    return Err(error.to_string());
-                }
-                drops.add("session_limit", count as u64);
-                cut = Some("session_limit");
-                continue;
-            }
-            bytes += frame.bytes.len() + 4;
-            entries += count;
-            checkpoints += usize::from(checkpoint);
-            groups.push(group);
-        }
-        // The importer checks whether each step matches the content left by
-        // the next step, so the wire format stores the oldest step first.
-        groups.reverse();
-        Ok(Self { groups })
-    }
-
     pub fn project(
         &self,
         registry: &dyn ProjectRegistry,

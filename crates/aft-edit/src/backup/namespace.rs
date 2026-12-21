@@ -44,7 +44,6 @@ pub enum EnterError {
 pub struct AgentHistory {
     _guard: std::fs::File,
     namespace: Namespace,
-    legacy: Option<Namespace>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -118,17 +117,6 @@ impl AgentHistory {
         })
         .map_err(|error| EnterError::Unavailable(string(error)))?;
         durable_transaction(&conn, |tx| {
-            if current.is_none() {
-                let legacy = serde_json::to_string(&route.native).map_err(string)?;
-                state::set_harness_state(
-                    tx,
-                    AGENT_SEGMENT,
-                    &legacy_key(route.agent),
-                    &legacy,
-                    now(),
-                )
-                .map_err(string)?;
-            }
             state::set_harness_state(tx, AGENT_SEGMENT, &scope, &route.epoch.to_string(), now())
                 .map_err(string)?;
             state::set_harness_state(tx, AGENT_SEGMENT, &binding_key(route.agent), &value, now())
@@ -163,17 +151,9 @@ impl AgentHistory {
             if access == Access::Read
                 || (alias.is_some() && current.as_ref().is_some_and(|active| active.matches(route)))
             {
-                let legacy =
-                    legacy_namespace(&conn, route.agent).map_err(EnterError::Unavailable)?;
-                let namespace = if current.is_some() {
-                    Namespace::agent(route.agent)
-                } else {
-                    route.native.clone()
-                };
                 return Ok(Self {
                     _guard: guard,
-                    namespace,
-                    legacy,
+                    namespace: Namespace::agent(route.agent),
                 });
             }
             let seen = seen_epoch(&conn, &scope_key(route)).map_err(EnterError::Unavailable)?;
@@ -192,7 +172,7 @@ impl AgentHistory {
     }
 
     pub fn run<R>(&self, native: &Namespace, read_only: bool, run: impl FnOnce() -> R) -> R {
-        with_selected_request(native, &self.namespace, self.legacy.clone(), read_only, run)
+        with_selected_request(native, &self.namespace, read_only, run)
     }
 
     pub(crate) fn for_alias(root: &Path, agent: &str) -> Result<Self, String> {
@@ -200,7 +180,6 @@ impl AgentHistory {
         Ok(Self {
             _guard: guard,
             namespace: Namespace::agent(agent),
-            legacy: None,
         })
     }
 }
@@ -302,30 +281,11 @@ fn binding_key(agent: &str) -> String {
     format!("undo.binding.{agent}")
 }
 
-fn legacy_key(agent: &str) -> String {
-    format!("undo.legacy.{agent}")
-}
-
-pub(crate) fn legacy_namespace(
-    conn: &Connection,
-    agent: &str,
-) -> Result<Option<Namespace>, String> {
-    state::get_harness_state(conn, AGENT_SEGMENT, &legacy_key(agent))
-        .map_err(string)?
-        .map(|value| serde_json::from_str(&value).map_err(string))
-        .transpose()
-}
-
 /// Internal history state is written only while holding the history lease.
 pub fn is_reserved_state_key(key: &str) -> bool {
-    [
-        "undo.binding.",
-        "undo.scope.",
-        "undo.alias.",
-        "undo.legacy.",
-    ]
-    .iter()
-    .any(|prefix| key.starts_with(prefix))
+    ["undo.binding.", "undo.scope.", "undo.alias."]
+        .iter()
+        .any(|prefix| key.starts_with(prefix))
 }
 
 fn scope_key(route: &HeadRoute<'_>) -> String {
@@ -377,7 +337,6 @@ impl Namespace {
 struct RequestNamespace {
     segment: String,
     session: Option<(String, String)>,
-    legacy: Option<Namespace>,
     read_only: bool,
 }
 
@@ -408,7 +367,6 @@ pub fn with_request_harness<R>(harness: &str, run: impl FnOnce() -> R) -> R {
             .map(|harness| RequestNamespace {
                 segment: harness.storage_segment(),
                 session: None,
-                legacy: None,
                 read_only: false,
             }),
         run,
@@ -418,7 +376,6 @@ pub fn with_request_harness<R>(harness: &str, run: impl FnOnce() -> R) -> R {
 fn with_selected_request<R>(
     native: &Namespace,
     selected: &Namespace,
-    legacy: Option<Namespace>,
     read_only: bool,
     run: impl FnOnce() -> R,
 ) -> R {
@@ -426,47 +383,14 @@ fn with_selected_request<R>(
         Some(RequestNamespace {
             segment: selected.segment.clone(),
             session: Some((native.session.clone(), selected.session.clone())),
-            legacy,
             read_only,
         }),
         run,
     )
 }
 
-pub(crate) fn request_legacy() -> Option<Namespace> {
-    REQUEST.with(|slot| slot.borrow().as_ref()?.legacy.clone())
-}
-
-/// Call an existing native store method with no agent translation or further fallback.
-pub(crate) fn with_legacy<R>(legacy: &Namespace, run: impl FnOnce(&str) -> R) -> R {
-    with_request(
-        Some(RequestNamespace {
-            segment: legacy.segment.clone(),
-            session: Some((legacy.session.clone(), legacy.session.clone())),
-            legacy: None,
-            read_only: request_is_read_only(),
-        }),
-        || run(&legacy.session),
-    )
-}
-
 pub(crate) fn active_session() -> Option<String> {
     REQUEST.with(|slot| Some(slot.borrow().as_ref()?.session.as_ref()?.1.clone()))
-}
-
-pub(super) fn with_legacy_saver<R>(
-    legacy: &Namespace,
-    save: &mut super::ExternalChangeSaver<'_>,
-    run: impl FnOnce(&str, &mut super::ExternalChangeSaver<'_>) -> R,
-) -> R {
-    let active = REQUEST.with(|slot| slot.borrow().clone());
-    with_legacy(legacy, |session| {
-        // The undo consumes the old step in place, but the checkpoint it
-        // creates belongs to the current agent, like any new checkpoint.
-        run(session, &mut |paths| {
-            with_request(active.clone(), || save(paths))
-        })
-    })
 }
 
 pub(crate) fn request_is_read_only() -> bool {
