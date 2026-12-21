@@ -575,7 +575,11 @@ fn reads_during_maintenance() {
 fn pool_size_two() {
     subc_bridge_test::run_subc_bridge_test_with_dispatch_and_executor_config(
         "pool_size_two",
-        Duration::from_secs(30),
+        // Setup, the concurrent reads and the watcher drain have their own
+        // deadlines, and those name what did not finish. This outer watchdog
+        // only detects a hang. At 30 s it was shorter than the drain's own
+        // deadline, so a slow drain was reported as an unexplained hang.
+        Duration::from_secs(180),
         drive_pool_size_two,
         |_, _, _| {},
         storm_dispatch,
