@@ -79,8 +79,12 @@ pub(super) fn log_bash_spawn(task_id: &str, pid: u32, session: &str, root: &Path
             other => other,
         })
         .collect();
+    let route = super::super::spawn_log_route()
+        .map_or_else(String::new, |(channel, epoch, corr)| {
+            format!(" channel={channel} epoch={epoch} corr={corr}")
+        });
     let line = format!(
-        "bash spawned task={task_id} pid={pid} session={session} root={} cmd={command}",
+        "bash spawned task={task_id} pid={pid} session={session}{route} root={} cmd={command}",
         root.display()
     );
     crate::slog_info!("{line}");

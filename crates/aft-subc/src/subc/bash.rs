@@ -2469,7 +2469,8 @@ fn submit_admitted_bash(
             startup_deadline,
             startup_started_at,
         )
-        .with_reply_clock(reply_budget),
+        .with_reply_clock(reply_budget)
+        .with_log_route(route.channel, route.epoch, corr),
     );
     metrics.record_bash_startup_timing(route, corr, &receipt);
     let changed_files_budget = (spawn_ctx.config().bash.changed_files
@@ -2839,8 +2840,8 @@ fn submit_admitted_bash(
                             })
                             })
                         });
-                     if response.success && response.data["task_id"].is_string() {
-                         step_order.shell_started(route, corr, step_background_shell);
+                     if let Some(task_id) = response.data["task_id"].as_str().filter(|_| response.success) {
+                         step_order.shell_started(route, corr, step_background_shell, task_id);
                      }
                      if let (Some(key), Some(db)) = (&ledger_key, ctx.db()) {
                         if let Ok(conn) = db.lock() {

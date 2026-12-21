@@ -1327,6 +1327,25 @@ fn log_capture_spawned_bash_pid_and_truncated_command() {
     registry.shutdown();
 }
 
+#[test]
+fn spawn_log_includes_the_provider_route_when_bound() {
+    use crate::bash_background::{with_spawn_receipt, SpawnReceipt};
+
+    let receipt = std::sync::Arc::new(
+        SpawnReceipt::new(std::time::Instant::now()).with_log_route(45, 2, 123),
+    );
+    let ((), lines) = crate::logging::capture_log_lines(|| {
+        with_spawn_receipt(receipt, || {
+            log_bash_spawn("bash-abc", 1, "ses-test", Path::new("/project"), "ls");
+        });
+    });
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains(
+        "bash spawned task=bash-abc pid=1 session=ses-test channel=45 epoch=2 corr=123 root="
+    ));
+    assert!(lines[0].ends_with(" cmd=ls"));
+}
+
 /// What the durable log file receives for a background spawn: the captured
 /// line passed through the same redactor `TeeWriter` applies. Inline
 /// credentials in common shell shapes must not reach the file, and the
