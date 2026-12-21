@@ -11787,6 +11787,86 @@ mod grant_path_tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn shell_append_rewrite_uses_the_issuing_history_namespace() {
+        use crate::harness::Harness;
+
+        crate::commands::register_shell_handlers();
+        for head in [false, true] {
+            let (dir, root) = super::super::test_support::test_root("append-history");
+            let path = root.as_path().join("notes.txt");
+            std::fs::write(&path, "before\n").unwrap();
+            let storage = dir.path().join("storage");
+            std::fs::create_dir(&storage).unwrap();
+            let ctx = super::super::test_support::test_ctx();
+            ctx.update_config(|config| {
+                config.project_root = Some(root.as_path().into());
+                config.storage_dir = Some(storage.clone());
+                config.experimental_bash_rewrite = true;
+                config.sandbox.profile.head = crate::config::SandboxMode::Off;
+            });
+            ctx.backup()
+                .lock()
+                .set_storage_dir_for_harness(storage.clone(), Harness::Opencode, 0);
+            ctx.set_db(Arc::new(crate::db::DbMutex::new(
+                crate::db::open(&storage.join("aft.db")).unwrap(),
+            )));
+            let mut identity = super::super::route_test_fixtures::route_identity_with_harness(
+                &root,
+                DEADLINE_SESSION,
+                BindTrust::FirstParty,
+                "pi",
+            );
+            if head {
+                Arc::get_mut(&mut identity.0).unwrap().scope = Some(serde_json::from_value(json!({
+                    "owner":{"kind":"reserved", "module_id":"prefrontal"}, "ref":"scope", "scope_epoch":1,
+                    "kind":"head", "owner_authorized":true, "attributes":{"agent_id":"head-agent"}
+                })).unwrap());
+            }
+            let executor = Arc::new(Executor::new());
+            executor.register_actor(root.clone(), ctx.clone());
+            let mut rx = {
+                let _route =
+                    super::super::secret_consent::SecretIdentityGuard::install(identity.clone());
+                deadline_test_call_owned(
+                    &executor,
+                    &root,
+                    prompt_rewrite_stub,
+                    json!({"command":"unused"}),
+                    Instant::now(),
+                    false,
+                )
+            };
+            let done = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                done.response_for_test().success,
+                "{:?}",
+                done.response_for_test()
+            );
+            let undo: RawRequest = serde_json::from_value(
+                json!({"id":"undo", "command":"undo", "session_id":DEADLINE_SESSION}),
+            )
+            .unwrap();
+            super::super::persistence::history::run(
+                &identity,
+                &ctx,
+                undo,
+                |request| {
+                    ctx.backup()
+                        .lock()
+                        .restore_latest(request.session(), &path)
+                        .unwrap();
+                },
+                |refusal| panic!("{refusal:?}"),
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), b"before\n");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn in_process_rewrite_is_fenced_like_process_creation() {
         // Control: inside the budget the rewrite runs and appends.
         let mut startup = ControlledStartup::new(

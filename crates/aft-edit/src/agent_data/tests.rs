@@ -997,6 +997,136 @@ fn entorhinal_with_wrong_native_session_or_null_root_is_refused() {
 }
 
 #[test]
+fn agent_history_portable_uses_attested_agent_before_alias_registration() {
+    use super::binding::{EntorhinalRefs, NativeIdentity};
+    use super::participant::{RefResolver, SessionStores};
+    use crate::backup::namespace::{Access, AgentHistory, HeadRoute, Namespace};
+    use crate::harness::Harness;
+    use std::sync::Arc;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let registry = Arc::new(Registry {
+        roots: vec![root.clone()],
+    });
+    let native = Namespace::native(&Harness::Pi, "previous-session");
+    let route = HeadRoute {
+        native,
+        agent: "agent-one",
+        owner: "owner".into(),
+        scope_ref: "s",
+        epoch: 1,
+    };
+    let resolve = || {
+        let registration = registered(Some(root.to_str().unwrap().into()));
+        let reference = serde_json::from_value(
+            json!({"ref_kind":registration.ref_kind,"ref":registration.session_ref}),
+        )
+        .unwrap();
+        EntorhinalRefs {
+            registry: Arc::new(FixtureLookup(registration)),
+            native: Arc::new(FixtureNativeLookup(NativeIdentity {
+                root: root.clone(),
+                harness: "pi".into(),
+                session: "native-session".into(),
+                storage_harness: Harness::Pi,
+            })),
+        }
+        .resolve(&reference)
+        .unwrap()
+    };
+    let source = root.join("storage-source");
+    let target = root.join("storage-target");
+    let stores = |storage: &Path| {
+        std::fs::create_dir(storage).unwrap();
+        let db = Arc::new(crate::db::DbMutex::new(
+            crate::db::open(&storage.join("aft.db")).unwrap(),
+        ));
+        let lease = AgentHistory::enter(storage, &db, &route, Access::Write).unwrap();
+        (
+            super::native::NativeStores {
+                storage_root: storage.to_owned(),
+                registry: registry.clone(),
+                database: Some(db),
+            },
+            lease,
+        )
+    };
+    let (sender, source_lease) = stores(&source);
+    let path = root.join("file");
+    std::fs::write(&path, "before").unwrap();
+    source_lease.run(&route.native, false, || {
+        let mut backup = crate::backup::BackupStore::new();
+        backup.set_storage_dir_for_harness(source.clone(), Harness::Pi, 0);
+        backup
+            .snapshot_with_op(&route.native.session, &path, "write", Some("one"))
+            .unwrap();
+        std::fs::write(&path, "after").unwrap();
+        backup.record_post_mutation_states();
+    });
+    drop(source_lease);
+    let mut drops = super::DropCounts::default();
+    let snapshot = sender.snapshot(&resolve(), &mut drops).unwrap();
+    assert_eq!(
+        snapshot.groups.len(),
+        1,
+        "export must find the agent's steps"
+    );
+    let projection = snapshot.project(registry.as_ref(), &mut drops).unwrap();
+    let (receiver, target_lease) = stores(&target);
+    drop(target_lease);
+    receiver.publish(&resolve(), &projection).unwrap();
+    let reader = AgentHistory::enter(
+        &target,
+        receiver.database.as_ref().unwrap(),
+        &route,
+        Access::Read,
+    )
+    .unwrap();
+    let mut backup = crate::backup::BackupStore::new();
+    backup.set_storage_dir_for_harness(target, Harness::Pi, 0);
+    backup.set_portable_registry(registry);
+    reader.run(&route.native, false, || {
+        backup.restore_latest(&route.native.session, &path).unwrap()
+    });
+    assert_eq!(std::fs::read(&path).unwrap(), b"before");
+}
+
+#[test]
+fn agent_history_portable_import_assigns_distinct_backup_ids() {
+    use super::{ExpectedState, FileRecord, SnapshotGroup};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let path = root.join("file");
+    let portable = export_path(&path, &resolution(&root)).unwrap();
+    let groups = ["old", "new"]
+        .into_iter()
+        .map(|bytes| {
+            (
+                SnapshotGroup::Undo {
+                    id: bytes.to_owned(),
+                    files: vec![FileRecord {
+                        id: "backup-0".into(),
+                        path: portable.clone(),
+                        order: 1,
+                        timestamp: 1,
+                        before: Some(bytes.as_bytes().to_vec()),
+                        mode: None,
+                        expected: ExpectedState::Absent,
+                    }],
+                },
+                vec![path.clone()],
+            )
+        })
+        .collect::<Vec<_>>();
+    let mut store = crate::backup::BackupStore::new();
+    store.install_portable_undo("session", &groups).unwrap();
+    let history = store.history("session", &path);
+    assert_eq!(history.len(), 2);
+    assert_ne!(history[0].backup_id, history[1].backup_id);
+}
+
+#[test]
 fn portable_deletions_and_created_file_tombstones_roundtrip() {
     use crate::backup::BackupStore;
     use std::sync::Arc;
