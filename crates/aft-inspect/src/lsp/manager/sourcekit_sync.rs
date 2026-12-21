@@ -5,7 +5,7 @@ enum SynchronizeIndex {}
 
 impl lsp_types::request::Request for SynchronizeIndex {
     type Params = serde_json::Value;
-    type Result = ();
+    type Result = serde_json::Value;
 
     const METHOD: &'static str = "workspace/synchronize";
 }
@@ -68,7 +68,9 @@ impl LspManager {
             Err(LspError::ServerError { code: -32601, .. }) => {
                 client.sourcekit_index.synchronization_unsupported();
             }
-            Ok(serde_json::Value::Null) => {
+            Ok(value)
+                if value.is_null() || value.as_object().is_some_and(|value| value.is_empty()) =>
+            {
                 let order = client.observed_wire_order();
                 if client
                     .sourcekit_index

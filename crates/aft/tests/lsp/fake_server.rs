@@ -1489,7 +1489,7 @@ pub(crate) fn main() -> io::Result<()> {
                         Some("ready" | "silent_once") => {
                             assert_eq!(params.as_ref().and_then(|params| params["index"].as_bool()), Some(true));
                             swift_index_updated = swift_dependency_changed;
-                            write_response(&mut writer, id, Value::Null)?;
+                            write_response(&mut writer, id, json!({}))?;
                         }
                         _ => {
                             // Existing progress fixtures must use the index
