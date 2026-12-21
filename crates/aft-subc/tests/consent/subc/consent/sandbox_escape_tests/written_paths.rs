@@ -290,6 +290,31 @@ async fn sandbox_escape_refuses_powershell_switch_operand_with_unknown_folder() 
 }
 
 #[tokio::test]
+async fn sandbox_escape_refuses_powershell_relative_folder_change_in_loop() {
+    if !in_powershell_preflight_process(
+        "sandbox_escape_refuses_powershell_relative_folder_change_in_loop",
+    ) {
+        return;
+    }
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = escape_argument_fixture();
+    let root = f.ctx.config().project_root.clone().unwrap();
+    std::fs::create_dir_all(root.join("a/b")).unwrap();
+    std::fs::write(root.join("key"), "fixture").unwrap();
+    f.ctx
+        .update_config(|cfg| cfg.sandbox.read_deny = vec![root.join("key")]);
+    let cases = [json!({
+        "command": "foreach ($i in 1..3) { Get-Content key; Set-Location .. }",
+        "shell": "powershell",
+        "workdir": "a/b",
+    })];
+    let mut mismatches = Vec::new();
+    expect_code(&f, &cases, "sandbox_escape_unavailable", &mut mismatches);
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+    assert!(f.fake.calls("consent.request").is_empty());
+}
+
+#[tokio::test]
 async fn sandbox_escape_distinguishes_powershell_environment_writes_from_location_effects() {
     if !in_powershell_preflight_process(
         "sandbox_escape_distinguishes_powershell_environment_writes_from_location_effects",

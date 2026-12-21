@@ -53,8 +53,12 @@ fn powershell_targets(f: &Fixture, command: &str) -> Vec<AccessGrant> {
 }
 
 fn powershell_report(f: &Fixture, command: &str) -> EscapeArgumentReport {
+    powershell_report_from(f, &f.root, command)
+}
+
+fn powershell_report_from(f: &Fixture, cwd: &Path, command: &str) -> EscapeArgumentReport {
     let (_, mut report) = capture_escape_argument_report(|| {
-        collect_powershell_escape_arguments(command, &f.root, Some(&f.root))
+        collect_powershell_escape_arguments(command, cwd, Some(&f.root))
     });
     report.targets.append(&mut report.written);
     report
@@ -288,12 +292,17 @@ fn bash_escape_keeps_arguments_before_a_folder_change_in_the_starting_folder() {
 
 #[cfg(unix)]
 fn bash_report(f: &Fixture, command: &str, cdpath: bool) -> EscapeArgumentReport {
+    bash_report_from(f, &f.root, command, cdpath)
+}
+
+#[cfg(unix)]
+fn bash_report_from(f: &Fixture, cwd: &Path, command: &str, cdpath: bool) -> EscapeArgumentReport {
     use super::super::{scan_in_launch_shell, ExecutableNames, LaunchSyntax, ShellSyntax};
     let (_, mut report) = capture_escape_argument_report(|| {
         scan_in_launch_shell(
             command,
             &f.root,
-            &f.root,
+            cwd,
             None,
             Some(LaunchSyntax::Posix(ShellSyntax::Bash)),
             ExecutableNames::HOST,
@@ -303,6 +312,44 @@ fn bash_report(f: &Fixture, command: &str, cdpath: bool) -> EscapeArgumentReport
     });
     report.targets.append(&mut report.written);
     report
+}
+
+#[test]
+fn powershell_escape_refuses_multi_step_relative_loop_changes() {
+    let f = fixture();
+    let cwd = f.root.join("sub/deeper");
+    let report = powershell_report_from(
+        &f,
+        &cwd,
+        "foreach ($i in 1..3) { Get-Content key; Set-Location .. }",
+    );
+    assert!(report.unplaced_relative, "{report:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn bash_escape_refuses_multi_step_relative_loop_changes() {
+    let f = fixture();
+    let report = bash_report_from(
+        &f,
+        &f.root.join("sub/deeper"),
+        "for i in 1 2 3; do cat key; cd ..; done",
+        false,
+    );
+    assert!(report.unplaced_relative, "{report:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn bash_escape_repeated_function_calls_with_relative_location_changes_are_unplaced() {
+    let f = fixture();
+    let report = bash_report_from(
+        &f,
+        &f.root.join("sub/deeper"),
+        "f() { cat key; cd ..; }; f; f; f",
+        false,
+    );
+    assert!(report.unplaced_relative, "{report:?}");
 }
 
 /// A computed program name sends the line to the reader's recovery, which
