@@ -259,7 +259,7 @@ pub(super) async fn run_module_loop_with_task_scopes(
     let (_worker_read_service, mut worker_read_scopes) =
         crate::gh_shim_worker_broker::install(Arc::clone(&gh_relay));
     consent::install_subc_transport(connection_file_path, &shared_app);
-    let _local_secret_runtime = secret_consent::start_local_runtime(&shared_app, storage_dir);
+    let _local_secret_runtime = crate::local_secret::approval::runtime_guard();
     let _expiry = consent::expiry::start(shared_app.clone(), storage_dir.join("aft.db"));
     let a0 = gh_shim_session::with_refresh_worker(
         a0,

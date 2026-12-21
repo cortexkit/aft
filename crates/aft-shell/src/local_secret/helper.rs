@@ -87,6 +87,27 @@ pub struct Listener {
 }
 
 impl Listener {
+    pub(crate) fn bind_local(
+        program: Program,
+        check: CallerCheck,
+        handler: Handler,
+    ) -> io::Result<Self> {
+        #[cfg(unix)]
+        let parent = {
+            let root = local_secret_temp_root()?;
+            static CLEANUP: std::sync::Once = std::sync::Once::new();
+            // Only opted-in SSH calls need the sweep. Never enumerate the
+            // shared temp directory or delay startup when there is no SSH call.
+            CLEANUP.call_once(|| {
+                cleanup_dead_in(&root);
+            });
+            root
+        };
+        #[cfg(windows)]
+        let parent = PathBuf::new();
+        Self::bind(&parent, program, check, handler)
+    }
+
     /// Bind before spawn; connections are refused until `arm` records the actual
     /// spawned session. No ssh executable is resolved or probed during setup.
     pub fn bind(
@@ -219,8 +240,9 @@ impl Drop for Listener {
     }
 }
 
-/// Use a short parent: a task's storage path plus the 55-byte socket suffix can
-/// exceed sockaddr_un's 104-byte macOS or 108-byte Linux address buffer.
+/// A short base keeps the longest managed socket path to 87 bytes on macOS,
+/// within the 104-byte address buffer even with a terminating NUL.
+#[cfg(unix)]
 pub fn socket_parent() -> PathBuf {
     #[cfg(target_os = "macos")]
     {
@@ -230,6 +252,32 @@ pub fn socket_parent() -> PathBuf {
     {
         PathBuf::from("/tmp")
     }
+}
+
+#[cfg(unix)]
+pub(crate) fn local_secret_temp_root() -> io::Result<PathBuf> {
+    let uid = unsafe { libc::geteuid() };
+    let path = socket_parent().join(format!("aft-secret-{uid:x}"));
+    ensure_private_root(&path, uid)?;
+    Ok(path)
+}
+
+#[cfg(unix)]
+fn ensure_private_root(path: &Path, uid: u32) -> io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    if let Err(error) = std::fs::DirBuilder::new().mode(0o700).create(path) {
+        if error.kind() != io::ErrorKind::AlreadyExists {
+            return Err(error);
+        }
+    }
+    let metadata = std::fs::symlink_metadata(path)?;
+    if !metadata.is_dir() || metadata.uid() != uid || metadata.mode() & 0o777 != 0o700 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "local secret temp root must be a private directory owned by this user",
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -254,13 +302,6 @@ fn write_owner(directory: &Path) -> io::Result<()> {
         start_time,
     })?;
     crate::private_storage::write(&directory.join("owner.json"), bytes)
-}
-
-/// Remove only private, same-user directories with a checked, dead owner. A
-/// matching name alone is never evidence that AFT may remove a directory.
-#[cfg(unix)]
-pub fn cleanup_dead_at_startup() {
-    cleanup_dead_in(&socket_parent());
 }
 
 #[cfg(unix)]
@@ -301,8 +342,7 @@ fn cleanup_dead_entries(parent: &Path) -> CleanupReport {
     };
     let uid = unsafe { libc::geteuid() };
     loop {
-        // Bound iterator advancement, including errors and unrelated entries;
-        // a shared temp directory is not bounded by AFT's own socket count.
+        // Bound iterator advancement, including errors and unmatched entries.
         if report.entries_examined >= MAX_CLEANUP_ENTRIES
             || started.elapsed() >= MAX_CLEANUP_DURATION
         {
@@ -1118,7 +1158,27 @@ fn close_stream(stream: &Arc<Stream>) {
 #[cfg(all(test, unix))]
 mod tests {
     #[test]
-    fn helper_startup_cleanup_requires_private_records_and_a_dead_owner() {
+    fn local_secret_temp_root_rejects_symlink_and_non_private_directory() {
+        let parent = tempfile::tempdir_in(socket_parent()).unwrap();
+        let uid = unsafe { libc::geteuid() };
+        let root = parent.path().join("private");
+        ensure_private_root(&root, uid).unwrap();
+        ensure_private_root(&root, uid).unwrap();
+        let link = parent.path().join("link");
+        std::os::unix::fs::symlink(&root, &link).unwrap();
+        assert_eq!(
+            ensure_private_root(&link, uid).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            ensure_private_root(&root, uid).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+
+    #[test]
+    fn local_secret_helper_cleanup_requires_private_records_and_a_dead_owner() {
         use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir_in(super::socket_parent()).unwrap();
         let create = |suffix: u32| {
@@ -1168,7 +1228,7 @@ mod tests {
     }
 
     #[test]
-    fn helper_startup_cleanup_stops_at_the_entry_cap_and_reports_it() {
+    fn local_secret_helper_cleanup_stops_at_the_entry_cap_and_reports_it() {
         let root = tempfile::tempdir().unwrap();
         for index in 0..10_001 {
             std::fs::write(root.path().join(format!("unrelated-{index}")), b"").unwrap();

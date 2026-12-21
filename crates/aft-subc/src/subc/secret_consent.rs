@@ -34,7 +34,6 @@ use crate::secret::LabelOutcome;
 use crate::secret::{
     CallScopes, ConsentOutcome, EligibilityForm, Ineligibility, SecretConsentRequest, SecretScope,
 };
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use subc_protocol::call_mode::CallMode;
@@ -451,19 +450,19 @@ mod sealed_text_transport_tests {
         }
         crate::local_secret::approval::install_transport(transport.clone());
         let app = Arc::new(crate::context::App::default());
-        recover_local_cards(Arc::clone(&app), path.clone()).await;
+        let db = app.open_db(&path).unwrap();
+        recover_local_cards(&db, probe_local_cards(&db))
+            .expect("a pending card starts recovery on the open database")
+            .await;
         let calls = transport.calls.lock().unwrap();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].method, "consent.withdraw");
         assert_eq!(calls[0].params, json!({"elicitation_id": "el_1"}));
-        let db = app
-            .db_for_path(&path)
-            .expect("withdrawal needed a writable handle");
         assert!(cards::pending(&db.lock().unwrap()).unwrap().is_empty());
     }
 
     #[tokio::test]
-    async fn local_secret_disabled_start_with_no_cards_never_opens_a_writer() {
+    async fn local_secret_disabled_start_with_no_cards_never_recovers_or_writes() {
         let _serial = crate::secret::consent::TEST_TRANSPORT_LOCK.lock().unwrap();
         assert!(!crate::local_secret::setting::enabled(
             &crate::config::Config::default()
@@ -471,21 +470,27 @@ mod sealed_text_transport_tests {
         let dir = tempfile::tempdir().unwrap();
         let (_, transport) = client(fixture_record(), false);
         crate::local_secret::approval::install_transport(transport.clone());
-        let app = Arc::new(crate::context::App::default());
-        let absent = dir.path().join("absent.db");
-        recover_local_cards(Arc::clone(&app), absent.clone()).await;
-        assert!(!absent.exists());
-
-        let old = dir.path().join("old.db");
-        drop(rusqlite::Connection::open(&old).unwrap());
-        let old_bytes = std::fs::read(&old).unwrap();
-        recover_local_cards(Arc::clone(&app), old.clone()).await;
-        assert_eq!(std::fs::read(old).unwrap(), old_bytes);
-
-        let empty = dir.path().join("empty.db");
-        drop(crate::db::open(&empty).unwrap());
-        recover_local_cards(Arc::clone(&app), empty.clone()).await;
-        assert!(app.db().is_none());
+        let app = crate::context::App::default();
+        let path = dir.path().join("aft.db");
+        let db = app.open_db(&path).unwrap();
+        let snapshot = || {
+            let mut files: Vec<_> = std::fs::read_dir(dir.path())
+                .unwrap()
+                .map(|entry| {
+                    let entry = entry.unwrap();
+                    let name = entry.file_name();
+                    // SQLite shared memory may update reader bookkeeping.
+                    let bytes = matches!(name.to_str(), Some("aft.db" | "aft.db-wal"))
+                        .then(|| std::fs::read(entry.path()).unwrap());
+                    (name, bytes)
+                })
+                .collect();
+            files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            files
+        };
+        let before = snapshot();
+        assert!(recover_local_cards(&db, probe_local_cards(&db)).is_none());
+        assert_eq!(snapshot(), before, "the empty probe must not write");
         assert!(transport.calls.lock().unwrap().is_empty());
     }
 
@@ -1646,29 +1651,32 @@ pub fn use_current_secret_label(
     })
 }
 
-pub(super) fn start_local_runtime(
-    app: &Arc<crate::context::App>,
-    storage: &Path,
-) -> crate::local_secret::approval::RuntimeGuard {
-    let guard = crate::local_secret::approval::runtime_guard();
-    {
-        let app = Arc::clone(app);
-        let path = storage.join("aft.db");
-        tokio::spawn(recover_local_cards(app, path));
-    }
-    // Shared-temp housekeeping must not delay database opening or card recovery.
-    #[cfg(unix)]
-    tokio::task::spawn_blocking(aft_engine::local_secret::helper::cleanup_dead_at_startup);
-    guard
+pub(super) fn probe_local_cards(db: &crate::db::DbMutex) -> Result<bool, String> {
+    let conn = db.lock().map_err(|_| "aft.db mutex poisoned")?;
+    crate::local_secret::cards::has_pending(&conn).map_err(|error| error.to_string())
 }
 
-async fn recover_local_cards(app: Arc<crate::context::App>, path: std::path::PathBuf) {
-    match tokio::task::spawn_blocking(move || app.local_secret_recovery_db(&path)).await {
-        Ok(Ok(db)) => {
-            if let Err(error) = crate::local_secret::approval::startup(db).await {
-                log::warn!("local secret card startup cleanup failed: {}", error.code());
-            }
+pub(super) fn recover_local_cards(
+    db: &crate::local_secret::cards::CardDb,
+    pending: Result<bool, String>,
+) -> Option<impl std::future::Future<Output = ()> + 'static> {
+    match pending {
+        Ok(true) => {
+            let db = Arc::clone(db);
+            Some(async move {
+                if let Err(error) = crate::local_secret::approval::startup(db).await {
+                    log::warn!("local secret card startup cleanup failed: {}", error.code());
+                }
+            })
         }
-        _ => log::warn!("local secret card startup cleanup could not open database"),
+        Ok(false) => {
+            crate::local_secret::approval::ready_without_recovery();
+            None
+        }
+        Err(error) => {
+            // A failed probe is not evidence that old approvals are gone.
+            log::warn!("local secret startup could not check for pending cards: {error}");
+            None
+        }
     }
 }

@@ -999,7 +999,7 @@ pub(crate) fn runtime_guard() -> RuntimeGuard {
 
 /// The transport is installed before recovery; new cards wait for recovery to
 /// finish so an earlier process's card can never authorize a new operation.
-pub(crate) async fn startup(db: Option<CardDb>) -> Result<()> {
+pub(crate) async fn startup(db: CardDb) -> Result<()> {
     let (transport, ready, lost) = {
         let runtime = RUNTIME.lock().map_err(|_| unavailable())?;
         let runtime = runtime.as_ref().ok_or_else(unavailable)?;
@@ -1008,10 +1008,6 @@ pub(crate) async fn startup(db: Option<CardDb>) -> Result<()> {
             runtime.ready.clone(),
             runtime.lost.subscribe(),
         )
-    };
-    let Some(db) = db else {
-        ready.send_replace(true);
-        return Ok(());
     };
     loop {
         let transport = transport.clone();
@@ -1047,6 +1043,16 @@ pub(crate) async fn startup(db: Option<CardDb>) -> Result<()> {
             return Err(Refusal::SecretCardLost);
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+pub(crate) fn ready_without_recovery() {
+    if let Some(runtime) = RUNTIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+    {
+        runtime.ready.send_replace(true);
     }
 }
 
@@ -1979,7 +1985,7 @@ mod tests {
                 .await
                 .unwrap();
             install_transport(Arc::new(Transport(withdrawals.clone())));
-            startup(Some(f.broker.db.clone())).await.unwrap();
+            startup(f.broker.db.clone()).await.unwrap();
             drop(old_guard);
             assert!(
                 !*RUNTIME.lock().unwrap().as_ref().unwrap().lost.borrow(),
@@ -2484,13 +2490,10 @@ mod tests {
             calls: AtomicUsize::new(0),
         });
         install_transport(transport.clone());
-        tokio::time::timeout(
-            Duration::from_millis(100),
-            startup(Some(f.broker.db.clone())),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        tokio::time::timeout(Duration::from_millis(100), startup(f.broker.db.clone()))
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(transport.calls.load(Ordering::SeqCst), 1);
         assert!(cards::pending(&f.broker.db.lock().unwrap())
             .unwrap()

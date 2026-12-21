@@ -128,8 +128,7 @@ impl Runtime {
         let backend = Arc::new(CallBackend { sources, refusals });
         let handler = Arc::new(Mutex::new(None::<helper::Handler>));
         let slot = handler.clone();
-        let listener = helper::Listener::bind(
-            &helper::socket_parent(),
+        let listener = helper::Listener::bind_local(
             Program::Ssh,
             Arc::new(|_, _| Ok(())),
             Arc::new(move |connection| {

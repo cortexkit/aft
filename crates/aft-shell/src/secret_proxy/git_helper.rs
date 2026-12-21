@@ -63,7 +63,11 @@ impl Drop for ProbeGroup {
 
 impl GitHelper {
     pub(crate) fn new(git: TrustedBinary, plan: crate::sandbox_spawn::SpawnPlan) -> Option<Self> {
-        let directory = PrivateDir::new_in(&std::env::temp_dir()).ok()?;
+        #[cfg(unix)]
+        let temp_root = crate::local_secret::helper::local_secret_temp_root().ok()?;
+        #[cfg(not(unix))]
+        let temp_root = std::env::temp_dir();
+        let directory = PrivateDir::new_in(&temp_root).ok()?;
         // These are the daemon's values, never the calling shell's environment.
         let environment = [
             "HOME",
