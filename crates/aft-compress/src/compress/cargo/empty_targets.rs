@@ -1,6 +1,9 @@
 use super::{failure_list_headers, success_output_mask, LibtestEvent};
 
-fn zero_result(line: &str) -> Option<(bool, usize)> {
+/// Whether a passing result with nothing run had tests filtered out. Results
+/// with ignored tests or measured benchmarks return `None`: those targets did
+/// match something, and folding them would hide it.
+fn filtered_empty_result(line: &str) -> Option<bool> {
     let rest = line
         .trim()
         .strip_prefix("test result: ok. 0 passed; 0 failed; ")?;
@@ -16,13 +19,13 @@ fn zero_result(line: &str) -> Option<(bool, usize)> {
     let ignored = count(fields.next()?, " ignored")?;
     let measured = count(fields.next()?, " measured")?;
     let filtered = count(fields.next()?, " filtered out")?;
-    Some((ignored != 0 || measured != 0 || filtered != 0, ignored))
+    (ignored == 0 && measured == 0).then_some(filtered != 0)
 }
 
 pub(super) fn has_filtered_targets(output: &str) -> bool {
     output
         .lines()
-        .any(|line| zero_result(line).is_some_and(|(nonzero, _)| nonzero))
+        .any(|line| filtered_empty_result(line) == Some(true))
 }
 
 pub(super) fn fold(output: &str) -> String {
@@ -30,16 +33,16 @@ pub(super) fn fold(output: &str) -> String {
     let headers = failure_list_headers(&lines);
     let successes = success_output_mask(&lines, &headers);
     let mut indices = Vec::new();
-    let mut has_nonzero = false;
+    let mut has_filtered = false;
     for (index, line) in lines.iter().enumerate() {
         if !successes[index] {
-            if let Some((nonzero, ignored)) = zero_result(line) {
-                indices.push((index, ignored));
-                has_nonzero |= nonzero;
+            if let Some(filtered) = filtered_empty_result(line) {
+                indices.push(index);
+                has_filtered |= filtered;
             }
         }
     }
-    if !has_nonzero {
+    if !has_filtered {
         return output.to_string();
     }
     let summary = format!(
@@ -47,16 +50,18 @@ pub(super) fn fold(output: &str) -> String {
         indices.len()
     );
     let mut skip = vec![false; lines.len()];
-    for &(index, ignored) in &indices {
+    for &index in &indices {
         skip[index] = true;
         if let Some(previous) = (0..index).rev().find(|&i| !lines[i].trim().is_empty()) {
-            if matches!(LibtestEvent::parse(lines[previous]), Some(LibtestEvent::Start(n)) if n == ignored)
-            {
+            if matches!(
+                LibtestEvent::parse(lines[previous]),
+                Some(LibtestEvent::Start(0))
+            ) {
                 skip[previous] = true;
             }
         }
     }
-    let first = indices[0].0;
+    let first = indices[0];
     let mut result = Vec::new();
     for (index, line) in lines.iter().enumerate() {
         if index == first {
@@ -85,7 +90,7 @@ mod tests {
         output.push_str(&empty("empty", "0 ignored; 0 measured; 0 filtered out"));
         output.push_str(&empty(
             "filtered_b",
-            "2 ignored; 1 measured; 3 filtered out",
+            "0 ignored; 0 measured; 3 filtered out",
         ));
         output.push_str("     Running tests/passes.rs (target/debug/deps/passes-123)\n\nrunning 73 tests\ntest result: ok. 73 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n\n");
         output.push_str("     Running tests/passes2.rs (target/debug/deps/passes2-123)\n\nrunning 38 tests\ntest result: ok. 38 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n\n");
@@ -155,11 +160,13 @@ test result: ok. 0 passed; 0 failed; unknown ignored; 0 measured; 2 filtered out
     }
 
     #[test]
-    fn cargo_test_fold_removes_ignored_target_start() {
-        let output = "running 2 tests\ntest result: ok. 0 passed; 0 failed; 2 ignored; 1 measured; 3 filtered out; finished in 0.00s";
+    fn cargo_test_fold_keeps_targets_with_ignored_or_measured_results() {
+        let ignored = "running 2 tests\ntest result: ok. 0 passed; 0 failed; 2 ignored; 0 measured; 3 filtered out; finished in 0.00s";
+        let measured = "running 1 test\ntest result: ok. 0 passed; 0 failed; 0 ignored; 1 measured; 3 filtered out; finished in 0.00s";
+        let empty = "running 0 tests\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s";
         assert_eq!(
-            super::fold(output),
-            "test result: ok. 0 passed; 0 failed (1 test targets ran no tests)"
+            super::fold(&format!("{ignored}\n{empty}\n{measured}")),
+            format!("{ignored}\ntest result: ok. 0 passed; 0 failed (1 test targets ran no tests)\n{measured}")
         );
     }
 }
