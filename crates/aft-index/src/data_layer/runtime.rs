@@ -2347,6 +2347,9 @@ impl DataCheckout {
         now: impl Fn() -> Instant,
         mut wait_for_change: impl FnMut(&mut u64, Duration),
     ) -> Fresh {
+        // A bind can request the same work without waiting for it. Keep the
+        // resolver demand tied to this read, including while work is queued.
+        let _waiting = self.work.checkout.resolver_waiters.enter();
         self.request_refresh();
         let deadline = now() + wait;
         let checkout = &self.work.checkout;
