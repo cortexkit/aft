@@ -617,6 +617,16 @@ pub(super) fn parse_reply(bytes: &[u8]) -> Reply {
                     }
                     None => Reply::Malformed("plexus refused without a refusal_code".to_string()),
                 },
+                // Service Connections sent the write and can't tell whether GitHub
+                // carried it out (a GitHub 5xx, for example). The relay reports
+                // its own unknown outcomes the same way.
+                Some("outcome_unknown") => Reply::Refused {
+                    code: "outcome_unknown".to_string(),
+                    stage: "plexus".to_string(),
+                    message: String::new(),
+                    generation,
+                    facts: RefusalFacts::from_reply(&result),
+                },
                 // New statuses need an explicit contract before they can authorize
                 // success, refusal, or retry; never infer one from other fields.
                 _ => {

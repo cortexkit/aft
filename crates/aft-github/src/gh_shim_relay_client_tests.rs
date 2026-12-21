@@ -510,6 +510,33 @@ fn posted_step_names_are_validated_even_when_same_nonce_retry_is_allowed() {
 }
 
 #[test]
+fn an_unknown_write_outcome_from_plexus_says_to_check_before_retrying() {
+    let path = std::path::Path::new(crate::test_support::manifest_dir()).join(
+        "fixtures/gh_shim/plexus-contract/replies-contract/pr-create-vendor-500-outcome-unknown.json",
+    );
+    let vector: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let Reply::Refused {
+        code,
+        stage,
+        message,
+        facts,
+        ..
+    } = parse_reply(&ok_envelope(vector["reply"].clone()))
+    else {
+        panic!("an unknown outcome is not a completed or unreadable reply");
+    };
+    assert_ne!(stage, PLEXUS_REPLY_STAGE);
+    let RouteOutcome::OutcomeUndetermined(text) = daemon_refusal(&code, &stage, &message, &facts)
+    else {
+        panic!("an unknown outcome must not read as a refusal");
+    };
+    assert!(
+        text.contains("the bot write may have executed; check before retrying"),
+        "{text}"
+    );
+}
+
+#[test]
 fn refusal_explanation_never_sent_terminal() {
     assert_eq!(refusal_explanation(json!({"result": {
         "status": "refused", "refusal_code": "approval_denied", "retry_same_nonce": false,
