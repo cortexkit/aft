@@ -43,7 +43,7 @@ fn local_secret_ordinary_profiles_keep_their_v1_seatbelt_bytes() {
             .is_none());
         assert_eq!(
             render_profile(&profile).unwrap(),
-            "(version 1)\n(allow default)\n(deny mach-lookup (global-name \"com.apple.SecurityServer\"))\n(deny mach-lookup (global-name \"com.apple.securityd.xpc\"))\n(deny mach-lookup (global-name \"com.apple.securityd.systemkeychain\"))\n",
+            "(version 1)\n(allow default)\n(deny network-outbound (path \"/protected.sock\"))\n(deny mach-lookup (global-name \"com.apple.SecurityServer\"))\n(deny mach-lookup (global-name \"com.apple.securityd.xpc\"))\n(deny mach-lookup (global-name \"com.apple.securityd.systemkeychain\"))\n",
             "{mode}"
         );
     }
