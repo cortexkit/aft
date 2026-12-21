@@ -125,6 +125,26 @@ impl Runtime {
                         .ok()
                     })
             });
+        #[cfg(all(windows, any(test, feature = "test-support")))]
+        let sources = super::windows_test_support::current()
+            .and_then(|setup| {
+                let (context, db) = GIT_CONTEXT.with(|slot| slot.borrow().clone())?;
+                Sources::new(
+                    context,
+                    call.scopes.lifetime.stamp(),
+                    db,
+                    setup.consent,
+                    setup.vault,
+                    Arc::new(SocketAgent(
+                        call.upstream_ssh_auth_sock.as_ref().map(PathBuf::from),
+                    )),
+                    Arc::new(UnavailableEnrolledKeys),
+                    setup.lost,
+                    Arc::new(|_| {}),
+                )
+                .ok()
+            })
+            .or(sources);
         let backend = Arc::new(CallBackend { sources, refusals });
         let handler = Arc::new(Mutex::new(None::<helper::Handler>));
         let slot = handler.clone();
@@ -222,7 +242,7 @@ impl Runtime {
         self.listener.inject_agent_environment(env);
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(any(all(test, unix), all(windows, any(test, feature = "test-support"))))]
     pub(super) fn endpoint(&self) -> &Path {
         self.listener.endpoint()
     }

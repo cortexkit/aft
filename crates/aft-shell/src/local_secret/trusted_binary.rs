@@ -79,6 +79,18 @@ pub(crate) fn resolve_for_plan(
     )
 }
 
+/// Whether AFT trusts this installation for a sandboxed Windows call.
+#[cfg(all(windows, any(test, feature = "test-support")))]
+#[doc(hidden)]
+pub fn verify_path_for_plan_for_test(path: &Path) -> Result<TrustedBinary, Refusal<'static>> {
+    verify_path_for_plan(
+        path,
+        0,
+        &crate::sandbox_spawn::SpawnPlan::Unsandboxed,
+        Program::Git,
+    )
+}
+
 #[cfg(all(unix, any(test, feature = "test-support")))]
 pub(crate) fn readonly_test_plan() -> crate::sandbox_spawn::SpawnPlan {
     let temp =

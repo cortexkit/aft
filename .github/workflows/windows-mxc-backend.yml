@@ -10,8 +10,14 @@ on:
       - crates/aft-mxc-launch/**
       - crates/aft-shell/src/sandbox_spawn/**
       - crates/aft-shell/src/bash_background/**
+      - crates/aft-shell/src/local_secret/**
+      - crates/aft-shell/src/secret_proxy/**
+      - crates/aft-net/src/local_secret/**
+      - crates/aft-net/src/secret_proxy/**
       - crates/aft-tools/src/cli/sandbox_launch/**
       - crates/aft/tests/integration/windows_mxc.rs
+      - crates/aft/tests/integration/windows_mxc/**
+      - crates/aft/tests/fixtures/windows_mxc_guest.rs
       - scripts/windows-mxc-backend.ps1
 
 permissions:
@@ -20,7 +26,7 @@ permissions:
 jobs:
   windows-mxc:
     runs-on: windows-11-arm
-    timeout-minutes: 55
+    timeout-minutes: 75
     defaults:
       run:
         shell: pwsh

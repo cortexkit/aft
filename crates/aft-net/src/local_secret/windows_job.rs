@@ -69,6 +69,39 @@ impl WindowsJob {
         Ok(member != 0 && self.is_active())
     }
 
+    /// Every process currently in the Job, for tests that check containment.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn process_ids_for_test(&self) -> io::Result<Vec<u32>> {
+        const CAPACITY: usize = 256;
+        // JOBOBJECT_BASIC_PROCESS_ID_LIST ends in a one-element array that
+        // Windows fills past its declared length.
+        let header = std::mem::size_of::<JOBOBJECT_BASIC_PROCESS_ID_LIST>();
+        let bytes = header + CAPACITY * std::mem::size_of::<usize>();
+        let mut buffer = vec![0usize; bytes.div_ceil(std::mem::size_of::<usize>())];
+        if unsafe {
+            QueryInformationJobObject(
+                self.handle.as_raw_handle(),
+                JobObjectBasicProcessIdList,
+                buffer.as_mut_ptr().cast(),
+                bytes as u32,
+                std::ptr::null_mut(),
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let list = buffer.as_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>();
+        Ok(unsafe {
+            let count = (*list).NumberOfProcessIdsInList as usize;
+            let first = std::ptr::addr_of!((*list).ProcessIdList).cast::<usize>();
+            std::slice::from_raw_parts(first, count)
+                .iter()
+                .map(|&pid| pid as u32)
+                .collect()
+        })
+    }
+
     /// The caller must set CREATE_SUSPENDED before spawning. A failed assignment
     /// or resume kills the child; it must never run outside the call's Job.
     pub fn assign_and_resume(&self, child: &mut Child) -> io::Result<()> {

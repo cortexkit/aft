@@ -1,7 +1,7 @@
 //! Standalone workloads for Windows MXC. This binary must
 //! not link the MXC SDK or depend on a shell to perform the checks.
 
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
 use std::process::Command;
@@ -95,7 +95,7 @@ fn main() -> io::Result<()> {
         "wait" => {
             let name = &args[1];
             std::fs::write(format!("{name}.ready"), std::process::id().to_string())?;
-            let deadline = Instant::now() + Duration::from_secs(45);
+            let deadline = Instant::now() + Duration::from_secs(140);
             while !Path::new(&format!("{name}.release")).exists() {
                 assert!(Instant::now() < deadline, "host release timed out");
                 std::thread::sleep(Duration::from_millis(25));
@@ -103,9 +103,89 @@ fn main() -> io::Result<()> {
             std::fs::write(format!("{name}.done"), "guest wrote after host release")?;
             0
         },
+        // Publish the per-call routes AFT put in this process's environment, then
+        // stay alive so the host can check them while the call is running.
+        "secret-hold" => {
+            let mut routes = String::new();
+            for name in ["SSH_AUTH_SOCK", "GIT_CONFIG_COUNT", "GIT_ASKPASS", "SSH_ASKPASS"] {
+                routes.push_str(&format!("{name}={}\n", std::env::var(name).unwrap_or_default()));
+            }
+            let count = std::env::var("GIT_CONFIG_COUNT").ok().and_then(|n| n.parse().ok()).unwrap_or(0u32);
+            for index in 0..count {
+                let get = |part: &str| std::env::var(format!("GIT_CONFIG_{part}_{index}")).unwrap_or_default();
+                routes.push_str(&format!("{}={}\n", get("KEY"), get("VALUE")));
+            }
+            // The host polls for the final name, so it never reads half a file.
+            std::fs::write("routes.partial", routes)?;
+            std::fs::rename("routes.partial", "routes.txt")?;
+            let mut child = Command::new(std::env::current_exe()?).args(["wait", &args[1]]).spawn()?;
+            assert!(child.wait()?.success());
+            0
+        }
+        "agent-request" => agent_request(args.get(1).map_or_else(
+            || std::env::var("SSH_AUTH_SOCK").expect("the call has no agent pipe"),
+            String::clone,
+        ))?,
+        "proxy-request" => proxy_request(&args[1])?,
+        "pipe-squat" => pipe_squat(&args[1]),
         _ => panic!("unknown MXC guest test mode"),
     };
     std::process::exit(code);
+}
+
+/// Ask an ssh agent pipe to list keys and report what came back.
+fn agent_request(pipe: String) -> io::Result<i32> {
+    let mut agent = match std::fs::OpenOptions::new().read(true).write(true).open(pipe) {
+        Ok(agent) => agent,
+        Err(error) => {
+            println!("PIPE_REFUSED {}", error.raw_os_error().unwrap_or(-1));
+            return Ok(34);
+        }
+    };
+    let request = [0, 0, 0, 1, 11];
+    let mut reply = [0; 5];
+    match agent.write_all(&request).and_then(|()| agent.read_exact(&mut reply)) {
+        Ok(()) => println!("AGENT_REPLIED {}", reply[4]),
+        Err(_) => println!("AGENT_CLOSED"),
+    }
+    Ok(0)
+}
+
+/// Send a CONNECT without credentials. Only an admitted caller gets a reply.
+fn proxy_request(address: &str) -> io::Result<i32> {
+    let mut proxy = TcpStream::connect(address)?;
+    proxy.set_read_timeout(Some(Duration::from_secs(10)))?;
+    let request = b"CONNECT localhost:443 HTTP/1.1\r\nHost: localhost:443\r\n\r\n";
+    let mut reply = [0; 12];
+    match proxy.write_all(request).and_then(|()| proxy.read_exact(&mut reply)) {
+        Ok(()) => println!("PROXY_REPLIED {}", String::from_utf8_lossy(&reply)),
+        Err(error) if matches!(error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => return Err(error),
+        Err(_) => println!("PROXY_CLOSED"),
+    }
+    Ok(0)
+}
+
+/// Try to become a second server of an existing pipe.
+fn pipe_squat(pipe: &str) -> i32 {
+    use std::ffi::c_void;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateNamedPipeW(
+            name: *const u16, open: u32, mode: u32, instances: u32, output: u32, input: u32,
+            timeout: u32, security: *const c_void,
+        ) -> *mut c_void;
+    }
+    let name = pipe.encode_utf16().chain([0]).collect::<Vec<_>>();
+    // Duplex access and the same instance limit AFT uses. A different limit
+    // would fail for a reason unrelated to access.
+    let handle = unsafe { CreateNamedPipeW(name.as_ptr(), 3, 0, 2, 4096, 4096, 0, std::ptr::null()) };
+    if handle as isize == -1 {
+        println!("SQUAT_REFUSED {}", io::Error::last_os_error().raw_os_error().unwrap_or(-1));
+        35
+    } else {
+        println!("SQUAT_SUCCEEDED");
+        0
+    }
 }
 
 fn allocate() -> io::Result<i32> {

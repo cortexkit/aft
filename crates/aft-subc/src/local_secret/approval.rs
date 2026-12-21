@@ -938,7 +938,7 @@ struct Runtime {
 
 static RUNTIME: Mutex<Option<Runtime>> = Mutex::new(None);
 
-pub(super) fn install_shell_provider() {
+pub(crate) fn install_shell_provider() {
     use aft_engine::local_secret::approval::Provider;
     aft_engine::local_secret::approval::install_provider(Provider {
         consent: production_consent,

@@ -123,7 +123,8 @@ $testArgs = @('--locked', '--offline', '--target', $target, '--features', 'test-
 $since = Get-Date
 $PSNativeCommandUseErrorActionPreference = $false
 try {
-    rustup run $toolchain cargo test @testArgs windows_mxc --test-threads=1
+    # The end-to-end secret tests need a standard user; they run further down.
+    rustup run $toolchain cargo test @testArgs windows_mxc --skip windows_mxc_secrets_end_to_end --test-threads=1
     $suiteExit = $LASTEXITCODE
     $failures = 0
     # Keep every sample even if the integration suite or an earlier sample failed.
@@ -138,7 +139,70 @@ try {
     $PSNativeCommandUseErrorActionPreference = $true
 }
 Write-Host "MXC Git Bash samples failed: $failures/10; integration suite exit: $suiteExit"
-if ($suiteExit -ne 0 -or $failures -ne 0) {
+
+# AFT releases credentials only to Git and ssh installations the current user
+# can't replace. Hosted runners are elevated and could replace any, so install the
+# pinned Git under Program Files and run the end-to-end tests as a standard user.
+$proof = 'C:\aft-mxc-proof'
+$programGit = Join-Path $env:ProgramFiles 'aft-mxc-git'
+$null = New-Item -ItemType Directory -Force (Join-Path $proof 'home')
+Copy-Item -Recurse -Force $gitDir $programGit
+$build = rustup run $toolchain cargo test --no-run --message-format=json @testArgs
+$testBinary = $build | ForEach-Object { $_ | ConvertFrom-Json } |
+    Where-Object { $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'integration' -and $_.executable } |
+    Select-Object -Last 1 -ExpandProperty executable
+if (-not $testBinary) { throw 'Cargo did not report the integration test binary.' }
+$user = 'aftproof'
+$password = 'Aa1!' + [guid]::NewGuid().ToString('N').Substring(0, 10)
+net user $user $password /add | Out-Null
+icacls $proof /grant "${user}:(OI)(CI)M" /Q
+icacls $PWD.Path /grant "${user}:(OI)(CI)RX" /Q
+$inner = Join-Path $proof 'run.ps1'
+@"
+`$PSNativeCommandUseErrorActionPreference = `$false
+Set-Location '$proof'
+# Start-Process can pass on the runner account's own folders. Use this user's.
+`$profileDir = [Environment]::GetFolderPath('UserProfile')
+`$env:USERPROFILE = `$profileDir
+`$env:APPDATA = "`$profileDir\AppData\Roaming"
+`$env:LOCALAPPDATA = "`$profileDir\AppData\Local"
+`$env:TEMP = "`$env:LOCALAPPDATA\Temp"
+`$env:TMP = `$env:TEMP
+`$null = New-Item -ItemType Directory -Force `$env:TEMP
+Remove-Item -ErrorAction Ignore Env:CARGO_HOME, Env:RUSTUP_HOME
+`$env:PATH = '$programGit\cmd;' + `$env:PATH
+`$env:SHELL = '$programGit\bin\bash.exe'
+`$env:HOME = '$proof\home'
+`$env:AFT_MXC_LAUNCHER_DEBUG = '1'
+`$env:AFT_TEST_WINDOWS_MXC_BASH = '$programGit\bin\bash.exe'
+`$env:AFT_TEST_WINDOWS_MXC_GUEST = '$guest'
+`$env:RUST_BACKTRACE = '1'
+whoami /groups | Select-String 'Mandatory|S-1-5-32-544' | Out-File -Append '$proof\log.txt'
+C:\Windows\System32\OpenSSH\ssh.exe -V *>> '$proof\log.txt'
+& '$testBinary' windows_mxc_secrets_end_to_end --test-threads=1 --nocapture *>> '$proof\log.txt'
+Set-Content -LiteralPath '$proof\exit.txt' `$LASTEXITCODE
+"@ | Set-Content -LiteralPath $inner
+$credential = [pscredential]::new($user, (ConvertTo-SecureString $password -AsPlainText -Force))
+$child = Start-Process -FilePath (Get-Command pwsh).Source -Credential $credential -LoadUserProfile -WindowStyle Hidden -PassThru `
+    -WorkingDirectory $proof -ArgumentList @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $inner)
+$deadline = (Get-Date).AddMinutes(10)
+$exitPath = Join-Path $proof 'exit.txt'
+while (-not (Test-Path $exitPath) -and (Get-Date) -lt $deadline) {
+    Start-Sleep -Seconds 2
+    if ($child.HasExited) {
+        Start-Sleep -Seconds 1
+        break
+    }
+}
+$log = Join-Path $proof 'log.txt'
+if (Test-Path $log) { Get-Content $log }
+$endToEndExit = if (Test-Path $exitPath) { (Get-Content $exitPath).Trim() } else { 'none' }
+Write-Host "MXC end-to-end secret tests as a standard user: exit $endToEndExit"
+# Both tests must have run; a filter that matches nothing also exits 0.
+$endToEndPassed = $endToEndExit -eq '0' -and
+    (Select-String -Quiet -LiteralPath $log -Pattern 'test result: ok\. 2 passed')
+# Report every group before failing, so one run shows all of them.
+if ($suiteExit -ne 0 -or $failures -ne 0 -or -not $endToEndPassed) {
     # Windows may record a process crash shortly after the test runner sees the exit.
     Start-Sleep -Seconds 3
     Write-MxcCrashEvents $since

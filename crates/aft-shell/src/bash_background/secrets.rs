@@ -22,6 +22,10 @@ mod ssh;
 #[cfg(all(unix, any(test, feature = "test-support")))]
 #[doc(hidden)]
 pub use ssh::{with_test_setup as with_ssh_test_setup, TestSetup as SshTestSetup};
+#[cfg(all(windows, any(test, feature = "test-support")))]
+#[path = "secrets_windows_test_support.rs"]
+#[doc(hidden)]
+pub mod windows_test_support;
 
 #[doc(hidden)]
 pub const REMOTE_REFUSED: &str = "Secret placeholders stay local; remote commands cannot use them.";
@@ -92,6 +96,20 @@ pub(crate) fn prepare_local(
     let installation = resolve_remote_https(plan, env, workdir);
     let (git, remote_https) =
         installation.map_or((None, None), |(git, remote)| (Some(git), Some(remote)));
+    #[cfg(all(windows, any(test, feature = "test-support")))]
+    let test_sources = windows_test_support::current();
+    #[cfg(all(windows, any(test, feature = "test-support")))]
+    let test_git_sources = test_sources.as_ref().and_then(|setup| {
+        let (context, db) = GIT_CONTEXT.with(|slot| slot.borrow().clone())?;
+        crate::secret_proxy::GitSources::for_windows_test(
+            context,
+            db,
+            call.scopes.lifetime.stamp(),
+            git.clone()?,
+            git_trust_plan(plan),
+            setup,
+        )
+    });
     let sources = GIT_CONTEXT
         .with(|slot| slot.borrow().clone())
         .and_then(|(context, db)| {
@@ -105,7 +123,14 @@ pub(crate) fn prepare_local(
         });
     #[cfg(all(unix, any(test, feature = "test-support")))]
     let test_https_port = TEST_HTTPS_PORT.with(std::cell::Cell::get);
-    #[cfg(not(all(unix, any(test, feature = "test-support"))))]
+    #[cfg(all(windows, any(test, feature = "test-support")))]
+    let sources = test_git_sources.or(sources);
+    #[cfg(all(windows, any(test, feature = "test-support")))]
+    let test_https_port = test_sources
+        .as_ref()
+        .and_then(|setup| setup.https.as_ref())
+        .map(|upstream| upstream.address.port());
+    #[cfg(not(any(test, feature = "test-support")))]
     let test_https_port = None;
     let config = ProxyConfig::new(
         vault(),
@@ -116,13 +141,22 @@ pub(crate) fn prepare_local(
         test_https_port,
         task.paths.task_id.clone(),
     );
-    let proxy = SecretProxy::start_local(
-        config,
-        crate::secret_proxy::LocalDelivery::new(remote_https).with_sources(
-            sources.map(|sources| Arc::new(sources) as Arc<dyn crate::secret_proxy::GitApproval>),
-        ),
-    )
-    .map_err(|_| PROXY_UNAVAILABLE.to_owned())?;
+    let delivery = crate::secret_proxy::LocalDelivery::new(remote_https).with_sources(
+        sources.map(|sources| Arc::new(sources) as Arc<dyn crate::secret_proxy::GitApproval>),
+    );
+    #[cfg(all(windows, any(test, feature = "test-support")))]
+    let proxy = match test_sources.and_then(|setup| setup.https) {
+        Some(upstream) => {
+            SecretProxy::start_local_for_test(config, upstream.tls, delivery).map(|proxy| {
+                proxy.test_upstream(&upstream.host, upstream.address);
+                proxy
+            })
+        }
+        None => SecretProxy::start_local(config, delivery),
+    };
+    #[cfg(not(all(windows, any(test, feature = "test-support"))))]
+    let proxy = SecretProxy::start_local(config, delivery);
+    let proxy = proxy.map_err(|_| PROXY_UNAVAILABLE.to_owned())?;
     let bundle = task.paths.control_dir.join("git-trust.pem");
     write_bundle(&bundle, proxy.ca_pem()).map_err(|_| PROXY_UNAVAILABLE.to_owned())?;
     // The public bundle is read-only and outside the call's writable roots.
