@@ -9759,8 +9759,12 @@ pub(in crate::subc) mod route_tests {
 
     #[tokio::test]
     async fn carried_unconfined_non_shell_is_refused_after_ledger_wait_and_older_epoch_save() {
-        carried_unconfined_after_ledger_wait("write", json!({"filePath":"action","content":"x"}))
-            .await;
+        carried_unconfined_after_ledger_wait(
+            "write",
+            json!({"filePath":"action","content":"x"}),
+            true,
+        )
+        .await;
     }
 
     #[tokio::test]
@@ -9768,11 +9772,22 @@ pub(in crate::subc) mod route_tests {
         carried_unconfined_after_ledger_wait(
             "bash",
             json!({"command":"true", "description":"Run the ledger fixture"}),
+            true,
         )
         .await;
     }
 
-    async fn carried_unconfined_after_ledger_wait(name: &str, arguments: Value) {
+    #[tokio::test]
+    async fn carried_unconfined_bash_is_refreshed_after_ledger_wait_and_unrelated_catalog_save() {
+        carried_unconfined_after_ledger_wait(
+            "bash",
+            json!({"command":"git status --porcelain", "description":"Read the fixture status"}),
+            false,
+        )
+        .await;
+    }
+
+    async fn carried_unconfined_after_ledger_wait(name: &str, arguments: Value, inherited: bool) {
         for memoized in [false, true] {
             let (dir, root) = test_support::test_root("carried-policy-ledger-wait");
             let ctx = test_support::test_ctx();
@@ -9833,8 +9848,9 @@ pub(in crate::subc) mod route_tests {
                 Some(&Ok(false))
             );
 
-            // Keep the keyed call in the call-ledger lane while an older
-            // epoch saves a fence inherited by the later epoch with no row.
+            // Hold the keyed call in the ledger lane through a catalog save.
+            // A save for either scope invalidates the carried negative, but
+            // only a save for the older epoch can fence this worker.
             let (started_tx, started_rx) = tokio::sync::oneshot::channel();
             let (release_tx, release_rx) = std::sync::mpsc::channel();
             let held = executor.submit_async(
@@ -9855,6 +9871,14 @@ pub(in crate::subc) mod route_tests {
                 .defer(decoded, &routes, &executor, &writer, &metrics)
                 .is_ok());
             assert!(ready.try_recv().is_err());
+            if !inherited {
+                Arc::get_mut(&mut older.0)
+                    .unwrap()
+                    .scope
+                    .as_mut()
+                    .unwrap()
+                    .scope_ref = "unrelated-scope".into();
+            }
             remote_policy::catalog(
                 json!({"preset":"worker","params":{"confine":"root"}}),
                 &older,
@@ -9868,6 +9892,18 @@ pub(in crate::subc) mod route_tests {
                 .await
                 .unwrap()
                 .unwrap();
+            let cancel = edge.waiting_cancel_signal(&decoded.frame).unwrap();
+            assert!(waits
+                .refresh_ledger_confinement(decoded, &newer, &executor, cancel)
+                .is_ok());
+            let result = tokio::time::timeout(Duration::from_secs(5), waits.next_with_step())
+                .await
+                .unwrap();
+            assert!(
+                result.ledger_waited,
+                "policy refresh must not re-enter ledger admission"
+            );
+            let decoded = result.frame;
             assert!(!edge.finish_waiting(&decoded.frame));
             let mut admitted_name = name.to_owned();
             let admission = admit_confined_call_name(
@@ -9876,9 +9912,17 @@ pub(in crate::subc) mod route_tests {
                 &mut admitted_name,
                 decoded.confinement.as_ref(),
             );
-            assert!(
-                admission.is_err(),
-                "{name} admitted a stale unconfined answer, memoized={memoized}"
+            if !inherited {
+                assert!(
+                    admission.is_ok(),
+                    "a catalog save for another scope must not refuse {name}: {admission:?}"
+                );
+                continue;
+            }
+            assert_eq!(
+                admission.unwrap_err().code,
+                "tool_not_offered_confined",
+                "{name}, memoized={memoized}"
             );
             let reply =
                 exchange_decoded_with_actor(decoded, &routes, &executor, &metrics, |request, _| {
@@ -9891,12 +9935,9 @@ pub(in crate::subc) mod route_tests {
                 "{name}, memoized={memoized}"
             );
             let error: subc_protocol::ErrorBody = serde_json::from_slice(&reply.body).unwrap();
-            assert!(
-                matches!(
-                    error.code.as_str(),
-                    "tool_not_offered_confined" | "confine_policy_unavailable"
-                ),
-                "{name}, memoized={memoized}: {error:?}"
+            assert_eq!(
+                error.code, "tool_not_offered_confined",
+                "{name}, memoized={memoized}"
             );
         }
     }

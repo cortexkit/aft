@@ -2245,6 +2245,11 @@ pub(super) fn admit_confined_call_name(
     confinement: Option<&remote_policy::CarriedConfinement>,
 ) -> Result<(), subc_protocol::ErrorBody> {
     let ctx = executor.actor_context(&identity.root).ok_or_else(|| {
+        remote_policy::warn_policy_unavailable(
+            &identity.session,
+            "admit_confined_call_name.context",
+            "session context unavailable",
+        );
         subc_protocol::ErrorBody::new("confine_policy_unavailable", "session context unavailable")
     })?;
     if remote_policy::admit_confined_on_frame_loop(&ctx, identity, name, confinement)?
