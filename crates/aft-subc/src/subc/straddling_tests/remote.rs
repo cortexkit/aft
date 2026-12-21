@@ -277,8 +277,21 @@ async fn restart_unaccepted_submission(
     String,
     TaskPaths,
 ) {
+    restart_unaccepted_submission_in(tempfile::tempdir().unwrap(), connection, job_id, keyed).await
+}
+
+async fn restart_unaccepted_submission_in(
+    dir: tempfile::TempDir,
+    connection: PathBuf,
+    job_id: Option<Uuid>,
+    keyed: bool,
+) -> (
+    tempfile::TempDir,
+    Arc<crate::context::AppContext>,
+    String,
+    TaskPaths,
+) {
     use crate::subc::held_task_recovery::tests as recovery;
-    let dir = tempfile::tempdir().unwrap();
     let storage = dir.path().join("storage");
     let root = storage.join("runner");
     fs::create_dir_all(&root).unwrap();
@@ -313,6 +326,14 @@ async fn restart_unaccepted_submission(
         .find(|actor| actor.bash_background().test_task(&task_id).is_some())
         .expect("startup must adopt the saved submission without a held call or route bind");
     (dir, context, task_id, paths)
+}
+
+fn paused_restart_dir() -> (tempfile::TempDir, PausedReattachClock) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("storage/runner");
+    fs::create_dir_all(&root).unwrap();
+    let clock = PausedReattachClock::new(&root);
+    (dir, clock)
 }
 
 #[tokio::test]
@@ -429,31 +450,30 @@ async fn remote_restart_unaccepted_queued_progress_reaches_bash_status() {
         outage_daemon_with_replay, OutageReplay,
     };
     let daemon = outage_daemon_with_replay(OutageReplay::Queued).await;
+    let (dir, clock) = paused_restart_dir();
     let (_dir, ctx, task_id, paths) =
-        restart_unaccepted_submission(daemon.connection().clone(), Some(id()), true).await;
+        restart_unaccepted_submission_in(dir, daemon.connection().clone(), Some(id()), true).await;
     let task = ctx.bash_background().test_task(&task_id).unwrap();
     wait_for(
         "attach queue progress must finish publishing its status",
         || {
             let mut state = task.test_state().lock().unwrap();
-            if state.remote_admission_note().as_deref() != Some("queued on the runner (42 s)") {
+            if !state.has_remote_admission_progress() {
                 return None;
             }
-            // Metadata is saved before the ephemeral line is published. Wait for
-            // both, then remove the line so bash_status must render the phase note.
+            // Drop the live sample so bash_status uses the saved queue timing.
             assert_eq!(
                 state.metadata().remote.as_ref().unwrap().queue_wait_ms,
                 Some(42_000)
             );
-            *state.remote_admission_note_mut() = None;
-            assert_eq!(
-                remote_phase_note(&state.metadata(), unix_millis()).as_deref(),
-                Some("queued on the runner (42 s)")
-            );
+            state.clear_remote_admission_progress();
             Some(())
         },
     )
     .await;
+    let status = rendered_status(&ctx, &task_id);
+    assert!(status.contains("queued on the runner (42 s)"), "{status}");
+    clock.advance(Duration::from_secs(40 * 60));
     let request: crate::protocol::RawRequest = serde_json::from_value(serde_json::json!({
         "id": "status", "command": "bash_status", "session_id": "session",
         "params": { "task_id": task_id },
@@ -463,7 +483,7 @@ async fn remote_restart_unaccepted_queued_progress_reaches_bash_status() {
     assert!(response.success, "{response:?}");
     assert_eq!(response.data["phase"], "queued", "{response:?}");
     let status = rendered_status(&ctx, &task_id);
-    assert!(status.contains("queued on the runner (42 s)"), "{status}");
+    assert!(status.contains("queued on the runner (2442 s)"), "{status}");
     assert!(!status.contains("capturing inputs"), "{status}");
     let saved = read_task(&paths.json).unwrap();
     let remote = saved.remote.unwrap();
@@ -501,19 +521,21 @@ async fn remote_queue_wait_wire_vectors_reach_bash_status_as_queued_progress() {
     ] {
         assert_eq!(format!("{:x}", Sha256::digest(bytes)), digest.trim());
         let daemon = outage_daemon_with_replay(OutageReplay::QueuedWire(bytes)).await;
+        let (dir, _clock) = paused_restart_dir();
         let (_dir, ctx, task_id, paths) =
-            restart_unaccepted_submission(daemon.connection().clone(), Some(id()), true).await;
+            restart_unaccepted_submission_in(dir, daemon.connection().clone(), Some(id()), true)
+                .await;
         let task = ctx.bash_background().test_task(&task_id).unwrap();
         wait_for("published queue-wait bytes must reach bash status", || {
             let mut state = task.test_state().lock().unwrap();
-            if state.remote_admission_note().as_deref() != Some("queued on the runner (0 s)") {
+            if !state.has_remote_admission_progress() {
                 return None;
             }
             assert_eq!(
                 state.metadata().remote.as_ref().unwrap().queue_wait_ms,
                 Some(42)
             );
-            *state.remote_admission_note_mut() = None;
+            state.clear_remote_admission_progress();
             Some(())
         })
         .await;

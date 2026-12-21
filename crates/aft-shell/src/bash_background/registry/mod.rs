@@ -643,6 +643,14 @@ pub struct RunonLaunchState {
     pub terminal: Option<BgTaskSnapshot>,
 }
 
+#[derive(Clone)]
+struct CachedRunonLaunchState {
+    accepted: bool,
+    progress: remote::RemoteProgress,
+    admission_progress: Option<remote::RemoteAdmissionProgress>,
+    terminal: Option<BgTaskSnapshot>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct BgTaskSnapshot {
     #[serde(

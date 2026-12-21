@@ -33,7 +33,7 @@ async fn runon_capture_ignores_commands_started_after_first_progress() {
     let task = registry.task(&job).unwrap();
     wait_for("AFT must consume progress before acceptance", || {
         let state = task.state.lock().unwrap();
-        state.remote_admission_note.as_ref().map(|_| ())
+        state.remote_admission_progress.as_ref().map(|_| ())
     })
     .await;
 
