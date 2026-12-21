@@ -70,8 +70,9 @@ pub(crate) fn capture(
 
 /// Ask the user's ssh about itself or its configuration inside the call's sandbox
 /// rules. `ssh -G` can run `Match exec` commands from a file the command wrote, so
-/// running it outside would let the command leave the sandbox. The answer comes
-/// from its own container, outside the call's Job and without its capability.
+/// running it outside would let the command leave the sandbox. The probe runs in a
+/// new container that isn't part of the call, so a program it starts can't use the
+/// call's agent pipe or proxy.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn probe(
     plan: &SpawnPlan,
