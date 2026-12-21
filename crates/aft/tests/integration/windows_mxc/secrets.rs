@@ -804,6 +804,15 @@ fn windows_mxc_secrets_end_to_end_git_clones_and_pushes_over_https() {
     assert!(pushed.contains(&landed), "{pushed}\nremote: {landed}");
     assert_eq!(host_git(&git, &bare, &["show", "main:proof.txt"]), "pushed");
     assert_eq!(approved.approvals.0.load(Ordering::SeqCst), 2);
+    // An installation can use either TLS library. Both must accept the proxy's CA.
+    for backend in ["schannel", "openssl"] {
+        let listed = approved.run(
+            &calls,
+            &format!("git -c http.sslBackend={backend} ls-remote {url} refs/heads/main"),
+            None,
+        );
+        assert!(listed.contains(&landed), "{backend}: {listed}");
+    }
     // Clone and push each need an authorized discovery request and a POST.
     assert!(server.authorized.load(Ordering::SeqCst) >= 4);
     for text in [&cloned, &pushed] {

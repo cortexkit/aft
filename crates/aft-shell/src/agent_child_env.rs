@@ -725,12 +725,20 @@ fn append_managed_git_config(environment: &mut HashMap<String, String>, storage_
     );
 }
 
-const SECRET_PROXY_GIT_KEYS: [&str; 5] = [
+const SECRET_PROXY_GIT_KEYS: &[&str] = &[
     "http.proxy",
     "http.sslCAInfo",
     "credential.helper",
     "core.askPass",
     "http.proxyAuthMethod",
+    // Git for Windows can use the Windows TLS library (Schannel), which by
+    // default ignores the bundle above and requires a revocation answer. The
+    // per-call CA in the bundle has no revocation service. AFT's proxy checks the
+    // real server's certificate itself. Other TLS libraries ignore both settings.
+    #[cfg(windows)]
+    "http.schannelUseSSLCAInfo",
+    #[cfg(windows)]
+    "http.schannelCheckRevoke",
 ];
 
 /// Append per-call Git transport settings after existing Git configuration entries.
@@ -747,10 +755,21 @@ pub(crate) fn append_secret_proxy_git_config(
     let count = git_config_count(environment).unwrap_or(0);
     // Git's default waits for a challenge. The call already has its proxy
     // credentials, so send Basic on the first CONNECT instead of retrying.
-    let values = [proxy, &bundle.to_string_lossy(), "", "", "basic"];
-    for (offset, (key, value)) in SECRET_PROXY_GIT_KEYS.into_iter().zip(values).enumerate() {
+    let bundle = bundle.to_string_lossy();
+    let values = [
+        proxy,
+        &bundle,
+        "",
+        "",
+        "basic",
+        #[cfg(windows)]
+        "true",
+        #[cfg(windows)]
+        "false",
+    ];
+    for (offset, (key, value)) in SECRET_PROXY_GIT_KEYS.iter().zip(values).enumerate() {
         let index = count + offset;
-        environment.insert(format!("GIT_CONFIG_KEY_{index}"), key.into());
+        environment.insert(format!("GIT_CONFIG_KEY_{index}"), (*key).into());
         environment.insert(format!("GIT_CONFIG_VALUE_{index}"), value.into());
     }
     environment.insert(
@@ -779,7 +798,7 @@ fn remove_managed_git_config<V: AsRef<std::ffi::OsStr> + From<String> + Clone>(
         .filter(|start| start.checked_add(proxy_len).is_some_and(|end| end <= count))
         .filter(|start| {
             SECRET_PROXY_GIT_KEYS
-                .into_iter()
+                .iter()
                 .enumerate()
                 .all(|(offset, key)| {
                     environment[&format!("GIT_CONFIG_KEY_{}", start + offset)].as_ref()
@@ -3798,18 +3817,23 @@ mod tests {
                 "http://per-call-proxy",
                 Path::new("/public/ca.pem"),
             );
-            assert_eq!(environment["GIT_CONFIG_COUNT"], (offset + 5).to_string());
-            assert_eq!(environment["GIT_CONFIG_VALUE_0"], "Original");
-            for (index, (key, value)) in [
+            let mut expected = vec![
                 ("http.proxy", "http://per-call-proxy"),
                 ("http.sslCAInfo", "/public/ca.pem"),
                 ("credential.helper", ""),
                 ("core.askPass", ""),
                 ("http.proxyAuthMethod", "basic"),
-            ]
-            .into_iter()
-            .enumerate()
-            {
+            ];
+            if cfg!(windows) {
+                expected.push(("http.schannelUseSSLCAInfo", "true"));
+                expected.push(("http.schannelCheckRevoke", "false"));
+            }
+            assert_eq!(
+                environment["GIT_CONFIG_COUNT"],
+                (offset + expected.len()).to_string()
+            );
+            assert_eq!(environment["GIT_CONFIG_VALUE_0"], "Original");
+            for (index, &(key, value)) in expected.iter().enumerate() {
                 assert_eq!(
                     environment[&format!("GIT_CONFIG_KEY_{}", offset + index)],
                     key
@@ -3827,7 +3851,7 @@ mod tests {
                     .keys()
                     .filter(|key| key.starts_with("GIT_CONFIG_KEY_"))
                     .count(),
-                offset + 5
+                offset + expected.len()
             );
         }
     }
