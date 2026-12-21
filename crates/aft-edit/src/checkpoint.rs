@@ -1643,6 +1643,10 @@ impl CheckpointStore {
         };
         let _namespace_writer =
             lock_durable_checkpoint_writer(&checkpoints_dir).map_err(creation_error)?;
+        crate::backup::namespace::refuse_pending_migration(
+            &checkpoints_dir.join(hash_session(session)),
+        )
+        .map_err(creation_error)?;
         crate::backup::create_private_durable_dir(&checkpoint_dir).map_err(creation_error)?;
         if let Some(root) = self.storage_dir.as_deref() {
             crate::private_storage::tighten_open_dir(root, &checkpoint_dir);

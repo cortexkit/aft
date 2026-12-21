@@ -44,8 +44,8 @@ pub(crate) fn stage(
 ) -> Result<BTreeMap<String, String>, String> {
     let source_dir = session_dir(root, source);
     let target_dir = session_dir(root, target);
-    let existing = checkpoints(&target_dir, &target.session)?;
-    let mut incoming = checkpoints(&source_dir, &source.session)?;
+    let existing = checkpoints(&target_dir, &target.session, deadline)?;
+    let mut incoming = checkpoints(&source_dir, &source.session, deadline)?;
     incoming
         .retain(|_, checkpoint| checkpoint.copied_from_agent.as_deref() != Some(&target.session));
     let mut renamed = BTreeMap::new();
@@ -106,7 +106,11 @@ fn suffixed(name: &str, number: u64) -> String {
     format!("{}{suffix}", &name[..end])
 }
 
-fn checkpoints(dir: &Path, session: &str) -> Result<BTreeMap<String, DiskCheckpointMeta>, String> {
+fn checkpoints(
+    dir: &Path,
+    session: &str,
+    deadline: Instant,
+) -> Result<BTreeMap<String, DiskCheckpointMeta>, String> {
     let mut checkpoints = BTreeMap::new();
     if !dir.try_exists().map_err(|error| error.to_string())? {
         return Ok(checkpoints);
@@ -120,8 +124,9 @@ fn checkpoints(dir: &Path, session: &str) -> Result<BTreeMap<String, DiskCheckpo
             dir.display()
         ));
     }
-    recover_replacements(dir, session)?;
+    recover_replacements(dir, session, deadline)?;
     for entry in fs::read_dir(dir).map_err(|error| error.to_string())? {
+        check_deadline(deadline)?;
         let entry = entry.map_err(|error| error.to_string())?;
         let name = entry.file_name();
         let path = entry.path();
@@ -155,7 +160,18 @@ fn checkpoint_metadata(
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.to_string()),
     };
-    let Ok(meta) = serde_json::from_slice::<DiskCheckpointMeta>(&raw) else {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+        return Ok(None);
+    };
+    if let Some(version) = value.get("schema_version").and_then(|v| v.as_u64()) {
+        if version > u64::from(IMPORTED_CHECKPOINT_SCHEMA_VERSION) {
+            return Err(format!(
+                "unsupported checkpoint schema {version} at {}",
+                path.display()
+            ));
+        }
+    }
+    let Ok(meta) = serde_json::from_value::<DiskCheckpointMeta>(value) else {
         return Ok(None);
     };
     Ok((matches!(
@@ -166,8 +182,9 @@ fn checkpoint_metadata(
         .then_some(meta))
 }
 
-fn recover_replacements(dir: &Path, session: &str) -> Result<(), String> {
+fn recover_replacements(dir: &Path, session: &str, deadline: Instant) -> Result<(), String> {
     for entry in fs::read_dir(dir).map_err(|error| error.to_string())? {
+        check_deadline(deadline)?;
         let entry = entry.map_err(|error| error.to_string())?;
         let name = entry.file_name();
         let Some(original) = name
@@ -260,7 +277,7 @@ fn stage_checkpoint(
 }
 
 fn copy_blob(source: &Path, dest: &Path, deadline: Instant) -> io::Result<()> {
-    use std::io::{Read, Write};
+    use std::io::{Read, Seek, Write};
     if !fs::symlink_metadata(source)?.is_file() {
         return Err(io::Error::other("checkpoint blob must be a regular file"));
     }
@@ -284,11 +301,17 @@ fn copy_blob(source: &Path, dest: &Path, deadline: Instant) -> io::Result<()> {
             expected.update(&bytes[..n]);
             dst.write_all(&bytes[..n])?;
         }
-        if expected.finalize()
-            != blake3::Hasher::new()
-                .update_reader(fs::File::open(dest)?)?
-                .finalize()
-        {
+        let mut verified = blake3::Hasher::new();
+        dst.rewind()?;
+        loop {
+            check_deadline(deadline).map_err(io::Error::other)?;
+            let n = dst.read(&mut bytes)?;
+            if n == 0 {
+                break;
+            }
+            verified.update(&bytes[..n]);
+        }
+        if expected.finalize() != verified.finalize() {
             return Err(io::Error::other("checkpoint blob copy did not verify"));
         }
         dst.sync_all()?;

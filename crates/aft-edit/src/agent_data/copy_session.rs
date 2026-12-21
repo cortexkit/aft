@@ -40,10 +40,7 @@ struct Session {
 
 impl Session {
     fn storage_harness(&self) -> Result<Harness, Error> {
-        if self.session.trim().is_empty()
-            || matches!(self.session.as_str(), "__default__" | "unbound")
-            || self.session.contains('\0')
-        {
+        if !crate::backup::namespace::Namespace::is_bound_session(&self.session) {
             return Err(Error::Invalid("Both session IDs must name bound sessions."));
         }
         self.harness

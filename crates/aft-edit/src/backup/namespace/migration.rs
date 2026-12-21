@@ -68,8 +68,8 @@ pub(super) fn bind_before(
     let _job = crate::fs_lock::try_acquire_once(&staging_lock).map_err(string)?;
     {
         let _agent = lock(root, route.agent, true, deadline)?;
-        recover(root, db, route.agent, deadline)?;
         check_current(db, route)?;
+        recover(root, db, route.agent, deadline)?;
     }
     if let Some(agent) = resolved(db, &route.native)? {
         return check_owner(&agent, route.agent);
@@ -140,9 +140,6 @@ pub(super) fn bind_before(
             renamed,
         };
         check_deadline(deadline)?;
-        let _agent = lock(root, route.agent, true, Instant::now())?;
-        let publish = undo::publish_gate(root)?;
-        check_current(db, route)?;
         let bytes = serde_json::to_vec(&plan).map_err(string)?;
         durability::atomic_write(
             &journal.join("plan.json"),
@@ -150,6 +147,10 @@ pub(super) fn bind_before(
             AtomicWriteDurability::FileAndDirectory,
         )
         .map_err(string)?;
+        check_deadline(deadline)?;
+        let _agent = lock(root, route.agent, true, Instant::now())?;
+        let publish = undo::publish_gate(root)?;
+        check_current(db, route)?;
         let result = (|| {
             plan.reserve(root)?;
             step("prepared")?;

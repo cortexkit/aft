@@ -138,7 +138,7 @@ pub(in crate::subc) fn run_dispatch(
     dispatch: &crate::run_tool_call::DispatchFn<'_>,
 ) -> Response {
     if request.command == "tool_call" {
-        return crate::commands::tool_call::handle_with_dispatch(&request, ctx, &|inner, ctx| {
+        return crate::commands::tool_call::handle_on_route(&request, ctx, &|inner, ctx| {
             run(
                 identity,
                 ctx,

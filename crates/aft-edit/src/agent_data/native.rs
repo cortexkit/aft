@@ -253,6 +253,7 @@ impl CopyStores {
             &self.to.session,
             projection,
             Some(&self.undo_fence),
+            true,
             copied_from_agent,
         )?;
         // The copy receipt records which checkpoints, bytes, and restore guards
@@ -409,7 +410,13 @@ impl SessionStores for NativeStores {
         if self.resolve(session)? != ns {
             return Err("history namespace changed during import; retry".into());
         }
-        backups.install_portable_undo_inner(&ns.session, projection, Some(&undo_fence), None)?;
+        backups.install_portable_undo_inner(
+            &ns.session,
+            projection,
+            Some(&undo_fence),
+            false,
+            None,
+        )?;
         checkpoints.install_portable_checkpoints_locked(&ns.session, projection, false, None)?;
         Ok(())
     }

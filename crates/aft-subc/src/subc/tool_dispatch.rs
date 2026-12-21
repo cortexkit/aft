@@ -1742,11 +1742,15 @@ pub(super) async fn handle_tool_call_with_capabilities(
                                 ctx,
                                 request,
                                 |request| {
-                                    crate::commands::delete_file::handle_delete_deferred_with_restriction(
-                                    &request,
-                                    Arc::clone(&deferred_ctx),
-                                    matches!(bind_trust, BindTrust::Untrusted),
-                                )
+                                    let outcome = crate::commands::delete_file::handle_delete_deferred_with_restriction(
+                                        &request,
+                                        Arc::clone(&deferred_ctx),
+                                        matches!(bind_trust, BindTrust::Untrusted),
+                                    );
+                                    if matches!(&outcome, DispatchOutcome::Immediate(_)) {
+                                        deferred_ctx.backup().lock().record_post_mutation_states();
+                                    }
+                                    outcome
                                 },
                                 DispatchOutcome::Immediate,
                             )

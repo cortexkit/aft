@@ -60,6 +60,10 @@ impl Binding {
     fn same_scope(&self, route: &HeadRoute<'_>) -> bool {
         self.owner == route.owner && self.scope_ref == route.scope_ref
     }
+
+    fn matches(&self, route: &HeadRoute<'_>) -> bool {
+        self.same_scope(route) && self.epoch == route.epoch && self.native == route.native
+    }
 }
 
 impl AgentHistory {
@@ -125,8 +129,15 @@ impl AgentHistory {
         let conn = db
             .lock()
             .map_err(|error| EnterError::Unavailable(string(error)))?;
-        if write && !is_current(&conn, route).map_err(EnterError::Unavailable)? {
-            return Err(EnterError::Stale);
+        if write {
+            let active = binding(&conn, route.agent)
+                .map_err(EnterError::Unavailable)?
+                .ok_or_else(|| {
+                    EnterError::Unavailable("head history registration is not ready".into())
+                })?;
+            if !active.matches(route) {
+                return Err(EnterError::Stale);
+            }
         }
         let agent = Namespace::agent(route.agent);
         let namespace = match bound_agent(&conn, &route.native).map_err(EnterError::Unavailable)? {
@@ -152,6 +163,10 @@ impl AgentHistory {
         deadline: Instant,
         max_depth: usize,
     ) -> Result<(), EnterError> {
+        let _budget = crate::bounded_io::enter(Some(
+            crate::bounded_io::Budget::after(deadline.saturating_duration_since(Instant::now()))
+                .capped(deadline),
+        ));
         migration::bind_before(root, db, route, project_key, deadline, max_depth)
             .map_err(EnterError::Unavailable)
     }
@@ -205,13 +220,14 @@ fn lock(root: &Path, agent: &str, write: bool, deadline: Instant) -> Result<std:
     super::create_private_durable_dir(&dir).map_err(string)?;
     let path = dir.join(super::hash_session(agent));
     crate::production_storage::refuse_write(&path).map_err(string)?;
-    let file = crate::private_storage::options()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&path)
-        .map_err(string)?;
+    let mut options = crate::private_storage::options();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options.open(&path).map_err(string)?;
     loop {
         match if write {
             file.try_lock()
@@ -285,9 +301,7 @@ fn binding(conn: &Connection, agent: &str) -> Result<Option<Binding>, String> {
 }
 
 fn is_current(conn: &Connection, route: &HeadRoute<'_>) -> Result<bool, String> {
-    Ok(binding(conn, route.agent)?.is_some_and(|active| {
-        active.same_scope(route) && active.epoch == route.epoch && active.native == route.native
-    }))
+    Ok(binding(conn, route.agent)?.is_some_and(|active| active.matches(route)))
 }
 
 fn now() -> i64 {

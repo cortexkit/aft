@@ -377,7 +377,7 @@ impl BackupStore {
         session: &str,
         groups: &[(SnapshotGroup, Vec<PathBuf>)],
     ) -> Result<(), String> {
-        self.install_portable_undo_inner(session, groups, None, None)
+        self.install_portable_undo_inner(session, groups, None, false, None)
     }
 
     pub(crate) fn install_portable_undo_inner<P: Clone + Into<CopyPath>>(
@@ -385,6 +385,7 @@ impl BackupStore {
         session: &str,
         groups: &[(SnapshotGroup<P>, Vec<PathBuf>)],
         fence: Option<&CopyBackupFence>,
+        copy: bool,
         copied_from_agent: Option<&str>,
     ) -> Result<(), String> {
         let mut stacks: HashMap<PathBuf, Vec<BackupEntry>> = HashMap::new();
@@ -443,7 +444,7 @@ impl BackupStore {
             max_depth = max_depth.max(stack.len());
         }
         if max_depth > self.policy.max_depth {
-            if fence.is_none() {
+            if !copy {
                 return Err("imported stack exceeds undo depth".into());
             }
             // Only the copy's temporary store expands to fit the validated source
@@ -461,7 +462,7 @@ impl BackupStore {
             // The fence excludes new leases, even for stacks not on disk yet.
             Vec::new()
         };
-        let durability = if fence.is_some() {
+        let durability = if copy {
             PostStateDurability::Required
         } else {
             PostStateDurability::BestEffort

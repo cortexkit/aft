@@ -17,10 +17,15 @@ pub(super) fn scoped_dir(root: &Path, ns: &Namespace) -> PathBuf {
         .join(hash_session(&ns.session))
 }
 
-pub(super) fn directory(root: &Path, ns: &Namespace) -> PathBuf {
-    store(root, ns)
-        .session_dir(&ns.session)
-        .expect("storage configured")
+fn directory(root: &Path, ns: &Namespace) -> Result<PathBuf, String> {
+    let scoped = scoped_dir(root, ns);
+    if !scoped.try_exists().map_err(string)? && ns.segment != super::AGENT_SEGMENT {
+        let legacy = root.join("backups").join(hash_session(&ns.session));
+        if legacy.try_exists().map_err(string)? {
+            return Ok(legacy);
+        }
+    }
+    Ok(scoped)
 }
 
 pub(super) fn locked<T>(
@@ -33,7 +38,7 @@ pub(super) fn locked<T>(
     let admission = backup_namespace_gate(root, Some(deadline))
         .map_err(string)?
         .ok_or("backup namespace stayed busy")?;
-    let source = directory(root, native);
+    let source = directory(root, native)?;
     let dirs = BTreeSet::from([
         source.clone(),
         scoped_dir(root, native),
@@ -343,4 +348,31 @@ fn make_stack_keys_unique(saved: &mut [Saved]) -> Result<(), String> {
         previous = Some(order);
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn agent_history_staging_releases_global_gate_but_pins_legacy_layout() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let native = Namespace::native(&crate::harness::Harness::Pi, "chat");
+    let legacy = root.join("backups").join(hash_session(&native.session));
+    std::fs::create_dir_all(&legacy).unwrap();
+    let target = Namespace::agent("head");
+    locked(
+        root,
+        &native,
+        &target,
+        Instant::now() + Duration::from_secs(2),
+        |source| {
+            assert_eq!(source, legacy);
+            assert!(backup_namespace_gate(root, None).unwrap().is_some());
+            assert!(session_gc_gate(&source, false).unwrap().is_none());
+            assert!(session_gc_gate(&scoped_dir(root, &native), false)
+                .unwrap()
+                .is_none());
+            Ok(())
+        },
+    )
+    .unwrap();
 }

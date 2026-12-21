@@ -310,6 +310,46 @@ fn agent_history_switch_uses_bound_agent_not_the_native_session_id() {
 }
 
 #[test]
+fn agent_history_resident_entries_do_not_leak_to_same_named_worker() {
+    let t = tempfile::tempdir().unwrap();
+    let storage = t.path().join("storage");
+    fs::create_dir(&storage).unwrap();
+    let db = database(&storage);
+    let route = HeadRoute {
+        native: Namespace::native(&Harness::Pi, "chat"),
+        agent: "shared-text",
+        owner: "owner".into(),
+        scope_ref: "scope",
+        epoch: 1,
+    };
+    bind(&storage, &db, &route, "project").unwrap();
+    let path = t.path().join("edited.txt");
+    fs::write(&path, "before").unwrap();
+    let mut store = crate::backup::BackupStore::new();
+    store.set_storage_dir_for_harness(storage.clone(), Harness::Pi, 0);
+    let lease = AgentHistory::enter(&storage, &db, &route, true).unwrap();
+    lease.run(&route.native, false, || {
+        store
+            .snapshot_with_op("chat", &path, "edit", Some("edit"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(store.history("chat", &path).len(), 1);
+        assert!(store.history("not-chat", &path).is_empty());
+    });
+    crate::backup::with_request_harness("pi", || {
+        assert!(store.history(route.agent, &path).is_empty());
+        assert!(store.preview_latest_path(route.agent, &path).is_err());
+        store.record_post_mutation_states();
+    });
+    lease.run(&route.native, false, || {
+        fs::write(&path, "after").unwrap();
+        store.record_post_mutation_states();
+        store.restore_last_operation("chat").unwrap();
+    });
+    assert_eq!(fs::read_to_string(path).unwrap(), "before");
+}
+
+#[test]
 fn agent_history_failed_migration_records_native_until_next_bind() {
     let t = tempfile::tempdir().unwrap();
     let storage = t.path().join("storage");
@@ -458,4 +498,71 @@ fn agent_history_merges_by_stack_order_and_enforces_depth_at_publish() {
         assert_eq!(fs::read_to_string(&path).unwrap(), expected);
     }
     assert!(store.history(route.agent, &path).is_empty());
+}
+
+#[test]
+fn agent_history_keeps_replaced_checkpoint_and_reclaims_an_orphan_stage() {
+    let t = tempfile::tempdir().unwrap();
+    let storage = t.path().join("storage");
+    fs::create_dir(&storage).unwrap();
+    let root = storage.as_path();
+    let db = database(root);
+    let path = t.path().join("edit.txt");
+    fs::write(&path, "saved").unwrap();
+    let route = HeadRoute {
+        native: Namespace::native(&Harness::Pi, "chat"),
+        agent: "head-id",
+        owner: "owner".into(),
+        scope_ref: "scope",
+        epoch: 1,
+    };
+    checkpoint(root, &route.native, &path, "saved");
+    let dir = checkpoints::session_dir(root, &route.native);
+    fs::rename(dir.join("saved"), dir.join("saved.aft-replaced")).unwrap();
+    fs::create_dir(dir.join("saved")).unwrap();
+    fs::write(dir.join("saved/meta.json"), b"corrupt").unwrap();
+    bind(root, &db, &route, "project").unwrap();
+    let target = Namespace::agent(route.agent);
+    let mut store = CheckpointStore::for_portable_history(root.to_owned(), "agent");
+    assert_eq!(store.list(route.agent).unwrap()[0].name, "saved");
+    let orphan = staging(&checkpoints::session_dir(root, &target));
+    fs::create_dir_all(&orphan).unwrap();
+    fs::write(orphan.join("partial"), b"interrupted staging").unwrap();
+    bind(root, &db, &route, "project").unwrap();
+    assert!(!orphan.exists());
+}
+
+#[test]
+fn agent_history_keeps_checkpoints_over_cap_until_a_create() {
+    let t = tempfile::tempdir().unwrap();
+    let storage = t.path().join("storage");
+    fs::create_dir(&storage).unwrap();
+    let root = storage.as_path();
+    let db = database(root);
+    let path = t.path().join("edit.txt");
+    fs::write(&path, "saved").unwrap();
+    for (epoch, harness, native) in [(1, Harness::Pi, "first"), (2, Harness::Opencode, "second")] {
+        let route = HeadRoute {
+            native: Namespace::native(&harness, native),
+            agent: "head-id",
+            owner: "owner".into(),
+            scope_ref: "scope",
+            epoch,
+        };
+        for index in 0..11 {
+            checkpoint(root, &route.native, &path, &format!("{native}-{index}"));
+        }
+        bind(root, &db, &route, "project").unwrap();
+    }
+    let mut store = CheckpointStore::for_portable_history(root.to_owned(), "agent");
+    assert_eq!(store.list("head-id").unwrap().len(), 22);
+    assert_eq!(
+        store
+            .create_for_files("head-id", "next", vec![path])
+            .unwrap()
+            .evicted
+            .len(),
+        3
+    );
+    assert_eq!(store.list("head-id").unwrap().len(), 20);
 }
