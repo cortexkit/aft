@@ -198,6 +198,7 @@ pub(super) fn spawn_detached_child(
                     env,
                     io_handles,
                     mxc_memory_limit,
+                    local_secret_job.zip(local_proxy),
                 )
                 .map(Into::into);
             }

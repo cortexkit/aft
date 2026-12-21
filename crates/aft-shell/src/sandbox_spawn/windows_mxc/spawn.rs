@@ -9,6 +9,12 @@ use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::io::Write;
 
+/// The call Job and routes of a local-secret call.
+type LocalCall<'a> = (
+    &'a crate::local_secret::windows_job::WindowsJob,
+    &'a crate::bash_background::secrets::SharedRuntime,
+);
+
 const NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 const BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
 
@@ -28,6 +34,7 @@ pub(crate) fn spawn(
     env: &HashMap<String, String>,
     handles: &TaskIoHandles,
     memory_mib: Option<u64>,
+    local_call: Option<LocalCall<'_>>,
 ) -> Result<std::process::Child, String> {
     launch(
         plan,
@@ -40,6 +47,7 @@ pub(crate) fn spawn(
         env,
         handles,
         memory_mib,
+        local_call,
     )
     .map_err(|error| {
         crate::slog_warn!("could not start Windows sandbox launcher: {error}");
@@ -59,6 +67,7 @@ fn launch(
     env: &HashMap<String, String>,
     handles: &TaskIoHandles,
     memory_mib: Option<u64>,
+    local_call: Option<LocalCall<'_>>,
 ) -> Result<std::process::Child, Box<dyn std::error::Error>> {
     let shell = super::shells::shell_for_launch(requested_shell)
         .map_err(|_| io::Error::other("no compatible shell"))?;
@@ -73,6 +82,24 @@ fn launch(
             _ => "sh",
         }));
     let mut environment = environment(plan, &profile.temp_dir, env)?;
+    if let Some((_, runtime)) = local_call {
+        let routes = runtime
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .exec_environment_with(env);
+        // Windows names ignore case, so drop any other spelling AFT replaces.
+        environment.retain(|key, _| {
+            !["GIT_ASKPASS", "SSH_ASKPASS"]
+                .into_iter()
+                .chain(routes.iter().map(|(name, _)| name.as_str()))
+                .any(|name| key.eq_ignore_ascii_case(name))
+        });
+        environment.extend(
+            routes
+                .into_iter()
+                .map(|(name, value)| (name.into(), value.into())),
+        );
+    }
     let capture_pipes = matches!(shell, WindowsShell::Posix(_));
     let bash_start_marker = capture_pipes.then(bash_start_marker).transpose()?;
     if capture_pipes {
@@ -133,12 +160,16 @@ fn launch(
         &paths.exit,
         &paths.sandbox_unavailable,
     )?;
-    Ok(start(aft, &payload, || {
+    let output = || {
         Ok((
             Stdio::from(handles.clone_file(TaskArtifact::Stdout)?),
             Stdio::from(handles.clone_file(TaskArtifact::Stderr)?),
         ))
-    })?)
+    };
+    Ok(match local_call {
+        Some((job, _)) => start_suspended_in_job(aft, payload, job, output)?,
+        None => start(aft, &payload, output)?,
+    })
 }
 
 fn bash_start_marker() -> io::Result<String> {
@@ -261,7 +292,7 @@ fn start(
     payload: &[u8],
     output: impl Fn() -> io::Result<(Stdio, Stdio)>,
 ) -> io::Result<std::process::Child> {
-    let mut child = start_process(aft, output)?;
+    let mut child = start_process(aft, 0, output)?;
     let wrote = child.stdin.take().expect("piped stdin").write_all(payload);
     if let Err(error) = wrote {
         let _ = child.kill();
@@ -272,9 +303,35 @@ fn start(
 }
 
 pub(super) fn start_provider(aft: &Path, payload: Vec<u8>) -> io::Result<std::process::Child> {
-    let mut child = start_process(aft, || Ok((Stdio::piped(), Stdio::piped())))?;
-    let mut stdin = child.stdin.take().expect("piped stdin");
+    let child = start_process(aft, 0, || Ok((Stdio::piped(), Stdio::piped())))?;
     // Begin supervision even if the launcher stalls before reading its request.
+    send_in_background(child, payload)
+}
+
+/// Create the launcher inside the call Job without letting it run. MXC starts the
+/// guest from this process, so the whole sandbox inherits the Job. The registry
+/// resumes the launcher once the call's proxy and agent accept that Job.
+fn start_suspended_in_job(
+    aft: &Path,
+    payload: Vec<u8>,
+    job: &crate::local_secret::windows_job::WindowsJob,
+    output: impl Fn() -> io::Result<(Stdio, Stdio)>,
+) -> io::Result<std::process::Child> {
+    let mut child = start_process(
+        aft,
+        windows_sys::Win32::System::Threading::CREATE_SUSPENDED,
+        output,
+    )?;
+    job.assign_keeping_suspended(&mut child)?;
+    // A suspended launcher reads nothing, so writing here could block forever.
+    send_in_background(child, payload)
+}
+
+fn send_in_background(
+    mut child: std::process::Child,
+    payload: Vec<u8>,
+) -> io::Result<std::process::Child> {
+    let mut stdin = child.stdin.take().expect("piped stdin");
     if let Err(error) = std::thread::Builder::new().spawn(move || stdin.write_all(&payload)) {
         let _ = child.kill();
         let _ = child.wait();
@@ -285,6 +342,7 @@ pub(super) fn start_provider(aft: &Path, payload: Vec<u8>) -> io::Result<std::pr
 
 fn start_process(
     aft: &Path,
+    extra_flags: u32,
     output: impl Fn() -> io::Result<(Stdio, Stdio)>,
 ) -> io::Result<std::process::Child> {
     let start = |flags| -> io::Result<std::process::Child> {
@@ -297,7 +355,7 @@ fn start_process(
             .stderr(stderr)
             .spawn_locked()
     };
-    let flags = NO_WINDOW | NEW_PROCESS_GROUP;
+    let flags = NO_WINDOW | NEW_PROCESS_GROUP | extra_flags;
     start(flags | BREAKAWAY_FROM_JOB).or_else(|error| {
         if error.raw_os_error() == Some(5) {
             start(flags)
