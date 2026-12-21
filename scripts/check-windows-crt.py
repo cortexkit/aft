@@ -13,9 +13,10 @@ DLL_NAME = re.compile(r"^[ \t]*Name:[ \t]+([^\r\n]+?\.dll)[ \t]*$", re.IGNORECAS
 
 # Visual C++ runtime DLLs that a clean Windows install doesn't carry. The
 # Universal CRT (ucrtbase.dll, api-ms-win-crt-*) ships with Windows 10+;
-# its debug build (ucrtbased.dll) does not.
+# its debug build (ucrtbased.dll) does not, and neither do the debug ("d")
+# builds of the VC++ runtime.
 VC_RUNTIME = re.compile(
-    r"^(vcruntime\d+(_\d+)?|msvcp\d+(_\w+)?|msvcr\d+|concrt\d+|vcomp\d+|vccorlib\d+|ucrtbased)\.dll$",
+    r"^(vcruntime\d+(_\d+)?d?|msvcp\d+d?(_\w+?)?d?|msvcr\d+d?|concrt\d+d?|vcomp\d+d?|vccorlib\d+d?|ucrtbased)\.dll$",
     re.IGNORECASE,
 )
 

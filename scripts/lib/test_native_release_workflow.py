@@ -210,6 +210,8 @@ class WindowsCrtTests(unittest.TestCase):
                 ("Import {\n  Name: VCRUNTIME140.dll\n}\n", 1, "VCRUNTIME140.dll"),
                 ("DelayImport {\n  Name: MSVCP140.dll\n}\n", 1, "MSVCP140.dll"),
                 ("Import {\n  Name: vcomp140.dll\n}\n", 1, "vcomp140.dll"),
+                ("Import {\n  Name: VCRUNTIME140_1D.dll\n}\n", 1, "VCRUNTIME140_1D.dll"),
+                ("DelayImport {\n  Name: MSVCP140D.dll\n}\n", 1, "MSVCP140D.dll"),
                 ("DelayImport {\n  Name: ucrtbased.dll\n}\n", 1, "ucrtbased.dll"),
                 ("Import {\n  Name: ucrtbase.dll\n}\n", 0, "DLL imports:"),
                 ("Import {\n  Name: api-ms-win-crt-runtime-l1-1-0.dll\n}\n", 0, "DLL imports:"),
