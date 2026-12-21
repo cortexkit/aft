@@ -8095,6 +8095,11 @@ mod deferred_terminal_tests {
             std::path::PathBuf::from(std::env::var_os("AFT_INSPECT_WALK_PROFILE_OUTPUT").unwrap());
         let requested_scope = std::env::var("AFT_INSPECT_WALK_PROFILE_SCOPE")
             .unwrap_or_else(|_| "crates/aft-engine/src/inspect".to_string());
+        let requested_sections: Value = std::env::var("AFT_INSPECT_WALK_PROFILE_SECTIONS")
+            .map(|sections| serde_json::from_str(&sections).unwrap())
+            .unwrap_or_else(|_| {
+                serde_json::json!(["dead_code", "unused_exports", "duplicates", "cycles"])
+            });
         let storage = tempfile::tempdir().unwrap();
         let mut config = crate::config::Config::default();
         config.project_root = Some(root.clone());
@@ -8172,7 +8177,12 @@ mod deferred_terminal_tests {
                 "scoped-repeat-3",
             ]
             .into_iter()
-            .map(|name| (name, Some(requested_scope.as_str())))
+            .map(|name| {
+                (
+                    name,
+                    (!requested_scope.is_empty()).then_some(requested_scope.as_str()),
+                )
+            })
             .collect::<Vec<_>>()
         } else {
             vec![
@@ -8188,15 +8198,16 @@ mod deferred_terminal_tests {
         };
         for (name, scope) in cases {
             walk_profile::take();
+            let mut params = serde_json::json!({"scope": scope, "top_k": 100});
+            if !requested_sections.is_null() {
+                params["sections"] = requested_sections.clone();
+            }
             let req = RawRequest {
                 id: name.to_string(),
                 command: "inspect".to_string(),
                 lsp_hints: None,
                 session_id: None,
-                params: serde_json::json!({
-                    "sections": ["dead_code", "unused_exports", "duplicates", "cycles"],
-                    "scope": scope, "top_k": 100,
-                }),
+                params,
             };
             let started_unix_us = unix_micros();
             let started = Instant::now();
