@@ -108,8 +108,28 @@ async fn standalone_reply(replies: &mut mpsc::Receiver<WriterFrame>) -> Value {
 #[cfg(unix)]
 #[tokio::test]
 async fn standalone_plugin_permission_reply_survives_slow_directory_scope_probe() {
+    fn read_after_slow_scope_probe(request: RawRequest, ctx: &AppContext) -> Response {
+        let path = PathBuf::from(request.params["file"].as_str().unwrap());
+        // Stall the directory-scope helper itself. Read preparation can use
+        // other helpers for the same directory before reaching the scope probe.
+        directory_scope_with(
+            &AccessGrant {
+                path,
+                kind: GrantKind::File,
+                operation: AccessOperation::Read,
+            },
+            |_, _| {
+                std::thread::sleep(Duration::from_millis(350));
+                Some(false)
+            },
+        );
+        // The plugin read uses the cached scope if the probe succeeded. If the
+        // probe timed out, its I/O failure stays on the tool call and is reported.
+        read_dispatch(request, ctx)
+    }
+
     let _lock = CONSENT_TEST_LOCK.lock().await;
-    let production_budget = directory_scope_probe_budget();
+    assert_eq!(directory_scope_probe_budget(), Duration::from_millis(250));
 
     for (use_fixture_budget, expected_code) in [(false, "read_blocked"), (true, "permission_required")] {
         let f = fixture_in(
@@ -125,29 +145,23 @@ async fn standalone_plugin_permission_reply_survives_slow_directory_scope_probe(
         let inner = Arc::get_mut(&mut route.0).unwrap();
         inner.harness = "opencode".into();
         inner.role = tool_provider::RouteRole::Legacy;
-        let gate = aft_base::bounded_io::stall_running_helper(&f.head_root);
-        let mut replies = f.send_read(&route, &f.head_root.join("shared.txt"), 80).await;
-        let gate = tokio::task::spawn_blocking(move || {
-            gate.reached.recv_timeout(Duration::from_secs(30)).unwrap();
-            gate
-        })
-        .await
-        .unwrap();
-        assert!(DIRECTORY_SCOPE_PROBES.lock().unwrap().probes.contains_key(&f.head_root));
-
-        let reply = if use_fixture_budget {
-            // Count from the running probe, not request submission. The probe
-            // must block longer than production permits before it is released.
-            tokio::time::sleep(production_budget + Duration::from_millis(50)).await;
-            drop(gate);
-            standalone_reply(&mut replies).await
-        } else {
-            // Do not release at all until the real deadline produces a reply.
-            let reply = standalone_reply(&mut replies).await;
-            drop(gate);
-            reply
-        };
+        let reply = f
+            .checkout_tool(
+                &route,
+                "read",
+                json!({"path": f.head_root.join("shared.txt")}),
+                80,
+                read_after_slow_scope_probe,
+            )
+            .await;
         assert_eq!(code(&reply), expected_code, "{reply}");
+        if use_fixture_budget {
+            assert_eq!(
+                reply["structuredContent"]["asks"][0]["patterns"][0],
+                json!(f.head_root.join("*")),
+                "the successful probe should offer the directory: {reply}"
+            );
+        }
         wait_for_scope_probe_idle().await;
     }
 }
