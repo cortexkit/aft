@@ -1308,7 +1308,7 @@ mod tests {
     }
     fn fixture() -> Fixture {
         let root = tempfile::tempdir().unwrap();
-        let db = Arc::new(Mutex::new(
+        let db = Arc::new(crate::db::DbMutex::new(
             crate::db::open(&root.path().join("aft.db")).unwrap(),
         ));
         let scope = Arc::new(Authorization::new(&context().stamp));

@@ -214,7 +214,7 @@ fn fixture(agent_keys: Vec<ssh_key::PrivateKey>, enrolled: Vec<(SshTarget, Vault
         agent: "Test agent".into(),
         purpose: "must not appear on ssh cards".into(),
     };
-    let db = Arc::new(Mutex::new(
+    let db = Arc::new(crate::db::DbMutex::new(
         crate::db::open(&root.path().join("aft.db")).unwrap(),
     ));
     let vault = Arc::new(StrictVault::default());

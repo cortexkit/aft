@@ -82,7 +82,7 @@ mod tests {
     use super::*;
     use crate::local_secret::cards::AuthorizationStamp;
     use serde_json::json;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
     use subc_protocol::scope::ScopeStamp;
 
     fn card(id: &str, epoch: u64, expires_at_ms: i64) -> PendingCard {
@@ -100,7 +100,7 @@ mod tests {
     }
 
     fn database(path: &std::path::Path) -> CardDb {
-        Arc::new(Mutex::new(aft_db::db::open(path).unwrap()))
+        Arc::new(aft_db::db::DbMutex::new(aft_db::db::open(path).unwrap()))
     }
 
     #[tokio::test]

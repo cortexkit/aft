@@ -541,7 +541,7 @@ async fn real_git_https_clone_and_push_proof() {
         agent: "git-vm-proof".into(),
         purpose: String::new(),
     };
-    let db = Arc::new(StdMutex::new(
+    let db = Arc::new(crate::db::DbMutex::new(
         crate::db::open(&root_path.join("aft.db")).unwrap(),
     ));
     let vault = Arc::new(VaultCalls::default());

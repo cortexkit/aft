@@ -151,7 +151,7 @@ impl Fixture {
             agent: "git-test".into(),
             purpose: String::new(),
         };
-        let db = Arc::new(StdMutex::new(
+        let db = Arc::new(crate::db::DbMutex::new(
             crate::db::open(&root.path().join("aft.db")).unwrap(),
         ));
         let vault = Arc::new(VaultCalls::default());

@@ -6,12 +6,12 @@
 //! across a withdrawal.
 
 use std::future::Future;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 pub use aft_base::local_secret_types::{AuthorizationStamp, PendingCard, Withdrawal};
 use rusqlite::{params, Connection};
 
-pub type CardDb = Arc<Mutex<crate::db::TrackedConnection>>;
+pub type CardDb = Arc<crate::db::DbMutex>;
 
 pub fn record(conn: &Connection, card: &PendingCard) -> rusqlite::Result<()> {
     conn.execute(
@@ -171,7 +171,7 @@ pub(super) mod tests {
     }
 
     fn database(path: &std::path::Path) -> CardDb {
-        Arc::new(Mutex::new(crate::db::open(path).unwrap()))
+        Arc::new(crate::db::DbMutex::new(crate::db::open(path).unwrap()))
     }
 
     #[tokio::test]
