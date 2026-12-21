@@ -2021,6 +2021,11 @@ pub(crate) fn main() -> io::Result<()> {
                     )?;
                 }
                 "textDocument/didOpen" => {
+                    // This fixture answers only pulls. A push for the open
+                    // document would let scoped inspect skip the request.
+                    if swift_index_fixture {
+                        continue;
+                    }
                     let uri = document_uri(&params);
                     let version = document_version(&params);
                     if held_close.as_ref() == Some(&uri) {
@@ -2306,6 +2311,9 @@ pub(crate) fn main() -> io::Result<()> {
                     }
                 }
                 "textDocument/didClose" => {
+                    if swift_index_fixture {
+                        continue;
+                    }
                     let uri = document_uri(&params);
                     if let Some(uri) = uri.as_str() {
                         open_documents.remove(uri);
