@@ -1794,4 +1794,83 @@ mod tests {
             .text
             .ends_with(&format!("{summary}\nerror: test run failed")));
     }
+
+    #[test]
+    fn failed_test_preview_keeps_an_oversized_closing_line_as_a_fragment() {
+        let summary = "     Summary [ 20.000s] 101 tests run: 1 passed, 100 failed, 0 skipped";
+        let wrapper = format!("wrapper verdict: {} failed", "🦀".repeat(800));
+        let failures = (0..100)
+            .map(|case| format!("        FAIL [   0.001s] fixture::tests case_{case}\n"))
+            .collect::<String>();
+        for input in [
+            format!("{failures}{summary}\nerror: test run failed\n{wrapper}\n"),
+            format!("{wrapper}\n{failures}{summary}\nerror: test run failed\n"),
+        ] {
+            let capped = cap_completion_output_preserving(
+                &input,
+                None,
+                false,
+                std::slice::from_ref(&wrapper),
+            );
+            assert!(capped.truncated);
+            assert!(capped.text.len() <= COMPLETION_FAILURE_PREVIEW_BYTES);
+            assert!(
+                capped.text.lines().any(|line| {
+                    line.starts_with("wrapper verdict: ")
+                        && line.contains("...<truncated ")
+                        && line.ends_with(" failed")
+                }),
+                "{}",
+                capped.text
+            );
+            for line in [
+                summary,
+                "error: test run failed",
+                "        FAIL [   0.001s] fixture::tests case_0",
+            ] {
+                assert!(
+                    capped.text.lines().any(|shown| shown == line),
+                    "{}",
+                    capped.text
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn successful_test_preview_keeps_both_closing_lines_before_aggregate_rows() {
+        let stdout = format!("stdout verdict: {} stdout-end", "🦀".repeat(800));
+        let stderr = format!("stderr verdict: {} stderr-end", "é".repeat(1600));
+        let summaries = (0..12)
+            .map(|count| {
+                format!("     Summary [   0.001s] {count} tests run: {count} passed, 0 skipped\n")
+            })
+            .collect::<String>();
+        let input = format!("{stdout}\n{summaries}{stderr}\n");
+        let capped = cap_completion_output_preserving(&input, None, true, &[stdout, stderr]);
+        assert!(capped.truncated);
+        assert!(capped.text.len() <= COMPLETION_SUCCESS_PREVIEW_BYTES);
+        for (start, end) in [
+            ("stdout verdict: ", " stdout-end"),
+            ("stderr verdict: ", " stderr-end"),
+        ] {
+            assert!(
+                capped.text.lines().any(|line| {
+                    line.starts_with(start)
+                        && line.contains("...<truncated ")
+                        && line.ends_with(end)
+                }),
+                "{}",
+                capped.text
+            );
+        }
+        assert!(
+            capped
+                .text
+                .lines()
+                .any(|line| line == summaries.lines().last().unwrap()),
+            "{}",
+            capped.text
+        );
+    }
 }
