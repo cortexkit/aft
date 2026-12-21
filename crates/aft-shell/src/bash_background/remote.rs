@@ -12,7 +12,10 @@ mod disclosures;
 mod output_progress;
 #[path = "remote/phase_timing.rs"]
 mod phase_timing;
-pub(crate) use phase_timing::{remote_phase_note, remote_reminder_timing};
+pub use phase_timing::RemotePhase;
+pub(crate) use phase_timing::{
+    admission_now_ms, remote_phase_note, remote_reminder_timing, RemoteAdmissionProgress,
+};
 #[cfg(unix)]
 #[path = "remote/reattach.rs"]
 mod reattach;
@@ -897,6 +900,9 @@ pub struct RemoteTask {
     /// Queue progress can precede Accepted, including on an attach after restart.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue_wait_ms: Option<u64>,
+    /// Local wall time of the same queue frame, retained for status after restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    queue_wait_received_at_ms: Option<u64>,
     /// Output proves execution started even when an older runner sends no
     /// `Started` record.
     #[serde(default)]
@@ -1006,70 +1012,6 @@ fn new_submission_key(task_id: &str) -> Result<String, String> {
 pub(crate) struct WorkspaceHolder {
     pub job_id: Uuid,
     pub task_id: String,
-}
-
-/// Where a remote job is, as far as its own stream has shown. Used to tell a
-/// caller whose blocking wait ended what the job is doing now.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RemotePhase {
-    /// Inputs are still being submitted; the runner has not accepted the job.
-    Submitting,
-    /// Submitted, but the runner has not supplied queue or execution evidence.
-    WaitingOnRunner,
-    /// Accepted at this queue position, and nothing has shown it started.
-    Queued { position: u32 },
-    /// The runner reported queue waiting without a queue position.
-    QueueWait { elapsed_ms: u64 },
-    /// The command has started on the runner.
-    Running,
-}
-
-impl RemotePhase {
-    /// The one place that decides a remote job's phase.
-    ///
-    /// New runners explicitly report `Started`; output remains evidence of
-    /// execution for older runners that do not send that record.
-    pub fn of(remote: &RemoteTask) -> Self {
-        if !remote.accepted && remote.terminal.is_some() {
-            Self::Submitting
-        } else if remote.started.is_some() || remote.output_received {
-            Self::Running
-        } else if let (Some(_), Some(position)) = (remote.job_id, remote.queue_position) {
-            Self::Queued { position }
-        } else if let Some(elapsed_ms) = remote.queue_wait_ms {
-            Self::QueueWait { elapsed_ms }
-        } else if !remote.accepted && remote.job_id.is_none() {
-            Self::Submitting
-        } else {
-            Self::WaitingOnRunner
-        }
-    }
-
-    /// A stable machine-readable name for replies.
-    pub fn tag(self) -> &'static str {
-        match self {
-            Self::Submitting => "submitting",
-            Self::WaitingOnRunner => "waiting_on_runner",
-            Self::Queued { .. } | Self::QueueWait { .. } => "queued",
-            Self::Running => "running",
-        }
-    }
-
-    /// The phase in words, naming the runner.
-    pub fn describe(self) -> String {
-        match self {
-            Self::Submitting => "submitting to ck-motor (capturing inputs; not accepted yet)".to_string(),
-            Self::WaitingOnRunner => {
-                "waiting on the runner (ck-motor has not reported a queue position or any output yet)"
-                    .to_string()
-            }
-            Self::Queued { .. } => "queued on ck-motor (no output yet)".to_string(),
-            Self::QueueWait { elapsed_ms } => {
-                format!("queued on the runner ({} s)", elapsed_ms / 1000)
-            }
-            Self::Running => "running on ck-motor (execution started)".to_string(),
-        }
-    }
 }
 
 /// A remote task's job ID, once the runner assigned one, and its phase.
@@ -1728,7 +1670,7 @@ impl OutputSink for TaskSink {
                 .publish_metadata(&state.metadata, self.task.hard_kill_renewable);
             return Err(error);
         }
-        state.remote_admission_note = None;
+        state.remote_admission_progress = None;
         self.output_progress = OutputProgress::of(state.metadata.remote.as_ref().unwrap());
         self.last_progress_persist = self.progress_now();
         self.task.publish_runon_launch_state(&state);
@@ -2501,6 +2443,7 @@ impl BgTaskRegistry {
             env_not_forwarded: None,
             queue_position: None,
             queue_wait_ms: None,
+            queue_wait_received_at_ms: None,
             output_received: false,
             retry: None,
             output_incomplete: None,

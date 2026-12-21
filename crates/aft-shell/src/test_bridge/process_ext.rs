@@ -663,16 +663,16 @@ impl PersistedTaskTestExt for PersistedTask {
 }
 
 pub trait BgTaskStateTestExt {
-    fn remote_admission_note(&self) -> &Option<String>;
-    fn remote_admission_note_mut(&mut self) -> &mut Option<String>;
+    fn has_remote_admission_progress(&self) -> bool;
+    fn clear_remote_admission_progress(&mut self);
 }
 
 impl BgTaskStateTestExt for super::BgTaskState {
-    fn remote_admission_note(&self) -> &Option<String> {
-        &self.remote_admission_note
+    fn has_remote_admission_progress(&self) -> bool {
+        self.remote_admission_progress.is_some()
     }
-    fn remote_admission_note_mut(&mut self) -> &mut Option<String> {
-        &mut self.remote_admission_note
+    fn clear_remote_admission_progress(&mut self) {
+        self.remote_admission_progress = None;
     }
 }
 

@@ -785,9 +785,13 @@ async fn assert_upload_cancel(delivery: UploadCancel) {
             let state = task.state.lock().unwrap();
             let remote = state.metadata.remote.as_ref()?;
             let uploading = state
-                .remote_admission_note
-                .as_deref()
-                .is_some_and(|note| note.starts_with("The remote job is uploading its files"));
+                .remote_admission_progress
+                .as_ref()
+                .is_some_and(|progress| {
+                    progress
+                        .render(admission_now_ms(Some(dir.path())))
+                        .starts_with("The remote job is uploading its files")
+                });
             (uploading && remote.job_id == Some(job_id) && !remote.accepted).then_some(())
         },
     )

@@ -1317,6 +1317,7 @@ pub(super) fn persist_accepted_with_snapshot_scope(
         env_not_forwarded: None,
         queue_position: None,
         queue_wait_ms: None,
+        queue_wait_received_at_ms: None,
         output_received: false,
         retry: None,
         output_incomplete: None,

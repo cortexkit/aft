@@ -6,10 +6,11 @@ const QUEUE_WAIT_WRITE_INTERVAL: Duration = Duration::from_secs(1);
 
 impl TaskSink {
     pub(super) fn update_admission_progress(&mut self, progress: &Progress) {
+        let received_at_ms = admission_now_ms(Some(&self.task.project_root));
         let queue_wait_ms = queue_wait_progress_ms(progress);
         let connecting = matches!(progress.phase(), ProgressPhase::Connect);
-        let note = admission_progress_line(progress);
-        if note.is_none() && progress.job_id().is_none() {
+        let admission = RemoteAdmissionProgress::from_frame(progress, received_at_ms);
+        if admission.is_none() && progress.job_id().is_none() {
             return;
         }
         let mut db = DeferredDbWrites::new(&self.registry, &self.task);
@@ -32,17 +33,19 @@ impl TaskSink {
             }
             if queue_wait_ms.is_some()
                 && remote.terminal.is_none()
-                && remote.queue_wait_ms != queue_wait_ms
+                && (remote.queue_wait_ms != queue_wait_ms
+                    || remote.queue_wait_received_at_ms != Some(received_at_ms))
             {
                 // Keep status current on every frame. Only the displayed
-                // elapsed time can lag on disk; transitions still save it
+                // timing sample can lag on disk; transitions still save it
                 // with the job's actual recovery state.
                 let now = self.progress_now();
-                save |= remote.queue_wait_ms.is_none()
+                save |= remote.queue_wait_received_at_ms.is_none()
                     || self.last_queue_wait_write.is_none_or(|last| {
                         now.saturating_duration_since(last) >= QUEUE_WAIT_WRITE_INTERVAL
                     });
                 remote.queue_wait_ms = queue_wait_ms;
+                remote.queue_wait_received_at_ms = Some(received_at_ms);
                 if save {
                     self.last_queue_wait_write = Some(now);
                 }
@@ -56,12 +59,12 @@ impl TaskSink {
                 log::warn!("could not persist remote admission progress: {error}");
             }
         }
-        if let Some(note) = note.filter(|_| {
+        if let Some(admission) = admission.filter(|_| {
             !state.metadata.is_terminal()
                 && state.metadata.remote.as_ref().is_some_and(|r| !r.accepted)
         }) {
-            // The latest pre-acceptance line is neither output nor execution evidence.
-            state.remote_admission_note = Some(note);
+            // Pre-acceptance progress is neither output nor execution evidence.
+            state.remote_admission_progress = Some(admission);
             self.task.publish_runon_launch_state(&state);
         }
     }
@@ -93,27 +96,9 @@ fn queue_wait_progress_ms(progress: &Progress) -> Option<u64> {
     matches!(progress.phase(), ProgressPhase::QueueWait).then(|| progress.phase_elapsed_ms())
 }
 
+#[cfg(test)]
 pub(super) fn admission_progress_line(progress: &Progress) -> Option<String> {
-    if let Some(elapsed_ms) = queue_wait_progress_ms(progress) {
-        return Some(RemotePhase::QueueWait { elapsed_ms }.describe());
-    }
-    let step = match progress.phase() {
-        ProgressPhase::Upload => "uploading its files".to_owned(),
-        ProgressPhase::PlacementWait => "waiting for a free build host".to_owned(),
-        ProgressPhase::Connect => "connecting to its build host".to_owned(),
-        _ => return None,
-    };
-    let elapsed =
-        crate::lsp::manager::format_retry_delay(Duration::from_millis(progress.phase_elapsed_ms()));
-    let detail = progress
-        .detail()
-        .map(admission_progress_detail)
-        .filter(|detail| !detail.is_empty())
-        .map(|detail| format!(": {detail}"))
-        .unwrap_or_default();
-    Some(format!(
-        "The remote job is {step} ({elapsed} so far){detail}."
-    ))
+    RemoteAdmissionProgress::from_frame(progress, 0).map(|admission| admission.render(0))
 }
 
 pub(super) const ADMISSION_EXPIRED_NOTE: &str =
@@ -257,11 +242,8 @@ mod tests {
     #[test]
     fn remote_admission_progress_placement_wait_ages_without_another_frame() {
         let dir = tempfile::tempdir().unwrap();
-        let (registry, task_id, _) = fixture::persist_accepted_with_snapshot(
-            dir.path(),
-            dir.path().join("unused"),
-            "true",
-        );
+        let (registry, task_id, _) =
+            fixture::persist_accepted_with_snapshot(dir.path(), dir.path().join("unused"), "true");
         let clock = fixture::PausedReattachClock::new(dir.path());
         let task = registry.task(&task_id).unwrap();
         {
@@ -305,8 +287,47 @@ mod tests {
     }
 
     #[test]
-    fn exec_remote_bash_queue_progress_writes_are_coalesced() {
+    fn remote_admission_progress_queue_wait_ages_after_registry_restart() {
         let dir = tempfile::tempdir().unwrap();
+        let (registry, task_id, paths) =
+            fixture::persist_accepted_with_snapshot(dir.path(), dir.path().join("unused"), "true");
+        let clock = fixture::PausedReattachClock::new(dir.path());
+        let task = registry.task(&task_id).unwrap();
+        {
+            let mut state = task.state.lock().unwrap();
+            let remote = state.metadata.remote.as_mut().unwrap();
+            remote.accepted = false;
+            remote.explicit_runon = true;
+        }
+        TaskSink::new(&registry, task)
+            .unwrap()
+            .admission_progress(&Progress::new(ProgressPhase::QueueWait, 9_000, None).unwrap());
+        let status_note = |registry: &BgTaskRegistry| {
+            registry
+                .status(&task_id, "session", Some(dir.path()), None, 0)
+                .unwrap()
+                .remote_phase_note
+                .unwrap()
+        };
+        assert_eq!(status_note(&registry), "queued on the runner (9 s)");
+        clock.advance(Duration::from_secs(60));
+        assert_eq!(status_note(&registry), "queued on the runner (69 s)");
+        drop(registry);
+
+        clock.advance(Duration::from_secs(39 * 60));
+        let restarted = fixture::registry();
+        let saved = read_task(&paths.json).unwrap();
+        assert_eq!(saved.remote.as_ref().unwrap().queue_wait_ms, Some(9_000));
+        restarted
+            .insert_rehydrated_task(saved, paths, false)
+            .unwrap();
+        assert_eq!(status_note(&restarted), "queued on the runner (2409 s)");
+    }
+
+    #[test]
+    fn remote_admission_progress_queue_writes_are_coalesced() {
+        let dir = tempfile::tempdir().unwrap();
+        let _clock = fixture::PausedReattachClock::new(dir.path());
         let (registry, task_id, paths) = fixture::persist_accepted_with_snapshot(
             dir.path(),
             dir.path().join("unused"),
@@ -349,7 +370,7 @@ mod tests {
         }
         let queue_writes = work_counts::get().renames;
         assert_eq!(
-            task.state.lock().unwrap().remote_admission_note.as_deref(),
+            task.snapshot(0).remote_phase_note.as_deref(),
             Some("queued on the runner (20 s)")
         );
 
