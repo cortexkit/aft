@@ -10,6 +10,7 @@ use serde_json::{Map, Value};
 use crate::alert_state::AcceptedDiagnosticSnapshot;
 use crate::config::Config;
 use crate::context::AppContext;
+use crate::inspect::cache::ResolverConfigObservation;
 use crate::inspect::diagnostics_category::{
     indexing_wait_reason, inspect_request_timeout, run_diagnostics_category, scope_walk_gap,
     scoped_coverage_candidates, start_inspect_rust_checks, InspectProducerWaitGap,
@@ -723,6 +724,7 @@ fn handle_inspect_payload(
         )
     });
     let mut outcomes = BTreeMap::new();
+    let resolver_configs = ResolverConfigObservation::new(snapshot.project_root.clone());
     let mut rust_checks = Some(rust_checks);
     let mut retained_diagnostics = retained_diagnostics;
     for category in InspectCategory::active().iter().copied() {
@@ -933,7 +935,12 @@ fn handle_inspect_payload(
             } else {
                 // A read-only daemon may serve a cached aggregate only when the
                 // stat-verification path proves that artifact is still current.
-                manager.tier2_read_cached_readonly(snapshot.clone(), *category, scope.clone())
+                manager.tier2_read_cached_readonly_with_resolver_configs(
+                    snapshot.clone(),
+                    *category,
+                    scope.clone(),
+                    &resolver_configs,
+                )
             }
         } else if let Some(deadline) = blocking_tier1_deadline {
             manager.submit_category_until(snapshot.clone(), *category, scope.clone(), deadline)
@@ -8085,6 +8092,74 @@ mod deferred_terminal_tests {
     }
 
     #[test]
+    fn scoped_inspect_observes_resolver_configs_once_per_request() {
+        use crate::inspect::cache::resolver_config_walk_count_for_test;
+
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        std::fs::write(root.join("index.ts"), "export const value = 1;\n").unwrap();
+        std::fs::write(root.join("tsconfig.json"), r#"{"extends":"./settings"}"#).unwrap();
+        // An extensionless config is not an inspect source. Editing it must
+        // invalidate the resolver fingerprint rather than source freshness.
+        let dependency = root.join("settings");
+        std::fs::write(&dependency, "{}").unwrap();
+        let ctx = deferred_test_context(root);
+        ctx.update_config(|config| config.indexes.callgraph = false);
+        let manager = ctx.inspect_manager();
+        manager.set_automatic_tier2_refresh_allowed(false);
+        let snapshot = build_snapshot(&ctx).unwrap();
+        let seeded = [InspectCategory::UnusedExports, InspectCategory::Cycles];
+        for category in seeded {
+            let outcome = manager.tier2_run_with_reuse_blocking_fresh(
+                snapshot.clone(),
+                category,
+                JobScope::for_project(snapshot.project_root.clone()),
+            );
+            assert!(matches!(outcome, JobOutcome::Fresh { .. }), "{outcome:?}");
+        }
+
+        let run = |id: &str| {
+            let mut req = inspect_request(id);
+            req.params =
+                serde_json::json!({"scope": "index.ts", "sections": ["unused_exports", "cycles"]});
+            let scope = parse_scope(&req, &ctx, &snapshot.project_root).unwrap();
+            let before = resolver_config_walk_count_for_test();
+            let response = run_blocking_inspect_body(
+                &req,
+                &ctx,
+                &snapshot,
+                &scope,
+                ApplicableServerSnapshot::default(),
+                false,
+                false,
+                InspectPhaseLog::for_request(id.to_owned()),
+                InspectRequestDeadline::new(Duration::from_secs(60), Duration::from_secs(1)),
+                None,
+            );
+            assert!(response.success, "{response:?}");
+            assert_eq!(resolver_config_walk_count_for_test() - before, 1, "{id}");
+            response.data
+        };
+
+        let first = run("inspect-before-resolver-edit");
+        for category in seeded {
+            assert!(
+                first["summary"][category.as_str()]["count"].is_u64(),
+                "{first:#}"
+            );
+        }
+        std::fs::write(&dependency, r#"{"compilerOptions":{"target":"ES2022"}}"#).unwrap();
+        let second = run("inspect-after-resolver-edit");
+        for category in seeded {
+            assert_eq!(
+                second["summary"][category.as_str()]["not_computed"],
+                true,
+                "{second:#}"
+            );
+        }
+    }
+
+    #[test]
     #[ignore = "real-checkout inspect walk and output measurement; requires AFT_INSPECT_WALK_PROFILE_ROOT"]
     fn inspect_checkout_walk_profile() {
         use crate::walk_profile;
@@ -8095,6 +8170,11 @@ mod deferred_terminal_tests {
             std::path::PathBuf::from(std::env::var_os("AFT_INSPECT_WALK_PROFILE_OUTPUT").unwrap());
         let requested_scope = std::env::var("AFT_INSPECT_WALK_PROFILE_SCOPE")
             .unwrap_or_else(|_| "crates/aft-engine/src/inspect".to_string());
+        let requested_sections: Value = std::env::var("AFT_INSPECT_WALK_PROFILE_SECTIONS")
+            .map(|sections| serde_json::from_str(&sections).unwrap())
+            .unwrap_or_else(|_| {
+                serde_json::json!(["dead_code", "unused_exports", "duplicates", "cycles"])
+            });
         let storage = tempfile::tempdir().unwrap();
         let mut config = crate::config::Config::default();
         config.project_root = Some(root.clone());
@@ -8119,6 +8199,15 @@ mod deferred_terminal_tests {
         };
         let configured = crate::commands::configure::handle_configure(&configure, &ctx);
         assert!(configured.success, "{}", configured.data);
+        let repeat_scoped = std::env::var_os("AFT_INSPECT_WALK_PROFILE_REPEAT_SCOPED").is_some();
+        if repeat_scoped {
+            crate::commands::configure::drain_deferred_configure_maintenance(&ctx);
+            crate::commands::configure::ensure_project_watcher(&ctx);
+            assert!(
+                ctx.watcher_runtime_active(),
+                "profile requires a live watcher"
+            );
+        }
         ctx.inspect_manager()
             .set_automatic_tier2_refresh_allowed(false);
         // Seed heavy analyzers outside the command's per-phase deadline, so a
@@ -8155,21 +8244,47 @@ mod deferred_terminal_tests {
             eprintln!("inspect profile seed completed: {category}");
         }
         let mut measurements = Vec::new();
-        for (name, scope) in [
-            ("unscoped", None),
-            ("scoped", Some(requested_scope.as_str())),
-        ] {
+        let cases = if repeat_scoped {
+            [
+                "scoped-first",
+                "scoped-repeat-1",
+                "scoped-repeat-2",
+                "scoped-repeat-3",
+            ]
+            .into_iter()
+            .map(|name| {
+                (
+                    name,
+                    (!requested_scope.is_empty()).then_some(requested_scope.as_str()),
+                )
+            })
+            .collect::<Vec<_>>()
+        } else {
+            vec![
+                ("unscoped", None),
+                ("scoped", Some(requested_scope.as_str())),
+            ]
+        };
+        let unix_micros = || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_micros() as u64
+        };
+        for (name, scope) in cases {
             walk_profile::take();
+            let mut params = serde_json::json!({"scope": scope, "top_k": 100});
+            if !requested_sections.is_null() {
+                params["sections"] = requested_sections.clone();
+            }
             let req = RawRequest {
                 id: name.to_string(),
                 command: "inspect".to_string(),
                 lsp_hints: None,
                 session_id: None,
-                params: serde_json::json!({
-                    "sections": ["dead_code", "unused_exports", "duplicates", "cycles"],
-                    "scope": scope, "top_k": 100,
-                }),
+                params,
             };
+            let started_unix_us = unix_micros();
             let started = Instant::now();
             let cpu = walk_profile::cpu_ms();
             let snapshot = build_snapshot(&ctx).unwrap();
@@ -8186,15 +8301,21 @@ mod deferred_terminal_tests {
                 InspectRequestDeadline::new(Duration::from_secs(900), Duration::from_secs(1)),
                 None,
             );
+            let finished_unix_us = unix_micros();
             let measurement = serde_json::json!({
                 "case": name, "ms": started.elapsed().as_secs_f64() * 1000.0,
                 "cpu_ms": walk_profile::cpu_ms() - cpu, "walks": walk_profile::take(),
+                "started_unix_us": started_unix_us, "finished_unix_us": finished_unix_us,
                 "response": response.data,
             });
             eprintln!("inspect checkout profile {}", serde_json::to_string(&serde_json::json!({
                 "case": name, "ms": measurement["ms"], "cpu_ms": measurement["cpu_ms"], "walks": measurement["walks"],
             })).unwrap());
             assert!(response.success, "{measurement:#}");
+            if repeat_scoped {
+                measurements.push(measurement);
+                continue;
+            }
             let snapshot = build_snapshot(&ctx).unwrap();
             let cache = ctx.inspect_manager().cache_for_snapshot(&snapshot).unwrap();
             let mut measurement = measurement;

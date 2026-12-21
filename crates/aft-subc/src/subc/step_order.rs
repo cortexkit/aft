@@ -1112,13 +1112,19 @@ impl StepOrder {
         }
     }
 
-    pub(super) fn shell_started(&self, route: RouteChannel, corr: u64, background: bool) {
+    pub(super) fn shell_started(
+        &self,
+        route: RouteChannel,
+        corr: u64,
+        background: bool,
+        task_id: &str,
+    ) {
         if !background && !cfg!(test) && !log::log_enabled!(log::Level::Info) {
             return;
         }
         let mut registry = self.registry.lock().unwrap();
         let request = (route, corr);
-        registry.shell_phase(request, BashPhase::Running);
+        registry.shell_phase(request, BashPhase::Running, Some(task_id));
         if background
             && registry
                 .calls
@@ -1134,7 +1140,7 @@ impl StepOrder {
         self.registry
             .lock()
             .unwrap()
-            .shell_phase((route, corr), phase);
+            .shell_phase((route, corr), phase, None);
     }
 
     pub(super) fn cancel(&self, route: RouteChannel, corr: u64) -> Option<RequestFrameMeta> {

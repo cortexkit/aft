@@ -441,6 +441,7 @@ jobs:
           # Install a native ARM64 toolchain, not just ARM64 target libraries.
           toolchain: stable-aarch64-pc-windows-msvc
           targets: aarch64-pc-windows-msvc
+          components: llvm-tools
 
       - name: Check CMake for wasm-grammars
         shell: bash
@@ -546,6 +547,11 @@ jobs:
           cargo fetch --locked --target aarch64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --release --locked --offline --target aarch64-pc-windows-msvc --target-dir target -p aft-mxc-launch
+
+      - name: Check shipped Windows binaries for Visual C++ Redistributable imports
+        shell: pwsh
+        run: python scripts/check-windows-crt.py target/aarch64-pc-windows-msvc/release/aft.exe target/aarch64-pc-windows-msvc/release/aft-mxc-launch.exe
+
       - uses: actions/upload-artifact@v4
         with:
           name: windows-arm64-pdb
@@ -606,6 +612,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
+          components: llvm-tools
 
       - name: Check CMake for wasm-grammars
         shell: bash
@@ -677,6 +684,10 @@ jobs:
           cargo fetch --locked --target x86_64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --release --locked --offline --target x86_64-pc-windows-msvc --target-dir target -p aft-mxc-launch
+
+      - name: Check shipped Windows binaries for Visual C++ Redistributable imports
+        shell: pwsh
+        run: python scripts/check-windows-crt.py target/x86_64-pc-windows-msvc/release/aft.exe target/x86_64-pc-windows-msvc/release/aft-mxc-launch.exe
 
       - name: Bundle shipped Windows binary
         id: bundle
