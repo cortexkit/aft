@@ -35,8 +35,10 @@ fn agent_history_resumes_every_migration_step_and_keeps_undo_order() {
         "committed",
     ] {
         let t = tempfile::tempdir().unwrap();
-        let root = t.path();
-        let path = root.join("edited.txt");
+        let storage = t.path().join("storage");
+        fs::create_dir(&storage).unwrap();
+        let root = storage.as_path();
+        let path = t.path().join("edited.txt");
         let first = Namespace::native(&Harness::Pi, "first");
         let second = Namespace::native(&Harness::Opencode, "second");
         let agent = Namespace::agent("agent-id");
@@ -58,6 +60,8 @@ fn agent_history_resumes_every_migration_step_and_keeps_undo_order() {
         assert!(
             matches!(result, Err(EnterError::Unavailable(message)) if message == format!("interrupted after {stop}"))
         );
+        assert!(undo::scoped_dir(root, &second).is_dir());
+        assert!(checkpoints::session_dir(root, &second).is_dir());
         drop(db);
 
         let db = database(root);
@@ -108,9 +112,11 @@ fn agent_history_resumes_every_migration_step_and_keeps_undo_order() {
 #[test]
 fn agent_history_switch_uses_bound_agent_not_the_native_session_id() {
     let t = tempfile::tempdir().unwrap();
-    let root = t.path();
+    let storage = t.path().join("storage");
+    fs::create_dir(&storage).unwrap();
+    let root = storage.as_path();
     let db = database(root);
-    let path = root.join("edited.txt");
+    let path = t.path().join("edited.txt");
     fs::write(&path, "before").unwrap();
     let old = HeadRoute {
         native: Namespace::native(&Harness::Pi, "old-native"),

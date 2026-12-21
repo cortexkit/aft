@@ -531,13 +531,6 @@ impl CheckpointStore {
         {
             return;
         }
-        if self.configured_harness.as_deref() != Some(UNBOUND_HARNESS_SEGMENT)
-            && self.storage_dir.as_ref() == Some(&dir)
-            && self.storage_harness.as_deref() == Some(UNBOUND_HARNESS_SEGMENT)
-            && harness != crate::backup::namespace::AGENT_SEGMENT
-        {
-            self.pending_unbound_migration = Some((dir.clone(), harness.clone()));
-        }
         self.storage_dir = Some(dir);
         self.storage_harness = Some(harness);
         self.checkpoints.clear();
@@ -564,6 +557,12 @@ impl CheckpointStore {
     }
 
     fn configure_namespace(&mut self, dir: PathBuf, harness: String) {
+        if self.storage_dir.as_ref() == Some(&dir)
+            && self.configured_harness.as_deref() == Some(UNBOUND_HARNESS_SEGMENT)
+            && harness != UNBOUND_HARNESS_SEGMENT
+        {
+            self.pending_unbound_migration = Some((dir.clone(), harness.clone()));
+        }
         self.configured_harness = Some(harness.clone());
         self.select_namespace(dir, harness);
     }

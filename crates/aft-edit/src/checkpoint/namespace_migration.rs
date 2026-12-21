@@ -64,7 +64,7 @@ pub(crate) fn stage(
                 }
             }
             (2..)
-                .map(|n| format!("{old}-{n}"))
+                .map(|n| suffixed(old, n))
                 .find(|name| !original_names.contains(name) && !staged.join(name).exists())
                 .ok_or("could not find an unused checkpoint name")?
         } else {
@@ -77,6 +77,12 @@ pub(crate) fn stage(
     }
     crate::durability::sync_dir(staged).map_err(|error| error.to_string())?;
     Ok(renamed)
+}
+
+fn suffixed(name: &str, number: u64) -> String {
+    let suffix = format!("-{number}");
+    let end = name.floor_char_boundary(255 - suffix.len());
+    format!("{}{suffix}", &name[..end])
 }
 
 fn checkpoints(dir: &Path, session: &str) -> Result<BTreeMap<String, DiskCheckpointMeta>, String> {

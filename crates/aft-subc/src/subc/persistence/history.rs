@@ -105,6 +105,68 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn agent_history_refuses_stale_writes_and_undo_but_admits_reads() {
+        let project = tempfile::tempdir().unwrap();
+        let root = ProjectRootId::from_path(project.path()).unwrap();
+        let storage = project.path().join("storage");
+        std::fs::create_dir(&storage).unwrap();
+        let ctx = crate::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            crate::config::Config {
+                storage_dir: Some(storage.clone()),
+                project_root: Some(project.path().to_owned()),
+                ..Default::default()
+            },
+        );
+        ctx.set_db(Arc::new(crate::db::DbMutex::new(
+            crate::db::open(&storage.join("aft.db")).unwrap(),
+        )));
+        let route = |harness, native, epoch| {
+            let mut identity =
+                route_identity_with_harness(&root, native, BindTrust::FirstParty, harness);
+            Arc::get_mut(&mut identity.0).unwrap().scope = Some(
+                serde_json::from_value(json!({
+                    "owner":{"kind":"reserved", "module_id":"prefrontal"}, "ref":"scope",
+                    "scope_epoch":epoch, "kind":"head", "owner_authorized":true,
+                    "attributes":{"agent_id":"agent"}
+                }))
+                .unwrap(),
+            );
+            identity
+        };
+        let old = route("pi", "old", 1u64);
+        let new = route("opencode", "new", 2u64);
+        bind(&old, &ctx);
+        observe_bind(&new, &ctx);
+        let invoke = |command| {
+            let request =
+                serde_json::from_value(json!({"id":"call","command":command,"session_id":"old"}))
+                    .unwrap();
+            run(
+                &old,
+                &ctx,
+                request,
+                |request| Response::success(request.id, json!({})),
+                |refusal| refusal,
+            )
+        };
+        for command in [
+            "write",
+            "undo",
+            "checkpoint",
+            "restore_checkpoint",
+            "safety_purge",
+        ] {
+            let refusal = invoke(command);
+            assert!(!refusal.success);
+            assert_eq!(refusal.data["code"], "undo_session_moved");
+        }
+        for command in ["edit_history", "list_checkpoints"] {
+            assert!(invoke(command).success);
+        }
+    }
+
+    #[test]
     fn agent_history_selects_only_daemon_stamped_head_routes() {
         let project = tempfile::tempdir().unwrap();
         let root = ProjectRootId::from_path(project.path()).unwrap();
