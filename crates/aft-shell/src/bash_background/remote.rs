@@ -180,22 +180,11 @@ const REMOTE_REATTACH_GRACE: Duration = Duration::from_secs(5 * 60);
 
 /// ck-motor's queue wait for jobs eligible for Boat (at most eight vCPUs,
 /// without outbound networking). Hosted-only jobs may wait longer. Without an
-/// explicit caller timeout, AFT leaves `queue_wait_limit_s` unset so the runner
-/// chooses its capacity-aware default.
+/// explicit caller timeout, AFT generally leaves `queue_wait_limit_s` unset so
+/// the runner chooses its capacity-aware default.
 /// This baseline also caps retries after a proven terminal refusal.
 #[cfg(unix)]
 const RUNNER_QUEUE_WAIT_LIMIT: Duration = Duration::from_secs(300);
-
-/// Bound queue time without duplicating ck-motor's routing decisions. Its
-/// default admission policy allows 300 seconds for Boat-eligible jobs, or
-/// min(1800 seconds, the run timeout) for hosted-only jobs. The larger of 300
-/// seconds and the run timeout therefore covers either queue before execution
-/// consumes its separate runtime budget. Both re-attach and submission-key
-/// recovery must allow that time before declaring a job's outcome unknown.
-#[cfg(unix)]
-fn recovery_queue_wait_allowance(run_timeout: Duration) -> Duration {
-    RUNNER_QUEUE_WAIT_LIMIT.max(run_timeout)
-}
 
 /// The first pause before re-attaching after a lost stream; each failed attempt
 /// without progress doubles it, up to [`REATTACH_BACKOFF_MAX`].
@@ -510,7 +499,7 @@ struct ReattachBudget {
 impl ReattachBudget {
     fn new(_root: &Path, metadata: &PersistedTask) -> Self {
         let (until_job_end, recorded_timeout, run_timeout) = Self::until_job_end(metadata);
-        let queue_wait = recovery_queue_wait_allowance(run_timeout);
+        let queue_wait = admission::task_recovery_queue_wait_allowance(metadata, run_timeout);
         let grace = REMOTE_REATTACH_GRACE;
         // A shortened test budget stands for the whole allowance: the job's
         // limits are treated as already passed.
@@ -580,7 +569,10 @@ impl ReattachBudget {
             .and_then(|retry| retry.resubmitted_at_ms)
             .unwrap_or(metadata.started_at);
         let job_end_ms = submitted_at
-            .saturating_add(duration_ms(recovery_queue_wait_allowance(run_timeout)))
+            .saturating_add(duration_ms(admission::task_recovery_queue_wait_allowance(
+                metadata,
+                run_timeout,
+            )))
             .saturating_add(duration_ms(run_timeout));
         (job_end_ms, recorded_timeout, run_timeout)
     }
@@ -980,7 +972,10 @@ impl KeyedSubmission {
         // Admission can wait before execution starts; that wait does not
         // consume the runner's execution timeout.
         let job_end_ms = submitted_at
-            .saturating_add(duration_ms(recovery_queue_wait_allowance(run_timeout)))
+            .saturating_add(duration_ms(admission::task_recovery_queue_wait_allowance(
+                metadata,
+                run_timeout,
+            )))
             .saturating_add(duration_ms(run_timeout));
         retention_end.min(job_end_ms)
     }
@@ -2579,12 +2574,15 @@ impl BgTaskRegistry {
                 environment,
                 timeout_seconds,
                 &exec::PresetParams {
-                    platform: launch.requested_platform,
+                    platform: launch.requested_platform.clone(),
                     siblings: launch.params.siblings,
                     weight_hint: requested_vcpus,
                     memory_mib: launch.requested_memory_mib,
-                    queue_wait_limit_s: matches!(hard_kill, super::super::HardKill::After(_))
-                        .then_some(admission::queue_wait_limit_s(timeout_seconds)),
+                    queue_wait_limit_s: admission::request_queue_wait_limit_s(
+                        hard_kill,
+                        launch.requested_platform,
+                        timeout_seconds,
+                    ),
                     network: launch.requested_network.then_some(Network::Outbound),
                     return_paths: launch.return_paths,
                     ..Default::default()
