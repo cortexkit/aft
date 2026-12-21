@@ -600,7 +600,21 @@ fn windows_mxc_escape_runs_the_approved_command_outside_once() {
     std::fs::write(fixture.project.join("blocked.txt"), "blocked-content").unwrap();
     expect(&mut aft, r".\guest.exe read blocked.txt", "READ_DENIED", 31);
     let marker = fixture.project.join("escape-count.txt");
-    let command = r".\guest.exe escape-read blocked.txt escape-count.txt";
+    // A protected file named in the command is refused before the card and
+    // runs nothing.
+    for literal in [
+        r".\guest.exe escape-read blocked.txt escape-count.txt",
+        "Get-Content blocked.txt",
+    ] {
+        let refused = escape(&mut aft, literal, None);
+        assert_eq!(refused["code"], "path_access_denied", "{refused}");
+        assert!(refused.get("sandbox_escape").is_none(), "{refused}");
+        assert!(!marker.exists(), "refused command ran: {literal}");
+    }
+    // A name the command computes cannot be read before it runs, so the
+    // request goes to the card, and the approved run reads the blocked file
+    // outside the sandbox.
+    let command = r"$n = 'blocked' + '.txt'; .\guest.exe escape-read $n escape-count.txt";
     let first = escape(&mut aft, command, None);
     let grant = waiting_escape(&first);
     assert!(!marker.exists(), "unapproved command ran");

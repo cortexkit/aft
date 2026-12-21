@@ -10,7 +10,6 @@ pub(super) struct Word {
 }
 
 impl Word {
-    #[cfg(any(windows, test, feature = "test-support"))]
     pub fn from_literal(value: &str) -> Self {
         Self {
             raw: value.to_owned(),
