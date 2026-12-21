@@ -870,13 +870,33 @@ fn failure_list_headers(lines: &[&str]) -> Vec<bool> {
 // headings. Neither is part of the subsequent failure report or verdict.
 fn success_output_mask(lines: &[&str], failure_headers: &[bool]) -> Vec<bool> {
     let mut in_successes = false;
+    // Captured output can hold a child's own libtest run. Its result closes
+    // the child's `running` line, not this section. Pair them by count, so a
+    // child that died before its result cannot hide the real one.
+    let mut child_starts = Vec::new();
     lines
         .iter()
         .enumerate()
         .map(|(index, line)| {
             let trimmed = line.trim();
+            if in_successes {
+                match LibtestEvent::parse(line) {
+                    Some(LibtestEvent::Start(count)) => child_starts.push(count),
+                    Some(LibtestEvent::Result(counts)) => {
+                        let child = libtest_result_count(&counts).and_then(|reported| {
+                            child_starts.iter().rposition(|&count| count == reported)
+                        });
+                        if let Some(at) = child {
+                            child_starts.truncate(at);
+                            return true;
+                        }
+                    }
+                    None => {}
+                }
+            }
             if failure_headers[index] || trimmed.starts_with("test result:") {
                 in_successes = false;
+                child_starts.clear();
             } else if *line == "successes:" && !in_successes {
                 in_successes = lines[index + 1..]
                     .iter()

@@ -207,6 +207,29 @@ test result: ok. 0 passed; 0 failed; unknown ignored; 0 measured; 2 filtered out
     }
 
     #[test]
+    fn cargo_test_fold_keeps_a_captured_child_run_in_successful_output() {
+        let empty = "running 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s";
+        let shown = |child: &str| {
+            format!(
+                "running 1 test\ntest parent ... ok\n\nsuccesses:\n\n---- parent stdout ----\n{child}\nafter the child\n\n\nsuccesses:\n    parent\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s\n"
+            )
+        };
+        let folded = "test result: ok. 0 passed; 0 failed (1 test targets ran no tests)";
+        let parent = shown(empty);
+        assert_eq!(super::fold(&parent), parent);
+        assert_eq!(
+            super::fold(&format!("{parent}\n{empty}")),
+            format!("{parent}\n\n{folded}")
+        );
+        // A child that died before its result must not hide the parent's.
+        let parent = shown("running 7 tests");
+        assert_eq!(
+            super::fold(&format!("{parent}\n{empty}")),
+            format!("{parent}\n\n{folded}")
+        );
+    }
+
+    #[test]
     fn cargo_test_fold_keeps_targets_with_ignored_or_measured_results() {
         let ignored = "running 2 tests\ntest result: ok. 0 passed; 0 failed; 2 ignored; 0 measured; 3 filtered out; finished in 0.00s";
         let measured = "running 1 test\ntest result: ok. 0 passed; 0 failed; 0 ignored; 1 measured; 3 filtered out; finished in 0.00s";
