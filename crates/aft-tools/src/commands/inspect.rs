@@ -8119,6 +8119,15 @@ mod deferred_terminal_tests {
         };
         let configured = crate::commands::configure::handle_configure(&configure, &ctx);
         assert!(configured.success, "{}", configured.data);
+        let repeat_scoped = std::env::var_os("AFT_INSPECT_WALK_PROFILE_REPEAT_SCOPED").is_some();
+        if repeat_scoped {
+            crate::commands::configure::drain_deferred_configure_maintenance(&ctx);
+            crate::commands::configure::ensure_project_watcher(&ctx);
+            assert!(
+                ctx.watcher_runtime_active(),
+                "profile requires a live watcher"
+            );
+        }
         ctx.inspect_manager()
             .set_automatic_tier2_refresh_allowed(false);
         // Seed heavy analyzers outside the command's per-phase deadline, so a
@@ -8155,7 +8164,7 @@ mod deferred_terminal_tests {
             eprintln!("inspect profile seed completed: {category}");
         }
         let mut measurements = Vec::new();
-        let cases = if std::env::var_os("AFT_INSPECT_WALK_PROFILE_REPEAT_SCOPED").is_some() {
+        let cases = if repeat_scoped {
             [
                 "scoped-first",
                 "scoped-repeat-1",
@@ -8217,6 +8226,10 @@ mod deferred_terminal_tests {
                 "case": name, "ms": measurement["ms"], "cpu_ms": measurement["cpu_ms"], "walks": measurement["walks"],
             })).unwrap());
             assert!(response.success, "{measurement:#}");
+            if repeat_scoped {
+                measurements.push(measurement);
+                continue;
+            }
             let snapshot = build_snapshot(&ctx).unwrap();
             let cache = ctx.inspect_manager().cache_for_snapshot(&snapshot).unwrap();
             let mut measurement = measurement;

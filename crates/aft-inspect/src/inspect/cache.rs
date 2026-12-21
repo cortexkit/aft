@@ -2606,6 +2606,8 @@ fn collect_resolver_config_dependency_files(project_root: &Path) -> BTreeSet<Pat
 }
 
 fn walk_resolver_config_files(project_root: &Path) -> BTreeSet<PathBuf> {
+    #[cfg(any(test, feature = "test-support"))]
+    let _profile = super::walk_profile::Walk::start("resolver_config_walk");
     // Prevent a disappearing child mount from making ReadDir::drop abort on ENXIO.
     let mut builder = ignore::WalkBuilder::new(project_root);
     builder.same_file_system(true).hidden(true);
@@ -2622,6 +2624,8 @@ fn walk_resolver_config_files(project_root: &Path) -> BTreeSet<PathBuf> {
         },
     )
     .filter_entry(move |entry| {
+        #[cfg(any(test, feature = "test-support"))]
+        super::walk_profile::entry();
         if crate::search_index::is_nested_worktree_entry(entry, &worktrees) {
             return false;
         }
