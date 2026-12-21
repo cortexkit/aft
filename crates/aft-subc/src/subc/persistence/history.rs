@@ -262,8 +262,9 @@ mod tests {
         assert!(invoke_route(&new, "write").success);
         let file = project.path().join("edit.txt");
         std::fs::write(&file, "content").unwrap();
-        let mut checkpoints = crate::checkpoint::CheckpointStore::new();
-        checkpoints.set_storage_dir_for_harness(storage, Harness::Pi);
+        ctx.checkpoint()
+            .lock()
+            .set_storage_dir_for_harness(storage, Harness::Pi);
         let create = serde_json::from_value(json!({
             "id":"checkpoint", "command":"checkpoint", "session_id":"new",
         }))
@@ -274,7 +275,8 @@ mod tests {
                 &ctx,
                 create,
                 |request| {
-                    checkpoints
+                    ctx.checkpoint()
+                        .lock()
                         .create_for_files(request.session(), "saved", vec![file])
                         .unwrap();
                     Response::success(request.id, json!({}))
@@ -283,7 +285,7 @@ mod tests {
             )
             .success
         );
-        let mut invoke = |command| {
+        let invoke = |command| {
             let request =
                 serde_json::from_value(json!({"id":"call","command":command,"session_id":"old"}))
                     .unwrap();
@@ -293,7 +295,8 @@ mod tests {
                 request,
                 |request| {
                     if command == "status" {
-                        assert_eq!(checkpoints.list(request.session()).unwrap().len(), 1);
+                        let status = ctx.build_status_snapshot_for_session(request.session());
+                        assert_eq!(status["session"]["checkpoints"], 1);
                     }
                     Response::success(request.id, json!({}))
                 },
