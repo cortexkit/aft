@@ -126,6 +126,26 @@ fn ietf_url_heading_outline_displays_visible_numbered_headings() {
 }
 
 #[test]
+fn outline_local_markdown_heading_keeps_source_markup() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sections.md");
+    std::fs::write(&path, "## 3\\. [Client Identifier](#client-id)\n\nBody.").unwrap();
+    let ctx = crate::test_context(
+        Box::new(crate::parser::TreeSitterProvider::new()),
+        crate::config::Config::default(),
+    );
+    let req = serde_json::from_value(json!({
+        "id": "outline", "command": "outline", "file": path,
+    }))
+    .unwrap();
+    let response = crate::commands::outline::handle_outline(&req, &ctx);
+    assert_eq!(
+        response.data["text"],
+        "sections.md\n  ## 3\\. [Client Identifier](#client-id) 1:3\n"
+    );
+}
+
+#[test]
 fn url_heading_lookup_keeps_case_sensitive_priority_and_ambiguity() {
     let url = "https://example.test/numbered.html";
     let (_storage, ctx) = cached_html(

@@ -2383,7 +2383,7 @@ fn resolve_zoom_symbol(
 ) -> Result<Vec<SymbolMatch>, crate::error::AftError> {
     let (name, anchor_line) = split_zoom_line_anchor(query);
     if is_heading_zoom_language(lang) {
-        let mut matches = resolve_heading_symbols(provider, path, name, is_http_url(file))?;
+        let mut matches = resolve_heading_symbols(provider, path, name)?;
         retain_zoom_line(&mut matches, anchor_line);
         return Ok(matches);
     }
@@ -3200,7 +3200,6 @@ fn resolve_heading_symbols(
     provider: &dyn LanguageProvider,
     path: &Path,
     query: &str,
-    visible_labels: bool,
 ) -> Result<Vec<SymbolMatch>, crate::error::AftError> {
     let headings: Vec<SymbolMatch> =
         crate::parser::list_symbols_shared(provider, path, cfg!(feature = "wasm-grammars"))?
@@ -3219,37 +3218,19 @@ fn resolve_heading_symbols(
         Vec::new()
     };
 
-    Ok(match_heading_identity(
-        &headings,
-        query,
-        &anchors,
-        visible_labels,
-    ))
+    Ok(match_heading_identity(&headings, query, &anchors))
 }
 
 fn match_heading_identity(
     headings: &[SymbolMatch],
     query: &str,
     anchors: &[HeadingAnchor],
-    visible_labels: bool,
 ) -> Vec<SymbolMatch> {
-    let normalize: fn(&str) -> String = if visible_labels {
-        normalize_visible_heading_label
-    } else {
-        normalize_heading_label
-    };
     // Keep explicit ids and section numbers for exact matches. A full label
     // such as `FAQ [#first]` or `3. FAQ` can distinguish otherwise equal titles.
     let full: Vec<_> = headings
         .iter()
-        .filter(|candidate| {
-            let symbol = &candidate.symbol;
-            heading_identity_is_full_name(symbol, query)
-                || (visible_labels
-                    && (visible_heading_label(&symbol.name) == query
-                        || (!symbol.scope_chain.is_empty()
-                            && visible_heading_label(&qualified_heading_name(symbol)) == query)))
-        })
+        .filter(|candidate| heading_identity_is_full_name(&candidate.symbol, query))
         .cloned()
         .collect();
     if !full.is_empty() {
@@ -3286,15 +3267,16 @@ fn match_heading_identity(
             }
         }
 
-        let normalized_query = normalize(query);
+        let normalized_query = normalize_heading_label(query);
         let query_slug = slugify_heading_label(&normalized_query);
         if query_slug.is_empty() {
             return matches;
         }
         let explicit_present = !matches.is_empty();
-        for candidate in headings.iter().filter(|candidate| {
-            heading_identity_has_slug(&candidate.symbol, &query_slug, normalize)
-        }) {
+        for candidate in headings
+            .iter()
+            .filter(|candidate| heading_identity_has_slug(&candidate.symbol, &query_slug))
+        {
             if matches.iter().any(|existing| {
                 existing.file == candidate.file && existing.symbol == candidate.symbol
             }) {
@@ -3316,12 +3298,12 @@ fn match_heading_identity(
     // fallback that would otherwise select every heading sharing the id as
     // ambiguous.
     if let Some((_, query_id)) = split_trailing_explicit_anchor(query) {
-        let normalized_full_query = normalize(query);
+        let normalized_full_query = normalize_heading_label(query);
         let normalized_full: Vec<_> = headings
             .iter()
             .filter(|candidate| {
-                normalize(&candidate.symbol.name) == normalized_full_query
-                    || normalize(&qualified_heading_name(&candidate.symbol))
+                normalize_heading_label(&candidate.symbol.name) == normalized_full_query
+                    || normalize_heading_label(&qualified_heading_name(&candidate.symbol))
                         == normalized_full_query
             })
             .cloned()
@@ -3350,16 +3332,14 @@ fn match_heading_identity(
         return exact;
     }
 
-    let normalized_query = normalize(query);
+    let normalized_query = normalize_heading_label(query);
     if normalized_query.is_empty() {
         return Vec::new();
     }
 
     let normalized: Vec<_> = headings
         .iter()
-        .filter(|candidate| {
-            heading_identity_is_normalized(&candidate.symbol, &normalized_query, normalize)
-        })
+        .filter(|candidate| heading_identity_is_normalized(&candidate.symbol, &normalized_query))
         .cloned()
         .collect();
     if !normalized.is_empty() {
@@ -3369,9 +3349,7 @@ fn match_heading_identity(
     let folded_query = normalized_query.to_lowercase();
     let case_insensitive: Vec<_> = headings
         .iter()
-        .filter(|candidate| {
-            heading_identity_is_case_insensitive(&candidate.symbol, &folded_query, normalize)
-        })
+        .filter(|candidate| heading_identity_is_case_insensitive(&candidate.symbol, &folded_query))
         .cloned()
         .collect();
     if !case_insensitive.is_empty() {
@@ -3385,7 +3363,7 @@ fn match_heading_identity(
 
     headings
         .iter()
-        .filter(|candidate| heading_identity_has_slug(&candidate.symbol, &query_slug, normalize))
+        .filter(|candidate| heading_identity_has_slug(&candidate.symbol, &query_slug))
         .cloned()
         .collect()
 }
@@ -3475,18 +3453,20 @@ fn qualified_heading_base_name(symbol: &Symbol) -> String {
     parts.join(".")
 }
 
-fn normalize_heading_base_label(input: &str, normalize: fn(&str) -> String) -> String {
-    normalize(strip_trailing_heading_anchor_suffix(input))
+fn normalize_heading_base_label(input: &str) -> String {
+    normalize_heading_label(strip_trailing_heading_anchor_suffix(input))
 }
 
-fn normalize_qualified_heading_base(symbol: &Symbol, normalize: fn(&str) -> String) -> String {
-    normalize(&qualified_heading_base_name(symbol))
+fn normalize_qualified_heading_base(symbol: &Symbol) -> String {
+    normalize_heading_label(&qualified_heading_base_name(symbol))
 }
 
-/// Raw full-name equality with the explicit id included. This is the first
-/// match tier: it selects one heading even when several share a stripped title.
+/// Compare full labels before dropping section numbers or explicit ids, which
+/// can distinguish headings with the same title.
 fn heading_identity_is_full_name(symbol: &Symbol, query: &str) -> bool {
-    symbol.name == query || qualified_heading_name(symbol) == query
+    let matches = |label: &str| label == query || heading_label_text(label) == query;
+    matches(&symbol.name)
+        || (!symbol.scope_chain.is_empty() && matches(&qualified_heading_name(symbol)))
 }
 
 fn heading_identity_is_exact(symbol: &Symbol, query: &str) -> bool {
@@ -3502,66 +3482,53 @@ fn heading_identity_is_exact(symbol: &Symbol, query: &str) -> bool {
     !qualified_base.is_empty() && (qualified_base == query || qualified_base == query_base)
 }
 
-fn heading_identity_is_normalized(
-    symbol: &Symbol,
-    query: &str,
-    normalize: fn(&str) -> String,
-) -> bool {
-    if normalize(&symbol.name) == query || normalize(&qualified_heading_name(symbol)) == query {
+fn heading_identity_is_normalized(symbol: &Symbol, query: &str) -> bool {
+    if normalize_heading_label(&symbol.name) == query
+        || normalize_heading_label(&qualified_heading_name(symbol)) == query
+    {
         return true;
     }
-    let query_base = normalize(strip_trailing_heading_anchor_suffix(query));
-    let label_base = normalize_heading_base_label(&symbol.name, normalize);
-    let qualified_base = normalize_qualified_heading_base(symbol, normalize);
+    let query_base = normalize_heading_base_label(query);
+    let label_base = normalize_heading_base_label(&symbol.name);
+    let qualified_base = normalize_qualified_heading_base(symbol);
     label_base == query
         || label_base == query_base
         || qualified_base == query
         || qualified_base == query_base
 }
 
-fn heading_identity_is_case_insensitive(
-    symbol: &Symbol,
-    query: &str,
-    normalize: fn(&str) -> String,
-) -> bool {
-    if normalize(&symbol.name).to_lowercase() == query
-        || normalize(&qualified_heading_name(symbol)).to_lowercase() == query
+fn heading_identity_is_case_insensitive(symbol: &Symbol, query: &str) -> bool {
+    if normalize_heading_label(&symbol.name).to_lowercase() == query
+        || normalize_heading_label(&qualified_heading_name(symbol)).to_lowercase() == query
     {
         return true;
     }
-    let query_base = normalize(strip_trailing_heading_anchor_suffix(query)).to_lowercase();
-    let label_base = normalize_heading_base_label(&symbol.name, normalize).to_lowercase();
-    let qualified_base = normalize_qualified_heading_base(symbol, normalize).to_lowercase();
+    let query_base = normalize_heading_base_label(query).to_lowercase();
+    let label_base = normalize_heading_base_label(&symbol.name).to_lowercase();
+    let qualified_base = normalize_qualified_heading_base(symbol).to_lowercase();
     label_base == query
         || label_base == query_base
         || qualified_base == query
         || qualified_base == query_base
 }
 
-fn heading_identity_has_slug(
-    symbol: &Symbol,
-    query_slug: &str,
-    normalize: fn(&str) -> String,
-) -> bool {
-    if slugify_heading_label(&normalize(&symbol.name)) == query_slug
-        || slugify_heading_label(&normalize(&qualified_heading_name(symbol))) == query_slug
+fn heading_identity_has_slug(symbol: &Symbol, query_slug: &str) -> bool {
+    if slugify_heading_label(&normalize_heading_label(&symbol.name)) == query_slug
+        || slugify_heading_label(&normalize_heading_label(&qualified_heading_name(symbol)))
+            == query_slug
     {
         return true;
     }
-    slugify_heading_label(&normalize_heading_base_label(&symbol.name, normalize)) == query_slug
-        || slugify_heading_label(&normalize_qualified_heading_base(symbol, normalize)) == query_slug
-}
-
-fn normalize_heading_label(input: &str) -> String {
-    normalize_heading_text(&strip_markdown_links(input))
-}
-
-fn normalize_visible_heading_label(input: &str) -> String {
-    normalize_heading_text(&visible_heading_label(input))
+    slugify_heading_label(&normalize_heading_base_label(&symbol.name)) == query_slug
+        || slugify_heading_label(&normalize_qualified_heading_base(symbol)) == query_slug
 }
 
 /// URL outlines and retry selectors keep the section number as displayed.
 pub(super) fn visible_heading_label(input: &str) -> String {
+    heading_label_text(input)
+}
+
+fn heading_label_text(input: &str) -> String {
     let delinked = strip_markdown_links(input);
     let mut chars = delinked.chars().peekable();
     let mut visible = String::with_capacity(delinked.len());
@@ -3575,8 +3542,8 @@ pub(super) fn visible_heading_label(input: &str) -> String {
     visible
 }
 
-fn normalize_heading_text(input: &str) -> String {
-    let mut value = collapse_heading_whitespace(input);
+fn normalize_heading_label(input: &str) -> String {
+    let mut value = collapse_heading_whitespace(&heading_label_text(input));
 
     // A label can contain both a document prefix and a decorative symbol cluster.
     // Repeat the small cleanup sequence so either order is handled consistently.
@@ -5779,6 +5746,7 @@ def local():
         let response = ask("Repeated");
         assert_eq!(response.data["kind"], "ambiguous_symbol", "{response:?}");
         assert_eq!(response.data["candidates"].as_array().unwrap().len(), 2);
+        assert_eq!(ask("Pathname").data["code"], "symbol_not_found");
     }
 
     #[test]
@@ -5955,7 +5923,7 @@ def local():
             heading("First  topic [#shared]", 1),
             heading("Second topic [#shared]", 3),
         ];
-        let matched = match_heading_identity(&headings, "First topic [#shared]", &[], false);
+        let matched = match_heading_identity(&headings, "First topic [#shared]", &[]);
         assert_eq!(
             matched.len(),
             1,
@@ -6174,13 +6142,13 @@ def local():
             },
         ];
 
-        let duplicates = match_heading_identity(&headings, "#duplicate", &anchors, false);
+        let duplicates = match_heading_identity(&headings, "#duplicate", &anchors);
         assert_eq!(
             duplicates.len(),
             2,
             "duplicated explicit id must stay ambiguous: {duplicates:?}"
         );
-        let collisions = match_heading_identity(&headings, "#collision", &anchors, false);
+        let collisions = match_heading_identity(&headings, "#collision", &anchors);
         assert_eq!(
             collisions.len(),
             2,
