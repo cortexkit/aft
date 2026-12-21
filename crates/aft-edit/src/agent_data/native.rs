@@ -9,6 +9,7 @@ use super::copy_session::paths::{CopyPath, CopyPaths};
 use super::copy_session::plan::{Plan, Projection};
 use super::participant::{ResolvedSession, SessionStores};
 use super::{DropCounts, ExpectedState, GroupKey, ProjectRegistry, SessionSnapshot, SnapshotGroup};
+use crate::backup::namespace::{self, AgentHistory, Namespace, AGENT_SEGMENT};
 use crate::backup::portable::CopyBackupFence;
 use crate::backup::BackupStore;
 use crate::checkpoint::CheckpointStore;
@@ -21,26 +22,52 @@ pub struct NativeStores {
 }
 
 impl NativeStores {
-    fn stores(&self, session: &ResolvedSession, copy: bool) -> (BackupStore, CheckpointStore) {
-        let mut backups = BackupStore::new();
-        backups.set_storage_dir_for_harness(
-            self.storage_root.clone(),
-            session.storage_harness.clone(),
-            0,
-        );
+    pub(super) fn resolve(&self, session: &ResolvedSession) -> Result<Namespace, String> {
+        let native = Namespace::native(&session.storage_harness, &session.session);
+        let Some(db) = &self.database else {
+            return Ok(native);
+        };
+        let conn = db.lock().map_err(|error| error.to_string())?;
+        Ok(
+            namespace::bound_agent(&conn, &native)?
+                .map_or(native, |agent| Namespace::agent(&agent)),
+        )
+    }
+
+    pub(super) fn lock_aliases(
+        &self,
+        namespaces: &[&Namespace],
+    ) -> Result<Vec<AgentHistory>, String> {
+        let Some(db) = &self.database else {
+            return Ok(Vec::new());
+        };
+        let agents: BTreeSet<_> = namespaces
+            .iter()
+            .filter(|ns| ns.segment == AGENT_SEGMENT)
+            .map(|ns| ns.session.as_str())
+            .collect();
+        agents
+            .into_iter()
+            .map(|agent| AgentHistory::for_alias(&self.storage_root, db, agent))
+            .collect()
+    }
+
+    fn stores(
+        &self,
+        session: &ResolvedSession,
+        ns: &Namespace,
+        copy: bool,
+    ) -> (BackupStore, CheckpointStore) {
+        let mut backups = namespace::storage_for_namespace(&self.storage_root, ns);
         backups.set_portable_registry(self.registry.clone());
         if let Some(database) = &self.database {
             backups.set_db_pool(database.clone());
-            backups.set_db_harness(session.storage_harness.clone());
             backups.set_db_project_key(crate::path_identity::project_scope_key(
                 &session.project_root,
             ));
         }
-        let mut checkpoints = if copy {
-            CheckpointStore::for_portable_history(
-                self.storage_root.clone(),
-                &session.storage_harness,
-            )
+        let mut checkpoints = if copy || ns.segment == AGENT_SEGMENT {
+            CheckpointStore::for_portable_history(self.storage_root.clone(), &ns.segment)
         } else {
             let mut store = CheckpointStore::new();
             store.set_storage_dir_for_harness(
@@ -53,25 +80,32 @@ impl NativeStores {
         (backups, checkpoints)
     }
 
-    pub(super) fn try_copy<'a>(
+    pub(super) fn try_copy(
         &self,
-        from: &'a ResolvedSession,
-        to: &'a ResolvedSession,
-    ) -> Result<Option<CopyStores<'a>>, String> {
-        let (source_undo, source_checkpoints) = self.stores(from, true);
-        let (target_undo, target_checkpoints) = self.stores(to, true);
+        from: &ResolvedSession,
+        to: &ResolvedSession,
+        source: Namespace,
+        target: Namespace,
+    ) -> Result<Option<CopyStores>, String> {
+        let (source_undo, source_checkpoints) = self.stores(from, &source, true);
+        let (target_undo, target_checkpoints) = self.stores(to, &target, true);
         // Checkpoint commands can consult undo, so take their lock first.
         let Some(checkpoint_fence) = source_checkpoints.try_copy_checkpoint_fence()? else {
             return Ok(None);
         };
         let Some(undo_fence) =
-            source_undo.try_copy_backup_fence(&from.session, &target_undo, &to.session)?
+            source_undo.try_copy_backup_fence(&source.session, &target_undo, &target.session)?
         else {
             return Ok(None);
         };
+        // A bind could have migrated a legacy session before the copy fences
+        // were acquired. Retry rather than publishing to its retired location.
+        if self.resolve(from)? != source || self.resolve(to)? != target {
+            return Ok(None);
+        }
         Ok(Some(CopyStores {
-            from,
-            to,
+            from: source,
+            to: target,
             source_undo,
             source_checkpoints,
             target_undo,
@@ -82,9 +116,9 @@ impl NativeStores {
     }
 }
 
-pub(super) struct CopyStores<'a> {
-    from: &'a ResolvedSession,
-    to: &'a ResolvedSession,
+pub(super) struct CopyStores {
+    from: Namespace,
+    to: Namespace,
     source_undo: BackupStore,
     source_checkpoints: CheckpointStore,
     target_undo: BackupStore,
@@ -95,7 +129,7 @@ pub(super) struct CopyStores<'a> {
 
 pub(super) type HeldPaths = BTreeMap<GroupKey, BTreeSet<PathBuf>>;
 
-impl CopyStores<'_> {
+impl CopyStores {
     pub(super) fn snapshot(
         &mut self,
         paths: &mut CopyPaths<'_>,
@@ -194,10 +228,10 @@ impl SessionStores for NativeStores {
         use sha2::{Digest, Sha256};
         use std::io::Read;
         let mut hash = Sha256::new();
-        let harness = self
-            .storage_root
-            .join(session.storage_harness.storage_segment());
-        let session_hash = crate::backup::hash_session(&session.session);
+        let ns = self.resolve(session)?;
+        let _lease = self.lock_aliases(&[&ns])?;
+        let harness = self.storage_root.join(ns.segment);
+        let session_hash = crate::backup::hash_session(&ns.session);
         let mut files = Vec::new();
         let mut examined = 0usize;
         let mut size = 0u64;
@@ -277,12 +311,13 @@ impl SessionStores for NativeStores {
         if matches!(session.session.as_str(), "" | "__default__" | "unbound") {
             return Err("session ownership is not bound".into());
         }
-        let (mut backups, mut checkpoints) = self.stores(session, false);
+        let ns = self.resolve(session)?;
+        let _lease = self.lock_aliases(&[&ns])?;
+        let (mut backups, mut checkpoints) = self.stores(session, &ns, false);
         let mut paths = super::registry::ExportPaths::new(self.registry.as_ref());
-        let mut groups =
-            backups.export_portable_undo_with_paths(&session.session, &mut paths, drops)?;
+        let mut groups = backups.export_portable_undo_with_paths(&ns.session, &mut paths, drops)?;
         groups.extend(checkpoints.export_portable_checkpoints_with_paths(
-            &session.session,
+            &ns.session,
             &mut paths,
             drops,
         )?);
@@ -293,9 +328,11 @@ impl SessionStores for NativeStores {
         &self,
         session: &ResolvedSession,
     ) -> Result<BTreeMap<GroupKey, BTreeSet<PathBuf>>, String> {
-        let (mut backups, mut checkpoints) = self.stores(session, false);
-        let undo = backups.held_undo_paths(&session.session)?;
-        let named = checkpoints.held_checkpoint_paths(&session.session)?;
+        let ns = self.resolve(session)?;
+        let _lease = self.lock_aliases(&[&ns])?;
+        let (mut backups, mut checkpoints) = self.stores(session, &ns, false);
+        let undo = backups.held_undo_paths(&ns.session)?;
+        let named = checkpoints.held_checkpoint_paths(&ns.session)?;
         Ok(held_paths(undo, named))
     }
 
@@ -304,9 +341,11 @@ impl SessionStores for NativeStores {
         session: &ResolvedSession,
         projection: &[(SnapshotGroup, Vec<PathBuf>)],
     ) -> Result<(), String> {
-        let (mut backups, mut checkpoints) = self.stores(session, false);
-        backups.install_portable_undo(&session.session, projection)?;
-        checkpoints.install_portable_checkpoints(&session.session, projection)?;
+        let ns = self.resolve(session)?;
+        let _lease = self.lock_aliases(&[&ns])?;
+        let (mut backups, mut checkpoints) = self.stores(session, &ns, false);
+        backups.install_portable_undo(&ns.session, projection)?;
+        checkpoints.install_portable_checkpoints(&ns.session, projection)?;
         Ok(())
     }
 }

@@ -18,6 +18,10 @@ use sha2::{Digest, Sha256};
 mod bridge_fixture;
 mod capture_reads;
 pub mod latency;
+pub mod namespace;
+pub(crate) use namespace::request_harness_segment;
+use namespace::request_session;
+pub use namespace::with_request_harness;
 #[cfg(test)]
 #[path = "agent_data/ordinary_backup_format_tests.rs"]
 mod ordinary_format_tests;
@@ -222,45 +226,6 @@ static BACKUP_MAINTENANCE_KEYS: LazyLock<Mutex<HashSet<(PathBuf, Option<String>)
     LazyLock::new(|| Mutex::new(HashSet::new()));
 static BACKUP_MIGRATION_KEYS: LazyLock<Mutex<HashSet<(PathBuf, Option<String>)>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
-
-thread_local! {
-    /// Storage segment of the harness whose route issued the request running on
-    /// this thread. One project root's `BackupStore` is shared by routes from
-    /// several harnesses, and every bind reconfigures it with its own harness,
-    /// so the configured harness names whichever route bound last. Undo history
-    /// must instead land in, and be read from, the namespace of the route that
-    /// made the edit; otherwise it is written under one harness and looked up
-    /// under another after a restart, and undo reports no history.
-    static REQUEST_HARNESS_SEGMENT: std::cell::RefCell<Option<String>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-struct RequestHarnessScope(Option<String>);
-
-impl Drop for RequestHarnessScope {
-    fn drop(&mut self) {
-        REQUEST_HARNESS_SEGMENT.with(|slot| {
-            slot.replace(self.0.take());
-        });
-    }
-}
-
-/// Run `run` with backups and checkpoints keyed under the storage namespace of `harness`, the
-/// harness of the route that issued the request. An unparseable harness leaves
-/// the store's configured namespace in effect.
-pub fn with_request_harness<R>(harness: &str, run: impl FnOnce() -> R) -> R {
-    let segment = harness
-        .parse::<crate::harness::Harness>()
-        .ok()
-        .map(|harness| harness.storage_segment());
-    let previous = REQUEST_HARNESS_SEGMENT.with(|slot| slot.replace(segment));
-    let _scope = RequestHarnessScope(previous);
-    run()
-}
-
-pub(crate) fn request_harness_segment() -> Option<String> {
-    REQUEST_HARNESS_SEGMENT.with(|slot| slot.borrow().clone())
-}
 
 thread_local! {
     /// The codemode run whose program issued the request on this thread.
@@ -1569,6 +1534,7 @@ impl BackupStore {
         description: &str,
         op_id: Option<&str>,
     ) -> Result<Option<String>, AftError> {
+        let session = &*request_session(session);
         if !self.prepare_snapshot(session, path, op_id, false)? {
             return Ok(None);
         }
@@ -1600,6 +1566,7 @@ impl BackupStore {
         op_id: Option<&str>,
         capture: &CapturedRegularFile,
     ) -> Result<Option<String>, AftError> {
+        let session = &*request_session(session);
         if !self.prepare_snapshot(session, path, op_id, false)? {
             return Ok(None);
         }
@@ -1623,6 +1590,7 @@ impl BackupStore {
         path: &Path,
         description: &str,
     ) -> Result<Option<String>, AftError> {
+        let session = &*request_session(session);
         if !self.prepare_snapshot(session, path, Some(op_id), true)? {
             return Ok(None);
         }
@@ -1748,6 +1716,7 @@ impl BackupStore {
         op_id: &str,
         build: impl FnOnce(String, u128) -> Result<BackupEntry, AftError>,
     ) -> Result<Option<String>, AftError> {
+        let session = &*request_session(session);
         if !self.prepare_snapshot(session, path, Some(op_id), false)? {
             return Ok(None);
         }
@@ -1777,6 +1746,7 @@ impl BackupStore {
         session: &str,
         save_external: &mut ExternalChangeSaver<'_>,
     ) -> Result<RestoredOperation, AftError> {
+        let session = &*request_session(session);
         self.run_restore_maintenance()?;
         let (disk_locks, plan) = self.select_last_operation_locked(session)?;
         let restored = self.apply_planned_operation_locked(session, &plan, save_external);
@@ -1789,6 +1759,7 @@ impl BackupStore {
     /// are released before this returns, so the caller can authorize the plan
     /// (which may wait for a person) without blocking other edits or undos.
     pub fn plan_last_operation(&mut self, session: &str) -> Result<OperationPlan, AftError> {
+        let session = &*request_session(session);
         self.run_restore_maintenance()?;
         let (disk_locks, plan) = self.select_last_operation_locked(session)?;
         drop(disk_locks);
@@ -1806,6 +1777,7 @@ impl BackupStore {
         plan: &OperationPlan,
         save_external: &mut ExternalChangeSaver<'_>,
     ) -> Result<Option<RestoredOperation>, AftError> {
+        let session = &*request_session(session);
         let (disk_locks, current) = self.select_last_operation_locked(session)?;
         if current != *plan {
             drop(disk_locks);
@@ -2221,6 +2193,7 @@ impl BackupStore {
         path: &Path,
         save_external: &mut ExternalChangeSaver<'_>,
     ) -> Result<RestoredLatest, AftError> {
+        let session = &*request_session(session);
         refuse_storage_path(path)?;
         self.run_restore_maintenance()?;
         let key = canonicalize_key(path);
@@ -2403,6 +2376,7 @@ impl BackupStore {
 
     /// Return the backup history for `(session, path)` (oldest first).
     pub fn history(&self, session: &str, path: &Path) -> Vec<BackupEntry> {
+        let session = &*request_session(session);
         let key = canonicalize_key(path);
         let _disk_lock = match self.acquire_stack_disk_lock(session, &key) {
             Ok(lock) => lock,
@@ -2449,6 +2423,7 @@ impl BackupStore {
 
     /// Return the number of on-disk backup entries for `(session, file)`.
     pub fn disk_history_count(&self, session: &str, path: &Path) -> usize {
+        let session = &*request_session(session);
         let key = canonicalize_key(path);
         // Metadata is atomically replaced. Do not take a second stack lock:
         // snapshot callers may already hold the non-reentrant disk lease.
@@ -2461,6 +2436,7 @@ impl BackupStore {
     /// Best-effort tracked-file count input for status displays. Callers that
     /// create restore points must use `try_tracked_files` instead.
     pub fn tracked_files(&self, session: &str) -> Vec<PathBuf> {
+        let session = &*request_session(session);
         self.try_tracked_files(session).unwrap_or_else(|error| {
             crate::slog_warn!("backup path discovery failed for session {session}: {error}");
             self.cached_tracked_files(session).into_iter().collect()
@@ -2470,6 +2446,7 @@ impl BackupStore {
     /// Return the complete session path inventory or the discovery failure;
     /// never let an incomplete scan become an empty or partial checkpoint.
     pub fn try_tracked_files(&self, session: &str) -> Result<Vec<PathBuf>, AftError> {
+        let session = &*request_session(session);
         let mut files = self.cached_tracked_files(session);
         files.extend(self.read_session_disk_index(session)?.into_keys());
         Ok(files.into_iter().collect())
@@ -2494,6 +2471,7 @@ impl BackupStore {
     /// This is intentionally read-only: it inspects DB/disk/in-memory backup metadata
     /// without popping the undo stack or writing restored file contents.
     pub fn preview_latest_path(&self, session: &str, path: &Path) -> Result<PathBuf, AftError> {
+        let session = &*request_session(session);
         let key = canonicalize_key(path);
         if self.latest_head_for_key(session, &key).is_some() {
             Ok(key)
@@ -2510,6 +2488,7 @@ impl BackupStore {
     /// backup metadata. It includes tombstone targets because undoing a create
     /// operation deletes those paths and therefore still requires write permission.
     pub fn preview_last_operation_paths(&self, session: &str) -> Result<Vec<PathBuf>, AftError> {
+        let session = &*request_session(session);
         let mut heads_by_path: HashMap<PathBuf, BackupEntryHead> = self
             .entries
             .get(session)
@@ -3368,6 +3347,7 @@ impl BackupStore {
     }
 
     pub fn discard_operation_entries(&mut self, session: &str, op_id: &str) {
+        let session = &*request_session(session);
         if let Some(skips) = self.skipped_backups.get_mut(session) {
             skips.retain(|skip| skip.op_id.as_deref() != Some(op_id));
             if skips.is_empty() {
@@ -3513,6 +3493,7 @@ impl BackupStore {
         op_id: &str,
         path: &Path,
     ) -> Result<(), AftError> {
+        let session = &*request_session(session);
         let budget = BackupIoBudget::rollback_cleanup();
         let key = canonicalize_key(path);
         if let Some(skips) = self.skipped_backups.get_mut(session) {
@@ -3745,7 +3726,11 @@ impl BackupStore {
 
     fn session_dir(&self, session: &str) -> Option<PathBuf> {
         let direct = self.backups_dir()?.join(Self::session_hash(session));
-        if !direct.exists() && self.effective_storage_harness().is_some() {
+        if !direct.exists()
+            && self
+                .effective_storage_harness()
+                .is_some_and(|segment| segment != namespace::AGENT_SEGMENT)
+        {
             let legacy = self
                 .storage_dir
                 .as_ref()?
@@ -3813,6 +3798,9 @@ impl BackupStore {
         else {
             return report;
         };
+        if harness == namespace::AGENT_SEGMENT {
+            return report;
+        }
         let source_root = storage_dir.join("backups");
         if !dir_has_entries(&source_root) {
             return report;
@@ -4363,7 +4351,7 @@ impl BackupStore {
         op_id: &str,
         reason: BackupSkippedReason,
     ) {
-        self.record_skipped_backup(session, path, Some(op_id), reason);
+        self.record_skipped_backup(&request_session(session), path, Some(op_id), reason);
     }
 
     fn temp_path_policy_applies(&self) -> bool {
@@ -4419,7 +4407,7 @@ impl BackupStore {
     ) -> Option<BackupSkippedReason> {
         let key = path.map(canonicalize_key);
         self.skipped_backups
-            .get(session)?
+            .get(&*request_session(session))?
             .iter()
             .rev()
             .find(|skip| {
@@ -4434,7 +4422,7 @@ impl BackupStore {
         session: &str,
         path: Option<&Path>,
     ) -> Option<BackupSkippedReason> {
-        self.latest_skipped_candidate_for_undo(session, path)
+        self.latest_skipped_candidate_for_undo(&request_session(session), path)
             .map(|(_, reason, _)| reason)
     }
 
@@ -4479,6 +4467,7 @@ impl BackupStore {
         session: &str,
         path: Option<&Path>,
     ) -> Option<BackupSkippedReason> {
+        let session = &*request_session(session);
         let (index, reason, op_id) = self.latest_skipped_candidate_for_undo(session, path)?;
         let skips = self.skipped_backups.get_mut(session)?;
         if path.is_some() {

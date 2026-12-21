@@ -2,6 +2,7 @@
 
 use super::*;
 
+pub(super) mod history;
 pub(super) mod timing;
 
 /// How long a call may wait for its root's persistence before it is admitted
@@ -34,6 +35,7 @@ pub(super) fn register_bound_scope(
             );
             match access_grants::register(&identity, ctx) {
                 Ok(()) => {
+                    history::bind(&identity, ctx);
                     codemode_owners::save(ctx, &identity);
                     // After a restart, asks this worker left open are sent
                     // again under their original call keys, never withdrawn.

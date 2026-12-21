@@ -96,8 +96,10 @@ impl Fixture {
     }
 
     fn checkpoints(&self, harness: Harness) -> CheckpointStore {
-        let mut store =
-            CheckpointStore::for_portable_history(self.stores.storage_root.clone(), &harness);
+        let mut store = CheckpointStore::for_portable_history(
+            self.stores.storage_root.clone(),
+            &harness.storage_segment(),
+        );
         store.set_portable_registry(self.registry.clone());
         store
     }
@@ -177,6 +179,87 @@ fn copy_keyless_root_restores_history_after_same_key_was_refused() {
     f.assert_refused_without_writes(&f.root);
     f.registry.project.write().unwrap().gone = false;
     f.assert_copied(&f.root, &path);
+}
+
+#[test]
+fn agent_history_copy_before_bind_does_not_duplicate_undo_or_checkpoint() {
+    use crate::backup::namespace::{with_agent_request, AgentHistory, HeadRoute, Namespace};
+
+    let mut f = Fixture::new();
+    let root = &f.stores.storage_root;
+    fs::create_dir(root).unwrap();
+    let db = Arc::new(crate::db::DbMutex::new(
+        crate::db::open(&root.join("aft.db")).unwrap(),
+    ));
+    f.stores.database = Some(db.clone());
+    let old = HeadRoute {
+        native: Namespace::native(&Harness::Pi, "source"),
+        agent: "head-id",
+        epoch: 1,
+    };
+    let new = HeadRoute {
+        native: Namespace::native(&Harness::Runner, "target"),
+        agent: "head-id",
+        epoch: 2,
+    };
+    let path = f.root.join("edit.txt");
+    {
+        let _lease = AgentHistory::enter(root, &db, &old, "project", true).unwrap();
+        with_agent_request(&old.native.session, old.agent, || {
+            let mut store = f.undo(Harness::Pi);
+            fs::write(&path, "zero").unwrap();
+            store
+                .snapshot_with_op("source", &path, "first", Some("first"))
+                .unwrap()
+                .unwrap();
+            fs::write(&path, "one").unwrap();
+            store.record_post_mutation_states();
+            f.checkpoints(Harness::Pi)
+                .create_for_files("source", "saved", vec![path.clone()])
+                .unwrap();
+            store
+                .snapshot_with_op("source", &path, "second", Some("second"))
+                .unwrap()
+                .unwrap();
+            fs::write(&path, "two").unwrap();
+            store.record_post_mutation_states();
+        });
+    }
+    let copied = f.copy(&f.root).unwrap();
+    assert_eq!((copied.undo_entries, copied.checkpoints), (2, 1));
+    drop(AgentHistory::enter(root, &db, &new, "project", true).unwrap());
+    let noop = copy(
+        &f.stores,
+        serde_json::from_value(json!({"request_key":"same-agent","folder": f.root,
+        "from":{"harness":"pi","session":"source"},"to":{"harness":"broca","session":"target"}}))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        noop,
+        Done {
+            already_done: true,
+            ..Done::default()
+        }
+    );
+    let _lease = AgentHistory::enter(root, &db, &new, "project", true).unwrap();
+    with_agent_request(&new.native.session, new.agent, || {
+        let mut store = f.undo(Harness::Runner);
+        assert_eq!(store.history("target", &path).len(), 2);
+        assert_eq!(
+            f.checkpoints(Harness::Runner)
+                .list("target")
+                .unwrap()
+                .iter()
+                .map(|checkpoint| checkpoint.name.as_str())
+                .collect::<Vec<_>>(),
+            ["saved"]
+        );
+        store.restore_last_operation("target").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "one");
+        store.restore_last_operation("target").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "zero");
+    });
 }
 
 #[test]

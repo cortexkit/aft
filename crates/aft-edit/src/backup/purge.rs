@@ -344,6 +344,15 @@ pub fn purge_backups(
     db: Option<Arc<DbMutex>>,
     live_stores: &[LiveStore<'_>],
 ) -> PurgeReport {
+    purge_backups_inner(request, db, live_stores, true)
+}
+
+fn purge_backups_inner(
+    request: &PurgeRequest,
+    db: Option<Arc<DbMutex>>,
+    live_stores: &[LiveStore<'_>],
+    include_agent: bool,
+) -> PurgeReport {
     let storage_dir = request.storage_dir.as_path();
     let path_filter = request.path.as_deref().map(PurgeTarget::new);
     let mut report = PurgeReport {
@@ -363,6 +372,9 @@ pub fn purge_backups(
     let mut live_store_count = BTreeSet::new();
 
     for namespace in namespaces(storage_dir, db.as_ref(), request.harness.as_deref()) {
+        if !include_agent && namespace.as_deref() == Some(super::namespace::AGENT_SEGMENT) {
+            continue;
+        }
         let label = namespace
             .clone()
             .unwrap_or_else(|| UNSCOPED_NAMESPACE.to_string());
@@ -563,6 +575,8 @@ pub fn purge_session_path(
     path: &Path,
     resident_db: impl FnOnce(&Path) -> Option<Arc<DbMutex>>,
 ) -> Result<PurgeReport, String> {
+    let resolved = super::namespace::request_agent_namespace(session);
+    let session = resolved.as_ref().map_or(session, |ns| ns.session.as_str());
     let (storage_dir, own_db) = {
         let guard = store.lock();
         (
@@ -576,13 +590,18 @@ pub fn purge_session_path(
     let request = PurgeRequest {
         path: Some(path.to_path_buf()),
         session: Some(session.to_string()),
-        harness: None,
+        harness: resolved.as_ref().map(|ns| ns.segment.clone()),
         dry_run: false,
         storage_dir,
     };
     request.validate()?;
     let db = own_db.or_else(|| resident_db(&request.storage_dir.join("aft.db")));
-    Ok(purge_backups(&request, db, &[store]))
+    Ok(purge_backups_inner(
+        &request,
+        db,
+        &[store],
+        resolved.is_some(),
+    ))
 }
 
 /// A store with no storage directory keeps its stacks only in memory, so
@@ -631,6 +650,8 @@ pub fn session_path_keys(
     path: &Path,
     resident_db: impl FnOnce(&Path) -> Option<Arc<DbMutex>>,
 ) -> Vec<PathBuf> {
+    let resolved = super::namespace::request_agent_namespace(session);
+    let session = resolved.as_ref().map_or(session, |ns| ns.session.as_str());
     let (storage_dir, own_db) = {
         let guard = store.lock();
         (
@@ -651,7 +672,11 @@ pub fn session_path_keys(
     let db = own_db.or_else(|| resident_db(&storage_dir.join("aft.db")));
     let mut keys = BTreeSet::new();
     let mut examined = PurgeExamined::default();
-    for namespace in namespaces(&storage_dir, db.as_ref(), None) {
+    let segment = resolved.as_ref().map(|ns| ns.segment.as_str());
+    for namespace in namespaces(&storage_dir, db.as_ref(), segment) {
+        if resolved.is_none() && namespace.as_deref() == Some(super::namespace::AGENT_SEGMENT) {
+            continue;
+        }
         let working = namespace_working_store(&storage_dir, namespace.as_ref(), db.as_ref());
         let live_stores = [store]
             .into_iter()

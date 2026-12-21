@@ -10,10 +10,11 @@ use crate::agent_data::{
 use std::collections::{BTreeMap, BTreeSet};
 
 impl CheckpointStore {
-    pub(crate) fn for_portable_history(root: PathBuf, harness: &crate::harness::Harness) -> Self {
+    pub(crate) fn for_portable_history(root: PathBuf, segment: &str) -> Self {
         let mut store = Self::for_storage(root);
         // Export must not migrate checkpoints saved before the harness was known.
-        store.storage_harness = Some(harness.storage_segment());
+        store.storage_harness = Some(segment.to_owned());
+        store.configured_harness = store.storage_harness.clone();
         store
     }
 

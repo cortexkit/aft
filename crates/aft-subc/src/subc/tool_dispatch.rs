@@ -238,7 +238,13 @@ impl PlainToolRun {
                                         if observation_only && bare_name == "bash_status" {
                                             crate::commands::bash_status::handle_with_observation_only(&request,ctx,observation_only)
                                         } else {
-                                            dispatch(request, ctx)
+                                            persistence::history::run(
+                                                &identity_for_run,
+                                                ctx,
+                                                request,
+                                                |request| dispatch(request, ctx),
+                                                |response| response,
+                                            )
                                         }
                                     };
                                     crate::run_tool_call::run_tool_call_with_reply_visibility(
@@ -1732,10 +1738,18 @@ pub(super) async fn handle_tool_call_with_capabilities(
                                 Some(wait_fields),
                             )
                         } else if bare_name_for_run == "delete" {
-                            crate::commands::delete_file::handle_delete_deferred_with_restriction(
-                                &request,
-                                Arc::clone(&deferred_ctx),
-                                matches!(bind_trust, BindTrust::Untrusted),
+                            persistence::history::run(
+                                &identity_for_run,
+                                ctx,
+                                request,
+                                |request| {
+                                    crate::commands::delete_file::handle_delete_deferred_with_restriction(
+                                    &request,
+                                    Arc::clone(&deferred_ctx),
+                                    matches!(bind_trust, BindTrust::Untrusted),
+                                )
+                                },
+                                DispatchOutcome::Immediate,
                             )
                         } else if bare_name_for_run == "bash_watch" {
                             let _display = rich_ui::display::enter(ledger_key_for_setup.as_ref());

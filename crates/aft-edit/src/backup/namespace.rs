@@ -1,0 +1,208 @@
+//! Storage identity for undo and named checkpoints. The route's native identity
+//! remains unchanged for tool arguments, grants, replies and task ownership.
+
+mod migration;
+mod undo;
+
+use std::borrow::Cow;
+use std::cell::RefCell;
+use std::path::Path;
+use std::time::Duration;
+
+use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
+
+use crate::db::{state, DbMutex};
+use crate::harness::Harness;
+
+pub(crate) use undo::store as storage_for_namespace;
+
+pub const AGENT_SEGMENT: &str = "agent";
+pub const STALE_WRITER: &str =
+    "This chat moved to another harness; undo history now lives with the current session.";
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Namespace {
+    pub segment: String,
+    pub session: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct HeadRoute<'a> {
+    pub native: Namespace,
+    pub agent: &'a str,
+    pub epoch: u64,
+}
+
+#[derive(Debug)]
+pub enum EnterError {
+    Stale,
+    Unavailable(String),
+}
+
+pub struct AgentHistory {
+    _guard: crate::fs_lock::LockGuard,
+}
+
+impl AgentHistory {
+    /// Keep the lease until every write (including undo's file restore and
+    /// post-edit backup annotation) finishes. Higher epochs take the same
+    /// lease before advancing the fence.
+    pub fn enter(
+        root: &Path,
+        db: &DbMutex,
+        route: &HeadRoute<'_>,
+        project_key: &str,
+        write: bool,
+    ) -> Result<Self, EnterError> {
+        let guard = Self::lock(root, route.agent).map_err(EnterError::Unavailable)?;
+        let newest = observe_epoch(db, route).map_err(EnterError::Unavailable)?;
+        migration::bind(root, db, route, project_key).map_err(EnterError::Unavailable)?;
+        if write && route.epoch < newest {
+            return Err(EnterError::Stale);
+        }
+        Ok(guard)
+    }
+
+    pub(crate) fn for_alias(root: &Path, db: &DbMutex, agent: &str) -> Result<Self, String> {
+        let guard = Self::lock(root, agent)?;
+        migration::resume(root, db, agent)?;
+        Ok(guard)
+    }
+
+    fn lock(root: &Path, agent: &str) -> Result<Self, String> {
+        let dir = root.join(AGENT_SEGMENT).join(".history-locks");
+        super::create_private_durable_dir(&dir).map_err(string)?;
+        let path = dir.join(super::hash_session(agent));
+        let guard = crate::fs_lock::try_acquire(&path, Duration::from_secs(5)).map_err(string)?;
+        Ok(Self { _guard: guard })
+    }
+}
+
+fn string(error: impl std::fmt::Display) -> String {
+    error.to_string()
+}
+
+fn alias_key(native: &Namespace) -> String {
+    format!("undo.alias.{}:{}", native.segment, native.session)
+}
+
+pub(crate) fn bound_agent(conn: &Connection, native: &Namespace) -> Result<Option<String>, String> {
+    state::get_harness_state(conn, AGENT_SEGMENT, &alias_key(native)).map_err(string)
+}
+
+fn set_alias(conn: &Connection, native: &Namespace, agent: &str) -> Result<(), String> {
+    state::set_harness_state(conn, AGENT_SEGMENT, &alias_key(native), agent, now()).map_err(string)
+}
+
+fn observe_epoch(db: &DbMutex, route: &HeadRoute<'_>) -> Result<u64, String> {
+    let conn = db.lock().map_err(string)?;
+    let key = format!("undo.epoch.{}", route.agent);
+    let newest = state::get_harness_state(&conn, AGENT_SEGMENT, &key)
+        .map_err(string)?
+        .map(|epoch| epoch.parse::<u64>())
+        .transpose()
+        .map_err(string)?;
+    if let Some(newest) = newest.filter(|epoch| *epoch >= route.epoch) {
+        return Ok(newest);
+    }
+    state::set_harness_state(&conn, AGENT_SEGMENT, &key, &route.epoch.to_string(), now())
+        .map_err(string)?;
+    Ok(route.epoch)
+}
+
+fn now() -> i64 {
+    (super::current_timestamp() as i64).saturating_mul(1_000)
+}
+
+impl Namespace {
+    pub fn native(harness: &Harness, session: &str) -> Self {
+        Self {
+            segment: harness.storage_segment(),
+            session: session.to_owned(),
+        }
+    }
+
+    pub fn agent(agent: &str) -> Self {
+        Self {
+            segment: AGENT_SEGMENT.to_owned(),
+            session: agent.to_owned(),
+        }
+    }
+}
+
+struct RequestNamespace {
+    segment: String,
+    session: Option<(String, String)>,
+}
+
+thread_local! {
+    static REQUEST: RefCell<Option<RequestNamespace>> = const { RefCell::new(None) };
+}
+
+struct RequestScope(Option<RequestNamespace>);
+
+impl Drop for RequestScope {
+    fn drop(&mut self) {
+        REQUEST.with(|slot| slot.replace(self.0.take()));
+    }
+}
+
+fn with_request<R>(request: Option<RequestNamespace>, run: impl FnOnce() -> R) -> R {
+    let _scope = RequestScope(REQUEST.with(|slot| slot.replace(request)));
+    run()
+}
+
+/// A root shares stores across routes. Use the issuing route's harness rather
+/// than whichever one configured the root last.
+pub fn with_request_harness<R>(harness: &str, run: impl FnOnce() -> R) -> R {
+    with_request(
+        harness
+            .parse::<Harness>()
+            .ok()
+            .map(|harness| RequestNamespace {
+                segment: harness.storage_segment(),
+                session: None,
+            }),
+        run,
+    )
+}
+
+/// Only authenticated route ingress may install an agent namespace.
+pub fn with_agent_request<R>(native_session: &str, agent: &str, run: impl FnOnce() -> R) -> R {
+    with_request(
+        Some(RequestNamespace {
+            segment: AGENT_SEGMENT.to_owned(),
+            session: Some((native_session.to_owned(), agent.to_owned())),
+        }),
+        run,
+    )
+}
+
+pub(crate) fn request_harness_segment() -> Option<String> {
+    REQUEST.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map(|request| request.segment.clone())
+    })
+}
+
+pub(crate) fn request_session(native: &str) -> Cow<'_, str> {
+    REQUEST.with(|slot| {
+        let current = slot.borrow();
+        match current
+            .as_ref()
+            .and_then(|request| request.session.as_ref())
+        {
+            Some((bound, agent)) if bound == native => Cow::Owned(agent.clone()),
+            _ => Cow::Borrowed(native),
+        }
+    })
+}
+
+pub(crate) fn request_agent_namespace(native: &str) -> Option<Namespace> {
+    match request_session(native) {
+        Cow::Owned(agent) => Some(Namespace::agent(&agent)),
+        Cow::Borrowed(_) => None,
+    }
+}

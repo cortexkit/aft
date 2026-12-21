@@ -102,12 +102,6 @@ pub fn copy(stores: &NativeStores, request: Request) -> Result<Done, Error> {
     }
     let from_harness = request.from.storage_harness()?;
     let to_harness = request.to.storage_harness()?;
-    if from_harness == to_harness && request.from.session == request.to.session {
-        return Err(Error::Invalid(
-            "Source and target must be different sessions.",
-        ));
-    }
-
     let folder = folder
         .canonicalize()
         .map_err(|_| Error::Invalid("Folder does not exist."))?;
@@ -134,8 +128,26 @@ pub fn copy(stores: &NativeStores, request: Request) -> Result<Done, Error> {
     let (root, keyless) = root;
     let from = request.from.resolve(from_harness, root.to_path_buf());
     let to = request.to.resolve(to_harness, root.to_path_buf());
+    let source = stores.resolve(&from).map_err(Error::Unavailable)?;
+    let target = stores.resolve(&to).map_err(Error::Unavailable)?;
+    let _leases = stores
+        .lock_aliases(&[&source, &target])
+        .map_err(Error::Unavailable)?;
+    if source == target {
+        if source.segment != crate::backup::namespace::AGENT_SEGMENT {
+            return Err(Error::Invalid(
+                "Source and target must be different sessions.",
+            ));
+        }
+        let done = Done {
+            already_done: true,
+            ..Done::default()
+        };
+        receipt.save_done(&done)?;
+        return Ok(done);
+    }
     let mut locked = stores
-        .try_copy(&from, &to)
+        .try_copy(&from, &to, source, target)
         .map_err(Error::Unavailable)?
         .ok_or(Error::Busy)?;
     if !locked
