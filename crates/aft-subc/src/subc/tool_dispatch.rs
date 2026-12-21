@@ -242,7 +242,7 @@ impl PlainToolRun {
                                                 &identity_for_run,
                                                 ctx,
                                                 request,
-                                                dispatch,
+                                                &dispatch,
                                             )
                                         }
                                     };
