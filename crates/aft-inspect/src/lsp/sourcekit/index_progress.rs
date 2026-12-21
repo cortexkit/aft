@@ -56,6 +56,19 @@ pub(in crate::lsp) fn contains_swift_input(root: &Path, uri: &lsp_types::Uri) ->
     })
 }
 
+pub(in crate::lsp) fn watched_swift_input(root: &Path, params: Option<&Value>) -> bool {
+    params
+        .and_then(|params| params["changes"].as_array())
+        .is_some_and(|changes| {
+            changes.iter().any(|change| {
+                change["uri"]
+                    .as_str()
+                    .and_then(|uri| uri.parse().ok())
+                    .is_some_and(|uri| contains_swift_input(root, &uri))
+            })
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

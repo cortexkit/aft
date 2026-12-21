@@ -3080,20 +3080,7 @@ impl LspClient {
         }
         if self.kind == ServerKind::SourceKit
             && N::METHOD == "workspace/didChangeWatchedFiles"
-            && notification
-                .params
-                .as_ref()
-                .and_then(|params| params["changes"].as_array())
-                .is_some_and(|changes| {
-                    changes.iter().any(|change| {
-                        change["uri"]
-                            .as_str()
-                            .and_then(|uri| uri.parse().ok())
-                            .is_some_and(|uri| {
-                                super::sourcekit::contains_swift_input(&self.root, &uri)
-                            })
-                    })
-                })
+            && super::sourcekit::watched_swift_input(&self.root, notification.params.as_ref())
         {
             self.sourcekit_index.note_change(
                 order

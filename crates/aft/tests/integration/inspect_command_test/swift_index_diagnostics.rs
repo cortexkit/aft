@@ -106,6 +106,7 @@ fn scoped_swift_diagnostics_wait_for_dependency_index() {
     let initial = inspect_test(&ctx);
     assert_eq!(initial["inspect_terminal"], "fresh", "{initial:#}");
     signal_progress(&ctx, &test, 1, 0);
+    assert_index_pending(&inspect_test(&ctx), &test);
     signal_progress(&ctx, &test, 2, 0);
     let indexed = inspect_test(&ctx);
     assert_eq!(indexed["inspect_terminal"], "fresh", "{indexed:#}");

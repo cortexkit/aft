@@ -2,7 +2,7 @@ use super::*;
 use crate::lsp::client::ServerInstanceId;
 use crate::lsp::manager::LspManager;
 
-pub(super) struct IndexCertificates(HashMap<ServerKey, (ServerInstanceId, Option<u64>)>);
+pub(super) struct IndexCertificates(HashMap<ServerKey, Option<(ServerInstanceId, Option<u64>)>>);
 
 impl IndexCertificates {
     pub(super) fn capture(lsp: &LspManager, involved: &HashSet<ServerKey>) -> Self {
@@ -10,10 +10,7 @@ impl IndexCertificates {
             involved
                 .iter()
                 .filter(|key| key.kind == ServerKind::SourceKit)
-                .filter_map(|key| {
-                    lsp.sourcekit_index_certificate(key)
-                        .map(|state| (key.clone(), state))
-                })
+                .map(|key| (key.clone(), lsp.sourcekit_index_certificate(key)))
                 .collect(),
         )
     }
@@ -37,7 +34,11 @@ impl IndexCertificates {
             .into_iter()
             .filter_map(|(key, before)| {
                 let after = lsp.sourcekit_index_certificate(&key)?;
-                (after.1.is_none() || after != before).then_some(key)
+                match (before, after) {
+                    (_, (_, None)) => Some(key),
+                    (None | Some((_, Some(0))), (_, Some(0))) => None,
+                    (before, after) => (before != Some(after)).then_some(key),
+                }
             })
             .collect();
         for (file, keys) in selected {
