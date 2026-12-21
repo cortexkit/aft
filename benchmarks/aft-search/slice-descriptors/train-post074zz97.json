@@ -1,0 +1,12 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "slices": [
+    "lsp-shader-language-ids"
+  ],
+  "note": "Train of #2215, #2214, #2216; strictest member class, from #2215, #2214, #2216."
+}
