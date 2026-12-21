@@ -142,6 +142,46 @@ class GlibcFloorTests(unittest.TestCase):
         self.assertIn("cannot inspect dynamic symbols", stderr.getvalue())
 
 
+class WindowsCrtTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location("check_windows_crt", ROOT / "scripts/check-windows-crt.py")
+        assert spec is not None and spec.loader is not None
+        cls.script = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.script)
+
+    def check_binary(self, **mock_options):
+        binary, tool = Path("aft.exe"), Path("llvm-readobj")
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch("subprocess.check_output", **mock_options) as readobj:
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                result = self.script.check(binary, tool)
+        readobj.assert_called_once_with([tool, "--coff-imports", binary], text=True)
+        return result, stdout.getvalue(), stderr.getvalue()
+
+    def test_allows_windows_system_and_ucrt_imports(self):
+        imports = "Import {\n  Name: KERNEL32.dll\n}\nImport {\n  Name: api-ms-win-crt-runtime-l1-1-0.dll\n}"
+        passed, output, error = self.check_binary(return_value=imports)
+        self.assertTrue(passed)
+        self.assertIn("api-ms-win-crt-runtime-l1-1-0.dll", output)
+        self.assertEqual(error, "")
+
+    def test_rejects_regular_and_delay_loaded_redistributable_imports(self):
+        imports = "Import {\n  Name: VCRUNTIME140_1.dll\n}\nDelayImport {\n  Name: mSvCp140_ATOMIC_WAIT.DLL\n}"
+        passed, _, error = self.check_binary(return_value=imports)
+        self.assertFalse(passed)
+        self.assertIn("VCRUNTIME140_1.dll", error)
+        self.assertIn("mSvCp140_ATOMIC_WAIT.DLL", error)
+
+    def test_missing_imports_or_inspector_failure_cannot_pass(self):
+        passed, _, error = self.check_binary(return_value="File: aft.exe\nFormat: COFF-x86-64\n")
+        self.assertFalse(passed)
+        self.assertIn("no DLL imports found", error)
+        passed, _, error = self.check_binary(side_effect=subprocess.CalledProcessError(1, "llvm-readobj"))
+        self.assertFalse(passed)
+        self.assertIn("cannot inspect DLL imports", error)
+
+
 class NarliHoldScriptTests(unittest.TestCase):
     def setUp(self):
         pwsh = shutil.which("pwsh")
@@ -468,6 +508,28 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
         e2e = jobs["e2e-win32-x64"]
         run = next(step for step in e2e["steps"] if step.get("name") == "Run shipped E2E suite")
         self.assertIn("Remove-Item Env:CARGO_TARGET_DIR, Env:CARGO_BUILD_TARGET_DIR", run["run"])
+
+    def test_windows_release_checks_both_executables_before_shipping(self):
+        workflow = self.workflow("release.yml")
+        for arch, target in (("arm64", "aarch64-pc-windows-msvc"), ("x64", "x86_64-pc-windows-msvc")):
+            with self.subTest(arch=arch):
+                job = workflow["jobs"][f"build-win32-{arch}"]
+                steps = job["steps"]
+                toolchain = next(step for step in steps if step.get("uses") == "dtolnay/rust-toolchain@stable")
+                self.assertIn("llvm-tools", toolchain["with"]["components"])
+                stage = next(i for i, step in enumerate(steps) if step.get("name") == "Stage the built binary for the existing artifact contract")
+                launcher = next(i for i, step in enumerate(steps) if "-p aft-mxc-launch" in step.get("run", ""))
+                check = next(i for i, step in enumerate(steps) if "scripts/check-windows-crt.py" in step.get("run", ""))
+                artifact = next(i for i, step in enumerate(steps) if (
+                    step.get("id") == "bundle" or step.get("with", {}).get("name") == f"win32-{arch}"
+                ))
+                self.assertLess(max(stage, launcher), check)
+                self.assertLess(check, artifact)
+                self.assertNotIn("if", steps[check])
+                self.assertNotIn("continue-on-error", steps[check])
+                self.assertEqual(steps[check]["run"],
+                                 f"python scripts/check-windows-crt.py target/{target}/release/aft.exe "
+                                 f"target/{target}/release/aft-mxc-launch.exe")
 
     def test_windows_arm64_release_validates_clang_and_actual_coff_target_before_building(self):
         steps = self.workflow("release.yml")["jobs"]["build-win32-arm64"]["steps"]
