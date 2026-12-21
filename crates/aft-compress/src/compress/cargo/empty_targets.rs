@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use super::{failure_list_headers, success_output_mask, LibtestEvent};
 
 /// Whether a passing result with nothing run had tests filtered out. Results
@@ -28,6 +30,28 @@ pub(super) fn has_filtered_targets(output: &str) -> bool {
         .any(|line| filtered_empty_result(line) == Some(true))
 }
 
+fn summary(targets: usize) -> String {
+    format!("test result: ok. 0 passed; 0 failed ({targets} test targets ran no tests)")
+}
+
+/// The empty result lines of `raw` that `compressed` states as one folded
+/// line. Empty when that line is missing or its count is wrong.
+pub(super) fn folded_results<'a>(raw: &'a str, compressed: &str) -> HashSet<&'a str> {
+    let lines: Vec<_> = raw.lines().collect();
+    let successes = success_output_mask(&lines, &failure_list_headers(&lines));
+    let empty: Vec<_> = lines
+        .iter()
+        .zip(&successes)
+        .filter(|(line, masked)| !**masked && filtered_empty_result(line).is_some())
+        .map(|(line, _)| line.trim())
+        .collect();
+    let expected = summary(empty.len());
+    if empty.is_empty() || !compressed.lines().any(|line| line.trim() == expected) {
+        return HashSet::new();
+    }
+    empty.into_iter().collect()
+}
+
 pub(super) fn fold(output: &str) -> String {
     let lines: Vec<_> = output.lines().collect();
     let headers = failure_list_headers(&lines);
@@ -45,10 +69,7 @@ pub(super) fn fold(output: &str) -> String {
     if !has_filtered {
         return output.to_string();
     }
-    let summary = format!(
-        "test result: ok. 0 passed; 0 failed ({} test targets ran no tests)",
-        indices.len()
-    );
+    let summary = summary(indices.len());
     let mut skip = vec![false; lines.len()];
     for &index in &indices {
         skip[index] = true;
@@ -157,6 +178,32 @@ test result: ok. 0 passed; 0 failed; unknown ignored; 0 measured; 2 filtered out
             "{result}"
         );
         assert!(result.contains("unknown ignored"), "{result}");
+    }
+
+    #[test]
+    fn cargo_test_fold_survives_the_registry_check_on_a_failed_run() {
+        let empty = "running 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out; finished in 0.00s\n\n";
+        let failed = "running 1 test\ntest broken ... FAILED\n\nfailures:\n\n---- broken stdout ----\nthread 'broken' panicked at src/lib.rs:1:1:\nbroken\n\nfailures:\n    broken\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n\n";
+        let raw = format!("{}{failed}{}", empty.repeat(30), empty.repeat(30));
+        let result = crate::compress::compress_with_registry_exit_code(
+            "cargo test broken",
+            &raw,
+            Some(101),
+            &crate::compress::toml_filter::build_registry(
+                crate::compress::builtin_filters::ALL,
+                None,
+                None,
+            ),
+        );
+        assert!(
+            result.text.contains("(60 test targets ran no tests)")
+                && result.text.contains("FAILED. 0 passed; 1 failed")
+                && !result.text.contains("9 filtered out"),
+            "{}",
+            result.text
+        );
+        let wrong_count = result.text.replace("(60 test", "(59 test");
+        assert!(!super::super::failure_summary_preserved(&raw, &wrong_count));
     }
 
     #[test]
