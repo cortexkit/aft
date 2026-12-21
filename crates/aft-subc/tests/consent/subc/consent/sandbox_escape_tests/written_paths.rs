@@ -372,6 +372,10 @@ async fn sandbox_escape_sends_unreadable_powershell_to_the_card() {
         "cargo test tests::bar",
         "docker build -t app:latest .",
         "dotnet build",
+        "python.exe tools/$SCRIPT.py",
+        "python.exe $X",
+        r#"python.exe "$X""#,
+        "python.exe -$X",
     ] {
         let reply = escape_preflight_reply(
             &f,
