@@ -1939,7 +1939,7 @@ pub(super) async fn run_module_loop_with_task_scopes(
                     if checkpoint_sweep.as_ref().is_none_or(|task| task.is_finished()) {
                         let storage = storage_dir.to_path_buf();
                         checkpoint_sweep = Some(tokio::task::spawn_blocking(move || {
-                            crate::checkpoint::CheckpointStore::sweep_agent_storage(&storage);
+                            aft_engine::checkpoint::CheckpointStore::sweep_agent_storage(&storage);
                         }));
                     }
                 }
