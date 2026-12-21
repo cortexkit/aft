@@ -870,33 +870,17 @@ fn failure_list_headers(lines: &[&str]) -> Vec<bool> {
 // headings. Neither is part of the subsequent failure report or verdict.
 fn success_output_mask(lines: &[&str], failure_headers: &[bool]) -> Vec<bool> {
     let mut in_successes = false;
-    // Captured output can hold a child's own libtest run. Its result closes
-    // the child's `running` line, not this section. Pair them by count, so a
-    // child that died before its result cannot hide the real one.
-    let mut child_starts = Vec::new();
     lines
         .iter()
         .enumerate()
         .map(|(index, line)| {
             let trimmed = line.trim();
-            if in_successes {
-                match LibtestEvent::parse(line) {
-                    Some(LibtestEvent::Start(count)) => child_starts.push(count),
-                    Some(LibtestEvent::Result(counts)) => {
-                        let child = libtest_result_count(&counts).and_then(|reported| {
-                            child_starts.iter().rposition(|&count| count == reported)
-                        });
-                        if let Some(at) = child {
-                            child_starts.truncate(at);
-                            return true;
-                        }
-                    }
-                    None => {}
-                }
-            }
-            if failure_headers[index] || trimmed.starts_with("test result:") {
+            // Captured output can hold a child's own `test result:` line. The
+            // section's own result comes right after its list of passed names.
+            let ends_here = trimmed.starts_with("test result:")
+                && (!in_successes || follows_success_names(&lines[..index]));
+            if failure_headers[index] || ends_here || cargo_test_binary_header(line).is_some() {
                 in_successes = false;
-                child_starts.clear();
             } else if *line == "successes:" && !in_successes {
                 in_successes = lines[index + 1..]
                     .iter()
@@ -911,6 +895,17 @@ fn success_output_mask(lines: &[&str], failure_headers: &[bool]) -> Vec<bool> {
             in_successes
         })
         .collect()
+}
+
+/// Whether the last lines are libtest's closing `successes:` list: the heading,
+/// then only indented names and blank lines.
+fn follows_success_names(before: &[&str]) -> bool {
+    before
+        .iter()
+        .rev()
+        .filter(|line| !line.trim().is_empty())
+        .find(|line| !line.starts_with(char::is_whitespace))
+        .is_some_and(|line| *line == "successes:")
 }
 
 fn listed_failure_counts(output: &str) -> std::collections::HashMap<&str, usize> {
