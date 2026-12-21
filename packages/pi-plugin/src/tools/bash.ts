@@ -697,6 +697,9 @@ async function callBashWithPermissionLoop(
             piPowerShellAskText(String(params.command ?? "")),
             { signal: extCtx.signal },
           );
+          // Pi's `ui.confirm` returns `false` for both an explicit "no" and an
+          // abort signal, so the plugin cannot distinguish them after `confirm`
+          // resolves; keep `throwIfAborted()` first so aborts stay uncounted.
           extCtx.signal?.throwIfAborted();
           if (!approved) {
             throw new BridgeError(

@@ -1,3 +1,4 @@
+use std::hash::BuildHasher as _;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -932,9 +933,28 @@ pub const REPEAT_ASK_TOKEN_FIELD: &str = "repeat_ask_token";
 
 static NEXT_REPEAT_ASK_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+fn repeat_ask_instance_nonce() -> &'static str {
+    static NONCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NONCE.get_or_init(|| {
+        // Scope ask tokens to this engine instance so a stale retry or late
+        // denial from before an engine restart can never collide with `ask:1`
+        // minted after the restart.
+        let pid = std::process::id();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+        std::hash::Hash::hash(&(pid, nanos), &mut hasher);
+        let rand_bits = std::hash::Hasher::finish(&hasher);
+        format!("{pid:x}-{nanos:x}-{rand_bits:016x}")
+    })
+}
+
 fn next_repeat_ask_token() -> String {
     let id = NEXT_REPEAT_ASK_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    format!("ask:{id}")
+    let nonce = repeat_ask_instance_nonce();
+    format!("ask:{nonce}:{id}")
 }
 
 /// One agent tool call as the repeat breaker sees it, captured from the call's
@@ -1044,6 +1064,7 @@ impl RepeatObservation {
                 .repeat_breaker()
                 .clear_completed_history_and_retire_ask(
                     &self.session_id,
+                    Some(&self.call),
                     self.retry_ask_token.as_deref(),
                 );
             return;

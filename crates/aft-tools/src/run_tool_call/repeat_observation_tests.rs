@@ -1173,12 +1173,125 @@ fn approved_shell_command_reporting_file_changes_retires_its_pending_ask() {
             start + Duration::from_secs(8),
         )
         .is_none());
+    // Also verify that a file-changing shell command NEVER retires another
+    // call's pending ask — even if a forged or stale token from another key is
+    // passed, only `(key, token)` matching the command itself is retired.
+    let other_args = json!({"path": "/outside/sibling.txt"});
+    let mut other_ask = Response::error(
+        "other-ask",
+        crate::protocol::ERROR_PERMISSION_REQUIRED,
+        "allow sibling?",
+    );
+    let mut other_ask_text = "allow sibling?".to_string();
+    RepeatObservation::for_agent_call("shell-fc-sess", "read", &other_args, false, false, false)
+        .unwrap()
+        .observe_at(
+            &ctx,
+            &mut other_ask,
+            &mut other_ask_text,
+            start + Duration::from_secs(10),
+        );
+    let other_tok = ask_token_of(&other_ask);
+
+    // Run a file-changing shell command that mistakenly carries `other_tok`
+    // (or runs while `other_tok` is pending for a different call).
+    let mut fc_with_other = Response::success(
+        "shell-fc-other",
+        json!({
+            "exit_code": 0,
+            "_bash_changed_files": {"files": [{"path": "b.txt", "status": "created"}]}
+        }),
+    );
+    let mut fc_with_other_text = "ok".to_string();
+    RepeatObservation::for_agent_call(
+        "shell-fc-sess",
+        "bash",
+        &with_ask_token(&json!({"command": "touch b.txt"}), &other_tok),
+        false,
+        false,
+        false,
+    )
+    .unwrap()
+    .observe_at(
+        &ctx,
+        &mut fc_with_other,
+        &mut fc_with_other_text,
+        start + Duration::from_secs(12),
+    );
+
+    // The sibling call's pending ask MUST still be alive and settle cleanly.
+    assert!(ctx
+        .repeat_breaker()
+        .settle_permission_denial_at(
+            "shell-fc-sess",
+            &other_tok,
+            denial_output,
+            start + Duration::from_secs(14),
+        )
+        .is_none());
     assert_eq!(
         aft_engine::test_bridge::search_misc::session_call_counts(ctx.repeat_breaker())
             .get("shell-fc-sess")
             .copied(),
+        Some(1),
+        "another call's pending ask must survive a file-changing shell command and settle normally"
+    );
+}
+
+#[test]
+fn minted_repeat_ask_tokens_include_process_instance_nonce() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = crate::config::Config {
+        project_root: Some(temp.path().to_owned()),
+        storage_dir: Some(temp.path().join("storage")),
+        ..Default::default()
+    };
+    let ctx = crate::test_context(Box::new(crate::parser::TreeSitterProvider::new()), config);
+    let args = json!({"path": "/outside/nonce-check.txt"});
+    let start = Instant::now();
+
+    let mut ask = Response::error(
+        "nonce-ask",
+        crate::protocol::ERROR_PERMISSION_REQUIRED,
+        "allow?",
+    );
+    let mut text = "allow?".to_string();
+    RepeatObservation::for_agent_call("nonce-sess", "read", &args, false, false, false)
+        .unwrap()
+        .observe_at(&ctx, &mut ask, &mut text, start);
+    let tok = ask_token_of(&ask);
+    let parts: Vec<&str> = tok.split(':').collect();
+    assert_eq!(
+        parts.len(),
+        3,
+        "ask token must carry a per-instance nonce (`ask:<nonce>:<seq>`), got {tok}"
+    );
+    assert_eq!(parts[0], "ask");
+    assert!(!parts[1].is_empty(), "instance nonce must be non-empty");
+    assert!(
+        parts[2].parse::<u64>().is_ok(),
+        "sequence suffix must be numeric, got {tok}"
+    );
+    // A pre-restart bare token `ask:1` cannot settle the post-restart ask.
+    let denial_output = aft_engine::repeat_state::RepeatOutput {
+        text_hash: crate::response_finalize::repeat_breaker::output_hash("Permission denied"),
+        attachment_hash: None,
+    };
+    assert!(ctx
+        .repeat_breaker()
+        .settle_permission_denial_at(
+            "nonce-sess",
+            "ask:1",
+            denial_output,
+            start + Duration::from_secs(1),
+        )
+        .is_none());
+    assert_eq!(
+        aft_engine::test_bridge::search_misc::session_call_counts(ctx.repeat_breaker())
+            .get("nonce-sess")
+            .copied(),
         None,
-        "late denial after a file-changing shell approval must not record a phantom refusal"
+        "a stale token from a previous process must not settle a live ask"
     );
 }
 

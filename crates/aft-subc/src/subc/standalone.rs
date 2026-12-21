@@ -4,9 +4,16 @@ use super::*;
 use crate::access_policy::AskRoute;
 use std::sync::{atomic::AtomicU64, LazyLock, Mutex};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ElicitationAnswer {
+    Allow,
+    Cancel,
+    Deny,
+}
+
 struct Pending {
     writer: WriterSender,
-    answer: oneshot::Sender<bool>,
+    answer: oneshot::Sender<ElicitationAnswer>,
 }
 
 // Bash permission requests allocate correlations upward from 1. Start outside
@@ -109,9 +116,16 @@ pub fn reply(writer: &WriterSender, frame: &Frame) -> bool {
         return false;
     }
     let pending = pending.remove(&key).unwrap();
-    let _ = pending.answer.send(
-        frame.header.ty == FrameType::Response && bash_elicitation_reply_is_allow(&frame.body),
-    );
+    let answer = if frame.header.ty == FrameType::Response {
+        match classify_bash_elicitation_reply(&frame.body) {
+            BashElicitationReply::Allow => ElicitationAnswer::Allow,
+            BashElicitationReply::Cancel => ElicitationAnswer::Cancel,
+            BashElicitationReply::Deny => ElicitationAnswer::Deny,
+        }
+    } else {
+        ElicitationAnswer::Deny
+    };
+    let _ = pending.answer.send(answer);
     true
 }
 
@@ -200,9 +214,9 @@ where
         {
             break;
         }
-        let allowed = loop {
+        let answer = loop {
             tokio::select! {
-                answer = &mut received => break answer.unwrap_or(false),
+                answer = &mut received => break answer.unwrap_or(ElicitationAnswer::Deny),
                 // Unanswered within the reply budget: the typed pending
                 // outcome, not a refusal and not a run that would miss its
                 // own deadline.
@@ -216,8 +230,20 @@ where
                 }
             }
         };
-        if !allowed {
-            break;
+        match answer {
+            ElicitationAnswer::Allow => {}
+            ElicitationAnswer::Cancel => {
+                // Explicit cancellation is not a repeat refusal: mark the
+                // synthesized error with `cancelled` so the caller leaves the
+                // pending ask uncounted instead of recording a refusal.
+                let response = Response::error(
+                    &call.request_id,
+                    "cancelled",
+                    "outside-path access request was cancelled",
+                );
+                return Some((response, None));
+            }
+            ElicitationAnswer::Deny => break,
         }
         #[cfg(any(test, feature = "test-hooks"))]
         {

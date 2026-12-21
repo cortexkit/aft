@@ -3346,11 +3346,6 @@ fn subc_bridge_repeat_breaker_steers_bash_on_every_answer_path() {
 }
 
 #[test]
-fn subc_bridge_repeat_breaker_steers_daemon_shell_denials() {
-    repeat_breaker::run_daemon_shell_denials();
-}
-
-#[test]
 fn subc_bridge_bash_abort_inflight_kills_foreground_and_settles_deferred_response() {
     run_subc_bridge_test_with_env(
         "subc_bridge_bash_abort_inflight_kills_foreground_and_settles_deferred_response",

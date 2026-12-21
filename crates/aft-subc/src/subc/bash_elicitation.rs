@@ -175,11 +175,30 @@ pub(super) fn build_bash_elicitation_request_frame(
     .map_err(SubcError::FrameBuild)
 }
 
-pub(super) fn bash_elicitation_reply_is_allow(body: &[u8]) -> bool {
+pub(super) enum BashElicitationReply {
+    Allow,
+    Cancel,
+    Deny,
+}
+
+pub(super) fn classify_bash_elicitation_reply(body: &[u8]) -> BashElicitationReply {
     let Ok(value) = serde_json::from_slice::<Value>(body) else {
-        return false;
+        return BashElicitationReply::Deny;
     };
-    flat_bash_elicitation_reply_is_allow(&value) || mcp_bash_elicitation_reply_is_allow(&value)
+    if flat_bash_elicitation_reply_is_allow(&value) || mcp_bash_elicitation_reply_is_allow(&value) {
+        return BashElicitationReply::Allow;
+    }
+    if mcp_bash_elicitation_reply_is_cancel(&value) {
+        return BashElicitationReply::Cancel;
+    }
+    BashElicitationReply::Deny
+}
+
+pub(super) fn bash_elicitation_reply_is_allow(body: &[u8]) -> bool {
+    matches!(
+        classify_bash_elicitation_reply(body),
+        BashElicitationReply::Allow
+    )
 }
 
 fn flat_bash_elicitation_reply_is_allow(value: &Value) -> bool {
@@ -200,6 +219,13 @@ fn mcp_bash_elicitation_reply_is_allow(value: &Value) -> bool {
         return false;
     };
     content.len() == 1 && content.get("decision").and_then(Value::as_str) == Some("allow")
+}
+
+fn mcp_bash_elicitation_reply_is_cancel(value: &Value) -> bool {
+    let Some(object) = value.as_object() else {
+        return false;
+    };
+    object.len() == 1 && object.get("action").and_then(Value::as_str) == Some("cancel")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -443,7 +469,13 @@ pub(super) async fn handle_bash_elicitation_reply(
         .await;
     }
 
-    if frame.header.ty == FrameType::Response && bash_elicitation_reply_is_allow(&frame.body) {
+    let reply = if frame.header.ty == FrameType::Response {
+        classify_bash_elicitation_reply(&frame.body)
+    } else {
+        BashElicitationReply::Deny
+    };
+
+    if matches!(reply, BashElicitationReply::Allow) {
         if let Some(identity) = routes.get(&key.route).or(pending.custody_identity.as_ref()) {
             let _secret_identity = secret_consent::SecretIdentityGuard::install(identity.clone());
             let _grant_scope =
@@ -498,13 +530,17 @@ pub(super) async fn handle_bash_elicitation_reply(
         );
     }
 
+    // An explicit MCP `{"action": "cancel"}` cancels the pending ask without
+    // recording it as a repeat refusal; declines, denies, errors, and malformed
+    // replies are terminal denials and count toward the repeat breaker.
+    let observe_executor = (!matches!(reply, BashElicitationReply::Cancel)).then_some(executor);
     settle_pending_bash_ask_denied(
         tx,
         pending,
         routes,
         live_roots,
         route_bash_cancels,
-        Some(executor),
+        observe_executor,
         shutdown,
         metrics,
     )

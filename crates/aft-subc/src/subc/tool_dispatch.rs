@@ -512,7 +512,10 @@ async fn hold_for_consent(
             if daemon_synthesized_refusal
                 && plain_run.identity.run_owner.is_none()
                 && !crate::run_tool_call::is_intermediate_permission_ask(&response)
-                && response.data.get("code").and_then(Value::as_str) != Some("access_pending")
+                && !matches!(
+                    response.data.get("code").and_then(Value::as_str),
+                    Some("access_pending" | "cancelled")
+                )
             {
                 let active_token = latest_ask_token.lock().unwrap().clone();
                 if let (Some(token), Some(ctx)) = (

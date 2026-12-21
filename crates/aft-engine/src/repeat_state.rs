@@ -412,27 +412,38 @@ impl RepeatBreaker {
     /// so any concurrent permission retry or terminal denial still resolves
     /// cleanly.
     ///
-    /// When `retire_ask_token` is provided (e.g. an approved shell command that
-    /// changed files finished after an ask), retire that exact pending ask and
-    /// record its token as settled so a late denial cannot record a phantom
-    /// refusal for a call that already finished.
+    /// When `call` and `retire_ask_token` are provided (e.g. an approved shell
+    /// command that changed files finished after an ask), retire only a pending
+    /// ask whose `(key, token)` matches that call and record its token as
+    /// settled so a late denial cannot record a phantom refusal for a call that
+    /// already finished — without ever retiring or settling another call's ask.
     pub fn clear_completed_history_and_retire_ask(
         &self,
         session_id: &str,
+        call: Option<&RepeatObservation>,
         retire_ask_token: Option<&str>,
     ) {
+        let retire_key = call
+            .filter(|call| !call.is_reset_only())
+            .map(|call| RepeatKey {
+                tool: call.tool.clone(),
+                input_hash: hash_value(&call.semantic_key),
+            });
         let mut sessions = self.sessions.lock();
         if let Some(session) = sessions.get_mut(session_id) {
             session.calls.clear();
-            if let Some(token) = retire_ask_token.filter(|token| !token.is_empty()) {
+            if let (Some(key), Some(token)) = (
+                retire_key,
+                retire_ask_token.filter(|token| !token.is_empty()),
+            ) {
                 if let Some(index) = session
                     .pending_asks
                     .iter()
-                    .rposition(|ask| ask.token == token)
+                    .rposition(|ask| ask.key == key && ask.token == token)
                 {
                     session.pending_asks.remove(index);
+                    session.record_settled_token(token.to_string());
                 }
-                session.record_settled_token(token.to_string());
             }
             if session.pending_asks.is_empty() && session.settled_ask_tokens.is_empty() {
                 sessions.remove(session_id);
@@ -441,7 +452,7 @@ impl RepeatBreaker {
     }
 
     pub fn clear_completed_history(&self, session_id: &str) {
-        self.clear_completed_history_and_retire_ask(session_id, None);
+        self.clear_completed_history_and_retire_ask(session_id, None, None);
     }
 
     pub fn clear_session(&self, session_id: &str) {
