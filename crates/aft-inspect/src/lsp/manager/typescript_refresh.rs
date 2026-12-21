@@ -60,11 +60,13 @@ impl TypescriptProjectCache {
 impl LspManager {
     #[doc(hidden)]
     pub fn is_typescript_project_member(path: &Path) -> bool {
-        path.file_name().is_some_and(|name| name == "package.json")
-            || matches!(
-                path.extension().and_then(|ext| ext.to_str()),
-                Some("ts" | "tsx" | "mts" | "cts")
-            )
+        matches!(
+            path.file_name().and_then(|name| name.to_str()),
+            Some("package.json" | "tsconfig.json" | "jsconfig.json")
+        ) || matches!(
+            path.extension().and_then(|ext| ext.to_str()),
+            Some("ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs")
+        )
     }
 
     /// A source can enter or leave tsserver's project without changing any of
@@ -249,6 +251,27 @@ impl LspManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typescript_project_members_include_javascript_and_project_configs() {
+        for path in [
+            "src/member.js",
+            "src/component.jsx",
+            "src/module.mjs",
+            "src/module.cjs",
+            "project/tsconfig.json",
+            "project/jsconfig.json",
+            "project/package.json",
+        ] {
+            assert!(
+                LspManager::is_typescript_project_member(Path::new(path)),
+                "{path}"
+            );
+        }
+        assert!(!LspManager::is_typescript_project_member(Path::new(
+            "project/data.json"
+        )));
+    }
 
     #[test]
     fn older_or_unknown_typescript_needs_a_status_reply_to_fence_a_reload() {
