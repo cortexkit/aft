@@ -1,12 +1,12 @@
 //! Frozen display.read replies committed before their bus wakes.
 use aft_base::private_storage::sqlite_integer::{bind_usize, read_usize};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use std::time::{Duration, Instant};
 
-/// Records stay protected for ten minutes after their wake is acknowledged,
-/// and a busy computer writes about 30 a minute, so the count cap must hold
-/// several hundred at once. Pull bytes average under 2 KiB, so the byte cap is
-/// what bounds disk use.
-pub(crate) const MAX_RECORDS: usize = 4096;
+/// A normal ten-minute window held 2,914 acknowledged records (~290/min),
+/// and peaks filled all 4,096 slots. Allow four times that many small records;
+/// at the observed average of about 1.1 KiB, the byte cap is reached first.
+pub(crate) const MAX_RECORDS: usize = 16_384;
 pub(crate) const MAX_BYTES: usize = 16 * 1024 * 1024;
 const SWEEP_LIMIT: usize = 64;
 
@@ -14,7 +14,37 @@ const SWEEP_LIMIT: usize = 64;
 /// deferral of a full stretch is logged, and the total when admission resumes.
 static DEFERRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-pub(crate) const CACHE_DDL: &str = r#"
+static EVICTIONS: parking_lot::Mutex<Evictions> = parking_lot::Mutex::new(Evictions {
+    count: 0,
+    bytes: 0,
+    last_log: None,
+});
+
+#[derive(Default)]
+struct Evictions {
+    count: u64,
+    bytes: u64,
+    last_log: Option<Instant>,
+}
+
+impl Evictions {
+    fn record(&mut self, now: Instant, count: usize, bytes: usize) -> Option<(u64, u64)> {
+        self.count += count as u64;
+        self.bytes += bytes as u64;
+        if self
+            .last_log
+            .is_some_and(|last| now.duration_since(last) < Duration::from_secs(60))
+        {
+            return None;
+        }
+        self.last_log = Some(now);
+        Some((self.count, self.bytes))
+    }
+}
+
+const CACHE_DDL: &str = r#"
+-- Writers must use UPSERT, not REPLACE: its implicit DELETE does not fire
+-- triggers when recursive_triggers is off.
 CREATE TABLE IF NOT EXISTS display_records (
   record_id TEXT NOT NULL PRIMARY KEY,
   pull_bytes BLOB NOT NULL,
@@ -25,18 +55,59 @@ CREATE INDEX IF NOT EXISTS idx_display_records_expiry ON display_records (
   CASE WHEN wake_acked_at_ms IS NULL THEN announced_at_ms + 86400000
        ELSE wake_acked_at_ms + 600000 END
 );
+CREATE TABLE IF NOT EXISTS display_record_totals (
+  singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+  record_count INTEGER NOT NULL,
+  pull_bytes INTEGER NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS display_records_count_insert AFTER INSERT ON display_records
+BEGIN
+  UPDATE display_record_totals
+  SET record_count = record_count + 1, pull_bytes = pull_bytes + length(NEW.pull_bytes)
+  WHERE singleton = 1;
+END;
+CREATE TRIGGER IF NOT EXISTS display_records_count_delete AFTER DELETE ON display_records
+BEGIN
+  UPDATE display_record_totals
+  SET record_count = record_count - 1, pull_bytes = pull_bytes - length(OLD.pull_bytes)
+  WHERE singleton = 1;
+END;
+CREATE TRIGGER IF NOT EXISTS display_records_count_update AFTER UPDATE OF pull_bytes ON display_records
+BEGIN
+  UPDATE display_record_totals
+  SET pull_bytes = pull_bytes + length(NEW.pull_bytes) - length(OLD.pull_bytes)
+  WHERE singleton = 1;
+END;
 "#;
 
 const EXPIRY: &str = "CASE WHEN wake_acked_at_ms IS NULL THEN announced_at_ms + 86400000 ELSE wake_acked_at_ms + 600000 END";
 pub const AWAITED_NOTICE_PREFIX: &str = "notice:awaited:";
 
 pub(super) fn install(conn: &Connection) -> rusqlite::Result<()> {
-    // This optional delivery cache is outside the numbered schema: no older
-    // reader touches it, and losing it costs only a display pull. Keep these
-    // statements idempotent if a later numbered migration adopts the table.
-    conn.execute_batch(CACHE_DDL)?;
+    // Older writers use the same table, so keep the accounting in SQLite.
+    // Reconcile on writable open to seed existing caches or repair drift.
+    // Install and reconcile together so no writer can slip between them.
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    tx.execute_batch(CACHE_DDL)?;
+    tx.execute(
+        "INSERT INTO display_record_totals (singleton, record_count, pull_bytes)
+         SELECT 1, count(*), coalesce(sum(length(pull_bytes)), 0) FROM display_records WHERE true
+         ON CONFLICT(singleton) DO UPDATE SET
+           record_count = excluded.record_count, pull_bytes = excluded.pull_bytes
+         WHERE record_count <> excluded.record_count OR pull_bytes <> excluded.pull_bytes",
+        [],
+    )?;
+    tx.commit()?;
     sweep(conn, now_ms())?;
     Ok(())
+}
+
+fn totals(conn: &Connection) -> rusqlite::Result<(usize, usize)> {
+    conn.query_row(
+        "SELECT record_count, pull_bytes FROM display_record_totals WHERE singleton = 1",
+        [],
+        |row| Ok((read_usize(row, 0)?, read_usize(row, 1)?)),
+    )
 }
 
 pub fn now_ms() -> i64 {
@@ -82,7 +153,10 @@ pub(crate) fn sweep(conn: &Connection, now_ms: i64) -> rusqlite::Result<usize> {
         bytes += deleted * size;
     }
     if count > 0 {
-        log::info!("display store eviction: reason=expired count={count} bytes={bytes}");
+        let mut evictions = EVICTIONS.lock();
+        if let Some((total_count, total_bytes)) = evictions.record(Instant::now(), count, bytes) {
+            log::info!("display store eviction: reason=expired total_count={total_count} total_bytes={total_bytes}");
+        }
     }
     Ok(count)
 }
@@ -100,7 +174,7 @@ pub fn persist(conn: &Connection, id: &str, bytes: &[u8], now_ms: i64) -> rusqli
     // IMMEDIATE takes the write lock now, so the busy timeout applies. A
     // deferred transaction that reads first fails at once with
     // SQLITE_BUSY_SNAPSHOT if another connection commits before the INSERT.
-    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     sweep(&tx, now_ms)?;
     let existing: Option<Vec<u8>> = tx
         .query_row(
@@ -119,21 +193,13 @@ pub fn persist(conn: &Connection, id: &str, bytes: &[u8], now_ms: i64) -> rusqli
             return Ok(false);
         }
     } else {
-        let (mut count, mut used): (usize, usize) = tx.query_row(
-            "SELECT count(*), coalesce(sum(length(pull_bytes)),0) FROM display_records",
-            [],
-            |row| Ok((read_usize(row, 0)?, read_usize(row, 1)?)),
-        )?;
+        let (mut count, mut used) = totals(&tx)?;
         // Expired pages may remain after the first bounded sweep. Reclaim only
         // as many pages as admission needs; protected rows are never victims.
         while (count >= MAX_RECORDS || used.saturating_add(bytes.len()) > MAX_BYTES)
             && sweep(&tx, now_ms)? > 0
         {
-            (count, used) = tx.query_row(
-                "SELECT count(*), coalesce(sum(length(pull_bytes)),0) FROM display_records",
-                [],
-                |row| Ok((read_usize(row, 0)?, read_usize(row, 1)?)),
-            )?;
+            (count, used) = totals(&tx)?;
         }
         if count >= MAX_RECORDS || used.saturating_add(bytes.len()) > MAX_BYTES {
             if DEFERRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {

@@ -2,7 +2,7 @@ use super::*;
 
 fn database() -> Connection {
     let conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch(CACHE_DDL).unwrap();
+    install(&conn).unwrap();
     conn
 }
 
@@ -22,6 +22,25 @@ fn display_read_store_ack_window_is_inclusive_and_unacked_survives_twenty_four_h
     assert!(read(&conn, "unacked", now + 86_400_000).unwrap().is_some());
     assert!(read(&conn, "unacked", now + 86_400_001).unwrap().is_none());
     assert_eq!(sweep(&conn, now + 86_400_001).unwrap(), 2);
+}
+
+#[test]
+fn display_read_store_admits_a_peak_ten_minute_window() {
+    let conn = database();
+    let count = 5_000;
+    let bytes = [b'x'; 1_100];
+    let start = 1_000_000;
+    for index in 0..count {
+        let id = index.to_string();
+        let now = start + index as i64 * 120;
+        assert!(persist(&conn, &id, &bytes, now).unwrap(), "record {index}");
+        acknowledged(&conn, &id, now).unwrap();
+    }
+    assert_eq!(totals(&conn).unwrap(), (count, count * bytes.len()));
+    assert_eq!(
+        read(&conn, "0", start + 600_000).unwrap().as_deref(),
+        Some(bytes.as_slice())
+    );
 }
 
 #[test]
@@ -68,6 +87,98 @@ fn display_read_store_sweep_bounds_each_page_and_retry_preserves_first_bytes() {
 }
 
 #[test]
+fn display_read_store_totals_follow_retries_replacements_expiry_and_discard() {
+    let conn = database();
+    let now = 1_000_000;
+    assert!(persist(&conn, "record", b"first", now).unwrap());
+    assert_eq!(totals(&conn).unwrap(), (1, 5));
+    assert!(persist(&conn, "record", b"first", now).unwrap());
+    assert!(!persist(&conn, "record", b"different", now).unwrap());
+    assert_eq!(totals(&conn).unwrap(), (1, 5));
+    conn.execute(
+        "INSERT INTO display_records(record_id, pull_bytes, announced_at_ms) VALUES (?1, ?2, ?3)
+         ON CONFLICT(record_id) DO UPDATE SET pull_bytes = excluded.pull_bytes",
+        params!["record", b"replacement".as_slice(), now],
+    )
+    .unwrap();
+    assert_eq!(totals(&conn).unwrap(), (1, 11));
+
+    let notice = "notice:awaited:a";
+    assert!(prepare_awaited_notice(&conn, notice, b"draft", now).unwrap());
+    assert_eq!(totals(&conn).unwrap(), (2, 16));
+    assert!(commit_awaited_notice(&conn, notice, now).unwrap());
+    assert_eq!(totals(&conn).unwrap(), (2, 16));
+    discard_unlinked_notice(&conn, notice).unwrap();
+    assert_eq!(totals(&conn).unwrap(), (1, 11));
+
+    acknowledged(&conn, "record", now).unwrap();
+    assert_eq!(sweep(&conn, now + 600_001).unwrap(), 1);
+    assert_eq!(totals(&conn).unwrap(), (0, 0));
+}
+
+#[test]
+fn display_read_store_totals_follow_older_writes_and_reconcile_on_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("aft.db");
+    let older = Connection::open(&path).unwrap();
+    older
+        .execute_batch(
+            "CREATE TABLE display_records (
+                record_id TEXT NOT NULL PRIMARY KEY,
+                pull_bytes BLOB NOT NULL,
+                announced_at_ms INTEGER NOT NULL,
+                wake_acked_at_ms INTEGER
+             );",
+        )
+        .unwrap();
+    let insert = "INSERT INTO display_records(record_id, pull_bytes, announced_at_ms)
+                  VALUES (?1, ?2, ?3)";
+    let now = now_ms();
+    older
+        .execute(insert, params!["before", b"abc".as_slice(), now])
+        .unwrap();
+    let conn = crate::db::open(&path).unwrap();
+    assert_eq!(totals(&conn).unwrap(), (1, 3));
+
+    older
+        .execute(insert, params!["after", b"defg".as_slice(), now])
+        .unwrap();
+    assert_eq!(totals(&conn).unwrap(), (2, 7));
+    older
+        .execute("DELETE FROM display_records WHERE record_id = 'before'", [])
+        .unwrap();
+    assert_eq!(totals(&conn).unwrap(), (1, 4));
+
+    conn.execute(
+        "UPDATE display_record_totals SET record_count = 0, pull_bytes = 0",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    let reopened = crate::db::open(&path).unwrap();
+    assert_eq!(totals(&reopened).unwrap(), (1, 4));
+}
+
+#[test]
+fn display_read_store_eviction_log_is_limited_to_one_running_total_per_minute() {
+    let start = Instant::now();
+    let mut evictions = Evictions::default();
+    assert_eq!(evictions.record(start, 1, 10), Some((1, 10)));
+    assert_eq!(
+        evictions.record(start + Duration::from_secs(59), 2, 20),
+        None
+    );
+    assert_eq!(
+        evictions.record(start + Duration::from_secs(60), 3, 30),
+        Some((6, 60))
+    );
+    assert_eq!(
+        evictions.record(start + Duration::from_secs(61), 4, 40),
+        None
+    );
+}
+
+#[test]
 fn display_read_cache_absent_or_readonly_is_memory_only_without_errors() {
     let absent = Connection::open_in_memory().unwrap();
     assert!(read(&absent, "any", 0).unwrap().is_none());
@@ -76,7 +187,7 @@ fn display_read_cache_absent_or_readonly_is_memory_only_without_errors() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("aft.db");
     let conn = Connection::open(&path).unwrap();
-    conn.execute_batch(CACHE_DDL).unwrap();
+    install(&conn).unwrap();
     assert!(persist(&conn, "any", b"bytes", 0).unwrap());
     drop(conn);
     let readonly =
