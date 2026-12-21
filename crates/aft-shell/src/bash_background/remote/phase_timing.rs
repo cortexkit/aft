@@ -144,7 +144,8 @@ impl RemoteAdmissionProgress {
             _ => unreachable!("only admission phases have a progress note"),
         };
         let elapsed_ms = elapsed_at(self.elapsed_ms, self.received_at_ms, now_ms);
-        let elapsed = crate::lsp::manager::format_retry_delay(Duration::from_millis(elapsed_ms));
+        let elapsed =
+            aft_inspect::lsp::manager::format_retry_delay(Duration::from_millis(elapsed_ms));
         if self.detail.is_empty() {
             format!("The remote job is {step} ({elapsed} so far).")
         } else {

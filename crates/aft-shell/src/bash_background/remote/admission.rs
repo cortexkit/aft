@@ -297,6 +297,7 @@ mod tests {
             let mut state = task.state.lock().unwrap();
             let remote = state.metadata.remote.as_mut().unwrap();
             remote.accepted = false;
+            remote.queue_position = None;
             remote.explicit_runon = true;
         }
         TaskSink::new(&registry, task)
