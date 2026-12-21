@@ -403,12 +403,18 @@ pub(crate) fn request_session(native: &str) -> Result<Cow<'_, str>, crate::error
     })
 }
 
-pub(crate) fn request_agent_namespace(
+pub(crate) fn selected_request_namespace(
     native: &str,
 ) -> Result<Option<Namespace>, crate::error::AftError> {
     let session = request_session(native)?;
-    Ok(
-        (request_harness_segment().as_deref() == Some(AGENT_SEGMENT))
-            .then(|| Namespace::agent(&session)),
-    )
+    Ok(REQUEST.with(|slot| {
+        let request = slot.borrow();
+        request
+            .as_ref()
+            .filter(|request| request.session.is_some())
+            .map(|request| Namespace {
+                segment: request.segment.clone(),
+                session: session.into_owned(),
+            })
+    }))
 }

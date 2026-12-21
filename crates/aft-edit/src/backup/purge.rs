@@ -576,7 +576,7 @@ pub fn purge_session_path(
     resident_db: impl FnOnce(&Path) -> Option<Arc<DbMutex>>,
 ) -> Result<PurgeReport, String> {
     let resolved =
-        super::namespace::request_agent_namespace(session).map_err(|error| error.to_string())?;
+        super::namespace::selected_request_namespace(session).map_err(|error| error.to_string())?;
     let session = resolved.as_ref().map_or(session, |ns| ns.session.as_str());
     let (storage_dir, own_db) = {
         let guard = store.lock();
@@ -601,7 +601,9 @@ pub fn purge_session_path(
         &request,
         db,
         &[store],
-        resolved.is_some(),
+        resolved
+            .as_ref()
+            .is_some_and(|ns| ns.segment == super::namespace::AGENT_SEGMENT),
     ))
 }
 
@@ -651,7 +653,7 @@ pub fn session_path_keys(
     path: &Path,
     resident_db: impl FnOnce(&Path) -> Option<Arc<DbMutex>>,
 ) -> Vec<PathBuf> {
-    let Ok(resolved) = super::namespace::request_agent_namespace(session) else {
+    let Ok(resolved) = super::namespace::selected_request_namespace(session) else {
         return Vec::new();
     };
     let session = resolved.as_ref().map_or(session, |ns| ns.session.as_str());
@@ -952,18 +954,9 @@ impl BackupStore {
         self.clear_db_mirror_sync();
     }
 
-    /// True when this store persists into `storage_dir` under `namespace`,
-    /// either as its configured namespace or as one a request's route used.
+    /// Only evict resident stacks for the namespace being purged.
     fn uses_namespace(&self, storage_dir: &Path, namespace: Option<&str>) -> bool {
-        let serves_namespace = self.storage_harness.as_deref() == namespace
-            || namespace.is_some_and(|namespace| {
-                self.storage_harness.is_some()
-                    && self
-                        .request_namespaces
-                        .read()
-                        .is_ok_and(|namespaces| namespaces.contains(namespace))
-            });
-        serves_namespace
+        self.resident_namespace.as_deref() == namespace
             && self
                 .storage_dir
                 .as_deref()

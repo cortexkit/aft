@@ -183,6 +183,15 @@ fn copy_keyless_root_restores_history_after_same_key_was_refused() {
 
 #[test]
 fn agent_history_copy_before_bind_does_not_duplicate_undo_or_checkpoint() {
+    copy_before_bind(false);
+}
+
+#[test]
+fn agent_history_copy_before_bind_does_not_resurrect_consumed_history() {
+    copy_before_bind(true);
+}
+
+fn copy_before_bind(consumed: bool) {
     use crate::backup::namespace::{AgentHistory, HeadRoute, Namespace};
     use std::time::{Duration, Instant};
 
@@ -245,6 +254,15 @@ fn agent_history_copy_before_bind_does_not_duplicate_undo_or_checkpoint() {
     }
     let copied = f.copy(&f.root).unwrap();
     assert_eq!((copied.undo_entries, copied.checkpoints), (2, 1));
+    if consumed {
+        let lease = AgentHistory::enter(root, &db, &old, true).unwrap();
+        lease.run(&old.native, false, || {
+            f.undo(Harness::Pi)
+                .restore_last_operation("source")
+                .unwrap();
+            assert!(f.checkpoints(Harness::Pi).delete("source", "saved"));
+        });
+    }
     bind(&new);
     let noop = copy(
         &f.stores,
@@ -263,7 +281,10 @@ fn agent_history_copy_before_bind_does_not_duplicate_undo_or_checkpoint() {
     let lease = AgentHistory::enter(root, &db, &new, true).unwrap();
     lease.run(&new.native, false, || {
         let mut store = f.undo(Harness::Runner);
-        assert_eq!(store.history("target", &path).len(), 2);
+        assert_eq!(
+            store.history("target", &path).len(),
+            if consumed { 1 } else { 2 }
+        );
         assert_eq!(
             f.checkpoints(Harness::Runner)
                 .list("target")
@@ -271,10 +292,12 @@ fn agent_history_copy_before_bind_does_not_duplicate_undo_or_checkpoint() {
                 .iter()
                 .map(|checkpoint| checkpoint.name.as_str())
                 .collect::<Vec<_>>(),
-            ["saved"]
+            if consumed { &[][..] } else { &["saved"][..] }
         );
-        store.restore_last_operation("target").unwrap();
-        assert_eq!(fs::read_to_string(&path).unwrap(), "one");
+        if !consumed {
+            store.restore_last_operation("target").unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), "one");
+        }
         store.restore_last_operation("target").unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "zero");
     });

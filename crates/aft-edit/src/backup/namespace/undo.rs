@@ -1,6 +1,7 @@
 use super::{migration::check_deadline, string, Namespace};
 use crate::backup::*;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 
 pub(crate) fn store(root: &Path, ns: &Namespace) -> BackupStore {
     let mut store = BackupStore::new();
@@ -42,7 +43,7 @@ pub(super) fn locked<T>(
     for dir in &dirs {
         create_private_durable_dir(dir.parent().expect("session directory parent"))
             .map_err(string)?;
-        let gate = session_gc_gate_until(dir, deadline)
+        let gate = session_gc_gate(dir, false)
             .map_err(string)?
             .ok_or("backup session stayed busy")?;
         let stacks = acquire_inactive_session_leases(dir)
@@ -268,7 +269,7 @@ fn order_operations(history: &mut History, mut order: u128) -> Result<u128, Stri
     let mut indegree = Vec::<usize>::new();
     let mut stacks = Vec::new();
     for stack in history.values() {
-        let mut ops = Vec::new();
+        let mut ops = Vec::<usize>::new();
         for item in stack {
             let mut add = || {
                 let index = after.len();

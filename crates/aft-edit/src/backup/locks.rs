@@ -42,7 +42,7 @@ pub(super) fn backup_namespace_admission(storage: &Path) -> std::io::Result<Advi
 pub(super) const NAMESPACE_WAIT_CAP: Duration = Duration::from_secs(5);
 /// Part of a request's remaining budget kept for answering after a namespace
 /// wait, so a wait that times out still leaves time to report why.
-const NAMESPACE_WAIT_REPLY_MARGIN: Duration = Duration::from_millis(500);
+pub(super) const NAMESPACE_WAIT_REPLY_MARGIN: Duration = Duration::from_millis(500);
 
 /// Deadline for a waiting namespace acquisition: [`NAMESPACE_WAIT_CAP`] from
 /// now, or the current request's deadline less the reply margin if that comes

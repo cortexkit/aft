@@ -199,6 +199,19 @@ fn agent_history_resumes_every_migration_step_and_keeps_undo_order() {
         assert!(matches!(result, Err(message) if message == format!("interrupted after {stop}")));
         assert!(undo::scoped_dir(root, &second).is_dir());
         assert!(checkpoints::session_dir(root, &second).is_dir());
+        let native_writer = undo::store(root, &second).snapshot_with_op(
+            &second.session,
+            &path,
+            "outside binder",
+            Some("outside binder"),
+        );
+        assert!(
+            native_writer
+                .unwrap_err()
+                .to_string()
+                .contains("interrupted migration"),
+            "{stop}"
+        );
         drop(db);
 
         let db = database(root);
@@ -390,4 +403,59 @@ fn agent_history_fences_equal_epoch_and_does_not_compare_epochs_across_refs() {
     assert!(lock(root, recreated.agent, true, Instant::now()).is_err());
     drop((a, b));
     assert!(AgentHistory::enter(root, &db, &recreated, true).is_ok());
+}
+
+#[test]
+fn agent_history_merges_by_stack_order_and_enforces_depth_at_publish() {
+    let t = tempfile::tempdir().unwrap();
+    let storage = t.path().join("storage");
+    fs::create_dir(&storage).unwrap();
+    let root = storage.as_path();
+    let db = database(root);
+    let route = HeadRoute {
+        native: Namespace::native(&Harness::Pi, "chat"),
+        agent: "head-id",
+        owner: "owner".into(),
+        scope_ref: "scope",
+        epoch: 1,
+    };
+    let path = t.path().join("edit.txt");
+    for (before, after) in [("zero", "one"), ("one", "two"), ("two", "three")] {
+        edit(root, &route.native, &path, before, after, after);
+    }
+    let session_dir = undo::scoped_dir(root, &route.native);
+    let meta = fs::read_dir(session_dir)
+        .unwrap()
+        .map(Result::unwrap)
+        .map(|d| d.path().join("meta.json"))
+        .find(|path| path.is_file())
+        .unwrap();
+    let mut raw: serde_json::Value = serde_json::from_slice(&fs::read(&meta).unwrap()).unwrap();
+    for (entry, order) in raw["entries"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .zip(["30", "20", "10"])
+    {
+        entry["order"] = order.into();
+    }
+    fs::write(meta, serde_json::to_vec(&raw).unwrap()).unwrap();
+    AgentHistory::register(root, &db, &route, || Ok(())).unwrap();
+    bind_before(
+        root,
+        &db,
+        &route,
+        "project",
+        Instant::now() + std::time::Duration::from_secs(10),
+        2,
+    )
+    .unwrap();
+    let agent = Namespace::agent(route.agent);
+    let mut store = undo::store(root, &agent);
+    assert_eq!(store.history(route.agent, &path).len(), 2);
+    for expected in ["two", "one"] {
+        store.restore_last_operation(route.agent).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+    }
+    assert!(store.history(route.agent, &path).is_empty());
 }

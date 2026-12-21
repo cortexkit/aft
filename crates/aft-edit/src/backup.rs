@@ -786,7 +786,9 @@ impl TryFrom<BackupRow> for BackupEntry {
             imported_guard: restore_metadata
                 .as_ref()
                 .and_then(|metadata| metadata.imported_guard.clone()),
-            copied_from_agent: restore_metadata.and_then(|metadata| metadata.copied_from_agent),
+            copied_from_agent: restore_metadata
+                .as_ref()
+                .and_then(|metadata| metadata.copied_from_agent.clone()),
             link_to,
             created_dirs: restore_metadata
                 .map(|metadata| metadata.created_dirs)
@@ -960,10 +962,6 @@ pub struct BackupStore {
     /// overrides `storage_harness` and `db_harness`. Purge's working stores
     /// turn it off because they address one namespace explicitly.
     follow_request_harness: bool,
-    /// Namespaces other than `storage_harness` that requests have read or
-    /// written through this store since it was configured. Purge consults this
-    /// so it also evicts in-memory stacks loaded under a route's namespace.
-    request_namespaces: RwLock<HashSet<String>>,
     resident_namespace: Option<String>,
     maintenance_ttl_hours: u32,
     db_pool: RwLock<Option<Arc<DbMutex>>>,
@@ -1075,7 +1073,6 @@ impl BackupStore {
             storage_dir: None,
             storage_harness: None,
             follow_request_harness: true,
-            request_namespaces: RwLock::new(HashSet::new()),
             resident_namespace: None,
             maintenance_ttl_hours: 0,
             db_pool: RwLock::new(None),
@@ -1276,9 +1273,6 @@ impl BackupStore {
         self.storage_harness = harness;
         self.resident_namespace = self.effective_storage_harness();
         self.maintenance_ttl_hours = ttl_hours;
-        if let Ok(mut namespaces) = self.request_namespaces.write() {
-            namespaces.clear();
-        }
         self.entries.clear();
         self.disk_index.clear();
         self.session_meta.clear();
@@ -2679,20 +2673,11 @@ impl BackupStore {
     /// A store configured without a harness keeps its unscoped layout.
     fn effective_storage_harness(&self) -> Option<String> {
         let configured = self.storage_harness.as_ref()?;
-        let segment = match request_harness_segment() {
-            Some(segment) if self.follow_request_harness && &segment != configured => segment,
-            _ => return Some(configured.clone()),
-        };
-        let known = self
-            .request_namespaces
-            .read()
-            .is_ok_and(|namespaces| namespaces.contains(&segment));
-        if !known {
-            if let Ok(mut namespaces) = self.request_namespaces.write() {
-                namespaces.insert(segment.clone());
-            }
+        if self.follow_request_harness {
+            request_harness_segment().or_else(|| Some(configured.clone()))
+        } else {
+            Some(configured.clone())
         }
-        Some(segment)
     }
 
     /// Harness column for SQLite backup rows, chosen like the disk namespace.
@@ -2804,6 +2789,9 @@ impl BackupStore {
         key: &Path,
     ) -> Option<Result<Vec<BackupEntryHead>, String>> {
         let (pool, harness) = self.db_pool_and_harness()?;
+        if harness == namespace::AGENT_SEGMENT {
+            return None;
+        }
         let conn = match pool.lock() {
             Ok(conn) => conn,
             Err(_) => return Some(Err("db mutex poisoned".to_string())),
@@ -2825,6 +2813,9 @@ impl BackupStore {
         session: &str,
     ) -> Option<Result<HashMap<PathBuf, BackupEntryHead>, String>> {
         let (pool, harness) = self.db_pool_and_harness()?;
+        if harness == namespace::AGENT_SEGMENT {
+            return None;
+        }
         let conn = match pool.lock() {
             Ok(conn) => conn,
             Err(_) => return Some(Err("db mutex poisoned".to_string())),
@@ -2880,6 +2871,9 @@ impl BackupStore {
         key: &Path,
     ) -> Option<Result<Vec<BackupEntry>, String>> {
         let (pool, harness) = self.db_pool_and_harness()?;
+        if harness == namespace::AGENT_SEGMENT {
+            return None;
+        }
         let conn = match pool.lock() {
             Ok(conn) => conn,
             Err(_) => return Some(Err("db mutex poisoned".to_string())),
@@ -2919,6 +2913,9 @@ impl BackupStore {
 
     fn load_latest_operation_from_db(&mut self, session: &str) -> Option<Result<bool, String>> {
         let (pool, harness) = self.db_pool_and_harness()?;
+        if harness == namespace::AGENT_SEGMENT {
+            return None;
+        }
         let conn = match pool.lock() {
             Ok(conn) => conn,
             Err(_) => return Some(Err("db mutex poisoned".to_string())),

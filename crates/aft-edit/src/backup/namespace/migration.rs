@@ -8,12 +8,12 @@ use crate::db::{backups, DbMutex};
 use crate::durability::{self, AtomicWriteDurability};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 #[cfg(test)]
 mod tests;
@@ -153,6 +153,7 @@ pub(super) fn bind_before(
         let result = (|| {
             plan.reserve(root)?;
             step("prepared")?;
+            durable_marker(&journal.join("publishing"))?;
             publish_and_commit(root, db, &plan)
         })();
         drop(publish);
@@ -283,15 +284,18 @@ impl Plan {
 
     fn release(&self, root: &Path) -> Result<(), String> {
         for dir in self.fenced_dirs(root) {
-            let path = reservation(&dir);
-            match fs::remove_file(&path) {
-                Ok(()) => durability::sync_dir(path.parent().expect("reservation parent"))
-                    .map_err(string)?,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(string(error)),
-            }
+            release_dir(&dir)?;
         }
         Ok(())
+    }
+}
+
+fn release_dir(dir: &Path) -> Result<(), String> {
+    let path = reservation(dir);
+    match fs::remove_file(&path) {
+        Ok(()) => durability::sync_dir(path.parent().expect("reservation parent")).map_err(string),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(string(error)),
     }
 }
 
@@ -365,7 +369,9 @@ fn finish_recovery(root: &Path, db: &DbMutex, journal: &Path, plan: &Plan) -> Re
     let undo = undo::scoped_dir(root, &target);
     let checkpoints = checkpoints::session_dir(root, &target);
     let rolled_back = journal.join("rolled-back");
-    if !rolled_back.try_exists().map_err(string)? {
+    if journal.join("publishing").try_exists().map_err(string)?
+        && !rolled_back.try_exists().map_err(string)?
+    {
         let _publish = undo::publish_gate(root)?;
         if plan.undo.is_some() {
             rollback(&undo::stage_dir(&staging(&undo), &target), &undo)?;
@@ -373,12 +379,11 @@ fn finish_recovery(root: &Path, db: &DbMutex, journal: &Path, plan: &Plan) -> Re
         if plan.checkpoints {
             rollback(&staging(&checkpoints), &checkpoints)?;
         }
-        durability::atomic_write(&rolled_back, b"", AtomicWriteDurability::FileAndDirectory)
-            .map_err(string)?;
+        durable_marker(&rolled_back)?;
     }
+    plan.release(root)?;
     remove_tree(&staging(&undo))?;
     remove_tree(&staging(&checkpoints))?;
-    plan.release(root)?;
     remove_journal(journal)
 }
 
@@ -405,6 +410,10 @@ fn cleanup_committed(
     let target_undo = undo::scoped_dir(root, &target);
     let target_checkpoints = checkpoints::session_dir(root, &target);
     let cleaned = journal.join("cleaned");
+    // The target generation is authoritative after commit. A cleanup error
+    // in the retired source must not lock the current agent out of it.
+    release_dir(&target_undo)?;
+    release_dir(&target_checkpoints)?;
     if !cleaned.try_exists().map_err(string)? {
         remove_tree(&plan.source_dir(root))?;
         remove_tree(&checkpoints::session_dir(root, &plan.native))?;
@@ -413,8 +422,7 @@ fn cleanup_committed(
         remove_tree(&previous(&target_undo))?;
         remove_tree(&previous(&target_checkpoints))?;
         remove_tree(&staging(&target_undo))?;
-        durability::atomic_write(&cleaned, b"", AtomicWriteDurability::FileAndDirectory)
-            .map_err(string)?;
+        durable_marker(&cleaned)?;
     }
     for (old, new) in &plan.renamed {
         crate::slog_info!(
@@ -426,6 +434,10 @@ fn cleanup_committed(
     }
     plan.release(root)?;
     remove_journal(journal)
+}
+
+fn durable_marker(path: &Path) -> Result<(), String> {
+    durability::atomic_write(path, b"", AtomicWriteDurability::FileAndDirectory).map_err(string)
 }
 
 fn remove_journal(journal: &Path) -> Result<(), String> {

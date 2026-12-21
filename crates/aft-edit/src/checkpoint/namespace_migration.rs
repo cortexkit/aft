@@ -295,3 +295,16 @@ fn copy_blob(source: &Path, dest: &Path, deadline: Instant) -> io::Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[test]
+fn agent_history_checkpoint_copy_never_overwrites_a_hardlink() {
+    let temp = tempfile::tempdir().unwrap();
+    let from = temp.path().join("original");
+    let to = temp.path().join("staged");
+    fs::write(&from, b"checkpoint bytes").unwrap();
+    fs::hard_link(&from, &to).unwrap();
+    let error = copy_blob(&from, &to, Instant::now() + Duration::from_secs(5)).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+    assert_eq!(fs::read(from).unwrap(), b"checkpoint bytes");
+}
