@@ -5,7 +5,7 @@ use serde_json::Value;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
 use tokio::time::Instant;
 
@@ -51,7 +51,12 @@ struct Bash {
     mode: &'static str,
     remote: bool,
     return_paths: bool,
-    phase: Arc<AtomicU8>,
+    state: Arc<BashObservation>,
+}
+
+struct BashObservation {
+    phase: AtomicU8,
+    task_id: OnceLock<Box<str>>,
 }
 
 #[derive(Clone, Default)]
@@ -83,7 +88,10 @@ impl Tool {
                 return_paths: args["return_paths"]
                     .as_array()
                     .is_some_and(|paths| !paths.is_empty()),
-                phase: Arc::new(AtomicU8::new(BashPhase::Starting as u8)),
+                state: Arc::new(BashObservation {
+                    phase: AtomicU8::new(BashPhase::Starting as u8),
+                    task_id: OnceLock::new(),
+                }),
             }
         });
         Self { name, bash }
@@ -96,12 +104,18 @@ impl Tool {
             } else {
                 phase
             };
-            bash.phase.store(phase as u8, Ordering::Relaxed);
+            bash.state.phase.store(phase as u8, Ordering::Relaxed);
+        }
+    }
+
+    fn set_task_id(&self, task_id: &str) {
+        if let Some(bash) = &self.bash {
+            bash.state.task_id.get_or_init(|| task_id.into());
         }
     }
 
     fn bash_phase(&self) -> Option<BashPhase> {
-        let phase = self.bash.as_ref()?.phase.load(Ordering::Relaxed);
+        let phase = self.bash.as_ref()?.state.phase.load(Ordering::Relaxed);
         Some(BASH_PHASES[usize::from(phase)])
     }
 }
@@ -391,6 +405,9 @@ impl WaitLog {
                                 entry.first_phase.map_or("unknown", BashPhase::label),
                                 entry.tool.bash_phase().map_or("unknown", BashPhase::label)
                             );
+                            if let Some(task_id) = bash.state.task_id.get() {
+                                let _ = write!(summary, ":task={task_id}");
+                            }
                         }
                         if let Some(gate) = entry.gate {
                             summary.push_str(":gate=");
@@ -469,11 +486,17 @@ impl WaitLog {
 }
 
 impl Registry {
-    pub(super) fn shell_phase(&self, request: Request, phase: BashPhase) {
-        if let Some(call) = self.calls.get(&request) {
-            call.tool.phase(phase);
-        } else if let Some(entry) = self.unrecorded.get(&request) {
-            entry.tool.phase(phase);
+    pub(super) fn shell_phase(&self, request: Request, phase: BashPhase, task_id: Option<&str>) {
+        let tool = self
+            .calls
+            .get(&request)
+            .map(|call| &call.tool)
+            .or_else(|| self.unrecorded.get(&request).map(|entry| &entry.tool));
+        if let Some(tool) = tool {
+            if let Some(task_id) = task_id {
+                tool.set_task_id(task_id);
+            }
+            tool.phase(phase);
         }
     }
 

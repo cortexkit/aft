@@ -74,7 +74,7 @@ pub(super) fn registry_memory(r: &Registry) -> MemoryEstimate {
         .count("withdrawing", r.withdrawing.len())
         .count("frame_buffer_bytes", frame_bytes)
         .gap("nested_keys_decoded_arguments_and_ledger_results")
-        .gap("shared_shell_phase_allocations")
+        .gap("shared_shell_observation_allocations")
         .gap("container_bookkeeping")
 }
 
