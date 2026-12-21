@@ -8254,25 +8254,13 @@ mod dead_code_projection_tests {
             )
             .unwrap()
         };
-        let ready_payload = scoped_tier2_payload_from_contributions(
-            Some(&manager),
-            &snapshot,
-            InspectCategory::DeadCode,
-            &cache,
-            success.aggregate.clone(),
-            &scope,
-        )
-        .expect("ready scoped payload");
-        assert_eq!(
-            ready_payload
-                .get("callgraph_available")
-                .and_then(Value::as_bool),
-            Some(true),
-            "ready store should produce a callgraph-backed scoped rollup: {ready_payload:#}"
-        );
-        assert_live_item(&ready_payload, "src/live.ts", "knownLive");
-
         let read = || {
+            let view = checkout.view().expect("published view");
+            let census = Arc::new(
+                super::super::inventory::InspectInventory::from_checkout(&root, &view)
+                    .expect("checkout inventory"),
+            );
+            let _guard = census.install();
             scoped_tier2_payload_from_contributions(
                 Some(&manager),
                 &snapshot,
@@ -8283,7 +8271,25 @@ mod dead_code_projection_tests {
             )
             .expect("scoped payload")
         };
+        let ready_payload = read();
+        assert_eq!(
+            ready_payload
+                .get("callgraph_available")
+                .and_then(Value::as_bool),
+            Some(true),
+            "ready store should produce a callgraph-backed scoped rollup: {ready_payload:#}"
+        );
+        assert_live_item(&ready_payload, "src/live.ts", "knownLive");
+
+        assert_eq!(uncached(&cache), ready_payload);
+        use super::super::entry_points::ENTRY_POINT_WALKS;
+        let walks_before_repeat = ENTRY_POINT_WALKS.with(std::cell::Cell::get);
         assert_eq!(read(), ready_payload);
+        assert_eq!(
+            ENTRY_POINT_WALKS.with(std::cell::Cell::get),
+            walks_before_repeat,
+            "repeated scoped rollup must not walk for conventional entry points"
+        );
 
         // Refreshed cached contributions with the same source hash leave the
         // answer alone: scoped dead code is built from the index store's
