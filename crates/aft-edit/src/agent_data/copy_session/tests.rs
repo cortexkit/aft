@@ -407,40 +407,12 @@ fn agent_history_copy_only_noops_for_the_same_registered_agent() {
         if source == target {
             assert!(done.unwrap().already_done);
         } else {
-            assert!(done.is_err(), "{source:?} -> {target:?}: {done:?}");
+            assert!(
+                matches!(done, Err(Error::AgentBoundary)),
+                "{source:?} -> {target:?}: {done:?}"
+            );
         }
     }
-}
-
-#[test]
-fn agent_history_portable_inventory_shares_the_agent_lease() {
-    use crate::agent_data::participant::SessionStores;
-    use crate::backup::namespace::{Access, AgentHistory, HeadRoute, Namespace};
-    let mut f = Fixture::new();
-    let storage = &f.stores.storage_root;
-    fs::create_dir(storage).unwrap();
-    let db = Arc::new(crate::db::DbMutex::new(
-        crate::db::open(&storage.join("aft.db")).unwrap(),
-    ));
-    f.stores.database = Some(db.clone());
-    let route = HeadRoute {
-        native: Namespace::native(&Harness::Pi, "source"),
-        agent: "head",
-        owner: "owner".into(),
-        scope_ref: "scope",
-        epoch: 1,
-    };
-    let _held = AgentHistory::enter(storage, &db, &route, Access::Write).unwrap();
-    let from = Session {
-        harness: "pi".into(),
-        session: "source".into(),
-    }
-    .resolve(Harness::Pi, f.root.clone());
-    f.stores.generation(&from).unwrap();
-    f.stores
-        .snapshot(&from, &mut DropCounts::default())
-        .unwrap();
-    f.stores.held_paths(&from).unwrap();
 }
 
 #[test]

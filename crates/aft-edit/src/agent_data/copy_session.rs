@@ -56,6 +56,7 @@ impl Session {
             harness: self.harness.clone(),
             session: self.session.clone(),
             storage_harness: harness,
+            agent_id: None,
         }
     }
 }
@@ -74,6 +75,7 @@ pub enum Error {
     Invalid(&'static str),
     Conflict,
     Busy,
+    AgentBoundary,
     TargetNotEmpty,
     Unavailable(String),
 }
@@ -97,6 +99,7 @@ pub fn copy(stores: &NativeStores, request: Request) -> Result<Done, Error> {
         Err(Error::Invalid(_)) => "refused:invalid_params",
         Err(Error::Conflict) => "refused:request_key_conflict",
         Err(Error::Busy) => "refused:busy",
+        Err(Error::AgentBoundary) => "refused:agent_boundary",
         Err(Error::TargetNotEmpty) => "refused:target_not_empty",
         Err(Error::Unavailable(_)) => "refused:unavailable",
     };
@@ -183,9 +186,13 @@ fn copy_inner(
     let from = request.from.resolve(from_harness, root.to_path_buf());
     let to = request.to.resolve(to_harness, root.to_path_buf());
     let source = stores.resolve(&from).map_err(Error::Unavailable)?;
-    // Registration never removes the link from the source session to its
-    // agent, even after a switch. A no-op needs no lease on that history.
-    if source.segment == crate::backup::namespace::AGENT_SEGMENT {
+    let target = stores.resolve(&to).map_err(Error::Unavailable)?;
+    use crate::backup::namespace::AGENT_SEGMENT;
+    if source.segment == AGENT_SEGMENT || target.segment == AGENT_SEGMENT {
+        if source != target {
+            return Err(Error::AgentBoundary);
+        }
+        // Aliases never change owner. A no-op needs no lease on the history.
         let done = Done {
             already_done: true,
             ..Done::default()
@@ -193,10 +200,6 @@ fn copy_inner(
         receipt.save_done(&done)?;
         return Ok(done);
     }
-    let target = stores.resolve(&to).map_err(Error::Unavailable)?;
-    let _leases = stores
-        .lock_aliases(&[&source, &target])
-        .map_err(Error::Unavailable)?;
     let _native = stores
         .lock_native_sessions(&[&from, &to])
         .map_err(Error::Unavailable)?;

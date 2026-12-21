@@ -344,7 +344,7 @@ pub fn purge_backups(
     db: Option<Arc<DbMutex>>,
     live_stores: &[LiveStore<'_>],
 ) -> PurgeReport {
-    purge_backups_inner(request, db, live_stores, true)
+    purge_backups_inner(request, db, live_stores, true, true)
 }
 
 fn purge_backups_inner(
@@ -352,6 +352,7 @@ fn purge_backups_inner(
     db: Option<Arc<DbMutex>>,
     live_stores: &[LiveStore<'_>],
     include_agent: bool,
+    operator: bool,
 ) -> PurgeReport {
     let storage_dir = request.storage_dir.as_path();
     let path_filter = request.path.as_deref().map(PurgeTarget::new);
@@ -371,13 +372,63 @@ fn purge_backups_inner(
     let mut removed = TotalsBuilder::default();
     let mut live_store_count = BTreeSet::new();
 
-    let domains = namespaces(storage_dir, db.as_ref(), request.harness.as_deref())
+    use super::namespace::{agents_matching, AgentHistory, AGENT_SEGMENT};
+    let mut domains: BTreeSet<_> = namespaces(storage_dir, db.as_ref(), request.harness.as_deref())
         .into_iter()
-        .map(|namespace| (namespace, request.session.as_deref()));
-    for (namespace, session) in domains {
-        if !include_agent && namespace.as_deref() == Some(super::namespace::AGENT_SEGMENT) {
-            continue;
+        .map(|namespace| (namespace, request.session.clone()))
+        .collect();
+    if operator {
+        let segment = Some(AGENT_SEGMENT.to_owned());
+        let physical = domains.remove(&(segment.clone(), request.session.clone()));
+        let agents = (|| {
+            let mut agents = if let Some(db) = &db {
+                let conn = db.lock().map_err(|error| error.to_string())?;
+                agents_matching(
+                    &conn,
+                    request.harness.as_deref(),
+                    request.session.as_deref(),
+                )
+                .map_err(|error| error.to_string())?
+            } else {
+                BTreeSet::new()
+            };
+            if physical {
+                match &request.session {
+                    Some(agent) => {
+                        agents.insert(agent.clone());
+                    }
+                    None => agents.extend(disk_agents(storage_dir)?),
+                }
+            }
+            Ok::<_, String>(agents)
+        })();
+        match agents {
+            Ok(agents) => domains.extend(
+                agents
+                    .into_iter()
+                    .map(|agent| (segment.clone(), Some(agent))),
+            ),
+            Err(error) => {
+                agent_purge_failure(&mut report, request, request.session.as_deref(), error);
+                return report;
+            }
         }
+    }
+    for (namespace, session) in domains {
+        let session = session.as_deref();
+        let _lease = match (namespace.as_deref(), session) {
+            (Some(AGENT_SEGMENT), _) if !include_agent => continue,
+            (Some(AGENT_SEGMENT), Some(agent)) if operator && !request.dry_run => {
+                match AgentHistory::for_alias(storage_dir, agent, true) {
+                    Ok(lease) => Some(lease),
+                    Err(error) => {
+                        agent_purge_failure(&mut report, request, Some(agent), error);
+                        continue;
+                    }
+                }
+            }
+            _ => None,
+        };
         let label = namespace
             .clone()
             .unwrap_or_else(|| UNSCOPED_NAMESPACE.to_string());
@@ -398,6 +449,7 @@ fn purge_backups_inner(
             live_store_count.insert(*store as *const parking_lot::Mutex<BackupStore> as usize);
         }
 
+        let skipped = report.examined.skipped;
         let candidates = collect_candidates(
             &working,
             &namespace_stores,
@@ -405,6 +457,17 @@ fn purge_backups_inner(
             path_filter.as_ref(),
             &mut report.examined,
         );
+        if operator
+            && namespace.as_deref() == Some(AGENT_SEGMENT)
+            && report.examined.skipped > skipped
+        {
+            agent_purge_failure(
+                &mut report,
+                request,
+                session,
+                "could not inspect all agent backup stacks".into(),
+            );
+        }
 
         for (session, key) in candidates {
             // Store mutexes first, then the disk lock: the order every store
@@ -499,6 +562,62 @@ fn purge_backups_inner(
     report.removed = removed.finish();
     report.live_stores = live_store_count.len();
     report
+}
+
+// An authenticated import can create history before the first route write
+// creates its alias. Path-only purge must include that session as well.
+fn disk_agents(storage: &Path) -> Result<BTreeSet<String>, String> {
+    let dir = storage
+        .join(super::namespace::AGENT_SEGMENT)
+        .join("backups");
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
+        Err(error) => return Err(error.to_string()),
+    };
+    let mut agents = BTreeSet::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| error.to_string())?;
+        if entry
+            .file_type()
+            .map_err(|error| error.to_string())?
+            .is_dir()
+        {
+            if let Some(agent) = session_id_from_marker(&entry.path()) {
+                agents.insert(agent);
+            } else if entry
+                .path()
+                .read_dir()
+                .map_err(|error| error.to_string())?
+                .next()
+                .is_some()
+            {
+                return Err(format!(
+                    "missing session marker at {}",
+                    entry.path().display()
+                ));
+            }
+        }
+    }
+    Ok(agents)
+}
+
+fn agent_purge_failure(
+    report: &mut PurgeReport,
+    request: &PurgeRequest,
+    agent: Option<&str>,
+    error: String,
+) {
+    report.failures.push(PurgeFailure {
+        harness: super::namespace::AGENT_SEGMENT.to_owned(),
+        session: agent.unwrap_or_default().to_owned(),
+        path: request
+            .path
+            .as_deref()
+            .map_or_else(String::new, |path| path.display().to_string()),
+        hidden: false,
+        error,
+    });
 }
 
 /// Run a purge in a process that owns no store for this storage. Opens the
@@ -607,6 +726,7 @@ pub fn purge_session_path(
         resolved
             .as_ref()
             .is_some_and(|ns| ns.segment == super::namespace::AGENT_SEGMENT),
+        false,
     ))
 }
 

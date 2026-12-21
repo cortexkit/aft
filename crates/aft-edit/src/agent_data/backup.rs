@@ -405,13 +405,21 @@ impl BackupStore {
                     ExpectedState::Absent => PathFingerprint::Absent,
                     ExpectedState::File(hash) => PathFingerprint::Content(hash.clone()),
                 };
+                let backup_id = if copy {
+                    // Copy receipts match already-published entries by ID.
+                    file.id.clone()
+                } else {
+                    let mut nonce = [0u8; 16];
+                    getrandom::fill(&mut nonce).map_err(|error| error.to_string())?;
+                    format!("import-{:032x}", u128::from_le_bytes(nonce))
+                };
                 // Share snapshot/lookup identity: a projected spelling can name
                 // a symlinked parent or omit Windows's canonical path prefix.
                 stacks
                     .entry(canonicalize_key(path))
                     .or_default()
                     .push(BackupEntry {
-                        backup_id: file.id.clone(),
+                        backup_id,
                         content: BackupContent::Captured(
                             file.before.clone().unwrap_or_default().into(),
                         ),

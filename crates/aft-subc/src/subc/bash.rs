@@ -2762,6 +2762,7 @@ fn submit_admitted_bash(
                     let _display = super::rich_ui::display::enter(ledger_key.as_ref());
                     let (response, storage_dir) =
                         crate::sandbox_spawn::with_authenticated_principal(spawn_principal, || {
+                            let history_route = secret_identity.clone();
                             let _awaited = awaited_for_spawn.as_ref().map(|item| item.prepare(ctx.bash_background()));
                             // Declared first so its test-only drop check runs after
                             // both guards restore this exact executor thread.
@@ -2812,6 +2813,20 @@ fn submit_admitted_bash(
                                                                            })
                                                                       })
                                                                   };
+                                                                    let run_dispatch = || match history_route {
+                                                                        Some(identity) => crate::bash_rewrite::dispatch::with_edit_route(
+                                                                            move |request, ctx, execute| super::persistence::history::run(
+                                                                                &identity, ctx, request.clone(),
+                                                                                |request| {
+                                                                                    let response = execute(&request);
+                                                                                    ctx.backup().lock().record_post_mutation_states();
+                                                                                    response
+                                                                                },
+                                                                                |refusal| refusal,
+                                                                            ), run_dispatch,
+                                                                        ),
+                                                                        None => run_dispatch(),
+                                                                    };
                                                                     let run_dispatch = || crate::bash_permissions::with_no_shell_permission_responder(no_shell_permission_responder, run_dispatch);
                                                                    #[cfg(not(any(test, all(unix, feature = "test-hooks"))))]
                                                                    let response = crate::bash_background::with_schema_pin(schema_pin, run_dispatch);

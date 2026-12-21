@@ -19,12 +19,10 @@ impl CheckpointStore {
     }
 
     pub(crate) fn try_copy_checkpoint_fence(&self) -> Result<Option<fs_lock::LockGuard>, String> {
-        let parent = self
-            .lock_path
-            .parent()
-            .ok_or("invalid checkpoint lock path")?;
+        let lock_path = self.mutation_lock_path();
+        let parent = lock_path.parent().ok_or("invalid checkpoint lock path")?;
         crate::backup::create_private_dir_all(parent).map_err(|error| error.to_string())?;
-        match fs_lock::try_acquire_until(&self.lock_path, Instant::now()) {
+        match fs_lock::try_acquire_until(&lock_path, Instant::now()) {
             Ok(guard) => Ok(Some(guard)),
             Err(fs_lock::AcquireError::Timeout) => Ok(None),
             Err(error) => Err(error.to_string()),

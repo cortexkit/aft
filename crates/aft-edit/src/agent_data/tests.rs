@@ -328,6 +328,7 @@ fn registered_v1_and_new_session_refs_are_never_rederived() {
         "abcdef0123456789abcdef0123456789",
     ] {
         let session = super::participant::ResolvedSession {
+            agent_id: None,
             registered_ref: reference.into(),
             project_root: "/unused".into(),
             harness: "pi".into(),
@@ -760,6 +761,7 @@ fn release_holder_box_matches_published_contract() {
         let sender = Participant::new(
             storage.join("agent-data"),
             Arc::new(FixtureResolver(ResolvedSession {
+                agent_id: None,
                 registered_ref: reference.into(),
                 project_root: project_root.clone(),
                 harness: "pi".into(),
@@ -830,6 +832,7 @@ fn protocol_roundtrip(reference: &str, corrupt: bool) {
         roots: vec![destination.clone()],
     });
     let source_identity = ResolvedSession {
+        agent_id: None,
         registered_ref: reference.into(),
         project_root: source.clone(),
         harness: "pi".into(),
@@ -1064,9 +1067,13 @@ fn agent_history_portable_uses_attested_agent_before_alias_registration() {
         std::fs::write(&path, "after").unwrap();
         backup.record_post_mutation_states();
     });
-    drop(source_lease);
+    // Export inventory must not require an exclusive lease on an admitted route.
+    let attested = resolve();
+    sender.generation(&attested).unwrap();
+    sender.held_paths(&attested).unwrap();
     let mut drops = super::DropCounts::default();
-    let snapshot = sender.snapshot(&resolve(), &mut drops).unwrap();
+    let snapshot = sender.snapshot(&attested, &mut drops).unwrap();
+    drop(source_lease);
     assert_eq!(
         snapshot.groups.len(),
         1,
@@ -1120,10 +1127,16 @@ fn agent_history_portable_import_assigns_distinct_backup_ids() {
         })
         .collect::<Vec<_>>();
     let mut store = crate::backup::BackupStore::new();
+    store.set_storage_dir_for_harness(root.join("storage"), crate::harness::Harness::Pi, 0);
     store.install_portable_undo("session", &groups).unwrap();
+    drop(store);
+    let mut store = crate::backup::BackupStore::new();
+    store.set_storage_dir_for_harness(root.join("storage"), crate::harness::Harness::Pi, 0);
     let history = store.history("session", &path);
     assert_eq!(history.len(), 2);
     assert_ne!(history[0].backup_id, history[1].backup_id);
+    assert_eq!(history[0].content_bytes().unwrap().as_ref(), b"old");
+    assert_eq!(history[1].content_bytes().unwrap().as_ref(), b"new");
 }
 
 #[test]

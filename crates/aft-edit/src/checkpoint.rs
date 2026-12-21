@@ -592,13 +592,30 @@ impl CheckpointStore {
         }
     }
 
+    fn mutation_lock_path(&self) -> PathBuf {
+        use crate::backup::namespace::AGENT_SEGMENT;
+        let harness =
+            crate::backup::request_harness_segment().or_else(|| self.configured_harness.clone());
+        if let Some(storage) = self
+            .storage_dir
+            .as_ref()
+            .filter(|_| harness.as_deref() == Some(AGENT_SEGMENT))
+        {
+            return storage
+                .join(AGENT_SEGMENT)
+                .join(".checkpoint-mutation.lock");
+        }
+        self.lock_path.clone()
+    }
+
     fn acquire_mutation_lock(&self) -> Result<CheckpointLockGuard, AftError> {
         #[cfg(any(test, feature = "test-support"))]
         STATUS_MUTATION_LOCKS.with(|count| count.set(count.get() + 1));
-        let scope_dir = self.lock_path.parent().map(Path::to_path_buf);
+        let lock_path = self.mutation_lock_path();
+        let scope_dir = lock_path.parent();
         let deadline = Instant::now() + self.lock_timeout;
         let acquire_result = loop {
-            if let Some(parent) = scope_dir.as_deref() {
+            if let Some(parent) = scope_dir {
                 crate::backup::create_private_dir_all(parent).map_err(|error| {
                     AftError::IoError {
                         path: parent.display().to_string(),
@@ -607,7 +624,7 @@ impl CheckpointStore {
                 })?;
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
-            match fs_lock::try_acquire(&self.lock_path, remaining) {
+            match fs_lock::try_acquire(&lock_path, remaining) {
                 // The cleanup sweep may remove an empty scope directory between
                 // our create_dir_all and the lock-file creation. Recreate it and
                 // keep trying until the caller's deadline, however many times it
@@ -622,11 +639,11 @@ impl CheckpointStore {
         };
         let guard = acquire_result.map_err(|error| match error {
             fs_lock::AcquireError::Timeout => AftError::IoError {
-                path: self.lock_path.display().to_string(),
+                path: lock_path.display().to_string(),
                 message: "timed out acquiring checkpoint mutation lock".to_string(),
             },
             fs_lock::AcquireError::Io(error) => AftError::IoError {
-                path: self.lock_path.display().to_string(),
+                path: lock_path.display().to_string(),
                 message: format!("failed to acquire checkpoint mutation lock: {error}"),
             },
         })?;
@@ -1405,6 +1422,26 @@ impl CheckpointStore {
         self.run_pending_unbound_migration_locked();
         if let Err(error) = self.cleanup_locked() {
             crate::slog_warn!("checkpoint cleanup failed: {}", error);
+        }
+    }
+
+    /// Sweep the shared agent directory even if no route uses checkpoints.
+    /// Skip a busy store and let the next maintenance pass retry.
+    pub fn sweep_agent_storage(storage: &Path) {
+        use crate::backup::namespace::AGENT_SEGMENT;
+        let Some(boundary) = crate::interrupted_storage::storage_child_dir(storage, AGENT_SEGMENT)
+        else {
+            return;
+        };
+        let checkpoints = storage.join(AGENT_SEGMENT).join("checkpoints");
+        if !checkpoint_sweep_directory(&checkpoints)
+            || !boundary.should_descend(&checkpoints).unwrap_or(false)
+        {
+            return;
+        }
+        let store = Self::for_portable_history(storage.to_owned(), AGENT_SEGMENT);
+        if let Ok(Some(_lock)) = store.try_copy_checkpoint_fence() {
+            sweep_expired_durable_checkpoints(&checkpoints, current_timestamp());
         }
     }
 
@@ -3561,6 +3598,30 @@ mod tests {
         assert!(
             !durable_path.exists(),
             "fourteen-day cleanup must remove the durable checkpoint directory"
+        );
+    }
+
+    #[test]
+    fn agent_checkpoints_expire_on_a_later_maintenance_pass() {
+        let (path, _files) = temp_file("agent-checkpoint-gc.txt", "content");
+        let storage = tempfile::tempdir().unwrap();
+        let mut store = CheckpointStore::for_portable_history(storage.path().to_owned(), "agent");
+        let durable = store
+            .create_for_files("agent-1", "saved", vec![path])
+            .unwrap()
+            .storage_path
+            .unwrap();
+        CheckpointStore::sweep_agent_storage(storage.path());
+        assert!(durable.is_dir(), "a fresh checkpoint survives maintenance");
+        let meta = durable.join("meta.json");
+        let mut value: DiskCheckpointMeta =
+            serde_json::from_slice(&fs::read(&meta).unwrap()).unwrap();
+        value.created_at = current_timestamp() - NAMED_CHECKPOINT_RETENTION_SECS;
+        fs::write(&meta, serde_json::to_vec(&value).unwrap()).unwrap();
+        CheckpointStore::sweep_agent_storage(storage.path());
+        assert!(
+            !durable.exists(),
+            "a later pass expires the same checkpoint"
         );
     }
 

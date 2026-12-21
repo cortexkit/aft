@@ -4,6 +4,7 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
@@ -42,7 +43,7 @@ pub enum EnterError {
 }
 
 pub struct AgentHistory {
-    _guard: std::fs::File,
+    guard: Arc<crate::fs_lock::AdvisoryLockGuard>,
     namespace: Namespace,
 }
 
@@ -86,9 +87,8 @@ impl AgentHistory {
         route: &HeadRoute<'_>,
         deadline: Instant,
     ) -> Result<(), EnterError> {
-        // Drain admitted writes before changing the binding. The native lock
-        // pins alias resolution against copy and portable history operations.
-        let _agent = lock(root, route.agent, true, deadline).map_err(EnterError::Unavailable)?;
+        // The caller has drained admitted writes under the exclusive lease.
+        // Pin alias resolution against copy and portable history operations.
         let _native =
             lock_native(root, &route.native, deadline).map_err(EnterError::Unavailable)?;
         let scope = scope_key(route);
@@ -134,9 +134,13 @@ impl AgentHistory {
         route: &HeadRoute<'_>,
         access: Access,
     ) -> Result<Self, EnterError> {
+        if access == Access::Read {
+            return Self::for_alias(root, route.agent, false).map_err(EnterError::Unavailable);
+        }
         let deadline = request_deadline();
+        let guard = open_agent_lock(root, route.agent).map_err(EnterError::Unavailable)?;
         loop {
-            let guard = lock(root, route.agent, access == Access::Purge, deadline)
+            wait_for_lock(&guard, access == Access::Purge, deadline)
                 .map_err(EnterError::Unavailable)?;
             let conn = db
                 .lock()
@@ -148,11 +152,9 @@ impl AgentHistory {
                     "native session belongs to another agent".into(),
                 ));
             }
-            if access == Access::Read
-                || (alias.is_some() && current.as_ref().is_some_and(|active| active.matches(route)))
-            {
+            if alias.is_some() && current.as_ref().is_some_and(|active| active.matches(route)) {
                 return Ok(Self {
-                    _guard: guard,
+                    guard: Arc::new(crate::fs_lock::AdvisoryLockGuard::from_locked_file(guard)),
                     namespace: Namespace::agent(route.agent),
                 });
             }
@@ -161,26 +163,35 @@ impl AgentHistory {
                 return Err(EnterError::Stale);
             }
             drop(conn);
-            drop(guard);
-            if Instant::now() >= deadline {
-                return Err(EnterError::Unavailable(
-                    "history registration exceeded its deadline".into(),
-                ));
-            }
+            guard
+                .unlock()
+                .map_err(|error| EnterError::Unavailable(string(error)))?;
             #[cfg(test)]
             tests::before_register();
-            Self::register_until(root, db, route, deadline)?;
+
+            // Another caller may have registered our route and already begun
+            // an edit. Retry from a shared read rather than waiting exclusively
+            // for that now-compatible caller to finish.
+            if try_lock(&guard, true).map_err(EnterError::Unavailable)? {
+                Self::register_until(root, db, route, deadline)?;
+                guard
+                    .unlock()
+                    .map_err(|error| EnterError::Unavailable(string(error)))?;
+            } else {
+                wait_to_retry(deadline).map_err(EnterError::Unavailable)?;
+            }
         }
     }
 
     pub fn run<R>(&self, native: &Namespace, read_only: bool, run: impl FnOnce() -> R) -> R {
-        with_selected_request(native, &self.namespace, read_only, run)
+        with_selected_request(native, &self.namespace, read_only, self.guard.clone(), run)
     }
 
-    pub(crate) fn for_alias(root: &Path, agent: &str) -> Result<Self, String> {
-        let guard = lock(root, agent, true, request_deadline())?;
+    pub fn for_alias(root: &Path, agent: &str, exclusive: bool) -> Result<Self, String> {
+        let guard = open_agent_lock(root, agent)?;
+        wait_for_lock(&guard, exclusive, request_deadline())?;
         Ok(Self {
-            _guard: guard,
+            guard: Arc::new(crate::fs_lock::AdvisoryLockGuard::from_locked_file(guard)),
             namespace: Namespace::agent(agent),
         })
     }
@@ -201,14 +212,11 @@ pub(crate) fn lock_native(
     .map_err(string)
 }
 
-fn request_deadline() -> Instant {
-    crate::bounded_io::current().map_or_else(
-        || Instant::now() + Duration::from_secs(2),
-        |budget| budget.deadline,
-    )
+pub(crate) fn request_deadline() -> Instant {
+    super::locks::namespace_wait_deadline()
 }
 
-fn lock(root: &Path, agent: &str, write: bool, deadline: Instant) -> Result<std::fs::File, String> {
+fn open_agent_lock(root: &Path, agent: &str) -> Result<std::fs::File, String> {
     let dir = root.join(AGENT_SEGMENT).join(".history-locks");
     super::create_private_durable_dir(&dir).map_err(string)?;
     let path = dir.join(super::hash_session(agent));
@@ -220,23 +228,38 @@ fn lock(root: &Path, agent: &str, write: bool, deadline: Instant) -> Result<std:
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NOFOLLOW);
     }
-    let file = options.open(&path).map_err(string)?;
-    loop {
-        match if write {
-            file.try_lock()
-        } else {
-            file.try_lock_shared()
-        } {
-            Ok(()) => return Ok(file),
-            Err(std::fs::TryLockError::WouldBlock) => {}
-            Err(std::fs::TryLockError::Error(error)) => return Err(string(error)),
-        }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err("agent history lease stayed busy".into());
-        }
-        std::thread::sleep(remaining.min(Duration::from_millis(10)));
+    options.open(&path).map_err(string)
+}
+
+fn try_lock(file: &std::fs::File, exclusive: bool) -> Result<bool, String> {
+    match if exclusive {
+        file.try_lock()
+    } else {
+        file.try_lock_shared()
+    } {
+        Ok(()) => Ok(true),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(false),
+        Err(std::fs::TryLockError::Error(error)) => Err(string(error)),
     }
+}
+
+fn wait_for_lock(file: &std::fs::File, exclusive: bool, deadline: Instant) -> Result<(), String> {
+    while !try_lock(file, exclusive)? {
+        wait_to_retry(deadline)?;
+    }
+    Ok(())
+}
+
+fn wait_to_retry(deadline: Instant) -> Result<(), String> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err("agent history lease stayed busy".into());
+    }
+    std::thread::sleep(remaining.min(Duration::from_millis(10)));
+    if Instant::now() >= deadline {
+        return Err("agent history lease stayed busy".into());
+    }
+    Ok(())
 }
 
 fn string(error: impl std::fmt::Display) -> String {
@@ -273,6 +296,28 @@ fn alias_key(native: &Namespace) -> String {
 
 pub(crate) fn bound_agent(conn: &Connection, native: &Namespace) -> Result<Option<String>, String> {
     state::get_harness_state(conn, AGENT_SEGMENT, &alias_key(native)).map_err(string)
+}
+
+pub(super) fn agents_matching(
+    conn: &Connection,
+    harness: Option<&str>,
+    session: Option<&str>,
+) -> rusqlite::Result<std::collections::BTreeSet<String>> {
+    let mut statement = conn.prepare(
+        "SELECT key, value FROM harness_state WHERE harness = ?1 AND key GLOB 'undo.alias.*'",
+    )?;
+    let mut agents = std::collections::BTreeSet::new();
+    for row in statement.query_map([AGENT_SEGMENT], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })? {
+        let (key, agent) = row?;
+        if let Some((segment, native)) = key["undo.alias.".len()..].split_once(':') {
+            if harness.is_none_or(|h| h == segment) && session.is_none_or(|s| s == native) {
+                agents.insert(agent);
+            }
+        }
+    }
+    Ok(agents)
 }
 
 fn set_alias(conn: &Connection, native: &Namespace, agent: &str) -> Result<(), String> {
@@ -336,10 +381,22 @@ impl Namespace {
 }
 
 #[derive(Clone)]
-struct RequestNamespace {
+pub struct RequestNamespace {
     segment: String,
     session: Option<(String, String)>,
     read_only: bool,
+    _lease: Option<Arc<crate::fs_lock::AdvisoryLockGuard>>,
+}
+
+impl RequestNamespace {
+    /// Carry the issuing route's storage selection and lease to a detached edit.
+    pub fn capture() -> Option<Self> {
+        REQUEST.with(|slot| slot.borrow().clone())
+    }
+
+    pub fn run<R>(selection: Option<Self>, run: impl FnOnce() -> R) -> R {
+        with_request(selection, run)
+    }
 }
 
 thread_local! {
@@ -370,6 +427,7 @@ pub fn with_request_harness<R>(harness: &str, run: impl FnOnce() -> R) -> R {
                 segment: harness.storage_segment(),
                 session: None,
                 read_only: false,
+                _lease: None,
             }),
         run,
     )
@@ -379,6 +437,7 @@ fn with_selected_request<R>(
     native: &Namespace,
     selected: &Namespace,
     read_only: bool,
+    lease: Arc<crate::fs_lock::AdvisoryLockGuard>,
     run: impl FnOnce() -> R,
 ) -> R {
     with_request(
@@ -386,6 +445,7 @@ fn with_selected_request<R>(
             segment: selected.segment.clone(),
             session: Some((native.session.clone(), selected.session.clone())),
             read_only,
+            _lease: Some(lease),
         }),
         run,
     )

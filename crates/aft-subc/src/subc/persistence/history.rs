@@ -151,11 +151,15 @@ pub(in crate::subc) fn run<R>(
             namespace::HISTORY_UNAVAILABLE,
         ));
     }
-    let lease = match ctx
-        .db()
-        .ok_or_else(|| EnterError::Unavailable("missing aft.db".into()))
-        .and_then(|db| AgentHistory::enter(&ctx.storage_dir(), &db, &route, access))
-    {
+    let storage = ctx.storage_dir();
+    let lease = if access == Access::Read {
+        AgentHistory::for_alias(&storage, route.agent, false).map_err(EnterError::Unavailable)
+    } else {
+        ctx.db()
+            .ok_or_else(|| EnterError::Unavailable("missing aft.db".into()))
+            .and_then(|db| AgentHistory::enter(&storage, &db, &route, access))
+    };
+    let lease = match lease {
         Ok(lease) => lease,
         Err(EnterError::Stale) => {
             return refuse(Response::error(
