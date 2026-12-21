@@ -73,6 +73,7 @@ pub(crate) fn capture(
         cwd,
         environment,
         memory_mib,
+        None,
         &cancel,
         &exit,
         &failure,

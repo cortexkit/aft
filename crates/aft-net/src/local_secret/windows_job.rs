@@ -225,28 +225,138 @@ pub fn user_token() -> io::Result<OwnedHandle> {
     Ok(unsafe { OwnedHandle::from_raw_handle(token) })
 }
 
-/// Construct a pipe with a protected access-control list containing one allow
-/// entry for only the invoking user's security identifier (SID).
-/// The handle is overlapped so a listener can adopt it into its async runtime.
+/// A random AppContainer capability that belongs to one sandboxed call.
+///
+/// The Windows sandbox runs a command with an AppContainer token. Such a token
+/// can't open an object whose access list names only the user: Windows also
+/// requires an entry for the container or for one of its capabilities. The call's
+/// sandbox request names this capability and the call's pipe grants it access, so
+/// its container can open its own pipe and no other container can. The capability
+/// gives the container nothing else. The listener still checks Job membership,
+/// process identity and program image for every caller.
+///
+/// This type has no `Debug`, so the name can't reach a log through formatting.
 #[cfg(windows)]
-pub fn create_helper_pipe(name: &OsStr) -> io::Result<OwnedHandle> {
-    create_helper_pipe_instance(name, true)
+pub struct CallCapability {
+    name: String,
+    sid: String,
+}
+
+#[cfg(windows)]
+impl CallCapability {
+    pub fn generate() -> io::Result<Self> {
+        let mut random = [0u8; 16];
+        getrandom::fill(&mut random).map_err(io::Error::other)?;
+        let name = format!("aftSecret{:032x}", u128::from_le_bytes(random));
+        let sid = capability_sid(&name)?;
+        Ok(Self { name, sid })
+    }
+
+    /// For the call's own sandbox request only.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+/// The SID Windows gives a container that was started with capability `name`.
+#[cfg(windows)]
+fn capability_sid(name: &str) -> io::Result<String> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    let name = name.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
+    let mut groups = std::ptr::null_mut();
+    let mut group_count = 0;
+    let mut sids = std::ptr::null_mut();
+    let mut sid_count = 0;
+    if unsafe {
+        DeriveCapabilitySidsFromName(
+            name.as_ptr(),
+            &mut groups,
+            &mut group_count,
+            &mut sids,
+            &mut sid_count,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let result = if sid_count == 1 {
+        sid_text(unsafe { *sids })
+    } else {
+        Err(io::Error::other("Windows derived no single capability SID"))
+    };
+    for (list, count) in [(groups, group_count), (sids, sid_count)] {
+        for index in 0..count as usize {
+            unsafe { LocalFree((*list.add(index)).cast()) };
+        }
+        unsafe { LocalFree(list.cast()) };
+    }
+    result
+}
+
+#[cfg(windows)]
+fn sid_text(sid: PSID) -> io::Result<String> {
+    use windows_sys::Win32::{
+        Foundation::LocalFree, Security::Authorization::ConvertSidToStringSidW,
+    };
+    let mut text = std::ptr::null_mut();
+    if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut count = 0;
+    while unsafe { *text.add(count) } != 0 {
+        count += 1;
+    }
+    let result = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, count) });
+    unsafe { LocalFree(text.cast()) };
+    Ok(result)
+}
+
+/// The user gets full access. A sandboxed call's capability gets read and write,
+/// which is what ssh asks for when it opens an agent pipe. On pipes, write also
+/// includes the right to create another server instance. The sandbox test
+/// `windows_mxc_secrets_guest_cannot_serve_its_own_agent_pipe` checks that a
+/// container still can't do that.
+#[cfg(windows)]
+fn helper_pipe_access(user: &str, capability: Option<&CallCapability>) -> String {
+    let mut access = format!("D:P(A;;GA;;;{user})");
+    if let Some(capability) = capability {
+        access.push_str(&format!("(A;;GRGW;;;{})", capability.sid));
+    }
+    access
+}
+
+/// Construct a pipe with a protected access-control list. It allows the invoking
+/// user's security identifier (SID) and, for a sandboxed call, that call's
+/// capability. The handle is overlapped so a listener can adopt it into its async
+/// runtime.
+#[cfg(windows)]
+pub fn create_helper_pipe(
+    name: &OsStr,
+    capability: Option<&CallCapability>,
+) -> io::Result<OwnedHandle> {
+    create_helper_pipe_instance(name, capability, true)
 }
 
 /// Open the next instance while the listener still owns a connected instance
 /// of the same pipe. It has the same access-control list as the first.
 #[cfg(windows)]
-pub fn create_next_helper_pipe(name: &OsStr) -> io::Result<OwnedHandle> {
-    create_helper_pipe_instance(name, false)
+pub fn create_next_helper_pipe(
+    name: &OsStr,
+    capability: Option<&CallCapability>,
+) -> io::Result<OwnedHandle> {
+    create_helper_pipe_instance(name, capability, false)
 }
 
 #[cfg(windows)]
-fn create_helper_pipe_instance(name: &OsStr, first: bool) -> io::Result<OwnedHandle> {
+fn create_helper_pipe_instance(
+    name: &OsStr,
+    capability: Option<&CallCapability>,
+    first: bool,
+) -> io::Result<OwnedHandle> {
     use windows_sys::Win32::{
         Foundation::LocalFree,
         Security::Authorization::{
-            ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-            SDDL_REVISION_1,
+            ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
         },
         Storage::FileSystem::{
             FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
@@ -281,17 +391,7 @@ fn create_helper_pipe_instance(name: &OsStr, first: bool) -> io::Result<OwnedHan
         return Err(io::Error::last_os_error());
     }
     let user = unsafe { &*buffer.as_ptr().cast::<TOKEN_USER>() };
-    let mut sid = std::ptr::null_mut();
-    if unsafe { ConvertSidToStringSidW(user.User.Sid, &mut sid) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let mut count = 0;
-    while unsafe { *sid.add(count) } != 0 {
-        count += 1;
-    }
-    let sid_text = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(sid, count) });
-    unsafe { LocalFree(sid.cast()) };
-    let sddl = format!("D:P(A;;GA;;;{sid_text})")
+    let sddl = helper_pipe_access(&sid_text(user.User.Sid)?, capability)
         .encode_utf16()
         .chain(Some(0))
         .collect::<Vec<_>>();
@@ -415,7 +515,8 @@ mod windows_confinement {
         let session = CallSession::with_job(identity, job.clone(), Program::Ssh).unwrap();
         for inside in [true, false] {
             let short_name = format!("aft-confinement-{}-{inside}", std::process::id());
-            let pipe = create_helper_pipe(OsStr::new(&format!(r"\\.\pipe\{short_name}"))).unwrap();
+            let pipe =
+                create_helper_pipe(OsStr::new(&format!(r"\\.\pipe\{short_name}")), None).unwrap();
             let script = format!("$p=[System.IO.Pipes.NamedPipeClientStream]::new('.', '{short_name}', [System.IO.Pipes.PipeDirection]::InOut); $p.Connect(10000); Start-Sleep -Seconds 60");
             let mut child = client(&script, inside.then_some(job.as_ref()));
             let deadline = Instant::now() + Duration::from_secs(20);
@@ -452,9 +553,9 @@ mod windows_confinement {
             Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT},
         };
         let name = format!(r"\\.\pipe\aft-confinement-acl-{}", std::process::id());
-        let pipe = create_helper_pipe(OsStr::new(&name)).unwrap();
+        let pipe = create_helper_pipe(OsStr::new(&name), None).unwrap();
         assert_eq!(
-            create_helper_pipe(OsStr::new(&name))
+            create_helper_pipe(OsStr::new(&name), None)
                 .unwrap_err()
                 .raw_os_error(),
             Some(windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED as i32),
@@ -529,6 +630,28 @@ mod windows_confinement {
             0
         );
         unsafe { LocalFree(descriptor) };
+    }
+
+    #[test]
+    fn mxc_pipe_access_adds_only_the_calls_own_capability() {
+        assert_eq!(
+            helper_pipe_access("S-1-5-21-1", None),
+            "D:P(A;;GA;;;S-1-5-21-1)"
+        );
+        let first = CallCapability::generate().unwrap();
+        let second = CallCapability::generate().unwrap();
+        assert_ne!(first.name(), second.name());
+        assert_ne!(first.sid, second.sid);
+        // A named capability's SID starts with S-1-15-3-1024; well-known
+        // capabilities, such as internet access, have short ones.
+        assert!(first.sid.starts_with("S-1-15-3-1024-"), "{}", first.sid);
+        assert_eq!(
+            helper_pipe_access("S-1-5-21-1", Some(&first)),
+            format!("D:P(A;;GA;;;S-1-5-21-1)(A;;GRGW;;;{})", first.sid)
+        );
+        // Windows must accept the access list, not only format it.
+        let name = format!(r"\\.\pipe\aft-capability-{}", std::process::id());
+        create_helper_pipe(OsStr::new(&name), Some(&first)).unwrap();
     }
 
     #[test]

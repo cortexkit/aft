@@ -471,6 +471,14 @@ impl Runtime {
         Ok(())
     }
 
+    /// The capability that lets this call's sandbox open its own agent pipe.
+    #[cfg(windows)]
+    pub(crate) fn capability(
+        &self,
+    ) -> Option<Arc<crate::local_secret::windows_job::CallCapability>> {
+        self.ssh.as_ref()?.capability()
+    }
+
     pub(crate) fn is_local(&self) -> bool {
         self.local
     }

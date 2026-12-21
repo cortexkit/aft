@@ -148,6 +148,14 @@ impl Runtime {
         let backend = Arc::new(CallBackend { sources, refusals });
         let handler = Arc::new(Mutex::new(None::<helper::Handler>));
         let slot = handler.clone();
+        // Only a sandboxed command needs the extra access entry; without the
+        // sandbox its token is the user's own.
+        #[cfg(windows)]
+        let capability = matches!(plan, SpawnPlan::Launcher { .. })
+            .then(crate::local_secret::windows_job::CallCapability::generate)
+            .transpose()
+            .map_err(|_| ())?
+            .map(Arc::new);
         let listener = helper::Listener::bind_local(
             Program::Ssh,
             Arc::new(|_, _| Ok(())),
@@ -157,6 +165,8 @@ impl Runtime {
                     handler.ok_or(Refusal::SecretApprovalUnavailable)?(connection).await
                 })
             }),
+            #[cfg(windows)]
+            capability,
         )
         .map_err(|error| {
             #[cfg(test)]
@@ -236,6 +246,13 @@ impl Runtime {
             #[cfg(not(test))]
             let _ = error;
         })
+    }
+
+    #[cfg(windows)]
+    pub(super) fn capability(
+        &self,
+    ) -> Option<Arc<crate::local_secret::windows_job::CallCapability>> {
+        self.listener.capability()
     }
 
     pub(super) fn inject_environment(&self, env: &mut HashMap<String, String>) {

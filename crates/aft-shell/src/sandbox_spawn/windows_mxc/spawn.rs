@@ -82,11 +82,12 @@ fn launch(
             _ => "sh",
         }));
     let mut environment = environment(plan, &profile.temp_dir, env)?;
+    let mut capability = None;
     if let Some((_, runtime)) = local_call {
-        let routes = runtime
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .exec_environment_with(env);
+        let runtime = runtime.lock().unwrap_or_else(|poison| poison.into_inner());
+        capability = runtime.capability();
+        let routes = runtime.exec_environment_with(env);
+        drop(runtime);
         // Windows names ignore case, so drop any other spelling AFT replaces.
         environment.retain(|key, _| {
             !["GIT_ASKPASS", "SSH_ASKPASS"]
@@ -156,6 +157,7 @@ fn launch(
         workdir,
         environment,
         memory_mib,
+        capability.as_ref().map(|capability| capability.name()),
         &cancel(paths),
         &paths.exit,
         &paths.sandbox_unavailable,
@@ -254,6 +256,7 @@ pub(super) fn payload(
     workdir: &Path,
     environment: BTreeMap<OsString, OsString>,
     memory_mib: Option<u64>,
+    call_capability: Option<&str>,
     cancel: &Path,
     exit: &Path,
     failure: &Path,
@@ -283,6 +286,9 @@ pub(super) fn payload(
     });
     if let Some(marker) = bash_start_marker {
         payload["bash_start_marker"] = json!(marker);
+    }
+    if let Some(name) = call_capability {
+        payload["call_capability"] = json!(name);
     }
     Ok(serde_json::to_vec(&payload)?)
 }
@@ -384,6 +390,53 @@ pub fn quote(arg: &str) -> String {
     quoted.extend(std::iter::repeat_n('\\', slashes * 2));
     quoted.push('"');
     quoted
+}
+
+#[cfg(test)]
+#[test]
+fn mxc_payload_names_a_capability_only_for_a_local_secret_call() {
+    let temp = tempfile::tempdir().unwrap();
+    let profile = SandboxProfile::build(
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        temp.path().to_path_buf(),
+    )
+    .unwrap();
+    let build = |capability: Option<&str>| {
+        let path = Path::new(r"C:\control\file");
+        let environment = BTreeMap::new();
+        serde_json::from_slice::<serde_json::Value>(
+            &payload(
+                &profile,
+                "guest.exe".into(),
+                true,
+                None,
+                temp.path(),
+                environment,
+                None,
+                capability,
+                path,
+                path,
+                path,
+            )
+            .unwrap(),
+        )
+        .unwrap()
+    };
+    let ordinary = build(None);
+    assert!(ordinary.get("call_capability").is_none(), "{ordinary}");
+    let mut local = build(Some("aftSecretTest"));
+    let added = local.as_object_mut().unwrap().remove("call_capability");
+    assert_eq!(added, Some(json!("aftSecretTest")));
+    assert_eq!(
+        local, ordinary,
+        "local secrets changed another request field"
+    );
 }
 
 #[cfg(test)]
