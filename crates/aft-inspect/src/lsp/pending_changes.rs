@@ -97,6 +97,14 @@ impl PendingLspChangeQueue {
         backlog.queue_mutation_watched(events, &WatchedFileStamps::new());
         backlog.watched.len()
     }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn queue_typescript_project_membership_for_test(&self, path: PathBuf) {
+        self.queue
+            .lock()
+            .get_or_insert_with(|| self.new_backlog())
+            .queue_typescript_project_membership(&[path]);
+    }
 }
 
 /// Changes merged across callers until the LSP manager lock is free.
@@ -111,9 +119,11 @@ pub struct PendingLspChanges {
     /// Documents whose change may start a server (a resync after a change
     /// outside AFT); the others go to servers already running.
     start_servers: HashSet<PathBuf>,
-    /// Watched-file events, one per path, the latest kind winning.
-    watched: Vec<(PathBuf, FileChangeType)>,
+    /// One entry per path. The most recent wire event wins; `None` means
+    /// only TypeScript project membership may have changed.
+    watched: Vec<(PathBuf, Option<FileChangeType>)>,
     watched_index: HashMap<PathBuf, usize>,
+    typescript_membership: HashSet<PathBuf>,
     ingress: Option<EventIngress>,
     /// Mutation events must match each server's registered file globs and kinds;
     /// configuration notifications otherwise retain their existing send behavior.
@@ -151,14 +161,34 @@ impl PendingLspChanges {
     /// Queue watched-file events, including source-file creation and deletion.
     pub(crate) fn queue_watched(&mut self, events: &[(PathBuf, FileChangeType)]) {
         for (path, typ) in events {
-            if let Some(index) = self.watched_index.get(path) {
-                self.watched[*index].1 = *typ;
-            } else if self.watched.len() < PENDING_LSP_WATCHED_CAP {
-                self.watched_index.insert(path.clone(), self.watched.len());
-                self.watched.push((path.clone(), *typ));
-            } else if let Some(ingress) = &self.ingress {
+            self.queue_watched_path(path, Some(*typ));
+        }
+    }
+
+    fn queue_watched_path(&mut self, path: &Path, kind: Option<FileChangeType>) -> bool {
+        if let Some(index) = self.watched_index.get(path) {
+            if kind.is_some() {
+                self.watched[*index].1 = kind;
+            }
+        } else if self.watched.len() < PENDING_LSP_WATCHED_CAP {
+            self.watched_index
+                .insert(path.to_path_buf(), self.watched.len());
+            self.watched.push((path.to_path_buf(), kind));
+        } else {
+            if let Some(ingress) = &self.ingress {
                 let resolved = super::manager::resolve_for_lsp_uri(path);
-                ingress.record_watched_drop(path, &resolved);
+                ingress.record_watched_drop(path, &resolved, kind.is_none());
+            }
+            return false;
+        }
+        true
+    }
+
+    #[doc(hidden)]
+    pub fn queue_typescript_project_membership(&mut self, paths: &[PathBuf]) {
+        for path in paths {
+            if self.queue_watched_path(path, None) {
+                self.typescript_membership.insert(path.clone());
             }
         }
     }
@@ -188,11 +218,16 @@ impl PendingLspChanges {
         stamps: &WatchedFileStamps,
     ) {
         self.queue_watched_with_stamps(events, stamps);
-        self.mutation_watched.extend(
-            events.iter().filter_map(|(path, _)| {
-                self.watched_index.contains_key(path).then(|| path.clone())
-            }),
-        );
+        for (path, kind) in events {
+            if self.watched_index.contains_key(path) {
+                self.mutation_watched.insert(path.clone());
+                if *kind != FileChangeType::CHANGED
+                    && LspManager::is_typescript_project_member(path)
+                {
+                    self.typescript_membership.insert(path.clone());
+                }
+            }
+        }
     }
 
     fn set_config(&mut self, config: Arc<Config>) {
@@ -217,6 +252,7 @@ impl PendingLspChanges {
         self.watched_index.clear();
         Self {
             watched: std::mem::take(&mut self.watched),
+            typescript_membership: std::mem::take(&mut self.typescript_membership),
             mutation_watched: std::mem::take(&mut self.mutation_watched),
             watched_stamps: std::mem::take(&mut self.watched_stamps),
             config: self.config.clone(),
@@ -226,10 +262,14 @@ impl PendingLspChanges {
 
     fn apply_watched(self, lsp: &mut LspManager) {
         lsp.recover_watched_overflows();
+        lsp.invalidate_typescript_project_membership(
+            self.typescript_membership.iter().map(PathBuf::as_path),
+        );
         let config = self.config.unwrap_or_default();
         let (mutations, watched): (Vec<_>, Vec<_>) = self
             .watched
             .into_iter()
+            .filter_map(|(path, kind)| kind.map(|kind| (path, kind)))
             .partition(|(path, _)| self.mutation_watched.contains(path));
         let markers = config
             .lsp_servers
@@ -417,7 +457,7 @@ mod tests {
         backlog.queue_watched(&[(PathBuf::from("/Cargo.toml"), FileChangeType::CREATED)]);
         assert_eq!(
             backlog.watched,
-            vec![(PathBuf::from("/Cargo.toml"), FileChangeType::CREATED)]
+            vec![(PathBuf::from("/Cargo.toml"), Some(FileChangeType::CREATED))]
         );
     }
 }

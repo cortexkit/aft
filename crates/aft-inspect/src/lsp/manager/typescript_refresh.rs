@@ -58,6 +58,67 @@ impl TypescriptProjectCache {
 }
 
 impl LspManager {
+    #[doc(hidden)]
+    pub fn is_typescript_project_member(path: &Path) -> bool {
+        path.file_name().is_some_and(|name| name == "package.json")
+            || matches!(
+                path.extension().and_then(|ext| ext.to_str()),
+                Some("ts" | "tsx" | "mts" | "cts")
+            )
+    }
+
+    /// A source can enter or leave tsserver's project without changing any of
+    /// the inputs the bounded disk probe hashes (for example, under a wildcard
+    /// include). Mark the graph dirty even if the bridge registered no watcher.
+    #[doc(hidden)]
+    pub fn invalidate_typescript_project_membership<'a>(
+        &mut self,
+        paths: impl IntoIterator<Item = &'a Path>,
+    ) {
+        let mut keys: Vec<_> = self
+            .clients
+            .keys()
+            .filter(|key| matches!(key.kind, ServerKind::TypeScript(_)))
+            .collect();
+        let mut affected = Vec::new();
+        for path in paths {
+            if keys.is_empty() {
+                break;
+            }
+            if !Self::is_typescript_project_member(path) {
+                continue;
+            }
+            let resolved = resolve_for_lsp_uri(path);
+            keys.retain(|key| {
+                if path.starts_with(&key.root) || resolved.starts_with(&key.root) {
+                    affected.push((*key).clone());
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        for key in affected {
+            self.invalidate_server_diagnostics(&key);
+            let client = self.clients.get_mut(&key).unwrap();
+            client.typescript_scoped_inputs.verified.clear();
+            client.watched_epoch = client.watched_epoch.wrapping_add(1);
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn forward_mutation_file_events(
+        &mut self,
+        events: &[(PathBuf, FileChangeType)],
+        markers: &[String],
+        stamps: &WatchedFileStamps,
+    ) {
+        self.invalidate_typescript_project_membership(events.iter().filter_map(|(path, kind)| {
+            (*kind != FileChangeType::CHANGED).then_some(path.as_path())
+        }));
+        self.forward_watcher_file_events_with_stamps(events, markers, stamps);
+    }
+
     pub(crate) fn refresh_typescript_projects<'a>(
         manager: &Mutex<Self>,
         key: &ServerKey,
@@ -163,6 +224,9 @@ impl LspManager {
         epoch: TypescriptRefreshEpoch,
         inputs: impl IntoIterator<Item = (&'a Path, Option<blake3::Hash>)>,
     ) -> bool {
+        // An edit may have queued a membership change while the report was in
+        // flight. Apply it before comparing the epoch, not after certifying it.
+        self.deliver_pending_watched_backlog();
         let Some(client) = self.clients.get_mut(key) else {
             return false;
         };

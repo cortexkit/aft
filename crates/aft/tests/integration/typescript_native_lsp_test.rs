@@ -104,7 +104,12 @@ fn typescript_package(dir: &Path, modules: &Path) {
 }
 
 fn spawn_configured(root: &Path, path_prefix: &[PathBuf]) -> AftProcess {
-    spawn_configured_with_tmp(root, path_prefix, &root.join(".typescript-server-tmp"))
+    spawn_configured_with_tmp(
+        root,
+        path_prefix,
+        &root.join(".typescript-server-tmp"),
+        false,
+    )
 }
 
 /// `tmp` becomes TMPDIR for AFT and, through it, the TypeScript server.
@@ -116,10 +121,20 @@ fn spawn_configured(root: &Path, path_prefix: &[PathBuf]) -> AftProcess {
 /// treats TMPDIR as the temp root a standalone call may use without an
 /// outside-access ask, so a test that reads a sibling of `root` must pass a
 /// `tmp` that contains that sibling.
-fn spawn_configured_with_tmp(root: &Path, path_prefix: &[PathBuf], tmp: &Path) -> AftProcess {
+fn spawn_configured_with_tmp(
+    root: &Path,
+    path_prefix: &[PathBuf],
+    tmp: &Path,
+    real_watcher: bool,
+) -> AftProcess {
     fs::create_dir_all(tmp).unwrap();
     let path = crate::test_helpers::prepend_path(path_prefix);
-    let mut aft = AftProcess::spawn_with_env(&[("TMPDIR", tmp.as_os_str()), ("PATH", &path)]);
+    let env = [("TMPDIR", tmp.as_os_str()), ("PATH", path.as_os_str())];
+    let mut aft = if real_watcher {
+        AftProcess::spawn_with_real_watcher_env(&env)
+    } else {
+        AftProcess::spawn_with_env(&env)
+    };
     let configure = aft.send(
         &json!({
             "id": "cfg",
@@ -501,6 +516,104 @@ fn typescript_5_inspect_resolves_module_created_by_aft_write() {
     }
 }
 
+#[test]
+fn typescript_5_inspect_resolves_sibling_created_with_importer_edit() {
+    let Some(ts5) = installed(
+        TS5_ENV,
+        "typescript_5_inspect_resolves_sibling_created_with_importer_edit",
+    ) else {
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let importer = missing_sibling_project(&root, &ts5);
+    let mut aft = spawn_configured(&root, &[ts5.join(".bin")]);
+    assert_missing_sibling(&mut aft, &importer);
+
+    let patched = aft.send(
+        &json!({"id": "add-module-and-edit-importer", "command": "apply_patch", "params": {
+            "validate": "off",
+            "patch_text": "*** Begin Patch\n*** Add File: src/json-members.ts\n+export const members = ['first'];\n*** Update File: src/account-state.ts\n@@\n-export const state = members;\n+export const state = members.length;\n*** End Patch"
+        }})
+        .to_string(),
+    );
+    assert_eq!(patched["success"], true, "{patched}");
+    assert_eq!(patched["complete"], true, "{patched}");
+    assert!(root.join("src/json-members.ts").is_file());
+
+    let after = inspect_before_typescript_5_write(|| inspect_diagnostics(&mut aft, &importer));
+    assert_eq!(after["complete"], true, "{after}");
+    let messages = after["details"]["diagnostics"].to_string();
+    assert!(!messages.contains("Cannot find module"), "{after}");
+    assert!(messages.contains("not assignable"), "{after}");
+    assert_eq!(after["summary"]["diagnostics"]["errors"], 1, "{after}");
+}
+
+#[test]
+fn typescript_5_inspect_resolves_sibling_created_outside_aft() {
+    let Some(ts5) = installed(
+        TS5_ENV,
+        "typescript_5_inspect_resolves_sibling_created_outside_aft",
+    ) else {
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let importer = missing_sibling_project(&root, &ts5);
+    let mut aft = spawn_configured_with_tmp(
+        &root,
+        &[ts5.join(".bin")],
+        &root.join(".typescript-server-tmp"),
+        true,
+    );
+    assert_missing_sibling(&mut aft, &importer);
+
+    write(
+        &root.join("src/json-members.ts"),
+        "export const members = ['first'];\n",
+    );
+    crate::helpers::poll_inspect_for(
+        || inspect_diagnostics(&mut aft, &importer),
+        "AFT's watcher invalidates the TypeScript project after a sibling is created",
+        TS5_WRITE_DIAGNOSTICS_WAIT,
+        |after| {
+            let messages = after["details"]["diagnostics"].to_string();
+            after["complete"] == true
+                && after["summary"]["diagnostics"]["errors"] == 1
+                && !messages.contains("Cannot find module")
+                && messages.contains("not assignable")
+        },
+    );
+}
+
+fn missing_sibling_project(root: &Path, ts5: &Path) -> PathBuf {
+    typescript_package(root, ts5);
+    // Disable tsserver's asynchronous watches for the new file so only the
+    // completed AFT mutation or AFT's own watcher can drive project refresh.
+    write(
+        &root.join("tsconfig.json"),
+        r#"{"compilerOptions":{"target":"es2022","module":"esnext","moduleResolution":"bundler"},"include":["src"],"watchOptions":{"excludeDirectories":["**"],"excludeFiles":["**/json-members.ts"]}}"#,
+    );
+    let importer = root.join("src/account-state.ts");
+    write(
+        &importer,
+        "import { members } from './json-members';\nexport const state = members;\nexport const control: number = 'positive control';\n",
+    );
+    importer
+}
+
+fn assert_missing_sibling(aft: &mut AftProcess, importer: &Path) {
+    let before = inspect_before_typescript_5_write(|| inspect_diagnostics(aft, importer));
+    assert_eq!(before["complete"], true, "{before}");
+    assert_eq!(before["summary"]["diagnostics"]["errors"], 2, "{before}");
+    assert!(
+        before["details"]["diagnostics"]
+            .to_string()
+            .contains("Cannot find module './json-members'"),
+        "{before}"
+    );
+}
+
 fn inspect_diagnostics(aft: &mut AftProcess, file: &Path) -> Value {
     let response = aft.send(
         &json!({"id": "inspect-importer", "command": "inspect", "scope": file, "sections": ["diagnostics"]})
@@ -601,7 +714,7 @@ fn typescript_5_inspect_outside_project_root_uses_external_workspace() {
     // The external workspace is outside the project root, so on macOS it is
     // readable without an ask only because it sits under AFT's TMPDIR. This
     // fixture's own temp directory still gives its server a private temp dir.
-    let mut aft = spawn_configured_with_tmp(&root, &[ts5.join(".bin")], &parent);
+    let mut aft = spawn_configured_with_tmp(&root, &[ts5.join(".bin")], &parent, false);
     let response = inspect_waiting_for_typescript(test, Duration::from_secs(180), &["5"], || {
         aft.send(
             &json!({
