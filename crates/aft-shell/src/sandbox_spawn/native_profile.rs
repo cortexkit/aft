@@ -120,11 +120,6 @@ pub fn native_profile(
     };
     match backend {
         NativeBackend::Seatbelt => {
-            if mode != SandboxMode::Strict && local_secret_resources(profile).is_none() {
-                // The shared renderer now honors exact socket denies in relaxed
-                // profiles. Keep that policy change scoped to local-secret calls.
-                translated.socket_deny.clear();
-            }
             if mode == SandboxMode::Credentials {
                 // AFT's Credentials Seatbelt profile renders only its read
                 // denies (as read and write denies), its prefixes, the
