@@ -2347,6 +2347,9 @@ impl DataCheckout {
         now: impl Fn() -> Instant,
         mut wait_for_change: impl FnMut(&mut u64, Duration),
     ) -> Fresh {
+        // A bind can request the same work without waiting for it. Keep the
+        // resolver demand tied to this read, including while work is queued.
+        let _waiting = self.work.checkout.resolver_waiters.enter();
         self.request_refresh();
         let deadline = now() + wait;
         let checkout = &self.work.checkout;
@@ -3233,6 +3236,7 @@ pub mod composed_checks;
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use super::super::callgraph::resolver_pool::Priority;
     use super::publication_fixture::{wait_until, PublicationFixture};
     use std::sync::atomic::AtomicUsize;
 
@@ -4246,6 +4250,76 @@ pub(crate) mod tests {
         drop(guard);
         assert!(fixture.quiet_armed());
         assert!(fixture.pending());
+    }
+
+    fn held_cold_checkout() -> (
+        tempfile::TempDir,
+        tempfile::TempDir,
+        Arc<DataCheckout>,
+        BuildHold,
+    ) {
+        let project = tempfile::tempdir().unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(project.path()).unwrap();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname = 'fixture'\n").unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub fn original() {}\n").unwrap();
+        let hold = hold_builds_for_test(&root);
+        let checkout = DataCheckout::open(&root, storage.path(), None).unwrap();
+        (project, storage, checkout, hold)
+    }
+
+    #[test]
+    fn background_cold_build_uses_background_resolver_pool() {
+        let (_project, _storage, checkout, hold) = held_cold_checkout();
+        assert!(
+            checkout
+                .work
+                .checkout
+                .resolver_waiters
+                .take_pool_priorities()
+                .is_empty(),
+            "the build passed its hold before the test released it"
+        );
+        drop(hold);
+        wait_until(|| {
+            checkout.view().is_some_and(|view| {
+                view.status().callgraph == super::super::checkout::PlaneStatus::Ready
+            })
+        });
+        assert_eq!(
+            checkout
+                .work
+                .checkout
+                .resolver_waiters
+                .take_pool_priorities(),
+            [Priority::Background]
+        );
+    }
+
+    #[test]
+    fn fresh_view_cold_build_uses_awaited_resolver_pool() {
+        let (_project, _storage, checkout, hold) = held_cold_checkout();
+        let mut hold = Some(hold);
+        let result =
+            checkout.fresh_view_with(Duration::from_secs(60), Instant::now, |generation, wait| {
+                // The first wait proves fresh_view_with has registered its demand.
+                // Only then may the held build choose its resolver pool.
+                drop(hold.take());
+                checkout
+                    .work
+                    .checkout
+                    .wait_for_readiness_change(generation, wait);
+            });
+        assert!(matches!(result, Fresh::Ready(_)));
+        assert_eq!(
+            checkout
+                .work
+                .checkout
+                .resolver_waiters
+                .take_pool_priorities(),
+            [Priority::Awaited]
+        );
     }
 
     /// A reader waiting for a fresh view sleeps on the checkout's readiness
