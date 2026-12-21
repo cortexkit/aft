@@ -1179,6 +1179,7 @@ pub struct LspClient {
     pub(super) teardown: TeardownMode,
     pub(crate) instance: ServerInstanceId,
     analysis_progress: WorkDoneAnalysis,
+    pub(super) sourcekit_index: super::sourcekit::IndexProgress,
     pub(crate) runtime_note: Option<String>,
     pub(crate) rust_cargo_disabled_for_worker: bool,
     kind: ServerKind,
@@ -1803,6 +1804,7 @@ impl LspClient {
             rust_analyzer_quiescent,
             rust_analyzer_failure: None,
             analysis_progress: WorkDoneAnalysis::default(),
+            sourcekit_index: super::sourcekit::IndexProgress::default(),
             rust_analyzer_warning: None,
             rust_workspace_check_owed_since: None,
             rust_flycheck_running: HashMap::new(),
@@ -1972,11 +1974,11 @@ impl LspClient {
         if let Some(initialization_options) = initialization_options {
             params_value["initializationOptions"] = initialization_options;
         }
-        if matches!(&self.kind, ServerKind::Rust | ServerKind::Python)
-            || matches!(&self.kind, ServerKind::Custom(id) if id.as_ref() == "basedpyright")
+        if self.kind == ServerKind::Rust
+            || super::analysis_progress::tracks_work_done_progress(&self.kind)
         {
-            // rust-analyzer's compiler checks and Pyright's background analysis
-            // need server-initiated progress so inspect can wait for completion.
+            // Inspect uses server-initiated progress to tell when compiler
+            // checks, background analysis or SourceKit indexing have finished.
             params_value["capabilities"]["window"] = json!({ "workDoneProgress": true });
         }
 
@@ -3076,6 +3078,30 @@ impl LspClient {
         if rust_check_inputs::is_rust_check_input(N::METHOD) {
             self.note_rust_check_input(order.as_ref().ok().copied());
         }
+        if self.kind == ServerKind::SourceKit
+            && N::METHOD == "workspace/didChangeWatchedFiles"
+            && notification
+                .params
+                .as_ref()
+                .and_then(|params| params["changes"].as_array())
+                .is_some_and(|changes| {
+                    changes.iter().any(|change| {
+                        change["uri"]
+                            .as_str()
+                            .and_then(|uri| uri.parse().ok())
+                            .is_some_and(|uri| {
+                                super::sourcekit::contains_swift_input(&self.root, &uri)
+                            })
+                    })
+                })
+        {
+            self.sourcekit_index.note_change(
+                order
+                    .as_ref()
+                    .copied()
+                    .unwrap_or_else(|_| self.writer.observed_order()),
+            );
+        }
         let order = order?;
         if matches!(
             N::METHOD,
@@ -3154,6 +3180,7 @@ impl LspClient {
         self.note_diagnostic_input();
         let order = self.writer.send_ordered(json);
         self.note_rust_check_input(order.as_ref().ok().copied());
+        self.note_sourcekit_document_change(uri, &order);
         let order = order?;
         crate::slog_info!(
             "lsp_protocol server={} root={} instance={:?} method=textDocument/didChange event=sent uri={} document_version={version}",
@@ -3184,9 +3211,27 @@ impl LspClient {
         self.note_diagnostic_input();
         let sent = self.writer.send_ordered(json);
         self.note_rust_check_input(sent.as_ref().ok().copied());
+        self.note_sourcekit_document_change(uri, &sent);
         sent?;
         self.last_used_at = Instant::now();
         Ok(())
+    }
+
+    fn note_sourcekit_document_change(
+        &mut self,
+        uri: &lsp_types::Uri,
+        order: &Result<u64, LspError>,
+    ) {
+        if self.kind == ServerKind::SourceKit
+            && super::sourcekit::contains_swift_input(&self.root, uri)
+        {
+            self.sourcekit_index.note_change(
+                order
+                    .as_ref()
+                    .copied()
+                    .unwrap_or_else(|_| self.writer.observed_order()),
+            );
+        }
     }
 
     /// Stop the client, using the LSP shutdown handshake unless the server is shared.

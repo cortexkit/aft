@@ -828,6 +828,10 @@ pub(crate) fn main() -> io::Result<()> {
     let mut held_reopen = None;
     let mut held_hover = None;
     let mut client_dynamic_pull = false;
+    let swift_index_fixture = std::env::var_os("AFT_FAKE_LSP_SWIFT_INDEX").is_some();
+    let mut client_work_done_progress = false;
+    let mut swift_dependency_changed = false;
+    let mut swift_index_updated = false;
     let mut client_disables_pull = false;
     let mut diagnostic_registered = false;
     let mut pyright_restart_progress = false;
@@ -1085,6 +1089,7 @@ pub(crate) fn main() -> io::Result<()> {
                     client_disables_pull = params.as_ref().and_then(|p| p.pointer("/initializationOptions/disablePullDiagnostics")).and_then(Value::as_bool) == Some(true);
                     check_workspace = params.as_ref().and_then(|p| p.pointer("/initializationOptions/check/workspace")).and_then(Value::as_bool) != Some(false);
                     client_dynamic_pull = !client_disables_pull && params.as_ref().and_then(|p| p.pointer("/capabilities/textDocument/diagnostic/dynamicRegistration")).and_then(Value::as_bool) == Some(true);
+                    client_work_done_progress = params.as_ref().and_then(|p| p.pointer("/capabilities/window/workDoneProgress")).and_then(Value::as_bool) == Some(true);
                     if dynamic_pull { record_pull_event(&format!("initialize dynamic={client_dynamic_pull} disabled={client_disables_pull}"))?; }
                     workspace_root = params
                         .as_ref()
@@ -1324,6 +1329,21 @@ pub(crate) fn main() -> io::Result<()> {
                     }
                 }
                 "textDocument/hover" => {
+                    if swift_index_fixture {
+                        let (line, cycle) = request_position(&params);
+                        if client_work_done_progress {
+                            let token = if line == 3 { "unrelated.fixture".into() } else { format!("indexing.fixture-{cycle}") };
+                            let value = if line == 2 {
+                                swift_index_updated = swift_dependency_changed;
+                                json!({"kind": "end"})
+                            } else {
+                                json!({"kind": "begin", "title": "Indexing"})
+                            };
+                            write_notification(&mut writer, &Notification::new("$/progress", Some(json!({"token": token, "value": value}))))?;
+                        }
+                        write_response(&mut writer, id, Value::Null)?;
+                        continue;
+                    }
                     if let Some(uri) = held_reopen.take() {
                         write_publish_diagnostics(&mut writer, held_close.take().unwrap(), json!([]))?;
                         write_publish_diagnostics(&mut writer, uri, json!([]))?;
@@ -1446,6 +1466,14 @@ pub(crate) fn main() -> io::Result<()> {
                     }
                 }
                 "textDocument/diagnostic" => {
+                    if swift_index_fixture {
+                        let items = if swift_index_updated { json!([]) } else { json!([{
+                            "range": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 7}},
+                            "severity": 1, "message": "'homeDirectory' is inaccessible due to 'private' protection level"
+                        }]) };
+                        write_response(&mut writer, id, json!({"kind": "full", "items": items}))?;
+                        continue;
+                    }
                     if std::env::var_os("AFT_FAKE_LSP_MULTIPLE_PULL").is_some() {
                         let params = params.unwrap_or_default();
                         let provider = params["identifier"].as_str().unwrap();
@@ -1941,6 +1969,11 @@ pub(crate) fn main() -> io::Result<()> {
                     }
                 }
                 "workspace/didChangeWatchedFiles" => {
+                    if swift_index_fixture {
+                        swift_dependency_changed |= params.as_ref().and_then(|params| params["changes"].as_array()).is_some_and(|changes| changes.iter().any(|change| {
+                            change["uri"].as_str().is_some_and(|uri| uri.ends_with("/Library.swift"))
+                        }));
+                    }
                     if let Some(path) = std::env::var_os("AFT_FAKE_LSP_WATCHED_LOG") {
                         let mut log = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
                         writeln!(log, "{}", serde_json::to_string(&params)?)?;

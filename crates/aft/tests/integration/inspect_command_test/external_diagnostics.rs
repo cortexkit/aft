@@ -2,6 +2,9 @@ use super::*;
 use crate::helpers::inspect_retrying_once_if;
 use aft_base::dir_identity::dir_identity;
 
+#[path = "swift_index_diagnostics.rs"]
+mod swift_index_diagnostics;
+
 fn write_rust_workspace(outside: &Path) -> PathBuf {
     write_file(
         outside,

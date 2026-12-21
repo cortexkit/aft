@@ -8,8 +8,11 @@ use std::process::{Command, Stdio};
 use aft_base::cache_location::pin_cache_child_directory;
 
 use super::registry::{ServerDef, ServerKind};
+
+mod index_progress;
 use crate::config::Config;
 use crate::lsp::LspError;
+pub(super) use index_progress::{contains_swift_input, IndexProgress};
 
 const SCRATCH_DIR: &str = "sourcekit-lsp";
 const APPLE_LAUNCHER: &str = "/usr/bin/sourcekit-lsp";
