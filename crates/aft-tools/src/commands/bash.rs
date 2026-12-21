@@ -3029,7 +3029,7 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn local_proxy_strict_seatbelt_call_can_read_but_not_write_its_bundle() {
+    fn local_proxy_strict_seatbelt_call_refuses_without_readonly_bundle_exception() {
         let root = tempfile::tempdir().unwrap();
         let storage = tempfile::tempdir().unwrap();
         let launcher =
@@ -3052,7 +3052,9 @@ mod tests {
         let output = with_local_secret_head(root.path(), || {
             bash_output_for_test(&ctx, root.path(), &req, false)
         });
-        assert_eq!(output, "strict-bundle-readable-and-readonly\n");
+        // The shared profile cannot preserve the exact proxy port and readonly
+        // CA exception. The original bundle probe must not run without them.
+        assert_eq!(output, "sandbox_unavailable: local secret delivery requires per-call Seatbelt socket and proxy policy\n");
     }
 
     #[cfg(unix)]
