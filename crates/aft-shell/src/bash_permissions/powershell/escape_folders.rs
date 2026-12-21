@@ -30,7 +30,17 @@ pub(super) enum ScopeKind {
 pub(super) struct Scope {
     pub(super) parent: usize,
     pub(super) kind: ScopeKind,
-    pub(super) opaque: bool,
+    pub(super) first_opaque: Option<usize>,
+}
+
+impl Scope {
+    pub(super) fn note_effect(&mut self, at: usize) {
+        earliest(&mut self.first_opaque, at);
+    }
+}
+
+fn earliest(position: &mut Option<usize>, at: usize) {
+    *position = Some(position.map_or(at, |prior| prior.min(at)));
 }
 
 /// Braces in control flow run in the current scope. A script block is code
@@ -88,7 +98,7 @@ pub(super) fn walk(
         };
         if let ScopeKind::Deferred(name) = &scope.kind {
             deferred[index] = true;
-            deferred_changes[same_runspace[index]] |= scope.opaque;
+            deferred_changes[same_runspace[index]] |= scope.first_opaque.is_some();
             names.extend(
                 name.as_ref()
                     .map(|name| (same_runspace[index], name.clone())),
@@ -107,17 +117,32 @@ pub(super) fn walk(
         effects.push((head, change, invokes_function));
     }
 
+    // Applying a change after visiting its arguments is enough for ordinary
+    // command lists. The source position handles effects in an enclosing
+    // command's arguments, which the lexer lists after the enclosing command.
+    let mut first_opaque: Vec<_> = scan.scopes.iter().map(|scope| scope.first_opaque).collect();
+    for (command, (head, change, invokes_function)) in scan.commands.iter().zip(&mut effects) {
+        let scope = command.escape_scope;
+        let runs_block =
+            !is_child(head, legacy) && command.raw_words.iter().any(|raw| policy::is_block(raw));
+        if deferred_changes[same_runspace[scope]] && (*invokes_function || runs_block) {
+            *change = Some(None);
+        }
+        if matches!(change, Some(None)) {
+            // A change can precede itself on another pass of a loop, but its
+            // own arguments normally run before its location effect.
+            let at = command.repeat_from.unwrap_or(command.source_end + 1);
+            earliest(&mut first_opaque[scope], at);
+        }
+    }
+
     let mut live: Vec<Option<Folders>> = vec![None; scan.scopes.len()];
     let mut reached: Vec<Reached> = (0..scan.scopes.len()).map(|_| Reached::default()).collect();
     let mut visited = vec![false; scan.commands.len()];
     let root = Folders::new(start, project_root);
     live[0] = Some(root.clone());
-    if scan.scopes[0].opaque {
-        live[0].as_mut().unwrap().change(None);
-    }
     for place_deferred in [false, true] {
-        for (index, (command, (head, change, invokes_function))) in
-            scan.commands.iter().zip(&effects).enumerate()
+        for (index, (command, (head, change, _))) in scan.commands.iter().zip(&effects).enumerate()
         {
             if visited[index] {
                 continue;
@@ -127,23 +152,30 @@ pub(super) fn walk(
                 continue;
             }
             let folders = live[scope].as_mut().unwrap();
+            if first_opaque[scope].is_some_and(|at| at <= command.source_end)
+                && folders.exact().is_some()
+            {
+                folders.change(None);
+            }
             if !place_deferred {
                 reached[scope].record(folders);
             }
             visit(command, head, folders);
             visited[index] = true;
-            let runs_block = !is_child(head, legacy)
-                && command.raw_words.iter().any(|raw| policy::is_block(raw));
-            if deferred_changes[same_runspace[scope]] && (*invokes_function || runs_block) {
-                folders.change(None);
-            } else if let Some(target) = change {
+            if let Some(target) = change {
                 folders.change(target.as_ref());
             }
         }
         if !place_deferred {
             // A last change in a loop or callback can precede a later call.
-            for (reached, folders) in reached.iter_mut().zip(&live) {
+            for ((reached, folders), opaque) in reached.iter_mut().zip(&mut live).zip(&first_opaque)
+            {
                 if let Some(folders) = folders {
+                    // A deferred call may happen after a lexical effect not
+                    // followed by another command in the flattened list.
+                    if opaque.is_some() && folders.exact().is_some() {
+                        folders.change(None);
+                    }
                     reached.record(folders);
                 }
             }
@@ -163,7 +195,7 @@ fn activate(
         return true;
     }
     let scope = &scan.scopes[index];
-    let mut folders = match scope.kind {
+    let folders = match scope.kind {
         ScopeKind::Deferred(_) if place_deferred => {
             let mut caller = scope.parent;
             while matches!(scan.scopes[caller].kind, ScopeKind::Deferred(_)) {
@@ -191,9 +223,6 @@ fn activate(
         }
         _ => return false,
     };
-    if scope.opaque {
-        folders.change(None);
-    }
     live[index] = Some(folders);
     true
 }

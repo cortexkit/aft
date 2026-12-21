@@ -234,6 +234,8 @@ fn powershell_escape_places_operands_before_an_opaque_effect() {
         "Get-Content README.md; $env:MY_FLAG='1'",
         "$env:MY_FLAG='1'; Get-Content README.md",
         "Get-Content README.md; $target.Location = 'public'",
+        "Get-Content README.md; while ($true) { $target.Location = 'public' }",
+        "Get-Content README.md; $env:PSModulePath = $next",
     ] {
         let report = powershell_report(&f, command);
         assert!(!report.unplaced_relative, "{command}: {report:?}");
@@ -245,7 +247,10 @@ fn powershell_escape_places_operands_before_an_opaque_effect() {
     for command in [
         "$target.Location = 'public'; Get-Content README.md",
         "$env:MY_FLAG='1'; Set-Location $env:MY_FLAG; Get-Content README.md",
+        "$env:PSModulePath = $next; Get-Content README.md",
+        "Get-Content README.md $(Set-Location $dest)",
         "while ($true) { Get-Content README.md; $target.Location = 'public' }",
+        "do { Get-Content README.md; Invoke-Expression $code } while ($true)",
         "function f { Get-Content README.md }; f; $target.Location = 'public'",
     ] {
         let report = powershell_report(&f, command);
