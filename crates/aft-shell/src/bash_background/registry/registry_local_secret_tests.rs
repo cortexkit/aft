@@ -291,8 +291,10 @@ fn local_proxy_failed_pty_setup_rolls_back_registered_resources() {
         &environment,
     )
     .unwrap();
+    // An active Seatbelt profile refuses before the proxy is registered. Use
+    // the same native PTY launch in Off mode to reach the rollback injection.
     let profile = serde_json::from_value(serde_json::json!({
-        "v":crate::sandbox_profile::SANDBOX_PROFILE_VERSION,"mode":"strict","worker_jail":false,
+        "v":crate::sandbox_profile::SANDBOX_PROFILE_VERSION,"mode":"off","worker_jail":false,
         "data_policy":{"deny":[],"read_allow":[],"write_allow":[]},
         "writable_roots":[root],"write_deny":[],"write_deny_nested":[],"read_allow":[],"read_deny":[],"socket_deny":[],
         "cache_roots":[],"temp_dir":layout.paths.io_dir,
