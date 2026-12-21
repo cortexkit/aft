@@ -181,6 +181,47 @@ class WindowsCrtTests(unittest.TestCase):
         self.assertFalse(passed)
         self.assertIn("cannot inspect DLL imports", error)
 
+    @unittest.skipIf(os.name == "nt", "the inspector fixtures use executable shebang scripts")
+    def test_cli_enforces_imports_reported_by_readobj(self):
+        scratch = ROOT / "target"
+        scratch.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=scratch) as temporary:
+            root = Path(temporary)
+            toolchain = root / "sysroot" / "lib" / "rustlib" / "test-host"
+            readobj = toolchain / "bin" / "llvm-readobj"
+            readobj.parent.mkdir(parents=True)
+            rustc = root / "rustc"
+            rustc.write_text(
+                "#!/usr/bin/env python3\nimport sys\n"
+                'assert sys.argv[1:] == ["--print", "target-libdir"]\n'
+                f"print({str(toolchain / 'lib')!r})\n",
+                encoding="utf-8",
+            )
+            readobj.write_text(
+                "#!/usr/bin/env python3\nimport os, sys\n"
+                'assert sys.argv[1:] == ["--coff-imports", "aft.exe"]\n'
+                'sys.stdout.write(os.environ["AFT_TEST_COFF_IMPORTS"])\n',
+                encoding="utf-8",
+            )
+            for stub in (rustc, readobj):
+                stub.chmod(0o755)
+
+            for imports, exit_code, message in (
+                ("Import {\n  Name: VCRUNTIME140.dll\n}\n", 1, "VCRUNTIME140.dll"),
+                ("DelayImport {\n  Name: MSVCP140.dll\n}\n", 1, "MSVCP140.dll"),
+                ("Import {\n  Name: api-ms-win-crt-runtime-l1-1-0.dll\n}\n", 0, "DLL imports:"),
+                ("", 1, "no DLL imports found"),
+            ):
+                with self.subTest(imports=imports):
+                    result = subprocess.run(
+                        [sys.executable, ROOT / "scripts/check-windows-crt.py", "aft.exe"],
+                        env=dict(os.environ, PATH=f"{root}{os.pathsep}{os.environ['PATH']}",
+                                 AFT_TEST_COFF_IMPORTS=imports),
+                        capture_output=True, text=True, check=False,
+                    )
+                    self.assertEqual(result.returncode, exit_code, result.stderr)
+                    self.assertIn(message, result.stderr if exit_code else result.stdout)
+
 
 class NarliHoldScriptTests(unittest.TestCase):
     def setUp(self):
@@ -508,6 +549,58 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
         e2e = jobs["e2e-win32-x64"]
         run = next(step for step in e2e["steps"] if step.get("name") == "Run shipped E2E suite")
         self.assertIn("Remove-Item Env:CARGO_TARGET_DIR, Env:CARGO_BUILD_TARGET_DIR", run["run"])
+
+    def test_windows_release_enables_static_crt_for_both_msvc_targets(self):
+        with (ROOT / ".cargo/config.toml").open("rb") as handle:
+            config = tomllib.load(handle)
+        for target in ("aarch64-pc-windows-msvc", "x86_64-pc-windows-msvc"):
+            with self.subTest(target=target):
+                flags = config["target"][target]["rustflags"]
+                self.assertIn(("-C", "target-feature=+crt-static"), zip(flags, flags[1:]))
+
+    def test_windows_release_jobs_do_not_override_cargo_rustflags(self):
+        workflow = self.workflow("release.yml")
+        flags = re.compile(r"\b(?:RUSTFLAGS|CARGO_ENCODED_RUSTFLAGS)\b", re.IGNORECASE)
+        # Follow literal script paths and local actions without running the workflow.
+        script_refs = re.compile(
+            r"(?<![\w/.-])(?:\./)?((?:scripts|tests|packages|\.github/actions)/"
+            r"[\w/.-]+\.(?:sh|ps1|cmd|bat|py|[cm]?js|ts))\b"
+        )
+        visited = set()
+
+        def check_source(source, text):
+            if source == "scripts/native-release-artifact.py":
+                # The artifact manifest records these variables but does not set them.
+                text = re.sub(r'^ENV_KEYS = \((?:"[A-Z_]+"(?:, )?)+\)$', "", text, flags=re.MULTILINE)
+            self.assertNotRegex(text, flags, f"{source} must not override the MSVC Cargo config")
+            for name in script_refs.findall(text.replace("\\", "/")):
+                path = ROOT / name
+                if path.is_file() and path not in visited:
+                    visited.add(path)
+                    check_source(name, path.read_text(encoding="utf-8"))
+
+        def check_scope(source, scope):
+            for key in ("env", "run", "with"):
+                check_source(f"{source} {key}", str(scope.get(key, "")))
+            action = scope.get("uses", "")
+            if action.startswith("./"):
+                path = ROOT / action
+                if path.is_dir():
+                    path = path / ("action.yml" if (path / "action.yml").exists() else "action.yaml")
+                if path not in visited:
+                    visited.add(path)
+                    check_scope(str(path.relative_to(ROOT)), parser.parse_workflow(str(path)))
+            for job_id, job in scope.get("jobs", {}).items():
+                check_scope(f"{source} job {job_id}", job)
+            for step in scope.get("steps", []):
+                check_scope(f"{source} step {step.get('name', step.get('uses', 'run'))}", step)
+            if "runs" in scope:
+                check_scope(f"{source} runs", scope["runs"])
+
+        check_source("release.yml env", str(workflow.get("env", {})))
+        for job_id in ("build-win32-arm64", "build-win32-x64", "e2e-win32-x64"):
+            with self.subTest(job=job_id):
+                check_scope(f"release.yml job {job_id}", workflow["jobs"][job_id])
 
     def test_windows_release_checks_both_executables_before_shipping(self):
         workflow = self.workflow("release.yml")
