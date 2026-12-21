@@ -68,6 +68,9 @@ pub struct CallPolicy {
     pub home: PathBuf,
     pub writable_roots: Vec<PathBuf>,
     pub invoking_uid: u32,
+    /// Where a sandboxed probe keeps its scratch and supervision files.
+    #[cfg(windows)]
+    pub paths: crate::bash_background::persistence::TaskPaths,
 }
 
 /// Share one cache across calls. Failed/unknown banners are cached too, so an
@@ -280,28 +283,70 @@ impl Agent {
         // Start clean, then keep the call's ordinary environment, never a helper
         // endpoint or managed git proxy/config route. Match exec inherits this.
         environment.retain(|name, _| !helper_variable(name));
-        let version = probe_command(
-            &self.policy.plan,
-            ssh.path(),
-            &[OsString::from("-V")],
-            &cwd,
-            &environment,
-        )?;
+        let version = self.probe(ssh, &["-V".into()], &cwd, &environment, true)?;
         let versions = self.versions.clone();
         let identity = ssh.identity();
-        tokio::task::spawn_blocking(move || versions.check(identity, || run_probe(version, true)))
+        tokio::task::spawn_blocking(move || versions.check(identity, version))
             .await
             .map_err(|_| unverified())??;
-        let command =
-            configuration_command(&self.policy.plan, ssh.path(), &argv, &cwd, &environment)?;
-        let output = tokio::task::spawn_blocking(move || run_probe(command, false))
+        let configuration = std::iter::once("-G".to_owned())
+            .chain(argv.iter().skip(1).cloned())
+            .collect::<Vec<_>>();
+        let output = self.probe(ssh, &configuration, &cwd, &environment, false)?;
+        let output = tokio::task::spawn_blocking(output)
             .await
             .map_err(|_| unverified())??;
         caller.recheck(&self.policy.session, Program::Ssh)?;
         caller.verify_image(ssh, Program::Ssh)?;
         parse_config(&output, argv, cwd, &self.policy.home)
     }
+
+    /// Prepare one run of the verified ssh under the call's own sandbox rules. The
+    /// result blocks, and yields the program's stdout or stderr.
+    fn probe(
+        &self,
+        ssh: &TrustedBinary,
+        args: &[String],
+        cwd: &Path,
+        environment: &HashMap<String, String>,
+        stderr: bool,
+    ) -> Result<Box<dyn FnOnce() -> Result<Vec<u8>> + Send>> {
+        #[cfg(windows)]
+        if matches!(self.policy.plan, SpawnPlan::Launcher { .. }) {
+            let (plan, paths) = (self.policy.plan.clone(), self.policy.paths.clone());
+            let (ssh, args) = (ssh.path().to_owned(), args.to_vec());
+            let (cwd, environment) = (cwd.to_owned(), environment.clone());
+            return Ok(Box::new(move || {
+                let output = crate::sandbox_spawn::windows_mxc::provider::probe(
+                    &plan,
+                    &paths,
+                    &ssh,
+                    &args,
+                    &cwd,
+                    &environment,
+                    helper_variable,
+                    std::time::Instant::now() + SANDBOXED_PROBE_TIMEOUT,
+                    MAX_PACKET,
+                )
+                .map_err(|error| {
+                    crate::slog_debug!("sandboxed ssh probe failed: {error}");
+                    unverified()
+                })?;
+                if !output.status.success() || output.truncated {
+                    return Err(unverified());
+                }
+                Ok(if stderr { output.stderr } else { output.stdout }.into_bytes())
+            }));
+        }
+        let args = args.iter().map(OsString::from).collect::<Vec<_>>();
+        let command = probe_command(&self.policy.plan, ssh.path(), &args, cwd, environment)?;
+        Ok(Box::new(move || run_probe(command, stderr)))
+    }
 }
+
+/// Creating a container adds seconds to a probe that itself takes milliseconds.
+#[cfg(windows)]
+const SANDBOXED_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 const MAX_PACKET: usize = 1024 * 1024;
 fn unverified() -> Refusal<'static> {
@@ -663,6 +708,7 @@ fn probe_command(
     Ok(command)
 }
 
+#[cfg(feature = "test-hooks")]
 fn configuration_command(
     plan: &SpawnPlan,
     ssh: &Path,

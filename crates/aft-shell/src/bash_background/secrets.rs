@@ -179,8 +179,15 @@ pub(crate) fn prepare_local(
     plan.enable_local_secret_proxy(runtime.lock().unwrap().proxy.address().port(), &bundle)
         .map_err(|_| PROXY_UNAVAILABLE.to_owned())?;
     runtime.lock().unwrap().ssh = Some(
-        ssh::Runtime::prepare(plan, &call, env, workdir)
-            .map_err(|_| PROXY_UNAVAILABLE.to_owned())?,
+        ssh::Runtime::prepare(
+            plan,
+            &call,
+            env,
+            workdir,
+            #[cfg(windows)]
+            &task.paths,
+        )
+        .map_err(|_| PROXY_UNAVAILABLE.to_owned())?,
     );
     #[cfg(unix)]
     plan.prepared_task()

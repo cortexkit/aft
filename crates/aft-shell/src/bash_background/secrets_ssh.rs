@@ -25,6 +25,8 @@ pub(super) struct Runtime {
     environment: HashMap<String, String>,
     home: PathBuf,
     ssh: Option<trusted_binary::TrustedBinary>,
+    #[cfg(windows)]
+    paths: super::super::persistence::TaskPaths,
     #[cfg(all(unix, any(test, feature = "test-support")))]
     test_login: Option<Login>,
 }
@@ -78,6 +80,7 @@ impl Runtime {
         call: &crate::local_secret::eligibility::EligibleCall,
         environment: &HashMap<String, String>,
         workdir: &Path,
+        #[cfg(windows)] paths: &super::super::persistence::TaskPaths,
     ) -> Result<Self, ()> {
         let refusals = Arc::new(Mutex::new(crate::local_secret::refusal::RefusalLines::new()));
         let sink = refusals.clone();
@@ -201,6 +204,8 @@ impl Runtime {
                 .map(PathBuf::from)
                 .unwrap_or_default(),
             ssh,
+            #[cfg(windows)]
+            paths: paths.clone(),
             #[cfg(all(unix, any(test, feature = "test-support")))]
             test_login: None,
         };
@@ -229,6 +234,8 @@ impl Runtime {
                 home: self.home.clone(),
                 writable_roots: self.plan.local_secret_writable_roots(),
                 invoking_uid: invoking_uid(),
+                #[cfg(windows)]
+                paths: self.paths.clone(),
             },
             self.backend.clone(),
             VERSIONS.get_or_init(Default::default).clone(),

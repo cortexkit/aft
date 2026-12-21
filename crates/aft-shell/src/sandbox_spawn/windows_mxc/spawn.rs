@@ -198,7 +198,11 @@ fn bash_args(script_path: &Path, marker: &str) -> Vec<String> {
 }
 
 pub(super) fn prepare_temp(profile: &mut SandboxProfile, paths: &TaskPaths) -> io::Result<()> {
-    let temp = paths.io_dir.canonicalize()?.join("mxc-temp");
+    prepare_temp_in(profile, &paths.io_dir)
+}
+
+pub(super) fn prepare_temp_in(profile: &mut SandboxProfile, parent: &Path) -> io::Result<()> {
+    let temp = parent.canonicalize()?.join("mxc-temp");
     if profile.temp_dir != temp {
         std::fs::create_dir(&temp)?;
         profile.temp_dir = temp.clone();
