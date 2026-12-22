@@ -333,6 +333,19 @@ mod tests {
     }
 
     #[test]
+    fn trusted_binary_test_anchor_ignores_only_ancestors_above_it() {
+        let parent = tempfile::tempdir().unwrap();
+        let private = parent.path().join("private");
+        std::fs::create_dir(&private).unwrap();
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(parent.path(), std::fs::Permissions::from_mode(0o770)).unwrap();
+        let path = binary(&private);
+
+        assert!(verify_path_with_policy(&path, uid(), &[], PROGRAM, true, None).is_err());
+        assert!(verify_readonly_for_test(&path, uid(), PROGRAM).is_ok());
+    }
+
+    #[test]
     fn trusted_binary_refuses_group_and_other_writable_files_and_ancestors() {
         let root = fixture();
         let path = binary(root.path());
