@@ -127,6 +127,26 @@ pub struct StoreUnresolvedCallers {
     pub sites_list_envelope: Option<ListEnvelope>,
 }
 
+impl StoreUnresolvedCallers {
+    /// `sites` are the first of `total`; `None` when there are none.
+    fn new(name: &str, total: usize, sites: Vec<StoreUnresolvedCallerSite>) -> Option<Self> {
+        (total > 0).then(|| Self {
+            name: name.to_string(),
+            total,
+            sites_list_envelope: (total > sites.len()).then(|| {
+                ListEnvelope::new(
+                    sites.len(),
+                    crate::list_envelope::Total::Exact(total),
+                    Unit::Sites,
+                    vec![crate::list_envelope::Reason::Cap],
+                    &["includeTests"],
+                )
+            }),
+            sites,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct StoreUnresolvedCallerSite {
     pub file: String,
@@ -155,29 +175,46 @@ pub fn empty_receiver_note(
     receiver_note(store, target, count, include_tests)
 }
 
+/// Unresolved calls that could add callers to the `count` found: those of the
+/// target's name, or with none found any in its language.
 fn receiver_note(
     store: &impl CallGraphRead,
     target: &StoreNode,
     count: usize,
     include_tests: bool,
 ) -> StoreAdapterResult<Option<StoreIncompleteNote>> {
-    let (unresolved_call_sites, template) = if count == 0 {
-        (
-            store.unresolved_call_site_count(target.lang, include_tests)?,
-            UNRESOLVED_CALLERS_NOTE,
-        )
-    } else {
-        (
-            store.unresolved_call_site_count_named(&target.name, target.lang, include_tests)?,
-            UNRESOLVED_NAMED_CALLERS_NOTE,
-        )
-    };
+    if count > 0 {
+        return named_callers_note(store, target, include_tests);
+    }
+    let unresolved = store.unresolved_call_site_count(target.lang, include_tests)?;
+    Ok(incomplete_note(UNRESOLVED_CALLERS_NOTE, unresolved, target))
+}
+
+fn named_callers_note(
+    store: &impl CallGraphRead,
+    target: &StoreNode,
+    include_tests: bool,
+) -> StoreAdapterResult<Option<StoreIncompleteNote>> {
+    let unresolved =
+        store.unresolved_call_site_count_named(&target.name, target.lang, include_tests)?;
+    Ok(incomplete_note(
+        UNRESOLVED_NAMED_CALLERS_NOTE,
+        unresolved,
+        target,
+    ))
+}
+
+fn incomplete_note(
+    template: &str,
+    unresolved_call_sites: usize,
+    target: &StoreNode,
+) -> Option<StoreIncompleteNote> {
     let count_text = if unresolved_call_sites == UNRESOLVED_CALL_SITE_COUNT_LIMIT {
         format!("at least {unresolved_call_sites}")
     } else {
         unresolved_call_sites.to_string()
     };
-    Ok((unresolved_call_sites > 0).then(|| StoreIncompleteNote {
+    (unresolved_call_sites > 0).then(|| StoreIncompleteNote {
         complete: false,
         unresolved_call_sites,
         incomplete_reason: template
@@ -188,7 +225,30 @@ fn receiver_note(
             )
             .replace("{language}", &format!("{:?}", target.lang))
             .replace("{symbol}", &target.name),
-    }))
+    })
+}
+
+/// The unresolved calls that name `target`: possible callers of it.
+fn unresolved_callers_named(
+    store: &impl CallGraphRead,
+    target: &StoreNode,
+    include_tests: bool,
+) -> StoreAdapterResult<Option<StoreUnresolvedCallers>> {
+    let (total, sites) = store.unresolved_call_sites_named(
+        &target.name,
+        target.lang,
+        include_tests,
+        UNRESOLVED_CALLER_SITES_LIMIT,
+    )?;
+    let sites = sites
+        .into_iter()
+        .map(|site| StoreUnresolvedCallerSite {
+            file: site.file,
+            line: site.line,
+            calling_function: site.caller_symbol,
+        })
+        .collect();
+    Ok(StoreUnresolvedCallers::new(&target.name, total, sites))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -356,6 +416,16 @@ pub struct StoreTraceToResult {
     /// Paths the trace stopped before a root: at the depth limit, or where
     /// every caller was already on the path.
     pub truncated_paths: usize,
+    /// `Some(false)` when unresolved calls name a function a shown path ends
+    /// at with no caller found.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub complete: Option<bool>,
+    /// Those calls, when the traced symbol itself is such a root.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unresolved_callers: Option<StoreUnresolvedCallers>,
+    /// One line for each other such root's name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub incomplete_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -375,6 +445,11 @@ pub struct StoreTraceToSymbolResult {
     pub complete: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// With reason `unresolved_call`: unresolved calls of the target's name in
+    /// the functions the search reached. A call through a renamed value isn't
+    /// among them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unresolved_callers: Option<StoreUnresolvedCallers>,
 }
 
 #[derive(Clone)]
@@ -847,33 +922,7 @@ pub fn callers_result(
     };
 
     let unresolved_callers = if post_filter_count + via_count == 0 {
-        let (total, sites) = store.unresolved_call_sites_named(
-            &target.representative.name,
-            target.representative.lang,
-            include_tests,
-            UNRESOLVED_CALLER_SITES_LIMIT,
-        )?;
-        (total > 0).then(|| StoreUnresolvedCallers {
-            name: target.representative.name.clone(),
-            total,
-            sites_list_envelope: (total > sites.len()).then(|| {
-                ListEnvelope::new(
-                    sites.len(),
-                    crate::list_envelope::Total::Exact(total),
-                    Unit::Sites,
-                    vec![crate::list_envelope::Reason::Cap],
-                    &["includeTests"],
-                )
-            }),
-            sites: sites
-                .into_iter()
-                .map(|site| StoreUnresolvedCallerSite {
-                    file: site.file,
-                    line: site.line,
-                    calling_function: site.caller_symbol,
-                })
-                .collect(),
-        })
+        unresolved_callers_named(store, &target.representative, include_tests)?
     } else {
         None
     };
@@ -1632,8 +1681,15 @@ fn trace_to_result_with_budget(
         None
     };
 
+    let (unresolved_callers, incomplete_reason) =
+        unresolved_root_callers(store, &target.representative, &paths, include_tests)?;
+    let complete = (unresolved_callers.is_some() || incomplete_reason.is_some()).then_some(false);
+
     Ok((
         StoreTraceToResult {
+            complete,
+            unresolved_callers,
+            incomplete_reason,
             target_symbol: target.representative.symbol,
             target_file: target.representative.file,
             total_paths,
@@ -1646,6 +1702,43 @@ fn trace_to_result_with_budget(
         },
         expansions,
     ))
+}
+
+/// Calls that could not be resolved but name a function one of `paths` ends
+/// at with no caller found: the sites when it is the traced symbol itself, a
+/// counting line for any other root.
+fn unresolved_root_callers(
+    store: &impl CallGraphRead,
+    target: &StoreNode,
+    paths: &[StoreTracePath],
+    include_tests: bool,
+) -> StoreAdapterResult<(Option<StoreUnresolvedCallers>, Option<String>)> {
+    let mut of_target = None;
+    let mut lines = Vec::new();
+    let mut seen = HashSet::new();
+    for path in paths {
+        let Some(root) = path
+            .hops
+            .first()
+            .filter(|_| path.root == RootKind::NoCallerFound)
+        else {
+            continue;
+        };
+        if path.hops.len() == 1 {
+            of_target = unresolved_callers_named(store, target, include_tests)?;
+            continue;
+        }
+        let Some(root) = resolve_exact_symbol(store, &root.file, &root.symbol, None)? else {
+            continue;
+        };
+        let root = root.representative;
+        if seen.insert((root.name.clone(), root.lang)) {
+            lines.extend(
+                named_callers_note(store, &root, include_tests)?.map(|note| note.incomplete_reason),
+            );
+        }
+    }
+    Ok((of_target, (!lines.is_empty()).then(|| lines.join("\n"))))
 }
 
 pub fn ensure_symbol_resolves(
@@ -1691,6 +1784,7 @@ pub fn trace_to_symbol_result(
             path: Some(vec![start_hop]),
             complete: true,
             reason: None,
+            unresolved_callers: None,
         });
     }
 
@@ -1764,6 +1858,7 @@ pub fn trace_to_symbol_result(
                         path: Some(next_path),
                         complete: true,
                         reason: None,
+                        unresolved_callers: None,
                     });
                 }
                 queue.push_back((callee.file, callee.symbol, next_path, depth + 1));
@@ -1771,19 +1866,72 @@ pub fn trace_to_symbol_result(
         }
     }
 
-    if max_depth_exhausted {
-        Ok(StoreTraceToSymbolResult {
-            path: None,
-            complete: false,
-            reason: Some("max_depth_exhausted".to_string()),
-        })
+    // A search the depth limit cut is incomplete already.
+    let unresolved_callers = if max_depth_exhausted {
+        None
     } else {
-        Ok(StoreTraceToSymbolResult {
-            path: None,
-            complete: true,
-            reason: Some("no_path_found".to_string()),
-        })
+        unresolved_calls_reached(store, &visited, to_symbol)?
+    };
+    let reason = if max_depth_exhausted {
+        "max_depth_exhausted"
+    } else if unresolved_callers.is_some() {
+        "unresolved_call"
+    } else {
+        "no_path_found"
+    };
+    Ok(StoreTraceToSymbolResult {
+        path: None,
+        complete: !max_depth_exhausted && unresolved_callers.is_none(),
+        reason: Some(reason.to_string()),
+        unresolved_callers,
+    })
+}
+
+/// Calls in the `reached` functions that could not be resolved but name
+/// `to_symbol`: any of them could complete a path to it. Other unresolved
+/// calls say nothing about this target, and nearly every function has some.
+fn unresolved_calls_reached(
+    store: &impl CallGraphRead,
+    reached: &HashSet<(String, String)>,
+    to_symbol: &str,
+) -> StoreAdapterResult<Option<StoreUnresolvedCallers>> {
+    let name = unqualified_name(to_symbol);
+    // Ordered by file and position. A call is stored for every symbol around
+    // it; one of them is its caller.
+    let mut calls = BTreeMap::<(String, usize, usize), StoreUnresolvedCall>::new();
+    for (file, symbol) in reached {
+        for node in store.nodes_for_stored(file, symbol)? {
+            if node.symbol != *symbol {
+                continue;
+            }
+            let unresolved = store
+                .unresolved_calls_of(&node)?
+                .into_iter()
+                .chain(macro_template_calls(store, &node)?.1);
+            for call in unresolved {
+                if unqualified_name(&call.symbol) != name {
+                    continue;
+                }
+                let kept = calls
+                    .entry((file.clone(), call.byte_start, call.byte_end))
+                    .or_insert_with(|| call.clone());
+                if caller_rank(&call.caller) < caller_rank(&kept.caller) {
+                    *kept = call;
+                }
+            }
+        }
     }
+    let total = calls.len();
+    let sites = calls
+        .into_values()
+        .take(UNRESOLVED_CALLER_SITES_LIMIT)
+        .map(|call| StoreUnresolvedCallerSite {
+            file: call.caller.file,
+            line: call.line,
+            calling_function: Some(call.caller.symbol),
+        })
+        .collect();
+    Ok(StoreUnresolvedCallers::new(name, total, sites))
 }
 
 #[derive(Debug, Default)]
@@ -3920,6 +4068,8 @@ mod caller_identity_tests;
 mod parameter_flow_tests;
 #[cfg(test)]
 mod unread_file_tests;
+#[cfg(test)]
+mod unresolved_call_tests;
 
 #[cfg(test)]
 pub(crate) mod trace_to_tests {

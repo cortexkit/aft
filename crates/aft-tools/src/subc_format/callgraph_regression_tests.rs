@@ -849,6 +849,51 @@ fn callgraph_unanalyzed_macro_mentions_past_the_limit_report_a_lower_bound() {
 }
 
 #[test]
+fn callgraph_traces_list_unresolved_calls_that_name_the_target() {
+    let (_temp, view) = fixture(&[
+        (
+            "queue.ts",
+            "function sink() {}\nexport class Queue {\n  flushAll() { sink(); }\n}\nexport class Other { flushAll() {} }\n",
+        ),
+        (
+            "entry.ts",
+            "export function entry(handler: any) {\n  handler.flushAll();\n}\n",
+        ),
+    ]);
+    let format = |op: &str, value: serde_json::Value| {
+        crate::subc_format::format_callgraph(op, &value, false)
+    };
+    let queue = view.root().join("queue.ts");
+    let path = trace_to_symbol_result(
+        &view.callgraph(),
+        Path::new("entry.ts"),
+        "entry",
+        "flushAll",
+        Some(&queue),
+        5,
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        format("trace_to_symbol", serde_json::to_value(path).unwrap()),
+        "No complete path (unresolved_call)\n1 unresolved call site names `flushAll` (possible callers, targets not confirmed).\n  entry.ts:2 — entry"
+    );
+    let to = |symbol: &str| {
+        let result =
+            trace_to_result(&view.callgraph(), Path::new("queue.ts"), symbol, 5, false).unwrap();
+        format("trace_to", serde_json::to_value(result).unwrap())
+    };
+    assert_eq!(
+        to("Queue::flushAll"),
+        "1 path · roots: 1 function with no caller found\n1 unresolved call site names `flushAll` (possible callers, targets not confirmed).\n  entry.ts:2 — entry\nPath 1\n  ↳ Queue::flushAll [root: no caller found] [queue.ts:3]"
+    );
+    assert_eq!(
+        to("sink"),
+        "1 path · roots: 1 function with no caller found\nIncomplete: 1 call site named `flushAll` in the analyzed TypeScript code could not be resolved; additional callers may be missing.\nPath 1\n  ↳ Queue::flushAll [root: no caller found] [queue.ts:3]\n    ↳ sink [queue.ts:1]"
+    );
+}
+
+#[test]
 fn callgraph_replies_name_source_files_the_graph_never_parsed() {
     use crate::protocol::Response;
 
