@@ -83,10 +83,12 @@ fn launch(
         }));
     let mut environment = environment(plan, &profile.temp_dir, env)?;
     let mut capability = None;
+    let mut ssh_folder = None;
     if let Some((_, runtime)) = local_call {
         let runtime = runtime.lock().unwrap_or_else(|poison| poison.into_inner());
         capability = runtime.capability();
         let routes = runtime.exec_environment_with(env);
+        let ssh_client = runtime.ssh_client();
         drop(runtime);
         // Windows names ignore case, so drop any other spelling AFT replaces.
         environment.retain(|key, _| {
@@ -100,6 +102,14 @@ fn launch(
                 .into_iter()
                 .map(|(name, value)| (name.into(), value.into())),
         );
+        if let Some(client) = ssh_client {
+            ssh_folder = client.bash_path_entry();
+            if let Some((name, value)) = client
+                .git_variable(|name| environment.keys().any(|key| key.eq_ignore_ascii_case(name)))
+            {
+                environment.insert(name.into(), value.into());
+            }
+        }
     }
     let capture_pipes = matches!(shell, WindowsShell::Posix(_));
     let bash_start_marker = capture_pipes.then(bash_start_marker).transpose()?;
@@ -140,7 +150,7 @@ fn launch(
         command_line.push_str(" /d /s /v:on /c \"\"!AFT_MXC_SCRIPT!\"\"");
     } else {
         let args = if let Some(marker) = &bash_start_marker {
-            bash_args(&script_path, marker)
+            bash_args(&script_path, marker, ssh_folder.as_deref())
         } else {
             shell.wrapper_file_args(&script_path)
         };
@@ -183,18 +193,21 @@ fn bash_start_marker() -> io::Result<String> {
     ))
 }
 
-fn bash_args(script_path: &Path, marker: &str) -> Vec<String> {
+/// `first_path` goes in front of the folders Git Bash puts first in `PATH`.
+fn bash_args(script_path: &Path, marker: &str, first_path: Option<&str>) -> Vec<String> {
     // The isolated environment drops Bash startup hooks. Require the builtin
     // to write the marker before the user script can run, then restore its argv.
-    vec![
+    let mut args = vec![
         "--noprofile".into(),
         "--norc".into(),
         "-c".into(),
-        r#"builtin printf '%s' "$2" || exit $?; set -- "$1"; . "$1""#.into(),
+        r#"builtin printf '%s' "$2" || exit $?; [ -z "$3" ] || PATH="$3:$PATH"; set -- "$1"; . "$1""#.into(),
         "aft-bash".into(),
         script_path.display().to_string(),
         marker.into(),
-    ]
+    ];
+    args.extend(first_path.map(str::to_owned));
+    args
 }
 
 pub(super) fn prepare_temp(profile: &mut SandboxProfile, paths: &TaskPaths) -> io::Result<()> {
@@ -458,17 +471,31 @@ fn windows_mxc_git_bash_marks_before_sourcing_the_script() {
         .expect("Git Bash is required; set AFT_TEST_GIT_BASH if Git is not on PATH");
     let temp = tempfile::tempdir().unwrap();
     let script = crate::windows_path::normalize_windows_path(&temp.path().join("user script.sh"));
-    std::fs::write(&script, b"printf '<%s|%s|%s>' \"$0\" \"$#\" \"$1\"\n").unwrap();
+    std::fs::write(
+        &script,
+        b"printf '<%s|%s|%s|%s>' \"$0\" \"$#\" \"$1\" \"$PATH\"\n",
+    )
+    .unwrap();
     let marker = bash_start_marker().unwrap();
-    let output = Command::new(bash)
-        .env_clear()
-        .args(bash_args(&script, &marker))
-        .output()
-        .unwrap();
-
-    assert!(output.status.success(), "{output:?}");
+    let run = |first_path: Option<&str>| {
+        let output = Command::new(&bash)
+            .env_clear()
+            .args(bash_args(&script, &marker, first_path))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let output = String::from_utf8(output.stdout).unwrap();
+        let start = format!("{marker}<aft-bash|1|{}|", script.display());
+        let path = output
+            .strip_prefix(&start)
+            .and_then(|rest| rest.strip_suffix('>'));
+        path.unwrap_or_else(|| panic!("{start} is missing from {output}"))
+            .to_owned()
+    };
+    let ordinary = run(None);
+    assert!(!ordinary.is_empty() && !ordinary.starts_with(':'));
     assert_eq!(
-        output.stdout,
-        format!("{marker}<aft-bash|1|{}>", script.display()).as_bytes()
+        run(Some("/c/Windows/System32/OpenSSH")),
+        format!("/c/Windows/System32/OpenSSH:{ordinary}")
     );
 }

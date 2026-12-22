@@ -262,6 +262,11 @@ impl Runtime {
         self.listener.capability()
     }
 
+    #[cfg(windows)]
+    pub(super) fn client(&self) -> Option<super::windows_ssh::SshClient> {
+        super::windows_ssh::SshClient::new(self.ssh.as_ref()?.path())
+    }
+
     pub(super) fn inject_environment(&self, env: &mut HashMap<String, String>) {
         self.listener.inject_agent_environment(env);
     }

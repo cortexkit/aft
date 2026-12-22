@@ -19,6 +19,10 @@ use aft_net::secret_proxy::{ProxyConfig, SecretProxy};
 
 #[path = "secrets_ssh.rs"]
 mod ssh;
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+#[path = "secrets_windows_ssh.rs"]
+pub(crate) mod windows_ssh;
 #[cfg(all(unix, any(test, feature = "test-support")))]
 #[doc(hidden)]
 pub use ssh::{with_test_setup as with_ssh_test_setup, TestSetup as SshTestSetup};
@@ -495,6 +499,12 @@ impl Runtime {
         &self,
     ) -> Option<Arc<crate::local_secret::windows_job::CallCapability>> {
         self.ssh.as_ref()?.capability()
+    }
+
+    /// The ssh client that can use this call's agent, if AFT could verify one.
+    #[cfg(windows)]
+    pub(crate) fn ssh_client(&self) -> Option<windows_ssh::SshClient> {
+        self.ssh.as_ref()?.client()
     }
 
     pub(crate) fn is_local(&self) -> bool {

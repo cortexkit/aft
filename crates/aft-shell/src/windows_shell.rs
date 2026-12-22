@@ -649,6 +649,12 @@ fn powershell_single_quote(value: &str) -> String {
 /// for [`WindowsShell::Posix`] (git-bash) and matches the Unix wrapper's
 /// quoting contract.
 #[cfg_attr(not(windows), allow(dead_code))]
+/// A Git Bash command that looks for programs in `entry` before its own folders.
+/// It adds no line, so line numbers in the shell's messages stay right.
+pub(crate) fn with_first_path_entry(command: &str, entry: &str) -> String {
+    format!("PATH={}:\"$PATH\"; {command}", posix_single_quote(entry))
+}
+
 fn posix_single_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
@@ -1896,6 +1902,14 @@ mod tests {
         assert!(
             script.contains("bash.exit.tmp") && script.contains("command -p mv "),
             "wrapper must rename the marker without relying on the command's PATH: {script}"
+        );
+    }
+
+    #[test]
+    fn a_first_path_entry_is_quoted_and_adds_no_line() {
+        assert_eq!(
+            with_first_path_entry("ssh host\nexit 3", "/c/it's here"),
+            "PATH='/c/it'\\''s here':\"$PATH\"; ssh host\nexit 3"
         );
     }
 

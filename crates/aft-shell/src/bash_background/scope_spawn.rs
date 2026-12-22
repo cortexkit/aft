@@ -204,6 +204,12 @@ pub(super) fn spawn_detached_child(
             }
         }
         let candidates = crate::windows_shell::bash_tool_candidates(shell);
+        let ssh_client = local_proxy.and_then(|runtime| {
+            runtime
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .ssh_client()
+        });
         // Win32 process creation flags. We try with CREATE_BREAKAWAY_FROM_JOB
         // first (so the bg child outlives the AFT process when AFT is killed),
         // then fall back without it for environments where the parent is in a
@@ -255,6 +261,13 @@ pub(super) fn spawn_detached_child(
                 } else {
                     (stdout, stderr)
                 };
+                let ssh_folder = ssh_client
+                    .as_ref()
+                    .filter(|_| matches!(shell, crate::windows_shell::WindowsShell::Posix(_)))
+                    .and_then(|client| client.bash_path_entry());
+                let with_ssh = ssh_folder
+                    .map(|folder| crate::windows_shell::with_first_path_entry(command, &folder));
+                let command = with_ssh.as_deref().unwrap_or(command);
                 let (mut cmd, waiter_environment) = detached_shell_command_for(
                     shell,
                     command,
@@ -290,6 +303,14 @@ pub(super) fn spawn_detached_child(
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .configure_command(&mut cmd, env);
+                }
+                if let Some((name, value)) = ssh_client.as_ref().and_then(|client| {
+                    client.git_variable(|name| {
+                        std::env::var_os(name).is_some()
+                            || env.keys().any(|key| key.eq_ignore_ascii_case(name))
+                    })
+                }) {
+                    cmd.env(name, value);
                 }
                 if let Some((key, value)) = waiter_environment {
                     cmd.env(key, value);
