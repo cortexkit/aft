@@ -635,6 +635,16 @@ pub struct RemoteRefusal {
     pub message: String,
 }
 
+impl RemoteRefusal {
+    /// Whether an error code names a `runon` task that never started.
+    pub fn is_code(code: &str) -> bool {
+        matches!(
+            code,
+            "remote_unavailable" | "runon_cd_outside_checkout" | "runon_edits_checkout"
+        )
+    }
+}
+
 #[derive(Clone)]
 pub struct RunonLaunchState {
     pub accepted: bool,

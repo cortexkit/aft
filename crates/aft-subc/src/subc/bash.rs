@@ -4813,12 +4813,7 @@ async fn carry_finalization(
         }
         text.push_str(additions);
     }
-    let finished = response.success
-        && matches!(
-            response.data["status"].as_str(),
-            Some("completed" | "failed" | "killed" | "timed_out" | "fate_unknown")
-        );
-    if let Some(task_id) = response.data["task_id"].as_str().filter(|_| finished) {
+    if let Some(task_id) = crate::response_finalize::terminal_bash_task_id(&response) {
         let registry = ctx.bash_background().clone();
         let task_id = task_id.to_owned();
         let session_id = session_id.to_owned();
@@ -8724,6 +8719,57 @@ mod grant_path_tests {
             .status_reason
             .as_deref()
             .is_some_and(|reason| reason.to_ascii_lowercase().contains("unreachable")));
+    }
+
+    /// The runner refuses a background job while the launch reply is on its way
+    /// out, so the refusal replaces that reply. The caller has it then, and
+    /// must not get it again as a completion.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn background_runon_refusal_swapped_into_the_reply_is_not_queued_again() {
+        use aft_engine::test_bridge::bash_remote::remote_wire::Script;
+        let (daemon, dir, root, executor, ctx) = capture_fixture(Script::GatedPreStartRefusal {
+            reason: "unreachable",
+            detail: None,
+        })
+        .await;
+        let args = json!({"command":"uname -s", "runon":"linux", "background":true});
+        let mut rx = capture_call(&executor, &root, args.clone());
+        daemon.wait_for_requests("exec.run", 1).await;
+        let launched = tokio::time::timeout(Duration::from_secs(30), rx.recv())
+            .await
+            .expect("background launch must answer before the runner refuses")
+            .unwrap();
+        let live = copy_response(launched.response_for_test());
+        let task_id = live.data["task_id"].as_str().unwrap().to_owned();
+        assert_eq!(live.data["status"], "starting", "{live:?}");
+        daemon.acceptance_gate().notify_one();
+        wait_for_task_state(&ctx, "refusal completion queued", |registry| {
+            registry.has_completions_for_session(Some("deadline-session"))
+        })
+        .await;
+
+        let swapped = recheck_runon_capture(
+            ToolCallResult {
+                text: launched.text_for_test().unwrap().to_owned(),
+                response: live,
+            },
+            &ctx,
+            &task_id,
+            "deadline-session",
+            &crate::subc_format::FormatContext::from_tool_call("bash", &args, dir.path()),
+        )
+        .await;
+        assert_eq!(
+            swapped.response.data["code"], "remote_unavailable",
+            "{:?}",
+            swapped.response
+        );
+        assert!(
+            !ctx.bash_background()
+                .has_completions_for_session(Some("deadline-session")),
+            "the refusal was delivered in the reply"
+        );
     }
 
     /// A kill recorded while the background task's worker is still opening

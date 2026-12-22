@@ -72,6 +72,7 @@ The daemon may call the tools; the tools do not depend on the daemon. This inven
 | `response_finalize::finalize_tool_response_with_visibility` | function | Public API | The regular finalizer and daemon can supply the applicable bash visibility. |
 | `response_finalize::MAX_RESULT_BYTES` | const | Public API | The read handler and daemon encoder enforce the same wire-size limit. |
 | `response_finalize::repeat_instruction` | function | Public API | The shared runner and daemon notice formatter agree on the repeat-breaker instruction. |
+| `response_finalize::terminal_bash_task_id` | function | Public API | Both shell paths acknowledge the same finished replies, a `runon` refusal included. |
 | `response_finalize::too_large` | function | Public API | The read handler and daemon wire encoder use the same oversize error. |
 | `run_tool_call::ensure_hashline_registration` | function | Public API | The shared runner and daemon shell register the same hashline binding. |
 | `run_tool_call::finish_tool_call_response` | function | Public API | The shared runner and daemon deferred path call the same response formatter and finalizer. |
