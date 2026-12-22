@@ -12277,32 +12277,33 @@ mod edit_latency_tests {
             .len()
         };
         let mut store = configured();
-
         let held = pool.lock().unwrap();
         let (done, finished) = std::sync::mpsc::channel();
+        let (resume, released) = std::sync::mpsc::channel();
         let snapshot = std::thread::spawn(move || {
             let started = Instant::now();
             let result = store
                 .snapshot_with_op("held-mutex", &path, "first edit", Some("op-1"))
                 .map(|id| id.is_some());
             let _ = done.send((result, started.elapsed()));
+            released.recv().unwrap();
+            assert_eq!(store.history("held-mutex", &path).len(), 1);
+            fs::write(&path, "edited once").unwrap();
+            store.record_post_mutation_states();
             (store, path)
         });
         // The 20 s timeout is generous: the snapshot must finish while the
         // shared mutex is still held, which is only released below.
         let outcome = finished.recv_timeout(Duration::from_secs(20));
         drop(held);
-        let (mut store, path) = snapshot.join().unwrap();
         let (result, waited) = outcome
             .expect("the snapshot waited for the shared aft.db connection mutex to be released");
         assert!(matches!(result, Ok(true)), "{result:?}");
         assert!(waited >= MIRROR_WAIT, "gave up after {waited:?}");
         // The row was left out; the disk stack, which undo reads, has it.
         assert_eq!(rows(), 0);
-        assert_eq!(store.history("held-mutex", &path).len(), 1);
-        fs::write(&path, "edited once").unwrap();
-        store.record_post_mutation_states();
-
+        resume.send(()).unwrap();
+        let (mut store, path) = snapshot.join().unwrap();
         store
             .snapshot_with_op("held-mutex", &path, "second edit", Some("op-2"))
             .unwrap();
