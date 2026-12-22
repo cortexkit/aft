@@ -1088,6 +1088,56 @@ fn host_login_works(calls: &Calls, agent: &UpstreamAgent, public: Vec<u8>) {
     agent.signatures.store(0, Ordering::SeqCst);
 }
 
+/// Print which ssh a user gets without naming one, and whether the ssh that comes
+/// with Git for Windows reaches the call's agent. AFT serves only the ssh client in
+/// Windows, so this records the current behaviour and asserts nothing.
+fn report_bundled_ssh(calls: &Calls, approved: &Approved, agent: &UpstreamAgent) {
+    let host = ssh_server::Key::generate();
+    let line = host.known_hosts_line(std::net::SocketAddr::from(([127, 0, 0, 1], 1)));
+    // This server's thread ends when the client disconnects or its accept times out.
+    let (address, _server) = ssh_server::serve_login(host, "alice", b"no key is accepted".to_vec());
+    std::fs::write(
+        calls.fixture.project.join("bundled_known_hosts"),
+        line.replace("]:1 ", &format!("]:{} ", address.port())),
+    )
+    .unwrap();
+    let login = format!(
+        concat!(
+            "/usr/bin/ssh -vvv -F none -o BatchMode=yes -o ConnectTimeout=30 ",
+            "-o UserKnownHostsFile=bundled_known_hosts -p {} alice@127.0.0.1 proof 2>&1 ",
+            "| grep -iE 'agent|identit|authentic|denied|verification|disconnect'"
+        ),
+        address.port()
+    );
+    let bash = [
+        ("ssh in Git Bash", "type -a ssh; ssh -V 2>&1"),
+        (
+            "ssh for Git's remotes in Git Bash",
+            "git -c alias.which-ssh='!command -v ssh' which-ssh 2>&1",
+        ),
+        (
+            "ssh-add in Windows, which AFT refuses once it reaches the agent",
+            "\"$SYSTEMROOT/System32/OpenSSH/ssh-add.exe\" -l 2>&1",
+        ),
+        ("bundled ssh-add", "/usr/bin/ssh-add -l 2>&1"),
+        ("bundled ssh login", login.as_str()),
+    ];
+    for (what, command) in bash {
+        let result = approved.run(calls, command, Some(agent.pipe.clone()));
+        println!("REPORT {what}: {}", diagnosis(result));
+    }
+    let task = calls
+        .spawn(
+            "git -c 'alias.which-ssh=!command -v ssh' which-ssh; where.exe ssh; exit 0",
+            BashShell::Powershell,
+            eligible(&stamp("ssh-report"), None),
+            None,
+        )
+        .unwrap();
+    let output = calls.finish(&task);
+    println!("REPORT ssh for Git's remotes, then on PATH, in PowerShell: {output:?}");
+}
+
 #[test]
 fn windows_mxc_secrets_end_to_end_ssh_lists_a_key_and_signs_a_login() {
     // AFT's launcher debug line would precede the version ssh prints to the same
@@ -1140,6 +1190,7 @@ fn windows_mxc_secrets_end_to_end_ssh_lists_a_key_and_signs_a_login() {
         let verified = server.join().unwrap();
         failures.check("server's signature check", verified.is_ok(), &verified);
     }
+    report_bundled_ssh(&calls, &approved, &agent);
     failures.finish(|| {
         diagnosis(approved.run(
             &calls,
@@ -1152,9 +1203,6 @@ fn windows_mxc_secrets_end_to_end_ssh_lists_a_key_and_signs_a_login() {
                     "try env -u SSH_AUTH_SOCK {ssh} -V\n",
                     "try {ssh} -G {login}\n",
                     "try ./guest.exe agent-request\n",
-                    "try command -v ssh\n",
-                    "try /usr/bin/ssh -V\n",
-                    "try /usr/bin/ssh-add -l\n",
                 ),
                 ssh = ssh,
                 login = login.replace("-vvv ", ""),
