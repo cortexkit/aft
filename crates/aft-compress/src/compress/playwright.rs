@@ -32,7 +32,7 @@ impl Compressor for PlaywrightCompressor {
         if matches!(exit_code, Some(code) if code != 0) && is_success_summary(&compressed) {
             GenericCompressor::compress_output(output).into()
         } else {
-            compressed.into()
+            compressed
         }
     }
 
@@ -99,13 +99,13 @@ fn is_playwright_running_signature(trimmed: &str) -> bool {
     matches!(parts.next(), Some("worker" | "workers"))
 }
 
-fn compress_playwright(output: &str) -> String {
+fn compress_playwright(output: &str) -> CompressionResult {
     let trimmed = output.trim_start();
     if trimmed.starts_with('{') {
         if let Some(compressed) = compress_json(trimmed) {
             return finish(&compressed);
         }
-        return GenericCompressor::compress_output(output);
+        return GenericCompressor::compress_output(output).into();
     }
 
     finish(&compress_text(output))
@@ -134,10 +134,21 @@ fn compress_json(input: &str) -> Option<String> {
     let failed = stats
         .and_then(|stats| number_field(stats, "unexpected"))
         .unwrap_or(0);
-    let total = passed + failed;
+    let [flaky, skipped] = ["flaky", "skipped"].map(|field| {
+        stats
+            .and_then(|stats| number_field(stats, field))
+            .unwrap_or(0)
+    });
+    let total = passed + failed + flaky + skipped;
     let failures = json_failures(&value);
 
-    let mut lines = vec![format!("{total} tests: {passed} passed, {failed} failed")];
+    let mut summary = format!("{total} tests: {passed} passed, {failed} failed");
+    for (count, label) in [(flaky, "flaky"), (skipped, "skipped")] {
+        if count > 0 {
+            summary.push_str(&format!(", {count} {label}"));
+        }
+    }
+    let mut lines = vec![summary];
     for failure in failures.iter().take(MAX_JSON_FAILURES) {
         lines.push(String::new());
         let location = match failure.line {
@@ -288,14 +299,8 @@ fn compress_text(output: &str) -> String {
         let line = lines[index];
         let trimmed = line.trim_start();
 
-        if let Some((count, time)) = parse_running_line(trimmed) {
-            passed.get_or_insert(count);
-            duration = time;
-            index += 1;
-            continue;
-        }
-
-        if is_passing_test_line(trimmed) {
+        // "Running 5 tests" says how many started, not how many passed.
+        if is_playwright_running_signature(trimmed) || is_passing_test_line(trimmed) {
             index += 1;
             continue;
         }
@@ -330,7 +335,9 @@ fn compress_text(output: &str) -> String {
         index += 1;
     }
 
-    if !has_failures {
+    // Skipped and flaky counts have their own summary lines. Only a run that
+    // printed nothing but its passed count fits the one-line form.
+    if !has_failures && kept.len() == 1 {
         if let Some(passed) = passed {
             return match duration {
                 Some(duration) => format!("playwright: {passed} tests passed ({duration})"),
@@ -363,19 +370,6 @@ fn is_summary_line(trimmed: &str) -> bool {
             || trimmed.contains(" skipped")
             || trimmed.contains(" flaky")))
         || (trimmed.starts_with('[') && trimmed.contains('›'))
-}
-
-fn parse_running_line(trimmed: &str) -> Option<(usize, Option<String>)> {
-    if !is_playwright_running_signature(trimmed) {
-        return None;
-    }
-    let count = trimmed
-        .strip_prefix("Running ")?
-        .split_whitespace()
-        .next()?
-        .parse()
-        .ok()?;
-    Some((count, parse_parenthesized_duration(trimmed)))
 }
 
 fn parse_parenthesized_duration(line: &str) -> Option<String> {
@@ -412,13 +406,11 @@ fn number_field(value: &Value, key: &str) -> Option<u64> {
     value.get(key).and_then(Value::as_u64)
 }
 
-fn finish(input: &str) -> String {
+fn finish(input: &str) -> CompressionResult {
     let stripped = strip_ansi(input);
     let deduped = dedup_consecutive(&stripped);
-    crate::compress::line_cut::cap_text_head_tail(
-        &middle_truncate(&deduped, 64 * 1024, 32 * 1024, 32 * 1024),
-        MAX_LINES,
-    )
+    middle_truncate(&deduped, 64 * 1024, 32 * 1024, 32 * 1024)
+        .map_text(|text| crate::compress::line_cut::cap_text_head_tail(text, MAX_LINES))
 }
 
 #[cfg(test)]
@@ -497,6 +489,25 @@ mod tests {
 
         assert!(compressed.len() < output.len() / 2);
         assert_eq!(compressed, "playwright: 500 tests passed (5.0s)");
+    }
+
+    #[test]
+    fn skipped_and_flaky_tests_are_not_counted_as_passed() {
+        let skipped =
+            "Running 5 tests using 1 worker\n\n  -  1 a.spec.ts:3:5 › one\n\n  5 skipped\n";
+        assert_eq!(compress_playwright(skipped), "  5 skipped");
+
+        let mixed = "Running 3 tests using 1 worker\n  ✓  1 a.spec.ts:3:5 › one (1s)\n\n  1 flaky\n    a.spec.ts:4:5 › two\n  1 skipped\n  1 passed (2.0s)\n";
+        assert_eq!(
+            compress_playwright(mixed),
+            "  1 flaky\n  1 skipped\n  1 passed (2.0s)"
+        );
+
+        let json = r#"{"stats":{"expected":0,"unexpected":0,"flaky":1,"skipped":5},"suites":[]}"#;
+        assert_eq!(
+            compress_playwright(json),
+            "6 tests: 0 passed, 0 failed, 1 flaky, 5 skipped"
+        );
     }
 
     #[test]

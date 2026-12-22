@@ -942,14 +942,13 @@ impl BgTaskRegistry {
                     masked_values.into_owned()
                 });
                 let endings = stream_endings([&stdout, &stderr]);
-                let mut text = self
-                    .compress_output(&metadata.command, masked, metadata.exit_code)
-                    .text;
-                let final_lines = restore_stream_endings(&mut text, &endings);
+                let mut compressed =
+                    self.compress_output(&metadata.command, masked, metadata.exit_code);
+                let final_lines = restore_stream_endings(&mut compressed, &endings);
                 if let Some(recovery) = &mut safe_cache.recovery {
                     recovery.final_lines = final_lines;
                 }
-                text
+                compressed.text
             } else {
                 masked
             };

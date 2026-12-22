@@ -140,15 +140,32 @@ pub(super) fn stream_endings(streams: [&str; 2]) -> Vec<String> {
         .collect()
 }
 
-/// Put back any stream's final line that compression dropped, and return those
-/// final lines so the later byte caps keep them. Summary extractors may see
-/// stderr's final "Finished" line and conclude the tail is intact even though
-/// stdout's verdict vanished.
-pub(super) fn restore_stream_endings(compressed: &mut String, endings: &[String]) -> Vec<String> {
+/// Put back any stream's final line that compression dropped or cut, and
+/// return those final lines so the later byte caps keep them. Summary
+/// extractors may see stderr's final "Finished" line and conclude the tail is
+/// intact even though stdout's verdict vanished.
+pub(super) fn restore_stream_endings(
+    compressed: &mut CompressionResult,
+    endings: &[String],
+) -> Vec<String> {
     for ending in endings {
         let last = ending.lines().last().unwrap();
-        if !compressed.lines().any(|line| line.trim_end() == last) {
-            *compressed = crate::compress::line_cut::ensure_final_lines(ending, compressed);
+        if compressed.text.lines().any(|line| line.trim_end() == last) {
+            continue;
+        }
+        let cut_form = compressed
+            .text
+            .lines()
+            .rfind(|line| crate::compress::line_cut::is_cut_form_of(line.trim_end(), last));
+        if let Some(line) = cut_form {
+            // Appending the whole line would show it twice.
+            let start = line.as_ptr() as usize - compressed.text.as_ptr() as usize;
+            let range = start..start + line.len();
+            compressed.text.replace_range(range, last);
+            compressed.cut_lines = compressed.cut_lines.saturating_sub(1);
+        } else {
+            compressed.text =
+                crate::compress::line_cut::ensure_final_lines(ending, &compressed.text);
         }
     }
     endings
@@ -170,14 +187,14 @@ pub(super) fn render_compressed_with_recovery(
     // the legitimate final newline that `echo` and most commands emit, so
     // agent-facing output diverged from native bash ("hello" vs "hello\n") and
     // broke the no-JSON-envelope contract. Collapse excess trailing blank lines
-    // to one, but keep that one when the content had a trailing newline. NOTE:
-    // the check must read the ORIGINAL text — strip_plain_truncation_marker_lines
-    // rebuilds via `.lines().join("\n")`, which itself drops the trailing newline.
+    // to one, but keep that one when the content had a trailing newline.
+    //
+    // A `...<truncated N bytes>...` line stays where the compressor or the
+    // capture was cut. Without it the lines on both sides read as neighbours,
+    // so a diff's changes appear under another file's header.
     let compression_input_line_count = compressed.input_line_count;
     let had_trailing_newline = compressed.text.ends_with('\n');
-    let mut text = strip_plain_truncation_marker_lines(&compressed.text)
-        .trim_end()
-        .to_string();
+    let mut text = compressed.text.trim_end().to_string();
     if had_trailing_newline && !text.is_empty() {
         text.push('\n');
     }
@@ -189,7 +206,7 @@ pub(super) fn render_compressed_with_recovery(
     let mut recovery = RecoveryContext {
         final_lines,
         dropped_by_class: compressed.dropped_by_class,
-        had_inner_drop: compressed.had_inner_drop,
+        had_inner_drop: compressed.had_inner_drop || compressed.cut_lines > 0,
         offset_hint_eligible: compressed.offset_hint_eligible,
         offset_start_line: compressed.offset_start_line,
         byte_truncated: input_truncated,
@@ -318,14 +335,6 @@ pub(super) fn append_recovery_marker(body: &str, marker: &str) -> String {
     output
 }
 
-fn strip_plain_truncation_marker_lines(input: &str) -> String {
-    input
-        .lines()
-        .filter(|line| !is_plain_truncation_marker(line.trim()))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 /// The cache without its recovery marker lines, remembering where each kept
 /// line sits in the cache. The text equals joining the kept lines with `\n`.
 fn strip_recovery_marker_line_pieces(input: &str) -> super::super::output::PiecedText {
@@ -343,16 +352,6 @@ fn strip_recovery_marker_line_pieces(input: &str) -> super::super::output::Piece
         body.copy(input, start..start + line.len());
     }
     body
-}
-
-fn is_plain_truncation_marker(line: &str) -> bool {
-    let Some(rest) = line.strip_prefix("...<truncated ") else {
-        return false;
-    };
-    let Some(bytes) = rest.strip_suffix(" bytes>...") else {
-        return false;
-    };
-    !bytes.is_empty() && bytes.chars().all(|ch| ch.is_ascii_digit())
 }
 
 /// The completion preview of `cache`, with the cache byte range every copied

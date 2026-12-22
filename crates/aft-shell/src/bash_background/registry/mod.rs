@@ -2409,4 +2409,5 @@ mod tests {
     include!("registry_lifecycle_tests.rs");
     include!("registry_recovery_tests.rs");
     include!("registry_watch_tests.rs");
+    include!("shortened_output_tests.rs");
 }

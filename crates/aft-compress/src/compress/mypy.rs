@@ -27,7 +27,7 @@ impl Compressor for MypyCompressor {
         {
             return GenericCompressor::compress_output(output).into();
         }
-        compress_mypy(output).into()
+        compress_mypy(output)
     }
 
     fn matches_output(&self, output: &str) -> bool {
@@ -72,10 +72,10 @@ fn is_mypy_error_summary_signature(trimmed: &str) -> bool {
         && (rest.starts_with("file") || rest.starts_with("files"))
 }
 
-fn compress_mypy(output: &str) -> String {
+fn compress_mypy(output: &str) -> CompressionResult {
     let trimmed = output.trim();
     if trimmed.starts_with("Success: no issues found") {
-        return "mypy: clean".to_string();
+        return "mypy: clean".into();
     }
 
     let mut by_file: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -134,7 +134,7 @@ fn compress_mypy(output: &str) -> String {
     }
 
     if lines.is_empty() {
-        return output.trim_end().to_string();
+        return output.trim_end().into();
     }
 
     finish(&lines.join("\n"))
@@ -196,13 +196,11 @@ fn is_summary_line(trimmed: &str) -> bool {
         || trimmed.starts_with("Success: no issues found")
 }
 
-fn finish(input: &str) -> String {
+fn finish(input: &str) -> CompressionResult {
     let stripped = strip_ansi(input);
     let deduped = dedup_consecutive(&stripped);
-    crate::compress::line_cut::cap_text_head_tail(
-        &middle_truncate(&deduped, 32 * 1024, 16 * 1024, 16 * 1024),
-        MAX_LINES,
-    )
+    middle_truncate(&deduped, 32 * 1024, 16 * 1024, 16 * 1024)
+        .map_text(|text| crate::compress::line_cut::cap_text_head_tail(text, MAX_LINES))
 }
 
 #[cfg(test)]

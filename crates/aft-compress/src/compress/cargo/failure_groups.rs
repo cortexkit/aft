@@ -4,10 +4,16 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use super::{failure_report::Failure, libtest_stdout_name};
+use crate::compress::generic::floor_char_boundary;
+use crate::compress::line_cut::{omitted_marker, truncated_marker};
 
 pub(super) const SAME_CAUSE_PLACEHOLDER: &str =
     "Same cause in {count} more tests: {names}. The task's raw output lists all of them.";
 const SAMPLE_NAMES: usize = 2;
+/// Most tests of one group whose own location and message are listed, and the
+/// most bytes of each message.
+const FOLDED_TESTS_SHOWN: usize = 5;
+const FOLDED_MESSAGE_BYTES: usize = 240;
 const MAX_PANIC_KEY_BYTES: usize = 8 * 1024;
 const BACKTRACE_HINT: &str =
     "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace";
@@ -23,6 +29,8 @@ pub(super) fn is_repeat_line(line: &str) -> bool {
 pub(super) struct FailureGroup<'a, 'lines> {
     pub section: &'lines [&'a str],
     pub repeats: Vec<&'a str>,
+    /// Location and first message line of each test in `repeats`.
+    details: Vec<(&'a str, String)>,
 }
 
 impl FailureGroup<'_, '_> {
@@ -41,6 +49,39 @@ impl FailureGroup<'_, '_> {
                 .replace("{count}", &self.repeats.len().to_string())
                 .replace("{names}", &sample),
         )
+    }
+
+    /// Where and how the repeats failed. Grouping ignores numbers and paths, so
+    /// their messages can differ from the shown one in just those. Tests that
+    /// add a new location or message are listed before ones that repeat it.
+    pub fn repeat_details(&self) -> Vec<String> {
+        let mut seen = HashSet::new();
+        let (new, repeated): (Vec<usize>, Vec<usize>) =
+            (0..self.details.len()).partition(|&index| seen.insert(&self.details[index]));
+        let mut shown: Vec<usize> = new
+            .into_iter()
+            .chain(repeated)
+            .take(FOLDED_TESTS_SHOWN)
+            .collect();
+        shown.sort_unstable();
+        let mut lines: Vec<String> = shown
+            .iter()
+            .map(|&index| {
+                let (location, message) = &self.details[index];
+                let mut message = message.clone();
+                if message.len() > FOLDED_MESSAGE_BYTES {
+                    let end = floor_char_boundary(&message, FOLDED_MESSAGE_BYTES);
+                    let marker = truncated_marker(message.len() - end);
+                    message.replace_range(end.., &marker);
+                }
+                format!("  {} at {location}: {message}", self.repeats[index])
+            })
+            .collect();
+        let omitted = self.details.len() - shown.len();
+        if omitted > 0 {
+            lines.push(format!("  {}", omitted_marker(omitted, "tests")));
+        }
+        lines
     }
 }
 
@@ -62,19 +103,22 @@ pub(super) fn group_failures<'a, 'lines>(
             continue;
         };
         let name = failure.name;
-        if let Some(key) = (!ambiguous.contains(name))
-            .then(|| panic_key(section))
+        if let Some((panic, key)) = (!ambiguous.contains(name))
+            .then(|| parse_panic(section))
             .flatten()
+            .and_then(|panic| panic.key().map(|key| (panic, key)))
         {
             let first = *by_cause.entry(key).or_insert(groups.len());
             if first < groups.len() {
                 groups[first].repeats.push(name);
+                groups[first].details.push(panic.site_and_first_line());
                 continue;
             }
         }
         groups.push(FailureGroup {
             section,
             repeats: Vec::new(),
+            details: Vec::new(),
         });
     }
     groups
@@ -92,7 +136,30 @@ struct PanicKey<'a> {
     location: Option<&'a str>,
 }
 
+/// The only panic of a failure section.
+struct Panic<'a> {
+    location: &'a str,
+    message: String,
+    traced: bool,
+}
+
+impl<'a> Panic<'a> {
+    fn key(&self) -> Option<PanicKey<'a>> {
+        normalized_key(&self.message, self.location, self.traced)
+    }
+
+    fn site_and_first_line(&self) -> (&'a str, String) {
+        let first = self.message.lines().find(|line| !line.trim().is_empty());
+        (self.location, first.unwrap_or_default().trim().to_string())
+    }
+}
+
+#[cfg(test)]
 fn panic_key<'a>(section: &[&'a str]) -> Option<PanicKey<'a>> {
+    parse_panic(section)?.key()
+}
+
+fn parse_panic<'a>(section: &[&'a str]) -> Option<Panic<'a>> {
     let panic = panic_line(section)?;
     let before = &section[..panic];
     let before = match before.split_first() {
@@ -136,7 +203,11 @@ fn panic_key<'a>(section: &[&'a str]) -> Option<PanicKey<'a>> {
         {
             return None;
         }
-        return normalized_key(message, location, backtrace.is_some());
+        return Some(Panic {
+            location,
+            message: message.to_string(),
+            traced: backtrace.is_some(),
+        });
     }
     let (location, message) = if header.ends_with(" panicked at") {
         (tail.first()?.trim(), &tail[1..])
@@ -150,7 +221,11 @@ fn panic_key<'a>(section: &[&'a str]) -> Option<PanicKey<'a>> {
     let last = message.iter().rposition(|line| !line.is_empty())?;
     let message = &message[..=last];
     let message = message.strip_suffix(&[BACKTRACE_HINT]).unwrap_or(message);
-    normalized_key(&message.join("\n"), location, backtrace.is_some())
+    Some(Panic {
+        location,
+        message: message.join("\n"),
+        traced: backtrace.is_some(),
+    })
 }
 
 fn is_backtrace_tail(lines: &[&str]) -> bool {
@@ -321,6 +396,57 @@ mod tests {
         );
         assert!(out.contains("Same cause in 1 more tests: second."), "{out}");
         assert!(!out.contains("panicked at src/lib.rs:8:9:"), "{out}");
+        assert!(
+            out.contains("\n  second at src/lib.rs:8:9: not yet implemented: LDAP"),
+            "{out}"
+        );
+    }
+
+    fn failures_with_statuses(statuses: &[usize]) -> String {
+        let mut raw = format!("running {} tests\nfailures:\n\n", statuses.len());
+        for (index, status) in statuses.iter().enumerate() {
+            raw.push_str(&format!(
+                "---- case_{index} stdout ----\nthread 'case_{index}' ({index}) panicked at src/case_{status}.rs:{status}:9:\nrequest failed with status {status}\n\n"
+            ));
+        }
+        raw.push_str("failures:\n");
+        for index in 0..statuses.len() {
+            raw.push_str(&format!("    case_{index}\n"));
+        }
+        raw + &format!(
+            "\ntest result: FAILED. 0 passed; {} failed; 0 ignored; 0 measured; 0 filtered out\n",
+            statuses.len()
+        )
+    }
+
+    #[test]
+    fn grouped_failures_show_each_tests_location_and_message() {
+        let raw = failures_with_statuses(&[404, 500, 502]);
+        let out = super::super::compress_test(&raw, Some(101)).text;
+        assert!(
+            out.contains(
+                "request failed with status 404\nSame cause in 2 more tests: case_1, case_2. The task's raw output lists all of them.\n  case_1 at src/case_500.rs:500:9: request failed with status 500\n  case_2 at src/case_502.rs:502:9: request failed with status 502\nfailures:"
+            ),
+            "{out}"
+        );
+        assert!(super::super::failure_summary_preserved(&raw, &out));
+    }
+
+    #[test]
+    fn a_large_group_lists_the_differing_tests_first_and_counts_the_rest() {
+        let mut statuses = vec![404; 40];
+        statuses[30] = 500;
+        let raw = failures_with_statuses(&statuses);
+        let out = super::super::compress_test(&raw, Some(101)).text;
+        assert!(
+            out.contains("  case_30 at src/case_500.rs:500:9: request failed with status 500\n  ... 34 tests omitted ...\n"),
+            "{out}"
+        );
+        assert_eq!(
+            out.matches(" at src/case_404.rs:404:9: ").count(),
+            4,
+            "{out}"
+        );
     }
 
     #[test]

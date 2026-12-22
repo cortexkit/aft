@@ -459,9 +459,11 @@ fn cap_test_verdict(
             .rposition(|line| *line == final_line)
             .or_else(|| {
                 if successful_test || failed_test {
-                    lines
-                        .iter()
-                        .rposition(|line| is_closing_line_fragment(line, final_line))
+                    // The terminal cache may already have cut a stream ending.
+                    // Match its cut form so the completion cap still protects it.
+                    lines.iter().rposition(|line| {
+                        crate::compress::line_cut::is_cut_form_of(line, final_line)
+                    })
                 } else {
                     None
                 }
@@ -669,21 +671,6 @@ fn cap_test_verdict(
         output.append(capped);
         Some(output)
     }
-}
-
-// The terminal cache may already have cut a stream ending. Match the retained
-// bytes and the omitted byte count so the completion cap still protects it.
-fn is_closing_line_fragment(line: &str, original: &str) -> bool {
-    let Some((head, rest)) = line.split_once("...<truncated ") else {
-        return false;
-    };
-    let Some((omitted, tail)) = rest.split_once(" bytes>...") else {
-        return false;
-    };
-    original
-        .strip_prefix(head)
-        .and_then(|middle| middle.strip_suffix(tail))
-        .is_some_and(|middle| omitted.parse::<usize>() == Ok(middle.len()))
 }
 
 struct TestLineSelection {
