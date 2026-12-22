@@ -105,8 +105,7 @@ fn codemode_worker_missing_catalog_binding_refuses_with_saved_policy_error() {
     let codemode::Admission::Refused(error) = admit(&f) else {
         panic!("missing worker catalog must refuse task ownership");
     };
-    assert_eq!(error.code, remote_policy::policy_unavailable().code);
-    assert_eq!(error.message, remote_policy::policy_unavailable().message);
+    assert_eq!(error, remote_policy::policy_unavailable_error());
 }
 
 #[test]
@@ -124,8 +123,7 @@ fn codemode_worker_conflicting_catalog_bindings_refuse_with_saved_policy_error()
     let codemode::Admission::Refused(error) = admit(&f) else {
         panic!("conflicting catalog principals must not pick a task owner");
     };
-    assert_eq!(error.code, remote_policy::policy_unavailable().code);
-    assert_eq!(error.message, remote_policy::policy_unavailable().message);
+    assert_eq!(error, remote_policy::policy_unavailable_error());
     let codemode::Admission::Owner(reader) = admit_tool(&f, "read") else {
         panic!("conflicting task ownership must not refuse a non-shell call");
     };
@@ -153,8 +151,7 @@ fn codemode_worker_scope_owner_only_catalog_binding_refuses_with_saved_policy_er
     let codemode::Admission::Refused(error) = admit(&f) else {
         panic!("the scope owner's fetch does not establish a worker-session binding");
     };
-    assert_eq!(error.code, remote_policy::policy_unavailable().code);
-    assert_eq!(error.message, remote_policy::policy_unavailable().message);
+    assert_eq!(error, remote_policy::policy_unavailable_error());
 }
 
 #[test]

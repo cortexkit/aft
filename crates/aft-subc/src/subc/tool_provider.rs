@@ -24,7 +24,7 @@ use subc_protocol::ErrorBody;
 use super::manifest;
 use crate::hashline::integration::RegistrationRequest;
 
-mod admission_close;
+pub(super) mod admission_close;
 mod late_results;
 pub(super) use late_results::project_free_custody;
 use late_results::{late_custody_request, run_late_custody};
@@ -2097,6 +2097,9 @@ struct LedgerWait {
     /// (`Admission::Repeat` on a running row). Route close must not tell it
     /// the tool did not run.
     attached_repeat: bool,
+    /// AFT began to drain while the call was still being recorded. The
+    /// recording task answers it, once it knows whether a row has to go.
+    drained: bool,
     stop_report: Option<tokio::sync::oneshot::Sender<LedgerStopOutcome>>,
     custody_identity: Option<super::RouteIdentity>,
 }
@@ -2875,6 +2878,7 @@ impl LedgerEdge {
                 terminal_claim: terminal_claim.clone(),
                 undispatched: None,
                 attached_repeat: false,
+                drained: false,
                 stop_report: None,
                 custody_identity: identity.reply_custody().then(|| identity.clone()),
             },
@@ -2941,8 +2945,10 @@ impl LedgerEdge {
                 .note_pre_dispatch_stage("call_ledger_queue", timing.queue());
             match result {
                 Ok((Admission::New, mut undispatched)) => {
+                    let drained;
                     let admitted = {
                         let mut waiting = edge.waiting.lock().unwrap();
+                        drained = admission_close::take_drained(&mut waiting, &decoded.frame);
                         let wait = waiting.get_mut(&(route, decoded.frame.header.corr));
                         if let Some(wait) = wait {
                             super::rich_ui::display::register(&response_key, &identity, &call);
@@ -2980,7 +2986,9 @@ impl LedgerEdge {
                         }
                     };
                     if !admitted {
-                        if let Some(new) = undispatched {
+                        if let Some(drained) = drained {
+                            drained.answer(undispatched, writer, metrics).await;
+                        } else if let Some(new) = undispatched {
                             new.settle(
                                 edge.call_log
                                     .take_disconnected(route, decoded.frame.header.corr),
@@ -3025,13 +3033,17 @@ impl LedgerEdge {
                     };
                     // From here the wait observes a call that already started.
                     // Route close must not claim the tool did not run.
-                    if let Some(wait) = edge
-                        .waiting
-                        .lock()
-                        .unwrap()
-                        .get_mut(&(route, decoded.frame.header.corr))
-                    {
-                        wait.attached_repeat = true;
+                    let drained = {
+                        let mut waiting = edge.waiting.lock().unwrap();
+                        let drained = admission_close::take_drained(&mut waiting, &decoded.frame);
+                        if let Some(wait) = waiting.get_mut(&(route, decoded.frame.header.corr)) {
+                            wait.attached_repeat = true;
+                        }
+                        drained
+                    };
+                    if let Some(drained) = drained {
+                        drained.answer(None, writer, metrics).await;
+                        return;
                     }
                     loop {
                         if terminal_claim.load(Ordering::SeqCst) {
@@ -3867,80 +3879,6 @@ impl LedgerEdge {
         }
     }
 
-    /// The connection is gone, so no request is answered. Admitted calls that
-    /// were never dispatched are settled `not_started`, as module drain does,
-    /// so they are not later reported as having run with an unknown outcome.
-    pub(super) fn close(&self) {
-        self.call_log.disconnect();
-        self.received.lock().unwrap().clear();
-        for (key, mut wait) in self.waiting.lock().unwrap().drain() {
-            self.retire_wait(key, &mut wait);
-        }
-    }
-
-    pub(super) fn has_waiting(&self, request: &subc_protocol::Frame) -> bool {
-        self.waiting.lock().unwrap().contains_key(&(
-            super::route_key(request.header.channel, request.header.epoch),
-            request.header.corr,
-        ))
-    }
-
-    pub(super) fn held_since(&self) -> Vec<std::time::Instant> {
-        self.waiting
-            .lock()
-            .unwrap()
-            .values()
-            .map(|wait| wait.admission.held_since)
-            .collect()
-    }
-
-    pub(super) fn drain_for_module_drain(
-        &self,
-    ) -> Result<Vec<subc_protocol::Frame>, super::SubcError> {
-        let mut frames = Vec::new();
-        for (key, mut wait) in self.waiting.lock().unwrap().drain() {
-            if self.retire_wait(key, &mut wait) {
-                frames.push(wait.admission.draining_frame()?);
-            }
-        }
-        Ok(frames)
-    }
-
-    pub(super) fn finish_waiting(&self, request: &subc_protocol::Frame) -> bool {
-        let key = (
-            super::route_key(request.header.channel, request.header.epoch),
-            request.header.corr,
-        );
-        self.received.lock().unwrap().remove(&key);
-        self.waiting
-            .lock()
-            .unwrap()
-            .remove(&key)
-            .is_some_and(|mut wait| {
-                let cancelled = wait.cancel.is_cancelled();
-                if cancelled {
-                    self.retire_wait(key, &mut wait);
-                }
-                cancelled
-            })
-    }
-
-    /// Only a new call the ledger is handing back can use its saved identity
-    /// after route removal. Traffic from the retired route cannot use it.
-    pub(super) fn custody_handoff(
-        &self,
-        route: super::RouteChannel,
-        corr: u64,
-    ) -> Option<super::RouteIdentity> {
-        self.waiting
-            .lock()
-            .unwrap()
-            .get(&(route, corr))
-            .filter(|wait| wait.undispatched.is_some())?
-            .custody_identity
-            .clone()
-    }
-
     pub(super) fn custody_reply_identity(
         &self,
         request: (super::RouteChannel, u64),
@@ -4233,6 +4171,17 @@ impl LedgerEdge {
                         .as_str()
                         .or_else(|| display_result["errorCode"].as_str()),
                 );
+                let refusal = display_result["code"]
+                    .as_str()
+                    .or_else(|| display_result["errorCode"].as_str())
+                    .or(outgoing.native_error_code.as_deref());
+                // The caller gets this reply, so it can act on "retry the call".
+                let told_to_retry = refusal == Some(drain::MODULE_DRAINING_ERROR_CODE)
+                    && !call.detached
+                    && !call
+                        .custody_identity
+                        .as_ref()
+                        .is_some_and(RouteIdentity::custody_route_closed);
                 let actual = actual.clone();
                 let detached = call.detached;
                 let withdrawn = call.withdrawn == Some("withdrawn");
@@ -4297,6 +4246,13 @@ impl LedgerEdge {
                                     );
                                 };
                                 let row = ledger::get(&conn, &call.key).ok().flatten();
+                                if let Some(freed) = row
+                                    .as_ref()
+                                    .filter(|_| told_to_retry)
+                                    .and_then(|row| admission_close::free_unapproved(&conn, row))
+                                {
+                                    return freed;
+                                }
                                 let not_started = call.withdrawn == Some("cancelled");
                                 let reason = row
                                     .as_ref()
@@ -9759,8 +9715,12 @@ pub(in crate::subc) mod route_tests {
 
     #[tokio::test]
     async fn carried_unconfined_non_shell_is_refused_after_ledger_wait_and_older_epoch_save() {
-        carried_unconfined_after_ledger_wait("write", json!({"filePath":"action","content":"x"}))
-            .await;
+        carried_unconfined_after_ledger_wait(
+            "write",
+            json!({"filePath":"action","content":"x"}),
+            true,
+        )
+        .await;
     }
 
     #[tokio::test]
@@ -9768,11 +9728,22 @@ pub(in crate::subc) mod route_tests {
         carried_unconfined_after_ledger_wait(
             "bash",
             json!({"command":"true", "description":"Run the ledger fixture"}),
+            true,
         )
         .await;
     }
 
-    async fn carried_unconfined_after_ledger_wait(name: &str, arguments: Value) {
+    #[tokio::test]
+    async fn carried_unconfined_bash_is_refreshed_after_ledger_wait_and_unrelated_catalog_save() {
+        carried_unconfined_after_ledger_wait(
+            "bash",
+            json!({"command":"git status --porcelain", "description":"Read the fixture status"}),
+            false,
+        )
+        .await;
+    }
+
+    async fn carried_unconfined_after_ledger_wait(name: &str, arguments: Value, inherited: bool) {
         for memoized in [false, true] {
             let (dir, root) = test_support::test_root("carried-policy-ledger-wait");
             let ctx = test_support::test_ctx();
@@ -9833,8 +9804,9 @@ pub(in crate::subc) mod route_tests {
                 Some(&Ok(false))
             );
 
-            // Keep the keyed call in the call-ledger lane while an older
-            // epoch saves a fence inherited by the later epoch with no row.
+            // Hold the keyed call in the ledger lane through a catalog save.
+            // A save for either scope invalidates the carried negative, but
+            // only a save for the older epoch can fence this worker.
             let (started_tx, started_rx) = tokio::sync::oneshot::channel();
             let (release_tx, release_rx) = std::sync::mpsc::channel();
             let held = executor.submit_async(
@@ -9855,6 +9827,14 @@ pub(in crate::subc) mod route_tests {
                 .defer(decoded, &routes, &executor, &writer, &metrics)
                 .is_ok());
             assert!(ready.try_recv().is_err());
+            if !inherited {
+                Arc::get_mut(&mut older.0)
+                    .unwrap()
+                    .scope
+                    .as_mut()
+                    .unwrap()
+                    .scope_ref = "unrelated-scope".into();
+            }
             remote_policy::catalog(
                 json!({"preset":"worker","params":{"confine":"root"}}),
                 &older,
@@ -9868,6 +9848,18 @@ pub(in crate::subc) mod route_tests {
                 .await
                 .unwrap()
                 .unwrap();
+            let cancel = edge.waiting_cancel_signal(&decoded.frame).unwrap();
+            assert!(waits
+                .refresh_ledger_confinement(decoded, &newer, &executor, cancel)
+                .is_ok());
+            let result = tokio::time::timeout(Duration::from_secs(5), waits.next_with_step())
+                .await
+                .unwrap();
+            assert!(
+                result.ledger_waited,
+                "policy refresh must not re-enter ledger admission"
+            );
+            let decoded = result.frame;
             assert!(!edge.finish_waiting(&decoded.frame));
             let mut admitted_name = name.to_owned();
             let admission = admit_confined_call_name(
@@ -9876,9 +9868,17 @@ pub(in crate::subc) mod route_tests {
                 &mut admitted_name,
                 decoded.confinement.as_ref(),
             );
-            assert!(
-                admission.is_err(),
-                "{name} admitted a stale unconfined answer, memoized={memoized}"
+            if !inherited {
+                assert!(
+                    admission.is_ok(),
+                    "a catalog save for another scope must not refuse {name}: {admission:?}"
+                );
+                continue;
+            }
+            assert_eq!(
+                admission.unwrap_err().code,
+                "tool_not_offered_confined",
+                "{name}, memoized={memoized}"
             );
             let reply =
                 exchange_decoded_with_actor(decoded, &routes, &executor, &metrics, |request, _| {
@@ -9891,12 +9891,9 @@ pub(in crate::subc) mod route_tests {
                 "{name}, memoized={memoized}"
             );
             let error: subc_protocol::ErrorBody = serde_json::from_slice(&reply.body).unwrap();
-            assert!(
-                matches!(
-                    error.code.as_str(),
-                    "tool_not_offered_confined" | "confine_policy_unavailable"
-                ),
-                "{name}, memoized={memoized}: {error:?}"
+            assert_eq!(
+                error.code, "tool_not_offered_confined",
+                "{name}, memoized={memoized}"
             );
         }
     }
@@ -13119,9 +13116,12 @@ mod ledger_terminal_tests {
                 &std::collections::HashMap::from([(route_key(42, 1), identity.clone())]),
             );
             assert!(edge.held_since().is_empty());
-            assert!(edge.drain_for_module_drain().unwrap().is_empty());
             let metrics = std::sync::Arc::new(DispatchPathMetrics::new());
             let (writer, mut receiver) = tokio::sync::mpsc::channel(10);
+            assert!(edge
+                .drain_for_module_drain(&writer, &metrics)
+                .unwrap()
+                .is_empty());
             let body = json!({"name":"tool.yield", "arguments":{"call_key":key.call_key, "reason":"runner_restart"}});
             let executor = std::sync::Arc::new(crate::context::Executor::new());
             let sent = Instant::now();
@@ -13184,7 +13184,7 @@ mod ledger_terminal_tests {
     }
 
     #[tokio::test]
-    async fn drained_ledger_admission_never_dispatches_and_settles_not_started() {
+    async fn drained_ledger_admission_never_dispatches_and_frees_its_key() {
         use crate::subc::*;
         let (_dir, root) = test_support::test_root("drained-ledger-admission");
         let ctx = test_support::test_ctx();
@@ -13220,37 +13220,33 @@ mod ledger_terminal_tests {
             phase_trace: PhaseTrace::new(std::time::Instant::now()),
         };
         let (writer, mut receiver) = tokio::sync::mpsc::channel(10);
+        let metrics = std::sync::Arc::new(DispatchPathMetrics::new());
         assert!(edge
-            .defer(
-                decoded,
-                &routes,
-                &executor,
-                &writer,
-                &std::sync::Arc::new(DispatchPathMetrics::new())
-            )
+            .defer(decoded, &routes, &executor, &writer, &metrics)
             .is_ok());
-        assert_eq!(edge.drain_for_module_drain().unwrap().len(), 1);
+        // The call is still being recorded. Telling its caller to retry now
+        // would let the retry find the row this admission is about to write.
+        assert!(edge
+            .drain_for_module_drain(&writer, &metrics)
+            .unwrap()
+            .is_empty());
+        assert!(receiver.try_recv().is_err());
         release_tx.send(()).unwrap();
         held.await.unwrap();
+        let answer = tokio::time::timeout(Duration::from_secs(15), receiver.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(answer.header.corr, 7);
+        let answer: Value = serde_json::from_slice(&answer.body).unwrap();
+        assert_eq!(answer["code"], "module_reloading");
+        assert_eq!(answer["detail"]["retryable"], true);
         let key = LedgerEdge::key(routes.get(&route_key(42, 1)).unwrap(), "drain-key");
-        tokio::time::timeout(std::time::Duration::from_secs(15), async {
-            loop {
-                let row = {
-                    let db = ctx.db().unwrap();
-                    let conn = db.lock().unwrap();
-                    crate::db::call_ledger::get(&conn, &key).unwrap()
-                };
-                if row.is_some_and(|row| {
-                    row.state == crate::db::call_ledger::State::Settled
-                        && row.outcome.as_deref() == Some("not_started")
-                }) {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .unwrap();
+        {
+            let db = ctx.db().unwrap();
+            let conn = db.lock().unwrap();
+            assert!(crate::db::call_ledger::get(&conn, &key).unwrap().is_none());
+        }
         assert!(ready.try_recv().is_err());
         assert!(receiver.try_recv().is_err());
         assert!(edge.calls.lock().unwrap().is_empty());
@@ -13294,7 +13290,8 @@ mod ledger_terminal_tests {
                 cancel: cancel.clone(),
                 terminal_claim: terminal_claim.clone(),
                 undispatched: None,
-                attached_repeat: false,
+                attached_repeat: true,
+                drained: false,
                 stop_report: None,
                 custody_identity: None,
             },
@@ -13311,13 +13308,18 @@ mod ledger_terminal_tests {
             &edge,
         );
         assert_eq!(census.total(), 1);
-        let frames = edge.drain_for_module_drain().unwrap();
+        let (writer, _) = tokio::sync::mpsc::channel(1);
+        let metrics = std::sync::Arc::new(crate::subc::DispatchPathMetrics::new());
+        let frames = edge.drain_for_module_drain(&writer, &metrics).unwrap();
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0].header.corr, 7);
         assert!(cancel.is_cancelled());
         assert!(terminal_claim.load(std::sync::atomic::Ordering::SeqCst));
         assert!(!edge.has_waiting(&request()));
-        assert!(edge.drain_for_module_drain().unwrap().is_empty());
+        assert!(edge
+            .drain_for_module_drain(&writer, &metrics)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -13343,6 +13345,7 @@ mod ledger_terminal_tests {
                 terminal_claim: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 undispatched: None,
                 attached_repeat: false,
+                drained: false,
                 stop_report: None,
                 custody_identity: None,
             },
