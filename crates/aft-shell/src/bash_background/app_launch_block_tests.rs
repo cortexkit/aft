@@ -107,6 +107,8 @@ fn macos_failures_with_another_cause_are_not_taken_for_a_refusal() {
         "The application cannot be opened for an unexpected reason, error=Error Domain=RBSRequestErrorDomain Code=5 \"Launch failed.\"",
         "37:45: execution error: Can\u{2019}t get application \"NoSuchAppAtAll\". (-1728)",
         "6:12: execution error: boom (-2700)",
+        // A script may not read a file.
+        "0:95: execution error: Network file permission error. (-5000)",
         "29:37: execution error: An error of type -10810 has occurred. (-10810)",
         "sh: /usr/bin/at: Operation not permitted",
         "my-tool: execution error: no permission (-54)",

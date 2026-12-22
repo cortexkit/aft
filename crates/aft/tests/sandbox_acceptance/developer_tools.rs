@@ -25,6 +25,7 @@ fn check(root: &Path) {
     fixtures(&project);
     let shell = Shell::new(root, true).with_limit(Duration::from_secs(300));
     let probes = probes(&project);
+    let mut broken = Vec::new();
     for mode in LEVELS {
         if mode == SandboxMode::Off {
             continue;
@@ -33,15 +34,25 @@ fn check(root: &Path) {
             let started = std::time::Instant::now();
             let (task, transcript) =
                 shell.finish_task(mode, &format!("set -e\n{script}\necho TOOL_OK"), false);
-            assert!(
-                task.exit_code == Some(0) && transcript.lines().any(|line| line == "TOOL_OK"),
-                "{mode} {name}: {:?}\n{transcript}",
-                task.exit_code
+            let works =
+                task.exit_code == Some(0) && transcript.lines().any(|line| line == "TOOL_OK");
+            eprintln!(
+                "worker {mode}: {name} {} ({:.1?})",
+                if works { "works" } else { "FAILS" },
+                started.elapsed()
             );
-            assert!(!task.app_launch_blocked, "{mode} {name}");
-            eprintln!("worker {mode}: {name} works ({:.1?})", started.elapsed());
+            if task.app_launch_blocked || (!works && !limited_by_strict(mode, name)) {
+                broken.push(format!("{mode} {name}: {:?}\n{transcript}", task.exit_code));
+            }
         }
     }
+    assert!(broken.is_empty(), "{}", broken.join("\n\n"));
+}
+
+/// Apple's compiler tools write to the person's own temporary and Library
+/// folders, whatever `TMPDIR` says. `strict` never allowed that.
+fn limited_by_strict(mode: SandboxMode, name: &str) -> bool {
+    mode == SandboxMode::Strict && ["swift build", "xcodebuild"].contains(&name)
 }
 
 fn fixtures(project: &Path) {
@@ -94,7 +105,7 @@ fn probes(project: &Path) -> Vec<(&'static str, String)> {
         probes.push((
             "cargo build and test",
             format!(
-                "cd crate\nexport RUSTC={} RUSTC_WRAPPER=\n{cargo} build --offline --target-dir ../out\ntest \"$(../out/debug/sample)\" = built\n{cargo} test --offline --target-dir ../out",
+                "cd crate\nexport RUSTC={} RUSTC_WRAPPER=\n{cargo} build --offline --target-dir \"$TMPDIR/out\"\ntest \"$(\"$TMPDIR/out/debug/sample\")\" = built\n{cargo} test --offline --target-dir \"$TMPDIR/out\"",
                 quote(rustc.to_str().unwrap()),
                 cargo = quote(cargo.to_str().unwrap()),
             ),
@@ -145,7 +156,7 @@ fn probes(project: &Path) -> Vec<(&'static str, String)> {
             probes.push((
                 "swift build",
                 format!(
-                    "cd {}\n/usr/bin/xcrun swift build --disable-sandbox --scratch-path ../swift-out --cache-path ../swift-cache\ntest \"$(../swift-out/debug/Sample)\" = built",
+                    "cd {}\n/usr/bin/xcrun swift build --disable-sandbox --scratch-path \"$TMPDIR/swift\" --cache-path \"$TMPDIR/swift-cache\"\ntest \"$(\"$TMPDIR/swift/debug/Sample\")\" = built",
                     quote(project.join("package").to_str().unwrap())
                 ),
             ));
@@ -159,7 +170,7 @@ fn probes(project: &Path) -> Vec<(&'static str, String)> {
         {
             probes.push((
                 "xcodebuild",
-                "cd package\n/usr/bin/xcodebuild -scheme Sample -destination platform=macOS -derivedDataPath ../derived -clonedSourcePackagesDirPath ../cloned -IDEPackageSupportDisableManifestSandbox=1 build".to_owned(),
+                "cd package\n/usr/bin/xcodebuild -scheme Sample -destination platform=macOS -derivedDataPath \"$TMPDIR/derived\" -clonedSourcePackagesDirPath \"$TMPDIR/cloned\" -IDEPackageSupportDisableManifestSandbox=1 build".to_owned(),
             ));
         } else {
             eprintln!("Xcode is not installed here; not checked");
