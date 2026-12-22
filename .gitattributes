@@ -71,6 +71,15 @@ crates/aft/tests/fixtures/llm-runner/** -text
 # sha256 sums of their exact published bytes; Windows autocrlf would rewrite
 # them as CRLF on checkout and break the pins.
 crates/aft/tests/fixtures/secret/** -text
+# Local-secret delivery vectors are pinned by SHA-256 of their exact bytes
+# (their SHA256SUMS files and in-test digests), so Windows autocrlf must not
+# rewrite them on checkout either.
+crates/aft/tests/fixtures/secret_local_use_vectors_v1/** -text
+crates/aft/tests/fixtures/secret_local_use_vectors_v1_2/** -text
+crates/aft/tests/fixtures/secret_basic_auth_vectors_v1/** -text
+crates/aft/tests/fixtures/cingulate_consent_v1_1/** -text
+crates/aft/tests/fixtures/ssh-version/** -text
+crates/aft-net/tests/fixtures/sealed-text-v1.1/** -text
 # Store-diet parity compares raw golden bytes and hashes source-derived facts.
 # Preserve fixture/oracle blobs verbatim even with Windows core.autocrlf=true;
 # gzip captures must remain binary, and source byte offsets must not drift.

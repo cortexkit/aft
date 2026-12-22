@@ -286,6 +286,7 @@ pub fn handle_with_task_scopes(
                     return timeout_extension_error(req, &task_id, ExtendHardKillError::NotRunning);
                 }
             }
+            append_ending_notices(&mut snapshot);
             let inputs_captured = snapshot.remote_inputs_captured;
             let inputs_copied = snapshot.remote_inputs_copied;
             // The capture warning asks the caller to wait for acceptance, so it
@@ -532,6 +533,26 @@ pub fn handle_with_task_scopes(
                 ),
             }
         }
+    }
+}
+
+/// AFT's own lines about how the command ended, below its output and above the
+/// list trailer.
+pub(crate) fn append_ending_notices(
+    snapshot: &mut crate::bash_background::registry::BgTaskSnapshot,
+) {
+    let trailer = snapshot
+        .bash_output_list_envelope
+        .as_ref()
+        .map(crate::list_surfaces::bash::envelope_trailer);
+    if let Some(refusal) = &snapshot.sudo_refusal {
+        refusal.append_notice(&mut snapshot.output_preview, trailer.as_deref());
+    }
+    if snapshot.app_launch_blocked {
+        crate::bash_background::app_launch_block::append_notice(
+            &mut snapshot.output_preview,
+            trailer.as_deref(),
+        );
     }
 }
 

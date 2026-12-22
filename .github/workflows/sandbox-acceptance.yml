@@ -128,6 +128,9 @@ jobs:
           printf 'AFT_ACCEPTANCE_KEYCHAIN=%s\n' "$keychain" >> "$GITHUB_ENV"
       - name: Run the role and credential acceptance matrix
         shell: bash
+        env:
+          # The hosted image lets the job control Finder without a prompt.
+          AFT_ACCEPTANCE_APPLE_EVENTS: '1'
         run: |
           set -euo pipefail
           gh_version=2.105.0

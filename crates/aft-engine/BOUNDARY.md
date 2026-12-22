@@ -14,6 +14,10 @@ handlers.
 
 The read trace lives in the engine so revision reads and tool handlers record bytes in the same per-call scope.
 
+Local-secret output masks are shared by the shell registries under one `App`.
+The engine gives daemon startup an existing database handle for card recovery
+only when there may be pending cards. Card recovery, approval and process
+launch remain with their respective owners.
 `aft-compress` owns shell output compression and the filter registry. `aft-index`
 owns the list-envelope surface registry and adapters, query classification
 (`query_shape`), and ONNX Runtime library pinning (`ort_pin`). `aft-net` owns

@@ -49,6 +49,8 @@ pub mod saved_authority;
 pub mod standing_roots;
 pub mod state;
 
+#[cfg(test)]
+mod local_secret_tables_tests;
 /// Offline reconciliation of the write ledger against the bytes SQLite pushes
 /// into a real callgraph store. Test-only: the probe wraps the platform VFS to
 /// count writes per file, which production has no reason to do.
@@ -611,6 +613,31 @@ pub(crate) fn maintenance_write<T>(
     }
 }
 
+/// How long maintenance leaves the connection free between two short writes of
+/// one job, so that a waiting request gets it first.
+pub(crate) const MAINTENANCE_STEP_PAUSE: Duration = Duration::from_millis(1);
+
+/// [`maintenance_write`] for a job that has more steps to run. It also waits,
+/// for up to `budget`, while another thread holds the connection mutex, since
+/// a job that gave up each time a request used the connection might never
+/// finish.
+pub(crate) fn patient_maintenance_write<T>(
+    db: &DbMutex,
+    budget: Duration,
+    mut work: impl FnMut(&mut TrackedConnection) -> rusqlite::Result<T>,
+) -> Result<T, MaintenanceWriteError> {
+    let deadline = std::time::Instant::now() + budget;
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        match maintenance_write(db, left, &mut work) {
+            Err(MaintenanceWriteError::MutexHeld) if !left.is_zero() => {
+                std::thread::sleep(Duration::from_millis(2).min(left));
+            }
+            outcome => return outcome,
+        }
+    }
+}
+
 /// Run `work` on a connection with a different busy wait, restoring the steady
 /// wait afterwards whether or not `work` succeeded.
 fn with_busy_wait<C, T>(
@@ -732,6 +759,7 @@ pub fn open_with_mode(path: &Path, mode: OpenMode) -> Result<TrackedConnection, 
         display_records::install(&conn)?;
         sandbox_escape_records::install(&conn)?;
         program_grants::install(&conn)?;
+        crate::local_secret::install(&conn)?;
         codemode_owners::install(&conn)?;
         access_scope_ends::install(&conn)?;
         clear_stored_compression_commands(&mut conn)?;
@@ -771,6 +799,7 @@ pub fn open_with_mode(path: &Path, mode: OpenMode) -> Result<TrackedConnection, 
             display_records::install(&conn)?;
             sandbox_escape_records::install(&conn)?;
             program_grants::install(&conn)?;
+            crate::local_secret::install(&conn)?;
             codemode_owners::install(&conn)?;
             access_scope_ends::install(&conn)?;
             clear_stored_compression_commands(&mut conn)?;
@@ -1382,6 +1411,8 @@ pub mod tests {
         "display_records",
         "sandbox_escape_records",
         "codemode_owners",
+        "local_secret_pending_cards",
+        "local_secret_source_a_rules",
     ];
 
     const EXPECTED_INDEXES: &[&str] = &[

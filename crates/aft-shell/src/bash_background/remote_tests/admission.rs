@@ -189,16 +189,16 @@ async fn runon_draining_retry_does_not_reuse_its_original_key_when_capability_re
 #[tokio::test]
 async fn runon_queue_wait_has_a_floor_and_a_cap_independent_of_runtime() {
     for (platform, timeout_ms, runtime_s, queue_wait_s) in [
-        (None, None, 1800, None),
-        (Some(Platform::Linux), None, 1800, None),
-        (Some(Platform::Macos), None, 1800, Some(14_400)),
-        (Some(Platform::Macos), Some(30_001), 31, Some(300)),
-        (Some(Platform::Windows), None, 1800, Some(14_400)),
-        (Some(Platform::Windows), Some(30_001), 31, Some(300)),
-        (None, Some(30_001), 31, Some(300)),
-        (None, Some(300_001), 301, Some(301)),
-        (None, Some(4_000_001), 4001, Some(4001)),
-        (None, Some(21_600_001), 21601, Some(21_600)),
+        (None, None, 1800, 14_400),
+        (Some(Platform::Linux), None, 1800, 14_400),
+        (Some(Platform::Macos), None, 1800, 14_400),
+        (Some(Platform::Macos), Some(30_001), 31, 3_600),
+        (Some(Platform::Windows), None, 1800, 14_400),
+        (Some(Platform::Windows), Some(30_001), 31, 3_600),
+        (None, Some(30_001), 31, 3_600),
+        (None, Some(3_600_001), 3601, 3_601),
+        (None, Some(4_000_001), 4001, 4001),
+        (None, Some(21_600_001), 21601, 21_600),
     ] {
         let script = if platform == Some(Platform::Windows) {
             Script::Windows {
@@ -229,14 +229,14 @@ async fn runon_queue_wait_has_a_floor_and_a_cap_independent_of_runtime() {
         assert_eq!(runs[0]["timeout"], runtime_s);
         assert_eq!(
             runs[0].get("queue_wait_limit_s"),
-            queue_wait_s.map(serde_json::Value::from).as_ref(),
+            Some(&serde_json::Value::from(queue_wait_s)),
             "platform={platform:?}, timeout_ms={timeout_ms:?}"
         );
     }
 }
 
 #[test]
-fn remote_admission_recovery_allows_queue_and_runtime_on_a_single_machine() {
+fn remote_admission_recovery_allows_queue_and_runtime() {
     let dir = tempfile::tempdir().unwrap();
     let (registry, task_id, _) =
         persist_accepted_with_snapshot(dir.path(), dir.path().join("unused"), "true");
@@ -256,8 +256,8 @@ fn remote_admission_recovery_allows_queue_and_runtime_on_a_single_machine() {
         refusal: None,
     };
     let expected_end = metadata.started_at + (14_400 + 1_800) * 1_000;
-    for platform in [Platform::Windows, Platform::Macos] {
-        metadata.remote.as_mut().unwrap().requested_platform = Some(platform);
+    for platform in [None, Some(Platform::Windows)] {
+        metadata.remote.as_mut().unwrap().requested_platform = platform;
         assert_eq!(ReattachBudget::job_end(&metadata).0, expected_end);
         assert_eq!(submission.expires_at(&metadata), expected_end);
     }

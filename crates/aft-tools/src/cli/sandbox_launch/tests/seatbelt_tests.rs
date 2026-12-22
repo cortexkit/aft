@@ -16,6 +16,9 @@ fn render_profile(profile: &SandboxProfile) -> Result<String, String> {
     )?)
 }
 
+#[path = "seatbelt_local_secret_tests.rs"]
+mod local_secret_profile_tests;
+
 fn relaxed_filter(path: &Path, prefix: bool) -> Result<String, String> {
     let text = path
         .to_str()
@@ -1219,6 +1222,7 @@ mod tests {
         std::fs::create_dir_all(&task_temp).expect("task temp directory");
         let profile = SandboxProfile {
             secret_proxy: false,
+            local_secret: None,
             v: 1,
             mode: aft::config::SandboxMode::Strict,
             worker_jail: false,
@@ -1263,6 +1267,7 @@ mod tests {
             .collect::<Vec<_>>();
         let mut profile = SandboxProfile {
             secret_proxy: false,
+            local_secret: None,
             v: 1,
             mode: aft::config::SandboxMode::Strict,
             worker_jail: false,

@@ -2856,6 +2856,9 @@ fn submit_admitted_bash(
                             })
                             })
                         });
+                     if response.success {
+                         super::remote_policy::note_use(ctx, remote_source);
+                     }
                      if let Some(task_id) = response.data["task_id"].as_str().filter(|_| response.success) {
                          step_order.shell_started(route, corr, step_background_shell, task_id);
                      }

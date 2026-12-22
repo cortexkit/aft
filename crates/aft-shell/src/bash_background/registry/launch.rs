@@ -391,7 +391,12 @@ impl BgTaskRegistry {
         }
 
         let timeout_ms = Some(hard_kill.limit().as_millis() as u64);
-        let (spawn_plan, task_layout) = if let Some(prepared) = spawn_plan.prepared_task() {
+        let host_sudo = crate::local_secret::sudo::pending();
+        let (mut spawn_plan, task_layout) = if host_sudo {
+            let task = allocate_task_layout(&storage_dir, &session_id)
+                .map_err(|error| format!("failed to create sudo task layout: {error}"))?;
+            (SpawnPlan::Unsandboxed, task)
+        } else if let Some(prepared) = spawn_plan.prepared_task() {
             (spawn_plan.clone(), prepared.resolved_task())
         } else {
             super::super::enter_bash_startup_step(super::super::BashStartupStep::TaskDirectory);
@@ -421,8 +426,23 @@ impl BgTaskRegistry {
             (spawn_plan.with_prepared_task(prepared), task)
         };
         let layout_cleanup = UncommittedLayout::new(&task_layout);
+        let local_proxy = if host_sudo {
+            None
+        } else {
+            super::super::secrets::prepare_local(&mut spawn_plan, &task_layout, &env, &workdir)?
+        };
+        let mut secret_launch = SecretLaunchGuard::new(
+            self,
+            &task_layout.paths.task_id,
+            local_proxy.or_else(|| {
+                spawn_plan
+                    .prepared_task()
+                    .and_then(|task| task.secret_runtime())
+            }),
+        );
         // A verified host escape already retained its image during grant handling.
-        if !spawn_plan.is_native_launcher()
+        if !host_sudo
+            && !spawn_plan.is_native_launcher()
             && !matches!(spawn_plan.policy(), SpawnPlan::Host { .. })
         {
             crate::pinned_executable::retain_task_environment(&task_layout.paths.io_dir, &mut env)
@@ -450,6 +470,9 @@ impl BgTaskRegistry {
             compressed,
         );
         metadata.harness = metadata.harness.or_else(|| self.fallback_db_harness());
+        if host_sudo {
+            metadata.execution_mode = Some("host_sudo".into());
+        }
         metadata.default_hard_kill = hard_kill.renewable();
         metadata.launch_owner = ProcessIdentity::of(std::process::id());
         // Pipeline-status capture is a Unix-only mechanism: the wrapper needs
@@ -497,7 +520,11 @@ impl BgTaskRegistry {
         let mut scope = self
             .inner
             .task_scopes
-            .policy(linux_scope, None, spawn_plan.is_native_launcher())
+            .policy(
+                linux_scope && !host_sudo,
+                None,
+                spawn_plan.is_native_launcher(),
+            )
             .map(|policy| {
                 self.inner.task_scopes.prepare(
                     policy,
@@ -556,6 +583,8 @@ impl BgTaskRegistry {
                 &workdir,
                 &env,
                 &mut io_handles,
+                self.local_secret_pipe_masks(),
+                &session_id,
                 capture_pipeline_status,
                 memory_limit_mib.is_some(),
                 scope,
@@ -679,6 +708,9 @@ impl BgTaskRegistry {
                 );
                 let _ = scope.stop();
             }
+            if host_sudo {
+                super::super::process::terminate_pgid(child_pid as i32, None);
+            }
             let _ = child.wait();
             metadata.mark_terminal(
                 BgTaskStatus::Failed,
@@ -700,6 +732,11 @@ impl BgTaskRegistry {
         }
 
         let task = Arc::new(BgTask {
+            #[cfg(windows)]
+            local_secret_job: Mutex::new(None),
+            #[cfg(windows)]
+            local_secret_job_released: std::sync::Condvar::new(),
+            local_secret_listeners: Mutex::new(Some(Vec::new())),
             start_view: Mutex::new(None),
             #[cfg(unix)]
             provider_preflight: Mutex::new(None),
@@ -874,6 +911,11 @@ impl BgTaskRegistry {
             }
         }
         if released {
+            if host_sudo {
+                crate::slog_info!(
+                    "bash execution mode=host_sudo task_id={task_id} child_pid={child_pid}"
+                );
+            }
             log_bash_spawn(
                 &task_id,
                 child_pid,
@@ -893,6 +935,7 @@ impl BgTaskRegistry {
                 }
             }
         }
+        secret_launch.commit();
         Ok(task_id)
     }
 
@@ -1008,6 +1051,14 @@ impl BgTaskRegistry {
         let task_layout = allocate_task_layout(&storage_dir, &session_id)
             .map_err(|error| format!("failed to create PTY task layout: {error}"))?;
         let layout_cleanup = UncommittedLayout::new(&task_layout);
+        #[cfg(unix)]
+        let proxy_runtime = spawn_plan
+            .prepared_task()
+            .and_then(|task| task.secret_runtime());
+        #[cfg(not(unix))]
+        let proxy_runtime = None;
+        let mut secret_launch =
+            SecretLaunchGuard::new(self, &task_layout.paths.task_id, proxy_runtime);
         if !spawn_plan.is_native_launcher()
             && !matches!(spawn_plan.policy(), SpawnPlan::Host { .. })
         {
@@ -1253,6 +1304,11 @@ impl BgTaskRegistry {
         let terminal_reader_done = Arc::clone(&runtime.reader_done);
         let task = Arc::new(BgTask {
             #[cfg(windows)]
+            local_secret_job: Mutex::new(None),
+            #[cfg(windows)]
+            local_secret_job_released: std::sync::Condvar::new(),
+            local_secret_listeners: Mutex::new(Some(Vec::new())),
+            #[cfg(windows)]
             windows_job,
             start_view: Mutex::new(None),
             #[cfg(unix)]
@@ -1396,6 +1452,7 @@ impl BgTaskRegistry {
             }
         }
 
+        secret_launch.commit();
         Ok(task_id)
     }
 

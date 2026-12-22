@@ -211,27 +211,24 @@ fn glob_edit_names_files_it_could_not_edit_as_text() {
     let latin1 = put(&root, "b.txt", b"caf\xe9 oldName\n");
     put(&root, "unrelated.txt", b"caf\xe9\n");
     let ctx = context(config(&root));
+    // On Windows the reply's path mixes both separators.
+    let slashes = |text: &str| text.replace('\\', "/");
+    let skipped = slashes(&format!(
+        "\n\nIncomplete: skipped 1 file(s)\n  {}: not_utf8",
+        aft_base::windows_path::display_path_text(&latin1)
+    ));
     let response = glob_edit(&ctx, "*.txt", "oldName", "newName");
     assert!(response.success);
     assert_eq!(
-        reply_text("edit", &response),
-        format!(
-            "Edited 1 file (1 replacement).\n\nIncomplete: skipped 1 file(s)\n  {}: not_utf8",
-            latin1.display()
-        )
+        slashes(&reply_text("edit", &response)),
+        format!("Edited 1 file (1 replacement).{skipped}")
     );
     // The text is in no other file now, so the reply must not only say that
     // it wasn't found.
     let response = glob_edit(&ctx, "*.txt", "oldName", "newName");
     assert_eq!(response.data["code"], "match_not_found");
     let reply = reply_text("edit", &response);
-    assert!(
-        reply.ends_with(&format!(
-            "\n\nIncomplete: skipped 1 file(s)\n  {}: not_utf8",
-            latin1.display()
-        )),
-        "{reply}"
-    );
+    assert!(slashes(&reply).ends_with(&skipped), "{reply}");
 }
 
 #[test]
@@ -256,7 +253,8 @@ fn glob_edit_matches_multiline_text_whatever_the_files_line_endings() {
     assert_eq!(text(&windows), "3\r\n4\r\n");
 }
 
-/// Install `body` as the project's prettier: `$1` is `--write`, `$2` the file.
+/// Install `body` as the project's prettier. It reads the text on stdin and
+/// gets the file's name as `$2`.
 #[cfg(unix)]
 fn formatting_context(root: &Path, body: &str) -> AppContext {
     use std::os::unix::fs::PermissionsExt;
@@ -283,12 +281,12 @@ fn glob_rollback_keeps_a_later_save_and_names_the_file() {
     let breaks = put(&root, "b.ts", "export const oldName = 1;\n");
     let formatted = put(&root, "c.ts", "export const c = 'oldName';\n");
     let later = "export const a = 'saved in the editor';\n";
-    // Formatting b.ts stands in for an editor saving a.ts meanwhile. c.ts is
-    // really changed by the formatter, which must not count as a later save.
+    // Formatting b.ts stands in for an editor saving a.ts meanwhile. The
+    // formatter really changes every file, which must not count as a later save.
     let ctx = formatting_context(
         &root,
         &format!(
-            "case \"$2\" in *b.ts) printf '%s' \"{later}\" > '{}';; *c.ts) echo '// formatted' >> \"$2\";; esac",
+            "case \"$2\" in *b.ts) printf '%s' \"{later}\" > '{}';; esac\ncat\necho '// formatted'",
             saved.display()
         ),
     );

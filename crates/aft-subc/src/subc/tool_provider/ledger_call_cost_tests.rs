@@ -119,7 +119,6 @@ fn an_expired_result_is_reduced_by_the_visit_that_finds_it() {
             },
             create,
             true,
-            false,
         );
         let Ok(Some((decided, None))) = visit else {
             panic!("the key is taken")
@@ -138,6 +137,33 @@ fn an_expired_result_is_reduced_by_the_visit_that_finds_it() {
             reduced
         );
     }
+}
+
+/// Removing expired rows is storage maintenance's work, never the call's.
+#[test]
+fn admission_leaves_other_expired_rows_to_maintenance() {
+    let call = ledger_edge_fixture("no-sweep");
+    let expired = ledger::Key {
+        call_key: "expired".into(),
+        ..call.key.clone()
+    };
+    admit_running(&call.ctx, &expired);
+    call.with_conn(|conn| {
+        ledger::settle(conn, &expired, &recorded("old"), "ok", None, 1).unwrap();
+    });
+    let admitted = super::super::ledger_admission::run(
+        &call.ctx,
+        "admitted",
+        step_order::LedgerCall {
+            key: call.key.clone(),
+            digest: "digest".into(),
+            scope: None,
+        },
+        Some(State::DispatchStarted),
+        true,
+    );
+    assert!(matches!(admitted, Ok(Some((ledger::Admission::New, _)))));
+    assert!(row(&call.ctx, &expired).is_some());
 }
 
 fn failure(code: &str) -> crate::protocol::Response {

@@ -277,6 +277,34 @@ const BashRunonParam = {
   ),
 };
 
+const BASH_LOCAL_SECRET_DESCRIPTION =
+  "Commands that ask for a password or key (sudo, ssh, git over HTTPS) get it only after the user approves each use on their phone or desktop. The secret never enters the shell or its output. Put sudo as a plain word at the start of the command, with literal arguments; the shell cannot build a sudo command from variables or substitutions.";
+
+const BashSudoParam = {
+  sudo: Type.Optional(
+    Type.Object(
+      {
+        purpose: Type.String({
+          maxLength: 512,
+          description: "What the command does, in one sentence.",
+        }),
+        expects: Type.String({
+          maxLength: 512,
+          description: "What you expect to happen when it succeeds.",
+        }),
+        undoable: Type.Union([Type.Literal("yes"), Type.Literal("no"), Type.Literal("unknown")], {
+          description: "Whether the change can be undone.",
+        }),
+      },
+      {
+        additionalProperties: false,
+        description:
+          "Required when `command` runs sudo. The person approving sees these words as yours, next to the exact command.",
+      },
+    ),
+  ),
+};
+
 /** The full argument set, used for the parameter types `execute` receives. */
 const BashParams = Type.Object({
   ...BashBaseParams,
@@ -286,6 +314,7 @@ const BashParams = Type.Object({
   ...BashCompressionParam,
   ...BashPtyParams,
   ...BashRunonParam,
+  ...BashSudoParam,
 });
 
 /**
@@ -304,6 +333,7 @@ function bashParamsForConfig(
     escapeSandbox: boolean;
     subagentBackground: boolean;
     runon?: boolean;
+    localSecrets?: boolean;
   },
   companions: RegisteredCompanions,
   isPowerShell: boolean,
@@ -334,6 +364,7 @@ function bashParamsForConfig(
         }
       : {}),
     ...(features.runon ? BashRunonParam : {}),
+    ...(features.localSecrets ? BashSudoParam : {}),
   }) as unknown as typeof BashParams;
 }
 
@@ -763,11 +794,12 @@ export function registerBashTool(
     escapeSchemaBySession.set(ctx, escapeOffered);
   }
   const remoteRuns = () => !isPowerShell && remoteRunsOffered(ctx.config);
+  const localSecrets = () => !isPowerShell && ctx.config.secrets?.local?.enabled === true;
   pi.registerTool<typeof BashParams, BashDetails>({
     name: registeredName,
     label: registeredName,
     get description() {
-      return bashToolDescription({
+      const description = bashToolDescription({
         compress: bashCfg.compress,
         background: bashCfg.background,
         powershell: isPowerShell,
@@ -779,6 +811,9 @@ export function registerBashTool(
         zoom: toolEnabled(ctx.config, "aft_zoom"),
         ...companions,
       });
+      if (!localSecrets()) return description;
+      const beforeSearch = description.lastIndexOf("\n\n");
+      return `${description.slice(0, beforeSearch)}\n\n${BASH_LOCAL_SECRET_DESCRIPTION}${description.slice(beforeSearch)}`;
     },
     get parameters() {
       return bashParamsForConfig(
@@ -788,6 +823,7 @@ export function registerBashTool(
           escapeSandbox: escapeOffered,
           subagentBackground: bashCfg.subagent_background,
           runon: remoteRuns(),
+          localSecrets: localSecrets(),
         },
         companions,
         isPowerShell,
@@ -928,6 +964,7 @@ export function registerBashTool(
                 ...(params.runon !== undefined ? { runon: params.runon } : {}),
                 // Forwarded like `runon`: the engine refuses it without `runon`.
                 ...(params.return_paths !== undefined ? { return_paths: params.return_paths } : {}),
+                ...(params.sudo !== undefined ? { sudo: params.sudo } : {}),
               },
               extCtx,
               {
@@ -958,6 +995,9 @@ export function registerBashTool(
         if (fallbackCause === undefined) throw error;
         if (params.command.includes("{{ck-secret:") || bridgeCommand.includes("{{ck-secret:")) {
           throw new Error(BASH_SECRET_HOST_FALLBACK_REFUSAL);
+        }
+        if (params.sudo !== undefined) {
+          throw refuseAftModuleOptionWithoutFallback(error, "sudo", BASH_HOST_FALLBACK_REFUSAL);
         }
         if (params.escape_sandbox !== undefined) {
           throw refuseAftModuleOptionWithoutFallback(

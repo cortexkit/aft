@@ -66,9 +66,23 @@ pub(super) fn session_alive(session: i32) -> bool {
 
 #[cfg(target_os = "linux")]
 pub(super) fn authorized(socket: &TcpStream, session: i32) -> bool {
+    owner_pid(socket, session).is_some()
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn owner_pid(socket: &TcpStream, session: i32) -> Option<u32> {
+    owner_pid_for(socket.peer_addr().ok(), socket.local_addr().ok(), session)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn owner_pid_for(
+    client: Option<std::net::SocketAddr>,
+    server: Option<std::net::SocketAddr>,
+    session: i32,
+) -> Option<u32> {
     use std::os::unix::fs::MetadataExt;
-    let (Ok(client), Ok(server)) = (socket.peer_addr(), socket.local_addr()) else {
-        return false;
+    let (Some(client), Some(server)) = (client, server) else {
+        return None;
     };
     let encode = |addr: std::net::SocketAddr| match addr.ip() {
         std::net::IpAddr::V4(ip) => format!(
@@ -85,14 +99,15 @@ pub(super) fn authorized(socket: &TcpStream, session: i32) -> bool {
             format!("{ip}:{:04X}", addr.port())
         }
     };
+    let ipv4 = server.is_ipv4();
     let (client, server) = (encode(client), encode(server));
-    let table = if socket.local_addr().is_ok_and(|a| a.is_ipv4()) {
+    let table = if ipv4 {
         "/proc/net/tcp"
     } else {
         "/proc/net/tcp6"
     };
     let Ok(table) = std::fs::read_to_string(table) else {
-        return false;
+        return None;
     };
     let inode = table.lines().skip(1).find_map(|line| {
         let fields: Vec<_> = line.split_whitespace().collect();
@@ -109,9 +124,10 @@ pub(super) fn authorized(socket: &TcpStream, session: i32) -> bool {
         }
     });
     let Some(inode) = inode else {
-        return false;
+        return None;
     };
     let target = format!("socket:[{inode}]");
+    let mut owner = None;
     for pid in session_pids(session) {
         let path = format!("/proc/{pid}/fd");
         if !std::fs::metadata(&path).is_ok_and(|m| m.uid() == unsafe { libc::geteuid() }) {
@@ -124,16 +140,19 @@ pub(super) fn authorized(socket: &TcpStream, session: i32) -> bool {
             std::fs::read_link(fd.path()).is_ok_and(|link| link.as_os_str() == target.as_str())
         }) && unsafe { libc::getsid(pid) } == session
         {
-            return true;
+            if owner.is_some() {
+                return None;
+            }
+            owner = u32::try_from(pid).ok();
         }
     }
-    false
+    owner
 }
 
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
-pub(super) use macos::{authorized, process_start_time, session_alive};
+pub(super) use macos::{authorized, owner_pid, owner_pid_for, process_start_time, session_alive};
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(super) fn authorized(_socket: &TcpStream, _session: i32) -> bool {

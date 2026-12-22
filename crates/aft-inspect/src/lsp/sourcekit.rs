@@ -121,7 +121,13 @@ fn probe_apple_toolchain(
 }
 
 fn probe_path(command: &mut Command) -> Option<PathBuf> {
-    let output = command.output().ok()?;
+    use crate::process_spawn::CommandExt as _;
+    let output = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output_locked()
+        .ok()?;
     if !output.status.success() {
         return None;
     }

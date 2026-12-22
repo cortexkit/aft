@@ -1945,8 +1945,7 @@ mod tests {
                 rendered.contains(&format!(
                     "\n[The first {removed} bytes of output were removed to limit its size; offsets count from what is left.]\noutput page (next "
                 )),
-                "offset {offset}: {}",
-                rendered.chars().take(200).collect::<String>()
+                "offset {offset}: {rendered}"
             );
         }
     }

@@ -39,8 +39,10 @@ pub(super) use catalog_contract::{
 mod call_log;
 mod catalog_guides;
 mod offered_schemas;
+use offered_schemas::offered_tools;
 pub(super) use offered_schemas::tools_for_session;
-use offered_schemas::tools_for_session_with_escape;
+#[cfg(test)]
+use offered_schemas::tools_for_session_with_local_secrets;
 mod guidance;
 mod ledger_admission;
 pub(super) use ledger_admission::LedgerPrerequisites;
@@ -48,7 +50,9 @@ mod ledger_settlement;
 mod ledger_stop;
 pub(super) use ledger_stop::{LedgerStop, LedgerStopOutcome};
 mod route_order;
+mod runner_edit_mode;
 pub(super) use route_order::retained_memory as route_order_memory;
+pub(super) use runner_edit_mode::{head_catalog_key, record_runner_head_edit_mode};
 mod shell_detaches;
 pub(super) mod text_overrides;
 pub(super) mod versions;
@@ -329,7 +333,8 @@ pub(crate) const READER_TOOLS: &[&str] = &[
 /// OpenCode plugin head on the same settings registers. They are read from the
 /// project's resolved configuration when the catalog is fetched, and change
 /// nothing in a catalog whose request names no model, except for sandbox
-/// escape, which follows the session's shell even without a model.
+/// escape, which follows the session's shell even without a model, and local
+/// secrets, which gate bash in every catalog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct HeadSettings {
     /// `bash.background`: the plugin registers `bash_watch` only while it is on.
@@ -340,6 +345,7 @@ pub(crate) struct HeadSettings {
     /// `bash.rewrite`: rewritten `cat`/`head`/`tail` commands mint hashline
     /// tags too, so the hashline wording names them only while it is on.
     pub(crate) bash_rewrite: bool,
+    pub(crate) local_secrets: bool,
     pub(crate) escape_sandbox: bool,
 }
 
@@ -349,6 +355,7 @@ impl HeadSettings {
             background_bash: config.experimental_bash_background,
             hashline: config.hashline_enabled,
             bash_rewrite: config.experimental_bash_rewrite,
+            local_secrets: crate::local_secret::setting::enabled(config),
             escape_sandbox: false,
         }
     }
@@ -360,26 +367,47 @@ impl HeadSettings {
 pub(super) const PRESET_ONLY_METADATA: &[(&str, &str, bool)] =
     &[("bash_watch", "shell.exec/v1", false)];
 
+mod local_secrets;
+pub(super) use local_secrets::local_secret_argument_refusal;
+
 // Schemas and semantics are embedded in the executable. Host availability and
 // disabled-tool policy select from this immutable catalog; they do not change
 // its schemas, so neither digests nor validators need request-scoped rebuilding.
 struct ServedTool {
     catalog: CatalogTool,
     /// The same entry with bash's `runon` argument, served only to a session
-    /// that may run commands remotely. Admission validates every call against
-    /// it, so a call from either kind of session is checked the same way.
+    /// that may run commands remotely.
     with_runon: Option<CatalogTool>,
     /// The same entry with the `ref` (git revision) argument of read, outline
     /// and zoom, served only to a session whose `revision_reads` is on.
     /// Admission validates those calls against it, and the command refuses
     /// `ref` by name when the setting is off.
     with_ref: Option<CatalogTool>,
+    with_local_secrets: [Option<CatalogTool>; 2],
     /// Local and remote bash catalogs for sessions that cannot escape. The
     /// validator still accepts escape so a stale caller gets the usual refusal.
     without_escape: Option<(CatalogTool, Option<CatalogTool>)>,
+    /// The local-secret bash catalogs (local, remote) for sessions that cannot
+    /// escape the sandbox.
+    without_escape_local_secrets: [Option<CatalogTool>; 2],
     /// Filled by module preparation, not by catalog discovery. Metadata only
     /// needs schemas and digests; compiling call validators can be much slower.
     validator: OnceLock<jsonschema::Validator>,
+}
+
+impl ServedTool {
+    fn maximal(&self) -> &CatalogTool {
+        self.with_local_secrets[1]
+            .as_ref()
+            .unwrap_or_else(|| self.without_local_secrets())
+    }
+
+    fn without_local_secrets(&self) -> &CatalogTool {
+        self.with_runon
+            .as_ref()
+            .or(self.with_ref.as_ref())
+            .unwrap_or(&self.catalog)
+    }
 }
 
 static SERVED_TOOLS: [OnceLock<Vec<ServedTool>>; 3] = [const { OnceLock::new() }; 3];
@@ -387,24 +415,30 @@ static SERVED_TOOLS: [OnceLock<Vec<ServedTool>>; 3] = [const { OnceLock::new() }
 fn build_served_tools(preset: CatalogPreset) -> Vec<ServedTool> {
     build_tools(preset)
         .into_iter()
-        .map(|(catalog, with_runon, with_ref)| {
-            let without_escape = (catalog.name == "bash").then(|| {
-                let hide = |tool: &CatalogTool| {
-                    let mut tool = tool.clone();
-                    tool.input_schema["properties"]
-                        .as_object_mut()
-                        .expect("bash schema has properties")
-                        .remove("escape_sandbox");
-                    tool.schema_digest = schema_digest(&tool.input_schema).expect("bash schema");
-                    tool
-                };
-                (hide(&catalog), with_runon.as_ref().map(hide))
-            });
+        .map(|(catalog, with_runon, with_ref, with_local_secrets)| {
+            let hide = |tool: &CatalogTool| {
+                let mut tool = tool.clone();
+                tool.input_schema["properties"]
+                    .as_object_mut()
+                    .expect("bash schema has properties")
+                    .remove("escape_sandbox");
+                tool.schema_digest = schema_digest(&tool.input_schema).expect("bash schema");
+                tool
+            };
+            let is_bash = catalog.name == "bash";
+            let without_escape = is_bash.then(|| (hide(&catalog), with_runon.as_ref().map(hide)));
+            let without_escape_local_secrets = if is_bash {
+                [&with_local_secrets[0], &with_local_secrets[1]].map(|tool| tool.as_ref().map(hide))
+            } else {
+                [None, None]
+            };
             ServedTool {
                 catalog,
                 with_runon,
                 with_ref,
+                with_local_secrets,
                 without_escape,
+                without_escape_local_secrets,
                 validator: OnceLock::new(),
             }
         })
@@ -441,11 +475,7 @@ static ADMISSION_READY: LazyLock<()> = LazyLock::new(|| {
                 };
                 for served in served_tools(preset).iter().chain(extras.iter().copied()) {
                     served.validator.get_or_init(|| {
-                        let tool = served
-                            .with_runon
-                            .as_ref()
-                            .or(served.with_ref.as_ref())
-                            .unwrap_or(&served.catalog);
+                        let tool = served.maximal();
                         #[cfg(test)]
                         ADMISSION_WORK.with(|count| {
                             let (catalogs, validators) = count.get();
@@ -491,7 +521,12 @@ fn served_tools(preset: CatalogPreset) -> &'static [ServedTool] {
     .get_or_init(|| schema_memory::measured(|| build_served_tools(preset)))
 }
 
-type ServedVariants = (CatalogTool, Option<CatalogTool>, Option<CatalogTool>);
+type ServedVariants = (
+    CatalogTool,
+    Option<CatalogTool>,
+    Option<CatalogTool>,
+    [Option<CatalogTool>; 2],
+);
 
 fn build_tools(preset: CatalogPreset) -> Vec<ServedVariants> {
     #[cfg(test)]
@@ -573,7 +608,16 @@ fn build_tools(preset: CatalogPreset) -> Vec<ServedVariants> {
                 .map(|(schema, description)| entry(schema, description));
             let with_ref = manifest::revision_tool(&name)
                 .map(|(schema, description)| entry(schema, description));
-            (entry(schema, description), with_runon, with_ref)
+            let with_local_secrets = [false, true].map(|remote_runs| {
+                manifest::local_secret_tool(preset_name, &name, remote_runs)
+                    .map(|(schema, description)| entry(schema, description))
+            });
+            (
+                entry(schema, description),
+                with_runon,
+                with_ref,
+                with_local_secrets,
+            )
         })
         .collect()
 }
@@ -641,7 +685,9 @@ static RUNNER_HEAD_TOOLS: LazyLock<RunnerHeadTools> = LazyLock::new(|| {
         catalog,
         with_runon: None,
         with_ref: None,
+        with_local_secrets: [None, None],
         without_escape: None,
+        without_escape_local_secrets: [None, None],
         validator: OnceLock::new(),
     };
     let (schema, description) = manifest::preset_tool(CatalogPreset::Head.name(), "bash_watch")
@@ -736,6 +782,7 @@ impl HeadSettings {
         background_bash: true,
         hashline: false,
         bash_rewrite: true,
+        local_secrets: false,
         escape_sandbox: false,
     };
 }
@@ -1371,13 +1418,14 @@ fn render_catalog_answer(
     CATALOG_RENDERS.set(CATALOG_RENDERS.get() + 1);
     let text_override = selection.map(|selected| selected.text.as_ref());
     let (runon, revision_reads) = offers;
-    let mut answer = CatalogAnswer::new("", "").with_tools(tools_for_session_with_escape(
+    let mut answer = CatalogAnswer::new("", "").with_tools(offered_tools(
         preset,
         disabled,
         powershell_available,
         runon,
         revision_reads,
         options.head.escape_sandbox,
+        options.head.local_secrets,
     ));
     let model = requested_model_id(&request);
     if let Some(model) = model {
@@ -1986,9 +2034,6 @@ pub struct LedgerEdge {
     waiting: std::sync::Mutex<std::collections::HashMap<(super::RouteChannel, u64), LedgerWait>>,
     authorizing: std::sync::Mutex<std::collections::HashSet<super::ReverseCorrKey>>,
     ready: tokio::sync::mpsc::UnboundedSender<super::DecodedFrame>,
-    recent_sweeps: std::sync::Mutex<
-        std::collections::HashMap<crate::path_identity::ProjectRootId, std::time::Instant>,
-    >,
     // How long a yield waits for its call's admission before it is answered.
     yield_admission_wait: Duration,
     attachers: attach::Attachers,
@@ -2525,7 +2570,6 @@ impl LedgerEdge {
                 call_log: Default::default(),
                 received: Default::default(),
                 waiting: Default::default(),
-                recent_sweeps: Default::default(),
                 authorizing: Default::default(),
                 ready,
                 yield_admission_wait,
@@ -2549,21 +2593,6 @@ impl LedgerEdge {
         tokio::sync::mpsc::UnboundedReceiver<super::DecodedFrame>,
     ) {
         Self::with_yield_admission_wait(yield_admission_wait)
-    }
-
-    // Checking a stepped call's key and later admitting it share this per-root 250 ms throttle.
-    fn sweep_due(
-        &self,
-        root: &crate::path_identity::ProjectRootId,
-        now: std::time::Instant,
-    ) -> bool {
-        let mut recent = self.recent_sweeps.lock().unwrap();
-        recent.retain(|_, last| now.saturating_duration_since(*last) < super::DRAIN_TICK_PERIOD);
-        if recent.contains_key(root) {
-            return false;
-        }
-        recent.insert(root.clone(), now);
-        true
     }
 
     pub fn key(identity: &super::RouteIdentity, call_key: &str) -> crate::db::call_ledger::Key {
@@ -2905,7 +2934,6 @@ impl LedgerEdge {
             None
         } else {
             let submitted = Instant::now();
-            let sweep_due = self.sweep_due(&root, submitted);
             // The ledger lane cannot wait behind the tool's dependency wait.
             Some(executor.submit_async(
                 root.clone(),
@@ -2924,7 +2952,6 @@ impl LedgerEdge {
                             candidate,
                             Some(state),
                             include_tool_result_body,
-                            sweep_due,
                         )
                         .map(|result| result.expect("fresh admission permits creating a row"))
                     });
@@ -4591,17 +4618,14 @@ fn admit_arguments_for(
             .find(|tool| tool.catalog.name == call.name)
             .expect("admitted tool has a schema")
     };
-    // A bash call is checked against the schema with `runon`: whether the
-    // session may run remotely is decided when the call runs, by name. A
+    // A bash call is checked against the maximal schema. The process opt-in
+    // gate runs before admission, and the frozen local-secret choice and remote
+    // policy are checked again off-loop before dispatch. A
     // read, outline or zoom call is checked against the schema with `ref` the
     // same way; the command refuses `ref` while `revision_reads` is off.
-    let tool = served
-        .with_runon
-        .as_ref()
-        .or(served.with_ref.as_ref())
-        .unwrap_or(&served.catalog);
+    let tool = served.maximal();
     if let Some(encoded) = call.schema_pin.as_ref().filter(|_| check_pin) {
-        versions::admit_pin(call, encoded, role, served, tool, hashline_edit)?;
+        versions::admit_pin(call, encoded, role, served, hashline_edit)?;
     }
     let arguments = call
         .arguments
@@ -4791,80 +4815,6 @@ pub(super) fn route_head_call_name(
     renamed_pin.and_then(|pin| call.schema_pin.replace(pin))
 }
 
-/// The key a runner head's catalog records its edit mode under: the bind
-/// identity, scope and preset key of the other per-preset catalog params (see
-/// `remote_policy::session_preset_key`), with the `head` preset. A call from a
-/// route with a run owner (a codemode program's call) is made with that
-/// owner's catalog, so it uses the owner route's key. `None` for a route that
-/// can hold no record: one that is not a v1 route, or has no scope or no
-/// authenticated principal.
-pub(super) fn head_catalog_key(
-    identity: &super::RouteIdentity,
-) -> Option<crate::db::rich_ui::PresetKey> {
-    let identity = identity
-        .run_owner
-        .as_ref()
-        .map_or(identity, |owner| &owner.owner_route);
-    if identity.role != RouteRole::ToolProviderV1 {
-        return None;
-    }
-    super::remote_policy::session_preset_key(identity, CatalogPreset::Head.name())
-}
-
-/// Record the edit mode a runner head's catalog was rendered for under the
-/// route's [`head_catalog_key`], and install the session's hashline binding to
-/// match, so its `read` mints the tags its hashline `edit` addresses.
-///
-/// The head keeps this catalog across AFT restarts, route closes and rebinds,
-/// so the record in aft.db, not this process, is what its later calls are
-/// decoded by (see `run_tool_call::resolve_head_edit_mode`). A catalog that is
-/// no longer hashline (a model without `edit`, a disabled `read`, a changed
-/// setting) turns off the binding an earlier hashline catalog installed; a
-/// binding that came from elsewhere is left as it is. An error means the
-/// record could not be written, and the catalog must not be acknowledged.
-pub(super) fn record_runner_head_edit_mode(
-    ctx: &crate::context::AppContext,
-    identity: &super::RouteIdentity,
-    registration: RegistrationRequest,
-) -> Result<(), ErrorBody> {
-    let hashline = registration.effective();
-    // Without a key or a database there is nothing to record, and
-    // `remote_policy::catalog_inner` renders such a catalog without the
-    // hashline arm, so it matches the standard grammar its calls get.
-    let (Some(key), Some(db)) = (head_catalog_key(identity), ctx.db()) else {
-        return Ok(());
-    };
-    let unavailable = || {
-        ErrorBody::new(
-            "database_unavailable",
-            "catalog edit mode persistence unavailable",
-        )
-    };
-    let prior = {
-        let conn = db.lock().map_err(|_| unavailable())?;
-        let prior =
-            crate::db::catalog_edit_modes::lookup(&conn, &key).map_err(|_| unavailable())?;
-        crate::db::catalog_edit_modes::record(
-            &conn,
-            &key,
-            hashline,
-            crate::bash_background::persistence::unix_millis() as i64,
-        )
-        .map_err(|_| unavailable())?;
-        prior
-    };
-    // Registering can wait for the session's in-flight edits to finish, so it
-    // runs after the database lock is released.
-    if hashline || prior == Some(true) {
-        ctx.hashline_bindings().register(
-            crate::run_tool_call::hashline_binding_root(ctx, &identity.project_root),
-            identity.session.clone(),
-            registration,
-        );
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4986,7 +4936,7 @@ mod tests {
     #[test]
     fn tool_views_table_covers_all_current_schema_variants() {
         for preset in [CatalogPreset::Head, CatalogPreset::Worker] {
-            for (base, remote, revision) in build_tools(preset) {
+            for (base, remote, revision, _) in build_tools(preset) {
                 for tool in std::iter::once(base).chain(remote).chain(revision) {
                     if !matches!(tool.name.as_str(), "bash" | "edit" | "write" | "patch") {
                         continue;
@@ -5058,7 +5008,7 @@ mod tests {
             (
                 json!({"compressed":false, "outputOffset":0, "taskId":"bash-dcad1ef2841853fa"}),
                 "compressed",
-                "Argument \"compressed\" is not in the served schema. Served arguments: outputMode, outputOffset, stderrOffset, taskId.",
+                "Argument \"compressed\" is not in the served schema. Served arguments: extend_timeout, outputMode, outputOffset, stderrOffset, taskId.",
             ),
         ] {
             let error =
@@ -5067,6 +5017,64 @@ mod tests {
             assert_eq!(error.code, errors::INVALID_REQUEST);
             assert_eq!(error.message, message);
             assert_eq!(error.detail, Some(json!({"field":field})));
+        }
+    }
+
+    #[test]
+    fn local_secret_catalogs_compose_without_changing_off_bytes() {
+        const APPROVED: &str = "Commands that ask for a password or key (sudo, ssh, git over HTTPS) get it only after the user approves each use on their phone or desktop. The secret never enters the shell or its output. Put sudo as a plain word at the start of the command, with literal arguments; the shell cannot build a sudo command from variables or substitutions.";
+        for preset in [CatalogPreset::Head, CatalogPreset::Worker] {
+            for runon in [false, true] {
+                for revision_reads in [false, true] {
+                    let off = tools_for_session(preset, &[], true, runon, revision_reads);
+                    assert_eq!(
+                        serde_json::to_vec(&off).unwrap(),
+                        serde_json::to_vec(&tools_for_session_with_local_secrets(
+                            preset,
+                            &[],
+                            true,
+                            runon,
+                            revision_reads,
+                            false
+                        ))
+                        .unwrap()
+                    );
+                    let on = tools_for_session_with_local_secrets(
+                        preset,
+                        &[],
+                        true,
+                        runon,
+                        revision_reads,
+                        true,
+                    );
+                    for (off, on) in off.iter().zip(&on) {
+                        if off.name != "bash" {
+                            assert_eq!(
+                                serde_json::to_vec(off).unwrap(),
+                                serde_json::to_vec(on).unwrap()
+                            );
+                            continue;
+                        }
+                        assert!(off.input_schema["properties"].get("sudo").is_none());
+                        assert_eq!(
+                            on.input_schema["properties"]["sudo"]["required"],
+                            json!(["purpose", "expects", "undoable"])
+                        );
+                        assert_eq!(on.input_schema["properties"].get("runon").is_some(), runon);
+                        assert_eq!(
+                            on.description.as_ref().unwrap().matches(APPROVED).count(),
+                            1
+                        );
+                        assert!(!off.description.as_ref().unwrap().contains(APPROVED));
+                        let mut stripped = on.input_schema.clone();
+                        stripped["properties"]
+                            .as_object_mut()
+                            .unwrap()
+                            .remove("sudo");
+                        assert_eq!(stripped, off.input_schema);
+                    }
+                }
+            }
         }
     }
 
@@ -5923,6 +5931,7 @@ mod tests {
             background_bash: flag("background_bash", defaults.background_bash),
             hashline: flag("hashline", defaults.hashline),
             bash_rewrite: flag("bash_rewrite", defaults.bash_rewrite),
+            local_secrets: flag("local_secrets", defaults.local_secrets),
             escape_sandbox: flag("escape_sandbox", defaults.escape_sandbox),
         }
     }
@@ -13170,16 +13179,6 @@ mod ledger_terminal_tests {
         assert!(ready.try_recv().is_err());
         assert!(receiver.try_recv().is_err());
         assert!(edge.calls.lock().unwrap().is_empty());
-    }
-
-    #[test]
-    fn keyed_admission_sweeps_are_coalesced_per_root() {
-        let (_dir, root) = crate::subc::test_support::test_root("sweep-rate");
-        let (edge, _) = LedgerEdge::new();
-        let now = std::time::Instant::now();
-        assert!(edge.sweep_due(&root, now));
-        assert!(!edge.sweep_due(&root, now));
-        assert!(edge.sweep_due(&root, now + crate::subc::DRAIN_TICK_PERIOD));
     }
 
     #[test]

@@ -263,6 +263,41 @@ fn watcher_review_failed_checkout_gap_scan_retries_without_new_events() {
     );
 }
 
+/// The status listener asks for the TODO markers whenever it is told of a
+/// change, and takes the TODO count once they become readable.
+#[test]
+fn todo_markers_become_readable_after_a_bind_during_the_first_build() {
+    let root = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let path = std::fs::canonicalize(root.path()).unwrap();
+    std::fs::write(path.join("lib.rs"), "// TODO: later\npub fn first() {}\n").unwrap();
+    let held = hold_builds_for_test(&path);
+    let checkout = DataCheckout::open_with_periods(
+        &path,
+        storage.path(),
+        None,
+        Planes::ALL,
+        Duration::from_secs(60),
+        Duration::from_secs(60),
+    )
+    .unwrap();
+    let (readable, became_readable) = channel();
+    let asked = Arc::downgrade(&checkout);
+    checkout.on_status_change(Arc::new(move || {
+        if asked.upgrade().is_some_and(|it| it.take_todos_readable()) {
+            let _ = readable.send(());
+        }
+    }));
+    checkout.request_refresh();
+    assert!(checkout.work.checkout.is_building());
+    checkout.work.start_rescan(true);
+    wait_until(|| checkout.work.gap_retry.lock().waiting_for_build.is_some());
+    drop(held);
+    became_readable
+        .recv_timeout(Duration::from_secs(20))
+        .expect("nobody was told that the TODO markers became readable");
+}
+
 #[test]
 fn watcher_gap_scan_runs_promptly_after_build_completes() {
     let fixture = PublicationFixture::new(Duration::from_secs(60), Duration::from_secs(60));

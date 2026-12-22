@@ -337,10 +337,14 @@ fn every_served_legacy_variant_and_permanent_view_is_in_the_history() {
             Some(&tool.catalog),
             tool.with_runon.as_ref(),
             tool.with_ref.as_ref(),
+            tool.with_local_secrets[0].as_ref(),
+            tool.with_local_secrets[1].as_ref(),
             tool.without_escape.as_ref().map(|(local, _)| local),
             tool.without_escape
                 .as_ref()
                 .and_then(|(_, remote)| remote.as_ref()),
+            tool.without_escape_local_secrets[0].as_ref(),
+            tool.without_escape_local_secrets[1].as_ref(),
         ]
         .into_iter()
         .flatten()

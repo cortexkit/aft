@@ -160,6 +160,9 @@ impl BgTask {
         let (output_preview, output_truncated) = self.poll_output_preview(state, preview_bytes);
         let (display_command, description) = self.cached_display_text(state);
         BgTaskSnapshot {
+            execution_mode: metadata.execution_mode.clone(),
+            sudo_refusal: metadata.sudo_refusal.clone(),
+            app_launch_blocked: metadata.app_launch_blocked,
             changed_files: None,
             info: BgTaskInfo {
                 task_id: self.task_id.clone(),
@@ -627,6 +630,11 @@ impl BgTaskRegistry {
         #[cfg(any(test, all(unix, feature = "test-support")))]
         wait_on_rehydrated_registration_gate_for_test(&task_id);
         let mut task = BgTask {
+            #[cfg(windows)]
+            local_secret_job: Mutex::new(None),
+            #[cfg(windows)]
+            local_secret_job_released: std::sync::Condvar::new(),
+            local_secret_listeners: Mutex::new(Some(Vec::new())),
             #[cfg(windows)]
             windows_job: scope_spawn::reopen_windows_job_on_replay(&metadata),
             start_view: Mutex::new(None),

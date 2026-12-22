@@ -261,6 +261,26 @@ pub struct ConsentCall {
     pub timeout: Duration,
 }
 
+impl ConsentCall {
+    pub(crate) fn new(
+        scope: ScopeSelector,
+        project_root: PathBuf,
+        session: String,
+        method: &'static str,
+        params: Value,
+        timeout: Duration,
+    ) -> Self {
+        Self {
+            scope,
+            project_root,
+            session,
+            method,
+            params,
+            timeout,
+        }
+    }
+}
+
 /// The outbound consent channel. Production talks to Cingulate over the
 /// daemon; tests install a fake.
 pub trait ConsentTransport: Send + Sync {

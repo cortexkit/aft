@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 
 use crate::bash_background::registry::remote::{RemotePhase, RemoteProgress};
 use crate::bash_background::registry::{BgTaskSnapshot, HardKillDeadline, HardKillSource};
-use crate::bash_background::BashHintNames;
+use crate::bash_background::{app_launch_block, BashHintNames};
 use crate::bash_rewrite::bash_hints::split_reply_tail;
 use crate::context::AppContext;
 use crate::protocol::BgTaskStatus;
@@ -1307,6 +1307,12 @@ pub fn foreground_result_response(request_id: &str, snapshot: BgTaskSnapshot) ->
             // timeout diagnostics still render before the final canonical trailer.
             foreground_snapshot.output_truncated = false;
             let mut output = format_foreground_result(&foreground_snapshot);
+            if let Some(refusal) = &snapshot.sudo_refusal {
+                refusal.append_notice(&mut output, None);
+            }
+            if snapshot.app_launch_blocked {
+                app_launch_block::append_notice(&mut output, None);
+            }
             push_line(&mut output, &task_line);
             // Formatting may add exit diagnostics, which are not command output lines.
             if !output.is_empty() && !output.ends_with('\n') {
@@ -1316,6 +1322,12 @@ pub fn foreground_result_response(request_id: &str, snapshot: BgTaskSnapshot) ->
             (output, Some(envelope.clone()))
         } else {
             let mut output = format_foreground_result(&snapshot);
+            if let Some(refusal) = &snapshot.sudo_refusal {
+                refusal.append_notice(&mut output, None);
+            }
+            if snapshot.app_launch_blocked {
+                app_launch_block::append_notice(&mut output, None);
+            }
             push_line(&mut output, &task_line);
             (output, None)
         };
@@ -1384,6 +1396,12 @@ pub fn foreground_result_response(request_id: &str, snapshot: BgTaskSnapshot) ->
     }
     if let Some(oom) = &snapshot.remote_oom_kill {
         data["remote_oom_kill"] = json!(oom);
+    }
+    if let Some(refusal) = &snapshot.sudo_refusal {
+        data["sudo_refusal"] = json!(refusal);
+    }
+    if let Some(mode) = &snapshot.execution_mode {
+        data["execution_mode"] = json!(mode);
     }
     Response::success(request_id, data)
 }
@@ -1810,6 +1828,9 @@ mod tests {
         exit_code: Option<i64>,
     ) -> BgTaskSnapshot {
         BgTaskSnapshot {
+            execution_mode: None,
+            sudo_refusal: None,
+            app_launch_blocked: false,
             changed_files: None,
             exit_marker_unavailable: None,
             info: BgTaskInfo {
@@ -1859,6 +1880,38 @@ mod tests {
             remote_job_id: None,
             remote_phase_note: None,
         }
+    }
+
+    #[test]
+    fn sudo_refusal_renders_once_in_foreground_and_status_outside_command_output() {
+        use crate::local_secret::refusal::SudoRefusal;
+        let mut snapshot = snapshot("command output", false, None, BgTaskStatus::Failed, Some(1));
+        snapshot.sudo_refusal = Some(SudoRefusal::PasswordRejected);
+        snapshot.execution_mode = Some("host_sudo".into());
+        let line = SudoRefusal::PasswordRejected.refusal().render();
+        assert!(!snapshot.output_preview.contains(&line));
+        let foreground = foreground_result_response("sudo", snapshot.clone());
+        let output = foreground.data["output"].as_str().unwrap();
+        assert_eq!(output.matches(&line).count(), 1);
+        assert!(output.contains(&format!("{line}\n[task bash-test]")));
+        crate::commands::bash_status::append_ending_notices(&mut snapshot);
+        assert_eq!(snapshot.output_preview.matches(&line).count(), 1);
+    }
+
+    #[test]
+    fn app_launch_notice_renders_once_in_foreground_and_status_below_the_output() {
+        use crate::bash_background::app_launch_block::NOTICE;
+        assert_eq!(NOTICE, "AFT's sandbox blocks opening apps, files and links from this shell. If you need it, run the command again with escape_sandbox.");
+        let mut snapshot = snapshot("command output", false, None, BgTaskStatus::Failed, Some(1));
+        let plain = foreground_result_response("plain", snapshot.clone());
+        assert!(!plain.data["output"].as_str().unwrap().contains(NOTICE));
+        snapshot.app_launch_blocked = true;
+        let foreground = foreground_result_response("blocked", snapshot.clone());
+        let output = foreground.data["output"].as_str().unwrap();
+        assert_eq!(output.matches(NOTICE).count(), 1);
+        assert!(output.contains(&format!("{NOTICE}\n[task bash-test]")));
+        crate::commands::bash_status::append_ending_notices(&mut snapshot);
+        assert_eq!(snapshot.output_preview, format!("command output\n{NOTICE}"));
     }
 
     #[test]

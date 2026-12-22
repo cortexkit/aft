@@ -344,6 +344,16 @@ pub(super) fn admit_frame(
                     .with_detail(json!({"reason":"cancelled", "call_key":call_key}));
                 FrameAdmission::Refused(decoded, error)
             } else {
+                // Reading the owner's saved policy to choose this route is not
+                // a use; running the call is, once the ledger admitted it.
+                if recorded {
+                    if let Some(ctx) = executor.actor_context(&effective.root) {
+                        remote_policy::note_use(
+                            &ctx,
+                            remote_policy::source(&effective, Some("worker")),
+                        );
+                    }
+                }
                 FrameAdmission::Ready(decoded, Some(effective))
             }
         }

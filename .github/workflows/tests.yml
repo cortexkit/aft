@@ -139,6 +139,27 @@ jobs:
           done
           node scripts/release-gate-v049.mjs --check-inputs
 
+  # A new dependency can carry a license that the release refuses. Find that in
+  # the pull request, not while packaging. It has its own job because the action
+  # switches the job's Python version.
+  release-notices:
+    name: Release license notices
+    if: ${{ github.event_name == 'pull_request' }}
+    runs-on: ubuntu-latest
+    # The first run took 1 min 40 s.
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Resolve Linux x64 release notices
+        uses: cortexkit/commons/.github/actions/third-party-notices@b8c9cef42b81dba891102af55617177ae4618d07
+        with:
+          manifest-paths: crates/aft/Cargo.toml
+          target: x86_64-unknown-linux-gnu
+          features: wasm-grammars
+          program-name: ck-aft
+          output: ${{ runner.temp }}/THIRD-PARTY-NOTICES.md
+
   pr-checks:
     name: PR checks
     if: ${{ github.event_name == 'pull_request' }}

@@ -1,6 +1,8 @@
 //! Task termination, hard-kill deadlines, and root reclaim.
 
 use super::*;
+use crate::bash_background::app_launch_block;
+use crate::local_secret::scrub::PipeDrain;
 
 /// How long a reader that must answer with a settled status (`bash_status`,
 /// a second kill) waits for a kill already in flight on the same task: the
@@ -359,6 +361,8 @@ impl BgTaskRegistry {
             .checked_add(extra.get())
             .filter(|&value| i64::try_from(value).is_ok())
             .ok_or(ExtendHardKillError::TooLarge)?;
+        #[cfg(target_os = "linux")]
+        self.check_timeout_extension_backstop(&state.metadata, current, wanted)?;
         let mut metadata = state.metadata.clone();
         metadata.timeout_ms = Some(wanted);
         metadata.timeout_explicitly_extended = true;
@@ -373,6 +377,42 @@ impl BgTaskRegistry {
         state.metadata = metadata;
         task.persisted_hard_kill_ms.store(wanted, Ordering::Relaxed);
         Ok(wanted)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn check_timeout_extension_backstop(
+        &self,
+        metadata: &PersistedTask,
+        current: u64,
+        wanted: u64,
+    ) -> Result<(), ExtendHardKillError> {
+        use super::super::{memory_limit::MemoryPolicy, task_scope};
+
+        let backstop = if let Some(recorded) = metadata.task_scope_runtime_ms {
+            Duration::from_millis(recorded)
+        } else if self.inner.task_scopes.get(&metadata.task_id).is_some()
+            || metadata
+                .memory_policy
+                .as_ref()
+                .is_some_and(|policy| policy.kind == MemoryPolicy::TASK_SCOPE_MEMORY_KIND)
+            || metadata
+                .child_pid
+                .is_some_and(|pid| task_scope::process_in_task_scope(&metadata.task_id, pid))
+        {
+            // Old scoped records did not save the backstop. Explicit timeouts
+            // had a fixed margin, but today's config may not match the
+            // default ceiling that was in force when the scope was launched.
+            if metadata.default_hard_kill {
+                return Err(ExtendHardKillError::TooLarge);
+            }
+            task_scope::timeout_with_margin(Duration::from_millis(current))
+        } else {
+            return Ok(());
+        };
+        if task_scope::timeout_with_margin(Duration::from_millis(wanted)) > backstop {
+            return Err(ExtendHardKillError::TooLarge);
+        }
+        Ok(())
     }
 
     /// Kills a task whose hard kill has come due, recording which limit
@@ -524,7 +564,7 @@ impl BgTaskRegistry {
         let task = self
             .task_for_session(task_id, session_id)
             .ok_or_else(|| RegistryError::TaskNotFound(task_id.into()))?;
-        #[cfg(unix)]
+        task.revoke_local_secret_listeners();
         self.stop_secret_proxy(task_id);
         let pending_resource_reason = task
             .lock_state()
@@ -667,7 +707,15 @@ impl BgTaskRegistry {
                     if pty.output_drain.is_some() && !pty.was_killed.load(Ordering::SeqCst) && !resource_kill);
                 #[cfg(not(any(windows, test, feature = "test-support")))]
                 let needs_pty_drain = false;
-                if needs_pty_drain {
+                let needs_pipe_drain = !resource_kill
+                    && self
+                        .inner
+                        .local_secret_masks
+                        .poll_pipe_drain(&task.task_id, super::super::process::TERMINATE_GRACE)
+                        != PipeDrain::Complete;
+                if needs_pipe_drain {
+                    KillSignalPlan::DrainPipes(marker)
+                } else if needs_pty_drain {
                     #[cfg(any(windows, test, feature = "test-support"))]
                     {
                         KillSignalPlan::DrainPty
@@ -703,11 +751,13 @@ impl BgTaskRegistry {
                         metadata.mark_terminal(target_status, exit_code, terminal_reason);
                         metadata
                     } else {
-                        terminal_metadata_from_marker(
+                        let mut metadata = terminal_metadata_from_marker(
                             state.metadata.clone(),
                             marker,
                             terminal_reason,
-                        )
+                        );
+                        app_launch_block::record(&mut metadata, &state.buffer);
+                        metadata
                     };
                     if resource_kill {
                         state.metadata.mark_terminal(
@@ -722,10 +772,9 @@ impl BgTaskRegistry {
                     match &mut state.runtime {
                         // Exit marker already present: the child finished on its
                         // own before this kill observed it. Reap it rather than
-                        // dropping the handle so it doesn't become a zombie
-                        // (issue #91). The active-kill branch below already
-                        // `wait()`s after signaling, so this is the only kill
-                        // path that needed the explicit reap.
+                        // dropping the handle so it doesn't become a zombie.
+                        // The active-kill branch reaps separately
+                        // after signaling.
                         TaskRuntime::Piped(child_slot) => {
                             if reap_piped_child(child_slot) {
                                 state.child_exit_observed = true;
@@ -843,6 +892,12 @@ impl BgTaskRegistry {
         );
         match plan {
             KillSignalPlan::Nothing => {}
+            KillSignalPlan::DrainPipes(marker) => {
+                self.inner
+                    .local_secret_masks
+                    .finish_pipe_drain(&task.task_id, super::super::process::TERMINATE_GRACE);
+                self.finalize_from_marker(&task, marker, None)?;
+            }
             #[cfg(any(windows, test, feature = "test-support"))]
             KillSignalPlan::DrainPty => {
                 #[cfg(windows)]
@@ -963,6 +1018,12 @@ impl BgTaskRegistry {
                     );
                 }
                 let child_exit_observed = verified_kill::reap_within(&mut child);
+                #[cfg(unix)]
+                let sudo_refusal = child_pid.and_then(crate::local_secret::sudo::finish_capture);
+                let pipe_drain = self
+                    .inner
+                    .local_secret_masks
+                    .finish_pipe_drain(&task.task_id, super::super::process::TERMINATE_GRACE);
                 #[cfg(feature = "test-timing-hooks")]
                 if scope_diagnostic {
                     crate::slog_info!("scope diagnostic phase=child_reaped task={task_id} observed={child_exit_observed} natural_marker={natural_exit_before_signal:?} elapsed_ms={}", diagnostic_start.elapsed().as_millis());
@@ -982,6 +1043,17 @@ impl BgTaskRegistry {
                 }
                 state.kill_in_flight = false;
                 state.child_exit_observed |= child_exit_observed;
+                #[cfg(unix)]
+                if let Some(refusal) = sudo_refusal {
+                    state.metadata.sudo_refusal = Some(refusal);
+                }
+                if state.metadata.execution_mode.as_deref() == Some("host_sudo") {
+                    if let Some(note) =
+                        child_pid.and_then(crate::local_secret::sudo::root_left_running)
+                    {
+                        state.metadata.sudo_refusal = Some(note);
+                    }
+                }
                 task.kill_settled.notify_all();
                 // A terminal state published while the signal was in flight
                 // (the task's own exit marker, read by the watchdog) stands.
@@ -1000,6 +1072,12 @@ impl BgTaskRegistry {
                         &scope_result,
                         coverage_note.as_deref(),
                     )
+                    .or_else(|| {
+                        (state.metadata.execution_mode.as_deref() == Some("host_sudo")
+                            && !child_exit_observed
+                            && matches!(state.runtime, TaskRuntime::Piped(Some(_))))
+                        .then(|| "Task outcome is unknown: sudo did not confirm exit.".to_owned())
+                    })
                     .filter(|_| scope_result.is_err() || natural_exit_before_signal.is_none());
                     if let Some(unconfirmed) = unconfirmed {
                         kill_state::mark_piped_kill_unconfirmed(
@@ -1010,8 +1088,15 @@ impl BgTaskRegistry {
                     } else if let Some(marker) =
                         natural_exit_before_signal.filter(|_| !resource_kill)
                     {
-                        state.metadata =
-                            terminal_metadata_from_marker(state.metadata.clone(), marker, None);
+                        let gap = pipe_drain.gap();
+                        let mut metadata = terminal_metadata_from_marker(
+                            state.metadata.clone(),
+                            marker,
+                            gap.map(str::to_owned),
+                        );
+                        app_launch_block::record(&mut metadata, &state.buffer);
+                        state.metadata = metadata;
+                        state.metadata.output_incomplete |= gap.is_some();
                     } else {
                         let marker_written = if let Some(handles) = state.io_handles.as_mut() {
                             match handles.write(TaskArtifact::Exit, b"killed") {

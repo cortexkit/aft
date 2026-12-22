@@ -247,7 +247,7 @@ mod tests {
 
     #[test]
     fn owner_move_does_not_restore_pruned_scope_epochs() {
-        use crate::db::access_scope_ends::{sweep, RETENTION_MS};
+        use crate::db::access_scope_ends::{sweep_on, RETENTION_MS};
 
         let new = new_owner();
         let dir = tempfile::tempdir().unwrap();
@@ -272,7 +272,7 @@ mod tests {
             [&new],
         )
         .unwrap();
-        sweep(&conn, RETENTION_MS + 1).unwrap();
+        sweep_on(&conn, RETENTION_MS + 1).unwrap();
         assert!(
             !has_scope(&conn, &new, "10"),
             "the current tombstone was pruned"

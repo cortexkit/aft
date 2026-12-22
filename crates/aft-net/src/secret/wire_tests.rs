@@ -422,6 +422,16 @@ fn a_result_error_and_a_transport_error_read_as_the_contract_spells_them() {
 fn the_secret_use_client_sends_the_pinned_params_and_reads_a_release() {
     struct Recording(std::sync::Mutex<Vec<Value>>);
     impl SecretUseTransport for Recording {
+        fn secret_local_use(
+            &self,
+            request: &crate::local_secret::statement::Request,
+        ) -> Result<zeroize::Zeroizing<Vec<u8>>, String> {
+            if request.is_ssh_sign() {
+                self.secret_ssh_sign(request.to_params())
+            } else {
+                self.secret_use(request.to_params())
+            }
+        }
         fn secret_use(&self, params: Value) -> Result<zeroize::Zeroizing<Vec<u8>>, String> {
             self.0.lock().unwrap().push(params);
             Ok(zeroize::Zeroizing::new(
@@ -464,6 +474,16 @@ fn the_secret_use_client_sends_the_pinned_params_and_reads_a_release() {
 fn the_secret_use_client_reports_an_approval_as_pending() {
     struct Pending;
     impl SecretUseTransport for Pending {
+        fn secret_local_use(
+            &self,
+            request: &crate::local_secret::statement::Request,
+        ) -> Result<zeroize::Zeroizing<Vec<u8>>, String> {
+            if request.is_ssh_sign() {
+                self.secret_ssh_sign(request.to_params())
+            } else {
+                self.secret_use(request.to_params())
+            }
+        }
         fn secret_use(&self, _params: Value) -> Result<zeroize::Zeroizing<Vec<u8>>, String> {
             let file = vectors();
             Ok(zeroize::Zeroizing::new(
@@ -499,6 +519,16 @@ fn the_secret_use_client_reports_an_approval_as_pending() {
 fn the_secret_use_client_preserves_uniform_not_found_for_literal_forwarding() {
     struct NotFound;
     impl SecretUseTransport for NotFound {
+        fn secret_local_use(
+            &self,
+            request: &crate::local_secret::statement::Request,
+        ) -> Result<zeroize::Zeroizing<Vec<u8>>, String> {
+            if request.is_ssh_sign() {
+                self.secret_ssh_sign(request.to_params())
+            } else {
+                self.secret_use(request.to_params())
+            }
+        }
         fn secret_use(&self, _params: Value) -> Result<zeroize::Zeroizing<Vec<u8>>, String> {
             Ok(zeroize::Zeroizing::new(
                 serde_json::to_vec(

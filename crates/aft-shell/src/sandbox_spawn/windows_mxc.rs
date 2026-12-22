@@ -1,3 +1,4 @@
+use crate::process_spawn::CommandExt as _;
 use std::io::{self, Read};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -159,7 +160,7 @@ fn probe() -> Support {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .spawn()
+        .spawn_locked()
     {
         Ok(child) => child,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Support::LauncherMissing,

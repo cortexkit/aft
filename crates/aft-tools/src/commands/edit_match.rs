@@ -1256,20 +1256,20 @@ fn handle_glob_edit_match_inner(
     let mut syntax_failures: Vec<String> = Vec::new();
     let mut format_skipped_count: usize = 0;
     let mut format_skip_reasons = std::collections::BTreeSet::new();
-    // The text this edit left in each file formatted so far; `None` when
-    // someone else changed the file before it could be read.
-    let mut left: Vec<Option<Cow<'_, str>>> = Vec::with_capacity(pending.len());
-    let roll_back = |left: &[Option<Cow<'_, str>>]| {
+    // The text this edit left in each file formatted so far. It comes from the
+    // formatter's own result, not from reading the file again: an editor may
+    // have saved newer text by then, which a rollback must keep.
+    let mut left: Vec<Cow<'_, str>> = Vec::with_capacity(pending.len());
+    let roll_back = |left: &[Cow<'_, str>]| {
         let _locks = edit::mutation::lock_files(&lock_paths);
         let written: Vec<_> = pending
             .iter()
             .enumerate()
             .map(|(index, edit)| {
-                let text = match left.get(index) {
-                    Some(text) => text.as_deref(),
-                    None => Some(edit.new_source.as_str()),
-                };
-                (edit.path.as_path(), text)
+                let text = left
+                    .get(index)
+                    .map_or(edit.new_source.as_str(), AsRef::as_ref);
+                (edit.path.as_path(), Some(text))
             })
             .collect();
         roll_back_glob_edit(ctx, req.session(), op_id, &checkpoint_name, &written)
@@ -1283,17 +1283,14 @@ fn handle_glob_edit_match_inner(
         let format::FormatOutcome {
             formatted,
             skipped_reason: format_skipped_reason,
+            text: formatted_text,
             ..
         } = format::auto_format_write_target(tool_policy, &edit.path, &config, written);
         if let Some(reason) = &format_skipped_reason {
             format_skipped_count += 1;
             format_skip_reasons.insert(reason.clone());
         }
-        left.push(match edit::mutation::read_regular_text(&edit.path) {
-            Ok(text) if text == edit.new_source => Some(Cow::Borrowed(edit.new_source.as_str())),
-            Ok(text) if formatted => Some(Cow::Owned(text)),
-            _ => None,
-        });
+        left.push(formatted_text.map_or(Cow::Borrowed(edit.new_source.as_str()), Cow::Owned));
         let syntax = match check_edited_file_syntax(&edit.path) {
             Ok(valid) => valid,
             Err(e) => {

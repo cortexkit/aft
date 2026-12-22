@@ -1,0 +1,27 @@
+{
+  "kind": "consent",
+  "title": "Type the passphrase for /home/alice/.ssh/fake_ed25519 to log in to alice@example.test?",
+  "body": "Command: ssh alice@example.test\nFolder: /work/project\nThe agent says: Inspect the fake deployment\nAFT unlocks the key itself; ssh never sees the passphrase.\nA login gives the agent a shell on example.test as alice.",
+  "choices": [
+    {
+      "id": "send",
+      "label": "Send"
+    },
+    {
+      "id": "decline",
+      "label": "Decline"
+    }
+  ],
+  "inputs": [
+    {
+      "kind": "sealed_text",
+      "id": "passphrase",
+      "label": "Passphrase for key /home/alice/.ssh/fake_ed25519",
+      "max_bytes": 4096,
+      "hpke": {
+        "suite": "X25519-HKDF-SHA256/HKDF-SHA256/ChaCha20-Poly1305",
+        "public_key": "0_vt24sUrJtHzJMRhKkuA7CAd628uXGRAeAQWvTGSlw"
+      }
+    }
+  ]
+}

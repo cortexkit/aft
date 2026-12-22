@@ -1,0 +1,23 @@
+{
+  "secrets": {
+    "local": {
+      "enabled": false
+    }
+  },
+  "harnesses": {
+    "opencode": {
+      "secrets": {
+        "local": {
+          "enabled": true
+        }
+      }
+    },
+    "pi": {
+      "secrets": {
+        "local": {
+          "enabled": true
+        }
+      }
+    }
+  }
+}

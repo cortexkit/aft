@@ -334,6 +334,7 @@ fn catalog_inner(
     let is_head_preview = head_scope(identity) && policy_key(identity, Some(&preset)).is_ok();
     let render = |request, runon, confined| {
         let mut head = tool_provider::HeadSettings::from_config(&ctx.config());
+        head.local_secrets = local_secrets_for_catalog(ctx, identity, &preset)?;
         head.escape_sandbox = catalog_preset == default_catalog_preset(identity)
             && super::consent::sandbox_escape::offered(ctx, identity);
         // A runner head's hashline catalog needs a record to decode later edits.
@@ -460,6 +461,12 @@ fn catalog_inner(
     }
     // Head routes may preview a worker plan, but only the worker's own scope
     // can save its routing and confinement policy.
+    // Record the local-secret choice only when a plan already freezes a row.
+    // A paramless fetch must leave room for a later plan; it follows the process
+    // config, whose local-secret opt-in changes only at restart.
+    if let Some(policy) = routing_policy.as_mut() {
+        policy.local_secrets = crate::local_secret::setting::enabled(&ctx.config()).then_some(true);
+    }
     if let Some(key) = freeze_key {
         if let Some(policy) = routing_policy.as_ref() {
             let Some(db) = ctx.db() else {
@@ -550,7 +557,27 @@ fn catalog_inner(
             served_runon.err().unwrap_or("none"),
         );
     });
+    note_use(ctx, source(identity, Some(catalog_preset.name())));
     Ok(answer)
+}
+
+/// The process opt-in is always a ceiling, including for old frozen catalogs.
+pub(super) fn local_secrets_for_catalog(
+    ctx: &AppContext,
+    identity: &RouteIdentity,
+    preset: &str,
+) -> Result<bool, subc_protocol::ErrorBody> {
+    if !crate::local_secret::setting::enabled(&ctx.config()) {
+        return Ok(false);
+    }
+    if !head_scope(identity) {
+        if let Ok(key) = policy_key(identity, Some(preset)) {
+            if let Some(policy) = saved_policy(ctx, &key)? {
+                return Ok(policy.local_secrets.unwrap_or(false));
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// Preserve the bind's harness label to identify the route that fetched the
@@ -885,6 +912,15 @@ pub(super) fn with_call_policy<R>(
     args: Value,
     run: impl FnOnce(Value) -> R,
 ) -> Result<R, Response> {
+    if name == "bash" && args.get("sudo").is_some() {
+        let enabled = local_secrets_for_catalog(ctx, identity, "worker")
+            .map_err(|error| Response::error(id, &error.code, error.message))?;
+        if let Some(error) = tool_provider::local_secret_argument_refusal(name, &args, enabled) {
+            let mut response = Response::error(id, &error.code, error.message);
+            response.data["detail"] = error.detail.unwrap_or(Value::Null);
+            return Err(response);
+        }
+    }
     let confined = admit_confined(ctx, identity, name)
         .map_err(|error| Response::error(id, &error.code, error.message))?;
     if confined {
@@ -1015,6 +1051,15 @@ pub(super) fn lookup(
                 refresh_workdir_folders: None,
             })
         }
+    }
+}
+
+/// Note that an admitted call or catalog fetch used the worker policy `source`
+/// names. This only touches memory, so the frame loop may call it: a database
+/// that is opening right now misses one note, and the next use brings another.
+pub(super) fn note_use(ctx: &AppContext, source: RemoteSource) {
+    if let (RemoteSource::Worker(Some(key)), Some(Some(db))) = (source, ctx.app().try_db()) {
+        store::note_use(&db, key);
     }
 }
 

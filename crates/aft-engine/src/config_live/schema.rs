@@ -40,10 +40,17 @@ const PLUGIN_ONLY_KEYS: &[&str] = &[
 // apply there, and the persona alone picks a stack session's tools.
 const STACK_HIDDEN_SETTINGS: &[&str] = &["subc", "harnesses", "disabled_tools"];
 
-/// Hide settings the stack never reads. The daemon still validates their values,
-/// so a settings file shared with the plugins keeps loading.
-fn hide_plugin_settings(fields: &mut Value) {
-    for path in PLUGIN_ONLY_KEYS.iter().chain(STACK_HIDDEN_SETTINGS) {
+// Keep local secret delivery configurable in files but off the Settings page
+// until its platform and card flows are verified.
+const UNRELEASED_SETTINGS: &[&str] = &["secrets", "secrets.local", "secrets.local.enabled"];
+
+/// Hide settings from the page without removing daemon validation.
+fn hide_page_settings(fields: &mut Value) {
+    for path in PLUGIN_ONLY_KEYS
+        .iter()
+        .chain(STACK_HIDDEN_SETTINGS)
+        .chain(UNRELEASED_SETTINGS)
+    {
         let pointer = format!("/{}", path.replace('.', "/properties/"));
         if let Some(node) = fields.pointer_mut(&pointer) {
             node["x-ck-hidden"] = json!(true);
@@ -93,7 +100,7 @@ pub fn settings_declaration() -> Value {
     annotate_string_choices(&mut schema);
     annotate_nested_choices(&mut schema["properties"]);
     // Levels skip hidden settings, so hide them first.
-    hide_plugin_settings(&mut schema["properties"]);
+    hide_page_settings(&mut schema["properties"]);
     levels::annotate(&mut schema);
     // The editor schema's public URL means nothing to Subconscious, which
     // refuses `$id` in a declaration.

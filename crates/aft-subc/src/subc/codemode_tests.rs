@@ -456,19 +456,45 @@ fn audited_read(
     file: &Path,
 ) -> (String, Vec<String>) {
     std::fs::write(file, "audited contents\n").unwrap();
+    routed_call(
+        routes,
+        root,
+        call("read", json!({"path": file})),
+        9,
+        audit_read,
+    )
+}
+
+fn routed_call(
+    routes: &HashMap<RouteChannel, RouteIdentity>,
+    root: &ProjectRootId,
+    body: Value,
+    route_channel: u16,
+    dispatch: DispatchFn,
+) -> (String, Vec<String>) {
     let ctx = crate::subc::test_support::test_ctx();
     ctx.update_config(|config| config.project_root = Some(root.as_path().to_path_buf()));
     let executor = Arc::new(Executor::new());
     assert!(executor.register_actor(root.clone(), ctx));
-    let body = call("read", json!({"path": file}));
-    let effective = owner(admit(routes, channel(9), Some(&body)));
-    let routes = overlay(routes, channel(9), effective);
+    let routes = if route_channel == 9 {
+        let effective = owner(admit(routes, channel(9), Some(&body)));
+        overlay(routes, channel(9), effective)
+    } else {
+        routes.clone()
+    };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
     crate::logging::capture_log_lines(|| {
-        runtime.block_on(dispatch_read(&routes, channel(9), 77, &executor, &body))
+        runtime.block_on(dispatch_read(
+            &routes,
+            channel(route_channel),
+            77,
+            &executor,
+            &body,
+            dispatch,
+        ))
     })
 }
 
@@ -478,8 +504,9 @@ async fn dispatch_read(
     corr: u64,
     executor: &Arc<Executor>,
     body: &Value,
+    dispatch: DispatchFn,
 ) -> String {
-    let mut replies = dispatch_call(routes, route, corr, executor, body, audit_read)
+    let mut replies = dispatch_call(routes, route, corr, executor, body, dispatch)
         .await
         .plain;
     let mut reply = tokio::time::timeout(Duration::from_secs(30), replies.recv())
@@ -610,7 +637,7 @@ async fn codemode_reads_leave_background_completion_for_top_level_delivery() {
     let effective = owner(admit(&f.routes, run, Some(&body)));
     let routes = overlay(&f.routes, run, effective);
     for corr in 1..=3 {
-        let reply = dispatch_read(&routes, run, corr, &executor, &body).await;
+        let reply = dispatch_read(&routes, run, corr, &executor, &body, audit_read).await;
         assert!(
             reply.contains("read contents"),
             "read must succeed: {reply}"
@@ -626,7 +653,7 @@ async fn codemode_reads_leave_background_completion_for_top_level_delivery() {
         );
     }
 
-    let reply = dispatch_read(&f.routes, head, 4, &executor, &body).await;
+    let reply = dispatch_read(&f.routes, head, 4, &executor, &body, audit_read).await;
     let reply: Value = serde_json::from_str(&reply).unwrap();
     let completions = reply["structuredContent"]["bg_completions"]
         .as_array()
@@ -640,7 +667,7 @@ async fn codemode_reads_leave_background_completion_for_top_level_delivery() {
             [task_id]
         );
     }
-    let reply = dispatch_read(&f.routes, head, 5, &executor, &body).await;
+    let reply = dispatch_read(&f.routes, head, 5, &executor, &body, audit_read).await;
     assert!(
         reply.contains("read contents"),
         "read must succeed: {reply}"
@@ -684,8 +711,15 @@ fn codemode_program_reads_do_not_count_toward_repeat_breaker() {
         runtime.block_on(async {
             let mut nudges = Vec::new();
             for (index, (body, contents)) in reads.iter().enumerate() {
-                let reply =
-                    dispatch_read(routes, route, first_corr + index as u64, &executor, body).await;
+                let reply = dispatch_read(
+                    routes,
+                    route,
+                    first_corr + index as u64,
+                    &executor,
+                    body,
+                    audit_read,
+                )
+                .await;
                 assert!(reply.contains(contents), "read must succeed: {reply}");
                 if reply.contains(crate::response_finalize::IDENTICAL_OBSERVATION)
                     || reply.contains("The call is being repeated with the same arguments")
@@ -715,6 +749,52 @@ fn codemode_program_reads_do_not_count_toward_repeat_breaker() {
 
     assert!(run_reads(&f.routes, head, 30).is_empty());
     assert_eq!(run_reads(&f.routes, head, 34).len(), reads.len());
+}
+
+#[test]
+fn local_secret_classic_and_codemode_off_unknown_field_bytes() {
+    let mut f = fixture(run_stamp("agent-a", "head-a", Some("linked")));
+    for route in f.routes.values_mut() {
+        Arc::get_mut(&mut route.0).unwrap().role = tool_provider::RouteRole::ToolProviderV1;
+    }
+    let args = json!({"command":"sudo id", "sudo":{"purpose":"Check", "expects":"Identity", "undoable":"yes"}});
+    fn never_dispatch(_: crate::protocol::RawRequest, _: &AppContext) -> Response {
+        panic!("an unknown sudo argument must not spawn or dispatch")
+    }
+    let expected = serde_json::to_value(cortexkit_role_tool_provider::errors::invalid_request(
+        "sudo",
+        "argument is absent from the served schema",
+    ))
+    .unwrap();
+    fn find_error(value: &Value) -> Option<&Value> {
+        if value.get("code").is_some() && value.get("message").is_some() {
+            return Some(value);
+        }
+        match value {
+            Value::Object(object) => object.values().find_map(find_error),
+            Value::Array(array) => array.iter().find_map(find_error),
+            _ => None,
+        }
+    }
+    let mut replies = Vec::new();
+    for route_channel in [1, 9] {
+        let (reply, _) = routed_call(
+            &f.routes,
+            &f.head_root,
+            call("bash", args.clone()),
+            route_channel,
+            never_dispatch,
+        );
+        let value: Value = serde_json::from_str(&reply).unwrap();
+        let error =
+            find_error(&value).unwrap_or_else(|| panic!("unknown-field error missing: {reply}"));
+        assert_eq!(
+            serde_json::to_vec(error).unwrap(),
+            serde_json::to_vec(&expected).unwrap()
+        );
+        replies.push(error.clone());
+    }
+    assert_eq!(replies[0], replies[1]);
 }
 
 /// Change the agent-a head route (channel 1) in place.

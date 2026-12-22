@@ -47,13 +47,14 @@ pub fn kill_process_tree(child: &mut Child) {
 
 #[cfg(windows)]
 pub fn kill_process_tree(child: &mut Child) {
+    use crate::process_spawn::CommandExt as _;
     let pid = child.id().to_string();
     let _ = Command::new("taskkill")
         .args(["/PID", pid.as_str(), "/T", "/F"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status();
+        .status_locked();
     let _ = child.kill();
 }
 

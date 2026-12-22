@@ -34,6 +34,20 @@ pub(super) fn configure_background_scope(registry: &BgTaskRegistry, app: &App, c
     );
 }
 
+pub(super) fn new_background_registry(
+    progress_sender: SharedProgressSender,
+    app: &App,
+    config: &Config,
+) -> BgTaskRegistry {
+    let registry = BgTaskRegistry::with_local_secret_masks(
+        progress_sender,
+        Arc::clone(&app.local_secret_masks),
+    );
+    registry.set_local_secret_scrubbing(aft_net::local_secret::setting::enabled(config));
+    configure_background_scope(&registry, app, config);
+    registry
+}
+
 /// Background jobs save files they are about to replace in the same undo
 /// history as the project's own edits.
 pub(super) fn shared_backups(
@@ -69,6 +83,10 @@ pub(super) fn history_stores(app: &App, config: &Config) -> (BackupStore, Checkp
 }
 
 impl AppContext {
+    pub fn bash_background(&self) -> &BgTaskRegistry {
+        &self.bash_background
+    }
+
     pub fn watcher_runtime_matches(&self, root: &Path, gitignore_generation: u64) -> bool {
         let _runtime_guard = self.watcher_runtime_lock.lock();
         let thread_live = self

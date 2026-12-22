@@ -208,7 +208,7 @@ impl BgTaskRegistry {
     #[allow(clippy::too_many_arguments)]
     pub(in crate::bash_background) fn spawn_with_shell_and_layout(
         &self,
-        spawn_plan: SpawnPlan,
+        mut spawn_plan: SpawnPlan,
         command: &str,
         shell: BashShell,
         shell_path: PathBuf,
@@ -241,6 +241,10 @@ impl BgTaskRegistry {
                 .map_err(|error| format!("failed to create background task layout: {error}"))?,
         };
         let layout_cleanup = UncommittedLayout::new(&task_layout);
+        let local_proxy =
+            super::super::secrets::prepare_local(&mut spawn_plan, &task_layout, &env, &workdir)?;
+        let mut secret_launch =
+            SecretLaunchGuard::new(self, &task_layout.paths.task_id, local_proxy.clone());
         crate::pinned_executable::retain_task_environment(&task_layout.paths.io_dir, &mut env)
             .map_err(|error| format!("failed to retain task startup image: {error}"))?;
         let task_id = task_layout.paths.task_id.clone();
@@ -265,6 +269,11 @@ impl BgTaskRegistry {
             Some(completion_secrets.has_non_ticket_secrets);
         metadata.completion_ticket_digest = completion_secrets.ticket_digest.clone();
         attach_sandbox_metadata(&mut metadata, &spawn_plan);
+        let local_secret_job = local_proxy
+            .as_ref()
+            .map(|_| crate::local_secret::windows_job::WindowsJob::new().map(Arc::new))
+            .transpose()
+            .map_err(|error| format!("failed to create call Job: {error}"))?;
         metadata.launch_owner = ProcessIdentity::of(std::process::id());
         let mut windows_job = if metadata.sandbox_native {
             // MXC puts its own owner and guest in a commit-limited job. The
@@ -278,7 +287,10 @@ impl BgTaskRegistry {
             Job::prepare_suspended(memory_limit_mib, &task_id)?
         };
         metadata.windows_job = windows_job.is_some();
-        let suspended = windows_job.is_some() && !matches!(&spawn_plan, SpawnPlan::WindowsHost(_));
+        // A local secret launch stays suspended until its proxy is registered
+        // against the call's Job, as a memory-limited launch does for its job.
+        let suspended = (windows_job.is_some() || local_secret_job.is_some())
+            && !matches!(&spawn_plan, SpawnPlan::WindowsHost(_));
         if let Err(error) = write_task_at(&task_layout, &metadata) {
             let _ = delete_resolved_task(&task_layout);
             return Err(format!("failed to persist background task metadata: {error}").into());
@@ -304,11 +316,18 @@ impl BgTaskRegistry {
             &workdir,
             &env,
             &mut io_handles,
+            self.inner
+                .local_secret_scrubbing
+                .load(Ordering::Acquire)
+                .then_some(&*self.inner.local_secret_masks),
+            &session_id,
             false,
             suspended,
             windows_job.is_some() && memory_limit_mib.is_some_and(|mib| mib != 0),
             memory_limit_mib,
             None,
+            local_secret_job.as_deref(),
+            local_proxy.as_ref(),
         ) {
             Ok(child) => child,
             Err(error) => {
@@ -328,6 +347,15 @@ impl BgTaskRegistry {
 
         let child_pid = child.id();
         child.declare_agent();
+        if let (Some(runtime), Some(job)) = (local_proxy, &local_secret_job) {
+            if let Err(error) =
+                self.register_secret_proxy(runtime, &task_id, child_pid, job.clone())
+            {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error.into());
+            }
+        }
         let released = if windows_job.is_some() {
             // Kill-on-close only protects the root after assignment. Rust's
             // std::process::Command cannot assign the root atomically at creation,
@@ -375,6 +403,7 @@ impl BgTaskRegistry {
             release_piped_child(&mut child, &spawn_plan, &paths, &env, suspended)
         };
         if let Err(error) = released {
+            self.stop_secret_proxy(&task_id);
             log_bash_kill(&task_id, Some(child_pid), None, "spawn_memory_gate_failed");
             if let Some(job) = &windows_job {
                 let _ = job.terminate();
@@ -406,6 +435,9 @@ impl BgTaskRegistry {
         }
 
         let task = Arc::new(BgTask {
+            local_secret_job: Mutex::new(local_secret_job),
+            local_secret_job_released: std::sync::Condvar::new(),
+            local_secret_listeners: Mutex::new(Some(Vec::new())),
             windows_job,
             start_view: Mutex::new(None),
             changed_files: crate::bash_changed_files::current(),
@@ -485,6 +517,7 @@ impl BgTaskRegistry {
         self.enter_watchdog(&task)?;
         super::super::hard_kill_timer::arm(self, &task);
 
+        secret_launch.commit();
         Ok(task_id)
     }
 }

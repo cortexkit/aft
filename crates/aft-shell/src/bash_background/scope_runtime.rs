@@ -1,4 +1,5 @@
 use super::*;
+use crate::bash_background::app_launch_block;
 
 impl BgTaskRegistry {
     /// Fence approvals before asynchronous scope cleanup can block or fail.
@@ -32,7 +33,10 @@ pub(super) fn replay_terminal_metadata(
         super::super::persistence::persist_terminal_exit(paths, &mut metadata);
         metadata
     } else {
-        terminal_metadata_from_marker(metadata, marker, reason)
+        let mut metadata = terminal_metadata_from_marker(metadata, marker, reason);
+        let buffer = BgBuffer::registered(paths, metadata.mode.clone());
+        app_launch_block::record(&mut metadata, &buffer);
+        metadata
     }
 }
 

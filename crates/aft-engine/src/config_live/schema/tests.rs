@@ -335,6 +335,30 @@ fn config_settings_hides_plugin_only_settings_but_accepts_their_values() {
 }
 
 #[test]
+fn config_settings_hides_local_secrets_but_accepts_user_opt_in() {
+    let schema = validated();
+    let declaration = settings_declaration();
+    for path in [
+        "/properties/secrets",
+        "/properties/secrets/properties/local",
+        "/properties/secrets/properties/local/properties/enabled",
+    ] {
+        for served in [&declaration, schema.normalized()] {
+            let node = served.pointer(path).expect("local secret setting exists");
+            assert_eq!(node["x-ck-hidden"], true, "{path}");
+            assert!(node.get("x-ck-level").is_none(), "{path}");
+        }
+    }
+    schema
+        .validate_layer(
+            Layer::User,
+            &json!({"secrets": {"local": {"enabled": true}}}),
+            &ValidationContext::new("aft", None),
+        )
+        .expect("hidden local settings still accept user opt-in");
+}
+
+#[test]
 fn config_settings_visible_stack_settings_have_levels() {
     fn walk(node: &Value, parent: &str, counts: &mut [usize; 3]) {
         if node["type"] != "object" || node.get("oneOf").is_some() || node["x-ck-kind"] == "json" {
@@ -365,6 +389,7 @@ fn config_settings_visible_stack_settings_have_levels() {
     let schema = validated();
     let mut counts = [0; 3];
     walk(schema.normalized(), "", &mut counts);
+    // The page excludes secrets, secrets.local, and secrets.local.enabled.
     assert_eq!(counts, [15, 77, 31]);
 
     for (path, expected) in [

@@ -1,0 +1,12 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "slices": [
+    "sandbox-app-launch-rule"
+  ],
+  "note": "Sandboxed shells can't have the operating system start a program for them, and a command that fails for this reason says so. No search or indexing code changes."
+}

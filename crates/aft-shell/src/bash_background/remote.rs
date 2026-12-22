@@ -72,12 +72,22 @@ use serde::{Deserialize, Serialize};
 #[cfg(unix)]
 pub(super) use source_cancel::unknown_remote_cancel_job;
 
+#[cfg(all(test, unix))]
+#[path = "remote_scrub_tests.rs"]
+mod remote_scrub_tests;
+#[cfg(unix)]
+#[path = "remote_snapshot_paths.rs"]
+mod snapshot_paths;
+#[cfg(unix)]
+use snapshot_paths::{runon_snapshot_directory_known, runon_snapshot_write_target};
 #[cfg(unix)]
 use std::ffi::OsStr;
 #[cfg(unix)]
 use std::io;
 #[cfg(all(unix, test))]
 use std::io::Write;
+#[cfg(unix)]
+use std::io::{Seek, SeekFrom};
 use std::path::PathBuf;
 #[cfg(unix)]
 use submission_recovery::{
@@ -1110,6 +1120,42 @@ const PROGRESS_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(5);
 
 #[cfg(unix)]
 impl TaskSink {
+    fn suppress_interrupted_masks(&self) {
+        for mask in [&self.stdout_mask, &self.stderr_mask, &self.unknown_mask]
+            .into_iter()
+            .flatten()
+        {
+            mask.suppress_after_interruption();
+        }
+    }
+
+    fn finish_masks(&mut self) -> io::Result<()> {
+        if let Some(mask) = &self.stdout_mask {
+            self.stdout
+                .seek(SeekFrom::Start(self.output_progress.stdout_len))?;
+            mask.finish(&mut self.stdout)?;
+            self.output_progress.stdout_len = self.stdout.stream_position()?;
+            self.written.stdout = None;
+            self.dirty.stdout = true;
+        }
+        if let Some(mask) = &self.stderr_mask {
+            self.stderr
+                .seek(SeekFrom::Start(self.output_progress.stderr_len))?;
+            mask.finish(&mut self.stderr)?;
+            self.output_progress.stderr_len = self.stderr.stream_position()?;
+            self.written.stderr = None;
+            self.dirty.stderr = true;
+        }
+        if let (Some(mask), Some(file)) = (&self.unknown_mask, &mut self.unknown) {
+            file.seek(SeekFrom::Start(self.output_progress.unknown_len))?;
+            mask.finish(file)?;
+            self.output_progress.unknown_len = file.stream_position()?;
+            self.written.unknown = None;
+            self.dirty.unknown = true;
+        }
+        Ok(())
+    }
+
     pub(crate) fn new(registry: &BgTaskRegistry, task: Arc<BgTask>) -> io::Result<Self> {
         let (remote, workdir, project_root) = {
             let state = task
@@ -1179,6 +1225,9 @@ impl TaskSink {
             .transpose()?
             .unwrap_or((0, false));
         let mut sink = Self {
+            stdout_mask: registry.local_secret_output_sink(&task.session_id, &task.task_id),
+            stderr_mask: registry.local_secret_output_sink(&task.session_id, &task.task_id),
+            unknown_mask: registry.local_secret_output_sink(&task.session_id, &task.task_id),
             registry: registry.clone(),
             task,
             stdout,
@@ -1676,10 +1725,11 @@ impl OutputSink for TaskSink {
         if self.drop_output_over_limit(seq, None, offset, bytes.len() as u64)? {
             return Ok(());
         }
+        let mut end = offset;
         if !bytes.is_empty() {
-            self.write_unknown_output(offset, bytes)?;
+            end = self.write_unknown_output(offset, bytes)?;
         }
-        self.progress(seq, None, offset + bytes.len() as u64)
+        self.progress(seq, None, end)
     }
     fn return_chunk(&mut self, chunk: &ReturnChunk) -> io::Result<()> {
         let Some(mut returns) = self.returns.take() else {
@@ -1729,6 +1779,11 @@ impl OutputSink for TaskSink {
         result
     }
     fn terminal(&mut self, record: &TerminalRecord, verdict: &Verdict) -> io::Result<()> {
+        match verdict {
+            Verdict::OutcomeUnknown | Verdict::HistoryExpired => self.suppress_interrupted_masks(),
+            Verdict::RunLocally { .. } => {}
+            _ => self.finish_masks()?,
+        }
         #[cfg(any(test, feature = "test-support"))]
         let clock = seams::task_draining_clock(&self.task);
         let jitter = retry_jitter_for_task(&self.task);
@@ -2003,99 +2058,6 @@ fn runon_write_refusal(command: &str, request: &RunRequest) -> Option<String> {
         display.push_str(&format!(" (and {} more)", paths.len() - 1));
     }
     Some(RUNON_EDITS_CHECKOUT_MESSAGE.replace("<path>", &display))
-}
-
-/// Match the runner's tracked/non-ignored snapshot, including new output paths.
-/// Git's normal check-ignore behavior preserves tracked files even if ignored.
-#[cfg(unix)]
-fn runon_snapshot_write_target(checkout: &Path, path: &Path, deadline: Instant) -> bool {
-    let Ok(relative) = path.strip_prefix(checkout) else {
-        return false;
-    };
-    if relative.starts_with("target") || Instant::now() >= deadline {
-        return false;
-    }
-    if path.is_dir() && runon_snapshot_directory_known(checkout, path, Path::new("git"), deadline) {
-        return true;
-    }
-    let mut builder = crate::effective_path::new_command("git");
-    let mut command = builder.env("GIT_OPTIONAL_LOCKS", "0").build();
-    command
-        .current_dir(checkout)
-        .args(["check-ignore", "-q", "--"])
-        .arg(relative)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    crate::format::isolate_in_process_group(&mut command);
-    let Ok(child) = command.spawn() else {
-        return false;
-    };
-    crate::format::wait_with_deadline(child, "git", deadline, || false)
-        .is_ok_and(|output| output.status.code() == Some(1))
-}
-
-#[cfg(unix)]
-fn runon_snapshot_directory_known(
-    checkout: &Path,
-    path: &Path,
-    git: &Path,
-    deadline: Instant,
-) -> bool {
-    let Ok(relative) = path.strip_prefix(checkout) else {
-        return false;
-    };
-    // The MOTOR build runner's snapshot contract (MOTOR repository,
-    // docs/snapshot-contents.md, sections 2–3) carries existing tracked files and
-    // non-ignored untracked files, but reserves each checkout's top-level target
-    // for runner-owned build output. Ask Git itself about standard excludes and
-    // tracked overrides; a directory needs a copied file beneath it as proof.
-    // Uncertain membership retains the failure cwd and its checkout-escape
-    // refusals, rather than assuming a directory change succeeds remotely.
-    if Instant::now() >= deadline || relative.starts_with("target") || !path.is_dir() {
-        return false;
-    }
-    let relative = if relative.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        relative
-    };
-    let mut builder = crate::effective_path::new_command(git);
-    let mut command = builder.env("GIT_OPTIONAL_LOCKS", "0").build();
-    command
-        .current_dir(checkout)
-        .arg("--literal-pathspecs")
-        .args([
-            "ls-files",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-            "-z",
-            "--",
-        ])
-        .arg(relative)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    // Source-file lists regularly exceed capture_probe_command's 4 KiB limit.
-    // Use the normal bounded capture; truncated output still stays unknown.
-    crate::format::isolate_in_process_group(&mut command);
-    let Ok(child) = command.spawn() else {
-        return false;
-    };
-    let Ok(files) = crate::format::wait_with_deadline(child, "git", deadline, || false) else {
-        return false;
-    };
-    // Capture decodes bytes lossily; a replacement path is not evidence that
-    // the listed file still exists in the working tree.
-    files.status.success()
-        && !files.truncated
-        && !files.stdout.contains('\u{fffd}')
-        && files.stdout.split_terminator('\0').any(|file| {
-            !Path::new(file).starts_with("target")
-                && std::fs::symlink_metadata(checkout.join(file))
-                    .is_ok_and(|metadata| !metadata.is_dir())
-        })
 }
 
 #[cfg(unix)]
@@ -2487,11 +2449,10 @@ impl BgTaskRegistry {
                         siblings: launch.params.siblings,
                         weight_hint: requested_vcpus,
                         memory_mib: launch.requested_memory_mib,
-                        queue_wait_limit_s: admission::request_queue_wait_limit_s(
+                        queue_wait_limit_s: Some(admission::request_queue_wait_limit_s(
                             hard_kill,
-                            launch.requested_platform,
                             timeout_seconds,
-                        ),
+                        )),
                         network: launch.requested_network.then_some(Network::Outbound),
                         return_paths: launch.return_paths,
                         ..Default::default()
@@ -3368,6 +3329,7 @@ impl BgTaskRegistry {
                     return Ok(());
                 }
                 Err(error) => {
+                    sink.suppress_interrupted_masks();
                     if self.remote_worker_should_stop(&task)? {
                         return Ok(());
                     }
@@ -3976,6 +3938,8 @@ impl BgTaskRegistry {
                     .map(|oom| oom.message())
                     .or(reason);
             }
+            state.metadata.output_withheld |=
+                self.inner.local_secret_masks.output_withheld(&task.task_id);
             let remote_note = execution_note.map(str::to_owned).unwrap_or_else(|| {
                 state
                     .metadata

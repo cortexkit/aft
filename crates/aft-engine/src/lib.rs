@@ -264,6 +264,7 @@ pub use aft_index::semantic_index;
 #[cfg(not(test))]
 pub use aft_net::secret;
 pub use aft_net::secret_proxy;
+pub use aft_shell::local_secret;
 pub mod setup_plan;
 pub use aft_base::shell_format;
 #[doc(hidden)]

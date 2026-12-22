@@ -1,0 +1,9 @@
+[
+  {
+    "name": "Public Suffix List",
+    "version": "2026-11-09 (ab73a956765706dc3f42dbac5c7e48df2297e1ac)",
+    "license": "MPL-2.0",
+    "source": "https://github.com/publicsuffix/list/blob/ab73a956765706dc3f42dbac5c7e48df2297e1ac/public_suffix_list.dat",
+    "text_file": "public-suffix-list.txt"
+  }
+]
