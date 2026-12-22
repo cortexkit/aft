@@ -566,7 +566,7 @@ pub(crate) fn sweep_scoped_files_in_pass(
                     return false;
                 }
                 if lsp
-                    .refresh_synchronized_sourcekit_document(key, file)
+                    .refresh_sourcekit_document_after_index(key, file)
                     .is_ok()
                     && lsp
                         .resync_drifted_document(file, std::slice::from_ref(*key))

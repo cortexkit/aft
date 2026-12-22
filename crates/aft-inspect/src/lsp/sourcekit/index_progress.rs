@@ -85,6 +85,13 @@ impl IndexProgress {
             .map(|(_, order)| order)
     }
 
+    pub(in crate::lsp) fn completed_index_floor(&self) -> Option<u64> {
+        // An older cycle's end can't cover an edit made after that cycle began.
+        (!self.progress.tokens.running()
+            && self.progress.completed_cycle_start > self.latest_change)
+            .then_some(self.progress.last_completion)
+    }
+
     pub(in crate::lsp) fn legacy_wait_generation(&self) -> Option<u64> {
         (self.synchronization == Synchronization::Unsupported
             && self.certificate().is_none()
@@ -122,9 +129,7 @@ impl IndexProgress {
             return (self.latest_change == 0 || self.synchronization == Synchronization::NotTried)
                 .then_some(0);
         }
-        // An older cycle's end can't cover an edit made after that cycle began.
-        (self.progress.completed_cycle_start > self.latest_change)
-            .then_some(self.progress.last_completion)
+        self.completed_index_floor()
     }
 }
 

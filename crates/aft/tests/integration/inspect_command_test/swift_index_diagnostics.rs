@@ -267,6 +267,26 @@ fn open_indexed_sourcekit(ctx: &AppContext, test: &Path, mode: &str) {
 }
 
 #[test]
+fn scoped_swift_diagnostics_reopen_push_document_after_index_completion() {
+    let (_temp, root) = fixture_project();
+    let test = swift_package(&root);
+    let ctx = configured_context_with_diagnostics_timeout(&root, 1_500);
+    open_indexed_sourcekit(&ctx, &test, "progress_only");
+
+    edit_dependency(&ctx, &root);
+    signal_progress(&ctx, &test, 1, 1);
+    signal_progress(&ctx, &test, 2, 1);
+
+    let reply = inspect_test(&ctx);
+    assert_eq!(reply["inspect_terminal"], "fresh", "{reply:#}");
+    assert_eq!(reply["summary"]["diagnostics"]["errors"], 0, "{reply:#}");
+
+    let config = ctx.config().clone();
+    let opened = ctx.lsp().ensure_file_open(&test, &config).unwrap();
+    assert!(opened.newly_opened.is_empty());
+}
+
+#[test]
 fn scoped_swift_diagnostics_synchronize_after_silent_index_update() {
     let (_temp, root) = fixture_project();
     let test = swift_package(&root);

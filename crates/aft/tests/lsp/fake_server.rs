@@ -830,7 +830,10 @@ pub(crate) fn main() -> io::Result<()> {
     let mut client_dynamic_pull = false;
     let swift_index_fixture = std::env::var_os("AFT_FAKE_LSP_SWIFT_INDEX").is_some();
     let swift_synchronize = std::env::var("AFT_FAKE_LSP_SWIFT_SYNCHRONIZE").ok();
-    let swift_push_fixture = matches!(swift_synchronize.as_deref(), Some("ready" | "silent_once"));
+    let swift_push_fixture = matches!(
+        swift_synchronize.as_deref(),
+        Some("ready" | "silent_once" | "progress_only")
+    );
     let mut swift_synchronize_requests = 0;
     let mut client_work_done_progress = false;
     let mut swift_dependency_changed = false;
@@ -1475,6 +1478,7 @@ pub(crate) fn main() -> io::Result<()> {
                 "workspace/synchronize" if swift_index_fixture => {
                     swift_synchronize_requests += 1;
                     match swift_synchronize.as_deref() {
+                        Some("progress_only") => panic!("a completed index cycle should not require workspace/synchronize"),
                         Some("unsupported") => {
                             assert_eq!(swift_synchronize_requests, 1, "cache method-not-found for this process");
                             write_json_message(&mut writer, &json!({"jsonrpc": "2.0", "id": id,

@@ -84,7 +84,7 @@ impl LspManager {
         }
     }
 
-    pub(crate) fn refresh_synchronized_sourcekit_document(
+    pub(crate) fn refresh_sourcekit_document_after_index(
         &mut self,
         key: &ServerKey,
         file: &Path,
@@ -92,21 +92,21 @@ impl LspManager {
         if key.kind != ServerKind::SourceKit {
             return Ok(());
         }
-        let Some(floor) = self
-            .clients
-            .get(key)
-            .and_then(|client| client.sourcekit_index.synchronized_floor())
-        else {
+        let Some(client) = self.clients.get(key) else {
             return Ok(());
         };
-        let needs_reopen = self
-            .documents
-            .get(key)
-            .and_then(|store| store.entry(file))
-            .is_some_and(|entry| entry.sync_order.is_none_or(|order| order <= floor));
+        let Some(document) = self.documents.get(key).and_then(|store| store.entry(file)) else {
+            return Ok(());
+        };
+        let index = &client.sourcekit_index;
+        let opened_before = |floor| document.sync_order.is_none_or(|order| order <= floor);
+        let needs_reopen = index.synchronized_floor().is_some_and(opened_before)
+            || (index.completed_index_floor().is_some_and(opened_before)
+                && !client.uses_document_pull(Some(file))
+                && !self.has_diagnostic_report_for_server_file(key, file));
         if needs_reopen {
-            // In push mode SourceKit need not publish again for an already
-            // open document. Keep it open after asking for a fresh report.
+            // Index completion discards old reports, but a push-only server
+            // may not publish again until the document is reopened.
             let keys = std::slice::from_ref(key);
             self.close_inspect_documents(file, keys)?;
             self.diagnostics.clear_for_server_file(key, file);
