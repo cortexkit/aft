@@ -15,6 +15,7 @@ fn script(program: &str) -> String {
     format!("#!/bin/sh\nprintf '%s\\n' '{program} {REFUSAL}' >&2\nexit 1\n")
 }
 
+#[derive(Clone)]
 pub(crate) struct Shims(PathBuf);
 
 pub(crate) fn install(storage_root: &Path) -> Result<Shims, String> {

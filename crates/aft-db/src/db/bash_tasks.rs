@@ -116,6 +116,13 @@ pub struct BashTaskRow {
 }
 
 pub fn upsert_bash_task(conn: &Connection, row: &BashTaskRow) -> rusqlite::Result<()> {
+    if update_starting_task_child(conn, row)? {
+        return Ok(());
+    }
+    upsert_every_column(conn, row)
+}
+
+fn upsert_every_column(conn: &Connection, row: &BashTaskRow) -> rusqlite::Result<()> {
     // Acknowledgement can arrive through a different registry or connection
     // while this snapshot is queued. Snapshots cannot undo it. Only promotion
     // may reset completion_delivered to false under the task DB fence, creating
@@ -170,6 +177,62 @@ pub fn upsert_bash_task(conn: &Connection, row: &BashTaskRow) -> rusqlite::Resul
         ],
     ))?;
     Ok(())
+}
+
+/// Record the child of a task that is still starting. Returns false, having
+/// written nothing, unless the saved row already matches the snapshot in every
+/// column that this statement leaves alone.
+///
+/// Every launch saves its starting row and then saves it again with the
+/// child's PID. The full upsert names every column, so SQLite deletes and
+/// reinserts the row's entry in every index, although only the PID index and
+/// the metadata change.
+fn update_starting_task_child(conn: &Connection, row: &BashTaskRow) -> rusqlite::Result<bool> {
+    if row.status != "starting" || row.pid.is_none() {
+        return Ok(false);
+    }
+    // `IS` also matches two NULLs. The delivery bit only ever goes from 0 to 1,
+    // so a saved 1 stands whatever the snapshot says; a snapshot that would set
+    // it needs the full upsert.
+    let updated = record_store_write(conn.execute(
+        "UPDATE bash_tasks
+         SET pid = ?4, pgid = ?5, output_bytes = ?6, metadata = ?7
+         WHERE harness = ?1 AND session_id = ?2 AND task_id = ?3
+           AND project_key IS ?8
+           AND command IS ?9
+           AND cwd IS ?10
+           AND status IS ?11
+           AND exit_code IS ?12
+           AND started_at IS ?13
+           AND completed_at IS ?14
+           AND stdout_path IS ?15
+           AND stderr_path IS ?16
+           AND compressed IS ?17
+           AND timeout_ms IS ?18
+           AND completion_delivered >= ?19",
+        params![
+            row.harness,
+            row.session_id,
+            row.task_id,
+            row.pid,
+            row.pgid,
+            row.output_bytes,
+            row.metadata,
+            row.project_key,
+            row.command,
+            row.cwd,
+            row.status,
+            row.exit_code,
+            row.started_at,
+            row.completed_at,
+            row.stdout_path,
+            row.stderr_path,
+            row.compressed,
+            row.timeout_ms,
+            row.completion_delivered,
+        ],
+    ))?;
+    Ok(updated > 0)
 }
 
 /// Backfill a disk-only task without replacing a row committed after discovery.
@@ -1187,3 +1250,7 @@ pub fn subscribe() -> tokio::sync::watch::Receiver<u64> {
 #[cfg(test)]
 #[path = "bash_tasks_operator_tests.rs"]
 mod operator_inventory_tests;
+
+#[cfg(test)]
+#[path = "bash_tasks_child_tests.rs"]
+mod child_tests;

@@ -588,7 +588,7 @@ pub fn run(args: Vec<String>, dead_code: &dyn ExactnessDeadCode) -> GateResult<(
             let published_state_number = || {
                 let view = checkout.view().ok_or("no published view")?;
                 view.published
-                    ._snapshot
+                    .snapshot()
                     .manifest()
                     .checkout(checkout.checkout)
                     .map(|state| state.number)

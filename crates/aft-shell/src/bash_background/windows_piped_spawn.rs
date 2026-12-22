@@ -514,11 +514,7 @@ impl BgTaskRegistry {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push_back(task_id.clone());
-        self.inner
-            .watchdog_tasks
-            .lock()
-            .map_err(|_| "background watchdog lock poisoned")?
-            .insert(task_id.clone(), Arc::clone(&task));
+        self.enter_watchdog(&task)?;
         super::super::hard_kill_timer::arm(self, &task);
 
         secret_launch.commit();

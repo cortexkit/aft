@@ -377,7 +377,7 @@ impl BackupStore {
         session: &str,
         groups: &[(SnapshotGroup, Vec<PathBuf>)],
     ) -> Result<(), String> {
-        self.install_portable_undo_inner(session, groups, None)
+        self.install_portable_undo_inner(session, groups, None, false)
     }
 
     pub(crate) fn install_portable_undo_inner<P: Clone + Into<CopyPath>>(
@@ -385,6 +385,7 @@ impl BackupStore {
         session: &str,
         groups: &[(SnapshotGroup<P>, Vec<PathBuf>)],
         fence: Option<&CopyBackupFence>,
+        copy: bool,
     ) -> Result<(), String> {
         let mut stacks: HashMap<PathBuf, Vec<BackupEntry>> = HashMap::new();
         for (group, paths) in groups {
@@ -404,13 +405,21 @@ impl BackupStore {
                     ExpectedState::Absent => PathFingerprint::Absent,
                     ExpectedState::File(hash) => PathFingerprint::Content(hash.clone()),
                 };
+                let backup_id = if copy {
+                    // Copy receipts match already-published entries by ID.
+                    file.id.clone()
+                } else {
+                    let mut nonce = [0u8; 16];
+                    getrandom::fill(&mut nonce).map_err(|error| error.to_string())?;
+                    format!("import-{:032x}", u128::from_le_bytes(nonce))
+                };
                 // Share snapshot/lookup identity: a projected spelling can name
                 // a symlinked parent or omit Windows's canonical path prefix.
                 stacks
                     .entry(canonicalize_key(path))
                     .or_default()
                     .push(BackupEntry {
-                        backup_id: file.id.clone(),
+                        backup_id,
                         content: BackupContent::Captured(
                             file.before.clone().unwrap_or_default().into(),
                         ),
@@ -441,7 +450,7 @@ impl BackupStore {
             max_depth = max_depth.max(stack.len());
         }
         if max_depth > self.policy.max_depth {
-            if fence.is_none() {
+            if !copy {
                 return Err("imported stack exceeds undo depth".into());
             }
             // Only the copy's temporary store expands to fit the validated source
@@ -459,7 +468,7 @@ impl BackupStore {
             // The fence excludes new leases, even for stacks not on disk yet.
             Vec::new()
         };
-        let durability = if fence.is_some() {
+        let durability = if copy {
             PostStateDurability::Required
         } else {
             PostStateDurability::BestEffort
@@ -482,7 +491,7 @@ impl BackupStore {
     pub(crate) fn try_copy_backup_fence(
         &self,
         from: &str,
-        target: &Self,
+        target_store: &Self,
         to: &str,
     ) -> Result<Option<CopyBackupFence>, String> {
         let namespace = self
@@ -499,10 +508,10 @@ impl BackupStore {
         let source = self
             .session_dir(from)
             .ok_or("missing source backup store")?;
-        let target = target
+        let target = target_store
             .session_dir(to)
             .ok_or("missing target backup store")?;
-        if source == target {
+        if source == target && !std::ptr::eq(self, target_store) {
             return Err("source and target share a legacy backup store".into());
         }
         let mut fence = CopyBackupFence {
@@ -510,9 +519,7 @@ impl BackupStore {
             _sessions: Vec::new(),
             _namespace: namespace,
         };
-        let mut dirs = [source, target];
-        dirs.sort();
-        for dir in dirs {
+        for dir in BTreeSet::from([source, target]) {
             create_private_durable_dir(dir.parent().ok_or("invalid backup store")?)
                 .map_err(|error| error.to_string())?;
             let Some(gate) = session_gc_gate(&dir, false).map_err(|error| error.to_string())?

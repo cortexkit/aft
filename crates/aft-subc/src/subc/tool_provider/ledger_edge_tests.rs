@@ -844,11 +844,14 @@ async fn keyed_read_resumed_step_waits_for_database() {
         .is_err(), "the old three-second cap and the default ten-second budget must not shorten the caller's deadline");
 
     call.ctx.finish_database_runtime(Ok(()));
-    let (frame, resume) = tokio::time::timeout(Duration::from_secs(2), waits.next_with_step())
+    let ready = tokio::time::timeout(Duration::from_secs(2), waits.next_with_step())
         .await
         .expect("readiness must wake the parked step");
-    assert!(matches!(resume, Some(step_order::Resume::Allowed)));
-    call.admit_with_step_and_database_wait(frame, resume, &mut waits);
+    assert!(matches!(
+        ready.step_resume,
+        Some(step_order::Resume::Allowed)
+    ));
+    call.admit_with_step_and_database_wait(ready.frame, ready.step_resume, &mut waits);
     tokio::time::resume();
     let admitted = tokio::time::timeout(Duration::from_secs(30), call.ready.recv())
         .await
@@ -877,10 +880,10 @@ async fn keyed_read_rechecks_step_probe_that_found_initializing_database() {
     assert!(!waits.is_empty());
 
     call.ctx.finish_database_runtime(Ok(()));
-    let (frame, resume) = tokio::time::timeout(Duration::from_secs(2), waits.next_with_step())
+    let ready = tokio::time::timeout(Duration::from_secs(2), waits.next_with_step())
         .await
         .expect("readiness must wake the parked step probe");
-    call.admit_with_step_and_database_wait(frame, resume, &mut waits);
+    call.admit_with_step_and_database_wait(ready.frame, ready.step_resume, &mut waits);
     let retried = tokio::time::timeout(
         Duration::from_secs(2),
         call.metrics.step_order.next_dispatch(),
@@ -965,11 +968,10 @@ async fn assert_keyed_read_database_wait_expires(
             .await
             .is_err()
     );
-    let (frame, resume) =
-        tokio::time::timeout_at(deadline + timer_tick_slack, waits.next_with_step())
-            .await
-            .expect("the read must resume when its deadline expires even if the store never opens");
-    call.admit_with_step_and_database_wait(frame, resume, &mut waits);
+    let ready = tokio::time::timeout_at(deadline + timer_tick_slack, waits.next_with_step())
+        .await
+        .expect("the read must resume when its deadline expires even if the store never opens");
+    call.admit_with_step_and_database_wait(ready.frame, ready.step_resume, &mut waits);
     assert!(waits.is_empty(), "an expired wait must not park again");
 
     let reply = next_frame(&mut call.replies).await;
@@ -1008,6 +1010,140 @@ async fn keyed_read_database_waits_are_owned_by_stop_and_drain() {
     assert!(row(&call.ctx, &call.key).is_none());
     assert!(call.ready.try_recv().is_err());
     assert!(call.replies.try_recv().is_err());
+}
+
+/// Stops a session whose resent key was looked up and found `found`. The gate
+/// has not read the lookup, and `since` changed the ledger after it.
+async fn stop_after_lookup(
+    name: &str,
+    found: Option<State>,
+    since: impl FnOnce(&rusqlite::Connection, &Key),
+) -> (Attaching, Value, LedgerStopOutcome) {
+    let mut call = ledger_edge_fixture(name);
+    let owner = call.routes[&route_key(42, 1)].clone();
+    let candidate = step_order::LedgerCall {
+        key: call.key.clone(),
+        digest: "digest".into(),
+        scope: None,
+    };
+    let frame = request(7, &stepped_keyed_read(&call.key.call_key));
+    let order = call.metrics.step_order.clone();
+    let check = order
+        .begin_key_check(frame, &owner, candidate)
+        .unwrap_or_else(|_| panic!("the gate has room"));
+    if let Some(found) = found {
+        admit_running(&call.ctx, &call.key);
+        if found == State::Settled {
+            call.with_conn(|conn| finish_call(conn, &call.key, "done"));
+        }
+    }
+    let row = row(&call.ctx, &call.key);
+    order.key_checked(&check, Ok(row.map(ledger::Admission::Repeat)));
+    call.with_conn(|conn| since(conn, &call.key));
+
+    let session = stop_session::key_for_route(&owner).unwrap();
+    let stopped = order.stop_session(&session).pop().unwrap();
+    let stop = call
+        .edge
+        .stop_step_call(stopped, &call.executor, &call.writer, &call.metrics);
+    let outcome = stop.confirmation.unwrap().await.unwrap();
+    let reply = next_frame(&mut call.replies).await;
+    assert_eq!(reply.frame.header.corr, 7);
+    let reply = serde_json::from_slice(&reply.frame.body).unwrap();
+    (call, reply, outcome)
+}
+
+fn finish_call(conn: &rusqlite::Connection, key: &Key, text: &str) {
+    assert!(ledger::settle(conn, key, &recorded(text), "ok", None, ledger::now_ms()).unwrap());
+}
+
+fn acknowledge(conn: &rusqlite::Connection, _: &Key) {
+    assert_eq!(conn.execute("DELETE FROM call_ledger", []).unwrap(), 1);
+}
+
+#[tokio::test]
+async fn a_stop_returns_the_result_the_unread_key_lookup_found() {
+    let (call, reply, outcome) =
+        stop_after_lookup("stop-found-result", Some(State::Settled), acknowledge).await;
+    assert_eq!(reply["content"][0]["text"], "done", "{reply}");
+    assert!(matches!(outcome, LedgerStopOutcome::Settled));
+    assert!(row(&call.ctx, &call.key).is_none());
+}
+
+#[tokio::test]
+async fn a_stop_records_no_row_for_a_key_that_named_a_running_call() {
+    let found = Some(State::DispatchStarted);
+    let (call, reply, _) = stop_after_lookup("stop-found-running", found, acknowledge).await;
+    assert_eq!(reply["code"], "cancelled", "{reply}");
+    assert!(row(&call.ctx, &call.key).is_none());
+}
+
+#[tokio::test]
+async fn a_stop_returns_the_result_of_a_running_call_that_finished_since_the_lookup() {
+    let found = Some(State::DispatchStarted);
+    let (_call, reply, outcome) = stop_after_lookup("stop-found-finishing", found, |conn, key| {
+        finish_call(conn, key, "done");
+    })
+    .await;
+    assert_eq!(reply["content"][0]["text"], "done", "{reply}");
+    assert!(matches!(outcome, LedgerStopOutcome::Settled));
+}
+
+#[tokio::test]
+async fn a_stop_never_returns_the_result_of_a_later_call_that_reused_the_key() {
+    let found = Some(State::DispatchStarted);
+    let (call, reply, outcome) = stop_after_lookup("stop-reused-key", found, |conn, key| {
+        acknowledge(conn, key);
+        ledger::admit(conn, key, "digest", None, State::DispatchStarted).unwrap();
+        finish_call(conn, key, "later call");
+    })
+    .await;
+    assert_eq!(reply["code"], "cancelled", "{reply}");
+    assert!(matches!(outcome, LedgerStopOutcome::Stopped));
+    let later = row(&call.ctx, &call.key).unwrap();
+    assert_eq!(later.frame.unwrap().body, recorded("later call").body);
+}
+
+#[tokio::test]
+async fn a_stop_records_its_row_once_a_briefly_busy_ledger_is_free() {
+    let (call, reply, _) = stop_after_lookup("stop-busy-ledger", None, |conn, _| {
+        conn.busy_timeout(Duration::ZERO).unwrap();
+        let other = rusqlite::Connection::open(conn.path().unwrap()).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            other.execute_batch("ROLLBACK").unwrap();
+        });
+    })
+    .await;
+    assert_eq!(reply["code"], "not_started", "{reply}");
+    let row = row(&call.ctx, &call.key).unwrap();
+    assert_eq!(row.outcome.as_deref(), Some("not_started"));
+}
+
+#[tokio::test]
+async fn a_stop_that_cannot_settle_its_row_leaves_none_for_a_resend_to_wait_on() {
+    let (mut call, reply, _) = stop_after_lookup("stop-unsettled", None, |conn, _| {
+        conn.execute_batch(
+            "CREATE TRIGGER refuse_settlement BEFORE UPDATE ON call_ledger
+             BEGIN SELECT RAISE(ABORT, 'settlement fixture failure'); END;",
+        )
+        .unwrap();
+    })
+    .await;
+    assert!(row(&call.ctx, &call.key).is_none());
+    assert_eq!(reply["code"], "cancelled", "{reply}");
+
+    call.with_conn(|conn| {
+        conn.execute_batch("DROP TRIGGER refuse_settlement")
+            .unwrap();
+    });
+    call.attach(8);
+    let resent = tokio::time::timeout(Duration::from_secs(30), call.ready.recv())
+        .await
+        .expect("the resend is admitted")
+        .unwrap();
+    assert_eq!(resent.frame.header.corr, 8);
 }
 
 fn recorded(text: &str) -> RecordedFrame {
@@ -1558,6 +1694,7 @@ fn route_close_tells_attached_repeats_the_call_keeps_running() {
                 terminal_claim: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 undispatched: None,
                 attached_repeat: attached,
+                drained: false,
                 stop_report: None,
                 custody_identity: None,
             },
@@ -1587,3 +1724,6 @@ fn route_close_tells_attached_repeats_the_call_keeps_running() {
     );
     assert!(edge.waiting.lock().unwrap().is_empty());
 }
+
+#[path = "ledger_call_cost_tests.rs"]
+mod call_cost;

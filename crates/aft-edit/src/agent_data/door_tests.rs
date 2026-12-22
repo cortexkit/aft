@@ -131,7 +131,7 @@ impl JsonDoorTransport for MemoryDoor {
                     let cut = state
                         .cuts
                         .get(&(cut.to_owned(), session.to_owned()))
-                        .ok_or_else(|| error("not_found", Value::Null))?;
+                        .ok_or_else(|| error("cut_not_published", Value::Null))?;
                     if start < cut.floor {
                         return Err(error("below_floor", json!({"floor":cut.floor})));
                     }
@@ -302,7 +302,7 @@ fn cut_below_floor_stops_without_retrying_error_floor() {
 #[test]
 fn door_stream_refusal_table_matches_published_contract() {
     let doc = include_str!(
-        "../../../aft/tests/fixtures/agent_data/session-door-stream-refusals-0adc0194.md"
+        "../../../aft/tests/fixtures/agent_data/session-door-stream-refusals-b4ceeeef.md"
     );
     let mut expected = Vec::new();
     for line in doc.lines().filter(|line| line.starts_with("| `")) {
@@ -319,7 +319,7 @@ fn door_stream_refusal_table_matches_published_contract() {
         };
         expected.push((code, methods, next));
     }
-    assert_eq!(expected.len(), 20);
+    assert_eq!(expected.len(), 21);
     let actual = STREAM_REFUSALS
         .iter()
         .map(|row| {
@@ -373,6 +373,7 @@ fn session_read_hub_and_legacy_refusals_survive_normalization() {
         ("cut_import_pending", FailureClass::Retry),
         ("cut_takeover_closed", FailureClass::Stop),
         ("cut_range_not_local", FailureClass::Stop),
+        ("cut_digest_mismatch", FailureClass::Stop),
         ("not_found", FailureClass::Stop),
     ] {
         assert_eq!(classify("session.read", code), expected, "{code}");
@@ -392,9 +393,65 @@ fn session_read_hub_and_legacy_refusals_survive_normalization() {
 }
 
 #[test]
+fn session_read_distinguishes_unknown_and_closed_cut_samples() {
+    struct RecordedRefusal(Value);
+    impl JsonDoorTransport for RecordedRefusal {
+        fn call(
+            &self,
+            method: &str,
+            params: Value,
+            _: std::time::Duration,
+        ) -> Result<Value, DoorError> {
+            assert_eq!(self.0["request"]["method"], method);
+            assert_eq!(self.0["request"]["params"], params);
+            Err(DoorError {
+                code: self.0["reply"]["code"].as_str().unwrap().into(),
+                detail: self.0["reply"]["detail"].clone(),
+            })
+        }
+    }
+
+    for (sample, expected_code, expected_class) in [
+        (
+            include_str!("../../../aft/tests/fixtures/agent_data/engram-session-door-v1.2/read-cut-not-published.json"),
+            "cut_not_published",
+            FailureClass::Retry,
+        ),
+        (
+            include_str!("../../../aft/tests/fixtures/agent_data/engram-session-door-v1.2/read-cut-closed-released.json"),
+            "cut_takeover_closed",
+            FailureClass::Stop,
+        ),
+        (
+            include_str!("../../../aft/tests/fixtures/agent_data/engram-session-door-v1.2/read-cut-closed-aborted.json"),
+            "cut_takeover_closed",
+            FailureClass::Stop,
+        ),
+        (
+            include_str!("../../../aft/tests/fixtures/agent_data/engram-session-door-v1.2/read-cut-closed-source-aborted.json"),
+            "cut_takeover_closed",
+            FailureClass::Stop,
+        ),
+    ] {
+        let transport = RecordedRefusal(serde_json::from_str(sample).unwrap());
+        let params = transport.0["request"]["params"].clone();
+        let refusal = EngramDoor(transport)
+            .read(
+                params["sessionRef"].as_str().unwrap(),
+                2,
+                3,
+                Some(params["cutId"].as_str().unwrap()),
+            )
+            .unwrap_err();
+        assert_eq!(refusal.code, expected_code);
+        assert_eq!(classify("session.read", &refusal.code), expected_class);
+    }
+}
+
+#[test]
 fn door_shared_refusal_table_matches_published_contract() {
     let doc = include_str!(
-        "../../../aft/tests/fixtures/agent_data/session-door-shared-refusals-0adc0194.md"
+        "../../../aft/tests/fixtures/agent_data/session-door-shared-refusals-b4ceeeef.md"
     );
     let mut expected = Vec::new();
     for line in doc.lines().filter(|line| line.starts_with("| `")) {

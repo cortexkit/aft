@@ -1,6 +1,8 @@
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::fs::OpenOptions;
 use std::io::Write;
+use std::rc::Rc;
 use std::sync::{Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
@@ -22,6 +24,39 @@ pub struct RewriteDispatch {
 }
 
 static HANDLERS: OnceLock<RewriteDispatch> = OnceLock::new();
+
+type Handler = fn(&RawRequest, &AppContext) -> Response;
+type RouteEdit = dyn Fn(&RawRequest, &AppContext, &dyn Fn(&RawRequest) -> Response) -> Response;
+
+thread_local! {
+    static ROUTE_EDIT: RefCell<Option<Rc<RouteEdit>>> = const { RefCell::new(None) };
+}
+
+/// Install history admission only for a shell command that becomes an edit.
+pub fn with_edit_route<R>(
+    admit: impl Fn(&RawRequest, &AppContext, &dyn Fn(&RawRequest) -> Response) -> Response + 'static,
+    run: impl FnOnce() -> R,
+) -> R {
+    struct Restore(Option<Rc<RouteEdit>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ROUTE_EDIT.with(|slot| slot.replace(self.0.take()));
+        }
+    }
+    let _restore = Restore(ROUTE_EDIT.with(|slot| slot.replace(Some(Rc::new(admit)))));
+    run()
+}
+
+fn start_edit(handler: Handler, request: &RawRequest, ctx: &AppContext) -> Response {
+    if let Err(message) = crate::bash_background::commit_spawn_receipt_inline() {
+        return Response::error(
+            &request.id,
+            "bash_start_deadline",
+            format!("{message}; command was not started"),
+        );
+    }
+    handler(request, ctx)
+}
 
 pub fn register(handlers: RewriteDispatch) {
     let _ = HANDLERS.set(handlers);
@@ -48,6 +83,13 @@ fn run_with(
         "edit_match" => handlers.edit_match,
         _ => unreachable!("rewrite target is declared by a built-in rule"),
     };
+    if request.command == "edit_match" {
+        // The route can refuse before the startup receipt says an edit started.
+        if let Some(admit) = ROUTE_EDIT.with(|slot| slot.borrow().clone()) {
+            return admit(request, ctx, &|request| start_edit(handler, request, ctx));
+        }
+        return start_edit(handler, request, ctx);
+    }
     handler(request, ctx)
 }
 
@@ -248,12 +290,14 @@ pub(crate) fn dispatch_for_request_with_handlers(
                 // A rewrite runs the command in this process, so it passes the
                 // same startup fence as process creation: after the bash reply
                 // deadline has told the caller "not started", it must not run.
-                if let Err(message) = crate::bash_background::commit_spawn_receipt_inline() {
-                    return Some(Response::error(
-                        request_id,
-                        "bash_start_deadline",
-                        format!("{message}; command was not started"),
-                    ));
+                if request.rule_id != "cat_append" {
+                    if let Err(message) = crate::bash_background::commit_spawn_receipt_inline() {
+                        return Some(Response::error(
+                            request_id,
+                            "bash_start_deadline",
+                            format!("{message}; command was not started"),
+                        ));
+                    }
                 }
                 return Some(rule.execute(&request, ctx));
             }

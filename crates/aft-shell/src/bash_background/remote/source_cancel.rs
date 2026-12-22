@@ -442,6 +442,7 @@ impl BgTaskRegistry {
         }
         task.remote_cancel_notify.notify_waiters();
         task.remote_cancel_notify.notify_one();
+        task.remote_control.signal();
         Ok(Some((reply_reserved, first)))
     }
 

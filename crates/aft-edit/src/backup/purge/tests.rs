@@ -407,6 +407,7 @@ fn concurrent_append_during_purge_keeps_the_stack_consistent() {
             writer.snapshot(S1, &writer_file, "race edit").unwrap();
             fs::write(&writer_file, format!("c{}", round + 2)).unwrap();
         }
+        writer.record_post_mutation_states();
         writer
     });
     for _ in 0..8 {

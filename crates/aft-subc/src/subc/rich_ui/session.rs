@@ -438,7 +438,7 @@ pub(in crate::subc) async fn submit(
             if dispatched_watch.is_pending() {
                 return Response::success(job_id, json!({}));
             }
-            tool_provider::note_native_outcome(ctx, ledger_key.as_ref(), &result);
+            tool_provider::note_native_outcome(ctx, ledger_key.as_ref(), &result, false);
             Response::success(
                 job_id,
                 json!({"body":super::carrier::response_body(&entry, &result)}),

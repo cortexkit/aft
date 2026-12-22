@@ -128,8 +128,30 @@ impl WatchWait {
             "observation_only": self.observation_only,
             "worker_limit_ms": crate::commands::bash_orchestrate::worker_wait_max_ms(&self.ctx),
             "primary_cap_ms": self.ctx.config().bash.watch_sync_max_ms,
+            "project_root": self.ctx.config().project_root.as_deref().map(canonical_root),
         })
     }
+}
+
+/// The project whose task registry the saved wait used. Only that project can
+/// find the task again: a registry refuses tasks recorded for another project.
+/// Checkpoints written before the root was saved name only the caller's folder.
+pub fn saved_project_root(saved: &Value) -> Option<std::path::PathBuf> {
+    saved["project_root"]
+        .as_str()
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            saved["principal"]["RouteBind"]["project_root"]
+                .as_str()
+                .map(|root| canonical_root(root.as_ref()))
+        })
+}
+
+/// The spelling both sides of the project comparison use. A folder that no
+/// longer exists keeps its saved spelling.
+pub fn canonical_root(root: &std::path::Path) -> std::path::PathBuf {
+    crate::path_identity::ProjectRootId::from_path(root)
+        .map_or_else(|_| root.to_owned(), |root| root.into_path_buf())
 }
 
 pub(crate) fn watch_resume_timing(
@@ -221,16 +243,20 @@ pub fn persist_watch_hold(
     Ok(true)
 }
 
-pub fn settle_cancelled_watch(
+fn settle_cancelled_watch(
     conn: &rusqlite::Connection,
     key: &ledger::Key,
 ) -> rusqlite::Result<bool> {
+    let frame = cancelled_watch_result();
+    ledger::settle(conn, key, &frame, "cancelled", None, ledger::now_ms())
+}
+
+pub fn cancelled_watch_result() -> ledger::RecordedFrame {
     let error = subc_protocol::ErrorBody::new("cancelled", "request cancelled");
-    let frame = ledger::RecordedFrame {
+    ledger::RecordedFrame {
         ty: subc_protocol::FrameType::Error,
         body: serde_json::to_vec(&error).expect("cancel error serializes"),
-    };
-    ledger::settle(conn, key, &frame, "cancelled", None, ledger::now_ms())
+    }
 }
 
 /// Report whether the restart path reserved the watch; takes only the restart lock.

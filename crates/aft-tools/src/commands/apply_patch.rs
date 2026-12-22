@@ -508,14 +508,21 @@ fn write_patched_file(
         None
     };
 
-    let snapshot_taken =
-        snapshot_for_write_once(req, ctx, path, op_id, existed, description, backed_paths)?;
+    let snapshot_taken = crate::backup::with_expected_content(content.as_bytes(), || {
+        snapshot_for_write_once(req, ctx, path, op_id, existed, description, backed_paths)
+    })?;
     if let Err(error) = ensure_parent_dirs(path) {
         if snapshot_taken {
             discard_latest_backup(ctx, req, op_id, path);
             backed_paths.remove(path);
         }
         return Err(error);
+    }
+    if !snapshot_taken {
+        // An earlier hunk saved this path's undo step for its own content.
+        ctx.backup()
+            .lock()
+            .expect_content_in_step(req.session(), op_id, path, content.as_bytes());
     }
 
     let params = command_params(req);

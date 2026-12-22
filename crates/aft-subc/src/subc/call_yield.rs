@@ -186,6 +186,10 @@ impl YieldAnswer {
 pub(super) struct WatchYields {
     state: Mutex<WatchState>,
     recovery_until: Instant,
+    /// Whether a task is waiting to settle the saved watches of projects that
+    /// have not come back. One is enough: every such watch was saved before
+    /// this process started.
+    settling_abandoned: std::sync::atomic::AtomicBool,
 }
 
 // Recovered waits were all started in a previous provider incarnation. Both
@@ -203,6 +207,7 @@ impl Default for WatchYields {
         Self {
             state: Mutex::default(),
             recovery_until: Instant::now() + MAX_RECOVERED_WATCH_LIFETIME,
+            settling_abandoned: Default::default(),
         }
     }
 }
@@ -533,46 +538,99 @@ pub(super) fn recorded_held_result(
     Ok((frame, source))
 }
 
-/// Recreate only waits whose original deadline is still knowable. If a timer
-/// or pattern could have fired while AFT was down, reporting a fresh wait's
-/// result would invent an outcome; retain the existing unknown-outcome result.
-pub(super) fn recover_watches(ctx: Arc<crate::context::AppContext>, watches: &WatchYields) {
-    recover_watches_with_fence_observer(ctx, watches, |_| {});
+/// When a saved watch can no longer be resumed, or `None` if it already can't
+/// be: its own limit or its reply deadline passed, or it waits for a pattern
+/// that could have matched while AFT was down.
+fn resumable_until(saved: &Value, now_ms: i64) -> Option<i64> {
+    let started_ms = saved["started_ms"].as_i64()?;
+    let limit_ms = saved["limit_ms"]
+        .as_u64()
+        .filter(|limit| *limit <= MAX_RECOVERED_WATCH_LIFETIME.as_millis() as u64)?;
+    let until = started_ms
+        .checked_add(i64::try_from(limit_ms).ok()?)?
+        .min(saved["deadline_ms"].as_i64()?);
+    let pattern = &saved["params"]["pattern"];
+    (started_ms <= now_ms && now_ms < until && !pattern.is_object() && !pattern.is_string())
+        .then_some(until)
 }
 
-fn recover_watches_with_fence_observer(
-    ctx: Arc<crate::context::AppContext>,
-    watches: &WatchYields,
-    on_fenced: impl Fn(&ledger::Key),
-) {
-    use crate::db::call_ledger as ledger;
-    let Some(db) = ctx.db() else {
-        return;
-    };
-    let rows = (|| -> rusqlite::Result<Vec<(ledger::Key, Value)>> {
+/// The ledger row of a held watch. The event id tells it from the row of a
+/// later call that reuses the key once this watch is settled and acknowledged.
+#[derive(Clone)]
+pub(super) struct WatchRow {
+    key: ledger::Key,
+    event_id: String,
+}
+
+impl WatchRow {
+    fn settle(
+        &self,
+        db: &crate::db::DbMutex,
+        result: &ledger::RecordedFrame,
+        outcome: &str,
+    ) -> rusqlite::Result<()> {
+        let conn = db.lock().map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let now = ledger::now_ms();
+        ledger::settle_event(&conn, &self.key, &self.event_id, result, outcome, now).map(|_| ())
+    }
+
+    fn settle_unknown(&self, db: &crate::db::DbMutex) -> rusqlite::Result<()> {
+        self.settle(db, &ledger::unknown_held_result(), "outcome_unknown")
+    }
+
+    fn settle_stopped(&self, db: &crate::db::DbMutex) {
+        let result = crate::commands::bash_watch::restart::cancelled_watch_result();
+        settle_or_warn(|| self.settle(db, &result, "cancelled"));
+    }
+}
+
+/// Watches saved by an earlier AFT process that no pass has claimed yet.
+#[derive(Default)]
+struct SavedWatches {
+    /// Claimed for this process; the caller must resume or settle each one.
+    claimed: Vec<(WatchRow, Value)>,
+    /// Another project's watches whose result can no longer be known.
+    expired: Vec<WatchRow>,
+    /// When the first of the watches left for their own project expires.
+    next_expiry_ms: Option<i64>,
+}
+
+impl SavedWatches {
+    /// Claim the watches of `own_root` and sort the others. Only a watch's own
+    /// project can find its task, so another project's running watch is left
+    /// for that project to claim when it comes back.
+    fn scan(db: &crate::db::DbMutex, own_root: Option<&std::path::Path>) -> rusqlite::Result<Self> {
+        use crate::commands::bash_watch::restart::saved_project_root;
         let conn = db.lock().map_err(|_| rusqlite::Error::InvalidQuery)?;
         let conn =
             rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)?;
-        let mut stmt = conn.prepare("SELECT carrier,call_key,frame_body FROM call_ledger WHERE state='DispatchStarted' AND frame_body IS NOT NULL")?;
+        let mut stmt = conn.prepare("SELECT carrier,call_key,event_id,frame_body FROM call_ledger WHERE state='DispatchStarted' AND frame_body IS NOT NULL")?;
         let candidates = stmt
-            .query_map([], |row| {
-                Ok((
-                    ledger::Key {
-                        carrier: row.get(0)?,
-                        call_key: row.get(1)?,
-                    },
-                    row.get::<_, Vec<u8>>(2)?,
-                ))
-            })?
+            .query_map([], |row| Ok((watch_row(row)?, row.get::<_, Vec<u8>>(3)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut waits = Vec::new();
-        for (key, bytes) in candidates {
+        let now_ms = ledger::now_ms();
+        let mut found = Self::default();
+        for (row, bytes) in candidates {
             let Ok(mut body) = serde_json::from_slice::<Value>(&bytes) else {
                 continue;
             };
             if body.get("_aft_restart_watch").is_none()
                 || body["_aft_watch_incarnation"] == ledger::provider_incarnation()
             {
+                continue;
+            }
+            let saved = &body["_aft_restart_watch"];
+            let own = own_root.is_some_and(|own| {
+                saved_project_root(saved).is_none_or(|root| root.as_path() == own)
+            });
+            if !own {
+                match resumable_until(saved, now_ms) {
+                    None => found.expired.push(row),
+                    Some(until) => {
+                        found.next_expiry_ms =
+                            Some(found.next_expiry_ms.map_or(until, |next| next.min(until)));
+                    }
+                }
                 continue;
             }
             // Keep the original incarnation visible while the recovery scan
@@ -584,35 +642,94 @@ fn recover_watches_with_fence_observer(
                     .or_insert(incarnation);
             }
             body["_aft_watch_incarnation"] = serde_json::json!(ledger::provider_incarnation());
-            ledger::refresh_watch_hold(&conn, &key, &body.to_string().into_bytes())?;
-            waits.push((key, body));
+            ledger::refresh_watch_hold(&conn, &row.key, &body.to_string().into_bytes())?;
+            found.claimed.push((row, body));
         }
         drop(stmt);
         conn.commit()?;
-        Ok(waits)
-    })();
-    let rows = match rows {
-        Ok(rows) => rows,
-        Err(error) => {
-            log::warn!("held watch recovery failed: {error}");
-            return;
+        Ok(found)
+    }
+
+    /// Settle every unclaimed watch that has expired, whichever project it
+    /// belongs to. Returns when the next one expires.
+    fn settle_due(db: &crate::db::DbMutex) -> rusqlite::Result<Option<i64>> {
+        let found = Self::scan(db, None)?;
+        found.settle_expired(db)?;
+        Ok(found.next_expiry_ms)
+    }
+
+    /// End the other projects' watches that nothing can resume. Their own
+    /// project may be settling them at the same time; the first one wins.
+    fn settle_expired(&self, db: &crate::db::DbMutex) -> rusqlite::Result<()> {
+        for row in &self.expired {
+            row.settle_unknown(db)?;
         }
+        Ok(())
+    }
+}
+
+/// Reads a row selected as `carrier,call_key,event_id`, in that order.
+fn watch_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WatchRow> {
+    Ok(WatchRow {
+        key: ledger::Key {
+            carrier: row.get(0)?,
+            call_key: row.get(1)?,
+        },
+        event_id: row.get(2)?,
+    })
+}
+
+/// Settle a watch that this process claimed or stopped. No later scan would
+/// find it again, so the write itself has to outlast a busy database.
+fn settle_or_warn(settle: impl FnMut() -> rusqlite::Result<()>) {
+    use super::tool_provider::admission_close::{retry_busy, SETTLE_BOUND};
+    if let Err(error) = retry_busy(SETTLE_BOUND, settle) {
+        log::warn!("held watch settlement failed: {error}");
+    }
+}
+
+/// Recreate only this project's waits whose original deadline is still
+/// knowable. If a timer or pattern could have fired while AFT was down,
+/// reporting a fresh wait's result would invent an outcome; retain the existing
+/// unknown-outcome result. Returns when the first watch left for another
+/// project expires. An error means nothing was claimed: run the pass again.
+pub(super) fn recover_watches(
+    ctx: Arc<crate::context::AppContext>,
+    watches: &WatchYields,
+) -> rusqlite::Result<Option<i64>> {
+    recover_watches_with_fence_observer(ctx, watches, |_| {})
+}
+
+fn recover_watches_with_fence_observer(
+    ctx: Arc<crate::context::AppContext>,
+    watches: &WatchYields,
+    on_fenced: impl Fn(&ledger::Key),
+) -> rusqlite::Result<Option<i64>> {
+    let Some(db) = ctx.db() else {
+        return Ok(None);
     };
-    for (key, body) in rows {
+    let own_root = crate::commands::bash_watch::restart::canonical_root(
+        &ctx.config().project_root.clone().unwrap_or_default(),
+    );
+    let found = SavedWatches::scan(&db, Some(&own_root))?;
+    let mut next_expiry_ms = found.next_expiry_ms;
+    if let Err(error) = found.settle_expired(&db) {
+        // The claimed watches below still have to resume. Those not settled
+        // here are found again by the scan that this makes due at once.
+        log::warn!("expired held watch was not settled: {error}");
+        next_expiry_ms = Some(ledger::now_ms());
+    }
+    for (row, body) in found.claimed {
+        let key = &row.key;
         let saved = &body["_aft_restart_watch"];
         let now_ms = ledger::now_ms();
         let timing = (|| {
+            resumable_until(saved, now_ms)?;
             let started_ms = saved["started_ms"].as_i64()?;
             let deadline_ms = saved["deadline_ms"].as_i64()?;
             let limit_ms = saved["limit_ms"].as_u64()?;
-            if now_ms < started_ms
-                || limit_ms > MAX_RECOVERED_WATCH_LIFETIME.as_millis() as u64
-                || now_ms >= deadline_ms
-                || now_ms - started_ms >= i64::try_from(limit_ms).ok()?
-                || saved["params"]["pattern"].is_object()
-                || saved["params"]["pattern"].is_string()
-                || saved["worker_limit_ms"]
-                    != crate::commands::bash_orchestrate::worker_wait_max_ms(&ctx)
+            if saved["worker_limit_ms"]
+                != crate::commands::bash_orchestrate::worker_wait_max_ms(&ctx)
                 || saved["primary_cap_ms"] != ctx.config().bash.watch_sync_max_ms
             {
                 return None;
@@ -631,16 +748,7 @@ fn recover_watches_with_fence_observer(
             ))
         })();
         let Some((budget, limit_ms)) = timing else {
-            if let Ok(conn) = db.lock() {
-                let _ = ledger::settle(
-                    &conn,
-                    &key,
-                    &ledger::unknown_held_result(),
-                    "outcome_unknown",
-                    None,
-                    now_ms,
-                );
-            }
+            settle_or_warn(|| row.settle_unknown(&db));
             continue;
         };
         let request = crate::protocol::RawRequest {
@@ -667,14 +775,8 @@ fn recover_watches_with_fence_observer(
             super::stop_session::key_for_principal(&principal),
             &signal,
         ) {
-            on_fenced(&key);
-            if let Ok(conn) = db.lock() {
-                if let Err(error) =
-                    crate::commands::bash_watch::restart::settle_cancelled_watch(&conn, &key)
-                {
-                    log::warn!("held watch stop settlement failed: {error}");
-                }
-            }
+            on_fenced(key);
+            row.settle_stopped(&db);
             continue;
         }
         let outcome = crate::sandbox_spawn::with_authenticated_principal(principal, || {
@@ -691,6 +793,7 @@ fn recover_watches_with_fence_observer(
             watch_finished(&signal, &response);
         }
     }
+    Ok(next_expiry_ms)
 }
 
 pub(super) enum RecordedWatchStop {
@@ -700,13 +803,15 @@ pub(super) enum RecordedWatchStop {
 }
 
 /// Look up held watches left by a previous provider. Stop has blocked the
-/// owner's recovery from resuming them, but only recovery settles their rows.
+/// owner's recovery from resuming them, so `cancel` may settle the ones found.
+/// Reporting them first keeps each one in the stop's answer.
 pub(super) fn observe_unregistered_watch_stops(
     database: &std::path::Path,
     session: &SessionKey,
     registered: &HashSet<ledger::Key>,
     owns_fence: bool,
     deadline: Instant,
+    cancel: impl FnOnce(&[WatchRow]),
     mut report: impl FnMut(&ledger::Key, RecordedWatchStop),
 ) -> rusqlite::Result<()> {
     if !database.is_file() || Instant::now() >= deadline {
@@ -717,24 +822,16 @@ pub(super) fn observe_unregistered_watch_stops(
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )?;
     conn.busy_timeout(Duration::from_millis(100))?;
-    let keys = {
-        let mut stmt = conn.prepare("SELECT carrier,call_key,frame_body FROM call_ledger WHERE state='DispatchStarted' AND frame_body IS NOT NULL")?;
-        let rows = stmt.query_map([], |row| {
-            Ok((
-                ledger::Key {
-                    carrier: row.get(0)?,
-                    call_key: row.get(1)?,
-                },
-                row.get::<_, Vec<u8>>(2)?,
-            ))
-        })?;
-        let mut keys = Vec::new();
+    let mut found = {
+        let mut stmt = conn.prepare("SELECT carrier,call_key,event_id,frame_body FROM call_ledger WHERE state='DispatchStarted' AND frame_body IS NOT NULL")?;
+        let rows = stmt.query_map([], |row| Ok((watch_row(row)?, row.get::<_, Vec<u8>>(3)?)))?;
+        let mut found = Vec::new();
         for row in rows {
             if Instant::now() >= deadline {
                 break;
             }
-            let (key, bytes) = row?;
-            if registered.contains(&key) {
+            let (row, bytes) = row?;
+            if registered.contains(&row.key) {
                 continue;
             }
             let Ok(body) = serde_json::from_slice::<Value>(&bytes) else {
@@ -753,22 +850,24 @@ pub(super) fn observe_unregistered_watch_stops(
                 continue;
             };
             if super::stop_session::key_for_principal(&principal).as_ref() == Some(session) {
-                report(&key, RecordedWatchStop::Found);
-                keys.push(key);
+                report(&row.key, RecordedWatchStop::Found);
+                found.push(row);
             }
         }
-        keys
+        found
     };
-    let mut keys = keys;
-    while !keys.is_empty() && Instant::now() < deadline {
-        keys.retain(|key| {
+    if owns_fence {
+        cancel(&found);
+    }
+    while !found.is_empty() && Instant::now() < deadline {
+        found.retain(|watch| {
             if Instant::now() >= deadline {
                 return true;
             }
-            let Ok(Some(row)) = ledger::get(&conn, key) else {
+            let Ok(Some(row)) = ledger::get(&conn, &watch.key) else {
                 return true;
             };
-            if row.state != ledger::State::Settled {
+            if row.event_id != watch.event_id || row.state != ledger::State::Settled {
                 return true;
             }
             let outcome = if owns_fence && row.outcome.as_deref() == Some("cancelled") {
@@ -776,10 +875,10 @@ pub(super) fn observe_unregistered_watch_stops(
             } else {
                 RecordedWatchStop::AlreadyFinished
             };
-            report(key, outcome);
+            report(&watch.key, outcome);
             false
         });
-        if !keys.is_empty() {
+        if !found.is_empty() {
             std::thread::sleep(
                 Duration::from_millis(20).min(deadline.saturating_duration_since(Instant::now())),
             );
@@ -792,7 +891,89 @@ pub(super) fn schedule_recovery(
     ctx: Arc<crate::context::AppContext>,
     metrics: Arc<super::DispatchPathMetrics>,
 ) {
-    tokio::task::spawn_blocking(move || recover_watches(ctx, &metrics.watch_yields));
+    let project = Arc::downgrade(&ctx);
+    let mut current = Some(ctx);
+    let mut delay = SCAN_RETRY_FIRST;
+    tokio::spawn(async move {
+        // A failed pass claimed nothing, so the project's own watches still
+        // wait for it. Retry without keeping an evicted project alive.
+        while let Some(ctx) = current.take().or_else(|| project.upgrade()) {
+            let recovery = metrics.clone();
+            let pass = tokio::task::spawn_blocking(move || {
+                let db = ctx.db()?;
+                Some((db, recover_watches(ctx, &recovery.watch_yields)))
+            })
+            .await;
+            match pass {
+                Ok(Some((db, Ok(Some(expiry_ms))))) => {
+                    return settle_abandoned_watches(db, metrics, expiry_ms).await;
+                }
+                Ok(Some((_, Err(error)))) => {
+                    log::warn!("held watch recovery failed and will be retried: {error}");
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(SCAN_RETRY_MAX);
+                }
+                Ok(Some((_, Ok(None))) | None) | Err(_) => return,
+            }
+        }
+    });
+}
+
+/// The delay after a failed scan of the saved watches doubles between these.
+const SCAN_RETRY_FIRST: Duration = Duration::from_secs(1);
+const SCAN_RETRY_MAX: Duration = Duration::from_secs(30);
+
+/// A project that never comes back can't settle its watches. Settle each watch
+/// when it expires, so no caller is left waiting. A scan that fails, for
+/// example because another process holds the database, is retried until it works.
+async fn settle_abandoned_watches(
+    db: Arc<crate::db::DbMutex>,
+    metrics: Arc<super::DispatchPathMetrics>,
+    expiry_ms: i64,
+) {
+    use std::sync::atomic::Ordering;
+    let until = |expiry_ms: i64| {
+        Duration::from_millis(u64::try_from(expiry_ms - ledger::now_ms()).unwrap_or(0))
+    };
+    let settling = &metrics.watch_yields.settling_abandoned;
+    if settling.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let mut wait = until(expiry_ms);
+    let mut retry = SCAN_RETRY_FIRST;
+    loop {
+        tokio::time::sleep(wait).await;
+        let db = db.clone();
+        let next = tokio::task::spawn_blocking(move || SavedWatches::settle_due(&db)).await;
+        match next {
+            Ok(Ok(Some(expiry_ms))) => {
+                wait = until(expiry_ms);
+                retry = SCAN_RETRY_FIRST;
+            }
+            Ok(Err(error)) => {
+                log::warn!("held watch settlement failed and will be retried: {error}");
+                wait = retry;
+                retry = (retry * 2).min(SCAN_RETRY_MAX);
+            }
+            Ok(Ok(None)) | Err(_) => break,
+        }
+    }
+    settling.store(false, Ordering::SeqCst);
+}
+
+/// Settle a stopped session's saved watches as cancelled. Stop has already
+/// blocked every project from resuming them, and the project that owns them may
+/// never come back to do this itself.
+pub(super) fn cancel_stopped_watches(executor: &super::Executor, watches: &[WatchRow]) {
+    if watches.is_empty() {
+        return;
+    }
+    // Every project shares one ledger database, so any project's context will do.
+    if let Some(db) = executor.actor_contexts().iter().find_map(|ctx| ctx.db()) {
+        for watch in watches {
+            watch.settle_stopped(&db);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1139,6 +1320,7 @@ mod tests {
                 &registered,
                 owns_fence,
                 Instant::now() + Duration::from_secs(3),
+                |_| {},
                 |key, result| {
                     let _ = report.send((key.clone(), result));
                 },
@@ -1147,7 +1329,7 @@ mod tests {
         let (key, state) = observations.recv().await.unwrap();
         assert_eq!(key.carrier, "own-watch");
         assert!(matches!(state, RecordedWatchStop::Found));
-        recover_watches(ctx, &watches);
+        recover_watches(ctx, &watches).unwrap();
         let (key, state) = observations.recv().await.unwrap();
         assert_eq!(key.carrier, "own-watch");
         assert!(matches!(state, RecordedWatchStop::Stopped));
@@ -1265,10 +1447,11 @@ mod tests {
                     Err(YieldAnswer::NotYieldable(NotYieldable::NotWaiting))
                 ));
                 refused.set(true);
-            });
+            })
+            .unwrap();
             assert!(refused.get(), "recovery must reach the fence");
         } else {
-            recover_watches(ctx.clone(), &watches);
+            recover_watches(ctx.clone(), &watches).unwrap();
         }
         assert!(watches.stop_session(&foreign).is_empty());
         let stops = watches.stop_session(&observer);
@@ -1425,7 +1608,7 @@ mod tests {
                 .state,
             ledger::State::DispatchStarted
         );
-        recover_watches(restarted.clone(), &WatchYields::default());
+        recover_watches(restarted.clone(), &WatchYields::default()).unwrap();
         std::fs::write(release, "").unwrap();
         let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let result = loop {
@@ -1472,7 +1655,7 @@ mod tests {
             .unwrap();
             ledger::hold_watch(&conn, &unknown, &serde_json::to_vec(&held).unwrap()).unwrap();
         }
-        recover_watches(restarted.clone(), &WatchYields::default());
+        recover_watches(restarted.clone(), &WatchYields::default()).unwrap();
         let row = ledger::get(&restarted.db().unwrap().lock().unwrap(), &unknown)
             .unwrap()
             .unwrap();
@@ -1562,6 +1745,351 @@ mod tests {
         drop(signal);
         let _other = yields.register(route, 9, None);
         assert!(!yields.request(route, 7), "an ended watch is not waiting");
+    }
+
+    /// Two projects sharing one ledger, and a watch the first one held before a restart.
+    struct SavedWatch {
+        _dir: tempfile::TempDir,
+        root: std::path::PathBuf,
+        other: std::path::PathBuf,
+        storage: std::path::PathBuf,
+        key: ledger::Key,
+        owner: SessionKey,
+        expires_at: i64,
+    }
+
+    impl SavedWatch {
+        /// `command` runs in the background until it ends on its own.
+        /// `watch_ms` is the watch's own limit. An `old_checkpoint` was written
+        /// before AFT saved the watch's project root.
+        fn new(command: Option<&str>, watch_ms: u64, old_checkpoint: bool) -> Self {
+            crate::subc::lower_hooks::register();
+            let dir = tempfile::tempdir().unwrap();
+            let storage = dir.path().join("storage");
+            let root = dir.path().join("project");
+            let other = dir.path().join("other-project");
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::create_dir_all(&other).unwrap();
+            let owner = SessionKey::new("direct", "runner", "held");
+            let old = recovery_context(&root, &storage);
+            let task = command.map_or_else(
+                || "bash-absent".to_owned(),
+                |command| {
+                    let launch = serde_json::from_value(json!({"id":"launch", "command":"bash", "session_id":"held", "params":{"command":command,"background":true,"timeout":30000}})).unwrap();
+                    let launched = crate::commands::bash::handle(&launch, &old);
+                    assert!(launched.success, "{launched:?}");
+                    launched.data["task_id"].as_str().unwrap().to_owned()
+                },
+            );
+            let principal = crate::sandbox_spawn::AuthenticatedPrincipal::RouteBind {
+                trust: crate::sandbox_spawn::PrincipalTrust::FirstParty,
+                route_channel: 8,
+                route_epoch: 1,
+                project_root: root.clone(),
+                harness: owner.harness.clone(),
+                session_id: owner.session.clone(),
+                principal_id: Some(owner.principal.clone()),
+            };
+            let request = serde_json::from_value(json!({"id":"watch", "command":"bash_watch", "session_id":"held", "task_id":task, "timeout_ms":watch_ms})).unwrap();
+            let mut checkpoint =
+                crate::sandbox_spawn::with_authenticated_principal(principal, || {
+                    WatchWait::new(
+                        old.clone(),
+                        request,
+                        crate::blocking_wait::ReplyBudget::with_deadline(
+                            Instant::now(),
+                            Instant::now() + Duration::from_millis(watch_ms + 5000),
+                        ),
+                        watch_ms,
+                    )
+                    .checkpoint()
+                });
+            if old_checkpoint {
+                checkpoint.as_object_mut().unwrap().remove("project_root");
+            }
+            let expires_at = checkpoint["started_ms"].as_i64().unwrap() + watch_ms as i64;
+            let held = json!({"content":[{"type":"text","text":""}],"held":{"reason":"running","yielded":true},"_aft_restart_watch":checkpoint,"_aft_watch_incarnation":"old-process","_aft_include_structured":true});
+            let key = ledger::Key {
+                carrier: "reserved:broca".into(),
+                call_key: "held-watch".into(),
+            };
+            let scope = ledger::ScopeIdentity {
+                owner: "core".into(),
+                scope_ref: "held".into(),
+                scope_epoch: 1,
+            };
+            {
+                let db = old.db().unwrap();
+                let conn = db.lock().unwrap();
+                let state = ledger::State::DispatchStarted;
+                ledger::admit(&conn, &key, "digest", Some(&scope), state).unwrap();
+                ledger::hold_watch(&conn, &key, &serde_json::to_vec(&held).unwrap()).unwrap();
+            }
+            old.bash_background().detach();
+            let saved = Self {
+                _dir: dir,
+                root,
+                other,
+                storage,
+                key,
+                owner,
+                expires_at,
+            };
+            let conn = crate::db::open(&saved.storage.join("aft.db")).unwrap();
+            ledger::recover(&conn).unwrap();
+            saved
+        }
+
+        /// The watch is settled and acknowledged, and a later call that is
+        /// still running reuses its key.
+        fn reuse_key(&self, ctx: &crate::context::AppContext) {
+            let db = ctx.db().unwrap();
+            let conn = db.lock().unwrap();
+            let result = ledger::unknown_held_result();
+            let now = ledger::now_ms();
+            assert!(ledger::settle(&conn, &self.key, &result, "ok", None, now).unwrap());
+            assert!(ledger::drop_entry(&conn, &self.key).unwrap());
+            let state = ledger::State::DispatchStarted;
+            ledger::admit(&conn, &self.key, "later", None, state).unwrap();
+        }
+
+        fn assert_later_call_runs(&self, ctx: &crate::context::AppContext) {
+            let row = self.row(ctx);
+            assert_eq!(row.digest, "later");
+            assert_eq!(row.state, ledger::State::DispatchStarted, "{row:?}");
+        }
+
+        fn row(&self, ctx: &crate::context::AppContext) -> ledger::Row {
+            let db = ctx.db().unwrap();
+            let conn = db.lock().unwrap();
+            ledger::get(&conn, &self.key).unwrap().unwrap()
+        }
+
+        async fn outcome(&self, ctx: &crate::context::AppContext) -> (String, Value) {
+            tokio::time::timeout(Duration::from_secs(25), async {
+                loop {
+                    let row = self.row(ctx);
+                    if row.state == ledger::State::Settled {
+                        let body = serde_json::from_slice(&row.frame.unwrap().body).unwrap();
+                        break (row.outcome.unwrap(), body);
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("the held watch settles")
+        }
+    }
+
+    /// Another process's write lock on the ledger. AFT's own connection gives up
+    /// on it at once, instead of after SQLite's usual five seconds.
+    fn block_ledger_writes(
+        ctx: &crate::context::AppContext,
+        storage: &std::path::Path,
+    ) -> rusqlite::Connection {
+        let db = ctx.db().unwrap();
+        db.lock().unwrap().busy_timeout(Duration::ZERO).unwrap();
+        let other = rusqlite::Connection::open(storage.join("aft.db")).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        other
+    }
+
+    #[tokio::test]
+    async fn abandoned_watch_settles_after_the_database_was_busy_at_its_expiry() {
+        let saved = SavedWatch::new(None, 1500, false);
+        let other = recovery_context(&saved.other, &saved.storage);
+        let metrics = Arc::new(super::super::DispatchPathMetrics::new());
+        schedule_recovery(other.clone(), metrics.clone());
+        let waiting = &metrics.watch_yields.settling_abandoned;
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while !waiting.load(std::sync::atomic::Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the watch is left until it expires");
+        let writer = block_ledger_writes(&other, &saved.storage);
+        let expiry = u64::try_from(saved.expires_at - ledger::now_ms()).unwrap_or(0);
+        tokio::time::sleep(Duration::from_millis(expiry + 500)).await;
+        assert_eq!(saved.row(&other).state, ledger::State::DispatchStarted);
+        drop(writer);
+        assert_eq!(saved.outcome(&other).await.0, "outcome_unknown");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn held_watch_resumes_after_the_database_was_busy_at_the_restart() {
+        let saved = SavedWatch::new(Some("sleep 3"), 20_000, false);
+        let own = recovery_context(&saved.root, &saved.storage);
+        let writer = block_ledger_writes(&own, &saved.storage);
+        schedule_recovery(
+            own.clone(),
+            Arc::new(super::super::DispatchPathMetrics::new()),
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        drop(writer);
+        let (outcome, body) = saved.outcome(&own).await;
+        assert_eq!(outcome, "ok", "{body}");
+    }
+
+    #[cfg(unix)]
+    async fn recover_with_other_project_first(old_checkpoint: bool) {
+        let saved = SavedWatch::new(Some("sleep 2"), 20_000, old_checkpoint);
+        let watches = WatchYields::default();
+        let other = recovery_context(&saved.other, &saved.storage);
+        let expiry_ms = recover_watches(other.clone(), &watches)
+            .unwrap()
+            .expect("the watch is left");
+        assert!(expiry_ms > ledger::now_ms());
+        assert_eq!(saved.row(&other).state, ledger::State::DispatchStarted);
+
+        let owner = recovery_context(&saved.root, &saved.storage);
+        assert_eq!(recover_watches(owner.clone(), &watches).unwrap(), None);
+        // A later pass of the other project must not touch the claimed watch.
+        assert_eq!(recover_watches(other, &watches).unwrap(), None);
+        let (outcome, body) = saved.outcome(&owner).await;
+        assert_eq!(outcome, "ok", "{body}");
+        assert!(
+            body["content"].to_string().contains("completed (exit 0)"),
+            "{body}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn held_watch_resumes_in_its_own_project_when_another_comes_back_first() {
+        recover_with_other_project_first(false).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn held_watch_saved_without_its_root_resumes_in_its_callers_project() {
+        recover_with_other_project_first(true).await;
+    }
+
+    #[tokio::test]
+    async fn another_project_settles_a_held_watch_that_expired_during_the_restart() {
+        let saved = SavedWatch::new(None, 1, false);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let other = recovery_context(&saved.other, &saved.storage);
+        assert_eq!(
+            recover_watches(other.clone(), &WatchYields::default()).unwrap(),
+            None
+        );
+        let row = saved.row(&other);
+        assert_eq!(row.state, ledger::State::Settled);
+        assert_eq!(row.outcome.as_deref(), Some("outcome_unknown"));
+    }
+
+    #[tokio::test]
+    async fn held_watch_of_a_project_that_never_comes_back_settles_when_it_expires() {
+        let saved = SavedWatch::new(None, 3000, false);
+        let other = recovery_context(&saved.other, &saved.storage);
+        schedule_recovery(
+            other.clone(),
+            Arc::new(super::super::DispatchPathMetrics::new()),
+        );
+        let (outcome, _) = saved.outcome(&other).await;
+        assert_eq!(outcome, "outcome_unknown");
+        let settled_at = saved.row(&other).settled_at.unwrap();
+        assert!(settled_at >= saved.expires_at, "settled before it expired");
+    }
+
+    #[tokio::test]
+    async fn expired_watch_cleanup_spares_a_later_call_that_reused_the_key() {
+        let saved = SavedWatch::new(None, 1, false);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let other = recovery_context(&saved.other, &saved.storage);
+        let db = other.db().unwrap();
+        let found = SavedWatches::scan(&db, Some(&saved.other)).unwrap();
+        assert_eq!(found.expired.len(), 1);
+        saved.reuse_key(&other);
+        found.settle_expired(&db).unwrap();
+        saved.assert_later_call_runs(&other);
+    }
+
+    #[tokio::test]
+    async fn recovery_of_a_stopped_watch_spares_a_later_call_that_reused_the_key() {
+        let saved = SavedWatch::new(None, 20_000, false);
+        let watches = WatchYields::default();
+        watches.stop_session(&saved.owner);
+        let own = recovery_context(&saved.root, &saved.storage);
+        let fenced = std::cell::Cell::new(false);
+        recover_watches_with_fence_observer(own.clone(), &watches, |_| {
+            fenced.set(true);
+            saved.reuse_key(&own);
+        })
+        .unwrap();
+        assert!(fenced.get(), "the stop blocked the watch from resuming");
+        saved.assert_later_call_runs(&own);
+    }
+
+    #[tokio::test]
+    async fn stop_session_spares_a_later_call_that_reused_a_held_watchs_key() {
+        let saved = SavedWatch::new(None, 20_000, false);
+        let other = recovery_context(&saved.other, &saved.storage);
+        let executor = crate::context::Executor::new();
+        let other_root = crate::path_identity::ProjectRootId::from_path(&saved.other).unwrap();
+        assert!(executor.register_actor(other_root, other.clone()));
+        let mut reported = Vec::new();
+        observe_unregistered_watch_stops(
+            &saved.storage.join("aft.db"),
+            &saved.owner,
+            &HashSet::new(),
+            true,
+            Instant::now() + Duration::from_secs(1),
+            |watches| {
+                saved.reuse_key(&other);
+                cancel_stopped_watches(&executor, watches);
+            },
+            |_, stop| reported.push(stop),
+        )
+        .unwrap();
+        saved.assert_later_call_runs(&other);
+        assert!(
+            matches!(reported[..], [RecordedWatchStop::Found]),
+            "the later call's state is not the watch's"
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_session_cancels_a_held_watch_whose_project_has_not_come_back() {
+        let saved = SavedWatch::new(None, 20_000, false);
+        let watches = WatchYields::default();
+        let other = recovery_context(&saved.other, &saved.storage);
+        assert!(recover_watches(other.clone(), &watches).unwrap().is_some());
+        let (_, registered, owns_fence) = watches.stop_session_with_registered(&saved.owner);
+        assert!(registered.is_empty() && owns_fence);
+        let executor = crate::context::Executor::new();
+        let other_root = crate::path_identity::ProjectRootId::from_path(&saved.other).unwrap();
+        assert!(executor.register_actor(other_root, other.clone()));
+        let database = saved.storage.join("aft.db");
+        let owner = saved.owner.clone();
+        let reported = tokio::task::spawn_blocking(move || {
+            let mut reported = Vec::new();
+            observe_unregistered_watch_stops(
+                &database,
+                &owner,
+                &registered,
+                owns_fence,
+                Instant::now() + Duration::from_secs(10),
+                |keys| cancel_stopped_watches(&executor, keys),
+                |_, stop| reported.push(stop),
+            )
+            .unwrap();
+            reported
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            reported[..],
+            [RecordedWatchStop::Found, RecordedWatchStop::Stopped]
+        ));
+        assert_eq!(saved.outcome(&other).await.0, "cancelled");
+        // The project coming back later must not revive the stopped watch.
+        let own = recovery_context(&saved.root, &saved.storage);
+        assert_eq!(recover_watches(own, &watches).unwrap(), None);
+        assert!(watches.held(&saved.key).is_none());
     }
 
     #[cfg(test)]

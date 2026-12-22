@@ -2,10 +2,6 @@ use super::*;
 use subc_protocol::session::{HealthReport, HealthStatus, MODULE_CONTROL_OP_HEALTH_CHECK};
 use subc_transport::read_frame;
 
-/// Backoff bounds for retrying the first settings fetch after a transient
-/// control failure.
-const FIRST_VIEW_RETRY_MIN: Duration = Duration::from_secs(1);
-const FIRST_VIEW_RETRY_MAX: Duration = Duration::from_secs(30);
 pub const PROJECT_SETTINGS_CAPABILITY: &str = "config.settings.projects/v1";
 
 pub(super) enum FirstViewError {
@@ -255,7 +251,7 @@ pub(super) async fn drive_first_view(
     // next attempt.
     let declared = std::sync::atomic::AtomicBool::new(false);
     let mut retry_delay: Option<Duration> = None;
-    let mut backoff = FIRST_VIEW_RETRY_MIN;
+    let mut backoff = FETCH_RETRY_MIN;
     loop {
         let attempt_fetch = should_fetch;
         let attempt_declare = !declared.load(std::sync::atomic::Ordering::Acquire);
@@ -365,10 +361,10 @@ pub(super) async fn drive_first_view(
             FirstViewError::Waiting("settings_request_failed" | "settings_catalog_unavailable")
         );
         if changed {
-            backoff = FIRST_VIEW_RETRY_MIN;
+            backoff = FETCH_RETRY_MIN;
         } else if transient && declaration.is_some() {
             retry_delay = Some(backoff);
-            backoff = (backoff * 2).min(FIRST_VIEW_RETRY_MAX);
+            backoff = (backoff * 2).min(FETCH_RETRY_MAX);
         }
         should_fetch = changed || retry_delay.is_some();
         if declaration.is_none() {

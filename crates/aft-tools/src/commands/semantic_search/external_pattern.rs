@@ -17,13 +17,14 @@ impl Corpus<'_> {
         compiled: &pattern_compile::CompiledPattern,
         include_tests: bool,
     ) -> std::io::Result<crate::search_index::GrepFileCollection> {
+        let limits = regex_route::limits();
         let mut collection = super::waits::timed(super::waits::SearchWait::Rayon, || {
             self.index.snapshot().collect_grep_matches_by_file(
                 compiled,
                 &PathFilters::default(),
                 self.root,
                 grep_path_exclusion(include_tests),
-                regex_route::limits(),
+                limits,
                 &regex_route::examine_priority,
                 &regex_route::keep_past_line_limit,
             )
@@ -109,7 +110,8 @@ impl Corpus<'_> {
     fn disclose(&self, response: &mut Response, semantic_served: bool) {
         let _ = semantic_served;
         let folder = folder_scope::folder();
-        let searched = folder.as_deref().unwrap_or(self.root).display();
+        let searched =
+            aft_base::windows_path::display_path_text(folder.as_deref().unwrap_or(self.root));
         if response.success {
             let Some(data) = response.data.as_object_mut() else {
                 return;

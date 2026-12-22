@@ -838,9 +838,18 @@ async fn late_result_bus_retry_requires_a_held_settlement() {
 
 #[test]
 fn late_result_bus_live_scan_uses_existing_retention_index() {
+    assert_scan_plan(LIVE_SCAN_SQL, "idx_call_ledger_retention");
+}
+
+#[test]
+fn late_result_bus_held_scan_uses_the_held_settlement_index() {
+    assert_scan_plan(HELD_SCAN_SQL, "idx_call_ledger_held_settled");
+}
+
+fn assert_scan_plan(sql: &str, index: &str) {
     let (_dir, conn) = database();
     let plan: Vec<String> = conn
-        .prepare(&format!("EXPLAIN QUERY PLAN {LIVE_SCAN_SQL}"))
+        .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
         .unwrap()
         .query_map(params![10_000, 1, bind_usize(SCAN_BATCH).unwrap()], |row| {
             row.get(3)
@@ -850,7 +859,7 @@ fn late_result_bus_live_scan_uses_existing_retention_index() {
         .unwrap();
     assert!(
         plan.iter()
-            .any(|line| line.contains("SEARCH call_ledger USING INDEX idx_call_ledger_retention")),
+            .any(|line| line.contains(&format!("SEARCH call_ledger USING INDEX {index}"))),
         "{plan:?}"
     );
     assert!(
@@ -859,4 +868,61 @@ fn late_result_bus_live_scan_uses_existing_retention_index() {
             .any(|line| line.contains("SCAN call_ledger") || line.contains("TEMP B-TREE")),
         "{plan:?}"
     );
+}
+
+/// Settles 180 calls that were answered directly, 350 ms apart, handling the
+/// hint of each before the next, then one held call. Returns the rows the
+/// publisher read for the direct answers, and for the held one.
+async fn rows_read_per_hint(conn: &aft_db::db::TrackedConnection) -> (usize, usize) {
+    let mut state = DeliveryState::default();
+    let mut publisher = RecordingPublisher::default();
+    drain(conn, &mut state, &mut publisher).await;
+    let mut direct = 0;
+    for index in 1..=180 {
+        let call = key(&format!("direct-{index}"));
+        admit(conn, &call, "reserved:broca");
+        ledger::settle(conn, &call, &frame(), "ok", None, index * 350).unwrap();
+        state.hint();
+        direct += drain(conn, &mut state, &mut publisher).await;
+        assert_eq!(state.high_water.settled_at, index * 350);
+    }
+    assert!(publisher.attempts.is_empty());
+    let held = key("held");
+    admit_held(conn, &held, "reserved:broca");
+    ledger::settle(conn, &held, &frame(), "ok", None, 181 * 350).unwrap();
+    state.hint();
+    let visited = drain(conn, &mut state, &mut publisher).await;
+    assert_eq!(publisher.attempts.len(), 1);
+    // The held row leaves the overlap once later calls settle after it.
+    let later = key("later");
+    admit(conn, &later, "reserved:broca");
+    ledger::settle(conn, &later, &frame(), "ok", None, 300 * 350).unwrap();
+    state.hint();
+    drain(conn, &mut state, &mut publisher).await;
+    state.hint();
+    assert_eq!(
+        scan_ledger(conn, &state.position, SCAN_BATCH)
+            .unwrap()
+            .notices
+            .len(),
+        0
+    );
+    assert_eq!(publisher.attempts.len(), 1);
+    (direct, visited)
+}
+
+#[tokio::test]
+async fn late_result_bus_reads_only_rows_that_can_wake_a_reader() {
+    let (_dir, conn) = database();
+    assert_eq!(rows_read_per_hint(&conn).await, (0, 1));
+}
+
+/// A store opened for reading only may not have the held-settlement index.
+#[tokio::test]
+async fn late_result_bus_still_wakes_held_calls_without_the_held_index() {
+    let (_dir, conn) = database();
+    conn.execute_batch("DROP INDEX idx_call_ledger_held_settled")
+        .unwrap();
+    // Every hint reads again each settlement of the last ten seconds.
+    assert_eq!(rows_read_per_hint(&conn).await, (4_965, 30));
 }

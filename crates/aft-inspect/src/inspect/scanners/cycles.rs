@@ -1,12 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Instant, UNIX_EPOCH};
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::cache_freshness::{self, FileFreshness};
+use crate::cache_freshness::SourceStamp;
 use crate::inspect::job::{canonicalize_normalized, normalize_path};
 use crate::inspect::oxc_engine::{
     analyze_file_facts, AnalyzeOptions, DynamicImportFact, ExportFact, FileFacts, FileId,
@@ -100,21 +99,22 @@ pub(crate) fn run_cycles_scan_with_oxc(
     let mut contributions = Vec::new();
     let mut oxc_paths = BTreeSet::new();
     let parse_errors_by_file = parse_errors_by_file(oxc_result);
-    let skipped_files = skipped_files_payload(&project_root, oxc_result);
     let mut edges_by_file = cycle_edges_by_file(&project_root, oxc_result);
 
     for facts in &oxc_result.facts {
         let path = normalize_path(&facts.path);
         oxc_paths.insert(path.clone());
-        if let Some(contribution) = cycle_file_contribution(
+        contributions.push(cycle_file_contribution(
             &project_root,
             facts,
+            oxc_result.facts_stamp(facts),
             edges_by_file.remove(&path).unwrap_or_default(),
             parse_errors_by_file.get(&path),
-            &skipped_files,
-        ) {
-            contributions.push(contribution);
-        }
+        ));
+    }
+
+    for (file, target) in oxc_result.outside_root(&project_root, &job.scope_files) {
+        contributions.push(outside_root_contribution(&project_root, &file, target));
     }
 
     for error in &oxc_result.errors {
@@ -122,7 +122,7 @@ pub(crate) fn run_cycles_scan_with_oxc(
         if oxc_paths.contains(&path) {
             continue;
         }
-        if let Some(contribution) = read_error_contribution(&project_root, error) {
+        if let Some(contribution) = read_error_contribution(&project_root, oxc_result, error) {
             contributions.push(contribution);
         }
     }
@@ -300,12 +300,11 @@ fn cycle_edge_contribution(
 fn cycle_file_contribution(
     project_root: &Path,
     facts: &FileFacts,
+    freshness: SourceStamp,
     edges: Vec<CycleEdgeContribution>,
     parse_errors: Option<&Vec<String>>,
-    skipped_files: &[Value],
-) -> Option<FileContribution> {
+) -> FileContribution {
     let path = &facts.path;
-    let freshness = freshness_from_facts(facts)?;
     let relative = relative_string(project_root, path);
     let facts_payload = OxcCycleFactsPayload {
         format_version: FACTS_FORMAT_VERSION,
@@ -339,27 +338,22 @@ fn cycle_file_contribution(
                 ),
             );
         }
-        if !skipped_files.is_empty() {
-            object.insert(
-                "skipped_files".to_string(),
-                Value::Array(skipped_files.to_vec()),
-            );
-        }
     }
-    Some(FileContribution::new(
+    FileContribution::new(
         InspectCategory::Cycles,
         path.to_path_buf(),
         freshness,
         contribution,
-    ))
+    )
 }
 
 fn read_error_contribution(
     project_root: &Path,
+    oxc_result: &OxcEngineResult,
     error: &OxcEngineError,
 ) -> Option<FileContribution> {
     let path = normalize_path(&absolute_path(project_root, &error.file));
-    let freshness = freshness_for_existing_file(&path)?;
+    let freshness = oxc_result.error_stamp(&path)?;
     let relative = relative_string(project_root, &path);
     let contribution = json!({
         "format_version": CYCLE_FACTS_FORMAT_VERSION,
@@ -379,7 +373,7 @@ fn read_error_contribution(
 }
 
 fn non_js_empty_contribution(project_root: &Path, path: &Path) -> Option<FileContribution> {
-    let freshness = freshness_for_existing_file(path)?;
+    let freshness = super::source_text::metadata_freshness(path).ok()?;
     let contribution = json!({
         "format_version": CYCLE_FACTS_FORMAT_VERSION,
         "file": relative_string(project_root, path),
@@ -391,31 +385,6 @@ fn non_js_empty_contribution(project_root: &Path, path: &Path) -> Option<FileCon
         freshness,
         contribution,
     ))
-}
-
-/// Freshness for a file whose facts were just built: stat it, and reuse the
-/// content hash the facts already carry (the same hash of the same bytes)
-/// instead of reading the file again.
-fn freshness_from_facts(facts: &FileFacts) -> Option<FileFreshness> {
-    let metadata = fs::metadata(&facts.path).ok()?;
-    let content_hash = match blake3::Hash::from_hex(&facts.content_hash) {
-        Ok(hash) if metadata.len() <= cache_freshness::CONTENT_HASH_SIZE_CAP => hash,
-        _ => return cache_freshness::collect(&facts.path).ok(),
-    };
-    Some(FileFreshness {
-        mtime: metadata.modified().unwrap_or(UNIX_EPOCH),
-        size: metadata.len(),
-        content_hash,
-    })
-}
-
-fn freshness_for_existing_file(path: &Path) -> Option<FileFreshness> {
-    let metadata = fs::metadata(path).ok()?;
-    Some(FileFreshness {
-        mtime: metadata.modified().unwrap_or(UNIX_EPOCH),
-        size: metadata.len(),
-        content_hash: cache_freshness::zero_hash(),
-    })
 }
 
 #[derive(Debug, Clone)]
@@ -813,17 +782,23 @@ fn honesty_fields<'a>(
     (scanned_files, parse_errors, skipped_files)
 }
 
-fn skipped_files_payload(project_root: &Path, oxc_result: &OxcEngineResult) -> Vec<Value> {
-    oxc_result
-        .skipped_outside_root
-        .iter()
-        .map(|file| {
-            json!({
-                "file": relative_string(project_root, file),
+/// The entry of a file that resolves outside the project. Only this entry may
+/// name the skip: it goes when the file goes, and with it the gap.
+fn outside_root_contribution(project_root: &Path, file: &Path, target: &Path) -> FileContribution {
+    FileContribution::new(
+        InspectCategory::Cycles,
+        file,
+        SourceStamp::unread(None),
+        json!({
+            "format_version": CYCLE_FACTS_FORMAT_VERSION,
+            "file": relative_string(project_root, file),
+            "edges": [],
+            "skipped_files": [{
+                "file": relative_string(project_root, target),
                 "message": "outside project root",
-            })
-        })
-        .collect()
+            }],
+        }),
+    )
 }
 
 fn absolute_path(project_root: &Path, path: &Path) -> PathBuf {
@@ -912,6 +887,8 @@ fn language_name(language: LangId) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cache_freshness;
+    use std::fs;
 
     #[test]
     fn audit05_scc_sibling_cross_edge_preserves_cycle() {
@@ -981,7 +958,7 @@ mod tests {
         for contribution in &success.contributions {
             assert_eq!(
                 contribution.freshness,
-                cache_freshness::collect(&contribution.file_path).unwrap()
+                SourceStamp::collect(&contribution.file_path).unwrap()
             );
         }
         // Rolling the same contributions up from the cache gives the same

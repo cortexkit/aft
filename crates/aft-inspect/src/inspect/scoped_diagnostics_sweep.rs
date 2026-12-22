@@ -28,6 +28,7 @@ use crate::lsp::roots::{RootPathMode, ServerKey};
 use crate::lsp::tsconfig_membership::TsconfigMembershipCache;
 
 mod pyright;
+mod sourcekit;
 mod typescript_refresh;
 
 /// The maximum number of scoped files one inspect opens for analysis. Opening a document
@@ -53,6 +54,10 @@ use aft_base::host_tool_names::reply_tool_name;
 /// rejected the change). The server's analysis describes the older text.
 fn drift_resync_failed_reason() -> String {
     format!("changed on disk since the server last analyzed it, and AFT could not send it the current text; retry {}", reply_tool_name("aft_inspect"))
+}
+
+fn analysis_progress_pending_reason() -> String {
+    format!("analysis_progress_pending: the server has not completed analysis of its published reports; retry {}", reply_tool_name("aft_inspect"))
 }
 
 /// Why Rust files are incomplete while rust-analyzer's check of the current
@@ -502,9 +507,10 @@ pub(crate) fn sweep_scoped_files_in_pass(
     // Reserve time after the last diagnostic response to check the inputs again.
     let typescript_recheck_deadline = pyright_refresh.work_deadline(deadline);
     let deadline = typescript_refresh.work_deadline(typescript_recheck_deadline);
+    sourcekit::IndexCertificates::synchronize(ctx, &selected, deadline);
     // A check an earlier request expected and that never began is asked for
     // again now, so it can run while the files are opened.
-    let mut push_reports = {
+    let (mut push_reports, sourcekit) = {
         let mut lsp = manager.lock();
         // Apply queued compiler pushes first, so the files whose compiler
         // errors could not be matched to their content are known below.
@@ -512,7 +518,10 @@ pub(crate) fn sweep_scoped_files_in_pass(
         for key in &rust_needing_compiler {
             lsp.rearm_unreported_rust_check(key);
         }
-        lsp.scoped_report_lease()
+        (
+            lsp.scoped_report_lease(),
+            sourcekit::IndexCertificates::capture(&lsp, &involved),
+        )
     };
 
     // Deliver all document bodies before starting expensive analysis requests.
@@ -557,8 +566,11 @@ pub(crate) fn sweep_scoped_files_in_pass(
                     return false;
                 }
                 if lsp
-                    .resync_drifted_document(file, std::slice::from_ref(*key))
+                    .refresh_sourcekit_document_after_index(key, file)
                     .is_ok()
+                    && lsp
+                        .resync_drifted_document(file, std::slice::from_ref(*key))
+                        .is_ok()
                 {
                     true
                 } else {
@@ -923,7 +935,10 @@ pub(crate) fn sweep_scoped_files_in_pass(
             sweep.still_checking = checking.into_iter().chain(unreported).collect();
             for (file, keys) in &selected {
                 if let Some(key) = keys.iter().find(|key| analysis_pending.contains(*key)) {
-                    sweep.unanswered.insert(file.clone(), (key.clone(), format!("analysis_progress_pending: the server has not completed analysis of its published reports; retry {}", reply_tool_name("aft_inspect"))));
+                    sweep.unanswered.insert(
+                        file.clone(),
+                        (key.clone(), analysis_progress_pending_reason()),
+                    );
                 }
             }
             break;
@@ -1052,6 +1067,7 @@ pub(crate) fn sweep_scoped_files_in_pass(
             }
         }
     }
+    sourcekit.finish(ctx, &selected, &mut sweep);
     sweep.push_reports = Some(push_reports);
     sweep
 }

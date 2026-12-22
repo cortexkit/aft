@@ -86,6 +86,7 @@ impl RefResolver for EntorhinalRefs {
             harness: harness.to_owned(),
             session: session.to_owned(),
             storage_harness: native.storage_harness,
+            agent_id: Some(registered.agent_id),
         })
     }
 }

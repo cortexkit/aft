@@ -614,10 +614,14 @@ pub(super) fn run_pass(
     registry.evaluate_erased_watch_targets();
     let tasks = registry.running_tasks();
     awaiting_reader.retain(|task_id, _| tasks.iter().any(|task| &task.task_id == task_id));
+    let shells_watched = registry.shells_watched();
     for task in tasks {
         // Stamp output before any branch below can skip this task, so the
         // shell feed hears about new output from every task in the index.
-        registry.note_shell_output(&task);
+        // Without an app watching the feed, nobody reads the stamps.
+        if shells_watched {
+            registry.note_shell_output(&task);
+        }
         if let Some(reason) = registry.memory_limit_exceeded(&task) {
             schedule_memory_kill(registry, &task, reason);
             continue;

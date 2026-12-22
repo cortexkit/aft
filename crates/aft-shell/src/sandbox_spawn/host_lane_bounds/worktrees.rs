@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Read};
@@ -35,6 +36,8 @@ pub(crate) fn registered_worktrees(root: &Path) -> io::Result<Vec<PathBuf>> {
             if !entry.symlink_metadata()?.is_dir() {
                 continue;
             }
+            #[cfg(any(test, feature = "test-support"))]
+            registration_reads::observe(&entry);
             let dot_git = entry.join(pointer(&entry.join("gitdir"), b"")?);
             let Some(folder) = dot_git
                 .parent()
@@ -82,7 +85,17 @@ fn common_dir(git_dir: &Path) -> io::Result<PathBuf> {
 /// Read Git's registration files without running Git or importing its config.
 /// Stale registrations are fine for a write bound: include the recorded root,
 /// even if it is missing. This roster is not an authority to offer worktrees.
-pub(super) fn checkout_roots(root: &Path, bounds: &mut WriteBounds) -> io::Result<Vec<PathBuf>> {
+///
+/// `registries` names the `worktrees` folders this set of bounds already
+/// covers. Every checkout of one repository shares that folder, so only the
+/// first of them reads it. The result for a later one leaves out the worktrees
+/// the first one returned; the caller must add every result to `bounds`. Start
+/// each set of bounds with an empty one, so nothing read earlier is trusted.
+pub(super) fn checkout_roots(
+    root: &Path,
+    bounds: &mut WriteBounds,
+    registries: &mut HashSet<PathBuf>,
+) -> io::Result<Vec<PathBuf>> {
     let mut roots = vec![root.to_path_buf()];
     let Some((checkout, git_dir)) = find_checkout(root)? else {
         return Ok(roots);
@@ -102,12 +115,14 @@ pub(super) fn checkout_roots(root: &Path, bounds: &mut WriteBounds) -> io::Resul
         bounds.trees.push(git_dir);
     }
     let registry = common.join("worktrees");
-    if metadata_if_present(&registry)?.is_some() {
-        for entry in fs::read_dir(registry)? {
+    if !registries.contains(&registry) && metadata_if_present(&registry)?.is_some() {
+        for entry in fs::read_dir(&registry)? {
             let entry = entry?.path();
             if !entry.symlink_metadata()?.is_dir() {
                 return Err(io::Error::other("unreadable Git worktree registration"));
             }
+            #[cfg(any(test, feature = "test-support"))]
+            registration_reads::observe(&entry);
             let dot_git = entry.join(pointer(&entry.join("gitdir"), b"")?);
             if dot_git.file_name() != Some(OsStr::new(".git")) {
                 return Err(io::Error::other("unrecognized Git worktree pointer"));
@@ -129,10 +144,45 @@ pub(super) fn checkout_roots(root: &Path, bounds: &mut WriteBounds) -> io::Resul
         bounds.files.extend(
             ["packed-refs", "packed-refs.lock", "packed-refs.new"].map(|name| common.join(name)),
         );
+        registries.insert(registry);
     }
     roots.sort_unstable();
     roots.dedup();
     Ok(roots)
+}
+
+/// Lets a test run code at each worktree registration read on its thread.
+#[cfg(any(test, feature = "test-support"))]
+pub mod registration_reads {
+    use std::cell::RefCell;
+    use std::path::Path;
+    use std::rc::Rc;
+
+    type Observer = Rc<dyn Fn(&Path)>;
+
+    thread_local! {
+        static OBSERVER: RefCell<Option<Observer>> = const { RefCell::new(None) };
+    }
+
+    /// Call `observer` with each registration folder just before it is read.
+    pub fn with_observer<T>(observer: impl Fn(&Path) + 'static, run: impl FnOnce() -> T) -> T {
+        struct Reset(Option<Observer>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                OBSERVER.with(|current| *current.borrow_mut() = self.0.take());
+            }
+        }
+        let _reset = Reset(OBSERVER.with(|current| current.replace(Some(Rc::new(observer)))));
+        run()
+    }
+
+    pub(super) fn observe(registration: &Path) {
+        // Clone first: an observer may itself start a read.
+        let observer = OBSERVER.with(|current| current.borrow().clone());
+        if let Some(observer) = observer {
+            observer(registration);
+        }
+    }
 }
 
 fn find_checkout(root: &Path) -> io::Result<Option<(PathBuf, PathBuf)>> {

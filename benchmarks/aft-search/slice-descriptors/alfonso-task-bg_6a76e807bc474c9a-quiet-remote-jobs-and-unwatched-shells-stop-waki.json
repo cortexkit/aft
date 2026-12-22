@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "Remote job workers wake on cancel or stop changes instead of polling, and the watchdog samples shell output sizes only while an app watches the shells list. Search routing, candidates, and ranking are unchanged."
+}

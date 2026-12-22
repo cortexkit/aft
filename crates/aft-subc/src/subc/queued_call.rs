@@ -263,6 +263,23 @@ impl AdmissionWait {
         .map_err(SubcError::FrameBuild)
     }
 
+    /// The answer the call ledger holds for this request.
+    pub(super) fn recorded_frame(
+        &self,
+        recorded: crate::db::call_ledger::RecordedFrame,
+    ) -> Result<Frame, SubcError> {
+        Frame::build_with_version(
+            self.meta.ver,
+            recorded.ty,
+            self.meta.flags,
+            self.route.channel,
+            self.route.epoch,
+            self.corr,
+            recorded.body,
+        )
+        .map_err(SubcError::FrameBuild)
+    }
+
     pub(super) fn released_frame(&self) -> Result<Frame, SubcError> {
         released_frame(self.route, self.corr, self.meta)
     }

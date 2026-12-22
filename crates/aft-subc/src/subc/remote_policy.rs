@@ -2,6 +2,11 @@
 use super::*;
 use crate::exec_remote::persistence::{self as store, PolicyKey};
 
+mod warnings;
+#[cfg(test)]
+pub(super) use warnings::policy_unavailable_error;
+pub(super) use warnings::{policy_unavailable, warn_policy_unavailable};
+
 pub fn key(identity: &RouteIdentity, preset: Option<&str>) -> Option<PolicyKey> {
     // A requested worker preset cannot turn a head scope into a worker or
     // make an old head-scoped row an enforceable routing policy. A codemode
@@ -115,7 +120,11 @@ pub(super) fn catalog_with_overrides(
         && ctx.database_runtime_initializing()
     {
         return Err(if awaits_policy_store(ctx, identity) {
-            policy_unavailable()
+            policy_unavailable(
+                &identity.session,
+                "catalog_with_overrides.open",
+                "persistence is still opening after catalog admission",
+            )
         } else {
             subc_protocol::ErrorBody::new(
                 "database_initializing",
@@ -694,13 +703,20 @@ pub(super) fn confined(ctx: &AppContext, identity: &RouteIdentity) -> Confinemen
     #[cfg(test)]
     ctx.run_after_policy_memory_miss_hook_for_test();
     use super::persistence::timing;
-    let (Some(key), Some(db)) = (key(identity, Some("worker")), timing::slot(|| ctx.db())) else {
+    let Some(key) = key(identity, Some("worker")) else {
+        return Ok(false);
+    };
+    let Some(db) = timing::slot(|| ctx.db()) else {
         // A busy handle slot can hide an empty, never-configured store from
         // the memory probe. Recheck after waiting for the slot off the loop.
         return if ctx.database_runtime_unconfigured() {
             Ok(false)
         } else {
-            Err(policy_unavailable())
+            Err(policy_unavailable(
+                &identity.session,
+                "confined.db_slot",
+                database_unavailable_reason(ctx),
+            ))
         };
     };
     // A confining save can invalidate another epoch's fallback read. Retry
@@ -709,8 +725,10 @@ pub(super) fn confined(ctx: &AppContext, identity: &RouteIdentity) -> Confinemen
     for _ in 0..3 {
         let generation = ctx.policy_confinement_generation();
         ctx.note_policy_confinement_read();
-        let conn = timing::connection(|| db.lock()).map_err(|_| policy_unavailable())?;
-        let confined = store::confined(&conn, &key).map_err(|_| policy_unavailable())?;
+        let conn = timing::connection(|| db.lock())
+            .map_err(|error| policy_unavailable(&identity.session, "confined.db_lock", error))?;
+        let confined = store::confined(&conn, &key)
+            .map_err(|error| policy_unavailable(&identity.session, "confined.lookup", error))?;
         drop(conn);
         #[cfg(test)]
         ctx.run_after_policy_read_hook_for_test();
@@ -724,7 +742,11 @@ pub(super) fn confined(ctx: &AppContext, identity: &RouteIdentity) -> Confinemen
         }
         return Ok(confined);
     }
-    Err(policy_unavailable())
+    Err(policy_unavailable(
+        &identity.session,
+        "confined.generation",
+        "a catalog save invalidated each confinement read",
+    ))
 }
 
 /// A route's saved confinement: whether its scoped worker saved
@@ -756,24 +778,29 @@ impl CarriedConfinement {
         }
     }
 
-    pub(super) fn unavailable() -> Self {
+    pub(super) fn unavailable(
+        session: &str,
+        path: &'static str,
+        cause: impl std::fmt::Display,
+    ) -> Self {
         Self {
-            read: Err(policy_unavailable()),
+            read: Err(policy_unavailable(session, path, cause)),
             generation: 0,
         }
     }
 
     fn current(&self, ctx: &AppContext) -> Option<ConfinementRead> {
-        (self.read != Ok(false) || self.generation == ctx.policy_confinement_generation())
-            .then(|| self.read.clone())
+        (!self.is_stale(ctx)).then(|| self.read.clone())
+    }
+
+    pub(super) fn is_stale(&self, ctx: &AppContext) -> bool {
+        self.read == Ok(false) && self.generation != ctx.policy_confinement_generation()
     }
 }
 
-pub(super) fn policy_unavailable() -> subc_protocol::ErrorBody {
-    subc_protocol::ErrorBody::new(
-        "confine_policy_unavailable",
-        "cannot read the scoped worker's confinement policy",
-    )
+fn database_unavailable_reason(ctx: &AppContext) -> String {
+    ctx.database_runtime_unavailable_reason()
+        .unwrap_or_else(|| "configured aft.db handle is missing".into())
 }
 
 /// The answer [`confined`] gives when it needs no aft.db read: a route that
@@ -794,14 +821,17 @@ pub(super) fn confinement_from_memory(
     if ctx.app().try_db()?.is_some() {
         return None;
     }
-    // A database that is still opening or failed to open may hold a saved
-    // confinement policy we cannot read, so refuse. Calls on such routes
-    // wait for an opening database first (see `persistence::DatabaseWaits`),
-    // so this refusal follows a failed open or a wait that expired.
-    Some(if ctx.database_runtime_unconfigured() {
-        Ok(false)
-    } else {
-        Err(policy_unavailable())
+    if ctx.database_runtime_unconfigured() {
+        return Some(Ok(false));
+    }
+    // The database can publish its handle after try_db saw an empty slot.
+    // Only an open failure is a refusal; otherwise let the caller wait/read.
+    ctx.database_runtime_failed().then(|| {
+        Err(policy_unavailable(
+            &identity.session,
+            "confinement_from_memory.open",
+            database_unavailable_reason(ctx),
+        ))
     })
 }
 
@@ -828,19 +858,39 @@ pub(super) fn admit_confined(
 /// cancellations and other roots meanwhile. The policy comes from memory or
 /// from `read`, the result of [`confined`] run off the loop before the call
 /// reached admission. A carried unconfined answer invalidated during an
-/// admission wait is unknown, just like a missing read. The frame loop cannot
-/// re-read aft.db synchronously, so it refuses rather than use a stale answer.
+/// admission wait is unknown, just like a missing read. Without a fresh read,
+/// refuse rather than use a stale answer.
 pub(super) fn admit_confined_on_frame_loop(
     ctx: &AppContext,
     identity: &RouteIdentity,
     name: &str,
     read: Option<&CarriedConfinement>,
 ) -> Result<bool, subc_protocol::ErrorBody> {
-    let confined = CarriedConfinement::from_memory(ctx, identity)
+    let confined = current_confinement(ctx, identity, read).unwrap_or_else(|| {
+        let (path, cause) = if read.is_some_and(|read| read.is_stale(ctx)) {
+            (
+                "admit_confined_on_frame_loop.stale",
+                "a catalog save invalidated the carried unconfined answer",
+            )
+        } else {
+            (
+                "admit_confined_on_frame_loop.missing",
+                "no confinement read was carried to admission",
+            )
+        };
+        Err(policy_unavailable(&identity.session, path, cause))
+    })?;
+    admit_confined_tool(confined, name)
+}
+
+pub(super) fn current_confinement(
+    ctx: &AppContext,
+    identity: &RouteIdentity,
+    read: Option<&CarriedConfinement>,
+) -> Option<ConfinementRead> {
+    CarriedConfinement::from_memory(ctx, identity)
         .and_then(|read| read.current(ctx))
         .or_else(|| read.and_then(|read| read.current(ctx)))
-        .unwrap_or_else(|| Err(policy_unavailable()))?;
-    admit_confined_tool(confined, name)
 }
 
 fn admit_confined_tool(confined: bool, name: &str) -> Result<bool, subc_protocol::ErrorBody> {
@@ -891,7 +941,7 @@ pub enum RemoteSource {
     Head {
         harness: String,
         session: String,
-        has_project_folders: bool,
+        project_folder_id: Option<String>,
     },
     /// A delegated worker: only the policy frozen from its plan decides, and
     /// a worker whose route carries no frozen policy has none.
@@ -910,12 +960,12 @@ pub(super) fn source(identity: &RouteIdentity, preset: Option<&str>) -> RemoteSo
         RemoteSource::Head {
             harness: identity.harness.clone(),
             session: identity.session.clone(),
-            has_project_folders: owner_route.trust == BindTrust::FirstParty
-                && owner_route
-                    .scope
-                    .as_ref()
-                    .and_then(super::project_folders::project_id)
-                    .is_some(),
+            project_folder_id: owner_route
+                .scope
+                .as_ref()
+                .filter(|_| owner_route.trust == BindTrust::FirstParty)
+                .and_then(super::project_folders::project_id)
+                .map(str::to_owned),
         }
     }
 }
@@ -938,13 +988,20 @@ pub(super) fn lookup(
         RemoteSource::Head {
             harness,
             session,
-            has_project_folders,
+            project_folder_id,
         } => {
             let config = ctx.config();
-            config
-                .remote_exec
-                .enabled
-                .then(|| crate::bash_background::RemoteLaunch {
+            config.remote_exec.enabled.then(|| {
+                let connection_file = connection_file(ctx);
+                #[cfg(unix)]
+                let refresh_workdir_folders = (|| {
+                    Some(super::project_folders::runon::for_project(
+                        connection_file.clone()?,
+                        ctx.canonical_cache_root_opt()?,
+                        project_folder_id.clone()?,
+                    ))
+                })();
+                crate::bash_background::RemoteLaunch {
                     explicit_runon: false,
                     params: crate::exec_remote::FrozenParams {
                         remote_exec: Some(crate::exec_remote::policy::RemoteExecPolicy {
@@ -954,7 +1011,7 @@ pub(super) fn lookup(
                         }),
                         ..Default::default()
                     },
-                    connection_file: connection_file(ctx),
+                    connection_file,
                     harness: harness.clone(),
                     session: session.clone(),
                     requested_platform: None,
@@ -963,12 +1020,15 @@ pub(super) fn lookup(
                     requested_network: false,
                     configured_env_names: Vec::new(),
                     return_paths: Vec::new(),
-                    approved_workdir_folders: if *has_project_folders {
+                    approved_workdir_folders: if project_folder_id.is_some() {
                         ctx.approved_project_folder_identities(session)
                     } else {
                         Vec::new()
                     },
-                })
+                    #[cfg(unix)]
+                    refresh_workdir_folders,
+                }
+            })
         }
         RemoteSource::Worker(key) => {
             let key = key.as_ref()?;
@@ -986,6 +1046,8 @@ pub(super) fn lookup(
                 configured_env_names: Vec::new(),
                 return_paths: Vec::new(),
                 approved_workdir_folders: Vec::new(),
+                #[cfg(unix)]
+                refresh_workdir_folders: None,
             })
         }
     }
@@ -1003,16 +1065,22 @@ pub(super) fn saved_policy(
         return if ctx.database_runtime_unconfigured() {
             Ok(None)
         } else {
-            Err(policy_unavailable())
+            Err(policy_unavailable(
+                &key.session,
+                "saved_policy.db_slot",
+                database_unavailable_reason(ctx),
+            ))
         };
     };
-    let conn = db.lock().map_err(|_| policy_unavailable())?;
+    let conn = db
+        .lock()
+        .map_err(|error| policy_unavailable(&key.session, "saved_policy.db_lock", error))?;
     store::lookup(
         &conn,
         key,
         crate::bash_background::persistence::unix_millis(),
     )
-    .map_err(|_| policy_unavailable())
+    .map_err(|error| policy_unavailable(&key.session, "saved_policy.lookup", error))
 }
 
 /// Resolve task ownership from the bind that fetched this worker's catalog.
@@ -1036,9 +1104,17 @@ pub(super) fn worker_task_identity(
     if ctx.database_runtime_unconfigured() {
         return Ok(None);
     }
+    let Some(db) = ctx.db() else {
+        return Err(policy_unavailable(
+            &identity.session,
+            "worker_task_identity.db_slot",
+            database_unavailable_reason(ctx),
+        ));
+    };
+    let conn = db.lock().map_err(|error| {
+        policy_unavailable(&identity.session, "worker_task_identity.db_lock", error)
+    })?;
     let read = || -> rusqlite::Result<Vec<String>> {
-        let db = ctx.db().ok_or(rusqlite::Error::InvalidQuery)?;
-        let conn = db.lock().map_err(|_| rusqlite::Error::InvalidQuery)?;
         let mut statement = conn.prepare(
             "SELECT DISTINCT principal FROM remote_exec_policies
              WHERE project_root=?1 AND harness=?2 AND session=?3 AND owner=?4
@@ -1058,27 +1134,27 @@ pub(super) fn worker_task_identity(
         )?;
         rows.collect()
     };
-    let cause = match read() {
-        Ok(bindings) if bindings.len() == 1 => {
+    let bindings = read().map_err(|error| {
+        policy_unavailable(&identity.session, "worker_task_identity.lookup", error)
+    })?;
+    let cause = match bindings.as_slice() {
+        [principal] => {
             return Ok(Some(crate::bash_background::TaskIdentity {
-                principal: Some(bindings[0].clone()),
+                principal: Some(principal.clone()),
                 harness: identity.harness.clone(),
                 session: identity.session.clone(),
             }));
         }
-        Ok(bindings) if bindings.is_empty() => "no catalog binding".into(),
-        Ok(bindings) => format!("{} conflicting bindings", bindings.len()),
-        Err(error) => format!("catalog binding read failed: {error}"),
+        [] => "no catalog binding".into(),
+        bindings => format!("{} conflicting catalog bindings", bindings.len()),
     };
-    crate::slog_warn!(
-        "worker task ownership unavailable: scope_ref={} session={} cause={}",
-        scope.scope_ref,
-        identity.session,
-        cause
-    );
     // Ownership and confinement use the same saved worker policy record. Keep
     // the existing policy-read refusal text; the log identifies the anomaly.
-    Err(policy_unavailable())
+    Err(policy_unavailable(
+        &identity.session,
+        "worker_task_identity.binding",
+        format_args!("scope_ref={:?}: {cause}", scope.scope_ref),
+    ))
 }
 
 #[cfg(test)]

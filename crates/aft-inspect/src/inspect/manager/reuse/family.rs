@@ -4,7 +4,7 @@ use aft_store::family::InspectFacts;
 use aft_store::ids::{ContentKey, Digest128};
 use serde_json::Value;
 
-use crate::cache_freshness::{self, FileFreshness};
+use crate::cache_freshness::{self, SourceStamp};
 use crate::inspect::cache::{expected_facts_version, TIER2_CONTRIBUTION_CACHE_VERSION};
 use crate::inspect::job::{
     dead_code_skipped_language, FileContribution, InspectCategory, InspectJob,
@@ -50,8 +50,8 @@ fn load(store: &InspectFacts, job: &InspectJob, file: &Path) -> Option<FileContr
     let variant = variant(job, file)?;
     // Hash this checkout's file rather than trusting a sibling or a not-yet-
     // refreshed index view. The normal census still brackets the result.
-    let freshness = cache_freshness::collect(file).ok()?;
-    let content = content_key(freshness)?;
+    let freshness = SourceStamp::collect(file).ok()?;
+    let content = content_key(&freshness)?;
     let bytes = store.get(content, variant)?;
     let mut payload: Value = serde_json::from_slice(&bytes).ok()?;
     payload
@@ -89,7 +89,7 @@ fn portable_record(
     contribution: &FileContribution,
 ) -> Option<(ContentKey, Digest128, Vec<u8>)> {
     let file = &contribution.file_path;
-    let content = content_key(contribution.freshness)?;
+    let content = content_key(&contribution.freshness)?;
     relative_file(job, file)?;
     let variant = variant(job, file)?;
     let mut payload = contribution.contribution.clone();
@@ -162,7 +162,7 @@ fn portable_record(
     Some((content, variant, serde_json::to_vec(&payload).ok()?))
 }
 
-fn content_key(freshness: FileFreshness) -> Option<ContentKey> {
+fn content_key(freshness: &SourceStamp) -> Option<ContentKey> {
     (freshness.content_hash != cache_freshness::zero_hash())
         .then(|| ContentKey::from_digest(Digest128::from_hash(&freshness.content_hash)))
 }

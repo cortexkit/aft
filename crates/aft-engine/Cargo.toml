@@ -245,6 +245,7 @@ aft-inspect = { path = "../aft-inspect", version = "0.74.0", features = ["test-s
 aft-lsp-install = { path = "../aft-lsp-install", version = "0.74.0", features = ["test-support"] }
 aft-parse = { path = "../aft-parse", version = "0.74.0", features = ["test-support"] }
 aft-shell = { path = "../aft-shell", version = "0.74.0", features = ["test-support"] }
+aft-store = { path = "../aft-store", version = "0.74.0", features = ["test-support"] }
 cortexkit-test-support = "=0.1.14"
 graphql-parser = "0.4.1"
 cortexkit-role-tool-provider-conformance = "=0.15.39"

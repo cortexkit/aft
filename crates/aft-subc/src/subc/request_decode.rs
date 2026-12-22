@@ -17,6 +17,14 @@ pub struct DecodedFrame {
 }
 
 impl DecodedFrame {
+    /// Whether the call ledger admitted this call before it went to wait for a
+    /// codemode owner, policy or confinement read.
+    pub(super) fn recorded(&self) -> bool {
+        self.codemode_policies
+            .as_ref()
+            .is_some_and(|read| read.recorded)
+    }
+
     pub(super) fn body(&self) -> Result<&Value, &serde_json::Error> {
         self.parsed_body
             .get_or_init(|| serde_json::from_slice(&self.frame.body))

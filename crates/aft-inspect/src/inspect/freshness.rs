@@ -1,12 +1,12 @@
 use std::path::Path;
 
-use crate::cache_freshness::{self, FileFreshness, FreshnessVerdict};
+use crate::cache_freshness::{self, SourceStamp};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContributionFreshness {
     Fresh {
         metadata_changed: bool,
-        freshness: FileFreshness,
+        freshness: SourceStamp,
     },
     Stale,
     Deleted,
@@ -17,7 +17,7 @@ impl ContributionFreshness {
         matches!(self, ContributionFreshness::Fresh { .. })
     }
 
-    pub fn freshness(self) -> Option<FileFreshness> {
+    pub fn freshness(self) -> Option<SourceStamp> {
         match self {
             ContributionFreshness::Fresh { freshness, .. } => Some(freshness),
             ContributionFreshness::Stale | ContributionFreshness::Deleted => None,
@@ -25,28 +25,58 @@ impl ContributionFreshness {
     }
 }
 
-pub fn verify_contribution_file(path: &Path, cached: &FileFreshness) -> ContributionFreshness {
-    match cache_freshness::verify_file(path, cached) {
-        FreshnessVerdict::HotFresh => ContributionFreshness::Fresh {
+pub fn verify_contribution_file(
+    path: &Path,
+    cached: impl Into<SourceStamp>,
+) -> ContributionFreshness {
+    let cached = cached.into();
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return ContributionFreshness::Deleted;
+    };
+    if cached.matches_metadata(&metadata) {
+        return ContributionFreshness::Fresh {
             metadata_changed: false,
-            freshness: *cached,
-        },
-        FreshnessVerdict::ContentFresh {
-            new_mtime,
-            new_size,
-        } => ContributionFreshness::Fresh {
+            freshness: cached,
+        };
+    }
+    if cached.size != metadata.len() {
+        return ContributionFreshness::Stale;
+    }
+    match cache_freshness::hash_file_if_small(path, metadata.len()) {
+        Ok(Some(hash)) if hash == cached.content_hash => ContributionFreshness::Fresh {
             metadata_changed: true,
-            freshness: FileFreshness {
-                mtime: new_mtime,
-                size: new_size,
-                content_hash: cached.content_hash,
-            },
+            freshness: SourceStamp::new(&metadata, hash),
         },
-        FreshnessVerdict::Stale => ContributionFreshness::Stale,
-        FreshnessVerdict::Deleted => ContributionFreshness::Deleted,
+        _ => ContributionFreshness::Stale,
     }
 }
 
-pub fn contribution_is_fresh(path: &Path, cached: &FileFreshness) -> bool {
+pub fn contribution_is_fresh(path: &Path, cached: impl Into<SourceStamp>) -> bool {
     verify_contribution_file(path, cached).is_fresh()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A check that finds only new times renews the stamp. An edit during that
+    /// check must not be renewed with it.
+    #[test]
+    fn renewed_stamp_describes_the_file_before_it_was_hashed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.ts");
+        std::fs::write(&path, "old").unwrap();
+        let stamp = SourceStamp::collect(&path).unwrap();
+        filetime::set_file_mtime(&path, filetime::FileTime::from_unix_time(1, 0)).unwrap();
+        let edited = path.clone();
+        cache_freshness::after_next_hash_for_test(move || {
+            std::fs::write(edited, "edited").unwrap();
+        });
+        let renewed = verify_contribution_file(&path, stamp).freshness().unwrap();
+        assert_ne!(renewed, stamp);
+        assert_eq!(
+            verify_contribution_file(&path, renewed),
+            ContributionFreshness::Stale
+        );
+    }
 }
