@@ -429,7 +429,20 @@ pub(in crate::subc) async fn ask(
     loop {
         let id = match answer {
             Answer::Pending(id) => id,
-            Answer::Forward => return forward(call, prep).await,
+            Answer::Forward => {
+                if let Some(hold) = forward(call, prep).await {
+                    return Some(hold);
+                }
+                // The call can stop or run out of time while Prefrontal
+                // cancels or forwards the request, and nobody would be left to
+                // use the person's answer. After a lost connection the ask
+                // stays saved, and the retried call files its card.
+                let (cause, hold) = stop(call, route_hold, deadline)?;
+                if cause.is_some() {
+                    discard(call, prep).await;
+                }
+                return Some(hold);
+            }
             Answer::Tombstoned => {
                 discard(call, prep).await;
                 let response = match origin {

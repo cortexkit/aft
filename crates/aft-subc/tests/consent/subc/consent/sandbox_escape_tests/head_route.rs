@@ -16,6 +16,8 @@ struct HeadState {
     /// Refusals for the next requests, one per request.
     admission_refusals: VecDeque<String>,
     lose_admission_reply: Option<tokio::sync::oneshot::Receiver<()>>,
+    /// Holds back the reply of the next cancellation until it is released.
+    cancel_gate: Option<tokio::sync::oneshot::Receiver<()>>,
 }
 
 /// Prefrontal's worker escape operations. A request or wait with no scripted
@@ -47,7 +49,13 @@ impl HeadWire for FakeHead {
                 .cancels
                 .pop_front()
                 .unwrap_or_else(|| Some(json!({"cancelled": true})));
-            return Box::pin(async move { reply.ok_or(WireFailure::Unavailable) });
+            let gate = state.cancel_gate.take();
+            return Box::pin(async move {
+                if let Some(gate) = gate {
+                    gate.await.unwrap();
+                }
+                reply.ok_or(WireFailure::Unavailable)
+            });
         }
         if let Some(code) = is_request
             .then(|| state.admission_refusals.pop_front())
@@ -1044,4 +1052,92 @@ async fn head_route_refusal_of_a_resend_does_not_speak_for_the_first_send() {
     // Once the cancellation is confirmed the person can be asked.
     s.refuse_admission("not_permitted", 1);
     s.decline_card(s.run()).await;
+}
+
+/// Runs a call whose request is taken back from the head, and ends it with
+/// `end` before Prefrontal has answered the cancellation.
+async fn end_during_cancellation(
+    s: &Started,
+    configure: impl FnOnce(&mut HeldCall),
+    end: impl AsyncFnOnce(RouteChannel),
+) -> Option<(Response, Option<String>)> {
+    let (release, gate) = tokio::sync::oneshot::channel();
+    s.fake.0.lock().unwrap().cancel_gate = Some(gate);
+    let (running, route) = s.run_with_call(configure);
+    s.wait_for_method("worker.escape_cancel", 1).await;
+    end(route).await;
+    release.send(()).unwrap();
+    let reply = settle(running).await;
+    assert!(
+        s.f.fake.calls("consent.request").is_empty(),
+        "a card was filed for a call that had ended"
+    );
+    reply
+}
+
+fn request_key(s: &Started) -> String {
+    let calls = s.fake.calls();
+    let key = &calls[0].1["params"]["request_key"];
+    key.as_str().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn head_route_files_no_card_for_a_call_stopped_during_cancellation() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    // A refused request is cancelled by key, a lost wait by request id.
+    for (refusals, replies) in [(3, vec![]), (0, vec![pending("wer_stopped"), None])] {
+        let s = start(Case {
+            replies,
+            ..Case::default()
+        });
+        s.refuse_admission("internal_error", refusals);
+        let reply = end_during_cancellation(
+            &s,
+            |_| {},
+            async |route| aft_subc::testing::consent::note_route_closed(route),
+        )
+        .await;
+        assert!(reply.is_none());
+        assert_eq!(s.record(&request_key(&s)).decision, "withdrawn");
+        assert!(saved_asks(&s).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn head_route_files_no_card_after_the_deadline_passed_during_cancellation() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let s = start(Case::default());
+    s.refuse_admission("internal_error", 3);
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let (response, _) = end_during_cancellation(
+        &s,
+        |call| call.reply_deadline = deadline + RERUN_MARGIN,
+        async |_| tokio::time::sleep_until(deadline.into()).await,
+    )
+    .await
+    .unwrap();
+    assert_expired(&s, &request_key(&s), &response);
+    assert!(saved_asks(&s).is_empty());
+}
+
+#[tokio::test]
+async fn head_route_connection_lost_during_cancellation_leaves_the_card_to_the_retry() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let s = start(Case::default());
+    s.refuse_admission("internal_error", 3);
+    let signal = PersistentCancelSignal::new();
+    let cancel = signal.clone();
+    let reply = end_during_cancellation(
+        &s,
+        |call| call.connection_cancel = signal,
+        async |_| cancel.cancel(),
+    )
+    .await;
+    assert!(reply.is_none());
+
+    // Prefrontal refuses the cancelled key, so the retry must not send it again.
+    let asked = s.fake.calls().len();
+    let card = s.decline_card(s.run()).await;
+    assert_eq!(s.fake.calls().len(), asked);
+    assert_eq!(card["sandbox_escape"]["call_key"], request_key(&s));
 }
