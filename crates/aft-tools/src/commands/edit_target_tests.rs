@@ -378,3 +378,57 @@ fn hashline_move_keeps_the_source_mode_without_set_id_bits() {
         assert_eq!(mode(&moved), after, "from {before:o}: {:o}", mode(&moved));
     }
 }
+
+// ── Hashline MV and REM on a symlink ────────────────────────────────────────
+
+#[cfg(unix)]
+#[test]
+fn hashline_refuses_to_move_or_remove_a_symlink() {
+    let (_dir, root) = project();
+    let target = put(&root, "real/data.txt", "one\n");
+    let link = root.join("link.txt");
+    std::os::unix::fs::symlink("real/data.txt", &link).unwrap();
+    let ctx = hashline_context(&root);
+    for (body, action) in [
+        ("MV moved.txt", "move"),
+        ("PUT 1:\n+two\nMV moved.txt", "move"),
+        ("REM", "delete"),
+    ] {
+        let response = hashline_edit(&ctx, &root, "link.txt", body);
+        assert!(!response.success, "{body}: {}", response.data);
+        assert_eq!(
+            response.data["message"],
+            format!("edit: refusing to {action} symlink 'link.txt'; symlink undo is not supported")
+        );
+        assert_eq!(text(&target), "one\n");
+        assert_eq!(fs::read_link(&link).unwrap(), Path::new("real/data.txt"));
+        assert!(!root.join("moved.txt").exists());
+    }
+}
+
+/// Only the last part of the path decides: a file inside a linked folder can
+/// be moved and removed, and a link's content can be edited through it.
+#[cfg(unix)]
+#[test]
+fn hashline_still_edits_through_a_link_and_moves_files_in_a_linked_folder() {
+    let (_dir, root) = project();
+    let target = put(&root, "real/data.txt", "one\n");
+    let link = root.join("link.txt");
+    std::os::unix::fs::symlink("real/data.txt", &link).unwrap();
+    std::os::unix::fs::symlink("real", root.join("folder")).unwrap();
+    let ctx = hashline_context(&root);
+
+    let response = hashline_edit(&ctx, &root, "link.txt", "PUT 1:\n+two");
+    assert!(response.success, "{}", response.data);
+    assert_eq!(text(&target), "two\n");
+    assert_eq!(fs::read_link(&link).unwrap(), Path::new("real/data.txt"));
+
+    let response = hashline_edit(&ctx, &root, "folder/data.txt", "MV folder/moved.txt");
+    assert!(response.success, "{}", response.data);
+    assert!(!target.exists());
+    assert_eq!(text(&root.join("real/moved.txt")), "two\n");
+
+    let response = hashline_edit(&ctx, &root, "folder/moved.txt", "REM");
+    assert!(response.success, "{}", response.data);
+    assert!(!root.join("real/moved.txt").exists());
+}
