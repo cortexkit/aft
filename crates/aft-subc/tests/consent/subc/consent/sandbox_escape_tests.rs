@@ -1287,6 +1287,8 @@ async fn sandbox_escape_checks_generic_arguments_before_the_card() {
                 ("head README.md", "sandbox_escape_declined"),
                 (r#"head "$file""#, "sandbox_escape_declined"),
                 ("python3 tools/$SCRIPT.py", "sandbox_escape_declined"),
+                ("python3 */$SCRIPT.py", "sandbox_escape_declined"),
+                ("python3 */$SCRIPT.py private/key", "path_access_denied"),
             ] {
                 let index = f.fake.calls("consent.request").len();
                 let mut arguments = json!({
@@ -1462,7 +1464,14 @@ async fn sandbox_escape_sends_inline_code_to_the_card_unless_it_writes_a_protect
                 ("node -e 'console.log(1)'", inline),
                 ("node --inspect-port 9229 -e 'console.log(1)'", inline),
                 ("python3 -c 'print(1)'", inline),
+                (r#"python3 -u "tools/$SCRIPT.py""#, inline),
+                ("python3 ./$x -c 'print(1)'", inline),
+                ("python3 $X", inline),
                 (r#"python3 "$X""#, inline),
+                ("python3 -$X", inline),
+                ("python3 -X tools/$SETTING -c 'print(1)'", inline),
+                ("deno eval 'console.log(1)'", inline),
+                ("deno ev$X 'console.log(1)'", inline),
                 ("env npm_config_call=fixture npm exec -- true", opaque),
                 ("env -S 'node -e 1'", opaque),
                 ("git log --ext-diff", opaque),

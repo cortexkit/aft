@@ -369,7 +369,12 @@ impl EventIngress {
         })
     }
 
-    pub(super) fn record_watched_drop(&self, raw: &std::path::Path, resolved: &std::path::Path) {
+    pub(super) fn record_watched_drop(
+        &self,
+        raw: &std::path::Path,
+        resolved: &std::path::Path,
+        typescript_membership_only: bool,
+    ) {
         let mut controls = self.controls.lock();
         let in_scope = |control: &Control| {
             raw.starts_with(&control.key.root) || resolved.starts_with(&control.key.root)
@@ -378,7 +383,12 @@ impl EventIngress {
         for control in controls.values_mut() {
             // If no workspace claims the path, we cannot prove any server's
             // watch coverage is unaffected (for example a relative glob base).
-            if !any_matches || in_scope(control) {
+            let affected = if typescript_membership_only {
+                matches!(control.key.kind, ServerKind::TypeScript(_)) && in_scope(control)
+            } else {
+                !any_matches || in_scope(control)
+            };
+            if affected {
                 control.watched_dropped = control.watched_dropped.saturating_add(1);
             }
         }
