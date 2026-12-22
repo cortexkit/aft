@@ -100,8 +100,9 @@ pub(crate) struct RefreshLimit {
     pub(crate) invalidated: usize,
     /// How many files are always admitted.
     pub(crate) threshold: usize,
-    /// The files with each full one counted [`FULL_WORK_WEIGHT`] times, and
-    /// the most of that a refresh past `threshold` may reach.
+    /// The files with each full one counted [`FULL_WORK_WEIGHT`] times (at
+    /// `method_readers`, the changed ones twice that), and the most of that a
+    /// refresh past `threshold` may reach.
     pub(crate) work: usize,
     pub(crate) work_limit: usize,
     /// Files needing full work.
@@ -209,7 +210,16 @@ impl RefreshBudget {
             None => (self.files.len(), self.sites_only()),
         };
         let count = full + sites_only;
-        let work = full * FULL_WORK_WEIGHT + sites_only;
+        // The method readers are admitted before anything is bound, so only
+        // the changed files count as full work by then. Count them twice:
+        // resolving AFT's broader merges reached one to two files more for
+        // each changed one, and refusing only once those are known had
+        // already cost a fifth of the cold build.
+        let expected = match stage {
+            Stage::MethodReaders => full + self.changed,
+            _ => full,
+        };
+        let work = expected * FULL_WORK_WEIGHT + sites_only;
         let work_limit = work_limit(self.parsed);
         if count <= threshold || work <= work_limit {
             return Ok(());
@@ -373,32 +383,55 @@ mod tests {
     /// two thirds of the parsed files, and a full one takes the place of ten.
     #[test]
     fn a_wide_fan_out_is_admitted_by_what_it_costs_in_a_checkout_of_this_size() {
-        let refresh = |parsed, full, sites| {
-            let mut budget = RefreshBudget::new(parsed, BTreeSet::new(), BTreeSet::new());
-            budget.include(Stage::Changed, &names("changed", full))?;
-            budget.include(Stage::MethodReaders, &names("reader", sites))
-        };
         // One changed file with readers: by checkout size.
-        assert!(refresh(1_000, 1, 1_023).is_ok());
-        assert!(refresh(1_500, 1, 1_024).is_err());
-        assert!(refresh(1_800, 1, 1_024).is_ok());
-        assert!(refresh(9_000, 1, 5_990).is_ok());
-        let limit = refresh(9_000, 1, 5_991).unwrap_err();
+        assert!(refresh(1_000, 1, 1, 1_023).is_ok());
+        assert!(refresh(1_500, 1, 1, 1_024).is_err());
+        assert!(refresh(1_800, 1, 1, 1_024).is_ok());
+        assert!(refresh(9_000, 1, 1, 5_980).is_ok());
+        let limit = refresh(9_000, 1, 1, 5_981).unwrap_err();
         assert_eq!((limit.work, limit.work_limit), (6_001, 6_000));
         assert_eq!(limit.stage, Stage::MethodReaders);
-        // Updates of AFT that were cheaper than a rebuild, and two that went
-        // over the memory ceiling.
-        for (parsed, full, sites) in [
-            (9_438, 14, 1_192),
-            (9_469, 52, 2_276),
-            (9_476, 1, 3_817),
-            (9_178, 289, 2_360),
-            (9_469, 201, 3_624),
+        let limit = refresh(9_000, 1, 400, 2_001).unwrap_err();
+        assert_eq!((limit.work, limit.work_limit), (6_001, 6_000));
+        assert_eq!(limit.stage, Stage::Resolve);
+    }
+
+    /// Changes to AFT, as measured with no limit: those that finished cost
+    /// less than a cold build, the others went over the memory ceiling and
+    /// are refused before any file is bound.
+    #[test]
+    fn measured_changes_are_refreshed_only_where_that_was_cheaper() {
+        for (parsed, changed, full, sites) in [
+            (9_438, 14, 14, 1_192),
+            (9_469, 38, 52, 2_276),
+            (9_476, 1, 1, 3_817),
+            (9_129, 112, 194, 2_347),
+            (9_178, 142, 289, 2_360),
         ] {
-            assert!(refresh(parsed, full, sites).is_ok(), "{full} {sites}");
+            refresh(parsed, changed, full, sites).unwrap();
         }
-        for (parsed, full, sites) in [(9_469, 507, 2_390), (9_111, 512, 2_529)] {
-            assert!(refresh(parsed, full, sites).is_err(), "{full} {sites}");
+        for (parsed, changed, full, sites) in [
+            (9_469, 236, 507, 2_390),
+            (9_111, 444, 512, 2_529),
+            (9_389, 536, 1_442, 2_281),
+        ] {
+            let limit = refresh(parsed, changed, full, sites).unwrap_err();
+            assert_eq!(limit.stage, Stage::MethodReaders, "{limit}");
         }
+    }
+
+    /// An update of `changed` files whose method names `sites` files read,
+    /// and which resolves `full` files in all.
+    fn refresh(
+        parsed: usize,
+        changed: usize,
+        full: usize,
+        sites: usize,
+    ) -> Result<(), RefreshLimit> {
+        let mut budget = RefreshBudget::new(parsed, BTreeSet::new(), BTreeSet::new());
+        budget.check_changed(changed)?;
+        budget.include(Stage::Changed, &names("full", changed))?;
+        budget.include(Stage::MethodReaders, &names("reader", sites))?;
+        budget.include(Stage::Resolve, &names("full", full))
     }
 }
