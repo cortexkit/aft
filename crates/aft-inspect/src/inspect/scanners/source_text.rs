@@ -369,6 +369,8 @@ pub(crate) fn handwritten_graph_source_for_test(bytes: usize, header: &str) -> S
 #[cfg(test)]
 pub(crate) fn break_during_next_read(path: &Path, broken: Vec<u8>) {
     let good = std::fs::read(path).unwrap();
+    // The repair must not land in the clock tick of the original write.
+    filetime::set_file_mtime(path, filetime::FileTime::from_unix_time(1, 0)).unwrap();
     let (broken_path, good_path) = (path.to_path_buf(), path.to_path_buf());
     SOURCE_READ_HOOKS.with(|hooks| {
         *hooks.borrow_mut() = Some((

@@ -236,13 +236,15 @@ fn repair_a_cache_with_a_copied_gap(category: InspectCategory) {
     let path = cache.sqlite_path().to_path_buf();
     drop(cache);
     let old = rusqlite::Connection::open(path).unwrap();
+    // Rows are keyed by the path in the platform's own spelling.
+    let util = Path::new("src").join("util.ts").display().to_string();
     let copied = r#"[{"file":"src/app.ts","reason":"over the 4 MiB size limit"}]"#;
     let changed = old
         .execute(
             "UPDATE tier2_contributions SET contribution = \
              CAST(json_set(CAST(contribution AS TEXT), '$.skipped_files', json(?1)) AS BLOB) \
-             WHERE file_path = 'src/util.ts'",
-            [copied],
+             WHERE file_path = ?2",
+            [copied, &util],
         )
         .unwrap();
     assert_eq!(changed, 1);
@@ -321,7 +323,9 @@ fn oversized_and_generated_files_of_one_size_get_their_own_answers() {
         let project = Project::new(&[("src/util.ts", UTIL), ("src/app.ts", before)]);
         let first = project.run(category);
         assert_eq!(first["complete"], !complete, "{first:#}");
-        project.write("src/app.ts", after);
+        // A new modification time, which is all Windows can tell them apart by.
+        let root = &project.snapshot.project_root;
+        write(root, "src/app.ts", after.as_bytes(), 2);
         let cold = project.run_without_cache(category);
         assert_eq!(cold["complete"], complete, "{cold:#}");
         let warm = project.run(category);
