@@ -348,6 +348,26 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn directory_arrival_that_cannot_be_read_is_a_normal_changed_path() {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+        // SAFETY: geteuid has no arguments and does not access caller memory.
+        if unsafe { libc::geteuid() } == 0 {
+            return; // Root can list a mode-000 directory.
+        }
+        let (_temp, config, matcher) = fixture();
+        let hidden = config.project_root.join("hidden");
+        fs::DirBuilder::new().mode(0o000).create(&hidden).unwrap();
+        let paths = [hidden.clone()];
+        let result = expand(&config, &matcher, &paths, &mut intake::Intake::default());
+        fs::set_permissions(&hidden, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(result.unwrap(), vec![hidden]);
+        let counts = config.counters.snapshot();
+        assert_eq!(counts.directory_walk_fallbacks_total, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn directory_arrival_never_follows_a_child_symlink() {
         let (_temp, config, matcher) = fixture();
         let external = tempfile::tempdir().unwrap();

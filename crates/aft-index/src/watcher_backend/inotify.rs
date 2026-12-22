@@ -2703,6 +2703,83 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_refused_directory_leaves_the_reports_incomplete_until_it_is_watched_or_gone() {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+        // SAFETY: geteuid has no arguments and does not access caller memory.
+        if unsafe { libc::geteuid() } == 0 {
+            return; // Root can watch a mode-000 directory.
+        }
+        // The directory is there before the watcher starts, or appears later.
+        for present_at_start in [true, false] {
+            for removed in [true, false] {
+                let temp = tempfile::tempdir().unwrap();
+                let root = temp.path().canonicalize().unwrap();
+                let hidden = root.join("hidden");
+                let create = || {
+                    std::fs::DirBuilder::new()
+                        .mode(0o000)
+                        .create(&hidden)
+                        .unwrap()
+                };
+                if present_at_start {
+                    create();
+                }
+                let counters = crate::watcher_backend::counters::watcher_counters_for_root(&root);
+                let (tx, _rx) = mpsc::channel();
+                let watcher = ProjectWatcher::create(
+                    root.clone(),
+                    Vec::new(),
+                    tx,
+                    Arc::new(RwLock::new(None)),
+                    Arc::new(AtomicU64::new(1)),
+                )
+                .unwrap();
+                let wait_until = |done: &dyn Fn() -> bool, what: &str| {
+                    let deadline = Instant::now() + Duration::from_secs(30);
+                    while !done() {
+                        assert!(
+                            Instant::now() < deadline,
+                            "{what}: present_at_start={present_at_start} removed={removed}"
+                        );
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                };
+                let mut before = 0;
+                if !present_at_start {
+                    before = counters.reporting_breaks().unwrap();
+                    create();
+                }
+                wait_until(
+                    &|| counters.reporting_breaks().is_none(),
+                    "the refused directory was not noted",
+                );
+                assert_eq!(watcher.watched_directory_count(), 1);
+
+                if removed {
+                    std::fs::remove_dir(&hidden).unwrap();
+                } else {
+                    std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o700))
+                        .unwrap();
+                }
+                wait_until(
+                    &|| {
+                        counters
+                            .reporting_breaks()
+                            .is_some_and(|breaks| breaks > before)
+                    },
+                    "the reports stayed incomplete",
+                );
+                let watched = if removed { 1 } else { 2 };
+                wait_until(
+                    &|| watcher.watched_directory_count() == watched,
+                    "the directory was not watched again",
+                );
+            }
+        }
+    }
+
+    #[test]
     fn watch_limit_error_remains_fatal() {
         let root = tempfile::tempdir().unwrap();
         let canonical_root = std::fs::canonicalize(root.path()).unwrap();

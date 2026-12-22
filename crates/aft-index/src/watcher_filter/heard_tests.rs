@@ -196,6 +196,69 @@ fn a_drop_before_a_cookie_is_a_break_by_the_time_the_cookie_is_reported() {
 }
 
 #[test]
+fn an_error_for_one_folder_reports_that_folder_and_breaks_the_reports() {
+    for kind in [
+        std::io::ErrorKind::PermissionDenied,
+        std::io::ErrorKind::NotFound,
+    ] {
+        let fixture = Fixture::new(&[]);
+        fixture.up_to_a_cookie();
+        let before = fixture.counters.reporting_breaks().unwrap();
+        let blocked = fixture.root.join("blocked");
+        fs::create_dir(&blocked).unwrap();
+        let error = notify::Error::io(std::io::Error::from(kind)).add_path(blocked.clone());
+        fixture.raw.send(Err(error)).unwrap();
+        let events = fixture.up_to_a_cookie();
+        assert!(
+            matches!(
+                events[..],
+                [
+                    WatcherDispatchEvent::Paths(_),
+                    WatcherDispatchEvent::CookieObserved(_)
+                ]
+            ),
+            "{events:?}"
+        );
+        assert_eq!(fixture.heard(), [Path::new("blocked")]);
+        assert!(fixture.counters.reporting_breaks().unwrap() > before);
+    }
+}
+
+#[test]
+fn an_error_that_is_not_for_folders_below_the_root_stops_the_filter() {
+    let denied = || notify::Error::io(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+    let limit = || notify::Error::new(notify::ErrorKind::MaxFilesWatch);
+    type Build = fn(notify::Error, &Path) -> notify::Error;
+    let cases: [(notify::Error, Build); 5] = [
+        (denied(), |error, _| error),
+        (denied(), |error, root| error.add_path(root.to_path_buf())),
+        (denied(), |error, root| {
+            error
+                .add_path(root.join("blocked"))
+                .add_path(root.to_path_buf())
+        }),
+        (denied(), |error, root| {
+            error.add_path(root.join("..").join("other"))
+        }),
+        (limit(), |error, root| error.add_path(root.join("blocked"))),
+    ];
+    for (error, build) in cases {
+        let fixture = Fixture::new(&[]);
+        fixture.up_to_a_cookie();
+        let error = build(error, &fixture.root);
+        let text = error.to_string();
+        fixture.raw.send(Err(error)).unwrap();
+        assert_eq!(
+            fixture
+                .dispatched
+                .recv_timeout(Duration::from_secs(30))
+                .unwrap(),
+            WatcherDispatchEvent::Error(text)
+        );
+    }
+}
+
+#[test]
 fn a_cookie_in_the_confirmed_marker_folder_is_reported() {
     let fixture = Fixture::new(&[]);
     let git = fixture.root.join(".git");
