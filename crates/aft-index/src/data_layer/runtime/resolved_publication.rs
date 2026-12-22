@@ -49,7 +49,8 @@ impl Work {
     /// Tries a failed publication again after a wait that doubles with each
     /// failure in a row, as a failed build does. On a full disk the attempt
     /// only looks at the free space until the store's own pause ends (see
-    /// `publication_retry_ready`). A head's settle timer retries for it.
+    /// `publication_retry_ready`). Does nothing on a checkout that a session
+    /// other than a worker's uses: its settle timer tries again.
     pub(super) fn retry_resolved_publication(self: &Arc<Self>) {
         if self.background_refresh.load(Ordering::Acquire) {
             return;
