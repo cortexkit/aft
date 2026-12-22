@@ -16,6 +16,7 @@ use crate::path_identity::lexical_normalize as normalize_path;
 #[doc(hidden)]
 pub mod bind_git;
 mod census;
+mod history_walk;
 pub use census::{artifact_key_memo_memory, root_commit_cache_memory};
 
 const ARTIFACT_CACHE_KEY_MEMO_FILE: &str = "cache-keys.json";
@@ -1984,14 +1985,15 @@ fn git_root_commit_once_real(
     let history = SHARED_HISTORY.get_or_init(|| Mutex::new(HashMap::new()));
     let stamp = RootCommitStamp::capture(project_root);
     let shared = stamp.as_ref().and_then(RootCommitStamp::shared_history_key);
-    let cached = shared.as_ref().and_then(|(key, _)| {
+    let lookup = || {
+        let (key, _) = shared.as_ref()?;
         history
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&stamp.as_ref().unwrap().common_dir)
+            .get(&stamp.as_ref()?.common_dir)
             .filter(|(saved, _)| saved == key)
             .map(|(_, roots)| roots.clone())
-    });
+    };
     // Tests count each Git verification of the root, whether it reuses the
     // shared history (HEAD check only) or walks it.
     #[cfg(test)]
@@ -2001,7 +2003,7 @@ fn git_root_commit_once_real(
             .entry(project_root.to_path_buf())
             .or_default() += 1;
     });
-    if let Some(roots) = cached {
+    let mut verify = |roots| {
         let mut spawned = 0;
         let head = time_cache_key_work(&mut timings.rev_list, || match bind_git::deadline() {
             Some(end) => crate::git_probe::head_commit_until(project_root, &mut spawned, end),
@@ -2009,17 +2011,35 @@ fn git_root_commit_once_real(
         });
         timings.git_spawns += spawned;
         if head.as_ref().is_err_and(|error| error.is_timeout()) {
-            return RootCommitProbe::TimedOut;
+            return Some(RootCommitProbe::TimedOut);
         }
         if root_commit_probe_cancelled() {
-            return RootCommitProbe::Transient("Git probe cancelled".into());
+            return Some(RootCommitProbe::Transient("Git probe cancelled".into()));
         }
         if head.is_ok_and(|head| {
             std::str::from_utf8(&head).is_ok_and(|head| head.trim() == shared.as_ref().unwrap().1)
         }) && RootCommitStamp::capture(project_root).as_ref() == stamp.as_ref()
             && stamp.as_ref().and_then(RootCommitStamp::shared_history_key) == shared
         {
-            return RootCommitProbe::Commit(roots);
+            return Some(RootCommitProbe::Commit(roots));
+        }
+        None
+    };
+    // An existing hit needs only HEAD, even when all walkers are busy. On a
+    // miss, check the map again after admission: another worktree may have
+    // published the same history. Don't rescan packed refs just to look it up.
+    let cached = lookup();
+    let missed = cached.is_none();
+    if let Some(answer) = cached.and_then(&mut verify) {
+        return answer;
+    }
+    let _walk = match history_walk::acquire(bind_git::deadline()) {
+        Ok(permit) => permit,
+        Err(reason) => return reason,
+    };
+    if missed {
+        if let Some(answer) = lookup().and_then(verify) {
+            return answer;
         }
     }
     // The rev_list timing also covers the extra Git checks that verify an
