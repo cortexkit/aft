@@ -873,9 +873,37 @@ pub fn settle(
     settle_with_tool_result_source(conn, key, frame, outcome, reason, now, None)
 }
 
+/// Settles only the row admitted as `event_id`, for a caller that found the
+/// row earlier. Since then it may have been settled and acknowledged, and its
+/// key reused by a later call, which must keep running.
+pub fn settle_event(
+    conn: &Connection,
+    key: &Key,
+    event_id: &str,
+    frame: &RecordedFrame,
+    outcome: &str,
+    now: i64,
+) -> rusqlite::Result<bool> {
+    settle_matching(conn, key, Some(event_id), frame, outcome, None, now, None)
+}
+
 pub fn settle_with_tool_result_source(
     conn: &Connection,
     key: &Key,
+    frame: &RecordedFrame,
+    outcome: &str,
+    reason: Option<&str>,
+    now: i64,
+    source: Option<&[u8]>,
+) -> rusqlite::Result<bool> {
+    settle_matching(conn, key, None, frame, outcome, reason, now, source)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn settle_matching(
+    conn: &Connection,
+    key: &Key,
+    event_id: Option<&str>,
     frame: &RecordedFrame,
     outcome: &str,
     reason: Option<&str>,
@@ -887,7 +915,7 @@ pub fn settle_with_tool_result_source(
     let Some(row) = get(&tx, key)? else {
         return Ok(false);
     };
-    if row.state == State::Settled {
+    if row.state == State::Settled || event_id.is_some_and(|event_id| row.event_id != event_id) {
         return Ok(false);
     }
     #[cfg(any(test, feature = "test-support"))]
