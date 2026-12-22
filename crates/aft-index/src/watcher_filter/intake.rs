@@ -63,6 +63,13 @@ pub(super) struct Batch {
 }
 
 impl Intake {
+    /// Skips a changed path inside a high-churn folder. The last part is left
+    /// to the filter: a file can be called `target` too.
+    pub(super) fn skip_inside_high_churn(&mut self, root: &Path, raw: &Path) -> bool {
+        raw.parent()
+            .is_some_and(|parent| self.skip_high_churn(root, parent))
+    }
+
     pub(super) fn skip_high_churn(&mut self, root: &Path, raw: &Path) -> bool {
         let skip = raw
             .strip_prefix(root)

@@ -134,6 +134,123 @@ fn ignored_files_in_tool_folders_stay_out() {
     );
 }
 
+#[test]
+fn a_gitignore_exception_beats_the_repository_exclude_file() {
+    assert_edit_and_addition_arrive(
+        &[
+            (".git/info/exclude", "*.ts\n"),
+            (".gitignore", "!lib.ts*\n"),
+        ],
+        "lib.ts",
+    );
+}
+
+#[test]
+fn a_dot_ignore_file_readmits_a_gitignored_folder() {
+    assert_edit_and_addition_arrive(
+        &[(".gitignore", "generated/\n"), (".ignore", "!generated/\n")],
+        "generated/api.ts",
+    );
+}
+
+#[test]
+fn the_root_aftignore_readmits_a_folder_a_nested_gitignore_leaves_out() {
+    assert_edit_and_addition_arrive(
+        &[
+            ("pkg/.gitignore", "generated/\n"),
+            (".aftignore", "!generated/\n"),
+        ],
+        "pkg/generated/api.ts",
+    );
+}
+
+#[test]
+fn a_nested_repository_follows_its_own_git_rules() {
+    // A submodule's checkout holds a `.git` file.
+    let submodule = ("vendor/dep/.git", "gitdir: ../../.git/modules/dep\n");
+    assert_edit_and_addition_arrive(
+        &[(".gitignore", "lib/\n"), submodule],
+        "vendor/dep/lib/api.ts",
+    );
+    let project = Project::new(&[
+        (".gitignore", "lib/\n"),
+        (".aftignore", "secret/\n"),
+        ("vendor/dep/.gitignore", "own/\n"),
+        submodule,
+    ]);
+    for path in [
+        "lib/api.ts",
+        "vendor/dep/own/a.ts",
+        "vendor/dep/secret/a.ts",
+        "vendor/dep/lib/a.ts",
+    ] {
+        write(&project.root, path, "one\n");
+    }
+    assert_eq!(
+        project.passes(&[
+            "lib/api.ts",
+            "vendor/dep/own/a.ts",
+            "vendor/dep/secret/a.ts",
+            "vendor/dep/lib/a.ts",
+        ]),
+        ["vendor/dep/lib/a.ts"],
+        "only .aftignore and .ignore files reach into a nested repository"
+    );
+}
+
+#[test]
+fn a_file_named_like_a_build_folder_is_not_mistaken_for_one() {
+    let project = Project::new(&[("scripts/target", "echo one\n")]);
+    let (_store, checkout) = project.index();
+    write(&project.root, "scripts/target", "echo two\n");
+    project.deliver(&checkout, &["scripts/target"]);
+    let (_cold_store, cold) = project.index();
+    assert_eq!(members(&checkout), members(&cold));
+    std::fs::remove_file(project.root.join("scripts/target")).unwrap();
+    std::fs::create_dir_all(project.root.join("scripts/target/debug")).unwrap();
+    write(&project.root, "scripts/target/debug/out.ts", "one\n");
+    assert_eq!(
+        project.passes(&["scripts/target", "scripts/target/debug/out.ts"]),
+        Vec::<String>::new()
+    );
+}
+
+/// The rules can change after the index was built. Until the index follows,
+/// it still answers from the file, so it must hear of the file's changes.
+#[test]
+fn a_path_the_served_index_holds_is_never_dropped() {
+    let fixture = super::runtime::publication_fixture::PublicationFixture::new(
+        std::time::Duration::from_secs(60),
+        std::time::Duration::from_secs(60),
+    );
+    let root = fixture.root();
+    let mut rules = ignore::gitignore::GitignoreBuilder::new(root);
+    rules.add_line(None, "src/").unwrap();
+    let matcher = Arc::new(RwLock::new(Some(Arc::new(rules.build().unwrap().into()))));
+    write(root, "src/new.rs", "pub fn new() {}\n");
+    let filtered = |paths: &[&str]| {
+        filter_watcher_raw_paths_for_test(
+            &WatcherFilterConfig::new(root.to_path_buf(), None),
+            &matcher,
+            paths.iter().map(|path| root.join(path)),
+        )
+        .changed
+    };
+    assert_eq!(
+        filtered(&["src/lib.rs", "src/new.rs"]),
+        BTreeSet::from([root.join("src/lib.rs")])
+    );
+    std::fs::remove_dir_all(root.join("src")).unwrap();
+    assert_eq!(
+        filtered(&["src", "src/lib.rs", "other"]),
+        BTreeSet::from([
+            root.join("src"),
+            root.join("src/lib.rs"),
+            root.join("other")
+        ])
+    );
+}
+
 const CALLER: &str = "import { sink } from './sink';\nexport function press() { sink(); }\n";
 
 /// macOS and Windows open a file by either case of its name.

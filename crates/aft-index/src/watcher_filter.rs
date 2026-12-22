@@ -8,11 +8,12 @@ use std::sync::{mpsc, Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use crate::data_layer::ignore_rules::IgnoreMatcher;
 use crossbeam_channel::{Receiver, Sender, TrySendError};
-use ignore::gitignore::Gitignore;
 
 pub mod config_events;
 mod directory_arrival;
+mod held;
 mod intake;
 pub mod raw_inbox;
 
@@ -23,7 +24,7 @@ pub use raw_inbox::{
 #[doc(hidden)]
 pub mod test_helpers;
 
-pub type SharedGitignore = Arc<RwLock<Option<Arc<Gitignore>>>>;
+pub type SharedGitignore = Arc<RwLock<Option<Arc<IgnoreMatcher>>>>;
 
 pub const WATCHER_FLUSH_WINDOW: Duration = Duration::from_millis(250);
 pub const WATCHER_MAX_BATCH_PATHS: usize = 1024;
@@ -430,9 +431,20 @@ fn watcher_path_is_high_churn_infra(path: &Path) -> bool {
     })
 }
 
+/// Whether `path` is a file that only shares its name with a folder the scan
+/// leaves out, such as a script called `target`. The scan indexes such a file.
+fn watcher_path_is_file_named_like_infra(root: &Path, path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name == "node_modules" || name == "target")
+        && !path
+            .parent()
+            .is_some_and(|parent| watcher_path_is_infra_skip_under(root, parent))
+        && fs::symlink_metadata(path).is_ok_and(|metadata| !metadata.is_dir())
+}
+
 fn watcher_path_is_ignore_file(path: &Path) -> bool {
     path.file_name()
-        .map(|n| n == ".gitignore" || n == ".aftignore")
+        .map(|n| n == ".gitignore" || n == ".ignore" || n == ".aftignore")
         .unwrap_or(false)
 }
 
@@ -527,7 +539,7 @@ pub fn queued_path_is_ignored_by_matcher(matcher: &SharedGitignore, path: &Path)
 
 fn with_matcher_snapshot<T>(
     matcher: &SharedGitignore,
-    apply: impl FnOnce(Option<&Gitignore>) -> T,
+    apply: impl FnOnce(Option<&IgnoreMatcher>) -> T,
 ) -> T {
     // Filesystem work uses an immutable snapshot, not the rebuild writer's lock.
     let snapshot = matcher
@@ -537,7 +549,7 @@ fn with_matcher_snapshot<T>(
     apply(snapshot.as_deref())
 }
 
-fn watcher_path_is_ignored(matcher: Option<&Gitignore>, path: &Path, is_dir: bool) -> bool {
+fn watcher_path_is_ignored(matcher: Option<&IgnoreMatcher>, path: &Path, is_dir: bool) -> bool {
     matcher.is_some_and(|matcher| {
         let joined;
         let path = if path.is_relative() {
@@ -563,14 +575,14 @@ fn watcher_path_is_ignored(matcher: Option<&Gitignore>, path: &Path, is_dir: boo
 /// no longer answers `is_dir()`. Overflow attribution walks the ancestors of
 /// event paths, which are directories by construction, so it states that
 /// instead of asking the filesystem.
-fn watcher_directory_is_ignored(matcher: Option<&Gitignore>, path: &Path) -> bool {
+fn watcher_directory_is_ignored(matcher: Option<&IgnoreMatcher>, path: &Path) -> bool {
     watcher_path_is_ignored(matcher, path, true)
 }
 
 /// True when `path` is an in-tree ignore rule file inside an ignored directory.
 /// A rule file that matches itself still supplies rules for its directory and
 /// must be reloaded when its contents change.
-fn ignore_file_is_ignored(matcher: Option<&Gitignore>, path: &Path) -> bool {
+fn ignore_file_is_ignored(matcher: Option<&IgnoreMatcher>, path: &Path) -> bool {
     if !watcher_path_is_ignore_file(path) {
         return false;
     }
@@ -2517,6 +2529,7 @@ fn filter_canonical_paths(
         // change. A fresh resolution on the next flush observes HEAD/ref and global
         // ignore configuration changes without a process-lifetime cache.
         let metadata = WatcherBatchMetadata::resolve(config);
+        let held = held::HeldPaths::below(&config.project_root);
         // A `.gitignore` written inside a directory the current rules already
         // ignore cannot change the corpus: git never descends into an ignored
         // directory to read one, and neither does the matcher. wrangler, for one,
@@ -2542,7 +2555,8 @@ fn filter_canonical_paths(
                     return true;
                 }
                 if watcher_path_is_infra_skip_under(&config.project_root, path) {
-                    return false;
+                    return held.holds(path)
+                        || watcher_path_is_file_named_like_infra(&config.project_root, path);
                 }
 
                 if metadata.external_ignore_paths.contains(path) {
@@ -2557,7 +2571,7 @@ fn filter_canonical_paths(
                             .matched_path_or_any_parents(path, path.is_dir())
                             .is_ignore()
                 }) {
-                    return false;
+                    return held.holds(path);
                 }
                 true
             })
@@ -3245,7 +3259,7 @@ impl WatcherFilterThread {
             // batch keeps a lone `.DS_Store` write from arming a flush.
             if self
                 .intake
-                .skip_high_churn(&self.config.project_root, &path)
+                .skip_inside_high_churn(&self.config.project_root, &path)
                 || crate::os_metadata::is_os_metadata_path(&path)
                 || crate::watcher_backend::cookie::is_cookie_path(&path)
             {
@@ -3875,7 +3889,7 @@ mod tests {
         std::fs::write(&cookie, b"").unwrap();
         let mut builder = ignore::gitignore::GitignoreBuilder::new(&root);
         builder.add_line(None, ".aft-cookie-*").unwrap();
-        let matcher = Arc::new(RwLock::new(Some(Arc::new(builder.build().unwrap()))));
+        let matcher = Arc::new(RwLock::new(Some(Arc::new(builder.build().unwrap().into()))));
         let (tx, rx) = watcher_dispatch_channel();
         let (raw_tx, raw_rx) = raw_event_channel();
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -3988,7 +4002,7 @@ mod tests {
         }
         let mut builder = ignore::gitignore::GitignoreBuilder::new(&root);
         builder.add_line(None, "node_modules/").unwrap();
-        let matcher = Arc::new(RwLock::new(Some(Arc::new(builder.build().unwrap()))));
+        let matcher = Arc::new(RwLock::new(Some(Arc::new(builder.build().unwrap().into()))));
         let plan = derive_exclusion_plan(&root, &matcher, None, WatcherExclusionCoverage::Subtree);
         for repo in ["service-a", "group/service-b"] {
             for name in [".git", "node_modules"] {
@@ -4018,7 +4032,7 @@ mod tests {
         for name in ["node_modules/", "target/", ".venv/"] {
             builder.add_line(None, name).unwrap();
         }
-        let matcher = Arc::new(RwLock::new(Some(Arc::new(builder.build().unwrap()))));
+        let matcher = Arc::new(RwLock::new(Some(Arc::new(builder.build().unwrap().into()))));
         let plan = derive_exclusion_plan(&root, &matcher, None, WatcherExclusionCoverage::Subtree);
         for name in ["node_modules", "target", ".venv"] {
             let path = root.join("repo").join(name);
@@ -4275,7 +4289,8 @@ mod tests {
         let matcher = std::sync::Arc::new(std::sync::RwLock::new(Some(std::sync::Arc::new(
             ignore::gitignore::GitignoreBuilder::new(directory.path())
                 .build()
-                .unwrap(),
+                .unwrap()
+                .into(),
         ))));
         super::with_matcher_snapshot(&matcher, |snapshot| {
             assert_eq!(snapshot.unwrap().path(), directory.path());
@@ -4317,7 +4332,7 @@ mod tests {
         let mut builder = ignore::gitignore::GitignoreBuilder::new(root.path());
         builder.add_line(None, "generated/").unwrap();
         builder.add_line(None, "*.tmp").unwrap();
-        let matcher = builder.build().unwrap();
+        let matcher = IgnoreMatcher::from(builder.build().unwrap());
         let generated = root.path().join("generated");
         assert!(watcher_directory_is_ignored(Some(&matcher), &generated));
         assert!(!watcher_path_is_ignored(Some(&matcher), &generated, false));
@@ -5029,7 +5044,7 @@ mod tests {
             fs::create_dir_all(path.join("target/debug")).unwrap();
             let mut builder = GitignoreBuilder::new(&path);
             builder.add_line(None, "/target/").unwrap();
-            let matcher = Arc::new(RwLock::new(Some(Arc::new(builder.build().unwrap()))));
+            let matcher = Arc::new(RwLock::new(Some(Arc::new(builder.build().unwrap().into()))));
             let (release, blocked) = mpsc::channel::<()>();
             releases.push(release);
             let pool = pool.clone();
@@ -5154,7 +5169,7 @@ mod tests {
             for rule in rules {
                 builder.add_line(None, rule).unwrap();
             }
-            Some(Arc::new(builder.build().unwrap()))
+            Some(Arc::new(builder.build().unwrap().into()))
         };
         let matcher: SharedGitignore = Arc::new(std::sync::RwLock::new(make_matcher(&[
             "target/",
@@ -5260,7 +5275,7 @@ mod tests {
         let mut builder = GitignoreBuilder::new(root.path());
         builder.add_line(None, "source/").unwrap();
         let matcher: SharedGitignore = Arc::new(std::sync::RwLock::new(Some(Arc::new(
-            builder.build().unwrap(),
+            builder.build().unwrap().into(),
         ))));
         let initial = WatcherExclusionPlan {
             selected: [
@@ -5288,7 +5303,7 @@ mod tests {
         let mut watched = BTreeSet::from([root.path().to_path_buf()]);
         let mut stream_restarts = 0;
         *matcher.write().unwrap() = Some(Arc::new(
-            GitignoreBuilder::new(root.path()).build().unwrap(),
+            GitignoreBuilder::new(root.path()).build().unwrap().into(),
         ));
         EXCLUSION_TEST_OPENS.with(|opens| opens.borrow_mut().clear());
         for attempt in 0..EXCLUSION_PLAN_MAX_ATTEMPTS {
@@ -5375,7 +5390,7 @@ mod tests {
         builder.add_line(None, "target/").unwrap();
         builder.add_line(None, "node_modules/").unwrap();
         let matcher = Arc::new(std::sync::RwLock::new(Some(Arc::new(
-            builder.build().unwrap(),
+            builder.build().unwrap().into(),
         ))));
         let make_plan = |names: &[&str]| WatcherExclusionPlan {
             selected: names
@@ -5562,7 +5577,7 @@ mod tests {
         fs::create_dir_all(root_path.join("target/debug")).unwrap();
         let mut builder = GitignoreBuilder::new(&root_path);
         builder.add_line(None, "/target/").unwrap();
-        let matcher = Arc::new(RwLock::new(Some(Arc::new(builder.build().unwrap()))));
+        let matcher = Arc::new(RwLock::new(Some(Arc::new(builder.build().unwrap().into()))));
         let in_flight = Arc::new(ExclusionPlannerPool::default());
         let mut releases = Vec::new();
         let mut callers = Vec::new();
@@ -5848,7 +5863,7 @@ mod tests {
                 panic!("gitignore parse error: {error}");
             }
         }
-        let matcher = builder.build().unwrap();
+        let matcher = IgnoreMatcher::from(builder.build().unwrap());
         let matcher = (matcher.num_ignores() > 0).then(|| Arc::new(matcher));
         Arc::new(RwLock::new(matcher))
     }
@@ -7785,7 +7800,7 @@ mod tests {
         builder
             .add_line(Some(ignore_path.clone()), &rewritten)
             .unwrap();
-        let matcher = Arc::new(RwLock::new(Some(Arc::new(builder.build().unwrap()))));
+        let matcher = Arc::new(RwLock::new(Some(Arc::new(builder.build().unwrap().into()))));
         let config = WatcherFilterConfig::new(root, None);
 
         for _ in 0..REWRITES {

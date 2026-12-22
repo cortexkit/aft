@@ -25,6 +25,7 @@ pub(crate) mod graph_rows;
 #[doc(hidden)]
 pub mod graph_store;
 pub mod host;
+mod ignore_matcher;
 #[doc(hidden)]
 pub mod ignore_rules;
 pub mod incremental;

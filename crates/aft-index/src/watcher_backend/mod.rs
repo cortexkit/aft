@@ -425,7 +425,7 @@ mod tests {
         let root = std::fs::canonicalize(root.path()).unwrap();
         let mut builder = GitignoreBuilder::new(&root);
         builder.add(root.join(".gitignore"));
-        let matcher = Arc::new(RwLock::new(Some(Arc::new(builder.build().unwrap()))));
+        let matcher = Arc::new(RwLock::new(Some(Arc::new(builder.build().unwrap().into()))));
         let exclusions = derive_excluded_subtrees(&root, &matcher, Some(WATCHER_EXCLUSION_LIMIT));
 
         assert_eq!(

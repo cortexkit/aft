@@ -914,7 +914,7 @@ enum DeletedRootCleanup {
 
 pub(crate) struct PreparedGitignoreRebuild {
     inputs: gitignore_state::IgnoreInputSnapshot,
-    matcher: Option<Arc<ignore::gitignore::Gitignore>>,
+    matcher: Option<Arc<gitignore_state::IgnoreMatcher>>,
     change: IgnoreRuleChange,
 }
 
@@ -3334,7 +3334,7 @@ impl AppContext {
 
     /// Borrow the cached project gitignore matcher. Returns `None` when no
     /// project_root is configured or when the project has no gitignore files.
-    pub fn gitignore(&self) -> Option<Arc<ignore::gitignore::Gitignore>> {
+    pub fn gitignore(&self) -> Option<Arc<gitignore_state::IgnoreMatcher>> {
         self.gitignore
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -3346,7 +3346,7 @@ impl AppContext {
         Arc::clone(&self.gitignore)
     }
 
-    fn set_gitignore(&self, matcher: Option<Arc<ignore::gitignore::Gitignore>>) {
+    fn set_gitignore(&self, matcher: Option<Arc<gitignore_state::IgnoreMatcher>>) {
         *self
             .gitignore
             .write()
