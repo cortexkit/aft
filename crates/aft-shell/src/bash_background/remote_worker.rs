@@ -361,7 +361,7 @@ enum WorkerEnd {
 pub(super) fn run(
     registry: BgTaskRegistry,
     task: Arc<BgTask>,
-    initial: Option<(Result<RunRequest, RemoteRequestError>, LocalFallback)>,
+    initial: Option<(preflight::Request, LocalFallback)>,
     timings: Option<exec::LaunchTimings>,
 ) {
     // Counted in the live-connection gauge line: a worker can

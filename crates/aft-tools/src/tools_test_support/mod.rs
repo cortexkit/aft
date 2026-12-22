@@ -8,7 +8,7 @@ mod remote;
 #[cfg(unix)]
 pub use bash::completed_spawn_for_test;
 pub use bash::{kill_deadline_sentence, wait_fixture, watch_yield_requested};
-pub use external_search::external_search_fixture;
+pub use external_search::{external_search_fixture, with_generous_scan_budgets};
 #[cfg(unix)]
 pub use remote::{handle_with_policy, rendered_status};
 

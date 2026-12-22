@@ -2822,20 +2822,16 @@ pub async fn hold(
             directory_scope.as_ref().expect("file scope was probed"),
             own_holder.as_deref(),
         ),
-        Permission::SandboxEscape { .. } => {
-            let conn = db.lock().map_err(|error| error.to_string())?;
-            sandbox_escape::prepare(
-                &conn,
-                &identity,
-                &tool,
-                &arguments,
-                &asked,
-                own_holder.as_deref(),
-                ctx.config_unpinned().approvals.card_check,
-                Some((ctx, advertised_always)),
-            )
-            .map_err(|error| error.to_string())
-        }
+        Permission::SandboxEscape { .. } => sandbox_escape::prepare(
+            db,
+            &identity,
+            &tool,
+            &arguments,
+            &asked,
+            own_holder.as_deref(),
+            ctx.config_unpinned().approvals.card_check,
+            Some((ctx, advertised_always)),
+        ),
         Permission::Shell { .. } => {
             let conn = db.lock().map_err(|error| error.to_string())?;
             prepare_shell(

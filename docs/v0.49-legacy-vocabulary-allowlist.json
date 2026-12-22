@@ -965,11 +965,11 @@
     },
     {
       "path": "crates/aft-subc/src/subc/tool_provider.rs",
-      "line": 4734,
-      "column": 63,
+      "line": 9764,
+      "column": 21,
       "token": "filePath",
-      "text": "carried_unconfined_after_ledger_wait(\"write\", json!({\"filePath\":\"action\",\"content\":\"x\"}))",
-      "location": "line 4734, column 63",
+      "text": "json!({\"filePath\":\"action\",\"content\":\"x\"}),",
+      "location": "line 9764, column 21",
       "ordinal": 1,
       "class": "rust-compatibility",
       "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."

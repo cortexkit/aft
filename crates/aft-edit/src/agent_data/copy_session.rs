@@ -41,10 +41,7 @@ struct Session {
 
 impl Session {
     fn storage_harness(&self) -> Result<Harness, Error> {
-        if self.session.trim().is_empty()
-            || matches!(self.session.as_str(), "__default__" | "unbound")
-            || self.session.contains('\0')
-        {
+        if !crate::backup::namespace::Namespace::is_bound_session(&self.session) {
             return Err(Error::Invalid("Both session IDs must name bound sessions."));
         }
         self.harness
@@ -59,6 +56,7 @@ impl Session {
             harness: self.harness.clone(),
             session: self.session.clone(),
             storage_harness: harness,
+            agent_id: None,
         }
     }
 }
@@ -77,6 +75,7 @@ pub enum Error {
     Invalid(&'static str),
     Conflict,
     Busy,
+    AgentBoundary,
     TargetNotEmpty,
     Unavailable(String),
 }
@@ -100,6 +99,7 @@ pub fn copy(stores: &NativeStores, request: Request) -> Result<Done, Error> {
         Err(Error::Invalid(_)) => "refused:invalid_params",
         Err(Error::Conflict) => "refused:request_key_conflict",
         Err(Error::Busy) => "refused:busy",
+        Err(Error::AgentBoundary) => "refused:agent_boundary",
         Err(Error::TargetNotEmpty) => "refused:target_not_empty",
         Err(Error::Unavailable(_)) => "refused:unavailable",
     };
@@ -146,11 +146,19 @@ fn copy_inner(
     let from_harness = request.from.storage_harness()?;
     let to_harness = request.to.storage_harness()?;
     if from_harness == to_harness && request.from.session == request.to.session {
-        return Err(Error::Invalid(
-            "Source and target must be different sessions.",
-        ));
+        let native =
+            crate::backup::namespace::Namespace::native(&from_harness, &request.from.session);
+        if stores
+            .resolve_native(native)
+            .map_err(Error::Unavailable)?
+            .segment
+            != crate::backup::namespace::AGENT_SEGMENT
+        {
+            return Err(Error::Invalid(
+                "Source and target must be different sessions.",
+            ));
+        }
     }
-
     let folder = folder
         .canonicalize()
         .map_err(|_| Error::Invalid("Folder does not exist."))?;
@@ -177,8 +185,36 @@ fn copy_inner(
     let (root, keyless) = root;
     let from = request.from.resolve(from_harness, root.to_path_buf());
     let to = request.to.resolve(to_harness, root.to_path_buf());
+    let source = stores.resolve(&from).map_err(Error::Unavailable)?;
+    let target = stores.resolve(&to).map_err(Error::Unavailable)?;
+    use crate::backup::namespace::AGENT_SEGMENT;
+    if source.segment == AGENT_SEGMENT || target.segment == AGENT_SEGMENT {
+        if source != target {
+            return Err(Error::AgentBoundary);
+        }
+        // Aliases never change owner. A no-op needs no lease on the history.
+        let done = Done {
+            already_done: true,
+            ..Done::default()
+        };
+        receipt.save_done(&done)?;
+        return Ok(done);
+    }
+    let _native = stores
+        .lock_native_sessions(&[&from, &to])
+        .map_err(Error::Unavailable)?;
+    if stores.resolve(&from).map_err(Error::Unavailable)? != source
+        || stores.resolve(&to).map_err(Error::Unavailable)? != target
+    {
+        return Err(Error::Busy);
+    }
+    if source == target {
+        return Err(Error::Invalid(
+            "Source and target must be different sessions.",
+        ));
+    }
     let mut locked = stores
-        .try_copy(&from, &to)
+        .try_copy(&from, &to, source, target)
         .map_err(Error::Unavailable)?
         .ok_or(Error::Busy)?;
     if !locked

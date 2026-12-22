@@ -18,6 +18,8 @@ use std::sync::{Condvar, Mutex};
 
 use serde_json::{json, Value};
 
+use crate::cache_freshness::SourceStamp;
+
 /// Reason recorded for a file whose bytes are not valid UTF-8.
 pub(crate) const NOT_VALID_UTF8: &str = "not valid UTF-8";
 
@@ -134,15 +136,12 @@ pub(crate) fn graph_source_excluded(project_root: &Path, path: &Path) -> bool {
     )
 }
 
-pub(crate) fn metadata_freshness(
-    path: &Path,
-) -> std::io::Result<crate::cache_freshness::FileFreshness> {
+pub(crate) fn metadata_freshness(path: &Path) -> std::io::Result<SourceStamp> {
     let metadata = std::fs::metadata(path)?;
-    Ok(crate::cache_freshness::FileFreshness {
-        mtime: metadata.modified().unwrap_or(std::time::UNIX_EPOCH),
-        size: metadata.len(),
-        content_hash: crate::cache_freshness::zero_hash(),
-    })
+    Ok(SourceStamp::new(
+        &metadata,
+        crate::cache_freshness::zero_hash(),
+    ))
 }
 
 impl Drop for SourceScanPermit<'_> {
@@ -195,10 +194,32 @@ fn read_source_bytes_with_limit(path: &Path, limit: u64) -> std::io::Result<Sour
             SourceBytes::Bytes(bytes)
         })
     };
-    match read() {
+    #[cfg(test)]
+    let after = SOURCE_READ_HOOKS
+        .with(|hooks| hooks.borrow_mut().take())
+        .map(|(before, after)| {
+            before();
+            after
+        });
+    let result = read();
+    #[cfg(test)]
+    if let Some(after) = after {
+        after();
+    }
+    match result {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(SourceBytes::Vanished),
         result => result,
     }
+}
+
+#[cfg(test)]
+type SourceReadHook = Box<dyn FnOnce()>;
+#[cfg(test)]
+thread_local! {
+    /// Run once around the next source read on this thread: the first right
+    /// before the file is opened, the second right after it was read.
+    pub(crate) static SOURCE_READ_HOOKS: std::cell::RefCell<Option<(SourceReadHook, SourceReadHook)>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Oversized contributions need metadata for invalidation, not a content hash.
@@ -206,42 +227,29 @@ fn read_source_bytes_with_limit(path: &Path, limit: u64) -> std::io::Result<Sour
 /// it also covers any source read needed to compute freshness.
 pub(crate) fn source_freshness(
     path: &Path,
-) -> std::io::Result<(
-    crate::cache_freshness::FileFreshness,
-    SourceScanPermit<'static>,
-)> {
+) -> std::io::Result<(SourceStamp, SourceScanPermit<'static>)> {
     source_freshness_with_limit(path, MAX_SOURCE_BYTES)
 }
 
 pub(crate) fn graph_source_freshness(
     path: &Path,
-) -> std::io::Result<(
-    crate::cache_freshness::FileFreshness,
-    SourceScanPermit<'static>,
-)> {
+) -> std::io::Result<(SourceStamp, SourceScanPermit<'static>)> {
     source_freshness_with_limit(path, MAX_GRAPH_SOURCE_BYTES)
 }
 
 fn source_freshness_with_limit(
     path: &Path,
     limit: u64,
-) -> std::io::Result<(
-    crate::cache_freshness::FileFreshness,
-    SourceScanPermit<'static>,
-)> {
+) -> std::io::Result<(SourceStamp, SourceScanPermit<'static>)> {
     let metadata = std::fs::metadata(path)?;
     let permit = SOURCE_SCANS.reserve_with_limit(metadata.len(), limit);
     if metadata.len() > limit {
         return Ok((
-            crate::cache_freshness::FileFreshness {
-                mtime: metadata.modified().unwrap_or(std::time::UNIX_EPOCH),
-                size: metadata.len(),
-                content_hash: crate::cache_freshness::zero_hash(),
-            },
+            SourceStamp::new(&metadata, crate::cache_freshness::zero_hash()),
             permit,
         ));
     }
-    crate::cache_freshness::collect(path).map(|freshness| (freshness, permit))
+    SourceStamp::collect(path).map(|freshness| (freshness, permit))
 }
 
 /// Most skipped files named in a project-wide aggregate. The total is always
@@ -354,6 +362,36 @@ pub(crate) fn handwritten_graph_source_for_test(bytes: usize, header: &str) -> S
     );
     source.push_str(&" ".repeat(bytes - source.len()));
     source
+}
+
+/// Breaks `path` with `broken` for the next source read on this thread and
+/// repairs it right after, as an editor that saves twice can.
+#[cfg(test)]
+pub(crate) fn break_during_next_read(path: &Path, broken: Vec<u8>) {
+    let good = std::fs::read(path).unwrap();
+    // The repair must not land in the clock tick of the original write.
+    filetime::set_file_mtime(path, filetime::FileTime::from_unix_time(1, 0)).unwrap();
+    let (broken_path, good_path) = (path.to_path_buf(), path.to_path_buf());
+    SOURCE_READ_HOOKS.with(|hooks| {
+        *hooks.borrow_mut() = Some((
+            Box::new(move || std::fs::write(broken_path, broken).unwrap()),
+            Box::new(move || std::fs::write(good_path, good).unwrap()),
+        ));
+    });
+}
+
+/// Writes `text` to `path` right after the next source read on this thread,
+/// before the reader gets the old text. A stamp taken after the read then
+/// describes the new file and passes the old text off as current.
+#[cfg(test)]
+pub(crate) fn replace_after_next_read(path: &Path, text: &str) {
+    let (path, text) = (path.to_path_buf(), text.to_string());
+    SOURCE_READ_HOOKS.with(|hooks| {
+        *hooks.borrow_mut() = Some((
+            Box::new(|| {}),
+            Box::new(move || std::fs::write(path, text).unwrap()),
+        ));
+    });
 }
 
 #[cfg(test)]

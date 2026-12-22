@@ -203,6 +203,9 @@ pub(super) async fn run_module_loop_with_task_scopes(
     // The sleep_until arm only wakes an otherwise-idle loop.
     let mut next_drain_at = tokio::time::Instant::now() + DRAIN_TICK_PERIOD;
     let mut next_maintenance_at = next_drain_at;
+    let checkpoint_sweep_interval = std::time::Duration::from_secs(60 * 60);
+    let mut next_checkpoint_sweep_at = tokio::time::Instant::now() + checkpoint_sweep_interval;
+    let mut checkpoint_sweep: Option<tokio::task::JoinHandle<()>> = None;
     let mut root_presence = RootPresenceProbe::new();
     let mut orphaned_children = maintenance_probes::OrphanedChildrenProbe::new();
     let standing_actor = Arc::new(
@@ -326,7 +329,7 @@ pub(super) async fn run_module_loop_with_task_scopes(
     let management_waits = management_wait::Requests::default();
     let pending_deferred_setups = Arc::new(PendingDeferredSetups::default());
     let (deferred_replies, deferred_reply_task) =
-        deferred_reply::Delivery::spawn(&writer_tx, &dispatch_path_metrics, &shutdown);
+        deferred_reply::Delivery::spawn(&executor, &writer_tx, &dispatch_path_metrics, &shutdown);
     let mut pending_responses = PendingSubcResponses::new(deferred_replies);
     let mut database_waits = persistence::DatabaseWaits::default();
     let health_rollup_cache = Arc::new(
@@ -360,7 +363,7 @@ pub(super) async fn run_module_loop_with_task_scopes(
     );
     let mut shell_detaches = tool_provider::ShellDetaches::default();
     let loop_result: Result<ModuleLoopExit, SubcError> = 'module_loop: loop {
-        database_waits.prune_stop_fences();
+        database_waits.prune_stop_fences(|| step_order.oldest_unresolved_owner());
         dispatch_path_metrics.mark_frame_loop_step("ShellDetaches::start", "", 0);
         shell_detaches.start(&ledger_edge, &executor, &routes);
         dispatch_path_metrics.mark_frame_loop_tick();
@@ -726,7 +729,7 @@ pub(super) async fn run_module_loop_with_task_scopes(
                 log::warn!("subc attach: fatal executor response requested teardown");
                 break Ok(ModuleLoopExit::SkipSearchFlush);
             }
-            _ = pending_responses.replies.closed() => break Err(SubcError::WriterClosed),
+            error = pending_responses.replies.failed() => break Err(error),
             (maybe_frame, database_waited, ledger_waited, project_view, step_resume) = async {
                 if let Some(frame) = candidate_requests.next_ready() {
                     return (Some(Ok(frame)), false, false, None, None);
@@ -734,7 +737,7 @@ pub(super) async fn run_module_loop_with_task_scopes(
                 tokio::select! {
                     frame = reader_rx.recv() => (frame, false, false, None, None),
                     frame = run_scopes.next_ready(&mut run_ready_rx) => (frame.map(Ok), false, false, None, None),
-                    (frame, resume) = database_waits.next_with_step(), if !database_waits.is_empty() => (Some(Ok(frame)), true, false, None, resume),
+                    ready = database_waits.next_with_step(), if !database_waits.is_empty() => (Some(Ok(ready.frame)), true, ready.ledger_waited, None, ready.step_resume),
                     frame = ledger_ready_rx.recv() => (frame.map(Ok), true, true, None, None),
                     (frame, view) = settings_waits.next(), if settings_waits.waiting() => (Some(Ok(frame)), false, false, Some(view), None),
                     ready = step_order.next_dispatch() => (Some(Ok(ready.frame)), false, false, None, Some(ready.resume)),
@@ -1000,9 +1003,9 @@ pub(super) async fn run_module_loop_with_task_scopes(
                                      Ok(start) => {
                                          let mut batch = stop_session::StopBatch::new();
                                          if let Some(key) = start.session_key() {
-                                             database_waits.fence_owner(key, decoded.phase_trace.arrival_order());
+                                             database_waits.fence_owner(key, decoded.phase_trace.arrival_order(), step_order.oldest_unresolved_owner());
                                              batch.items = remote_calls.stop_session(key);
-                                             if let Err(error) = stop_session::stop_calls(key, &mut batch, &dispatch_path_metrics,
+                                             if let Err(error) = stop_session::stop_calls(key, &mut batch, &writer_tx, &dispatch_path_metrics,
                                                  &routes, &executor, &active_tool_calls, &pending_responses, &ledger_edge,
                                                  &mut database_waits, &run_scopes, &mut pending_bash_asks,
                                                  &mut live_roots, &mut route_bash_cancels) {
@@ -1136,7 +1139,7 @@ pub(super) async fn run_module_loop_with_task_scopes(
                             // Admission and authority already came from the live route.
                             codemode_routes = codemode::overlay(&routes, route, identity);
                             (decoded, &codemode_routes, false)
-                        } else { match codemode_owners::admit_frame(&routes, route, decoded, &mut database_waits, &executor) {
+                        } else { match codemode_owners::admit_frame(&routes, route, decoded, ledger_waited, &mut database_waits, &executor) {
                             codemode_owners::FrameAdmission::Ready(decoded, None) => (decoded, &routes, false),
                             codemode_owners::FrameAdmission::Ready(decoded, Some(effective)) => {
                                 codemode_routes = codemode::overlay(&routes, route, effective);
@@ -1144,6 +1147,13 @@ pub(super) async fn run_module_loop_with_task_scopes(
                             }
                             codemode_owners::FrameAdmission::Deferred => continue,
                             codemode_owners::FrameAdmission::Refused(decoded, error) => {
+                                if ledger_waited {
+                                    match ledger_edge.take_admitted(&decoded.frame, true, &writer_tx, &dispatch_path_metrics).await {
+                                        Ok(true) => {}
+                                        Ok(false) => continue,
+                                        Err(error) => break Err(error),
+                                    }
+                                }
                                 if let Some(run) = routes.get(&route) {
                                     note_route_tool_call(run, &dispatch_path_metrics);
                                 }
@@ -1159,7 +1169,20 @@ pub(super) async fn run_module_loop_with_task_scopes(
                         if let Some(run) = routes.get(&route).filter(|_| codemode_call) {
                             note_route_tool_call(run, &dispatch_path_metrics);
                         }
-                        let decoded = if let Some(identity) = routes_for_call.get(&route) {
+                        // A recorded call already passed this step; only the end of its
+                        // run while it was being recorded can still refuse it.
+                        if let Some(error) = routes_for_call.get(&route).filter(|_| ledger_waited).and_then(|identity| run_scopes.ended_refusal(identity)) {
+                            match ledger_edge.take_admitted(&decoded.frame, routes.contains_key(&route), &writer_tx, &dispatch_path_metrics).await {
+                                Ok(true) => {}
+                                Ok(false) => continue,
+                                Err(error) => break Err(error),
+                            }
+                            if let Err(error) = send_provider_error(&writer_tx, &dispatch_path_metrics, &decoded.frame, error).await {
+                                break Err(error);
+                            }
+                            continue;
+                        }
+                        let decoded = if let Some(identity) = routes_for_call.get(&route).filter(|_| !ledger_waited) {
                             match run_scopes.defer(decoded, identity, &run_ready_tx) {
                                 Ok(()) => continue,
                                 Err(decoded) => decoded,
@@ -1203,39 +1226,27 @@ pub(super) async fn run_module_loop_with_task_scopes(
                                 Err(decoded) => decoded,
                             }
                         } else {decoded};
+                        // The recorded call may have outlived its confinement read.
+                        // A withdrawn call has its answer and needs no new read.
+                        let refresh = if ledger_waited && !ledger_edge.is_withdrawn(&decoded.frame) {
+                            routes_for_call.get(&route).zip(ledger_edge.waiting_cancel_signal(&decoded.frame))
+                        } else { None };
+                        let decoded = if let Some((identity, cancel)) = refresh {
+                            match database_waits.refresh_ledger_confinement(decoded, identity, &executor, cancel) {
+                                Ok(()) => continue,
+                                Err(decoded) => decoded,
+                            }
+                        } else { decoded };
                         let parsed_body = decoded.parsed_body.into_inner();
                         let confinement = decoded.confinement;
                         let frame = decoded.frame;
                         let phase_trace = decoded.phase_trace;
-                        if ledger_waited && !ledger_edge.has_waiting(&frame) {
-                            continue;
-                        }
-                        if ledger_waited && ledger_edge.is_withdrawn(&frame) {
-                            // tool.withdraw settled this held call before its
-                            // question was filed: end it without asking.
-                            ledger_edge.finish_waiting(&frame);
-                            match ledger_edge.withdrawn_frame(route, frame.header.corr,
-                                frame.header.ver, frame.header.flags) {
-                                 Some(Ok(withdrawn)) if routes.contains_key(&route) => {
-                                    if let Err(error) = send_reliable_writer_frame(&writer_tx,
-                                        &dispatch_path_metrics, withdrawn, "withdrawn held call").await {
-                                        break Err(error);
-                                    }
-                                }
-                                Some(Err(error)) => break Err(SubcError::FrameBuild(error)),
-                                 Some(Ok(_)) | None => {}
-                            }
-                            continue;
-                        }
-                        if ledger_waited && ledger_edge.finish_waiting(&frame) {
-                            let cancelled = match build_error_frame(frame.header.ver,
-                                route.channel, route.epoch, frame.header.corr,
-                                frame.header.flags, "cancelled", "request cancelled") {
-                                Ok(frame) => frame,
+                        if ledger_waited {
+                            match ledger_edge.take_admitted(&frame, routes.contains_key(&route), &writer_tx, &dispatch_path_metrics).await {
+                                Ok(true) => {}
+                                Ok(false) => continue,
                                 Err(error) => break Err(error),
-                            };
-                            wire::spawn_reliable_writer_frame(&writer_tx, &dispatch_path_metrics, cancelled, "cancelled ledger admission");
-                            continue;
+                            }
                         }
                         let result = if management_routes.contains_key(&route)
                             && gh_relay_operation(&frame).is_some()
@@ -1476,7 +1487,7 @@ pub(super) async fn run_module_loop_with_task_scopes(
                                 });
                                  let admission_frames = match database_waits.drain_for_module_drain()
                                      .and_then(|mut frames| {
-                                         frames.extend(ledger_edge.drain_for_module_drain()?);
+                                         frames.extend(ledger_edge.drain_for_module_drain(&writer_tx, &dispatch_path_metrics)?);
                                           frames.extend(run_scopes.drain()?);
                                           frames.extend(step_order.drain()?);
                                          Ok(frames)
@@ -1682,7 +1693,8 @@ pub(super) async fn run_module_loop_with_task_scopes(
                 } else {
                     ledger_edge.custody_reply_identity(request)
                 };
-                if let Err(error) = bash::handle_bash_deferred_completion(
+                if let Err(error) = bash::deliver_bash_completion(
+                    &pending_responses.replies,
                     &writer_tx,
                     done,
                     (&routes, custody.as_ref()),
@@ -1930,6 +1942,15 @@ pub(super) async fn run_module_loop_with_task_scopes(
                     standing_worker.request();
                     next_standing_pass_at = tokio::time::Instant::now()
                         + standing::STANDING_MAINTENANCE_INTERVAL;
+                }
+                if tokio::time::Instant::now() >= next_checkpoint_sweep_at {
+                    next_checkpoint_sweep_at = tokio::time::Instant::now() + checkpoint_sweep_interval;
+                    if checkpoint_sweep.as_ref().is_none_or(|task| task.is_finished()) {
+                        let storage = storage_dir.to_path_buf();
+                        checkpoint_sweep = Some(tokio::task::spawn_blocking(move || {
+                            aft_engine::checkpoint::CheckpointStore::sweep_agent_storage(&storage);
+                        }));
+                    }
                 }
                 // Opportunistic allocator relief, independent of the idle
                 // sweep: the sweep's whole-process idle gate never opens while

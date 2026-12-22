@@ -1,0 +1,9 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "crates/aft/tests/integration/tool_call_parity_test.rs"
+  ],
+  "note": "Batch of #2242, #2243, #2244, #2245, #2247, #2267, #2240, #2241, #2246, #2249, #2251, #2256, #2223, #2228, #2227, #2226, #2252, #2258, #2261, #2264, #2255, #2270, #2235; strictest member class, from #2243."
+}

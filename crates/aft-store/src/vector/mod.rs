@@ -37,6 +37,9 @@ pub use search::{
     SearchReport, SearchRequest, SearchResult, SharedVectorIndex, UnitRef, VectorIndex,
     default_rescore_limit,
 };
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub use sections::scan_checks_for_test;
 pub use sections::{
     Chunk, ChunkDetail, FileDetails, KNOWN, MAX_DIMENSIONS, SectionBytes, VectorSectionsBuilder,
     VectorSegment, VectorSegmentParts,

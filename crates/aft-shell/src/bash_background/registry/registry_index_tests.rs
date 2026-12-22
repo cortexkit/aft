@@ -151,6 +151,79 @@ fn live_scope_stamps_skips_terminal_history_outside_watchdog() {
 }
 
 #[test]
+fn scope_census_takes_no_state_lock_for_finished_history() {
+    let registry = BgTaskRegistry::default();
+    let dir = tempfile::tempdir().unwrap();
+    for _ in 0..200 {
+        insert_terminal_piped_task(&registry, &dir, "true", "", "", false);
+    }
+    assert_eq!(registry.task_arcs().len(), 200);
+    assert!(registry.running_tasks().is_empty());
+    let locks = task_index::TASK_STATE_LOCKS.with(|locks| {
+        let before = locks.get();
+        assert!(registry.live_scope_stamps().is_empty());
+        locks.get() - before
+    });
+    assert_eq!(locks, 0, "a census must not visit finished history");
+}
+
+/// Hold a real launch between publication and watchdog registration. The scope
+/// must be found there, after registration, and after an early retirement.
+#[cfg(unix)]
+#[test]
+fn scope_census_finds_an_unfinished_task_on_both_sides_of_watchdog_registration() {
+    let registry = BgTaskRegistry::default();
+    let dir = tempfile::tempdir().unwrap();
+    let _stop = KillTasksOnDrop::new(registry.clone());
+    let scope = subc_protocol::scope::ScopeStamp::new(
+        subc_protocol::Principal::Direct,
+        "launching-scope",
+        1,
+        subc_protocol::scope::ScopeKind::Worker,
+    );
+    let unwatched = || registry.inner.tasks.lock().unwrap().unwatched().count();
+    let (published, gate) = registry.pause_watchdog_registration_for_test();
+    let launching = registry.clone();
+    let (root, stamp) = (dir.path().to_path_buf(), scope.clone());
+    let launch = std::thread::spawn(move || {
+        with_scope_spawn(Some(stamp), || {
+            launching.spawn(
+                SpawnPlan::Unsandboxed,
+                LONG_RUNNING_COMMAND,
+                "session".to_string(),
+                root.clone(),
+                HashMap::new(),
+                crate::bash_background::HardKill::After(Duration::from_secs(30)),
+                None,
+                root.clone(),
+                10,
+                true,
+                false,
+                Some(root),
+            )
+        })
+        .unwrap()
+    });
+    let task_id = published.blocking_recv().unwrap();
+    assert!(registry.running_tasks().is_empty());
+    assert_eq!(unwatched(), 1);
+    assert_eq!(registry.live_scope_stamps(), vec![scope.clone()]);
+    drop(gate);
+    assert_eq!(launch.join().unwrap(), task_id);
+    assert_eq!(registry.running_tasks().len(), 1);
+    assert_eq!(unwatched(), 0, "the watchdog now owns the task");
+    assert_eq!(registry.live_scope_stamps(), vec![scope.clone()]);
+    // An unfinished task the watchdog lets go of is still found.
+    registry.retire_watchdog_task(&task_id);
+    assert!(registry.running_tasks().is_empty());
+    assert_eq!(registry.live_scope_stamps(), vec![scope]);
+    // Once it is killed without the watchdog, the census drops it for good.
+    registry.kill(&task_id, "session").unwrap();
+    assert!(registry.live_scope_stamps().is_empty());
+    assert_eq!(unwatched(), 0);
+}
+
+#[test]
 fn scope_watch_nonterminal_publication_keeps_scope_before_process_discovery() {
     let registry = BgTaskRegistry::default();
     let dir = tempfile::tempdir().unwrap();
@@ -167,6 +240,15 @@ fn scope_watch_nonterminal_publication_keeps_scope_before_process_discovery() {
         state.metadata.status = BgTaskStatus::Running;
         state.metadata.pgid = None;
     }
+    // The fixture published a finished task. Publish it again as the running
+    // one it now models, the way a launch does before the watchdog takes it.
+    task.terminal_published.store(false, Ordering::SeqCst);
+    registry
+        .inner
+        .tasks
+        .lock()
+        .unwrap()
+        .insert(task.task_id.clone(), Arc::clone(&task));
     assert_eq!(registry.live_scope_stamps(), vec![scope]);
     assert_eq!(
         registry

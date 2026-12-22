@@ -943,6 +943,9 @@ pub(super) fn held_request_census(
     for (since, phase) in metrics.held_bash_calls.snapshot() {
         census.add_kind(phase.label(), age(since), phase.detaches_on_drain());
     }
+    for since in pending_responses.replies.shell_replies_since() {
+        census.add("tool:bash", age(since));
+    }
     for ask in pending_bash_asks.values() {
         census.add("permission_ask", age(ask.asked_at));
     }

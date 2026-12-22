@@ -1,6 +1,6 @@
 use super::*;
 
-fn record(root: &Path, state: &str) -> Value {
+pub(super) fn record(root: &Path, state: &str) -> Value {
     let platform = if cfg!(windows) { "windows" } else { "unix" };
     let file_id = dir_identity(root).map(|(volume, index)| format!("{platform}:{volume}:{index}"));
     json!({"root": root, "remotes": [], "identity": "bound", "incarnation": null,
@@ -9,14 +9,14 @@ fn record(root: &Path, state: &str) -> Value {
         "rootKey": {"kind": "label", "rootKey": "source"}})
 }
 
-fn catalog(roots: &[&Path], records: &[Value], generation: i64) -> EnumerateReply {
+pub(super) fn catalog(roots: &[&Path], records: &[Value], generation: i64) -> EnumerateReply {
     serde_json::from_value(json!({"workspaces": [], "generation": generation,
         "incarnation": "fixture", "projects": [{"projectId": "project-one", "name": "Project",
         "roots": roots, "implicit": false, "refKind": "local", "rootRecords": records}]}))
     .unwrap()
 }
 
-fn resolution(root: &Path, generation: i64, incarnation: &str) -> ResolveReply {
+pub(super) fn resolution(root: &Path, generation: i64, incarnation: &str) -> ResolveReply {
     serde_json::from_value(
         json!({"projectId": "project-one", "via": "root", "gone": false,
         "canonicalRoot": root, "generation": generation, "incarnation": incarnation}),

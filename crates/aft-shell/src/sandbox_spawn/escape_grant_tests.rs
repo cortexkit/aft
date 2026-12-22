@@ -121,7 +121,7 @@ fn sandbox_escape_card_binds_task_environment_and_exact_pin_prefix() {
             let analysis = analyze_card(env);
             prefix.clone_from(&analysis.pin_prefix);
             analyzed_env = Some(env.clone());
-            Some(analysis)
+            Some((analysis, Default::default()))
         },
     )
     .unwrap();
@@ -152,7 +152,7 @@ fn sandbox_escape_card_binds_task_environment_and_exact_pin_prefix() {
         &environment,
         &root,
         "pin-card",
-        |env| Some(analyze_card(env)),
+        |env| Some((analyze_card(env), Default::default())),
     )
     .unwrap();
     let (session, task) = {
@@ -213,7 +213,7 @@ fn sandbox_escape_non_bash_card_runs_original_bytes_without_pins() {
         },
     )
     .unwrap();
-    assert!(sandbox_escape::make_program_offer(&ctx, &id).is_none());
+    assert!(sandbox_escape::draft_program_offer(&ctx, &id).is_none());
     sandbox_escape::approve_worker_grant(&ctx, &id);
     let attempt = HostEscalationAttempt {
         grant_id: id,

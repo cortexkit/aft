@@ -9,6 +9,7 @@ use std::{
 const APPROVE_REPOSITORY_GUIDANCE: &str =
     "To build there, add that repository as a folder of this chat's project.";
 
+#[cfg(test)]
 pub(super) fn build_remote_request(
     session_root: &Path,
     cwd: &Path,
@@ -18,55 +19,92 @@ pub(super) fn build_remote_request(
     timeout_seconds: u64,
     preset: &PresetParams,
 ) -> Result<RunRequest, Error> {
-    let session_root = DirectoryKind::ProjectFolder.canonicalize(session_root)?;
-    let session_worktree = worktree_root_containing(&session_root, DirectoryKind::ProjectFolder)?
-        .unwrap_or(session_root);
-    let Some(worktree_root) = worktree_root_containing(cwd, DirectoryKind::WorkingDirectory)?
-    else {
-        return Err(workdir_outside_session_repository(
-            cwd,
-            None,
-            &session_worktree,
-        ));
-    };
-    let runner_repository = runner_repository_root(&worktree_root);
-    let repository_id = repository_identity(&worktree_root);
-    let same_repository = |checkout: &Path| {
-        repository_id
-            .as_deref()
-            .is_some_and(|identity| repository_identity(checkout).as_deref() == Some(identity))
-    };
-    if !same_repository(&session_worktree)
-        && !approved_folders.iter().any(|(folder, identity)| {
-            // Approval is for the original directory, not for something that
-            // later takes its place or a path that redirects elsewhere.
-            let Ok(canonical) = folder.canonicalize() else {
-                return false;
-            };
-            canonical == *folder
-                && canonical.is_dir()
-                && dir_identity(&canonical) == Some(*identity)
-                && checkout_containing(&canonical).is_some_and(|checkout| same_repository(checkout))
+    Workspace::resolve(session_root, cwd)?
+        .require_approval(cwd, approved_folders)?
+        .build_request(cwd, command, environment, timeout_seconds, preset)
+}
+
+pub(super) struct Workspace {
+    session_worktree: PathBuf,
+    worktree: PathBuf,
+}
+
+impl Workspace {
+    pub(super) fn resolve(session_root: &Path, cwd: &Path) -> Result<Self, Error> {
+        let session_root = DirectoryKind::ProjectFolder.canonicalize(session_root)?;
+        let session_worktree =
+            worktree_root_containing(&session_root, DirectoryKind::ProjectFolder)?
+                .unwrap_or(session_root);
+        let Some(worktree) = worktree_root_containing(cwd, DirectoryKind::WorkingDirectory)? else {
+            return Err(workdir_outside_session_repository(
+                cwd,
+                None,
+                &session_worktree,
+            ));
+        };
+        Ok(Self {
+            session_worktree,
+            worktree,
         })
-    {
-        return Err(workdir_outside_session_repository(
-            cwd,
-            Some(&worktree_root),
-            &session_worktree,
-        ));
     }
 
-    // The runner snapshots the checkout containing cwd, not the approved
-    // folder or the common repository root of a linked worktree.
-    exec_remote::build_request(
-        &worktree_root,
-        &runner_repository,
-        cwd,
-        command,
-        environment,
-        Some(timeout_seconds),
-        preset,
-    )
+    pub(super) fn require_approval(
+        self,
+        cwd: &Path,
+        folders: &[(PathBuf, DirIdentity)],
+    ) -> Result<Self, Error> {
+        if self.admits(folders) {
+            Ok(self)
+        } else {
+            Err(self.refusal(cwd))
+        }
+    }
+
+    pub(super) fn admits(&self, folders: &[(PathBuf, DirIdentity)]) -> bool {
+        let repository_id = repository_identity(&self.worktree);
+        let same_repository = |checkout: &Path| {
+            repository_id
+                .as_deref()
+                .is_some_and(|identity| repository_identity(checkout).as_deref() == Some(identity))
+        };
+        same_repository(&self.session_worktree)
+            || folders.iter().any(|(folder, identity)| {
+                // Approval is for the original directory, not for something that
+                // later takes its place or a path that redirects elsewhere.
+                let Ok(canonical) = folder.canonicalize() else {
+                    return false;
+                };
+                canonical == *folder
+                    && canonical.is_dir()
+                    && dir_identity(&canonical) == Some(*identity)
+                    && checkout_containing(&canonical).is_some_and(same_repository)
+            })
+    }
+
+    pub(super) fn refusal(&self, cwd: &Path) -> Error {
+        workdir_outside_session_repository(cwd, Some(&self.worktree), &self.session_worktree)
+    }
+
+    pub(super) fn build_request(
+        self,
+        cwd: &Path,
+        command: &str,
+        environment: BTreeMap<String, String>,
+        timeout_seconds: u64,
+        preset: &PresetParams,
+    ) -> Result<RunRequest, Error> {
+        // The runner snapshots the checkout containing cwd, not the approved
+        // folder or the common repository root of a linked worktree.
+        exec_remote::build_request(
+            &self.worktree,
+            &runner_repository_root(&self.worktree),
+            cwd,
+            command,
+            environment,
+            Some(timeout_seconds),
+            preset,
+        )
+    }
 }
 
 /// Resolve the workdir and find the same checkout the runner would copy.

@@ -62,12 +62,21 @@ fn format_slot_age(age: Duration) -> String {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Task-state locks taken through [`BgTask::lock_state`] on this thread.
+    pub(super) static TASK_STATE_LOCKS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
 impl BgTask {
     /// Unwinding does not make a process terminal. Recover the same state used
     /// by snapshots so timeout, marker and reap paths can settle the task.
     pub(crate) fn lock_state(
         &self,
     ) -> std::sync::LockResult<std::sync::MutexGuard<'_, BgTaskState>> {
+        #[cfg(test)]
+        TASK_STATE_LOCKS.with(|locks| locks.set(locks.get() + 1));
         #[cfg(any(test, feature = "test-support"))]
         TASK_STATE_LOCKS_FORBIDDEN.with(|flag| {
             assert!(
@@ -496,7 +505,53 @@ impl BgTaskRegistry {
         Some(false)
     }
 
+    /// Hand a published task to the watchdog. The unwatched mark goes only
+    /// after the insertion, so at every moment one of the two sets lists the
+    /// task. The two locks are never held together.
+    pub(crate) fn enter_watchdog(&self, task: &Arc<BgTask>) -> Result<(), &'static str> {
+        self.inner
+            .watchdog_tasks
+            .lock()
+            .map_err(|_| "background watchdog lock poisoned")?
+            .insert(task.task_id.clone(), Arc::clone(task));
+        self.forget_unwatched_task(&task.task_id);
+        Ok(())
+    }
+
+    fn forget_unwatched_task(&self, task_id: &str) {
+        if let Ok(mut tasks) = self.inner.tasks.lock() {
+            tasks.clear_unwatched(task_id);
+        }
+    }
+
+    /// Tasks scope discovery must consider besides the watchdog's own. A task
+    /// that finished without reaching the watchdog is dropped from the set
+    /// here, because a finished task never runs again.
+    pub(in crate::bash_background) fn unwatched_tasks(&self) -> Vec<Arc<BgTask>> {
+        let tasks: Vec<_> = self
+            .inner
+            .tasks
+            .lock()
+            .map(|tasks| tasks.unwatched().cloned().collect())
+            .unwrap_or_default();
+        tasks
+            .into_iter()
+            .filter(|task| {
+                let finished = task.is_terminal();
+                if finished {
+                    self.forget_unwatched_task(&task.task_id);
+                }
+                !finished
+            })
+            .collect()
+    }
+
     pub(crate) fn retire_watchdog_task(&self, task_id: &str) {
+        // Mark an unfinished task before the watchdog lets go of it, so scope
+        // discovery can still find it.
+        if let Ok(mut tasks) = self.inner.tasks.lock() {
+            tasks.mark_unwatched(task_id);
+        }
         if let Ok(mut tasks) = self.inner.watchdog_tasks.lock() {
             if let Some(task) = tasks.remove(task_id) {
                 super::super::hard_kill_timer::cancel(self, &task);
@@ -630,6 +685,8 @@ impl BgTaskRegistry {
             #[cfg(unix)]
             remote_cancel_notify: tokio::sync::Notify::new(),
             #[cfg(unix)]
+            remote_control: Default::default(),
+            #[cfg(unix)]
             local_capture_command: Default::default(),
             #[cfg(unix)]
             runon_copy_overlaps: Mutex::default(),
@@ -706,11 +763,7 @@ impl BgTaskRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push_back(task_id.clone());
         if task.is_running() || !self.cleanup_terminal_task_temp(&task).unwrap_or(false) {
-            self.inner
-                .watchdog_tasks
-                .lock()
-                .map_err(|_| "background watchdog lock poisoned")?
-                .insert(task_id.clone(), Arc::clone(&task));
+            self.enter_watchdog(&task)?;
             super::super::hard_kill_timer::arm(self, &task);
         }
         // Re-arm durable pattern watches after the task is addressable again so

@@ -382,6 +382,7 @@ fn db_read_fallback_backup_pop_prefers_db_when_present() {
     fs::write(&file, "v3").unwrap();
     store.snapshot(SESSION, &file, "third").unwrap();
     fs::write(&file, "current").unwrap();
+    store.record_post_mutation_states();
     let latest_path = latest_backup_path(storage.path(), &conn);
 
     let mut fresh = fresh_backup_store(storage.path(), conn.clone());
@@ -401,6 +402,7 @@ fn db_read_fallback_backup_pop_falls_back_to_disk_when_db_empty() {
     let file = temp_file(project.path(), "disk-pop.txt", "before");
     store.snapshot(SESSION, &file, "disk only").unwrap();
     fs::write(&file, "after").unwrap();
+    store.record_post_mutation_states();
     let (_db_store, conn) = backup_store_with_db(storage.path());
 
     let mut fresh = fresh_backup_store(storage.path(), conn.clone());
@@ -465,6 +467,7 @@ fn db_read_fallback_db_unavailable_falls_back_to_disk_for_all_ops() {
     let file = temp_file(project.path(), "no-db-backup.txt", "before");
     disk_store.snapshot(SESSION, &file, "no db backup").unwrap();
     fs::write(&file, "after").unwrap();
+    disk_store.record_post_mutation_states();
 
     let mut fresh = BackupStore::new();
     fresh.set_storage_dir(storage.path().to_path_buf(), 72);

@@ -10,6 +10,27 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 static MACOS_FULL_SYNC: AtomicBool = AtomicBool::new(false);
 
+#[cfg(feature = "test-support")]
+thread_local! {
+    static SYNC_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(feature = "test-support")]
+fn record_sync_call() {
+    SYNC_CALLS.with(|count| count.set(count.get() + 1));
+}
+
+/// Count calls to the durability helpers on the current thread, not retries
+/// or platform-specific fallback syscalls.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub fn count_sync_calls_for_test<T>(operation: impl FnOnce() -> T) -> (T, usize) {
+    let before = SYNC_CALLS.with(std::cell::Cell::get);
+    let result = operation();
+    let after = SYNC_CALLS.with(std::cell::Cell::get);
+    (result, after - before)
+}
+
 /// Select full drive flushes for subsequent macOS syncs. Other platforms ignore it.
 pub fn set_macos_full_sync(enabled: bool) {
     MACOS_FULL_SYNC.store(enabled, Ordering::Relaxed);
@@ -31,6 +52,8 @@ pub fn mode() -> &'static str {
 
 /// Flush file contents and metadata, using the configured macOS sync policy.
 pub fn sync_all(file: &File, path: &Path) -> io::Result<()> {
+    #[cfg(feature = "test-support")]
+    record_sync_call();
     #[cfg(target_os = "macos")]
     {
         macos::sync_all(file, path)
@@ -46,6 +69,8 @@ pub fn sync_all(file: &File, path: &Path) -> io::Result<()> {
 /// Unsupported full syncs are still counted and fall back to fsync, but do not
 /// warn or mark the device as warned by an ordinary caller.
 pub fn sync_all_in_panic(file: &File, path: &Path) -> io::Result<()> {
+    #[cfg(feature = "test-support")]
+    record_sync_call();
     #[cfg(target_os = "macos")]
     {
         macos::sync_all_inner(file, path, false)
@@ -59,6 +84,8 @@ pub fn sync_all_in_panic(file: &File, path: &Path) -> io::Result<()> {
 
 /// Flush file contents, using the configured macOS policy and native semantics elsewhere.
 pub fn sync_data(file: &File, path: &Path) -> io::Result<()> {
+    #[cfg(feature = "test-support")]
+    record_sync_call();
     #[cfg(target_os = "macos")]
     {
         // Rust uses F_FULLFSYNC for both sync_all and sync_data on macOS.

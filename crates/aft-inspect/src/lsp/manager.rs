@@ -4614,24 +4614,11 @@ impl LspManager {
                     canonical_path.display(),
                     report_kind
                 );
-                if matches!(
-                    &report,
-                    lsp_types::DocumentDiagnosticReportResult::Report(
-                        lsp_types::DocumentDiagnosticReport::Full(_)
-                    )
-                ) {
-                    // The server may publish diagnostics for didOpen before
-                    // returning a full pull response. Apply those older events
-                    // first so the full report remains authoritative. An
-                    // unchanged response must inspect only a previous pull cache.
-                    let drained = self.drain_events_inner(usize::MAX, true);
-                    self.pending_diagnostic_observations
-                        .extend(drained.accepted_snapshots);
-                    if self.watched_epoch(&key) != watched_epoch {
-                        return PullFileOutcome::RequestFailed {
-                            reason: "document_changed_while_pulling".into(),
-                        };
-                    }
+                self.drain_before_ingesting_document_report(&key.kind, &report);
+                if self.watched_epoch(&key) != watched_epoch {
+                    return PullFileOutcome::RequestFailed {
+                        reason: "document_changed_while_pulling".into(),
+                    };
                 }
                 self.ingest_document_report(
                     &key,

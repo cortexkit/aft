@@ -285,6 +285,16 @@ impl DispatchPathMetrics {
         }
     }
 
+    /// The reply is accepted for sending, so closing its route no longer drops
+    /// it, even though its frame is not in the writer queue yet.
+    pub(in crate::subc) fn mark_shell_reply_accepted(&self, route: RouteChannel, corr: u64) {
+        if let Ok(mut tools) = self.unanswered_tools.lock() {
+            if let Some(tool) = tools.get_mut(&(route, corr)).filter(|tool| tool.is_shell()) {
+                tool.shell_reply_queued = true;
+            }
+        }
+    }
+
     pub(in crate::subc) fn drop_shell_reply(&self, route: RouteChannel, corr: u64, reason: &str) {
         self.drop_shell_replies_with(
             reason,
