@@ -130,3 +130,17 @@ fn single_line_json_is_shown_once() {
     assert_eq!(text.matches("{\"items\":[").count(), 1, "{text}");
     assert!(text.contains("...<truncated "), "{text}");
 }
+
+#[test]
+fn wrapper_script_keeps_its_own_error_beside_a_tool_summary() {
+    let stdout = "lint: 3 files\nERROR: migration 0042 failed to apply\nmypy src\nSuccess: no issues found in 12 source files\nstep 4\nstep 5\nstep 6\nstep 7\nstep 8\nall steps finished\n";
+    let (text, _) = reply_text("./scripts/check.sh", stdout, "", 0);
+    assert!(text.contains("migration 0042 failed"), "{text}");
+}
+
+#[test]
+fn printed_log_keeps_errors_beside_a_compiler_diagnostic() {
+    let log = "step one ok\nsrc/a.ts(1,2): error TS2322: bad\nDEPLOY ABORTED: token expired\nother\nl5\nl6\nl7\nl8\nl9\n";
+    let (text, _) = reply_text("cat build.log", log, "", 0);
+    assert!(text.contains("DEPLOY ABORTED"), "{text}");
+}
