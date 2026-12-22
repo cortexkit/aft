@@ -69,3 +69,26 @@ fn paths_received_before_a_watcher_failure_still_reach_the_index_store() {
 
     assert!(indexed(&ctx, "added.rs"));
 }
+
+/// An ignore file can ignore itself. Then no path event names it, and the
+/// index store learns of the change only from the ignore-rules event.
+#[test]
+fn a_changed_ignore_file_reaches_the_index_store() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    std::fs::write(root.join("seed.rs"), "fn seed() {}\n").unwrap();
+    std::fs::write(root.join("hidden.rs"), "fn hidden() {}\n").unwrap();
+    let (ctx, tx) = indexed_context(&root);
+    assert!(indexed(&ctx, "hidden.rs"));
+
+    let ignore = root.join(".ignore");
+    std::fs::write(&ignore, "hidden.rs\n.ignore\n").unwrap();
+    tx.send(WatcherDispatchEvent::IgnoreRulesChanged {
+        paths: vec![ignore],
+    })
+    .unwrap();
+    drain_watcher_events_bounded(&ctx, WATCHER_PATH_DRAIN_BATCH_CAP);
+
+    assert!(!indexed(&ctx, "hidden.rs"));
+    assert!(indexed(&ctx, "seed.rs"));
+}
