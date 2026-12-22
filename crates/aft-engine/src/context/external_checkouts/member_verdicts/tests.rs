@@ -258,6 +258,7 @@ fn context(root: &Path) -> AppContext {
         Box::new(crate::parser::TreeSitterProvider::new()),
         Config {
             project_root: Some(root.to_path_buf()),
+            storage_dir: Some(root.join("storage")),
             ..Config::default()
         },
     );
@@ -274,6 +275,10 @@ type Asked = (BTreeSet<Vec<u8>>, BTreeSet<String>);
 /// the same members to get there.
 #[test]
 fn packed_verdicts_answer_like_the_path_maps_they_replaced() {
+    // The policy protects folders below the home folder, which other tests
+    // replace for a while. Both forms start over under a changed policy, but
+    // the model knows only the rules this test changes.
+    let _env = crate::test_env::process_env_lock();
     let temp = tempfile::tempdir().unwrap();
     let root = crate::path_identity::canonicalize_normalized(temp.path());
     let ctx = context(&root);
