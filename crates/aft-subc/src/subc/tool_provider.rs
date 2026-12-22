@@ -1948,11 +1948,19 @@ pub(super) fn keyed_route_frame(
             .is_ok_and(|body| body.get("call_key").and_then(Value::as_str).is_some())
 }
 
+/// Saves a tool's native error for settlement, because a reply to an untrusted
+/// route omits the code. Settlement ignores a saved `ok`, so a success needs no
+/// write, except to replace an error: `may_follow_error` says an earlier run of
+/// this call may have saved one, as a run that asked for permission does.
 pub(super) fn note_native_outcome(
     ctx: &crate::context::AppContext,
     key: Option<&crate::db::call_ledger::Key>,
     response: &crate::protocol::Response,
+    may_follow_error: bool,
 ) {
+    if response.success && !may_follow_error {
+        return;
+    }
     if let (Some(key), Some(db)) = (key, ctx.db()) {
         if let Ok(conn) = db.lock() {
             if let Err(error) = crate::db::call_ledger::note_native_outcome(&conn, key, response) {

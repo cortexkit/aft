@@ -309,6 +309,8 @@ impl PlainToolRun {
                                 ctx,
                                 ledger_key.as_ref(),
                                 &result.response,
+                                // Only an approved run follows one that asked.
+                                approved_io_window.is_some(),
                             );
                             let response = result.response;
                             rich_ui::display::handler_ready(ledger_key.as_ref(), &response);
@@ -1700,6 +1702,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
                             ctx,
                             ledger_key_for_setup.as_ref(),
                             &result.response,
+                            false,
                         );
                         let response = result.response;
                         let _ = setup_tx.send(DeferredSetupOutcome::Immediate {
@@ -1813,6 +1816,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
                                     ctx,
                                     ledger_key_for_setup.as_ref(),
                                     &result.response,
+                                    false,
                                 );
                                 let response = result.response;
                                 let _ = setup_tx.send(DeferredSetupOutcome::Immediate {

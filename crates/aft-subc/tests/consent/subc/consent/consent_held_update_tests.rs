@@ -420,3 +420,55 @@ async fn plain_consent_held_reply_closes_keepalive_before_approved_rerun() {
         assert_eq!(REPORTED_RERUNS.load(Ordering::SeqCst), 1);
     }
 }
+
+/// A first run that asked for permission saves its refusal on the row. The
+/// approved run's success must replace it, and no other success is written.
+#[tokio::test]
+async fn an_approved_run_replaces_the_refusal_its_first_run_saved() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = fixture(FakeCingulate::up());
+    let controlled = Controlled::install(f.fake.clone());
+    let run = program(&f, false, "run:outcomes");
+    let db = f.ctx.db().unwrap();
+    db.lock()
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE saved_outcomes(call_key TEXT, outcome TEXT);
+             CREATE TRIGGER save_outcome AFTER UPDATE OF outcome ON call_ledger
+             WHEN NEW.state='DispatchStarted'
+             BEGIN INSERT INTO saved_outcomes VALUES (NEW.call_key, NEW.outcome); END;",
+        )
+        .unwrap();
+    let saved = |corr: u64| -> Vec<String> {
+        let conn = db.lock().unwrap();
+        let mut statement = conn
+            .prepare("SELECT outcome FROM saved_outcomes WHERE call_key=?1 ORDER BY rowid")
+            .unwrap();
+        statement
+            .query_map([format!("program-{corr}")], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+
+    let mut replies = f
+        .send_read(&run, &f.dir.path().join("elsewhere.txt"), 9400)
+        .await;
+    held(&mut replies).await;
+    let request = controlled.request(0).await;
+    controlled.answer(&request, "allow_once");
+    assert_ne!(late(&f, &run, 9400).await["isError"], true);
+    assert_eq!(saved(9400), ["access_ask_required", "ok"]);
+
+    // The fixture's actor serves the worker's checkout, so these need no ask.
+    let project = &f.worker.project_root;
+    let inside = project.join("inside.txt");
+    std::fs::write(&inside, "inside\n").unwrap();
+    let reply = f.read(&run, &inside, 9401).await;
+    assert!(text(&reply).contains("inside"), "{reply}");
+    assert_eq!(saved(9401), Vec::<String>::new());
+
+    let reply = f.read(&run, &project.join("absent.txt"), 9402).await;
+    assert_eq!(reply["isError"], true, "{reply}");
+    assert_eq!(saved(9402).len(), 1);
+}

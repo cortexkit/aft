@@ -2678,6 +2678,8 @@ fn submit_admitted_bash(
                     // Cingulate, so it never counts as a call without a responder.
                     let worker_escape = worker_jail && translated.args.contains_key("escape_sandbox");
                     let no_shell_permission_responder = no_shell_permission_responder && !worker_escape;
+                    // Grants mean this launch may follow one that asked for permission.
+                    let may_follow_ask = permissions_granted.is_some();
                     if let Some(grants) = permissions_granted {
                         // Programs and worker escapes honor `bash_permissions`.
                         // Every head keeps the scanner, including a head whose
@@ -2843,15 +2845,7 @@ fn submit_admitted_bash(
                      if let Some(task_id) = response.data["task_id"].as_str().filter(|_| response.success) {
                          step_order.shell_started(route, corr, step_background_shell, task_id);
                      }
-                     if let (Some(key), Some(db)) = (&ledger_key, ctx.db()) {
-                        if let Ok(conn) = db.lock() {
-                            if let Err(error) =
-                                crate::db::call_ledger::note_native_outcome(&conn, key, &response)
-                            {
-                                log::warn!("call ledger shell outcome recording failed: {error}");
-                            }
-                        }
-                    }
+                    super::tool_provider::note_native_outcome(ctx, ledger_key.as_ref(), &response, may_follow_ask);
                     if !response.success {
                         return finish_bash_spawn_immediate(
                             response,
