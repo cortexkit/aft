@@ -5574,11 +5574,8 @@ fn run_engine_ranking(
             },
         };
         let pattern_file = split.and_then(|split| split.patterns.file(&ranked.path));
-        let definition_line = pattern_sites
-            .as_ref()
-            .and_then(|sites| sites.get(&ranked.path))
-            .copied();
-        if pattern_file.is_some_and(|file| file.show_matching_symbol(definition_line, &mut result))
+        if pattern_file
+            .is_some_and(|file| file.show_matching_symbol(ctx, pattern_sites.as_ref(), &mut result))
         {
             result.exact = exact_lane::public_exact(&result, public_query, plan.shape);
             results.push(result);
@@ -16367,6 +16364,54 @@ mod split_request_tests {
                 "grep's text with the error position: {message}"
             );
         }
+    }
+
+    /// A pattern preview names its symbol from the symbol cache while the
+    /// entry describes the file, parses otherwise, and never fills the cache:
+    /// how full it is decides which ranking a later search uses.
+    #[test]
+    fn pattern_previews_read_the_symbol_cache_and_never_fill_it() {
+        let (_dir, root) = project();
+        let ctx = context(&root);
+        let loader = root.join("src").join("loader.rs");
+        let shape = || ctx.symbol_cache().read().unwrap().memory_shape();
+        let preview = || {
+            let reply = search(
+                &ctx,
+                serde_json::json!({"query": "scheduler drains the work queue", "pattern": "load_config"}),
+            );
+            let row = file_names(&reply)
+                .iter()
+                .position(|name| name == "loader.rs")
+                .unwrap_or_else(|| panic!("the definition is shown: {reply}"));
+            reply["results"][row]["name"].clone()
+        };
+
+        let empty = shape();
+        assert_eq!(preview(), "load_config");
+        assert_eq!(shape(), empty, "a parsed preview is not kept");
+
+        // A renamed symbol under the file's real content shows which source
+        // the preview came from.
+        let source = std::fs::read_to_string(&loader).unwrap();
+        let mut symbols = crate::parser::FileParser::new()
+            .extract_symbols(&loader)
+            .unwrap();
+        symbols[0].name = "from_the_cache".to_string();
+        ctx.symbol_cache().write().unwrap().insert(
+            loader.clone(),
+            std::time::SystemTime::UNIX_EPOCH,
+            source.len() as u64,
+            crate::parser::content_hash_for_source(&source),
+            symbols,
+        );
+        let filled = shape();
+        assert_eq!(preview(), "from_the_cache");
+        assert_eq!(shape(), filled, "a cached preview leaves the cache alone");
+
+        std::fs::write(&loader, format!("// moved\n{source}")).unwrap();
+        assert_eq!(preview(), "load_config", "an edited file is parsed");
+        assert_eq!(shape(), filled);
     }
 
     fn git_init(root: &Path) {
