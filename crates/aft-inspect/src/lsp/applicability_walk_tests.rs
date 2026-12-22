@@ -433,6 +433,37 @@ fn applicability_walk_ignores_unrelated_entries_above_the_project() {
     assert_eq!(applicability_metrics(&root).full_walks, walks);
 }
 
+/// A session without a configured project root lets Rust's search leave the
+/// walked folder, so a manifest or lock file above it selects the workspace.
+#[test]
+fn applicability_walk_notices_a_new_cargo_file_above_the_project() {
+    for marker in ["Cargo.toml", "Cargo.lock"] {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = crate::path_identity::canonicalize_normalized(temp.path());
+        let root = parent.join("project");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("main.rs"), "fn main() {}\n").unwrap();
+        let config = Config::default();
+        let rust_root = || {
+            walk_applicable_area(&root, None, &config, None)
+                .unwrap()
+                .candidates
+                .iter()
+                .find(|candidate| candidate.key.kind == ServerKind::Rust)
+                .map(|candidate| candidate.key.root.clone())
+        };
+        assert_eq!(rust_root(), None, "{marker}");
+        std::fs::write(
+            parent.join(marker),
+            "[workspace]\nmembers = [\"project\"]\n",
+        )
+        .unwrap();
+        assert_eq!(rust_root().as_ref(), Some(&parent), "{marker}");
+        std::fs::remove_file(parent.join(marker)).unwrap();
+        assert_eq!(rust_root(), None, "{marker}");
+    }
+}
+
 #[test]
 fn applicability_walk_rechecks_a_folder_it_listed_above_the_project() {
     use crate::lsp::applicability_cache::{observe_listing, observe_path};
