@@ -1,12 +1,5 @@
 [
   {
-    "name": "ai-tokenizer Claude encoding tables and tokenizer port",
-    "version": "1.0.6",
-    "license": "MIT",
-    "source": "https://www.npmjs.com/package/ai-tokenizer/v/1.0.6",
-    "text_file": "ai-tokenizer.txt"
-  },
-  {
     "name": "ICU headers in the Tree-sitter runtime",
     "version": "552b01f61127d30d6589aa4bf99468224979b661",
     "license": "Unicode-DFS-2016",
@@ -26,13 +19,6 @@
     "license": "MIT",
     "source": "https://github.com/tree-sitter/tree-sitter/blob/d97971e24500218865c05ed1febdee2acf41bae1/lib/src/portable/endian.h",
     "text_file": "tree-sitter-endian.txt"
-  },
-  {
-    "name": "Public Suffix List",
-    "version": "2026-11-09 (ab73a956765706dc3f42dbac5c7e48df2297e1ac)",
-    "license": "MPL-2.0",
-    "source": "https://github.com/publicsuffix/list/blob/ab73a956765706dc3f42dbac5c7e48df2297e1ac/public_suffix_list.dat",
-    "text_file": "public-suffix-list.txt"
   },
   {
     "name": "Tree-sitter SCSS native grammar (CortexKit fork)",
