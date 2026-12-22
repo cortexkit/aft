@@ -459,8 +459,21 @@ fn only_an_admitted_call_in_a_sandbox_has_a_starter() {
             assert!(!starter(fixture.run(mode, false, true, command)), "{mode}");
             assert!(!starter(fixture.run(mode, true, false, command)), "{mode}");
         }
-        // Nothing closes the folder here, so ssh reads it itself.
-        assert!(!starter(fixture.run(SandboxMode::Off, true, true, command)));
+        // Nothing closes the folder at Off, so ssh reads it itself. Credentials leaves
+        // AFT's storage open, which shows that this search finds a copy.
+        let copies = format!(
+            "find '{}' -path '*/control/known_hosts'",
+            root.join("storage").display()
+        );
+        for (mode, count) in [(SandboxMode::Credentials, 1), (SandboxMode::Off, 0)] {
+            let output = fixture.run(mode, true, true, &format!("{command}; {copies}"));
+            assert_eq!(
+                output.matches("/control/known_hosts").count(),
+                count,
+                "{mode}: {output}"
+            );
+            assert_eq!(starter(output), count == 1, "{mode}");
+        }
     });
 }
 
