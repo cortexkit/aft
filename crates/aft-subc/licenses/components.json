@@ -1,1 +1,9 @@
-[]
+[
+  {
+    "name": "OpenAI Codex patch format description",
+    "version": "2025",
+    "license": "Apache-2.0",
+    "source": "https://github.com/openai/codex",
+    "text_file": "codex.txt"
+  }
+]

@@ -20,7 +20,8 @@
     "src/tui-compiled",
     "src/shared",
     "src/logger.ts",
-    "README.md"
+    "README.md",
+    "THIRD-PARTY-NOTICES.txt"
   ],
   "scripts": {
     "build": "bun build src/index.ts src/entry/server.mjs --outdir dist --target node --format esm --external effect && tsc --emitDeclarationOnly && bun run build:tui",
