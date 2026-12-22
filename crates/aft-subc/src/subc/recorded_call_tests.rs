@@ -630,6 +630,27 @@ async fn shell_whose_question_a_drain_closed_is_asked_about_when_resent() {
     unapproved_shell_can_be_resent_after_a_drain(true).await;
 }
 
+/// Waits for one reply and keeps the frames that arrive before it. A stop's
+/// reply and the reply of the call it ends are sent by separate tasks, so
+/// either can come before the answer to a later ping.
+async fn reply_keeping(
+    daemon: &mut Daemon,
+    unread: &mut std::collections::VecDeque<Frame>,
+    wanted: (u16, u64),
+) -> Frame {
+    let is_wanted = |frame: &Frame| (frame.header.channel, frame.header.corr) == wanted;
+    if let Some(index) = unread.iter().position(is_wanted) {
+        return unread.remove(index).unwrap();
+    }
+    loop {
+        let frame = daemon.recv().await;
+        if is_wanted(&frame) {
+            return frame;
+        }
+        unread.push_back(frame);
+    }
+}
+
 async fn recorded_call_around_policy_save(channel: u16, change: PolicyWait) {
     let (_dir, root) = test_support::test_root("recorded-call-policy-saved");
     let ctx = test_support::test_ctx();
@@ -642,12 +663,16 @@ async fn recorded_call_around_policy_save(channel: u16, change: PolicyWait) {
     // Every worker catalog fetch on this root does this before it saves its
     // settings, so another worker's fetch is enough to trigger it.
     ctx.invalidate_saved_policy_reads();
+    let mut unread = std::collections::VecDeque::new();
     let expected = match change {
         PolicyWait::Runs => {
             handoff.release.notify_one();
             "served"
         }
-        PolicyWait::Cancelled | PolicyWait::Stopped | PolicyWait::Drained => {
+        PolicyWait::Cancelled
+        | PolicyWait::Stopped
+        | PolicyWait::StoppedAnswerFirst
+        | PolicyWait::Drained => {
             // Hold the database so the call stays in its new policy read.
             let db = ctx.db().unwrap();
             let (locked, ready) = oneshot::channel();
@@ -667,9 +692,15 @@ async fn recorded_call_around_policy_save(channel: u16, change: PolicyWait) {
                         .await;
                     "\"cancelled\""
                 }
-                PolicyWait::Stopped => {
+                PolicyWait::Stopped | PolicyWait::StoppedAnswerFirst => {
                     let stop = stop_request("stop-program");
                     daemon.send(FrameType::Request, 1, 22, stop).await;
+                    if matches!(change, PolicyWait::StoppedAnswerFirst) {
+                        // The ping is not sent yet, so this answer precedes
+                        // the pong. Put it back as the frame read next.
+                        let answer = reply_keeping(&mut daemon, &mut unread, (channel, 10)).await;
+                        unread.push_front(answer);
+                    }
                     "\"cancelled\""
                 }
                 _ => {
@@ -678,17 +709,26 @@ async fn recorded_call_around_policy_save(channel: u16, change: PolicyWait) {
                 }
             };
             daemon.send(FrameType::Ping, 0, 1000, Value::Null).await;
-            daemon.reply(0, 1000).await;
+            reply_keeping(&mut daemon, &mut unread, (0, 1000)).await;
             unlock.send(()).unwrap();
             holder.join().unwrap();
             expected
         }
     };
-    let answer = tokio::time::timeout(Duration::from_secs(20), daemon.reply(channel, 10))
-        .await
-        .expect("the call must not wait for its own ledger row");
+    let answer = tokio::time::timeout(
+        Duration::from_secs(20),
+        reply_keeping(&mut daemon, &mut unread, (channel, 10)),
+    )
+    .await
+    .expect("the call must not wait for its own ledger row");
     let answer = String::from_utf8_lossy(&answer.body).into_owned();
     assert!(answer.contains(expected), "{answer}");
+    assert!(
+        unread
+            .iter()
+            .all(|frame| (frame.header.channel, frame.header.corr) != (channel, 10)),
+        "one request got a second answer"
+    );
     if matches!(change, PolicyWait::Drained) {
         assert_eq!(recorded(&ctx), None, "the retry must find its key free");
     }
@@ -701,6 +741,8 @@ enum PolicyWait {
     Runs,
     Cancelled,
     Stopped,
+    /// As `Stopped`, and the call's answer arrives before the ping is sent.
+    StoppedAnswerFirst,
     Drained,
 }
 
@@ -734,6 +776,11 @@ async fn recorded_worker_call_runs_when_a_policy_is_saved_meanwhile() {
 #[tokio::test]
 async fn stop_reaches_a_recorded_worker_call_waiting_for_its_policy() {
     recorded_call_around_policy_save(WORKER, PolicyWait::Stopped).await;
+}
+
+#[tokio::test]
+async fn a_stopped_worker_calls_answer_counts_when_it_arrives_before_the_pong() {
+    recorded_call_around_policy_save(WORKER, PolicyWait::StoppedAnswerFirst).await;
 }
 
 #[tokio::test]
