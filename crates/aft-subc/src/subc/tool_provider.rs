@@ -44,6 +44,7 @@ use offered_schemas::tools_for_session_with_escape;
 mod guidance;
 mod ledger_admission;
 pub(super) use ledger_admission::LedgerPrerequisites;
+mod ledger_settlement;
 mod ledger_stop;
 mod route_order;
 pub(super) use route_order::retained_memory as route_order_memory;
@@ -4089,7 +4090,7 @@ impl LedgerEdge {
         metrics: std::sync::Arc<super::DispatchPathMetrics>,
     ) -> (super::WriterSender, tokio::task::JoinHandle<()>) {
         use super::*;
-        use crate::db::call_ledger::{self as ledger, RecordedFrame, State};
+        use crate::db::call_ledger::{self as ledger, RecordedFrame};
         use route_order::Reply;
         let (sender, mut receiver) = mpsc::channel::<WriterFrame>(WRITER_QUEUE_CAPACITY);
         let edge = self.clone();
@@ -4270,107 +4271,23 @@ impl LedgerEdge {
                 let detach_ready = call.detach_ready.take();
                 let custody = call.custody_identity.take();
                 let executor = executor.clone();
-                let submit =
-                    move || {
-                        executor.submit_async(
-                            call.root.clone(),
-                            Lane::CallLedger,
-                            "ledger-settle".into(),
-                            Box::new(move |ctx| {
-                                if let Some(error) = projection_error {
-                                    return Response::error(
-                                        "ledger-settle",
-                                        "database_unavailable",
-                                        error,
-                                    );
-                                }
-                                let Some(db) = ctx.db() else {
-                                    return Response::error(
-                                        "ledger-settle",
-                                        "database_unavailable",
-                                        "Call ledger is unavailable",
-                                    );
-                                };
-                                let Ok(conn) = db.lock() else {
-                                    return Response::error(
-                                        "ledger-settle",
-                                        "database_unavailable",
-                                        "Call ledger database mutex is poisoned",
-                                    );
-                                };
-                                let row = ledger::get(&conn, &call.key).ok().flatten();
-                                let not_started = call.withdrawn == Some("cancelled");
-                                let reason = row
-                                    .as_ref()
-                                    .filter(|row| row.state == State::Prepared && !detached)
-                                    .map(|_| {
-                                        if not_started {
-                                            "cancelled"
-                                        } else if std::time::Instant::now() >= call.expires_at {
-                                            "expired"
-                                        } else {
-                                            "denied"
-                                        }
-                                    });
-                                let inferred = ledger::outcome(&record_for_job);
-                                let reason = if not_started {
-                                    Some("cancelled")
-                                } else {
-                                    reason
-                                };
-                                let outcome = if not_started {
-                                    "not_started".into()
-                                } else if reason.is_some() {
-                                    "bash_denied_untrusted".into()
-                                } else if record_for_job.ty == FrameType::Response
-                                    && inferred == "unknown"
-                                {
-                                    row.and_then(|row| row.outcome)
-                                        .filter(|outcome| outcome != "ok")
-                                        .unwrap_or(inferred)
-                                } else {
-                                    inferred
-                                };
-                                match ledger::settle_with_tool_result_source(
-                                    &conn,
-                                    &call.key,
-                                    &record_for_job,
-                                    &outcome,
-                                    reason,
-                                    ledger::now_ms(),
-                                    tool_body_for_job.as_deref(),
-                                ) {
-                                    Ok(true) => {}
-                                    Ok(false)
-                                        if ledger::get_for_replay(&conn, &call.key)
-                                            .ok()
-                                            .flatten()
-                                            .is_some_and(|row| {
-                                                // The original route already got a held reply.
-                                                // If the ledger has settled, that late result wins
-                                                // and the frame from the old wait is obsolete.
-                                                (detached && row.state == State::Settled)
-                                                    || (row.tool_result_source.as_deref()
-                                                        == tool_body_for_job.as_deref()
-                                                        && row.frame.is_some_and(|frame| {
-                                                            frame.ty == record_for_job.ty
-                                                                && frame.body == record_for_job.body
-                                                        }))
-                                            }) => {}
-                                    result => return Response::error(
-                                        "ledger-settle",
-                                        "database_unavailable",
-                                        match result {
-                                            Err(error) => error.to_string(),
-                                            _ => "Call ledger did not retain this terminal result"
-                                                .to_owned(),
-                                        },
-                                    ),
-                                }
-                                Response::success("ledger-settle", json!({"outcome": outcome}))
-                            }),
-                        )
-                    };
+                let submit = move || {
+                    executor.submit_async(
+                        call.root.clone(),
+                        Lane::CallLedger,
+                        "ledger-settle".into(),
+                        Box::new(move |ctx| {
+                            ledger_settlement::run(
+                                ctx,
+                                &call,
+                                detached,
+                                record_for_job,
+                                tool_body_for_job,
+                                projection_error,
+                            )
+                        }),
+                    )
+                };
                 let (rx, delayed) = match detach_ready {
                     Some(receipt) => (None, Some((receipt, submit))),
                     None => (Some(submit()), None),

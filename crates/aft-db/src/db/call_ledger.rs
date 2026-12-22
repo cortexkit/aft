@@ -809,12 +809,25 @@ pub fn outcome(frame: &RecordedFrame) -> String {
     if frame.ty == FrameType::StreamEnd {
         return "ok".into();
     }
-    let value: Value = serde_json::from_slice(&frame.body).unwrap_or(Value::Null);
-    if frame.ty == FrameType::Error {
+    parsed_outcome(frame.ty, &parse_body(&frame.body))
+}
+
+/// A terminal body as the ledger reads it (`Null` when it is not JSON).
+fn parse_body(body: &[u8]) -> Value {
+    #[cfg(test)]
+    BODY_PARSES.with(|parses| parses.set(parses.get() + 1));
+    serde_json::from_slice(body).unwrap_or(Value::Null)
+}
+
+fn parsed_outcome(ty: FrameType, value: &Value) -> String {
+    if ty == FrameType::StreamEnd {
+        return "ok".into();
+    }
+    if ty == FrameType::Error {
         return value["code"].as_str().unwrap_or("unknown").into();
     }
     // Tool responses carry the native Response in structuredContent.
-    let response = value.get("structuredContent").unwrap_or(&value);
+    let response = value.get("structuredContent").unwrap_or(value);
     if response["success"] == true
         || value["isError"] == false
         || (value.get("content").is_some() && value.get("isError").is_none())
@@ -880,6 +893,65 @@ pub fn settle_with_tool_result_source(
     settled();
     aft_base::scope_watch_events::changed(aft_base::scope_watch_events::Source::Held);
     Ok(true)
+}
+
+/// A terminal frame with its body already parsed, so settling it under the
+/// database lock parses nothing. The tree can be several times the size of the
+/// body: build this just before taking the lock, never before queueing.
+pub struct ParsedTerminal {
+    frame: RecordedFrame,
+    body: Value,
+}
+
+impl ParsedTerminal {
+    pub fn new(frame: RecordedFrame) -> Self {
+        let body = parse_body(&frame.body);
+        Self { frame, body }
+    }
+
+    pub fn frame(&self) -> &RecordedFrame {
+        &self.frame
+    }
+
+    pub fn outcome(&self) -> String {
+        parsed_outcome(self.frame.ty, &self.body)
+    }
+}
+
+/// Settles a call whose recorded outcome depends on the row. `decide` gets the
+/// row read inside the settling transaction (`None` when the key has none) and
+/// returns the outcome and the not-started reason. Returns whether this call
+/// settled the row, and the decided outcome either way.
+pub fn settle_terminal(
+    conn: &Connection,
+    key: &Key,
+    terminal: &mut ParsedTerminal,
+    source: Option<&[u8]>,
+    now: i64,
+    decide: impl FnOnce(Option<&Row>) -> (String, Option<&'static str>),
+) -> rusqlite::Result<(bool, String)> {
+    validate_tool_result_source(&terminal.frame, source)?;
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    let row = get(&tx, key)?;
+    let (outcome, reason) = decide(row.as_ref());
+    let Some(row) = row.filter(|row| row.state != State::Settled) else {
+        return Ok((false, outcome));
+    };
+    let body = std::mem::take(&mut terminal.body);
+    settle_row_with_body(
+        &tx,
+        &row,
+        &terminal.frame,
+        &outcome,
+        reason,
+        now,
+        source,
+        Some(body),
+    )?;
+    tx.commit()?;
+    settled();
+    aft_base::scope_watch_events::changed(aft_base::scope_watch_events::Source::Held);
+    Ok((true, outcome))
 }
 
 fn validate_tool_result_source(
@@ -1007,6 +1079,31 @@ fn settle_row(
     now: i64,
     tool_result_source: Option<&[u8]>,
 ) -> rusqlite::Result<()> {
+    settle_row_with_body(
+        conn,
+        row,
+        frame,
+        outcome,
+        reason,
+        now,
+        tool_result_source,
+        None,
+    )
+}
+
+/// [`settle_row`] with `body` as the frame's parsed body, when the caller
+/// already has it.
+#[allow(clippy::too_many_arguments)]
+fn settle_row_with_body(
+    conn: &Connection,
+    row: &Row,
+    frame: &RecordedFrame,
+    outcome: &str,
+    reason: Option<&str>,
+    now: i64,
+    tool_result_source: Option<&[u8]>,
+    body: Option<Value>,
+) -> rusqlite::Result<()> {
     let key = &row.key;
     let tx = conn;
     let mut seq = None;
@@ -1028,7 +1125,7 @@ fn settle_row(
         } else if outcome == "unknown" {
             value["outcome"] = json!(outcome);
         } else {
-            value["result"] = serde_json::from_slice(&frame.body).unwrap_or(Value::Null);
+            value["result"] = body.unwrap_or_else(|| parse_body(&frame.body));
         }
         entry = Some(value.to_string());
     }
@@ -2082,6 +2179,12 @@ type RecoveryReadHook = Box<dyn FnOnce(&Connection, &Key)>;
 thread_local! {
     static AFTER_LEDGER_READ: std::cell::RefCell<Option<LedgerReadHook>> = const { std::cell::RefCell::new(None) };
     static BEFORE_RECOVERY_READ: std::cell::RefCell<Option<RecoveryReadHook>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Terminal bodies this thread parsed.
+    static BODY_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(any(test, feature = "test-support"))]

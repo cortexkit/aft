@@ -165,3 +165,75 @@ fn a_visit_keeps_the_expiry_it_applies_even_when_it_ends_early() {
         }
     }
 }
+
+#[test]
+fn settling_a_parsed_terminal_reads_once_parses_nothing_and_stores_the_same_row() {
+    let bodies: [&[u8]; 6] = [
+        br#"{ "isError":false,"content":[{"type":"text","text":"kept"}] }"#,
+        "{\"content\":[],\"structuredContent\":{\"success\":true,\"n\":1.50e3,\"big\":18446744073709551615,\"t\":\"\\u00e9\\n\u{1F980}\"}}".as_bytes(),
+        br#"{"isError":true,"errorCode":"not_found","b":1,"a":2,"a":3}"#,
+        br#"{"isError":true,"content":[]}"#,
+        br#"{"code":"request_cancelled","message":"stopped"}"#,
+        b"not json",
+    ];
+    for ty in [FrameType::Response, FrameType::Error, FrameType::StreamEnd] {
+        for body in bodies {
+            for owner in [None, Some(scope("owner"))] {
+                let recorded = frame(ty, body);
+                let call = key("carrier");
+                let mut conn = database();
+                let reference = database();
+                for conn in [&conn, &reference] {
+                    admit_running(conn, &call, owner.as_ref());
+                    conn.execute("UPDATE call_ledger SET event_id='event'", [])
+                        .unwrap();
+                }
+                let expected = outcome(&recorded);
+                assert!(settle(&reference, &call, &recorded, &expected, None, SETTLED_AT).unwrap());
+
+                BODY_PARSES.with(|parses| parses.set(0));
+                let mut terminal = ParsedTerminal::new(recorded);
+                assert_eq!(terminal.outcome(), expected);
+                assert_eq!(BODY_PARSES.with(|parses| parses.replace(0)), 1);
+                let log = log_statements(&mut conn);
+                let inferred = terminal.outcome();
+                let settled =
+                    settle_terminal(&conn, &call, &mut terminal, None, SETTLED_AT, |row| {
+                        assert_eq!(row.unwrap().state, State::DispatchStarted);
+                        (inferred, None)
+                    })
+                    .unwrap();
+                assert_eq!(settled, (true, expected));
+                let statements = take(&log);
+                assert_eq!(row_reads(&statements), 1, "{statements:#?}");
+                assert_eq!(
+                    BODY_PARSES.with(|parses| parses.get()),
+                    0,
+                    "nothing is parsed while the connection is locked"
+                );
+                assert_eq!(stored(&conn, &call), stored(&reference, &call));
+            }
+        }
+    }
+}
+
+#[test]
+fn settling_a_parsed_terminal_reports_the_decision_without_touching_a_settled_or_absent_row() {
+    let conn = database();
+    let call = key("carrier");
+    let attempt = |present: bool| {
+        let mut terminal = ParsedTerminal::new(success());
+        settle_terminal(&conn, &call, &mut terminal, None, 200, |row| {
+            assert_eq!(row.is_some(), present);
+            ("decided".into(), None)
+        })
+        .unwrap()
+    };
+    assert_eq!(attempt(false), (false, "decided".into()));
+    admit_running(&conn, &call, Some(&scope("owner")));
+    settle(&conn, &call, &success(), "ok", None, SETTLED_AT).unwrap();
+    let before = stored(&conn, &call);
+    assert_eq!(attempt(true), (false, "decided".into()));
+    assert_eq!(stored(&conn, &call), before);
+    assert!(conn.is_autocommit());
+}
