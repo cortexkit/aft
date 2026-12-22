@@ -663,6 +663,8 @@ pub struct BgTaskSnapshot {
     pub execution_mode: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sudo_refusal: Option<crate::local_secret::refusal::SudoRefusal>,
+    #[serde(skip_serializing_if = "is_false")]
+    pub app_launch_blocked: bool,
     #[serde(
         rename = "_bash_changed_files",
         skip_serializing_if = "Option::is_none"

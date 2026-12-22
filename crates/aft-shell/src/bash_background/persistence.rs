@@ -393,6 +393,10 @@ pub struct PersistedTask {
     pub execution_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sudo_refusal: Option<crate::local_secret::refusal::SudoRefusal>,
+    /// The command failed because the sandbox kept it from asking the system
+    /// to start a program. Decided once, when the command ends.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub app_launch_blocked: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub output_withheld: bool,
     pub schema_version: u32,
@@ -757,6 +761,7 @@ impl PersistedTask {
             sandbox_native: false,
             execution_mode: None,
             sudo_refusal: None,
+            app_launch_blocked: false,
             sandbox_temp_dir: None,
             sandbox_temp_delete_at: None,
             status_reason: None,
@@ -958,6 +963,7 @@ impl From<BashTaskRow> for PersistedTask {
             sandbox_native: false,
             execution_mode: None,
             sudo_refusal: None,
+            app_launch_blocked: false,
             sandbox_temp_dir: None,
             sandbox_temp_delete_at: None,
             status_reason: None,

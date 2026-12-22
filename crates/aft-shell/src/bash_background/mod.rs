@@ -5,6 +5,8 @@
 #[doc(hidden)]
 pub mod frames;
 
+#[doc(hidden)]
+pub mod app_launch_block;
 pub mod buffer;
 pub mod capture_cut;
 #[cfg(target_os = "linux")]

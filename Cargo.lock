@@ -2282,9 +2282,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-sandbox"
-version = "0.3.2"
+version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "95638ddbac18caa3f01b4a8d6f910d25ce27b0deb5674c54b07f01446f4e229c"
+checksum = "8dfa8667bee385b969f6f8bc741635b953b794aa46275d6c5413ea284a0e5958"
 dependencies = [
  "landlock",
  "libc",

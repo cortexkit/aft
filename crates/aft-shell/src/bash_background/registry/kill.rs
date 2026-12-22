@@ -1,6 +1,7 @@
 //! Task termination, hard-kill deadlines, and root reclaim.
 
 use super::*;
+use crate::bash_background::app_launch_block;
 use crate::local_secret::scrub::PipeDrain;
 
 /// How long a reader that must answer with a settled status (`bash_status`,
@@ -650,11 +651,13 @@ impl BgTaskRegistry {
                         metadata.mark_terminal(target_status, exit_code, terminal_reason);
                         metadata
                     } else {
-                        terminal_metadata_from_marker(
+                        let mut metadata = terminal_metadata_from_marker(
                             state.metadata.clone(),
                             marker,
                             terminal_reason,
-                        )
+                        );
+                        app_launch_block::record(&mut metadata, &state.buffer);
+                        metadata
                     };
                     if resource_kill {
                         state.metadata.mark_terminal(
@@ -986,11 +989,13 @@ impl BgTaskRegistry {
                         natural_exit_before_signal.filter(|_| !resource_kill)
                     {
                         let expired = pipe_drain == PipeDrain::Expired;
-                        state.metadata = terminal_metadata_from_marker(
+                        let mut metadata = terminal_metadata_from_marker(
                             state.metadata.clone(),
                             marker,
                             expired.then(|| child_exit::PIPE_DRAIN_EXPIRED.to_owned()),
                         );
+                        app_launch_block::record(&mut metadata, &state.buffer);
+                        state.metadata = metadata;
                         state.metadata.output_incomplete |= expired;
                     } else {
                         let marker_written = if let Some(handles) = state.io_handles.as_mut() {

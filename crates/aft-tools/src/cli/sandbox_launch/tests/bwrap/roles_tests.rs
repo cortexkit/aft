@@ -245,16 +245,8 @@ fn bwrap_roles_live_standard_worker_and_head_observe_role_and_signal_scope() {
                 })
                 .and_then(|line| line.split_once(']'))
                 .unwrap_or_else(|| panic!("missing Standard bubblewrap report: {report}"));
-            assert!(
-                entries
-                    .split(',')
-                    .any(|entry| entry == "session_dbus_keyring"),
-                "{report}"
-            );
-            assert_eq!(
-                reason,
-                " session_dbus_keyring_reason=Landlock_does_not_mediate_AF_UNIX_connect"
-            );
+            assert!(!entries.contains("session_dbus_keyring"), "{report}");
+            assert_eq!(reason, "");
             assert!(
                 !report.contains("operator gh fence: unenforced"),
                 "{report}"
