@@ -7,9 +7,13 @@
 //! ```
 //!
 //! `AFT_TEST_MERGES` lists merges (each measured from its first parent) or
-//! `FROM..TO` ranges, oldest first. `AFT_TEST_MERGES_MODE` is `production`
-//! (the limits as they are), `refresh` (no file limit), `rebuild` (every measured refresh gives way to a cold build
-//! at once) or `cancel` (each refresh is cancelled part way, then finished).
+//! `FROM..TO` ranges, oldest first. `AFT_TEST_MERGES_MODE` is one of:
+//!
+//! - `production`: the limits as they are;
+//! - `refresh`: no file limit;
+//! - `rebuild`: every measured refresh gives way to a cold build at once;
+//! - `cancel`: each refresh is cancelled part way, then finished.
+//!
 //! Run each mode in its own process and compare the lines. After the merges,
 //! `AFT_TEST_MERGES_FAN` (shares of the parsed files, as `0.25,0.5`) measures
 //! files declaring method names that this share of the files calls, and
