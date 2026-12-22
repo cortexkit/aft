@@ -1869,6 +1869,12 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
         reason: "parse-coverage preview; skipped_parses and skipped_parses_omitted retain full counts; parse_gaps_list and its standard trailer disclose the preview cap",
     },
     ExclusionEntry {
+        file: "data_layer/callgraph_store_adapter/coverage.rs",
+        enclosing_item: "disclose_unread_files",
+        location_or_primitive: "INDEX_GAP_PREVIEW",
+        reason: "coverage-gap preview, not a findings page; skipped_files_count counts every unread source file, and the rendered text says how many are not named",
+    },
+    ExclusionEntry {
         file: "commands/semantic_search/checkout_gaps.rs",
         enclosing_item: "CheckoutSemanticGaps::disclose",
         location_or_primitive: ".take(crate::data_layer::surfaces::INDEX_GAP_PREVIEW)",

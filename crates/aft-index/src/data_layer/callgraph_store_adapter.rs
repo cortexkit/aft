@@ -1,3 +1,4 @@
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -3712,23 +3713,36 @@ fn forward_resolved_callees(calls: Vec<StoreCallSite>) -> Vec<(StoreNode, EdgeMa
         .collect()
 }
 
+/// One entry per caller, line and target.
+///
+/// A call is stored for every symbol around it: nested functions, and the
+/// variable or class that holds them. Only one of them is its caller, while
+/// different callers can share a line.
 fn dedup_call_sites(sites: Vec<StoreCallSite>) -> Vec<StoreCallSite> {
-    let mut seen = HashSet::new();
-    let mut deduped = Vec::new();
+    let mut calls: Vec<StoreCallSite> = Vec::new();
+    let mut by_call = HashMap::new();
     for site in sites {
-        if seen.insert(call_site_key(&site)) {
-            deduped.push(site);
+        let call = (call_site_key(&site), site.byte_start, site.byte_end);
+        match by_call.entry(call) {
+            Entry::Vacant(entry) => {
+                entry.insert(calls.len());
+                calls.push(site);
+            }
+            Entry::Occupied(entry) => {
+                let kept = &mut calls[*entry.get()];
+                if caller_rank(&site.caller) < caller_rank(&kept.caller) {
+                    *kept = site;
+                }
+            }
         }
     }
-    deduped
+    let mut seen = HashSet::new();
+    calls.retain(|site| seen.insert((call_site_key(site), site.caller.symbol.clone())));
+    calls
 }
 
-fn dedup_call_site_count(sites: Vec<StoreCallSite>) -> usize {
-    sites
-        .into_iter()
-        .map(|site| call_site_key(&site))
-        .collect::<HashSet<_>>()
-        .len()
+pub(super) fn dedup_call_site_count(sites: Vec<StoreCallSite>) -> usize {
+    dedup_call_sites(sites).len()
 }
 
 fn call_site_key(site: &StoreCallSite) -> (String, u32, String, String, String) {
@@ -3738,6 +3752,17 @@ fn call_site_key(site: &StoreCallSite) -> (String, u32, String, String, String) 
         site.target_file.clone(),
         site.target_symbol.clone(),
         site.kind.clone(),
+    )
+}
+
+/// Orders the symbols around one call, its caller first: functions before the
+/// variables and types that also contain the call, then the innermost, by the
+/// lines they span and, for those on the same lines, by how deep their scope is.
+fn caller_rank(caller: &StoreNode) -> (bool, u32, std::cmp::Reverse<usize>) {
+    (
+        !matches!(caller.kind.as_str(), "function" | "method"),
+        caller.end_line.saturating_sub(caller.line),
+        std::cmp::Reverse(caller.symbol.matches("::").count()),
     )
 }
 
@@ -3890,7 +3915,11 @@ pub mod trace_budget_fixture;
 #[cfg(test)]
 mod answer_fixture;
 #[cfg(test)]
+mod caller_identity_tests;
+#[cfg(test)]
 mod parameter_flow_tests;
+#[cfg(test)]
+mod unread_file_tests;
 
 #[cfg(test)]
 pub(crate) mod trace_to_tests {

@@ -3667,16 +3667,39 @@ pub fn format_callgraph(op: &str, response_data: &Value, include_unresolved: boo
                 == Some(crate::commands::callgraph_store_adapter::coverage::CODE)
         })
         .filter_map(|gap| string_field(gap, "message"));
+    let unread = callgraph_unread_files(record);
     let mut lines: Vec<&str> = ["borrowed_callgraph", "borrowed_coverage"]
         .into_iter()
         .filter_map(notice)
         .chain(coverage)
+        .chain(unread.as_deref())
         .collect();
     if lines.is_empty() {
         return body;
     }
     lines.push(&body);
     lines.join("\n")
+}
+
+/// The source files the call graph has nothing of, a few of them by name.
+fn callgraph_unread_files(record: &serde_json::Map<String, Value>) -> Option<String> {
+    let count = number_field(record, "skipped_files_count")?.max(0) as usize;
+    let files = records_field(record, "skipped_files");
+    if files.is_empty() {
+        return None;
+    }
+    let mut lines = vec![skipped_file_summary(count)];
+    lines.extend(files.iter().map(|file| {
+        format!(
+            "  {}: {}",
+            string_field(file, "file").unwrap_or_default(),
+            string_field(file, "reason").unwrap_or_default()
+        )
+    }));
+    if count > files.len() {
+        lines.push(format!("  and {} more", count - files.len()));
+    }
+    Some(lines.join("\n"))
 }
 
 fn missing_callgraph_collection(

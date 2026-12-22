@@ -847,3 +847,26 @@ fn callgraph_unanalyzed_macro_mentions_past_the_limit_report_a_lower_bound() {
         "{note:?}"
     );
 }
+
+#[test]
+fn callgraph_replies_name_source_files_the_graph_never_parsed() {
+    use crate::protocol::Response;
+
+    let large = "// more lines\n".repeat(330_000);
+    let (_temp, view) = fixture(&[
+        ("lib.ts", "function target() {}\n"),
+        ("a.ts", &large),
+        ("b.js", &large),
+        ("c.tsx", &large),
+        ("d.ts", &large),
+        ("e.rs", &large),
+    ]);
+    let callers = callers_result(&view.callgraph(), Path::new("lib.ts"), "target", 1, false);
+    let mut reply = Response::success("cg", serde_json::to_value(callers.unwrap()).unwrap());
+    coverage::disclose(&mut reply, &view, &[Path::new("lib.ts")], |_| true);
+    assert_eq!(reply.data["complete"], false);
+    assert_eq!(
+        crate::subc_format::format_callgraph("callers", &reply.data, false),
+        "Incomplete: skipped 4 file(s)\n  a.ts: over the 4 MiB size limit\n  b.js: over the 4 MiB size limit\n  c.tsx: over the 4 MiB size limit\n  and 1 more\n0 callers · 0 file groups"
+    );
+}

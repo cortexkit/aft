@@ -1433,5 +1433,31 @@
       "unresolved_call_sites": 2,
       "incomplete_reason": "Incomplete: 2 call sites in the analyzed Zig code could not be resolved, so a dynamic or indirect call may still reach `method`."
     }
+  },
+  {
+    "case": "kotlin-property",
+    "operation": "callers",
+    "file": "Handler.kt",
+    "symbol": "UserService",
+    "reason": "a call that initializes a local variable is stored for the function and the variable; the function is named as the caller, where main named either",
+    "data_layer": {
+      "symbol": "UserService",
+      "file": "Handler.kt",
+      "callers": [
+        {
+          "file": "Handler.kt",
+          "callers": [
+            {
+              "symbol": "Handler::handle",
+              "line": 6
+            }
+          ]
+        }
+      ],
+      "total_callers": 1,
+      "scanned_files": 1,
+      "depth_limited": false,
+      "truncated": 0
+    }
   }
 ]
