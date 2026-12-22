@@ -555,8 +555,8 @@ interface FileMutationDetails {
    * Reason the formatter was skipped, when `formatted=false`. One of the
    * documented values from `crates/aft-edit/src/format.rs::auto_format`:
    * `"unsupported_language"`, `"no_formatter_configured"`,
-   * `"formatter_not_installed"`, `"formatter_excluded_path"`, `"file_changed"`, `"timeout"`,
-   * `"error"`. Pi agents read this to decide whether to retry, fix config,
+   * `"formatter_not_installed"`, `"formatter_excluded_path"`, `"file_changed"`,
+   * `"file_deleted"`, `"timeout"`, `"error"`. Pi agents read this to decide whether to retry, fix config,
    * or accept the unformatted result.
    */
   formatSkippedReason?: string;
@@ -1323,6 +1323,8 @@ function formatSkipReasonNote(reason: string | undefined): string | undefined {
       return "Note: formatter is configured to ignore this path (e.g. biome.json files.includes, .prettierignore). File written unformatted.";
     case "file_changed":
       return "The file changed before it could be formatted, so the newer version was kept. Read it before editing it again.";
+    case "file_deleted":
+      return "The file was deleted before it could be formatted, so the edit is gone.";
     case "error":
       return "Note: formatter exited with an unrecognized error; file written unformatted.";
     default:

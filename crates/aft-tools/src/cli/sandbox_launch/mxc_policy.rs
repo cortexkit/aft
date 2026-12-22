@@ -166,6 +166,17 @@ pub(super) fn compile(
     })))
 }
 
+/// Give a local-secret call's container the random capability that its own agent
+/// pipe admits. Windows checks a container's token against the pipe separately
+/// from the user's, so without this the call's own ssh can't open the pipe. The
+/// name opens nothing else, and a call without local secrets adds no section.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) fn grant_call_capability(request: &mut Value, capability: Option<&str>) {
+    if let Some(name) = capability {
+        request["processContainer"] = json!({"capabilities": [name]});
+    }
+}
+
 /// Let the shell use a working directory granted back inside a denied directory.
 ///
 /// ProcessContainer honours a read/write grant beneath a denied directory, but

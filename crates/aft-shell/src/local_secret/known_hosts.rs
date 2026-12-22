@@ -1,5 +1,6 @@
 //! Host trust is read by AFT, never delegated to the connecting client's config.
 
+use crate::sandbox_spawn::SpawnPlan;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use ring::{hmac, signature};
 use std::path::{Path, PathBuf};
@@ -24,41 +25,68 @@ pub fn paths(home: &Path) -> Vec<PathBuf> {
     paths
 }
 
-/// A writable trust file is not evidence of trust, even if its current contents
-/// happen to match. Canonicalization also rejects symlinks into writable roots.
-pub fn trusted(
-    host: &str,
-    port: u16,
-    key: &[u8],
-    home: &Path,
-    roots: &[PathBuf],
-    now: u64,
-) -> bool {
-    let text = paths(home)
-        .into_iter()
-        .filter_map(|path| read_protected(&path, roots))
-        .collect::<Vec<_>>()
-        .join("\n");
-    trust_text(&text, host, port, key, now)
+/// Larger files are not read. It is room for tens of thousands of servers.
+const MAX_FILE_BYTES: usize = 4 * 1024 * 1024;
+
+/// The servers this computer knew before a call's command could start.
+///
+/// The command must not vouch for a server itself: it could add one to the files
+/// and then ask for a signature. So AFT checks every login of the call against this
+/// copy and never reads the files again for it. A server that a command adds is
+/// known only to later calls. There, the approval card names the server, and the
+/// person's answer is the check.
+pub struct KnownHosts(String);
+
+impl KnownHosts {
+    /// Call this before the call's command starts.
+    pub fn read(home: &Path, plan: &SpawnPlan) -> Self {
+        Self::read_with(home, plan.local_secret_strict_write_roots().as_deref())
+    }
+
+    /// `strict_roots` are the folders a strict sandbox lets the call write. There, a
+    /// file in one of them doesn't count at all, nor does a link into one.
+    fn read_with(home: &Path, strict_roots: Option<&[PathBuf]>) -> Self {
+        let texts = paths(home)
+            .into_iter()
+            // An unknown home folder would make these paths relative to the
+            // daemon's working folder, where a project could supply them.
+            .filter(|path| path.is_absolute())
+            .filter_map(|path| read_file(&path, strict_roots))
+            .collect::<Vec<_>>();
+        Self(texts.join("\n"))
+    }
+
+    pub fn trusts(&self, host: &str, port: u16, key: &[u8], now: u64) -> bool {
+        trust_text(&self.0, host, port, key, now)
+    }
 }
 
-fn read_protected(path: &Path, roots: &[PathBuf]) -> Option<String> {
-    let path = path.canonicalize().ok()?;
-    if !path.is_file() {
+/// `None` means that this file vouches for no server.
+fn read_file(path: &Path, strict_roots: Option<&[PathBuf]>) -> Option<String> {
+    let skipped = |error: std::io::Error| {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            crate::slog_debug!("known hosts in {} are not used: {error}", path.display());
+        }
+    };
+    let file = path.canonicalize().map_err(skipped).ok()?;
+    if !file.is_file() {
         return None;
     }
-    for root in roots {
+    for root in strict_roots.unwrap_or_default() {
         if !root.is_absolute() {
             return None;
         }
         match root.canonicalize() {
-            Ok(root) if path.starts_with(&root) => return None,
+            Ok(root) if file.starts_with(&root) => return None,
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => return None,
         }
     }
-    std::fs::read_to_string(path).ok()
+    std::fs::File::open(&file)
+        .and_then(|file| aft_base::subc_config::read_bounded_config(file, MAX_FILE_BYTES))
+        .map_err(skipped)
+        .ok()
 }
 
 fn trust_text(text: &str, host: &str, port: u16, key: &[u8], now: u64) -> bool {
@@ -564,23 +592,29 @@ mod tests {
         assert!(!trust_text(&trusted, "host", 22, &damaged, 100));
     }
 
-    #[test]
-    fn writable_known_hosts_files_and_symlinks_do_not_count() {
+    fn home_that_knows(key: &[u8]) -> tempfile::TempDir {
         let scratch = crate::test_support::manifest_dir().join("../../target/scratch");
         std::fs::create_dir_all(&scratch).unwrap();
-        let home = tempfile::tempdir_in(scratch).unwrap();
+        let home = tempfile::tempdir_in(scratch.canonicalize().unwrap()).unwrap();
         std::fs::create_dir(home.path().join(".ssh")).unwrap();
+        std::fs::write(home.path().join(".ssh/known_hosts"), line("", "host", key)).unwrap();
+        home
+    }
+
+    #[test]
+    fn writable_known_hosts_files_and_symlinks_do_not_count_in_a_strict_sandbox() {
         let (_, key) = test_key(1);
-        std::fs::write(home.path().join(".ssh/known_hosts"), line("", "host", &key)).unwrap();
-        assert!(trusted("host", 22, &key, home.path(), &[], 100));
-        assert!(!trusted(
-            "host",
-            22,
-            &key,
-            home.path(),
-            &[home.path().to_path_buf()],
-            100
-        ));
+        let home = home_that_knows(&key);
+        let known = |roots: Option<&[PathBuf]>| {
+            KnownHosts::read_with(home.path(), roots).trusts("host", 22, &key, 100)
+        };
+        let writable = [home.path().to_path_buf()];
+        assert!(known(Some(&[])));
+        assert!(!known(Some(&writable)));
+        assert!(!known(Some(&[PathBuf::from("relative")])));
+        // Without a strict sandbox the call can write anywhere, so only the time
+        // of the copy protects it.
+        assert!(known(None));
         #[cfg(unix)]
         {
             let real = home.path().join("writable");
@@ -588,8 +622,57 @@ mod tests {
             std::fs::rename(home.path().join(".ssh/known_hosts"), real.join("planted")).unwrap();
             std::os::unix::fs::symlink(real.join("planted"), home.path().join(".ssh/known_hosts"))
                 .unwrap();
-            assert!(!trusted("host", 22, &key, home.path(), &[real], 100));
+            assert!(!known(Some(&[real])));
+            assert!(known(None));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_a_strict_plan_limits_which_known_hosts_files_count() {
+        use crate::config::SandboxMode;
+        use crate::local_secret::trusted_binary::plan_for_test;
+        let (_, key) = test_key(1);
+        let home = home_that_knows(&key);
+        for (plan, counts) in [
+            (SpawnPlan::Unsandboxed, true),
+            (plan_for_test(SandboxMode::Off, home.path()), true),
+            (plan_for_test(SandboxMode::Standard, home.path()), true),
+            (plan_for_test(SandboxMode::Strict, home.path()), false),
+        ] {
+            let known = KnownHosts::read(home.path(), &plan);
+            assert_eq!(known.trusts("host", 22, &key, 100), counts, "{plan:?}");
+        }
+    }
+
+    /// Tests run in the crate's folder, which stands in for a project here.
+    #[test]
+    fn a_relative_home_cannot_name_a_projects_known_hosts() {
+        let (_, key) = test_key(1);
+        let home = home_that_knows(&key);
+        let relative = Path::new("../../target/scratch").join(home.path().file_name().unwrap());
+        assert!(relative.join(".ssh/known_hosts").is_file());
+        assert!(!KnownHosts::read_with(&relative, None).trusts("host", 22, &key, 100));
+        assert!(KnownHosts::read_with(home.path(), None).trusts("host", 22, &key, 100));
+    }
+
+    #[test]
+    fn oversized_and_unreadable_known_hosts_files_name_no_server() {
+        let (_, key) = test_key(1);
+        let home = home_that_knows(&key);
+        let file = home.path().join(".ssh/known_hosts");
+        let known = || KnownHosts::read_with(home.path(), None).trusts("host", 22, &key, 100);
+        let entry = line("", "host", &key);
+        let padded = |size: usize| format!("{entry}#{}\n", "x".repeat(size - entry.len() - 2));
+        std::fs::write(&file, padded(MAX_FILE_BYTES)).unwrap();
+        assert!(known());
+        std::fs::write(&file, padded(MAX_FILE_BYTES + 1)).unwrap();
+        assert!(!known());
+        std::fs::write(&file, [entry.as_bytes(), b"\xff"].concat()).unwrap();
+        assert!(!known());
+        // The other files still count.
+        std::fs::write(home.path().join(".ssh/known_hosts2"), &entry).unwrap();
+        assert!(known());
     }
 
     #[cfg(windows)]

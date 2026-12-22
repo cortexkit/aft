@@ -7336,9 +7336,9 @@ pub fn other() { callee(); }
         assert_eq!(compared.files, CALLERS + 2);
     }
 
-    /// Sites-only work counts against the same limit as full work: past a
-    /// tenth of the files (and 1,024), a method-name fan-out still gives
-    /// way to a cold build, which answers as before.
+    /// Past the 1,024 files always admitted, a method-name fan-out that
+    /// reaches most files of its checkout still gives way to a cold
+    /// build, which answers as before.
     #[test]
     fn a_method_name_fan_out_past_the_limit_still_builds_cold() {
         const CALLERS: usize = 1_100;

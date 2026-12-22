@@ -148,7 +148,6 @@ impl Fixture {
             session: "git-test".into(),
             argv: Vec::new(),
             workdir: String::new(),
-            agent: "git-test".into(),
             purpose: String::new(),
         };
         let db = Arc::new(crate::db::DbMutex::new(

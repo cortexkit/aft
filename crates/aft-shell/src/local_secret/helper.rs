@@ -3,6 +3,8 @@
 
 use super::caller::{CallSession, ProcessIdentity, VerifiedCaller};
 use super::refusal::{Program, Refusal};
+#[cfg(windows)]
+use super::windows_job::CallCapability;
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
@@ -84,6 +86,8 @@ impl Shared {
 pub struct Listener {
     shared: Arc<Shared>,
     endpoint: PathBuf,
+    #[cfg(windows)]
+    capability: Option<Arc<CallCapability>>,
 }
 
 impl Listener {
@@ -91,6 +95,7 @@ impl Listener {
         program: Program,
         check: CallerCheck,
         handler: Handler,
+        #[cfg(windows)] capability: Option<Arc<CallCapability>>,
     ) -> io::Result<Self> {
         #[cfg(unix)]
         let parent = {
@@ -105,7 +110,14 @@ impl Listener {
         };
         #[cfg(windows)]
         let parent = PathBuf::new();
-        Self::bind(&parent, program, check, handler)
+        Self::bind_for_call(
+            &parent,
+            program,
+            check,
+            handler,
+            #[cfg(windows)]
+            capability,
+        )
     }
 
     /// Bind before spawn; connections are refused until `arm` records the actual
@@ -115,6 +127,23 @@ impl Listener {
         program: Program,
         check: CallerCheck,
         handler: Handler,
+    ) -> io::Result<Self> {
+        Self::bind_for_call(
+            parent,
+            program,
+            check,
+            handler,
+            #[cfg(windows)]
+            None,
+        )
+    }
+
+    fn bind_for_call(
+        parent: &Path,
+        program: Program,
+        check: CallerCheck,
+        handler: Handler,
+        #[cfg(windows)] capability: Option<Arc<CallCapability>>,
     ) -> io::Result<Self> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -156,7 +185,7 @@ impl Listener {
         let (endpoint, server) = {
             let _ = parent;
             let endpoint = PathBuf::from(format!(r"\\.\pipe\{name}"));
-            let server = pipe(&endpoint)?;
+            let server = pipe(&endpoint, capability.as_deref())?;
             (endpoint, server)
         };
         let (stop, _) = watch::channel(false);
@@ -175,7 +204,7 @@ impl Listener {
         });
         let worker = shared.clone();
         #[cfg(windows)]
-        let worker_endpoint = endpoint.clone();
+        let (worker_endpoint, worker_capability) = (endpoint.clone(), capability.clone());
         drop(_entered);
         if let Err(error) = std::thread::Builder::new()
             .name("aft-secret-listener".into())
@@ -183,7 +212,13 @@ impl Listener {
                 #[cfg(unix)]
                 let serve = serve(server, worker.clone(), handler);
                 #[cfg(windows)]
-                let serve = serve(server, worker.clone(), handler, worker_endpoint);
+                let serve = serve(
+                    server,
+                    worker.clone(),
+                    handler,
+                    worker_endpoint,
+                    worker_capability,
+                );
                 #[cfg(test)]
                 crate::logging::capture_log_lines_into(worker.logs.clone(), || {
                     runtime.block_on(serve)
@@ -196,7 +231,18 @@ impl Listener {
             shared.revoke();
             return Err(error);
         }
-        Ok(Self { shared, endpoint })
+        Ok(Self {
+            shared,
+            endpoint,
+            #[cfg(windows)]
+            capability,
+        })
+    }
+
+    /// The capability this call's sandbox needs to open the pipe.
+    #[cfg(windows)]
+    pub(crate) fn capability(&self) -> Option<Arc<CallCapability>> {
+        self.capability.clone()
     }
 
     pub fn endpoint(&self) -> &Path {
@@ -431,8 +477,8 @@ type Server = tokio::net::UnixListener;
 type Server = Stream;
 
 #[cfg(windows)]
-fn pipe(endpoint: &Path) -> io::Result<Server> {
-    let pipe = super::windows_job::create_helper_pipe(endpoint.as_os_str())?;
+fn pipe(endpoint: &Path, capability: Option<&CallCapability>) -> io::Result<Server> {
+    let pipe = super::windows_job::create_helper_pipe(endpoint.as_os_str(), capability)?;
     pipe_from_handle(pipe)
 }
 
@@ -484,7 +530,13 @@ async fn serve(server: Server, shared: Arc<Shared>, handler: Handler) {
 }
 
 #[cfg(windows)]
-async fn serve(mut server: Server, shared: Arc<Shared>, handler: Handler, endpoint: PathBuf) {
+async fn serve(
+    mut server: Server,
+    shared: Arc<Shared>,
+    handler: Handler,
+    endpoint: PathBuf,
+    capability: Option<Arc<CallCapability>>,
+) {
     let mut stop = shared.stop.subscribe();
     let mut timer = tokio::time::interval(Duration::from_millis(25));
     loop {
@@ -496,7 +548,7 @@ async fn serve(mut server: Server, shared: Arc<Shared>, handler: Handler, endpoi
                 // Never reuse an overlapped handle: a read or error from its
                 // previous peer can still be queued. Keep at least one instance
                 // open while installing the next listener under the same name.
-                let Some(next) = next_pipe(&endpoint, &shared, &mut stop).await else { break; };
+                let Some(next) = next_pipe(&endpoint, capability.as_deref(), &shared, &mut stop).await else { break; };
                 let connected = Arc::new(std::mem::replace(&mut server, next));
                 let verified = {
                     let gate = shared.gate.lock().unwrap_or_else(|error| error.into_inner());
@@ -535,6 +587,7 @@ async fn serve(mut server: Server, shared: Arc<Shared>, handler: Handler, endpoi
 #[cfg(windows)]
 async fn next_pipe(
     endpoint: &Path,
+    capability: Option<&CallCapability>,
     shared: &Shared,
     stop: &mut watch::Receiver<bool>,
 ) -> Option<Server> {
@@ -544,7 +597,7 @@ async fn next_pipe(
         if *stop.borrow() || !shared.leader_live() {
             return None;
         }
-        match super::windows_job::create_next_helper_pipe(endpoint.as_os_str())
+        match super::windows_job::create_next_helper_pipe(endpoint.as_os_str(), capability)
             .and_then(pipe_from_handle)
         {
             Ok(pipe) => return Some(pipe),

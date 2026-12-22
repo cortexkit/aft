@@ -1,9 +1,12 @@
 use super::{spawn, SpawnPlan, STOP_UNCONFIRMED};
 use crate::bash_background::persistence::TaskPaths;
 use crate::format::{FormatError, SubprocessOutcome};
-use std::collections::HashMap;
+use crate::sandbox_profile::SandboxProfile;
+use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsString;
 use std::io;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 pub(crate) enum CaptureOutcome {
@@ -50,18 +53,110 @@ pub(crate) fn capture(
             "non-Unicode provider executable path".into(),
         ));
     }
-    let executable = crate::windows_path::normalize_windows_path(&executable);
+    supervise(
+        profile,
+        launcher_path,
+        &executable,
+        &argv[1..],
+        cwd,
+        environment,
+        memory_mib,
+        deadline,
+        capture_bytes,
+        paths,
+        "mxc-provider",
+    )
+}
+
+/// Ask the user's ssh about itself or its configuration inside the call's sandbox
+/// rules. `ssh -G` can run `Match exec` commands from a file the command wrote, so
+/// running it outside would let the command leave the sandbox. The probe runs in a
+/// new container that isn't part of the call, so a program it starts can't use the
+/// call's agent pipe or proxy.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn probe(
+    plan: &SpawnPlan,
+    paths: &TaskPaths,
+    program: &Path,
+    args: &[String],
+    cwd: &Path,
+    overrides: &HashMap<String, String>,
+    withheld: impl Fn(&str) -> bool,
+    deadline: Instant,
+    capture_bytes: usize,
+) -> Result<SubprocessOutcome, Box<dyn std::error::Error>> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let SpawnPlan::Launcher {
+        profile,
+        launcher_path,
+        ..
+    } = plan
+    else {
+        return Err(io::Error::other("the probe requires an MXC launch plan").into());
+    };
+    if program.to_str().is_none() {
+        return Err(io::Error::other("non-Unicode probe program").into());
+    }
+    let name = format!("mxc-probe-{}", NEXT.fetch_add(1, Ordering::Relaxed));
+    // The running command owns the task's scratch, so the probe gets its own.
+    let parent = paths.io_dir.join(&name);
+    std::fs::create_dir(&parent)?;
+    let result = (|| {
+        let mut profile = profile.clone();
+        spawn::prepare_temp_in(&mut profile, &parent)?;
+        let mut environment = spawn::environment(plan, &profile.temp_dir, overrides)?;
+        environment.retain(|name, _| name.to_str().is_some_and(|name| !withheld(name)));
+        supervise(
+            &profile,
+            launcher_path,
+            program,
+            args,
+            cwd,
+            environment,
+            None,
+            deadline,
+            capture_bytes,
+            paths,
+            &name,
+        )
+    })();
+    let _ = std::fs::remove_dir_all(&parent);
+    match result? {
+        CaptureOutcome::Completed(output) => Ok(output),
+        CaptureOutcome::TimedOut => Err(io::Error::from(io::ErrorKind::TimedOut).into()),
+        CaptureOutcome::ProviderStartFailed(error) => Err(io::Error::other(error).into()),
+    }
+}
+
+/// Run one program in its own container and wait for it. `name` keeps its
+/// supervision files apart from the shell's and from other programs'.
+#[allow(clippy::too_many_arguments)]
+fn supervise(
+    profile: &SandboxProfile,
+    launcher_path: &Path,
+    executable: &Path,
+    args: &[String],
+    cwd: &Path,
+    environment: BTreeMap<OsString, OsString>,
+    memory_mib: Option<u64>,
+    deadline: Instant,
+    capture_bytes: usize,
+    paths: &TaskPaths,
+    name: &str,
+) -> Result<CaptureOutcome, Box<dyn std::error::Error>> {
+    let program = executable.to_string_lossy();
+    let executable = crate::windows_path::normalize_windows_path(executable);
     let mut command_line = spawn::quote(&executable.to_string_lossy());
-    for arg in &argv[1..] {
+    for arg in args {
         command_line.push(' ');
         command_line.push_str(&spawn::quote(arg));
     }
 
     // Keep supervision markers separate from the shell's markers and outside
     // the guest's writable scratch. Only the MXC supervisor writes completion.
-    let cancel = paths.control_dir.join("mxc-provider-cancel");
-    let exit = paths.control_dir.join("mxc-provider-exit");
-    let failure = paths.control_dir.join("mxc-provider-failure");
+    let cancel = paths.control_dir.join(format!("{name}-cancel"));
+    let exit = paths.control_dir.join(format!("{name}-exit"));
+    let failure = paths.control_dir.join(format!("{name}-failure"));
     let mut profile = profile.clone();
     profile.read_deny.push(paths.control_dir.clone());
     profile.write_deny.push(paths.control_dir.clone());
@@ -73,6 +168,7 @@ pub(crate) fn capture(
         cwd,
         environment,
         memory_mib,
+        None,
         &cancel,
         &exit,
         &failure,
@@ -87,7 +183,7 @@ pub(crate) fn capture(
     };
     let result = crate::format::wait_with_deadline_with_limit(
         child,
-        &argv[0],
+        &program,
         deadline,
         || false,
         capture_bytes,

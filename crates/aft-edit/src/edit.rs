@@ -2279,7 +2279,7 @@ pub struct WriteResult {
     pub formatted: bool,
     /// Why formatting was skipped, if it was. Values: "unsupported_language",
     /// "no_formatter_configured", "formatter_not_installed", "formatter_excluded_path",
-    /// "file_changed", "timeout", "error".
+    /// "file_changed", "file_deleted", "timeout", "error".
     pub format_skipped_reason: Option<String>,
     /// Whether full validation was requested (controls whether validation_errors is included in response).
     pub validate_requested: bool,
@@ -2365,6 +2365,23 @@ impl WriteResult {
     #[doc(hidden)]
     pub fn rollback_skipped_reason(&self) -> Option<&'static str> {
         self.rollback_skipped_reason
+    }
+
+    /// Whether someone else deleted the file before it could be formatted.
+    #[doc(hidden)]
+    pub fn deleted_before_format(&self) -> bool {
+        self.format_skipped_reason.as_deref() == Some("file_deleted")
+    }
+
+    /// What the reply's diff ends in when the file can't be read: nothing if
+    /// the file was deleted before formatting, otherwise the text AFT wrote.
+    #[doc(hidden)]
+    pub fn text_if_unreadable<'a>(&self, written: &'a str) -> &'a str {
+        if self.deleted_before_format() {
+            ""
+        } else {
+            written
+        }
     }
 
     /// Return the validated final text only while the live path still has the
@@ -2489,16 +2506,26 @@ pub fn created_file_syntax_error_notice(first_error_line: u64) -> String {
     )
 }
 
-/// The reply line for an edit whose file someone else changed before it could
-/// be formatted. The edit itself may be gone from the newer version. `file`
-/// names the file in a reply that covers several.
-
+/// The reply line for an edit whose file someone else changed or deleted before
+/// it could be formatted, so the edit may be lost. `None` for every other
+/// `format_skipped_reason`. `file` names the file in a reply that covers several.
 #[doc(hidden)]
-pub fn newer_version_kept_notice(file: Option<&str>) -> String {
-    format!(
-        "{} changed before it could be formatted, so the newer version was kept. Read it before editing it again.",
-        file.unwrap_or("The file")
-    )
+pub fn overtaken_edit_notice(
+    format_skipped_reason: Option<&str>,
+    file: Option<&str>,
+) -> Option<String> {
+    match format_skipped_reason? {
+        "file_changed" => Some(format!(
+            "{} changed before it could be formatted, so the newer version was kept. Read it before editing it again.",
+            file.unwrap_or("The file")
+        )),
+        "file_deleted" => Some(format!(
+            "{} was deleted before it could be formatted, so {} edit is gone.",
+            file.unwrap_or("The file"),
+            if file.is_some() { "its" } else { "the" }
+        )),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -2980,15 +3007,17 @@ fn write_format_validate_impl(
     } else if rolled_back {
         final_text = ObservedFinalText::read(path);
     }
-    let file_changed_before_format = format_skipped_reason.as_deref() == Some("file_changed");
-    let reformatted_excerpt =
-        if rolled_back || rollback_skipped_reason.is_some() || file_changed_before_format {
-            None
-        } else {
-            final_text
-                .as_ref()
-                .and_then(|observed| compute_reformatted_excerpt(content, &observed.text))
-        };
+    let overtaken = matches!(
+        format_skipped_reason.as_deref(),
+        Some("file_changed" | "file_deleted")
+    );
+    let reformatted_excerpt = if rolled_back || rollback_skipped_reason.is_some() || overtaken {
+        None
+    } else {
+        final_text
+            .as_ref()
+            .and_then(|observed| compute_reformatted_excerpt(content, &observed.text))
+    };
 
     crate::tool_progress::report();
     Ok(WriteResult {

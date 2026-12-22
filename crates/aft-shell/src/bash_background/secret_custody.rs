@@ -344,6 +344,23 @@ impl BgTaskRegistry {
         }
     }
 
+    /// The live call's proxy, helper pipe and trust bundle, for tests that
+    /// check them from inside and outside a real sandbox.
+    #[cfg(all(windows, any(test, feature = "test-support")))]
+    #[doc(hidden)]
+    pub fn local_secret_call_for_test(
+        &self,
+        task_id: &str,
+    ) -> Option<crate::bash_background::secrets::windows_test_support::CallForTest> {
+        self.inner
+            .secret_proxies
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(task_id)
+            .cloned()
+            .map(crate::bash_background::secrets::windows_test_support::CallForTest::new)
+    }
+
     // Only the test bridge and dependent crates' tests read the address.
     #[cfg(all(feature = "test-support", unix))]
     pub(crate) fn secret_proxy_address_for_test(

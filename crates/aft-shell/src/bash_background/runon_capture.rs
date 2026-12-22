@@ -14,7 +14,14 @@ use tokio::sync::Notify;
 const WAIT_CAP: Duration = Duration::from_secs(30);
 const COMMAND_CHARS: usize = 80;
 
-pub(super) type Overlaps = BTreeMap<String, String>;
+pub(super) type Overlaps = BTreeMap<String, CopyOverlap>;
+
+/// A local command that may have changed files while a job's copy was made.
+pub(super) struct CopyOverlap {
+    short_line: String,
+    started_at_ms: u64,
+    after_progress: bool,
+}
 
 pub(super) fn render_warning(
     metadata: &super::PersistedTask,
@@ -75,9 +82,27 @@ pub(super) fn store_warning(task: &BgTask, remote: &mut RemoteTask) {
         .runon_copy_overlaps
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if !overlaps.is_empty() {
-        remote.capture_notes.active = true;
-        remote.capture_notes.commands.extend(overlaps.clone());
+    let notes = &mut remote.capture_notes;
+    let copied_at_ms = notes.inputs_captured_at_ms;
+    for (id, overlap) in overlaps.iter() {
+        // Without a reported time, the first progress record stands in for it.
+        if copied_at_ms.map_or(!overlap.after_progress, |at| overlap.started_at_ms < at) {
+            notes.active = true;
+            notes
+                .commands
+                .insert(id.clone(), overlap.short_line.clone());
+            notes
+                .command_starts
+                .insert(id.clone(), overlap.started_at_ms);
+        }
+    }
+    // The time can arrive after a command was already noted without it.
+    if let Some(at) = copied_at_ms.filter(|_| !notes.commands.is_empty()) {
+        let starts = &notes.command_starts;
+        notes
+            .commands
+            .retain(|id, _| starts.get(id).is_none_or(|started| *started < at));
+        notes.active = !notes.commands.is_empty();
     }
 }
 
@@ -101,6 +126,9 @@ struct Command {
 #[derive(Clone)]
 struct Overlap {
     short_line: String,
+    started_at_ms: u64,
+    /// It started after the job's first progress record.
+    after_progress: bool,
     changes: Option<Arc<Capture>>,
     write_paths: Option<Arc<[PathBuf]>>,
 }
@@ -109,6 +137,7 @@ struct CopyWindow {
     harness: Option<String>,
     session: String,
     checkout: PathBuf,
+    progress_seen: bool,
     overlaps: BTreeMap<String, Overlap>,
 }
 
@@ -157,6 +186,8 @@ impl LocalCommand {
             workdir,
             overlap: Overlap {
                 short_line: short_command(command),
+                started_at_ms: super::unix_millis(),
+                after_progress: false,
                 changes: task.changed_files.clone(),
                 write_paths,
             },
@@ -165,8 +196,9 @@ impl LocalCommand {
         for copy in activity.copying.values_mut() {
             // Record the start even if the command ends before the window closes.
             if copy.includes(&command) {
-                copy.overlaps
-                    .insert(task.task_id.clone(), command.overlap.clone());
+                let mut overlap = command.overlap.clone();
+                overlap.after_progress = copy.progress_seen;
+                copy.overlaps.insert(task.task_id.clone(), overlap);
             }
         }
         activity.foreground.insert(task.task_id.clone(), command);
@@ -216,6 +248,7 @@ impl Submission {
             harness: self.task.db_harness.clone(),
             session: self.task.session_id.clone(),
             checkout: self.checkout.clone(),
+            progress_seen: false,
             overlaps: BTreeMap::new(),
         };
         let mut waited_for = BTreeSet::new();
@@ -291,15 +324,23 @@ impl Submission {
     }
 }
 
-// The runner copies at the start of exec.run, before sending progress. Stop
-// observing at the first progress record, or at acceptance or termination if
-// the runner sends no progress.
+// Observes local commands from the submission until the build server says it has
+// copied the files, or until acceptance or the end if it never says so. A server
+// that doesn't report the time gives no sign that is better than its first
+// progress record. It can send that record before it copies, so a command that
+// starts between the two goes unnoticed.
 pub(crate) struct Copy {
     id: u64,
     task: Arc<BgTask>,
 }
 
 impl Copy {
+    pub(crate) fn progress_seen(&self) {
+        if let Some(window) = activity().copying.get_mut(&self.id) {
+            window.progress_seen = true;
+        }
+    }
+
     pub(crate) fn discard(self) {
         activity().copying.remove(&self.id);
     }
@@ -324,7 +365,14 @@ impl Drop for Copy {
                             changes.finished_without_worktree_changes(&window.checkout)
                         })
                 })
-                .map(|(id, overlap)| (id, overlap.short_line))
+                .map(|(id, overlap)| {
+                    let overlap = CopyOverlap {
+                        short_line: overlap.short_line,
+                        started_at_ms: overlap.started_at_ms,
+                        after_progress: overlap.after_progress,
+                    };
+                    (id, overlap)
+                })
                 .collect();
             if overlaps.is_empty() {
                 return;
@@ -388,4 +436,57 @@ pub fn control_test_capture_wait(checkout: &Path) -> CaptureWaitGate {
         .unwrap()
         .insert(checkout.clone(), wait.clone());
     CaptureWaitGate { checkout, wait }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::bash_background::registry::remote::fixture::persist_accepted_with_snapshot;
+
+    fn overlap(started_at_ms: u64, after_progress: bool) -> CopyOverlap {
+        CopyOverlap {
+            short_line: format!("started at {started_at_ms}"),
+            started_at_ms,
+            after_progress,
+        }
+    }
+
+    #[test]
+    fn a_reported_copy_time_decides_which_commands_the_warning_names() {
+        for (copied_at_ms, named) in [
+            // Unknown: the first progress record stands in for the time.
+            (None, vec!["early"]),
+            (Some(150), vec!["early"]),
+            (Some(250), vec!["early", "late"]),
+            (Some(100), vec![]),
+        ] {
+            // The time is known at acceptance, or arrives after it.
+            for reported_late in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let (registry, task_id, paths) =
+                    persist_accepted_with_snapshot(dir.path(), dir.path().join("unused"), "true");
+                let task = registry.task(&task_id).unwrap();
+                task.runon_copy_overlaps.lock().unwrap().extend([
+                    ("early".to_owned(), overlap(100, false)),
+                    ("late".to_owned(), overlap(200, true)),
+                ]);
+                let mut metadata =
+                    crate::bash_background::persistence::read_task(&paths.json).unwrap();
+                let remote = metadata.remote.as_mut().unwrap();
+                if reported_late {
+                    store_warning(&task, remote);
+                }
+                remote.capture_notes.inputs_captured_at_ms = copied_at_ms;
+                store_warning(&task, remote);
+                let context = format!("copied at {copied_at_ms:?}, late {reported_late}");
+                let names: Vec<_> = remote.capture_notes.commands.keys().collect();
+                assert_eq!(names, named, "{context}");
+                assert_eq!(
+                    render_warning(&metadata, None).is_some(),
+                    !named.is_empty(),
+                    "{context}"
+                );
+            }
+        }
+    }
 }

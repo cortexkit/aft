@@ -8,7 +8,7 @@
 
 use super::caller::{CallSession, VerifiedCaller};
 use super::helper::{Connection, Handler};
-use super::known_hosts::{self, put_string, verify_signature, Reader};
+use super::known_hosts::{self, put_string, verify_signature, KnownHosts, Reader};
 use super::refusal::{Program, Refusal};
 use super::statement::SshTarget;
 use super::trusted_binary::{self, FileIdentity, TrustedBinary};
@@ -66,8 +66,12 @@ pub struct CallPolicy {
     pub plan: SpawnPlan,
     pub environment: HashMap<String, String>,
     pub home: PathBuf,
-    pub writable_roots: Vec<PathBuf>,
+    /// Read before the call's command started, never during a login.
+    pub known_hosts: Arc<KnownHosts>,
     pub invoking_uid: u32,
+    /// Where a sandboxed probe keeps its scratch and supervision files.
+    #[cfg(windows)]
+    pub paths: crate::bash_background::persistence::TaskPaths,
 }
 
 /// Share one cache across calls. Failed/unknown banners are cached too, so an
@@ -189,12 +193,10 @@ impl Agent {
                         .duration_since(std::time::UNIX_EPOCH)
                         .map_err(|_| unverified())?
                         .as_secs();
-                    let trusted = known_hosts::trusted(
+                    let trusted = self.policy.known_hosts.trusts(
                         &login.target.host,
                         login.target.port,
                         host_key,
-                        &self.policy.home,
-                        &self.policy.writable_roots,
                         now,
                     );
                     match state.bind(host_key, session, signature, forwarding, trusted) {
@@ -263,7 +265,9 @@ impl Agent {
         if current.identity() != ssh.identity() {
             return Err(unverified());
         }
-        caller.verify_image(ssh, Program::Ssh)?;
+        other_program(caller.verify_image(ssh, Program::Ssh), || {
+            caller.recheck(&self.policy.session, Program::Ssh)
+        })?;
         Ok(current)
     }
 
@@ -280,30 +284,85 @@ impl Agent {
         // Start clean, then keep the call's ordinary environment, never a helper
         // endpoint or managed git proxy/config route. Match exec inherits this.
         environment.retain(|name, _| !helper_variable(name));
-        let version = probe_command(
-            &self.policy.plan,
-            ssh.path(),
-            &[OsString::from("-V")],
-            &cwd,
-            &environment,
-        )?;
+        let version = self.probe(ssh, &["-V".into()], &cwd, &environment, true)?;
         let versions = self.versions.clone();
         let identity = ssh.identity();
-        tokio::task::spawn_blocking(move || versions.check(identity, || run_probe(version, true)))
+        tokio::task::spawn_blocking(move || versions.check(identity, version))
             .await
             .map_err(|_| unverified())??;
-        let command =
-            configuration_command(&self.policy.plan, ssh.path(), &argv, &cwd, &environment)?;
-        let output = tokio::task::spawn_blocking(move || run_probe(command, false))
+        let configuration = std::iter::once("-G".to_owned())
+            .chain(argv.iter().skip(1).cloned())
+            .collect::<Vec<_>>();
+        let output = self.probe(ssh, &configuration, &cwd, &environment, false)?;
+        let output = tokio::task::spawn_blocking(output)
             .await
             .map_err(|_| unverified())??;
         caller.recheck(&self.policy.session, Program::Ssh)?;
         caller.verify_image(ssh, Program::Ssh)?;
         parse_config(&output, argv, cwd, &self.policy.home)
     }
+
+    /// Prepare one run of the verified ssh under the call's own sandbox rules. The
+    /// result blocks, and yields the program's stdout or stderr.
+    fn probe(
+        &self,
+        ssh: &TrustedBinary,
+        args: &[String],
+        cwd: &Path,
+        environment: &HashMap<String, String>,
+        stderr: bool,
+    ) -> Result<Box<dyn FnOnce() -> Result<Vec<u8>> + Send>> {
+        #[cfg(windows)]
+        if matches!(self.policy.plan, SpawnPlan::Launcher { .. }) {
+            let (plan, paths) = (self.policy.plan.clone(), self.policy.paths.clone());
+            let (ssh, args) = (ssh.path().to_owned(), args.to_vec());
+            let (cwd, environment) = (cwd.to_owned(), environment.clone());
+            return Ok(Box::new(move || {
+                let output = crate::sandbox_spawn::windows_mxc::provider::probe(
+                    &plan,
+                    &paths,
+                    &ssh,
+                    &args,
+                    &cwd,
+                    &environment,
+                    helper_variable,
+                    std::time::Instant::now() + SANDBOXED_PROBE_TIMEOUT,
+                    MAX_PACKET,
+                )
+                .map_err(|error| {
+                    crate::slog_debug!("sandboxed ssh probe failed: {error}");
+                    unverified()
+                })?;
+                if !output.status.success() || output.truncated {
+                    return Err(unverified());
+                }
+                Ok(if stderr { output.stderr } else { output.stdout }.into_bytes())
+            }));
+        }
+        let args = args.iter().map(OsString::from).collect::<Vec<_>>();
+        let command = probe_command(&self.policy.plan, ssh.path(), &args, cwd, environment)?;
+        Ok(Box::new(move || run_probe(command, stderr)))
+    }
 }
 
+/// Creating a container adds seconds to a probe that itself takes milliseconds.
+#[cfg(windows)]
+const SANDBOXED_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
 const MAX_PACKET: usize = 1024 * 1024;
+
+/// Explain why the connecting process isn't the verified ssh. If it still belongs
+/// to the command's process session (its Job on Windows), it is another program
+/// that the command started. Otherwise the session check gives the refusal.
+fn other_program(image: Result<()>, session: impl FnOnce() -> Result<()>) -> Result<()> {
+    image.or_else(|_| {
+        session()?;
+        Err(Refusal::SecretProgramNotServed {
+            program: Program::Ssh,
+        })
+    })
+}
+
 fn unverified() -> Refusal<'static> {
     Refusal::SecretCallerUnverified {
         program: Program::Ssh,
@@ -654,7 +713,15 @@ fn probe_command(
         .get_envs()
         .filter_map(|(key, value)| value.map(|value| (key.to_owned(), value.to_owned())))
         .collect::<Vec<_>>();
-    command.env_clear().envs(&environment).envs(required);
+    command.env_clear();
+    // Without ProgramData, the ssh.exe in Windows exits before it reads its
+    // options. A sandboxed probe gets the same variables from its sandbox.
+    #[cfg(windows)]
+    command.envs(
+        std::env::vars_os()
+            .filter(|(name, _)| crate::sandbox_spawn::sandbox_base_environment_key(name)),
+    );
+    command.envs(&environment).envs(required);
     command
         .env_remove("SSH_AUTH_SOCK")
         .env_remove("SSH_ASKPASS")
@@ -663,6 +730,7 @@ fn probe_command(
     Ok(command)
 }
 
+#[cfg(feature = "test-hooks")]
 fn configuration_command(
     plan: &SpawnPlan,
     ssh: &Path,
@@ -1025,6 +1093,19 @@ mod tests {
         }
         assert_eq!(image_checks.load(Ordering::SeqCst), 0);
         assert!(admit_request(&[11], || Ok(()), || Err::<(), _>(unverified())).is_err());
+    }
+
+    #[test]
+    fn another_program_of_the_call_is_told_apart_from_an_outside_caller() {
+        assert!(other_program(Ok(()), || unreachable!()).is_ok());
+        assert!(matches!(
+            other_program(Err(unverified()), || Ok(())),
+            Err(Refusal::SecretProgramNotServed { .. })
+        ));
+        assert!(matches!(
+            other_program(Err(unverified()), || Err(unverified())),
+            Err(Refusal::SecretCallerUnverified { .. })
+        ));
     }
 
     #[test]

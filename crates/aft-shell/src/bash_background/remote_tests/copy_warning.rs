@@ -182,3 +182,66 @@ fn runon_capture_requires_a_complete_quiet_report_for_the_checkout() {
     no_watcher.finish();
     assert!(!no_watcher.finished_without_worktree_changes(root));
 }
+
+fn progress_frame(captured_at_ms: Option<u64>) -> Vec<u8> {
+    let mut frame =
+        serde_json::json!({"type": "progress", "phase": "queue_wait", "phase_elapsed_ms": 1});
+    if let Some(at) = captured_at_ms {
+        frame["inputs_captured_at_ms"] = at.into();
+    }
+    serde_json::to_vec(&frame).unwrap()
+}
+
+/// The time can come before or after acceptance, or on a stream resumed after a
+/// restart. Its first value counts, and a record without it changes nothing.
+#[test]
+fn runon_capture_time_is_saved_from_the_first_record_that_has_it() {
+    for stage in ["before acceptance", "after acceptance", "resumed"] {
+        let dir = tempfile::tempdir().unwrap();
+        let (registry, task_id, paths) =
+            persist_accepted_with_snapshot(dir.path(), dir.path().join("unused"), "true");
+        let task = registry.task(&task_id).unwrap();
+        let point = {
+            let mut state = task.state.lock().unwrap();
+            let remote = state.metadata.remote.as_mut().unwrap();
+            remote.explicit_runon = true;
+            remote.accepted = false;
+            remote.point().unwrap()
+        };
+        let mut sink = TaskSink::new(&registry, task.clone()).unwrap();
+        let mut consumer = if stage == "resumed" {
+            exec::StreamConsumer::resume(point)
+        } else {
+            exec::StreamConsumer::new()
+        };
+        if stage == "after acceptance" {
+            consumer
+                .consume(StreamRecord::Accepted(Accepted::new(id(), 1)), &mut sink)
+                .unwrap();
+        }
+        let copied = || {
+            let snapshot = registry.observed_status(&task_id, "session", 0).unwrap();
+            assert_eq!(
+                snapshot.remote_inputs_copied,
+                registry.runon_inputs_copied(&task_id, "session")
+            );
+            snapshot.remote_inputs_copied
+        };
+        consumer
+            .consume_bytes(&progress_frame(None), &mut sink)
+            .unwrap();
+        assert!(!copied(), "{stage}: absent means unknown");
+        for at in [1_000, 2_000] {
+            consumer
+                .consume_bytes(&progress_frame(Some(at)), &mut sink)
+                .unwrap();
+        }
+        assert!(copied(), "{stage}");
+        let saved = read_task(&paths.json).unwrap().remote.unwrap();
+        assert_eq!(
+            saved.capture_notes.inputs_captured_at_ms,
+            Some(1_000),
+            "{stage}"
+        );
+    }
+}

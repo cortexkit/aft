@@ -246,9 +246,74 @@ impl FileFacts {
                 || old.imports != new.imports
                 || old.import_targets != new.import_targets)
         {
+            // Every Rust `use` leaf is such an import, so adding a line to a
+            // widely read file would otherwise reach the callers of every
+            // method name the file declares.
+            if new.language == "rust" && old.same_but_for_nameless_imports(new) {
+                return;
+            }
             return Self::changed_keys(path, Some(old), Some(new), keys);
         }
         keys.extend(named);
+    }
+
+    /// Whether the only difference is in imports that bind no local name, and
+    /// in their target files. No resolution can read either: an import is
+    /// looked up by a name it binds (`view::File::imports_naming`), and a
+    /// target only for an import found that way.
+    ///
+    /// A Rust `use` leaf (a path, an alias, `as _`, a glob, a macro or a
+    /// trait) is recorded as its path alone, with no name. What it brings
+    /// into scope is resolved separately, into `type_targets` and the
+    /// file's own bindings, and a change there is a difference here.
+    fn same_but_for_nameless_imports(&self, other: &Self) -> bool {
+        type NamedImports<'a> = Vec<(&'a ImportFact, Option<&'a String>)>;
+        /// The imports that bind a name, each with its target, and the
+        /// targets of modules no import names.
+        fn readable(facts: &FileFacts) -> (NamedImports<'_>, BTreeMap<&str, &str>) {
+            let named = facts
+                .imports
+                .iter()
+                .filter(|import| !import.names.is_empty() || import.default_import.is_some())
+                .map(|import| (import, facts.import_targets.get(&import.module_path)))
+                .collect();
+            let modules = facts
+                .imports
+                .iter()
+                .map(|import| import.module_path.as_str())
+                .collect::<BTreeSet<_>>();
+            let unattributed = facts
+                .import_targets
+                .iter()
+                .filter(|(module, _)| !modules.contains(module.as_str()))
+                .map(|(module, target)| (module.as_str(), target.as_str()))
+                .collect();
+            (named, unattributed)
+        }
+        // Listed field by field so that a new fact has to be considered here.
+        let Self {
+            language,
+            go_package,
+            types,
+            methods,
+            fields,
+            returns,
+            static_facts,
+            imports: _,
+            default_export_symbol,
+            import_targets: _,
+            type_targets,
+        } = self;
+        *language == other.language
+            && *go_package == other.go_package
+            && *types == other.types
+            && *methods == other.methods
+            && *fields == other.fields
+            && *returns == other.returns
+            && *static_facts == other.static_facts
+            && *default_export_symbol == other.default_export_symbol
+            && *type_targets == other.type_targets
+            && readable(self) == readable(other)
     }
 
     fn named_facts(&self) -> BTreeMap<&str, NamedFacts<'_>> {

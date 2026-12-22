@@ -13,6 +13,13 @@ cleanup() {
     python3 "$(dirname "${BASH_SOURCE[0]}")/ci-real-daemon-diagnostics.py" case \
       "$fixture" "$AFT_REAL_DAEMON_REPORTS" || echo 'Could not collect real-daemon case diagnostics' >&2
   fi
+  # A stopped daemon's children can still write their last files here, and rm
+  # fails on a folder that fills up again. Something that keeps writing for ten
+  # seconds is a process the test left behind, so that still fails.
+  for _ in {1..20}; do
+    rm -rf "$fixture" 2>/dev/null && return
+    sleep 0.5
+  done
   rm -rf "$fixture"
 }
 trap cleanup EXIT
