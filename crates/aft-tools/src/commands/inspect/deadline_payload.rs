@@ -121,7 +121,7 @@ fn deadline_payload(
     let scoped = inventory.is_some();
     let mut payloads = BTreeMap::new();
     let mut has_enabled_request = false;
-    for category in InspectCategory::active().iter().copied() {
+    for category in sections.reported_categories(scoped).copied() {
         let requested = !scoped
             || if category == InspectCategory::Diagnostics {
                 sections.requests_scoped_diagnostics()

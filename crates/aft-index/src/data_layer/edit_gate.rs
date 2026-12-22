@@ -376,7 +376,8 @@ pub fn bench_file(root: &Path, file: &str, iterations: usize) -> Result<(), Stri
     }
     let inputs = files.inputs();
     let error = |error: crate::callgraph_store::join::ManifestJoinError| error.to_string();
-    super::callgraph::pool(1).map_err(error)?.install(|| {
+    use super::callgraph::resolver_pool::{pool, Priority};
+    pool(1, Priority::Awaited).map_err(error)?.install(|| {
         let paths = inputs.parses.keys().collect::<Vec<_>>();
         let bound = super::callgraph::BindCache::default();
         bound.bind_missing(&inputs, &paths).map_err(error)?;

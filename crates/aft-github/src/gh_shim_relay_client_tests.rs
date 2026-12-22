@@ -510,6 +510,33 @@ fn posted_step_names_are_validated_even_when_same_nonce_retry_is_allowed() {
 }
 
 #[test]
+fn an_unknown_write_outcome_from_plexus_says_to_check_before_retrying() {
+    let path = std::path::Path::new(crate::test_support::manifest_dir()).join(
+        "fixtures/gh_shim/plexus-contract/replies-contract/pr-create-vendor-500-outcome-unknown.json",
+    );
+    let vector: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let Reply::Refused {
+        code,
+        stage,
+        message,
+        facts,
+        ..
+    } = parse_reply(&ok_envelope(vector["reply"].clone()))
+    else {
+        panic!("an unknown outcome is not a completed or unreadable reply");
+    };
+    assert_ne!(stage, PLEXUS_REPLY_STAGE);
+    let RouteOutcome::OutcomeUndetermined(text) = daemon_refusal(&code, &stage, &message, &facts)
+    else {
+        panic!("an unknown outcome must not read as a refusal");
+    };
+    assert!(
+        text.contains("the bot write may have executed; check before retrying"),
+        "{text}"
+    );
+}
+
+#[test]
 fn refusal_explanation_never_sent_terminal() {
     assert_eq!(refusal_explanation(json!({"result": {
         "status": "refused", "refusal_code": "approval_denied", "retry_same_nonce": false,
@@ -2758,6 +2785,72 @@ fn a_changed_binding_generation_triggers_a_new_check() {
         2,
         "a new generation is checked again"
     );
+}
+
+#[test]
+fn an_unknown_write_outcome_survives_a_failed_binding_check() {
+    let live = crate::gh_shim_ticket::ScopedTicket::issue("ses-unknown", "call-u", "/p");
+    let moved = Arc::new(Mutex::new(false));
+    let handler_moved = Arc::clone(&moved);
+    let handler: Handler = Arc::new(move |body: &Value| {
+        let mut moved = handler_moved.lock().unwrap();
+        let generation = if *moved { 2 } else { 1 };
+        if body["op"] == BINDINGS_READ_OPERATION {
+            let agent = if *moved {
+                "alfonso-other"
+            } else {
+                "alfonso-aft"
+            };
+            return json!({"op": BINDINGS_READ_OPERATION, "status": "ok", "data": {
+                "repo_binding_generation": generation,
+                "bindings": [{"repository": "cortexkit/aft", "app_handle_id": "h", "agent_id": agent}],
+            }});
+        }
+        // The binding moves while the write is under way.
+        *moved = true;
+        json!({"op": BOT_REQUEST_OPERATION, "status": "ok", "data": {
+            "repo_binding_generation": 2,
+            "result": {"status": "outcome_unknown"},
+        }})
+    });
+    let harness = harness(handler);
+    let (status, upstream) = dispatch_comment(&harness, live.value(), "hi");
+    assert_eq!(status, OUTCOME_UNKNOWN_EXIT_STATUS);
+    assert!(!upstream);
+    assert_eq!(
+        nonces(&harness).len(),
+        1,
+        "an unknown outcome is never resent"
+    );
+
+    // The next write compares the bindings first and is refused before sending.
+    let (status, _) = dispatch_comment(&harness, live.value(), "again");
+    assert_eq!(status, REFUSAL_EXIT_STATUS);
+    assert_eq!(nonces(&harness).len(), 1);
+}
+
+#[test]
+fn an_unobserved_state_is_resent_three_times_then_reported_as_unknown() {
+    let refused = json!({"op": BOT_REQUEST_OPERATION, "status": "ok", "data": {
+        "repo_binding_generation": 1,
+        "result": {
+            "status": "refused",
+            "refusal_code": "write_state_not_observed",
+            "retry_same_nonce": true,
+            "detail": {"message": "The change may still happen."},
+            "legs_sent": ["add_issue_comment"],
+        },
+    }});
+    for (refusals, attempts, exit) in [(2, 3, 0), (9, 4, OUTCOME_UNKNOWN_EXIT_STATUS)] {
+        let live = crate::gh_shim_ticket::ScopedTicket::issue("ses-unobserved", "call-o", "/p");
+        let harness = harness(ticket_gated(vec![refused.clone(); refusals]));
+        let (status, upstream) = dispatch_comment(&harness, live.value(), "hi");
+        assert_eq!(status, exit, "{refusals} refusals");
+        assert!(!upstream);
+        let sent = nonces(&harness);
+        assert_eq!(sent.len(), attempts, "{refusals} refusals");
+        assert!(sent.iter().all(|nonce| *nonce == sent[0]), "{sent:?}");
+    }
 }
 
 #[test]
