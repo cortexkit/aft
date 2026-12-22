@@ -323,16 +323,7 @@ fn a_request_finishing_on_another_thread_leaves_an_unwritten_step_alone() {
 }
 
 #[test]
-fn finishing_a_step_that_is_gone_or_cannot_be_recorded_is_logged() {
-    let warnings = |store: &mut BackupStore| {
-        let (_, lines) = crate::logging::capture_log_lines(|| store.record_post_mutation_states());
-        lines
-            .into_iter()
-            .filter(|line| line.starts_with("WARN ") && line.contains("state not recorded"))
-            .collect::<Vec<_>>()
-    };
-
-    // The step was saved for another namespace than the one finishing it.
+fn finishing_another_namespace_leaves_the_step_for_its_route() {
     let fixture = Fixture::new();
     let path = fixture.file("edited.txt", "original");
     let mut store = BackupStore::new();
@@ -342,6 +333,34 @@ fn finishing_a_step_that_is_gone_or_cannot_be_recorded_is_logged() {
         72,
     );
     with_request_harness("opencode", || store.snapshot(SESSION, &path, "edit")).unwrap();
+    store.record_post_mutation_states();
+    fs::write(&path, "edited").unwrap();
+    with_request_harness("opencode", || {
+        store.record_post_mutation_states();
+        store.restore_latest(SESSION, &path).unwrap();
+    });
+    assert_eq!(read(&path), "original");
+}
+
+#[test]
+fn finishing_a_step_that_is_gone_or_cannot_be_recorded_is_logged() {
+    let warnings = |store: &mut BackupStore| {
+        let (_, lines) = crate::logging::capture_log_lines(|| store.record_post_mutation_states());
+        lines
+            .into_iter()
+            .filter(|line| line.starts_with("WARN ") && line.contains("state not recorded"))
+            .collect::<Vec<_>>()
+    };
+
+    let fixture = Fixture::new();
+    let path = fixture.file("edited.txt", "original");
+    let mut store = fixture.start();
+    store.snapshot(SESSION, &path, "edit").unwrap();
+    let stack = store
+        .session_dir(SESSION)
+        .unwrap()
+        .join(BackupStore::path_hash(&canonicalize_key(&path)));
+    fs::remove_dir_all(&stack).unwrap();
     let logged = warnings(&mut store);
     assert_eq!(logged.len(), 1, "{logged:?}");
     assert!(logged[0].contains("edited.txt") && logged[0].contains("no longer"));

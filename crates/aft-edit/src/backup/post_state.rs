@@ -233,8 +233,7 @@ impl BackupStore {
         if !self.memory_stack_matches_disk(session, key) {
             self.ensure_stack_hydrated_locked(session, key)?;
         }
-        // The step may be gone: its history was deleted, or it was saved for
-        // another namespace than the one this request finishes in.
+        // The step may be gone if its history was deleted before annotation.
         let missing = |what: &str| AftError::IoError {
             path: key.display().to_string(),
             message: format!("{what} is no longer in the undo history"),
