@@ -398,7 +398,12 @@ pub(super) fn completion_preview_pieces_for_cache(
                 cache.output_truncated,
             );
         }
-        let body = strip_recovery_marker_line_pieces(&cache.output_preview);
+        // Without a cut there is no marker, only output that may look like one.
+        let body = if recovery.has_visible_drop() {
+            strip_recovery_marker_line_pieces(&cache.output_preview)
+        } else {
+            PiecedText::whole(&cache.output_preview)
+        };
         let mut completion_recovery = recovery.clone();
         completion_recovery.byte_truncated = true;
         if let Some(marker) = recovery_marker(&completion_recovery) {

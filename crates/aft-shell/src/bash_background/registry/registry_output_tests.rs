@@ -372,6 +372,54 @@ fn recognizes_all_recovery_marker_forms() {
     ));
 }
 
+/// An uncompressed reply shows every line, and its completion notice only the
+/// end. The notice must point to the saved output, not call it unavailable.
+#[test]
+fn uncompressed_task_notice_says_where_its_full_output_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let frames = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&frames);
+    let sender: aft_base::progress_sender::ProgressSender = Arc::new(Box::new(move |frame| {
+        captured.lock().unwrap().push(frame);
+    }));
+    let registry = BgTaskRegistry::new(Arc::new(Mutex::new(Some(sender))));
+    registry.record_live_delivery_session("session");
+    let mut stdout = String::new();
+    for line in 0..120 {
+        stdout.push_str(&format!("test module::case_{line:03} ... ok\n"));
+    }
+    stdout.push_str("\ntest result: ok. 120 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s\n");
+    let (task_id, task) =
+        insert_terminal_piped_task(&registry, &dir, "cargo test", &stdout, "", false);
+    let status = registry
+        .status(&task_id, "session", None, Some(dir.path()), 1 << 20)
+        .unwrap();
+    assert!(status.output_preview.contains("case_060"));
+    assert!(!status.output_truncated, "{}", status.output_preview);
+    registry.post_terminal_transition(&task, true).unwrap();
+    let frames = frames.lock().unwrap();
+    let completion = frames
+        .iter()
+        .find_map(|frame| match frame {
+            PushFrame::BashCompleted(frame) => Some(frame),
+            _ => None,
+        })
+        .expect("completion frame");
+    let preview = &completion.output_preview;
+    assert!(!preview.contains("case_060"), "{preview}");
+    assert!(!preview.contains("full output unavailable"), "{preview}");
+    let marker = preview
+        .lines()
+        .find(|line| is_recovery_marker(line))
+        .unwrap_or_else(|| panic!("no recovery line: {preview}"));
+    assert!(
+        marker.starts_with("[truncated output; ")
+            && (marker.contains(&task.paths.stdout.display().to_string())
+                || marker.contains(&format!("bash_status({{taskId: \"{task_id}\""))),
+        "{marker}"
+    );
+}
+
 #[test]
 fn recovery_marker_pages_stdout_when_artifacts_are_unreadable() {
     let recovery = unreadable_recovery(false, 0);
