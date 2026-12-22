@@ -3,6 +3,7 @@ name = "aft-mxc-launch"
 version = "0.69.0"
 edition = "2021"
 rust-version.workspace = true
+license = "MIT"
 publish = false
 
 [target.'cfg(windows)'.dependencies]

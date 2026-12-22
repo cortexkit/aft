@@ -1,5 +1,9 @@
 name: Build macOS x64 release bytes
 description: Build, sign, and upload the macOS x64 release artifacts
+outputs:
+  rust_version:
+    description: Rust version that built the shipped binary
+    value: ${{ steps.rust-version.outputs.version }}
 runs:
   using: composite
   steps:
@@ -46,6 +50,14 @@ runs:
     - name: Build
       shell: bash -e {0}
       run: cargo build --release --target x86_64-apple-darwin --features wasm-grammars
+
+    - name: Record shipped Rust version
+      id: rust-version
+      shell: bash
+      run: |
+        version=$(rustc -vV)
+        printf '%s\n' "$version"
+        printf 'version=%s\n' "$(sed -n 's/^release: //p' <<< "$version")" >> "$GITHUB_OUTPUT"
 
     - name: Strip binary
       shell: bash -e {0}

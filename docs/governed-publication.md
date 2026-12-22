@@ -82,6 +82,12 @@ release job checks the ZIP inventory, digests, archive contents and manifest
 before uploading them to the draft. The manifest records the tested binary's
 version output for `ck setup` to check after installation.
 
+Each installer ZIP contains `ck-aft` (on Windows, `ck-aft.exe` and
+`aft-mxc-launch.exe`) and `THIRD-PARTY-NOTICES.md` at its root. The release
+job generates the notices for the binary's Rust target and checks the file in
+the finished ZIP before upload. The bare GitHub executables and npm packages
+do not include these notices.
+
 After the GitHub release exists, retry crates.io without rebuilding, rerunning
 E2E or republishing GitHub/npm:
 

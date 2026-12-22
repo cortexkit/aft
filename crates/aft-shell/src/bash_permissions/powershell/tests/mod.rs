@@ -1,5 +1,5 @@
 // Ported from OpenCode (packages/core/test/shell-scan/powershell-{syntax,safety,runtime}.test.ts, 5b84793fac).
-// Copyright (c) 2025 opencode. MIT License; see ../../../../THIRD-PARTY-NOTICES.txt.
+// Copyright (c) 2025 opencode. MIT License; see ../../../../licenses/opencode.txt.
 
 use super::{scan, Opaque, ScannedCommand};
 use serde::Deserialize;
