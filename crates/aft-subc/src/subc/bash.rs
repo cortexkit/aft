@@ -19,7 +19,9 @@ pub(super) use retained_handoff::{
 
 use super::awaited_work::Promotion as AwaitedPromotion;
 use super::*;
+mod finished_reply;
 mod handoff;
+pub(super) use self::finished_reply::deliver_bash_completion;
 use self::handoff::build_drain_detach_reply;
 #[cfg(all(test, unix))]
 mod step_order_tests;
