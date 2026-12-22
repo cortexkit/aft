@@ -150,7 +150,7 @@ jobs:
           components: rustfmt
       - name: Resolve Linux x64 release notices
         timeout-minutes: 2
-        uses: cortexkit/commons/.github/actions/third-party-notices@e36fa565524e713f5c04b8fd5cb64c5f213291cf
+        uses: cortexkit/commons/.github/actions/third-party-notices@f2b7e501a87a7f6d119086b331c7743406807ded
         with:
           manifest-paths: crates/aft/Cargo.toml
           target: x86_64-unknown-linux-gnu
