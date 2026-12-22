@@ -539,8 +539,7 @@ class InstallerReleaseAssetTests(unittest.TestCase):
         self.assertLess(assemble, indexes["Create GitHub Release"])
 
         binary = self.output / "aft-linux-x64"
-        binary.write_text('#!/bin/sh\n[ "$1" = "--version" ] || exit 2\nprintf "aft 99.8.7-rc.1\\n"\n')
-        binary.chmod(0o755)
+        self.write_program(binary, {"aft.db": 41, "backup_meta": 6, "bash_task": 7, "search": 4})
         self.stage_assets(linux_x64_payload=binary.read_bytes())
         (self.workdir / "scripts").mkdir()
         shutil.copy(self.script, self.workdir / "scripts")
@@ -560,6 +559,40 @@ class InstallerReleaseAssetTests(unittest.TestCase):
         self.assertRegex(manifest["requires_core"], r"^[0-9]+\.[0-9]+\.[0-9]+$")
         expected = subprocess.check_output([binary, "--version"], text=True).rstrip("\n")
         self.assertEqual(manifest["binaries"], {"ck-aft": {"reports": expected}})
+        self.assertEqual(manifest["stores"], {"aft.db": 41})
+        self.assertEqual(manifest["formats"], {"backup_meta": 6, "bash_task": 7})
+
+    def test_assembly_refuses_a_program_that_reports_unusable_formats(self) -> None:
+        complete = {"aft.db": 41, "backup_meta": 6, "bash_task": 7}
+        binary = self.output / "aft-linux-x64"
+        cases = [({k: v for k, v in complete.items() if k != name}, f"does not report: {name}") for name in complete]
+        cases += [
+            ({**complete, "aft.db": 0}, "stores.aft.db must be an integer from 1 to 2147483647"),
+            ({**complete, "bash_task": "7"}, "formats.bash_task must be an integer from 1 to 2147483647"),
+            ("none", "reports no stores object"),
+        ]
+        for stores, diagnostic in cases:
+            with self.subTest(stores=stores):
+                self.write_program(binary, stores)
+                self.stage_assets(linux_x64_payload=binary.read_bytes())
+                result = subprocess.run(
+                    [sys.executable, self.script, "assemble", self.stage, self.output, self.TAG],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode, 1, result)
+                self.assertIn(diagnostic, result.stderr)
+                self.assertEqual(list(self.output.glob("ck-aft-*")), [])
+
+    def write_program(self, path: Path, stores: object) -> None:
+        """A stand-in for the shipped program that answers only the two flags the release asks."""
+        formats = json.dumps({"formats_schema": 1, "stores": stores})
+        path.write_text(
+            "#!/bin/sh\ncase \"$1\" in\n"
+            "  --version) echo 'aft 99.8.7-rc.1' ;;\n"
+            f"  --formats) echo '{formats}' ;;\n"
+            "  *) exit 2 ;;\nesac\n"
+        )
+        path.chmod(0o755)
 
     def test_notice_steps_use_shipped_targets_and_check_every_packaged_zip(self) -> None:
         steps = workflow_gates.parse_workflow(str(self.root / ".github/workflows/release.yml"))["jobs"]["github-release"]["steps"]
@@ -747,6 +780,28 @@ class InstallerReleaseAssetTests(unittest.TestCase):
              "binaries.ck-aft must contain only a reports key"),
             ('{"requires_core": "1.2.3", "binaries": {"ck-aft": {"reports": 456}}}',
              "binaries.ck-aft.reports must be a non-empty string"),
+            *((f'{{"requires_core": "1.2.3", {field}}}', diagnostic) for field, diagnostic in (
+                ('"stores": []', "stores must be a JSON object"),
+                ('"stores": {"a.db": 0}', "stores.a.db must be an integer from 1 to 2147483647"),
+                ('"stores": {"a.db": 2147483648}', "stores.a.db must be an integer from 1 to 2147483647"),
+                ('"stores": {"a.db": true}', "stores.a.db must be an integer from 1 to 2147483647"),
+                ('"stores": {"a.db": 1.0}', "stores.a.db must be an integer from 1 to 2147483647"),
+                ('"stores": {"a.db": 1, "a.db": 2}', "duplicate JSON keys"),
+                ('"stores": {"a.db": 1, "\\u0061.db": 1}', "duplicate JSON keys"),
+                ('"stores": {"/a.db": 1}', "stores key '/a.db' must be a relative path"),
+                ('"stores": {"../a.db": 1}', "stores key '../a.db' must be a relative path"),
+                ('"stores": {"x//a.db": 1}', "stores key 'x//a.db' must be a relative path"),
+                ('"stores": {"x/./a.db": 1}', "stores key 'x/./a.db' must be a relative path"),
+                ('"stores": {"C:a.db": 1}', "stores key 'C:a.db' must be a relative path"),
+                ('"stores": {"x\\\\a.db": 1}', "must be a relative path"),
+                ('"formats": []', "formats must be a JSON object"),
+                ('"formats": {"a": -1}', "formats.a must be an integer from 1 to 2147483647"),
+                ('"formats": {"Undo": 1}', "formats name 'Undo' must be 1 to 64 of"),
+                ('"formats": {"_undo": 1}', "formats name '_undo' must be 1 to 64 of"),
+                ('"formats": {"": 1}', "formats name '' must be 1 to 64 of"),
+                ('"formats": {"a": 1, "a": 1}', "duplicate JSON keys"),
+                ('"stores": {"a.db": 1}, "formats": {"a.db": 1}', "names in both stores and formats: a.db"),
+            )),
         ):
             with self.subTest(manifest=raw):
                 path.write_text(raw)
@@ -755,6 +810,10 @@ class InstallerReleaseAssetTests(unittest.TestCase):
                 )
                 self.assertEqual(result.returncode, 1, result)
                 self.assertIn(diagnostic, result.stderr)
+
+        path.write_text('{"requires_core": "1.2.3", "stores": {"db/a.db": 2147483647}, "formats": {"a.b_c-1": 1}}')
+        result = subprocess.run([sys.executable, self.script, "check-manifest", path], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result)
 
 
 class CacheSaveRefGateTests(unittest.TestCase):

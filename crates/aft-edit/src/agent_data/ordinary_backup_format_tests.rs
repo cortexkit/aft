@@ -163,6 +163,10 @@ fn imported_undo_alone_opts_into_guarded_format_and_floor() {
         crate::reader_floor::read(&storage).unwrap().unwrap().stores["backup_meta"],
         5
     );
+    let format_floor = crate::reader_floor::format_floor_path(&storage);
+    let floors =
+        || -> Value { serde_json::from_slice(&std::fs::read(&format_floor).unwrap()).unwrap() };
+    assert_eq!(floors()["floors"]["backup_meta"], 5);
     let mut store = BackupStore::new();
     store.set_storage_dir_for_harness(storage.clone(), crate::harness::Harness::Pi, 0);
     let key = crate::agent_data::registry::PortablePath {
@@ -173,10 +177,10 @@ fn imported_undo_alone_opts_into_guarded_format_and_floor() {
         ),
         relative_path: "file.bin".into(),
     };
-    let group = SnapshotGroup::Undo {
+    let group = || SnapshotGroup::Undo {
         id: "imported-operation".into(),
         files: vec![FileRecord {
-            path: key,
+            path: key.clone(),
             id: "imported-entry".into(),
             order: 1,
             timestamp: 1,
@@ -185,13 +189,23 @@ fn imported_undo_alone_opts_into_guarded_format_and_floor() {
             expected: ExpectedState::capture(&path).unwrap(),
         }],
     };
-    store
-        .install_portable_undo(SESSION, &[(group, vec![path.clone()])])
-        .unwrap();
     let dir = store
         .session_dir(SESSION)
         .unwrap()
         .join(BackupStore::path_hash(&canonicalize_key(&path)));
+    // While the floor can't be raised, no metadata in the newer format may
+    // reach the disk. That also shows the floor is raised before the write.
+    let readable = std::fs::read(&format_floor).unwrap();
+    std::fs::write(&format_floor, b"not a format floor").unwrap();
+    assert!(store
+        .install_portable_undo(SESSION, &[(group(), vec![path.clone()])])
+        .is_err());
+    assert!(!dir.join("meta.json").exists());
+    std::fs::write(&format_floor, readable).unwrap();
+
+    store
+        .install_portable_undo(SESSION, &[(group(), vec![path.clone()])])
+        .unwrap();
     let meta: Value =
         serde_json::from_slice(&std::fs::read(dir.join("meta.json")).unwrap()).unwrap();
     assert_eq!(meta["schema_version"], 6);
@@ -204,4 +218,5 @@ fn imported_undo_alone_opts_into_guarded_format_and_floor() {
         crate::reader_floor::read(&storage).unwrap().unwrap().stores["backup_meta"],
         6
     );
+    assert_eq!(floors()["floors"]["backup_meta"], 6);
 }
