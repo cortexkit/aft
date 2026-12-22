@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "Patch, edit, glob edit and ast_grep_replace file handling and replies. Search routing, candidates, and ranking are unchanged."
+}

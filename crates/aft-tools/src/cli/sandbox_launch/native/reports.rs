@@ -9,6 +9,9 @@ use cortexkit_sandbox::{FailureReason, SandboxProfile as NativeProfile, SignalSc
 use std::path::{Path, PathBuf};
 
 const SESSION_DBUS_KEYRING: &str = "session_dbus_keyring";
+/// The shared launcher's name for the rule that keeps a command from asking a
+/// session service to start a program.
+const APP_LAUNCH: &str = "app_launch";
 const SESSION_DBUS_KEYRING_REASON: &str =
     " session_dbus_keyring_reason=Landlock_does_not_mediate_AF_UNIX_connect";
 /// The shared report's summary entries that AFT words differently or not at
@@ -86,7 +89,7 @@ pub(super) fn direct_landlock_line(
 ) -> String {
     let worker = profile.scope_signals;
     if mode == SandboxMode::Strict {
-        return strict_line(profile, worker, exposes_same_uid(unenforced));
+        return strict_line(profile, worker, unenforced);
     }
     // Landlock's filesystem rights do not mediate AF_UNIX connect. Removing
     // the address from the environment does not hide predictable session-bus
@@ -125,8 +128,9 @@ pub(super) fn inner_landlock_line(
     profile: &NativeProfile,
     unenforced: &[String],
 ) -> Option<String> {
-    (level_of(profile) == SandboxMode::Strict)
-        .then(|| strict_line(profile, profile.scope_signals, exposes_same_uid(unenforced)))
+    // The mounts hide the session bus here, and the mount line names any part
+    // of that rule that is not enforced.
+    (level_of(profile) == SandboxMode::Strict).then(|| strict_line(profile, false, unenforced))
 }
 
 fn exposes_same_uid(unenforced: &[String]) -> bool {
@@ -143,7 +147,7 @@ fn session_bus_reason(worker: bool) -> &'static str {
     }
 }
 
-fn strict_line(profile: &NativeProfile, worker: bool, yama_same_uid_exposed: bool) -> String {
+fn strict_line(profile: &NativeProfile, session_bus_reachable: bool, shared: &[String]) -> String {
     let write_roots = profile.write_allow_roots();
     let nested_overlaps = |deny: &PathBuf| write_roots.iter().any(|root| paths_overlap(deny, root));
     let named_nested = |names: &[&str]| {
@@ -155,8 +159,11 @@ fn strict_line(profile: &NativeProfile, worker: bool, yama_same_uid_exposed: boo
         })
     };
     let mut unenforced = Vec::new();
-    if worker {
+    if session_bus_reachable {
         unenforced.push(SESSION_DBUS_KEYRING);
+    }
+    if shared.iter().any(|entry| entry == APP_LAUNCH) {
+        unenforced.push(APP_LAUNCH);
     }
     if !profile.deny_prefixes.is_empty() {
         unenforced.push("credential_filename_prefix_future_entries_unenforced_on_landlock");
@@ -201,12 +208,12 @@ fn strict_line(profile: &NativeProfile, worker: bool, yama_same_uid_exposed: boo
     );
     // The shared launcher refuses a partially enforced mandatory ruleset, so
     // a successful launch never appends the Landlock ABI numbers.
-    if yama_same_uid_exposed {
+    if exposes_same_uid(shared) {
         line.push_str(
             " proc_same_uid_exposure=[environ,maps,mem] yama_ptrace_scope=zero_or_unknown",
         );
     }
-    line.push_str(session_bus_reason(worker));
+    line.push_str(session_bus_reason(session_bus_reachable));
     line
 }
 
@@ -214,13 +221,9 @@ fn strict_line(profile: &NativeProfile, worker: bool, yama_same_uid_exposed: boo
 pub(super) fn mount_line(profile: &NativeProfile, unenforced: &[String]) -> String {
     let level = level_of(profile);
     let worker = profile.scope_signals;
-    let broad = matches!(level, SandboxMode::Standard | SandboxMode::Credentials);
+    // The mounts hide the session bus. The shared launcher's `app_launch`
+    // entries name any part of that rule that is not enforced.
     let mut entries = unenforced.to_vec();
-    // The mount masks do not block access to the D-Bus session socket.
-    // Strict already reports this limitation in its Landlock line.
-    if worker && broad {
-        entries.push(SESSION_DBUS_KEYRING.to_string());
-    }
     if inner_gh_fence_unenforced(level, worker) {
         entries.push(gh_fence_entry(level));
     }
@@ -231,13 +234,8 @@ pub(super) fn mount_line(profile: &NativeProfile, unenforced: &[String]) -> Stri
     } else {
         "bwrap"
     };
-    let reason = if entries.iter().any(|entry| entry == SESSION_DBUS_KEYRING) {
-        SESSION_DBUS_KEYRING_REASON
-    } else {
-        ""
-    };
     format!(
-        "sandbox-launch: profile={level} backend={backend} unenforced=[{}]{reason}",
+        "sandbox-launch: profile={level} backend={backend} unenforced=[{}]",
         entries.join(",")
     )
 }

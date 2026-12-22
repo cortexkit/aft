@@ -247,6 +247,8 @@ jobs:
     runs-on: ubuntu-latest
     # v0.62.0/v0.63.3/v0.63.4: 19.9/19.9/27.2 min; over twice the peak.
     timeout-minutes: 60
+    outputs:
+      rust_version: ${{ steps.rust-version.outputs.version }}
     steps:
       - uses: actions/checkout@v5
 
@@ -314,6 +316,13 @@ jobs:
           sudo apt-get install --no-install-recommends -y -o Acquire::Retries=5 binutils-aarch64-linux-gnu
       - name: Split and verify Linux debug symbols
         run: python3 scripts/release-debug-symbols.py linux --binary target/aarch64-unknown-linux-gnu/release/aft --objcopy aarch64-linux-gnu-objcopy --archive release-debug/aft-linux-arm64-debug.zip
+      - name: Record shipped Rust version
+        id: rust-version
+        shell: bash
+        run: |
+          version=$(rustc -vV)
+          printf '%s\n' "$version"
+          printf 'version=%s\n' "$(sed -n 's/^release: //p' <<< "$version")" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         with:
           name: linux-arm64-debug
@@ -411,6 +420,8 @@ jobs:
     runs-on: windows-11-arm
     # Hosted rehearsal took 55m 08s; allow extra time for a cold build.
     timeout-minutes: 120
+    outputs:
+      rust_version: ${{ steps.rust-version.outputs.version }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -551,6 +562,14 @@ jobs:
       - name: Check shipped Windows binaries for Visual C++ Redistributable imports
         shell: pwsh
         run: python scripts/check-windows-crt.py target/aarch64-pc-windows-msvc/release/aft.exe target/aarch64-pc-windows-msvc/release/aft-mxc-launch.exe
+
+      - name: Record shipped Rust version
+        id: rust-version
+        shell: bash
+        run: |
+          version=$(rustc -vV)
+          printf '%s\n' "$version"
+          printf 'version=%s\n' "$(sed -n 's/^release: //p' <<< "$version")" >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -1360,8 +1379,9 @@ jobs:
     name: Create GitHub Release
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
-    # v0.62.0: 2.1 min; allow 10 min for sequential asset-upload retries.
-    timeout-minutes: 10
+    # Resolving the Cargo graphs twice for each of the six ZIPs can take nearly
+    # 30 minutes on a busy runner. Leave time for packaging and upload retries.
+    timeout-minutes: 60
     needs:
       - gate
       - build-js-packages
@@ -1446,11 +1466,95 @@ jobs:
           # of returning nameless offsets. Named aft-<target>-dsym.zip.
           cp artifacts/darwin-x64-dsym/aft-darwin-x64-dsym.zip release-assets/
 
+      - name: Install the shipped Rust versions for notices
+        env:
+          RUST_VERSIONS: >-
+            ${{ needs.build-macos.outputs.rust_version }}
+            ${{ needs.build-macos.outputs.darwin_x64_rust_version }}
+            ${{ needs.build-linux-arm64.outputs.rust_version }}
+            ${{ needs.build-linux-x64.outputs.rust_version }}
+            ${{ needs.build-win32-arm64.outputs.rust_version }}
+            ${{ needs.build-win32-x64.outputs.rust_version }}
+        run: |
+          # The host can resolve every Cargo target without cross-compiling.
+          read -ra versions <<< "$RUST_VERSIONS"
+          test "${#versions[@]}" -eq 6
+          for version in $(printf '%s\n' "${versions[@]}" | sort -u); do
+            [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            rustup toolchain install "$version" --profile minimal
+          done
+
+      - name: Generate macOS ARM64 notices
+        uses: cortexkit/commons/.github/actions/third-party-notices@b8c9cef42b81dba891102af55617177ae4618d07
+        env:
+          RUSTUP_TOOLCHAIN: ${{ needs.build-macos.outputs.rust_version }}
+        with:
+          manifest-paths: crates/aft/Cargo.toml
+          target: aarch64-apple-darwin
+          features: wasm-grammars
+          program-name: ck-aft
+          output: release-notices/darwin-arm64/THIRD-PARTY-NOTICES.md
+      - name: Generate macOS x64 notices
+        uses: cortexkit/commons/.github/actions/third-party-notices@b8c9cef42b81dba891102af55617177ae4618d07
+        env:
+          RUSTUP_TOOLCHAIN: ${{ needs.build-macos.outputs.darwin_x64_rust_version }}
+        with:
+          manifest-paths: crates/aft/Cargo.toml
+          target: x86_64-apple-darwin
+          features: wasm-grammars
+          program-name: ck-aft
+          output: release-notices/darwin-x64/THIRD-PARTY-NOTICES.md
+      - name: Generate Linux ARM64 notices
+        uses: cortexkit/commons/.github/actions/third-party-notices@b8c9cef42b81dba891102af55617177ae4618d07
+        env:
+          RUSTUP_TOOLCHAIN: ${{ needs.build-linux-arm64.outputs.rust_version }}
+        with:
+          manifest-paths: crates/aft/Cargo.toml
+          target: aarch64-unknown-linux-gnu
+          features: wasm-grammars
+          program-name: ck-aft
+          output: release-notices/linux-arm64/THIRD-PARTY-NOTICES.md
+      - name: Generate Linux x64 notices
+        uses: cortexkit/commons/.github/actions/third-party-notices@b8c9cef42b81dba891102af55617177ae4618d07
+        env:
+          RUSTUP_TOOLCHAIN: ${{ needs.build-linux-x64.outputs.rust_version }}
+        with:
+          manifest-paths: crates/aft/Cargo.toml
+          target: x86_64-unknown-linux-gnu
+          features: wasm-grammars
+          program-name: ck-aft
+          output: release-notices/linux-x64/THIRD-PARTY-NOTICES.md
+      - name: Generate Windows ARM64 notices
+        uses: cortexkit/commons/.github/actions/third-party-notices@b8c9cef42b81dba891102af55617177ae4618d07
+        env:
+          RUSTUP_TOOLCHAIN: ${{ needs.build-win32-arm64.outputs.rust_version }}
+        with:
+          manifest-paths: |
+            crates/aft/Cargo.toml
+            crates/aft-mxc-launch/Cargo.toml
+          target: aarch64-pc-windows-msvc
+          features: agent-file-tools/wasm-grammars
+          program-name: ck-aft
+          output: release-notices/windows-arm64/THIRD-PARTY-NOTICES.md
+      - name: Generate Windows x64 notices
+        uses: cortexkit/commons/.github/actions/third-party-notices@b8c9cef42b81dba891102af55617177ae4618d07
+        env:
+          RUSTUP_TOOLCHAIN: ${{ needs.build-win32-x64.outputs.rust_version }}
+        with:
+          manifest-paths: |
+            crates/aft/Cargo.toml
+            crates/aft-mxc-launch/Cargo.toml
+          target: x86_64-pc-windows-msvc
+          features: agent-file-tools/wasm-grammars
+          program-name: ck-aft
+          output: release-notices/windows-x64/THIRD-PARTY-NOTICES.md
+
       # Alpha-distribution asset contract (ck setup / ck upgrade): the installer
       # spec fixes the managed binary name as ck-aft, so the archives are
       # ck-aft-<os>-<arch>.zip with ck-aft (ck-aft.exe on Windows) at the
       # archive root. The Windows ZIPs carry the sandbox launcher
-      # (aft-mxc-launch.exe) next to ck-aft.exe. Each <name>.zip.sha256 holds
+      # (aft-mxc-launch.exe) next to ck-aft.exe. Every ZIP also carries
+      # THIRD-PARTY-NOTICES.md at its root. Each <name>.zip.sha256 holds
       # the shasum -a 256 line for the whole ZIP. The gate keys on these exact
       # names. Additive: the bare aft-* binary assets above stay untouched for
       # existing consumers (npm resolver, binary downloader, fleet staging).
@@ -1462,7 +1566,8 @@ jobs:
             mkdir -p "zip-stage-$target"
             cp "../release-assets/aft-$target" "zip-stage-$target/ck-aft"
             chmod +x "zip-stage-$target/ck-aft"
-            (cd "zip-stage-$target" && zip -q "../ck-aft-$target.zip" ck-aft)
+            cp "../release-notices/$target/THIRD-PARTY-NOTICES.md" "zip-stage-$target/"
+            (cd "zip-stage-$target" && zip -q "../ck-aft-$target.zip" ck-aft THIRD-PARTY-NOTICES.md)
             rm -rf "zip-stage-$target"
             shasum -a 256 "ck-aft-$target.zip" > "ck-aft-$target.zip.sha256"
           done
@@ -1472,11 +1577,83 @@ jobs:
             mkdir -p "zip-stage-windows-$arch"
             cp "../release-assets/aft-win32-$arch.exe" "zip-stage-windows-$arch/ck-aft.exe"
             cp "../artifacts/win32-$arch/aft-mxc-launch.exe" "zip-stage-windows-$arch/"
-            (cd "zip-stage-windows-$arch" && zip -q "../ck-aft-windows-$arch.zip" ck-aft.exe aft-mxc-launch.exe)
+            cp "../release-notices/windows-$arch/THIRD-PARTY-NOTICES.md" "zip-stage-windows-$arch/"
+            (cd "zip-stage-windows-$arch" && zip -q "../ck-aft-windows-$arch.zip" ck-aft.exe aft-mxc-launch.exe THIRD-PARTY-NOTICES.md)
             rm -rf "zip-stage-windows-$arch"
             shasum -a 256 "ck-aft-windows-$arch.zip" > "ck-aft-windows-$arch.zip.sha256"
           done
           ls -la ./*.zip ./*.zip.sha256
+
+      - name: Check macOS ARM64 ZIP notices
+        uses: cortexkit/commons/.github/actions/third-party-notices@b8c9cef42b81dba891102af55617177ae4618d07
+        env:
+          RUSTUP_TOOLCHAIN: ${{ needs.build-macos.outputs.rust_version }}
+        with:
+          mode: check
+          manifest-paths: crates/aft/Cargo.toml
+          target: aarch64-apple-darwin
+          features: wasm-grammars
+          program-name: ck-aft
+          archive: installer-assets/ck-aft-darwin-arm64.zip
+      - name: Check macOS x64 ZIP notices
+        uses: cortexkit/commons/.github/actions/third-party-notices@b8c9cef42b81dba891102af55617177ae4618d07
+        env:
+          RUSTUP_TOOLCHAIN: ${{ needs.build-macos.outputs.darwin_x64_rust_version }}
+        with:
+          mode: check
+          manifest-paths: crates/aft/Cargo.toml
+          target: x86_64-apple-darwin
+          features: wasm-grammars
+          program-name: ck-aft
+          archive: installer-assets/ck-aft-darwin-x64.zip
+      - name: Check Linux ARM64 ZIP notices
+        uses: cortexkit/commons/.github/actions/third-party-notices@b8c9cef42b81dba891102af55617177ae4618d07
+        env:
+          RUSTUP_TOOLCHAIN: ${{ needs.build-linux-arm64.outputs.rust_version }}
+        with:
+          mode: check
+          manifest-paths: crates/aft/Cargo.toml
+          target: aarch64-unknown-linux-gnu
+          features: wasm-grammars
+          program-name: ck-aft
+          archive: installer-assets/ck-aft-linux-arm64.zip
+      - name: Check Linux x64 ZIP notices
+        uses: cortexkit/commons/.github/actions/third-party-notices@b8c9cef42b81dba891102af55617177ae4618d07
+        env:
+          RUSTUP_TOOLCHAIN: ${{ needs.build-linux-x64.outputs.rust_version }}
+        with:
+          mode: check
+          manifest-paths: crates/aft/Cargo.toml
+          target: x86_64-unknown-linux-gnu
+          features: wasm-grammars
+          program-name: ck-aft
+          archive: installer-assets/ck-aft-linux-x64.zip
+      - name: Check Windows ARM64 ZIP notices
+        uses: cortexkit/commons/.github/actions/third-party-notices@b8c9cef42b81dba891102af55617177ae4618d07
+        env:
+          RUSTUP_TOOLCHAIN: ${{ needs.build-win32-arm64.outputs.rust_version }}
+        with:
+          mode: check
+          manifest-paths: |
+            crates/aft/Cargo.toml
+            crates/aft-mxc-launch/Cargo.toml
+          target: aarch64-pc-windows-msvc
+          features: agent-file-tools/wasm-grammars
+          program-name: ck-aft
+          archive: installer-assets/ck-aft-windows-arm64.zip
+      - name: Check Windows x64 ZIP notices
+        uses: cortexkit/commons/.github/actions/third-party-notices@b8c9cef42b81dba891102af55617177ae4618d07
+        env:
+          RUSTUP_TOOLCHAIN: ${{ needs.build-win32-x64.outputs.rust_version }}
+        with:
+          mode: check
+          manifest-paths: |
+            crates/aft/Cargo.toml
+            crates/aft-mxc-launch/Cargo.toml
+          target: x86_64-pc-windows-msvc
+          features: agent-file-tools/wasm-grammars
+          program-name: ck-aft
+          archive: installer-assets/ck-aft-windows-x64.zip
 
       - name: Generate checksums
         run: |

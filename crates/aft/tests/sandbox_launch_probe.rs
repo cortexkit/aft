@@ -527,7 +527,8 @@ fn assert_linux_unenforced_warning(output: &Output) {
         "expected one structured warning: {stderr}"
     );
     assert!(
-        warnings[0].starts_with("sandbox-launch: unenforced=[nested_write_deny,socket_deny]"),
+        warnings[0]
+            .starts_with("sandbox-launch: unenforced=[app_launch,nested_write_deny,socket_deny]"),
         "unexpected structured warning: {}",
         warnings[0]
     );
@@ -570,7 +571,7 @@ fn dangling_socket_deny_launches_with_linux_limitation_warning() {
     assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "SHELL_RAN");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("sandbox-launch: unenforced=[socket_deny]"),
+        stderr.contains("sandbox-launch: unenforced=[app_launch,socket_deny]"),
         "{stderr}"
     );
     assert!(!target.exists());
@@ -2054,6 +2055,54 @@ fn launcher_failure_marker_cannot_be_forged_by_jailed_exec() {
         assert!(
             fs::read(marker_path).unwrap().is_empty(),
             "the supervisor's marker must remain unforgeable"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn login_session_values_plan_the_mounts_without_reaching_the_command() {
+    use aft::sandbox_profile::{LinuxMountPolicy, LoginSession};
+    skip_if_landlock_absent!();
+    let mut fixture = ProbeFixture::new();
+    let mut profile: SandboxProfile =
+        serde_json::from_reader(fixture.profile.file.as_file_mut()).unwrap();
+    profile.mode = aft::config::SandboxMode::Standard;
+    profile.linux_mounts = Some(LinuxMountPolicy {
+        login_session: Some(LoginSession {
+            runtime_dir: Some("/run/user/daemon-runtime".into()),
+            bus_address: Some("unix:path=/tmp/dbus-daemon-bus".into()),
+        }),
+        ..Default::default()
+    });
+    let names = ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"];
+    for own in [None, Some("command-own-value")] {
+        fixture.profile = InheritedProfile::new(&profile);
+        let mut command = launcher_command(fixture.profile.fd(), &["/usr/bin/env"]);
+        for name in names {
+            match own {
+                Some(value) => command.env(name, value),
+                None => command.env_remove(name),
+            };
+        }
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let environment = String::from_utf8(output.stdout).unwrap();
+        for name in names {
+            let value = environment
+                .lines()
+                .find_map(|line| line.strip_prefix(&format!("{name}=")));
+            assert_eq!(value, own, "{name}: {environment}");
+        }
+        assert!(
+            !environment.contains("daemon-") && !environment.contains("AFT_SANDBOX_"),
+            "{environment}"
+        );
+        // The rule is either in force or named as missing, never silent.
+        let report = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            report.contains(" backend=bwrap ") || report.contains("app_launch"),
+            "{report}"
         );
     }
 }

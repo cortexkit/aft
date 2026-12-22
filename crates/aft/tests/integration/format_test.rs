@@ -775,7 +775,8 @@ fn format_integration_oxfmt_config_runs_oxfmt() {
     link_cached_executable(
         &stub,
         br#"#!/bin/sh
-if [ "$1" = "--write" ]; then printf 'const x = 1;\n' > "$2"; fi
+cat >/dev/null
+if [ "$1" = "--stdin-filepath" ]; then printf 'const x = 1;\n'; fi
 "#,
     )
     .unwrap();
@@ -1503,8 +1504,8 @@ fn format_integration_nixfmt_config_runs_nixfmt() {
     link_cached_executable(
         &stub,
         br#"#!/bin/sh
-file="$1"
-printf 'formatted = true;\n' > "$file"
+cat >/dev/null
+printf 'formatted = true;\n'
 "#,
     )
     .unwrap();

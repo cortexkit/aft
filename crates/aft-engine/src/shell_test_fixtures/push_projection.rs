@@ -36,8 +36,10 @@ pub fn busy_root() -> MutexGuard<'static, BusyRoot> {
 
 fn build() -> BusyRoot {
     let dir = tempfile::tempdir().unwrap();
-    let storage = dir.path().join("storage");
-    let root = dir.path().join("prefrontal");
+    // Configure resolves the folder too; on macOS the temp folder is a link.
+    let base = std::fs::canonicalize(dir.path()).unwrap();
+    let storage = base.join("storage");
+    let root = base.join("prefrontal");
     std::fs::create_dir_all(&storage).unwrap();
     std::fs::create_dir_all(&root).unwrap();
     let app = App::default_shared();

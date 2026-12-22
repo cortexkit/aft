@@ -283,8 +283,9 @@ pub(super) fn passed(output: Output) -> String {
 
 /// Launch `profile` through the real launcher and return the entries of its
 /// bubblewrap mount line, `sandbox-launch: profile=… backend=bwrap…
-/// unenforced=[…]`, in printed order. The session-bus and operator gh fence
-/// entries AFT adds for workers are left out: they are not mount findings.
+/// unenforced=[…]`, in printed order. The operator gh fence entry AFT adds for
+/// workers and the `app_launch` entries, which depend on this computer's login
+/// session and kernel, are left out: they are not mount findings.
 pub(super) fn live_mount_report(launcher: &Path, profile: &SandboxProfile) -> Vec<String> {
     let stderr = passed(
         launch(launcher, profile)
@@ -304,7 +305,7 @@ pub(super) fn live_mount_report(launcher: &Path, profile: &SandboxProfile) -> Ve
         .split(',')
         .filter(|entry| {
             !entry.is_empty()
-                && *entry != "session_dbus_keyring"
+                && !entry.starts_with("app_launch")
                 && !entry.starts_with("operator gh fence:")
         })
         .map(str::to_string)

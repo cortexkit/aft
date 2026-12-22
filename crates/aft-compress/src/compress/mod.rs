@@ -286,6 +286,10 @@ pub struct CompressionResult {
     pub text: String,
     pub dropped_by_class: BTreeMap<DropClass, usize>,
     pub had_inner_drop: bool,
+    /// Lines whose middle was replaced by a marker. A caller that puts one of
+    /// them back whole lowers the count, so the reply doesn't report a cut
+    /// that is no longer there.
+    pub cut_lines: usize,
     pub offset_hint_eligible: bool,
     pub offset_start_line: Option<usize>,
     pub input_line_count: usize,
@@ -305,6 +309,7 @@ impl CompressionResult {
             text,
             dropped_by_class: BTreeMap::new(),
             had_inner_drop: false,
+            cut_lines: 0,
             offset_hint_eligible: true,
             offset_start_line: None,
             input_line_count,
@@ -323,6 +328,7 @@ impl CompressionResult {
             text,
             dropped_by_class,
             had_inner_drop,
+            cut_lines: 0,
             offset_hint_eligible: !had_inner_drop,
             offset_start_line: None,
             input_line_count,
@@ -337,6 +343,7 @@ impl CompressionResult {
             text,
             dropped_by_class: BTreeMap::new(),
             had_inner_drop: true,
+            cut_lines: 0,
             offset_hint_eligible,
             offset_start_line: None,
             input_line_count,
@@ -351,6 +358,7 @@ impl CompressionResult {
             text,
             dropped_by_class: BTreeMap::new(),
             had_inner_drop: true,
+            cut_lines: 0,
             offset_hint_eligible: true,
             offset_start_line: Some(offset_start_line),
             input_line_count,
@@ -372,7 +380,7 @@ impl CompressionResult {
     }
 
     pub fn has_any_drop(&self) -> bool {
-        self.had_inner_drop || self.has_semantic_drops()
+        self.had_inner_drop || self.cut_lines > 0 || self.has_semantic_drops()
     }
 
     pub fn map_text<F>(mut self, f: F) -> Self
@@ -594,12 +602,7 @@ fn compress_with_registry_exit_code_inner(
         {
             if compressor.matches_output_probe(&output_probe) {
                 let result = compressor.compress_output_probe_match(&output_probe, exit_code);
-                return failure_preserving_result(
-                    command,
-                    &stripped_for_generic,
-                    result,
-                    exit_code,
-                );
+                return shape_match_result(command, &output_probe, result, exit_code);
             }
         }
     }
@@ -694,6 +697,60 @@ fn failure_preserving_result(
     } else {
         append_missing_failure_lines(result, stripped_raw_output, &missing)
     }
+}
+
+/// The result for a command AFT doesn't know, whose output a compressor claimed
+/// by its shape. That compressor reads only its own tool's lines, so an error
+/// that the script printed beside them would vanish, and a script that carries
+/// on after a failed step exits 0.
+fn shape_match_result(
+    command: &str,
+    probe: &OutputProbe<'_>,
+    result: CompressionResult,
+    exit_code: Option<i64>,
+) -> CompressionResult {
+    let output = probe.output();
+    if exit_code != Some(0) {
+        return failure_preserving_result(command, output, result, exit_code);
+    }
+    // One JSON document is the tool's whole report; no script line is beside it.
+    if probe.json().is_some() {
+        return result;
+    }
+    // The cargo summary keeps lines it doesn't know and restates each failed
+    // test once, so the repeated status lines it drops hide nothing.
+    if result.bounded_cargo_test_details && cargo::failure_summary_preserved(output, &result.text) {
+        return result;
+    }
+    let mut missing = missing_raw_failure_signal_lines(output, &result.text);
+    missing.retain(|line| !reports_passing_test(line));
+    if missing.is_empty() {
+        return result;
+    }
+    let whole = GenericCompressor::compress_stripped_output(output);
+    if whole.len() <= SHAPE_FALLBACK_BYTES {
+        return whole.into();
+    }
+    append_missing_failure_lines(result, output, &missing)
+}
+
+/// Largest output shown whole when a shape match would hide an error in it.
+/// Longer output would be cut again by the reply's own cap, which could drop
+/// the same error, so there the error lines are added to the summary instead.
+const SHAPE_FALLBACK_BYTES: usize = 8 * 1024;
+
+/// A runner's line for a test that passed or didn't run. Its name can hold
+/// words such as `panic` or `Error` without anything having failed.
+fn reports_passing_test(line: &str) -> bool {
+    line.starts_with(['✓', '✔', '√'])
+        || ["(pass) ", "PASS ", "--- PASS: ", "=== RUN ", "ok "]
+            .iter()
+            .any(|prefix| line.starts_with(prefix))
+        || (line.starts_with("test ")
+            && [" ... ok", " ... ignored"]
+                .iter()
+                .any(|outcome| line.ends_with(outcome)))
+        || line.contains(" PASSED")
 }
 
 fn dropped_failure_or_error_blocks(result: &CompressionResult) -> bool {
@@ -823,6 +880,7 @@ pub fn line_has_failure_signal_lower(line: &str, lower: &str) -> bool {
         || lower.contains("cannot find")
         || lower.contains("not found")
         || lower.contains("no such")
+        || lower.contains("aborted")
 }
 
 fn contains_nonzero_failure_word_lower(lower: &str) -> bool {
@@ -926,6 +984,14 @@ pub fn normalize_command_for_dispatch(command: &str) -> Option<String> {
             }
         }
     }
+}
+
+/// Whether `command` runs `program` itself, after `cd … &&`, `env`, `timeout`
+/// and similar prefixes. The word can also be an argument of another program,
+/// as in `rg find src`.
+fn runs_program(command: &str, program: &str) -> bool {
+    let peeled = peel_shell_prefixes(command);
+    toml_filter::program_name(peeled.as_deref().unwrap_or(command)) == Some(program)
 }
 
 /// Normalize commands for structured-output detection, where a top-level pipe
@@ -2710,6 +2776,67 @@ test result: FAILED. 0 passed; 40 failed; 0 ignored; 0 measured; 0 filtered out
     }
 
     #[test]
+    fn a_script_error_beside_recognized_output_survives_exit_zero() {
+        let tool = "Success: no issues found in 12 source files\n";
+        let script = format!("ERROR: migration 0042 failed to apply\n{tool}step 2 done\n");
+        let out = compress_with_registry_exit_code(
+            "./scripts/check.sh",
+            &script,
+            Some(0),
+            &empty_registry(),
+        );
+        assert_eq!(out.text, script);
+
+        let clean = format!("step 1 done\n{tool}");
+        let out = compress_with_registry_exit_code(
+            "./scripts/check.sh",
+            &clean,
+            Some(0),
+            &empty_registry(),
+        );
+        assert_eq!(out.text, tool.trim_end());
+    }
+
+    #[test]
+    fn a_script_error_in_long_output_is_added_to_the_summary() {
+        let steps: String = (0..2000).map(|n| format!("step {n} done\n")).collect();
+        let output = format!(
+            "{steps}ERROR: migration 0042 failed to apply\n{steps}Success: no issues found in 12 source files\n"
+        );
+        let out = compress_with_registry_exit_code(
+            "./scripts/check.sh",
+            &output,
+            Some(0),
+            &empty_registry(),
+        );
+        assert_eq!(
+            out.text,
+            "[raw failure lines preserved by AFT]\nERROR: migration 0042 failed to apply\nSuccess: no issues found in 12 source files"
+        );
+    }
+
+    #[test]
+    fn passing_tests_named_after_errors_do_not_disable_a_shape_match() {
+        let cargo = format!(
+            "running 60 tests\n{}test result: ok. 60 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n",
+            (0..60)
+                .map(|index| format!("test panic_is_reported_{index} ... ok\n"))
+                .collect::<String>()
+        );
+        let out = compress_with_registry_exit_code("make test", &cargo, Some(0), &empty_registry());
+        assert!(!out.text.contains("panic_is_reported"), "{}", out.text);
+    }
+
+    #[test]
+    fn failed_tests_restated_by_the_cargo_summary_do_not_disable_it() {
+        let raw = include_str!("../../../aft/tests/integration/fixtures/compress_filters/cargo-test/host-supervisor-two-failures.stdout");
+        let out =
+            compress_with_registry_exit_code("./scripts/check.sh", raw, Some(0), &empty_registry());
+        assert!(out.bounded_cargo_test_details);
+        assert!(out.text.len() < raw.len() / 4, "{}", out.text.len());
+    }
+
+    #[test]
     fn non_cargo_failure_omission_still_falls_back_to_generic() {
         let raw = "Error: first failure\nError: second failure\n";
         let compressed = CompressionResult::with_class_drops(
@@ -2823,6 +2950,7 @@ ERROR: compiler crashed
             || lower.contains("cannot find")
             || lower.contains("not found")
             || lower.contains("no such")
+            || lower.contains("aborted")
     }
 
     fn frozen_missing_failure_lines_reference(

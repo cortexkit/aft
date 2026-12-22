@@ -1,6 +1,5 @@
 use super::super::{access_grants, flow_read, AppContext, RawRequest, Response, RouteIdentity};
-use crate::backup::namespace::{self, Access, AgentHistory, EnterError, HeadRoute, Namespace};
-use crate::harness::Harness;
+use crate::backup::namespace::{self, Access, AgentHistory, EnterError, HeadRoute};
 
 fn head(identity: &RouteIdentity) -> Option<HeadRoute<'_>> {
     if flow_read::is_head_read_route(identity) {
@@ -14,20 +13,9 @@ fn head(identity: &RouteIdentity) -> Option<HeadRoute<'_>> {
         None => identity,
     };
     let stamp = identity.scope.as_ref()?;
-    if !access_grants::alfonso(stamp) || stamp.kind != subc_protocol::scope::ScopeKind::Head {
-        return None;
-    }
-    let harness = identity.harness.parse::<Harness>().ok()?;
-    if matches!(harness, Harness::Mcp { .. }) || !Namespace::is_bound_session(&identity.session) {
-        return None;
-    }
-    let agent = stamp
-        .attributes
-        .agent_id
-        .as_deref()
-        .filter(|id| !id.is_empty())?;
+    let (native, agent) = namespace::managed_head(&identity.harness, &identity.session, stamp)?;
     Some(HeadRoute {
-        native: Namespace::native(&harness, &identity.session),
+        native,
         agent,
         owner: access_grants::scope_key(identity).owner,
         scope_ref: &stamp.scope_ref,
@@ -202,6 +190,7 @@ mod dispatch_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::harness::Harness;
     use crate::path_identity::ProjectRootId;
     use crate::subc::{route_test_fixtures::route_identity_with_harness, BindTrust};
     use serde_json::json;

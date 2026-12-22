@@ -311,6 +311,15 @@ pub fn handle_ast_replace(req: &RawRequest, ctx: &AppContext) -> Response {
             let replacement_count = edits.len();
             // Apply edits in reverse byte-offset order to preserve positions.
             edits.sort_by(|a, b| b.position.cmp(&a.position));
+            // The rewrite is one text for files with different line endings.
+            let line_ending = crate::edit::LineEnding::dominant(&original);
+            for edit in &mut edits {
+                if let Ok(text) = std::str::from_utf8(&edit.inserted_text) {
+                    if let std::borrow::Cow::Owned(text) = line_ending.normalize(text) {
+                        edit.inserted_text = text.into_bytes();
+                    }
+                }
+            }
             let spans: Vec<(usize, usize, &[u8])> = edits
                 .iter()
                 .map(|edit| {
@@ -672,6 +681,9 @@ pub fn handle_ast_replace(req: &RawRequest, ctx: &AppContext) -> Response {
         "scope_warnings": scope.scope_warnings,
         "dry_run": dry_run,
     });
+    if !scope.skipped_folders.is_empty() {
+        payload["skipped_folders"] = serde_json::json!(scope.skipped_folders);
+    }
 
     // Same hint surface as ast_search: if zero replacements happened across a
     // valid scope, attach a hint when the pattern looks like a common mistake.

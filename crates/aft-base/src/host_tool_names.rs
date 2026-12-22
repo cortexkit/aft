@@ -246,7 +246,7 @@ pub fn supports_tool(bare_name: &str) -> bool {
 /// - `bash_abort_inflight`: abort-only per-session cancellation of foreground
 ///   bash calls that are still wait-registered; explicit background and PTY
 ///   tasks are not registered and are therefore untouched.
-/// - `bash_status`: read-only per-session task snapshot; required so a
+/// - `bash_status`: per-session task snapshot; required so a
 ///   respawned module can report rehydrated detached tasks by task id. It is
 ///   also an agent tool (see `is_subc_agent_core_tool`); it stays listed here
 ///   so the plugins' own status polling keeps being treated as plumbing (for
@@ -338,7 +338,7 @@ use subc_protocol::manifest::ExecutionMode;
 pub fn tool_execution_mode(name: &str) -> ExecutionMode {
     match crate::tool_gate::canonical_tool_name(name).unwrap_or(name) {
         "bash" | "powershell" | "write" | "edit" | "patch" | "apply_patch" | "ast_grep_replace"
-        | "aft_delete" | "aft_move" | "aft_safety" | "bash_kill" | "bash_write" => {
+        | "aft_delete" | "aft_move" | "aft_safety" | "bash_status" | "bash_kill" | "bash_write" => {
             ExecutionMode::Mutating
         }
         _ => ExecutionMode::Pure,
@@ -347,6 +347,11 @@ pub fn tool_execution_mode(name: &str) -> ExecutionMode {
 
 pub fn tool_call_is_mutating(name: &str, args: &Value) -> bool {
     match crate::tool_gate::canonical_tool_name(name) {
+        Some("bash_status") => args
+            .get("params")
+            .unwrap_or(args)
+            .get("extend_timeout")
+            .is_some_and(|value| !value.is_null()),
         Some("aft_safety") if matches!(args["op"].as_str(), Some("history" | "list")) => false,
         Some("ast_grep_replace") if args["dryRun"].as_bool() == Some(true) => false,
         _ => tool_execution_mode(name) == ExecutionMode::Mutating,

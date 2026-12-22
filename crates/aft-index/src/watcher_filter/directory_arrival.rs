@@ -96,6 +96,7 @@ fn expand_with_limits(
         entries: 0,
     };
     let mut changes = Vec::new();
+    let held = held::HeldPaths::below(&config.project_root);
     for path in paths {
         // Use the same root-relative rules as ordinary watcher paths before
         // opening a directory. The boundary also rejects symlinked parents.
@@ -103,9 +104,13 @@ fn expand_with_limits(
             continue;
         }
         let path = intake.canonicalize(&config.project_root, path.clone());
-        if !path.starts_with(&config.project_root)
-            || watcher_directory_is_ignored_by_matcher(matcher, &path, &config.project_root)
-        {
+        if !path.starts_with(&config.project_root) {
+            continue;
+        }
+        if watcher_directory_is_ignored_by_matcher(matcher, &path, &config.project_root) {
+            if held.holds(&path) {
+                changes.push(path);
+            }
             continue;
         }
         config.counters.note_directory_arrival();
@@ -216,7 +221,7 @@ mod tests {
         let mut builder = ignore::gitignore::GitignoreBuilder::new(&root);
         builder.add_line(None, "ignored/").unwrap();
         builder.add_line(None, "*.skip").unwrap();
-        let matcher = Arc::new(RwLock::new(Some(Arc::new(builder.build().unwrap()))));
+        let matcher = Arc::new(RwLock::new(Some(Arc::new(builder.build().unwrap().into()))));
         (temp, config, matcher)
     }
 

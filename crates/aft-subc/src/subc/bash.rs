@@ -2859,6 +2859,9 @@ fn submit_admitted_bash(
                             })
                             })
                         });
+                     if response.success {
+                         super::remote_policy::note_use(ctx, remote_source);
+                     }
                      if let Some(task_id) = response.data["task_id"].as_str().filter(|_| response.success) {
                          step_order.shell_started(route, corr, step_background_shell, task_id);
                      }
@@ -4824,12 +4827,7 @@ async fn carry_finalization(
         }
         text.push_str(additions);
     }
-    let finished = response.success
-        && matches!(
-            response.data["status"].as_str(),
-            Some("completed" | "failed" | "killed" | "timed_out" | "fate_unknown")
-        );
-    if let Some(task_id) = response.data["task_id"].as_str().filter(|_| finished) {
+    if let Some(task_id) = crate::response_finalize::terminal_bash_task_id(&response) {
         let registry = ctx.bash_background().clone();
         let task_id = task_id.to_owned();
         let session_id = session_id.to_owned();
@@ -7680,7 +7678,10 @@ mod grant_path_tests {
                     "{case}: {text}"
                 );
                 assert!(
-                    !response.data.to_string().contains("hasn't confirmed"),
+                    !response
+                        .data
+                        .to_string()
+                        .contains(REMOTE_INPUT_CAPTURE_WARNING),
                     "{case}: {response:?}"
                 );
             }
@@ -8429,7 +8430,10 @@ mod grant_path_tests {
             !body.to_string().contains(REMOTE_INPUT_CAPTURE_WARNING),
             "{body}"
         );
-        assert!(!body.to_string().contains("hasn't confirmed"), "{body}");
+        assert!(
+            !body.to_string().contains(REMOTE_INPUT_CAPTURE_WARNING),
+            "{body}"
+        );
         let done = tokio::time::timeout(Duration::from_secs(60), rx.recv())
             .await
             .unwrap()
@@ -8688,6 +8692,65 @@ mod grant_path_tests {
         );
     }
 
+    /// A returned file replaces the edit made to it while the job ran. The
+    /// completion says so, and undo in the same session brings the edit back.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn background_runon_return_over_a_local_edit_is_undoable_in_the_session() {
+        use aft_engine::test_bridge::bash_remote::remote_wire::Script;
+        let (daemon, dir, root, executor, ctx) = capture_fixture_with_claims(
+            Script::GatedReturnVector("failed-missing"),
+            &["exec-remote/v1", "exec-remote-return/v2"],
+        )
+        .await;
+        let hello = dir.path().join("dist/hello.txt");
+        std::fs::create_dir_all(hello.parent().unwrap()).unwrap();
+        std::fs::write(&hello, "as submitted").unwrap();
+        let mut rx = capture_call(
+            &executor,
+            &root,
+            json!({"command":"make dist", "runon":"linux", "background":true, "timeout":600_000,
+                   "return_paths":["dist/hello.txt", "dist/absent.txt"]}),
+        );
+        daemon.wait_for_requests("exec.run", 1).await;
+        let done = tokio::time::timeout(Duration::from_secs(30), rx.recv())
+            .await
+            .expect("background launch must answer before the runner accepts")
+            .unwrap();
+        let task_id = done.response_for_test().data["task_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        std::fs::write(&hello, "edited while the job ran").unwrap();
+        daemon.acceptance_gate().notify_one();
+        wait_for_task_state(&ctx, "completion queued", |registry| {
+            registry.has_completions_for_session(Some("deadline-session"))
+        })
+        .await;
+        let completion = ctx
+            .bash_background()
+            .drain_completions_for_session(Some("deadline-session"))
+            .into_iter()
+            .find(|completion| completion.task_id == task_id)
+            .expect("the task's completion must reach the caller");
+        assert!(
+            completion.output_preview.contains(
+                "dist/hello.txt: returned (5 bytes), replacing a newer local version; undo restores that version\n"
+            ),
+            "{}",
+            completion.output_preview
+        );
+        assert_eq!(std::fs::read(&hello).unwrap(), b"hello");
+        ctx.backup()
+            .lock()
+            .restore_last_operation("deadline-session")
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&hello).unwrap(),
+            "edited while the job ran"
+        );
+    }
+
     /// A runner refusal after the early launch reply still reaches the caller
     /// through the completion for the task id that reply named.
     #[cfg(unix)]
@@ -8736,6 +8799,57 @@ mod grant_path_tests {
             .status_reason
             .as_deref()
             .is_some_and(|reason| reason.to_ascii_lowercase().contains("unreachable")));
+    }
+
+    /// The runner refuses a background job while the launch reply is on its way
+    /// out, so the refusal replaces that reply. The caller has it then, and
+    /// must not get it again as a completion.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn background_runon_refusal_swapped_into_the_reply_is_not_queued_again() {
+        use aft_engine::test_bridge::bash_remote::remote_wire::Script;
+        let (daemon, dir, root, executor, ctx) = capture_fixture(Script::GatedPreStartRefusal {
+            reason: "unreachable",
+            detail: None,
+        })
+        .await;
+        let args = json!({"command":"uname -s", "runon":"linux", "background":true});
+        let mut rx = capture_call(&executor, &root, args.clone());
+        daemon.wait_for_requests("exec.run", 1).await;
+        let launched = tokio::time::timeout(Duration::from_secs(30), rx.recv())
+            .await
+            .expect("background launch must answer before the runner refuses")
+            .unwrap();
+        let live = copy_response(launched.response_for_test());
+        let task_id = live.data["task_id"].as_str().unwrap().to_owned();
+        assert_eq!(live.data["status"], "starting", "{live:?}");
+        daemon.acceptance_gate().notify_one();
+        wait_for_task_state(&ctx, "refusal completion queued", |registry| {
+            registry.has_completions_for_session(Some("deadline-session"))
+        })
+        .await;
+
+        let swapped = recheck_runon_capture(
+            ToolCallResult {
+                text: launched.text_for_test().unwrap().to_owned(),
+                response: live,
+            },
+            &ctx,
+            &task_id,
+            "deadline-session",
+            &crate::subc_format::FormatContext::from_tool_call("bash", &args, dir.path()),
+        )
+        .await;
+        assert_eq!(
+            swapped.response.data["code"], "remote_unavailable",
+            "{:?}",
+            swapped.response
+        );
+        assert!(
+            !ctx.bash_background()
+                .has_completions_for_session(Some("deadline-session")),
+            "the refusal was delivered in the reply"
+        );
     }
 
     /// A kill recorded while the background task's worker is still opening
@@ -10302,7 +10416,7 @@ mod grant_path_tests {
         assert!(response.success, "{response:?}");
         let task = response.data["task_id"].as_str().unwrap();
         assert!(response.data["output"].as_str().unwrap().ends_with(
-            "The runner hasn't confirmed the inputs were copied yet. Do not change or delete input files until bash_status shows the job queued or running."), "{response:?}");
+            "Editing files is safe once the job waits for a build host. Don't remove the folder until the job is accepted."), "{response:?}");
         assert!(ctx
             .bash_background()
             .remote_progress(task, "deadline-session")
@@ -10332,7 +10446,10 @@ mod grant_path_tests {
             .unwrap();
         let response = done.response_for_test();
         assert!(response.success, "{response:?}");
-        assert!(!done.text_for_test().unwrap().contains("hasn't confirmed"));
+        assert!(!done
+            .text_for_test()
+            .unwrap()
+            .contains(REMOTE_INPUT_CAPTURE_WARNING));
         let task = response.data["task_id"].as_str().unwrap();
         assert!(!ctx
             .bash_background()

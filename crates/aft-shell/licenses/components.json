@@ -1,0 +1,9 @@
+[
+  {
+    "name": "OpenCode PowerShell scanner port",
+    "version": "2.4.4 (5b84793fac)",
+    "license": "MIT",
+    "source": "https://github.com/anomalyco/opencode/blob/5b84793faccfc258d866080ae3d9bdc3586c6ae9/packages/core/src/shell/scan.ts",
+    "text_file": "opencode.txt"
+  }
+]

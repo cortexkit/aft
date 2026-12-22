@@ -99,6 +99,38 @@ fn hard_kill_retries_when_the_timeout_kill_queue_is_full() {
     );
 }
 
+#[test]
+fn extend_timeout_rearms_the_unwatched_hard_kill_timer() {
+    let registry = BgTaskRegistry::default();
+    let _stalled = super::watchdog::stall_timeout_checks_for_test(&registry);
+    let dir = tempfile::tempdir().unwrap();
+    let id = spawn(&registry, dir.path(), "sleep 30", Duration::from_secs(60));
+    let task = registry.task(&id).unwrap();
+    let extra = std::num::NonZeroU64::new(60_000).unwrap();
+    assert_eq!(
+        registry.extend_hard_kill(&id, "session", extra, &[None]),
+        Ok(120_000)
+    );
+
+    // Force the timer to wake as if its old deadline arrived. With the
+    // watchdog check disabled, only the timer can rearm the new deadline.
+    hard_kill_timer::arm_now_for_test(&registry, &task);
+    let stop = Instant::now() + Duration::from_secs(10);
+    let rearmed = loop {
+        if let Some(remaining) = hard_kill_timer::armed_remaining_for_test(&task) {
+            if remaining > Duration::from_secs(60) {
+                break Some(remaining);
+            }
+        }
+        if task.is_terminal() || Instant::now() >= stop {
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let _ = registry.kill(&id, "session");
+    assert!(matches!(rearmed, Some(remaining) if remaining <= Duration::from_secs(120)));
+}
+
 /// A finished task leaves the timer when the watchdog stops watching it, so
 /// tasks with long limits do not stay queued after they end.
 #[test]

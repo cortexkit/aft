@@ -3630,7 +3630,7 @@ fn worker_jail_session_dbus_listener_requires_a_worker_probe() {
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn worker_jail_session_dbus_socket_is_reachable_and_reported_unenforced() {
+async fn worker_jail_session_dbus_socket_is_hidden_or_reported_reachable() {
     if !native_available() {
         return;
     }
@@ -3665,15 +3665,26 @@ async fn worker_jail_session_dbus_socket_is_reachable_and_reported_unenforced() 
         )
         .await;
         let python = format!("import socket; s=socket.socket(socket.AF_UNIX); s.connect({:?}); s.sendall(b'worker-session-bus-probe')", socket.to_str().unwrap());
-        let reply = jail.bash(&format!(
-            "test -z \"${{DBUS_SESSION_BUS_ADDRESS+x}}\" && echo ENV_STRIPPED_$((1+1)); python3 -B -c {} && echo BUS_REACHABLE_$((1+1))",
+        let reply = standard_linux::bash_with_launcher_report(&mut jail, &format!(
+            "test -z \"${{DBUS_SESSION_BUS_ADDRESS+x}}\" && echo ENV_STRIPPED_$((1+1)); python3 -B -c {} && echo BUS_REACHABLE_$((1+1)); true",
             quote(Path::new(&python)),
         )).await;
         assert!(reply.contains("ENV_STRIPPED_2"), "{profile}: {reply}");
+        if standard_linux::report_uses_bubblewrap(profile, &reply) {
+            assert!(!reply.contains("BUS_REACHABLE_2"), "{profile}: {reply}");
+            assert!(!reply.contains("session_dbus_keyring"), "{reply}");
+            // This runtime folder is readable by others, so the launcher hides
+            // the socket and says that a later one there would not be hidden.
+            assert!(
+                reply.contains(&format!("app_launch_session_bus:{}", socket.display())),
+                "{reply}"
+            );
+            continue;
+        }
         assert!(reply.contains("BUS_REACHABLE_2"), "{profile}: {reply}");
         assert!(
             reply.contains("unenforced=[session_dbus_keyring,")
-                || reply.contains("unenforced=[session_dbus_keyring]"),
+                && (reply.contains(",app_launch,") || reply.contains(",app_launch]")),
             "missing named unenforced capability: {reply}"
         );
         // A real AF_UNIX connect and payload, not merely an environment check,

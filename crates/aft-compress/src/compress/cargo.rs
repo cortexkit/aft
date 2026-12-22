@@ -766,6 +766,11 @@ fn bounded_failure_sections<'a>(
             remaining_lines -= 1;
             remaining_bytes -= repeat_bytes;
             kept.push(line);
+            // These come on top of the section budget: with it, a run with
+            // several groups would hide the failures the repeat line stands
+            // for. `FAILURE_DETAIL_LINES` bounds the groups, and with them
+            // these lines.
+            kept.extend(group.repeat_details());
             elided.extend(group.repeats.iter().copied());
         }
     }
@@ -1316,7 +1321,11 @@ fn bounded_failure_verdict_lines(
             continue;
         }
         if in_section {
-            section_lines += usize::from(!is_repeat_line(line));
+            let repeat_line = is_repeat_line(line);
+            // The folded tests listed below a repeat line are context: a short
+            // preview keeps the shown failure and the verdicts first.
+            in_section = !repeat_line;
+            section_lines += usize::from(!repeat_line);
             detail_lines += 1;
             if section_lines > FAILURE_SECTION_LINES || detail_lines > FAILURE_DETAIL_LINES {
                 return None;
@@ -1567,16 +1576,25 @@ mod tests {
         ));
         assert!(group
             .contains("shared_budget_race_hover_hold_and_repeat_do_not_approve_an_extra_write"));
-        assert!(!out.contains(
-            "shared_budget_race_late_check_is_discarded_after_script_cover_or_owner_loss"
+        // The first five folded tests are listed with their own location and
+        // message; the rest are only counted.
+        assert!(out.contains(
+            r"shared_budget_race_late_check_is_discarded_after_script_cover_or_owner_loss at src\source\settings_reads\shared\transport\window_tests\service.rs:188:10: called"
         ));
+        assert!(out.contains("\n  ... 6 tests omitted ...\n"), "{out}");
+        assert!(!out.contains("shared_budget_reconnect_wrong_computer_cannot_observe_the_review"));
         assert!(!out.contains("Unpacking "));
         assert!(!out.contains(" --- FAILED"));
         assert!(out.contains("test result: FAILED. 2 passed; 46 failed; 2 ignored;"));
         assert!(out.ends_with(
             "error: test failed, to rerun pass `-p alfonso-desktop --bin alfonso-desktop`"
         ));
-        assert!(out.len() <= FAILURE_DETAIL_BYTES);
+        let folded: usize = out
+            .lines()
+            .filter(|line| line.starts_with("  source::"))
+            .map(|line| line.len() + 1)
+            .sum();
+        assert!(out.len() - folded <= FAILURE_DETAIL_BYTES);
 
         let wrong_count = out.replace(
             "Same cause in 11 more tests:",
@@ -1598,7 +1616,10 @@ mod tests {
             "Same cause in 1 more tests: second. The task's raw output lists all of them."
         ));
         assert!(compressed.text.contains("request 41: access denied"));
-        assert!(!compressed.text.contains("request 73: access denied"));
+        assert!(compressed
+            .text
+            .contains("\n  second at lib.rs:3:4: request 73: access denied\n"));
+        assert!(!compressed.text.contains("---- second stdout ----"));
     }
 
     #[test]

@@ -53,39 +53,45 @@ pub fn freeze(
 }
 
 /// The only per-call policy lookup: no files or call arguments can supply it.
+///
+/// It only reads, except for a worker's first call in a new scope epoch: that
+/// one copies the newest older epoch's row to its own epoch. The copy can't
+/// wait until after the call, because the older scope's end deletes the row
+/// it is made from, and the worker would lose its saved policy. A caller that
+/// goes on to run the call notes the use with [`note_use`].
 pub fn lookup(
     conn: &Connection,
     key: &PolicyKey,
     now: u64,
 ) -> rusqlite::Result<Option<FrozenParams>> {
-    if key.harness == "runner" && rows::current_direct(conn, key)?.is_none() {
-        return rows::alias(conn, key)?
-            .map(|row| {
-                serde_json::from_str(&row.params).map_err(|error| {
-                    rusqlite::Error::FromSqlConversionFailure(
-                        1,
-                        rusqlite::types::Type::Text,
-                        Box::new(error),
-                    )
-                })
-            })
-            .transpose();
+    let decode = |row: rows::PolicyRow| {
+        serde_json::from_str(&row.params).map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                1,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })
+    };
+    if let Some(row) = rows::exact(conn, key)? {
+        return decode(row).map(Some);
+    }
+    if rows::current_direct(conn, key)?.is_none() {
+        return rows::alias(conn, key)?.map(decode).transpose();
     }
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-    let policy = rows::lookup(&tx, key, now)?
-        .map(|row| {
-            let json = row.params;
-            serde_json::from_str(&json).map_err(|e| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    1,
-                    rusqlite::types::Type::Text,
-                    Box::new(e),
-                )
-            })
-        })
+    let policy = rows::carry_forward(&tx, key, now)?
+        .map(decode)
         .transpose()?;
     tx.commit()?;
     Ok(policy)
+}
+
+/// Note that an admitted call used `key`'s saved policy. Storage maintenance
+/// writes the time later, so this never waits for the database.
+pub fn note_use(db: &crate::db::DbMutex, key: PolicyKey) {
+    db.policy_uses()
+        .note(key, crate::bash_background::persistence::unix_millis());
 }
 
 /// Whether the saved params for `key` carry the root confinement fence.
@@ -272,7 +278,30 @@ mod tests {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .unwrap();
-        assert_eq!((count, last_used), (1, 300));
+        // The carry wrote its row; the later lookup only read it.
+        assert_eq!((count, last_used), (1, 200));
+    }
+
+    #[test]
+    fn a_lookup_writes_only_to_carry_a_policy_to_a_new_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::db::open(&dir.path().join("aft.db")).unwrap();
+        let saved = key(dir.path());
+        freeze(&conn, &saved, &policy(true), 100, || {}).unwrap();
+        let mut unknown = saved.clone();
+        unknown.session = "unknown".into();
+        let mut rebound = saved.clone();
+        rebound.epoch += 1;
+
+        conn.pragma_update(None, "query_only", true).unwrap();
+        assert!(lookup(&conn, &saved, 200).unwrap().is_some());
+        assert!(lookup(&conn, &unknown, 200).unwrap().is_none());
+        conn.pragma_update(None, "query_only", false).unwrap();
+        // The older epoch's end must not take the policy from the new one.
+        assert!(lookup(&conn, &rebound, 200).unwrap().is_some());
+        forget_scope(&conn, &saved.owner, &saved.scope_ref, saved.epoch).unwrap();
+        conn.pragma_update(None, "query_only", true).unwrap();
+        assert!(lookup(&conn, &rebound, 300).unwrap().is_some());
     }
 
     #[test]

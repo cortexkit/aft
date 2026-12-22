@@ -1952,6 +1952,145 @@ fn wait_for_pending_completion(
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn extend_timeout_moves_the_live_watchdog_kill() {
+    let storage = tempfile::tempdir().unwrap();
+    let session = "extend-watchdog";
+    let (task_id, _, _) = spawn_long_running_then_drop_registry(storage.path(), session);
+    let registry = BgTaskRegistry::default();
+    registry.replay_session(storage.path(), session).unwrap();
+    let task = registry.task_for_session(&task_id, session).unwrap();
+    let extra = std::num::NonZeroU64::new(1_000).unwrap();
+
+    assert_eq!(
+        registry.extend_hard_kill(&task_id, session, extra, &[None]),
+        Ok(121_000)
+    );
+    let tick = |elapsed| {
+        crate::bash_background::watchdog::check_and_schedule_timeout_kill(&registry, &task, |_, _| {
+            Duration::from_millis(elapsed)
+        })
+    };
+    assert!(
+        !tick(120_000),
+        "the original deadline must no longer queue a kill"
+    );
+    assert!(tick(121_000), "the extended deadline still queues a kill");
+    let completion = wait_for_pending_completion(&registry, session, &task_id);
+    assert_eq!(completion.status, BgTaskStatus::TimedOut);
+    assert_eq!(
+        completion.status_reason.as_deref(),
+        Some("killed by the extended timeout of 121s (exit 124); the command itself did not fail")
+    );
+    assert_eq!(
+        registry.extend_hard_kill(&task_id, session, extra, &[None]),
+        Err(ExtendHardKillError::NotRunning)
+    );
+    assert_eq!(read_task(&task.paths.json).unwrap().timeout_ms, Some(121_000));
+}
+
+#[cfg(unix)]
+#[test]
+fn extend_timeout_persists_the_default_background_limit_across_reload() {
+    let storage = tempfile::tempdir().unwrap();
+    let session = "extend-default";
+    let registry = BgTaskRegistry::default();
+    let task_id = registry
+        .spawn(
+            SpawnPlan::Unsandboxed,
+            "sleep 60",
+            session.into(),
+            storage.path().into(),
+            HashMap::new(),
+            crate::bash_background::HardKill::from_timeout_ms(None),
+            None,
+            storage.path().into(),
+            10,
+            false,
+            false,
+            Some(storage.path().into()),
+        )
+        .unwrap();
+    // A one-millisecond explicit extension must survive reload. Small automatic
+    // renewals from worker waits, by contrast, are batched before writing.
+    let extra = std::num::NonZeroU64::MIN;
+    assert_eq!(
+        registry.extend_hard_kill(&task_id, "another-session", extra, &[None]),
+        Err(ExtendHardKillError::NotFound)
+    );
+    let other = crate::db::access_grants::ScopeKey {
+        owner: "other".into(),
+        scope_ref: "other".into(),
+        epoch: 1,
+    };
+    assert_eq!(
+        registry.extend_hard_kill(&task_id, session, extra, &[Some(other)]),
+        Err(ExtendHardKillError::NotFound)
+    );
+    assert_eq!(
+        registry.extend_hard_kill(&task_id, session, extra, &[None]),
+        Ok(1_800_001)
+    );
+    registry.detach();
+
+    let restarted = BgTaskRegistry::default();
+    // Keep the restart's automatic worker grace below the saved limit so it
+    // cannot hide a missing one-millisecond extension.
+    restarted.set_worker_wait_window(Duration::from_secs(60));
+    restarted.replay_session(storage.path(), session).unwrap();
+    let deadline = restarted.hard_kill_deadline(&task_id, session).unwrap();
+    assert_eq!(
+        deadline,
+        HardKillDeadline {
+            limit_ms: 1_800_001,
+            source: HardKillSource::Default,
+        }
+    );
+    let task = restarted.task_for_session(&task_id, session).unwrap();
+    let remaining = crate::bash_background::hard_kill_timer::armed_remaining_for_test(&task);
+    assert!(matches!(remaining, Some(left) if left > Duration::from_secs(60)));
+    restarted.kill(&task_id, session).unwrap();
+}
+
+#[test]
+fn extend_timeout_refuses_remote_jobs_without_changing_their_limit() {
+    let storage = tempfile::tempdir().unwrap();
+    let registry = BgTaskRegistry::default();
+    let session = "extend-remote";
+    let task_id = "bash-0000000000000001";
+    let layout = create_task_layout(storage.path(), session, task_id).unwrap();
+    let mut metadata = PersistedTask::starting(
+        task_id.into(),
+        session.into(),
+        "true".into(),
+        storage.path().into(),
+        Some(storage.path().into()),
+        Some(60_000),
+        false,
+        false,
+    );
+    metadata.status = BgTaskStatus::Running;
+    metadata.remote = Some(
+        serde_json::from_value(serde_json::json!({
+            "explicit_runon": true, "harness": "runner", "session": session,
+            "stdout_len": 0, "stderr_len": 0, "cancel_requested": false,
+        }))
+        .unwrap(),
+    );
+    write_task_at(&layout, &metadata).unwrap();
+    registry
+        .insert_rehydrated_task(metadata, layout.paths.clone(), false)
+        .unwrap();
+    assert_eq!(
+        registry.extend_hard_kill(task_id, session, std::num::NonZeroU64::MIN, &[None]),
+        Err(ExtendHardKillError::Remote)
+    );
+    assert_eq!(read_task(&layout.paths.json).unwrap().timeout_ms, Some(60_000));
+    let task = registry.task_for_session(task_id, session).unwrap();
+    assert_eq!(task.lock_state().unwrap().metadata.timeout_ms, Some(60_000));
+}
+
 /// A task restored after a restart has no retained output handles, so its
 /// kill writes the exit marker by path into the exit file created at spawn,
 /// which is still empty while the task runs. That write once went through a

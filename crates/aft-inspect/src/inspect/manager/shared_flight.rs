@@ -9,7 +9,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{bounded, Sender};
 
@@ -18,6 +18,7 @@ use super::{
     InFlightRegistration, InspectManager, Waiter, WaiterTx,
 };
 use crate::executor::JobCancellation;
+use crate::inspect::inventory::{self, InspectInventory};
 use crate::inspect::job::{
     InspectCategory, InspectJob, InspectSnapshot, JobKey, JobOutcome, JobScope,
 };
@@ -27,6 +28,9 @@ type FlightMap = HashMap<JobKey, InFlightRegistration>;
 type FlightMapGuard<'a> = MutexGuard<'a, FlightMap>;
 
 const MAP_LOCK_POISONED: &str = "inspect in-flight map lock poisoned";
+
+/// How often a caller waiting for a scan of another census looks for its result.
+const OTHER_CENSUS_POLL: Duration = Duration::from_millis(20);
 
 pub(super) struct DeferredReuseWaiter {
     waiter: Waiter,
@@ -59,7 +63,25 @@ impl Waiter {
         Self {
             tx,
             cancellation: crate::executor::current_job_cancellation(),
+            census: inventory::inherited().filter(|inventory| inventory.has_census()),
         }
+    }
+
+    /// Whether a flight comparing files with `census` can answer this caller. A
+    /// file edited after that census was taken looks unchanged to the flight,
+    /// and the caller's own closing census would not notice the edit either.
+    fn accepts(&self, census: Option<&InspectInventory>) -> bool {
+        census.is_none_or(|census| {
+            self.census
+                .as_ref()
+                .is_some_and(|own| own.same_census(census))
+        })
+    }
+}
+
+impl InFlightRegistration {
+    fn joinable_by(&self, waiter: &Waiter) -> bool {
+        !self.cancelling && waiter.accepts(self.census.as_deref())
     }
 }
 
@@ -75,29 +97,53 @@ impl InspectManager {
     }
 
     /// Once every waiter is cancelled, a late caller must wait for publication
-    /// rather than join a worker that is already stopping.
+    /// rather than join a worker that is already stopping. So must a caller
+    /// whose census found other file states than the worker's.
     fn lock_joinable_flight_until(
         &self,
         key: &JobKey,
+        waiter: &Waiter,
         deadline: Instant,
     ) -> Result<Option<FlightMapGuard<'_>>, String> {
+        let must_wait = |in_flight: &FlightMap| {
+            in_flight
+                .get(key)
+                .is_some_and(|flight| !flight.joinable_by(waiter))
+        };
         let mut in_flight = self.lock_flights_for_registration()?;
-        while in_flight.get(key).is_some_and(|flight| flight.cancelling) {
+        while must_wait(&in_flight) {
             let remaining = deadline.saturating_duration_since(registration_now());
             if remaining.is_zero() {
                 return Ok(None);
             }
+            let other_census = in_flight.get(key).is_some_and(|flight| !flight.cancelling);
+            let wait = if other_census {
+                remaining.min(OTHER_CENSUS_POLL)
+            } else {
+                remaining
+            };
             let (guard, waited) = self
                 .in_flight_changed
-                .wait_timeout(in_flight, remaining)
+                .wait_timeout(in_flight, wait)
                 .map_err(|_| MAP_LOCK_POISONED.to_string())?;
+            if other_census {
+                // The request that started this scan may have given up, which
+                // leaves nobody else to pass on its result and end the flight.
+                drop(guard);
+                self.drain_completions();
+                in_flight = self
+                    .in_flight
+                    .lock()
+                    .map_err(|_| MAP_LOCK_POISONED.to_string())?;
+                continue;
+            }
             if waited.timed_out() {
                 return Ok(None);
             }
             in_flight = guard;
             #[cfg(test)]
             {
-                if !in_flight.get(key).is_some_and(|flight| flight.cancelling) {
+                if !must_wait(&in_flight) {
                     if let Some(pause) =
                         super::shared_flight_cancellation_tests::take_registration_wake()
                     {
@@ -128,7 +174,7 @@ impl InspectManager {
         let mut in_flight = self.lock_flights_for_registration()?;
         let waiter = Waiter::new(waiter_tx);
         if let Some(registration) = in_flight.get_mut(key) {
-            if !registration.cancelling {
+            if registration.joinable_by(&waiter) {
                 registration.waiters.push(waiter);
                 return Ok(false);
             }
@@ -173,18 +219,17 @@ impl InspectManager {
         callgraph_snapshot: Option<Arc<CallgraphSnapshot>>,
         deadline: Instant,
     ) -> Result<bool, String> {
-        let Some(mut in_flight) = self.lock_joinable_flight_until(&key, deadline)? else {
+        let waiter = Waiter::new(waiter_tx);
+        let census = waiter.census.clone();
+        let Some(mut in_flight) = self.lock_joinable_flight_until(&key, &waiter, deadline)? else {
             return Ok(false);
         };
         if let Some(registration) = in_flight.get_mut(&key) {
-            registration.waiters.push(Waiter::new(waiter_tx));
+            registration.waiters.push(waiter);
             return Ok(true);
         }
 
-        in_flight.insert(
-            key.clone(),
-            InFlightRegistration::new(vec![Waiter::new(waiter_tx)]),
-        );
+        in_flight.insert(key.clone(), InFlightRegistration::new(vec![waiter]));
         drop(in_flight);
         self.record_flight_start(&key);
 
@@ -195,6 +240,7 @@ impl InspectManager {
             key.clone(),
             callgraph_snapshot,
             Some(deadline),
+            census,
         ) {
             let outcome = JobOutcome::Failed { message };
             if let Some(waiters) = self.take_waiters(&key, None) {
@@ -213,10 +259,11 @@ impl InspectManager {
         key: JobKey,
         callgraph_snapshot: Option<Arc<CallgraphSnapshot>>,
         deadline: Option<Instant>,
+        census: Option<Arc<InspectInventory>>,
     ) -> Result<(), String> {
         let job =
             self.prepare_dispatch_job(snapshot, category, caller_scope, key, callgraph_snapshot);
-        self.dispatcher.submit_with_deadline(job, deadline);
+        self.dispatcher.submit_with_deadline(job, deadline, census);
         Ok(())
     }
 
@@ -272,6 +319,7 @@ impl InspectManager {
         let registration = in_flight.remove(key).expect("flight still registered");
         let mut next_waiters = Vec::new();
         let mut replies = Vec::new();
+        let mut still_deferred = Vec::new();
         for DeferredReuseWaiter { waiter, handoff } in registration.deferred_reuse_waiters {
             // Do not probe the root or signal cancellation while holding the map lock.
             let admission = if waiter
@@ -280,6 +328,12 @@ impl InspectManager {
                 .is_some_and(JobCancellation::cancel_already_requested)
             {
                 Handoff::Cancelled
+            } else if next_waiters
+                .first()
+                .is_some_and(|starter: &Waiter| !waiter.accepts(starter.census.as_deref()))
+            {
+                still_deferred.push(DeferredReuseWaiter { waiter, handoff });
+                continue;
             } else {
                 let admission = if next_waiters.is_empty() {
                     Handoff::Start
@@ -298,6 +352,7 @@ impl InspectManager {
             // Reserve the successor before waking anyone so newcomers cannot
             // claim the key ahead of callers waiting on the sealed flight.
             let mut successor = InFlightRegistration::new(next_waiters);
+            successor.deferred_reuse_waiters = still_deferred;
             if !successor.waiters.is_empty() {
                 // The reuse handoff owns the next flight. Keep the background
                 // refresh for its completion; reuse may answer without a scan.

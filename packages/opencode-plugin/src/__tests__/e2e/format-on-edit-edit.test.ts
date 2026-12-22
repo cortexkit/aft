@@ -3,6 +3,8 @@
 import { afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import type { ToolContext } from "@opencode-ai/plugin";
+import { Effect } from "effect";
+import { projectV2Tool } from "../../tools/definitions/v2.js";
 import { hoistedTools } from "../../tools/hoisted.js";
 import type { PluginContext } from "../../types.js";
 import { noopAsk, toolResultText } from "../test-helpers";
@@ -13,7 +15,12 @@ import {
   type FakeFormatterShim,
   type FormatPreset,
 } from "./format-helpers.js";
-import { type E2EHarness, type PreparedBinary, prepareBinary } from "./helpers.js";
+import {
+  cleanupHarnesses,
+  type E2EHarness,
+  type PreparedBinary,
+  prepareBinary,
+} from "./helpers.js";
 
 const initialBinary = await prepareBinary();
 const maybeDescribe = describe.skipIf(!initialBinary.binaryPath);
@@ -58,18 +65,17 @@ function countingTsShim(name = "biome"): FakeFormatterShim {
   return {
     name,
     script: `#!/bin/sh
-for file; do :; done
+for file; do file="\${file#--stdin-file-path=}"; done
 dir="$(dirname "$file")"
 echo "$file" >> "$dir/formatter-count.log"
-python3 - "$file" <<'PY'
+python3 -c '
 import re, sys
-p=sys.argv[1]
-s=open(p).read()
+s=sys.stdin.read().rstrip("\\n")+"\\n"
 s=re.sub(r"export\\s+const\\s+(\\w+)\\s*=\\s*([^;\\n]+);?", r"export const \\1 = \\2;", s)
 s=s.replace("return a+b;", "return a + b;")
 s=s.replace("function foo( a:number,b:number )", "function foo(a: number, b: number)")
-open(p,"w").write(s)
-PY
+sys.stdout.write(s)
+'
 exit 0
 `,
   };
@@ -296,4 +302,99 @@ maybeDescribe("e2e format_on_edit edit tool", () => {
     expect(data.format_skipped_reason).toBe("formatter_excluded_path");
     expect(output).not.toContain("Auto-formatted.");
   });
+});
+
+const NEWER_VERSION_SESSION = "ses_format_newer_version";
+const NEWER_VERSION_NOTICE =
+  "The file changed before it could be formatted, so the newer version was kept. Read it before editing it again.";
+const THEIRS = "export const typedByThePerson = true;\n";
+
+/** Someone saves their own version of the file while the formatter runs. */
+const savingFormatter: FakeFormatterShim = {
+  name: "biome",
+  script: `#!/bin/sh
+for file; do file="\${file#--stdin-file-path=}"; done
+cat > /dev/null
+printf 'export const typedByThePerson = true;\\n' > "$file"
+printf 'export const formatted = 1;\\n'
+`,
+};
+
+describe.skipIf(!initialBinary.binaryPath)("replies when a newer version was kept", () => {
+  const harnesses: E2EHarness[] = [];
+  afterEach(async () => cleanupHarnesses(harnesses));
+
+  for (const host of ["V1", "V2"] as const) {
+    test(`${host} write, edit, append and patch say so once`, async () => {
+      const h = await createFormatHarness(
+        initialBinary,
+        { configFiles: [], explicitFormatter: { typescript: "biome" } },
+        [savingFormatter],
+      );
+      harnesses.push(h);
+      const tools = hoistedTools({
+        pool: { getBridge: () => h.bridge, toolCall: h.bridge.toolCall.bind(h.bridge) },
+        client: {},
+        config: {},
+        storageDir: h.path(".storage"),
+      } as unknown as PluginContext);
+      const run = async (name: string, args: Record<string, unknown>): Promise<string> => {
+        if (host === "V1") {
+          return JSON.stringify(
+            await tools[name].execute(args, {
+              directory: h.tempDir,
+              worktree: h.tempDir,
+              sessionID: NEWER_VERSION_SESSION,
+              messageID: "msg_newer_version",
+              agent: "build",
+              abort: new AbortController().signal,
+              metadata: () => {},
+              ask: noopAsk,
+            } as ToolContext),
+          );
+        }
+        const { filePath, ...rest } = args;
+        const projected = projectV2Tool(
+          name,
+          tools[name],
+          { directory: h.tempDir },
+          { requestPermission: async () => {} },
+        );
+        const value = await Effect.runPromise(
+          projected.execute(filePath === undefined ? rest : { path: filePath, ...rest }, {
+            sessionID: NEWER_VERSION_SESSION,
+            messageID: "msg_newer_version",
+            id: `call_${name}`,
+            agent: "build",
+            progress: () => Effect.void,
+          }),
+        );
+        return JSON.stringify(value);
+      };
+
+      const routes: Array<[string, string, (file: string) => Record<string, unknown>]> = [
+        ["write", "write", (filePath) => ({ filePath, content: "export const a = 2;\n" })],
+        ["edit", "edit", (filePath) => ({ filePath, oldString: "a = 1", newString: "a = 2" })],
+        ["append", "edit", (filePath) => ({ filePath, appendContent: "export const b = 2;\n" })],
+        [
+          "patch",
+          "apply_patch",
+          () => ({
+            patchText:
+              "*** Begin Patch\n*** Update File: patch.ts\n@@\n-export const a = 1;\n+export const a = 2;\n*** End Patch",
+          }),
+        ],
+      ];
+      for (const [route, name, args] of routes) {
+        const file = h.path(`${route}.ts`);
+        await writeFile(file, "export const a = 1;\n");
+        const reply = await run(name, args(file));
+        expect(await readFile(file, "utf8")).toBe(THEIRS);
+        expect(reply.split(NEWER_VERSION_NOTICE)).toHaveLength(2);
+        // Neither this edit nor the unused formatter result is in the file.
+        expect(reply).not.toContain("= 2;");
+        expect(reply).not.toContain("formatted = 1");
+      }
+    }, 60_000);
+  }
 });

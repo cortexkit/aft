@@ -1,3 +1,4 @@
+use super::super::{persistence::read_task, HardKill};
 use super::*;
 
 #[test]
@@ -452,6 +453,166 @@ fn scope_spawn_with_plan(
         true,
     )
     .unwrap()
+}
+
+#[test]
+fn task_scope_timeout_extension_fits_the_new_launch_backstop() {
+    let root = tempfile::tempdir().unwrap();
+    let launcher = root.path().join("systemd-run");
+    crate::executable_cache::write_executable(
+        &launcher,
+        b"#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'systemd 254'; exit 0; fi\nwhile [ $# -gt 0 ]; do\n case \"$1\" in\n /bin/true) exit 0 ;;\n --) shift; exec \"$@\" ;;\n esac\n shift\ndone\nexit 1\n",
+    )
+    .unwrap();
+    let registry = BgTaskRegistry::default();
+    registry.inner.task_scopes.set_launcher_for_test(launcher);
+    let id = super::super::task_scope::with_placement_reader_for_test(
+        |_, id| Ok(format!("0::/aft.slice/aft-task-{id}.scope\n")),
+        || {
+            scope_spawn(
+                &registry,
+                root.path(),
+                "sleep 30",
+                HardKill::After(Duration::from_secs(60)),
+                None,
+            )
+        },
+    );
+    let task = registry.task(&id).unwrap();
+    let pgid = task.lock_state().unwrap().metadata.pgid.unwrap();
+    let extra = std::num::NonZeroU64::new(300_000).unwrap();
+    let result = registry.extend_hard_kill(&id, "task-scope", extra, &[None]);
+    let saved = read_task(&task.paths.json).unwrap();
+    // The launcher is fake, so its process is not actually in the fake cgroup.
+    unsafe { libc::killpg(pgid, libc::SIGKILL) };
+    assert_eq!(saved.task_scope_runtime_ms, Some(86_400_000));
+    assert_eq!(result, Ok(360_000));
+    assert_eq!(saved.timeout_ms, Some(360_000));
+}
+
+fn saved_scoped_timeout(
+    root: &Path,
+    runtime_ms: Option<u64>,
+    default_hard_kill: bool,
+) -> (BgTaskRegistry, String, TaskPaths) {
+    let registry = BgTaskRegistry::default();
+    registry.inner.shutdown.store(true, Ordering::SeqCst);
+    let id = random_slug();
+    let layout = super::super::persistence::create_task_layout(root, "task-scope", &id).unwrap();
+    let timeout_ms = if default_hard_kill {
+        DEFAULT_BG_TIMEOUT.as_millis() as u64
+    } else {
+        60_000
+    };
+    let mut metadata = PersistedTask::starting(
+        id.clone(),
+        "task-scope".into(),
+        "sleep 30".into(),
+        root.into(),
+        Some(root.into()),
+        Some(timeout_ms),
+        false,
+        false,
+    );
+    metadata.status = super::super::BgTaskStatus::Running;
+    metadata.default_hard_kill = default_hard_kill;
+    metadata.task_scope_runtime_ms = runtime_ms;
+    write_task_at(&layout, &metadata).unwrap();
+    registry.set_worker_wait_window(Duration::from_secs(1));
+    registry
+        .inner
+        .task_scopes
+        .register(super::super::task_scope::handle_for_test(&id, root.into()));
+    registry
+        .insert_rehydrated_task(read_task_at(&layout).unwrap(), layout.paths.clone(), true)
+        .unwrap();
+    (registry, id, layout.paths)
+}
+
+#[test]
+fn task_scope_timeout_extension_refuses_to_exceed_the_saved_backstop() {
+    let root = tempfile::tempdir().unwrap();
+    let (registry, id, paths) = saved_scoped_timeout(root.path(), Some(1_920_000), true);
+    let extra = std::num::NonZeroU64::new(60_001).unwrap();
+    assert_eq!(
+        registry.extend_hard_kill(&id, "task-scope", extra, &[None]),
+        Err(ExtendHardKillError::TooLarge)
+    );
+    assert_eq!(read_task(&paths.json).unwrap().timeout_ms, Some(1_800_000));
+    assert_eq!(
+        registry
+            .hard_kill_deadline(&id, "task-scope")
+            .unwrap()
+            .limit_ms,
+        1_800_000
+    );
+
+    let exact = std::num::NonZeroU64::new(60_000).unwrap();
+    assert_eq!(
+        registry.extend_hard_kill(&id, "task-scope", exact, &[None]),
+        Ok(1_860_000)
+    );
+    let saved = read_task(&paths.json).unwrap();
+    assert_eq!(saved.timeout_ms, Some(1_860_000));
+    assert_eq!(saved.task_scope_runtime_ms, Some(1_920_000));
+}
+
+#[test]
+fn task_scope_timeout_extension_refuses_adopted_legacy_scopes() {
+    for default_hard_kill in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let (registry, id, paths) = saved_scoped_timeout(root.path(), None, default_hard_kill);
+        let before = read_task(&paths.json).unwrap().timeout_ms.unwrap();
+        assert_eq!(
+            registry.extend_hard_kill(&id, "task-scope", std::num::NonZeroU64::MIN, &[None]),
+            Err(ExtendHardKillError::TooLarge)
+        );
+        assert_eq!(read_task(&paths.json).unwrap().timeout_ms, Some(before));
+        assert_eq!(
+            registry
+                .hard_kill_deadline(&id, "task-scope")
+                .unwrap()
+                .limit_ms,
+            before
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires a systemd user manager"]
+fn task_scope_timeout_extension_survives_real_replay() {
+    require_manager();
+    let root = tempfile::tempdir().unwrap();
+    let registry = BgTaskRegistry::default();
+    let id = scope_spawn(
+        &registry,
+        root.path(),
+        "sleep 30",
+        HardKill::After(Duration::from_secs(60)),
+        None,
+    );
+    let _stop = StopOnDrop::new(id.clone());
+    let extra = std::num::NonZeroU64::new(300_000).unwrap();
+    assert_eq!(
+        registry.extend_hard_kill(&id, "task-scope", extra, &[None]),
+        Ok(360_000)
+    );
+    registry.detach();
+
+    let restarted = BgTaskRegistry::default();
+    restarted.configure_task_scope_runtime(true, Duration::from_secs(86_400));
+    restarted.replay_session(root.path(), "task-scope").unwrap();
+    assert_eq!(
+        restarted
+            .hard_kill_deadline(&id, "task-scope")
+            .unwrap()
+            .limit_ms,
+        360_000
+    );
+    assert_eq!(
+        restarted.extend_hard_kill(&id, "task-scope", extra, &[None]),
+        Ok(660_000)
+    );
 }
 
 #[test]

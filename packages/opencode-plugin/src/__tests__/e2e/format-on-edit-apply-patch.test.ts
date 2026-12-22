@@ -269,12 +269,12 @@ export function runFormatOnEditApplyPatchSuite(
       const rustShim: FakeFormatterShim = {
         name: "rustfmt",
         script: `#!/bin/sh
-if [ "$#" -ne 1 ]; then
-  echo "rustfmt shim expected one explicit file argument, got $#" >&2
+if [ "$#" -ne 0 ]; then
+  echo "rustfmt shim expected the text on stdin, got $# arguments" >&2
   exit 64
 fi
-file="$1"
-cat > "$file" <<'EOF'
+cat > /dev/null
+cat <<'EOF'
 fn main() {
     let x = 42;
 }

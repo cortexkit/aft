@@ -104,6 +104,12 @@ const EXPECTED_TIERS: Record<string, OmpToolTier> = {
 };
 
 describe("OMP approval tiers", () => {
+  test("bash_status needs exec approval only when extending the kill limit", () => {
+    expect(ompCallTier("bash_status", { task_id: "bash-running" }, undefined)).toBe("read");
+    expect(
+      ompCallTier("bash_status", { task_id: "bash-running", extend_timeout: 1 }, undefined),
+    ).toBe("exec");
+  });
   test("every AFT tool registered on OMP declares its tier", () => {
     const tools = registered("omp");
     const names = [...tools.keys()].sort();

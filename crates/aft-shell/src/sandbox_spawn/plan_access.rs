@@ -1,6 +1,12 @@
 use super::*;
 
 impl SpawnPlan {
+    /// Whether the launcher keeps this command from having the system start a
+    /// program. It confines nothing at the `off` level.
+    pub(crate) fn denies_app_launch(&self) -> bool {
+        matches!(self.policy(), Self::Launcher { profile, .. } if profile.mode != SandboxMode::Off)
+    }
+
     #[doc(hidden)]
     pub fn changed_files_read_profile(&self) -> Option<&SandboxProfile> {
         match self.policy() {

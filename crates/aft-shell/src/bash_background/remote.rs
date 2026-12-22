@@ -95,7 +95,7 @@ pub(super) use terminal_proof::{
 pub(crate) use worker::remote_report;
 #[cfg(unix)]
 use worker::{
-    proves_no_start, remote_unknown_outcome, resubmit, run_diagnosed, terminal_outcome,
+    on_heap, proves_no_start, remote_unknown_outcome, resubmit, run_diagnosed, terminal_outcome,
     RemoteFinish,
 };
 
@@ -1229,22 +1229,22 @@ impl TaskSink {
         // the manifest attaches again from the first chunk to stage afresh.
         super::return_files::remove_recorded_staging(&remote.return_staging, &task.task_id);
         let returns = if !remote.return_paths.is_empty() && remote.returned_files.is_none() {
-            let (_, checkout) = return_paths_workdir(&workdir);
-            let checkout = checkout.as_deref();
-            Some(super::return_files::ReturnReceiver::new(
+            let checkout = return_paths_workdir(&workdir).1;
+            let receiver = super::return_files::ReturnReceiver::new(
                 remote.return_paths.clone(),
                 remote.return_max_bytes,
                 &workdir,
-                checkout.or(project_root.as_deref()).unwrap_or(&workdir),
-                checkout,
-                // Staged bytes live in the task's private control folder,
-                // which sandboxed commands cannot write.
+                (checkout.as_deref().or(project_root.as_deref())).unwrap_or(&workdir),
+                checkout.as_deref(),
+                // The task's private control folder: sandboxed commands can't write it.
                 resolve_task_layout(&task.paths.session_dir, &task.task_id)?
                     .dirs
                     .control
                     .clone(),
                 &task.task_id,
-            )?)
+            )?;
+            let submitted = remote.capture_notes.return_files_submitted.clone();
+            Some(receiver.keep_local_edits(registry.local_edits(&task, submitted)))
         } else {
             None
         };
@@ -2373,7 +2373,7 @@ impl BgTaskRegistry {
         metadata.status = BgTaskStatus::Running;
         metadata.execution_note = Some(format!("remote execution requested on {RUNNER_ID}"));
         metadata.remote = Some(RemoteTask {
-            capture_notes: Default::default(),
+            capture_notes: runon_capture::capture_notes(&workdir, &launch.return_paths),
             submission: None,
             requested_platform: launch.requested_platform.clone(),
             accepted_platform: None,
@@ -2569,7 +2569,9 @@ impl BgTaskRegistry {
             preflight::Request::Ready(request) => Some(request),
             preflight::Request::Refresh(_) => None,
         };
-        preflight::persist(self, &task, Some(stripped), ready)?;
+        if let Err(error) = preflight::persist(self, &task, Some(stripped), ready) {
+            return Ok(self.refuse_registered(&task, &error)?);
+        }
         let fallback = LocalFallback {
             plan,
             shell_path,
@@ -2580,7 +2582,11 @@ impl BgTaskRegistry {
             capture_pipeline,
         };
         timings.enter("worker_dispatch");
-        self.start_remote_worker(task, Some((request, fallback)), Some(timings))?;
+        let started =
+            self.start_remote_worker(Arc::clone(&task), Some((request, fallback)), Some(timings));
+        if let Err(error) = started {
+            return Ok(self.refuse_registered(&task, &error)?);
+        }
         self.start_watchdog();
         Ok(task_id)
     }
@@ -2751,7 +2757,7 @@ impl BgTaskRegistry {
             if remaining == 0 {
                 return Ok(None);
             }
-            let submit = async {
+            let submit = on_heap(|| async {
                 // The SDK may have reconnected the transport while its old
                 // provider route remains closed. Reopen it before looking up
                 // capabilities; an absent provider during restart is retryable.
@@ -2769,7 +2775,8 @@ impl BgTaskRegistry {
                         "executor does not advertise submission keys".into(),
                     ));
                 }
-                let result = run_diagnosed(self, client, &sink.task, &request, timings).await;
+                let result =
+                    on_heap(|| run_diagnosed(self, client, &sink.task, &request, timings)).await;
                 #[cfg(any(test, feature = "test-support"))]
                 let result = if result.is_ok() && seams::lose_submission_replies(_root) {
                     // A round trip confirms dispatch reached the fake executor
@@ -2783,7 +2790,7 @@ impl BgTaskRegistry {
                     result
                 };
                 result
-            };
+            });
             match tokio::time::timeout(Duration::from_millis(remaining), submit).await {
                 Ok(Ok(stream)) => {
                     sink.finish_submission_recovery()
@@ -2869,16 +2876,13 @@ impl BgTaskRegistry {
         seams::note_remote_worker_start(&task);
         let registry = self.clone();
         let spawned = Arc::clone(&task);
-        std::thread::Builder::new()
-            .name(format!("aft-remote-{}", task.task_id))
-            .spawn(move || worker::run(registry, task, initial, timings))
-            .map_err(|e| {
-                release_worker_owed_cancel_claim(&spawned.task_id);
-                spawned
-                    .remote_worker_running
-                    .store(false, Ordering::Release);
-                e.to_string()
-            })?;
+        worker::spawn(registry, task, initial, timings).map_err(|e| {
+            release_worker_owed_cancel_claim(&spawned.task_id);
+            spawned
+                .remote_worker_running
+                .store(false, Ordering::Release);
+            e.to_string()
+        })?;
         Ok(())
     }
 
@@ -3058,7 +3062,7 @@ impl BgTaskRegistry {
             if self.remote_worker_should_stop(&task)? {
                 return Ok(());
             }
-            let connect = async {
+            let connect = on_heap(|| async {
                 match &connection {
                     Ok(path) => ExecRemoteClient::connect(
                         path,
@@ -3071,7 +3075,7 @@ impl BgTaskRegistry {
                     .map_err(|e| e.to_string()),
                     Err(error) => Err(error.clone()),
                 }
-            };
+            });
             let result = if resume_submission {
                 let metadata = task
                     .state
@@ -3192,8 +3196,7 @@ impl BgTaskRegistry {
                     }
                 )
             });
-            match self
-                .recover_submission(client, sink, &root, fresh)
+            match on_heap(|| self.recover_submission(client, sink, &root, fresh))
                 .await?
             {
                 Some(stream) => stream,
@@ -3216,7 +3219,7 @@ impl BgTaskRegistry {
                 }
             }
         } else if retry_request.is_some() {
-            let Some((stream, retry)) = self.submit_draining_retry(client, &task, &root).await?
+            let Some((stream, retry)) = on_heap(|| self.submit_draining_retry(client, &task, &root)).await?
             else {
                 return Ok(());
             };
@@ -3230,51 +3233,25 @@ impl BgTaskRegistry {
             );
             stream
         } else if let Some((request, local)) = initial.take() {
-            let mut request = match request {
-                Ok(r) => r,
-                Err(error) => {
-                    return if remote.explicit_runon {
-                        self.refuse_remote_before_dispatch(&task, &error.to_string())
-                    } else {
-                        self.fallback_off_executor(
-                            &task,
-                            Some(local),
-                            &remote,
-                            &error.to_string(),
-                            None,
-                        )
+            let prepared = match request {
+                Ok(request) => {
+                    on_heap(|| self.prepare_submission(client, sink, request, &mut timings))
                         .await
-                    }
+                }
+                Err(error) => Err(error.to_string()),
+            };
+            let (request, unkeyed) = match prepared {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    return self
+                        .end_undispatched(&task, Some(local), &remote, &error)
+                        .await
                 }
             };
-            if !request.return_paths.is_empty() {
-                // Build outputs may not exist locally yet. Reserve the selected
-                // runner's allowance independently of the current local files.
-                request.return_max_bytes =
-                    Some(client.return_max_bytes().await.map_err(|e| e.to_string())?);
-            }
             fallback = Some(local);
             if remote.explicit_runon {
-                let report =
-                    worker::prepare_worktree_inputs(&client, &mut request, &mut timings).await;
-                let request_digest = save_retry_request(&task, &request)?;
-                sink.commit(|r| {
-                    r.capture_notes.worktree_include_report = report;
-                    r.retry = Some(DrainingRetry {
-                        request_digest,
-                        attempts: 1,
-                        first_refusal_at_ms: None,
-                        next_retry_at_ms: None,
-                        waited_ms: None,
-                        resubmitted_at_ms: None,
-                    })
-                })
-                .map_err(|e| e.to_string())?;
-                hinted = Some(HintedRetry::start(&root, request.clone()));
+                hinted = Some(HintedRetry::start(&root, unkeyed));
             }
-            let request = self
-                .key_fresh_request(client, &task, request, &mut timings)
-                .await?;
             if task
                 .state
                 .lock()
@@ -3287,35 +3264,24 @@ impl BgTaskRegistry {
                 self.cancel_before_dispatch(&task);
                 return Ok(());
             }
-            match run_diagnosed(self, client, &task, &request, timings).await {
+            match on_heap(|| run_diagnosed(self, client, &task, &request, timings)).await {
                 Ok(stream) => stream,
                 Err(exec::Error::CancelledBeforeCapture) => {
                     self.cancel_before_dispatch(&task);
                     return Ok(());
                 }
                 Err(error) if proves_no_start(&error) => {
-                    return if remote.explicit_runon {
-                        self.refuse_remote_before_dispatch(&task, &error.to_string())
-                    } else {
-                        self.fallback_off_executor(
-                            &task,
-                            Some(fallback.take().unwrap()),
-                            &remote,
-                            &error.to_string(),
-                            None,
-                        )
+                    return self
+                        .end_undispatched(&task, fallback.take(), &remote, &error.to_string())
                         .await
-                    }
                 }
-                Err(error) => self
-                    .recover_submission(client, sink, &root, false)
+                Err(error) => on_heap(|| self.recover_submission(client, sink, &root, false))
                     .await?
                     .ok_or_else(|| format!("remote outcome unknown; not resubmitted: {error}"))?,
             }
         } else {
             let point = remote.point().ok_or("remote outcome unknown: acceptance job ID was not persisted; command was not resubmitted")?;
-            match self
-                .attach_remote(client, point, &remote, &task, &mut recovery)
+            match on_heap(|| self.attach_remote(client, point, &remote, &task, &mut recovery))
                 .await?
             {
                 Attached::Stream(stream) => stream,
@@ -3357,9 +3323,10 @@ impl BgTaskRegistry {
                     if self.finish_owner_pause_cancel(&task, result) {
                         return Ok(());
                     }
-                    *stream = match self
-                        .attach_remote(client, point, &remote, &task, &mut recovery)
-                        .await?
+                    *stream = match on_heap(|| {
+                        self.attach_remote(client, point, &remote, &task, &mut recovery)
+                    })
+                    .await?
                     {
                         Attached::Stream(stream) => stream,
                         Attached::Stopped => return Ok(()),
@@ -3466,7 +3433,8 @@ impl BgTaskRegistry {
                     if let Some(submission) = submission {
                         if reason == RefusalReason::SubmissionNeverAccepted {
                             if let Some(next) =
-                                self.recover_submission(client, sink, &root, true).await?
+                                on_heap(|| self.recover_submission(client, sink, &root, true))
+                                    .await?
                             {
                                 *stream = next;
                                 continue;
@@ -3483,7 +3451,8 @@ impl BgTaskRegistry {
                     if retries_draining(&remote, &verdict) {
                         if self.wait_draining_retry(&task, &root).await?.is_some() {
                             let Some((next, retry)) =
-                                self.submit_draining_retry(client, &task, &root).await?
+                                on_heap(|| self.submit_draining_retry(client, &task, &root))
+                                    .await?
                             else {
                                 return Ok(());
                             };
@@ -3502,7 +3471,7 @@ impl BgTaskRegistry {
                         return Ok(());
                     }
                     if let Some(retry) = hinted.as_mut() {
-                        match self.hinted_retry(client, &task, &root, retry).await? {
+                        match on_heap(|| self.hinted_retry(client, &task, &root, retry)).await? {
                             HintedRetryStep::Resubmitted(next) => {
                                 *stream = next;
                                 recovery.resubmitted(
@@ -3587,7 +3556,7 @@ impl BgTaskRegistry {
                     // terminal from it is not a reason to submit the command again.
                     if verdict == Verdict::OutcomeUnknown && !stream.is_attach() {
                         if let Some(next) =
-                            self.recover_submission(client, sink, &root, false).await?
+                            on_heap(|| self.recover_submission(client, sink, &root, false)).await?
                         {
                             *stream = next;
                             continue;
@@ -3640,7 +3609,7 @@ impl BgTaskRegistry {
                     {
                         keyed_recovery_error.get_or_insert_with(|| error.to_string());
                         if let Some(next) =
-                            self.recover_submission(client, sink, &root, false).await?
+                            on_heap(|| self.recover_submission(client, sink, &root, false)).await?
                         {
                             *stream = next;
                             continue;
@@ -3658,9 +3627,10 @@ impl BgTaskRegistry {
                     }
                     // Use the same bounded attach path as an AFT restart.
                     recovery.pause(point.job_id).await?;
-                    *stream = match self
-                        .attach_remote(client, point, &remote, &task, &mut recovery)
-                        .await?
+                    *stream = match on_heap(|| {
+                        self.attach_remote(client, point, &remote, &task, &mut recovery)
+                    })
+                    .await?
                     {
                         Attached::Stream(stream) => stream,
                         Attached::Stopped => return Ok(()),

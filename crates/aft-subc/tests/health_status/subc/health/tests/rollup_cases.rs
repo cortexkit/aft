@@ -803,11 +803,14 @@ fn a_rollup_estimates_each_roots_memory_once() {
             rollup.memory_census_at_ms,
         )
     };
-    // The census row and rollup row share one root-index walk. Both reuse
-    // it inside the window and measure again exactly at the 30 s boundary.
+    // The census row and rollup row share one root-index walk, reused inside
+    // the window and measured again exactly at the 30 s boundary. The full
+    // census is measured again only for a read.
     assert_eq!(refresh_at(0), (1, 1, Some(0)));
     assert_eq!(refresh_at(29_999), (0, 0, Some(0)));
+    cache.request_census();
     assert_eq!(refresh_at(30_000), (1, 1, Some(30_000)));
+    assert_eq!(refresh_at(60_000), (1, 0, Some(30_000)));
 }
 
 #[test]

@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 
 use crate::bash_background::registry::remote::{RemotePhase, RemoteProgress};
 use crate::bash_background::registry::{BgTaskSnapshot, HardKillDeadline, HardKillSource};
-use crate::bash_background::BashHintNames;
+use crate::bash_background::{app_launch_block, BashHintNames};
 use crate::bash_rewrite::bash_hints::split_reply_tail;
 use crate::context::AppContext;
 use crate::protocol::BgTaskStatus;
@@ -52,6 +52,9 @@ pub fn format_foreground_result(snapshot: &BgTaskSnapshot) -> String {
     let terminal_status = match snapshot.info.status {
         BgTaskStatus::Failed if snapshot.exit_code.is_none_or(|code| code == 0) => Some("failed"),
         BgTaskStatus::Killed if kill_label.is_none() => Some("killed"),
+        BgTaskStatus::FateUnknown if !preview_says_outcome_unknown(snapshot) => {
+            Some("fate_unknown")
+        }
         _ => None,
     };
     let mut rendered = if let Some(status) = terminal_status {
@@ -70,15 +73,20 @@ pub fn format_foreground_result(snapshot: &BgTaskSnapshot) -> String {
     } else {
         snapshot.output_preview.clone()
     };
+    let unknown = snapshot.info.status == BgTaskStatus::FateUnknown;
     if snapshot.info.status == BgTaskStatus::Failed
-        || (snapshot.info.status == BgTaskStatus::Killed && terminal_status.is_some())
+        || (matches!(
+            snapshot.info.status,
+            BgTaskStatus::Killed | BgTaskStatus::FateUnknown
+        ) && terminal_status.is_some())
     {
-        if let Some(reason) = snapshot
-            .info
-            .status_reason
-            .as_deref()
-            .filter(|reason| !reason.is_empty())
-        {
+        // For an unknown outcome a person's stop has its own words, and the
+        // status line already says why a PTY's exit status is missing.
+        let reason = kill_label.filter(|_| unknown).or(reason);
+        if let Some(reason) = reason.filter(|reason| {
+            !reason.is_empty()
+                && !(unknown && *reason == crate::bash_background::PTY_EXIT_STATUS_UNKNOWN_REASON)
+        }) {
             push_line(&mut rendered, &format!("[{reason}]"));
         }
     }
@@ -110,6 +118,12 @@ pub fn format_foreground_result(snapshot: &BgTaskSnapshot) -> String {
         rendered.push_str(&format!("\n[exit code: {exit}]"));
     }
     rendered
+}
+
+/// A remote task's output ends with a sentence about its unknown outcome.
+fn preview_says_outcome_unknown(snapshot: &BgTaskSnapshot) -> bool {
+    let remote = snapshot.remote_job_id.is_some() || snapshot.remote_inputs_captured.is_some();
+    remote && snapshot.output_preview.contains("outcome unknown")
 }
 
 pub use crate::shell_format::format_seconds;
@@ -1104,13 +1118,14 @@ pub fn handback_remote_bash(
     with_runon_capture_state(ctx.bash_background(), task_id, session_id, response)
 }
 
-/// Warning shown while a remote runner has not confirmed that it captured the inputs.
-pub const REMOTE_INPUT_CAPTURE_WARNING: &str = "The runner hasn't confirmed the inputs were copied yet. Do not change or delete input files until bash_status shows the job queued or running.";
+/// Shown until the runner accepts a job. It copies the files before the job
+/// waits for a build host, but reads the folder itself until acceptance.
+pub const REMOTE_INPUT_CAPTURE_WARNING: &str = "Editing files is safe once the job waits for a build host. Don't remove the folder until the job is accepted.";
 
 /// Keep launch, detach and recovered status replies consistent until the runner's
-/// Accepted stream record confirms input capture. The warning tells the caller to
-/// wait for the job to be queued or running, which is true only for a task still
-/// in flight; a reply that already carries a finished status is returned as is.
+/// Accepted stream record confirms input capture. The warning tells the caller
+/// what to wait for, which makes sense only for a task still in flight; a reply
+/// that already carries a finished status is returned as is.
 /// A live reply always names the phase, even when the reply it wraps carries
 /// no phase of its own (the worker-limit and drain-detach replies only carry
 /// `status`), so an agent waiting on acceptance never sees a phaseless task.
@@ -1162,7 +1177,7 @@ pub fn with_capture_warning(response: &Response) -> Response {
 /// (refused, failed, outcome unknown, killed or completed) before `Accepted`
 /// shows that saved outcome, rendered as a finished command's reply with its
 /// advice and without the capture warning, so the caller is never told to wait
-/// for queued or running states the task will not reach. A task still in
+/// for an acceptance that will not come. A task still in
 /// flight gets the `starting` reply with the capture warning.
 pub fn runon_uncaptured_reply(
     registry: &crate::bash_background::BgTaskRegistry,
@@ -1221,8 +1236,8 @@ pub fn with_runon_capture_state(
 }
 
 /// A finished task's reply. It never carries the input-capture warning: that
-/// warning asks the caller to wait for queued or running states a finished task
-/// will not reach, even when the runner never confirmed capture.
+/// warning asks the caller to wait for an acceptance that a finished task will
+/// not get, even when the runner never confirmed capture.
 pub fn foreground_result_response(request_id: &str, snapshot: BgTaskSnapshot) -> Response {
     let task_line = foreground_task_line(&snapshot);
     let (mut output, foreground_envelope) =
@@ -1242,6 +1257,9 @@ pub fn foreground_result_response(request_id: &str, snapshot: BgTaskSnapshot) ->
             if let Some(refusal) = &snapshot.sudo_refusal {
                 refusal.append_notice(&mut output, None);
             }
+            if snapshot.app_launch_blocked {
+                app_launch_block::append_notice(&mut output, None);
+            }
             push_line(&mut output, &task_line);
             // Formatting may add exit diagnostics, which are not command output lines.
             if !output.is_empty() && !output.ends_with('\n') {
@@ -1253,6 +1271,9 @@ pub fn foreground_result_response(request_id: &str, snapshot: BgTaskSnapshot) ->
             let mut output = format_foreground_result(&snapshot);
             if let Some(refusal) = &snapshot.sudo_refusal {
                 refusal.append_notice(&mut output, None);
+            }
+            if snapshot.app_launch_blocked {
+                app_launch_block::append_notice(&mut output, None);
             }
             push_line(&mut output, &task_line);
             (output, None)
@@ -1756,6 +1777,7 @@ mod tests {
         BgTaskSnapshot {
             execution_mode: None,
             sudo_refusal: None,
+            app_launch_blocked: false,
             changed_files: None,
             exit_marker_unavailable: None,
             info: BgTaskInfo {
@@ -1818,8 +1840,24 @@ mod tests {
         let output = foreground.data["output"].as_str().unwrap();
         assert_eq!(output.matches(&line).count(), 1);
         assert!(output.contains(&format!("{line}\n[task bash-test]")));
-        crate::commands::bash_status::append_sudo_notice(&mut snapshot);
+        crate::commands::bash_status::append_ending_notices(&mut snapshot);
         assert_eq!(snapshot.output_preview.matches(&line).count(), 1);
+    }
+
+    #[test]
+    fn app_launch_notice_renders_once_in_foreground_and_status_below_the_output() {
+        use crate::bash_background::app_launch_block::NOTICE;
+        assert_eq!(NOTICE, "AFT's sandbox blocks opening apps, files and links from this shell. If you need it, run the command again with escape_sandbox.");
+        let mut snapshot = snapshot("command output", false, None, BgTaskStatus::Failed, Some(1));
+        let plain = foreground_result_response("plain", snapshot.clone());
+        assert!(!plain.data["output"].as_str().unwrap().contains(NOTICE));
+        snapshot.app_launch_blocked = true;
+        let foreground = foreground_result_response("blocked", snapshot.clone());
+        let output = foreground.data["output"].as_str().unwrap();
+        assert_eq!(output.matches(NOTICE).count(), 1);
+        assert!(output.contains(&format!("{NOTICE}\n[task bash-test]")));
+        crate::commands::bash_status::append_ending_notices(&mut snapshot);
+        assert_eq!(snapshot.output_preview, format!("command output\n{NOTICE}"));
     }
 
     #[test]
@@ -1865,6 +1903,43 @@ mod tests {
             "ordinary command exit is not a remote refusal: {response:?}"
         );
         assert_eq!(response.data["exit_code"], 1);
+    }
+
+    /// Without a status line, a command AFT lost track of reads like a success.
+    #[test]
+    fn foreground_reply_says_when_the_outcome_is_unknown() {
+        let unknown = |preview: &str, reason: &str| {
+            let mut snapshot = snapshot(preview, false, None, BgTaskStatus::FateUnknown, None);
+            snapshot.info.status_reason = Some(reason.into());
+            snapshot
+        };
+        assert_eq!(
+            format_foreground_result(&unknown("partial", "the stop could not be confirmed")),
+            "Task bash-test: fate_unknown\npartial\n[the stop could not be confirmed]"
+        );
+        assert_eq!(
+            format_foreground_result(&unknown(
+                "",
+                crate::bash_background::PTY_EXIT_STATUS_UNKNOWN_REASON
+            )),
+            "Task bash-test: exit status unknown (AFT could not read how it ended)"
+        );
+        let label = crate::bash_background::registry::person_stop_label(Some(
+            crate::bash_background::registry::STOPPED_BY_PERSON_REASON,
+        ))
+        .unwrap();
+        assert_eq!(
+            format_foreground_result(&unknown(
+                "",
+                crate::bash_background::registry::STOPPED_BY_PERSON_REASON
+            )),
+            format!("Task bash-test: fate_unknown\n[{label}]")
+        );
+        // A remote task's output already ends with its own sentence.
+        let sentence = "remote outcome unknown; not resubmitted: connection lost";
+        let mut remote = unknown(sentence, sentence);
+        remote.remote_inputs_captured = Some(false);
+        assert_eq!(format_foreground_result(&remote), sentence);
     }
 
     #[test]

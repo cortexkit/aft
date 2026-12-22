@@ -112,8 +112,14 @@ pub(super) const ADMISSION_UNCONFIRMED_NOTE: &str =
 /// are no longer admitted that way.
 const QUEUE_WAIT_LIMIT_CAP_S: u64 = 21_600;
 
-/// Windows has one build machine and its queue often takes several hours.
-const WINDOWS_DEFAULT_QUEUE_WAIT_S: u64 = 14_400;
+/// Windows and macOS have one build machine each, which runs one job at a
+/// time, so their queues often take several hours. A job that gives up early
+/// starts again at the end of the queue.
+const SINGLE_MACHINE_DEFAULT_QUEUE_WAIT_S: u64 = 14_400;
+
+fn has_single_machine(platform: Option<&Platform>) -> bool {
+    matches!(platform, Some(Platform::Windows | Platform::Macos))
+}
 
 /// Bound the default queue wait without duplicating the runner's routing decisions.
 pub(super) fn recovery_queue_wait_allowance(run_timeout: Duration) -> Duration {
@@ -121,7 +127,7 @@ pub(super) fn recovery_queue_wait_allowance(run_timeout: Duration) -> Duration {
 }
 
 /// Persisted tasks do not distinguish default from explicit timeouts, so allow
-/// the Windows default even when an explicit timeout may have set a lower limit.
+/// the single-machine default even when an explicit timeout may have set a lower limit.
 pub(super) fn task_recovery_queue_wait_allowance(
     metadata: &PersistedTask,
     run_timeout: Duration,
@@ -130,9 +136,9 @@ pub(super) fn task_recovery_queue_wait_allowance(
     if metadata
         .remote
         .as_ref()
-        .is_some_and(|remote| remote.requested_platform == Some(Platform::Windows))
+        .is_some_and(|remote| has_single_machine(remote.requested_platform.as_ref()))
     {
-        allowance.max(Duration::from_secs(WINDOWS_DEFAULT_QUEUE_WAIT_S))
+        allowance.max(Duration::from_secs(SINGLE_MACHINE_DEFAULT_QUEUE_WAIT_S))
     } else {
         allowance
     }
@@ -145,7 +151,7 @@ pub(super) fn request_queue_wait_limit_s(
 ) -> Option<u64> {
     match hard_kill {
         super::super::super::HardKill::After(_) => Some(queue_wait_limit_s(timeout_seconds)),
-        _ if platform == Some(Platform::Windows) => Some(WINDOWS_DEFAULT_QUEUE_WAIT_S),
+        _ if has_single_machine(platform.as_ref()) => Some(SINGLE_MACHINE_DEFAULT_QUEUE_WAIT_S),
         _ => None,
     }
 }

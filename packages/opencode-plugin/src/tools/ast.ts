@@ -8,10 +8,10 @@ import { tool } from "@opencode-ai/plugin";
 
 const z = tool.schema;
 
-import { coerceBoolean } from "@cortexkit/aft-bridge";
+import { coerceBoolean, requireStringArray } from "@cortexkit/aft-bridge";
 import type { ToolDefinition } from "@opencode-ai/plugin";
 import type { PluginContext } from "../types.js";
-import { callToolCall, isEmptyParam, optionalInt, resolvePathArg } from "./_shared.js";
+import { callToolCall, optionalInt, resolvePathArg } from "./_shared.js";
 import {
   askEditPermission,
   assertExternalDirectoryPermission,
@@ -23,13 +23,11 @@ import {
 async function resolveAstPaths(
   ctx: PluginContext,
   context: Parameters<ToolDefinition["execute"]>[1],
+  tool: string,
   paths: unknown,
 ): Promise<string[] | undefined> {
-  if (isEmptyParam(paths) || !Array.isArray(paths)) return undefined;
   const resolved = await Promise.all(
-    paths
-      .filter((p): p is string => typeof p === "string" && p.length > 0)
-      .map((p) => resolvePathArg(ctx, context, p)),
+    requireStringArray(paths, tool, "paths").map((p) => resolvePathArg(ctx, context, p)),
   );
   return resolved.length > 0 ? resolved : undefined;
 }
@@ -89,7 +87,8 @@ export function astTools(ctx: PluginContext): Record<string, ToolDefinition> {
       ),
     },
     execute: async (args, context): Promise<string> => {
-      const paths = await resolveAstPaths(ctx, context, args.paths);
+      const paths = await resolveAstPaths(ctx, context, "ast_search", args.paths);
+      const globs = requireStringArray(args.globs, "ast_search", "globs");
       const externalDenied = await checkAstPathsPermission(ctx, context, paths, true);
       if (externalDenied) return permissionDeniedResponse(externalDenied, context);
 
@@ -98,7 +97,7 @@ export function astTools(ctx: PluginContext): Record<string, ToolDefinition> {
         lang: args.lang,
       };
       if (paths !== undefined) rawArgs.paths = paths;
-      if (args.globs !== undefined) rawArgs.globs = args.globs;
+      if (globs.length > 0) rawArgs.globs = globs;
       if (args.contextLines !== undefined) rawArgs.contextLines = args.contextLines;
       const response = await callToolCall(ctx, context, "ast_search", rawArgs);
 
@@ -132,14 +131,15 @@ export function astTools(ctx: PluginContext): Record<string, ToolDefinition> {
     execute: async (args, context): Promise<string> => {
       // Coerce at the boundary: dryRun "true" must stay preview-only (coerceBoolean).
       const isDryRun = coerceBoolean(args.dryRun);
-      const paths = await resolveAstPaths(ctx, context, args.paths);
+      const paths = await resolveAstPaths(ctx, context, "ast_replace", args.paths);
+      const globs = requireStringArray(args.globs, "ast_replace", "globs");
 
       const externalDenied = await checkAstPathsPermission(ctx, context, paths);
       if (externalDenied) return permissionDeniedResponse(externalDenied, context);
 
       if (!isDryRun) {
         // External-directory check first (mirrors opencode-native grep/glob directory checks).
-        if (!Array.isArray(args.paths)) {
+        if (paths === undefined) {
           const targetPath = await resolvePathArg(ctx, context, ".");
           const denial = await assertExternalDirectoryPermission(ctx, context, targetPath, {
             kind: "directory",
@@ -148,9 +148,7 @@ export function astTools(ctx: PluginContext): Record<string, ToolDefinition> {
         }
 
         const explicitPaths = paths !== undefined ? resolveRelativePatterns(context, paths) : [];
-        const positiveGlobs = Array.isArray(args.globs)
-          ? (args.globs as string[]).filter((glob) => !glob.startsWith("!"))
-          : [];
+        const positiveGlobs = globs.filter((glob) => !glob.startsWith("!"));
         const patterns = [...explicitPaths, ...positiveGlobs];
         const metadata =
           explicitPaths.length === 1 && positiveGlobs.length === 0 && paths !== undefined
@@ -172,7 +170,7 @@ export function astTools(ctx: PluginContext): Record<string, ToolDefinition> {
         lang: args.lang,
       };
       if (paths !== undefined) rawArgs.paths = paths;
-      if (args.globs !== undefined) rawArgs.globs = args.globs;
+      if (globs.length > 0) rawArgs.globs = globs;
       rawArgs.dryRun = args.dryRun;
       const response = await callToolCall(ctx, context, "ast_replace", rawArgs);
 

@@ -1,6 +1,7 @@
 //! Task termination, hard-kill deadlines, and root reclaim.
 
 use super::*;
+use crate::bash_background::app_launch_block;
 use crate::local_secret::scrub::PipeDrain;
 
 /// How long a reader that must answer with a settled status (`bash_status`,
@@ -271,7 +272,7 @@ impl BgTaskRegistry {
     /// watching would otherwise hit the 30-minute default kill, a timer the
     /// worker cannot see. Each wait therefore grants another window; once the
     /// worker stops waiting the task is killed at most `window` later, so
-    /// nothing runs unbounded. An explicit timeout is never extended, and the
+    /// nothing runs unbounded. Waits only renew the default timeout, and the
     /// limit only ever grows.
     ///
     /// The new limit is written to the task's record through the normal
@@ -325,6 +326,95 @@ impl BgTaskRegistry {
         Some(wanted)
     }
 
+    /// Adds time to a task owned by this session and scope, and saves the new
+    /// limit before the watchdog can observe it.
+    pub fn extend_hard_kill(
+        &self,
+        task_id: &str,
+        session_id: &str,
+        extra: std::num::NonZeroU64,
+        scopes: &[Option<crate::db::access_grants::ScopeKey>],
+    ) -> Result<u64, ExtendHardKillError> {
+        let task = self
+            .task_for_session(task_id, session_id)
+            .filter(|task| scopes.contains(&task.scope_key))
+            .ok_or(ExtendHardKillError::NotFound)?;
+        let mut db = DeferredDbWrites::new(self, &task);
+        let mut state = task
+            .lock_state()
+            .map_err(|_| ExtendHardKillError::SaveFailed)?;
+        if state.metadata.remote.is_some() {
+            return Err(ExtendHardKillError::Remote);
+        }
+        if state.metadata.status != BgTaskStatus::Running
+            || state.kill_in_flight
+            || task.timeout_kill_queued.load(Ordering::Acquire)
+        {
+            return Err(ExtendHardKillError::NotRunning);
+        }
+        let current = state
+            .metadata
+            .timeout_ms
+            .ok_or(ExtendHardKillError::SaveFailed)?;
+        // The SQLite mirror stores this limit as a signed integer.
+        let wanted = current
+            .checked_add(extra.get())
+            .filter(|&value| i64::try_from(value).is_ok())
+            .ok_or(ExtendHardKillError::TooLarge)?;
+        #[cfg(target_os = "linux")]
+        self.check_timeout_extension_backstop(&state.metadata, current, wanted)?;
+        let mut metadata = state.metadata.clone();
+        metadata.timeout_ms = Some(wanted);
+        metadata.timeout_explicitly_extended = true;
+        if let Err(error) = self.persist_task_locked(&task, &metadata, &mut db) {
+            task.drain_reply
+                .publish_metadata(&state.metadata, task.hard_kill_renewable);
+            crate::slog_warn!(
+                "failed to save timeout extension for background task {task_id}: {error}"
+            );
+            return Err(ExtendHardKillError::SaveFailed);
+        }
+        state.metadata = metadata;
+        task.persisted_hard_kill_ms.store(wanted, Ordering::Relaxed);
+        Ok(wanted)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn check_timeout_extension_backstop(
+        &self,
+        metadata: &PersistedTask,
+        current: u64,
+        wanted: u64,
+    ) -> Result<(), ExtendHardKillError> {
+        use super::super::{memory_limit::MemoryPolicy, task_scope};
+
+        let backstop = if let Some(recorded) = metadata.task_scope_runtime_ms {
+            Duration::from_millis(recorded)
+        } else if self.inner.task_scopes.get(&metadata.task_id).is_some()
+            || metadata
+                .memory_policy
+                .as_ref()
+                .is_some_and(|policy| policy.kind == MemoryPolicy::TASK_SCOPE_MEMORY_KIND)
+            || metadata
+                .child_pid
+                .is_some_and(|pid| task_scope::process_in_task_scope(&metadata.task_id, pid))
+        {
+            // Old scoped records did not save the backstop. Explicit timeouts
+            // had a fixed margin, but today's config may not match the
+            // default ceiling that was in force when the scope was launched.
+            if metadata.default_hard_kill {
+                return Err(ExtendHardKillError::TooLarge);
+            }
+            task_scope::timeout_with_margin(Duration::from_millis(current))
+        } else {
+            return Ok(());
+        };
+        if task_scope::timeout_with_margin(Duration::from_millis(wanted)) > backstop {
+            return Err(ExtendHardKillError::TooLarge);
+        }
+        Ok(())
+    }
+
     /// Kills a task whose hard kill has come due, recording which limit
     /// killed it. A worker that only sees "timed out, exit 124" cannot tell
     /// AFT's own default limit from its command failing, and once read the
@@ -332,16 +422,27 @@ impl BgTaskRegistry {
     pub(crate) fn kill_for_timeout(&self, task_id: &str, session_id: &str) -> Result<(), String> {
         let reason = self.task_for_session(task_id, session_id).and_then(|task| {
             let state = task.lock_state().ok()?;
-            HardKillDeadline::from_metadata(state.metadata.timeout_ms, task.hard_kill_renewable)
+            let deadline = HardKillDeadline::from_metadata(state.metadata.timeout_ms, task.hard_kill_renewable)?;
+            Some(if state.metadata.timeout_explicitly_extended {
+                let limit = crate::shell_format::format_wait_limit(deadline.limit_ms);
+                format!("killed by the extended timeout of {limit} (exit 124); the command itself did not fail")
+            } else {
+                hard_kill_reason(deadline)
+            })
         });
-        self.kill_with_status_reason(
-            task_id,
-            session_id,
-            BgTaskStatus::TimedOut,
-            reason.map(hard_kill_reason),
-        )
-        .map(|_| ())
-        .map_err(|error| error.to_string())
+        self.kill_with_status_reason(task_id, session_id, BgTaskStatus::TimedOut, reason)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
+    pub fn task_is_outside_timeout_scopes(
+        &self,
+        task_id: &str,
+        session_id: &str,
+        scopes: &[Option<crate::db::access_grants::ScopeKey>],
+    ) -> bool {
+        self.task_for_session(task_id, session_id)
+            .is_some_and(|task| !scopes.contains(&task.scope_key))
     }
 
     /// The task's own kill deadline, for replies that hand the task back.
@@ -650,11 +751,13 @@ impl BgTaskRegistry {
                         metadata.mark_terminal(target_status, exit_code, terminal_reason);
                         metadata
                     } else {
-                        terminal_metadata_from_marker(
+                        let mut metadata = terminal_metadata_from_marker(
                             state.metadata.clone(),
                             marker,
                             terminal_reason,
-                        )
+                        );
+                        app_launch_block::record(&mut metadata, &state.buffer);
+                        metadata
                     };
                     if resource_kill {
                         state.metadata.mark_terminal(
@@ -986,11 +1089,13 @@ impl BgTaskRegistry {
                         natural_exit_before_signal.filter(|_| !resource_kill)
                     {
                         let gap = pipe_drain.gap();
-                        state.metadata = terminal_metadata_from_marker(
+                        let mut metadata = terminal_metadata_from_marker(
                             state.metadata.clone(),
                             marker,
                             gap.map(str::to_owned),
                         );
+                        app_launch_block::record(&mut metadata, &state.buffer);
+                        state.metadata = metadata;
                         state.metadata.output_incomplete |= gap.is_some();
                     } else {
                         let marker_written = if let Some(handles) = state.io_handles.as_mut() {

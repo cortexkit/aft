@@ -535,38 +535,8 @@ impl PreparedTask {
     }
 }
 
-/// Complete process-launch decision consumed by a spawn primitive.
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SpawnPlan {
-    Unsandboxed,
-    /// Windows Credentials and Standard install no OS policy.
-    Unenforced {
-        mode: SandboxMode,
-        worker_gh_fence: bool,
-    },
-    Host {
-        shell_path: PathBuf,
-        environment: ChildEnvironment,
-    },
-    #[cfg(windows)]
-    WindowsHost(windows_host::VerifiedInvocation),
-    Launcher {
-        profile: SandboxProfile,
-        launcher_path: PathBuf,
-        task_launcher: Option<PathBuf>,
-    },
-    #[cfg(unix)]
-    Prepared {
-        plan: Box<SpawnPlan>,
-        task: PreparedTask,
-    },
-    Refused {
-        code: &'static str,
-        message: String,
-        mismatch_class: Option<&'static str>,
-    },
-}
+mod plan;
+pub use plan::SpawnPlan;
 
 #[cfg(unix)]
 #[path = "sandbox_spawn/launcher_argv.rs"]
@@ -797,6 +767,7 @@ impl SpawnPlan {
             profile,
             launcher_path,
             task_launcher: None,
+            test_trust_anchor: None,
         }
     }
 
@@ -5036,6 +5007,7 @@ fn isolated_environment_for_plan(
             profile,
             launcher_path,
             task_launcher,
+            ..
         } => {
             let mut environment =
                 crate::agent_child_env::launcher_environment(request_environment, profile);
@@ -5236,8 +5208,8 @@ pub(crate) fn sandboxed_child_environment(
         // dynamic-loader or shell/interpreter startup hook here would execute
         // code OUTSIDE confinement, so those keys are dropped even though they
         // arrived through the (otherwise honored) request environment.
-        // Workers also drop session-bus discovery; Linux still reports that
-        // direct connections to a known bus path are not isolated by Landlock.
+        // Workers also drop session-bus discovery. Bubblewrap hides the bus
+        // itself; the Landlock fallback can't and reports that.
         if crate::bash_env::is_preexec_hijack_env_key(key.as_str())
             || key == crate::bash_background::registry::LINUX_SCOPE_ENV
             || key == crate::privacy_spawn::CONTROL_ENV

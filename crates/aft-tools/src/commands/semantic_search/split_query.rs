@@ -33,6 +33,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::search_index::{GrepFileCollection, GrepFileMatches, GrepMatch, GrepResult};
+use crate::symbols::Symbol;
 
 use super::comparator::CandidateResult;
 use super::evidence_descriptor::EvidenceDescriptor;
@@ -290,9 +291,13 @@ impl PatternFile {
     /// file's preview lines, so its line number alone can locate the symbol.
     pub(super) fn show_matching_symbol(
         &self,
-        definition_line: Option<u32>,
+        ctx: &crate::context::AppContext,
+        definition_lines: Option<&HashMap<PathBuf, u32>>,
         result: &mut super::HybridResult,
     ) -> bool {
+        let definition_line = definition_lines
+            .and_then(|lines| lines.get(self.path()))
+            .copied();
         let matched = match definition_line {
             Some(line) => self.file.lines.iter().find(|matched| matched.line == line),
             None => self.file.lines.iter().min_by_key(|matched| matched.line),
@@ -317,45 +322,58 @@ impl PatternFile {
             Some((start as u32, end as u32))
         });
         // A preview must not populate the shared symbol index: its readiness
-        // determines which ranking methods a later search can use.
-        let mut parser = crate::parser::FileParser::new()
-            .with_dynamic_languages(cfg!(feature = "wasm-grammars"));
-        let Ok(symbols) = super::waits::timed(super::waits::SearchWait::Parse, || {
-            parser.extract_symbols(self.path())
-        }) else {
-            return false;
-        };
+        // determines which ranking methods a later search can use. So the
+        // index is only read here, and a parse on a miss is not kept.
+        let cached = super::waits::timed(super::waits::SearchWait::FileRead, || {
+            crate::parser::fresh_cached_symbols(&ctx.symbol_cache(), self.path())
+        });
+        let symbols = cached.or_else(|| {
+            super::waits::timed(super::waits::SearchWait::Parse, || {
+                crate::parser::FileParser::new()
+                    .with_dynamic_languages(cfg!(feature = "wasm-grammars"))
+                    .extract_symbols_shared(self.path())
+                    .ok()
+            })
+        });
         let Some(symbol) = symbols
-            .into_iter()
-            .filter(|symbol| {
-                let range = &symbol.range;
-                range.start_line <= line
-                    && line <= range.end_line
-                    && columns.is_none_or(|(start, end)| {
-                        (range.start_line < line || range.start_col < end)
-                            && (line < range.end_line || start < range.end_col)
-                    })
-            })
-            .min_by_key(|symbol| {
-                let range = &symbol.range;
-                (
-                    range.end_line - range.start_line,
-                    Reverse(range.start_line),
-                    Reverse(range.start_col),
-                    range.end_col,
-                )
-            })
+            .as_deref()
+            .and_then(|symbols| symbol_at(symbols, line, columns))
         else {
             return false;
         };
-        result.name = symbol.name;
-        result.kind = symbol.kind;
+        result.name.clone_from(&symbol.name);
+        result.kind = symbol.kind.clone();
         result.start_line = symbol.range.start_line;
         result.end_line = symbol.range.end_line;
         result.exported = symbol.exported;
         result.snippet.clear();
         true
     }
+}
+
+/// The innermost symbol around 0-based `line`. When the match's byte `columns`
+/// are known, a symbol that shares the line but not the columns is left out.
+fn symbol_at(symbols: &[Symbol], line: u32, columns: Option<(u32, u32)>) -> Option<&Symbol> {
+    symbols
+        .iter()
+        .filter(|symbol| {
+            let range = &symbol.range;
+            range.start_line <= line
+                && line <= range.end_line
+                && columns.is_none_or(|(start, end)| {
+                    (range.start_line < line || range.start_col < end)
+                        && (line < range.end_line || start < range.end_col)
+                })
+        })
+        .min_by_key(|symbol| {
+            let range = &symbol.range;
+            (
+                range.end_line - range.start_line,
+                Reverse(range.start_line),
+                Reverse(range.start_col),
+                range.end_col,
+            )
+        })
 }
 
 /// The pattern's complete, ranked file list, materialized before any block is

@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use super::inventory::InspectInventory;
 use crate::cache_freshness::{self, SourceStamp};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,6 +50,27 @@ pub fn verify_contribution_file(
         },
         _ => ContributionFreshness::Stale,
     }
+}
+
+/// [`verify_contribution_file`] for a request whose opening census read the
+/// file's state moments ago: a match with it needs no second stat, because the
+/// request's closing census finds any later change. Anything else is checked on
+/// disk.
+pub(super) fn verify_contribution_in_census(
+    census: Option<&InspectInventory>,
+    path: &Path,
+    cached: &SourceStamp,
+) -> ContributionFreshness {
+    if census
+        .and_then(|census| census.stamp(path))
+        .is_some_and(|current| cached.matches_state(current))
+    {
+        return ContributionFreshness::Fresh {
+            metadata_changed: false,
+            freshness: *cached,
+        };
+    }
+    verify_contribution_file(path, cached)
 }
 
 pub fn contribution_is_fresh(path: &Path, cached: impl Into<SourceStamp>) -> bool {

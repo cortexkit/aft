@@ -423,7 +423,10 @@ pub(crate) fn format_response_unbounded(
 
     let data = &response.data;
     if !response.success {
-        let text = format_error(bare_name, data, ctx);
+        let mut text = format_error(bare_name, data, ctx);
+        if bare_name == "edit" {
+            append_ignored_files(&mut text, data);
+        }
         return match bare_name {
             "edit" | "grep" | "glob" => append_ast_skipped_files(text, data.get("skipped_files")),
             "callgraph" => prepend_callgraph_skipped_denied(text, data),
@@ -453,7 +456,11 @@ pub(crate) fn format_response_unbounded(
         ),
         "conflicts" => data["text"].as_str().unwrap_or_default().to_string(),
         "ast_search" => format_ast_search(data),
-        "ast_replace" => format_ast_replace(data, ctx.ast_dry_run),
+        "ast_replace" => {
+            let mut text = format_ast_replace(data, ctx.ast_dry_run);
+            append_skipped_folders(&mut text, data);
+            text
+        }
         "delete" => format_delete(data),
         "move" => format_move(data, ctx),
         "safety" => format_safety(data, ctx),
@@ -465,9 +472,13 @@ pub(crate) fn format_response_unbounded(
                 ctx.bash_watch_available.unwrap_or(ctx.worker_session),
                 ctx.bash_hint_names,
             );
-            if let Some(warning) = data["timeout_cleanup_warning"].as_str() {
-                text.push('\n');
-                text.push_str(warning);
+            for key in ["timeout_cleanup_warning", "timeout_extension"] {
+                if let Some(line) = data[key].as_str() {
+                    if !text.is_empty() {
+                        text.push('\n');
+                    }
+                    text.push_str(line);
+                }
             }
             text
         }
@@ -1302,6 +1313,14 @@ fn format_bash_status(
             .get(format!("{stream}_page_text"))
             .and_then(Value::as_str)
         {
+            if let Some(removed) = data
+                .get(format!("{stream}_removed_bytes"))
+                .and_then(Value::as_u64)
+            {
+                text.push_str(&format!(
+                    "\n[The first {removed} bytes of {stream} were removed to limit its size; offsets count from what is left.]"
+                ));
+            }
             text.push_str(&format!(
                 "\n{stream} page (next {cursor}: {}, has_more: {}):\n{page}",
                 data[format!("{stream}_next_offset")],
@@ -1501,10 +1520,16 @@ fn format_write_response(data: &Value) -> String {
     if is_truthy_formatted(data) {
         output.push_str(" Auto-formatted.");
     }
-    if data.get("no_op").and_then(Value::as_bool) == Some(true) {
+    let newer_version_kept = newer_version_kept(data);
+    // With a newer version on disk, equal content says nothing about this write.
+    if data.get("no_op").and_then(Value::as_bool) == Some(true) && !newer_version_kept {
         output.push_str(
             " No net change — the written content is byte-identical to what was already on disk.",
         );
+    }
+    if newer_version_kept {
+        output.push_str("\n\n");
+        output.push_str(&crate::edit::newer_version_kept_notice(None));
     }
     append_lsp_error_lines(&mut output, data, true);
     append_lsp_server_notes(&mut output, data);
@@ -1532,12 +1557,19 @@ fn format_edit_response(data: &Value) -> String {
             .to_string();
     }
     let mut result = format_edit_summary(data);
+    append_ignored_files(&mut result, data);
 
+    if data.get("rollback_skipped_reason").and_then(Value::as_str) == Some("file_changed") {
+        result.push_str("\n\nEdit not rolled back: the change produced invalid syntax, but the file changed on disk before it could be restored.");
+    }
     if let Some(note) = format_glob_skip_reasons_note(data.get("format_skip_reasons")) {
         result.push_str("\n\n");
         result.push_str(&note);
     }
-    if data.get("no_op").and_then(Value::as_bool) == Some(true)
+    if newer_version_kept(data) {
+        result.push_str("\n\n");
+        result.push_str(&crate::edit::newer_version_kept_notice(None));
+    } else if data.get("no_op").and_then(Value::as_bool) == Some(true)
         && data.get("rolled_back").and_then(Value::as_bool) != Some(true)
     {
         result.push_str(
@@ -1564,6 +1596,12 @@ fn github_comment_text(data: &Value) -> Option<String> {
     data.get("text").and_then(Value::as_str).map(str::to_string)
 }
 
+/// Someone else changed the file before it could be formatted, so this edit may
+/// no longer be in it.
+fn newer_version_kept(data: &Value) -> bool {
+    data.get("format_skipped_reason").and_then(Value::as_str) == Some("file_changed")
+}
+
 fn format_glob_skip_reasons_note(reasons: Option<&Value>) -> Option<String> {
     let actionable = reasons?
         .as_array()?
@@ -1575,6 +1613,7 @@ fn format_glob_skip_reasons_note(reasons: Option<&Value>) -> Option<String> {
                 "formatter_not_installed"
                     | "formatter_version_check_timeout"
                     | "formatter_excluded_path"
+                    | "file_changed"
                     | "timeout"
                     | "error"
             )
@@ -2595,6 +2634,23 @@ fn append_scope_warnings(output: &mut String, data: &Value) {
     }
 }
 
+fn append_skipped_folders(output: &mut String, data: &Value) {
+    let folders = string_array(data.get("skipped_folders"));
+    if !folders.is_empty() {
+        while output.ends_with('\n') {
+            output.pop();
+        }
+        output.push_str("\n\nSkipped folders (name one in paths to include it):\n");
+        output.push_str(
+            &folders
+                .iter()
+                .map(|folder| format!("  {folder}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+    }
+}
+
 fn append_hint(output: &mut String, data: &Value) {
     if let Some(hint) = data
         .get("hint")
@@ -2632,6 +2688,17 @@ fn append_ast_skipped_files(output: String, skipped_files: Option<&Value>) -> St
         skipped_file_summary(skipped_files.len()),
         lines.join("\n")
     )
+}
+
+/// Say how many files a glob edit matched but left out, on success and when
+/// leaving them out left nothing to edit.
+fn append_ignored_files(output: &mut String, data: &Value) {
+    if let Some(count) = data.get("ignored_files").and_then(Value::as_u64) {
+        let files = if count == 1 { "file" } else { "files" };
+        output.push_str(&format!(
+            "\n\nNot edited (.git or ignore rules): {count} matching {files}. Name an exact path to edit one."
+        ));
+    }
 }
 
 fn skipped_file_summary(count: impl std::fmt::Display) -> String {
@@ -3667,16 +3734,39 @@ pub fn format_callgraph(op: &str, response_data: &Value, include_unresolved: boo
                 == Some(crate::commands::callgraph_store_adapter::coverage::CODE)
         })
         .filter_map(|gap| string_field(gap, "message"));
+    let unread = callgraph_unread_files(record);
     let mut lines: Vec<&str> = ["borrowed_callgraph", "borrowed_coverage"]
         .into_iter()
         .filter_map(notice)
         .chain(coverage)
+        .chain(unread.as_deref())
         .collect();
     if lines.is_empty() {
         return body;
     }
     lines.push(&body);
     lines.join("\n")
+}
+
+/// The source files the call graph has nothing of, a few of them by name.
+fn callgraph_unread_files(record: &serde_json::Map<String, Value>) -> Option<String> {
+    let count = number_field(record, "skipped_files_count")?.max(0) as usize;
+    let files = records_field(record, "skipped_files");
+    if files.is_empty() {
+        return None;
+    }
+    let mut lines = vec![skipped_file_summary(count)];
+    lines.extend(files.iter().map(|file| {
+        format!(
+            "  {}: {}",
+            string_field(file, "file").unwrap_or_default(),
+            string_field(file, "reason").unwrap_or_default()
+        )
+    }));
+    if count > files.len() {
+        lines.push(format!("  and {} more", count - files.len()));
+    }
+    Some(lines.join("\n"))
 }
 
 fn missing_callgraph_collection(
@@ -4067,9 +4157,8 @@ fn format_callers_sections(record: &serde_json::Map<String, Value>) -> Vec<Strin
         visible_callers.to_string()
     };
     let callback_note = callback_reference_count_suffix(record);
-    let unresolved = record.get("unresolved_callers").and_then(Value::as_object);
     let incomplete_reason = string_field(record, "incomplete_reason");
-    let mut sections = if unresolved.is_some() {
+    let mut sections = if record.contains_key("unresolved_callers") {
         vec!["No resolved callers.".to_string()]
     } else {
         let qualifier = if incomplete_reason.is_some() {
@@ -4102,37 +4191,7 @@ fn format_callers_sections(record: &serde_json::Map<String, Value>) -> Vec<Strin
             },
         );
     }
-    if let Some(unresolved) = unresolved {
-        let total = number_field(unresolved, "total").unwrap_or(0).max(0) as usize;
-        let name = string_field(unresolved, "name").unwrap_or_default();
-        let site_phrase = if total == 1 {
-            "site names"
-        } else {
-            "sites name"
-        };
-        let mut lines = vec![format!(
-            "{total} unresolved call {site_phrase} `{name}` (possible callers, targets not confirmed)."
-        )];
-        let sites = records_field(unresolved, "sites");
-        for site in &sites {
-            lines.push(format!(
-                "  {}:{} — {}",
-                string_field(site, "file").unwrap_or_default(),
-                number_field(site, "line").unwrap_or(0),
-                string_field(site, "calling_function").unwrap_or("<top level>"),
-            ));
-        }
-        if let Some(trailer) = unresolved
-            .get("sites_list_envelope")
-            .and_then(|value| {
-                serde_json::from_value::<crate::list_envelope::ListEnvelope>(value.clone()).ok()
-            })
-            .and_then(|envelope| render_envelope_trailer(&envelope))
-        {
-            lines.push(trailer);
-        }
-        sections.push(lines.join("\n"));
-    }
+    sections.extend(unresolved_callers_section(record));
     if let Some(summary) = hub_summary {
         sections.push(summary);
     }
@@ -4158,6 +4217,42 @@ fn format_callers_sections(record: &serde_json::Map<String, Value>) -> Vec<Strin
         }
     }
     sections
+}
+
+/// The unresolved calls that name the symbol asked about, a few by place.
+fn unresolved_callers_section(record: &serde_json::Map<String, Value>) -> Option<String> {
+    let unresolved = record
+        .get("unresolved_callers")
+        .and_then(Value::as_object)?;
+    let total = number_field(unresolved, "total").unwrap_or(0).max(0) as usize;
+    let name = string_field(unresolved, "name").unwrap_or_default();
+    let site_phrase = if total == 1 {
+        "site names"
+    } else {
+        "sites name"
+    };
+    let mut lines = vec![format!(
+        "{total} unresolved call {site_phrase} `{name}` (possible callers, targets not confirmed)."
+    )];
+    let sites = records_field(unresolved, "sites");
+    for site in &sites {
+        lines.push(format!(
+            "  {}:{} — {}",
+            string_field(site, "file").unwrap_or_default(),
+            number_field(site, "line").unwrap_or(0),
+            string_field(site, "calling_function").unwrap_or("<top level>"),
+        ));
+    }
+    if let Some(trailer) = unresolved
+        .get("sites_list_envelope")
+        .and_then(|value| {
+            serde_json::from_value::<crate::list_envelope::ListEnvelope>(value.clone()).ok()
+        })
+        .and_then(|envelope| render_envelope_trailer(&envelope))
+    {
+        lines.push(trailer);
+    }
+    Some(lines.join("\n"))
 }
 
 fn render_callers_group_lines(group: &serde_json::Map<String, Value>) -> Vec<String> {
@@ -4224,10 +4319,12 @@ fn format_trace_to_symbol_sections(record: &serde_json::Map<String, Value>) -> V
         } else {
             "No path"
         };
-        return vec![match reason {
+        let mut sections = vec![match reason {
             Some(reason) => format!("{prefix} ({reason})"),
             None => prefix.to_string(),
         }];
+        sections.extend(unresolved_callers_section(record));
+        return sections;
     }
 
     let mut lines = vec![format!(
@@ -4295,6 +4392,8 @@ fn format_trace_to_sections(record: &serde_json::Map<String, Value>) -> Vec<Stri
     if let Some(summary) = hub_summary {
         sections.push(summary);
     }
+    sections.extend(string_field(record, "incomplete_reason").map(str::to_string));
+    sections.extend(unresolved_callers_section(record));
     if paths.is_empty() {
         sections.push("No paths found.".to_string());
     }

@@ -14,6 +14,9 @@ use super::{
     WatcherDrainPhase, WatcherRuntimeIdentity,
 };
 
+#[path = "watcher_coverage.rs"]
+mod watcher_coverage;
+
 pub(crate) struct WatcherDrainSource {
     pub(crate) receiver: Option<crossbeam_channel::Receiver<WatcherDispatchEvent>>,
     pub(crate) repair: WatchRepairSlot,

@@ -4,11 +4,40 @@ use std::sync::Arc;
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 
+pub use super::ignore_matcher::IgnoreMatcher;
+
 #[doc(hidden)]
 pub use crate::project_walk::apply_project_ignore_rules;
 
+/// Where a rule comes from, in rising precedence. The scan asks every
+/// `.aftignore` before any `.ignore`, and those before Git's rules, whichever
+/// folder each lies in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum InputKind {
+    Global,
+    Exclude,
+    Gitignore,
+    Ignore,
+    Aftignore,
+}
+
+impl InputKind {
+    /// The files that hold a folder's rules.
+    const FILES: [(&'static str, Self); 3] = [
+        (".gitignore", Self::Gitignore),
+        (".ignore", Self::Ignore),
+        (".aftignore", Self::Aftignore),
+    ];
+
+    /// Git's rules of a repository say nothing about one nested inside it.
+    fn stops_at_repository(self) -> bool {
+        matches!(self, Self::Exclude | Self::Gitignore)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct IgnoreInput {
+    kind: InputKind,
     path: PathBuf,
     scope: PathBuf,
     bytes: Vec<u8>,
@@ -20,6 +49,8 @@ struct IgnoreInput {
 pub struct IgnoreInputSnapshot {
     root: PathBuf,
     inputs: Vec<IgnoreInput>,
+    /// Repositories below the root, such as submodules, the deepest first.
+    repositories: Vec<PathBuf>,
     content_hash: blake3::Hash,
 }
 
@@ -45,50 +76,78 @@ impl IgnoreInputSnapshot {
     pub fn collect(root: PathBuf, git_common_dir: Option<&Path>) -> Self {
         let mut inputs = Vec::new();
         if let Some(global_ignore) = ignore::gitignore::gitconfig_excludes_path() {
-            push_input(&mut inputs, global_ignore, root.clone(), false);
+            push_input(
+                &mut inputs,
+                InputKind::Global,
+                global_ignore,
+                root.clone(),
+                false,
+            );
         }
-
-        let root_ignore = root.join(".gitignore");
-        push_input(&mut inputs, root_ignore.clone(), root.clone(), false);
-        let root_aftignore = root.join(".aftignore");
-        push_input(&mut inputs, root_aftignore.clone(), root.clone(), false);
-
         let info_exclude = git_common_dir
             .map(Path::to_path_buf)
             .unwrap_or_else(|| root.join(".git"))
             .join("info")
             .join("exclude");
-        push_input(&mut inputs, info_exclude, root.clone(), false);
+        push_input(
+            &mut inputs,
+            InputKind::Exclude,
+            info_exclude,
+            root.clone(),
+            false,
+        );
+        for (name, kind) in InputKind::FILES {
+            push_input(&mut inputs, kind, root.join(name), root.clone(), false);
+        }
 
         // Ignore files below an excluded directory cannot affect membership.
         // Probe names in admitted directories rather than relying on the walk
         // to yield the files: an ignore file can itself have an ignored name.
-        let mut nested_ignore_files = crate::search_index::project_walk_builder(&root)
+        let mut repositories = Vec::new();
+        for entry in crate::search_index::project_walk_builder(&root)
             .build()
             .flatten()
             .filter(|entry| entry.file_type().is_some_and(|kind| kind.is_dir()))
-            .inspect(|_entry| {
-                #[cfg(test)]
-                SNAPSHOT_DIRECTORY_VISITS.with(|visits| visits.set(visits.get() + 1));
-            })
-            .filter(|entry| entry.depth() != 0)
-            .flat_map(|entry| {
-                [
-                    entry.path().join(".gitignore"),
-                    entry.path().join(".aftignore"),
-                ]
-            })
-            .collect::<Vec<_>>();
-        nested_ignore_files.sort_by(|left, right| nested_input_order(&root, left, right));
-        for path in nested_ignore_files {
-            let scope = path.parent().unwrap_or(&root).to_path_buf();
-            push_input(&mut inputs, path, scope, true);
+        {
+            #[cfg(test)]
+            SNAPSHOT_DIRECTORY_VISITS.with(|visits| visits.set(visits.get() + 1));
+            if entry.depth() == 0 {
+                continue;
+            }
+            let folder = entry.into_path();
+            for (name, kind) in InputKind::FILES {
+                push_input(&mut inputs, kind, folder.join(name), folder.clone(), true);
+            }
+            // A submodule's checkout holds a `.git` file.
+            if folder.join(".git").exists() {
+                let exclude = folder.join(".git/info/exclude");
+                push_input(
+                    &mut inputs,
+                    InputKind::Exclude,
+                    exclude,
+                    folder.clone(),
+                    true,
+                );
+                repositories.push(folder);
+            }
         }
+        let depth = |path: &Path| path.components().count();
+        inputs.sort_by(|left, right| {
+            (left.kind, depth(&left.scope), &left.scope).cmp(&(
+                right.kind,
+                depth(&right.scope),
+                &right.scope,
+            ))
+        });
+        repositories.sort_by(|left, right| {
+            (depth(right), left.as_path()).cmp(&(depth(left), right.as_path()))
+        });
 
-        let content_hash = hash_inputs(&root, &inputs);
+        let content_hash = hash_inputs(&root, &inputs, &repositories);
         Self {
             root,
             inputs,
+            repositories,
             content_hash,
         }
     }
@@ -109,7 +168,9 @@ impl IgnoreInputSnapshot {
     #[doc(hidden)]
     pub fn has_same_effective_inputs(&self, previous: Option<&Self>) -> bool {
         previous.is_some_and(|previous| {
-            previous.content_hash == self.content_hash && previous.inputs == self.inputs
+            previous.content_hash == self.content_hash
+                && previous.inputs == self.inputs
+                && previous.repositories == self.repositories
         })
     }
 
@@ -117,8 +178,8 @@ impl IgnoreInputSnapshot {
     pub fn classify_against(
         &self,
         old: Option<&Self>,
-        old_matcher: Option<&Gitignore>,
-        new_matcher: Option<&Gitignore>,
+        old_matcher: Option<&IgnoreMatcher>,
+        new_matcher: Option<&IgnoreMatcher>,
     ) -> IgnoreRuleChange {
         let Some(old) = old else {
             return IgnoreRuleChange::Full {
@@ -154,10 +215,29 @@ impl IgnoreInputSnapshot {
         }
     }
 
+    /// Compiles the rules. In one compiled list the last match wins, so the
+    /// inputs go in by rising precedence.
     #[doc(hidden)]
-    pub fn build_matcher(&self) -> Option<Arc<Gitignore>> {
+    pub fn build_matcher(&self) -> Option<Arc<IgnoreMatcher>> {
+        let project = self.compile(None)?;
+        let nested = self
+            .repositories
+            .iter()
+            .filter_map(|repository| Some((repository.clone(), self.compile(Some(repository))?)))
+            .collect();
+        let matcher = IgnoreMatcher::new(project, nested);
+        (!matcher.is_empty()).then(|| Arc::new(matcher))
+    }
+
+    /// The rules for files whose innermost repository is `repository`, or for
+    /// those in no nested one.
+    fn compile(&self, repository: Option<&PathBuf>) -> Option<Gitignore> {
         let mut builder = GitignoreBuilder::new(&self.root);
-        for input in &self.inputs {
+        for input in self
+            .inputs
+            .iter()
+            .filter(|input| self.applies(input, repository))
+        {
             let contents = match std::str::from_utf8(&input.bytes) {
                 Ok(contents) => contents,
                 Err(error) => {
@@ -172,11 +252,7 @@ impl IgnoreInputSnapshot {
             for line in contents.lines() {
                 let rewritten;
                 let line = if input.nested {
-                    let Some(relative_dir) = input
-                        .path
-                        .parent()
-                        .and_then(|parent| parent.strip_prefix(&self.root).ok())
-                    else {
+                    let Ok(relative_dir) = input.scope.strip_prefix(&self.root) else {
                         continue;
                     };
                     let Some(value) =
@@ -200,13 +276,28 @@ impl IgnoreInputSnapshot {
         }
 
         match builder.build() {
-            Ok(matcher) if matcher.num_ignores() > 0 => Some(Arc::new(matcher)),
-            Ok(_) => None,
+            Ok(matcher) => Some(matcher),
             Err(error) => {
                 crate::slog_warn!("gitignore matcher build failed: {}", error);
                 None
             }
         }
+    }
+
+    fn applies(&self, input: &IgnoreInput, repository: Option<&PathBuf>) -> bool {
+        if input.kind == InputKind::Global {
+            return true;
+        }
+        if input.kind.stops_at_repository() {
+            let own = self
+                .repositories
+                .iter()
+                .find(|repository| input.scope.starts_with(repository));
+            return own == repository;
+        }
+        repository.is_none_or(|repository| {
+            input.scope.starts_with(repository) || repository.starts_with(&input.scope)
+        })
     }
 }
 
@@ -215,12 +306,19 @@ thread_local! {
     static SNAPSHOT_DIRECTORY_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn push_input(inputs: &mut Vec<IgnoreInput>, path: PathBuf, scope: PathBuf, nested: bool) {
+fn push_input(
+    inputs: &mut Vec<IgnoreInput>,
+    kind: InputKind,
+    path: PathBuf,
+    scope: PathBuf,
+    nested: bool,
+) {
     if !path.is_file() {
         return;
     }
     match std::fs::read(&path) {
         Ok(bytes) => inputs.push(IgnoreInput {
+            kind,
             path,
             scope,
             bytes,
@@ -230,24 +328,9 @@ fn push_input(inputs: &mut Vec<IgnoreInput>, path: PathBuf, scope: PathBuf, nest
     }
 }
 
-fn nested_input_order(root: &Path, left: &Path, right: &Path) -> std::cmp::Ordering {
-    let left_relative = left.strip_prefix(root).unwrap_or(left);
-    let right_relative = right.strip_prefix(root).unwrap_or(right);
-    left_relative
-        .components()
-        .count()
-        .cmp(&right_relative.components().count())
-        .then_with(|| left_relative.parent().cmp(&right_relative.parent()))
-        .then_with(|| {
-            let left_is_aftignore = left.file_name().is_some_and(|name| name == ".aftignore");
-            let right_is_aftignore = right.file_name().is_some_and(|name| name == ".aftignore");
-            left_is_aftignore.cmp(&right_is_aftignore)
-        })
-}
-
-fn hash_inputs(root: &Path, inputs: &[IgnoreInput]) -> blake3::Hash {
+fn hash_inputs(root: &Path, inputs: &[IgnoreInput], repositories: &[PathBuf]) -> blake3::Hash {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"aft-effective-ignore-inputs-v1\0");
+    hasher.update(b"aft-effective-ignore-inputs-v2\0");
     hasher.update(root.to_string_lossy().as_bytes());
     hasher.update(b"\0");
     for input in inputs {
@@ -258,6 +341,10 @@ fn hash_inputs(root: &Path, inputs: &[IgnoreInput]) -> blake3::Hash {
         hasher.update(path.as_bytes());
         hasher.update(&(input.bytes.len() as u64).to_le_bytes());
         hasher.update(&input.bytes);
+    }
+    for repository in repositories {
+        hasher.update(b"\0repository\0");
+        hasher.update(repository.to_string_lossy().as_bytes());
     }
     hasher.finalize()
 }
@@ -282,6 +369,15 @@ fn changed_scopes(old: &IgnoreInputSnapshot, new: &IgnoreInputSnapshot) -> Vec<P
         .map(|input| (input.path.clone(), input))
         .collect::<BTreeMap<_, _>>();
     let mut scopes = BTreeSet::new();
+    // Git's rules above a repository stop or start applying inside it.
+    for (one, other) in [(old, new), (new, old)] {
+        scopes.extend(
+            one.repositories
+                .iter()
+                .filter(|repository| !other.repositories.contains(repository))
+                .cloned(),
+        );
+    }
     for path in old_inputs.keys().chain(new_inputs.keys()) {
         let changed = match (old_inputs.get(path), new_inputs.get(path)) {
             (Some(old), Some(new)) => old.bytes != new.bytes || old.scope != new.scope,
@@ -313,6 +409,9 @@ fn collapse_scopes(scopes: BTreeSet<PathBuf>) -> Vec<PathBuf> {
 }
 
 fn additions_only(old: &IgnoreInputSnapshot, new: &IgnoreInputSnapshot) -> bool {
+    if old.repositories != new.repositories {
+        return false;
+    }
     let new_inputs = new
         .inputs
         .iter()
@@ -391,8 +490,8 @@ enum MembershipChange {
 
 fn membership_changes(
     scopes: &[PathBuf],
-    old_matcher: Option<&Gitignore>,
-    new_matcher: Option<&Gitignore>,
+    old_matcher: Option<&IgnoreMatcher>,
+    new_matcher: Option<&IgnoreMatcher>,
     change: MembershipChange,
 ) -> Vec<PathBuf> {
     let mut paths = BTreeSet::new();
@@ -439,7 +538,7 @@ fn membership_changes(
     paths.into_iter().collect()
 }
 
-fn matcher_ignores(matcher: Option<&Gitignore>, path: &Path) -> bool {
+fn matcher_ignores(matcher: Option<&IgnoreMatcher>, path: &Path) -> bool {
     matcher.is_some_and(|matcher| {
         path.starts_with(matcher.path())
             && matcher
@@ -594,14 +693,14 @@ mod tests {
         let before = std::time::Instant::now();
         let mut inputs = Vec::new();
         if let Some(global) = ignore::gitignore::gitconfig_excludes_path() {
-            push_input(&mut inputs, global, root.clone(), false);
+            push_input(&mut inputs, InputKind::Global, global, root.clone(), false);
         }
         for path in [
             root.join(".gitignore"),
             root.join(".aftignore"),
             root.join(".git/info/exclude"),
         ] {
-            push_input(&mut inputs, path, root.clone(), false);
+            push_input(&mut inputs, InputKind::Gitignore, path, root.clone(), false);
         }
         let mut directories = 0;
         let mut nested = ignore::WalkBuilder::new(&root)
@@ -628,12 +727,12 @@ mod tests {
             })
             .filter(|path| path.parent() != Some(root.as_path()))
             .collect::<Vec<_>>();
-        nested.sort_by(|left, right| nested_input_order(&root, left, right));
+        nested.sort();
         for path in nested {
             let scope = path.parent().unwrap().to_path_buf();
-            push_input(&mut inputs, path, scope, true);
+            push_input(&mut inputs, InputKind::Gitignore, path, scope, true);
         }
-        std::hint::black_box(hash_inputs(&root, &inputs));
+        std::hint::black_box(hash_inputs(&root, &inputs, &[]));
         let before_time = before.elapsed();
         SNAPSHOT_DIRECTORY_VISITS.with(|visits| visits.set(0));
         let after = std::time::Instant::now();
@@ -646,6 +745,7 @@ mod tests {
     fn snapshot(root: &Path, bytes: &[u8]) -> IgnoreInputSnapshot {
         let path = root.join("nested/.gitignore");
         let input = IgnoreInput {
+            kind: InputKind::Gitignore,
             scope: path.parent().unwrap().to_path_buf(),
             path,
             bytes: bytes.to_vec(),
@@ -653,7 +753,8 @@ mod tests {
         };
         IgnoreInputSnapshot {
             root: root.to_path_buf(),
-            content_hash: hash_inputs(root, std::slice::from_ref(&input)),
+            content_hash: hash_inputs(root, std::slice::from_ref(&input), &[]),
+            repositories: Vec::new(),
             inputs: vec![input],
         }
     }

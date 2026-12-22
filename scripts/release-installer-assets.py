@@ -14,6 +14,7 @@ from zipfile import BadZipFile, ZipFile
 
 BINARIES = ("ck-aft",)
 TARGETS = ("darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64", "windows-arm64", "windows-x64")
+NOTICE = "THIRD-PARTY-NOTICES.md"
 # The oldest public CortexKit core release whose daemon accepts this build.
 # AFT's settings declaration carries dependency marks (x-ck-requires,
 # x-ck-shown-when, x-ck-platforms) that only daemon 0.58 and later accept;
@@ -43,6 +44,7 @@ def check_archives(directory: Path) -> list[Path]:
             raise ValueError(f"{sidecar}: checksum does not match the ZIP")
         windows = target.startswith("windows-")
         members = {f"{binary}.exe", "aft-mxc-launch.exe"} if windows else {binary}
+        members.add(NOTICE)
         with ZipFile(path) as archive:
             entries = archive.infolist()
             if (len(entries) != len(members) or {entry.filename for entry in entries} != members
@@ -50,7 +52,7 @@ def check_archives(directory: Path) -> list[Path]:
                 names = " and ".join(sorted(members))
                 raise ValueError(f"{path}: expected only nonempty files at the ZIP root: {names}")
             if not windows:
-                mode = entries[0].external_attr >> 16
+                mode = archive.getinfo(binary).external_attr >> 16
                 if not stat.S_ISREG(mode) or not mode & stat.S_IXUSR:
                     raise ValueError(f"{path}: {binary} must be a regular executable")
             if archive.testzip() is not None:

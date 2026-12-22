@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "Which outside file changes reach the index store, and what it reports when it could not compare the checkout with its files; search ranking and routing are unchanged."
+}

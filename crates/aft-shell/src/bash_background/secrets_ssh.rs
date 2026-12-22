@@ -181,7 +181,8 @@ impl Runtime {
             if let Some(setup) = slot.borrow().as_ref() {
                 runtime.ssh = Some(setup.image.clone());
                 runtime.home = setup.home.clone();
-                runtime.plan = trusted_binary::readonly_test_plan();
+                runtime.plan =
+                    trusted_binary::readonly_test_plan(setup.image.path().parent().unwrap());
                 runtime.test_login = Some(setup.login.clone());
             }
         });

@@ -608,6 +608,9 @@ async fn step_order_settled_key_replay_bypasses_the_gate() {
     assert_eq!(std::fs::read_to_string(path).unwrap(), "after-needle\n");
 }
 
+/// The key of a call that expired long ago. Storage maintenance has already
+/// removed its row, so the key check of the new call finds nothing and the call
+/// takes its place in the step.
 async fn step_order_swept_key_fixture(retransmit: bool) {
     use crate::db::call_ledger as ledger;
     use cortexkit_role_tool_provider::call::{step_body, CallStep};
@@ -647,7 +650,8 @@ async fn step_order_swept_key_fixture(retransmit: bool) {
             1
         )
         .unwrap());
-        assert!(ledger::contains_key(&conn, &key).unwrap());
+        assert_eq!(ledger::sweep(&conn, ledger::now_ms()).unwrap(), 1);
+        assert!(!ledger::contains_key(&conn, &key).unwrap());
     }
 
     let later = step_body(
@@ -711,6 +715,57 @@ async fn step_order_swept_key_fixture(retransmit: bool) {
     }
     daemon.finish().await;
     assert_eq!(std::fs::read_to_string(path).unwrap(), "after-needle\n");
+}
+
+/// An expired row that maintenance has not removed yet still names a call that
+/// may have run. Its key is answered at once and never runs again.
+#[tokio::test]
+async fn step_order_expired_key_that_is_still_stored_is_answered_without_running() {
+    use crate::db::call_ledger as ledger;
+    use cortexkit_role_tool_provider::call::{step_body, CallStep};
+
+    let (_dir, root) = test_support::test_root("step-order-expired-key");
+    let ctx = test_support::test_ctx();
+    let path = root.as_path().join("file.txt");
+    std::fs::write(&path, "before-needle\n").unwrap();
+    let mut daemon = Daemon::start(root.as_path(), &ctx, &[], dispatch_step_file).await;
+    daemon.bind(root.as_path(), 1).await;
+    ctx.wait_for_database_settled(Instant::now() + Duration::from_secs(15))
+        .await;
+    let edit = custody_step_edit();
+    let key = ledger::Key {
+        carrier: "direct".into(),
+        call_key: "step-edit".into(),
+    };
+    let digest = cortexkit_role_tool_provider::catalog::composition_digest(
+        &json!({"name":"edit","schema_pin":null,"arguments":edit["arguments"]}),
+    )
+    .unwrap();
+    let with_conn = |check: &dyn Fn(&rusqlite::Connection)| {
+        let db = ctx.db().unwrap();
+        let conn = db.lock().unwrap();
+        check(&conn);
+    };
+    with_conn(&|conn| {
+        ledger::admit(conn, &key, &digest, None, ledger::State::DispatchStarted).unwrap();
+        let old = ledger::RecordedFrame {
+            ty: FrameType::Response,
+            body: b"{}".to_vec(),
+        };
+        assert!(ledger::settle(conn, &key, &old, "ok", None, 1).unwrap());
+    });
+
+    let later = step_body(edit, &CallStep::new("msg", 1, vec![0], vec![])).unwrap();
+    daemon.send(FrameType::Request, 1, 21, later).await;
+    let answer = daemon.reply(1, 21).await;
+    assert_eq!(answer.header.ty, FrameType::Error);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&answer.body).unwrap()["code"],
+        "result_not_retained"
+    );
+    with_conn(&|conn| assert!(ledger::contains_key(conn, &key).unwrap()));
+    daemon.finish().await;
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "before-needle\n");
 }
 
 #[tokio::test]

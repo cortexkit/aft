@@ -216,6 +216,8 @@ impl ProjectWatcher {
         }
         // Edits in a directory inotify couldn't watch reach the index only at
         // the next rescan, so name the gaps where an operator will look.
+        let unwatched = !gaps.is_empty();
+        counters.set_reporting_incomplete(unwatched);
         if let Some(first) = gaps.first() {
             crate::slog_warn!(
                 "watcher could not watch {} path(s) under {}; first: {} ({:?})",
@@ -345,6 +347,10 @@ impl ProjectWatcher {
                                 }
                                 thread_count.store(watched_directories.len(), Ordering::Release);
                                 rebuild_needed = false;
+                                // Files in the folders watched from here on may
+                                // have changed unreported until now.
+                                counters.note_reporting_break();
+                                counters.set_reporting_incomplete(unwatched);
                                 if let Some(sequence) = work.repair_sequence {
                                     // A loss during the walk needs a new walk; acknowledge
                                     // only what was pending when this walk started.
@@ -402,6 +408,7 @@ impl ProjectWatcher {
                         );
                         thread_count.store(watched_directories.len(), Ordering::Release);
                         rebuild_needed = true;
+                        counters.set_reporting_incomplete(true);
                         observed_generation = Some(generation);
 
                         counters.set_backend_exclusions(
@@ -2167,7 +2174,7 @@ pub(super) mod tests {
             std::fs::write(root.path().join(".gitignore"), "generated/\n").unwrap();
             let mut builder = GitignoreBuilder::new(&canonical_root);
             builder.add(root.path().join(".gitignore"));
-            let matcher = Arc::new(RwLock::new(Some(Arc::new(builder.build().unwrap()))));
+            let matcher = Arc::new(RwLock::new(Some(Arc::new(builder.build().unwrap().into()))));
             let generation = Arc::new(AtomicU64::new(1));
             let counters =
                 crate::watcher_backend::counters::watcher_counters_for_root(&canonical_root);
@@ -2339,7 +2346,7 @@ pub(super) mod tests {
         let child = directory.join("nested");
         std::fs::create_dir_all(&child).unwrap();
         let matcher = Arc::new(RwLock::new(Some(Arc::new(
-            GitignoreBuilder::new(&root).build().unwrap(),
+            GitignoreBuilder::new(&root).build().unwrap().into(),
         ))));
         let walked = collect_watch_directories(
             &crate::watcher_filter::WatcherWalkBoundary::for_root(&root).unwrap(),
@@ -2423,7 +2430,7 @@ pub(super) mod tests {
         std::fs::create_dir(root.join("healthy")).unwrap();
         let mut builder = GitignoreBuilder::new(&root);
         builder.add_line(None, "*.tmp").unwrap();
-        let matcher = Arc::new(RwLock::new(Some(Arc::new(builder.build().unwrap()))));
+        let matcher = Arc::new(RwLock::new(Some(Arc::new(builder.build().unwrap().into()))));
         let (tx, rx) = mpsc::channel();
         let (installed_tx, installed_rx) = mpsc::channel();
         let _watcher = ProjectWatcher::create_with_watch(
@@ -2633,7 +2640,7 @@ pub(super) mod tests {
         std::fs::create_dir_all(root.join("src")).unwrap();
         std::fs::create_dir_all(root.join("target/generated")).unwrap();
         let matcher = Arc::new(RwLock::new(Some(Arc::new(
-            GitignoreBuilder::new(&root).build().unwrap(),
+            GitignoreBuilder::new(&root).build().unwrap().into(),
         ))));
         assert_eq!(
             collect_watch_directories(
@@ -2804,7 +2811,7 @@ pub(super) mod tests {
         let canonical_root = std::fs::canonicalize(root.path()).unwrap();
         let mut builder = GitignoreBuilder::new(&canonical_root);
         builder.add(root.path().join(".gitignore"));
-        let matcher = Arc::new(RwLock::new(Some(Arc::new(builder.build().unwrap()))));
+        let matcher = Arc::new(RwLock::new(Some(Arc::new(builder.build().unwrap().into()))));
         let generation = Arc::new(AtomicU64::new(1));
         let (tx, _rx) = mpsc::channel();
 
@@ -2839,7 +2846,7 @@ pub(super) mod tests {
         std::fs::write(root.path().join(".gitignore"), "generated/\n").unwrap();
         let mut builder = GitignoreBuilder::new(&canonical_root);
         builder.add(root.path().join(".gitignore"));
-        *matcher.write().unwrap() = Some(Arc::new(builder.build().unwrap()));
+        *matcher.write().unwrap() = Some(Arc::new(builder.build().unwrap().into()));
         generation.fetch_add(1, Ordering::Release);
         super::super::counters::watcher_counters_for_root(&canonical_root)
             .wake_for_matcher(&generation);
@@ -2858,7 +2865,7 @@ pub(super) mod tests {
         let canonical_root = std::fs::canonicalize(root.path()).unwrap();
         let mut builder = GitignoreBuilder::new(&canonical_root);
         builder.add(root.path().join(".gitignore"));
-        let matcher = Arc::new(RwLock::new(Some(Arc::new(builder.build().unwrap()))));
+        let matcher = Arc::new(RwLock::new(Some(Arc::new(builder.build().unwrap().into()))));
         let generation = Arc::new(AtomicU64::new(1));
         let (tx, _rx) = mpsc::channel();
         let watcher = ProjectWatcher::create(
@@ -3078,7 +3085,7 @@ pub(super) mod tests {
         let canonical_root = std::fs::canonicalize(root.path()).unwrap();
         let mut builder = GitignoreBuilder::new(&canonical_root);
         builder.add(root.path().join(".gitignore"));
-        let matcher = Arc::new(RwLock::new(Some(Arc::new(builder.build().unwrap()))));
+        let matcher = Arc::new(RwLock::new(Some(Arc::new(builder.build().unwrap().into()))));
         let (tx, rx) = mpsc::channel();
         let _watcher = ProjectWatcher::create(
             canonical_root.clone(),
@@ -3143,7 +3150,7 @@ pub(super) mod tests {
         let canonical_root = std::fs::canonicalize(root.path()).unwrap();
         let mut builder = GitignoreBuilder::new(&canonical_root);
         builder.add(root.path().join(".gitignore"));
-        let matcher = Arc::new(RwLock::new(Some(Arc::new(builder.build().unwrap()))));
+        let matcher = Arc::new(RwLock::new(Some(Arc::new(builder.build().unwrap().into()))));
         let fresh = canonical_root.join("fresh");
         let excluded = fresh.join("excluded");
         std::fs::create_dir_all(&excluded).unwrap();
@@ -3283,7 +3290,7 @@ pub(super) mod tests {
         let canonical_root = std::fs::canonicalize(root.path()).unwrap();
         let mut builder = GitignoreBuilder::new(&canonical_root);
         builder.add(root.path().join(".gitignore"));
-        let matcher = Arc::new(RwLock::new(Some(Arc::new(builder.build().unwrap()))));
+        let matcher = Arc::new(RwLock::new(Some(Arc::new(builder.build().unwrap().into()))));
         let generation = Arc::new(AtomicU64::new(1));
         let (tx, _rx) = mpsc::channel();
         let watcher =

@@ -2,7 +2,7 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
-use super::{record_measured_relief, AllocatorPressureRelief, CheckoutReliefSource};
+use super::{record_measured_relief, CheckoutReliefSource};
 
 const MIN_INTERVAL: Duration = Duration::from_secs(30);
 static WINDOWS: ReliefWindows = ReliefWindows::new();
@@ -72,7 +72,7 @@ pub fn request_checkout_allocator_relief(source: CheckoutReliefSource) {
         .name("aft-checkout-relief".into())
         .spawn(move || {
             let _in_flight = in_flight;
-            let relief = relieve();
+            let relief = super::relieve_allocator_pressure();
             record_measured_relief(source, &relief);
             log::info!(
                 "checkout allocator relief: source={source} allocator_accounting_bytes={} rss_bytes_before={:?} rss_bytes_after={:?} phys_footprint_bytes_before={:?} phys_footprint_bytes_after={:?}",
@@ -86,29 +86,6 @@ pub fn request_checkout_allocator_relief(source: CheckoutReliefSource) {
     if let Err(error) = result {
         log::warn!("could not start checkout allocator relief: source={source}: {error}");
     }
-}
-
-#[cfg(target_os = "linux")]
-fn relieve() -> AllocatorPressureRelief {
-    super::relieve_allocator_pressure()
-}
-
-#[cfg(target_os = "macos")]
-fn relieve() -> AllocatorPressureRelief {
-    // Measure process residency without a malloc-zone statistics walk.
-    let before = super::ResidentReading::read();
-    let reported = super::mac_pressure_relief_bytes();
-    let after = super::ResidentReading::read();
-    let stats =
-        super::AllocatorMemorySnapshot::not_estimated("checkout_relief_skips_allocator_statistics");
-    AllocatorPressureRelief::from_observations(
-        reported,
-        super::RELIEF_ACCOUNTING_SOURCE_MACOS,
-        before,
-        after,
-        stats.clone(),
-        stats,
-    )
 }
 
 #[cfg(test)]
