@@ -212,70 +212,164 @@ enum GateLoss {
     DrainsRevoke,
 }
 
+type RevokeGate = Arc<aft_engine::late_result_bus::grant_revokes::Gate>;
+
+impl GateLoss {
+    const ALL: [Self; 5] = [
+        Self::RevokePending,
+        Self::ReaderGone,
+        Self::Disconnected,
+        Self::DrainsClean,
+        Self::DrainsRevoke,
+    ];
+
+    fn happen<R>(self, gate: &RevokeGate, reader: &std::sync::Mutex<Option<R>>) {
+        match self {
+            Self::RevokePending => gate.leave_revoke_pending_for_test(),
+            Self::ReaderGone => drop(reader.lock().unwrap().take()),
+            Self::Disconnected | Self::DrainsClean | Self::DrainsRevoke => {
+                gate.end_session_for_test()
+            }
+        }
+        assert!(!gate.programs_ready());
+    }
+
+    /// The next connection's drain, if there is one: late enough that the
+    /// check first sees the reader gone, well inside its two-second wait.
+    fn recover(self, gate: &RevokeGate, db: &DbMutex, id: &str) {
+        if matches!(self, Self::DrainsClean | Self::DrainsRevoke) {
+            std::thread::sleep(Duration::from_millis(300));
+            if self == Self::DrainsRevoke {
+                program_grants::revoke(&db.lock().unwrap(), id).unwrap();
+            }
+            gate.drain_for_test();
+        }
+    }
+
+    /// Only a drain that leaves the programs saved lets the launch go ahead.
+    fn check(self, ctx: &AppContext, req: &RawRequest, response: &Response) {
+        if self == Self::DrainsClean {
+            assert_header(&output(ctx, req, response));
+        } else {
+            assert!(!response.success, "{self:?}: launched on the old proof");
+            card(response);
+            assert_eq!(ctx.bash_background().try_health_counts().unwrap().running, 0);
+        }
+    }
+}
+
 #[test]
-fn sandbox_escape_revoke_reader_lost_during_the_unlocked_check_stops_the_old_proof() {
-    use GateLoss::*;
-    for loss in [RevokePending, ReaderGone, Disconnected, DrainsClean, DrainsRevoke] {
+fn sandbox_escape_revoke_reader_lost_during_a_registration_read_stops_the_old_proof() {
+    for loss in GateLoss::ALL {
         let (_dir, base, project, ctx, reader) = drained_project();
         drop(reader);
         linked_worktree(&project, &base.join("linked"));
         let gate = ctx.app().grant_revoke_gate().clone();
         let req = request("seq 2");
-        // Lose the reader at each read in turn, so also during the last
-        // filesystem pass before the launch is bound.
+        // Lose the reader at each read in turn, across both passes.
         for at in 0.. {
-            let reader = Rc::new(RefCell::new(Some(gate.start_for_test())));
+            let reader = std::sync::Mutex::new(Some(gate.start_for_test()));
             gate.drain_for_test();
             let id = grant(&ctx, &project, &[], &["seq"]);
             let seen = Rc::new(Cell::new(0));
-            let drained = Rc::new(RefCell::new(None));
+            let recovery = Rc::new(RefCell::new(None));
             let response = {
-                let (gate, db) = (gate.clone(), ctx.db().unwrap());
-                let (reader, seen, drained) = (reader.clone(), seen.clone(), drained.clone());
-                let id = id.clone();
+                let (gate, db, id) = (gate.clone(), ctx.db().unwrap(), id.clone());
+                let (seen, recovery) = (seen.clone(), recovery.clone());
                 registration_reads::with_observer(
                     move |_| {
-                        if seen.replace(seen.get() + 1) != at {
-                            return;
-                        }
-                        match loss {
-                            RevokePending => gate.leave_revoke_pending_for_test(),
-                            ReaderGone => drop(reader.borrow_mut().take()),
-                            Disconnected | DrainsClean | DrainsRevoke => gate.end_session_for_test(),
-                        }
-                        assert!(!gate.programs_ready());
-                        if matches!(loss, DrainsClean | DrainsRevoke) {
+                        if seen.replace(seen.get() + 1) == at {
+                            loss.happen(&gate, &reader);
                             let (gate, db, id) = (gate.clone(), db.clone(), id.clone());
-                            // Late enough that the check first sees the
-                            // reader gone, well inside its two-second wait.
-                            *drained.borrow_mut() = Some(std::thread::spawn(move || {
-                                std::thread::sleep(Duration::from_millis(300));
-                                if loss == DrainsRevoke {
-                                    program_grants::revoke(&db.lock().unwrap(), &id).unwrap();
-                                }
-                                gate.drain_for_test();
-                            }));
+                            *recovery.borrow_mut() =
+                                Some(std::thread::spawn(move || loss.recover(&gate, &db, &id)));
                         }
                     },
                     || launch(&req, &ctx),
                 )
             };
-            if let Some(drained) = drained.borrow_mut().take() {
-                drained.join().unwrap();
+            if let Some(recovery) = recovery.borrow_mut().take() {
+                recovery.join().unwrap();
             }
-            let lost = seen.get() > at;
-            if !lost || loss == DrainsClean {
+            if seen.get() <= at {
                 assert_header(&output(&ctx, &req, &response));
-            } else {
-                assert!(!response.success, "{loss:?} at read {at} launched on the old proof");
-                card(&response);
-                assert_eq!(ctx.bash_background().try_health_counts().unwrap().running, 0);
-            }
-            program_grants::revoke(&ctx.db().unwrap().lock().unwrap(), &id).unwrap();
-            if !lost {
                 assert!(at >= 2, "both passes read registrations, saw {at}");
                 break;
             }
+            loss.check(&ctx, &req, &response);
+            program_grants::revoke(&ctx.db().unwrap().lock().unwrap(), &id).unwrap();
         }
     }
+}
+
+/// The reader can also go away after the last filesystem read, while the
+/// launch waits for the database to bind. Only the readiness check made under
+/// the lock sees that.
+#[test]
+fn sandbox_escape_revoke_reader_lost_while_a_launch_waits_to_bind_stops_the_old_proof() {
+    for loss in GateLoss::ALL {
+        let (_dir, base, project, ctx, reader) = drained_project();
+        linked_worktree(&project, &base.join("linked"));
+        let gate = ctx.app().grant_revoke_gate().clone();
+        let id = grant(&ctx, &project, &[], &["seq"]);
+        let mut req = request("seq 2");
+        let reads = Rc::new(Cell::new(0));
+        let response = {
+            let reads = reads.clone();
+            registration_reads::with_observer(
+                move |_| reads.set(reads.get() + 1),
+                || launch(&req, &ctx),
+            )
+        };
+        assert_header(&output(&ctx, &req, &response));
+        let last = reads.replace(0) - 1;
+
+        // A new session starts without payloads, so the first manifest there
+        // is the one this launch writes once its last read is behind it.
+        req.session_id = Some("waits-to-bind".into());
+        let session = crate::bash_background::persistence::session_tasks_dir(
+            &crate::bash_background::task_storage_dir(&ctx),
+            req.session(),
+        );
+        let reader = Arc::new(std::sync::Mutex::new(Some(reader)));
+        let holder = Rc::new(RefCell::new(None));
+        let response = {
+            let (db, holder) = (ctx.db().unwrap(), holder.clone());
+            registration_reads::with_observer(
+                move |_| {
+                    if reads.replace(reads.get() + 1) != last {
+                        return;
+                    }
+                    let (gate, db, id) = (gate.clone(), db.clone(), id.clone());
+                    let (reader, session) = (reader.clone(), session.clone());
+                    let (locked, holding) = std::sync::mpsc::channel();
+                    *holder.borrow_mut() = Some(std::thread::spawn(move || {
+                        let conn = db.lock().unwrap();
+                        locked.send(()).unwrap();
+                        let deadline = Instant::now() + Duration::from_secs(10);
+                        while !payload_written(&session) {
+                            assert!(Instant::now() < deadline, "no payload was written");
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        loss.happen(&gate, &reader);
+                        drop(conn);
+                        loss.recover(&gate, &db, &id);
+                    }));
+                    holding.recv().unwrap();
+                },
+                || launch(&req, &ctx),
+            )
+        };
+        holder.borrow_mut().take().unwrap().join().unwrap();
+        loss.check(&ctx, &req, &response);
+    }
+}
+
+fn payload_written(session: &Path) -> bool {
+    use crate::bash_background::persistence::MANIFEST_FILE;
+    fs::read_dir(session).is_ok_and(|tasks| {
+        tasks
+            .filter_map(Result::ok)
+            .any(|task| task.path().join("control").join(MANIFEST_FILE).is_file())
+    })
 }
