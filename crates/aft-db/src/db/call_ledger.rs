@@ -883,8 +883,9 @@ pub fn settle_event(
     frame: &RecordedFrame,
     outcome: &str,
     now: i64,
+    source: Option<&[u8]>,
 ) -> rusqlite::Result<bool> {
-    settle_matching(conn, key, Some(event_id), frame, outcome, None, now, None)
+    settle_matching(conn, key, Some(event_id), frame, outcome, None, now, source)
 }
 
 pub fn settle_with_tool_result_source(

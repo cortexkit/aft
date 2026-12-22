@@ -387,7 +387,9 @@ impl WatchYields {
 
 #[cfg(test)]
 use crate::commands::bash_watch::restart::{copy_watch_response, watch_is_held};
-pub(crate) use crate::commands::bash_watch::restart::{watch_finished, watch_unknown, WatchWait};
+pub(crate) use crate::commands::bash_watch::restart::{
+    watch_finished, watch_unknown, WatchRow, WatchWait,
+};
 
 pub(super) fn watch_can_hold(signal: &crate::commands::bash_watch::YieldSignal) -> bool {
     crate::commands::bash_watch::restart::reserve_watch_hold(signal)
@@ -454,7 +456,7 @@ pub(super) fn restart_held_frame(
 
 pub(crate) fn settle_watch(
     wait: &WatchWait,
-    key: &crate::db::call_ledger::Key,
+    row: &WatchRow,
     structured: bool,
     response: crate::protocol::Response,
 ) {
@@ -463,16 +465,8 @@ pub(crate) fn settle_watch(
         let ctx = wait.ctx();
         let db = ctx.db().ok_or("Call ledger is unavailable")?;
         let conn = db.lock().map_err(|e| e.to_string())?;
-        crate::db::call_ledger::settle_with_tool_result_source(
-            &conn,
-            key,
-            &frame,
-            &crate::db::call_ledger::outcome(&frame),
-            None,
-            crate::db::call_ledger::now_ms(),
-            source.as_deref(),
-        )
-        .map_err(|e| e.to_string())?;
+        row.settle(&conn, &frame, &ledger::outcome(&frame), source.as_deref())
+            .map_err(|e| e.to_string())?;
         Ok(())
     })();
     if let Err(error) = stored {
@@ -554,36 +548,6 @@ fn resumable_until(saved: &Value, now_ms: i64) -> Option<i64> {
         .then_some(until)
 }
 
-/// The ledger row of a held watch. The event id tells it from the row of a
-/// later call that reuses the key once this watch is settled and acknowledged.
-#[derive(Clone)]
-pub(super) struct WatchRow {
-    key: ledger::Key,
-    event_id: String,
-}
-
-impl WatchRow {
-    fn settle(
-        &self,
-        db: &crate::db::DbMutex,
-        result: &ledger::RecordedFrame,
-        outcome: &str,
-    ) -> rusqlite::Result<()> {
-        let conn = db.lock().map_err(|_| rusqlite::Error::InvalidQuery)?;
-        let now = ledger::now_ms();
-        ledger::settle_event(&conn, &self.key, &self.event_id, result, outcome, now).map(|_| ())
-    }
-
-    fn settle_unknown(&self, db: &crate::db::DbMutex) -> rusqlite::Result<()> {
-        self.settle(db, &ledger::unknown_held_result(), "outcome_unknown")
-    }
-
-    fn settle_stopped(&self, db: &crate::db::DbMutex) {
-        let result = crate::commands::bash_watch::restart::cancelled_watch_result();
-        settle_or_warn(|| self.settle(db, &result, "cancelled"));
-    }
-}
-
 /// Watches saved by an earlier AFT process that no pass has claimed yet.
 #[derive(Default)]
 struct SavedWatches {
@@ -662,7 +626,7 @@ impl SavedWatches {
     /// project may be settling them at the same time; the first one wins.
     fn settle_expired(&self, db: &crate::db::DbMutex) -> rusqlite::Result<()> {
         for row in &self.expired {
-            row.settle_unknown(db)?;
+            settle_unknown_watch(db, row)?;
         }
         Ok(())
     }
@@ -677,6 +641,18 @@ fn watch_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WatchRow> {
         },
         event_id: row.get(2)?,
     })
+}
+
+fn settle_unknown_watch(db: &crate::db::DbMutex, row: &WatchRow) -> rusqlite::Result<()> {
+    let conn = db.lock().map_err(|_| rusqlite::Error::InvalidQuery)?;
+    row.settle_unknown(&conn).map(|_| ())
+}
+
+fn settle_stopped_watch(db: &crate::db::DbMutex, row: &WatchRow) {
+    settle_or_warn(|| {
+        let conn = db.lock().map_err(|_| rusqlite::Error::InvalidQuery)?;
+        row.settle_cancelled(&conn).map(|_| ())
+    });
 }
 
 /// Settle a watch that this process claimed or stopped. No later scan would
@@ -748,7 +724,7 @@ fn recover_watches_with_fence_observer(
             ))
         })();
         let Some((budget, limit_ms)) = timing else {
-            settle_or_warn(|| row.settle_unknown(&db));
+            settle_or_warn(|| settle_unknown_watch(&db, &row));
             continue;
         };
         let request = crate::protocol::RawRequest {
@@ -761,7 +737,7 @@ fn recover_watches_with_fence_observer(
         let signal = Arc::new(crate::commands::bash_watch::YieldSignal::default());
         crate::commands::bash_watch::restart::recover_watch_hold(
             &signal,
-            key.clone(),
+            row.clone(),
             body["_aft_include_structured"] == true,
             WatchWait::new(ctx.clone(), request.clone(), budget, limit_ms),
         );
@@ -776,7 +752,7 @@ fn recover_watches_with_fence_observer(
             &signal,
         ) {
             on_fenced(key);
-            row.settle_stopped(&db);
+            settle_stopped_watch(&db, &row);
             continue;
         }
         let outcome = crate::sandbox_spawn::with_authenticated_principal(principal, || {
@@ -971,7 +947,7 @@ pub(super) fn cancel_stopped_watches(executor: &super::Executor, watches: &[Watc
     // Every project shares one ledger database, so any project's context will do.
     if let Some(db) = executor.actor_contexts().iter().find_map(|ctx| ctx.db()) {
         for watch in watches {
-            watch.settle_stopped(&db);
+            settle_stopped_watch(&db, watch);
         }
     }
 }
@@ -1006,6 +982,34 @@ mod tests {
         ctx
     }
 
+    fn ledger_row(ctx: &crate::context::AppContext, key: &ledger::Key) -> WatchRow {
+        let db = ctx.db().unwrap();
+        let row = ledger::get(&db.lock().unwrap(), key).unwrap().unwrap();
+        WatchRow {
+            key: row.key,
+            event_id: row.event_id,
+        }
+    }
+
+    /// The watch is settled and acknowledged, and a later call that is still
+    /// running reuses its key.
+    fn reuse_key(ctx: &crate::context::AppContext, key: &ledger::Key) {
+        let db = ctx.db().unwrap();
+        let conn = db.lock().unwrap();
+        let result = ledger::unknown_held_result();
+        assert!(ledger::settle(&conn, key, &result, "ok", None, ledger::now_ms()).unwrap());
+        assert!(ledger::drop_entry(&conn, key).unwrap());
+        let state = ledger::State::DispatchStarted;
+        ledger::admit(&conn, key, "later", None, state).unwrap();
+    }
+
+    fn assert_later_call_runs(ctx: &crate::context::AppContext, key: &ledger::Key) {
+        let db = ctx.db().unwrap();
+        let row = ledger::get(&db.lock().unwrap(), key).unwrap().unwrap();
+        assert_eq!(row.digest, "later");
+        assert_eq!(row.state, ledger::State::DispatchStarted, "{row:?}");
+    }
+
     struct LiveHeldWatch {
         _dir: tempfile::TempDir,
         ctx: Arc<crate::context::AppContext>,
@@ -1038,17 +1042,6 @@ mod tests {
                 "id":"watch", "command":"bash_watch", "task_id":"bash-live"
             }))
             .unwrap();
-            crate::commands::bash_watch::restart::recover_watch_hold(
-                &signal,
-                key.clone(),
-                true,
-                WatchWait::new(
-                    ctx.clone(),
-                    request,
-                    crate::blocking_wait::ReplyBudget::new(Instant::now(), None),
-                    3000,
-                ),
-            );
             ledger::admit(
                 &ctx.db().unwrap().lock().unwrap(),
                 &key,
@@ -1057,6 +1050,17 @@ mod tests {
                 ledger::State::DispatchStarted,
             )
             .unwrap();
+            crate::commands::bash_watch::restart::recover_watch_hold(
+                &signal,
+                ledger_row(&ctx, &key),
+                true,
+                WatchWait::new(
+                    ctx.clone(),
+                    request,
+                    crate::blocking_wait::ReplyBudget::new(Instant::now(), None),
+                    3000,
+                ),
+            );
             Self {
                 _dir: dir,
                 ctx,
@@ -1120,6 +1124,45 @@ mod tests {
         );
         assert!(Arc::ptr_eq(&stops[0].signal, &fixture.signal));
         assert_eq!(registered, HashSet::from([fixture.key]));
+    }
+
+    /// Another AFT process can settle a watch that this one still waits for.
+    #[test]
+    fn a_held_watch_that_ends_late_spares_a_later_call_that_reused_the_key() {
+        crate::subc::lower_hooks::register();
+        type End = fn(&crate::commands::bash_watch::YieldSignal);
+        let ends: [(&str, End); 3] = [
+            ("completed", |signal| {
+                let done = json!({"output":"done", "status":"completed"});
+                let done = crate::protocol::Response::success("watch", done);
+                assert!(watch_finished(signal, &done));
+            }),
+            ("failed", |signal| {
+                let failed = crate::protocol::Response::error("watch", "failed", "failed");
+                assert!(watch_finished(signal, &failed));
+            }),
+            ("unknown", watch_unknown),
+        ];
+        // A watch resumed after a restart, and one this process put on hold.
+        for held_here in [false, true] {
+            for (name, end) in &ends {
+                let settled = LiveHeldWatch::new();
+                let reused = LiveHeldWatch::new();
+                for fixture in [&settled, &reused] {
+                    if held_here {
+                        assert!(fixture.commit_hold());
+                    }
+                }
+                end(&settled.signal);
+                let db = settled.ctx.db().unwrap();
+                let row = ledger::get(&db.lock().unwrap(), &settled.key).unwrap();
+                assert_eq!(row.unwrap().state, ledger::State::Settled, "{name}");
+
+                reuse_key(&reused.ctx, &reused.key);
+                end(&reused.signal);
+                assert_later_call_runs(&reused.ctx, &reused.key);
+            }
+        }
     }
 
     #[test]
@@ -1225,7 +1268,7 @@ mod tests {
         )
         .unwrap();
         ordinary.project_tool_result().unwrap();
-        settle_watch(&wait, &key, true, response);
+        settle_watch(&wait, &ledger_row(&ctx, &key), true, response);
         let row = ledger::get(&ctx.db().unwrap().lock().unwrap(), &key)
             .unwrap()
             .unwrap();
@@ -1840,25 +1883,6 @@ mod tests {
             saved
         }
 
-        /// The watch is settled and acknowledged, and a later call that is
-        /// still running reuses its key.
-        fn reuse_key(&self, ctx: &crate::context::AppContext) {
-            let db = ctx.db().unwrap();
-            let conn = db.lock().unwrap();
-            let result = ledger::unknown_held_result();
-            let now = ledger::now_ms();
-            assert!(ledger::settle(&conn, &self.key, &result, "ok", None, now).unwrap());
-            assert!(ledger::drop_entry(&conn, &self.key).unwrap());
-            let state = ledger::State::DispatchStarted;
-            ledger::admit(&conn, &self.key, "later", None, state).unwrap();
-        }
-
-        fn assert_later_call_runs(&self, ctx: &crate::context::AppContext) {
-            let row = self.row(ctx);
-            assert_eq!(row.digest, "later");
-            assert_eq!(row.state, ledger::State::DispatchStarted, "{row:?}");
-        }
-
         fn row(&self, ctx: &crate::context::AppContext) -> ledger::Row {
             let db = ctx.db().unwrap();
             let conn = db.lock().unwrap();
@@ -2003,9 +2027,9 @@ mod tests {
         let db = other.db().unwrap();
         let found = SavedWatches::scan(&db, Some(&saved.other)).unwrap();
         assert_eq!(found.expired.len(), 1);
-        saved.reuse_key(&other);
+        reuse_key(&other, &saved.key);
         found.settle_expired(&db).unwrap();
-        saved.assert_later_call_runs(&other);
+        assert_later_call_runs(&other, &saved.key);
     }
 
     #[tokio::test]
@@ -2017,11 +2041,11 @@ mod tests {
         let fenced = std::cell::Cell::new(false);
         recover_watches_with_fence_observer(own.clone(), &watches, |_| {
             fenced.set(true);
-            saved.reuse_key(&own);
+            reuse_key(&own, &saved.key);
         })
         .unwrap();
         assert!(fenced.get(), "the stop blocked the watch from resuming");
-        saved.assert_later_call_runs(&own);
+        assert_later_call_runs(&own, &saved.key);
     }
 
     #[tokio::test]
@@ -2039,13 +2063,13 @@ mod tests {
             true,
             Instant::now() + Duration::from_secs(1),
             |watches| {
-                saved.reuse_key(&other);
+                reuse_key(&other, &saved.key);
                 cancel_stopped_watches(&executor, watches);
             },
             |_, stop| reported.push(stop),
         )
         .unwrap();
-        saved.assert_later_call_runs(&other);
+        assert_later_call_runs(&other, &saved.key);
         assert!(
             matches!(reported[..], [RecordedWatchStop::Found]),
             "the later call's state is not the watch's"
