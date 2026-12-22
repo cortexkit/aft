@@ -84,6 +84,22 @@ impl Bound {
         wait_until(|| !self.work().running());
     }
 
+    /// Settles as beside a prompt watcher, which meets a cookie at once.
+    /// Returns whether the bind made one. A late cookie makes the bind
+    /// compare every file, which would hide that it relied on the watcher.
+    fn settle_meeting_cookies(&self) -> bool {
+        let made = std::cell::Cell::new(false);
+        wait_until(|| {
+            let waiting = self.work().rebind.lock().waiting.is_some();
+            if waiting {
+                made.set(true);
+                self.meet_cookie();
+            }
+            !waiting && !self.work().running()
+        });
+        made.get()
+    }
+
     fn write(&self, relative: &str, text: &str) -> PathBuf {
         let path = self.fixture.root().join(relative);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -195,14 +211,21 @@ fn whatever_ends_the_watchers_proof_makes_the_next_bind_compare_every_file() {
             rebind.proven.as_mut().unwrap().rules = OutsideRules::read(&other.path().join("root"));
         }),
     ];
+    let mut relied_on_the_watcher = Vec::new();
     for (what, end) in ends {
         let mut bound = Bound::proven();
         bound.write("src/unreported.rs", "pub fn unreported() {}\n");
         end(&mut bound);
         bound.bind();
-        bound.settle();
-        assert!(bound.holds("src/unreported.rs"), "{what}");
+        let made_a_cookie = bound.settle_meeting_cookies();
+        if made_a_cookie || !bound.holds("src/unreported.rs") {
+            relied_on_the_watcher.push(what);
+        }
     }
+    assert!(
+        relied_on_the_watcher.is_empty(),
+        "{relied_on_the_watcher:?}"
+    );
 }
 
 #[test]
