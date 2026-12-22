@@ -56,7 +56,7 @@ fn verify_signature(public: &[u8], data: &[u8], signature: &[u8]) {
     key.verify(data, bytes).unwrap();
 }
 
-fn key() -> ssh_key::PrivateKey {
+pub(super) fn key() -> ssh_key::PrivateKey {
     ssh_key::PrivateKey::random(&mut rand::rngs::OsRng, ssh_key::Algorithm::Ed25519).unwrap()
 }
 
@@ -83,8 +83,8 @@ fn exchange(socket: &mut UnixStream, bytes: &[u8]) -> std::io::Result<Vec<u8>> {
     receive(socket)
 }
 
-struct Upstream {
-    socket: PathBuf,
+pub(super) struct Upstream {
+    pub(super) socket: PathBuf,
     signs: Arc<AtomicUsize>,
     stop: Arc<std::sync::atomic::AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -92,7 +92,7 @@ struct Upstream {
 }
 
 impl Upstream {
-    fn new(private: ssh_key::PrivateKey) -> Self {
+    pub(super) fn new(private: ssh_key::PrivateKey) -> Self {
         let root = tempfile::tempdir_in(helper::socket_parent()).unwrap();
         let socket = root.path().join("upstream.sock");
         let server = UnixListener::bind(&socket).unwrap();
@@ -160,7 +160,7 @@ impl Drop for Upstream {
 }
 
 #[derive(Default)]
-struct Cards(Mutex<Vec<serde_json::Value>>);
+pub(super) struct Cards(pub(super) Mutex<Vec<serde_json::Value>>);
 
 impl approval::Consent for Cards {
     fn request<'a>(
@@ -366,19 +366,21 @@ impl Wiring {
             consent: self.cards.clone(),
             vault: Arc::new(crate::local_secret::statement::fake::StrictVault::default()),
             lost,
-            image: crate::local_secret::trusted_binary::TrustedBinary::test_fixture_image(),
             home: self.home.clone(),
             known_hosts_plan: plan,
-            login: Login {
-                target: crate::local_secret::statement::SshTarget {
-                    user: "alice".into(),
-                    host: "example.com".into(),
-                    port: 22,
+            client: Some((
+                crate::local_secret::trusted_binary::TrustedBinary::test_fixture_image(),
+                Login {
+                    target: crate::local_secret::statement::SshTarget {
+                        user: "alice".into(),
+                        host: "example.com".into(),
+                        port: 22,
+                    },
+                    argv: vec!["ssh".into(), "alice@example.com".into()],
+                    cwd: self.root.path().to_owned(),
+                    identity_files: Vec::new(),
                 },
-                argv: vec!["ssh".into(), "alice@example.com".into()],
-                cwd: self.root.path().to_owned(),
-                identity_files: Vec::new(),
-            },
+            )),
         };
         let stamp = serde_json::from_value(json!({
             "owner":{"kind":"reserved","module_id":aft_base::prefrontal::MODULE_ID},
@@ -548,7 +550,7 @@ fn local_ssh_strict_seatbelt_call_connects_to_its_agent() {
     );
 }
 
-fn spawn_test_context(project_root: &Path, storage_dir: &Path) -> AppContext {
+pub(super) fn spawn_test_context(project_root: &Path, storage_dir: &Path) -> AppContext {
     aft_tools::tools_test_support::test_context(
         Box::new(crate::parser::TreeSitterProvider::new()),
         crate::config::Config {
@@ -560,7 +562,7 @@ fn spawn_test_context(project_root: &Path, storage_dir: &Path) -> AppContext {
     )
 }
 
-fn spawn_test_request(id: &str, command: &str, background: bool) -> RawRequest {
+pub(super) fn spawn_test_request(id: &str, command: &str, background: bool) -> RawRequest {
     serde_json::from_value(json!({
         "id": id,
         "command": "bash",

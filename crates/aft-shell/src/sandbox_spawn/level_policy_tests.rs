@@ -287,6 +287,45 @@ fn sandbox_level_policy_required_plan_refusal_names_the_secret_requirement() {
         .contains("test launcher unavailable"));
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn sandbox_level_policy_lists_the_included_system_ssh_configuration() {
+    use super::linux_mount_policy::system_ssh_config::tests::FOLDER;
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let folder = base.join("ssh");
+    let included = folder.join("ssh_config.d/proxy.conf");
+    std::fs::create_dir_all(included.parent().unwrap()).unwrap();
+    std::fs::write(folder.join("ssh_config"), "Include ssh_config.d/*.conf\n").unwrap();
+    std::fs::write(&included, "").unwrap();
+    std::fs::set_permissions(
+        &included,
+        std::os::unix::fs::PermissionsExt::from_mode(0o644),
+    )
+    .unwrap();
+    let (ctx, _, io, _fixture) = unix_fixture(&base);
+    for (folder, expected) in [
+        (folder.clone(), vec![included]),
+        (base.join("none"), vec![]),
+    ] {
+        FOLDER.with(|value| value.replace(Some(folder)));
+        for mode in [
+            SandboxMode::Credentials,
+            SandboxMode::Standard,
+            SandboxMode::Strict,
+        ] {
+            set_role_modes(&ctx, mode, false);
+            let plan = resolve(&ctx, &AuthenticatedPrincipal::FirstParty, &io);
+            let SpawnPlan::Launcher { profile, .. } = plan else {
+                panic!("{mode}: {plan:?}")
+            };
+            let mounts = profile.linux_mounts.unwrap();
+            assert_eq!(mounts.user_owned_files, expected, "{mode}");
+        }
+    }
+    FOLDER.with(|value| value.replace(None));
+}
+
 #[cfg(unix)]
 #[test]
 fn sandbox_level_policy_selects_real_roles_and_shares_the_full_credential_floor() {

@@ -1,0 +1,520 @@
+//! The real ssh and Git log in to a real sshd from a sandbox that closes `~/.ssh`.
+
+use super::bash_ssh_tests::{key, spawn_test_context, spawn_test_request, Cards, Upstream};
+use crate::config::SandboxMode;
+use crate::context::AppContext;
+use serde_json::json;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const ROOT: &str = "AFT_KNOWN_SERVERS_TEST_ROOT";
+const LEVELS: [SandboxMode; 3] = [
+    SandboxMode::Strict,
+    SandboxMode::Standard,
+    SandboxMode::Credentials,
+];
+
+/// Runs `test` again in a process of its own, whose home folder is a fixture. The
+/// sandbox closes this home's `.ssh` and the real one, so nothing reads real keys.
+fn with_home(test: &str, run: impl FnOnce(&Path)) {
+    if let Some(root) = std::env::var_os(ROOT) {
+        return run(Path::new(&root));
+    }
+    let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let root = tempfile::tempdir_in(scratch.canonicalize().unwrap()).unwrap();
+    std::fs::create_dir_all(root.path().join("home/.ssh")).unwrap();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--include-ignored", "--nocapture", "--exact"])
+        .arg(format!("local_secret::known_servers_tests::{test}"))
+        .env(ROOT, root.path())
+        .env("HOME", root.path().join("home"))
+        .env_remove("XDG_DATA_HOME")
+        .env_remove("XDG_STATE_HOME")
+        .env_remove("XDG_CONFIG_HOME")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && text.contains("1 passed"),
+        "{text}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// An sshd of this user, for one login key. Where the account has no login shell, a
+/// session ends after the login, so the tests count logins in the server's log.
+struct Server {
+    process: Child,
+    port: u16,
+    log: PathBuf,
+    host_key: String,
+}
+
+impl Server {
+    fn start(root: &Path, login: &ssh_key::PrivateKey) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let host = key();
+        let host_file = root.join("host_key");
+        std::fs::write(
+            &host_file,
+            host.to_openssh(ssh_key::LineEnding::LF).unwrap().as_bytes(),
+        )
+        .unwrap();
+        std::fs::set_permissions(&host_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let authorized = root.join("authorized_keys");
+        std::fs::write(&authorized, login.public_key().to_openssh().unwrap()).unwrap();
+        let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = socket.local_addr().unwrap().port();
+        drop(socket);
+        let config = root.join("sshd_config");
+        std::fs::write(
+            &config,
+            format!(
+                "ListenAddress 127.0.0.1\nPort {port}\nHostKey \"{}\"\nAuthorizedKeysFile \"{}\"\n\
+                 PidFile none\nStrictModes no\nUsePAM no\nPasswordAuthentication no\n\
+                 KbdInteractiveAuthentication no\nLogLevel VERBOSE\nSubsystem sftp internal-sftp\n",
+                host_file.display(),
+                authorized.display()
+            ),
+        )
+        .unwrap();
+        let log = root.join("sshd.log");
+        let mut server = Self {
+            process: Command::new("/usr/sbin/sshd")
+                .arg("-D")
+                .arg("-f")
+                .arg(&config)
+                .arg("-E")
+                .arg(&log)
+                .spawn()
+                .unwrap(),
+            port,
+            log,
+            host_key: host.public_key().to_openssh().unwrap(),
+        };
+        let start = Instant::now();
+        while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+            assert!(
+                server.process.try_wait().unwrap().is_none()
+                    && start.elapsed() < Duration::from_secs(10),
+                "sshd did not start: {}",
+                server.log()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        server
+    }
+
+    fn log(&self) -> String {
+        std::fs::read_to_string(&self.log).unwrap_or_default()
+    }
+
+    fn logins(&self) -> usize {
+        self.log().matches("Accepted publickey for ").count()
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+struct Fixture {
+    project: PathBuf,
+    home: PathBuf,
+    ctx: AppContext,
+    cards: Arc<Cards>,
+    server: Server,
+    user: String,
+    _upstream: Upstream,
+    _launcher: Box<dyn std::any::Any>,
+}
+
+impl Fixture {
+    fn new(root: &Path) -> Self {
+        super::approval::install_shell_provider();
+        let project = root.join("project");
+        let storage = root.join("storage");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::create_dir(&storage).unwrap();
+        let launcher =
+            cortexkit_test_support::cargo_profile_dir_of(&std::env::current_exe().unwrap())
+                .unwrap()
+                .join("aft");
+        assert!(launcher.is_file(), "native aft launcher must be built");
+        let ctx = spawn_test_context(&project, &storage);
+        ctx.app().open_db(&storage.join("aft.db")).unwrap();
+        let login = key();
+        let server = Server::start(root, &login);
+        let upstream = Upstream::new(login);
+        ctx.update_config(|config| {
+            config.bash.env.insert(
+                "SSH_AUTH_SOCK".into(),
+                upstream.socket.to_str().unwrap().into(),
+            );
+        });
+        let user = Command::new("id").arg("-un").output().unwrap().stdout;
+        let fixture = Self {
+            home: root.join("home"),
+            _launcher: Box::new(crate::sandbox_spawn::install_sandbox_launcher_for_test(
+                &project, launcher,
+            )),
+            project,
+            ctx,
+            cards: Arc::default(),
+            server,
+            user: String::from_utf8(user).unwrap().trim().to_owned(),
+            _upstream: upstream,
+        };
+        fixture.know(&fixture.known_line());
+        fixture
+    }
+
+    fn known_line(&self) -> String {
+        let Server { port, host_key, .. } = &self.server;
+        format!("[127.0.0.1]:{port} {host_key} comment-of-the-person\n")
+    }
+
+    fn know(&self, known_hosts: &str) {
+        std::fs::write(self.home.join(".ssh/known_hosts"), known_hosts).unwrap();
+    }
+
+    fn login(&self) -> String {
+        format!("-p {} {}@127.0.0.1", self.server.port, self.user)
+    }
+
+    /// Runs a command to its end and returns its output with the launcher's report.
+    fn run(&self, mode: SandboxMode, secrets: bool, admitted: bool, command: &str) -> String {
+        self.ctx.update_config(|config| {
+            config.sandbox.profile.head = mode;
+            if secrets {
+                crate::local_secret::setting::enable_for_test(config);
+            } else {
+                config.secrets = Default::default();
+            }
+        });
+        let mut request = spawn_test_request("known-servers", command, true);
+        request.params["params"]["timeout"] = json!(60000);
+        let start = || aft_tools::commands::bash::handle(&request, &self.ctx);
+        let output = if admitted {
+            let (_lost, lost) = tokio::sync::watch::channel(false);
+            let setup = crate::bash_background::secrets::SshTestSetup {
+                consent: self.cards.clone(),
+                vault: Arc::new(crate::local_secret::statement::fake::StrictVault::default()),
+                lost,
+                home: self.home.clone(),
+                known_hosts_plan: None,
+                client: None,
+            };
+            let stamp = serde_json::from_value(json!({
+                "owner":{"kind":"reserved","module_id":aft_base::prefrontal::MODULE_ID},
+                "ref":self.project.to_str().unwrap(),"scope_epoch":1,"kind":"head",
+                "owner_authorized":true
+            }))
+            .unwrap();
+            crate::subc::with_secret_identity_for_test(&self.project, stamp, || {
+                crate::bash_background::secrets::with_ssh_test_setup(setup, || {
+                    self.finish(&start())
+                })
+            })
+        } else {
+            self.finish(&start())
+        };
+        println!("--- {mode} secrets={secrets} admitted={admitted}\n{command}\n{output}");
+        // Direct Landlock limits less, so a run that must prove bubblewrap can't use it.
+        if std::env::var_os("AFT_TEST_REQUIRE_BWRAP").is_some() && mode != SandboxMode::Off {
+            assert!(
+                output.contains(&format!("profile={mode} backend=bwrap")),
+                "{output}"
+            );
+        }
+        output
+    }
+
+    fn finish(&self, response: &crate::protocol::Response) -> String {
+        assert!(response.success, "{:?}", response.data);
+        let task = response.data["task_id"].as_str().unwrap();
+        let storage = crate::bash_background::task_storage_dir(&self.ctx);
+        let start = Instant::now();
+        loop {
+            let status = self
+                .ctx
+                .bash_background()
+                .status(
+                    task,
+                    "sandbox-spawn-test",
+                    Some(&self.project),
+                    Some(&storage),
+                    65536,
+                )
+                .unwrap();
+            if status.info.status.is_terminal() {
+                println!("server log:\n{}", self.server.log());
+                return status.output_preview;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(70),
+                "unfinished: {status:?}; server: {}",
+                self.server.log()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn admitted(&self, mode: SandboxMode, command: &str) -> String {
+        self.run(mode, true, true, command)
+    }
+}
+
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "needs the aft binary beside the tests: cargo build -p agent-file-tools --bin aft"
+)]
+#[test]
+fn sandboxed_ssh_and_git_log_in_to_a_known_server() {
+    with_home("sandboxed_ssh_and_git_log_in_to_a_known_server", |root| {
+        let fixture = Fixture::new(root);
+        let (port, login) = (fixture.server.port, fixture.login());
+        let source = root.join("project/source");
+        std::fs::write(&source, "copied by scp").unwrap();
+        for mode in LEVELS {
+            let logins = fixture.server.logins();
+            let cards = fixture.cards.0.lock().unwrap().len();
+            let output = fixture.admitted(
+                mode,
+                &format!(
+                    "cat \"$HOME/.ssh/known_hosts\" 2>/dev/null && echo FOLDER_OPEN\n\
+                     ssh -o BatchMode=yes {login} true"
+                ),
+            );
+            assert!(!output.contains("FOLDER_OPEN"), "{mode}: {output}");
+            assert_eq!(fixture.server.logins(), logins + 1, "{mode}: {output}");
+            let card = fixture.cards.0.lock().unwrap()[cards].clone();
+            let command = card["facts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|fact| fact["label"] == "Command")
+                .unwrap();
+            assert_eq!(
+                command["value"],
+                format!("ssh -o BatchMode=yes {login} true"),
+                "{mode}"
+            );
+
+            // The same login without the copy.
+            let output =
+                fixture.admitted(mode, &format!("/usr/bin/ssh -o BatchMode=yes {login} true"));
+            assert!(
+                output.contains("Host key verification failed"),
+                "{mode}: {output}"
+            );
+            assert_eq!(fixture.server.logins(), logins + 1, "{mode}: {output}");
+
+            let output = fixture.admitted(
+                mode,
+                &format!(
+                    "git ls-remote 'ssh://{}@127.0.0.1:{port}/none'",
+                    fixture.user
+                ),
+            );
+            assert_eq!(fixture.server.logins(), logins + 2, "{mode}: {output}");
+
+            // The server answers these without a login shell, so they work to the end.
+            let output = fixture.admitted(
+                mode,
+                &format!(
+                    "scp -B -P {port} '{0}@127.0.0.1:{1}' copied && cat copied && rm copied\n\
+                     echo pwd | sftp -b - -P {port} {0}@127.0.0.1 && echo SFTP_WORKED",
+                    fixture.user,
+                    source.display()
+                ),
+            );
+            assert!(
+                output.contains("copied by scp") && output.contains("SFTP_WORKED"),
+                "{mode}: {output}"
+            );
+            assert_eq!(fixture.server.logins(), logins + 4, "{mode}: {output}");
+        }
+    });
+}
+
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "needs the aft binary beside the tests: cargo build -p agent-file-tools --bin aft"
+)]
+#[test]
+fn the_copy_names_no_server_and_the_call_cannot_change_it() {
+    with_home(
+        "the_copy_names_no_server_and_the_call_cannot_change_it",
+        |root| {
+            let fixture = Fixture::new(root);
+            let other = key().public_key().to_openssh().unwrap();
+            std::fs::write(
+                fixture.home.join(".ssh/known_hosts2"),
+                format!("other.example {other} comment-of-the-person\n"),
+            )
+            .unwrap();
+            for mode in LEVELS {
+                let output = fixture.admitted(
+                    mode,
+                    "bin=$(dirname \"$(command -v ssh)\"); copy=$(dirname \"$bin\")/known_hosts\n\
+                     sum() { cksum <\"$copy\"; cksum <\"$bin/ssh\"; cksum <\"$bin/scp\"; }\n\
+                     before=$(sum); echo \"COPY=$copy\"; echo '<<'; cat \"$copy\"; echo '>>'\n\
+                     for file in \"$copy\" \"$bin/ssh\" \"$bin/scp\"; do\n\
+                       chmod u+w \"$file\"; echo changed >>\"$file\"\n\
+                       echo planted >planted; mv -f planted \"$file\"\n\
+                       mv \"$file\" \"$file.moved\"; rm -f \"$file\"\n\
+                     done 2>/dev/null\n\
+                     mv \"$bin\" \"$bin.moved\" 2>/dev/null\n\
+                     test \"$before\" = \"$(sum)\" && echo UNCHANGED",
+                );
+                let copy = output.split_once("<<\n").unwrap().1;
+                let copy = copy.split_once(">>").unwrap().0;
+                // The computer's own list in /etc/ssh adds lines on some systems. Each
+                // line must have a host field that names nothing, and no comment.
+                for line in copy.lines() {
+                    let entry = line
+                        .strip_prefix("@revoked ")
+                        .or_else(|| line.strip_prefix("@cert-authority "))
+                        .unwrap_or(line);
+                    assert!(
+                        entry.starts_with("|1|") || entry.starts_with("* "),
+                        "{mode}: {output}"
+                    );
+                    assert_eq!(entry.split(' ').count(), 3, "{mode}: {output}");
+                }
+                for server in [&fixture.server.host_key, &other] {
+                    let key = server.split(' ').nth(1).unwrap();
+                    assert_eq!(copy.matches(key).count(), 1, "{mode}: {output}");
+                }
+                for name in ["127.0.0.1", "other.example", "comment-of-the-person"] {
+                    assert!(!copy.contains(name), "{mode}: {output}");
+                }
+                // Without bubblewrap, only Strict limits writes on Linux.
+                let writes_are_limited = cfg!(target_os = "macos")
+                    || mode == SandboxMode::Strict
+                    || output.contains("backend=bwrap");
+                if writes_are_limited {
+                    assert!(output.contains("UNCHANGED"), "{mode}: {output}");
+                }
+                let path = output.split_once("COPY=").unwrap().1;
+                let path = Path::new(path.lines().next().unwrap());
+                assert!(path.ends_with("control/known_hosts"), "{mode}: {output}");
+                if writes_are_limited {
+                    let start = Instant::now();
+                    while path.exists() || path.with_file_name("bin").exists() {
+                        assert!(
+                            start.elapsed() < Duration::from_secs(10),
+                            "{mode}: the call's files are still there"
+                        );
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                }
+            }
+        },
+    );
+}
+
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "needs the aft binary beside the tests: cargo build -p agent-file-tools --bin aft"
+)]
+#[test]
+fn ssh_itself_refuses_revoked_and_left_out_servers() {
+    with_home("ssh_itself_refuses_revoked_and_left_out_servers", |root| {
+        let fixture = Fixture::new(root);
+        let Server { port, host_key, .. } = &fixture.server;
+        let command = format!("ssh -o BatchMode=yes {} true", fixture.login());
+
+        fixture.know(&format!(
+            "{}@revoked *.elsewhere.test {host_key}\n",
+            fixture.known_line()
+        ));
+        let output = fixture.admitted(SandboxMode::Strict, &command);
+        assert!(output.contains("REVOKED HOST KEY"), "{output}");
+
+        // AFT's agent knows this server, but ssh doesn't.
+        fixture.know(&format!("[127.0.0.?]:{port} {host_key}\n"));
+        let output = fixture.admitted(SandboxMode::Strict, &command);
+        assert!(output.contains("Host key verification failed"), "{output}");
+        assert!(!output.contains("REVOKED"), "{output}");
+
+        assert_eq!(fixture.server.logins(), 0);
+        assert!(fixture.cards.0.lock().unwrap().is_empty());
+    });
+}
+
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "needs the aft binary beside the tests: cargo build -p agent-file-tools --bin aft"
+)]
+#[test]
+fn only_an_admitted_call_in_a_sandbox_has_a_starter() {
+    with_home("only_an_admitted_call_in_a_sandbox_has_a_starter", |root| {
+        let fixture = Fixture::new(root);
+        let starter = |output: String| {
+            let (ssh, path) = output
+                .split_once("SSH=")
+                .unwrap()
+                .1
+                .split_once("\nPATH=")
+                .unwrap();
+            let found = ssh.ends_with("/control/bin/ssh");
+            assert_eq!(
+                found,
+                path.split_once("/control/bin:").is_some(),
+                "{output}"
+            );
+            assert!(found || ssh == "/usr/bin/ssh", "{output}");
+            found
+        };
+        let command = "echo \"SSH=$(command -v ssh)\"; echo \"PATH=$PATH\"";
+        for mode in LEVELS {
+            assert!(starter(fixture.run(mode, true, true, command)), "{mode}");
+            assert!(!starter(fixture.run(mode, false, true, command)), "{mode}");
+            assert!(!starter(fixture.run(mode, true, false, command)), "{mode}");
+        }
+        // At Off, ssh reads `~/.ssh` itself and needs no copy. Credentials leaves AFT's
+        // storage open, which shows that this search finds a copy.
+        let copies = format!(
+            "find '{}' -path '*/control/known_hosts'",
+            root.join("storage").display()
+        );
+        for (mode, count) in [(SandboxMode::Credentials, 1), (SandboxMode::Off, 0)] {
+            let output = fixture.run(mode, true, true, &format!("{command}; {copies}"));
+            // The launcher's report names the path in the middle of a line.
+            let found = output
+                .lines()
+                .filter(|line| line.ends_with("/control/known_hosts"));
+            assert_eq!(found.count(), count, "{mode}: {output}");
+            assert_eq!(starter(output), count == 1, "{mode}");
+        }
+    });
+}
+
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "needs the aft binary beside the tests: cargo build -p agent-file-tools --bin aft"
+)]
+#[test]
+fn an_ordinary_sandboxed_ssh_reads_the_system_configuration() {
+    with_home(
+        "an_ordinary_sandboxed_ssh_reads_the_system_configuration",
+        |root| {
+            let fixture = Fixture::new(root);
+            for mode in LEVELS {
+                let output = fixture.run(mode, false, false, "ssh -G example.invalid");
+                assert!(
+                    output.contains("hostname example.invalid"),
+                    "{mode}: {output}"
+                );
+            }
+        },
+    );
+}
