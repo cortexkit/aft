@@ -1302,6 +1302,14 @@ fn format_bash_status(
             .get(format!("{stream}_page_text"))
             .and_then(Value::as_str)
         {
+            if let Some(removed) = data
+                .get(format!("{stream}_removed_bytes"))
+                .and_then(Value::as_u64)
+            {
+                text.push_str(&format!(
+                    "\n[The first {removed} bytes of {stream} were removed to limit its size; offsets count from what is left.]"
+                ));
+            }
             text.push_str(&format!(
                 "\n{stream} page (next {cursor}: {}, has_more: {}):\n{page}",
                 data[format!("{stream}_next_offset")],
