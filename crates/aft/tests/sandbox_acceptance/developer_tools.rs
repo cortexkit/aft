@@ -24,14 +24,22 @@ fn check(root: &Path) {
     let project = root.join("project");
     fixtures(&project);
     let shell = Shell::new(root, true).with_limit(Duration::from_secs(300));
-    // On Linux, `strict` lets a shell read the person's own HOME, where rustup
-    // keeps its toolchains. This test's HOME is a disposable folder without
-    // one, so grant the folder of the toolchain that runs the test.
-    if let Some(toolchain) = env_path(HOST_CARGO)
-        .as_deref()
-        .and_then(|cargo| cargo.ancestors().nth(2))
-    {
-        shell.allow_in_strict(toolchain.to_path_buf());
+    // On Linux, `strict` lets a shell read the system folders and the person's
+    // own HOME, where rustup and bun live. This test's HOME is a disposable
+    // folder without them, so grant the folders of the tools it runs.
+    let toolchain =
+        env_path(HOST_CARGO).and_then(|cargo| cargo.ancestors().nth(2).map(Path::to_path_buf));
+    let folders = ["node", "bun"]
+        .into_iter()
+        .filter_map(on_host_path)
+        .filter_map(|program| Some(program.canonicalize().ok()?.parent()?.to_path_buf()));
+    for folder in toolchain.into_iter().chain(folders) {
+        if !["/usr", "/opt"]
+            .iter()
+            .any(|system| folder.starts_with(system))
+        {
+            shell.allow_in_strict(folder);
+        }
     }
     let probes = probes(&project);
     let mut broken = Vec::new();
