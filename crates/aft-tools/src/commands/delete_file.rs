@@ -193,7 +193,7 @@ mod incident_tests {
                     std::thread::sleep(Duration::from_millis(5));
                 };
                 assert!(response.success, "{:?}", response.data);
-                let mut backup = ctx.backup().lock();
+                let backup = ctx.backup().lock();
                 backup.history("native", &path);
                 assert_eq!(
                     backup.latest_skipped_reason_for_undo("native", None),
