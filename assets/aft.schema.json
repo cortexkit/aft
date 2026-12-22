@@ -590,6 +590,11 @@
           "description": "Stop waiting on a long shell command when you send a new message.",
           "type": "boolean"
         },
+        "match_unreadable_text": {
+          "description": "In OpenCode 2, check a shell command that AFT cannot read against your permission rules by its text instead of always asking you.",
+          "type": "boolean",
+          "default": false
+        },
         "db_schema_hints": {
           "description": "Add a database schema hint when a command fails on a missing SQLite table or column.",
           "type": "boolean"
@@ -1556,6 +1561,11 @@
               "detach_on_user_message": {
                 "description": "Stop waiting on a long shell command when you send a new message.",
                 "type": "boolean"
+              },
+              "match_unreadable_text": {
+                "description": "In OpenCode 2, check a shell command that AFT cannot read against your permission rules by its text instead of always asking you.",
+                "type": "boolean",
+                "default": false
               },
               "db_schema_hints": {
                 "description": "Add a database schema hint when a command fails on a missing SQLite table or column.",

@@ -675,6 +675,11 @@ pub struct RawBashFeatures {
     pub subagent_background: Option<bool>,
     #[schemars(description = "Stop waiting on a long shell command when you send a new message.")]
     pub detach_on_user_message: Option<bool>,
+    /// User-only and plugin-owned: Rust accepts and merges it, but never acts on it.
+    #[schemars(
+        description = "In OpenCode 2, check a shell command that AFT cannot read against your permission rules by its text instead of always asking you."
+    )]
+    pub match_unreadable_text: Option<bool>,
     #[schemars(
         description = "Add a database schema hint when a command fails on a missing SQLite table or column."
     )]
@@ -3009,6 +3014,7 @@ fn project_safe_bash(project: Option<RawBashFeatures>) -> Option<RawBashFeatures
         features.changed_files = features
             .changed_files
             .filter(|mode| *mode == crate::config::BashChangedFiles::Off);
+        features.match_unreadable_text = None;
         features.linux_scope = None;
         features.linux_scope_max_runtime_secs = None;
         // Project environment entries retain their own tier through resolution.
@@ -3201,6 +3207,9 @@ fn merge_bash_config(
                 detach_on_user_message: override_features
                     .detach_on_user_message
                     .or(base.detach_on_user_message),
+                match_unreadable_text: override_features
+                    .match_unreadable_text
+                    .or(base.match_unreadable_text),
                 db_schema_hints: override_features.db_schema_hints.or(base.db_schema_hints),
                 long_running_reminder_enabled: override_features
                     .long_running_reminder_enabled
@@ -3604,6 +3613,18 @@ fn record_project_drops(raw: &RawAftConfig, tier: &str, dropped: &mut Vec<Droppe
         |bash| matches!(bash, features if features.changed_files.is_some_and(|mode| mode != crate::config::BashChangedFiles::Off)),
     ) {
         push_drop(dropped, "bash.changed_files", tier, "a project config may only turn changed-file reporting off");
+    }
+    if raw
+        .bash
+        .as_ref()
+        .is_some_and(|bash| bash.match_unreadable_text.is_some())
+    {
+        push_drop(
+            dropped,
+            "bash.match_unreadable_text",
+            tier,
+            USER_ONLY_REASON,
+        );
     }
     if raw
         .bash
@@ -8106,6 +8127,24 @@ mod tests {
         ]);
         assert!(result.config.bash.linux_scope);
         assert!(drop_keys(&result).contains(&"bash.linux_scope".to_string()));
+    }
+
+    #[test]
+    fn bash_match_unreadable_text_is_user_only() {
+        let user = tier("user", r#"{"bash":{"match_unreadable_text":true}}"#);
+        assert!(drop_keys(&resolve_config(&[user])).is_empty());
+        for value in [true, false] {
+            let project = format!(r#"{{"bash":{{"match_unreadable_text":{value}}}}}"#);
+            let result = resolve_config(&[tier("project", &project)]);
+            assert_eq!(drop_keys(&result), ["bash.match_unreadable_text"]);
+            assert_eq!(result.dropped[0].reason, USER_ONLY_REASON);
+
+            let raw: RawBashFeatures =
+                serde_json::from_str(&format!(r#"{{"match_unreadable_text":{value}}}"#)).unwrap();
+            assert_eq!(raw.match_unreadable_text, Some(value));
+            let safe = project_safe_bash(Some(raw)).unwrap();
+            assert_eq!(safe.match_unreadable_text, None);
+        }
     }
 
     #[test]

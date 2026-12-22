@@ -31,6 +31,7 @@ const PLUGIN_ONLY_KEYS: &[&str] = &[
     "bash.host_fallback",
     "bash.subagent_background",
     "bash.detach_on_user_message",
+    "bash.match_unreadable_text",
     "subc.client_reaper",
 ];
 

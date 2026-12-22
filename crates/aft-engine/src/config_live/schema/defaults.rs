@@ -15,6 +15,7 @@ pub(super) fn values() -> Value {
         ("compress", json!(config.experimental_bash_compress)),
         ("background", json!(config.experimental_bash_background)),
         ("subagent_background", json!(true)),
+        ("match_unreadable_text", json!(false)),
         ("env", json!(config.bash.env)),
         ("runon_env", json!(config.bash.runon_env)),
         (
