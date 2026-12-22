@@ -5261,9 +5261,7 @@ pub(crate) fn sandboxed_child_environment(
 fn sandbox_base_environment_key(key: &OsStr) -> bool {
     key.to_str().is_some_and(|key| {
         #[cfg(windows)]
-        let key = key.to_ascii_uppercase();
-        #[cfg(windows)]
-        let key = key.as_str();
+        let key = &*key.to_ascii_uppercase();
         #[cfg(windows)]
         if matches!(
             key,
@@ -5276,6 +5274,7 @@ fn sandbox_base_environment_key(key: &OsStr) -> bool {
                 | "HOMEPATH"
                 | "APPDATA"
                 | "LOCALAPPDATA"
+                | "PROGRAMDATA" // Without it, the ssh.exe in Windows exits silently.
         ) {
             return true;
         }
@@ -5973,6 +5972,7 @@ pub(crate) mod environment_tests {
             "PATHEXT",
             "APPDATA",
             "LOCALAPPDATA",
+            "PROGRAMDATA",
         ] {
             if let Some((_, value)) = std::env::vars().find(|(k, _)| k.eq_ignore_ascii_case(key)) {
                 if through_shell && key == "PATHEXT" {

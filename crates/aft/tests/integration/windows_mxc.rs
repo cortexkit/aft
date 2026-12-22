@@ -680,6 +680,19 @@ fn windows_mxc_refuses_vault_secrets_before_running_the_command() {
     assert!(!fixture.project.join("vault.txt").exists());
 }
 
+/// The ssh client in Windows exits with 255 and no message when `ProgramData` is
+/// missing from its environment.
+#[test]
+fn windows_mxc_runs_the_ssh_client_in_windows() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let mut aft = fixture.daemon(false, 0);
+    let command =
+        r#"cmd.exe /c "$env:SystemRoot\System32\OpenSSH\ssh.exe -V 2>&1"; exit $LASTEXITCODE"#;
+    expect(&mut aft, command, "OpenSSH_for_Windows_", 0);
+}
+
 #[test]
 fn windows_mxc_git_bash_uses_the_portable_git_installation() {
     let Some(fixture) = Fixture::new() else {
