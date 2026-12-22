@@ -1,0 +1,8 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "slices": ["display-store-capacity"],
+  "note": "Only app display storage admission and eviction logging change. Search retrieval and ranking are unchanged."
+}
