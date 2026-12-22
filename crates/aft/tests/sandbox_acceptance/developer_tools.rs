@@ -23,6 +23,16 @@ fn role_matrix_developer_tools_worker() {
 fn check(root: &Path) {
     let project = root.join("project");
     fixtures(&project);
+    // The disposable HOME has no toolchain. Name the real rustup folder, which
+    // `strict` then lets the shell read, as it does for a person's own HOME.
+    if let Some(rustup) = env_path(HOST_CARGO)
+        .as_deref()
+        .and_then(|cargo| cargo.ancestors().nth(4))
+        .filter(|home| home.join("toolchains").is_dir())
+    {
+        // This process runs only this test and has no other thread yet.
+        std::env::set_var("RUSTUP_HOME", rustup);
+    }
     let shell = Shell::new(root, true).with_limit(Duration::from_secs(300));
     let probes = probes(&project);
     let mut broken = Vec::new();
@@ -32,16 +42,28 @@ fn check(root: &Path) {
         }
         for (name, script) in &probes {
             let started = std::time::Instant::now();
-            let (task, transcript) =
-                shell.finish_task(mode, &format!("set -e\n{script}\necho TOOL_OK"), false);
+            let (task, transcript) = shell.finish_task(mode, &in_own_folder(mode, script), false);
             let works =
                 task.exit_code == Some(0) && transcript.lines().any(|line| line == "TOOL_OK");
+            let limit = recorded_limit(mode, name);
+            let outcome = match (works, limit) {
+                (true, None) => "works".to_owned(),
+                (true, Some(_)) => "works, so its recorded limit is outdated".to_owned(),
+                (false, Some(limit)) => format!("doesn't work, a recorded limit: {limit}"),
+                (false, None) => "FAILS".to_owned(),
+            };
             eprintln!(
-                "worker {mode}: {name} {} ({:.1?})",
-                if works { "works" } else { "FAILS" },
+                "worker {mode}: {name} {outcome} ({:.1?})",
                 started.elapsed()
             );
-            if task.app_launch_blocked || (!works && !limited_by_strict(mode, name)) {
+            if !works && limit.is_some() {
+                // Show the cause, so a new one isn't taken for the recorded one.
+                let last: Vec<_> = transcript.trim_end().lines().rev().take(4).collect();
+                for line in last.iter().rev() {
+                    eprintln!("  {line}");
+                }
+            }
+            if task.app_launch_blocked || (!works && limit.is_none()) {
                 broken.push(format!("{mode} {name}: {:?}\n{transcript}", task.exit_code));
             }
         }
@@ -49,10 +71,27 @@ fn check(root: &Path) {
     assert!(broken.is_empty(), "{}", broken.join("\n\n"));
 }
 
-/// Apple's compiler tools write to the person's own temporary and Library
-/// folders, whatever `TMPDIR` says. `strict` never allowed that.
-fn limited_by_strict(mode: SandboxMode, name: &str) -> bool {
-    mode == SandboxMode::Strict && ["swift build", "xcodebuild"].contains(&name)
+/// Tools that a level never allowed, with the reason. Each fails in the same
+/// way when the sandbox may open apps, so none of these is an effect of the
+/// rule against that.
+fn recorded_limit(mode: SandboxMode, name: &str) -> Option<&'static str> {
+    if mode != SandboxMode::Strict || !cfg!(target_os = "macos") {
+        return None;
+    }
+    match name {
+        "swift build" | "xcodebuild" => {
+            Some("Apple's compiler writes outside the folders that strict allows")
+        }
+        "headless browser" => Some("the browser writes to the person's Library folder"),
+        _ => None,
+    }
+}
+
+/// Run `script` with a folder of its own, `$OUT`, that every level may write.
+fn in_own_folder(mode: SandboxMode, script: &str) -> String {
+    format!(
+        "set -e\nexport OUT=\"$PWD/out-{mode}\" TMPDIR=\"$PWD/out-{mode}/tmp\"\nmkdir -p \"$TMPDIR\"\n{script}\necho TOOL_OK"
+    )
 }
 
 fn fixtures(project: &Path) {
@@ -105,7 +144,7 @@ fn probes(project: &Path) -> Vec<(&'static str, String)> {
         probes.push((
             "cargo build and test",
             format!(
-                "cd crate\nexport RUSTC={} RUSTC_WRAPPER=\n{cargo} build --offline --target-dir \"$TMPDIR/out\"\ntest \"$(\"$TMPDIR/out/debug/sample\")\" = built\n{cargo} test --offline --target-dir \"$TMPDIR/out\"",
+                "cd crate\nexport RUSTC={} RUSTC_WRAPPER=\n{cargo} build --offline --target-dir \"$OUT/out\"\ntest \"$(\"$OUT/out/debug/sample\")\" = built\n{cargo} test --offline --target-dir \"$OUT/out\"",
                 quote(rustc.to_str().unwrap()),
                 cargo = quote(cargo.to_str().unwrap()),
             ),
@@ -136,7 +175,7 @@ fn probes(project: &Path) -> Vec<(&'static str, String)> {
         Some(browser) => probes.push((
             "headless browser",
             format!(
-                "{} --headless --no-sandbox --disable-gpu --user-data-dir=\"$TMPDIR/browser\" --dump-dom 'data:text/html,<p>shown</p>' | grep -q shown",
+                "{} --headless --no-sandbox --disable-gpu --user-data-dir=\"$OUT/browser\" --dump-dom 'data:text/html,<p>shown</p>' | grep -q shown",
                 quote(browser.to_str().unwrap())
             ),
         )),
@@ -156,7 +195,7 @@ fn probes(project: &Path) -> Vec<(&'static str, String)> {
             probes.push((
                 "swift build",
                 format!(
-                    "cd {}\n/usr/bin/xcrun swift build --disable-sandbox --scratch-path \"$TMPDIR/swift\" --cache-path \"$TMPDIR/swift-cache\"\ntest \"$(\"$TMPDIR/swift/debug/Sample\")\" = built",
+                    "cd {}\n/usr/bin/xcrun swift build --disable-sandbox --scratch-path \"$OUT/swift\" --cache-path \"$OUT/swift-cache\"\ntest \"$(\"$OUT/swift/debug/Sample\")\" = built",
                     quote(project.join("package").to_str().unwrap())
                 ),
             ));
@@ -170,7 +209,7 @@ fn probes(project: &Path) -> Vec<(&'static str, String)> {
         {
             probes.push((
                 "xcodebuild",
-                "cd package\n/usr/bin/xcodebuild -scheme Sample -destination platform=macOS -derivedDataPath \"$TMPDIR/derived\" -clonedSourcePackagesDirPath \"$TMPDIR/cloned\" -IDEPackageSupportDisableManifestSandbox=1 build".to_owned(),
+                "cd package\n/usr/bin/xcodebuild -scheme Sample -destination platform=macOS -derivedDataPath \"$OUT/derived\" -clonedSourcePackagesDirPath \"$OUT/cloned\" -IDEPackageSupportDisableManifestSandbox=1 build".to_owned(),
             ));
         } else {
             eprintln!("Xcode is not installed here; not checked");

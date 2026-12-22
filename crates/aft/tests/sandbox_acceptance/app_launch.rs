@@ -52,6 +52,18 @@ fn check(root: &Path, worker: bool) {
                 "echo '_LSOpenURLsWithCompletionHandler() failed with error -54.' >&2; exit 1";
             let (task, transcript) = shell.finish_task(mode, printed, false);
             assert!(!task.app_launch_blocked, "{label}: {transcript}");
+            if std::env::var_os(super::APPLE_EVENTS).is_some_and(|value| !value.is_empty()) {
+                let folder = root.join(format!("folder-{mode}"));
+                let (task, transcript) =
+                    shell.finish_task(mode, &finder_makes_folder(root, &folder), false);
+                assert!(
+                    task.exit_code == Some(0) && appears(&folder),
+                    "{label}: Finder must do this here for the check to mean anything: {transcript}"
+                );
+                eprintln!("{label}: Finder made the folder on request");
+            } else {
+                eprintln!("{label}: not asking Finder; macOS could show a permission prompt");
+            }
             continue;
         }
         assert_ne!(task.exit_code, Some(0), "{label}: {transcript}");
@@ -70,12 +82,34 @@ fn check(root: &Path, worker: bool) {
             let (task, transcript) = shell.finish_task(mode, &script, false);
             assert!(!task.app_launch_blocked, "{label}: {script}: {transcript}");
         }
-        let script = "/usr/bin/osascript -e 'tell application \"Finder\" to get name'";
-        let (task, transcript) = shell.finish_task(mode, script, false);
+        // A running app can act for the caller too, and it isn't confined.
+        let folder = root.join(format!("folder-{mode}"));
+        let (task, transcript) =
+            shell.finish_task(mode, &finder_makes_folder(root, &folder), false);
         assert_ne!(task.exit_code, Some(0), "{label}: {transcript}");
+        assert!(!appears(&folder), "{label}: Finder acted for the command");
         assert!(task.app_launch_blocked, "{label}: {transcript}");
-        eprintln!("{label}: the app did not start");
+        eprintln!("{label}: the app did not start, and Finder did nothing");
     }
+}
+
+/// Ask Finder to make `folder`. A question such as `get name` would prove
+/// nothing: `osascript` answers that itself, without asking Finder.
+#[cfg(target_os = "macos")]
+fn finder_makes_folder(root: &Path, folder: &Path) -> String {
+    let name = folder.file_name().unwrap().to_str().unwrap();
+    let place = format!(
+        "set place to POSIX file \"{}\" as alias",
+        root.to_str().unwrap()
+    );
+    let ask = format!(
+        "tell application \"Finder\" to make new folder at place with properties {{name:\"{name}\"}}"
+    );
+    ["with timeout of 20 seconds", &place, &ask, "end timeout"]
+        .iter()
+        .fold("/usr/bin/osascript".to_owned(), |command, line| {
+            format!("{command} -e {}", super::quote(line))
+        })
 }
 
 /// An app bundle without a window or a Dock icon that writes `marker`.

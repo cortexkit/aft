@@ -27,6 +27,9 @@ const REQUIRE_OSXKEYCHAIN: &str = "AFT_REQUIRE_ACCEPTANCE_OSXKEYCHAIN";
 const GH_BINARY: &str = "AFT_ACCEPTANCE_GH_BINARY";
 #[cfg(target_os = "macos")]
 const ACCEPTANCE_KEYCHAIN: &str = "AFT_ACCEPTANCE_KEYCHAIN";
+/// Set on a Mac that lets the test control Finder without asking a person.
+#[cfg(target_os = "macos")]
+const APPLE_EVENTS: &str = "AFT_ACCEPTANCE_APPLE_EVENTS";
 const LEVELS: [SandboxMode; 4] = [
     SandboxMode::Off,
     SandboxMode::Credentials,
@@ -349,7 +352,7 @@ fn isolated(test_name: &str, credential_env: bool, run: impl FnOnce(&Path)) {
                 std::env::var_os("CARGO").unwrap_or_default(),
             );
         #[cfg(target_os = "macos")]
-        for name in [GH_BINARY, ACCEPTANCE_KEYCHAIN] {
+        for name in [GH_BINARY, ACCEPTANCE_KEYCHAIN, APPLE_EVENTS] {
             process.env(name, std::env::var_os(name).unwrap_or_default());
         }
         if credential_env {
