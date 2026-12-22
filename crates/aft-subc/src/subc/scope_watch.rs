@@ -15,11 +15,13 @@ pub(super) const DEBOUNCE: Duration = Duration::from_millis(50);
 /// when calls keep arriving. Explicit end cleanup can request an immediate read.
 pub(super) struct Refresh {
     pub(super) at: Option<tokio::time::Instant>,
+    full: bool,
 }
 impl Refresh {
     pub(super) fn new() -> Self {
         Self {
             at: Some(tokio::time::Instant::now()),
+            full: true,
         }
     }
     pub(super) fn changed(&mut self) {
@@ -28,6 +30,23 @@ impl Refresh {
     }
     pub(super) fn immediate(&mut self) {
         self.at = Some(tokio::time::Instant::now());
+        self.full = true;
+    }
+    pub(super) fn done(&mut self) {
+        self.at = None;
+        self.full = false;
+    }
+    /// What a due read must cover. Every way a task joins the shell inventory
+    /// publishes a shell revision after the task is findable, so an unchanged
+    /// revision means the last successful read still holds. An explicit read,
+    /// or a shell read that failed last time, always reads everything.
+    pub(super) fn census(&self, previous: &Inventory, read: [u64; 4], now: [u64; 4]) -> Census {
+        let shell = Source::Shell.index();
+        if self.full || previous.failed.contains(&shell) || read[shell] != now[shell] {
+            Census::Full
+        } else {
+            Census::KeepShell
+        }
     }
     pub(super) fn due(&self) -> bool {
         self.at.is_some_and(|at| at <= tokio::time::Instant::now())
@@ -108,13 +127,30 @@ pub(crate) use aft_base::scope_watch_events::revision;
 pub(crate) use aft_base::scope_watch_events::{changed, Source};
 pub(super) use aft_base::scope_watch_events::{notifier, revisions};
 
+/// How much of the inventory one census reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Census {
+    Full,
+    /// Leave every shell registry alone and keep the shell scopes last read.
+    KeepShell,
+}
+
 #[derive(Default)]
 pub(super) struct Inventory {
     pub(super) sources: [HashMap<Key, ScopeStamp>; 4],
     pub(super) failed: HashSet<usize>,
     pub(super) skipped: [u64; 2],
+    /// The census left out the shell source on purpose.
+    pub(super) keep_shell: bool,
 }
 impl Inventory {
+    /// A census that read nothing, so every source keeps its last known scopes.
+    pub(super) fn unread() -> Self {
+        Self {
+            failed: Source::ALL.into_iter().map(Source::index).collect(),
+            ..Self::default()
+        }
+    }
     pub(super) fn add(&mut self, source: Source, stamps: impl IntoIterator<Item = ScopeStamp>) {
         self.sources[source.index()].extend(
             stamps
@@ -134,6 +170,10 @@ impl Inventory {
             .collect()
     }
     pub(super) fn retain_unread(&mut self, previous: &Self) {
+        if self.keep_shell {
+            let shell = Source::Shell.index();
+            self.sources[shell] = previous.sources[shell].clone();
+        }
         for &source in &self.failed {
             self.sources[source].extend(previous.sources[source].clone());
         }
