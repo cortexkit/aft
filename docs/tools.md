@@ -202,7 +202,7 @@ The main editing tool. Mode is determined by which parameters you pass:
 
 Matching uses a 4-pass fuzzy fallback: exact match first, then trailing-whitespace trim, then
 both-ends trim, then Unicode normalization. Returns an error if multiple matches exist — use
-`occurrence: N` (0-indexed) to pick one, or `replaceAll: true` to replace all.
+`occurrence: N` (1-based) to pick one, or `replaceAll: true` to replace all.
 
 **Symbol replace** — pass `path` + `symbol` + `content`:
 
@@ -237,6 +237,8 @@ To edit multiple files, make parallel `edit` calls in one response.
 ```json
 { "path": "src/**/*.ts", "oldString": "oldName", "newString": "newName", "replaceAll": true }
 ```
+
+A glob replaces every match in every file, so `occurrence` isn't accepted with one.
 
 **Append to file** — pass `path` + `appendContent`:
 

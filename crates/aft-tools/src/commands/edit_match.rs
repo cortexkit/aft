@@ -43,7 +43,7 @@ pub(super) fn report_edit_no_match(path: &Path, source: &str, sought: &str, inde
 /// When `file` is a glob pattern:
 ///   - Applies match/replace across all matching files
 ///   - `replace_all` is implicitly true
-///   - `occurrence` is ignored
+///   - `occurrence` is refused
 ///   - Returns: `{ ok, files: [{ file, replacements, formatted, format_skipped_reason?, ... }], total_replacements, total_files, format_skipped_count, format_skip_reasons }`
 ///
 /// When `file` is a literal path:
@@ -737,6 +737,17 @@ fn handle_glob_edit_match(
     replacement: &str,
     op_id: &str,
 ) -> Response {
+    if req
+        .params
+        .get("occurrence")
+        .is_some_and(|value| !value.is_null())
+    {
+        return Response::error(
+            &req.id,
+            "invalid_request",
+            "edit: glob targets replace every match; 'occurrence' needs a concrete file path",
+        );
+    }
     let mut skipped_files = Vec::new();
     let mut response = handle_glob_edit_match_inner(
         req,

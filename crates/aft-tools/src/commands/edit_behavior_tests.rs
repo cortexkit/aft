@@ -423,3 +423,117 @@ fn ast_replace_uses_each_files_line_endings() {
     );
     assert_eq!(text(&unix), "const a = 1;\nlogger.info(\n  1,\n);\n");
 }
+
+// Refused and incomplete edits
+
+#[test]
+fn deleting_a_line_past_the_end_is_refused() {
+    let (_dir, root) = project();
+    let ctx = context(config(&root));
+    let file = put(&root, "a.txt", "one\ntwo\n");
+    let line_three = |content: &str| json!({ "line_start": 3, "line_end": 3, "content": content });
+    let response = batch(&ctx, &file, line_three(""));
+    assert_eq!(
+        reply_text("edit", &response),
+        "batch: edit[0] line_start 3 out of range (file has 2 lines)"
+    );
+    assert_eq!(text(&file), "one\ntwo\n");
+    // Text there still appends, a blank line included.
+    assert!(batch(&ctx, &file, line_three("\n")).success);
+    assert_eq!(text(&file), "one\ntwo\n\n");
+}
+
+#[test]
+fn ast_replace_reports_source_folders_it_skips_by_name() {
+    let (_dir, root) = project();
+    put(&root, ".gitignore", "/dist\n");
+    let skipped = put(&root, "src/build/steps.ts", "console.log(1);\n");
+    put(&root, "src/main.ts", "console.log(2);\n");
+    put(&root, "dist/bundle.ts", "console.log(3);\n");
+    put(&root, "tools/target/notes.txt", "no source here\n");
+    let ctx = context(config(&root));
+
+    let response = ast_replace(&ctx, "logger.info($MSG)", json!({}));
+    let reply = reply_text("ast_replace", &response);
+    assert!(
+        reply.ends_with("\n\nSkipped folders (name one in paths to include it):\n  src/build"),
+        "{reply}"
+    );
+    assert_eq!(text(&skipped), "console.log(1);\n");
+
+    // A folder the globs exclude was not asked for.
+    let response = ast_replace(
+        &ctx,
+        "logger.info($MSG)",
+        json!({ "globs": ["!src/build/**"] }),
+    );
+    assert!(response.data.get("skipped_folders").is_none());
+
+    // Named in paths, it is changed and no longer reported.
+    let response = ast_replace(
+        &ctx,
+        "logger.info($MSG)",
+        json!({ "paths": ["src", "src/build"] }),
+    );
+    assert!(
+        response.data.get("skipped_folders").is_none(),
+        "{}",
+        response.data
+    );
+    assert_eq!(text(&skipped), "logger.info(1);\n");
+}
+
+#[test]
+fn batch_reports_a_skipped_syntax_rollback() {
+    let (_dir, root) = project();
+    let file = put(&root, "a.ts", "const value = 1;\n");
+    let ctx = context(config(&root));
+    let hook = file.clone();
+    let response = aft_engine::test_bridge::search_misc::edit::with_before_syntax_rollback_for_test(
+        move || fs::write(&hook, "const value = 3;\n").unwrap(),
+        || {
+            batch(
+                &ctx,
+                &file,
+                json!({ "match": "const value = 1;", "replacement": "const value = {;" }),
+            )
+        },
+    );
+    assert_eq!(response.data["rollback_skipped_reason"], "file_changed");
+    let reply = reply_text("edit", &response);
+    assert!(
+        reply.contains(
+            "\n\nEdit not rolled back: the change produced invalid syntax, but the file changed on disk before it could be restored."
+        ),
+        "{reply}"
+    );
+}
+
+/// Glob edits replace every match, so a request for one of them is refused.
+/// A concrete file path still takes it.
+#[test]
+fn glob_edit_refuses_occurrence() {
+    let (_dir, root) = project();
+    let file = put(&root, "a.txt", "x\nx\n");
+    let ctx = context(config(&root));
+    let edit = |path: &str| {
+        let translated = crate::subc_translate::subc_translate(
+            "edit",
+            &json!({"path": path, "edits": [{"oldString": "x", "newString": "y", "occurrence": 2}]}),
+            &root,
+        )
+        .unwrap_or_else(|error| panic!("{}", error.message));
+        let request = request(&translated.command, Value::Object(translated.args));
+        match translated.command.as_str() {
+            "batch" => super::batch::handle_batch(&request, &ctx),
+            _ => super::edit_match::handle_edit_match(&request, &ctx),
+        }
+    };
+    assert_eq!(
+        reply_text("edit", &edit("*.txt")),
+        "edit: glob targets replace every match; 'occurrence' needs a concrete file path"
+    );
+    assert_eq!(text(&file), "x\nx\n");
+    assert!(edit("a.txt").success);
+    assert_eq!(text(&file), "x\ny\n");
+}

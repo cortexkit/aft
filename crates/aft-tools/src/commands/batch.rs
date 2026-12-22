@@ -222,6 +222,7 @@ pub fn handle_batch(req: &RawRequest, ctx: &AppContext) -> Response {
     if let Some(reason) = write_result.syntax_skipped_reason {
         result["syntax_skipped_reason"] = serde_json::json!(reason);
     }
+    write_result.append_rollback_skipped_to(&mut result);
 
     if let Some(ref reason) = write_result.format_skipped_reason {
         result["format_skipped_reason"] = serde_json::json!(reason);
@@ -775,8 +776,9 @@ fn resolve_edit_with_offsets(
 
         let total_lines = line_offsets.line_count();
 
-        // Allow line_start == total_lines for appending at end of file
-        if line_start > total_lines {
+        // Allow line_start == total_lines for appending at end of file. Empty
+        // content deletes lines, and there is no line there to delete.
+        if line_start > total_lines || (line_start == total_lines && content.is_empty()) {
             return Err(Response::error(
                 req_id,
                 "batch_edit_failed",

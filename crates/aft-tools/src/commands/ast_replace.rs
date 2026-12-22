@@ -681,6 +681,9 @@ pub fn handle_ast_replace(req: &RawRequest, ctx: &AppContext) -> Response {
         "scope_warnings": scope.scope_warnings,
         "dry_run": dry_run,
     });
+    if !scope.skipped_folders.is_empty() {
+        payload["skipped_folders"] = serde_json::json!(scope.skipped_folders);
+    }
 
     // Same hint surface as ast_search: if zero replacements happened across a
     // valid scope, attach a hint when the pattern looks like a common mistake.

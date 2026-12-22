@@ -453,7 +453,11 @@ pub(crate) fn format_response_unbounded(
         ),
         "conflicts" => data["text"].as_str().unwrap_or_default().to_string(),
         "ast_search" => format_ast_search(data),
-        "ast_replace" => format_ast_replace(data, ctx.ast_dry_run),
+        "ast_replace" => {
+            let mut text = format_ast_replace(data, ctx.ast_dry_run);
+            append_skipped_folders(&mut text, data);
+            text
+        }
         "delete" => format_delete(data),
         "move" => format_move(data, ctx),
         "safety" => format_safety(data, ctx),
@@ -1533,6 +1537,9 @@ fn format_edit_response(data: &Value) -> String {
     }
     let mut result = format_edit_summary(data);
 
+    if data.get("rollback_skipped_reason").and_then(Value::as_str) == Some("file_changed") {
+        result.push_str("\n\nEdit not rolled back: the change produced invalid syntax, but the file changed on disk before it could be restored.");
+    }
     if let Some(note) = format_glob_skip_reasons_note(data.get("format_skip_reasons")) {
         result.push_str("\n\n");
         result.push_str(&note);
@@ -2589,6 +2596,23 @@ fn append_scope_warnings(output: &mut String, data: &Value) {
             &warnings
                 .iter()
                 .map(|warning| format!("  {warning}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+    }
+}
+
+fn append_skipped_folders(output: &mut String, data: &Value) {
+    let folders = string_array(data.get("skipped_folders"));
+    if !folders.is_empty() {
+        while output.ends_with('\n') {
+            output.pop();
+        }
+        output.push_str("\n\nSkipped folders (name one in paths to include it):\n");
+        output.push_str(
+            &folders
+                .iter()
+                .map(|folder| format!("  {folder}"))
                 .collect::<Vec<_>>()
                 .join("\n"),
         );
