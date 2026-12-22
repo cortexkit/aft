@@ -712,6 +712,7 @@ export function registerAftRpc(
 export function registerAftConfigErrorRpc(
   context: AftRpcContext,
   message: string,
+  location?: AftRpcLocation,
 ): Effect.Effect<RegisteredAftRpc, unknown, Scope.Scope> {
   return Effect.gen(function* () {
     let disposed = false;
@@ -727,6 +728,15 @@ export function registerAftConfigErrorRpc(
       if (disposed) return;
       await Effect.runPromise(registration.events.emit(name, payload));
     };
+    const resolvedLocation = location ?? context.location;
+    if (resolvedLocation) {
+      const locKey = locationKey(resolvedLocation);
+      const isReloadRegistration = registeredLocations.has(locKey);
+      registeredLocations.add(locKey);
+      if (isReloadRegistration) {
+        void emit("statusInvalidated", {}).catch(() => {});
+      }
+    }
     return {
       emitStatusInvalidated: (payload = {}) => emit("statusInvalidated", payload),
       emitShowStatusDialog: (payload = {}) => emit("showStatusDialog", payload),

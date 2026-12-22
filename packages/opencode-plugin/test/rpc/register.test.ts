@@ -19,6 +19,7 @@ import {
   __resetRegisteredRpcLocationsForTest,
   type AftRpcContext,
   indexProgressFromStatus,
+  registerAftConfigErrorRpc,
   registerAftRpc,
 } from "../../src/rpc/register.js";
 import {
@@ -1430,6 +1431,78 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
       await releaseBridge(leaseB);
       rmSync(projectRootA, { recursive: true, force: true });
       rmSync(projectRootB, { recursive: true, force: true });
+    }
+  });
+
+  test("config-error RPC reloads emit statusInvalidated to clear stale counts and recovery clears the error", async () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), "aft-rpc-config-err-reload-"));
+    const host = hostHarness();
+    const bridge = new StatusBridge({
+      ...statusSnapshot("ses_cfg"),
+      cache_role: "main",
+      status_bar: { errors: 5, warnings: 0, todos: 0 },
+    });
+    const warmPool = poolHarness(bridge);
+    const coldPool = poolHarness(null);
+
+    try {
+      // Case 1: warm normal registration -> reload into config-error RPC
+      const warmRpc = await Effect.runPromise(
+        Effect.scoped(registerAftRpc(host.context, { directory: projectRoot }, warmPool)),
+      );
+      const before = await host.getStatus()({ sessionID: "ses_cfg" });
+      expect(formatAftStatusSegment(coerceAftStatus(before))).toBe("AFT E5 W0 | T0");
+      await warmRpc.dispose();
+
+      const eventsBeforeConfigErr = host.clients.tui.length;
+      const errRpc = await Effect.runPromise(
+        Effect.scoped(
+          registerAftConfigErrorRpc(host.context, "Invalid config in aft.jsonc", {
+            directory: projectRoot,
+          }),
+        ),
+      );
+      await settleEmits();
+      expect(host.clients.tui.slice(eventsBeforeConfigErr)).toEqual([
+        { name: "statusInvalidated", payload: {} },
+      ]);
+      const duringErr = await host.getStatus()({ sessionID: "ses_cfg" });
+      expect(formatAftStatusSegment(coerceAftStatus(duringErr))).toBe("AFT config error");
+      await errRpc.dispose();
+
+      // Case 2: start in config-error state (fresh Location) -> fix & reload to normal RPC
+      __resetRegisteredRpcLocationsForTest();
+      const freshHost = hostHarness();
+      const initialErrRpc = await Effect.runPromise(
+        Effect.scoped(
+          registerAftConfigErrorRpc(freshHost.context, "Invalid config in aft.jsonc", {
+            directory: projectRoot,
+          }),
+        ),
+      );
+      await settleEmits();
+      // Initial boot (not a reload) does not emit a spurious invalidation.
+      expect(freshHost.clients.tui).toEqual([]);
+      expect(
+        formatAftStatusSegment(
+          coerceAftStatus(await freshHost.getStatus()({ sessionID: "ses_cfg" })),
+        ),
+      ).toBe("AFT config error");
+      await initialErrRpc.dispose();
+
+      const recoveredRpc = await Effect.runPromise(
+        Effect.scoped(registerAftRpc(freshHost.context, { directory: projectRoot }, coldPool)),
+      );
+      await settleEmits();
+      expect(freshHost.clients.tui).toEqual([{ name: "statusInvalidated", payload: {} }]);
+      expect(
+        formatAftStatusSegment(
+          coerceAftStatus(await freshHost.getStatus()({ sessionID: "ses_cfg" })),
+        ),
+      ).toBeNull();
+      await recoveredRpc.dispose();
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true });
     }
   });
 
