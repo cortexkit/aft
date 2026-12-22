@@ -1760,6 +1760,11 @@ pub fn drain_watcher_events_bounded(ctx: &AppContext, max_paths: usize) -> Drain
         _ => WatcherDrainSliceState::new(configure_generation, content_generation),
     };
     let mut dispatch_events_received = 0usize;
+    // The index store scans the checkout once per call, however many paths the
+    // call names. Collect every path received in this pass and record them
+    // together: a backlog of small events then costs one scan per pass, not one
+    // per event, which used to spend the whole slice budget on repeated scans.
+    let mut index_store_paths = std::collections::BTreeSet::new();
     let mut watcher_failed = None;
     let mut root_deleted = false;
 
@@ -1794,7 +1799,7 @@ pub fn drain_watcher_events_bounded(ctx: &AppContext, max_paths: usize) -> Drain
                     // packages are often gitignored but still change which
                     // TypeScript server a file gets.
                     ctx.lsp_note_watcher_batch(&paths, content_only);
-                    ctx.data_note_paths(&paths);
+                    index_store_paths.extend(paths.iter().cloned());
                     delay_watcher_receive_for_test();
                     if !state.rescan_required {
                         let observed_removals = &mut state.observed_removals;
@@ -1828,7 +1833,7 @@ pub fn drain_watcher_events_bounded(ctx: &AppContext, max_paths: usize) -> Drain
                     // The watcher filter drops an ignore file that ignores
                     // itself from the changed paths, so the data layer hears
                     // of it only here; recording it rescans its folder.
-                    ctx.data_note_paths(&paths);
+                    index_store_paths.extend(paths.iter().cloned());
                     ctx.lsp_note_watcher_ignore_change(&paths);
                     if state.rescan_required {
                         state.rescan_ignore_checked = false;
@@ -1899,10 +1904,19 @@ pub fn drain_watcher_events_bounded(ctx: &AppContext, max_paths: usize) -> Drain
                     break;
                 }
             }
-            if watcher_drain_elapsed(started) >= WATCHER_DRAIN_SLICE_BUDGET {
+            // The scan below is not interruptible, so bound its paths too.
+            if watcher_drain_elapsed(started) >= WATCHER_DRAIN_SLICE_BUDGET
+                || index_store_paths.len() >= WATCHER_PATH_DRAIN_BATCH_CAP
+            {
                 break;
             }
         }
+    }
+    // Before any return below: these events have already left the channel, so
+    // nothing else would tell the index store about their paths. This pass's
+    // drain guard still marks them pending for queries that run meanwhile.
+    if !index_store_paths.is_empty() {
+        ctx.data_note_paths(&index_store_paths.into_iter().collect::<Vec<_>>());
     }
 
     crate::logging::note_watcher_events(dispatch_events_received);
@@ -2491,6 +2505,9 @@ mod request_lsp_contention_tests {
 
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) mod watcher_fixture;
+
+#[cfg(test)]
+mod index_store_batch_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {
