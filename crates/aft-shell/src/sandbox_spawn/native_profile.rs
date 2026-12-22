@@ -194,18 +194,21 @@ fn local_secret_resources(
         .filter(|local| local.helper_socket.is_some() || local.proxy.is_some())
 }
 
-/// Opt in to the v2 envelope only for confined Seatbelt calls with a registered
-/// helper or proxy. The shared launcher validates the exact paths before exec.
-pub fn local_secret_rules(
+/// The shared launcher's optional rules for a confined shell. No sandboxed
+/// shell may ask a system service to start a program, because that program
+/// would not inherit the sandbox. Seatbelt calls with a registered helper or
+/// proxy also get their exact paths, which the launcher validates before exec.
+pub fn optional_rules(
     profile: &SandboxProfile,
     backend: NativeBackend,
-) -> Result<Option<native::SandboxOptionalRules>, String> {
+) -> Result<native::SandboxOptionalRules, String> {
+    let mut rules = native::SandboxOptionalRules::default();
+    rules.deny_app_launch = true;
     let Some(local) =
         local_secret_resources(profile).filter(|_| backend == NativeBackend::Seatbelt)
     else {
-        return Ok(None);
+        return Ok(rules);
     };
-    let mut rules = native::SandboxOptionalRules::default();
     if let Some(socket) = &local.helper_socket {
         let directory = socket
             .parent()
@@ -224,7 +227,7 @@ pub fn local_secret_rules(
         rules.loopback_tcp_connect_allow.push(proxy.port);
         rules.read_only_files.push(proxy.ca_bundle.clone());
     }
-    Ok(Some(rules))
+    Ok(rules)
 }
 
 fn check_local_secret_support(

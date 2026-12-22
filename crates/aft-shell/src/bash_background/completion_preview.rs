@@ -1,4 +1,5 @@
 use super::*;
+use crate::bash_background::app_launch_block;
 use crate::log_redact::aft_redactor;
 use aft_base::text_boundary::{ceil_char_boundary, floor_char_boundary};
 use std::borrow::Cow;
@@ -114,6 +115,22 @@ pub(super) fn completion_note(metadata: &PersistedTask) -> Option<String> {
         }
     }
     note
+}
+
+/// Add AFT's own lines about how the command ended after its output is masked,
+/// so their wording stays intact. The list trailer remains the last line.
+pub(super) fn append_ending_notices(
+    metadata: &PersistedTask,
+    output_preview: &mut String,
+    envelope: Option<&ListEnvelope>,
+) {
+    let trailer = envelope.map(crate::list_surfaces::bash::envelope_trailer);
+    if let Some(refusal) = &metadata.sudo_refusal {
+        refusal.append_notice(output_preview, trailer.as_deref());
+    }
+    if metadata.app_launch_blocked {
+        app_launch_block::append_notice(output_preview, trailer.as_deref());
+    }
 }
 
 impl BgCompletion {
@@ -480,12 +497,11 @@ impl BgTaskRegistry {
         let bash_output_list_envelope = render
             .and_then(|cache| append_bash_output_envelope(cache, &mut output_preview, blob_lines));
         self.mask_completion_text(&metadata.task_id, &mut output_preview);
-        if let Some(refusal) = &metadata.sudo_refusal {
-            let trailer = bash_output_list_envelope
-                .as_ref()
-                .map(crate::list_surfaces::bash::envelope_trailer);
-            refusal.append_notice(&mut output_preview, trailer.as_deref());
-        }
+        append_ending_notices(
+            metadata,
+            &mut output_preview,
+            bash_output_list_envelope.as_ref(),
+        );
         crate::bash_background::persistence::PersistedCompletionPreview {
             output_preview,
             output_truncated,
