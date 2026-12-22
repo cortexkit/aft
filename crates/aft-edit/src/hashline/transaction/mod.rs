@@ -984,6 +984,15 @@ fn execute_mv(
     } else if fault_is(ctx, ExecuteFault::Write { step: step_index }) {
         Err(FileClassification::FailedWrite)
     } else {
+        if mv.dest_kind == MvDestinationKind::RemovedEarlier {
+            // The step was saved for the removal; now the same path is written.
+            ctx.backups.expect_content_in_step(
+                ctx.session,
+                op_id,
+                &mv.dest_canonical,
+                &mv.final_bytes,
+            );
+        }
         // Destination durability precedes source unlink.
         let written = if case_only {
             crate::edit::case_rename::rename(&mv.source_canonical, &mv.dest_canonical).and_then(
@@ -2199,6 +2208,7 @@ mod tests {
         assert_eq!(fs::read(&source).unwrap(), b"partial");
         assert_eq!(fs::read(&link).unwrap(), b"partial");
         let op_id = result.op_id.expect("undo must remain available");
+        backups.record_post_mutation_states();
         assert_eq!(
             backups.restore_last_operation(SESSION).unwrap().op_id,
             op_id

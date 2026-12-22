@@ -225,6 +225,99 @@ fn undo_of_a_partly_deleted_tree_does_not_save_files_that_were_never_deleted() {
     );
 }
 
+/// A directory or an unreadable file has no fingerprint. Finding one both when
+/// the step finished and at undo does not prove that it is the same thing.
+#[test]
+fn undo_does_not_overwrite_a_path_it_cannot_identify() {
+    for unreadable in [false, true] {
+        let fixture = Fixture::new();
+        let path = fixture.file("target.txt", "original");
+        let mut store = fixture.start();
+        store
+            .snapshot_with_op(SESSION, &path, "edit", Some("edit"))
+            .unwrap();
+        if unreadable {
+            fs::write(&path, "not from AFT").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+            }
+            if PathFingerprint::of_path(&path) != PathFingerprint::Other {
+                // Windows has no such mode and root ignores it; the directory
+                // above already covers the comparison there.
+                continue;
+            }
+        } else {
+            fs::remove_file(&path).unwrap();
+            fs::create_dir(&path).unwrap();
+            fs::write(path.join("inside.txt"), "not from AFT").unwrap();
+        }
+        store.record_post_mutation_states();
+        assert_eq!(
+            store.history(SESSION, &path)[0].post_state,
+            Some(PathFingerprint::Other)
+        );
+
+        let mut asked = 0;
+        let mut fail = |_: &[PathBuf]| -> Result<String, AftError> {
+            asked += 1;
+            Err(AftError::IoError {
+                path: "checkpoint".into(),
+                message: "cannot be read".into(),
+            })
+        };
+        assert!(store
+            .restore_latest_detailed(SESSION, &path, &mut fail)
+            .is_err());
+        assert_eq!(asked, 1, "undo must try to save what it cannot identify");
+        assert!(store.restore_last_operation(SESSION).is_err());
+
+        if unreadable {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            assert_eq!(read(&path), "not from AFT");
+        } else {
+            assert_eq!(read(&path.join("inside.txt")), "not from AFT");
+        }
+        assert_eq!(store.history(SESSION, &path).len(), 1);
+    }
+}
+
+#[test]
+fn undo_of_one_hard_link_compares_with_what_the_target_holds_now() {
+    for (target_now, expected) in [
+        ("target changed", one("b.txt", "shared")),
+        ("shared", Saved::new()),
+    ] {
+        let fixture = Fixture::new();
+        let first = fixture.file("a.txt", "shared");
+        let link = fixture.path("b.txt");
+        fs::hard_link(&first, &link).unwrap();
+        let mut store = fixture.start();
+        store
+            .snapshot_with_op(SESSION, &first, "delete", Some("delete"))
+            .unwrap();
+        store
+            .snapshot_hard_link_with_op(SESSION, &link, &first, "delete", "delete")
+            .unwrap();
+        fs::remove_file(&first).unwrap();
+        fs::write(&first, target_now).unwrap();
+
+        // Only the link is undone, so it gets the target's current content and
+        // not the content the same operation backed up for the target.
+        let mut saved = Saved::new();
+        store
+            .restore_latest_detailed(SESSION, &link, &mut saver(&mut saved))
+            .unwrap();
+        assert_eq!(saved, expected, "target holds {target_now:?}");
+        assert_eq!(read(&link), target_now);
+    }
+}
+
 #[test]
 fn announced_content_lets_undo_recognise_an_interrupted_write() {
     let fixture = Fixture::new();

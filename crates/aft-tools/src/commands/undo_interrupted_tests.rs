@@ -123,6 +123,42 @@ fn undo_after_a_crash_saves_what_was_written_since() {
     }
 }
 
+/// Two sections for one path, and a file added and then updated: each path is
+/// written twice but backed up once.
+#[test]
+fn undo_after_a_crash_recognises_the_last_of_several_patch_writes() {
+    let patch = "*** Begin Patch\n*** Update File: edited.txt\n@@\n-original\n+first\n\
+                 *** Update File: edited.txt\n@@\n-first\n+second\n\
+                 *** Add File: created.txt\n+first\n\
+                 *** Update File: created.txt\n@@\n-first\n+second\n*** End Patch";
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let edited = root.join("edited.txt");
+    std::fs::write(&edited, "original\n").unwrap();
+    let run: (Handler, &str, Value) = (
+        |req, ctx| {
+            let response = crate::commands::apply_patch::handle_apply_patch(req, ctx);
+            let root = ctx.config().project_root.clone().unwrap();
+            for name in ["edited.txt", "created.txt"] {
+                let content = std::fs::read_to_string(root.join(name)).unwrap();
+                assert_eq!(content, "second\n", "{name}: {response:?}");
+            }
+            response
+        },
+        "apply_patch",
+        json!({"patch_text": patch, "validate": "off"}),
+    );
+
+    let (undo, _ctx) = undo_after_interruption(&root, run, &[]);
+
+    assert!(
+        undo.data["external_change_checkpoint"].is_null(),
+        "{undo:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&edited).unwrap(), "original\n");
+    assert!(!root.join("created.txt").exists());
+}
+
 #[test]
 fn undo_after_a_crash_recognises_untouched_results_without_a_checkpoint() {
     for command in ["write", "edit_match", "apply_patch"] {

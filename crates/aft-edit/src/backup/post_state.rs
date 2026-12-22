@@ -92,12 +92,14 @@ impl BackupStore {
     /// with no recorded result (AFT stopped before the mutation finished, or an
     /// older version wrote it) says nothing about whose content is there now,
     /// so anything but the restored state itself counts as someone else's.
-    /// A missing path has nothing to lose.
+    /// A missing path has nothing to lose. `restoring` lists the paths this
+    /// undo restores together with `path`.
     pub(super) fn needs_capture_before_undo(
         &self,
         session: &str,
         top: &BackupEntry,
         path: &Path,
+        restoring: &[PathBuf],
     ) -> bool {
         // A directory entry holds no content that undo overwrites: a real
         // directory at the path already satisfies it, and anything else there is
@@ -126,21 +128,28 @@ impl BackupStore {
                 path.display()
             );
         }
-        !known || live != self.restored_state(session, top)
+        !known || live != self.restored_state(session, top, restoring)
     }
 
     /// The state undoing `entry` puts back. A hard link holds no content of its
-    /// own; the entry it links to, saved by the same operation, does.
-    fn restored_state(&self, session: &str, entry: &BackupEntry) -> PathFingerprint {
-        entry
-            .link_to
-            .as_ref()
-            .and_then(|target| self.entries.get(session)?.get(target)?.last())
-            .filter(|target| target.op_id == entry.op_id)
-            .map_or_else(
-                || PathFingerprint::of_entry(entry),
-                PathFingerprint::of_entry,
-            )
+    /// own: it gets the backed-up content of its target when this undo restores
+    /// the target first, and otherwise whatever the target holds right now.
+    fn restored_state(
+        &self,
+        session: &str,
+        entry: &BackupEntry,
+        restoring: &[PathBuf],
+    ) -> PathFingerprint {
+        let Some(target) = &entry.link_to else {
+            return PathFingerprint::of_entry(entry);
+        };
+        if !restoring.contains(target) {
+            return PathFingerprint::of_path(target);
+        }
+        self.entries
+            .get(session)
+            .and_then(|files| files.get(target)?.last())
+            .map_or(PathFingerprint::Other, PathFingerprint::of_entry)
     }
 
     pub(super) fn pending_post_state_index(
@@ -169,7 +178,7 @@ impl BackupStore {
         self.operation_paths.clear();
         let finished: Vec<PendingPostState> = finished;
         for pending in finished {
-            if let Err(error) = self.record_post_mutation_state(&pending) {
+            if let Err(error) = self.record_post_mutation_state(&pending, None) {
                 crate::slog_warn!(
                     "backup post-mutation state not recorded for {} (session {}, backup {}): {}",
                     pending.key.display(),
@@ -192,7 +201,44 @@ impl BackupStore {
         }
     }
 
-    fn record_post_mutation_state(&mut self, pending: &PendingPostState) -> Result<(), AftError> {
+    /// Announce that the unfinished step `op_id` saved for `path` is about to
+    /// write `content`. Use it before every write to the path after the one the
+    /// step was saved for, whose content [`with_expected_content`] announced:
+    /// otherwise the step keeps naming the earlier content if AFT stops.
+    pub fn expect_content_in_step(
+        &mut self,
+        session: &str,
+        op_id: &str,
+        path: &Path,
+        content: &[u8],
+    ) {
+        let key = super::canonicalize_key(path);
+        let Some(index) = self.pending_post_states.iter().position(|pending| {
+            pending.session == session
+                && pending.key == key
+                && pending.op_id.as_deref() == Some(op_id)
+        }) else {
+            return; // Policy skipped the snapshot, so there is no step.
+        };
+        let pending = self.pending_post_states.remove(index);
+        let expected = PathFingerprint::of_bytes(content);
+        if let Err(error) = self.record_post_mutation_state(&pending, Some(expected)) {
+            crate::slog_warn!(
+                "backup expected content not recorded for {} (session {session}, backup {}): {error}",
+                key.display(),
+                pending.backup_id
+            );
+        }
+        self.pending_post_states.push(pending);
+    }
+
+    /// Record what `pending` leaves at its path: `announced` before a write, or
+    /// what is really there once the mutation has finished.
+    fn record_post_mutation_state(
+        &mut self,
+        pending: &PendingPostState,
+        announced: Option<PathFingerprint>,
+    ) -> Result<(), AftError> {
         let (session, key) = (pending.session.as_str(), pending.key.as_path());
         let _disk_lock = self.acquire_stack_disk_lock(session, key)?;
         if !self.memory_stack_matches_disk(session, key) {
@@ -220,10 +266,10 @@ impl BackupStore {
         };
         // Only the newest entry's mutation can have produced what is on disk
         // now; an older one ended where the snapshot above it began.
-        let state = match stack.get(index + 1) {
+        let state = announced.unwrap_or_else(|| match stack.get(index + 1) {
             Some(next) => PathFingerprint::of_entry(next),
             None => PathFingerprint::of_path(key),
-        };
+        });
         let before = stack[index].post_state.replace(state);
         let result = self.write_post_states(session, key, &stack, PostStateDurability::BestEffort);
         if result.is_ok() {
