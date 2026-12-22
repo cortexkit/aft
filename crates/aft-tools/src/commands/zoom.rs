@@ -2383,9 +2383,7 @@ fn resolve_zoom_symbol(
 ) -> Result<Vec<SymbolMatch>, crate::error::AftError> {
     let (name, anchor_line) = split_zoom_line_anchor(query);
     if is_heading_zoom_language(lang) {
-        let mut matches = resolve_heading_symbols(provider, path, name)?;
-        retain_zoom_line(&mut matches, anchor_line);
-        return Ok(matches);
+        return resolve_heading_symbols(provider, path, name, anchor_line);
     }
 
     let downloaded = crate::data_layer::grammar::downloaded_language(path);
@@ -3200,8 +3198,9 @@ fn resolve_heading_symbols(
     provider: &dyn LanguageProvider,
     path: &Path,
     query: &str,
+    anchor_line: Option<u32>,
 ) -> Result<Vec<SymbolMatch>, crate::error::AftError> {
-    let headings: Vec<SymbolMatch> =
+    let mut headings: Vec<SymbolMatch> =
         crate::parser::list_symbols_shared(provider, path, cfg!(feature = "wasm-grammars"))?
             .iter()
             .filter(|symbol| symbol.kind == SymbolKind::Heading)
@@ -3211,6 +3210,9 @@ fn resolve_heading_symbols(
                 symbol,
             })
             .collect();
+    // The line picks the heading first. Matching the name first could prefer
+    // another heading and leave nothing on that line.
+    retain_zoom_line(&mut headings, anchor_line);
 
     let anchors = if query.starts_with('#') {
         provider.heading_anchors(path)?
@@ -3586,6 +3588,11 @@ fn strip_markdown_links(input: &str) -> String {
 
     while let Some(relative_open) = input[cursor..].find('[') {
         let open = cursor + relative_open;
+        if is_backslash_escaped(input, open) {
+            output.push_str(&input[cursor..=open]);
+            cursor = open + 1;
+            continue;
+        }
         let Some(close) = find_matching_delimiter(input, open, b'[', b']') else {
             output.push_str(&input[cursor..]);
             return output;
@@ -3612,9 +3619,17 @@ fn strip_markdown_links(input: &str) -> String {
     output
 }
 
+fn is_backslash_escaped(input: &str, index: usize) -> bool {
+    let before = input.as_bytes()[..index].iter().rev();
+    before.take_while(|byte| **byte == b'\\').count() % 2 == 1
+}
+
 fn find_matching_delimiter(input: &str, start: usize, open: u8, close: u8) -> Option<usize> {
     let mut depth = 0;
     for (index, byte) in input.as_bytes().iter().enumerate().skip(start) {
+        if is_backslash_escaped(input, index) {
+            continue;
+        }
         if *byte == open {
             depth += 1;
         } else if *byte == close {

@@ -180,7 +180,7 @@ fn markdown_file_heading_with_escaped_number_is_found_by_its_visible_text() {
     let path = dir.path().join("spec.md");
     std::fs::write(
         &path,
-        "# Spec\n\n## [3\\.](#section-3) [Client URL](#name-client-url)\n\nThird.\n\n## a\\_b\n\nEscaped.\n\n## a_b\n\nPlain.\n",
+        "# Spec\n\n## [3\\.](#section-3) [Client URL](#name-client-url)\n\nThird.\n\n## a\\_b\n\nEscaped.\n\n## a_b\n\nPlain.\n\n## \\[x](y)\n\nBrackets.\n\n## see [\\] z](#z)\n\nLinked.\n",
     )
     .unwrap();
     let ctx = crate::test_context(
@@ -190,10 +190,24 @@ fn markdown_file_heading_with_escaped_number_is_found_by_its_visible_text() {
     let (response, text) = zoom_headings(
         &ctx,
         path.to_str().unwrap(),
-        &["Client URL", "3. Client URL", "a_b"],
+        &[
+            "Client URL",
+            "3. Client URL",
+            "a_b",
+            "a_b#L7",
+            "[x](y)",
+            "see ] z",
+        ],
     );
     let entries = response.data["targets"].as_array().expect(&text);
-    for (entry, body) in entries.iter().zip(["Third.", "Third.", "Plain."]) {
+    for (entry, body) in entries.iter().zip([
+        "Third.",
+        "Third.",
+        "Plain.",
+        "Escaped.",
+        "Brackets.",
+        "Linked.",
+    ]) {
         assert_eq!(entry["response"]["kind"], "heading", "{text}");
         let content = entry["response"]["content"].as_str().unwrap();
         assert!(content.contains(body), "{text}");
