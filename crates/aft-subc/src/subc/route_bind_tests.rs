@@ -1533,6 +1533,50 @@ fn settled_search_still_building(views: &[IdentityView], data: &serde_json::Valu
 }
 
 #[test]
+fn git_timeout_keeps_recovery_armed_across_index_setting_changes() {
+    use crate::root_identity::key::{artifact_cache_key_for_bind_profiled, bind_git};
+
+    let _git = crate::test_env::hermetic_git_env_guard();
+    let executor = Executor::new();
+    let configured = ConfiguredRoot::unconfigured(&executor);
+    let (root, ctx) = (&configured.canonical_root, &configured.ctx);
+    let storage = configured.storage.path();
+    let saved =
+        artifact_cache_key_for_bind_profiled(root, root, storage, None, &mut Default::default())
+            .unwrap()
+            .unwrap();
+    // The layout is known: only the history walk times out. A topology
+    // timeout would independently arm the retry and mask a bad memo hit.
+    ctx.cache_worktree_bridge(root, false, root.join(".git"));
+    let configure = |callgraph| {
+        let mut request = configured.bind_request(1, "opencode");
+        request.params["config"][0]["doc"] = json!({
+            "indexes": { "trigram": true, "semantic": false, "callgraph": callgraph }
+        })
+        .to_string()
+        .into();
+        let result = crate::commands::configure::handle_configure(&request, ctx);
+        assert!(result.success, "{}", result.data);
+        assert_eq!(ctx.config().indexes.callgraph, callgraph);
+        assert!(!ctx.is_worktree_bridge());
+        assert_eq!(ctx.cached_artifact_cache_key(root).as_ref(), Some(&saved));
+    };
+    for callgraph in [true, false] {
+        bind_git::expired_for_test(|| configure(callgraph));
+        assert!(ctx
+            .degraded_reasons()
+            .iter()
+            .any(|r| r == bind_git::RETAINED));
+        assert!(ctx.provisional_identity_retry().is_armed());
+    }
+    // A real verification restores the fast path for subsequent changes.
+    configure(true);
+    bind_git::expired_for_test(|| configure(false));
+    assert!(!bind_git::retry_pending(&ctx.degraded_reasons()));
+    assert!(!ctx.provisional_identity_retry().is_armed());
+}
+
+#[test]
 fn git_timeout_keeps_the_saved_key_and_daemon_replay_restores_main_checkout_writes() {
     use crate::root_identity::key::{artifact_cache_key_for_bind_profiled, bind_git};
     use aft_engine::test_bridge::display_data::provisional_identity_retry::with_timing_for_test;

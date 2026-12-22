@@ -4449,18 +4449,18 @@ impl AppContext {
             .fetch_add(1, Ordering::SeqCst);
         let waiting = Instant::now();
         let mut verified = self.configure_artifact_cache_keys.lock();
-        verified.insert(
-            (storage_root.to_path_buf(), canonical_root.to_path_buf()),
-            key.clone(),
-        );
-        verified.insert(
-            (storage_root.to_path_buf(), raw_root.to_path_buf()),
-            key.clone(),
-        );
         let mut keys = self.artifact_cache_keys.lock();
         timings.context_memo_wait += waiting.elapsed();
-        keys.insert(canonical_root.to_path_buf(), key.clone());
-        keys.insert(raw_root.to_path_buf(), key.clone());
+        // A saved key can serve reads but cannot certify the next configure.
+        for root in [canonical_root, raw_root] {
+            keys.insert(root.to_path_buf(), key.clone());
+            let slot = (storage_root.to_path_buf(), root.to_path_buf());
+            if timings.retained_after_timeout {
+                verified.remove(&slot);
+            } else {
+                verified.insert(slot, key.clone());
+            }
+        }
         Ok(Some(key))
     }
 
