@@ -1312,11 +1312,8 @@ impl<S: SliceSource> CallGraphRead for SliceReader<S> {
             .0
             .into_iter()
             .map(|(target, sites)| {
-                let groups = sites
-                    .into_iter()
-                    .map(|site| (site.caller.file, site.line, site.kind))
-                    .collect::<BTreeSet<_>>();
-                (target, groups.len())
+                let count = super::callgraph_store_adapter::dedup_call_site_count(sites);
+                (target, count)
             })
             .collect())
     }

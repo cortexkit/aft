@@ -911,7 +911,7 @@ mod local_launch_tests {
         let launcher = directory.join("probe-launcher");
         std::fs::write(&launcher, format!("#!/bin/sh\ntest \"$1\" = sandbox-launch && test \"$2\" = --profile-json || exit 9\ncase \"$3\" in *'\"mode\":\"strict\"'*) ;; *) exit 10;; esac\nprintf profile > '{}'\nshift 3\ntest \"$1\" = -- || exit 11\nshift\nexec \"$@\"\n", directory.join("used-profile").display())).unwrap();
         std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let mut plan = crate::local_secret::trusted_binary::readonly_test_plan();
+        let mut plan = crate::local_secret::trusted_binary::readonly_test_plan(directory);
         if let SpawnPlan::Launcher { launcher_path, .. } = &mut plan {
             *launcher_path = launcher;
         }
@@ -919,10 +919,11 @@ mod local_launch_tests {
     }
 
     fn fake_git(hang: bool) -> (tempfile::TempDir, HashMap<String, String>, PathBuf, PathBuf) {
-        use std::os::unix::fs::{symlink, PermissionsExt};
-        // The trusted-binary rule rejects world-writable ancestors such as /tmp.
-        let directory =
-            tempfile::tempdir_in(std::env::current_exe().unwrap().parent().unwrap()).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in(std::env::current_exe().unwrap().parent().unwrap())
+            .unwrap();
         let root = directory.path().canonicalize().unwrap();
         let bin = root.join("bin");
         let exec = root.join("custom libexec");
@@ -938,11 +939,9 @@ mod local_launch_tests {
         };
         std::fs::write(bin.join("git"), format!("#!/bin/sh\ntest \"$#\" -eq 1 && test \"$1\" = --exec-path && test -z \"${{HOME+x}}${{GIT_EXEC_PATH+x}}\" || exit 7\nprintf 'call\\n' >> {}\n{ending}\n", quote(&marker))).unwrap();
         std::fs::set_permissions(bin.join("git"), std::fs::Permissions::from_mode(0o700)).unwrap();
-        symlink(
-            std::env::current_exe().unwrap(),
-            exec.join("git-remote-https"),
-        )
-        .unwrap();
+        let helper = exec.join("git-remote-https");
+        std::fs::write(&helper, b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
         (
             directory,
             HashMap::from([("PATH".into(), bin.to_string_lossy().into_owned())]),

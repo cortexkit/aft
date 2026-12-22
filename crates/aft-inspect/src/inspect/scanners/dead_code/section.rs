@@ -27,7 +27,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
@@ -75,14 +75,59 @@ fn too_many(files: usize, scope: usize) -> bool {
 const BLOCK_CHUNK: usize = 512;
 
 /// How a rollup may use kept graphs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Use {
+#[derive(Clone, Copy)]
+pub(crate) enum Use<'a> {
     /// Read a kept graph of the same files, else patch the newest one, else
-    /// work out every file; keep the result.
-    Kept,
+    /// work out every file; keep the result. What a kept graph said last time
+    /// answers without reading it again, where the caller holds that.
+    Kept(Option<&'a LastRead>),
     /// Work out every file and keep nothing: what the dead-code gate
     /// (`inspect::dead_code_gate`) checks a patched rollup against.
     Nothing,
+}
+
+/// The result last read from a kept graph. It holds for the same digest of the
+/// files and settings that names the kept graph, and the same project roles.
+#[derive(Default)]
+pub(crate) struct LastRead(Mutex<Option<ReadResult>>);
+
+struct ReadResult {
+    exact: String,
+    roles: ProjectRoles,
+    aggregate: Value,
+    estimated_bytes: u64,
+}
+
+impl LastRead {
+    fn get(&self, exact: &str, roles: &ProjectRoles) -> Option<Value> {
+        let last = self.0.lock().ok()?;
+        let last = last.as_ref()?;
+        (last.exact == exact && last.roles == *roles).then(|| last.aggregate.clone())
+    }
+
+    fn keep(&self, exact: &str, roles: &ProjectRoles, aggregate: &Value) {
+        let result = ReadResult {
+            exact: exact.to_string(),
+            roles: roles.clone(),
+            aggregate: aggregate.clone(),
+            estimated_bytes: crate::memory::estimated_json_bytes(aggregate),
+        };
+        if let Ok(mut last) = self.0.lock() {
+            *last = Some(result);
+        }
+    }
+
+    pub(crate) fn clear(&self) {
+        if let Ok(mut last) = self.0.lock() {
+            *last = None;
+        }
+    }
+
+    pub(crate) fn estimated_bytes(&self) -> u64 {
+        self.0.try_lock().map_or(0, |last| {
+            last.as_ref().map_or(0, |last| last.estimated_bytes)
+        })
+    }
 }
 
 /// What a rollup did, for the dead-code gate.
@@ -149,7 +194,7 @@ pub(crate) fn aggregate_from_view(
     public_api_files: &BTreeSet<String>,
     roles: &ProjectRoles,
     timings: &mut Vec<(&'static str, f64)>,
-    use_: Use,
+    use_: Use<'_>,
     mut probe: Option<&mut Probe>,
 ) -> Result<Value, String> {
     let root = job.project_root.as_path();
@@ -204,10 +249,13 @@ pub(crate) fn aggregate_from_view(
             config,
             exact,
         };
-        let dir = match use_ {
-            Use::Kept => view.section_dir().map(Path::to_path_buf),
-            Use::Nothing => None,
+        let (dir, last_read) = match use_ {
+            Use::Kept(last_read) => (view.section_dir().map(Path::to_path_buf), last_read),
+            Use::Nothing => (None, None),
         };
+        if let Some(aggregate) = last_read.and_then(|last| last.get(&rollup.exact, roles)) {
+            return Ok(aggregate);
+        }
         let Some(dir) = dir else {
             return rollup.full(None, roles, timings, probe);
         };
@@ -225,7 +273,11 @@ pub(crate) fn aggregate_from_view(
             if let Some(probe) = probe {
                 probe.path = "read";
             }
-            return rollup.read(exact, roles, timings);
+            let aggregate = rollup.read(exact, roles, timings)?;
+            if let Some(last_read) = last_read {
+                last_read.keep(&rollup.exact, roles, &aggregate);
+            }
+            return Ok(aggregate);
         }
         let bases = kept::kept_files(&dir)
             .into_iter()

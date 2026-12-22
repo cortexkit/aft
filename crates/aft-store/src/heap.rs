@@ -288,8 +288,10 @@ impl<T: HeapBytes> HeapBytes for RwLock<T> {
 /// The bytes of the table a hash map or set with `capacity` allocates for
 /// entries of `entry` bytes: the standard library keeps at most seven of
 /// every eight buckets full (a small table one bucket fewer than it has),
-/// and the bucket count is a power of two.
-fn hash_table_bytes(capacity: usize, entry: usize) -> usize {
+/// and the bucket count is a power of two. For a caller that sizes a map's
+/// entries itself; a map's own [`HeapBytes`] adds this for it.
+#[must_use]
+pub fn hash_table_bytes(capacity: usize, entry: usize) -> usize {
     /// Control bytes stored past the last bucket, so a probe can read a
     /// whole group at any bucket.
     const GROUP: usize = if cfg!(any(target_arch = "x86", target_arch = "x86_64")) {

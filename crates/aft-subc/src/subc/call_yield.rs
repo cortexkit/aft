@@ -840,16 +840,17 @@ pub(super) fn observe_unregistered_watch_stops(
             if Instant::now() >= deadline {
                 return true;
             }
-            let Ok(Some(row)) = ledger::get(&conn, &watch.key) else {
+            let Ok(row) = ledger::get(&conn, &watch.key) else {
                 return true;
             };
-            if row.event_id != watch.event_id || row.state != ledger::State::Settled {
-                return true;
-            }
-            let outcome = if owns_fence && row.outcome.as_deref() == Some("cancelled") {
-                RecordedWatchStop::Stopped
-            } else {
-                RecordedWatchStop::AlreadyFinished
+            // A settled row is removed once its result is acknowledged, and a
+            // later call may then reuse the key. Either way the watch is over.
+            let outcome = match row.filter(|row| row.event_id == watch.event_id) {
+                Some(row) if row.state != ledger::State::Settled => return true,
+                Some(row) if owns_fence && row.outcome.as_deref() == Some("cancelled") => {
+                    RecordedWatchStop::Stopped
+                }
+                _ => RecordedWatchStop::AlreadyFinished,
             };
             report(&watch.key, outcome);
             false
@@ -2061,7 +2062,7 @@ mod tests {
             &saved.owner,
             &HashSet::new(),
             true,
-            Instant::now() + Duration::from_secs(1),
+            Instant::now() + Duration::from_secs(10),
             |watches| {
                 reuse_key(&other, &saved.key);
                 cancel_stopped_watches(&executor, watches);
@@ -2071,8 +2072,11 @@ mod tests {
         .unwrap();
         assert_later_call_runs(&other, &saved.key);
         assert!(
-            matches!(reported[..], [RecordedWatchStop::Found]),
-            "the later call's state is not the watch's"
+            matches!(
+                reported[..],
+                [RecordedWatchStop::Found, RecordedWatchStop::AlreadyFinished]
+            ),
+            "the watch is over; the later call's state is not the watch's"
         );
     }
 

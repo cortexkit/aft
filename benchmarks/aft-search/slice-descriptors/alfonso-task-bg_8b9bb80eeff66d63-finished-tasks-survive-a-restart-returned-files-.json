@@ -1,0 +1,8 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "slices": ["background-command-lifecycle"],
+  "note": "Only background and remote command recovery, returned files and command replies change. Search retrieval and ranking are unchanged."
+}

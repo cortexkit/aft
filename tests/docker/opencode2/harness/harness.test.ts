@@ -1733,10 +1733,10 @@ describe("source-of-truth derivation", () => {
     expect(() => validateT6(matrix, fixtures, [surface])).toThrow("unknown T6 surface");
   });
 
-  test("all twenty list surfaces and route requirements come from the Rust registry", async () => {
+  test("every list surface and its route requirements come from the Rust registry", async () => {
     const repo = join(import.meta.dir, "../../../..");
     const surfaces = await deriveListSurfaces(repo);
-    expect(surfaces).toHaveLength(20);
+    expect(surfaces).toHaveLength(22);
     expect(surfaces.find((surface) => surface.id === "ast_search.matches.payload.matches"))
       .toMatchObject({
         owner: "ast_search",
@@ -1745,7 +1745,7 @@ describe("source-of-truth derivation", () => {
         reasons: ["budget"],
         narrow: ["paths", "globs", "pattern"],
       });
-    expect(surfaces.filter((surface) => surface.requires == null)).toHaveLength(19);
+    expect(surfaces.filter((surface) => surface.requires == null)).toHaveLength(21);
     expect(surfaces.find((surface) => surface.id === "conflicts..payload.lines"))
       .toMatchObject({ owner: "conflicts", unit: "lines", reasons: ["budget"], narrow: ["path"] });
     expect(surfaces.find((surface) => surface.id === "glob..payload.files")?.narrow)
@@ -1756,9 +1756,11 @@ describe("source-of-truth derivation", () => {
     }
     expect(surfaces.find((surface) => surface.id === IGNORED_ENTRIES_SURFACE_ID))
       .toMatchObject({ owner: "grep", unit: "paths", reasons: ["walk", "cap"], narrow: ["path"] });
-    expect(
-      surfaces.find((surface) => surface.id === "callgraph.callers.payload.unresolved_callers.sites"),
-    ).toMatchObject({ owner: "callgraph", unit: "sites", reasons: ["cap"], narrow: ["includeTests"] });
+    for (const mode of ["callers", "trace_to", "trace_to_symbol"]) {
+      const id = `callgraph.${mode}.payload.unresolved_callers.sites`;
+      expect(surfaces.find((surface) => surface.id === id))
+        .toMatchObject({ owner: "callgraph", unit: "sites", reasons: ["cap"], narrow: ["includeTests"] });
+    }
     expect(surfaces.find((surface) => surface.id === "bash.changed_files.bash.changed_files"))
       .toMatchObject({ owner: "bash", unit: "files" });
     expect(surfaces.find((surface) => surface.id === "bash.diff_lines.bash.diff_lines"))

@@ -16,12 +16,12 @@ const digest = (bytes: string) => createHash("sha256").update(bytes).digest("hex
 
 describe("local-secret bash tool text", () => {
   test("off catalog bytes match the committed main artifacts", () => {
-    // The default artifacts on main are unchanged by local secret delivery.
+    // Local secret delivery must not change the default artifacts.
     expect(digest(buildSubcToolSchemasJson())).toBe(
-      "890a470c51626c12212d824fd5e89885e26d7d58d06abb3934467340fa981123",
+      "9e1e6766ec6ba724d17fe477b15f0a25d65893a67426fdffec8b89b9e69c86b8",
     );
     expect(digest(buildSubcToolPresetsJson())).toBe(
-      "8a9067a1128ef6c63ec988792b8e840987b7dc24bd608331799297828b6c8aa8",
+      "fc923410e92322031a30745a5603c805bf56693899e1650c093011d04c07ad22",
     );
   });
 

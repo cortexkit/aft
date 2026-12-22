@@ -1,6 +1,6 @@
 //! Views for the read-side tools: read, grep, search, glob, outline, zoom and
-//! the bash task tools. Each view is served only for the pins the current
-//! catalog offers, so a call made under an older pin keeps the plain view.
+//! the bash task tools. Serve the pins the current catalog offers, and keep
+//! the exact definition for any older pin whose view has already shipped.
 //! These views start at template revision 1.
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
@@ -18,6 +18,8 @@ pub(super) mod words;
 
 const TEMPLATE_REVISION: u64 = 1;
 const OUTCOME_SUMMARY_REVISION: u64 = 2;
+const BASH_STATUS_V1_PIN: &str =
+    "tp2:bash_status:d6a69ca626fb7e4e733a2e253e23deec542462ec598c417265f2846303c16f1c:1";
 
 /// The tools that get these views, with the sign each row shows.
 const TOOLS: [(&str, &str); 9] = [
@@ -41,6 +43,25 @@ pub(super) static VIEWS: LazyLock<BTreeMap<String, ViewManifest>> = LazyLock::ne
         let pin = tool.schema_pin().encode().expect("current read-side pin");
         views.entry(pin).or_insert_with(|| manifest(tool, icon));
     }
+    let current = views
+        .values()
+        .find(|view| {
+            view.tool
+                .as_ref()
+                .is_some_and(|tool| tool.name == "bash_status")
+        })
+        .expect("current bash_status view");
+    let schema = serde_json::from_str(include_str!("read_side/bash-status-v1-schema.json"))
+        .expect("shipped bash_status 1.0 schema");
+    let previous = current.clone().with_tool(ViewTool::new_versioned(
+        "bash_status",
+        schema,
+        ToolVersion::new(1, 0, 0),
+    ));
+    assert!(previous
+        .check_pin(BASH_STATUS_V1_PIN)
+        .expect("shipped bash_status pin"));
+    assert!(views.insert(BASH_STATUS_V1_PIN.into(), previous).is_none());
     views
 });
 
@@ -218,7 +239,10 @@ pub(super) fn pins() -> impl Iterator<Item = &'static String> {
 pub(super) fn pin_for(tool: &str) -> Option<&'static String> {
     VIEWS
         .iter()
-        .find(|(_, view)| view.tool.as_ref().is_some_and(|served| served.name == tool))
+        .find(|(pin, view)| {
+            pin.as_str() != BASH_STATUS_V1_PIN
+                && view.tool.as_ref().is_some_and(|served| served.name == tool)
+        })
         .map(|(pin, _)| pin)
 }
 

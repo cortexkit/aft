@@ -1369,7 +1369,6 @@ mod tests {
             "callgraph",
             "conflicts",
             "ast_search",
-            "bash_status",
         ] {
             assert_eq!(
                 by_name[name].execution_mode,
@@ -1388,15 +1387,30 @@ mod tests {
             "delete",
             "move",
             "safety",
+            "bash_status",
             "bash_kill",
             "bash_write",
         ] {
             assert_eq!(
                 by_name[name].execution_mode,
                 ExecutionMode::Mutating,
-                "{name} writes files and must be Mutating"
+                "{name} can change observable state and must be Mutating"
             );
         }
+        // A retry can add the same time twice. The catalog marks the tool as
+        // mutating, but dispatch still treats an ordinary snapshot as a read.
+        assert!(!tool_call_is_mutating(
+            "bash_status",
+            &json!({"taskId": "task"})
+        ));
+        assert!(tool_call_is_mutating(
+            "bash_status",
+            &json!({"taskId": "task", "extend_timeout": 1})
+        ));
+        assert!(tool_call_is_mutating(
+            "bash_status",
+            &json!({"params": {"task_id": "task", "extend_timeout": 1}})
+        ));
     }
 
     #[test]
@@ -1625,7 +1639,7 @@ mod tests {
         }
         tools.extend(
             [
-                ("bash_status", "pure"),
+                ("bash_status", "mutating"),
                 ("bash_kill", "mutating"),
                 ("bash_write", "mutating"),
             ]

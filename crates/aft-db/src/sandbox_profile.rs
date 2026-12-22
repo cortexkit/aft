@@ -211,6 +211,39 @@ pub struct LinuxMountPolicy {
     /// Strict credential writes enforced by mounts when active, and still
     /// mandatory Landlock denies on direct fallback.
     pub fallback_write_deny: Vec<PathBuf>,
+    /// Where the daemon's own login session keeps its bus. The launcher uses it
+    /// only to plan the mounts that hide the bus; the command never sees it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_session: Option<LoginSession>,
+}
+
+/// The daemon's values of the two variables that place a Linux session bus.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LoginSession {
+    /// `XDG_RUNTIME_DIR`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_dir: Option<String>,
+    /// `DBUS_SESSION_BUS_ADDRESS`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bus_address: Option<String>,
+}
+
+impl LoginSession {
+    /// Read this process's environment. A value that is not UTF-8 names a
+    /// different path after this conversion, so the launcher then reports the
+    /// place as not covered instead of hiding it.
+    pub fn from_env() -> Self {
+        let value = |name| {
+            std::env::var_os(name)
+                .filter(|value| !value.is_empty())
+                .map(|value| value.to_string_lossy().into_owned())
+        };
+        Self {
+            runtime_dir: value("XDG_RUNTIME_DIR"),
+            bus_address: value("DBUS_SESSION_BUS_ADDRESS"),
+        }
+    }
 }
 
 impl LinuxMountPolicy {

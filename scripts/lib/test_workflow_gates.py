@@ -513,6 +513,8 @@ class ReleaseDebugArtifactWorkflowTests(unittest.TestCase):
 class InstallerReleaseAssetTests(unittest.TestCase):
     TARGETS = ("darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64", "windows-arm64", "windows-x64")
     TAG = "v99.8.7-rc.1"
+    NOTICE = "THIRD-PARTY-NOTICES.md"
+    NOTICE_ACTION = "cortexkit/commons/.github/actions/third-party-notices@"
 
     def setUp(self) -> None:
         self.root = Path(__file__).resolve().parents[2]
@@ -559,11 +561,62 @@ class InstallerReleaseAssetTests(unittest.TestCase):
         expected = subprocess.check_output([binary, "--version"], text=True).rstrip("\n")
         self.assertEqual(manifest["binaries"], {"ck-aft": {"reports": expected}})
 
+    def test_notice_steps_use_shipped_targets_and_check_every_packaged_zip(self) -> None:
+        steps = workflow_gates.parse_workflow(str(self.root / ".github/workflows/release.yml"))["jobs"]["github-release"]["steps"]
+        indexes = {step.get("name"): i for i, step in enumerate(steps)}
+        package = indexes["Package alpha distribution zips"]
+        assemble = indexes["Assemble and verify installer release assets"]
+        notices = [(i, s) for i, s in enumerate(steps) if s.get("uses", "").startswith(self.NOTICE_ACTION)]
+        self.assertEqual(len(notices), 2 * len(self.TARGETS))
+        targets = {
+            "darwin-arm64": ("aarch64-apple-darwin", "build-macos.outputs.rust_version"),
+            "darwin-x64": ("x86_64-apple-darwin", "build-macos.outputs.darwin_x64_rust_version"),
+            "linux-arm64": ("aarch64-unknown-linux-gnu", "build-linux-arm64.outputs.rust_version"),
+            "linux-x64": ("x86_64-unknown-linux-gnu", "build-linux-x64.outputs.rust_version"),
+            "windows-arm64": ("aarch64-pc-windows-msvc", "build-win32-arm64.outputs.rust_version"),
+            "windows-x64": ("x86_64-pc-windows-msvc", "build-win32-x64.outputs.rust_version"),
+        }
+        for label, (triple, toolchain) in targets.items():
+            with self.subTest(target=triple):
+                [(generate_index, generate), (check_index, check)] = [
+                    (i, s) for i, s in notices if s["with"]["target"] == triple
+                ]
+                self.assertLess(generate_index, package)
+                self.assertLess(package, check_index)
+                self.assertLess(check_index, assemble)
+                self.assertEqual(generate["with"]["output"], f"release-notices/{label}/{self.NOTICE}")
+                self.assertEqual(check["with"]["mode"], "check")
+                self.assertEqual(check["with"]["archive"], f"installer-assets/ck-aft-{label}.zip")
+                self.assertEqual(generate["uses"], check["uses"])
+                self.assertRegex(generate["uses"], "@[0-9a-f]{40}$")
+                manifests = ["crates/aft/Cargo.toml"]
+                feature = "wasm-grammars"
+                if label.startswith("windows-"):
+                    manifests.append("crates/aft-mxc-launch/Cargo.toml")
+                    feature = f"agent-file-tools/{feature}"
+                for step in (generate, check):
+                    self.assertEqual(step["with"]["manifest-paths"].split(), manifests)
+                    self.assertEqual(step["with"]["features"], feature)
+                    self.assertEqual(step["with"]["program-name"], "ck-aft")
+                    self.assertEqual(step["env"]["RUSTUP_TOOLCHAIN"], "${{ needs." + toolchain + " }}")
+
+        pr_job = workflow_gates.parse_workflow(str(self.root / ".github/workflows/tests.yml"))["jobs"]["release-notices"]
+        [pr_step] = [s for s in pr_job["steps"] if s.get("uses", "").startswith(self.NOTICE_ACTION)]
+        linux = next(s for _, s in notices if s["with"]["target"] == "x86_64-unknown-linux-gnu")
+        self.assertEqual(pr_step["uses"], linux["uses"])
+        self.assertEqual(pr_job["runs-on"], "ubuntu-latest")
+        self.assertEqual(pr_job["if"], "${{ github.event_name == 'pull_request' }}")
+        for key in ("manifest-paths", "target", "features", "program-name"):
+            self.assertEqual(pr_step["with"][key], linux["with"][key])
+
     @unittest.skipUnless(all(shutil.which(tool) for tool in ("zip", "shasum", "sha256sum")), "requires release host ZIP and checksum tools")
     def test_release_workflow_publishes_each_windows_launcher_and_checksum(self) -> None:
         steps = workflow_gates.parse_workflow(str(self.root / ".github/workflows/release.yml"))["jobs"]["github-release"]["steps"]
         scripts = {step.get("name"): step.get("run") for step in steps}
         for target in self.TARGETS:
+            notices = self.workdir / "release-notices" / target
+            notices.mkdir(parents=True)
+            (notices / self.NOTICE).write_text(f"{target} notices\n")
             if target.startswith("windows-"):
                 platform = target.replace("windows-", "win32-")
                 path = self.workdir / "artifacts" / platform
@@ -585,10 +638,14 @@ class InstallerReleaseAssetTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
 
         checksums = set((self.output / "checksums.sha256").read_text().splitlines())
+        for target in self.TARGETS:
+            with self.subTest(target=target), zipfile.ZipFile(self.stage / f"ck-aft-{target}.zip") as archive:
+                names = ["ck-aft.exe", "aft-mxc-launch.exe"] if target.startswith("windows-") else ["ck-aft"]
+                self.assertCountEqual(archive.namelist(), [*names, self.NOTICE])
+                self.assertEqual(archive.read(self.NOTICE), f"{target} notices\n".encode())
         for arch in ("x64", "arm64"):
             target = f"windows-{arch}"
             with self.subTest(target=target), zipfile.ZipFile(self.stage / f"ck-aft-{target}.zip") as archive:
-                self.assertCountEqual(archive.namelist(), ["ck-aft.exe", "aft-mxc-launch.exe"])
                 self.assertEqual(archive.read("ck-aft.exe"), f"{target} binary".encode())
                 launcher = f"{target} launcher".encode()
                 self.assertEqual(archive.read("aft-mxc-launch.exe"), launcher)
@@ -607,6 +664,7 @@ class InstallerReleaseAssetTests(unittest.TestCase):
             member = zipfile.ZipInfo("ck-aft.exe" if target.startswith("windows-") else "ck-aft")
             member.external_attr = 0o100755 << 16
             with zipfile.ZipFile(path, "w") as archive:
+                archive.writestr(self.NOTICE, b"fixture legal notices")
                 archive.writestr(member, linux_x64_payload if target == "linux-x64" else b"fixture binary bytes")
                 if target.startswith("windows-"):
                     archive.writestr("aft-mxc-launch.exe", b"fixture launcher bytes")
@@ -644,20 +702,30 @@ class InstallerReleaseAssetTests(unittest.TestCase):
         path.with_suffix(".zip.sha256").write_text(f"{'0' * 64}  {path.name}\n")
         self.assert_assembly_refused("checksum does not match the ZIP")
 
-    def test_assembly_rejects_two_member_zip_with_matching_digest(self) -> None:
+    def test_assembly_rejects_extra_member_with_matching_digest(self) -> None:
         path = self.stage_assets()
         with zipfile.ZipFile(path, "a") as archive:
             archive.writestr("extra", b"unexpected bytes")
         self.write_sidecar(path)
-        self.assert_assembly_refused("expected only nonempty files at the ZIP root: ck-aft")
+        self.assert_assembly_refused(f"expected only nonempty files at the ZIP root: {self.NOTICE} and ck-aft")
+
+    def test_assembly_rejects_zip_missing_notices_with_matching_digest(self) -> None:
+        path = self.stage_assets()
+        member = zipfile.ZipInfo("ck-aft")
+        member.external_attr = 0o100755 << 16
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr(member, b"fixture binary bytes")
+        self.write_sidecar(path)
+        self.assert_assembly_refused(f"expected only nonempty files at the ZIP root: {self.NOTICE} and ck-aft")
 
     def test_assembly_rejects_windows_zip_missing_the_launcher_with_matching_digest(self) -> None:
         self.stage_assets()
         path = self.stage / "ck-aft-windows-x64.zip"
         with zipfile.ZipFile(path, "w") as archive:
             archive.writestr("ck-aft.exe", b"fixture binary bytes")
+            archive.writestr(self.NOTICE, b"fixture legal notices")
         self.write_sidecar(path)
-        self.assert_assembly_refused("expected only nonempty files at the ZIP root: aft-mxc-launch.exe and ck-aft.exe")
+        self.assert_assembly_refused(f"expected only nonempty files at the ZIP root: {self.NOTICE} and aft-mxc-launch.exe and ck-aft.exe")
 
     def test_assembly_rejects_corrupt_zip_with_matching_digest(self) -> None:
         path = self.stage_assets()
@@ -2176,7 +2244,7 @@ set -euo pipefail
 if [[ $1 == --version ]]; then echo 'cargo fixture'; exit 0; fi
 case "$*" in
   *' -p aft-engine --lib '*) count=1 ;;
-  *' -p aft-shell --lib '*) count=19 ;;
+  *' -p aft-shell --lib '*) count=20 ;;
   *' -p aft-tools --lib '*) count=1 ;;
   *) echo "unexpected test selection: $*" >&2; exit 9 ;;
 esac
@@ -2190,7 +2258,7 @@ else
   if [[ ${SKIP_LINE_FIXTURE:-0} == 1 && $* == *' -p aft-engine --lib '* ]]; then
     echo 'skipped active composition oracle: AFT_TEST_BWRAP_AFT does not name a built aft binary'
   fi
-  if [[ $count == 19 ]]; then
+  if [[ $count == 20 ]]; then
     echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 18 filtered out'
   fi
   printf 'test result: ok. %s passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n' "$count"
@@ -2202,7 +2270,7 @@ fi
             command = ["bash", "-c", step["run"]]
             result = subprocess.run(command, cwd=REPO_ROOT, env=env, capture_output=True, text=True, timeout=10)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertIn("Systemd task-scope gate passed: 21 tests ran, zero skipped", result.stdout)
+            self.assertIn("Systemd task-scope gate passed: 22 tests ran, zero skipped", result.stdout)
             result = subprocess.run(command, cwd=REPO_ROOT, env={**env, "EMPTY_TASK_SCOPE_FIXTURE": "1"},
                                     capture_output=True, text=True, timeout=10)
             self.assertNotEqual(result.returncode, 0)

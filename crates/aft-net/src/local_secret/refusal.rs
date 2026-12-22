@@ -172,6 +172,25 @@ pub enum Refusal<'a> {
     },
 }
 
+/// Append one of AFT's own lines to a command's output, above the list trailer
+/// when the output ends with it.
+pub fn append_ending_line(output: &mut String, line: &str, trailer: Option<&str>) {
+    let suffix = trailer
+        .filter(|suffix| output.ends_with(suffix))
+        .unwrap_or("");
+    let split = output.len() - suffix.len();
+    let mut body = output[..split].trim_end_matches('\n').to_owned();
+    if !body.is_empty() {
+        body.push('\n');
+    }
+    body.push_str(line);
+    if !suffix.is_empty() {
+        body.push('\n');
+        body.push_str(suffix);
+    }
+    *output = body;
+}
+
 /// Persistable sudo outcomes contain refusal-code keys from `Refusal::entry`
 /// and non-secret metadata, never secret material or peer-provided prose.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -207,20 +226,7 @@ pub enum SudoRefusal {
 
 impl SudoRefusal {
     pub fn append_notice(&self, output: &mut String, trailer: Option<&str>) {
-        let suffix = trailer
-            .filter(|suffix| output.ends_with(suffix))
-            .unwrap_or("");
-        let split = output.len() - suffix.len();
-        let mut body = output[..split].trim_end_matches('\n').to_owned();
-        if !body.is_empty() {
-            body.push('\n');
-        }
-        body.push_str(&self.refusal().render());
-        if !suffix.is_empty() {
-            body.push('\n');
-            body.push_str(suffix);
-        }
-        *output = body;
+        append_ending_line(output, &self.refusal().render(), trailer);
     }
     pub fn from_refusal(refusal: Refusal<'_>) -> Self {
         match refusal {

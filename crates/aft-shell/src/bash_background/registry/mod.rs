@@ -54,9 +54,9 @@ use launch::UncommittedLayout;
 use launch::LEDGER_SPAWN;
 use recovery::concurrently_replaced;
 use recovery::restart_fate_unknown_reason;
-use recovery::skip_refused_task;
 use recovery::started_instant_from_unix_millis;
 use recovery::task_bundle_is_absent;
+use recovery::{skip_refused_task, skip_unread_task, sweep_keeps_unread_task};
 use status::remote_job_id;
 use status::terminal_db_row_snapshot;
 use status::terminal_metadata_snapshot;
@@ -283,10 +283,13 @@ pub const RUN_ENDED_REASON: &str = "run_ended";
 pub use kill_state::{person_stop_label, scope_end_label, ShellStop, STOPPED_BY_PERSON_REASON};
 #[path = "../folder_grants.rs"]
 pub mod folder_grants;
+#[path = "../local_edits.rs"]
+pub(crate) mod local_edits;
 #[path = "../remote.rs"]
 pub mod remote;
 #[path = "../return_files.rs"]
 pub mod return_files;
+
 #[cfg(unix)]
 #[path = "../runon_capture.rs"]
 pub(crate) mod runon_capture;
@@ -579,6 +582,15 @@ pub struct HardKillDeadline {
     pub source: HardKillSource,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum ExtendHardKillError {
+    NotFound,
+    NotRunning,
+    Remote,
+    TooLarge,
+    SaveFailed,
+}
+
 /// A task killed by its hard kill, named by the limit that killed it.
 pub(crate) fn hard_kill_reason(deadline: HardKillDeadline) -> String {
     let limit = crate::shell_format::format_wait_limit(deadline.limit_ms);
@@ -641,6 +653,16 @@ pub struct RemoteRefusal {
     pub message: String,
 }
 
+impl RemoteRefusal {
+    /// Whether an error code names a `runon` task that never started.
+    pub fn is_code(code: &str) -> bool {
+        matches!(
+            code,
+            "remote_unavailable" | "runon_cd_outside_checkout" | "runon_edits_checkout"
+        )
+    }
+}
+
 #[derive(Clone)]
 pub struct RunonLaunchState {
     pub accepted: bool,
@@ -663,6 +685,8 @@ pub struct BgTaskSnapshot {
     pub execution_mode: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sudo_refusal: Option<crate::local_secret::refusal::SudoRefusal>,
+    #[serde(skip_serializing_if = "is_false")]
+    pub app_launch_blocked: bool,
     #[serde(
         rename = "_bash_changed_files",
         skip_serializing_if = "Option::is_none"
@@ -1347,6 +1371,9 @@ pub(crate) struct RegistryInner {
     pub(crate) db_pool: RwLock<Option<Arc<DbMutex>>>,
     runner_completion_delivery_cutover: std::sync::OnceLock<u64>,
     speech_db_path: RwLock<Option<PathBuf>>,
+    /// Where a returned file's newer local version is saved before it is replaced.
+    #[cfg(unix)]
+    undo_store: RwLock<Option<Arc<parking_lot::Mutex<crate::backup::BackupStore>>>>,
     /// Ids of tasks whose aft.db row write found no handle attached. A
     /// configured root opens aft.db after its bind is acknowledged and
     /// releases the handle while it is unbound, so its tasks can be written
@@ -2249,6 +2276,8 @@ impl BgTaskRegistry {
                 db_pool: RwLock::new(None),
                 runner_completion_delivery_cutover: std::sync::OnceLock::new(),
                 speech_db_path: RwLock::new(None),
+                #[cfg(unix)]
+                undo_store: RwLock::new(None),
                 db_writes_awaiting_pool: Mutex::new(HashMap::new()),
                 deferred_watch_acks: Default::default(),
                 db_detached_logged: AtomicBool::new(false),
@@ -2397,6 +2426,9 @@ mod a02_tests;
 #[cfg(all(test, unix))]
 mod adopted_kill_race_tests;
 
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod app_launch_notice_tests;
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -2426,4 +2458,5 @@ mod tests {
     include!("registry_recovery_tests.rs");
     include!("registry_watch_tests.rs");
     include!("registry_local_secret_tests.rs");
+    include!("shortened_output_tests.rs");
 }

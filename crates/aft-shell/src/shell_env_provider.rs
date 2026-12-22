@@ -777,6 +777,8 @@ mod tests {
             profile,
             launcher_path: project.join("missing-launcher.exe"),
             task_launcher: None,
+            #[cfg(unix)]
+            test_trust_anchor: None,
         }
     }
 
@@ -1128,11 +1130,7 @@ mod tests {
             inside.path().into(),
         )
         .unwrap();
-        let mut plan = SpawnPlan::Launcher {
-            profile,
-            launcher_path: "/unused".into(),
-            task_launcher: None,
-        };
+        let mut plan = SpawnPlan::launcher_for_test(profile, "/unused".into());
         let path = std::env::join_paths([inside.path(), outside, &link]).unwrap();
         crate::sandbox_spawn::allow_provider_path(&mut plan, path.to_str());
         let SpawnPlan::Launcher { profile, .. } = plan else {

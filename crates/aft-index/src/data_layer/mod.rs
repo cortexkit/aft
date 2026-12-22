@@ -25,6 +25,7 @@ pub(crate) mod graph_rows;
 #[doc(hidden)]
 pub mod graph_store;
 pub mod host;
+mod ignore_matcher;
 #[doc(hidden)]
 pub mod ignore_rules;
 pub mod incremental;
@@ -35,6 +36,8 @@ pub mod meaning;
 pub mod old_index;
 #[doc(hidden)]
 pub mod outline;
+#[cfg(test)]
+mod outside_change_tests;
 pub(crate) mod overlay;
 #[doc(hidden)]
 pub mod parent;

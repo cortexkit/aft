@@ -1,4 +1,5 @@
 use super::*;
+use crate::bash_background::buffer::ArtifactSource;
 use crate::memory::{sum_owner_memory, MemoryEstimate};
 use std::sync::Weak;
 
@@ -93,6 +94,20 @@ pub(super) fn metadata_heap_bytes(metadata: &PersistedTask) -> usize {
         .filter_map(Option::as_ref)
         .map(String::capacity)
         .sum::<usize>()
+}
+
+/// Each stream of a task's output names its artifact with a copy of the
+/// task's paths.
+pub(super) fn buffer_heap_bytes(buffer: &BgBuffer) -> usize {
+    let source = |source: &ArtifactSource| match source {
+        ArtifactSource::Registered { paths, .. } => path_heap_bytes(paths),
+        #[cfg(test)]
+        ArtifactSource::Exact(path) => path.capacity(),
+    };
+    match buffer {
+        BgBuffer::Pipes { stdout, stderr } => source(stdout) + source(stderr),
+        BgBuffer::Pty { combined } => source(combined),
+    }
 }
 
 pub(super) fn path_heap_bytes(paths: &TaskPaths) -> usize {

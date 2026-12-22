@@ -60,6 +60,8 @@ pub(super) fn resolve_native_launch(
                 launcher_path,
                 task_launcher: cfg!(target_os = "linux")
                     .then(|| pinned_executable::task_executable(task_bundle_dir)),
+                #[cfg(any(test, feature = "test-support"))]
+                test_trust_anchor: None,
             }
         },
     );

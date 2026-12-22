@@ -18,7 +18,7 @@ pub(crate) const MAX_RETURN_PATHS: usize = 64;
 
 #[path = "return_types.rs"]
 pub(crate) mod return_types;
-pub(crate) use return_types::{ReturnOutcome, ReturnedPath};
+pub(crate) use return_types::{ReplacedVersion, ReturnOutcome, ReturnedPath};
 
 #[cfg(unix)]
 /// Use the checkout the runner snapshots for submission checks and returned writes.
@@ -128,9 +128,16 @@ pub(crate) fn render_report_with_cap(paths: &[ReturnedPath], cap: u64) -> String
     for entry in paths {
         let path = entry.path.escape_default();
         match &entry.outcome {
-            ReturnOutcome::Returned { bytes } => block.push_str(&format!(
-                "\n  {path}: returned ({bytes} byte{})",
-                if *bytes == 1 { "" } else { "s" }
+            ReturnOutcome::Returned { bytes, replaced } => block.push_str(&format!(
+                "\n  {path}: returned ({bytes} byte{}){}",
+                if *bytes == 1 { "" } else { "s" },
+                match replaced {
+                    None => "",
+                    Some(ReplacedVersion::Saved) =>
+                        ", replacing a newer local version; undo restores that version",
+                    Some(ReplacedVersion::NotSaved) =>
+                        ", replacing a newer local version that was not saved for undo",
+                }
             )),
             ReturnOutcome::NotReturned { reason } => block.push_str(&format!(
                 "\n  {path}: not returned ({})",
@@ -405,10 +412,11 @@ pub(crate) use receiver::{
 #[cfg(unix)]
 mod receiver {
     use super::{
-        remove_empty_dir, resolve_parent, staging_name, NotReturned, ReturnOutcome, ReturnedPath,
-        StagingRecord,
+        remove_empty_dir, resolve_parent, staging_name, NotReturned, ReplacedVersion,
+        ReturnOutcome, ReturnedPath, StagingRecord,
     };
     use crate::bash_background::persistence::PinnedDir;
+    use crate::bash_background::registry::local_edits::LocalEdits;
     use crate::exec_remote::types::{
         returned_file_mode, ReturnAssembler, ReturnChunk, ReturnManifest, ReturnManifestOutcome,
         ReturnPathsFailureCause,
@@ -469,6 +477,9 @@ mod receiver {
         /// the stream cursor fails after a chunk was taken, the stream
         /// delivers that chunk again; an exact repeat is not new data.
         last_chunk: Option<(u32, u64, [u8; 32])>,
+        /// Saves a local version newer than the submitted one before the
+        /// returned copy replaces it.
+        local_edits: Option<LocalEdits>,
     }
 
     impl ReturnReceiver {
@@ -498,7 +509,13 @@ mod receiver {
                 created_dirs: Vec::new(),
                 received_chunk: false,
                 last_chunk: None,
+                local_edits: None,
             })
+        }
+
+        pub(crate) fn keep_local_edits(mut self, local_edits: LocalEdits) -> Self {
+            self.local_edits = Some(local_edits);
+            self
         }
 
         /// Whether any chunk has arrived since the receiver started or was
@@ -657,7 +674,10 @@ mod receiver {
                             Some(reason) => ReturnOutcome::NotReturned { reason },
                             None => {
                                 match self.place(index, size, manifest_entry.executable(), record) {
-                                    Ok(()) => ReturnOutcome::Returned { bytes: size },
+                                    Ok(replaced) => ReturnOutcome::Returned {
+                                        bytes: size,
+                                        replaced,
+                                    },
                                     Err(reason) => ReturnOutcome::NotReturned { reason },
                                 }
                             }
@@ -798,13 +818,16 @@ mod receiver {
         ///   destination is replaced in one step or not at all;
         /// - afterwards the destination must be the file written (same
         ///   device and inode), or the path is reported as not returned.
+        ///
+        /// Returns what happened to a local version newer than the submitted
+        /// one, if the file replaced such a version.
         fn place(
             &mut self,
             index: usize,
             size: u64,
             executable: Option<bool>,
             record: &mut Recorder<'_>,
-        ) -> Result<(), NotReturned> {
+        ) -> Result<Option<ReplacedVersion>, NotReturned> {
             // A zero-byte file has no chunks, so it has no staging file yet.
             self.stage(index, record)?;
             let staged = self.staged[index].take().unwrap();
@@ -821,7 +844,7 @@ mod receiver {
             executable: Option<bool>,
             staged: &Staged,
             record: &mut Recorder<'_>,
-        ) -> Result<(), NotReturned> {
+        ) -> Result<Option<ReplacedVersion>, NotReturned> {
             let staged_stat = fstat(staged.file.as_raw_fd()).map_err(local)?;
             if staged_stat.st_size as u64 != size {
                 return Err(NotReturned::LocalWrite {
@@ -862,6 +885,13 @@ mod receiver {
                 )
             });
             let directory_stat = fstat(directory.as_raw_fd()).map_err(local)?;
+            let destination = directory_path.join(&name);
+            let replacing = match self.local_edits.as_ref().filter(|_| existing.is_some()) {
+                Some(edits) => edits
+                    .before_replace(index, &destination, &staged.file)
+                    .map_err(|error| NotReturned::LocalWrite { error })?,
+                None => None,
+            };
             let renamed = if directory_stat.st_dev == staged_stat.st_dev {
                 staged
                     .file
@@ -895,7 +925,12 @@ mod receiver {
                 )?
             };
             match stat_at(directory.as_raw_fd(), &name).map_err(local)? {
-                Some(entry) if same_file(&entry, &placed) => Ok(()),
+                Some(entry) if same_file(&entry, &placed) => {
+                    if let (Some(edits), Some(replacing)) = (&self.local_edits, &replacing) {
+                        edits.after_replace(&destination, replacing);
+                    }
+                    Ok(replacing.map(|replacing| replacing.version))
+                }
                 _ => Err(NotReturned::LocalWrite {
                     error: "the file at this path changed while it was placed".into(),
                 }),

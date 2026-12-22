@@ -712,12 +712,11 @@ impl GitQueries {
     }
 
     fn run(&self, args: &[&str], input: Vec<u8>) -> io::Result<Output> {
-        let mut command = Command::new("git");
-        command
-            .current_dir(&self.root)
-            .args(args)
+        let mut command = aft_base::effective_path::new_command("git")
             .env("GIT_OPTIONAL_LOCKS", "0")
-            .env("LC_ALL", "C");
+            .env("LC_ALL", "C")
+            .build();
+        command.current_dir(&self.root).args(args);
         #[cfg(test)]
         crate::test_env::apply_hermetic_git_env(&mut command);
         let timeout = self.timeout;

@@ -20,5 +20,7 @@ max_lines = 120
 keep = "tail"
 
 [shortcircuit]
-when = 'No changes\.'
+# Only when the closing message is all that is left: a plan can report drift or
+# warnings before it, and `terraform show` can print these words as data.
+when = '\A(?:(?:\S+: (?:Refreshing state|Reading|Still reading|Read complete)|Acquiring state lock|Releasing state lock)[^\n]*\n)*No changes\. (?:Your infrastructure matches the configuration|Infrastructure is up-to-date)\.(?:\n(?:Terraform has compared|This means that Terraform did not detect)[^\n]*(?:\n[a-z][^\n]*){0,3})?(?:\nApply complete! Resources: 0 added, 0 changed, 0 destroyed\.)?\z'
 replacement = "terraform: no changes"

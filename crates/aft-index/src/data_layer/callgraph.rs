@@ -1027,7 +1027,23 @@ pub struct FileResolution {
 #[derive(Debug)]
 pub(crate) struct BoundFile {
     pub(crate) surface: Arc<DbFileIndex>,
-    pub(crate) binding: ViewBindingDependencies,
+    /// `None` in a cache of [`BindCache::surfaces`] for a file whose surface
+    /// alone was read.
+    pub(crate) binding: Option<ViewBindingDependencies>,
+}
+
+impl BoundFile {
+    fn new((surface, binding): (DbFileIndex, ViewBindingDependencies)) -> Self {
+        Self {
+            surface: Arc::new(surface),
+            binding: Some(binding),
+        }
+    }
+
+    /// The binding of a file the caller knows was bound with it.
+    pub(crate) fn binding(&self) -> &ViewBindingDependencies {
+        self.binding.as_ref().expect("the file kept its binding")
+    }
 }
 
 /// The files some work read one at a time on a resolving thread, the first
@@ -1106,8 +1122,8 @@ impl FileLists {
 /// A cold build's cache is bounded ([`Self::bounded`]): past its byte limit
 /// it lets go of the files least recently used, and a file read again is
 /// bound again, which gives the same binding. The live engine's cache keeps
-/// every file, since an update diffs a file's new binding against its old
-/// one.
+/// every file's surface, and the binding of the files its updates bound or
+/// resolved again ([`Self::surfaces`]).
 #[derive(Debug, Default)]
 pub(crate) struct BindCache {
     files: Mutex<BoundSet>,
@@ -1120,6 +1136,9 @@ pub(crate) struct BindCache {
     module_parents: Mutex<Option<MeasuredBindingIndex<crate::callgraph_store::ModuleParents>>>,
     /// Whether the cache is bounded, readable without its lock.
     bounded: bool,
+    /// Whether a file bound for others to read keeps only its surface (see
+    /// [`Self::surfaces`]).
+    surfaces: bool,
 }
 
 /// An immutable resolver index whose strings and containers are exclusively
@@ -1307,7 +1326,7 @@ mod binding_cache_census {
         }
         BoundFile {
             surface: Arc::new(DbFileIndex::empty(None)),
-            binding,
+            binding: Some(binding),
         }
     }
 
@@ -1416,6 +1435,20 @@ impl BindCache {
         }
     }
 
+    /// A live engine's cache. Resolving one file reads the surfaces of many
+    /// others: for Rust, of every file that declares a module. Their bindings
+    /// (the paths and configuration each file's own references consulted) are
+    /// read only when the file itself is resolved or bound again, and took
+    /// about two thirds of the cache. So they are kept only for files given
+    /// to [`Self::set`], and an update binds a file again for its binding
+    /// when it needs one that was not kept.
+    pub(crate) fn surfaces() -> Self {
+        Self {
+            surfaces: true,
+            ..Self::default()
+        }
+    }
+
     fn is_bounded(&self) -> bool {
         self.bounded
     }
@@ -1437,6 +1470,11 @@ impl BindCache {
         Some(Arc::clone(&entry.bound))
     }
 
+    /// [`Self::get`], for a file held with its binding.
+    pub(crate) fn get_with_binding(&self, path: &str) -> Option<Arc<BoundFile>> {
+        self.get(path).filter(|bound| bound.binding.is_some())
+    }
+
     /// Records `bound` as `path`'s binding, replacing any earlier one.
     pub(crate) fn set(&self, path: String, bound: BoundFile) -> Arc<BoundFile> {
         let entry = BoundEntry::new(&path, bound);
@@ -1450,7 +1488,10 @@ impl BindCache {
 
     /// Records `bound` unless another thread bound `path` first; the two are
     /// equal, since binding reads only the file and the checkout.
-    fn set_new(&self, path: &str, bound: BoundFile) -> Arc<BoundFile> {
+    fn set_new(&self, path: &str, mut bound: BoundFile) -> Arc<BoundFile> {
+        if self.surfaces {
+            bound.binding = None;
+        }
         let new = BoundEntry::new(path, bound);
         let mut files = self.files.lock().expect("no panics while holding it");
         if let Some(entry) = files.map.get(path) {
@@ -1655,6 +1696,21 @@ impl BindCache {
         self.bound_on_first_use.take()
     }
 
+    /// Every file held, and those held with their binding.
+    #[cfg(test)]
+    pub(super) fn files_for_test(&self) -> (BTreeSet<String>, BTreeSet<String>) {
+        let files = self.files.lock().expect("no panics while holding it");
+        let paths = |binding: bool| {
+            files
+                .map
+                .iter()
+                .filter(|(_, entry)| !binding || entry.bound.binding.is_some())
+                .map(|(path, _)| path.clone())
+                .collect()
+        };
+        (paths(false), paths(true))
+    }
+
     /// Binds, in parallel, every file of `paths` not bound yet.
     ///
     /// # Errors
@@ -1745,13 +1801,26 @@ impl<'a> BoundFiles<'a> {
         let (_, parse) = self.inputs.parses.read(path)?;
         self.cache.bound_on_first_use.note(path);
         match bind_file(path, &parse, &self.facts, None) {
-            Ok((surface, binding)) => Some(self.cache.set_new(
-                path,
-                BoundFile {
-                    surface: Arc::new(surface),
-                    binding,
-                },
-            )),
+            Ok(bound) => Some(self.cache.set_new(path, BoundFile::new(bound))),
+            Err(error) => {
+                self.error.borrow_mut().get_or_insert(error);
+                None
+            }
+        }
+    }
+
+    /// [`Self::bound`] with the file's binding, for the file being resolved.
+    /// A cache that kept only its surface keeps both from now on.
+    fn bound_with_binding(&self, path: &str) -> Option<Arc<BoundFile>> {
+        if !self.cache.surfaces {
+            return self.bound(path);
+        }
+        if let Some(bound) = self.cache.get_with_binding(path) {
+            return Some(bound);
+        }
+        let (_, parse) = self.inputs.parses.read(path)?;
+        match bind_file(path, &parse, &self.facts, None) {
+            Ok(bound) => Some(self.cache.set(path.to_string(), BoundFile::new(bound))),
             Err(error) => {
                 self.error.borrow_mut().get_or_insert(error);
                 None
@@ -2492,16 +2561,8 @@ pub(super) fn bind_all_checked(
                     .parses
                     .read(path)
                     .unwrap_or_else(|| panic!("{path} is not a parsed file"));
-                let (surface, binding) = bind_file(path, &parse, facts, None)?;
-                Ok({
-                    (
-                        (*path).clone(),
-                        BoundFile {
-                            surface: Arc::new(surface),
-                            binding,
-                        },
-                    )
-                })
+                let bound = bind_file(path, &parse, facts, None)?;
+                Ok(((*path).clone(), BoundFile::new(bound)))
             },
         )
         .collect()
@@ -2572,7 +2633,7 @@ fn resolve_files_with_checked<T: Send>(
                 guard.file()?;
                 let _label = carry.enter();
                 let (key, parse) = &inputs.parses[path.as_str()];
-                let Some(own) = files.bound(path) else {
+                let Some(own) = files.bound_with_binding(path) else {
                     return Err(files
                         .take_error()
                         .unwrap_or_else(|| {
@@ -2580,7 +2641,7 @@ fn resolve_files_with_checked<T: Send>(
                         })
                         .into());
                 };
-                let mut binding = own.binding.clone();
+                let mut binding = own.binding().clone();
                 let mut rows = BTreeSet::new();
                 resolve_file(
                     path,

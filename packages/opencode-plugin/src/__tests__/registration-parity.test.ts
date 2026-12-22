@@ -481,6 +481,26 @@ describe("v0.49 production registration profiles", () => {
 });
 
 describe("v0.49 canonical path and subc inventories", () => {
+  test("bash_status exposes the same optional positive timeout extension in all schemas", () => {
+    const config = { disabled_tools: [] };
+    const direct = openCodeTools(config).bash_status as { args: Record<string, unknown> };
+    const pi = capturePiTools(config).get("bash_status")!;
+    const expected = {
+      type: "integer",
+      minimum: 1,
+      maximum: Number.MAX_SAFE_INTEGER,
+      description: "Add this many milliseconds to the running task's kill limit.",
+    };
+    for (const schema of [
+      schemaForOpenCode(direct),
+      schemaForPi(pi),
+      buildSubcToolSchemas().bash_status as JsonObject,
+    ]) {
+      expect(pointer(schema, "/extend_timeout")).toMatchObject(expected);
+      expect(schema.required).not.toContain("extend_timeout");
+    }
+  });
+
   test("subc bare names are checked independently from host registration", () => {
     // The inventory was recorded when runner catalogs still named the edit tool
     // `apply_patch` and still offered `status`.

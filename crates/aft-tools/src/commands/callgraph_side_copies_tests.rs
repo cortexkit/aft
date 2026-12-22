@@ -43,13 +43,18 @@ impl Fixture {
     }
 
     pub(super) fn context(&self) -> AppContext {
+        self.context_of(&self.main)
+    }
+
+    /// A session at `root`, a checkout of the fixture's repository.
+    pub(super) fn context_of(&self, root: &Path) -> AppContext {
         let config = Config {
-            project_root: Some(self.main.clone()),
+            project_root: Some(root.to_path_buf()),
             storage_dir: Some(self.storage.clone()),
             ..Config::default()
         };
         let ctx = crate::test_context(Box::new(crate::parser::TreeSitterProvider::new()), config);
-        ctx.set_canonical_cache_root(self.main.clone());
+        ctx.set_canonical_cache_root(root.to_path_buf());
         ctx
     }
 

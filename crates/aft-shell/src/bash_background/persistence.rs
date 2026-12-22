@@ -1,12 +1,12 @@
 #[path = "scope_records.rs"]
 mod scope_records;
-use scope_records::read_task_file;
 #[cfg(target_os = "linux")]
 pub(crate) use scope_records::{
     discover_storage_task_records, reread_storage_task_record, StorageTaskRecordCursor,
     TaskRecordRef,
 };
 pub use scope_records::{read_task_at, write_task};
+use scope_records::{read_task_at_limited, read_task_file};
 
 use crate::bash_background::TaskIdentityAuth;
 use std::collections::BTreeMap;
@@ -384,6 +384,10 @@ pub(super) struct RemoteCaptureNotes {
     pub(super) commands: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) worktree_include_report: Option<String>,
+    /// The `return_paths` files as they were at submission, in request order.
+    /// A file that differs when its copy arrives was changed in the meantime.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) return_files_submitted: Vec<Option<super::registry::local_edits::FileStamp>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -393,6 +397,13 @@ pub struct PersistedTask {
     pub execution_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sudo_refusal: Option<crate::local_secret::refusal::SudoRefusal>,
+    /// The command's sandbox keeps it from asking the system to start a program.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub app_launch_denied: bool,
+    /// The command failed because the sandbox kept it from asking the system
+    /// to start a program. Decided once, when the command ends.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub app_launch_blocked: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub output_withheld: bool,
     pub schema_version: u32,
@@ -438,9 +449,12 @@ pub struct PersistedTask {
     /// caller's `timeout`. Only the default may be extended while a delegated
     /// worker waits on the task, and that must still hold after a restart
     /// reloads the task from this record. Absent (false) on records written
-    /// before AFT recorded it; such a task is never extended.
+    /// before AFT recorded it; waits do not renew those records.
     #[serde(default, skip_serializing_if = "is_false")]
     pub default_hard_kill: bool,
+    /// Distinguish an explicit extension from a delegated worker's wait renewal.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub timeout_explicitly_extended: bool,
     /// Windows remote exit codes can exceed i32::MAX. Using i64 preserves all
     /// their bits and also stores signed local process exit codes unchanged.
     pub exit_code: Option<i64>,
@@ -574,6 +588,7 @@ pub struct PersistedTask {
     #[cfg(target_os = "linux")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) control_rollback: Option<super::control_rollback::DurableCapture>,
+    /// The scope's launch-time RuntimeMaxSec, not the command's current timeout.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) task_scope_runtime_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -727,6 +742,7 @@ impl PersistedTask {
             duration_ms: None,
             timeout_ms,
             default_hard_kill: false,
+            timeout_explicitly_extended: false,
             exit_code: None,
             exit_marker_unavailable: None,
             child_pid: None,
@@ -757,6 +773,8 @@ impl PersistedTask {
             sandbox_native: false,
             execution_mode: None,
             sudo_refusal: None,
+            app_launch_denied: false,
+            app_launch_blocked: false,
             sandbox_temp_dir: None,
             sandbox_temp_delete_at: None,
             status_reason: None,
@@ -889,7 +907,7 @@ impl From<BashTaskRow> for PersistedTask {
             // A foreign registry acknowledges the row without rewriting its
             // metadata snapshot, so the durable column may be newer.
             task.completion_delivered |= row.completion_delivered;
-            return task;
+            return *task;
         }
         let status = match row.status.as_str() {
             "starting" => BgTaskStatus::Starting,
@@ -928,6 +946,7 @@ impl From<BashTaskRow> for PersistedTask {
             duration_ms: finished_at.map(|finished_at| finished_at.saturating_sub(started_at)),
             timeout_ms: row.timeout_ms.and_then(|value| u64::try_from(value).ok()),
             default_hard_kill: false,
+            timeout_explicitly_extended: false,
             exit_code: row.exit_code,
             exit_marker_unavailable: None,
             child_pid: row.pid.and_then(|value| u32::try_from(value).ok()),
@@ -958,6 +977,8 @@ impl From<BashTaskRow> for PersistedTask {
             sandbox_native: false,
             execution_mode: None,
             sudo_refusal: None,
+            app_launch_denied: false,
+            app_launch_blocked: false,
             sandbox_temp_dir: None,
             sandbox_temp_delete_at: None,
             status_reason: None,
@@ -991,9 +1012,12 @@ impl From<BashTaskRow> for PersistedTask {
     }
 }
 
-fn decode_persisted_task(content: &str) -> serde_json::Result<PersistedTask> {
+// The record is several kilobytes, and an unoptimised build keeps a few copies
+// of it in every frame it passes through. Background threads with an ordinary
+// stack read records deep in their call chain, so it travels on the heap.
+fn decode_persisted_task(content: &str) -> serde_json::Result<Box<PersistedTask>> {
     let value: serde_json::Value = serde_json::from_str(content)?;
-    let mut task: PersistedTask = serde_json::from_str(content)?;
+    let mut task: Box<PersistedTask> = serde_json::from_str(content)?;
     // Older records kept the original route harness in launching_identity.
     // Read that string from JSON because the decoded TaskIdentity replaces
     // runner aliases with "runner" for ownership comparisons.
@@ -1280,7 +1304,7 @@ fn create_task_layout_from_session(
 
 pub fn resolve_task_layout(session_dir: &Path, task_id: &str) -> io::Result<ResolvedTask> {
     let task = resolve_uninitialized_task_layout(session_dir, task_id)?;
-    let metadata = read_task_at(&task)?;
+    let metadata = read_task_at_limited(&task, None)?;
     if metadata.task_id != task_id {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,

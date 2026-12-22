@@ -7,11 +7,11 @@
 //! the project-wide inspect results the child's own sessions stored.
 //!
 //! Everything slow happens on the session's background worker: finding the
-//! children and opening the model that embeds queries for them. A request
-//! never waits for a child's first build: a child with nothing published yet
-//! is a named gap for that child, and files outside every child are a named
-//! gap too. Gaps use the existing `complete: false` and `gaps` response
-//! fields.
+//! children, at the start and again while the session runs, and opening the
+//! model that embeds queries for them. A request never waits for a child's
+//! first build: a child with nothing published yet is a named gap for that
+//! child, and files outside every child are a named gap too. Gaps use the
+//! existing `complete: false` and `gaps` response fields.
 //!
 //! The session registry is process-wide and keyed by the canonical parent
 //! root, so every context bound to the same parent folder shares one warm set
@@ -27,9 +27,10 @@ pub mod external;
 pub use crate::data_layer::parent_query as query;
 #[doc(hidden)]
 pub use crate::data_layer::parent_session::{display_relative, Plane};
-pub use crate::data_layer::parent_session::{Discovery, RequestedPlanes};
+pub use crate::data_layer::parent_session::{Coverage, Discovery, RequestedPlanes};
 #[cfg(test)]
 mod tests;
+mod unchecked;
 mod worker;
 
 #[doc(hidden)]
@@ -57,7 +58,8 @@ const MAX_DISCOVERY_ENTRIES: usize = 20_000;
 /// probe stops at the first repository it finds, or when this budget ends.
 const PROBE_BUDGET: Duration = Duration::from_millis(200);
 
-/// At most this many paths outside every child are remembered for gap reports.
+/// At most this many paths outside every child are remembered for gap reports;
+/// `Discovery::outside_limit_reached` says there were more.
 const MAX_OUTSIDE_PATHS: usize = 64;
 
 /// Directory names discovery never descends into: build output and package
@@ -74,7 +76,8 @@ const SKIPPED_DIRECTORY_NAMES: &[&str] = &[
 /// How often the worker checks the children for new publications (a child
 /// session rewriting its trigram artifact or publishing a view generation).
 /// Each check reads a few small files per child; file contents are followed
-/// through watcher events instead.
+/// through watcher events instead. While nothing watches the parent folder,
+/// each check also walks it again for new repositories.
 const DEFAULT_POINTER_INTERVAL: Duration = Duration::from_secs(10);
 
 #[doc(hidden)]
@@ -98,6 +101,13 @@ pub(crate) fn write<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
 // ---------------------------------------------------------------------------
 // Discovery
 // ---------------------------------------------------------------------------
+
+/// Whether the walk leaves out an entry with this name: hidden ones, and the
+/// folders in [`SKIPPED_DIRECTORY_NAMES`].
+fn passes_over(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .is_none_or(|name| name.starts_with('.') || SKIPPED_DIRECTORY_NAMES.contains(&name))
+}
 
 fn is_repository(dir: &Path) -> bool {
     // A `.git` directory is a primary checkout; a `.git` file is a linked
@@ -212,7 +222,11 @@ fn candidate_root(root: &Path) -> Option<PathBuf> {
 struct Walk {
     repositories: Vec<PathBuf>,
     outside: Vec<PathBuf>,
+    /// `outside` stopped growing at [`MAX_OUTSIDE_PATHS`].
+    outside_limit_reached: bool,
     entry_limit_reached: bool,
+    /// The folder itself could not be read, so nothing is known about it.
+    root_unread: bool,
 }
 
 /// Reads at most the remaining visit budget. The stop check also runs while
@@ -241,9 +255,12 @@ fn walk(root: &Path, mut remaining: usize, stop: &dyn Fn(&Walk) -> bool) -> Walk
     let mut found = Walk {
         repositories: Vec::new(),
         outside: Vec::new(),
+        outside_limit_reached: false,
         entry_limit_reached: false,
+        root_unread: false,
     };
     let Some(boundary) = crate::watcher_filter::WatcherWalkBoundary::for_root(root) else {
+        found.root_unread = true;
         return found;
     };
     let mut pending = vec![(root.to_path_buf(), 0usize)];
@@ -254,8 +271,22 @@ fn walk(root: &Path, mut remaining: usize, stop: &dyn Fn(&Walk) -> bool) -> Walk
         if !boundary.allows_directory(&dir) {
             continue;
         }
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
+        // Lets a test stop a walk halfway, by holding a folder below the root.
+        #[cfg(test)]
+        if depth > 0 {
+            wait_for_discovery_hold(&dir);
+        }
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) => {
+                if dir == root {
+                    found.root_unread = true;
+                } else if error.kind() != std::io::ErrorKind::NotFound {
+                    // Never looked at, so a search over it must say so.
+                    note_outside(&mut found, root, &dir);
+                }
+                continue;
+            }
         };
         let mut entries = read_discovery_entries(entries, &mut remaining, || stop(&found));
         found.entry_limit_reached = remaining == 0;
@@ -323,8 +354,13 @@ fn note_outside(found: &mut Walk, root: &Path, path: &Path) {
         .and_then(|relative| relative.components().next())
         .map(|first| root.join(first))
         .unwrap_or_else(|| path.to_path_buf());
-    if found.outside.len() < MAX_OUTSIDE_PATHS && !found.outside.contains(&top) {
+    if found.outside.contains(&top) {
+        return;
+    }
+    if found.outside.len() < MAX_OUTSIDE_PATHS {
         found.outside.push(top);
+    } else {
+        found.outside_limit_reached = true;
     }
 }
 
@@ -338,9 +374,26 @@ pub fn discover(root: &Path, cap: usize) -> Option<Discovery> {
 }
 
 fn discover_with_limit(root: &Path, cap: usize, entry_limit: usize) -> Option<Discovery> {
+    let found = find_repositories(root, cap, entry_limit, &[])?;
+    (!found.children.is_empty() || found.entry_limit_reached).then_some(found)
+}
+
+/// One full walk of `root` for its repositories. `None` when the walk says
+/// nothing about it: `root` cannot be read, or cannot be a parent folder.
+///
+/// `known` are the children served so far. One that is still a repository
+/// stays a child even when the walk stopped before reaching it, and new
+/// repositories take only the places `known` leaves under `cap`, so finding
+/// one never drops an index already in use.
+fn find_repositories(
+    root: &Path,
+    cap: usize,
+    entry_limit: usize,
+    known: &[PathBuf],
+) -> Option<Discovery> {
     let root = candidate_root(root)?;
     let found = walk(&root, entry_limit, &|_| false);
-    if found.repositories.is_empty() && !found.entry_limit_reached {
+    if found.root_unread {
         return None;
     }
     let mut repositories = found
@@ -348,18 +401,53 @@ fn discover_with_limit(root: &Path, cap: usize, entry_limit: usize) -> Option<Di
         .into_iter()
         .map(|path| std::fs::canonicalize(&path).unwrap_or(path))
         .collect::<Vec<_>>();
-    repositories.sort_by(|left, right| left.as_os_str().cmp(right.as_os_str()));
+    for child in known {
+        let inside_found = repositories.iter().any(|found| child.starts_with(found));
+        if !inside_found && still_repository(child) {
+            repositories.push(child.clone());
+        }
+    }
+    let by_path = |left: &PathBuf, right: &PathBuf| left.as_os_str().cmp(right.as_os_str());
+    repositories.sort_by(by_path);
     repositories.dedup();
-    let skipped = repositories.split_off(repositories.len().min(cap));
+    let (mut children, mut added): (Vec<_>, Vec<_>) = repositories
+        .into_iter()
+        .partition(|repository| known.contains(repository));
+    let places = cap.saturating_sub(children.len());
+    let skipped = added.split_off(added.len().min(places));
+    children.extend(added);
+    children.sort_by(by_path);
     let mut outside = found.outside;
     outside.sort();
     Some(Discovery {
         root,
-        children: repositories,
+        children,
         skipped,
         outside,
+        outside_limit_reached: found.outside_limit_reached,
         entry_limit_reached: found.entry_limit_reached,
     })
+}
+
+/// Whether the served child `child` is still a repository at the same place.
+/// Only a path that is certainly gone counts as gone: any other error, such
+/// as running out of file descriptors, says nothing about it.
+fn still_repository(child: &Path) -> bool {
+    let gone = |error: std::io::Error| {
+        matches!(
+            error.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+        )
+    };
+    match std::fs::canonicalize(child) {
+        // A symlink took its place: the walk doesn't follow those.
+        Ok(now) if now != child => false,
+        Ok(_) => child
+            .join(".git")
+            .symlink_metadata()
+            .map_or_else(|error| !gone(error), |_| true),
+        Err(error) => !gone(error),
+    }
 }
 
 /// Configure's decision: does `root` hold a repository? Stops at the first
@@ -575,6 +663,30 @@ pub fn session_for_root(root: &Path) -> Option<Arc<ParentSession>> {
     (!session.stopped()).then_some(session)
 }
 
+/// The active parent session keyed by exactly `root`, which must be canonical.
+/// Never touches the filesystem, so each watcher batch can ask.
+pub(crate) fn session_at(root: &Path) -> Option<Arc<ParentSession>> {
+    lock(registry())
+        .sessions
+        .get(root)
+        .filter(|session| !session.stopped())
+        .cloned()
+}
+
+/// The watcher thread calls this once its watch on `root` is attached. What
+/// changed while nothing watched the folder told no one, so its parent folder
+/// session, if it has one, looks for new repositories again. It does so at
+/// once: every session start attaches a watcher, and the pause after a slow
+/// first walk would leave the whole folder a gap for that long.
+#[doc(hidden)]
+pub fn watcher_attached(root: &Path) {
+    if let Some(session) = session_for_root(root) {
+        session.note_lost_events();
+        session.walk_now.store(true, Ordering::SeqCst);
+        session.wake();
+    }
+}
+
 /// Failed child view loads per parent folder root. A parent session holds no
 /// handle on the contexts bound to it, so its worker records failures here
 /// and the parent root's health snapshot reads them by root.
@@ -767,14 +879,23 @@ impl ParentEmbedding {
     }
 }
 
+/// Where a session's repositories are, as far as it knows. Both fields share
+/// one lock, so a query never sees the paths of one walk with the result of
+/// another.
+#[derive(Default)]
+struct Known {
+    /// `None` until the worker's first full discovery walk finishes.
+    discovery: Option<Arc<Discovery>>,
+    unchecked: unchecked::Unchecked,
+}
+
 /// A parent folder's session state, shared by every context bound to it.
 pub struct ParentSession {
     root: PathBuf,
     pub planes: RequestedPlanes,
     storage: PathBuf,
     embedding: RwLock<Arc<ParentEmbedding>>,
-    /// `None` until the worker's first full discovery walk finishes.
-    discovery: RwLock<Option<Arc<Discovery>>>,
+    known: RwLock<Known>,
     children: RwLock<Vec<Arc<Child>>>,
     holders: Mutex<Vec<Holder>>,
     stop: AtomicBool,
@@ -783,6 +904,12 @@ pub struct ParentSession {
     paused: AtomicBool,
     /// Completed publication-check rounds, including the first load.
     rounds: AtomicUsize,
+    /// Walks for repositories begun, including the first.
+    walks: AtomicUsize,
+    /// The next walk does not wait for the pause after the last one.
+    walk_now: AtomicBool,
+    /// The parent root's own counters, which say whether it is watched.
+    watcher: Arc<crate::watcher_backend::counters::WatcherCounters>,
     wake: (Mutex<bool>, Condvar),
     pointer_interval: Duration,
 }
@@ -796,6 +923,7 @@ impl ParentSession {
         holder: Holder,
     ) -> Arc<Self> {
         let session = Arc::new(Self {
+            watcher: crate::watcher_backend::counters::watcher_counters_for_root(&root),
             root,
             planes,
             storage,
@@ -807,12 +935,14 @@ impl ParentSession {
                     Plane::Gap("semantic search is off".into())
                 })),
             })),
-            discovery: RwLock::new(None),
+            known: RwLock::default(),
             children: RwLock::new(Vec::new()),
             holders: Mutex::new(vec![holder]),
             stop: AtomicBool::new(false),
             paused: AtomicBool::new(false),
             rounds: AtomicUsize::new(0),
+            walks: AtomicUsize::new(0),
+            walk_now: AtomicBool::new(false),
             wake: (Mutex::new(false), Condvar::new()),
             pointer_interval: interval(
                 "AFT_PARENT_REFRESH_MS",
@@ -915,12 +1045,77 @@ impl ParentSession {
 
     /// The finished discovery, or `None` while the worker is still walking.
     pub fn discovery(&self) -> Option<Arc<Discovery>> {
-        read(&self.discovery).clone()
+        read(&self.known).discovery.clone()
+    }
+
+    /// The finished discovery and what changed since. A query reads this
+    /// before the children (see [`Coverage`]).
+    pub fn coverage(&self) -> Coverage {
+        let known = read(&self.known);
+        Coverage {
+            discovery: known.discovery.clone(),
+            unchecked: known.unchecked.paths(),
+        }
+    }
+
+    /// Takes the watcher's changed `paths` (absolute). One outside every known
+    /// repository may be a new repository, or lie in one: queries name it as
+    /// a gap until the worker has walked the folder again.
+    pub(crate) fn note_paths(&self, paths: &[PathBuf]) {
+        let changed = {
+            let known = read(&self.known);
+            paths
+                .iter()
+                .filter_map(|path| {
+                    unchecked::changed_outside(&self.root, known.discovery.as_deref(), path)
+                })
+                .collect::<Vec<_>>()
+        };
+        if changed.is_empty() {
+            return;
+        }
+        let mut known = write(&self.known);
+        for path in changed {
+            // Again under this lock: a walk may have found it meanwhile.
+            let path = unchecked::changed_outside(&self.root, known.discovery.as_deref(), &path);
+            if let Some(path) = path {
+                known.unchecked.note(&self.root, path);
+            }
+        }
+    }
+
+    /// The watcher lost events, so a repository may have been added anywhere.
+    pub(crate) fn note_lost_events(&self) {
+        write(&self.known)
+            .unchecked
+            .note(&self.root, self.root.clone());
+    }
+
+    /// Whether there is something a walk should look at soon.
+    fn wants_walk(&self) -> bool {
+        let known = read(&self.known);
+        known.discovery.is_none() || !known.unchecked.is_empty()
+    }
+
+    /// Installs a finished walk, which began at `mark`, and its children.
+    fn install(&self, children: Vec<Arc<Child>>, discovery: Discovery, mark: u64) {
+        // The children first: a query reads them last, so it can never take
+        // the new walk's word for a repository it does not hold yet.
+        *write(&self.children) = children;
+        let mut known = write(&self.known);
+        known.unchecked.settle(mark, &discovery);
+        known.discovery = Some(Arc::new(discovery));
     }
 
     /// Completed worker rounds; the first one is the initial load.
     pub fn rounds(&self) -> usize {
         self.rounds.load(Ordering::SeqCst)
+    }
+
+    /// Walks for repositories begun so far.
+    #[doc(hidden)]
+    pub fn walks(&self) -> usize {
+        self.walks.load(Ordering::SeqCst)
     }
 
     /// Waits until the worker finished `rounds` rounds, for tests and tools
@@ -1025,6 +1220,9 @@ impl crate::data_layer::parent_session::ParentView for ParentSession {
     }
     fn discovery(&self) -> Option<Arc<Discovery>> {
         self.discovery()
+    }
+    fn coverage(&self) -> Coverage {
+        self.coverage()
     }
     fn stopped(&self) -> bool {
         self.stopped()

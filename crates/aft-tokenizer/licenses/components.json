@@ -1,0 +1,9 @@
+[
+  {
+    "name": "ai-tokenizer Claude encoding tables and tokenizer port",
+    "version": "1.0.6",
+    "license": "MIT",
+    "source": "https://www.npmjs.com/package/ai-tokenizer/v/1.0.6",
+    "text_file": "ai-tokenizer.txt"
+  }
+]

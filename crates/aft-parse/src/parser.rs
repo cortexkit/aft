@@ -19,9 +19,11 @@ use crate::symbols::{Range, Symbol, SymbolKind, SymbolMatch};
 
 use self::nix::extract_nix_symbols;
 
+mod cached_symbols;
 mod data_langs;
 mod file_language;
 mod freshness;
+pub use cached_symbols::{cached_symbol_count_shared, fresh_cached_symbols};
 pub use file_language::dynamic_language_for_extension;
 mod grammar_selection;
 pub(crate) mod hlsl;
@@ -37,6 +39,7 @@ mod nix;
 pub mod outline_facts;
 mod reusable;
 mod swift;
+mod symbol_table;
 #[cfg(any(test, feature = "test-support"))]
 pub use freshness::{fresh_file_stamp, Stamp};
 #[cfg(not(any(test, feature = "test-support")))]
@@ -1091,7 +1094,6 @@ pub struct SymbolCache {
     generation: u64,
     // Revisions distinguish real entry changes from successful parses that reuse cached data.
     mutation_revision: u64,
-    persisted_revision: u64,
     project_root: Option<PathBuf>,
 }
 
@@ -1139,9 +1141,7 @@ fn module_bytes(modules: &[RustModule]) -> u64 {
 /// The bytes `cached` holds for this cache alone: a shared symbol table is
 /// counted where it is shared, once for the process.
 fn cached_symbols_estimated_bytes(path: &Path, cached: &CachedSymbols) -> u64 {
-    (std::mem::size_of::<PathBuf>() as u64)
-        .saturating_add(crate::memory::path_bytes(path))
-        .saturating_add(std::mem::size_of::<CachedSymbols>() as u64)
+    crate::memory::path_bytes(path)
         .saturating_add(if cached.shared_table {
             0
         } else {
@@ -1176,7 +1176,6 @@ impl SymbolCache {
             symbol_count: 0,
             generation: 0,
             mutation_revision: 0,
-            persisted_revision: 0,
             project_root: None,
         }
     }
@@ -1407,18 +1406,6 @@ impl SymbolCache {
         }
     }
 
-    /// Clear all entries and advance the generation to ignore stale background writers.
-    pub fn reset(&mut self) -> u64 {
-        self.entries.clear();
-        self.entry_bytes = 0;
-        self.symbol_count = 0;
-        self.project_root = None;
-        self.generation = self.generation.wrapping_add(1);
-        self.mutation_revision = 0;
-        self.persisted_revision = 0;
-        self.generation
-    }
-
     /// Current generation token.
     pub fn generation(&self) -> u64 {
         self.generation
@@ -1448,33 +1435,10 @@ impl SymbolCache {
         ]
     }
 
-    /// Estimate the resident hot symbol map from cached paths and the strings
-    /// owned by each symbol. Tree-sitter parse trees are request-local and are
-    /// therefore not part of this long-lived cache estimate.
-    pub fn estimated_memory(&self) -> crate::memory::MemoryEstimate {
-        let bytes = if self.entries.is_empty() {
-            0
-        } else {
-            self.entry_bytes.saturating_add(
-                self.project_root
-                    .as_deref()
-                    .map_or(0, crate::memory::path_bytes),
-            )
-        };
-        crate::memory::MemoryEstimate::estimated(bytes)
-            .count("entries", self.entries.len())
-            .count("symbols", self.symbol_count)
-    }
-
     /// The original full walk, kept independent of the running totals as a
     /// compatibility oracle and an offline performance baseline.
     #[cfg(any(test, feature = "test-support"))]
     pub fn recounted_memory_for_test(&self) -> crate::memory::MemoryEstimate {
-        if self.entries.is_empty() {
-            return crate::memory::MemoryEstimate::estimated(0)
-                .count("entries", 0)
-                .count("symbols", 0);
-        }
         let entry_bytes = self.entries.iter().fold(0u64, |bytes, (path, cached)| {
             fn module_bytes(modules: &[RustModule]) -> u64 {
                 modules
@@ -1487,9 +1451,7 @@ impl SymbolCache {
                     .sum()
             }
             bytes
-                .saturating_add(std::mem::size_of::<PathBuf>() as u64)
                 .saturating_add(crate::memory::path_bytes(path))
-                .saturating_add(std::mem::size_of::<CachedSymbols>() as u64)
                 .saturating_add(if cached.shared_table {
                     0
                 } else {
@@ -1518,31 +1480,8 @@ impl SymbolCache {
             .values()
             .map(|cached| cached.symbols.len())
             .fold(0usize, usize::saturating_add);
-        crate::memory::MemoryEstimate::estimated(entry_bytes.saturating_add(project_root_bytes))
-            .count("entries", self.entries.len())
-            .count("symbols", symbol_count)
+        self.memory_of(entry_bytes + project_root_bytes, symbol_count)
     }
-}
-
-pub fn cached_symbol_count_shared(
-    cache: &SharedSymbolCache,
-    path: &Path,
-    _mtime: SystemTime,
-    size: u64,
-) -> Option<usize> {
-    let cached = cache.read().ok()?.entries.get(path)?.clone();
-    if cached.size != size {
-        return None;
-    }
-    fresh_file_stamp(path, cached.stamp, cached.size, cached.content_hash)?;
-    // Hashing runs without a guard. A replacement during that I/O must not
-    // turn the old table into a fresh count for the newly installed entry.
-    let current = cache.read().ok()?;
-    current
-        .entries
-        .get(path)
-        .filter(|entry| Arc::ptr_eq(&entry.symbols, &cached.symbols))
-        .map(|_| cached.symbols.len())
 }
 
 /// Core parsing engine. Handles language detection, parse tree caching,
