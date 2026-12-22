@@ -291,6 +291,12 @@ impl Watching {
         let body = String::from_utf8(frame.body.clone()).unwrap();
         let body = body.replace(&self.task, "TASK");
         let body = body.replace(self.root.as_path().to_str().unwrap(), "ROOT");
+        // Any reply can come between the end of a task and the first check for
+        // processes it left behind.
+        let body = body.replace(
+            r#""live_descendants":null,"live_descendants_unavailable":"not_checked""#,
+            r#""live_descendants":[]"#,
+        );
         let varying = [
             r#""(started_at|duration_ms|elapsed_ms|child_pid)":\d+"#,
             r"(Waited|after) \d+ms",
@@ -459,7 +465,24 @@ async fn held_watch_whose_route_closed_does_not_hold_back_its_step() {
     let edit = json!({"name":"edit", "preset":"head", "arguments":{"path":"file.txt","edits":[{"oldString":"before-needle","newString":"after-needle"}]}});
     let edit = step(edit, 1, vec![0]);
     watching.daemon.send(FrameType::Request, 2, 22, edit).await;
-    let reply = watching.daemon.reply(2, 22).await;
+    watching
+        .daemon
+        .send(FrameType::Ping, 0, 500, Value::Null)
+        .await;
+    // The step order stops waiting after a while, so look right after the frame
+    // loop has admitted the edit.
+    let (mut reply, mut admitted) = (None, false);
+    while !admitted || reply.is_none() {
+        let frame = watching.daemon.recv().await;
+        if frame.header.ty == FrameType::Pong && frame.header.corr == 500 {
+            let order = &watching.daemon.metrics.step_order;
+            assert!(!order.is_waiting(route_key(2, 1), 22));
+            admitted = true;
+        } else if (frame.header.channel, frame.header.corr) == (2, 22) {
+            reply = Some(frame);
+        }
+    }
+    let reply = reply.unwrap();
     let body = String::from_utf8_lossy(&reply.body);
     assert_eq!(reply.header.ty, FrameType::Response, "{body}");
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "after-needle\n");
