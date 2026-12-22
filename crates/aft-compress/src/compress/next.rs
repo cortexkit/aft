@@ -17,11 +17,11 @@ impl Compressor for NextCompressor {
         output: &str,
         _exit_code: Option<i64>,
     ) -> CompressionResult {
-        compress_next(output).into()
+        compress_next(output)
     }
 }
 
-fn compress_next(output: &str) -> String {
+fn compress_next(output: &str) -> CompressionResult {
     let stripped = strip_ansi(output);
     if has_build_error(&stripped) {
         return finish(&error_block(&stripped));
@@ -29,7 +29,7 @@ fn compress_next(output: &str) -> String {
 
     let extracted = extract_route_table(&stripped);
     if extracted.trim().is_empty() {
-        return GenericCompressor::compress_output(&drop_noise(&stripped));
+        return GenericCompressor::compress_output(&drop_noise(&stripped)).into();
     }
 
     finish(&extracted)
@@ -158,12 +158,10 @@ fn trim_blank_edges(lines: Vec<String>) -> Vec<String> {
     lines[start..end].to_vec()
 }
 
-fn finish(input: &str) -> String {
+fn finish(input: &str) -> CompressionResult {
     let deduped = dedup_consecutive(input);
-    crate::compress::line_cut::cap_text_head_tail(
-        &middle_truncate(&deduped, 64 * 1024, 32 * 1024, 32 * 1024),
-        MAX_LINES,
-    )
+    middle_truncate(&deduped, 64 * 1024, 32 * 1024, 32 * 1024)
+        .map_text(|text| crate::compress::line_cut::cap_text_head_tail(text, MAX_LINES))
 }
 
 #[cfg(test)]

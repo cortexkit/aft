@@ -26,11 +26,11 @@ impl Compressor for GitCompressor {
         exit_code: Option<i64>,
     ) -> CompressionResult {
         let compressed = match git_subcommand(command).as_deref() {
+            Some("diff") => return compress_diff(output, false),
+            Some("show") => return compress_diff(output, true),
             Some("add") => compress_add(output),
             Some("status") => compress_status(output),
-            Some("diff") => compress_diff(output, false),
             Some("log") => compress_log(output),
-            Some("show") => compress_diff(output, true),
             Some("branch") => trim_trailing_lines(&dedup_consecutive(output)),
             Some("blame") => compress_blame(output),
             Some("commit") => compress_commit(output),
@@ -421,12 +421,12 @@ fn flush_status_entries(result: &mut Vec<String>, entries: &mut Vec<String>) {
     entries.clear();
 }
 
-fn compress_diff(output: &str, keep_commit_header: bool) -> String {
+fn compress_diff(output: &str, keep_commit_header: bool) -> CompressionResult {
     let files = split_diff_files(output, keep_commit_header);
     let total_hunks: usize = files.iter().map(|file| count_hunks(&file.lines)).sum();
 
     if files.is_empty() || total_hunks <= 2 && output.len() <= 5 * 1024 {
-        return trim_trailing_lines(output);
+        return trim_trailing_lines(output).into();
     }
 
     let max_files = if total_hunks > DIFF_MAX_HUNKS {

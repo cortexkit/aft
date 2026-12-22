@@ -32,7 +32,7 @@ impl Compressor for PlaywrightCompressor {
         if matches!(exit_code, Some(code) if code != 0) && is_success_summary(&compressed) {
             GenericCompressor::compress_output(output).into()
         } else {
-            compressed.into()
+            compressed
         }
     }
 
@@ -99,13 +99,13 @@ fn is_playwright_running_signature(trimmed: &str) -> bool {
     matches!(parts.next(), Some("worker" | "workers"))
 }
 
-fn compress_playwright(output: &str) -> String {
+fn compress_playwright(output: &str) -> CompressionResult {
     let trimmed = output.trim_start();
     if trimmed.starts_with('{') {
         if let Some(compressed) = compress_json(trimmed) {
             return finish(&compressed);
         }
-        return GenericCompressor::compress_output(output);
+        return GenericCompressor::compress_output(output).into();
     }
 
     finish(&compress_text(output))
@@ -412,13 +412,11 @@ fn number_field(value: &Value, key: &str) -> Option<u64> {
     value.get(key).and_then(Value::as_u64)
 }
 
-fn finish(input: &str) -> String {
+fn finish(input: &str) -> CompressionResult {
     let stripped = strip_ansi(input);
     let deduped = dedup_consecutive(&stripped);
-    crate::compress::line_cut::cap_text_head_tail(
-        &middle_truncate(&deduped, 64 * 1024, 32 * 1024, 32 * 1024),
-        MAX_LINES,
-    )
+    middle_truncate(&deduped, 64 * 1024, 32 * 1024, 32 * 1024)
+        .map_text(|text| crate::compress::line_cut::cap_text_head_tail(text, MAX_LINES))
 }
 
 #[cfg(test)]
