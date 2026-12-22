@@ -211,27 +211,24 @@ fn glob_edit_names_files_it_could_not_edit_as_text() {
     let latin1 = put(&root, "b.txt", b"caf\xe9 oldName\n");
     put(&root, "unrelated.txt", b"caf\xe9\n");
     let ctx = context(config(&root));
+    // On Windows the reply's path mixes both separators.
+    let slashes = |text: &str| text.replace('\\', "/");
+    let skipped = slashes(&format!(
+        "\n\nIncomplete: skipped 1 file(s)\n  {}: not_utf8",
+        aft_base::windows_path::display_path_text(&latin1)
+    ));
     let response = glob_edit(&ctx, "*.txt", "oldName", "newName");
     assert!(response.success);
     assert_eq!(
-        reply_text("edit", &response),
-        format!(
-            "Edited 1 file (1 replacement).\n\nIncomplete: skipped 1 file(s)\n  {}: not_utf8",
-            latin1.display()
-        )
+        slashes(&reply_text("edit", &response)),
+        format!("Edited 1 file (1 replacement).{skipped}")
     );
     // The text is in no other file now, so the reply must not only say that
     // it wasn't found.
     let response = glob_edit(&ctx, "*.txt", "oldName", "newName");
     assert_eq!(response.data["code"], "match_not_found");
     let reply = reply_text("edit", &response);
-    assert!(
-        reply.ends_with(&format!(
-            "\n\nIncomplete: skipped 1 file(s)\n  {}: not_utf8",
-            latin1.display()
-        )),
-        "{reply}"
-    );
+    assert!(slashes(&reply).ends_with(&skipped), "{reply}");
 }
 
 #[test]
