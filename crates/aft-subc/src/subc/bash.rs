@@ -2238,6 +2238,8 @@ fn submit_admitted_bash(
     let grant_scope = crate::access_policy::current_scope();
     let grant_denial = crate::access_policy::scope_grants_denial();
     let ask_route = crate::access_policy::current_ask_route();
+    let follows_approval =
+        program_approval::follows_approval(permissions_granted.as_deref(), &ask_route);
     let ask_unavailable =
         run_scoped && matches!(ask_route, crate::access_policy::AskRoute::Unavailable);
     let shell_permission_responder = matches!(
@@ -2678,8 +2680,6 @@ fn submit_admitted_bash(
                     // Cingulate, so it never counts as a call without a responder.
                     let worker_escape = worker_jail && translated.args.contains_key("escape_sandbox");
                     let no_shell_permission_responder = no_shell_permission_responder && !worker_escape;
-                    // Grants mean this launch may follow one that asked for permission.
-                    let may_follow_ask = permissions_granted.is_some();
                     if let Some(grants) = permissions_granted {
                         // Programs and worker escapes honor `bash_permissions`.
                         // Every head keeps the scanner, including a head whose
@@ -2845,7 +2845,7 @@ fn submit_admitted_bash(
                      if let Some(task_id) = response.data["task_id"].as_str().filter(|_| response.success) {
                          step_order.shell_started(route, corr, step_background_shell, task_id);
                      }
-                    super::tool_provider::note_native_outcome(ctx, ledger_key.as_ref(), &response, may_follow_ask);
+                    super::tool_provider::note_native_outcome(ctx, ledger_key.as_ref(), &response, follows_approval);
                     if !response.success {
                         return finish_bash_spawn_immediate(
                             response,

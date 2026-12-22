@@ -421,16 +421,12 @@ async fn plain_consent_held_reply_closes_keepalive_before_approved_rerun() {
     }
 }
 
-/// A first run that asked for permission saves its refusal on the row. The
-/// approved run's success must replace it, and no other success is written.
-#[tokio::test]
-async fn an_approved_run_replaces_the_refusal_its_first_run_saved() {
-    let _lock = CONSENT_TEST_LOCK.lock().await;
-    let f = fixture(FakeCingulate::up());
-    let controlled = Controlled::install(f.fake.clone());
-    let run = program(&f, false, "run:outcomes");
-    let db = f.ctx.db().unwrap();
-    db.lock()
+/// Records every outcome written to a call that is still running.
+fn log_saved_outcomes(f: &Fixture) {
+    f.ctx
+        .db()
+        .unwrap()
+        .lock()
         .unwrap()
         .execute_batch(
             "CREATE TABLE saved_outcomes(call_key TEXT, outcome TEXT);
@@ -439,17 +435,31 @@ async fn an_approved_run_replaces_the_refusal_its_first_run_saved() {
              BEGIN INSERT INTO saved_outcomes VALUES (NEW.call_key, NEW.outcome); END;",
         )
         .unwrap();
-    let saved = |corr: u64| -> Vec<String> {
-        let conn = db.lock().unwrap();
-        let mut statement = conn
-            .prepare("SELECT outcome FROM saved_outcomes WHERE call_key=?1 ORDER BY rowid")
-            .unwrap();
-        statement
-            .query_map([format!("program-{corr}")], |row| row.get(0))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap()
-    };
+}
+
+fn saved_outcomes(f: &Fixture, corr: u64) -> Vec<String> {
+    let db = f.ctx.db().unwrap();
+    let conn = db.lock().unwrap();
+    let mut statement = conn
+        .prepare("SELECT outcome FROM saved_outcomes WHERE call_key=?1 ORDER BY rowid")
+        .unwrap();
+    statement
+        .query_map([format!("program-{corr}")], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// A first run that asked for permission saves its refusal on the row. The
+/// approved run's success must replace it, and no other success is written.
+#[tokio::test]
+async fn an_approved_run_replaces_the_refusal_its_first_run_saved() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = fixture(FakeCingulate::up());
+    let controlled = Controlled::install(f.fake.clone());
+    let run = program(&f, false, "run:outcomes");
+    log_saved_outcomes(&f);
+    let saved = |corr| saved_outcomes(&f, corr);
 
     let mut replies = f
         .send_read(&run, &f.dir.path().join("elsewhere.txt"), 9400)
@@ -471,4 +481,57 @@ async fn an_approved_run_replaces_the_refusal_its_first_run_saved() {
     let reply = f.read(&run, &project.join("absent.txt"), 9402).await;
     assert_eq!(reply["isError"], true, "{reply}");
     assert_eq!(saved(9402).len(), 1);
+}
+
+/// The shell path decides on its own whether a success may follow a refusal,
+/// so an approved command must also replace the one its first launch saved.
+#[tokio::test]
+async fn an_approved_shell_replaces_the_refusal_its_first_launch_saved() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = fixture(FakeCingulate::up());
+    f.ctx
+        .update_config(|config| config.sandbox.profile.head = aft_base::config::SandboxMode::Off);
+    let controlled = Controlled::install(f.fake.clone());
+    let run = program(&f, false, "run:shell-outcomes");
+    log_saved_outcomes(&f);
+
+    let mut replies = f
+        .send_tool(
+            &run,
+            "bash",
+            json!({"command":"printf approved-shell"}),
+            9410,
+            shell_permission_dispatch,
+        )
+        .await;
+    held(&mut replies).await;
+    controlled.answer(&controlled.request(0).await, "allow_once");
+    let result = late(&f, &run, 9410).await;
+    assert!(text(&result).contains("approved-shell"), "{result}");
+    assert_eq!(saved_outcomes(&f, 9410), ["permission_required", "ok"]);
+}
+
+#[tokio::test]
+async fn a_shell_that_needs_no_ask_saves_no_outcome() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = fixture(FakeCingulate::up());
+    f.ctx.update_config(|config| {
+        config.sandbox.profile.head = aft_base::config::SandboxMode::Off;
+        config.bash_permissions = false;
+    });
+    let run = program(&f, false, "run:unasked-shell");
+    log_saved_outcomes(&f);
+
+    let result = f
+        .checkout_tool(
+            &run,
+            "bash",
+            json!({"command":"printf unasked-shell"}),
+            9411,
+            shell_dispatch,
+        )
+        .await;
+    assert!(text(&result).contains("unasked-shell"), "{result}");
+    assert!(f.fake.calls("consent.request").is_empty());
+    assert_eq!(saved_outcomes(&f, 9411), Vec::<String>::new());
 }
