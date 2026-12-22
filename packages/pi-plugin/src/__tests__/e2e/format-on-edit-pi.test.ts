@@ -86,9 +86,8 @@ if [ "$1" = "--version" ]; then
   echo "biome 2.0.0"
   exit 0
 fi
-file=""
-for arg in "$@"; do file="$arg"; done
-cat > "$file" <<'EOF'
+cat > /dev/null
+cat <<'EOF'
 export function foo(a: number, b: number) {
   return a + b;
 }
@@ -223,6 +222,37 @@ maybeDescribe("e2e Pi format_on_edit parity", () => {
     expect(await readFile(h.path("src/edit.ts"), "utf8")).toContain("export function foo");
     expect(detailsOf(result).formatted).toBe(true);
     expect(detailsOf(result).formatSkippedReason).toBeUndefined();
+  });
+
+  test("Pi write, edit and append say once that a newer version was kept", async () => {
+    const notice =
+      "The file changed before it could be formatted, so the newer version was kept. Read it before editing it again.";
+    const theirs = "export const typedByThePerson = true;\n";
+    const h = await formatHarness(BIOME_TS_PRESET, [
+      {
+        name: "biome",
+        // Someone saves their own version while the formatter runs.
+        script: `#!/bin/sh
+for file; do file="\${file#--stdin-file-path=}"; done
+cat > /dev/null
+printf 'export const typedByThePerson = true;\\n' > "$file"
+printf 'export const formatted = 1;\\n'
+`,
+      },
+    ]);
+    const routes: Array<[string, Record<string, unknown>]> = [
+      ["write", { content: "export const a = 2;\n" }],
+      ["edit", { oldString: "a = 1", newString: "a = 2" }],
+      ["edit", { appendContent: "export const b = 2;\n" }],
+    ];
+    for (const [index, [tool, args]] of routes.entries()) {
+      const filePath = `newer-${index}.ts`;
+      await writeFile(h.path(filePath), "export const a = 1;\n", "utf8");
+      const result = await h.callTool(tool, { filePath, ...args });
+      expect(await readFile(h.path(filePath), "utf8")).toBe(theirs);
+      expect(h.text(result).split(notice)).toHaveLength(2);
+      expect(JSON.stringify(result)).not.toContain("= 2;");
+    }
   });
 
   test("Pi formatter_excluded_path propagates through raw Rust response", async () => {

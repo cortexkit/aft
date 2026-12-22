@@ -19,7 +19,7 @@ from "ran but partial":
   - `scope_warnings`, `no_files_matched_scope` — paths/globs that resolved to zero files
 - **Side-effect skips** — when the main work succeeded but a non-essential post-step was
   skipped, the response carries a `<step>_skipped_reason`. Approved values:
-  - `format_skipped_reason`: `unsupported_language` | `no_formatter_configured` | `formatter_not_installed` | `formatter_excluded_path` | `timeout` | `error`
+  - `format_skipped_reason`: `unsupported_language` | `no_formatter_configured` | `formatter_not_installed` | `formatter_excluded_path` | `file_changed` | `timeout` | `error`
   - `validate_skipped_reason`: `unsupported_language` | `no_checker_configured` | `checker_not_installed` | `timeout` | `error`
 
 ### When an index is off or still building

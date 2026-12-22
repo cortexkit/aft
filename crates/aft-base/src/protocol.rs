@@ -676,7 +676,7 @@ pub const WORKER_SESSION_FIELD: &str = "worker_session";
 ///    use a `<step>_skipped_reason` field. Approved values:
 ///    - `format_skipped_reason`: `"unsupported_language"` |
 ///      `"no_formatter_configured"` | `"formatter_not_installed"` |
-///      `"formatter_excluded_path"` | `"timeout"` | `"error"`
+///      `"formatter_excluded_path"` | `"file_changed"` | `"timeout"` | `"error"`
 ///    - `validate_skipped_reason`: `"unsupported_language"` |
 ///      `"no_checker_configured"` | `"checker_not_installed"` |
 ///      `"timeout"` | `"error"`

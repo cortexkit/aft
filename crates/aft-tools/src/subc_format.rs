@@ -1508,10 +1508,16 @@ fn format_write_response(data: &Value) -> String {
     if is_truthy_formatted(data) {
         output.push_str(" Auto-formatted.");
     }
-    if data.get("no_op").and_then(Value::as_bool) == Some(true) {
+    let newer_version_kept = newer_version_kept(data);
+    // With a newer version on disk, equal content says nothing about this write.
+    if data.get("no_op").and_then(Value::as_bool) == Some(true) && !newer_version_kept {
         output.push_str(
             " No net change — the written content is byte-identical to what was already on disk.",
         );
+    }
+    if newer_version_kept {
+        output.push_str("\n\n");
+        output.push_str(&crate::edit::newer_version_kept_notice(None));
     }
     append_lsp_error_lines(&mut output, data, true);
     append_lsp_server_notes(&mut output, data);
@@ -1548,7 +1554,10 @@ fn format_edit_response(data: &Value) -> String {
         result.push_str("\n\n");
         result.push_str(&note);
     }
-    if data.get("no_op").and_then(Value::as_bool) == Some(true)
+    if newer_version_kept(data) {
+        result.push_str("\n\n");
+        result.push_str(&crate::edit::newer_version_kept_notice(None));
+    } else if data.get("no_op").and_then(Value::as_bool) == Some(true)
         && data.get("rolled_back").and_then(Value::as_bool) != Some(true)
     {
         result.push_str(
@@ -1575,6 +1584,12 @@ fn github_comment_text(data: &Value) -> Option<String> {
     data.get("text").and_then(Value::as_str).map(str::to_string)
 }
 
+/// Someone else changed the file before it could be formatted, so this edit may
+/// no longer be in it.
+fn newer_version_kept(data: &Value) -> bool {
+    data.get("format_skipped_reason").and_then(Value::as_str) == Some("file_changed")
+}
+
 fn format_glob_skip_reasons_note(reasons: Option<&Value>) -> Option<String> {
     let actionable = reasons?
         .as_array()?
@@ -1586,6 +1601,7 @@ fn format_glob_skip_reasons_note(reasons: Option<&Value>) -> Option<String> {
                 "formatter_not_installed"
                     | "formatter_version_check_timeout"
                     | "formatter_excluded_path"
+                    | "file_changed"
                     | "timeout"
                     | "error"
             )

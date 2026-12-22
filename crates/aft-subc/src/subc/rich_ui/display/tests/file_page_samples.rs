@@ -175,7 +175,7 @@ fn write_page_shows_the_formatter_output_instead_of_the_requested_text() {
                 std::fs::create_dir_all(&bin).unwrap();
                 crate::executable_cache::write_executable(
                     &bin.join("prettier"),
-                    b"#!/bin/sh\nprintf 'const answer = 42;\nconst extra = 1;\n' > \"$2\"\n",
+                    b"#!/bin/sh\ncat >/dev/null\nprintf 'const answer = 42;\nconst extra = 1;\n'\n",
                 )
                 .unwrap();
                 ctx.update_config(|config| {
