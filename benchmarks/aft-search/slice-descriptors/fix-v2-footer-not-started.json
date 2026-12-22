@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "OpenCode 2 footer: shows nothing before AFT has started and refreshes after a reload or a settings error. Plugin and bridge code only; search is unchanged."
+}
