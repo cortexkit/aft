@@ -16,9 +16,16 @@ use crate::grep_executor::{GrepExecutionPhaseTimings, GrepParams, GrepScope};
 use crate::pattern_compile::CompiledPattern;
 use crate::search_index::{GrepResult, IndexStatus, PathFilters, SearchIndexSnapshot};
 
-use super::parent_session::{display_relative, Child, Discovery, ParentView, Plane};
+use super::parent_session::{display_relative, Child, Coverage, Discovery, ParentView, Plane};
 
 const DISCOVERY_ENTRY_LIMIT_REASON: &str = "AFT stopped looking for repositories here after 20,000 entries, so some repositories in this folder were not searched.";
+const OUTSIDE_REASON: &str =
+    "holds files outside every child repository; a parent folder searches only its repositories";
+const OUTSIDE_LIMIT_REASON: &str = "holds more files outside every child repository than AFT lists; a parent folder searches only its repositories";
+const DISCOVERING: &str = "parent_discovering";
+const UNCHECKED: &str = "parent_unchecked_path";
+const UNCHECKED_REASON: &str =
+    "AFT is still checking this path for new repositories, so any in it were not searched yet.";
 
 /// Named gaps collected while answering one request, deduplicated.
 #[derive(Default)]
@@ -41,25 +48,58 @@ impl Gaps {
     }
 
     /// Children, skipped children and outside paths a search of `scope`
-    /// covers but cannot reach, beyond the per-child plane gaps.
+    /// covers but cannot reach, beyond the per-child plane gaps. `coverage`
+    /// was read before the children that answered.
     #[doc(hidden)]
-    pub fn scope(&mut self, session: &dyn ParentView, scope: &Path) {
-        let Some(discovery) = session.discovery() else {
+    pub fn scope(&mut self, coverage: &Coverage, scope: &Path) {
+        let Some(discovery) = &coverage.discovery else {
             self.discovering();
             return;
         };
-        self.discovery_scope(&discovery, scope);
+        let checked = !self.unchecked(coverage, scope);
+        self.settled_scope(discovery, scope, checked);
+    }
+
+    /// Names the paths in `scope` that no walk has looked at since they
+    /// changed. True when `scope` itself lies in one of them, so it may be, or
+    /// be part of, a repository that is not known yet.
+    #[doc(hidden)]
+    pub fn unchecked(&mut self, coverage: &Coverage, scope: &Path) -> bool {
+        let Some(discovery) = &coverage.discovery else {
+            return false;
+        };
+        if in_repository(discovery, scope) {
+            return false;
+        }
+        let mut in_unchecked = false;
+        for path in &coverage.unchecked {
+            let inside = scope.starts_with(path);
+            if !(inside || path.starts_with(scope))
+                || crate::project_content::is_in_closed_cortexkit_data(path)
+                // The gap for the outside entry already covers this path.
+                || !inside && discovery.outside.iter().any(|entry| path.starts_with(entry))
+            {
+                continue;
+            }
+            in_unchecked |= inside;
+            self.push(
+                UNCHECKED,
+                display_relative(&discovery.root, path),
+                UNCHECKED_REASON.to_string(),
+            );
+        }
+        in_unchecked
     }
 
     #[doc(hidden)]
     pub fn discovery_scope(&mut self, discovery: &Discovery, scope: &Path) {
-        if discovery.entry_limit_reached
-            && !discovery
-                .children
-                .iter()
-                .chain(&discovery.skipped)
-                .any(|child| scope.starts_with(child))
-        {
+        self.settled_scope(discovery, scope, true);
+    }
+
+    /// The gaps `discovery` knows of in `scope`. `checked` is false when
+    /// `scope` changed since that walk, so it cannot be called outside.
+    fn settled_scope(&mut self, discovery: &Discovery, scope: &Path, checked: bool) {
+        if discovery.entry_limit_reached && !in_repository(discovery, scope) {
             self.push(
                 "parent_discovery_entry_limit",
                 display_relative(&discovery.root, scope),
@@ -95,20 +135,49 @@ impl Gaps {
                 },
             );
         }
+        let mut named = false;
         for outside in discovery.outside.iter().filter(|path| in_scope(path)) {
-            self.push(
-                "outside_child_repositories",
-                display_relative(&discovery.root, outside),
-                "holds files outside every child repository; a parent folder searches only its repositories"
-                    .into(),
-            );
+            named = true;
+            self.outside(discovery, outside, OUTSIDE_REASON);
         }
+        if in_repository(discovery, scope) {
+            return;
+        }
+        let holds_repository = discovery
+            .children
+            .iter()
+            .chain(&discovery.skipped)
+            .any(|child| child.starts_with(scope));
+        if holds_repository {
+            // The walk stopped naming entries, so `scope` may hold one that
+            // `outside` leaves out.
+            if discovery.outside_limit_reached && (!named || scope == discovery.root) {
+                self.outside(discovery, &discovery.root, OUTSIDE_LIMIT_REASON);
+            }
+        } else if checked
+            && !named
+            && !discovery.entry_limit_reached
+            && !crate::project_content::is_in_closed_cortexkit_data(scope)
+            && scope.symlink_metadata().is_ok()
+        {
+            // No child answers any part of this path. The walk leaves some
+            // paths out of `outside`, such as hidden folders.
+            self.outside(discovery, scope, OUTSIDE_REASON);
+        }
+    }
+
+    fn outside(&mut self, discovery: &Discovery, path: &Path, reason: &str) {
+        self.push(
+            "outside_child_repositories",
+            display_relative(&discovery.root, path),
+            reason.to_string(),
+        );
     }
 
     /// The worker has not finished finding the child repositories yet.
     pub(crate) fn discovering(&mut self) {
         self.push(
-            "parent_discovering",
+            DISCOVERING,
             ".".into(),
             "still discovering child repositories; their answers are not included yet".into(),
         );
@@ -122,6 +191,23 @@ impl Gaps {
     fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
+}
+
+/// Whether `path` lies in a repository `discovery` found, served or not.
+fn in_repository(discovery: &Discovery, path: &Path) -> bool {
+    discovery
+        .children
+        .iter()
+        .chain(&discovery.skipped)
+        .any(|child| path.starts_with(child))
+}
+
+/// True when `gaps` name a place whose repositories are not known yet, so
+/// there may be indexes this request did not reach.
+#[doc(hidden)]
+pub fn still_looking(gaps: &[Value]) -> bool {
+    gaps.iter()
+        .any(|gap| gap["kind"] == DISCOVERING || gap["kind"] == UNCHECKED)
 }
 
 /// Marks `body` incomplete and lists `gaps` in its `gaps` field and text.
@@ -176,8 +262,8 @@ fn attach_gaps_in_order(body: &mut Value, gaps: Vec<Value>, first: bool) {
 
 /// True once discovery finished; otherwise records the discovering gap.
 #[doc(hidden)]
-pub fn discovered(session: &dyn ParentView, gaps: &mut Gaps) -> bool {
-    if session.discovery().is_some() {
+pub fn discovered(coverage: &Coverage, gaps: &mut Gaps) -> bool {
+    if coverage.discovery.is_some() {
         return true;
     }
     gaps.discovering();
@@ -313,6 +399,7 @@ pub fn grep_fan_out(
     let mut gaps = Gaps::default();
     let mut phases = GrepExecutionPhaseTimings::default();
     let mut scope_has_files = false;
+    let coverage = session.coverage();
     for root in &scope.roots {
         let search_root = &root.search_root;
         if root.uses_held_checkout()
@@ -441,7 +528,7 @@ pub fn grep_fan_out(
             phases.query.bytes_verified += timings.bytes_verified;
             results.push(result);
         }
-        gaps.scope(session, search_root);
+        gaps.scope(&coverage, search_root);
     }
     phases.indexed_scope_has_files = Some(scope_has_files || !gaps.is_empty());
     let result = if results.is_empty() {
@@ -512,6 +599,7 @@ pub fn glob_fan_out(
         gaps: Vec::new(),
     };
     let mut gaps = Gaps::default();
+    let coverage = session.coverage();
     for search_root in search_roots {
         let search_root =
             std::fs::canonicalize(search_root).unwrap_or_else(|_| search_root.clone());
@@ -583,7 +671,7 @@ pub fn glob_fan_out(
             answer.entries_visited += visited;
             answer.files.extend(files);
         }
-        gaps.scope(session, &search_root);
+        gaps.scope(&coverage, &search_root);
     }
     answer.files.sort();
     answer.files.dedup();

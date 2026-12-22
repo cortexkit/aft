@@ -273,15 +273,17 @@ pub fn worker_only_publication_thresholds_do_not_schedule_follow_up_refreshes(
     ctx.set_worker_only_routes(true);
     fixture.add("threshold", PUBLISH_AT_REFRESHED);
     fixture.refresh();
-    assert!(fixture.handle.checkout().changed_paths() >= PUBLISH_AT);
-    assert!(fixture.handle.checkout().refreshed_files() >= PUBLISH_AT_REFRESHED);
+    let before = fixture.refreshes();
     assert!(!fixture
         .handle
         .work
         .settle_for_test()
         .armed
         .load(Ordering::Acquire));
-    let before = fixture.refreshes();
+    // What the query resolved is published, which is not a refresh.
+    wait_until(|| fixture.handle.checkout().changed_paths() == 0);
+    fixture.wait_for_work();
+    assert_eq!(fixture.refreshes(), before);
     fixture.add("after_threshold", 1);
     std::thread::sleep(quiet * 3);
     assert_eq!(fixture.refreshes(), before);

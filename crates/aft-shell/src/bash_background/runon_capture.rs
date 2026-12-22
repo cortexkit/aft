@@ -58,6 +58,18 @@ pub(super) fn render_warning(
     })
 }
 
+/// Notes for a job about to be submitted: the files it returns, as they are now.
+#[cfg(unix)]
+pub(super) fn capture_notes(
+    workdir: &Path,
+    return_paths: &[String],
+) -> crate::bash_background::persistence::RemoteCaptureNotes {
+    crate::bash_background::persistence::RemoteCaptureNotes {
+        return_files_submitted: super::local_edits::stamp_paths(workdir, return_paths),
+        ..Default::default()
+    }
+}
+
 pub(super) fn store_warning(task: &BgTask, remote: &mut RemoteTask) {
     let overlaps = task
         .runon_copy_overlaps

@@ -330,6 +330,78 @@ pub(super) fn terminal_outcome(
 }
 
 impl BgTaskRegistry {
+    /// Everything between building a new job's request and sending it. An
+    /// error means nothing was sent, so the command did not run. Returns the
+    /// request to send, and the same request without its submission key.
+    pub(super) async fn prepare_submission(
+        &self,
+        client: &ExecRemoteClient,
+        sink: &mut TaskSink,
+        mut request: RunRequest,
+        timings: &mut exec::LaunchTimings,
+    ) -> Result<(RunRequest, RunRequest), String> {
+        let task = Arc::clone(&sink.task);
+        if !request.return_paths.is_empty() {
+            // Build outputs may not exist locally yet. Reserve the selected
+            // runner's allowance independently of the current local files.
+            request.return_max_bytes =
+                Some(client.return_max_bytes().await.map_err(|e| e.to_string())?);
+        }
+        let explicit_runon = task.state.lock().is_ok_and(|state| {
+            let remote = state.metadata.remote.as_ref();
+            remote.is_some_and(|remote| remote.explicit_runon)
+        });
+        if explicit_runon {
+            let report = prepare_worktree_inputs(client, &mut request, timings).await;
+            let request_digest = super::save_retry_request(&task, &request)?;
+            sink.commit(|r| {
+                r.capture_notes.worktree_include_report = report;
+                r.retry = Some(super::DrainingRetry {
+                    request_digest,
+                    attempts: 1,
+                    first_refusal_at_ms: None,
+                    next_retry_at_ms: None,
+                    waited_ms: None,
+                    resubmitted_at_ms: None,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        }
+        let keyed = self
+            .key_fresh_request(client, &task, request.clone(), timings)
+            .await?;
+        Ok((keyed, request))
+    }
+
+    /// End a job that never reached the runner: an explicit `runon` is
+    /// refused, any other command runs here instead.
+    pub(super) async fn end_undispatched(
+        &self,
+        task: &Arc<BgTask>,
+        local: Option<LocalFallback>,
+        remote: &super::RemoteTask,
+        error: &str,
+    ) -> Result<(), String> {
+        if remote.explicit_runon {
+            self.refuse_remote_before_dispatch(task, error)
+        } else {
+            self.fallback_off_executor(task, local, remote, error, None)
+                .await
+        }
+    }
+
+    /// End a task that is already registered but can get no worker. Its id is
+    /// still the launch's result, so the reply carries the refusal instead of
+    /// an error that leaves the task listed as running.
+    pub(super) fn refuse_registered(
+        &self,
+        task: &Arc<BgTask>,
+        error: &str,
+    ) -> Result<String, String> {
+        self.refuse_remote_before_dispatch(task, error)?;
+        Ok(task.task_id.clone())
+    }
+
     pub(super) fn cancel_before_dispatch(&self, task: &Arc<BgTask>) {
         if !self.finish_owner_pause_cancel(task, Ok(())) {
             self.remote_terminal_with_note(
@@ -361,7 +433,7 @@ enum WorkerEnd {
 pub(super) fn run(
     registry: BgTaskRegistry,
     task: Arc<BgTask>,
-    initial: Option<(Result<RunRequest, RemoteRequestError>, LocalFallback)>,
+    initial: Option<(preflight::Request, LocalFallback)>,
     timings: Option<exec::LaunchTimings>,
 ) {
     // Counted in the live-connection gauge line: a worker can

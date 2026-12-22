@@ -261,6 +261,26 @@ pub struct ConsentCall {
     pub timeout: Duration,
 }
 
+impl ConsentCall {
+    pub(crate) fn new(
+        scope: ScopeSelector,
+        project_root: PathBuf,
+        session: String,
+        method: &'static str,
+        params: Value,
+        timeout: Duration,
+    ) -> Self {
+        Self {
+            scope,
+            project_root,
+            session,
+            method,
+            params,
+            timeout,
+        }
+    }
+}
+
 /// The outbound consent channel. Production talks to Cingulate over the
 /// daemon; tests install a fake.
 pub trait ConsentTransport: Send + Sync {
@@ -2822,20 +2842,16 @@ pub async fn hold(
             directory_scope.as_ref().expect("file scope was probed"),
             own_holder.as_deref(),
         ),
-        Permission::SandboxEscape { .. } => {
-            let conn = db.lock().map_err(|error| error.to_string())?;
-            sandbox_escape::prepare(
-                &conn,
-                &identity,
-                &tool,
-                &arguments,
-                &asked,
-                own_holder.as_deref(),
-                ctx.config_unpinned().approvals.card_check,
-                Some((ctx, advertised_always)),
-            )
-            .map_err(|error| error.to_string())
-        }
+        Permission::SandboxEscape { .. } => sandbox_escape::prepare(
+            db,
+            &identity,
+            &tool,
+            &arguments,
+            &asked,
+            own_holder.as_deref(),
+            ctx.config_unpinned().approvals.card_check,
+            Some((ctx, advertised_always)),
+        ),
         Permission::Shell { .. } => {
             let conn = db.lock().map_err(|error| error.to_string())?;
             prepare_shell(

@@ -4936,6 +4936,7 @@ fn mask_for_position(position: usize) -> u8 {
 }
 
 fn run_git(root: &Path, args: &[&str]) -> Option<String> {
+    use crate::process_spawn::CommandExt as _;
     const GIT_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
     if !crate::developer_tools::git_usable() {
@@ -4949,7 +4950,7 @@ fn run_git(root: &Path, args: &[&str]) -> Option<String> {
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
-        .spawn()
+        .spawn_locked()
         .ok()?;
     let deadline = Instant::now() + GIT_PROBE_TIMEOUT;
     let status = loop {

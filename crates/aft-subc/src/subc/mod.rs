@@ -97,9 +97,12 @@ mod bash_selector_tests;
 mod codemode;
 mod codemode_owners;
 mod consent;
+pub(crate) use consent::{ConsentCall, ConsentError, ConsentFuture, ConsentTransport};
 #[cfg(any(test, feature = "test-hooks"))]
 mod consent_fixtures;
 mod deferred_reply;
+#[cfg(all(test, unix))]
+mod return_undo_tests;
 #[cfg(test)]
 use deferred_reply::deliver_resolved_subc_response;
 #[cfg(all(test, unix))]
@@ -147,7 +150,11 @@ use root_quiesce::{
 #[cfg(test)]
 use route_delivery::sync_all_callgraph_refresh_policies as sync_bg_live_delivery_sessions;
 mod secret_consent;
+pub(crate) use secret_consent::{
+    SealedTextConsent, SealedTextConsentContext, SealedTextConsentError,
+};
 mod settings;
+
 #[cfg(test)]
 mod views_idle_checkout_tests;
 #[cfg(all(test, unix))]

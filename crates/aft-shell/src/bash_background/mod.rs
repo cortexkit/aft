@@ -5,6 +5,8 @@
 #[doc(hidden)]
 pub mod frames;
 
+#[doc(hidden)]
+pub mod app_launch_block;
 pub mod buffer;
 pub mod capture_cut;
 #[cfg(target_os = "linux")]
@@ -77,6 +79,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashMap;
 use std::path::PathBuf;
+#[cfg(unix)]
+use std::sync::Arc;
 use std::time::Duration;
 
 pub use gc_memo::{persisted_gc_health, PersistedGcFailure, PersistedGcHealth, PersistedGcSummary};
@@ -872,6 +876,24 @@ pub struct RemoteLaunch {
     /// Each path carries the directory identity recorded at approval time.
     /// They do not grant file access or cause additional checkouts to be copied.
     pub approved_workdir_folders: Vec<(PathBuf, aft_base::dir_identity::DirIdentity)>,
+    #[cfg(unix)]
+    pub refresh_workdir_folders: Option<WorkdirFolderRefresh>,
+}
+
+#[cfg(unix)]
+type WorkdirFolders = Vec<(PathBuf, aft_base::dir_identity::DirIdentity)>;
+
+/// A registry read deferred until an explicit runon misses its published folders.
+#[cfg(unix)]
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct WorkdirFolderRefresh(pub Arc<dyn Fn() -> WorkdirFolders + Send + Sync>);
+
+#[cfg(unix)]
+impl std::fmt::Debug for WorkdirFolderRefresh {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WorkdirFolderRefresh")
+    }
 }
 
 /// Decide where a bash call that set `runon` runs, before anything is spawned.
@@ -1226,7 +1248,7 @@ pub enum HardKill {
     /// extended by a delegated worker's waits on the task.
     Default,
     /// Killed once it has run this long (the caller's explicit `timeout`).
-    /// Never extended: the caller chose the limit.
+    /// Waits do not renew this limit; the caller can explicitly extend it.
     After(Duration),
 }
 
@@ -1459,7 +1481,11 @@ pub fn spawn_with_secrets(
     };
     let session_dir = persistence::session_tasks_dir(&storage_dir, session_id);
     #[cfg(unix)]
-    let (spawn_plan, unregistered_task) = if secret_launch.is_some()
+    let (spawn_plan, unregistered_task) = if crate::local_secret::sudo::pending() {
+        // The consumed sudo approval covers precisely its direct argv at host
+        // tier. No shell payload or host-escalation grant is involved.
+        (crate::sandbox_spawn::SpawnPlan::Unsandboxed, None)
+    } else if secret_launch.is_some()
         || sandbox_requirement.is_some()
         || (native_sandbox_enforced(ctx, &principal) && host_escalation.is_none())
     {

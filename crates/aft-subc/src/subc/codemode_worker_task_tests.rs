@@ -1,4 +1,5 @@
 use super::super::test_support::*;
+use super::super::tool_dispatch;
 use super::tests::{caller_route, BackgroundCompletionGate};
 use super::*;
 use crate::bash_background::{persistence, TaskIdentity};
@@ -105,8 +106,7 @@ fn codemode_worker_missing_catalog_binding_refuses_with_saved_policy_error() {
     let codemode::Admission::Refused(error) = admit(&f) else {
         panic!("missing worker catalog must refuse task ownership");
     };
-    assert_eq!(error.code, remote_policy::policy_unavailable().code);
-    assert_eq!(error.message, remote_policy::policy_unavailable().message);
+    assert_eq!(error, remote_policy::policy_unavailable_error());
 }
 
 #[test]
@@ -124,8 +124,7 @@ fn codemode_worker_conflicting_catalog_bindings_refuse_with_saved_policy_error()
     let codemode::Admission::Refused(error) = admit(&f) else {
         panic!("conflicting catalog principals must not pick a task owner");
     };
-    assert_eq!(error.code, remote_policy::policy_unavailable().code);
-    assert_eq!(error.message, remote_policy::policy_unavailable().message);
+    assert_eq!(error, remote_policy::policy_unavailable_error());
     let codemode::Admission::Owner(reader) = admit_tool(&f, "read") else {
         panic!("conflicting task ownership must not refuse a non-shell call");
     };
@@ -153,8 +152,7 @@ fn codemode_worker_scope_owner_only_catalog_binding_refuses_with_saved_policy_er
     let codemode::Admission::Refused(error) = admit(&f) else {
         panic!("the scope owner's fetch does not establish a worker-session binding");
     };
-    assert_eq!(error.code, remote_policy::policy_unavailable().code);
-    assert_eq!(error.message, remote_policy::policy_unavailable().message);
+    assert_eq!(error, remote_policy::policy_unavailable_error());
 }
 
 #[test]
@@ -199,6 +197,54 @@ fn request(route: &RouteIdentity, command: &str, params: Value) -> RawRequest {
 fn with_route<T>(route: &RouteIdentity, run: impl FnOnce() -> T) -> T {
     let _identity = crate::bash_background::task_identity_scope(Some(route.task_identity()));
     crate::sandbox_spawn::with_authenticated_principal(route.spawn_principal.clone(), run)
+}
+
+#[test]
+fn extend_timeout_on_unstamped_plugin_route_uses_task_scope_not_grant_scope() {
+    use crate::bash_background::HardKill;
+    use crate::sandbox_spawn::SpawnPlan;
+
+    let f = fixture();
+    let plugin = caller_route(&f.root, "direct", "opencode");
+    assert!(plugin.scope.is_none());
+    let gate = BackgroundCompletionGate::new(f.root.as_path());
+    let registry = f.ctx.bash_background();
+    let _grant_scope =
+        crate::access_policy::scope_guard(Some(access_grants::policy_scope_key(&plugin)));
+    let extension = with_route(&plugin, || {
+        let id = registry
+            .spawn(
+                SpawnPlan::Unsandboxed,
+                &gate.command("plugin-output"),
+                plugin.session.clone(),
+                f.root.as_path().into(),
+                HashMap::new(),
+                HardKill::from_timeout_ms(Some(60_000)),
+                None,
+                f.storage.path().join("opencode"),
+                4,
+                false,
+                false,
+                Some(f.root.as_path().into()),
+            )
+            .unwrap();
+        let result = tool_dispatch::dispatch_bash_status(
+            &plugin,
+            &request(
+                &plugin,
+                "bash_status",
+                json!({"task_id":id,"extend_timeout":1_000}),
+            ),
+            &f.ctx,
+        );
+        registry.kill(&id, &plugin.session).unwrap();
+        result
+    });
+    assert!(extension.success, "{extension:?}");
+    assert_eq!(
+        extension.data["timeout_extension"],
+        "Timeout extended: the task stops at 61s after launch if it is still running."
+    );
 }
 
 #[tokio::test]
@@ -293,6 +339,26 @@ async fn codemode_worker_background_task_is_visible_only_to_catalog_binding_and_
         .as_str()
         .expect("background task id")
         .to_owned();
+    let codemode::Admission::Owner(program_observer) = admit_tool(&f, "bash_status") else {
+        panic!("the same program must be able to observe the task it launched");
+    };
+    assert_eq!(program_observer.task_identity(), expected);
+    let extension = with_route(&program_observer, || {
+        tool_dispatch::dispatch_bash_status(
+            &program_observer,
+            &request(
+                &program_observer,
+                "bash_status",
+                json!({"task_id":task_id,"extend_timeout":1_000}),
+            ),
+            &f.ctx,
+        )
+    });
+    assert!(extension.success, "{extension:?}");
+    assert_eq!(
+        extension.data["timeout_extension"],
+        "Timeout extended: the task stops at 61s after launch if it is still running."
+    );
     let capture = super::super::runner_notices::test_endpoint::capture(&task_id, false);
     completion_gate.release();
     let completion = loop {
@@ -319,10 +385,6 @@ async fn codemode_worker_background_task_is_visible_only_to_catalog_binding_and_
     assert_ne!(metadata.scope, effective.scope);
     assert_eq!(metadata.call_key.unwrap().requester, "reserved:prefrontal");
 
-    let codemode::Admission::Owner(program_observer) = admit_tool(&f, "bash_status") else {
-        panic!("the same program must be able to observe the task it launched");
-    };
-    assert_eq!(program_observer.task_identity(), expected);
     let mut other_session = caller_route(&f.root, "reserved:broca", "runner");
     let mut other_principal = caller_route(&f.root, "test:another-runner", "runner");
     for (route, session) in [

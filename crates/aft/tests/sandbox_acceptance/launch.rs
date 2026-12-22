@@ -1,5 +1,6 @@
 use super::socket;
 use aft_base::config::{Config, SandboxMode};
+use aft_engine::bash_background::registry::BgTaskSnapshot;
 use aft_engine::bash_background::{persistence::create_task_layout, BgTaskRegistry, HardKill};
 use aft_engine::context::AppContext;
 use aft_engine::parser::TreeSitterProvider;
@@ -20,9 +21,17 @@ pub(super) struct Shell {
     storage: PathBuf,
     account: PathBuf,
     worker: bool,
+    limit: Duration,
+    tasks: std::cell::Cell<u64>,
 }
 
 impl Shell {
+    /// Let each command run longer than the default 45 seconds.
+    pub(super) fn with_limit(mut self, limit: Duration) -> Self {
+        self.limit = limit;
+        self
+    }
+
     pub(super) fn new(root: &std::path::Path, worker: bool) -> Self {
         Self::in_checkout(root, root.join("project"), worker)
     }
@@ -51,6 +60,8 @@ impl Shell {
             storage,
             account,
             worker,
+            limit: Duration::from_secs(45),
+            tasks: std::cell::Cell::new(0),
         }
     }
 
@@ -103,6 +114,12 @@ impl Shell {
             .update_config(|config| config.sandbox.read_deny.push(path));
     }
 
+    /// Let commands at the `strict` level use a folder outside the project.
+    pub(super) fn allow_in_strict(&self, path: PathBuf) {
+        self.ctx
+            .update_config(|config| config.sandbox.write_allow.push(path));
+    }
+
     pub(super) fn run_task(
         &self,
         mode: SandboxMode,
@@ -110,6 +127,33 @@ impl Shell {
         check_call_socket: bool,
         expected_refusal: Option<&str>,
     ) -> String {
+        let (snapshot, transcript) = self.finish_task(mode, script, check_call_socket);
+        if let Some(reason) = expected_refusal {
+            assert!(
+                snapshot.sandbox_unavailable && transcript.contains(reason),
+                "worker={} {mode}: expected {reason}: {snapshot:?}\n{transcript}",
+                self.worker
+            );
+            return transcript;
+        }
+        assert!(
+            snapshot.exit_code == Some(0)
+                && !snapshot.sandbox_unavailable
+                && !snapshot.output_incomplete,
+            "worker={} {mode}: shell did not complete: {snapshot:?}\n{transcript}",
+            self.worker
+        );
+        transcript
+    }
+
+    /// Run `script` to its end, whatever its exit code, and return the task's
+    /// final state with everything it printed.
+    pub(super) fn finish_task(
+        &self,
+        mode: SandboxMode,
+        script: &str,
+        check_call_socket: bool,
+    ) -> (BgTaskSnapshot, String) {
         // A distinct level on the other role makes a wrong selection observable.
         let other = if mode == SandboxMode::Off {
             SandboxMode::Standard
@@ -125,8 +169,9 @@ impl Shell {
         });
         let _launcher =
             install_sandbox_launcher_for_test(&self.project, super::aft_binary::aft_binary());
-        let task = create_task_layout(&self.storage, SESSION, &format!("bash-{:016x}", mode as u8))
-            .unwrap();
+        let number = self.tasks.replace(self.tasks.get() + 1);
+        let task =
+            create_task_layout(&self.storage, SESSION, &format!("bash-{number:016x}")).unwrap();
         let registry = BgTaskRegistry::new(Default::default());
         with_worker_jail(self.worker, || {
             let canary_reads = usize::from(
@@ -179,7 +224,7 @@ impl Shell {
                     SESSION.into(),
                     self.project.clone(),
                     Default::default(),
-                    HardKill::After(Duration::from_secs(45)),
+                    HardKill::After(self.limit),
                     None,
                     self.storage.clone(),
                     1,
@@ -190,7 +235,7 @@ impl Shell {
                 .unwrap_or_else(|error| {
                     panic!("worker={} {mode}: launch failed: {error}", self.worker)
                 });
-            let deadline = Instant::now() + Duration::from_secs(50);
+            let deadline = Instant::now() + self.limit + Duration::from_secs(5);
             let snapshot = loop {
                 let snapshot = registry
                     .status(&id, SESSION, Some(&self.project), Some(&self.storage), 0)
@@ -225,25 +270,10 @@ impl Shell {
                     eprintln!("{role} {mode}: {line}");
                 }
             }
-            if let Some(reason) = expected_refusal {
-                assert!(
-                    snapshot.sandbox_unavailable && transcript.contains(reason),
-                    "worker={} {mode}: expected {reason}: {snapshot:?}\n{transcript}",
-                    self.worker
-                );
-                return transcript;
-            }
-            assert!(
-                snapshot.exit_code == Some(0)
-                    && !snapshot.sandbox_unavailable
-                    && !snapshot.output_incomplete,
-                "worker={} {mode}: shell did not complete: {snapshot:?}\n{transcript}",
-                self.worker
-            );
-            if let Some(call) = call {
+            if let Some(call) = call.filter(|_| snapshot.exit_code == Some(0)) {
                 call.finish();
             }
-            transcript
+            (snapshot, transcript)
         })
     }
 }

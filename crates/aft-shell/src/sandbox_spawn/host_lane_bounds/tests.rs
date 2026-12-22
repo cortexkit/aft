@@ -2,7 +2,8 @@ use super::*;
 use aft_base::config::Config;
 use aft_base::config_resolve::{ConfigMode, ConfigTier};
 use aft_db::access_policy::{AccessGrant, AccessOperation};
-use aft_db::db::{access_grants, open, TrackedConnection};
+use aft_db::db::saved_authority::SavedAuthority;
+use aft_db::db::{access_grants, open, remote_grant_rows, TrackedConnection};
 use serde_json::{json, Value};
 
 fn tier(sandbox: Value, harnesses: Value) -> ConfigTier {
@@ -45,7 +46,15 @@ impl Fixture {
         }
     }
 
-    fn inputs<'a>(&'a self, tiers: &'a [ConfigTier]) -> ProjectInputs<'a> {
+    fn saved(&self) -> SavedAuthority {
+        SavedAuthority::read(&self.db).unwrap()
+    }
+
+    fn inputs<'a>(
+        &'a self,
+        tiers: &'a [ConfigTier],
+        saved: &'a SavedAuthority,
+    ) -> ProjectInputs<'a> {
         ProjectInputs {
             project_root: &self.project,
             tiers,
@@ -53,13 +62,13 @@ impl Fixture {
             storage_root: &self.storage,
             task_roots: &[],
             known_roots: &self.known_roots,
-            db: &self.db,
+            saved,
             managed_path: None,
         }
     }
 
     fn bounds(&self, tiers: &[ConfigTier]) -> io::Result<WriteBounds> {
-        derive_with_home(self.inputs(tiers), &self.home, |_| None)
+        derive_with_home(self.inputs(tiers, &self.saved()), &self.home, |_| None)
     }
 }
 
@@ -107,7 +116,7 @@ fn checks_other_harnesses_and_forced_strict_with_off_roles() {
         Path::new("/bin/bash"),
         &f.project,
         &std::collections::BTreeMap::new(),
-        f.inputs(&warning),
+        f.inputs(&warning, &f.saved()),
     );
     use crate::bash_permissions::host_lane_analyzer::{NotProvable, ProgramRefusal};
     assert_eq!(
@@ -290,7 +299,7 @@ fn bounds_include_task_artifacts_and_linux_settings_without_a_backend_probe() {
         json!({}),
     )];
     let derive = |bwrap_path: &str| {
-        derive_with_home(f.inputs(&configs), &f.home, |name| match name {
+        derive_with_home(f.inputs(&configs, &f.saved()), &f.home, |name| match name {
             "XDG_CONFIG_HOME" => Some(xdg.clone()),
             "PATH" => Some(PathBuf::from(bwrap_path)),
             _ => None,
@@ -333,7 +342,7 @@ fn refuses_a_managed_shim_even_when_its_canonical_target_is_protected() {
             Path::new("/bin/bash"),
             &f.project,
             &environment,
-            f.inputs(&configs),
+            f.inputs(&configs, &f.saved()),
         );
         assert_eq!(result, Err(NotProvable::ProgramPolicy(expected)));
     }
@@ -369,7 +378,7 @@ fn refuses_a_launch_path_folder_the_agent_can_change() {
             Path::new("/bin/bash"),
             &f.project,
             &std::collections::BTreeMap::from([("PATH".into(), path)]),
-            f.inputs(&configs),
+            f.inputs(&configs, &f.saved()),
         )
     };
     let join = |entries: &[&Path]| std::env::join_paths(entries).unwrap();
@@ -495,7 +504,7 @@ fn host_lane_native_writability_uses_configured_levels() {
                 Path::new("/bin/bash"),
                 &f.project,
                 &BTreeMap::new(),
-                f.inputs(&tiers),
+                f.inputs(&tiers, &f.saved()),
             )
         };
         let output = Command::new(&launcher)
@@ -558,7 +567,7 @@ fn host_lane_native_writability_uses_configured_levels() {
                     Path::new("/bin/bash"),
                     &f.project,
                     &path,
-                    f.inputs(&tiers)
+                    f.inputs(&tiers, &f.saved())
                 ),
                 refusal
             );
@@ -578,7 +587,7 @@ fn host_lane_native_writability_uses_configured_levels() {
                     Path::new("/bin/bash"),
                     &f.project,
                     &BTreeMap::new(),
-                    f.inputs(&other_broad)
+                    f.inputs(&other_broad, &f.saved())
                 ),
                 refusal
             );
@@ -651,7 +660,7 @@ fn refuses_programs_and_path_folders_under_any_project_aft_knows_of() {
             Path::new("/bin/bash"),
             &f.project,
             &environment,
-            f.inputs(&configs),
+            f.inputs(&configs, &f.saved()),
         )
     };
     let quoted = |path: &Path| format!("'{}'", path.join("tool").display());
@@ -668,4 +677,65 @@ fn refuses_programs_and_path_folders_under_any_project_aft_knows_of() {
         );
     }
     assert!(analyze(&f, &quoted(&outside), Some(&outside)).is_ok());
+}
+
+#[test]
+fn host_lane_bounds_read_each_repository_registry_once() {
+    let mut f = Fixture::new();
+    let registry = f.project.join(".git/worktrees");
+    let linked = |name: &str| f.root.join(name);
+    let names = (0..8).map(|index| format!("tree-{index}"));
+    let names = names.collect::<Vec<_>>();
+    for name in &names {
+        let registration = registry.join(name);
+        fs::create_dir_all(&registration).unwrap();
+        fs::create_dir(linked(name)).unwrap();
+        fs::write(registration.join("commondir"), "../..\n").unwrap();
+        fs::write(
+            registration.join("gitdir"),
+            linked(name).join(".git").as_os_str().as_encoded_bytes(),
+        )
+        .unwrap();
+        fs::write(
+            linked(name).join(".git"),
+            format!("gitdir: {}\n", registration.display()),
+        )
+        .unwrap();
+    }
+    // Every worktree is bound here and recorded in the database, one of them
+    // under a second spelling, next to a recorded folder that is gone.
+    let alias = f.root.join("alias");
+    std::os::unix::fs::symlink(linked("tree-0"), &alias).unwrap();
+    let gone = f.root.join("gone");
+    f.known_roots = names.iter().map(|name| linked(name)).collect();
+    for root in f.known_roots.iter().chain([&alias, &gone]) {
+        f.db.execute(
+            "INSERT INTO standing_roots(literal_path,resolved_target) VALUES (?1,?1)",
+            [root.to_str().unwrap()],
+        )
+        .unwrap();
+    }
+    let configs = [tier(
+        json!({"profile":{"head":"strict","worker":"strict"}}),
+        json!({}),
+    )];
+    let reads = std::rc::Rc::new(std::cell::Cell::new(0));
+    let bounds = {
+        let reads = reads.clone();
+        registration_reads::with_observer(
+            move |_| reads.set(reads.get() + 1),
+            || f.bounds(&configs).unwrap(),
+        )
+    };
+    for name in &names {
+        assert!(bounds.trees.contains(&linked(name)));
+        assert!(bounds.trees.contains(&registry.join(name)));
+    }
+    assert!(bounds.trees.contains(&f.project));
+    assert!(bounds.trees.contains(&gone), "a missing root still counts");
+    assert_eq!(reads.get(), 8, "registrations read for eight worktrees");
+    let mut trees = bounds.trees.clone();
+    trees.sort_unstable();
+    trees.dedup();
+    assert_eq!(trees.len(), bounds.trees.len(), "repeated write bounds");
 }

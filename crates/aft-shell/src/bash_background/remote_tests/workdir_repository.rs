@@ -1,6 +1,120 @@
 use super::*;
 use aft_base::dir_identity::dir_identity;
 
+#[tokio::test]
+async fn runon_workdir_refresh_does_not_block_background_admission() {
+    use crate::bash_background::{BashShell, HardKill, TaskSlot, WorkdirFolderRefresh};
+    use tokio::sync::oneshot;
+
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let root = base.join("session");
+    let unapproved = base.join("unapproved");
+    git_fixture(&root);
+    git_fixture(&unapproved);
+    let registry = registry();
+    let daemon =
+        crate::exec_remote::wire_fixture::daemon_with_clients(Script::Plain, "exec-remote/v1", 2)
+            .await;
+    let mut launch = launch(daemon.connection.clone());
+    launch.explicit_runon = true;
+    let start_remote = {
+        let registry = registry.clone();
+        let root = root.clone();
+        move |launch| {
+            registry.spawn_remote(
+                launch,
+                SpawnPlan::Unsandboxed,
+                "printf remote",
+                resolve_posix_shell(),
+                "session".into(),
+                unapproved.clone(),
+                HashMap::new(),
+                HardKill::After(Duration::from_secs(30)),
+                None,
+                root.clone(),
+                TaskSlot::Background { max: 2 },
+                false,
+                false,
+                Some(root.clone()),
+            )
+        }
+    };
+    let without_refresh = terminal(&registry, &start_remote(launch.clone()).unwrap()).await;
+
+    let (entered, waiting) = oneshot::channel();
+    let (end_budget, budget_ended) = oneshot::channel();
+    let stalled_registry = std::sync::Mutex::new(Some((entered, budget_ended)));
+    launch.refresh_workdir_folders = Some(WorkdirFolderRefresh(Arc::new(move || {
+        let (entered, budget_ended) = stalled_registry.lock().unwrap().take().unwrap();
+        entered.send(()).unwrap();
+        // The registry never supplies approvals. End the simulated budget on an
+        // event so it cannot expire before the competing launch gets a turn.
+        let _ = budget_ended.blocking_recv();
+        Vec::new()
+    })));
+    let mut remote = tokio::task::spawn_blocking(move || start_remote(launch));
+    let watchdog = Duration::from_secs(15);
+    tokio::time::timeout(watchdog, waiting)
+        .await
+        .unwrap()
+        .unwrap();
+    let full = registry
+        .check_background_slot(TaskSlot::Background { max: 1 }, "local-session")
+        .expect_err("the pending remote task must already hold its slot");
+    assert!(full.contains("1 held by other sessions"), "{full}");
+    let mut local = tokio::task::spawn_blocking({
+        let registry = registry.clone();
+        move || {
+            registry.spawn_with_shell(
+                SpawnPlan::Unsandboxed,
+                "printf local",
+                BashShell::Bash,
+                resolve_posix_shell(),
+                "local-session".into(),
+                root.clone(),
+                HashMap::new(),
+                HardKill::After(Duration::from_secs(30)),
+                None,
+                root.clone(),
+                2,
+                false,
+                false,
+                Some(root),
+            )
+        }
+    });
+    let started = tokio::time::timeout(watchdog, async {
+        let local = (&mut local).await.unwrap();
+        let remote = (&mut remote).await.unwrap();
+        (local, remote)
+    })
+    .await;
+    let _ = end_budget.send(());
+    let (local, remote) =
+        started.expect("both launches must return before the refresh budget ends");
+    let local = local.unwrap();
+    let with_refresh = terminal(&registry, &remote.unwrap()).await;
+    assert_eq!(with_refresh.info.status, without_refresh.info.status);
+    assert_eq!(with_refresh.exit_code, without_refresh.exit_code);
+    assert_eq!(with_refresh.output_preview, without_refresh.output_preview);
+    assert_eq!(
+        serde_json::to_value(with_refresh.remote_refusal).unwrap(),
+        serde_json::to_value(without_refresh.remote_refusal).unwrap(),
+    );
+    assert!(with_refresh
+        .output_preview
+        .contains("belongs to a different repository"));
+    assert!(exec_runs(&daemon).is_empty());
+    let local = wait_for("local background task must finish", || {
+        registry
+            .observed_status(&local, "local-session", 4096)
+            .filter(|snapshot| snapshot.info.status.is_terminal())
+    })
+    .await;
+    assert_eq!(local.info.status, BgTaskStatus::Completed);
+}
+
 fn request_with_approved_folder(
     session: &Path,
     cwd: &Path,

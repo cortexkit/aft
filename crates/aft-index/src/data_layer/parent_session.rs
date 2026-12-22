@@ -16,8 +16,23 @@ pub struct Discovery {
     pub skipped: Vec<PathBuf>,
     /// Top-level entries of the parent folder that hold files outside every child.
     pub outside: Vec<PathBuf>,
+    /// More such entries exist than `outside` names.
+    pub outside_limit_reached: bool,
     /// The walk stopped at its directory-entry budget.
     pub entry_limit_reached: bool,
+}
+
+/// What was known at one moment about where a parent folder's repositories
+/// are. A query reads this before it reads the children: a repository that
+/// is found in between is then answered as well as named as a gap, never left
+/// out of both.
+#[derive(Clone, Debug, Default)]
+pub struct Coverage {
+    /// The last finished walk; `None` until the first one ends.
+    pub discovery: Option<Arc<Discovery>>,
+    /// Paths outside every known child that changed since the last walk began.
+    /// A new repository may be at or below each one.
+    pub unchecked: Vec<PathBuf>,
 }
 
 /// The index planes requested before configure disables the parent's own indexes.
@@ -108,6 +123,7 @@ pub trait ParentView: Send + Sync {
     fn planes(&self) -> RequestedPlanes;
     fn children(&self) -> Vec<Arc<Child>>;
     fn discovery(&self) -> Option<Arc<Discovery>>;
+    fn coverage(&self) -> Coverage;
     fn stopped(&self) -> bool;
     fn note_child_failure(&self, child: &Child, plane: &'static str, error: &str) -> String;
 }
@@ -224,6 +240,9 @@ mod tests {
         }
         fn discovery(&self) -> Option<Arc<Discovery>> {
             None
+        }
+        fn coverage(&self) -> Coverage {
+            Coverage::default()
         }
         fn stopped(&self) -> bool {
             false

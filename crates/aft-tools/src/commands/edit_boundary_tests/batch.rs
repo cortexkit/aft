@@ -17,11 +17,20 @@ mod tests {
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::write(root.path().join(".oxfmtrc.json"), "{}").unwrap();
         std::fs::write(root.path().join("tsconfig.json"), "{}").unwrap();
-        for (tool, value) in [("oxfmt", 3), ("tsc", 4)] {
-            let tool_path = bin.join(tool);
+        // The formatter prints its result; the checker rewrites the file.
+        for (tool, run) in [
+            (
+                "oxfmt",
+                "cat >/dev/null; printf 'const value = 3;\\n'".to_string(),
+            ),
+            (
+                "tsc",
+                format!("printf 'const value = 4;\\n' > '{}'", path.display()),
+            ),
+        ] {
             crate::executable_cache::write_executable(
-                &tool_path,
-                format!("#!/bin/sh\nif [ \"$1\" = '--version' ]; then echo '{tool} 1.0'; exit 0; fi\nprintf 'const value = {value};\\n' > '{}'\n", path.display()).as_bytes(),
+                &bin.join(tool),
+                format!("#!/bin/sh\nif [ \"$1\" = '--version' ]; then echo '{tool} 1.0'; exit 0; fi\n{run}\n").as_bytes(),
             )
             .unwrap();
         }

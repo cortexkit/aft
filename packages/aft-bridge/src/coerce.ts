@@ -44,6 +44,38 @@ export function coerceStringArray(value: unknown): string[] {
 }
 
 /**
+ * Like `coerceStringArray`, for an optional list that narrows a call: without
+ * it the call covers the whole project or a whole checkpoint. A value that
+ * cannot be read as a list of strings throws, because dropping it would widen
+ * the call. Missing, null and blank values still mean "not provided".
+ */
+export function requireStringArray(value: unknown, tool: string, name: string): string[] {
+  let items = value;
+  if (typeof value === "string") {
+    items = [value];
+    try {
+      const parsed = JSON.parse(value);
+      if (Array.isArray(parsed)) items = parsed;
+    } catch {
+      // Not JSON, so the string is the one entry.
+    }
+  }
+  if (items === undefined || items === null) return [];
+  if (!Array.isArray(items) || !items.every((item) => typeof item === "string")) {
+    throw new Error(`${tool}: '${name}' must be an array of strings`);
+  }
+  return items.filter((item) => item.trim().length > 0);
+}
+
+/**
+ * Why `aft_safety` refuses `files` on undo: undo takes one `path`, and ignoring
+ * the list would undo the whole last operation. The server refuses it with the
+ * same text; the plugins check first so they don't ask for permission to undo.
+ */
+export const UNDO_FILES_REFUSAL =
+  "aft_safety: 'files' isn't used by undo; pass 'path' to undo one file, or leave it out to undo the last operation.";
+
+/**
  * Coerce a string param that has a compatibility alias in another harness.
  *
  * Models cross-pollinate tool schemas between hosts (e.g. sending `filePath` to

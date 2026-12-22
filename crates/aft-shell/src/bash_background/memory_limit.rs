@@ -143,6 +143,7 @@ fn attach_fault_error(path: &std::path::Path) -> Option<std::io::Error> {
 pub(super) fn sampling_available_for_test() -> bool {
     static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *AVAILABLE.get_or_init(|| {
+        use crate::process_spawn::CommandExt as _;
         use std::os::unix::process::CommandExt;
         use std::process::{Command, Stdio};
         let Ok(mut child) = Command::new("/bin/sh")
@@ -153,7 +154,7 @@ pub(super) fn sampling_available_for_test() -> bool {
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn()
+            .spawn_locked()
         else {
             return false;
         };
@@ -550,6 +551,7 @@ impl Drop for Monitor {
 
 #[cfg(target_os = "linux")]
 mod linux {
+    use crate::process_spawn::CommandExt as _;
     use std::path::{Path, PathBuf};
 
     pub(super) fn write_control(path: &Path, value: &str) -> std::io::Result<()> {
@@ -618,7 +620,7 @@ mod linux {
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn()
+            .spawn_locked()
         else {
             return (None, None);
         };

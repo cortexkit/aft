@@ -656,7 +656,9 @@ async fn scope_watch_handoff_case(evict_completed: bool) {
             control.clone(),
             executor.clone(),
             poll_interval(),
-            erase_scope_source(move || work_scopes(watched_executor.clone(), watched_runs.clone())),
+            erase_scope_source(move |census| {
+                work_scopes(watched_executor.clone(), watched_runs.clone(), census)
+            }),
             Some(
                 crate::subc::speech_startup::Readiness::from_started_service_for_test(
                     service.clone(),
@@ -1350,7 +1352,7 @@ async fn scope_watch_five_minute_backstop_repairs_unnotified_membership() {
         Arc::new(Executor::new()),
         Duration::from_secs(60),
         move || std::future::ready(source.lock().unwrap().clone()),
-        Some(Notify::new()),
+        Some(Arc::default()),
     );
     let watch = request(&mut frames, "scope.watch").await;
     snapshot(&pending, &watch);

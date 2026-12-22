@@ -5,6 +5,7 @@ use crate::compress::generic::{floor_char_boundary, GenericCompressor};
 use crate::compress::line_cut::ensure_final_lines;
 use crate::compress::{CompressionResult, Compressor};
 
+mod empty_targets;
 mod failure_groups;
 mod failure_report;
 
@@ -31,7 +32,9 @@ impl Compressor for CargoCompressor {
         let summarize_build = subcommand.as_deref() == Some("build") && exit_code == Some(0);
         if !summarize_build {
             if let Some(raw) = short_output_passthrough(output).filter(|_| {
-                subcommand.as_deref() != Some("test") || !can_group_short_output(output)
+                subcommand.as_deref() != Some("test")
+                    || !(can_group_short_output(output)
+                        || empty_targets::has_filtered_targets(output))
             }) {
                 return raw;
             }
@@ -52,9 +55,9 @@ impl Compressor for CargoCompressor {
         output: &str,
         exit_code: Option<i64>,
     ) -> CompressionResult {
-        if let Some(raw) =
-            short_output_passthrough(output).filter(|_| !can_group_short_output(output))
-        {
+        if let Some(raw) = short_output_passthrough(output).filter(|_| {
+            !can_group_short_output(output) && !empty_targets::has_filtered_targets(output)
+        }) {
             return raw;
         }
         compress_test(output, exit_code)
@@ -538,9 +541,18 @@ fn compress_test(output: &str, exit_code: Option<i64>) -> CompressionResult {
                 &trim_trailing_lines(&result.join("\n")),
             )),
             total.as_deref(),
-        );
+        )
+        .map_text(empty_targets::fold);
     }
 
+    // Fold while the original failure headings still delimit captured output.
+    // The total above must use the original libtest result lines.
+    let folded_output = empty_targets::fold(output);
+    let output = folded_output.as_str();
+    let lines: Vec<&str> = output.lines().collect();
+    let noise = test_noise_mask(&lines);
+    let failure_headers = failure_list_headers(&lines);
+    let successes = success_output_mask(&lines, &failure_headers);
     let (failures, consumed) =
         read_failures(&lines, &failure_headers, &successes).select_excerpts();
     let names: Vec<_> = failures.iter().map(|failure| failure.name).collect();
@@ -754,6 +766,11 @@ fn bounded_failure_sections<'a>(
             remaining_lines -= 1;
             remaining_bytes -= repeat_bytes;
             kept.push(line);
+            // These come on top of the section budget: with it, a run with
+            // several groups would hide the failures the repeat line stands
+            // for. `FAILURE_DETAIL_LINES` bounds the groups, and with them
+            // these lines.
+            kept.extend(group.repeat_details());
             elided.extend(group.repeats.iter().copied());
         }
     }
@@ -783,10 +800,11 @@ pub(super) fn failure_summary_preserved(raw: &str, compressed: &str) -> bool {
     let mut saw_result = false;
     let compressed_lines: std::collections::HashSet<_> =
         compressed.lines().map(str::trim).collect();
-    for line in raw.lines().map(str::trim) {
+    let folded = empty_targets::folded_results(raw, compressed);
+    for (index, line) in raw.lines().map(str::trim).enumerate() {
         if line.starts_with("test result:") {
             saw_result = true;
-            if !compressed_lines.contains(line) {
+            if !compressed_lines.contains(line) && !folded.contains(&index) {
                 return false;
             }
         }
@@ -870,7 +888,11 @@ fn success_output_mask(lines: &[&str], failure_headers: &[bool]) -> Vec<bool> {
         .enumerate()
         .map(|(index, line)| {
             let trimmed = line.trim();
-            if failure_headers[index] || trimmed.starts_with("test result:") {
+            // Captured output can hold a child's own `test result:` line. The
+            // section's own result comes right after its list of passed names.
+            let ends_here = trimmed.starts_with("test result:")
+                && (!in_successes || follows_success_names(&lines[..index]));
+            if failure_headers[index] || ends_here {
                 in_successes = false;
             } else if *line == "successes:" && !in_successes {
                 in_successes = lines[index + 1..]
@@ -886,6 +908,17 @@ fn success_output_mask(lines: &[&str], failure_headers: &[bool]) -> Vec<bool> {
             in_successes
         })
         .collect()
+}
+
+/// Whether the last lines are libtest's closing `successes:` list: the heading,
+/// then only indented names and blank lines.
+fn follows_success_names(before: &[&str]) -> bool {
+    before
+        .iter()
+        .rev()
+        .filter(|line| !line.trim().is_empty())
+        .find(|line| !line.starts_with(char::is_whitespace))
+        .is_some_and(|line| *line == "successes:")
 }
 
 fn listed_failure_counts(output: &str) -> std::collections::HashMap<&str, usize> {
@@ -1288,7 +1321,11 @@ fn bounded_failure_verdict_lines(
             continue;
         }
         if in_section {
-            section_lines += usize::from(!is_repeat_line(line));
+            let repeat_line = is_repeat_line(line);
+            // The folded tests listed below a repeat line are context: a short
+            // preview keeps the shown failure and the verdicts first.
+            in_section = !repeat_line;
+            section_lines += usize::from(!repeat_line);
             detail_lines += 1;
             if section_lines > FAILURE_SECTION_LINES || detail_lines > FAILURE_DETAIL_LINES {
                 return None;
@@ -1539,16 +1576,25 @@ mod tests {
         ));
         assert!(group
             .contains("shared_budget_race_hover_hold_and_repeat_do_not_approve_an_extra_write"));
-        assert!(!out.contains(
-            "shared_budget_race_late_check_is_discarded_after_script_cover_or_owner_loss"
+        // The first five folded tests are listed with their own location and
+        // message; the rest are only counted.
+        assert!(out.contains(
+            r"shared_budget_race_late_check_is_discarded_after_script_cover_or_owner_loss at src\source\settings_reads\shared\transport\window_tests\service.rs:188:10: called"
         ));
+        assert!(out.contains("\n  ... 6 tests omitted ...\n"), "{out}");
+        assert!(!out.contains("shared_budget_reconnect_wrong_computer_cannot_observe_the_review"));
         assert!(!out.contains("Unpacking "));
         assert!(!out.contains(" --- FAILED"));
         assert!(out.contains("test result: FAILED. 2 passed; 46 failed; 2 ignored;"));
         assert!(out.ends_with(
             "error: test failed, to rerun pass `-p alfonso-desktop --bin alfonso-desktop`"
         ));
-        assert!(out.len() <= FAILURE_DETAIL_BYTES);
+        let folded: usize = out
+            .lines()
+            .filter(|line| line.starts_with("  source::"))
+            .map(|line| line.len() + 1)
+            .sum();
+        assert!(out.len() - folded <= FAILURE_DETAIL_BYTES);
 
         let wrong_count = out.replace(
             "Same cause in 11 more tests:",
@@ -1570,7 +1616,10 @@ mod tests {
             "Same cause in 1 more tests: second. The task's raw output lists all of them."
         ));
         assert!(compressed.text.contains("request 41: access denied"));
-        assert!(!compressed.text.contains("request 73: access denied"));
+        assert!(compressed
+            .text
+            .contains("\n  second at lib.rs:3:4: request 73: access denied\n"));
+        assert!(!compressed.text.contains("---- second stdout ----"));
     }
 
     #[test]

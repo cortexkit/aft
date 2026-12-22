@@ -31,6 +31,14 @@ enum ViewState {
     },
 }
 
+/// Whether the daemon answered a project settings fetch. Without an answer
+/// the loaded view stays, but an announced change is still to be fetched.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Fetched {
+    Answered,
+    Unanswered,
+}
+
 impl ViewState {
     fn loaded(view: ConfigView) -> Self {
         Self::Project {
@@ -79,7 +87,7 @@ impl Project {
         control: &readiness::DaemonControl,
         executor: &Arc<Executor>,
         binding: bool,
-    ) -> Result<(), &'static str> {
+    ) -> Result<Fetched, &'static str> {
         use readiness::ControlError;
         let mut current = self.view.lock().await;
         if binding
@@ -88,7 +96,7 @@ impl Project {
                 ViewState::UnknownProject | ViewState::Project { .. }
             )
         {
-            return Ok(());
+            return Ok(Fetched::Answered);
         }
         let mut input = ConfigGetRequest::new();
         input.project_id = Some(self.id.clone());
@@ -99,31 +107,31 @@ impl Project {
                 self.settings.use_user_view();
                 *current = ViewState::UnknownProject;
                 reload_roots(executor, &self.settings).await;
-                return Ok(());
+                return Ok(Fetched::Answered);
             }
             Err(ControlError::Refused { code, .. }) if code == "config_gated" => {
                 current.keep_or_use_user();
-                return Ok(());
+                return Ok(Fetched::Answered);
             }
             Err(ControlError::Refused { code, .. }) => {
                 self.handle_refusal(&mut current, executor, code).await;
-                return Ok(());
+                return Ok(Fetched::Answered);
             }
             Err(ControlError::NotAdvertised(_)) => {
                 self.handle_refusal(&mut current, executor, "not_advertised".into())
                     .await;
-                return Ok(());
+                return Ok(Fetched::Answered);
             }
             Err(ControlError::Timeout | ControlError::ConnectionClosed) => {
                 return if matches!(*current, ViewState::Unloaded) {
                     Err("settings_request_failed")
                 } else {
-                    Ok(())
+                    Ok(Fetched::Unanswered)
                 };
             }
             Err(ControlError::Decode(_)) => {
                 self.keep_after_invalid_reply(&mut current, "invalid_settings_view");
-                return Ok(());
+                return Ok(Fetched::Answered);
             }
         };
         let recovery = reply.pending.as_ref().and(reply.active.as_ref()).cloned();
@@ -131,13 +139,13 @@ impl Project {
             Ok(view) => view,
             Err(reason) => {
                 self.keep_after_invalid_reply(&mut current, reason);
-                return Ok(());
+                return Ok(Fetched::Answered);
             }
         };
         self.registered.store(true, Ordering::Release);
         if matches!(&*current, ViewState::Project { view, .. } if next.generation < view.generation)
         {
-            return Ok(());
+            return Ok(Fetched::Answered);
         }
         match project_tier(&self.schema, &next) {
             Ok(tier) => {
@@ -164,7 +172,7 @@ impl Project {
                 }
             }
         }
-        Ok(())
+        Ok(Fetched::Answered)
     }
 
     async fn handle_refusal(
@@ -459,7 +467,7 @@ impl BindWaits {
             let result = project
                 .fetch(&control, &executor, true)
                 .await
-                .map(|()| project);
+                .map(|_| project);
             (frame, result)
         });
         self.routes.insert(route, job);
@@ -467,12 +475,19 @@ impl BindWaits {
     }
 }
 
+/// Fetches an announced project change. False means no answer arrived and the
+/// change still has to be fetched.
 pub(super) async fn refresh_changed(
     project: Arc<Project>,
     control: &readiness::DaemonControl,
     executor: &Arc<Executor>,
-) {
-    if let Err(reason) = project.fetch(control, executor, false).await {
-        log::warn!("project settings refresh refused: {reason}");
+) -> bool {
+    let answered = project.fetch(control, executor, false).await == Ok(Fetched::Answered);
+    if !answered {
+        log::warn!(
+            "project settings refresh for {} got no answer and will be tried again",
+            project.id
+        );
     }
+    answered
 }

@@ -1731,6 +1731,21 @@ fn failed_index_store_roots_are_named_in_path_order_with_reasons_up_to_five() {
 }
 
 #[test]
+fn a_root_that_could_not_be_compared_with_its_files_is_named_with_that_reason() {
+    use crate::data_layer::surfaces::reason;
+    let served = data_store_health(None, Some(("compare", false)));
+    let reported = data_store_health(Some(reason::COMPARE_FAILED), Some(("compare", false)));
+    let failed = DataStoreFailedRoots::collect([("/r/a", &served), ("/r/b", &reported)]);
+    assert_eq!(
+        failed.named,
+        [
+            ("/r/a".to_string(), "compare_failed"),
+            ("/r/b".to_string(), "compare_failed")
+        ]
+    );
+}
+
+#[test]
 fn failed_index_store_root_names_add_at_most_one_kib_to_the_detail() {
     let bind = data_store_health(Some(crate::data_layer::surfaces::reason::BIND_FAILED), None);
     let base = |count: usize| {

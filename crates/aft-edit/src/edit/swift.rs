@@ -1,5 +1,6 @@
 //! Confirm Swift tree-sitter errors with the compiler's syntax-only parser.
 
+use crate::process_spawn::CommandExt as _;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -365,7 +366,7 @@ pub fn run_command(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_locked()
         .map_err(|error| {
             if error.kind() == std::io::ErrorKind::NotFound {
                 FormatError::NotFound { tool: tool.into() }

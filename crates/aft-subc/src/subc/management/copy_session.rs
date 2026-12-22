@@ -53,6 +53,10 @@ fn refusal(error: Error) -> ErrorBody {
             "This request key was used for a different copy.",
         ),
         Error::Busy => ErrorBody::new("busy", "Session history is busy; retry the copy."),
+        Error::AgentBoundary => ErrorBody::new(
+            "agent_boundary",
+            "Cannot copy history across agent namespaces.",
+        ),
         Error::TargetNotEmpty => ErrorBody::new(
             "target_not_empty",
             "The target session already has history.",

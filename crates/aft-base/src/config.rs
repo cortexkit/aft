@@ -1071,6 +1071,33 @@ impl UserFormatting {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SecretsConfig {
+    pub(crate) local: LocalSecretsConfig,
+}
+
+impl SecretsConfig {
+    /// Whether the user base enabled local secret delivery. Runtime code reads
+    /// it through `aft_net::local_secret::setting::enabled`.
+    #[doc(hidden)]
+    pub fn local_enabled(&self) -> bool {
+        self.local.enabled
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn enable_local_for_test(&mut self) {
+        self.local.enabled = true;
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LocalSecretsConfig {
+    pub(crate) enabled: bool,
+}
+
 /// Ordered from least to most restrictive for live configuration reloads.
 #[derive(
     Debug,
@@ -1215,6 +1242,8 @@ pub struct Config {
     pub approvals: ApprovalsConfig,
     /// Remote runs requested per bash call with `runon`. Off by default.
     pub remote_exec: RemoteExecConfig,
+    /// Local-secret opt-in from the top level of the user config file.
+    pub secrets: SecretsConfig,
     /// Maximum file size to fully index in bytes (default: 1MB).
     pub search_index_max_file_size: u64,
     pub semantic: SemanticBackendConfig,
@@ -1338,6 +1367,7 @@ impl Default for Config {
             sandbox: SandboxConfig::default(),
             approvals: ApprovalsConfig::default(),
             remote_exec: RemoteExecConfig::default(),
+            secrets: SecretsConfig::default(),
             search_index_max_file_size: 1_048_576,
             semantic: SemanticBackendConfig::default(),
             search: SearchConfig::default(),

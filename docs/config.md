@@ -918,6 +918,8 @@ On macOS, `credentials`, `standard` and `strict` protect the credential files li
 
 **macOS setuid limitation:** Seatbelt refuses to execute setuid tools, including `/bin/ps` and `top`, even with an allow-default profile. `pgrep` and `pkill` work in sandboxed shells. Select `off` when a command genuinely needs `ps`; AFT does not add an unsandboxed-exec exception or copy platform binaries to evade this restriction.
 
+**Opening apps, files and links:** a sandboxed command can't open apps, files or links through the operating system, or have a desktop service start a program for it, because that program would run outside the sandbox. If a command needs this, run it with `escape_sandbox`. On Linux this protection needs bubblewrap, and AFT reports when it is missing.
+
 ### Sandbox escape
 
 On macOS and Linux, a trusted local session with a command sandbox can use `bash`'s `escape_sandbox` argument to request that an exact command run outside the sandbox. AFT still checks the shell's ordinary permission asks first. If there is no matching saved approval, the person can approve the command once or decline it on a CortexKit approval card.

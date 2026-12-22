@@ -34,6 +34,34 @@ pub(super) fn configure_background_scope(registry: &BgTaskRegistry, app: &App, c
     );
 }
 
+pub(super) fn new_background_registry(
+    progress_sender: SharedProgressSender,
+    app: &App,
+    config: &Config,
+) -> BgTaskRegistry {
+    let registry = BgTaskRegistry::with_local_secret_masks(
+        progress_sender,
+        Arc::clone(&app.local_secret_masks),
+    );
+    registry.set_local_secret_scrubbing(aft_net::local_secret::setting::enabled(config));
+    configure_background_scope(&registry, app, config);
+    registry
+}
+
+/// Background jobs save files they are about to replace in the same undo
+/// history as the project's own edits.
+pub(super) fn shared_backups(
+    registry: &BgTaskRegistry,
+    backup: BackupStore,
+) -> Arc<parking_lot::Mutex<BackupStore>> {
+    let backup = Arc::new(parking_lot::Mutex::new(backup));
+    #[cfg(unix)]
+    registry.set_undo_store(Arc::clone(&backup));
+    #[cfg(not(unix))]
+    let _ = registry;
+    backup
+}
+
 pub(super) fn history_stores(app: &App, config: &Config) -> (BackupStore, CheckpointStore) {
     #[cfg(any(test, feature = "test-support"))]
     let mut backup = if app.has_isolated_test_storage() {
@@ -55,6 +83,10 @@ pub(super) fn history_stores(app: &App, config: &Config) -> (BackupStore, Checkp
 }
 
 impl AppContext {
+    pub fn bash_background(&self) -> &BgTaskRegistry {
+        &self.bash_background
+    }
+
     pub fn watcher_runtime_matches(&self, root: &Path, gitignore_generation: u64) -> bool {
         let _runtime_guard = self.watcher_runtime_lock.lock();
         let thread_live = self
@@ -122,6 +154,14 @@ impl AppContext {
         let Some(data_children) = self.data_children.try_lock_for_idle_release() else {
             return false;
         };
+        // Held while a request settles which files it may read, so a refusal
+        // here leaves that request's state whole.
+        let Some(mut admission) = self.side_callgraphs.try_lock_session_admission() else {
+            return false;
+        };
+        let Some(mut symbol_cache) = try_write_unpoisoned(&self.symbol_cache) else {
+            return false;
+        };
         if !self.search_exact_memo.try_clear_idle() {
             return false;
         }
@@ -153,6 +193,9 @@ impl AppContext {
             // Release the engine without removing the saved side-copy state.
             std::mem::take(&mut *side_callgraphs),
             data_children.take(),
+            // Both are rebuilt by the next query that needs them.
+            std::mem::take(&mut *admission),
+            symbol_cache.take_for_reset(),
         );
         self.semantic_refresh_epoch.fetch_add(1, Ordering::SeqCst);
         self.semantic_refresh_build_epoch.store(0, Ordering::SeqCst);
@@ -165,6 +208,8 @@ impl AppContext {
             data_checkout,
             data_external,
             side_callgraphs,
+            admission,
+            symbol_cache,
         ));
         // Checkout, native session and worker teardown may block the frame loop.
         let queued = aft_index::data_layer::owner_memory::track_detached_drop(
@@ -186,9 +231,25 @@ impl AppContext {
             });
         drop((semantic_index, backup));
         self.inspect_manager.evict_idle_caches();
-        self.reset_symbol_cache();
         self.clear_tsconfig_membership_cache();
         true
+    }
+
+    /// Clear the shared symbol cache and return the new active generation.
+    pub fn reset_symbol_cache(&self) -> u64 {
+        self.symbol_cache
+            .write()
+            .map(|mut cache| cache.reset())
+            .unwrap_or(0)
+    }
+
+    /// The watcher sends no rescan request for events lost while a recovery
+    /// runs: the project refresh runs again by itself. The index store has to
+    /// be told here, or it keeps the state its first comparison found.
+    pub(crate) fn record_checkout_pending_watcher_gap(&self) {
+        if self.watcher_counters().take_checkout_watcher_gap() {
+            self.data_rescan();
+        }
     }
 
     #[doc(hidden)]
@@ -331,6 +392,44 @@ impl AppContext {
         }
     }
 
+    /// Passes the watcher's changed paths to the data layer, if this root
+    /// has a bound checkout there, and to its parent folder session, which
+    /// finds the repositories added since.
+    pub(crate) fn data_note_paths(&self, paths: &[PathBuf]) {
+        let checkout = self.data_checkout.lock().clone();
+        if let Some(checkout) = checkout {
+            checkout.note_paths(paths);
+        }
+        self.data_children.note_paths(paths);
+        if let Some(session) = self.parent_session_at_root() {
+            session.note_paths(paths);
+        }
+    }
+
+    /// Tells the data layer the watcher lost events: each bound checkout,
+    /// this root's and its child repositories', compares its files with its
+    /// state again, and a parent folder looks for new repositories.
+    pub fn data_rescan(&self) {
+        let checkout = self.data_checkout.lock().clone();
+        if let Some(checkout) = checkout {
+            checkout.rescan();
+        }
+        self.data_children.rescan();
+        self.note_lost_parent_events();
+    }
+
+    /// Has this root's parent folder session, if it has one, look for new
+    /// repositories after the watcher lost events.
+    pub(crate) fn note_lost_parent_events(&self) {
+        if let Some(session) = self.parent_session_at_root() {
+            session.note_lost_events();
+        }
+    }
+
+    fn parent_session_at_root(&self) -> Option<Arc<crate::parent_search::ParentSession>> {
+        crate::parent_search::session_at(&self.canonical_cache_root_opt()?)
+    }
+
     fn watcher_gap_checkouts(&self) -> Vec<Arc<crate::data_layer::runtime::DataCheckout>> {
         let mut checkouts = self.data_children.bound();
         checkouts.extend(self.data_checkout.lock().as_ref().cloned());
@@ -367,6 +466,43 @@ impl AppContext {
         self.inspect_manager.evict_idle_caches();
         self.reset_symbol_cache();
         self.clear_tsconfig_membership_cache();
+    }
+
+    /// Final cleanup for an actor whose project directory no longer exists.
+    /// The executor invokes this only after proving the actor has no queued or
+    /// running jobs, and always from a detached teardown thread.
+    pub(crate) fn teardown_deleted_root(&self) {
+        self.inspect_manager.cancel_root_work();
+        self.bash_background.detach();
+        self.bash_background.clear_db_pool();
+        self.backup.lock().clear_db_pool();
+        self.shutdown_deleted_root_lsp();
+        if let Some(root) = self.applicability_walk_root() {
+            drop(self.project_applicability.take_walks(&root));
+        }
+    }
+
+    /// Takes the language-server applicability walks of an evicted root while a
+    /// rebind waits, so a bound root never loses them. Its watcher has stopped,
+    /// so they could not be reused anyway. The caller frees them, after the
+    /// rebind can go on. `before_taking` runs between the check and the change;
+    /// tests use it to rebind there.
+    pub(super) fn take_idle_applicability_walks(
+        &self,
+        before_taking: impl FnOnce(),
+    ) -> Option<crate::lsp::ReleasedWalks> {
+        let root = self.applicability_walk_root()?;
+        self.subc_lifecycle.run_if_unbound(|| {
+            before_taking();
+            self.project_applicability.take_walks(&root)
+        })
+    }
+
+    /// The root as the shared walk cache names it. Reads the disk.
+    fn applicability_walk_root(&self) -> Option<PathBuf> {
+        self.canonical_cache_root_opt()
+            .or_else(|| self.config().project_root.clone())
+            .map(|root| crate::path_identity::canonicalize_normalized(&root))
     }
 
     /// Shut down a deleted root's analyzers before reclaiming their on-disk state.

@@ -681,6 +681,146 @@
       "semantics": 3
     }
   },
+  "tp1:bash:7b8ec84f370bce0c5b6fedbfc8b737f43561815055ee1037dc9a6809f415d665:3": {
+    "record_schema": {
+      "name": "aft/bash/1",
+      "revision": 2,
+      "fields": {
+        "endReason": "code",
+        "execution": "code",
+        "exitCode": "integer",
+        "outputBytes": "integer",
+        "phase": "code",
+        "runDurationMs": "integer",
+        "target": "code",
+        "taskId": "id"
+      },
+      "completion_fields": {
+        "tail": "text_lines"
+      }
+    },
+    "reads": [],
+    "template": {
+      "row": {
+        "schema": "occipital.template/1",
+        "profile": "tool_row",
+        "executionDialect": "1.0",
+        "catalog": {
+          "version": "1.1",
+          "digest": "sha256:91c70fc8da7937f8c1acfa4d7b41c0ac4a716fde3a224d14124b65bcaaedc0e1"
+        },
+        "reads": [],
+        "source": "export const command = Trim(input.command)\n\nexport const hasCd = input.description == null && StartsWith(command, \"cd \")\n\nexport const andParts = hasCd ? Split(command, \"&&\") : []\n\nexport const semiParts = hasCd ? Split(command, \";\") : []\n\nexport const canSplit = hasCd && !IsError(andParts) && !IsError(semiParts)\n\nexport const andPrefix = canSplit ? First(andParts) ?? command : command\n\nexport const semiPrefix = canSplit ? First(semiParts) ?? command : command\n\nexport const useAnd = Len(andPrefix) < Len(semiPrefix)\n\nexport const prefix = useAnd ? andPrefix : semiPrefix\n\nexport const dir = canSplit ? Trim(Slice(Trim(prefix), 3)) : \"\"\n\nexport const oneWord = dir != \"\" && !Contains(dir, \" \") && !Contains(dir, \"\\t\") && !Contains(prefix, \"\\n\") && !Contains(prefix, \"\\r\")\n\nexport const literal = !Contains(dir, \"'\") && !Contains(dir, \"\\\"\") && !Contains(dir, \"$\") && !Contains(dir, \"\\\\\") && !Contains(dir, \"`\") && !Contains(dir, \"*\") && !Contains(dir, \"?\") && !Contains(dir, \"[\") && !Contains(dir, \"{\")\n\nexport const plainDir = oneWord && literal && !Contains(dir, \"|\") && !Contains(dir, \"&\") && !Contains(dir, \"<\") && !Contains(dir, \">\") && !Contains(dir, \"(\") && !Contains(dir, \")\") && !Contains(dir, \"#\")\n\nexport const rest = plainDir ? Trim(Slice(command, Len(prefix) + (useAnd ? 2 : 1))) : \"\"\n\nexport const hasRest = rest != \"\" && !StartsWith(rest, \"#\") && !StartsWith(rest, \";\") && !StartsWith(rest, \"&\") && !StartsWith(rest, \"|\")\n\nexport const endReason = view.completion.endReason ?? view.record.endReason\n\n<ToolHeader icon=\"terminal\" title={input.description ?? (hasRest ? rest : input.command)} truncate=\"middle\" failed={endReason != \"killed\" && (endReason == \"timed_out\" || ((view.completion.exitCode ?? view.record.exitCode) ?? 0) != 0 || view.call.isError == true)} />\n"
+      },
+      "page": {
+        "schema": "occipital.template/1",
+        "profile": "tool_page",
+        "executionDialect": "1.0",
+        "catalog": {
+          "version": "1.1",
+          "digest": "sha256:91c70fc8da7937f8c1acfa4d7b41c0ac4a716fde3a224d14124b65bcaaedc0e1"
+        },
+        "reads": [],
+        "source": "export const stdout = view.detail.stdout ?? \"\"\n\nexport const stderr = view.detail.stderr ?? \"\"\n\nexport const recordedOutput = view.output ?? \"\"\n\nexport const output = recordedOutput != \"\" ? recordedOutput : stdout + (stdout != \"\" && stderr != \"\" && !EndsWith(stdout, \"\\n\") ? \"\\n\" : \"\") + stderr\n\nexport const hasTail = Count(view.completion.tail ?? []) > 0\n\nexport const pending = view.call.phase == \"running\" || (view.record.phase == \"background_started\" && view.completion == null)\n\nexport const shortened = recordedOutput == \"\" && output != \"\" && view.detail.truncated == true\n\n<CardHeader title={input.description ?? input.command} />\n\n<ToolText text=\"Command\" />\n\n<CodeBlock codeString={input.command} />\n\n{(view.completion.endReason ?? view.record.endReason) == \"timed_out\" ? <ToolText text=\"Timed out\" tone=\"danger\" />\n : (view.completion.endReason ?? view.record.endReason) == \"killed\" ? <ToolText text=\"Stopped\" tone=\"muted\" />\n : (view.completion.exitCode ?? view.record.exitCode) != null ? <ToolText text={\"Exit \" + Text(view.completion.exitCode ?? view.record.exitCode)} tone={(view.completion.exitCode ?? view.record.exitCode) == 0 ? \"muted\" : \"danger\"} />\n : view.record.phase == \"background_started\" && view.completion == null ? <ToolText text=\"In background\" tone=\"muted\" />\n : view.call.phase == \"unanswered\" ? <ToolText text=\"Not run\" tone=\"muted\" />\n : view.call.isError == true ? <ToolText text=\"Failed\" tone=\"danger\" /> : null}\n\n<ShellOutput task={view.completion.taskId ?? view.record.taskId}>\n{view.record.phase == \"background_started\" && view.completion == null\n ? <ToolText text=\"Running in the background.\" tone=\"muted\" />\n : view.call.phase == \"running\" ? <ToolText text=\"Waiting for output…\" tone=\"muted\" /> : null}\n\n{Each(view.completion.tail ?? [], \"line\", <ToolText font=\"mono\" tone={line.tone ?? \"neutral\"} text={line.text} />)}\n\n{pending || (output == \"\" && hasTail) ? null : <ToolText text={output == \"\" ? \"Output\" : \"Output · \" + Text(Count(Lines(output))) + \" lines\"} />}\n\n{!pending && shortened ? <ToolText text=\"Output was shortened to fit; the end may be missing.\" tone=\"warning\" /> : null}\n\n{pending || (output == \"\" && hasTail) ? null : output == \"\" ? <ToolText text=\"No output was kept.\" tone=\"muted\" /> : <CodeBlock codeString={output} />}\n</ShellOutput>\n"
+      }
+    },
+    "template_revision": 14,
+    "tool": {
+      "name": "bash",
+      "input_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "command": {
+            "description": "Shell command to execute. Supports pipes, redirection, and normal shell syntax.",
+            "type": "string"
+          },
+          "timeout": {
+            "description": "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "workdir": {
+            "description": "Working directory for command execution. Relative paths resolve through the bridge; defaults to the current tool context/project root when omitted.",
+            "type": "string"
+          },
+          "description": {
+            "description": "What you are doing now, shown to the person: an -ing phrase of 3-8 words, for example \"Running the search tests\".",
+            "type": "string"
+          },
+          "escape_sandbox": {
+            "description": "Ask to run this exact command outside the sandbox. It runs without asking when every program it starts is on this project's allowed list; otherwise the person approves it on their devices. Give a one-line reason (160 characters maximum). Not with runon.",
+            "type": "string"
+          },
+          "wait": {
+            "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
+            "type": "boolean"
+          },
+          "background": {
+            "description": "When true, spawn the command in the background and return a taskId for bash_status/bash_kill instead of waiting for completion. Defaults to false. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
+            "type": "boolean"
+          },
+          "compressed": {
+            "description": "When true or omitted, return compressed output with noisy terminal control sequences reduced. Set to false for raw output.",
+            "type": "boolean"
+          },
+          "pty": {
+            "description": "When true, spawn the command in a real PTY for interactive programs (python/node/bash REPLs, vim). Implies background: true automatically. Inspect with bash_status({ taskId, outputMode: \"screen\" }) and drive interactively with bash_write — its input accepts either a string OR an array like [ \"iHello\", { key: \"esc\" }, \":wq\", { key: \"enter\" } ] for atomic text+key sequences.",
+            "type": "boolean"
+          },
+          "ptyRows": {
+            "description": "PTY terminal height in rows — ignored when pty is false. Defaults to 24 when pty: true. Minimum 1, maximum 60.",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 60
+          },
+          "ptyCols": {
+            "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 140
+          },
+          "sudo": {
+            "description": "Required when `command` runs sudo. The person approving sees these words as yours, next to the exact command.",
+            "type": "object",
+            "properties": {
+              "purpose": {
+                "description": "What the command does, in one sentence.",
+                "type": "string",
+                "maxLength": 512
+              },
+              "expects": {
+                "description": "What you expect to happen when it succeeds.",
+                "type": "string",
+                "maxLength": 512
+              },
+              "undoable": {
+                "description": "Whether the change can be undone.",
+                "type": "string",
+                "enum": [
+                  "yes",
+                  "no",
+                  "unknown"
+                ]
+              }
+            },
+            "required": [
+              "purpose",
+              "expects",
+              "undoable"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "command",
+          "description"
+        ]
+      },
+      "semantics": 3
+    }
+  },
   "tp1:bash:7c6ca0bcd67389b8d4a1166a00d731554e12504b56b7985331a5ea4699f75b75:3": {
     "record_schema": {
       "name": "aft/bash/1",
@@ -788,6 +928,142 @@
           "runon": {
             "type": "string",
             "description": "Run on a remote build server: `linux` (2 vCPUs), or `linux,Nc` for N vCPUs such as `linux,8c`; add \",net\" for outbound internet (offline by default). `windows` runs the command in Git Bash on a Windows build machine (no vCPU or network options). `macos` sends the command to a macOS machine for builds and tests that need macOS (no vCPU or network options). On Linux and Windows, add `,Ngb` to ask for N GiB of memory, for example `linux,2c,16gb` or `windows,16gb` for a Rust build."
+          }
+        },
+        "required": [
+          "command",
+          "description"
+        ]
+      },
+      "semantics": 3
+    }
+  },
+  "tp1:bash:8db38c311a0cc7feff623dfa1c0560ed8356691c699009e38029e898075ba034:3": {
+    "record_schema": {
+      "name": "aft/bash/1",
+      "revision": 2,
+      "fields": {
+        "endReason": "code",
+        "execution": "code",
+        "exitCode": "integer",
+        "outputBytes": "integer",
+        "phase": "code",
+        "runDurationMs": "integer",
+        "target": "code",
+        "taskId": "id"
+      },
+      "completion_fields": {
+        "tail": "text_lines"
+      }
+    },
+    "reads": [],
+    "template": {
+      "row": {
+        "schema": "occipital.template/1",
+        "profile": "tool_row",
+        "executionDialect": "1.0",
+        "catalog": {
+          "version": "1.1",
+          "digest": "sha256:91c70fc8da7937f8c1acfa4d7b41c0ac4a716fde3a224d14124b65bcaaedc0e1"
+        },
+        "reads": [],
+        "source": "export const command = Trim(input.command)\n\nexport const hasCd = input.description == null && StartsWith(command, \"cd \")\n\nexport const andParts = hasCd ? Split(command, \"&&\") : []\n\nexport const semiParts = hasCd ? Split(command, \";\") : []\n\nexport const canSplit = hasCd && !IsError(andParts) && !IsError(semiParts)\n\nexport const andPrefix = canSplit ? First(andParts) ?? command : command\n\nexport const semiPrefix = canSplit ? First(semiParts) ?? command : command\n\nexport const useAnd = Len(andPrefix) < Len(semiPrefix)\n\nexport const prefix = useAnd ? andPrefix : semiPrefix\n\nexport const dir = canSplit ? Trim(Slice(Trim(prefix), 3)) : \"\"\n\nexport const oneWord = dir != \"\" && !Contains(dir, \" \") && !Contains(dir, \"\\t\") && !Contains(prefix, \"\\n\") && !Contains(prefix, \"\\r\")\n\nexport const literal = !Contains(dir, \"'\") && !Contains(dir, \"\\\"\") && !Contains(dir, \"$\") && !Contains(dir, \"\\\\\") && !Contains(dir, \"`\") && !Contains(dir, \"*\") && !Contains(dir, \"?\") && !Contains(dir, \"[\") && !Contains(dir, \"{\")\n\nexport const plainDir = oneWord && literal && !Contains(dir, \"|\") && !Contains(dir, \"&\") && !Contains(dir, \"<\") && !Contains(dir, \">\") && !Contains(dir, \"(\") && !Contains(dir, \")\") && !Contains(dir, \"#\")\n\nexport const rest = plainDir ? Trim(Slice(command, Len(prefix) + (useAnd ? 2 : 1))) : \"\"\n\nexport const hasRest = rest != \"\" && !StartsWith(rest, \"#\") && !StartsWith(rest, \";\") && !StartsWith(rest, \"&\") && !StartsWith(rest, \"|\")\n\nexport const endReason = view.completion.endReason ?? view.record.endReason\n\n<ToolHeader icon=\"terminal\" title={input.description ?? (hasRest ? rest : input.command)} truncate=\"middle\" failed={endReason != \"killed\" && (endReason == \"timed_out\" || ((view.completion.exitCode ?? view.record.exitCode) ?? 0) != 0 || view.call.isError == true)} />\n"
+      },
+      "page": {
+        "schema": "occipital.template/1",
+        "profile": "tool_page",
+        "executionDialect": "1.0",
+        "catalog": {
+          "version": "1.1",
+          "digest": "sha256:91c70fc8da7937f8c1acfa4d7b41c0ac4a716fde3a224d14124b65bcaaedc0e1"
+        },
+        "reads": [],
+        "source": "export const stdout = view.detail.stdout ?? \"\"\n\nexport const stderr = view.detail.stderr ?? \"\"\n\nexport const recordedOutput = view.output ?? \"\"\n\nexport const output = recordedOutput != \"\" ? recordedOutput : stdout + (stdout != \"\" && stderr != \"\" && !EndsWith(stdout, \"\\n\") ? \"\\n\" : \"\") + stderr\n\nexport const hasTail = Count(view.completion.tail ?? []) > 0\n\nexport const pending = view.call.phase == \"running\" || (view.record.phase == \"background_started\" && view.completion == null)\n\nexport const shortened = recordedOutput == \"\" && output != \"\" && view.detail.truncated == true\n\n<CardHeader title={input.description ?? input.command} />\n\n<ToolText text=\"Command\" />\n\n<CodeBlock codeString={input.command} />\n\n{(view.completion.endReason ?? view.record.endReason) == \"timed_out\" ? <ToolText text=\"Timed out\" tone=\"danger\" />\n : (view.completion.endReason ?? view.record.endReason) == \"killed\" ? <ToolText text=\"Stopped\" tone=\"muted\" />\n : (view.completion.exitCode ?? view.record.exitCode) != null ? <ToolText text={\"Exit \" + Text(view.completion.exitCode ?? view.record.exitCode)} tone={(view.completion.exitCode ?? view.record.exitCode) == 0 ? \"muted\" : \"danger\"} />\n : view.record.phase == \"background_started\" && view.completion == null ? <ToolText text=\"In background\" tone=\"muted\" />\n : view.call.phase == \"unanswered\" ? <ToolText text=\"Not run\" tone=\"muted\" />\n : view.call.isError == true ? <ToolText text=\"Failed\" tone=\"danger\" /> : null}\n\n<ShellOutput task={view.completion.taskId ?? view.record.taskId}>\n{view.record.phase == \"background_started\" && view.completion == null\n ? <ToolText text=\"Running in the background.\" tone=\"muted\" />\n : view.call.phase == \"running\" ? <ToolText text=\"Waiting for output…\" tone=\"muted\" /> : null}\n\n{Each(view.completion.tail ?? [], \"line\", <ToolText font=\"mono\" tone={line.tone ?? \"neutral\"} text={line.text} />)}\n\n{pending || (output == \"\" && hasTail) ? null : <ToolText text={output == \"\" ? \"Output\" : \"Output · \" + Text(Count(Lines(output))) + \" lines\"} />}\n\n{!pending && shortened ? <ToolText text=\"Output was shortened to fit; the end may be missing.\" tone=\"warning\" /> : null}\n\n{pending || (output == \"\" && hasTail) ? null : output == \"\" ? <ToolText text=\"No output was kept.\" tone=\"muted\" /> : <CodeBlock codeString={output} />}\n</ShellOutput>\n"
+      }
+    },
+    "template_revision": 12,
+    "tool": {
+      "name": "bash",
+      "input_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "command": {
+            "description": "Shell command to execute. Supports pipes, redirection, and normal shell syntax.",
+            "type": "string"
+          },
+          "timeout": {
+            "description": "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "workdir": {
+            "description": "Working directory for command execution. Relative paths resolve through the bridge; defaults to the current tool context/project root when omitted.",
+            "type": "string"
+          },
+          "description": {
+            "description": "What you are doing now, shown to the person: an -ing phrase of 3-8 words, for example \"Running the search tests\".",
+            "type": "string"
+          },
+          "sudo": {
+            "description": "Required when `command` runs sudo. The person approving sees these words as yours, next to the exact command.",
+            "type": "object",
+            "properties": {
+              "purpose": {
+                "description": "What the command does, in one sentence.",
+                "type": "string",
+                "maxLength": 512
+              },
+              "expects": {
+                "description": "What you expect to happen when it succeeds.",
+                "type": "string",
+                "maxLength": 512
+              },
+              "undoable": {
+                "description": "Whether the change can be undone.",
+                "type": "string",
+                "enum": [
+                  "yes",
+                  "no",
+                  "unknown"
+                ]
+              }
+            },
+            "required": [
+              "purpose",
+              "expects",
+              "undoable"
+            ],
+            "additionalProperties": false
+          },
+          "wait": {
+            "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
+            "type": "boolean"
+          },
+          "background": {
+            "description": "When true, spawn the command in the background and return a taskId for bash_status/bash_kill instead of waiting for completion. Defaults to false. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
+            "type": "boolean"
+          },
+          "compressed": {
+            "description": "When true or omitted, return compressed output with noisy terminal control sequences reduced. Set to false for raw output.",
+            "type": "boolean"
+          },
+          "pty": {
+            "description": "When true, spawn the command in a real PTY for interactive programs (python/node/bash REPLs, vim). Implies background: true automatically. Inspect with bash_status({ taskId, outputMode: \"screen\" }) and drive interactively with bash_write — its input accepts either a string OR an array like [ \"iHello\", { key: \"esc\" }, \":wq\", { key: \"enter\" } ] for atomic text+key sequences.",
+            "type": "boolean"
+          },
+          "ptyRows": {
+            "description": "PTY terminal height in rows — ignored when pty is false. Defaults to 24 when pty: true. Minimum 1, maximum 60.",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 60
+          },
+          "ptyCols": {
+            "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 140
           }
         },
         "required": [
@@ -1253,6 +1529,158 @@
       "semantics": 3
     }
   },
+  "tp1:bash:cde724f131e3b9cd45fdbc3c66cce969de3fc74d32f8df2b47891a975bcc7676:3": {
+    "record_schema": {
+      "name": "aft/bash/1",
+      "revision": 2,
+      "fields": {
+        "endReason": "code",
+        "execution": "code",
+        "exitCode": "integer",
+        "outputBytes": "integer",
+        "phase": "code",
+        "runDurationMs": "integer",
+        "target": "code",
+        "taskId": "id"
+      },
+      "completion_fields": {
+        "tail": "text_lines"
+      }
+    },
+    "reads": [],
+    "template": {
+      "row": {
+        "schema": "occipital.template/1",
+        "profile": "tool_row",
+        "executionDialect": "1.0",
+        "catalog": {
+          "version": "1.1",
+          "digest": "sha256:91c70fc8da7937f8c1acfa4d7b41c0ac4a716fde3a224d14124b65bcaaedc0e1"
+        },
+        "reads": [],
+        "source": "export const command = Trim(input.command)\n\nexport const hasCd = input.description == null && StartsWith(command, \"cd \")\n\nexport const andParts = hasCd ? Split(command, \"&&\") : []\n\nexport const semiParts = hasCd ? Split(command, \";\") : []\n\nexport const canSplit = hasCd && !IsError(andParts) && !IsError(semiParts)\n\nexport const andPrefix = canSplit ? First(andParts) ?? command : command\n\nexport const semiPrefix = canSplit ? First(semiParts) ?? command : command\n\nexport const useAnd = Len(andPrefix) < Len(semiPrefix)\n\nexport const prefix = useAnd ? andPrefix : semiPrefix\n\nexport const dir = canSplit ? Trim(Slice(Trim(prefix), 3)) : \"\"\n\nexport const oneWord = dir != \"\" && !Contains(dir, \" \") && !Contains(dir, \"\\t\") && !Contains(prefix, \"\\n\") && !Contains(prefix, \"\\r\")\n\nexport const literal = !Contains(dir, \"'\") && !Contains(dir, \"\\\"\") && !Contains(dir, \"$\") && !Contains(dir, \"\\\\\") && !Contains(dir, \"`\") && !Contains(dir, \"*\") && !Contains(dir, \"?\") && !Contains(dir, \"[\") && !Contains(dir, \"{\")\n\nexport const plainDir = oneWord && literal && !Contains(dir, \"|\") && !Contains(dir, \"&\") && !Contains(dir, \"<\") && !Contains(dir, \">\") && !Contains(dir, \"(\") && !Contains(dir, \")\") && !Contains(dir, \"#\")\n\nexport const rest = plainDir ? Trim(Slice(command, Len(prefix) + (useAnd ? 2 : 1))) : \"\"\n\nexport const hasRest = rest != \"\" && !StartsWith(rest, \"#\") && !StartsWith(rest, \";\") && !StartsWith(rest, \"&\") && !StartsWith(rest, \"|\")\n\nexport const endReason = view.completion.endReason ?? view.record.endReason\n\n<ToolHeader icon=\"terminal\" title={input.description ?? (hasRest ? rest : input.command)} truncate=\"middle\" failed={endReason != \"killed\" && (endReason == \"timed_out\" || ((view.completion.exitCode ?? view.record.exitCode) ?? 0) != 0 || view.call.isError == true)} />\n"
+      },
+      "page": {
+        "schema": "occipital.template/1",
+        "profile": "tool_page",
+        "executionDialect": "1.0",
+        "catalog": {
+          "version": "1.1",
+          "digest": "sha256:91c70fc8da7937f8c1acfa4d7b41c0ac4a716fde3a224d14124b65bcaaedc0e1"
+        },
+        "reads": [],
+        "source": "export const stdout = view.detail.stdout ?? \"\"\n\nexport const stderr = view.detail.stderr ?? \"\"\n\nexport const recordedOutput = view.output ?? \"\"\n\nexport const output = recordedOutput != \"\" ? recordedOutput : stdout + (stdout != \"\" && stderr != \"\" && !EndsWith(stdout, \"\\n\") ? \"\\n\" : \"\") + stderr\n\nexport const hasTail = Count(view.completion.tail ?? []) > 0\n\nexport const pending = view.call.phase == \"running\" || (view.record.phase == \"background_started\" && view.completion == null)\n\nexport const shortened = recordedOutput == \"\" && output != \"\" && view.detail.truncated == true\n\n<CardHeader title={input.description ?? input.command} />\n\n<ToolText text=\"Command\" />\n\n<CodeBlock codeString={input.command} />\n\n{(view.completion.endReason ?? view.record.endReason) == \"timed_out\" ? <ToolText text=\"Timed out\" tone=\"danger\" />\n : (view.completion.endReason ?? view.record.endReason) == \"killed\" ? <ToolText text=\"Stopped\" tone=\"muted\" />\n : (view.completion.exitCode ?? view.record.exitCode) != null ? <ToolText text={\"Exit \" + Text(view.completion.exitCode ?? view.record.exitCode)} tone={(view.completion.exitCode ?? view.record.exitCode) == 0 ? \"muted\" : \"danger\"} />\n : view.record.phase == \"background_started\" && view.completion == null ? <ToolText text=\"In background\" tone=\"muted\" />\n : view.call.phase == \"unanswered\" ? <ToolText text=\"Not run\" tone=\"muted\" />\n : view.call.isError == true ? <ToolText text=\"Failed\" tone=\"danger\" /> : null}\n\n<ShellOutput task={view.completion.taskId ?? view.record.taskId}>\n{view.record.phase == \"background_started\" && view.completion == null\n ? <ToolText text=\"Running in the background.\" tone=\"muted\" />\n : view.call.phase == \"running\" ? <ToolText text=\"Waiting for output…\" tone=\"muted\" /> : null}\n\n{Each(view.completion.tail ?? [], \"line\", <ToolText font=\"mono\" tone={line.tone ?? \"neutral\"} text={line.text} />)}\n\n{pending || (output == \"\" && hasTail) ? null : <ToolText text={output == \"\" ? \"Output\" : \"Output · \" + Text(Count(Lines(output))) + \" lines\"} />}\n\n{!pending && shortened ? <ToolText text=\"Output was shortened to fit; the end may be missing.\" tone=\"warning\" /> : null}\n\n{pending || (output == \"\" && hasTail) ? null : output == \"\" ? <ToolText text=\"No output was kept.\" tone=\"muted\" /> : <CodeBlock codeString={output} />}\n</ShellOutput>\n"
+      }
+    },
+    "template_revision": 15,
+    "tool": {
+      "name": "bash",
+      "input_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "command": {
+            "description": "Shell command to execute. Supports pipes, redirection, and normal shell syntax.",
+            "type": "string"
+          },
+          "timeout": {
+            "description": "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "workdir": {
+            "description": "Working directory for command execution. Relative paths resolve through the bridge; defaults to the current tool context/project root when omitted.",
+            "type": "string"
+          },
+          "description": {
+            "description": "What you are doing now, shown to the person: an -ing phrase of 3-8 words, for example \"Running the search tests\".",
+            "type": "string"
+          },
+          "escape_sandbox": {
+            "description": "Ask to run this exact command outside the sandbox. It runs without asking when every program it starts is on this project's allowed list; otherwise the person approves it on their devices. Give a one-line reason (160 characters maximum). Not with runon.",
+            "type": "string"
+          },
+          "wait": {
+            "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
+            "type": "boolean"
+          },
+          "background": {
+            "description": "When true, spawn the command in the background and return a taskId for bash_status/bash_kill instead of waiting for completion. Defaults to false. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
+            "type": "boolean"
+          },
+          "compressed": {
+            "description": "When true or omitted, return compressed output with noisy terminal control sequences reduced. Set to false for raw output.",
+            "type": "boolean"
+          },
+          "pty": {
+            "description": "When true, spawn the command in a real PTY for interactive programs (python/node/bash REPLs, vim). Implies background: true automatically. Inspect with bash_status({ taskId, outputMode: \"screen\" }) and drive interactively with bash_write — its input accepts either a string OR an array like [ \"iHello\", { key: \"esc\" }, \":wq\", { key: \"enter\" } ] for atomic text+key sequences.",
+            "type": "boolean"
+          },
+          "ptyRows": {
+            "description": "PTY terminal height in rows — ignored when pty is false. Defaults to 24 when pty: true. Minimum 1, maximum 60.",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 60
+          },
+          "ptyCols": {
+            "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 140
+          },
+          "sudo": {
+            "description": "Required when `command` runs sudo. The person approving sees these words as yours, next to the exact command.",
+            "type": "object",
+            "properties": {
+              "purpose": {
+                "description": "What the command does, in one sentence.",
+                "type": "string",
+                "maxLength": 512
+              },
+              "expects": {
+                "description": "What you expect to happen when it succeeds.",
+                "type": "string",
+                "maxLength": 512
+              },
+              "undoable": {
+                "description": "Whether the change can be undone.",
+                "type": "string",
+                "enum": [
+                  "yes",
+                  "no",
+                  "unknown"
+                ]
+              }
+            },
+            "required": [
+              "purpose",
+              "expects",
+              "undoable"
+            ],
+            "additionalProperties": false
+          },
+          "runon": {
+            "type": "string",
+            "description": "Run on a remote build server: `linux` (2 vCPUs), or `linux,Nc` for N vCPUs such as `linux,8c`; add \",net\" for outbound internet (offline by default). `windows` runs the command in Git Bash on a Windows build machine (no vCPU or network options). `macos` sends the command to a macOS machine for builds and tests that need macOS (no vCPU or network options). On Linux and Windows, add `,Ngb` to ask for N GiB of memory, for example `linux,2c,16gb` or `windows,16gb` for a Rust build."
+          },
+          "return_paths": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 64,
+            "description": "With runon: up to 64 files to copy back from the build server after the command, as paths relative to workdir inside the project (up to 128 MiB in total). Each verified file replaces the local file at the same path; the result lists every path as returned or not returned, with the reason."
+          }
+        },
+        "required": [
+          "command",
+          "description"
+        ]
+      },
+      "semantics": 3
+    }
+  },
   "tp1:bash:cebeb236d3bf04f485cb73982ac064961bd78e84cfa2b72f25290a5c3b937f5e:3": {
     "record_schema": {
       "name": "aft/bash/1",
@@ -1689,6 +2117,154 @@
         },
         "required": [
           "command"
+        ]
+      },
+      "semantics": 3
+    }
+  },
+  "tp1:bash:db034bf5b2c98e729b4c9021d338a98d6632597b73808bce77b4183d79c6c87b:3": {
+    "record_schema": {
+      "name": "aft/bash/1",
+      "revision": 2,
+      "fields": {
+        "endReason": "code",
+        "execution": "code",
+        "exitCode": "integer",
+        "outputBytes": "integer",
+        "phase": "code",
+        "runDurationMs": "integer",
+        "target": "code",
+        "taskId": "id"
+      },
+      "completion_fields": {
+        "tail": "text_lines"
+      }
+    },
+    "reads": [],
+    "template": {
+      "row": {
+        "schema": "occipital.template/1",
+        "profile": "tool_row",
+        "executionDialect": "1.0",
+        "catalog": {
+          "version": "1.1",
+          "digest": "sha256:91c70fc8da7937f8c1acfa4d7b41c0ac4a716fde3a224d14124b65bcaaedc0e1"
+        },
+        "reads": [],
+        "source": "export const command = Trim(input.command)\n\nexport const hasCd = input.description == null && StartsWith(command, \"cd \")\n\nexport const andParts = hasCd ? Split(command, \"&&\") : []\n\nexport const semiParts = hasCd ? Split(command, \";\") : []\n\nexport const canSplit = hasCd && !IsError(andParts) && !IsError(semiParts)\n\nexport const andPrefix = canSplit ? First(andParts) ?? command : command\n\nexport const semiPrefix = canSplit ? First(semiParts) ?? command : command\n\nexport const useAnd = Len(andPrefix) < Len(semiPrefix)\n\nexport const prefix = useAnd ? andPrefix : semiPrefix\n\nexport const dir = canSplit ? Trim(Slice(Trim(prefix), 3)) : \"\"\n\nexport const oneWord = dir != \"\" && !Contains(dir, \" \") && !Contains(dir, \"\\t\") && !Contains(prefix, \"\\n\") && !Contains(prefix, \"\\r\")\n\nexport const literal = !Contains(dir, \"'\") && !Contains(dir, \"\\\"\") && !Contains(dir, \"$\") && !Contains(dir, \"\\\\\") && !Contains(dir, \"`\") && !Contains(dir, \"*\") && !Contains(dir, \"?\") && !Contains(dir, \"[\") && !Contains(dir, \"{\")\n\nexport const plainDir = oneWord && literal && !Contains(dir, \"|\") && !Contains(dir, \"&\") && !Contains(dir, \"<\") && !Contains(dir, \">\") && !Contains(dir, \"(\") && !Contains(dir, \")\") && !Contains(dir, \"#\")\n\nexport const rest = plainDir ? Trim(Slice(command, Len(prefix) + (useAnd ? 2 : 1))) : \"\"\n\nexport const hasRest = rest != \"\" && !StartsWith(rest, \"#\") && !StartsWith(rest, \";\") && !StartsWith(rest, \"&\") && !StartsWith(rest, \"|\")\n\nexport const endReason = view.completion.endReason ?? view.record.endReason\n\n<ToolHeader icon=\"terminal\" title={input.description ?? (hasRest ? rest : input.command)} truncate=\"middle\" failed={endReason != \"killed\" && (endReason == \"timed_out\" || ((view.completion.exitCode ?? view.record.exitCode) ?? 0) != 0 || view.call.isError == true)} />\n"
+      },
+      "page": {
+        "schema": "occipital.template/1",
+        "profile": "tool_page",
+        "executionDialect": "1.0",
+        "catalog": {
+          "version": "1.1",
+          "digest": "sha256:91c70fc8da7937f8c1acfa4d7b41c0ac4a716fde3a224d14124b65bcaaedc0e1"
+        },
+        "reads": [],
+        "source": "export const stdout = view.detail.stdout ?? \"\"\n\nexport const stderr = view.detail.stderr ?? \"\"\n\nexport const recordedOutput = view.output ?? \"\"\n\nexport const output = recordedOutput != \"\" ? recordedOutput : stdout + (stdout != \"\" && stderr != \"\" && !EndsWith(stdout, \"\\n\") ? \"\\n\" : \"\") + stderr\n\nexport const hasTail = Count(view.completion.tail ?? []) > 0\n\nexport const pending = view.call.phase == \"running\" || (view.record.phase == \"background_started\" && view.completion == null)\n\nexport const shortened = recordedOutput == \"\" && output != \"\" && view.detail.truncated == true\n\n<CardHeader title={input.description ?? input.command} />\n\n<ToolText text=\"Command\" />\n\n<CodeBlock codeString={input.command} />\n\n{(view.completion.endReason ?? view.record.endReason) == \"timed_out\" ? <ToolText text=\"Timed out\" tone=\"danger\" />\n : (view.completion.endReason ?? view.record.endReason) == \"killed\" ? <ToolText text=\"Stopped\" tone=\"muted\" />\n : (view.completion.exitCode ?? view.record.exitCode) != null ? <ToolText text={\"Exit \" + Text(view.completion.exitCode ?? view.record.exitCode)} tone={(view.completion.exitCode ?? view.record.exitCode) == 0 ? \"muted\" : \"danger\"} />\n : view.record.phase == \"background_started\" && view.completion == null ? <ToolText text=\"In background\" tone=\"muted\" />\n : view.call.phase == \"unanswered\" ? <ToolText text=\"Not run\" tone=\"muted\" />\n : view.call.isError == true ? <ToolText text=\"Failed\" tone=\"danger\" /> : null}\n\n<ShellOutput task={view.completion.taskId ?? view.record.taskId}>\n{view.record.phase == \"background_started\" && view.completion == null\n ? <ToolText text=\"Running in the background.\" tone=\"muted\" />\n : view.call.phase == \"running\" ? <ToolText text=\"Waiting for output…\" tone=\"muted\" /> : null}\n\n{Each(view.completion.tail ?? [], \"line\", <ToolText font=\"mono\" tone={line.tone ?? \"neutral\"} text={line.text} />)}\n\n{pending || (output == \"\" && hasTail) ? null : <ToolText text={output == \"\" ? \"Output\" : \"Output · \" + Text(Count(Lines(output))) + \" lines\"} />}\n\n{!pending && shortened ? <ToolText text=\"Output was shortened to fit; the end may be missing.\" tone=\"warning\" /> : null}\n\n{pending || (output == \"\" && hasTail) ? null : output == \"\" ? <ToolText text=\"No output was kept.\" tone=\"muted\" /> : <CodeBlock codeString={output} />}\n</ShellOutput>\n"
+      }
+    },
+    "template_revision": 12,
+    "tool": {
+      "name": "bash",
+      "input_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "command": {
+            "description": "Shell command to execute. Supports pipes, redirection, and normal shell syntax.",
+            "type": "string"
+          },
+          "timeout": {
+            "description": "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "workdir": {
+            "description": "Working directory for command execution. Relative paths resolve through the bridge; defaults to the current tool context/project root when omitted.",
+            "type": "string"
+          },
+          "description": {
+            "description": "What you are doing now, shown to the person: an -ing phrase of 3-8 words, for example \"Running the search tests\".",
+            "type": "string"
+          },
+          "return_paths": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 64,
+            "description": "With runon: up to 64 files to copy back from the build server after the command, as paths relative to workdir inside the project (up to 128 MiB in total). Each verified file replaces the local file at the same path; the result lists every path as returned or not returned, with the reason."
+          },
+          "wait": {
+            "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
+            "type": "boolean"
+          },
+          "background": {
+            "description": "When true, spawn the command in the background and return a taskId for bash_status/bash_kill instead of waiting for completion. Defaults to false. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
+            "type": "boolean"
+          },
+          "compressed": {
+            "description": "When true or omitted, return compressed output with noisy terminal control sequences reduced. Set to false for raw output.",
+            "type": "boolean"
+          },
+          "pty": {
+            "description": "When true, spawn the command in a real PTY for interactive programs (python/node/bash REPLs, vim). Implies background: true automatically. Inspect with bash_status({ taskId, outputMode: \"screen\" }) and drive interactively with bash_write — its input accepts either a string OR an array like [ \"iHello\", { key: \"esc\" }, \":wq\", { key: \"enter\" } ] for atomic text+key sequences.",
+            "type": "boolean"
+          },
+          "ptyRows": {
+            "description": "PTY terminal height in rows — ignored when pty is false. Defaults to 24 when pty: true. Minimum 1, maximum 60.",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 60
+          },
+          "ptyCols": {
+            "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 140
+          },
+          "sudo": {
+            "description": "Required when `command` runs sudo. The person approving sees these words as yours, next to the exact command.",
+            "type": "object",
+            "properties": {
+              "purpose": {
+                "description": "What the command does, in one sentence.",
+                "type": "string",
+                "maxLength": 512
+              },
+              "expects": {
+                "description": "What you expect to happen when it succeeds.",
+                "type": "string",
+                "maxLength": 512
+              },
+              "undoable": {
+                "description": "Whether the change can be undone.",
+                "type": "string",
+                "enum": [
+                  "yes",
+                  "no",
+                  "unknown"
+                ]
+              }
+            },
+            "required": [
+              "purpose",
+              "expects",
+              "undoable"
+            ],
+            "additionalProperties": false
+          },
+          "runon": {
+            "type": "string",
+            "description": "Run on a remote build server: `linux` (2 vCPUs), or `linux,Nc` for N vCPUs such as `linux,8c`; add \",net\" for outbound internet (offline by default). `windows` runs the command in Git Bash on a Windows build machine (no vCPU or network options). `macos` sends the command to a macOS machine for builds and tests that need macOS (no vCPU or network options). On Linux and Windows, add `,Ngb` to ask for N GiB of memory, for example `linux,2c,16gb` or `windows,16gb` for a Rust build."
+          }
+        },
+        "required": [
+          "command",
+          "description"
         ]
       },
       "semantics": 3
@@ -2238,6 +2814,146 @@
       "version": "1.0.0"
     }
   },
+  "tp2:bash:7b8ec84f370bce0c5b6fedbfc8b737f43561815055ee1037dc9a6809f415d665:3": {
+    "record_schema": {
+      "name": "aft/bash/1",
+      "revision": 2,
+      "fields": {
+        "endReason": "code",
+        "execution": "code",
+        "exitCode": "integer",
+        "outputBytes": "integer",
+        "phase": "code",
+        "runDurationMs": "integer",
+        "target": "code",
+        "taskId": "id"
+      },
+      "completion_fields": {
+        "tail": "text_lines"
+      }
+    },
+    "reads": [],
+    "template": {
+      "row": {
+        "schema": "occipital.template/1",
+        "profile": "tool_row",
+        "executionDialect": "1.0",
+        "catalog": {
+          "version": "1.1",
+          "digest": "sha256:91c70fc8da7937f8c1acfa4d7b41c0ac4a716fde3a224d14124b65bcaaedc0e1"
+        },
+        "reads": [],
+        "source": "export const command = Trim(input.command)\n\nexport const hasCd = input.description == null && StartsWith(command, \"cd \")\n\nexport const andParts = hasCd ? Split(command, \"&&\") : []\n\nexport const semiParts = hasCd ? Split(command, \";\") : []\n\nexport const canSplit = hasCd && !IsError(andParts) && !IsError(semiParts)\n\nexport const andPrefix = canSplit ? First(andParts) ?? command : command\n\nexport const semiPrefix = canSplit ? First(semiParts) ?? command : command\n\nexport const useAnd = Len(andPrefix) < Len(semiPrefix)\n\nexport const prefix = useAnd ? andPrefix : semiPrefix\n\nexport const dir = canSplit ? Trim(Slice(Trim(prefix), 3)) : \"\"\n\nexport const oneWord = dir != \"\" && !Contains(dir, \" \") && !Contains(dir, \"\\t\") && !Contains(prefix, \"\\n\") && !Contains(prefix, \"\\r\")\n\nexport const literal = !Contains(dir, \"'\") && !Contains(dir, \"\\\"\") && !Contains(dir, \"$\") && !Contains(dir, \"\\\\\") && !Contains(dir, \"`\") && !Contains(dir, \"*\") && !Contains(dir, \"?\") && !Contains(dir, \"[\") && !Contains(dir, \"{\")\n\nexport const plainDir = oneWord && literal && !Contains(dir, \"|\") && !Contains(dir, \"&\") && !Contains(dir, \"<\") && !Contains(dir, \">\") && !Contains(dir, \"(\") && !Contains(dir, \")\") && !Contains(dir, \"#\")\n\nexport const rest = plainDir ? Trim(Slice(command, Len(prefix) + (useAnd ? 2 : 1))) : \"\"\n\nexport const hasRest = rest != \"\" && !StartsWith(rest, \"#\") && !StartsWith(rest, \";\") && !StartsWith(rest, \"&\") && !StartsWith(rest, \"|\")\n\nexport const endReason = view.completion.endReason ?? view.record.endReason\n\n<ToolHeader icon=\"terminal\" title={input.description ?? (hasRest ? rest : input.command)} truncate=\"middle\" failed={endReason != \"killed\" && (endReason == \"timed_out\" || ((view.completion.exitCode ?? view.record.exitCode) ?? 0) != 0 || view.call.isError == true)} />\n"
+      },
+      "page": {
+        "schema": "occipital.template/1",
+        "profile": "tool_page",
+        "executionDialect": "1.0",
+        "catalog": {
+          "version": "1.1",
+          "digest": "sha256:91c70fc8da7937f8c1acfa4d7b41c0ac4a716fde3a224d14124b65bcaaedc0e1"
+        },
+        "reads": [],
+        "source": "export const stdout = view.detail.stdout ?? \"\"\n\nexport const stderr = view.detail.stderr ?? \"\"\n\nexport const recordedOutput = view.output ?? \"\"\n\nexport const output = recordedOutput != \"\" ? recordedOutput : stdout + (stdout != \"\" && stderr != \"\" && !EndsWith(stdout, \"\\n\") ? \"\\n\" : \"\") + stderr\n\nexport const hasTail = Count(view.completion.tail ?? []) > 0\n\nexport const pending = view.call.phase == \"running\" || (view.record.phase == \"background_started\" && view.completion == null)\n\nexport const shortened = recordedOutput == \"\" && output != \"\" && view.detail.truncated == true\n\n<CardHeader title={input.description ?? input.command} />\n\n<ToolText text=\"Command\" />\n\n<CodeBlock codeString={input.command} />\n\n{(view.completion.endReason ?? view.record.endReason) == \"timed_out\" ? <ToolText text=\"Timed out\" tone=\"danger\" />\n : (view.completion.endReason ?? view.record.endReason) == \"killed\" ? <ToolText text=\"Stopped\" tone=\"muted\" />\n : (view.completion.exitCode ?? view.record.exitCode) != null ? <ToolText text={\"Exit \" + Text(view.completion.exitCode ?? view.record.exitCode)} tone={(view.completion.exitCode ?? view.record.exitCode) == 0 ? \"muted\" : \"danger\"} />\n : view.record.phase == \"background_started\" && view.completion == null ? <ToolText text=\"In background\" tone=\"muted\" />\n : view.call.phase == \"unanswered\" ? <ToolText text=\"Not run\" tone=\"muted\" />\n : view.call.isError == true ? <ToolText text=\"Failed\" tone=\"danger\" /> : null}\n\n<ShellOutput task={view.completion.taskId ?? view.record.taskId}>\n{view.record.phase == \"background_started\" && view.completion == null\n ? <ToolText text=\"Running in the background.\" tone=\"muted\" />\n : view.call.phase == \"running\" ? <ToolText text=\"Waiting for output…\" tone=\"muted\" /> : null}\n\n{Each(view.completion.tail ?? [], \"line\", <ToolText font=\"mono\" tone={line.tone ?? \"neutral\"} text={line.text} />)}\n\n{pending || (output == \"\" && hasTail) ? null : <ToolText text={output == \"\" ? \"Output\" : \"Output · \" + Text(Count(Lines(output))) + \" lines\"} />}\n\n{!pending && shortened ? <ToolText text=\"Output was shortened to fit; the end may be missing.\" tone=\"warning\" /> : null}\n\n{pending || (output == \"\" && hasTail) ? null : output == \"\" ? <ToolText text=\"No output was kept.\" tone=\"muted\" /> : <CodeBlock codeString={output} />}\n</ShellOutput>\n"
+      }
+    },
+    "template_revision": 14,
+    "tool": {
+      "name": "bash",
+      "input_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "command": {
+            "description": "Shell command to execute. Supports pipes, redirection, and normal shell syntax.",
+            "type": "string"
+          },
+          "timeout": {
+            "description": "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "workdir": {
+            "description": "Working directory for command execution. Relative paths resolve through the bridge; defaults to the current tool context/project root when omitted.",
+            "type": "string"
+          },
+          "description": {
+            "description": "What you are doing now, shown to the person: an -ing phrase of 3-8 words, for example \"Running the search tests\".",
+            "type": "string"
+          },
+          "escape_sandbox": {
+            "description": "Ask to run this exact command outside the sandbox. It runs without asking when every program it starts is on this project's allowed list; otherwise the person approves it on their devices. Give a one-line reason (160 characters maximum). Not with runon.",
+            "type": "string"
+          },
+          "wait": {
+            "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
+            "type": "boolean"
+          },
+          "background": {
+            "description": "When true, spawn the command in the background and return a taskId for bash_status/bash_kill instead of waiting for completion. Defaults to false. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
+            "type": "boolean"
+          },
+          "compressed": {
+            "description": "When true or omitted, return compressed output with noisy terminal control sequences reduced. Set to false for raw output.",
+            "type": "boolean"
+          },
+          "pty": {
+            "description": "When true, spawn the command in a real PTY for interactive programs (python/node/bash REPLs, vim). Implies background: true automatically. Inspect with bash_status({ taskId, outputMode: \"screen\" }) and drive interactively with bash_write — its input accepts either a string OR an array like [ \"iHello\", { key: \"esc\" }, \":wq\", { key: \"enter\" } ] for atomic text+key sequences.",
+            "type": "boolean"
+          },
+          "ptyRows": {
+            "description": "PTY terminal height in rows — ignored when pty is false. Defaults to 24 when pty: true. Minimum 1, maximum 60.",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 60
+          },
+          "ptyCols": {
+            "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 140
+          },
+          "sudo": {
+            "description": "Required when `command` runs sudo. The person approving sees these words as yours, next to the exact command.",
+            "type": "object",
+            "properties": {
+              "purpose": {
+                "description": "What the command does, in one sentence.",
+                "type": "string",
+                "maxLength": 512
+              },
+              "expects": {
+                "description": "What you expect to happen when it succeeds.",
+                "type": "string",
+                "maxLength": 512
+              },
+              "undoable": {
+                "description": "Whether the change can be undone.",
+                "type": "string",
+                "enum": [
+                  "yes",
+                  "no",
+                  "unknown"
+                ]
+              }
+            },
+            "required": [
+              "purpose",
+              "expects",
+              "undoable"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "command",
+          "description"
+        ]
+      },
+      "version": "3.0.0"
+    }
+  },
   "tp2:bash:7c6ca0bcd67389b8d4a1166a00d731554e12504b56b7985331a5ea4699f75b75:3": {
     "record_schema": {
       "name": "aft/bash/1",
@@ -2345,6 +3061,142 @@
           "runon": {
             "type": "string",
             "description": "Run on a remote build server: `linux` (2 vCPUs), or `linux,Nc` for N vCPUs such as `linux,8c`; add \",net\" for outbound internet (offline by default). `windows` runs the command in Git Bash on a Windows build machine (no vCPU or network options). `macos` sends the command to a macOS machine for builds and tests that need macOS (no vCPU or network options). On Linux and Windows, add `,Ngb` to ask for N GiB of memory, for example `linux,2c,16gb` or `windows,16gb` for a Rust build."
+          }
+        },
+        "required": [
+          "command",
+          "description"
+        ]
+      },
+      "version": "3.0.0"
+    }
+  },
+  "tp2:bash:8db38c311a0cc7feff623dfa1c0560ed8356691c699009e38029e898075ba034:3": {
+    "record_schema": {
+      "name": "aft/bash/1",
+      "revision": 2,
+      "fields": {
+        "endReason": "code",
+        "execution": "code",
+        "exitCode": "integer",
+        "outputBytes": "integer",
+        "phase": "code",
+        "runDurationMs": "integer",
+        "target": "code",
+        "taskId": "id"
+      },
+      "completion_fields": {
+        "tail": "text_lines"
+      }
+    },
+    "reads": [],
+    "template": {
+      "row": {
+        "schema": "occipital.template/1",
+        "profile": "tool_row",
+        "executionDialect": "1.0",
+        "catalog": {
+          "version": "1.1",
+          "digest": "sha256:91c70fc8da7937f8c1acfa4d7b41c0ac4a716fde3a224d14124b65bcaaedc0e1"
+        },
+        "reads": [],
+        "source": "export const command = Trim(input.command)\n\nexport const hasCd = input.description == null && StartsWith(command, \"cd \")\n\nexport const andParts = hasCd ? Split(command, \"&&\") : []\n\nexport const semiParts = hasCd ? Split(command, \";\") : []\n\nexport const canSplit = hasCd && !IsError(andParts) && !IsError(semiParts)\n\nexport const andPrefix = canSplit ? First(andParts) ?? command : command\n\nexport const semiPrefix = canSplit ? First(semiParts) ?? command : command\n\nexport const useAnd = Len(andPrefix) < Len(semiPrefix)\n\nexport const prefix = useAnd ? andPrefix : semiPrefix\n\nexport const dir = canSplit ? Trim(Slice(Trim(prefix), 3)) : \"\"\n\nexport const oneWord = dir != \"\" && !Contains(dir, \" \") && !Contains(dir, \"\\t\") && !Contains(prefix, \"\\n\") && !Contains(prefix, \"\\r\")\n\nexport const literal = !Contains(dir, \"'\") && !Contains(dir, \"\\\"\") && !Contains(dir, \"$\") && !Contains(dir, \"\\\\\") && !Contains(dir, \"`\") && !Contains(dir, \"*\") && !Contains(dir, \"?\") && !Contains(dir, \"[\") && !Contains(dir, \"{\")\n\nexport const plainDir = oneWord && literal && !Contains(dir, \"|\") && !Contains(dir, \"&\") && !Contains(dir, \"<\") && !Contains(dir, \">\") && !Contains(dir, \"(\") && !Contains(dir, \")\") && !Contains(dir, \"#\")\n\nexport const rest = plainDir ? Trim(Slice(command, Len(prefix) + (useAnd ? 2 : 1))) : \"\"\n\nexport const hasRest = rest != \"\" && !StartsWith(rest, \"#\") && !StartsWith(rest, \";\") && !StartsWith(rest, \"&\") && !StartsWith(rest, \"|\")\n\nexport const endReason = view.completion.endReason ?? view.record.endReason\n\n<ToolHeader icon=\"terminal\" title={input.description ?? (hasRest ? rest : input.command)} truncate=\"middle\" failed={endReason != \"killed\" && (endReason == \"timed_out\" || ((view.completion.exitCode ?? view.record.exitCode) ?? 0) != 0 || view.call.isError == true)} />\n"
+      },
+      "page": {
+        "schema": "occipital.template/1",
+        "profile": "tool_page",
+        "executionDialect": "1.0",
+        "catalog": {
+          "version": "1.1",
+          "digest": "sha256:91c70fc8da7937f8c1acfa4d7b41c0ac4a716fde3a224d14124b65bcaaedc0e1"
+        },
+        "reads": [],
+        "source": "export const stdout = view.detail.stdout ?? \"\"\n\nexport const stderr = view.detail.stderr ?? \"\"\n\nexport const recordedOutput = view.output ?? \"\"\n\nexport const output = recordedOutput != \"\" ? recordedOutput : stdout + (stdout != \"\" && stderr != \"\" && !EndsWith(stdout, \"\\n\") ? \"\\n\" : \"\") + stderr\n\nexport const hasTail = Count(view.completion.tail ?? []) > 0\n\nexport const pending = view.call.phase == \"running\" || (view.record.phase == \"background_started\" && view.completion == null)\n\nexport const shortened = recordedOutput == \"\" && output != \"\" && view.detail.truncated == true\n\n<CardHeader title={input.description ?? input.command} />\n\n<ToolText text=\"Command\" />\n\n<CodeBlock codeString={input.command} />\n\n{(view.completion.endReason ?? view.record.endReason) == \"timed_out\" ? <ToolText text=\"Timed out\" tone=\"danger\" />\n : (view.completion.endReason ?? view.record.endReason) == \"killed\" ? <ToolText text=\"Stopped\" tone=\"muted\" />\n : (view.completion.exitCode ?? view.record.exitCode) != null ? <ToolText text={\"Exit \" + Text(view.completion.exitCode ?? view.record.exitCode)} tone={(view.completion.exitCode ?? view.record.exitCode) == 0 ? \"muted\" : \"danger\"} />\n : view.record.phase == \"background_started\" && view.completion == null ? <ToolText text=\"In background\" tone=\"muted\" />\n : view.call.phase == \"unanswered\" ? <ToolText text=\"Not run\" tone=\"muted\" />\n : view.call.isError == true ? <ToolText text=\"Failed\" tone=\"danger\" /> : null}\n\n<ShellOutput task={view.completion.taskId ?? view.record.taskId}>\n{view.record.phase == \"background_started\" && view.completion == null\n ? <ToolText text=\"Running in the background.\" tone=\"muted\" />\n : view.call.phase == \"running\" ? <ToolText text=\"Waiting for output…\" tone=\"muted\" /> : null}\n\n{Each(view.completion.tail ?? [], \"line\", <ToolText font=\"mono\" tone={line.tone ?? \"neutral\"} text={line.text} />)}\n\n{pending || (output == \"\" && hasTail) ? null : <ToolText text={output == \"\" ? \"Output\" : \"Output · \" + Text(Count(Lines(output))) + \" lines\"} />}\n\n{!pending && shortened ? <ToolText text=\"Output was shortened to fit; the end may be missing.\" tone=\"warning\" /> : null}\n\n{pending || (output == \"\" && hasTail) ? null : output == \"\" ? <ToolText text=\"No output was kept.\" tone=\"muted\" /> : <CodeBlock codeString={output} />}\n</ShellOutput>\n"
+      }
+    },
+    "template_revision": 12,
+    "tool": {
+      "name": "bash",
+      "input_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "command": {
+            "description": "Shell command to execute. Supports pipes, redirection, and normal shell syntax.",
+            "type": "string"
+          },
+          "timeout": {
+            "description": "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "workdir": {
+            "description": "Working directory for command execution. Relative paths resolve through the bridge; defaults to the current tool context/project root when omitted.",
+            "type": "string"
+          },
+          "description": {
+            "description": "What you are doing now, shown to the person: an -ing phrase of 3-8 words, for example \"Running the search tests\".",
+            "type": "string"
+          },
+          "sudo": {
+            "description": "Required when `command` runs sudo. The person approving sees these words as yours, next to the exact command.",
+            "type": "object",
+            "properties": {
+              "purpose": {
+                "description": "What the command does, in one sentence.",
+                "type": "string",
+                "maxLength": 512
+              },
+              "expects": {
+                "description": "What you expect to happen when it succeeds.",
+                "type": "string",
+                "maxLength": 512
+              },
+              "undoable": {
+                "description": "Whether the change can be undone.",
+                "type": "string",
+                "enum": [
+                  "yes",
+                  "no",
+                  "unknown"
+                ]
+              }
+            },
+            "required": [
+              "purpose",
+              "expects",
+              "undoable"
+            ],
+            "additionalProperties": false
+          },
+          "wait": {
+            "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
+            "type": "boolean"
+          },
+          "background": {
+            "description": "When true, spawn the command in the background and return a taskId for bash_status/bash_kill instead of waiting for completion. Defaults to false. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
+            "type": "boolean"
+          },
+          "compressed": {
+            "description": "When true or omitted, return compressed output with noisy terminal control sequences reduced. Set to false for raw output.",
+            "type": "boolean"
+          },
+          "pty": {
+            "description": "When true, spawn the command in a real PTY for interactive programs (python/node/bash REPLs, vim). Implies background: true automatically. Inspect with bash_status({ taskId, outputMode: \"screen\" }) and drive interactively with bash_write — its input accepts either a string OR an array like [ \"iHello\", { key: \"esc\" }, \":wq\", { key: \"enter\" } ] for atomic text+key sequences.",
+            "type": "boolean"
+          },
+          "ptyRows": {
+            "description": "PTY terminal height in rows — ignored when pty is false. Defaults to 24 when pty: true. Minimum 1, maximum 60.",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 60
+          },
+          "ptyCols": {
+            "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 140
           }
         },
         "required": [
@@ -3042,6 +3894,158 @@
       "version": "2.0.0"
     }
   },
+  "tp2:bash:cde724f131e3b9cd45fdbc3c66cce969de3fc74d32f8df2b47891a975bcc7676:3": {
+    "record_schema": {
+      "name": "aft/bash/1",
+      "revision": 2,
+      "fields": {
+        "endReason": "code",
+        "execution": "code",
+        "exitCode": "integer",
+        "outputBytes": "integer",
+        "phase": "code",
+        "runDurationMs": "integer",
+        "target": "code",
+        "taskId": "id"
+      },
+      "completion_fields": {
+        "tail": "text_lines"
+      }
+    },
+    "reads": [],
+    "template": {
+      "row": {
+        "schema": "occipital.template/1",
+        "profile": "tool_row",
+        "executionDialect": "1.0",
+        "catalog": {
+          "version": "1.1",
+          "digest": "sha256:91c70fc8da7937f8c1acfa4d7b41c0ac4a716fde3a224d14124b65bcaaedc0e1"
+        },
+        "reads": [],
+        "source": "export const command = Trim(input.command)\n\nexport const hasCd = input.description == null && StartsWith(command, \"cd \")\n\nexport const andParts = hasCd ? Split(command, \"&&\") : []\n\nexport const semiParts = hasCd ? Split(command, \";\") : []\n\nexport const canSplit = hasCd && !IsError(andParts) && !IsError(semiParts)\n\nexport const andPrefix = canSplit ? First(andParts) ?? command : command\n\nexport const semiPrefix = canSplit ? First(semiParts) ?? command : command\n\nexport const useAnd = Len(andPrefix) < Len(semiPrefix)\n\nexport const prefix = useAnd ? andPrefix : semiPrefix\n\nexport const dir = canSplit ? Trim(Slice(Trim(prefix), 3)) : \"\"\n\nexport const oneWord = dir != \"\" && !Contains(dir, \" \") && !Contains(dir, \"\\t\") && !Contains(prefix, \"\\n\") && !Contains(prefix, \"\\r\")\n\nexport const literal = !Contains(dir, \"'\") && !Contains(dir, \"\\\"\") && !Contains(dir, \"$\") && !Contains(dir, \"\\\\\") && !Contains(dir, \"`\") && !Contains(dir, \"*\") && !Contains(dir, \"?\") && !Contains(dir, \"[\") && !Contains(dir, \"{\")\n\nexport const plainDir = oneWord && literal && !Contains(dir, \"|\") && !Contains(dir, \"&\") && !Contains(dir, \"<\") && !Contains(dir, \">\") && !Contains(dir, \"(\") && !Contains(dir, \")\") && !Contains(dir, \"#\")\n\nexport const rest = plainDir ? Trim(Slice(command, Len(prefix) + (useAnd ? 2 : 1))) : \"\"\n\nexport const hasRest = rest != \"\" && !StartsWith(rest, \"#\") && !StartsWith(rest, \";\") && !StartsWith(rest, \"&\") && !StartsWith(rest, \"|\")\n\nexport const endReason = view.completion.endReason ?? view.record.endReason\n\n<ToolHeader icon=\"terminal\" title={input.description ?? (hasRest ? rest : input.command)} truncate=\"middle\" failed={endReason != \"killed\" && (endReason == \"timed_out\" || ((view.completion.exitCode ?? view.record.exitCode) ?? 0) != 0 || view.call.isError == true)} />\n"
+      },
+      "page": {
+        "schema": "occipital.template/1",
+        "profile": "tool_page",
+        "executionDialect": "1.0",
+        "catalog": {
+          "version": "1.1",
+          "digest": "sha256:91c70fc8da7937f8c1acfa4d7b41c0ac4a716fde3a224d14124b65bcaaedc0e1"
+        },
+        "reads": [],
+        "source": "export const stdout = view.detail.stdout ?? \"\"\n\nexport const stderr = view.detail.stderr ?? \"\"\n\nexport const recordedOutput = view.output ?? \"\"\n\nexport const output = recordedOutput != \"\" ? recordedOutput : stdout + (stdout != \"\" && stderr != \"\" && !EndsWith(stdout, \"\\n\") ? \"\\n\" : \"\") + stderr\n\nexport const hasTail = Count(view.completion.tail ?? []) > 0\n\nexport const pending = view.call.phase == \"running\" || (view.record.phase == \"background_started\" && view.completion == null)\n\nexport const shortened = recordedOutput == \"\" && output != \"\" && view.detail.truncated == true\n\n<CardHeader title={input.description ?? input.command} />\n\n<ToolText text=\"Command\" />\n\n<CodeBlock codeString={input.command} />\n\n{(view.completion.endReason ?? view.record.endReason) == \"timed_out\" ? <ToolText text=\"Timed out\" tone=\"danger\" />\n : (view.completion.endReason ?? view.record.endReason) == \"killed\" ? <ToolText text=\"Stopped\" tone=\"muted\" />\n : (view.completion.exitCode ?? view.record.exitCode) != null ? <ToolText text={\"Exit \" + Text(view.completion.exitCode ?? view.record.exitCode)} tone={(view.completion.exitCode ?? view.record.exitCode) == 0 ? \"muted\" : \"danger\"} />\n : view.record.phase == \"background_started\" && view.completion == null ? <ToolText text=\"In background\" tone=\"muted\" />\n : view.call.phase == \"unanswered\" ? <ToolText text=\"Not run\" tone=\"muted\" />\n : view.call.isError == true ? <ToolText text=\"Failed\" tone=\"danger\" /> : null}\n\n<ShellOutput task={view.completion.taskId ?? view.record.taskId}>\n{view.record.phase == \"background_started\" && view.completion == null\n ? <ToolText text=\"Running in the background.\" tone=\"muted\" />\n : view.call.phase == \"running\" ? <ToolText text=\"Waiting for output…\" tone=\"muted\" /> : null}\n\n{Each(view.completion.tail ?? [], \"line\", <ToolText font=\"mono\" tone={line.tone ?? \"neutral\"} text={line.text} />)}\n\n{pending || (output == \"\" && hasTail) ? null : <ToolText text={output == \"\" ? \"Output\" : \"Output · \" + Text(Count(Lines(output))) + \" lines\"} />}\n\n{!pending && shortened ? <ToolText text=\"Output was shortened to fit; the end may be missing.\" tone=\"warning\" /> : null}\n\n{pending || (output == \"\" && hasTail) ? null : output == \"\" ? <ToolText text=\"No output was kept.\" tone=\"muted\" /> : <CodeBlock codeString={output} />}\n</ShellOutput>\n"
+      }
+    },
+    "template_revision": 15,
+    "tool": {
+      "name": "bash",
+      "input_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "command": {
+            "description": "Shell command to execute. Supports pipes, redirection, and normal shell syntax.",
+            "type": "string"
+          },
+          "timeout": {
+            "description": "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "workdir": {
+            "description": "Working directory for command execution. Relative paths resolve through the bridge; defaults to the current tool context/project root when omitted.",
+            "type": "string"
+          },
+          "description": {
+            "description": "What you are doing now, shown to the person: an -ing phrase of 3-8 words, for example \"Running the search tests\".",
+            "type": "string"
+          },
+          "escape_sandbox": {
+            "description": "Ask to run this exact command outside the sandbox. It runs without asking when every program it starts is on this project's allowed list; otherwise the person approves it on their devices. Give a one-line reason (160 characters maximum). Not with runon.",
+            "type": "string"
+          },
+          "wait": {
+            "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
+            "type": "boolean"
+          },
+          "background": {
+            "description": "When true, spawn the command in the background and return a taskId for bash_status/bash_kill instead of waiting for completion. Defaults to false. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
+            "type": "boolean"
+          },
+          "compressed": {
+            "description": "When true or omitted, return compressed output with noisy terminal control sequences reduced. Set to false for raw output.",
+            "type": "boolean"
+          },
+          "pty": {
+            "description": "When true, spawn the command in a real PTY for interactive programs (python/node/bash REPLs, vim). Implies background: true automatically. Inspect with bash_status({ taskId, outputMode: \"screen\" }) and drive interactively with bash_write — its input accepts either a string OR an array like [ \"iHello\", { key: \"esc\" }, \":wq\", { key: \"enter\" } ] for atomic text+key sequences.",
+            "type": "boolean"
+          },
+          "ptyRows": {
+            "description": "PTY terminal height in rows — ignored when pty is false. Defaults to 24 when pty: true. Minimum 1, maximum 60.",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 60
+          },
+          "ptyCols": {
+            "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 140
+          },
+          "sudo": {
+            "description": "Required when `command` runs sudo. The person approving sees these words as yours, next to the exact command.",
+            "type": "object",
+            "properties": {
+              "purpose": {
+                "description": "What the command does, in one sentence.",
+                "type": "string",
+                "maxLength": 512
+              },
+              "expects": {
+                "description": "What you expect to happen when it succeeds.",
+                "type": "string",
+                "maxLength": 512
+              },
+              "undoable": {
+                "description": "Whether the change can be undone.",
+                "type": "string",
+                "enum": [
+                  "yes",
+                  "no",
+                  "unknown"
+                ]
+              }
+            },
+            "required": [
+              "purpose",
+              "expects",
+              "undoable"
+            ],
+            "additionalProperties": false
+          },
+          "runon": {
+            "type": "string",
+            "description": "Run on a remote build server: `linux` (2 vCPUs), or `linux,Nc` for N vCPUs such as `linux,8c`; add \",net\" for outbound internet (offline by default). `windows` runs the command in Git Bash on a Windows build machine (no vCPU or network options). `macos` sends the command to a macOS machine for builds and tests that need macOS (no vCPU or network options). On Linux and Windows, add `,Ngb` to ask for N GiB of memory, for example `linux,2c,16gb` or `windows,16gb` for a Rust build."
+          },
+          "return_paths": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 64,
+            "description": "With runon: up to 64 files to copy back from the build server after the command, as paths relative to workdir inside the project (up to 128 MiB in total). Each verified file replaces the local file at the same path; the result lists every path as returned or not returned, with the reason."
+          }
+        },
+        "required": [
+          "command",
+          "description"
+        ]
+      },
+      "version": "3.0.0"
+    }
+  },
   "tp2:bash:cebeb236d3bf04f485cb73982ac064961bd78e84cfa2b72f25290a5c3b937f5e:3": {
     "record_schema": {
       "name": "aft/bash/1",
@@ -3375,6 +4379,154 @@
         ]
       },
       "version": "1.0.0"
+    }
+  },
+  "tp2:bash:db034bf5b2c98e729b4c9021d338a98d6632597b73808bce77b4183d79c6c87b:3": {
+    "record_schema": {
+      "name": "aft/bash/1",
+      "revision": 2,
+      "fields": {
+        "endReason": "code",
+        "execution": "code",
+        "exitCode": "integer",
+        "outputBytes": "integer",
+        "phase": "code",
+        "runDurationMs": "integer",
+        "target": "code",
+        "taskId": "id"
+      },
+      "completion_fields": {
+        "tail": "text_lines"
+      }
+    },
+    "reads": [],
+    "template": {
+      "row": {
+        "schema": "occipital.template/1",
+        "profile": "tool_row",
+        "executionDialect": "1.0",
+        "catalog": {
+          "version": "1.1",
+          "digest": "sha256:91c70fc8da7937f8c1acfa4d7b41c0ac4a716fde3a224d14124b65bcaaedc0e1"
+        },
+        "reads": [],
+        "source": "export const command = Trim(input.command)\n\nexport const hasCd = input.description == null && StartsWith(command, \"cd \")\n\nexport const andParts = hasCd ? Split(command, \"&&\") : []\n\nexport const semiParts = hasCd ? Split(command, \";\") : []\n\nexport const canSplit = hasCd && !IsError(andParts) && !IsError(semiParts)\n\nexport const andPrefix = canSplit ? First(andParts) ?? command : command\n\nexport const semiPrefix = canSplit ? First(semiParts) ?? command : command\n\nexport const useAnd = Len(andPrefix) < Len(semiPrefix)\n\nexport const prefix = useAnd ? andPrefix : semiPrefix\n\nexport const dir = canSplit ? Trim(Slice(Trim(prefix), 3)) : \"\"\n\nexport const oneWord = dir != \"\" && !Contains(dir, \" \") && !Contains(dir, \"\\t\") && !Contains(prefix, \"\\n\") && !Contains(prefix, \"\\r\")\n\nexport const literal = !Contains(dir, \"'\") && !Contains(dir, \"\\\"\") && !Contains(dir, \"$\") && !Contains(dir, \"\\\\\") && !Contains(dir, \"`\") && !Contains(dir, \"*\") && !Contains(dir, \"?\") && !Contains(dir, \"[\") && !Contains(dir, \"{\")\n\nexport const plainDir = oneWord && literal && !Contains(dir, \"|\") && !Contains(dir, \"&\") && !Contains(dir, \"<\") && !Contains(dir, \">\") && !Contains(dir, \"(\") && !Contains(dir, \")\") && !Contains(dir, \"#\")\n\nexport const rest = plainDir ? Trim(Slice(command, Len(prefix) + (useAnd ? 2 : 1))) : \"\"\n\nexport const hasRest = rest != \"\" && !StartsWith(rest, \"#\") && !StartsWith(rest, \";\") && !StartsWith(rest, \"&\") && !StartsWith(rest, \"|\")\n\nexport const endReason = view.completion.endReason ?? view.record.endReason\n\n<ToolHeader icon=\"terminal\" title={input.description ?? (hasRest ? rest : input.command)} truncate=\"middle\" failed={endReason != \"killed\" && (endReason == \"timed_out\" || ((view.completion.exitCode ?? view.record.exitCode) ?? 0) != 0 || view.call.isError == true)} />\n"
+      },
+      "page": {
+        "schema": "occipital.template/1",
+        "profile": "tool_page",
+        "executionDialect": "1.0",
+        "catalog": {
+          "version": "1.1",
+          "digest": "sha256:91c70fc8da7937f8c1acfa4d7b41c0ac4a716fde3a224d14124b65bcaaedc0e1"
+        },
+        "reads": [],
+        "source": "export const stdout = view.detail.stdout ?? \"\"\n\nexport const stderr = view.detail.stderr ?? \"\"\n\nexport const recordedOutput = view.output ?? \"\"\n\nexport const output = recordedOutput != \"\" ? recordedOutput : stdout + (stdout != \"\" && stderr != \"\" && !EndsWith(stdout, \"\\n\") ? \"\\n\" : \"\") + stderr\n\nexport const hasTail = Count(view.completion.tail ?? []) > 0\n\nexport const pending = view.call.phase == \"running\" || (view.record.phase == \"background_started\" && view.completion == null)\n\nexport const shortened = recordedOutput == \"\" && output != \"\" && view.detail.truncated == true\n\n<CardHeader title={input.description ?? input.command} />\n\n<ToolText text=\"Command\" />\n\n<CodeBlock codeString={input.command} />\n\n{(view.completion.endReason ?? view.record.endReason) == \"timed_out\" ? <ToolText text=\"Timed out\" tone=\"danger\" />\n : (view.completion.endReason ?? view.record.endReason) == \"killed\" ? <ToolText text=\"Stopped\" tone=\"muted\" />\n : (view.completion.exitCode ?? view.record.exitCode) != null ? <ToolText text={\"Exit \" + Text(view.completion.exitCode ?? view.record.exitCode)} tone={(view.completion.exitCode ?? view.record.exitCode) == 0 ? \"muted\" : \"danger\"} />\n : view.record.phase == \"background_started\" && view.completion == null ? <ToolText text=\"In background\" tone=\"muted\" />\n : view.call.phase == \"unanswered\" ? <ToolText text=\"Not run\" tone=\"muted\" />\n : view.call.isError == true ? <ToolText text=\"Failed\" tone=\"danger\" /> : null}\n\n<ShellOutput task={view.completion.taskId ?? view.record.taskId}>\n{view.record.phase == \"background_started\" && view.completion == null\n ? <ToolText text=\"Running in the background.\" tone=\"muted\" />\n : view.call.phase == \"running\" ? <ToolText text=\"Waiting for output…\" tone=\"muted\" /> : null}\n\n{Each(view.completion.tail ?? [], \"line\", <ToolText font=\"mono\" tone={line.tone ?? \"neutral\"} text={line.text} />)}\n\n{pending || (output == \"\" && hasTail) ? null : <ToolText text={output == \"\" ? \"Output\" : \"Output · \" + Text(Count(Lines(output))) + \" lines\"} />}\n\n{!pending && shortened ? <ToolText text=\"Output was shortened to fit; the end may be missing.\" tone=\"warning\" /> : null}\n\n{pending || (output == \"\" && hasTail) ? null : output == \"\" ? <ToolText text=\"No output was kept.\" tone=\"muted\" /> : <CodeBlock codeString={output} />}\n</ShellOutput>\n"
+      }
+    },
+    "template_revision": 12,
+    "tool": {
+      "name": "bash",
+      "input_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "command": {
+            "description": "Shell command to execute. Supports pipes, redirection, and normal shell syntax.",
+            "type": "string"
+          },
+          "timeout": {
+            "description": "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "workdir": {
+            "description": "Working directory for command execution. Relative paths resolve through the bridge; defaults to the current tool context/project root when omitted.",
+            "type": "string"
+          },
+          "description": {
+            "description": "What you are doing now, shown to the person: an -ing phrase of 3-8 words, for example \"Running the search tests\".",
+            "type": "string"
+          },
+          "return_paths": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 64,
+            "description": "With runon: up to 64 files to copy back from the build server after the command, as paths relative to workdir inside the project (up to 128 MiB in total). Each verified file replaces the local file at the same path; the result lists every path as returned or not returned, with the reason."
+          },
+          "wait": {
+            "description": "Use only when you need the result before doing anything else. If the command is still running when this call returns, watch the returned task.",
+            "type": "boolean"
+          },
+          "background": {
+            "description": "When true, spawn the command in the background and return a taskId for bash_status/bash_kill instead of waiting for completion. Defaults to false. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
+            "type": "boolean"
+          },
+          "compressed": {
+            "description": "When true or omitted, return compressed output with noisy terminal control sequences reduced. Set to false for raw output.",
+            "type": "boolean"
+          },
+          "pty": {
+            "description": "When true, spawn the command in a real PTY for interactive programs (python/node/bash REPLs, vim). Implies background: true automatically. Inspect with bash_status({ taskId, outputMode: \"screen\" }) and drive interactively with bash_write — its input accepts either a string OR an array like [ \"iHello\", { key: \"esc\" }, \":wq\", { key: \"enter\" } ] for atomic text+key sequences.",
+            "type": "boolean"
+          },
+          "ptyRows": {
+            "description": "PTY terminal height in rows — ignored when pty is false. Defaults to 24 when pty: true. Minimum 1, maximum 60.",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 60
+          },
+          "ptyCols": {
+            "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 140
+          },
+          "sudo": {
+            "description": "Required when `command` runs sudo. The person approving sees these words as yours, next to the exact command.",
+            "type": "object",
+            "properties": {
+              "purpose": {
+                "description": "What the command does, in one sentence.",
+                "type": "string",
+                "maxLength": 512
+              },
+              "expects": {
+                "description": "What you expect to happen when it succeeds.",
+                "type": "string",
+                "maxLength": 512
+              },
+              "undoable": {
+                "description": "Whether the change can be undone.",
+                "type": "string",
+                "enum": [
+                  "yes",
+                  "no",
+                  "unknown"
+                ]
+              }
+            },
+            "required": [
+              "purpose",
+              "expects",
+              "undoable"
+            ],
+            "additionalProperties": false
+          },
+          "runon": {
+            "type": "string",
+            "description": "Run on a remote build server: `linux` (2 vCPUs), or `linux,Nc` for N vCPUs such as `linux,8c`; add \",net\" for outbound internet (offline by default). `windows` runs the command in Git Bash on a Windows build machine (no vCPU or network options). `macos` sends the command to a macOS machine for builds and tests that need macOS (no vCPU or network options). On Linux and Windows, add `,Ngb` to ask for N GiB of memory, for example `linux,2c,16gb` or `windows,16gb` for a Rust build."
+          }
+        },
+        "required": [
+          "command",
+          "description"
+        ]
+      },
+      "version": "3.0.0"
     }
   },
   "tp2:bash_kill:96f37c924532b6490161c9f1075beb7ae617aaa659dc32fa324835125163373e:1": {

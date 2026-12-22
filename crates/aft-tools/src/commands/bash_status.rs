@@ -2,12 +2,13 @@ use crate::bash_background::output::RUNNING_OUTPUT_PREVIEW_BYTES;
 
 pub(crate) mod capture;
 use crate::bash_background::persistence::BgMode;
-use crate::bash_background::registry::BgTaskSnapshot;
+use crate::bash_background::registry::{BgTaskSnapshot, ExtendHardKillError};
 use crate::context::AppContext;
 use crate::protocol::{RawRequest, Response};
 use base64::Engine;
 use serde::Deserialize;
 use serde_json::json;
+use std::num::NonZeroU64;
 
 const PREVIEW_BYTES: usize = RUNNING_OUTPUT_PREVIEW_BYTES;
 // Reserve the same delivery space as list bodies for page headers, task
@@ -67,6 +68,8 @@ struct BashStatusParams {
     /// The stderr page has independent stderr_next_offset/stderr_has_more fields.
     #[serde(default)]
     stderr_offset: Option<u64>,
+    #[serde(default)]
+    extend_timeout: Option<NonZeroU64>,
     /// Also return a finished task's structured result (see
     /// `bash_orchestrate::attach_structured_output`).
     #[serde(default)]
@@ -82,6 +85,16 @@ pub fn handle_with_observation_only(
     req: &RawRequest,
     ctx: &AppContext,
     observation_only: bool,
+) -> Response {
+    handle_with_task_scopes(req, ctx, observation_only, &[None])
+}
+
+/// Only the transport supplies the authenticated task lifetime scopes.
+pub fn handle_with_task_scopes(
+    req: &RawRequest,
+    ctx: &AppContext,
+    observation_only: bool,
+    scopes: &[Option<&subc_protocol::scope::ScopeStamp>],
 ) -> Response {
     let raw_params = req
         .params
@@ -106,6 +119,20 @@ pub fn handle_with_observation_only(
     let Some(task_id) = params.task_id else {
         return Response::error(&req.id, "invalid_request", "bash_status: missing task_id");
     };
+    let extend_timeout = params.extend_timeout;
+    if observation_only && extend_timeout.is_some() {
+        return Response::error(
+            &req.id,
+            "timeout_extension_refused",
+            "Cannot extend a timeout from a read-only status call.",
+        );
+    }
+    let timeout_scopes = extend_timeout.map(|_| {
+        scopes
+            .iter()
+            .map(|scope| scope.map(crate::db::access_grants::ScopeKey::from_stamp))
+            .collect::<Vec<_>>()
+    });
 
     if let Some(output_mode) = output_mode.as_deref() {
         if !matches!(output_mode, "screen" | "raw" | "both") {
@@ -127,7 +154,11 @@ pub fn handle_with_observation_only(
     // A delegated worker reading a task's status is waiting on it (its
     // `bash_watch` polls this): keep the task's default hard kill at least one
     // worker wait limit away. See `BgTaskRegistry::renew_hard_kill`.
-    if !observation_only && req.worker_session() && store_unavailable.is_none() {
+    if extend_timeout.is_none()
+        && !observation_only
+        && req.worker_session()
+        && store_unavailable.is_none()
+    {
         ctx.bash_background().renew_hard_kill(
             &task_id,
             req.session(),
@@ -187,7 +218,7 @@ pub fn handle_with_observation_only(
         .or_else(|| {
             // An observation-only read is restricted to the request's session;
             // ordinary reads may also resolve a delegated worker's task.
-            if observation_only {
+            if observation_only || extend_timeout.is_some() {
                 return None;
             }
             worker_owner = ctx
@@ -223,6 +254,7 @@ pub fn handle_with_observation_only(
             // Standalone unstamped tasks retain their existing same-project fallback.
             // Scoped calls must not search other sessions after an exact miss.
             if !observation_only
+                && extend_timeout.is_none()
                 && crate::access_policy::current_scope().is_none()
                 && store_unavailable.is_none()
             {
@@ -242,10 +274,23 @@ pub fn handle_with_observation_only(
     let task_session = worker_owner.as_deref().unwrap_or(req.session());
     match snapshot {
         Some((mut snapshot, same_session)) => {
+            if let Some(scopes) = &timeout_scopes {
+                if ctx.bash_background().task_is_outside_timeout_scopes(
+                    &task_id,
+                    req.session(),
+                    scopes,
+                ) {
+                    return timeout_extension_error(req, &task_id, ExtendHardKillError::NotFound);
+                }
+                if snapshot.info.status.is_terminal() {
+                    return timeout_extension_error(req, &task_id, ExtendHardKillError::NotRunning);
+                }
+            }
+            append_ending_notices(&mut snapshot);
             let inputs_captured = snapshot.remote_inputs_captured;
-            // The capture warning asks the caller to wait for queued or running,
-            // so it is added only while the task is not terminal; a terminal
-            // task's reply is returned without it.
+            // The capture warning asks the caller to wait for acceptance, so it
+            // is added only while the task is not terminal; a terminal task's
+            // reply is returned without it.
             let in_flight = !snapshot.info.status.is_terminal();
             // A byte-paged read returns only its page below. Rendering the PTY
             // screen would replay the whole PTY log on every page, so the
@@ -273,6 +318,9 @@ pub fn handle_with_observation_only(
                     .append_db_hint(&task_id, &mut snapshot.output_preview);
             }
             let response = if let Some(refusal) = &snapshot.remote_refusal {
+                if extend_timeout.is_some() {
+                    return timeout_extension_error(req, &task_id, ExtendHardKillError::Remote);
+                }
                 let extra = json!(snapshot);
                 Response::error_with_data(&req.id, refusal.code, &refusal.message, extra)
             } else if snapshot.sandbox_native
@@ -346,6 +394,9 @@ pub fn handle_with_observation_only(
                                 json!(base64::engine::general_purpose::STANDARD.encode(page.bytes));
                             data["output_next_offset"] = json!(page.next_offset);
                             data["output_has_more"] = json!(page.has_more);
+                            if page.removed_prefix > 0 {
+                                data["output_removed_bytes"] = json!(page.removed_prefix);
+                            }
                         }
                         Err(error) => {
                             return Response::error(
@@ -372,6 +423,9 @@ pub fn handle_with_observation_only(
                                         .encode(page.bytes));
                                 data["stderr_next_offset"] = json!(page.next_offset);
                                 data["stderr_has_more"] = json!(page.has_more);
+                                if page.removed_prefix > 0 {
+                                    data["stderr_removed_bytes"] = json!(page.removed_prefix);
+                                }
                             }
                             Err(error) => {
                                 return Response::error(
@@ -382,6 +436,21 @@ pub fn handle_with_observation_only(
                             }
                         }
                     }
+                }
+                if let (Some(extra), Some(scopes)) = (extend_timeout, timeout_scopes.as_deref()) {
+                    let result = ctx.bash_background().extend_hard_kill(
+                        &task_id,
+                        req.session(),
+                        extra,
+                        scopes,
+                    );
+                    let total = match result {
+                        Ok(limit) => crate::shell_format::format_wait_limit(limit),
+                        Err(error) => return timeout_extension_error(req, &task_id, error),
+                    };
+                    data["timeout_extension"] = json!(format!(
+                        "Timeout extended: the task stops at {total} after launch if it is still running."
+                    ));
                 }
                 if snapshot.bash_output_list_envelope.is_some()
                     && (data["output_page_text"].is_string()
@@ -466,6 +535,51 @@ pub fn handle_with_observation_only(
     }
 }
 
+/// AFT's own lines about how the command ended, below its output and above the
+/// list trailer.
+pub(crate) fn append_ending_notices(
+    snapshot: &mut crate::bash_background::registry::BgTaskSnapshot,
+) {
+    let trailer = snapshot
+        .bash_output_list_envelope
+        .as_ref()
+        .map(crate::list_surfaces::bash::envelope_trailer);
+    if let Some(refusal) = &snapshot.sudo_refusal {
+        refusal.append_notice(&mut snapshot.output_preview, trailer.as_deref());
+    }
+    if snapshot.app_launch_blocked {
+        crate::bash_background::app_launch_block::append_notice(
+            &mut snapshot.output_preview,
+            trailer.as_deref(),
+        );
+    }
+}
+
+fn timeout_extension_error(
+    req: &RawRequest,
+    task_id: &str,
+    error: ExtendHardKillError,
+) -> Response {
+    let message = match error {
+        ExtendHardKillError::NotFound => {
+            return Response::error(
+                &req.id,
+                "task_not_found",
+                format_unknown_polled_task_message(task_id, req.host_tool_names().shell()),
+            );
+        }
+        ExtendHardKillError::NotRunning => {
+            "Cannot extend the timeout: the task is no longer running."
+        }
+        ExtendHardKillError::Remote => "Cannot extend the timeout of a remote task.",
+        ExtendHardKillError::TooLarge => "Cannot extend the timeout: the new limit is too large.",
+        ExtendHardKillError::SaveFailed => {
+            "Could not save the new timeout. The limit did not change."
+        }
+    };
+    Response::error(&req.id, "timeout_extension_refused", message)
+}
+
 fn maybe_render_pty_screen(
     ctx: &AppContext,
     session_id: &str,
@@ -538,13 +652,22 @@ fn read_status_artifact_page(
     text_budget: usize,
 ) -> Result<(crate::bash_background::registry::ArtifactPage, String), String> {
     let registry = ctx.bash_background();
-    let mut page = if let Some(paths) = pages.disk_paths {
-        crate::bash_background::capture_cut::read_page_with(paths, artifact, offset, || {})
-            .map_err(|error| format!("artifact_refused: {error}"))?
-    } else {
-        registry.read_artifact_page(pages.task, pages.session, artifact, offset)?
+    let read = |offset| {
+        if let Some(paths) = pages.disk_paths {
+            crate::bash_background::capture_cut::read_page_with(paths, artifact, offset, || {})
+                .map_err(|error| format!("artifact_refused: {error}"))
+        } else {
+            registry.read_artifact_page(pages.task, pages.session, artifact, offset)
+        }
     };
-    let start = page.next_offset - page.bytes.len() as u64;
+    let mut page = read(offset)?;
+    let mut start = page.next_offset - page.bytes.len() as u64;
+    if page.removed_prefix > 0 && offset > start {
+        // Only an offset from before the front was removed can lie past the
+        // end. Continue at the same byte, or at the first one still there.
+        page = read(offset.saturating_sub(page.removed_prefix))?;
+        start = page.next_offset - page.bytes.len() as u64;
+    }
     // The line budget shrinks with the byte budget when two streams share a reply.
     let line_budget = crate::tool_output::LIST_BODY_LINES * text_budget / STATUS_PAGE_TEXT_BYTES;
     let line_end = memchr::memchr_iter(b'\n', &page.bytes)
@@ -612,6 +735,72 @@ mod tests {
     const FAILED_TASK: &str = "bash-0000000000000005";
     const SESSION: &str = "restore-session";
     const FUTURE_VERSION: u64 = crate::bash_background::persistence::SCHEMA_VERSION as u64 + 1;
+
+    #[test]
+    fn extend_timeout_validates_input_and_refuses_finished_or_read_only_calls() {
+        let fixture = RestoreFixture::new(Harness::Opencode);
+        let call = |id, milliseconds, observation_only| {
+            let request = serde_json::from_value(serde_json::json!({
+                "id": "extend-status", "command": "bash_status", "session_id": SESSION,
+                "params": { "task_id": id, "extend_timeout": milliseconds },
+            }))
+            .unwrap();
+            super::handle_with_observation_only(&request, &fixture.ctx, observation_only)
+        };
+        for bad in [
+            serde_json::json!(0),
+            serde_json::json!(-1),
+            serde_json::json!(1.5),
+        ] {
+            assert_eq!(
+                call(RUNNING_TASK, bad, false).data["code"],
+                "invalid_request"
+            );
+        }
+        let ms = serde_json::json!(1_000);
+        let finished = call(COMPLETED_TASK, ms.clone(), false);
+        assert_eq!(
+            finished.data["message"],
+            "Cannot extend the timeout: the task is no longer running."
+        );
+        let missing = call("bash-0000000000000010", ms.clone(), false);
+        assert_eq!(missing.data["code"], "task_not_found");
+        let observation = call(RUNNING_TASK, ms, true);
+        assert_eq!(
+            observation.data["message"],
+            "Cannot extend a timeout from a read-only status call."
+        );
+    }
+
+    #[test]
+    fn extend_timeout_appends_one_line_to_the_normal_status() {
+        use crate::bash_background::persistence::{read_task, write_task};
+
+        let fixture = RestoreFixture::new(Harness::Opencode);
+        let mut metadata = read_task(&fixture.running.json).unwrap();
+        metadata.timeout_ms = Some(1_800_000);
+        write_task(&fixture.running.json, &metadata).unwrap();
+        let req = serde_json::from_value(serde_json::json!({
+            "id": "extend-status", "command": "bash_status", "session_id": SESSION,
+            "params": { "task_id": RUNNING_TASK, "extend_timeout": 60_000 },
+        }))
+        .unwrap();
+        let response = super::handle(&req, &fixture.ctx);
+        let ordinary = crate::subc_format::format_response(
+            "bash_status",
+            &fixture.status(RUNNING_TASK, SESSION),
+            false,
+        );
+        let extended = crate::subc_format::format_response("bash_status", &response, false);
+        assert_eq!(
+            extended,
+            format!("{ordinary}\nTimeout extended: the task stops at 31 minutes after launch if it is still running.")
+        );
+        assert_eq!(
+            read_task(&fixture.running.json).unwrap().timeout_ms,
+            Some(1_860_000)
+        );
+    }
 
     struct RestoreFixture {
         root: tempfile::TempDir,

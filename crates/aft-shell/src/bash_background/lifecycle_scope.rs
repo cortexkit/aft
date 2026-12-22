@@ -8,19 +8,16 @@ impl BgTaskRegistry {
     /// and checking whether descendant processes remain alive can block.
     #[doc(hidden)]
     pub fn live_scope_stamps(&self) -> Vec<subc_protocol::scope::ScopeStamp> {
-        // Snapshot in spawn's publication order without holding both locks.
-        let published = self.task_arcs();
-        let mut candidates = self.running_tasks();
-        let mut seen: HashSet<_> = candidates.iter().map(|task| task.task_id.clone()).collect();
-        for task in published {
-            // A caller can find a new task before watchdog registration. Include
-            // those nonterminal tasks, not retired terminal history that would
-            // otherwise require extra process-group samples.
-            if !seen.contains(&task.task_id) && !task.is_terminal() {
-                seen.insert(task.task_id.clone());
-                candidates.push(task);
-            }
-        }
+        // Read only the watchdog's tasks and the few unfinished ones it does
+        // not own, never the finished history. A launch moves from the second
+        // set to the first and a retired unfinished task moves back, and the
+        // two locks are never held together. Reading the unwatched set both
+        // before and after the watchdog set catches a move in either direction.
+        let mut candidates = self.unwatched_tasks();
+        candidates.extend(self.running_tasks());
+        candidates.extend(self.unwatched_tasks());
+        let mut seen = HashSet::new();
+        candidates.retain(|task| seen.insert(task.task_id.clone()));
         // Only unix extends the task scopes with secret proxy authorizations.
         #[cfg_attr(not(unix), allow(unused_mut))]
         let mut scopes: Vec<_> = candidates
@@ -37,8 +34,8 @@ impl BgTaskRegistry {
                 .then_some(scope)
             })
             .collect();
-        #[cfg(unix)]
         scopes.extend(self.secret_authorization_scope_stamps());
+        scopes.extend(self.inner.local_secret_masks.scope_stamps());
         scopes
     }
 }

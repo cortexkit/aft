@@ -1,6 +1,7 @@
 //! Read-only upper bounds on native sandbox writes. The launch profile may
 //! subtract paths from these bounds or provision paths that do not yet exist.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -8,12 +9,13 @@ use std::path::{Path, PathBuf};
 use aft_base::config::SandboxMode;
 use aft_base::config_resolve::resolve_sandbox_for_all_harnesses;
 use aft_db::access_policy::{expand_home, GrantKind};
-use aft_db::db::{access_grant_rows, program_grants, remote_grant_rows};
 
 use crate::bash_permissions::host_lane_analyzer::{ManagedPathBackend, ProjectInputs};
 
 mod worktrees;
 pub(crate) use worktrees::registered_worktrees;
+#[cfg(any(test, feature = "test-support"))]
+pub use worktrees::registration_reads;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct WriteBounds {
@@ -109,20 +111,25 @@ fn derive_with_home(
         env_path("XDG_CONFIG_HOME").as_deref(),
     ));
 
-    let roots = worktrees::checkout_roots(&project_root, &mut bounds)?;
+    let mut registries = HashSet::new();
+    let roots = worktrees::checkout_roots(&project_root, &mut bounds, &mut registries)?;
     bounds.trees.extend(roots.iter().cloned());
     worker_jail_candidates(&home, &roots, env_path, &mut bounds)?;
-    other_project_roots(&project, &mut bounds)?;
-    for (path, kind) in access_grant_rows::live_write_paths(project.db).map_err(io::Error::other)? {
+    other_project_roots(&project, &project_root, &mut bounds, &mut registries)?;
+    for (path, kind) in &project.saved.live_writes {
         match kind {
-            GrantKind::Subtree => bounds.trees.push(path),
-            GrantKind::File => bounds.files.push(path),
+            GrantKind::Subtree => bounds.trees.push(path.clone()),
+            GrantKind::File => bounds.files.push(path.clone()),
         }
     }
-    for row in remote_grant_rows::list(project.db, None).map_err(io::Error::other)? {
-        if row.mode == remote_grant_rows::Mode::ReadWrite {
-            bounds.trees.push(PathBuf::from(row.folder));
-        }
+    bounds
+        .trees
+        .extend(project.saved.remote_writes.iter().cloned());
+    // Harnesses and projects often name the same paths, and the caller
+    // resolves each one on disk.
+    for paths in [&mut bounds.trees, &mut bounds.files] {
+        paths.sort_unstable();
+        paths.dedup();
     }
     Ok(bounds)
 }
@@ -134,17 +141,30 @@ fn derive_with_home(
 /// are not read: a project file cannot widen writes, because
 /// `sandbox.write_allow` is user-only and a project may only choose a stricter
 /// sandbox profile (`config_resolve`), so the user tier counted above already
-/// bounds every project's agents.
-fn other_project_roots(project: &ProjectInputs<'_>, bounds: &mut WriteBounds) -> io::Result<()> {
-    let recorded = program_grants::known_project_roots(project.db).map_err(io::Error::other)?;
-    for root in project.known_roots.iter().chain(&recorded) {
+/// bounds every project's agents. `project_root` is this project's canonical
+/// root, whose bounds are already collected.
+fn other_project_roots(
+    project: &ProjectInputs<'_>,
+    project_root: &Path,
+    bounds: &mut WriteBounds,
+    registries: &mut HashSet<PathBuf>,
+) -> io::Result<()> {
+    let mut spellings = HashSet::new();
+    let mut folders = HashSet::from([project_root.to_path_buf()]);
+    for root in project
+        .known_roots
+        .iter()
+        .chain(&project.saved.project_roots)
+    {
         // A relative spelling names no folder on its own.
-        if !root.is_absolute() {
+        if !root.is_absolute() || !spellings.insert(root) {
             continue;
         }
         match existing_dir(root) {
+            Ok(root) if folders.contains(&root) => {}
             Ok(root) => {
-                let roots = worktrees::checkout_roots(&root, bounds)?;
+                let roots = worktrees::checkout_roots(&root, bounds, registries)?;
+                folders.insert(root);
                 bounds.trees.extend(roots);
             }
             // A missing or replaced root is still bounded by its spelling,

@@ -19,7 +19,7 @@ from "ran but partial":
   - `scope_warnings`, `no_files_matched_scope` — paths/globs that resolved to zero files
 - **Side-effect skips** — when the main work succeeded but a non-essential post-step was
   skipped, the response carries a `<step>_skipped_reason`. Approved values:
-  - `format_skipped_reason`: `unsupported_language` | `no_formatter_configured` | `formatter_not_installed` | `formatter_excluded_path` | `timeout` | `error`
+  - `format_skipped_reason`: `unsupported_language` | `no_formatter_configured` | `formatter_not_installed` | `formatter_excluded_path` | `file_changed` | `timeout` | `error`
   - `validate_skipped_reason`: `unsupported_language` | `no_checker_configured` | `checker_not_installed` | `timeout` | `error`
 
 ### When an index is off or still building
@@ -202,7 +202,7 @@ The main editing tool. Mode is determined by which parameters you pass:
 
 Matching uses a 4-pass fuzzy fallback: exact match first, then trailing-whitespace trim, then
 both-ends trim, then Unicode normalization. Returns an error if multiple matches exist — use
-`occurrence: N` (0-indexed) to pick one, or `replaceAll: true` to replace all.
+`occurrence: N` (1-based) to pick one, or `replaceAll: true` to replace all.
 
 **Symbol replace** — pass `path` + `symbol` + `content`:
 
@@ -237,6 +237,11 @@ To edit multiple files, make parallel `edit` calls in one response.
 ```json
 { "path": "src/**/*.ts", "oldString": "oldName", "newString": "newName", "replaceAll": true }
 ```
+
+A glob replaces every match in every file, so `occurrence` isn't accepted with one.
+
+Matching files in `.git`, and files your ignore rules cover, are left out. The reply says how many;
+name an exact path to edit one of them.
 
 **Append to file** — pass `path` + `appendContent`:
 
@@ -274,7 +279,9 @@ abort). A move hunk never deletes the source unless the destination write succee
 *** End Patch
 ```
 
-Context anchors (`@@`) use fuzzy matching to handle whitespace and Unicode differences.
+Context anchors (`@@`) and hunk lines use fuzzy matching to handle whitespace and Unicode
+differences. When a hunk matches only that way, context lines keep the file's own text, added
+lines move to the file's indentation if it differs by one clear prefix, and the reply says so.
 Diagnostics surface through the AFT status bar and `aft_inspect` (or inline on every edit with `lsp.diagnostics_on_edit: true`).
 
 With `validate_on_edit: "full"` (or a binary request's `validate: "full"` override),

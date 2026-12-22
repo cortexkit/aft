@@ -75,5 +75,23 @@ describe("AST tool adapters", () => {
     expect(calls[0]?.name).toBe("ast_replace");
     expect(calls[0]?.rawArgs.dryRun).toBe("true");
     expect(calls[0]?.rawArgs).not.toHaveProperty("dry_run");
+
+    const scoped = {
+      pattern: "foo($A)",
+      rewrite: "bar($A)",
+      lang: "javascript",
+      paths: "src",
+      globs: "**/*.js",
+      dryRun: true,
+    };
+    await tools.ast_grep_replace.execute(scoped as never, sdkCtx);
+    expect(calls[1]?.rawArgs.paths).toEqual([join(projectRoot, "src")]);
+    expect(calls[1]?.rawArgs.globs).toEqual(["**/*.js"]);
+    for (const key of ["paths", "globs"]) {
+      await expect(
+        tools.ast_grep_replace.execute({ ...scoped, [key]: 5 } as never, sdkCtx),
+      ).rejects.toThrow(`ast_replace: '${key}' must be an array of strings`);
+    }
+    expect(calls).toHaveLength(2);
   });
 });

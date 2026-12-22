@@ -56,12 +56,14 @@ on:
 
 # Separate merge-queue candidates (each PR plus the PRs ahead of it) need
 # independent checks. A newer candidate must not cancel an earlier one's run.
-# Main and release-branch runs are also commit-scoped: publication needs CI
-# evidence for the exact final commit being tagged, even if another commit lands
-# while its tests run. Parallel calls share a run, ref, and SHA, so each soak
-# lane also needs its own group.
+# Release-branch runs are also commit-scoped: publication needs CI evidence for
+# the exact final commit being tagged. Main has one group: a run that has started
+# always finishes, and while it does only the newest commit waits, because it
+# contains the ones it replaces. A main commit whose waiting run was replaced can
+# be tested with a manual run. Parallel calls share a run, ref, and SHA, so each
+# soak lane also needs its own group.
 concurrency:
-  group: tests-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}-${{ (github.event_name == 'merge_group' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/')) && github.sha || 'latest' }}${{ inputs.soak_lane && format('-{0}-{1}', github.run_id, inputs.soak_lane) || '' }}
+  group: tests-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}-${{ (github.event_name == 'merge_group' || startsWith(github.ref, 'refs/heads/release/')) && github.sha || 'latest' }}${{ inputs.soak_lane && format('-{0}-{1}', github.run_id, inputs.soak_lane) || '' }}
   cancel-in-progress: ${{ github.event_name != 'merge_group' && github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/heads/release/') }}
 
 env:

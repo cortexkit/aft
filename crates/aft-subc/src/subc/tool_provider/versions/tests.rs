@@ -211,6 +211,26 @@ fn search_minor_bump_keeps_major_one_pins_live() {
 }
 
 #[test]
+fn bash_status_minor_bump_keeps_the_previous_schema_pins_live() {
+    let tool = &head_tool("bash_status").catalog;
+    let old_digest = "d6a69ca626fb7e4e733a2e253e23deec542462ec598c417265f2846303c16f1c";
+    assert_ne!(tool.schema_digest, old_digest);
+    assert_eq!(tool.version, Some(ToolVersion::new(1, 1, 0)));
+    for previous in [
+        ToolMajorPin::new("bash_status", old_digest, 1)
+            .encode()
+            .unwrap(),
+        SchemaPin::new("bash_status", old_digest, 1)
+            .encode()
+            .unwrap(),
+    ] {
+        let mut call = ToolCallRequest::new("bash_status", json!({"taskId":"bash-running"}));
+        call.schema_pin = Some(previous);
+        assert_eq!(admit(&call).unwrap(), CallerRole::Head);
+    }
+}
+
+#[test]
 fn tp2_same_major_uses_the_current_schema_and_existing_argument_refusals() {
     let current = read_tool();
     let mut newer = current.input_schema.clone();
@@ -317,10 +337,14 @@ fn every_served_legacy_variant_and_permanent_view_is_in_the_history() {
             Some(&tool.catalog),
             tool.with_runon.as_ref(),
             tool.with_ref.as_ref(),
+            tool.with_local_secrets[0].as_ref(),
+            tool.with_local_secrets[1].as_ref(),
             tool.without_escape.as_ref().map(|(local, _)| local),
             tool.without_escape
                 .as_ref()
                 .and_then(|(_, remote)| remote.as_ref()),
+            tool.without_escape_local_secrets[0].as_ref(),
+            tool.without_escape_local_secrets[1].as_ref(),
         ]
         .into_iter()
         .flatten()

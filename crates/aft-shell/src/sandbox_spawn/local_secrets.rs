@@ -1,0 +1,190 @@
+use super::*;
+
+#[cfg(unix)]
+impl PreparedTask {
+    pub(crate) fn take_secret_runtime(
+        &self,
+    ) -> Option<crate::bash_background::secrets::SharedRuntime> {
+        self.0
+            .secret_runtime
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+    }
+}
+
+impl SpawnPlan {
+    pub(crate) fn local_secret_writable_roots(&self) -> Vec<PathBuf> {
+        match self.policy() {
+            Self::Launcher { profile, .. } => {
+                if profile.mode != SandboxMode::Strict {
+                    return vec![PathBuf::from("/")];
+                }
+                profile
+                    .write_allow_roots()
+                    .into_iter()
+                    .chain(profile.writable_files.iter().map(PathBuf::as_path))
+                    .chain(profile.data_policy.write_allow.iter().map(PathBuf::as_path))
+                    .map(Path::to_path_buf)
+                    .collect()
+            }
+            _ => vec![PathBuf::from("/")],
+        }
+    }
+
+    pub(crate) fn local_secret_strict_trust(&self) -> bool {
+        matches!(self.policy(), Self::Launcher { profile, .. }
+            if profile.v == crate::sandbox_profile::SANDBOX_PROFILE_VERSION && profile.mode == SandboxMode::Strict && profile.temp_dir.is_absolute()
+                && self.local_secret_writable_roots().iter().all(|path| path.is_absolute()))
+    }
+
+    pub(crate) fn local_secret_without_sandbox(&self) -> bool {
+        matches!(
+            self.policy(),
+            Self::Unsandboxed | Self::Host { .. } | Self::Unenforced { .. }
+        ) || matches!(self.policy(), Self::Launcher { profile, .. } if profile.mode == SandboxMode::Off)
+    }
+
+    pub(crate) fn enable_local_secret_proxy(&mut self, port: u16, bundle: &Path) -> Result<(), ()> {
+        #[cfg(not(unix))]
+        let _ = port;
+        match self {
+            #[cfg(unix)]
+            Self::Prepared { plan, .. } => plan.enable_local_secret_proxy(port, bundle),
+            Self::Launcher { .. } => {
+                let bundle = bundle.canonicalize().map_err(|_| ())?;
+                if port == 0 || !bundle.is_file() {
+                    return Err(());
+                }
+                #[cfg(unix)]
+                self.enable_secret_proxy(port)?;
+                if let Self::Launcher { profile, .. } = self {
+                    profile.read_allow.push(bundle.clone());
+                    profile.data_policy.read_allow.push(bundle.clone());
+                    profile.write_deny_nested.push(bundle.clone());
+                    profile
+                        .local_secret
+                        .get_or_insert_with(Default::default)
+                        .proxy = Some(crate::sandbox_profile::LocalSecretProxy {
+                        port,
+                        ca_bundle: bundle,
+                    });
+                }
+                Ok(())
+            }
+            Self::Unsandboxed | Self::Unenforced { .. } | Self::Host { .. } => Ok(()),
+            // An approved Windows host escape runs a verified invocation whose
+            // environment cannot take the call's proxy or helper; fail closed.
+            #[cfg(windows)]
+            Self::WindowsHost(_) => Err(()),
+            Self::Refused { .. } => Err(()),
+        }
+    }
+
+    /// Register only the listener AFT created for this call, before serializing
+    /// the launch profile. Environment variables cannot authorize a socket.
+    pub fn enable_local_secret_helper(
+        &mut self,
+        listener: &crate::local_secret::helper::Listener,
+    ) -> Result<(), ()> {
+        match self {
+            #[cfg(unix)]
+            Self::Prepared { plan, .. } => plan.enable_local_secret_helper(listener),
+            Self::Launcher { profile, .. } => {
+                #[cfg(unix)]
+                {
+                    let socket = listener.endpoint().canonicalize().map_err(|_| ())?;
+                    profile
+                        .local_secret
+                        .get_or_insert_with(Default::default)
+                        .helper_socket = Some(socket);
+                    // This is the daemon's upstream agent, not the call's env map.
+                    // Relaxed profiles do not otherwise inventory agent sockets.
+                    if let Some(upstream) =
+                        std::env::var_os("SSH_AUTH_SOCK").filter(|v| !v.is_empty())
+                    {
+                        let upstream = PathBuf::from(upstream);
+                        if !profile.socket_deny.contains(&upstream) {
+                            profile.socket_deny.push(upstream);
+                        }
+                    }
+                }
+                #[cfg(not(unix))]
+                let _ = (profile, listener);
+                Ok(())
+            }
+            Self::Unsandboxed | Self::Unenforced { .. } | Self::Host { .. } => Ok(()),
+            // An approved Windows host escape runs a verified invocation whose
+            // environment cannot take the call's proxy or helper; fail closed.
+            #[cfg(windows)]
+            Self::WindowsHost(_) => Err(()),
+            Self::Refused { .. } => Err(()),
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[doc(hidden)]
+pub fn prepare_local_secret_payload_for_test(
+    task: &crate::bash_background::persistence::ResolvedTask,
+    command: &[u8],
+    root: &Path,
+    shell: &Path,
+    environment: &ChildEnvironment,
+) -> Result<PreparedTask, String> {
+    prepare_task_payload(
+        task,
+        command,
+        root,
+        root,
+        &AuthenticatedPrincipal::FirstParty,
+        shell,
+        environment,
+    )
+}
+
+/// Names a task's secret runtime clears from the child. A local-delivery
+/// runtime replaces only the askpass hooks; a placeholder proxy clears the
+/// proxy bypass names it cannot scan.
+#[cfg(unix)]
+fn secret_runtime_removals(local: bool) -> &'static [&'static str] {
+    if local {
+        &["GIT_ASKPASS", "SSH_ASKPASS"]
+    } else {
+        &crate::bash_background::secrets::REMOVE_KEYS
+    }
+}
+
+/// Apply the prepared task's secret runtime to a piped command.
+#[cfg(unix)]
+pub(super) fn apply_secret_runtime(
+    plan: &SpawnPlan,
+    command: &mut Command,
+    request_environment: &HashMap<String, String>,
+) {
+    if let Some(runtime) = plan.prepared_task().and_then(PreparedTask::secret_runtime) {
+        let runtime = runtime.lock().unwrap_or_else(|p| p.into_inner());
+        for key in secret_runtime_removals(runtime.is_local()) {
+            command.env_remove(key);
+        }
+        runtime.configure_command(command, request_environment);
+    }
+}
+
+/// Apply the prepared task's secret runtime to a PTY command.
+#[cfg(unix)]
+pub(super) fn apply_secret_runtime_to_pty(
+    plan: &SpawnPlan,
+    command: &mut CommandBuilder,
+    env: &HashMap<String, String>,
+) {
+    if let Some(runtime) = plan.prepared_task().and_then(PreparedTask::secret_runtime) {
+        let runtime = runtime.lock().unwrap_or_else(|p| p.into_inner());
+        for key in secret_runtime_removals(runtime.is_local()) {
+            command.env_remove(key);
+        }
+        for (key, value) in runtime.exec_environment_with(env) {
+            command.env(key, value);
+        }
+    }
+}

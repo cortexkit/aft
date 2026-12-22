@@ -269,6 +269,30 @@ pub const SURFACE_SPECS: &[SurfaceSpec] = &[
     SurfaceSpec {
         requires: None,
         command: "callgraph",
+        mode: "trace_to",
+        list_id: "payload.unresolved_callers.sites",
+        unit: Unit::Sites,
+        narrow: &["includeTests"],
+        reasons: &[ReasonSpec {
+            reason: Reason::Cap,
+            kind: ReasonKind::Selecting,
+        }],
+    },
+    SurfaceSpec {
+        requires: None,
+        command: "callgraph",
+        mode: "trace_to_symbol",
+        list_id: "payload.unresolved_callers.sites",
+        unit: Unit::Sites,
+        narrow: &["includeTests"],
+        reasons: &[ReasonSpec {
+            reason: Reason::Cap,
+            kind: ReasonKind::Selecting,
+        }],
+    },
+    SurfaceSpec {
+        requires: None,
+        command: "callgraph",
         mode: "call_tree",
         list_id: "payload.tree",
         unit: Unit::Items,
@@ -1991,6 +2015,46 @@ pub fn capped_parity_fixtures() -> Vec<CappedParityFixture> {
             list_id: "payload.unresolved_callers.sites",
             reply: json!({
                 "callers": [], "total_callers": 0,
+                "unresolved_callers": {
+                    "name": "target", "total": 7,
+                    "sites": [
+                        {"file":"a.py", "line":1, "calling_function":"one"},
+                        {"file":"a.py", "line":2, "calling_function":"one"},
+                        {"file":"a.py", "line":3, "calling_function":"one"},
+                        {"file":"a.py", "line":4, "calling_function":"one"},
+                        {"file":"b.py", "line":1, "calling_function":"two"}
+                    ],
+                    "sites_list_envelope": ListEnvelope::new(5, Total::Exact(7), Unit::Sites, vec![Reason::Cap], &["includeTests"]),
+                }
+            }),
+        },
+        CappedParityFixture {
+            name: "callgraph/trace_to_unresolved_callers_7",
+            command: "callgraph",
+            mode: "trace_to",
+            list_id: "payload.unresolved_callers.sites",
+            reply: json!({
+                "paths": [], "total_paths": 0, "complete": false,
+                "unresolved_callers": {
+                    "name": "target", "total": 7,
+                    "sites": [
+                        {"file":"a.py", "line":1, "calling_function":"one"},
+                        {"file":"a.py", "line":2, "calling_function":"one"},
+                        {"file":"a.py", "line":3, "calling_function":"one"},
+                        {"file":"a.py", "line":4, "calling_function":"one"},
+                        {"file":"b.py", "line":1, "calling_function":"two"}
+                    ],
+                    "sites_list_envelope": ListEnvelope::new(5, Total::Exact(7), Unit::Sites, vec![Reason::Cap], &["includeTests"]),
+                }
+            }),
+        },
+        CappedParityFixture {
+            name: "callgraph/trace_to_symbol_unresolved_callers_7",
+            command: "callgraph",
+            mode: "trace_to_symbol",
+            list_id: "payload.unresolved_callers.sites",
+            reply: json!({
+                "path": null, "complete": false, "reason": "unresolved_call",
                 "unresolved_callers": {
                     "name": "target", "total": 7,
                     "sites": [

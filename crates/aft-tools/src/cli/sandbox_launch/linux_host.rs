@@ -4,10 +4,12 @@
 //! applied by `cortexkit-sandbox`'s public Landlock functions.
 
 use super::SandboxLaunchError;
+use aft::process_spawn::CommandExt as _;
 use aft::sandbox_profile::SandboxProfile;
 use aft::sandbox_spawn::native_profile::{native_profile, NativeBackend};
 use cortexkit_sandbox::landlock::{self as native_landlock, AppliedLandlock};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 mod remote_writes;
 
@@ -26,12 +28,17 @@ pub(super) fn bubblewrap_available() -> bool {
     if std::fs::metadata(BWRAP).is_err() {
         return false;
     }
-    std::process::Command::new(BWRAP)
+    let mut command = Command::new(BWRAP);
+    command
         .args(["--unshare-user", "--disable-userns", "--dev-bind", "/", "/"])
         .current_dir("/")
         .env("LC_ALL", "C")
         .args(["--", "/usr/bin/true"])
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command
+        .output_locked()
         .is_ok_and(|output| output.status.success())
 }
 

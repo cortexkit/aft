@@ -137,6 +137,9 @@ pub struct SandboxProfile {
     /// This only tightens the OS profile; it never enables secret resolution.
     #[serde(default, skip_serializing_if = "is_false")]
     pub secret_proxy: bool,
+    /// Per-call resources created by AFT, never taken from the shell environment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_secret: Option<LocalSecretProfile>,
     pub v: u32,
     #[serde(default)]
     pub mode: crate::config::SandboxMode,
@@ -208,6 +211,39 @@ pub struct LinuxMountPolicy {
     /// Strict credential writes enforced by mounts when active, and still
     /// mandatory Landlock denies on direct fallback.
     pub fallback_write_deny: Vec<PathBuf>,
+    /// Where the daemon's own login session keeps its bus. The launcher uses it
+    /// only to plan the mounts that hide the bus; the command never sees it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_session: Option<LoginSession>,
+}
+
+/// The daemon's values of the two variables that place a Linux session bus.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LoginSession {
+    /// `XDG_RUNTIME_DIR`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_dir: Option<String>,
+    /// `DBUS_SESSION_BUS_ADDRESS`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bus_address: Option<String>,
+}
+
+impl LoginSession {
+    /// Read this process's environment. A value that is not UTF-8 names a
+    /// different path after this conversion, so the launcher then reports the
+    /// place as not covered instead of hiding it.
+    pub fn from_env() -> Self {
+        let value = |name| {
+            std::env::var_os(name)
+                .filter(|value| !value.is_empty())
+                .map(|value| value.to_string_lossy().into_owned())
+        };
+        Self {
+            runtime_dir: value("XDG_RUNTIME_DIR"),
+            bus_address: value("DBUS_SESSION_BUS_ADDRESS"),
+        }
+    }
 }
 
 impl LinuxMountPolicy {
@@ -231,6 +267,77 @@ impl LinuxMountPolicy {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalSecretProfile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub helper_socket: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<LocalSecretProxy>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalSecretProxy {
+    pub port: u16,
+    pub ca_bundle: PathBuf,
+}
+
+impl LocalSecretProfile {
+    fn canonicalize(self) -> Result<Self, SandboxProfileError> {
+        let helper_socket = self
+            .helper_socket
+            .map(|path| {
+                validate_absolute(&path, "local_secret.helper_socket")?;
+                validate_normalized(&path, "local_secret.helper_socket")?;
+                let canonical =
+                    canonicalize_required_paths(vec![path.clone()], "local_secret.helper_socket")?
+                        .remove(0);
+                if canonical != path {
+                    return Err(SandboxProfileError::new(
+                        "helper socket changed canonical path",
+                    ));
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::FileTypeExt;
+                    if !std::fs::metadata(&path).is_ok_and(|m| m.file_type().is_socket()) {
+                        return Err(SandboxProfileError::new(
+                            "helper endpoint is not a Unix socket",
+                        ));
+                    }
+                }
+                Ok(path)
+            })
+            .transpose()?;
+        let proxy = self
+            .proxy
+            .map(|proxy| {
+                validate_absolute(&proxy.ca_bundle, "local_secret.ca_bundle")?;
+                validate_normalized(&proxy.ca_bundle, "local_secret.ca_bundle")?;
+                if proxy.port == 0 || !proxy.ca_bundle.is_file() {
+                    return Err(SandboxProfileError::new(
+                        "invalid local secret proxy endpoint",
+                    ));
+                }
+                let canonical = canonicalize_required_paths(
+                    vec![proxy.ca_bundle.clone()],
+                    "local_secret.ca_bundle",
+                )?
+                .remove(0);
+                if canonical != proxy.ca_bundle {
+                    return Err(SandboxProfileError::new("proxy CA changed canonical path"));
+                }
+                Ok(proxy)
+            })
+            .transpose()?;
+        Ok(Self {
+            helper_socket,
+            proxy,
+        })
+    }
+}
+
 fn is_false(value: &bool) -> bool {
     !value
 }
@@ -241,8 +348,81 @@ fn secret_bash_ordinary_profile_retains_legacy_bytes() {
     let legacy = r#"{"v":7,"mode":"strict","worker_jail":false,"deny_prefixes":[],"data_policy":{"deny":[],"read_allow":[],"write_allow":[]},"writable_roots":[],"write_deny":[],"write_deny_nested":[],"read_allow":[],"read_allow_listed":[],"read_deny":[],"socket_deny":[],"cache_roots":[],"temp_dir":"/policy"}"#;
     let profile: SandboxProfile = serde_json::from_str(legacy).unwrap();
     assert!(!profile.secret_proxy);
+    assert!(profile.local_secret.is_none());
     assert!(profile.linux_mounts.is_none());
     assert_eq!(serde_json::to_string(&profile).unwrap(), legacy);
+}
+
+#[cfg(all(test, unix))]
+mod local_secret_profile_tests {
+    use super::*;
+    use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn local_secret_resources_require_existing_exact_files_and_socket_identity() {
+        let root = tempfile::tempdir_in(if cfg!(target_os = "macos") {
+            "/private/tmp"
+        } else {
+            "/tmp"
+        })
+        .unwrap();
+        let root_path = root.path().canonicalize().unwrap();
+        let socket = root_path.join("agent.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let bundle = root_path.join("ca.pem");
+        std::fs::write(&bundle, "CA").unwrap();
+        let mut profile = SandboxProfile::build(
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            root_path.clone(),
+        )
+        .unwrap();
+        profile.local_secret = Some(LocalSecretProfile {
+            helper_socket: Some(socket.clone()),
+            proxy: Some(LocalSecretProxy {
+                port: 45678,
+                ca_bundle: bundle.clone(),
+            }),
+        });
+        let serialized = serde_json::to_string(&profile).unwrap();
+        let decoded: SandboxProfile = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(decoded.canonicalize_for_launch().unwrap(), profile);
+        let mut invalid = profile.clone();
+        invalid
+            .local_secret
+            .as_mut()
+            .unwrap()
+            .proxy
+            .as_mut()
+            .unwrap()
+            .ca_bundle = root_path;
+        assert!(invalid.canonicalize_for_launch().is_err());
+        let mut invalid = profile.clone();
+        invalid
+            .local_secret
+            .as_mut()
+            .unwrap()
+            .proxy
+            .as_mut()
+            .unwrap()
+            .port = 0;
+        assert!(invalid.canonicalize_for_launch().is_err());
+        let mut invalid = profile.clone();
+        invalid.local_secret.as_mut().unwrap().helper_socket = Some(PathBuf::from("relative.sock"));
+        assert!(invalid.canonicalize_for_launch().is_err());
+        drop(listener);
+        std::fs::remove_file(&socket).unwrap();
+        std::fs::write(&socket, "not a socket").unwrap();
+        assert!(profile.clone().canonicalize_for_launch().is_err());
+        std::fs::remove_file(&bundle).unwrap();
+        profile.local_secret.as_mut().unwrap().helper_socket = None;
+        assert!(profile.canonicalize_for_launch().is_err());
+    }
 }
 
 /// How a worker-jail profile fences the gh shim off the operator's gh.
@@ -281,6 +461,7 @@ impl SandboxProfile {
         let mut deny_paths = HashMap::new();
         Ok(Self {
             secret_proxy: false,
+            local_secret: None,
             v: SANDBOX_PROFILE_VERSION,
             mode: crate::config::SandboxMode::Strict,
             worker_jail: false,
@@ -343,6 +524,10 @@ impl SandboxProfile {
             canonicalize_read_grants(self.read_allow, self.read_allow_listed, &writable_files)?;
         Ok(Self {
             secret_proxy: self.secret_proxy,
+            local_secret: self
+                .local_secret
+                .map(LocalSecretProfile::canonicalize)
+                .transpose()?,
             linux_mounts,
             v: self.v,
             mode: self.mode,
@@ -1153,6 +1338,7 @@ mod tests {
     fn dangling_deny_profile(root: &Path, deny: &Path) -> SandboxProfile {
         SandboxProfile {
             secret_proxy: false,
+            local_secret: None,
             write_deny: vec![deny.to_path_buf()],
             write_deny_nested: vec![deny.to_path_buf()],
             read_deny: vec![deny.to_path_buf()],
@@ -1547,6 +1733,7 @@ mod tests {
         let root = root.path().canonicalize().expect("canonical root");
         let profile = SandboxProfile {
             secret_proxy: false,
+            local_secret: None,
             v: SANDBOX_PROFILE_VERSION,
             mode: crate::config::SandboxMode::Strict,
             worker_jail: false,

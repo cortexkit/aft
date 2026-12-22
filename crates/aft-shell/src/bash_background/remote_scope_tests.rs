@@ -1,5 +1,7 @@
 use super::*;
 
+// Only the Linux scope tests below persist scoped launches.
+#[cfg(target_os = "linux")]
 use super::super::fixture::persist_accepted_with_snapshot_scope;
 
 #[tokio::test]
@@ -444,7 +446,7 @@ async fn task_scope_standalone_fallback_never_starts_systemd_run() {
                     .start_remote_worker(
                         task,
                         Some((
-                            request.map_err(RemoteRequestError::Build),
+                            preflight::Request::Ready(request.map_err(RemoteRequestError::Build)),
                             LocalFallback {
                                 plan,
                                 shell_path,

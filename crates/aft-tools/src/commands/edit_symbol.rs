@@ -1,13 +1,57 @@
 //! Handler for the `edit_symbol` command: symbol-level editing with
 //! resolve → backup → edit → validate cycle.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::context::AppContext;
 use crate::edit;
 use crate::lsp_hints;
 use crate::protocol::{RawRequest, Response};
-use crate::symbols::Range;
+use crate::symbols::{Range, SymbolMatch};
+
+/// The name and file of a symbol that `requested` only re-exports.
+///
+/// Symbol resolution follows JavaScript and TypeScript re-exports, so a match
+/// can carry a line range that belongs to another file. Applying that range to
+/// `requested` would overwrite unrelated lines. Returns `None` when a match is
+/// in `requested` itself, or when the matches are in several files and the
+/// caller has to report the ambiguity.
+pub(super) fn defined_in_another_file(
+    requested: &Path,
+    matches: &[SymbolMatch],
+) -> Option<(String, PathBuf)> {
+    let first = matches.first()?;
+    if matches.iter().any(|other| other.file != first.file)
+        || first.file == requested.display().to_string()
+    {
+        return None;
+    }
+    // A link or another spelling of the requested file is still that file.
+    let resolved = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let defined_in = resolved(Path::new(&first.file));
+    if defined_in == resolved(requested) {
+        return None;
+    }
+    let symbol = &first.symbol;
+    let name = symbol
+        .scope_chain
+        .iter()
+        .chain([&symbol.name])
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(".");
+    Some((name, defined_in))
+}
+
+/// `path` relative to the project root, or in full when it is outside.
+pub(super) fn display_from_root(root: Option<&Path>, path: &Path) -> String {
+    let full = crate::path_identity::canonicalize_normalized(path);
+    root.map(crate::path_identity::canonicalize_normalized)
+        .and_then(|root| full.strip_prefix(root).ok())
+        .unwrap_or(&full)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
 
 /// Handle an `edit_symbol` request.
 ///
@@ -21,6 +65,7 @@ use crate::symbols::Range;
 /// Returns on success: `{ file, symbol, operation, range, new_range?, syntax_valid?, backup_id }`.
 /// `syntax_valid` is absent when syntax validation could not run.
 /// Returns on ambiguity: `{ code: "ambiguous_symbol", candidates: [...] }`
+/// Refuses a file that only re-exports the symbol and names the file defining it.
 pub fn handle_edit_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
     let op_id = crate::backup::new_op_id();
     let file = match req.params.get("file").and_then(|v| v.as_str()) {
@@ -140,6 +185,19 @@ pub fn handle_edit_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
     } else {
         filtered
     };
+
+    if let Some((name, defined_in)) = defined_in_another_file(&path, &filtered) {
+        let root = ctx.config().project_root.clone();
+        return Response::error(
+            &req.id,
+            "invalid_request",
+            format!(
+                "edit: {} only re-exports '{symbol_name}'. Nothing was changed; edit '{name}' in {} instead.",
+                display_from_root(root.as_deref(), &path),
+                display_from_root(root.as_deref(), &defined_in),
+            ),
+        );
+    }
 
     if filtered.len() > 1 {
         // Return structured disambiguation response
@@ -319,17 +377,20 @@ pub fn handle_edit_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
         return edit::no_change_response(&req.id);
     }
 
-    let _mutation = crate::runtime_drain::record_leaf_file_mutation(ctx, [path.as_path()]);
+    let mut mutation = crate::runtime_drain::record_leaf_file_mutation(ctx, [path.as_path()]);
 
     // Auto-backup before writing
-    let backup_id = match edit::auto_backup_observed(
-        ctx,
-        req.session(),
-        &path,
-        &format!("edit_symbol: {} {}", operation, symbol_name),
-        Some(&op_id),
-        &observation,
-    ) {
+    let backup = crate::backup::with_expected_content(new_source.as_bytes(), || {
+        edit::auto_backup_observed(
+            ctx,
+            req.session(),
+            &path,
+            &format!("edit_symbol: {} {}", operation, symbol_name),
+            Some(&op_id),
+            &observation,
+        )
+    });
+    let backup_id = match backup {
         Ok(id) => id,
         Err(e) => {
             return Response::error(&req.id, e.code(), e.to_string());
@@ -356,6 +417,7 @@ pub fn handle_edit_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
         }
     };
 
+    mutation.writes_finished();
     if write_result.rolled_back {
         ctx.backup()
             .lock()

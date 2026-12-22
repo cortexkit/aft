@@ -532,7 +532,20 @@ fn handle_glob_inner(
             body["text"].as_str().unwrap_or_default(),
         ));
     } else if !walk_failed && !scope_has_files {
-        let counts = {
+        // An index that answered for the one starting folder has already gone
+        // through every file it lists there, so nothing is left to count.
+        let listed = (legacy_source == "index"
+            && !answered_by_parent
+            && search_roots.len() == 1
+            && entries_visited > 0)
+            .then_some(entries_visited);
+        let counts = if let Some(listed) = listed {
+            Some(ScopeFileCounts {
+                examined: listed,
+                filtered: listed,
+                ..ScopeFileCounts::default()
+            })
+        } else {
             search_roots.iter().zip(&ignored_targets).try_fold(
                 ScopeFileCounts::default(),
                 |mut counts, (root, ignored)| {
@@ -552,10 +565,25 @@ fn handle_glob_inner(
         ));
         if let Some(counts) = counts {
             body["files_examined"] = serde_json::json!(counts.examined);
-            body["ignored_items"] = serde_json::json!(counts.ignored);
+            if listed.is_none() {
+                body["ignored_items"] = serde_json::json!(counts.ignored);
+            }
             body["files_excluded_by_patterns"] = serde_json::json!(counts.filtered);
         } else {
             body["complete"] = serde_json::json!(false);
+        }
+        // The index lists no ignored files. Name the ones directly in the
+        // folder, unless the note below names the folder the caller asked for.
+        if listed.is_some() && skipped_ignored_prefix.is_none() {
+            if let Some(entries) = crate::grep_executor::folder_ignored_entries(&search_roots[0]) {
+                super::grep::attach_ignored_entries(&mut body, &entries);
+                if let Some(note) = super::grep::ignored_scope_note(&entries) {
+                    body["text"] = serde_json::Value::String(format!(
+                        "{}\n\n{note}",
+                        body["text"].as_str().unwrap_or_default()
+                    ));
+                }
+            }
         }
     }
     if let Some(prefix) = skipped_ignored_prefix {

@@ -1,0 +1,19 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "crates/aft/tests/integration/tool_call_parity_test.rs"
+  ],
+  "fenced_files": [
+    "crates/aft-parse/src/parser.rs",
+    "crates/aft-index/src/search_index/exact_lane.rs",
+    "crates/aft-tools/src/commands/semantic_search/mod.rs",
+    "crates/aft-tools/src/commands/semantic_search/matching_source_cache.rs"
+  ],
+  "slices": [
+    "evicted-folder-memory",
+    "memory-census-owners"
+  ],
+  "note": "The fenced files change only how memory is released and counted. The symbol cache frees its table when it is reset, and its reset and estimate move to parser/symbol_table.rs. The matching-line source cache moves to its own file unchanged. It and the prepared exact text cache each gain a memory census figure. Grammars, extraction, routing, scoring and rendering are unchanged, so ranked rows must stay byte-identical to the committed reference."
+}

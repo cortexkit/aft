@@ -36,14 +36,27 @@ pub(crate) fn session_alive(session: i32) -> bool {
 }
 
 pub(crate) fn authorized(socket: &TcpStream, session: i32) -> bool {
-    let (Ok(client), Ok(server)) = (socket.peer_addr(), socket.local_addr()) else {
-        return false;
+    owner_pid(socket, session).is_some()
+}
+
+pub(crate) fn owner_pid(socket: &TcpStream, session: i32) -> Option<u32> {
+    owner_pid_for(socket.peer_addr().ok(), socket.local_addr().ok(), session)
+}
+
+pub(crate) fn owner_pid_for(
+    client: Option<std::net::SocketAddr>,
+    server: Option<std::net::SocketAddr>,
+    session: i32,
+) -> Option<u32> {
+    let (Some(client), Some(server)) = (client, server) else {
+        return None;
     };
     let (std::net::IpAddr::V4(client_ip), std::net::IpAddr::V4(server_ip)) =
         (client.ip(), server.ip())
     else {
-        return false;
+        return None;
     };
+    let mut owner = None;
     for pid in session_pids(session) {
         let Ok(before) = pidinfo::<BSDInfo>(pid, 0) else {
             continue;
@@ -90,9 +103,12 @@ pub(crate) fn authorized(socket: &TcpStream, session: i32) -> bool {
                 && before.pbi_start_tvusec == after.pbi_start_tvusec
                 && unsafe { libc::getsid(pid) } == session
             {
-                return true;
+                if owner.is_some_and(|owner| owner != pid as u32) {
+                    return None;
+                }
+                owner = u32::try_from(pid).ok();
             }
         }
     }
-    false
+    owner
 }

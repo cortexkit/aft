@@ -16,8 +16,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use crate::cache_freshness::SourceStamp;
 use crate::inspect::scanners::source_text::{
     graph_source_permit, read_graph_source_text, SourceText, GRAPH_TOO_LARGE,
+    MAX_GRAPH_SOURCE_BYTES,
 };
 use oxc_span::SourceType;
 
@@ -80,12 +82,12 @@ impl OxcFactsCache {
         &mut self,
         file_id: FileId,
         path: &Path,
+        metadata: &fs::Metadata,
         force_reparse: bool,
         stats: &mut OxcFactsCacheStats,
     ) -> Result<FileFacts, String> {
         let source_type = SourceType::from_path(path).unwrap_or_default();
         let source_type_key = source_type_cache_key(source_type);
-        let metadata = fs::metadata(path).map_err(|error| format!("read: {error}"))?;
         let mtime = metadata.modified().unwrap_or(std::time::UNIX_EPOCH);
         let size = metadata.len();
         let path_key = path.to_path_buf();
@@ -283,6 +285,7 @@ pub(crate) struct CollectedFacts {
     cache_stats: OxcFactsCacheStats,
     errors: Vec<OxcEngineError>,
     skipped_outside_root: Vec<PathBuf>,
+    stamps: BTreeMap<PathBuf, SourceStamp>,
 }
 
 pub(crate) fn collect_facts_with_cache(
@@ -303,6 +306,7 @@ pub(crate) fn collect_facts_with_cache(
     let mut cache_stats = OxcFactsCacheStats::default();
     let mut errors = Vec::new();
     let mut facts = Vec::with_capacity(files.len());
+    let mut stamps = BTreeMap::new();
     let progress = crate::tool_progress::FileProgress::current();
 
     for (idx, path) in files.iter().enumerate() {
@@ -312,12 +316,34 @@ pub(crate) fn collect_facts_with_cache(
             }
             continue;
         }
-        match cache.facts_for_file(
-            FileId(idx),
-            path,
-            force_reparse_files.contains(path),
-            &mut cache_stats,
-        ) {
+        let read = fs::metadata(path)
+            .map_err(|error| format!("read: {error}"))
+            .and_then(|metadata| {
+                let read = cache.facts_for_file(
+                    FileId(idx),
+                    path,
+                    &metadata,
+                    force_reparse_files.contains(path),
+                    &mut cache_stats,
+                );
+                let hash = read
+                    .as_ref()
+                    .ok()
+                    .and_then(|facts| blake3::Hash::from_hex(&facts.content_hash).ok())
+                    .unwrap_or_else(crate::cache_freshness::zero_hash);
+                // A file that grew past the limit after its stat has no state
+                // to vouch for the gap: the stat describes a small file.
+                let grew = metadata.len() <= MAX_GRAPH_SOURCE_BYTES
+                    && read.as_ref().is_err_and(|error| error == GRAPH_TOO_LARGE);
+                let stamp = if grew {
+                    SourceStamp::unproven(hash)
+                } else {
+                    SourceStamp::new(&metadata, hash)
+                };
+                stamps.insert(path.clone(), stamp);
+                read
+            });
+        match read {
             Ok(file_facts) => facts.push(file_facts),
             Err(error) => errors.push(OxcEngineError {
                 file: path.clone(),
@@ -335,6 +361,7 @@ pub(crate) fn collect_facts_with_cache(
         cache_stats,
         errors,
         skipped_outside_root,
+        stamps,
     }
 }
 
@@ -342,14 +369,17 @@ pub(crate) fn analyze_collected_facts(
     collected: CollectedFacts,
     options: AnalyzeOptions,
 ) -> OxcEngineResult {
-    analyze_preparsed_facts(
-        collected.project_root,
-        collected.facts,
-        options,
-        collected.cache_stats,
-        collected.errors,
-        collected.skipped_outside_root,
-    )
+    OxcEngineResult {
+        stamps: collected.stamps,
+        ..analyze_preparsed_facts(
+            collected.project_root,
+            collected.facts,
+            options,
+            collected.cache_stats,
+            collected.errors,
+            collected.skipped_outside_root,
+        )
+    }
 }
 
 pub(crate) fn analyze_file_facts(
@@ -454,6 +484,7 @@ fn analyze_preparsed_facts(
         },
         errors,
         skipped_outside_root,
+        stamps: BTreeMap::new(),
     }
 }
 
@@ -636,7 +667,13 @@ mod audit_tests {
         let mut cache = OxcFactsCache::new();
         let mut stats = OxcFactsCacheStats::default();
         let before = cache
-            .facts_for_file(FileId(0), &path, false, &mut stats)
+            .facts_for_file(
+                FileId(0),
+                &path,
+                &fs::metadata(&path).unwrap(),
+                false,
+                &mut stats,
+            )
             .unwrap();
         fs::write(&path, "export const new = 1;").unwrap();
         fs::File::options()
@@ -646,7 +683,13 @@ mod audit_tests {
             .set_times(fs::FileTimes::new().set_modified(modified))
             .unwrap();
         let after = cache
-            .facts_for_file(FileId(0), &path, false, &mut stats)
+            .facts_for_file(
+                FileId(0),
+                &path,
+                &fs::metadata(&path).unwrap(),
+                false,
+                &mut stats,
+            )
             .unwrap();
         assert_ne!(before.content_hash, after.content_hash);
         assert_eq!(stats.misses, 2);
@@ -662,20 +705,20 @@ mod audit_tests {
         let mut cache = OxcFactsCache::new();
         let mut stats = OxcFactsCacheStats::default();
         cache
-            .facts_for_file(FileId(0), &a, true, &mut stats)
+            .facts_for_file(FileId(0), &a, &fs::metadata(&a).unwrap(), true, &mut stats)
             .unwrap();
         cache
-            .facts_for_file(FileId(1), &b, true, &mut stats)
+            .facts_for_file(FileId(1), &b, &fs::metadata(&b).unwrap(), true, &mut stats)
             .unwrap();
         assert_eq!(cache.len(), 1);
         fs::write(&a, "export const second = 2;").unwrap();
         cache
-            .facts_for_file(FileId(0), &a, true, &mut stats)
+            .facts_for_file(FileId(0), &a, &fs::metadata(&a).unwrap(), true, &mut stats)
             .unwrap();
         assert_eq!(cache.len(), 2, "b still references the first version");
         fs::write(&b, "export const second = 2;").unwrap();
         cache
-            .facts_for_file(FileId(1), &b, true, &mut stats)
+            .facts_for_file(FileId(1), &b, &fs::metadata(&b).unwrap(), true, &mut stats)
             .unwrap();
         assert_eq!(cache.len(), 1, "neither path references the first version");
     }

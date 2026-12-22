@@ -6,6 +6,7 @@ use crate::parser::SymbolCache;
 use std::fs;
 use std::sync::RwLock;
 
+mod current_results;
 mod other_categories;
 
 const CATEGORY: InspectCategory = InspectCategory::UnusedExports;

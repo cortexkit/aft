@@ -19,7 +19,9 @@ pub(super) use retained_handoff::{
 
 use super::awaited_work::Promotion as AwaitedPromotion;
 use super::*;
+mod finished_reply;
 mod handoff;
+pub(super) use self::finished_reply::deliver_bash_completion;
 use self::handoff::build_drain_detach_reply;
 #[cfg(all(test, unix))]
 mod step_order_tests;
@@ -2238,6 +2240,8 @@ fn submit_admitted_bash(
     let grant_scope = crate::access_policy::current_scope();
     let grant_denial = crate::access_policy::scope_grants_denial();
     let ask_route = crate::access_policy::current_ask_route();
+    let follows_approval =
+        program_approval::follows_approval(permissions_granted.as_deref(), &ask_route);
     let ask_unavailable =
         run_scoped && matches!(ask_route, crate::access_policy::AskRoute::Unavailable);
     let shell_permission_responder = matches!(
@@ -2762,6 +2766,7 @@ fn submit_admitted_bash(
                     let _display = super::rich_ui::display::enter(ledger_key.as_ref());
                     let (response, storage_dir) =
                         crate::sandbox_spawn::with_authenticated_principal(spawn_principal, || {
+                            let history_route = secret_identity.clone();
                             let _awaited = awaited_for_spawn.as_ref().map(|item| item.prepare(ctx.bash_background()));
                             // Declared first so its test-only drop check runs after
                             // both guards restore this exact executor thread.
@@ -2812,6 +2817,20 @@ fn submit_admitted_bash(
                                                                            })
                                                                       })
                                                                   };
+                                                                    let run_dispatch = || match history_route {
+                                                                        Some(identity) => crate::bash_rewrite::dispatch::with_edit_route(
+                                                                            move |request, ctx, execute| super::persistence::history::run(
+                                                                                &identity, ctx, request.clone(),
+                                                                                |request| {
+                                                                                    let response = execute(&request);
+                                                                                    ctx.backup().lock().record_post_mutation_states();
+                                                                                    response
+                                                                                },
+                                                                                |refusal| refusal,
+                                                                            ), run_dispatch,
+                                                                        ),
+                                                                        None => run_dispatch(),
+                                                                    };
                                                                     let run_dispatch = || crate::bash_permissions::with_no_shell_permission_responder(no_shell_permission_responder, run_dispatch);
                                                                    #[cfg(not(any(test, all(unix, feature = "test-hooks"))))]
                                                                    let response = crate::bash_background::with_schema_pin(schema_pin, run_dispatch);
@@ -2843,15 +2862,7 @@ fn submit_admitted_bash(
                      if let Some(task_id) = response.data["task_id"].as_str().filter(|_| response.success) {
                          step_order.shell_started(route, corr, step_background_shell, task_id);
                      }
-                     if let (Some(key), Some(db)) = (&ledger_key, ctx.db()) {
-                        if let Ok(conn) = db.lock() {
-                            if let Err(error) =
-                                crate::db::call_ledger::note_native_outcome(&conn, key, &response)
-                            {
-                                log::warn!("call ledger shell outcome recording failed: {error}");
-                            }
-                        }
-                    }
+                    super::tool_provider::note_native_outcome(ctx, ledger_key.as_ref(), &response, follows_approval);
                     if !response.success {
                         return finish_bash_spawn_immediate(
                             response,
@@ -4813,12 +4824,7 @@ async fn carry_finalization(
         }
         text.push_str(additions);
     }
-    let finished = response.success
-        && matches!(
-            response.data["status"].as_str(),
-            Some("completed" | "failed" | "killed" | "timed_out" | "fate_unknown")
-        );
-    if let Some(task_id) = response.data["task_id"].as_str().filter(|_| finished) {
+    if let Some(task_id) = crate::response_finalize::terminal_bash_task_id(&response) {
         let registry = ctx.bash_background().clone();
         let task_id = task_id.to_owned();
         let session_id = session_id.to_owned();
@@ -6903,6 +6909,7 @@ mod grant_path_tests {
             configured_env_names: Vec::new(),
             return_paths: Vec::new(),
             approved_workdir_folders: Vec::new(),
+            refresh_workdir_folders: None,
             connection_file: REMOTE_RUNON_CONNECTION
                 .lock()
                 .unwrap()
@@ -7668,7 +7675,10 @@ mod grant_path_tests {
                     "{case}: {text}"
                 );
                 assert!(
-                    !response.data.to_string().contains("hasn't confirmed"),
+                    !response
+                        .data
+                        .to_string()
+                        .contains(REMOTE_INPUT_CAPTURE_WARNING),
                     "{case}: {response:?}"
                 );
             }
@@ -8417,7 +8427,10 @@ mod grant_path_tests {
             !body.to_string().contains(REMOTE_INPUT_CAPTURE_WARNING),
             "{body}"
         );
-        assert!(!body.to_string().contains("hasn't confirmed"), "{body}");
+        assert!(
+            !body.to_string().contains(REMOTE_INPUT_CAPTURE_WARNING),
+            "{body}"
+        );
         let done = tokio::time::timeout(Duration::from_secs(60), rx.recv())
             .await
             .unwrap()
@@ -8676,6 +8689,65 @@ mod grant_path_tests {
         );
     }
 
+    /// A returned file replaces the edit made to it while the job ran. The
+    /// completion says so, and undo in the same session brings the edit back.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn background_runon_return_over_a_local_edit_is_undoable_in_the_session() {
+        use aft_engine::test_bridge::bash_remote::remote_wire::Script;
+        let (daemon, dir, root, executor, ctx) = capture_fixture_with_claims(
+            Script::GatedReturnVector("failed-missing"),
+            &["exec-remote/v1", "exec-remote-return/v2"],
+        )
+        .await;
+        let hello = dir.path().join("dist/hello.txt");
+        std::fs::create_dir_all(hello.parent().unwrap()).unwrap();
+        std::fs::write(&hello, "as submitted").unwrap();
+        let mut rx = capture_call(
+            &executor,
+            &root,
+            json!({"command":"make dist", "runon":"linux", "background":true, "timeout":600_000,
+                   "return_paths":["dist/hello.txt", "dist/absent.txt"]}),
+        );
+        daemon.wait_for_requests("exec.run", 1).await;
+        let done = tokio::time::timeout(Duration::from_secs(30), rx.recv())
+            .await
+            .expect("background launch must answer before the runner accepts")
+            .unwrap();
+        let task_id = done.response_for_test().data["task_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        std::fs::write(&hello, "edited while the job ran").unwrap();
+        daemon.acceptance_gate().notify_one();
+        wait_for_task_state(&ctx, "completion queued", |registry| {
+            registry.has_completions_for_session(Some("deadline-session"))
+        })
+        .await;
+        let completion = ctx
+            .bash_background()
+            .drain_completions_for_session(Some("deadline-session"))
+            .into_iter()
+            .find(|completion| completion.task_id == task_id)
+            .expect("the task's completion must reach the caller");
+        assert!(
+            completion.output_preview.contains(
+                "dist/hello.txt: returned (5 bytes), replacing a newer local version; undo restores that version\n"
+            ),
+            "{}",
+            completion.output_preview
+        );
+        assert_eq!(std::fs::read(&hello).unwrap(), b"hello");
+        ctx.backup()
+            .lock()
+            .restore_last_operation("deadline-session")
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&hello).unwrap(),
+            "edited while the job ran"
+        );
+    }
+
     /// A runner refusal after the early launch reply still reaches the caller
     /// through the completion for the task id that reply named.
     #[cfg(unix)]
@@ -8724,6 +8796,57 @@ mod grant_path_tests {
             .status_reason
             .as_deref()
             .is_some_and(|reason| reason.to_ascii_lowercase().contains("unreachable")));
+    }
+
+    /// The runner refuses a background job while the launch reply is on its way
+    /// out, so the refusal replaces that reply. The caller has it then, and
+    /// must not get it again as a completion.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn background_runon_refusal_swapped_into_the_reply_is_not_queued_again() {
+        use aft_engine::test_bridge::bash_remote::remote_wire::Script;
+        let (daemon, dir, root, executor, ctx) = capture_fixture(Script::GatedPreStartRefusal {
+            reason: "unreachable",
+            detail: None,
+        })
+        .await;
+        let args = json!({"command":"uname -s", "runon":"linux", "background":true});
+        let mut rx = capture_call(&executor, &root, args.clone());
+        daemon.wait_for_requests("exec.run", 1).await;
+        let launched = tokio::time::timeout(Duration::from_secs(30), rx.recv())
+            .await
+            .expect("background launch must answer before the runner refuses")
+            .unwrap();
+        let live = copy_response(launched.response_for_test());
+        let task_id = live.data["task_id"].as_str().unwrap().to_owned();
+        assert_eq!(live.data["status"], "starting", "{live:?}");
+        daemon.acceptance_gate().notify_one();
+        wait_for_task_state(&ctx, "refusal completion queued", |registry| {
+            registry.has_completions_for_session(Some("deadline-session"))
+        })
+        .await;
+
+        let swapped = recheck_runon_capture(
+            ToolCallResult {
+                text: launched.text_for_test().unwrap().to_owned(),
+                response: live,
+            },
+            &ctx,
+            &task_id,
+            "deadline-session",
+            &crate::subc_format::FormatContext::from_tool_call("bash", &args, dir.path()),
+        )
+        .await;
+        assert_eq!(
+            swapped.response.data["code"], "remote_unavailable",
+            "{:?}",
+            swapped.response
+        );
+        assert!(
+            !ctx.bash_background()
+                .has_completions_for_session(Some("deadline-session")),
+            "the refusal was delivered in the reply"
+        );
     }
 
     /// A kill recorded while the background task's worker is still opening
@@ -10290,7 +10413,7 @@ mod grant_path_tests {
         assert!(response.success, "{response:?}");
         let task = response.data["task_id"].as_str().unwrap();
         assert!(response.data["output"].as_str().unwrap().ends_with(
-            "The runner hasn't confirmed the inputs were copied yet. Do not change or delete input files until bash_status shows the job queued or running."), "{response:?}");
+            "Editing files is safe once the job waits for a build host. Don't remove the folder until the job is accepted."), "{response:?}");
         assert!(ctx
             .bash_background()
             .remote_progress(task, "deadline-session")
@@ -10320,7 +10443,10 @@ mod grant_path_tests {
             .unwrap();
         let response = done.response_for_test();
         assert!(response.success, "{response:?}");
-        assert!(!done.text_for_test().unwrap().contains("hasn't confirmed"));
+        assert!(!done
+            .text_for_test()
+            .unwrap()
+            .contains(REMOTE_INPUT_CAPTURE_WARNING));
         let task = response.data["task_id"].as_str().unwrap();
         assert!(!ctx
             .bash_background()
@@ -11783,6 +11909,123 @@ mod grant_path_tests {
             &crate::sandbox_spawn::AuthenticatedPrincipal::FirstParty,
         )
         .expect("the append rewrite accepts this command")
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agent_history_routes_shell_rewrites_and_deletes_on_one_project() {
+        use crate::backup::namespace::{with_request_harness, AgentHistory, Namespace};
+        use crate::harness::Harness;
+
+        crate::commands::register_shell_handlers();
+        let (dir, root) = super::super::test_support::test_root("routed-history");
+        let path = root.as_path().join("notes.txt");
+        std::fs::write(&path, "before\n").unwrap();
+        let storage = dir.path().join("storage");
+        std::fs::create_dir(&storage).unwrap();
+        let ctx = super::super::test_support::test_ctx();
+        ctx.update_config(|config| {
+            config.project_root = Some(root.as_path().into());
+            config.storage_dir = Some(storage.clone());
+            config.experimental_bash_rewrite = true;
+            config.sandbox.profile.head = crate::config::SandboxMode::Off;
+        });
+        ctx.backup()
+            .lock()
+            .set_storage_dir_for_harness(storage.clone(), Harness::Runner, 0);
+        ctx.set_db(Arc::new(crate::db::DbMutex::new(
+            crate::db::open(&storage.join("aft.db")).unwrap(),
+        )));
+        let executor = Arc::new(Executor::new());
+        executor.register_actor(root.clone(), ctx.clone());
+        let mut deletions = Vec::new();
+        for (harness, kind, expected) in [
+            ("pi", Some("worker"), "pi"),
+            ("opencode", None, "opencode"),
+            ("pi", Some("head"), "agent"),
+        ] {
+            let mut identity = super::super::route_test_fixtures::route_identity_with_harness(
+                &root,
+                DEADLINE_SESSION,
+                BindTrust::FirstParty,
+                harness,
+            );
+            if let Some(kind) = kind {
+                Arc::get_mut(&mut identity.0).unwrap().scope = Some(serde_json::from_value(json!({
+                    "owner":{"kind":"reserved", "module_id":"prefrontal"}, "ref":kind, "scope_epoch":1,
+                    "kind":kind, "owner_authorized":true, "attributes":{"agent_id":"head-agent"}
+                })).unwrap());
+            }
+            let mut rx = {
+                let _route =
+                    super::super::secret_consent::SecretIdentityGuard::install(identity.clone());
+                deadline_test_call_owned(
+                    &executor,
+                    &root,
+                    prompt_rewrite_stub,
+                    json!({"command":"unused"}),
+                    Instant::now(),
+                    false,
+                )
+            };
+            let done = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                done.response_for_test().success,
+                "{:?}",
+                done.response_for_test()
+            );
+            let deleted = root.as_path().join(format!("delete-{expected}.txt"));
+            std::fs::write(&deleted, "deleted\n").unwrap();
+            let request: RawRequest = serde_json::from_value(
+                json!({"id":"delete", "command":"delete_file", "session_id":DEADLINE_SESSION, "file":deleted}),
+            )
+            .unwrap();
+            let outcome = super::super::tool_dispatch::dispatch_delete_with_history(
+                &identity, &ctx, &ctx, request, false,
+            );
+            let crate::response_finalize::DispatchOutcome::Immediate(response) = outcome else {
+                panic!("a backed-up delete must not detach");
+            };
+            assert!(response.success, "{response:?}");
+            assert!(!deleted.exists());
+            deletions.push((expected, deleted));
+        }
+
+        let assert_bucket = |bucket: &str| {
+            let store = ctx.backup().lock();
+            assert_eq!(
+                store.history(DEADLINE_SESSION, &path).len(),
+                usize::from(bucket != "runner"),
+                "append history in {bucket}"
+            );
+            for (expected, path) in &deletions {
+                assert_eq!(
+                    store.history(DEADLINE_SESSION, path).len(),
+                    usize::from(bucket == *expected),
+                    "delete history in {bucket} for {path:?}"
+                );
+            }
+        };
+        for harness in ["pi", "opencode", "runner"] {
+            with_request_harness(harness, || assert_bucket(harness));
+        }
+        let read = AgentHistory::for_alias(&storage, "head-agent", false).unwrap();
+        let native = Namespace::native(&Harness::Pi, DEADLINE_SESSION);
+        read.run(&native, true, || assert_bucket("agent"));
+
+        let undo_append = || {
+            ctx.backup()
+                .lock()
+                .restore_latest(DEADLINE_SESSION, &path)
+                .unwrap();
+        };
+        read.run(&native, false, undo_append);
+        with_request_harness("opencode", undo_append);
+        with_request_harness("pi", undo_append);
+        assert_eq!(std::fs::read(&path).unwrap(), b"before\n");
     }
 
     #[cfg(unix)]

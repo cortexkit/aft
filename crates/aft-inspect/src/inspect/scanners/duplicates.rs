@@ -12,7 +12,7 @@ use tree_sitter::{Node, Parser, Tree};
 
 use super::duplicates_classifier::{is_anonymizable, node_cost, AnonymizeAs};
 use super::source_text::{read_source_text, write_skipped_files, SourceText, NOT_VALID_UTF8};
-use crate::cache_freshness;
+use crate::cache_freshness::{zero_hash, SourceStamp};
 use crate::inspect::entry_points::TOP_PREVIEW_ITEMS;
 use crate::inspect::job::{is_test_tree_file, ExcludedTestTally};
 use crate::inspect::{
@@ -64,7 +64,7 @@ struct FileScan {
     /// Set when the file could not be analyzed at all (its bytes are not
     /// valid UTF-8). The aggregate names it in `skipped_files`.
     skipped_reason: Option<&'static str>,
-    freshness: cache_freshness::FileFreshness,
+    freshness: SourceStamp,
     line_count: u32,
     expected_duplicate: bool,
     generated: bool,
@@ -289,7 +289,12 @@ fn scan_file(job: &InspectJob, path: &Path) -> Result<Option<FileScan>, String> 
                 } else {
                     NOT_VALID_UTF8
                 }),
-                freshness,
+                // The hash was taken before this read, maybe of a good text.
+                freshness: if matches!(skipped, SourceText::TooLarge) {
+                    SourceStamp::unread(None)
+                } else {
+                    freshness.with_hash(zero_hash())
+                },
                 line_count: 0,
                 expected_duplicate: false,
                 generated: if matches!(skipped, SourceText::TooLarge) {
@@ -310,11 +315,7 @@ fn scan_file(job: &InspectJob, path: &Path) -> Result<Option<FileScan>, String> 
     let freshness = if parsed_hash == freshness.content_hash {
         freshness
     } else {
-        crate::cache_freshness::FileFreshness {
-            mtime: std::time::UNIX_EPOCH,
-            size: source.len() as u64,
-            content_hash: parsed_hash,
-        }
+        SourceStamp::unproven(parsed_hash)
     };
     let expected_duplicate = source.contains(EXPECTED_DUPLICATE_MARKER);
     let generated =
@@ -1345,20 +1346,52 @@ fn language_name(lang: LangId) -> &'static str {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn file_changed_around_its_read_is_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lib.rs");
+        std::fs::write(&path, "pub fn good() {}\n").unwrap();
+        let job = InspectJob {
+            job_id: 1,
+            key: crate::inspect::JobKey::for_project_category(InspectCategory::Duplicates),
+            category: InspectCategory::Duplicates,
+            scope_files: vec![path.clone()],
+            project_root: dir.path().to_path_buf(),
+            inspect_dir: dir.path().join("inspect"),
+            config: Default::default(),
+            symbol_cache: std::sync::Arc::new(std::sync::RwLock::new(
+                crate::parser::SymbolCache::new(),
+            )),
+            inspect_writer: true,
+            callgraph_writer: true,
+            callgraph_snapshot: None,
+        };
+        let scan_is_stale = |skipped| {
+            let scan = scan_file(&job, &path).unwrap().unwrap();
+            assert_eq!(scan.skipped_reason.is_some(), skipped);
+            assert_eq!(
+                crate::inspect::verify_contribution_file(&path, &scan.freshness),
+                crate::inspect::ContributionFreshness::Stale
+            );
+        };
+        let oversized = vec![b'x'; super::super::source_text::MAX_SOURCE_BYTES as usize + 1];
+        for broken in [oversized, vec![0xff]] {
+            super::super::source_text::break_during_next_read(&path, broken);
+            scan_is_stale(true);
+        }
+        super::super::source_text::replace_after_next_read(&path, "// edited\n");
+        scan_is_stale(false);
+    }
+
+    #[test]
     fn nix_is_excluded_from_duplicate_scanning() {
         assert!(!super::is_supported_language(crate::parser::LangId::Nix));
     }
 
     use super::*;
-    use crate::cache_freshness::FileFreshness;
     use serde_json::json;
 
-    fn freshness() -> FileFreshness {
-        FileFreshness {
-            mtime: std::time::SystemTime::UNIX_EPOCH,
-            size: 0,
-            content_hash: blake3::hash(b""),
-        }
+    fn freshness() -> SourceStamp {
+        SourceStamp::unproven(blake3::hash(b""))
     }
 
     /// Build a duplicates FileContribution from (start, end, cost, hash) fragments.

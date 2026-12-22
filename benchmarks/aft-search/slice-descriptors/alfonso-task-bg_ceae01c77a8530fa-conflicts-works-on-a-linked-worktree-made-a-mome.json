@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "Conflict discovery uses the selected checkout when the session folder was deleted. Git subprocess lookup changes do not change search routing, scoring, or rendering."
+}

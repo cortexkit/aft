@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "Sums compression totals beside the shared aft.db connection with a covering index, and saves a bash child's PID with a targeted update. Search routing, candidates, and ranking are unchanged."
+}

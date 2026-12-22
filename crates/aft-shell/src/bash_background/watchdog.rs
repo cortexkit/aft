@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{tick, Receiver};
 
-use super::registry::{BgTask, BgTaskRegistry, WatchdogPassCause};
+use super::registry::{release_terminal_io_handles, BgTask, BgTaskRegistry, WatchdogPassCause};
 const WATCHDOG_INTERVAL: Duration = Duration::from_millis(500);
 
 fn watchdog_interval() -> Duration {
@@ -350,9 +350,30 @@ fn timeout_kills() -> Option<crossbeam_channel::Sender<TimeoutKill>> {
     started
 }
 
+pub(super) fn check_and_schedule_timeout_kill(
+    registry: &BgTaskRegistry,
+    task: &std::sync::Arc<BgTask>,
+    elapsed: impl FnOnce(&BgTask, &super::persistence::PersistedTask) -> Duration,
+) -> bool {
+    let Ok(state) = task.lock_state() else {
+        return false;
+    };
+    let due = state.metadata.remote.is_none()
+        && state.metadata.timeout_ms.is_some_and(|timeout_ms| {
+            elapsed(task, &state.metadata) >= Duration::from_millis(timeout_ms)
+        });
+    if due {
+        schedule_timeout_kill(registry, task, &state);
+    }
+    due
+}
+
+/// A timeout must be queued under the same state lock used to check the
+/// deadline, so an extension cannot land between the check and the kill.
 pub(super) fn schedule_timeout_kill(
     registry: &BgTaskRegistry,
     task: &std::sync::Arc<BgTask>,
+    _state: &std::sync::MutexGuard<'_, super::registry::BgTaskState>,
 ) -> bool {
     schedule_limit_kill(registry, task, LimitKill::Timeout)
 }
@@ -614,10 +635,14 @@ pub(super) fn run_pass(
     registry.evaluate_erased_watch_targets();
     let tasks = registry.running_tasks();
     awaiting_reader.retain(|task_id, _| tasks.iter().any(|task| &task.task_id == task_id));
+    let shells_watched = registry.shells_watched();
     for task in tasks {
         // Stamp output before any branch below can skip this task, so the
         // shell feed hears about new output from every task in the index.
-        registry.note_shell_output(&task);
+        // Without an app watching the feed, nobody reads the stamps.
+        if shells_watched {
+            registry.note_shell_output(&task);
+        }
         if let Some(reason) = registry.memory_limit_exceeded(&task) {
             schedule_memory_kill(registry, &task, reason);
             continue;
@@ -646,20 +671,9 @@ pub(super) fn run_pass(
             }
             continue;
         }
-        let timeout_expired = !timeout_check_stalled_for_test(registry)
-            && task
-                .lock_state()
-                .ok()
-                .map(|state| {
-                    state.metadata.remote.is_none()
-                        && state.metadata.timeout_ms.is_some_and(|timeout_ms| {
-                            task.elapsed_for_metadata(&state.metadata)
-                                >= Duration::from_millis(timeout_ms)
-                        })
-                })
-                .unwrap_or(false);
-        if timeout_expired {
-            schedule_timeout_kill(registry, &task);
+        if !timeout_check_stalled_for_test(registry)
+            && check_and_schedule_timeout_kill(registry, &task, BgTask::elapsed_for_metadata)
+        {
             continue;
         }
         registry.maybe_emit_long_running_reminder(&task);
@@ -753,6 +767,8 @@ fn retire_terminal_task(
     if !registry.reap_terminal_child(task) {
         return;
     }
+    // Completion could not close the task's handles while its wrapper was live.
+    release_terminal_io_handles(task);
     let Ok(scratch_settled) = registry.retry_terminal_persist(task) else {
         return;
     };

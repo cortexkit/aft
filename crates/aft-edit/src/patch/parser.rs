@@ -26,10 +26,13 @@ pub enum Hunk {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UpdateFileChunk {
     pub old_lines: Vec<String>,
     pub new_lines: Vec<String>,
+    /// Lines the patch shows without changing, as indexes into `old_lines`
+    /// and `new_lines`, in order.
+    pub context: Vec<(usize, usize)>,
     pub change_context: Option<String>,
     pub is_end_of_file: bool,
 }
@@ -158,6 +161,7 @@ pub fn parse_update_file_chunks(lines: &[&str], start_idx: usize) -> (Vec<Update
 
             let mut old_lines = Vec::new();
             let mut new_lines = Vec::new();
+            let mut context = Vec::new();
             let mut is_end_of_file = false;
 
             while i < lines.len() && !lines[i].starts_with("@@") {
@@ -172,6 +176,9 @@ pub fn parse_update_file_chunks(lines: &[&str], start_idx: usize) -> (Vec<Update
                     break;
                 }
 
+                if change_line.is_empty() || change_line.starts_with(' ') {
+                    context.push((old_lines.len(), new_lines.len()));
+                }
                 if change_line.is_empty() {
                     old_lines.push(String::new());
                     new_lines.push(String::new());
@@ -190,6 +197,7 @@ pub fn parse_update_file_chunks(lines: &[&str], start_idx: usize) -> (Vec<Update
             chunks.push(UpdateFileChunk {
                 old_lines,
                 new_lines,
+                context,
                 change_context: (!context_line.is_empty()).then(|| context_line.to_owned()),
                 is_end_of_file,
             });
@@ -528,6 +536,7 @@ mod tests {
                             "const keep = true;".to_owned(),
                             "const value = 2;".to_owned()
                         ],
+                        context: vec![(0, 0)],
                         change_context: Some("function demo()".to_owned()),
                         is_end_of_file: false,
                     }],
@@ -538,6 +547,7 @@ mod tests {
                     chunks: vec![UpdateFileChunk {
                         old_lines: vec!["old".to_owned()],
                         new_lines: vec!["new".to_owned()],
+                        context: vec![],
                         change_context: None,
                         is_end_of_file: true,
                     }],
@@ -571,12 +581,14 @@ mod tests {
                     UpdateFileChunk {
                         old_lines: vec!["one".to_owned()],
                         new_lines: vec!["two".to_owned()],
+                        context: vec![],
                         change_context: Some("first".to_owned()),
                         is_end_of_file: false,
                     },
                     UpdateFileChunk {
                         old_lines: vec!["three".to_owned(), "four".to_owned()],
                         new_lines: vec!["three".to_owned(), "five".to_owned()],
+                        context: vec![(0, 0)],
                         change_context: Some("second".to_owned()),
                         is_end_of_file: false,
                     },
@@ -612,6 +624,7 @@ mod tests {
                     chunks: vec![UpdateFileChunk {
                         old_lines: vec!["old\rinside".to_owned()],
                         new_lines: vec!["new\rinside".to_owned()],
+                        context: vec![],
                         change_context: None,
                         is_end_of_file: false,
                     }],

@@ -223,6 +223,7 @@ impl TrackedProcess {
 
     #[cfg(not(unix))]
     pub(in crate::lsp) fn signal(&self, signal: GroupSignal) -> GroupOutcome {
+        use crate::process_spawn::CommandExt as _;
         #[cfg(windows)]
         if let WindowsTarget::Biome { handle, launcher } = &self.0.windows_target {
             return handle.as_ref().map_or(GroupOutcome::Unproven, |handle| {
@@ -246,7 +247,7 @@ impl TrackedProcess {
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
-                .status()
+                .status_locked()
         };
         match signal {
             GroupSignal::Observe => {

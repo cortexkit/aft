@@ -14,7 +14,10 @@ pub(super) const REQUESTS: usize = 32;
 pub(super) const IDLE: Duration = Duration::from_secs(30);
 pub(super) const CODINGS: usize = 4;
 pub(super) const MATCHERS: usize = 32;
-pub(super) const MATERIAL_BYTES: usize = 4096;
+pub(super) const MATERIAL_BYTES: usize = secret_rules::material::MAX_LOCAL_VALUE_LEN;
+// Standard padded base64 of the maximum vault username, colon and token.
+pub(super) const BASIC_PAYLOAD_BYTES: usize =
+    (crate::local_secret::statement::MAX_BASIC_USERNAME_BYTES + 1 + MATERIAL_BYTES).div_ceil(3) * 4;
 
 const REFUSED_UPLOAD_DRAIN_BYTES: usize = 8 * 1024 * 1024;
 const REFUSED_UPLOAD_DRAIN_TIME: Duration = Duration::from_secs(1);

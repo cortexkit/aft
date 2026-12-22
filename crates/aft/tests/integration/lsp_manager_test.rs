@@ -1407,6 +1407,9 @@ fn sourcekit_scratch_path_is_per_checkout_and_outside_workspace() {
         .map(|line| serde_json::from_str::<Value>(line).unwrap())
         .collect::<Vec<_>>();
     assert_eq!(requests.len(), 2);
+    assert!(requests
+        .iter()
+        .all(|request| request["workDoneProgressDebounceDuration"] == 0));
     let scratch_paths = requests
         .iter()
         .map(|request| {
@@ -1509,7 +1512,8 @@ fn sourcekit_user_initialization_options_win() {
                     "scratchPath": override_scratch.to_string_lossy(),
                     "userSwiftPMSetting": true
                 },
-                "userTopLevelSetting": "kept"
+                "userTopLevelSetting": "kept",
+                "workDoneProgressDebounceDuration": 2
             })),
             disabled: false,
         }],
@@ -1534,6 +1538,7 @@ fn sourcekit_user_initialization_options_win() {
     );
     assert_eq!(request["swiftPM"]["userSwiftPMSetting"], true);
     assert_eq!(request["userTopLevelSetting"], "kept");
+    assert_eq!(request["workDoneProgressDebounceDuration"], 2);
 }
 
 fn swift_fixture(root: &std::path::Path) -> PathBuf {

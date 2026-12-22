@@ -1,4 +1,5 @@
 use super::{mxc_policy, print_json, SandboxLaunchError};
+use crate::process_spawn::CommandExt as _;
 use aft::sandbox_spawn::windows_mxc;
 use aft_db::sandbox_profile::SandboxProfile;
 use serde::Deserialize;
@@ -151,7 +152,7 @@ impl Launch {
         let mut child = Command::new(launcher)
             .arg("--launch")
             .stdin(Stdio::piped())
-            .spawn()?;
+            .spawn_locked()?;
         let wrote = child.stdin.take().expect("piped stdin").write_all(&data);
         if let Err(error) = wrote {
             let _ = child.kill();

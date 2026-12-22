@@ -120,9 +120,21 @@ fn compress_package(output: &str) -> String {
     let mut result = Vec::new();
     let mut progress_seen = 0usize;
     let mut up_to_date_seen = false;
+    let mut in_ignored_builds = false;
 
     for line in output.lines() {
         let trimmed = line.trim_start();
+        // A dependency whose build script was skipped may not work. pnpm draws
+        // the warning in a box; keep its text up to the first empty line.
+        in_ignored_builds |= trimmed.contains("Ignored build scripts");
+        if in_ignored_builds {
+            let text = trimmed.trim_matches(|ch: char| ch == '│' || ch.is_whitespace());
+            in_ignored_builds = !text.is_empty() && !text.starts_with('╰');
+            if in_ignored_builds {
+                result.push(text.to_string());
+                continue;
+            }
+        }
         if trimmed.starts_with("Progress: resolved ") {
             progress_seen += 1;
             if progress_seen > 2 {
@@ -161,6 +173,15 @@ fn trim_trailing_lines(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pnpm_install_keeps_the_ignored_build_scripts_warning() {
+        let output = "Packages: +2\n++\nProgress: resolved 2, reused 2, downloaded 0, added 2, done\n\n╭ Warning ──────────────────────────────────╮\n│                                           │\n│   Ignored build scripts: esbuild, sharp.  │\n│   Run \"pnpm approve-builds\" to pick       │\n│   which dependencies should be allowed.   │\n│                                           │\n╰───────────────────────────────────────────╯\nDone in 1.2s using pnpm v10.4.1\n";
+        assert_eq!(
+            PnpmCompressor.compress("pnpm install", output),
+            "Progress: resolved 2, reused 2, downloaded 0, added 2, done\nIgnored build scripts: esbuild, sharp.\nRun \"pnpm approve-builds\" to pick\nwhich dependencies should be allowed.\nDone in 1.2s using pnpm v10.4.1"
+        );
+    }
 
     #[test]
     fn pnpm_install_lifecycle_error_does_not_compress_to_empty() {

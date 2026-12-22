@@ -8,8 +8,13 @@ use std::process::{Command, Stdio};
 use aft_base::cache_location::pin_cache_child_directory;
 
 use super::registry::{ServerDef, ServerKind};
+
+mod index_progress;
 use crate::config::Config;
 use crate::lsp::LspError;
+pub(super) use index_progress::{
+    contains_swift_input, watched_swift_input, IndexProgress, LegacyWait,
+};
 
 const SCRATCH_DIR: &str = "sourcekit-lsp";
 const APPLE_LAUNCHER: &str = "/usr/bin/sourcekit-lsp";
@@ -116,7 +121,13 @@ fn probe_apple_toolchain(
 }
 
 fn probe_path(command: &mut Command) -> Option<PathBuf> {
-    let output = command.output().ok()?;
+    use crate::process_spawn::CommandExt as _;
+    let output = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output_locked()
+        .ok()?;
     if !output.status.success() {
         return None;
     }
@@ -190,20 +201,22 @@ pub(super) fn for_spawn(
     if def.kind != ServerKind::SourceKit {
         return Ok(def.initialization_options.clone());
     }
-    if has_configured_scratch(def) {
-        return Ok(def.initialization_options.clone());
-    }
-    // Keep the background index with AFT's other rebuildable per-checkout
-    // artifacts. The scope key uses the canonical workspace path, so separate
-    // checkouts never share a SwiftPM build directory.
-    let scratch = scratch_path(&crate::root_cache::cache_root(config), workspace_root);
-    // SourceKit creates missing scratch folders recursively. Revalidate the
-    // configured cache root immediately before handing SourceKit this pathname.
-    crate::root_cache::prepare_third_party_cache_dir(&scratch.path)
-        .map_err(LspError::ServerNotReady)?;
+    // SourceKit normally hides short indexing runs. Inspect needs their
+    // completion notifications too, even when there is no UI to update.
     let mut options = serde_json::json!({
-        "swiftPM": { "scratchPath": scratch.path.to_string_lossy() }
+        "workDoneProgressDebounceDuration": 0
     });
+    if !has_configured_scratch(def) {
+        // Keep the background index with AFT's other rebuildable per-checkout
+        // artifacts. The scope key uses the canonical workspace path, so separate
+        // checkouts never share a SwiftPM build directory.
+        let scratch = scratch_path(&crate::root_cache::cache_root(config), workspace_root);
+        // SourceKit creates missing scratch folders recursively. Revalidate the
+        // configured cache root immediately before handing SourceKit this pathname.
+        crate::root_cache::prepare_third_party_cache_dir(&scratch.path)
+            .map_err(LspError::ServerNotReady)?;
+        options["swiftPM"] = serde_json::json!({ "scratchPath": scratch.path.to_string_lossy() });
+    }
     if let Some(configured) = def.initialization_options.clone() {
         super::manager::merge_json_override(&mut options, configured);
     }

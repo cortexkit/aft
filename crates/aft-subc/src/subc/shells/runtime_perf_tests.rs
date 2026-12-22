@@ -137,7 +137,7 @@ fn shells_watch_collection_fixture() {
         service.refresh(true).await;
         service.subscriptions.lock().await.insert(
             (route_key(41, 1), 1),
-            Subscription { cancel: CancellationToken::new(), done: watch::channel(false).1 },
+            Subscription { cancel: CancellationToken::new(), done: watch::channel(false).1, _viewer: service.viewers.watch() },
         );
         let before = COLLECT_CALLS.load(Ordering::Relaxed);
         let start = std::time::Instant::now();

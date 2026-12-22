@@ -44,9 +44,10 @@ The daemon may call the tools; the tools do not depend on the daemon. This inven
 | `commands::bash_watch::restart::WatchWait::ctx` | method | Public API | Daemon settlement reads the original context through a copied handle. |
 | `commands::bash_watch::restart::WatchWait::request` | method | Public API | Daemon settlement formats a copy of the original tool request. |
 | `commands::bash_watch::restart::WatchWait::checkpoint` | method | Public API | Restart persistence and recovery fixtures use the same checkpoint representation. |
+| `commands::bash_watch::restart::WatchRow` | struct (fields exposed) | Public API | The tool and the daemon settle a held watch by its ledger row; the daemon builds it from saved rows. |
 | `commands::bash_watch::restart::reserve_watch_hold` | function | Public API | Atomically reserves the tool-owned wait before the daemon persists it. |
 | `commands::bash_watch::restart::clear_watch_hold` | function | Public API | Releases the tool-owned reservation after the daemon fails to persist the hold. |
-| `commands::bash_watch::restart::recover_watch_hold` | function | Public API | Restores the wait, timing and durable key in one operation under the original lock. |
+| `commands::bash_watch::restart::recover_watch_hold` | function | Public API | Restores the wait, timing and ledger row in one operation under the original lock. |
 | `commands::bash_watch::restart::persist_watch_hold` | function | Public API | Serializes daemon hold persistence against terminal settlement without exposing the lock. |
 | `commands::bash_watch::restart::watch_is_held` | function | Public API | The handler skips a held wait and the daemon test verifies a failed reservation leaves it live. |
 | `commands::bash_watch::restart::watch_finished` | function | Public API | Tool completion and daemon recovery use one terminal settlement transition. |
@@ -72,6 +73,7 @@ The daemon may call the tools; the tools do not depend on the daemon. This inven
 | `response_finalize::finalize_tool_response_with_visibility` | function | Public API | The regular finalizer and daemon can supply the applicable bash visibility. |
 | `response_finalize::MAX_RESULT_BYTES` | const | Public API | The read handler and daemon encoder enforce the same wire-size limit. |
 | `response_finalize::repeat_instruction` | function | Public API | The shared runner and daemon notice formatter agree on the repeat-breaker instruction. |
+| `response_finalize::terminal_bash_task_id` | function | Public API | Both shell paths acknowledge the same finished replies, a `runon` refusal included. |
 | `response_finalize::too_large` | function | Public API | The read handler and daemon wire encoder use the same oversize error. |
 | `run_tool_call::ensure_hashline_registration` | function | Public API | The shared runner and daemon shell register the same hashline binding. |
 | `run_tool_call::finish_tool_call_response` | function | Public API | The shared runner and daemon deferred path call the same response formatter and finalizer. |

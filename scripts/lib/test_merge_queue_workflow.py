@@ -36,19 +36,33 @@ class MergeQueueWorkflowTests(unittest.TestCase):
         self.assertNotIn("paths-ignore", events["pull_request"])
 
     def test_queue_concurrency_is_sha_scoped_and_never_cancels_groups(self) -> None:
-        # Merge-queue, main and release-branch runs are release evidence for an
-        # exact SHA, so each SHA gets its own group and is never cancelled. The
-        # nightly soak dispatches three lanes of one commit at once; each lane
-        # gets its own group so they neither cancel nor queue behind each other.
+        # Merge-queue and release-branch runs are release evidence for an exact
+        # SHA, so each SHA gets its own group and is never cancelled. Main shares
+        # one group: a started run is never cancelled, but a newer commit takes
+        # the place of one still waiting. The nightly soak dispatches three lanes
+        # of one commit at once; each lane gets its own group so they neither
+        # cancel nor queue behind each other.
         concurrency = self.workflow["concurrency"]
         self.assertEqual(
             concurrency["group"],
-            "tests-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}-${{ (github.event_name == 'merge_group' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/')) && github.sha || 'latest' }}"
+            "tests-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}-${{ (github.event_name == 'merge_group' || startsWith(github.ref, 'refs/heads/release/')) && github.sha || 'latest' }}"
             "${{ inputs.soak_lane && format('-{0}-{1}', github.run_id, inputs.soak_lane) || '' }}",
         )
         self.assertEqual(
             concurrency["cancel-in-progress"],
             "${{ github.event_name != 'merge_group' && github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/heads/release/') }}",
+        )
+
+    def test_grammar_loader_finishes_started_main_runs(self) -> None:
+        workflow = workflow_gates.parse_workflow(
+            str(ROOT / ".github/workflows/grammar-loader.yml")
+        )
+        self.assertEqual(
+            workflow["concurrency"],
+            {
+                "group": "grammar-loader-${{ github.event_name }}-${{ github.ref }}",
+                "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
+            },
         )
 
     def test_release_branches_get_full_push_ci(self) -> None:
