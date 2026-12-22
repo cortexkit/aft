@@ -113,7 +113,10 @@ fn heredoc_opener_redirect_before_a_pipe_reads_each_command() {
     assert_eq!(
         bash_asks(&asks),
         [
-            pair(&["cat <<'EOF' 2>&1 | tail -5\nbody\nEOF"], &["cat *"]),
+            pair(
+                &["cat <<'EOF' 2>&1 | tail -5\nbody\nEOF", "cat"],
+                &["cat *"]
+            ),
             pair(&["tail -5"], &["tail *"]),
         ]
     );
@@ -126,7 +129,7 @@ fn heredoc_opener_redirect_before_a_pipe_reads_each_command() {
         bash_asks(&asks),
         [
             pair(
-                &["python3 - <<'PY' 2>&1 | head\nprint(1)\nPY"],
+                &["python3 - <<'PY' 2>&1 | head\nprint(1)\nPY", "python3 -"],
                 &["python3 *"]
             ),
             pair(&["head"], &["head *"]),
@@ -142,7 +145,7 @@ fn heredoc_opener_file_redirect_before_a_pipe_reads_each_command() {
         assert_eq!(
             bash_asks(&asks),
             [
-                pair(&["cat <<EOF >out.txt | cat\nbody\nEOF"], &["cat *"]),
+                pair(&["cat <<EOF >out.txt | cat\nbody\nEOF", "cat"], &["cat *"]),
                 pair(&["cat"], &["cat *"]),
             ],
             "{asks:?}"

@@ -3142,9 +3142,9 @@ fn command_patterns(
 /// as exactly one space. So anything else between two words hides them: a
 /// redirect (`git > /dev/null push --force`), a line continuation
 /// (`git \⏎push`), repeated blanks or a tab. Add the argv without
-/// redirects, joined by single spaces, each word spelled as written. When a
-/// raw pattern already starts with that argv, as it does for a redirect after
-/// the last word, nothing is added.
+/// redirects, joined by single spaces, each word spelled as written. That also
+/// holds for a redirect after the last word: a rule that ends in ` *` matches
+/// the raw text there, but an exact rule such as `git restore -- .` doesn't.
 ///
 /// A rule keyed on a redirect must also see it. The raw text of the last
 /// command of a redirected list, pipeline or `!` leaves out the redirect, so
@@ -3183,16 +3183,7 @@ fn redirect_patterns(
         Some(text) => host_patterns(&text, Some(0.."time".len()), names),
         None => host_patterns(&argv, Some(0..head.len()), names),
     };
-    // A rule's trailing ` *` matches only after a space, so a tab or a line
-    // continuation after the argv still needs the argv on its own.
-    let covered: Vec<_> = raw.iter().chain(&extra).cloned().collect();
-    extra.extend(argv.into_iter().filter(|argv| {
-        !covered.iter().any(|pattern| {
-            pattern
-                .strip_prefix(argv.as_str())
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
-        })
-    }));
+    extra.extend(argv);
     let suffix = compound_suffix(command, node);
     if !suffix.is_empty() {
         extra.extend(raw.iter().map(|pattern| format!("{pattern} {suffix}")));
