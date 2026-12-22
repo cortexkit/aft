@@ -24,7 +24,7 @@ use subc_protocol::ErrorBody;
 use super::manifest;
 use crate::hashline::integration::RegistrationRequest;
 
-mod admission_close;
+pub(super) mod admission_close;
 mod late_results;
 pub(super) use late_results::project_free_custody;
 use late_results::{late_custody_request, run_late_custody};
@@ -3879,67 +3879,6 @@ impl LedgerEdge {
         }
     }
 
-    /// The connection is gone, so no request is answered. Admitted calls that
-    /// were never dispatched are settled `not_started`, so they are not later reported as having run with an unknown outcome.
-    pub(super) fn close(&self) {
-        self.call_log.disconnect();
-        self.received.lock().unwrap().clear();
-        for (key, mut wait) in self.waiting.lock().unwrap().drain() {
-            self.retire_wait(key, &mut wait);
-        }
-    }
-
-    pub(super) fn has_waiting(&self, request: &subc_protocol::Frame) -> bool {
-        self.waiting.lock().unwrap().contains_key(&(
-            super::route_key(request.header.channel, request.header.epoch),
-            request.header.corr,
-        ))
-    }
-
-    pub(super) fn held_since(&self) -> Vec<std::time::Instant> {
-        self.waiting
-            .lock()
-            .unwrap()
-            .values()
-            .map(|wait| wait.admission.held_since)
-            .collect()
-    }
-
-    pub(super) fn finish_waiting(&self, request: &subc_protocol::Frame) -> bool {
-        let key = (
-            super::route_key(request.header.channel, request.header.epoch),
-            request.header.corr,
-        );
-        self.received.lock().unwrap().remove(&key);
-        self.waiting
-            .lock()
-            .unwrap()
-            .remove(&key)
-            .is_some_and(|mut wait| {
-                let cancelled = wait.cancel.is_cancelled();
-                if cancelled {
-                    self.retire_wait(key, &mut wait);
-                }
-                cancelled
-            })
-    }
-
-    /// Only a new call the ledger is handing back can use its saved identity
-    /// after route removal. Traffic from the retired route cannot use it.
-    pub(super) fn custody_handoff(
-        &self,
-        route: super::RouteChannel,
-        corr: u64,
-    ) -> Option<super::RouteIdentity> {
-        self.waiting
-            .lock()
-            .unwrap()
-            .get(&(route, corr))
-            .filter(|wait| wait.undispatched.is_some())?
-            .custody_identity
-            .clone()
-    }
-
     pub(super) fn custody_reply_identity(
         &self,
         request: (super::RouteChannel, u64),
@@ -4232,6 +4171,17 @@ impl LedgerEdge {
                         .as_str()
                         .or_else(|| display_result["errorCode"].as_str()),
                 );
+                let refusal = display_result["code"]
+                    .as_str()
+                    .or_else(|| display_result["errorCode"].as_str())
+                    .or(outgoing.native_error_code.as_deref());
+                // The caller gets this reply, so it can act on "retry the call".
+                let told_to_retry = refusal == Some(drain::MODULE_DRAINING_ERROR_CODE)
+                    && !call.detached
+                    && !call
+                        .custody_identity
+                        .as_ref()
+                        .is_some_and(RouteIdentity::custody_route_closed);
                 let actual = actual.clone();
                 let detached = call.detached;
                 let withdrawn = call.withdrawn == Some("withdrawn");
@@ -4296,6 +4246,13 @@ impl LedgerEdge {
                                     );
                                 };
                                 let row = ledger::get(&conn, &call.key).ok().flatten();
+                                if let Some(freed) = row
+                                    .as_ref()
+                                    .filter(|_| told_to_retry)
+                                    .and_then(|row| admission_close::free_unapproved(&conn, row))
+                                {
+                                    return freed;
+                                }
                                 let not_started = call.withdrawn == Some("cancelled");
                                 let reason = row
                                     .as_ref()
