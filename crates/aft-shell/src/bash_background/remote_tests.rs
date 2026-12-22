@@ -1175,9 +1175,9 @@ async fn exec_remote_bash_route_outage_past_five_minutes_still_delivers_result()
     let registry = registry();
     let task_id = start(&registry, dir.path(), daemon.connection.clone());
     daemon.after_refused_connects(3).await;
-    // Past the old five-minute cap, short of this job's own limits (a 5m queue
-    // wait limit plus a 30s run timeout, plus 5m of grace).
-    clock.advance(Duration::from_secs(6 * 60));
+    // Past five minutes, short of what this started job has left (its 30s run
+    // timeout plus 5m of grace).
+    clock.advance(Duration::from_secs(5 * 60 + 20));
     let refused = *daemon.refused_connects.borrow();
     let still_trying = wait_for("AFT must keep reconnecting during the outage", || {
         let snapshot = registry.observed_status(&task_id, "session", 8192).unwrap();
@@ -1189,7 +1189,7 @@ async fn exec_remote_bash_route_outage_past_five_minutes_still_delivers_result()
     .await;
     if let Err(snapshot) = still_trying {
         panic!(
-            "AFT gave up six minutes into the outage: {:?}: {}",
+            "AFT gave up five minutes into the outage: {:?}: {}",
             snapshot.info.status, snapshot.output_preview
         );
     }
@@ -5283,8 +5283,8 @@ async fn reattach_limit_counts_from_a_late_draining_resubmission() {
             .as_secs_f64()
             / 60.0
     };
-    // A conservative 30-minute queue allowance plus 30 of run, counted from submission.
-    let full_window = 60.0;
+    // No saved queue limit: four hours for the queue plus 30 minutes of run.
+    let full_window = 270.0;
 
     let mut budget = ReattachBudget::new(dir.path(), &metadata);
     let before = minutes_left(&budget);
