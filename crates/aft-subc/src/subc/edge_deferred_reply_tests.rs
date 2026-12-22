@@ -72,22 +72,80 @@ async fn until(what: &str, mut reached: impl FnMut() -> bool) {
     .unwrap_or_else(|_| panic!("never happened: {what}"));
 }
 
-struct SlowReply {
+/// Stops the frame loop at the start of a turn while the test arranges what
+/// that turn finds.
+#[derive(Default)]
+struct LoopPause {
+    asked: AtomicBool,
+    stopped: AtomicBool,
+}
+
+impl LoopPause {
+    fn at_turn_start(&self) {
+        while self.asked.load(Ordering::SeqCst) {
+            self.stopped.store(true, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    async fn stop(self: &Arc<Self>) -> StoppedLoop {
+        self.asked.store(true, Ordering::SeqCst);
+        let stopped = StoppedLoop(self.clone());
+        until("the frame loop stops", || {
+            self.stopped.load(Ordering::SeqCst)
+        })
+        .await;
+        stopped
+    }
+}
+
+/// Lets the frame loop go on when it is dropped, also after a failed test.
+struct StoppedLoop(Arc<LoopPause>);
+
+impl Drop for StoppedLoop {
+    fn drop(&mut self) {
+        self.0.asked.store(false, Ordering::SeqCst);
+    }
+}
+
+struct SlowReplies {
     daemon: Daemon,
     database: std::sync::mpsc::Sender<()>,
     _dir: tempfile::TempDir,
     _serial: std::sync::MutexGuard<'static, ()>,
 }
 
-impl SlowReply {
-    /// Request 10 on route 1 is answered, but finishing its reply waits for the
+impl SlowReplies {
+    /// Answers the inspect requests `corrs` of route 1 and lets the frame loop
+    /// find their results in one turn. Finishing their replies waits for the
     /// held database. Route 2 belongs to another session.
-    async fn start() -> Self {
+    async fn start(corrs: &[u64]) -> Self {
         let serial = crate::tools_test_support::deferred_inspect_test_lock();
         let (dir, root) = test_support::test_root("slow-deferred-reply");
         std::fs::write(root.as_path().join("README.md"), "# Fixture\n").unwrap();
         let ctx = test_support::test_ctx();
-        let mut daemon = Daemon::start(root.as_path(), &ctx, &[], dispatch_reads).await;
+        let metrics = Arc::new(DispatchPathMetrics::new());
+        let pause = Arc::new(LoopPause::default());
+        let turn = pause.clone();
+        let hooks = stall_watchdog::FrameLoopTestHooks {
+            before_turn_work: Some(Arc::new(move || turn.at_turn_start())),
+            metrics: metrics.clone(),
+            config: None,
+            before_speech_open: None,
+            before_frame: Arc::new(|| {}),
+            writer_setup: None,
+        };
+        let mut daemon = Daemon::start_inner(
+            root.as_path(),
+            &ctx,
+            json!({}),
+            dispatch_reads,
+            false,
+            None,
+            Some(hooks),
+        )
+        .await;
+        daemon.metrics = metrics.clone();
         daemon
             .bind_session(root.as_path(), 1, true, "slow-disk")
             .await;
@@ -95,21 +153,45 @@ impl SlowReply {
         ctx.wait_for_database_settled(Instant::now() + LIMIT).await;
         leave_pending_completion(root.as_path(), &ctx, "slow-disk");
 
-        let (started, release) =
-            install_deferred_inspect_body_gate_for_request_for_test("subc-1-10");
-        daemon.inspect(10).await;
-        started.recv_timeout(LIMIT).expect("inspect must defer");
-        let metrics = daemon.metrics.clone();
-        until("the deferred call is set up", || {
-            metrics.response_tasks_live.load(Ordering::Relaxed) == 0
-        })
-        .await;
-        let database = hold_database(&ctx).await;
-        release.send(()).unwrap();
-        until("the inspect is done", || {
+        // The inspects of one project run one after another. Each gate is
+        // taken when its inspect starts, so the next one can be installed then.
+        let mut release_running: Option<std::sync::mpsc::SyncSender<()>> = None;
+        let mut stopped = None;
+        for (index, corr) in corrs.iter().enumerate() {
+            let (started, release) =
+                install_deferred_inspect_body_gate_for_request_for_test(&format!("subc-1-{corr}"));
+            daemon
+                .send(
+                    FrameType::Request,
+                    1,
+                    *corr,
+                    json!({"name":"inspect", "arguments":{"scope":"README.md", "sections":"diagnostics"}}),
+                )
+                .await;
+            // The Pong comes after the turn that dispatched the call. The
+            // call's own task ends when the call has been deferred.
+            let ping = 900 + *corr;
+            daemon.send(FrameType::Ping, 0, ping, Value::Null).await;
+            assert_eq!(daemon.reply(0, ping).await.header.ty, FrameType::Pong);
+            until("the call is deferred", || {
+                metrics.response_tasks_live.load(Ordering::Relaxed) == 0
+            })
+            .await;
+            if index + 1 == corrs.len() {
+                stopped = Some(pause.stop().await);
+            }
+            if let Some(release) = release_running.replace(release) {
+                release.send(()).unwrap();
+            }
+            started.recv_timeout(LIMIT).expect("inspect must defer");
+        }
+        release_running.unwrap().send(()).unwrap();
+        until("every inspect is done", || {
             deferred_inspect_root_count_for_test(&ctx) == 0
         })
         .await;
+        let database = hold_database(&ctx).await;
+        drop(stopped);
         Self {
             daemon,
             database,
@@ -120,7 +202,7 @@ impl SlowReply {
 
     /// Waits until the frame loop has accepted `count` deferred replies.
     async fn accepted(&self, count: usize) {
-        until("the frame loop accepts the deferred reply", || {
+        until("the frame loop accepts the deferred replies", || {
             self.daemon
                 .metrics
                 .response_tasks_live
@@ -149,57 +231,47 @@ impl SlowReply {
         }
     }
 
-    /// Lets the disk answer, ends the connection and returns every terminal
-    /// frame of request 10.
+    /// Lets the disk answer, ends the connection and returns the replies of
+    /// route 1 in the order they were sent.
     async fn finish(mut self) -> Vec<Frame> {
         self.database.send(()).unwrap();
-        let mut terminals = vec![self.daemon.reply(1, 10).await];
+        let mut replies = vec![self.daemon.reply(1, 10).await];
         self.daemon
             .send(FrameType::Goodbye, 0, 0, Value::Null)
             .await;
         tokio::time::timeout(LIMIT, async {
             while let Some(frame) = read_frame(&mut self.daemon.socket).await.unwrap() {
-                if (frame.header.channel, frame.header.corr) == (1, 10) {
-                    terminals.push(frame);
+                if frame.header.channel == 1 && matches!(frame.header.corr, 10 | 11) {
+                    replies.push(frame);
                 }
             }
         })
         .await
         .expect("the connection must close");
         self.daemon.join();
-        terminals
+        replies
     }
 }
 
-impl Daemon {
-    async fn inspect(&mut self, corr: u64) {
-        self.send(
-            FrameType::Request,
-            1,
-            corr,
-            json!({"name":"inspect", "arguments":{"scope":"README.md", "sections":"diagnostics"}}),
-        )
-        .await;
+fn assert_results_with_completion(replies: &[Frame], corrs: &[u64]) {
+    let sent: Vec<_> = replies.iter().map(|frame| frame.header.corr).collect();
+    assert_eq!(sent, corrs, "one terminal per call, in order");
+    for frame in replies {
+        let body: Value = serde_json::from_slice(&frame.body).unwrap();
+        assert_eq!(frame.header.ty, FrameType::Response, "{body}");
+        assert_eq!(body["isError"], false, "{body}");
+        assert_eq!(
+            body["structuredContent"]["bg_completions"][0]["task_id"], PENDING_TASK,
+            "{body}"
+        );
     }
-}
-
-fn assert_one_result_with_completion(terminals: &[Frame]) {
-    assert_eq!(terminals.len(), 1, "exactly one terminal per call");
-    let body: Value = serde_json::from_slice(&terminals[0].body).unwrap();
-    assert_eq!(terminals[0].header.ty, FrameType::Response, "{body}");
-    assert_eq!(body["isError"], false, "{body}");
-    assert_eq!(
-        body["structuredContent"]["bg_completions"][0]["task_id"], PENDING_TASK,
-        "{body}"
-    );
 }
 
 #[tokio::test]
 async fn slow_disk_reply_does_not_stop_another_sessions_calls() {
-    let mut slow = SlowReply::start().await;
-    // Each answer takes at least one turn of the frame loop, so the loop meets
-    // the resolved reply while these calls are served.
-    for corr in 20..24 {
+    let mut slow = SlowReplies::start(&[10]).await;
+    // The first turn of the frame loop meets the resolved reply.
+    for corr in 20..23 {
         slow.daemon
             .send(
                 FrameType::Request,
@@ -219,12 +291,12 @@ async fn slow_disk_reply_does_not_stop_another_sessions_calls() {
         }
     }
     slow.accepted(1).await;
-    assert_one_result_with_completion(&slow.finish().await);
+    assert_results_with_completion(&slow.finish().await, &[10]);
 }
 
 #[tokio::test]
 async fn cancel_and_route_close_leave_a_reply_that_is_being_finished() {
-    let mut slow = SlowReply::start().await;
+    let mut slow = SlowReplies::start(&[10]).await;
     slow.accepted(1).await;
     slow.daemon
         .send(FrameType::Cancel, 1, 10, Value::Null)
@@ -234,12 +306,12 @@ async fn cancel_and_route_close_leave_a_reply_that_is_being_finished() {
         .send(FrameType::Goodbye, 1, 0, Value::Null)
         .await;
     slow.loop_answers_ping(1001).await;
-    assert_one_result_with_completion(&slow.finish().await);
+    assert_results_with_completion(&slow.finish().await, &[10]);
 }
 
 #[tokio::test]
 async fn module_drain_leaves_a_reply_that_is_being_finished() {
-    let mut slow = SlowReply::start().await;
+    let mut slow = SlowReplies::start(&[10]).await;
     slow.accepted(1).await;
     let deadline = crate::bash_background::persistence::unix_millis() + 60_000;
     slow.daemon
@@ -251,31 +323,13 @@ async fn module_drain_leaves_a_reply_that_is_being_finished() {
         )
         .await;
     slow.loop_answers_ping(1000).await;
-    assert_one_result_with_completion(&slow.finish().await);
+    assert_results_with_completion(&slow.finish().await, &[10]);
 }
 
 #[tokio::test]
 async fn deferred_replies_of_one_session_keep_their_order() {
-    let mut slow = SlowReply::start().await;
-    slow.accepted(1).await;
-    let (started, release) = install_deferred_inspect_body_gate_for_request_for_test("subc-1-11");
-    slow.daemon.inspect(11).await;
-    started
-        .recv_timeout(LIMIT)
-        .expect("the second inspect must defer");
-    slow.accepted(1).await;
-    release.send(()).unwrap();
+    let mut slow = SlowReplies::start(&[10, 11]).await;
     slow.accepted(2).await;
     slow.loop_answers_ping(1000).await;
-    slow.database.send(()).unwrap();
-    let mut order = Vec::new();
-    while order.len() < 2 {
-        let frame = slow.daemon.recv().await;
-        if frame.header.channel == 1 && matches!(frame.header.corr, 10 | 11) {
-            assert_eq!(frame.header.ty, FrameType::Response);
-            order.push(frame.header.corr);
-        }
-    }
-    assert_eq!(order, [10, 11]);
-    slow.daemon.finish().await;
+    assert_results_with_completion(&slow.finish().await, &[10, 11]);
 }
