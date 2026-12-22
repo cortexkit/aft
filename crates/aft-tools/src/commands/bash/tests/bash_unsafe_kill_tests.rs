@@ -2,8 +2,8 @@ use super::*;
 use crate::sandbox_spawn::SpawnPlan;
 use aft_engine::test_bridge::bash_remote::with_spawn_plan_for_test;
 
-/// The user doesn't exist, so pkill would only report an error even if the
-/// check failed and the spawn seam did not hold.
+/// The tests also replace process creation with a refusal. Should both fail,
+/// pkill only reports an error, because this user doesn't exist.
 const COMMAND: &str = "touch started; pkill -u aft-test-no-such-user";
 
 /// Every launch form is refused with the same reply, twice with the same
