@@ -844,11 +844,14 @@ async fn keyed_read_resumed_step_waits_for_database() {
         .is_err(), "the old three-second cap and the default ten-second budget must not shorten the caller's deadline");
 
     call.ctx.finish_database_runtime(Ok(()));
-    let (frame, resume) = tokio::time::timeout(Duration::from_secs(2), waits.next_with_step())
+    let ready = tokio::time::timeout(Duration::from_secs(2), waits.next_with_step())
         .await
         .expect("readiness must wake the parked step");
-    assert!(matches!(resume, Some(step_order::Resume::Allowed)));
-    call.admit_with_step_and_database_wait(frame, resume, &mut waits);
+    assert!(matches!(
+        ready.step_resume,
+        Some(step_order::Resume::Allowed)
+    ));
+    call.admit_with_step_and_database_wait(ready.frame, ready.step_resume, &mut waits);
     tokio::time::resume();
     let admitted = tokio::time::timeout(Duration::from_secs(30), call.ready.recv())
         .await
@@ -877,10 +880,10 @@ async fn keyed_read_rechecks_step_probe_that_found_initializing_database() {
     assert!(!waits.is_empty());
 
     call.ctx.finish_database_runtime(Ok(()));
-    let (frame, resume) = tokio::time::timeout(Duration::from_secs(2), waits.next_with_step())
+    let ready = tokio::time::timeout(Duration::from_secs(2), waits.next_with_step())
         .await
         .expect("readiness must wake the parked step probe");
-    call.admit_with_step_and_database_wait(frame, resume, &mut waits);
+    call.admit_with_step_and_database_wait(ready.frame, ready.step_resume, &mut waits);
     let retried = tokio::time::timeout(
         Duration::from_secs(2),
         call.metrics.step_order.next_dispatch(),
@@ -965,11 +968,10 @@ async fn assert_keyed_read_database_wait_expires(
             .await
             .is_err()
     );
-    let (frame, resume) =
-        tokio::time::timeout_at(deadline + timer_tick_slack, waits.next_with_step())
-            .await
-            .expect("the read must resume when its deadline expires even if the store never opens");
-    call.admit_with_step_and_database_wait(frame, resume, &mut waits);
+    let ready = tokio::time::timeout_at(deadline + timer_tick_slack, waits.next_with_step())
+        .await
+        .expect("the read must resume when its deadline expires even if the store never opens");
+    call.admit_with_step_and_database_wait(ready.frame, ready.step_resume, &mut waits);
     assert!(waits.is_empty(), "an expired wait must not park again");
 
     let reply = next_frame(&mut call.replies).await;
@@ -1100,6 +1102,23 @@ async fn a_stop_never_returns_the_result_of_a_later_call_that_reused_the_key() {
     assert!(matches!(outcome, LedgerStopOutcome::Stopped));
     let later = row(&call.ctx, &call.key).unwrap();
     assert_eq!(later.frame.unwrap().body, recorded("later call").body);
+}
+
+#[tokio::test]
+async fn a_stop_records_its_row_once_a_briefly_busy_ledger_is_free() {
+    let (call, reply, _) = stop_after_lookup("stop-busy-ledger", None, |conn, _| {
+        conn.busy_timeout(Duration::ZERO).unwrap();
+        let other = rusqlite::Connection::open(conn.path().unwrap()).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            other.execute_batch("ROLLBACK").unwrap();
+        });
+    })
+    .await;
+    assert_eq!(reply["code"], "not_started", "{reply}");
+    let row = row(&call.ctx, &call.key).unwrap();
+    assert_eq!(row.outcome.as_deref(), Some("not_started"));
 }
 
 #[tokio::test]
@@ -1675,6 +1694,7 @@ fn route_close_tells_attached_repeats_the_call_keeps_running() {
                 terminal_claim: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 undispatched: None,
                 attached_repeat: attached,
+                drained: false,
                 stop_report: None,
                 custody_identity: None,
             },

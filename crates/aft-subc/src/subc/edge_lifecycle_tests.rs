@@ -151,6 +151,18 @@ impl Daemon {
     }
 
     async fn bind_session(&mut self, root: &Path, channel: u16, provider_v1: bool, session: &str) {
+        self.bind_with_scope(root, channel, provider_v1, session, None)
+            .await;
+    }
+
+    async fn bind_with_scope(
+        &mut self,
+        root: &Path,
+        channel: u16,
+        provider_v1: bool,
+        session: &str,
+        scope: Option<subc_protocol::scope::ScopeStamp>,
+    ) {
         let corr = u64::from(channel) + 100;
         let mut bind = serde_json::to_value(ModuleControlRequest::RouteBind {
             route_channel: channel,
@@ -162,7 +174,7 @@ impl Daemon {
             principal: Some(Principal::Direct),
             consumer_capabilities: None,
             admission_facts: Default::default(),
-            scope: None,
+            scope,
             role_versions: provider_v1
                 .then(|| std::collections::BTreeMap::from([("tool-provider".into(), "v1".into())])),
             call_mode: None,
@@ -1327,6 +1339,92 @@ async fn route_close_retires_admission_before_dispatch() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn remote_policy_refreshes_keyed_bash_after_unrelated_catalog_save() {
+    use subc_protocol::scope::{ScopeKind, ScopeStamp};
+
+    let (_dir, root) = test_support::test_root("refresh-ledger-confinement");
+    let ctx = test_support::test_ctx();
+    let mut daemon = Daemon::start(root.as_path(), &ctx, &[], dispatch).await;
+    for (channel, session) in [(1, "waiting-worker"), (2, "unrelated-worker")] {
+        let scope = ScopeStamp::new(Principal::Direct, session, 1, ScopeKind::Worker)
+            .with_owner_authorized(true);
+        daemon
+            .bind_with_scope(root.as_path(), channel, true, session, Some(scope))
+            .await;
+    }
+    ctx.wait_for_database_settled(Instant::now() + Duration::from_secs(30))
+        .await;
+
+    let release = hold_lane(&daemon.executor, &root, Lane::CallLedger).await;
+    daemon
+        .send(
+            FrameType::Request,
+            1,
+            10,
+            json!({"name":"bash", "preset":"worker", "call_key":"refresh-bash", "arguments":{
+                "command":"printf 'refreshed-%s' bash-output", "description":"Print a test marker"
+            }}),
+        )
+        .await;
+    // Admission reads the policy before queuing on the ledger lane. Wait for
+    // that queue entry so the unrelated save invalidates the carried answer.
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while daemon.executor.queued_lane_for_test(&root, "ledger-1-10") != Some(Lane::CallLedger) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("keyed bash never queued behind the ledger holder");
+    let generation = ctx.policy_confinement_generation();
+    daemon
+        .send(
+            FrameType::Request,
+            2,
+            20,
+            json!({"op":"tool.catalog", "preset":"worker", "params":{"confine":"root"}}),
+        )
+        .await;
+    let catalog = loop {
+        let frame = daemon.recv().await;
+        match (frame.header.channel, frame.header.corr) {
+            (1, 10) => panic!("keyed bash replied while its ledger lane was held"),
+            (2, 20) => break frame,
+            _ => {}
+        }
+    };
+    assert_eq!(
+        catalog.header.ty,
+        FrameType::Response,
+        "{}",
+        String::from_utf8_lossy(&catalog.body)
+    );
+    assert_ne!(ctx.policy_confinement_generation(), generation);
+
+    release.send(()).unwrap();
+    let reply = daemon.reply(1, 10).await;
+    let body: Value = serde_json::from_slice(&reply.body).unwrap();
+    assert_eq!(reply.header.ty, FrameType::Response, "{body}");
+    assert_eq!(body["isError"], false, "{body}");
+    assert!(body.to_string().contains("refreshed-bash-output"), "{body}");
+
+    // Drain the writer on disconnect to detect another terminal for the call.
+    daemon.send(FrameType::Goodbye, 0, 0, Value::Null).await;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while let Some(frame) = read_frame(&mut daemon.socket).await.unwrap() {
+            assert_ne!(
+                (frame.header.channel, frame.header.corr),
+                (1, 10),
+                "duplicate keyed bash reply"
+            );
+        }
+    })
+    .await
+    .expect("daemon writer did not close");
+    daemon.join();
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn retired_shell_does_not_block_pong_or_unrelated_bind() {
     let (project, root) = test_support::test_root("retired-shell");
     let (other, _) = test_support::test_root("unrelated-bind");
@@ -1431,3 +1529,5 @@ async fn cancel_of_unrelated_corr_keeps_bg_events_stream_open() {
 mod edge_ledger_lane_tests;
 #[path = "edge_stop_order_tests.rs"]
 mod edge_stop_order_tests;
+#[path = "recorded_call_tests.rs"]
+mod recorded_call_tests;

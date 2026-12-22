@@ -734,7 +734,7 @@ pub(super) async fn run_module_loop_with_task_scopes(
                 tokio::select! {
                     frame = reader_rx.recv() => (frame, false, false, None, None),
                     frame = run_scopes.next_ready(&mut run_ready_rx) => (frame.map(Ok), false, false, None, None),
-                    (frame, resume) = database_waits.next_with_step(), if !database_waits.is_empty() => (Some(Ok(frame)), true, false, None, resume),
+                    ready = database_waits.next_with_step(), if !database_waits.is_empty() => (Some(Ok(ready.frame)), true, ready.ledger_waited, None, ready.step_resume),
                     frame = ledger_ready_rx.recv() => (frame.map(Ok), true, true, None, None),
                     (frame, view) = settings_waits.next(), if settings_waits.waiting() => (Some(Ok(frame)), false, false, Some(view), None),
                     ready = step_order.next_dispatch() => (Some(Ok(ready.frame)), false, false, None, Some(ready.resume)),
@@ -1136,7 +1136,7 @@ pub(super) async fn run_module_loop_with_task_scopes(
                             // Admission and authority already came from the live route.
                             codemode_routes = codemode::overlay(&routes, route, identity);
                             (decoded, &codemode_routes, false)
-                        } else { match codemode_owners::admit_frame(&routes, route, decoded, &mut database_waits, &executor) {
+                        } else { match codemode_owners::admit_frame(&routes, route, decoded, ledger_waited, &mut database_waits, &executor) {
                             codemode_owners::FrameAdmission::Ready(decoded, None) => (decoded, &routes, false),
                             codemode_owners::FrameAdmission::Ready(decoded, Some(effective)) => {
                                 codemode_routes = codemode::overlay(&routes, route, effective);
@@ -1144,6 +1144,13 @@ pub(super) async fn run_module_loop_with_task_scopes(
                             }
                             codemode_owners::FrameAdmission::Deferred => continue,
                             codemode_owners::FrameAdmission::Refused(decoded, error) => {
+                                if ledger_waited {
+                                    match ledger_edge.take_admitted(&decoded.frame, true, &writer_tx, &dispatch_path_metrics).await {
+                                        Ok(true) => {}
+                                        Ok(false) => continue,
+                                        Err(error) => break Err(error),
+                                    }
+                                }
                                 if let Some(run) = routes.get(&route) {
                                     note_route_tool_call(run, &dispatch_path_metrics);
                                 }
@@ -1159,7 +1166,20 @@ pub(super) async fn run_module_loop_with_task_scopes(
                         if let Some(run) = routes.get(&route).filter(|_| codemode_call) {
                             note_route_tool_call(run, &dispatch_path_metrics);
                         }
-                        let decoded = if let Some(identity) = routes_for_call.get(&route) {
+                        // A recorded call already passed this step; only the end of its
+                        // run while it was being recorded can still refuse it.
+                        if let Some(error) = routes_for_call.get(&route).filter(|_| ledger_waited).and_then(|identity| run_scopes.ended_refusal(identity)) {
+                            match ledger_edge.take_admitted(&decoded.frame, routes.contains_key(&route), &writer_tx, &dispatch_path_metrics).await {
+                                Ok(true) => {}
+                                Ok(false) => continue,
+                                Err(error) => break Err(error),
+                            }
+                            if let Err(error) = send_provider_error(&writer_tx, &dispatch_path_metrics, &decoded.frame, error).await {
+                                break Err(error);
+                            }
+                            continue;
+                        }
+                        let decoded = if let Some(identity) = routes_for_call.get(&route).filter(|_| !ledger_waited) {
                             match run_scopes.defer(decoded, identity, &run_ready_tx) {
                                 Ok(()) => continue,
                                 Err(decoded) => decoded,
@@ -1203,39 +1223,27 @@ pub(super) async fn run_module_loop_with_task_scopes(
                                 Err(decoded) => decoded,
                             }
                         } else {decoded};
+                        // The recorded call may have outlived its confinement read.
+                        // A withdrawn call has its answer and needs no new read.
+                        let refresh = if ledger_waited && !ledger_edge.is_withdrawn(&decoded.frame) {
+                            routes_for_call.get(&route).zip(ledger_edge.waiting_cancel_signal(&decoded.frame))
+                        } else { None };
+                        let decoded = if let Some((identity, cancel)) = refresh {
+                            match database_waits.refresh_ledger_confinement(decoded, identity, &executor, cancel) {
+                                Ok(()) => continue,
+                                Err(decoded) => decoded,
+                            }
+                        } else { decoded };
                         let parsed_body = decoded.parsed_body.into_inner();
                         let confinement = decoded.confinement;
                         let frame = decoded.frame;
                         let phase_trace = decoded.phase_trace;
-                        if ledger_waited && !ledger_edge.has_waiting(&frame) {
-                            continue;
-                        }
-                        if ledger_waited && ledger_edge.is_withdrawn(&frame) {
-                            // tool.withdraw settled this held call before its
-                            // question was filed: end it without asking.
-                            ledger_edge.finish_waiting(&frame);
-                            match ledger_edge.withdrawn_frame(route, frame.header.corr,
-                                frame.header.ver, frame.header.flags) {
-                                 Some(Ok(withdrawn)) if routes.contains_key(&route) => {
-                                    if let Err(error) = send_reliable_writer_frame(&writer_tx,
-                                        &dispatch_path_metrics, withdrawn, "withdrawn held call").await {
-                                        break Err(error);
-                                    }
-                                }
-                                Some(Err(error)) => break Err(SubcError::FrameBuild(error)),
-                                 Some(Ok(_)) | None => {}
-                            }
-                            continue;
-                        }
-                        if ledger_waited && ledger_edge.finish_waiting(&frame) {
-                            let cancelled = match build_error_frame(frame.header.ver,
-                                route.channel, route.epoch, frame.header.corr,
-                                frame.header.flags, "cancelled", "request cancelled") {
-                                Ok(frame) => frame,
+                        if ledger_waited {
+                            match ledger_edge.take_admitted(&frame, routes.contains_key(&route), &writer_tx, &dispatch_path_metrics).await {
+                                Ok(true) => {}
+                                Ok(false) => continue,
                                 Err(error) => break Err(error),
-                            };
-                            wire::spawn_reliable_writer_frame(&writer_tx, &dispatch_path_metrics, cancelled, "cancelled ledger admission");
-                            continue;
+                            }
                         }
                         let result = if management_routes.contains_key(&route)
                             && gh_relay_operation(&frame).is_some()
@@ -1476,7 +1484,7 @@ pub(super) async fn run_module_loop_with_task_scopes(
                                 });
                                  let admission_frames = match database_waits.drain_for_module_drain()
                                      .and_then(|mut frames| {
-                                         frames.extend(ledger_edge.drain_for_module_drain()?);
+                                         frames.extend(ledger_edge.drain_for_module_drain(&writer_tx, &dispatch_path_metrics)?);
                                           frames.extend(run_scopes.drain()?);
                                           frames.extend(step_order.drain()?);
                                          Ok(frames)

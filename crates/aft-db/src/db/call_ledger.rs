@@ -899,6 +899,20 @@ pub fn settle_with_tool_result_source(
     Ok(true)
 }
 
+/// Remove a call that was recorded but never started, so its key can be used
+/// again. The event id keeps a later call under the same key safe. A stored
+/// withdrawal must stay: a resend would otherwise run a call its caller withdrew.
+pub fn forget_undispatched(conn: &Connection, key: &Key, event_id: &str) -> rusqlite::Result<bool> {
+    let forgotten = conn.execute(
+        "DELETE FROM call_ledger WHERE carrier=?1 AND call_key=?2 AND event_id=?3 AND state<>'Settled' AND task_id IS NULL AND withdraw_answer IS NULL",
+        params![key.carrier, key.call_key, event_id],
+    )? == 1;
+    if forgotten {
+        aft_base::scope_watch_events::changed(aft_base::scope_watch_events::Source::Held);
+    }
+    Ok(forgotten)
+}
+
 fn validate_tool_result_source(
     frame: &RecordedFrame,
     source: Option<&[u8]>,

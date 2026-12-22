@@ -137,6 +137,7 @@ impl Restart {
             &self.routes,
             channel(9),
             decoded,
+            false,
             &mut self.waits,
             &self.executor,
         )

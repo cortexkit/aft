@@ -1,12 +1,14 @@
-use super::{attach, ledger_admission, LedgerEdge};
-use crate::context::Executor;
-use crate::db::call_ledger::{Admission, Row, State};
+use super::admission_close::{retry_busy, RELEASE_BOUND};
+use super::{attach, LedgerEdge};
+use crate::context::{AppContext, Executor};
+use crate::db::call_ledger::{self as ledger_db, Admission, Row, State};
 use crate::executor::Lane;
 use crate::protocol::Response;
 use crate::subc::wire::WriterFrame;
 use crate::subc::{
     await_executor_response, occipital_carrier_route, route_key, send_reliable_writer_frame,
-    step_order, DispatchPathMetrics, ResponseTaskGuard, RouteChannel, SubcError, WriterSender,
+    step_order, DispatchPathMetrics, PersistentCancelSignal, ResponseTaskGuard, RouteChannel,
+    SubcError, WriterSender,
 };
 use std::sync::Arc;
 
@@ -29,6 +31,35 @@ enum Ended {
     /// No row describes it: its key names another call or one still running,
     /// the call it repeated is gone, or the ledger could not be used.
     NotRecorded,
+}
+
+/// Records a call that was stopped before its admission as cancelled and not
+/// started, unless its key already names a call. Its caller waits for this.
+fn record_cancelled(
+    ctx: &AppContext,
+    request_id: &str,
+    call: &step_order::LedgerCall,
+    include_body: bool,
+) -> Result<Admission, String> {
+    if let Some(refusal) = ctx.database_runtime_refusal(request_id, "bash") {
+        return Err(refusal.data["message"].as_str().unwrap_or_default().into());
+    }
+    let db = ctx.db().ok_or("the call ledger is unavailable")?;
+    retry_busy(RELEASE_BOUND, || {
+        let conn = db.lock().map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let now = ledger_db::now_ms();
+        ledger_db::reduce_expired(&conn, &call.key, now)?;
+        ledger_db::admit_not_started(
+            &conn,
+            &call.key,
+            &call.digest,
+            call.scope.as_ref(),
+            "cancelled",
+            include_body,
+            now,
+        )
+    })
+    .map_err(|error| error.to_string())
 }
 
 impl LedgerEdge {
@@ -83,8 +114,7 @@ impl LedgerEdge {
                         }
                     }
                     Some((Ok(Some(_)), _)) => Ended::NotRecorded,
-                    _ => match ledger_admission::run_cancelled(ctx, &job_id, &ledger, include_body)
-                    {
+                    _ => match record_cancelled(ctx, &job_id, &ledger, include_body) {
                         Ok(Admission::New) => Ended::NotStarted,
                         Ok(Admission::Repeat(row)) if row.state == State::Settled => {
                             Ended::Finished(Box::new(row))
@@ -94,8 +124,7 @@ impl LedgerEdge {
                             // Nothing was written, so a resend of the key is
                             // admitted as a new call instead of waiting.
                             log::warn!(
-                                "a session stop could not record a cancelled step call: {}",
-                                error.data["message"].as_str().unwrap_or("unknown error")
+                                "a session stop could not record a cancelled step call: {error}"
                             );
                             Ended::NotRecorded
                         }
@@ -158,6 +187,18 @@ impl LedgerEdge {
             request,
             confirmation,
         }
+    }
+
+    pub(in crate::subc) fn waiting_cancel_signal(
+        &self,
+        request: &subc_protocol::Frame,
+    ) -> Option<PersistentCancelSignal> {
+        let route = route_key(request.header.channel, request.header.epoch);
+        self.waiting
+            .lock()
+            .unwrap()
+            .get(&(route, request.header.corr))
+            .map(|wait| wait.cancel.clone())
     }
 
     pub(in crate::subc) fn stop_waiting_for_owner(
