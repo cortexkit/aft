@@ -333,6 +333,8 @@ mod receiving {
                 session: "session".into(),
                 harness: "opencode".into(),
                 operation: crate::backup::new_op_id(),
+                scope: None,
+                history: Default::default(),
             });
             let (report, _) = feed(&mut receiver, vector);
             let report = render_report(&report);
@@ -363,35 +365,48 @@ mod receiving {
 
         let vector = "failed-missing";
         let requested = &return_vector_paths(vector)[0];
-        let dir = tempfile::tempdir().unwrap();
-        let root = fs::canonicalize(dir.path()).unwrap();
-        let local = root.join(requested);
-        fs::create_dir_all(local.parent().unwrap()).unwrap();
-        let submitted = stamp_paths(&root, &return_vector_paths(vector));
-        fs::write(&local, "created while it ran").unwrap();
-        // A file where the undo folder belongs makes every save fail.
-        let storage = tempfile::tempdir().unwrap();
-        let blocked = storage.path().join("blocked");
-        fs::write(&blocked, "").unwrap();
-        let mut store = BackupStore::new_for_unit_test();
-        store.set_storage_dir(blocked, 72);
-        let (_dir, private) = private_folder();
-        let mut receiver = receiver(vector, &root, &private).keep_local_edits(LocalEdits {
-            submitted,
-            store: Some(Arc::new(parking_lot::Mutex::new(store))),
-            session: "session".into(),
-            harness: "opencode".into(),
-            operation: crate::backup::new_op_id(),
-        });
-        let (report, _) = feed(&mut receiver, vector);
-        let report = render_report(&report);
-        assert!(
-            report.contains(&format!(
-                "{requested}: not returned (could not write it here: a newer local version could not be saved for undo: "
-            )),
-            "{report}"
-        );
-        assert_eq!(fs::read_to_string(&local).unwrap(), "created while it ran");
+        let head: subc_protocol::scope::ScopeStamp = serde_json::from_value(serde_json::json!({
+            "owner":{"kind":"reserved", "module_id":"prefrontal"}, "ref":"scope",
+            "scope_epoch":1, "kind":"head", "owner_authorized":true,
+            "attributes":{"agent_id":"agent"}
+        }))
+        .unwrap();
+        // A file where the undo folder belongs makes every save fail. Without
+        // aft.db nothing tells whether the chat still belongs to its agent.
+        for (scope, undo_folder, reason) in [
+            (None, "blocked", ""),
+            (Some(head), "free", "undo history is unavailable)"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = fs::canonicalize(dir.path()).unwrap();
+            let local = root.join(requested);
+            fs::create_dir_all(local.parent().unwrap()).unwrap();
+            let submitted = stamp_paths(&root, &return_vector_paths(vector));
+            fs::write(&local, "created while it ran").unwrap();
+            let storage = tempfile::tempdir().unwrap();
+            fs::write(storage.path().join("blocked"), "").unwrap();
+            let mut store = BackupStore::new_for_unit_test();
+            store.set_storage_dir(storage.path().join(undo_folder), 72);
+            let (_dir, private) = private_folder();
+            let mut receiver = receiver(vector, &root, &private).keep_local_edits(LocalEdits {
+                submitted,
+                store: Some(Arc::new(parking_lot::Mutex::new(store))),
+                session: "session".into(),
+                harness: "opencode".into(),
+                operation: crate::backup::new_op_id(),
+                scope,
+                history: Default::default(),
+            });
+            let (report, _) = feed(&mut receiver, vector);
+            let report = render_report(&report);
+            assert!(
+                report.contains(&format!(
+                    "{requested}: not returned (could not write it here: a newer local version could not be saved for undo: {reason}"
+                )),
+                "{report}"
+            );
+            assert_eq!(fs::read_to_string(&local).unwrap(), "created while it ran");
+        }
     }
 
     #[test]

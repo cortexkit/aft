@@ -1248,6 +1248,7 @@ impl BackupStore {
 
     fn set_storage_dir_inner(&mut self, dir: PathBuf, harness: Option<String>, ttl_hours: u32) {
         crate::project_content::register_storage_root(&dir);
+        self.maintenance_ttl_hours = ttl_hours;
         if self.storage_dir.as_ref() == Some(&dir) && self.storage_harness == harness {
             return;
         }
@@ -1258,7 +1259,6 @@ impl BackupStore {
         self.storage_dir = Some(dir);
         self.storage_harness = harness;
         self.resident_namespace = self.effective_storage_harness();
-        self.maintenance_ttl_hours = ttl_hours;
         self.entries.clear();
         self.disk_index.clear();
         self.session_meta.clear();
