@@ -920,6 +920,43 @@ fn audit_encoded_reserved_bytes_are_rejected_by_the_shared_api_contract() {
 }
 
 #[test]
+fn a_colon_is_literal_after_the_first_segment_and_never_a_scheme_or_port() {
+    let request = |path: &str| WireRequest::Get {
+        repository: "cortexkit/aft".into(),
+        args: GetArgs {
+            path: path.into(),
+            query: BTreeMap::new(),
+            accept: Accept::Json,
+        },
+    };
+    let tree = "git/trees/0123456789abcdef0123456789abcdef01234567:crates";
+    assert!(request(tree).validate().is_ok());
+    wire(&ReadRequest::Get {
+        path: format!("/repos/cortexkit/aft/{tree}"),
+        accept: None,
+    });
+    for path in [
+        "https://api.github.com/repos/other/repo",
+        "https:/api.github.com",
+        "contents/https://example.com",
+        "host:80/issues",
+        ":80/issues",
+        "git/trees/main%3Acrates",
+        "git/trees/main%3acrates",
+    ] {
+        assert!(request(path).validate().is_err(), "{path}");
+        #[cfg(unix)]
+        assert!(request(path).canonicalize_worker_path().is_err(), "{path}");
+    }
+    #[cfg(unix)]
+    {
+        let mut canonical = request(tree);
+        canonical.canonicalize_worker_path().unwrap();
+        assert_eq!(canonical, request(tree));
+    }
+}
+
+#[test]
 fn audit_search_boolean_operators_and_parentheses_cannot_escape_appended_repo() {
     for q in [
         "needle OR other",

@@ -3,6 +3,10 @@ use crate::gh_shim::vocabulary;
 use std::sync::{Mutex, Weak};
 use subc_client_rs::{CallOptions, CloseRouteOptions, SubcConsumer};
 
+/// Marks the relay's own refusal of a read that no vocabulary rule covers. The
+/// provider uses the same error code when both sides know the action but hold
+/// different definitions of it, and only the first case is about the path.
+pub(crate) const REASON_NO_MATCHING_READ: &str = "no_matching_read";
 pub(super) const ACTION_DIGEST_CAPABILITY: &str = "plexus:github.action-digest/v1";
 pub(crate) const ACTION_DIGEST_UNSUPPORTED: &str = "action_digest_unsupported";
 pub(super) const REASON_CAPABILITY_ABSENT: &str = "capability_absent";

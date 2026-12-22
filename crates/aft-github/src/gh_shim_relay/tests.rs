@@ -1717,6 +1717,7 @@ async fn action_digest_read_routing_requires_advertisement_and_uses_the_matching
             assert_eq!(sent.len(), 1, "unmatched read reached Service Connections");
             assert_eq!(reply["error"]["code"], ACTION_DIGEST_UNSUPPORTED);
             assert_eq!(reply["error"]["transmission"], "not_sent");
+            assert_eq!(reply["error"]["reason"], REASON_NO_MATCHING_READ);
         } else {
             assert_eq!(sent.len(), 2);
             assert_eq!(reply["result"]["sent"], true);
