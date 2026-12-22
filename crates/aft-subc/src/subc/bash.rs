@@ -11884,7 +11884,7 @@ mod grant_path_tests {
         }
 
         let assert_bucket = |bucket: &str| {
-            let mut store = ctx.backup().lock();
+            let store = ctx.backup().lock();
             assert_eq!(
                 store.history(DEADLINE_SESSION, &path).len(),
                 usize::from(bucket != "runner"),
