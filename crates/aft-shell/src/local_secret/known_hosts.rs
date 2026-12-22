@@ -827,9 +827,18 @@ mod tests {
         let ((_, key), (_, revoked)) = (test_key(1), test_key(2));
         let source = servers(&key, &revoked);
         let (copy, left_out) = KnownHosts(source.clone()).scrambled_copy().unwrap();
+        // Base64 has none of these characters, so a random hash can't hold a match.
         for name in [
-            "test", "Plain", "10.0.0.5", "port", "2222", "wild", "alice", "laptop", "note", "!",
-            "?", "#",
+            "Plain.test",
+            ".test",
+            "10.0.0.5",
+            "]:2222",
+            "wild.",
+            "alice@",
+            "@laptop",
+            "!",
+            "?",
+            "#",
         ] {
             assert!(source.contains(name), "{name}");
             assert!(!copy.contains(name), "{name}: {copy}");
