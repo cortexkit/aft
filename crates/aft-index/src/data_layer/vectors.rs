@@ -52,6 +52,7 @@ use crate::semantic_index::{
 use crate::symbols::SymbolKind;
 
 mod compaction_log;
+mod merge_memory;
 
 use compaction_log::{Check as MergeCheck, Outcome as MergeOutcome, Phase as MergePhase};
 
@@ -2324,14 +2325,28 @@ impl VectorPlane {
         }
         let parts = self.checkout.vector_parts();
         if let Some(snapshot) = &loaded._snapshot {
-            let segments = loaded.open.values().map(|segment| {
+            let open = loaded.open.values().collect::<Vec<_>>();
+            let segments = open.iter().map(|segment| {
                 let entry = snapshot
                     .manifest()
                     .segment(segment.id())
                     .expect("loaded segment");
                 (segment.as_ref(), entry.len)
             });
-            let rejected = merge_group(segments, self.merge, merge_now_ms()).is_err();
+            let now = merge_now_ms();
+            let live = merge_memory::recall(family, self.producer.model.id(), now);
+            // A segment written since the last attempt has no measured size.
+            // Counting it as empty can only make a merge look possible, never
+            // hide one, so a merge that would fit the remembered sizes always
+            // reaches the writer.
+            let rejected = merge_group(segments, self.merge, now).map_or(true, |group| {
+                live.is_some_and(|live| {
+                    let mut candidates = group.candidates(|place| {
+                        live.get(&open[place].id()).copied().unwrap_or_default()
+                    });
+                    choose_merge(&mut candidates, self.merge.budget, group.pressure).is_empty()
+                })
+            });
             // Confirm only a rejection. A concurrent publication, a damaged
             // manifest, or an unreadable directory leaves the decision to
             // the writer rather than letting an old view veto the merge.
@@ -2542,6 +2557,19 @@ struct MergeGroup {
     pressure: bool,
 }
 
+impl MergeGroup {
+    fn candidates(&self, live_bytes: impl Fn(usize) -> usize) -> Vec<MergeCandidate> {
+        self.eligible
+            .iter()
+            .map(|&(place, size)| MergeCandidate {
+                place,
+                size,
+                copy_bytes: live_bytes(place),
+            })
+            .collect()
+    }
+}
+
 /// A group starts with two segments within the size ratio. If every sorted
 /// adjacent pair fails that test and there is no fan-out pressure, no group
 /// can merge even if the vectors that checkouts still use fit the copy budget.
@@ -2720,7 +2748,7 @@ fn merge_vector_segments(
             .expect("opened under this manifest");
         (segment, entry.len)
     });
-    let MergeGroup { eligible, pressure } = match merge_group(lengths, limits, now) {
+    let group = match merge_group(lengths, limits, now) {
         Ok(group) => group,
         Err(outcome) => {
             check.outcome(outcome);
@@ -2794,19 +2822,21 @@ fn merge_vector_segments(
     }
 
     let per_vector = VectorSectionsBuilder::bytes_per_vector(model.dimensions as usize);
-    let mut candidates: Vec<MergeCandidate> = eligible
-        .into_iter()
-        .map(|(place, size)| MergeCandidate {
-            place,
-            size,
-            copy_bytes: reached_texts
-                .get(&place)
-                .map_or(0, HashSet::len)
-                .saturating_mul(per_vector),
-        })
-        .collect();
-    let mut taken = choose_merge(&mut candidates, limits.budget, pressure);
+    let live_bytes = |place| {
+        reached_texts
+            .get(&place)
+            .map_or(0, HashSet::len)
+            .saturating_mul(per_vector)
+    };
+    let mut candidates = group.candidates(live_bytes);
+    let mut taken = choose_merge(&mut candidates, limits.budget, group.pressure);
     if taken.is_empty() {
+        let live = ours
+            .iter()
+            .enumerate()
+            .map(|(place, segment)| (segment.segment().id(), live_bytes(place)))
+            .collect();
+        merge_memory::remember(parts.family.dir(), model.id(), now, live);
         check.outcome(MergeOutcome::BudgetRejected);
         return Ok(None);
     }
@@ -3072,6 +3102,8 @@ impl VectorPlane {
 
 #[cfg(test)]
 mod tests {
+    mod compaction;
+
     use std::collections::BTreeSet;
 
     use aft_store::ids::{Digest128, FamilyId};

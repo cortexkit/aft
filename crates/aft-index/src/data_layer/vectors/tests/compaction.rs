@@ -1,0 +1,332 @@
+//! How often a fill attempts a merge of vector segments under the store's
+//! writer.
+
+use super::*;
+
+const MERGE_LIMIT: usize = 2;
+const HOUR_MS: u64 = 60 * 60 * 1000;
+
+fn writer_attempts(run: impl FnOnce()) -> usize {
+    MERGE_WRITER_ATTEMPTS.with(|attempts| attempts.set(0));
+    run();
+    MERGE_WRITER_ATTEMPTS.with(std::cell::Cell::get)
+}
+
+/// Sets the clock merges read, and restores the real one when dropped.
+struct MergeClock;
+
+impl MergeClock {
+    fn at(now: u64) -> Self {
+        MERGE_NOW_MS.with(|clock| clock.set(Some(now)));
+        Self
+    }
+}
+
+impl Drop for MergeClock {
+    fn drop(&mut self) {
+        MERGE_NOW_MS.with(|clock| clock.set(None));
+    }
+}
+
+/// A family with four old vector segments over a limit of two, any one of
+/// which fits the copy budget while no two do.
+struct FullFamily {
+    store: tempfile::TempDir,
+    root: tempfile::TempDir,
+    checkout: Arc<Checkout>,
+    plane: VectorPlane,
+    recorder: Recorder,
+}
+
+impl FullFamily {
+    fn new() -> Self {
+        let store = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        for i in 0..4 {
+            extra_file(root.path(), i, &format!("value + {i}"));
+        }
+        let checkout = bind(store.path(), root.path());
+        let mut plane = Self::plane_of(&checkout);
+        plane.merge.merge_at = usize::MAX;
+        let mut recorder = Recorder::default();
+        assert_eq!(fill(&plane, &mut recorder, 1).segments_published, 4);
+        plane.merge.merge_at = MERGE_LIMIT;
+        let loaded = plane.load().unwrap();
+        let smallest = loaded
+            .open
+            .values()
+            .map(|segment| VectorSegment::open(segment).unwrap().unwrap().len())
+            .min()
+            .unwrap();
+        plane.merge.budget =
+            2 * smallest as usize * VectorSectionsBuilder::bytes_per_vector(DIMENSIONS) - 1;
+        Self {
+            store,
+            root,
+            checkout,
+            plane,
+            recorder,
+        }
+    }
+
+    fn plane_of(checkout: &Arc<Checkout>) -> VectorPlane {
+        VectorPlane::new(Arc::clone(checkout), producer(), 100).with_merge_grace(Duration::ZERO)
+    }
+
+    fn idle_fills(&mut self, fills: usize) -> usize {
+        let (plane, recorder) = (&self.plane, &mut self.recorder);
+        writer_attempts(|| {
+            for _ in 0..fills {
+                let report = fill(plane, recorder, 1);
+                assert_eq!((report.files_queued, report.merges), (0, 0));
+            }
+        })
+    }
+}
+
+#[test]
+fn a_rejected_merge_is_not_attempted_again_while_the_segments_are_the_same() {
+    let mut family = FullFamily::new();
+    let generation = family.plane.load().unwrap().generation;
+    assert_eq!(family.idle_fills(10), 1);
+    assert_eq!(family.plane.load().unwrap().generation, generation);
+
+    // Another checkout of the repository sees the same segments.
+    let other = Arc::new(
+        Checkout::bind(
+            Arc::new(DataLayer::new(8 << 20, 2)),
+            family.store.path(),
+            super::family(),
+            family.root.path(),
+        )
+        .unwrap(),
+    );
+    let mut plane = FullFamily::plane_of(&other);
+    plane.merge = family.plane.merge;
+    assert!(other.view().is_some());
+    family.plane = plane;
+    family.checkout = other;
+    assert_eq!(family.idle_fills(3), 0);
+}
+
+#[test]
+fn a_new_segment_that_fits_is_merged_right_after_a_rejection() {
+    let mut family = FullFamily::new();
+    assert_eq!(family.idle_fills(3), 1);
+    // No checkout reads this vector, so merging it copies nothing.
+    let mut unread = VectorSectionsBuilder::new(producer().model).unwrap();
+    unread
+        .add_vector(TextDigest::of(b"unread"), &vector_of("unread"))
+        .unwrap();
+    publish_vectors(&family.checkout, unread).unwrap();
+    let before = answers(&family.plane, &family.checkout);
+    let attempts = writer_attempts(|| {
+        let report = fill(&family.plane, &mut family.recorder, 1);
+        assert_eq!((report.merges, report.merged_segments), (1, 2));
+    });
+    assert_eq!(attempts, 1);
+    assert_eq!(vector_segment_count(&family.checkout), 4);
+    assert_eq!(answers(&family.plane, &family.checkout), before);
+}
+
+#[test]
+fn a_rejected_merge_is_tried_again_after_an_hour() {
+    let mut family = FullFamily::new();
+    let start = unix_ms() + 1000;
+    let _clock = MergeClock::at(start);
+    assert_eq!(family.idle_fills(3), 1);
+    // Stands in for checkouts that went away: more now fits than was measured.
+    family.plane.merge.budget = ROUND_BYTES;
+    // Four small segments still do not count as measured-too-big for good.
+    family.recorder = Recorder::default();
+    let _clock = MergeClock::at(start + HOUR_MS);
+    let attempts = writer_attempts(|| {
+        assert_eq!(fill(&family.plane, &mut family.recorder, 1).merges, 1);
+    });
+    assert_eq!(attempts, 1);
+}
+
+#[test]
+fn a_clock_set_back_does_not_extend_a_rejection() {
+    let mut family = FullFamily::new();
+    let start = unix_ms() + HOUR_MS;
+    let _clock = MergeClock::at(start);
+    assert_eq!(family.idle_fills(3), 1);
+    let _clock = MergeClock::at(start - HOUR_MS / 2);
+    assert_eq!(family.idle_fills(1), 1);
+}
+
+/// What more, smaller segments cost a meaning search: the same vectors and
+/// files stored as eight segments near the copy budget, and as those eight
+/// plus eight small ones. A third copy of the first layout shows the noise.
+#[test]
+#[ignore = "release scaling measurement"]
+fn meaning_search_latency_by_small_segment_count() {
+    assert!(!cfg!(debug_assertions), "use a release build");
+    const BIG: usize = 8;
+    const SMALL: usize = 8;
+    const SMALL_FILES: usize = 10;
+    const CHUNKS: usize = 50;
+    const QUERIES: usize = 32;
+    const ROUNDS: usize = 400;
+    let cpu = || crate::clock::ThreadCpuSample::now();
+    for dimensions in [384_usize, 1024] {
+        let model = ModelIdentity {
+            name: "probe".into(),
+            revision: "1".into(),
+            dimensions: dimensions as u32,
+            normalized: false,
+            text_template: 1,
+            chunk_template: 1,
+        };
+        // Just over half the copy budget: too big to merge with its like.
+        let per_segment =
+            (ROUND_BYTES / 2) / VectorSectionsBuilder::bytes_per_vector(dimensions) + CHUNKS;
+        let big_files = per_segment.div_ceil(CHUNKS);
+        let files = BIG * big_files + SMALL * SMALL_FILES;
+        let root = tempfile::tempdir().unwrap();
+        let name = |file: usize| format!("src/f{file}.rs");
+        for file in 0..files {
+            write(root.path(), &name(file), &format!("// {file}\n"));
+        }
+        // Vectors around a few hundred shared directions, as chunks of one
+        // project are, from a fixed generator.
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut noise = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 40) as f32 / (1_u32 << 24) as f32 - 0.5
+        };
+        let topics: Vec<Vec<f32>> = (0..256)
+            .map(|_| (0..dimensions).map(|_| noise()).collect())
+            .collect();
+        let mut near = |topic: usize, spread: f32| -> Vec<f32> {
+            topics[topic % topics.len()]
+                .iter()
+                .map(|value| value + spread * noise())
+                .collect()
+        };
+        let vectors: Vec<Vec<f32>> = (0..files * CHUNKS)
+            .map(|chunk| near(chunk / CHUNKS, 1.0))
+            .collect();
+        let queries: Vec<Vec<f32>> = (0..QUERIES).map(|query| near(query * 7, 1.5)).collect();
+
+        let layout = |separate_small: bool| {
+            let store = tempfile::tempdir().unwrap();
+            let checkout = Checkout::bind_planes(
+                Arc::new(DataLayer::new(1 << 30, 2)),
+                store.path(),
+                family(),
+                root.path(),
+                super::super::super::checkout::Planes {
+                    callgraph: false,
+                    ..super::super::super::checkout::Planes::ALL
+                },
+            )
+            .unwrap();
+            checkout.build().unwrap();
+            let checkout = Arc::new(checkout);
+            let mut segments: Vec<Vec<usize>> = (0..BIG)
+                .map(|segment| (segment * big_files..(segment + 1) * big_files).collect())
+                .collect();
+            for small in 0..SMALL {
+                let from = BIG * big_files + small * SMALL_FILES;
+                let small_files = (from..from + SMALL_FILES).collect::<Vec<_>>();
+                if separate_small {
+                    segments.push(small_files);
+                } else {
+                    segments[small % BIG].extend(small_files);
+                }
+            }
+            for files in segments {
+                let mut builder = VectorSectionsBuilder::new(model.clone()).unwrap();
+                for file in files {
+                    let path = name(file).into_bytes();
+                    let content = ContentKey::of(format!("// {file}\n").as_bytes());
+                    let mut map = Vec::new();
+                    let mut details = Vec::new();
+                    for chunk in 0..CHUNKS {
+                        let at = file * CHUNKS + chunk;
+                        let text = TextDigest::of(&at.to_le_bytes());
+                        builder.add_vector(text, &vectors[at]).unwrap();
+                        map.push(Chunk {
+                            text,
+                            exported: chunk % 2 == 0,
+                            failed: false,
+                        });
+                        details.push(ChunkDetail {
+                            kind: 0,
+                            start_line: chunk as u32,
+                            end_line: chunk as u32 + 1,
+                            name: format!("chunk_{at}"),
+                            qualified_name: None,
+                            snippet: String::new(),
+                            failure: None,
+                        });
+                    }
+                    builder
+                        .add_chunk_map_with_details(
+                            content,
+                            &path,
+                            &map,
+                            FileDetails {
+                                failure: None,
+                                chunks: details,
+                            },
+                        )
+                        .unwrap();
+                }
+                publish_vectors(&checkout, builder).unwrap();
+            }
+            let plane = VectorPlane::new(
+                Arc::clone(&checkout),
+                Producer::for_stored_model(model.clone()),
+                100_000,
+            );
+            plane.refresh().unwrap();
+            (store, checkout, plane)
+        };
+        let layouts = [layout(false), layout(true), layout(false)];
+        let labels = ["8 big", "8 big + 8 small", "8 big again"];
+        let mut wall = vec![Vec::new(); layouts.len()];
+        let mut used = vec![Vec::new(); layouts.len()];
+        for round in 0..ROUNDS {
+            let query = &queries[round % QUERIES];
+            let mut expected: Option<Vec<String>> = None;
+            for turn in 0..layouts.len() {
+                let which = (turn + round) % layouts.len();
+                let (_, checkout, plane) = &layouts[which];
+                let view = checkout.view().unwrap();
+                let started = Instant::now();
+                let start_cpu = cpu();
+                let answer = plane.search(&view, query, 50, &|_| true).unwrap();
+                let took_cpu = crate::clock::ThreadCpuSample::elapsed(start_cpu, cpu());
+                let took = started.elapsed();
+                let found = rows(&answer.results);
+                assert_eq!(found.len(), 50);
+                assert_eq!(*expected.get_or_insert_with(|| found.clone()), found);
+                // The first pass over the queries reads the blocks in.
+                if round >= QUERIES {
+                    wall[which].push(took.as_secs_f64() * 1000.0);
+                    used[which].push(took_cpu.unwrap_or(took).as_secs_f64() * 1000.0);
+                }
+            }
+        }
+        let median = |values: &mut Vec<f64>| {
+            values.sort_by(f64::total_cmp);
+            values[values.len() / 2]
+        };
+        for (which, label) in labels.iter().enumerate() {
+            println!(
+                "PROBE dimensions={dimensions} vectors={} layout={label:?} segments={} searches={} median_wall_ms={:.3} median_cpu_ms={:.3} mean_cpu_ms={:.3}",
+                files * CHUNKS,
+                layouts[which].2.load().unwrap().open.len(),
+                wall[which].len(),
+                median(&mut wall[which]),
+                median(&mut used[which]),
+                used[which].iter().sum::<f64>() / used[which].len() as f64,
+            );
+        }
+    }
+}
