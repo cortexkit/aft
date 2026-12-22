@@ -636,6 +636,8 @@ mod first_parent {
             comparison("ahead", TIP, TIP),
             comparison("behind", TIP, RECORDED_BASE),
             comparison("behind", OTHER, FIRST_PARENT),
+            // Contradicts itself: a commit ahead of the tip isn't its merge base.
+            comparison("ahead", TIP, FIRST_PARENT),
         ] {
             let mut github = stale_base();
             github.set(&to_tip(), reply);

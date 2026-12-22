@@ -807,7 +807,7 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(20));
         }
         let start = Instant::now();
-        let failure = shell_batch(&scripts("printf ok"), 2, Duration::from_secs(1))
+        let failure = shell_batch(&scripts("printf ok"), 2, Duration::from_millis(500))
             .err()
             .unwrap();
         assert_eq!((failure.index, failure.timed_out), (0, true));
