@@ -34,7 +34,7 @@ use regex::{Regex, RegexBuilder};
 use serde::Deserialize;
 
 use crate::compress::caps::{cap_classified_blocks_with, ClassifiedBlock, DropClass};
-use crate::compress::line_cut::truncated_marker;
+use crate::compress::line_cut::{omitted_marker, truncated_marker};
 use crate::compress::CompressionResult;
 
 /// Approximate per-regex byte budget. Matches the budget RTK uses for its
@@ -689,6 +689,12 @@ fn cap_selected_lines(
         let kept = crate::compress::line_cut::render_cut(selected, plan, omitted, "lines");
         return CompressionResult::with_inner_drop(kept.join("\n"), false);
     }
+    if matches!(filter.keep, KeepMode::Middle) {
+        return CompressionResult::with_inner_drop(
+            join_around_cut(selected, max_lines / 2, kept_line_count - max_lines),
+            false,
+        );
+    }
     let text = selected.join("\n");
     if matches!(filter.keep, KeepMode::Tail) && !strip_removed_lines {
         return CompressionResult::with_prefix_drop(
@@ -821,7 +827,7 @@ fn cap_lines(
             let tail_count = max_lines - head_count;
             let mut kept: Vec<String> = lines.iter().take(head_count).cloned().collect();
             kept.extend(lines.iter().skip(lines.len() - tail_count).cloned());
-            kept
+            vec![join_around_cut(&kept, head_count, lines.len() - max_lines)]
         }
     };
     if matches!(keep, KeepMode::Tail) && !had_prior_line_drop {
@@ -830,6 +836,15 @@ fn cap_lines(
     } else {
         CompressionResult::with_inner_drop(kept.join("\n"), false)
     }
+}
+
+/// Join the lines a middle cap kept, with a marker where it left `omitted`
+/// lines out after the first `head_count`.
+fn join_around_cut(kept: &[String], head_count: usize, omitted: usize) -> String {
+    let marker = omitted_marker(omitted, "lines");
+    let mut lines: Vec<&str> = kept.iter().map(String::as_str).collect();
+    lines.insert(head_count, &marker);
+    lines.join("\n")
 }
 
 fn parse_drop_class(value: &str) -> Result<DropClass, String> {
@@ -1087,10 +1102,9 @@ keep = "middle"
         );
         let input = "1\n2\n3\n4\n5\n6\n7\n8";
         let out = apply_filter(&filter, input);
-        assert_eq!(out.text, "1\n2\n7\n8");
+        assert_eq!(out.text, "1\n2\n... 4 lines omitted ...\n7\n8");
         assert!(out.had_inner_drop);
         assert!(!out.offset_hint_eligible);
-        assert_eq!(out.text.lines().count(), 4);
     }
 
     #[test]
