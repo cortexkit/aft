@@ -140,6 +140,49 @@ fn a_walk_made_while_the_watcher_attaches_is_not_kept() {
     );
 }
 
+/// Whether status calls the project's diagnostics complete. No server runs in
+/// these tests, so it may only while the stored result names none.
+fn diagnostics_complete(fixture: &Fixture) -> bool {
+    fixture.ctx.lsp().project_diagnostics_authority().0
+}
+
+#[test]
+fn a_walk_that_ended_before_the_watcher_attached_is_followed_by_one_more() {
+    let let_go: [fn(&Fixture); 2] = [
+        // A caller waits for the result.
+        |fixture| {
+            assert!(fixture
+                .ctx
+                .wait_for_project_applicability(Duration::from_secs(60)));
+        },
+        // The watcher takes longer than the walk waits for it.
+        |fixture| {
+            fixture.waits(|waits| waits.watcher_at_most = Duration::from_millis(10));
+            fixture.ctx.set_config(fixture.config.clone());
+            fixture.finished_unasked();
+        },
+    ];
+    for walk_early in let_go {
+        let fixture = fixture();
+        fixture.ctx.set_config(fixture.config.clone());
+        let watcher = fixture.install_watcher();
+        walk_early(&fixture);
+        assert_eq!(fixture.started(), 1);
+        assert!(diagnostics_complete(&fixture));
+        // Written before anything reports changes, so no event names them.
+        fixture.write("Cargo.toml", "[package]\nname = \"late\"\n");
+        fixture.write("src/lib.rs", "pub fn late() {}\n");
+
+        watcher.attached();
+        fixture.finished_unasked();
+        assert_eq!(fixture.started(), 2);
+        assert!(
+            !diagnostics_complete(&fixture),
+            "status still reads the walk that missed the files"
+        );
+    }
+}
+
 #[test]
 fn a_root_without_a_watcher_is_walked_once_that_is_known() {
     let known: [fn(&Fixture); 3] = [

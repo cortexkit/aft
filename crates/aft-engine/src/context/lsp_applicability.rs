@@ -50,6 +50,8 @@ pub(super) struct ApplicabilityRefreshState {
     watcher_expected_until: Option<Instant>,
     /// The attachment flag of the file watcher installed last.
     watcher_attached: Option<Arc<AtomicBool>>,
+    /// The configuration of the newest request, once its walk has started.
+    last_walk: Option<Arc<Config>>,
     /// The context is gone, so a walk that has not started has no reader.
     stopped: bool,
     pub(super) waits: ApplicabilityWaits,
@@ -71,6 +73,7 @@ impl Default for ApplicabilityRefreshState {
             waiting: 0,
             watcher_expected_until: None,
             watcher_attached: None,
+            last_walk: None,
             stopped: false,
             waits: ApplicabilityWaits {
                 settle: CHANGES_SETTLE,
@@ -184,7 +187,11 @@ impl ProjectApplicabilityProgress {
                 Some(at) if at > Instant::now() => {
                     self.refresh_changed.wait_until(&mut refresh, at);
                 }
-                _ => return refresh.pending.take(),
+                _ => {
+                    let request = refresh.pending.take()?;
+                    refresh.last_walk = Some(Arc::clone(&request.config));
+                    return Some(request);
+                }
             }
         }
     }
@@ -218,7 +225,9 @@ impl Drop for ProjectApplicabilityHold {
 #[doc(hidden)]
 #[derive(Clone)]
 pub struct ProjectWatcherStart {
-    progress: Arc<ProjectApplicabilityProgress>,
+    /// Weak, so a watch that is slow to attach keeps no language server alive
+    /// once the context is gone.
+    applicability: Weak<ProjectApplicability>,
     root: PathBuf,
     attached: Arc<AtomicBool>,
 }
@@ -227,21 +236,29 @@ impl ProjectWatcherStart {
     /// The watcher's thread is about to be installed in the context.
     pub fn installing(&self) {
         let attached = Arc::clone(&self.attached);
-        self.progress
-            .update_refresh(|refresh| refresh.watcher_attached = Some(attached));
+        if let Some(applicability) = self.applicability.upgrade() {
+            applicability
+                .progress
+                .update_refresh(|refresh| refresh.watcher_attached = Some(attached));
+        }
     }
 
     /// The watcher is installed, which discarded every earlier walk.
     pub fn installed(&self) {
         if self.attached.load(Ordering::SeqCst) {
-            self.release();
+            if let Some(applicability) = self.applicability.upgrade() {
+                applicability.watcher_reports_changes();
+            }
         }
     }
 
     /// The operating system reports changes from now on.
     pub fn attached(&self) {
         self.attached.store(true, Ordering::SeqCst);
-        let installed = self
+        let Some(applicability) = self.applicability.upgrade() else {
+            return;
+        };
+        let installed = applicability
             .progress
             .refresh
             .lock()
@@ -256,18 +273,17 @@ impl ProjectWatcherStart {
                 &self.root,
                 crate::lsp::manager::InvalidationCause::WatcherInstalled,
             );
-            self.release();
+            applicability.watcher_reports_changes();
         }
     }
 
     /// The watcher could not attach, so nothing will report changes.
     pub fn failed(&self) {
-        self.release();
-    }
-
-    fn release(&self) {
-        self.progress
-            .update_refresh(|refresh| refresh.watcher_expected_until = None);
+        if let Some(applicability) = self.applicability.upgrade() {
+            applicability
+                .progress
+                .update_refresh(|refresh| refresh.watcher_expected_until = None);
+        }
     }
 }
 
@@ -276,7 +292,7 @@ impl AppContext {
     #[doc(hidden)]
     pub fn project_watcher_start(&self, root: &Path) -> ProjectWatcherStart {
         ProjectWatcherStart {
-            progress: Arc::clone(&self.project_applicability.progress),
+            applicability: Arc::downgrade(&self.project_applicability),
             root: root.to_path_buf(),
             attached: Arc::new(AtomicBool::new(false)),
         }
@@ -461,6 +477,20 @@ impl ProjectApplicability {
             .update_refresh(|refresh| refresh.stopped = true);
     }
 
+    /// Lets a walk that waits for the file watcher start. A walk that already
+    /// started, for a waiting caller or because the watcher took too long, may
+    /// have missed files that no event will report, so another one follows it.
+    fn watcher_reports_changes(&self) {
+        let mut refresh = self.progress.refresh.lock();
+        refresh.watcher_expected_until = None;
+        self.progress.refresh_changed.notify_all();
+        // Queue under the same lock: a configuration published in between must
+        // not be replaced by the older one of that walk.
+        if let Some(config) = refresh.last_walk.take() {
+            self.queue(refresh, config, false, WalkStart::Now);
+        }
+    }
+
     /// Refreshes the project snapshot on one worker. Requests arriving during a
     /// walk, or while one waits to start, replace one pending request instead of
     /// creating waiting threads. The walk cache is invalidated by the change
@@ -473,9 +503,23 @@ impl ProjectApplicability {
         let mut walk_config = (*config).clone();
         walk_config.cache_lease = None;
         walk_config.storage_lease = None;
-        let config = Arc::new(walk_config);
+        self.queue(
+            self.progress.refresh.lock(),
+            Arc::new(walk_config),
+            root_changed,
+            start,
+        );
+    }
+
+    fn queue(
+        &self,
+        mut refresh: parking_lot::MutexGuard<'_, ApplicabilityRefreshState>,
+        config: Arc<Config>,
+        root_changed: bool,
+        start: WalkStart,
+    ) {
         let progress = Arc::clone(&self.progress);
-        let mut refresh = progress.refresh.lock();
+        refresh.last_walk = None;
         let epoch = progress
             .requested
             .fetch_add(1, Ordering::SeqCst)
