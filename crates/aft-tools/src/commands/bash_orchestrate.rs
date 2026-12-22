@@ -52,6 +52,9 @@ pub fn format_foreground_result(snapshot: &BgTaskSnapshot) -> String {
     let terminal_status = match snapshot.info.status {
         BgTaskStatus::Failed if snapshot.exit_code.is_none_or(|code| code == 0) => Some("failed"),
         BgTaskStatus::Killed if kill_label.is_none() => Some("killed"),
+        BgTaskStatus::FateUnknown if !preview_says_outcome_unknown(snapshot) => {
+            Some("fate_unknown")
+        }
         _ => None,
     };
     let mut rendered = if let Some(status) = terminal_status {
@@ -70,15 +73,20 @@ pub fn format_foreground_result(snapshot: &BgTaskSnapshot) -> String {
     } else {
         snapshot.output_preview.clone()
     };
+    let unknown = snapshot.info.status == BgTaskStatus::FateUnknown;
     if snapshot.info.status == BgTaskStatus::Failed
-        || (snapshot.info.status == BgTaskStatus::Killed && terminal_status.is_some())
+        || (matches!(
+            snapshot.info.status,
+            BgTaskStatus::Killed | BgTaskStatus::FateUnknown
+        ) && terminal_status.is_some())
     {
-        if let Some(reason) = snapshot
-            .info
-            .status_reason
-            .as_deref()
-            .filter(|reason| !reason.is_empty())
-        {
+        // For an unknown outcome a person's stop has its own words, and the
+        // status line already says why a PTY's exit status is missing.
+        let reason = kill_label.filter(|_| unknown).or(reason);
+        if let Some(reason) = reason.filter(|reason| {
+            !reason.is_empty()
+                && !(unknown && *reason == crate::bash_background::PTY_EXIT_STATUS_UNKNOWN_REASON)
+        }) {
             push_line(&mut rendered, &format!("[{reason}]"));
         }
     }
@@ -110,6 +118,12 @@ pub fn format_foreground_result(snapshot: &BgTaskSnapshot) -> String {
         rendered.push_str(&format!("\n[exit code: {exit}]"));
     }
     rendered
+}
+
+/// A remote task's output ends with a sentence about its unknown outcome.
+fn preview_says_outcome_unknown(snapshot: &BgTaskSnapshot) -> bool {
+    let remote = snapshot.remote_job_id.is_some() || snapshot.remote_inputs_captured.is_some();
+    remote && snapshot.output_preview.contains("outcome unknown")
 }
 
 pub use crate::shell_format::format_seconds;
@@ -1835,6 +1849,43 @@ mod tests {
             "ordinary command exit is not a remote refusal: {response:?}"
         );
         assert_eq!(response.data["exit_code"], 1);
+    }
+
+    /// Without a status line, a command AFT lost track of reads like a success.
+    #[test]
+    fn foreground_reply_says_when_the_outcome_is_unknown() {
+        let unknown = |preview: &str, reason: &str| {
+            let mut snapshot = snapshot(preview, false, None, BgTaskStatus::FateUnknown, None);
+            snapshot.info.status_reason = Some(reason.into());
+            snapshot
+        };
+        assert_eq!(
+            format_foreground_result(&unknown("partial", "the stop could not be confirmed")),
+            "Task bash-test: fate_unknown\npartial\n[the stop could not be confirmed]"
+        );
+        assert_eq!(
+            format_foreground_result(&unknown(
+                "",
+                crate::bash_background::PTY_EXIT_STATUS_UNKNOWN_REASON
+            )),
+            "Task bash-test: exit status unknown (AFT could not read how it ended)"
+        );
+        let label = crate::bash_background::registry::person_stop_label(Some(
+            crate::bash_background::registry::STOPPED_BY_PERSON_REASON,
+        ))
+        .unwrap();
+        assert_eq!(
+            format_foreground_result(&unknown(
+                "",
+                crate::bash_background::registry::STOPPED_BY_PERSON_REASON
+            )),
+            format!("Task bash-test: fate_unknown\n[{label}]")
+        );
+        // A remote task's output already ends with its own sentence.
+        let sentence = "remote outcome unknown; not resubmitted: connection lost";
+        let mut remote = unknown(sentence, sentence);
+        remote.remote_inputs_captured = Some(false);
+        assert_eq!(format_foreground_result(&remote), sentence);
     }
 
     #[test]
