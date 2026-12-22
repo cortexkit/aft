@@ -145,9 +145,10 @@ pub(crate) fn prepare_local(
         test_https_port,
         task.paths.task_id.clone(),
     );
-    // A trusted Git on Windows is Git for Windows. Naming its TLS backend would
-    // stop another Git, such as Cygwin's, from starting.
-    let schannel_git = cfg!(windows) && remote_https.is_some();
+    let schannel_git = cfg!(windows)
+        && remote_https
+            .as_ref()
+            .is_some_and(|helper| is_git_for_windows_helper(helper.path()));
     let delivery = crate::secret_proxy::LocalDelivery::new(remote_https).with_sources(
         sources.map(|sources| Arc::new(sources) as Arc<dyn crate::secret_proxy::GitApproval>),
     );
@@ -276,6 +277,17 @@ const GIT_HELPER_DIRECTORIES: [&str; 5] = [
     "mingw64/libexec/git-core",
     "mingw32/libexec/git-core",
 ];
+
+/// Whether this helper belongs to Git for Windows, which knows the Windows TLS
+/// backend. Its toolchain folder tells: a protected Cygwin Git passes the same
+/// trust check, but knows only OpenSSL and would fail on that setting.
+fn is_git_for_windows_helper(helper: &Path) -> bool {
+    helper.components().any(|component| {
+        ["clangarm64", "mingw64", "mingw32"]
+            .iter()
+            .any(|toolchain| component.as_os_str().eq_ignore_ascii_case(toolchain))
+    })
+}
 
 fn git_trust_plan(plan: &SpawnPlan) -> SpawnPlan {
     #[cfg(unix)]
@@ -1224,6 +1236,26 @@ mod local_launch_tests {
             } else {
                 assert!(plan.changed_files_read_profile().is_none());
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod git_for_windows_tests {
+    use super::*;
+
+    #[test]
+    fn only_git_for_windows_gets_the_windows_tls_backend() {
+        let programs = Path::new("Program Files");
+        for (helper, expected) in [
+            ("Git/mingw64/libexec/git-core/git-remote-https.exe", true),
+            ("Git/clangarm64/libexec/git-core/git-remote-https.exe", true),
+            ("Git/MINGW32/libexec/git-core/git-remote-https.exe", true),
+            ("cygwin64/usr/libexec/git-core/git-remote-https.exe", false),
+            ("cygwin64/lib/git-core/git-remote-https.exe", false),
+        ] {
+            let path = programs.join(helper);
+            assert_eq!(is_git_for_windows_helper(&path), expected, "{helper}");
         }
     }
 }
