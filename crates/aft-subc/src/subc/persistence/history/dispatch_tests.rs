@@ -1,8 +1,15 @@
 use super::{is_history_read, is_unrelated};
 use std::collections::BTreeSet;
+use std::sync::LazyLock;
 use tree_sitter::Node;
 
-const SOURCE: &str = include_str!("../../../../../aft/src/main.rs");
+// Read at run time: this crate must not have a source file of the facade above
+// it among its build inputs, which `include_str!` would add.
+static SOURCE: LazyLock<String> = LazyLock::new(|| {
+    let facade =
+        std::path::Path::new(crate::test_support::manifest_dir()).join("../aft/src/main.rs");
+    std::fs::read_to_string(facade).expect("read the facade's main source")
+});
 
 // The runtime fences unknown commands. Test the dispatcher against an explicit
 // list so a new command cannot silently inherit that fallback.
@@ -71,7 +78,7 @@ fn agent_history_classifies_every_native_dispatch_command() {
     parser
         .set_language(&tree_sitter_rust::LANGUAGE.into())
         .unwrap();
-    let tree = parser.parse(SOURCE, None).unwrap();
+    let tree = parser.parse(SOURCE.as_str(), None).unwrap();
     let root = tree.root_node();
     let function = root
         .named_children(&mut root.walk())
