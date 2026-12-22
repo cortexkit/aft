@@ -496,11 +496,8 @@ pub(crate) fn format_ranked_page(
     let mut sections = Vec::with_capacity(page.len());
     for file in page {
         let path = &file.lines[0].file;
-        let mut section = path
-            .strip_prefix(project_root)
-            .unwrap_or(path)
-            .display()
-            .to_string();
+        let path = path.strip_prefix(project_root).unwrap_or(path);
+        let mut section = aft_base::windows_path::display_path_text(path).into_owned();
         for line in &file.lines {
             section.push_str(&format!(
                 "\n{}: {}",

@@ -2274,12 +2274,11 @@ fn external_fallback_response(
     external_root: &Path,
     body: ExternalFallbackBody,
 ) -> Response {
-    let borrow_metadata = ExternalBorrowMetadata::default();
     let text = body.text;
 
     let mut warnings = vec![format!(
         "No AFT index exists for {} — returning a bounded lexical scan (no semantic ranking). Open a session in that project for full indexed search.",
-        folder_scope::folder().as_deref().unwrap_or(external_root).display()
+        aft_base::windows_path::display_path_text(folder_scope::folder().as_deref().unwrap_or(external_root))
     )];
     if body.walk_truncated {
         warnings.push(
@@ -2287,7 +2286,7 @@ fn external_fallback_response(
         );
     }
 
-    let mut extras = external_response_extras(external_root, &borrow_metadata)
+    let mut extras = external_response_extras(external_root, &ExternalBorrowMetadata::default())
         .as_object()
         .cloned()
         .unwrap_or_default();
@@ -8699,7 +8698,7 @@ fn unindexed_scan_text(
             format!("{count} {noun}s")
         }
     }
-    let root = searched.display();
+    let root = aft_base::windows_path::display_path_text(searched);
     let found = if result.total_matches == 0 {
         "found no line containing it".to_string()
     } else {
@@ -9512,12 +9511,9 @@ fn format_result_sections_counted(
         } else {
             "\n\n".to_string()
         };
-        match matching_line {
-            Some((_, result)) => header.push_str(&format!(
-                "{file}:{}",
-                display_line_number(result.start_line)
-            )),
-            None => header.push_str(file),
+        header.push_str(&aft_base::windows_path::display_path_text(Path::new(file)));
+        if let Some((_, result)) = matching_line {
+            header.push_str(&format!(":{}", display_line_number(result.start_line)));
         }
         let exact = groups[file].iter().any(|(_, result)| result.exact);
         let lexical = groups[file]
@@ -10673,6 +10669,8 @@ mod tests {
                 .success());
         }
         let external = std::fs::canonicalize(external).unwrap();
+        let requested = crate::path_identity::normalize_path(&external);
+        assert!(!requested.to_string_lossy().starts_with(r"\\?\"));
         let session = std::fs::canonicalize(session).unwrap();
         let context = |root: &Path| {
             let ctx = test_context(root);
@@ -10726,16 +10724,25 @@ mod tests {
                 }
                 let mut req = semantic_request("", 5);
                 req.params = params.clone();
-                req.params["path"] = serde_json::json!(external);
+                req.params["path"] = serde_json::json!(requested);
                 let response = crate::tools_test_support::with_generous_scan_budgets(|| {
                     handle_semantic_search(&req, &caller)
                 });
                 assert!(response.success, "{route}, ready={ready}: {response:?}");
                 let text = response.data["text"].as_str().expect("text");
                 assert!(
-                    text.contains(&external.join("src/lib.rs").display().to_string()),
+                    text.contains(&requested.join(&relative).display().to_string()),
                     "{route}, ready={ready}: {text}"
                 );
+                assert!(!text.contains(r"\\?\"), "{route}, ready={ready}: {text}");
+                if !ready && matches!(*route, "pattern" | "split") {
+                    for prefix in ["No AFT index is available for", "Use grep with path"] {
+                        assert!(
+                            text.contains(&format!("{prefix} {}", requested.display())),
+                            "{route}: {text}"
+                        );
+                    }
+                }
                 assert!(
                     !text.lines().any(|line| line.starts_with(&relative)),
                     "{route}, ready={ready}: {text}"
@@ -10761,7 +10768,7 @@ mod tests {
         let response = handle_semantic_search(&semantic_request("handle_request", 5), &indexed);
         let text = response.data["text"].as_str().unwrap();
         assert!(text.contains(&relative), "{text}");
-        assert!(!text.contains(&external.display().to_string()), "{text}");
+        assert!(!text.contains(&requested.display().to_string()), "{text}");
     }
 
     #[test]
