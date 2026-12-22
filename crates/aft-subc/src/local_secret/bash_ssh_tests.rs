@@ -468,7 +468,8 @@ fn local_ssh_bash_wiring_lists_signs_isolates_and_cleans_up() {
 fn local_ssh_server_added_by_a_call_is_known_only_to_later_calls() {
     use crate::config::SandboxMode;
     let writable = tempfile::tempdir().unwrap();
-    let plan = |mode| crate::local_secret::trusted_binary::plan_for_test(mode, writable.path());
+    let plan =
+        |mode| aft_engine::local_secret::trusted_binary::plan_for_test(mode, writable.path());
     for (name, plan) in [
         ("unsandboxed", None),
         ("standard", Some(plan(SandboxMode::Standard))),
