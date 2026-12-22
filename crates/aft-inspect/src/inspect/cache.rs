@@ -38,11 +38,12 @@ static INSPECT_SCOPE_SWEEP_CURSORS: OnceLock<Mutex<HashMap<PathBuf, InspectScope
 
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 
-use crate::cache_freshness::{FileFreshness, FreshnessVerdict};
+use crate::cache_freshness::{FileFreshness, SourceStamp};
 use crate::config::Config;
 use crate::db::{DbMutex, SqliteStore, TrackedConnection};
 use crate::jsonc::strip_jsonc;
 
+use super::freshness::{verify_contribution_file, ContributionFreshness};
 use super::job::{
     contribution_with_type_ref_names, type_ref_names_from_contribution, FileContribution,
     InspectCategory, JobKey,
@@ -52,7 +53,7 @@ use super::job::{
 pub(crate) struct Tier2ContributionUpdates {
     pub upserts: Vec<FileContribution>,
     pub deletes: Vec<PathBuf>,
-    pub metadata_updates: Vec<(PathBuf, FileFreshness)>,
+    pub metadata_updates: Vec<(PathBuf, SourceStamp)>,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -206,7 +207,11 @@ impl From<serde_json::Error> for InspectCacheError {
 /// v44: dead-code and unused-export readers admit at most 4 MiB of source,
 /// omit generated/minified JS/TS, and invalidate graph-wide deadness claims
 /// when a source file exceeds the limit.
-pub(crate) const TIER2_CONTRIBUTION_CACHE_VERSION: u32 = 44;
+/// v45: a file edited during a scan could store the old text's facts as those
+/// of the new file. Rows now keep the file state from before the read, and its
+/// change time. An unused-exports or cycles row also names no skipped file but
+/// its own, so a skip ends when its file goes.
+pub(crate) const TIER2_CONTRIBUTION_CACHE_VERSION: u32 = 45;
 // Reserved metadata category: its integer is an epoch, never a scan timestamp.
 const CACHE_VERSION_CATEGORY: &str = "__cache_version__";
 
@@ -251,7 +256,7 @@ thread_local! {
 pub struct ContributionRecord {
     pub category: InspectCategory,
     pub file_path: PathBuf,
-    pub freshness: FileFreshness,
+    pub freshness: SourceStamp,
     pub contribution: serde_json::Value,
     pub type_ref_names: BTreeSet<String>,
 }
@@ -357,7 +362,7 @@ const MAX_SCOPED_MEMORY_AGGREGATES: usize = 128;
 
 #[derive(Debug, Clone)]
 struct Tier1MemoEntry<T> {
-    freshness: FileFreshness,
+    freshness: SourceStamp,
     value: T,
     generation: u64,
 }
@@ -531,7 +536,7 @@ impl<T> Tier1FileMemo<T> {
 impl<T: Clone> Tier1FileMemo<T> {
     pub(crate) fn get_or_insert_with<F>(&self, path: &Path, scan: F) -> T
     where
-        F: FnOnce(&Path) -> (Option<FileFreshness>, T),
+        F: FnOnce(&Path) -> (Option<SourceStamp>, T),
     {
         if let Some(cached) = self.cached_value(path) {
             return cached;
@@ -562,7 +567,7 @@ impl<T: Clone> Tier1FileMemo<T> {
             .ok()
             .and_then(|state| state.entries.get(path).cloned())?;
 
-        let verdict = crate::cache_freshness::verify_file(path, &cached.freshness);
+        let verdict = verify_contribution_file(path, &cached.freshness);
         self.finish_cached_read(path, cached, verdict)
     }
 
@@ -570,7 +575,7 @@ impl<T: Clone> Tier1FileMemo<T> {
         &self,
         path: &Path,
         cached: Tier1MemoEntry<T>,
-        verdict: FreshnessVerdict,
+        verdict: ContributionFreshness,
     ) -> Option<T> {
         let mut state = self.state.lock().ok()?;
         let current = state.entries.get_mut(path)?;
@@ -580,21 +585,13 @@ impl<T: Clone> Tier1FileMemo<T> {
             return None;
         }
         match verdict {
-            FreshnessVerdict::HotFresh => {
+            ContributionFreshness::Fresh { freshness, .. } => {
+                current.freshness = freshness;
                 state.touch(path);
                 Some(cached.value)
             }
-            FreshnessVerdict::ContentFresh {
-                new_mtime,
-                new_size,
-            } => {
-                current.freshness.mtime = new_mtime;
-                current.freshness.size = new_size;
-                state.touch(path);
-                Some(cached.value)
-            }
-            FreshnessVerdict::Stale => None,
-            FreshnessVerdict::Deleted => {
+            ContributionFreshness::Stale => None,
+            ContributionFreshness::Deleted => {
                 state.remove(path);
                 None
             }
@@ -698,7 +695,7 @@ pub trait InspectCacheRead {
     fn contribution_freshness(
         &self,
         category: InspectCategory,
-    ) -> Result<Vec<(PathBuf, FileFreshness)>, InspectCacheError>;
+    ) -> Result<Vec<(PathBuf, SourceStamp)>, InspectCacheError>;
     fn load_tier2_contributions(
         &self,
         category: InspectCategory,
@@ -1120,14 +1117,15 @@ impl InspectCache {
             ))?;
             tx.execute(
                 "INSERT INTO tier2_contributions \
-                 (category, project_key, file_path, file_mtime_ns, file_size, file_hash, contribution, generated_at, facts_version) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
+                 (category, project_key, file_path, file_mtime_ns, file_size, file_hash, contribution, generated_at, facts_version, file_ctime_ns) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
                  ON CONFLICT(category, project_key, file_path) DO UPDATE SET \
                  file_mtime_ns = excluded.file_mtime_ns, \
                  file_size = excluded.file_size, \
                  file_hash = excluded.file_hash, \
                  contribution = excluded.contribution, \
-                 generated_at = excluded.generated_at, facts_version = excluded.facts_version",
+                 generated_at = excluded.generated_at, facts_version = excluded.facts_version, \
+                 file_ctime_ns = excluded.file_ctime_ns",
                 params![
                     contribution.category.as_str(),
                     self.project_key,
@@ -1138,6 +1136,7 @@ impl InspectCache {
                     blob,
                     now,
                     contribution_facts_version(contribution),
+                    contribution.freshness.changed_ns(),
                 ],
             )?;
         }
@@ -1221,7 +1220,7 @@ impl InspectCache {
         for (relative_file, freshness) in updates.metadata_updates {
             tx.execute(
                 "UPDATE tier2_contributions \
-                 SET file_mtime_ns = ?4, file_size = ?5, file_hash = ?6 \
+                 SET file_mtime_ns = ?4, file_size = ?5, file_hash = ?6, file_ctime_ns = ?7 \
                  WHERE category = ?1 AND project_key = ?2 AND file_path = ?3",
                 params![
                     category.as_str(),
@@ -1230,6 +1229,7 @@ impl InspectCache {
                     system_time_to_ns(freshness.mtime),
                     freshness.size as i64,
                     hash_to_hex(freshness.content_hash),
+                    freshness.changed_ns(),
                 ],
             )?;
         }
@@ -1242,14 +1242,15 @@ impl InspectCache {
             ))?;
             tx.execute(
                 "INSERT INTO tier2_contributions \
-                 (category, project_key, file_path, file_mtime_ns, file_size, file_hash, contribution, generated_at, facts_version) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
+                 (category, project_key, file_path, file_mtime_ns, file_size, file_hash, contribution, generated_at, facts_version, file_ctime_ns) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
                  ON CONFLICT(category, project_key, file_path) DO UPDATE SET \
                  file_mtime_ns = excluded.file_mtime_ns, \
                  file_size = excluded.file_size, \
                  file_hash = excluded.file_hash, \
                  contribution = excluded.contribution, \
-                 generated_at = excluded.generated_at, facts_version = excluded.facts_version",
+                 generated_at = excluded.generated_at, facts_version = excluded.facts_version, \
+                 file_ctime_ns = excluded.file_ctime_ns",
                 params![
                     contribution.category.as_str(),
                     self.project_key,
@@ -1260,6 +1261,7 @@ impl InspectCache {
                     blob,
                     now,
                     contribution_facts_version(&contribution),
+                    contribution.freshness.changed_ns(),
                 ],
             )?;
         }
@@ -1477,7 +1479,7 @@ impl InspectCache {
             return Ok(Vec::new());
         }
         let mut stmt = conn.prepare(
-            "SELECT file_path, file_mtime_ns, file_size, file_hash, contribution \
+            "SELECT file_path, file_mtime_ns, file_size, file_hash, contribution, file_ctime_ns \
              FROM tier2_contributions \
              WHERE category = ?1 AND project_key = ?2 \
              ORDER BY file_path ASC",
@@ -1488,12 +1490,20 @@ impl InspectCache {
             let file_size: i64 = row.get(2)?;
             let file_hash: String = row.get(3)?;
             let contribution: Vec<u8> = row.get(4)?;
-            Ok((file_path, mtime_ns, file_size, file_hash, contribution))
+            let ctime_ns: Option<i64> = row.get(5)?;
+            Ok((
+                file_path,
+                mtime_ns,
+                file_size,
+                file_hash,
+                contribution,
+                ctime_ns,
+            ))
         })?;
 
         let mut records = Vec::new();
         for row in rows {
-            let (file_path, mtime_ns, file_size, file_hash, contribution) = row?;
+            let (file_path, mtime_ns, file_size, file_hash, contribution, ctime_ns) = row?;
             #[cfg(test)]
             CONTRIBUTION_LOAD_WORK.with(|work| {
                 let (selects, rows, bytes) = work.get();
@@ -1504,11 +1514,7 @@ impl InspectCache {
             records.push(ContributionRecord {
                 category,
                 file_path: PathBuf::from(file_path),
-                freshness: FileFreshness {
-                    mtime: ns_to_system_time(mtime_ns),
-                    size: file_size.max(0) as u64,
-                    content_hash: hash_from_hex(&file_hash)?,
-                },
+                freshness: stamp_from_row(mtime_ns, file_size, &file_hash, ctime_ns)?,
                 contribution,
                 type_ref_names,
             });
@@ -1558,8 +1564,9 @@ impl InspectCache {
         &self,
         category: InspectCategory,
         relative_file: &Path,
-        freshness: &FileFreshness,
+        freshness: impl Into<SourceStamp>,
     ) -> Result<(), InspectCacheError> {
+        let freshness = freshness.into();
         self.verify_writer_lease()?;
         let conn = self
             .conn
@@ -1567,7 +1574,7 @@ impl InspectCache {
             .map_err(|_| InspectCacheError::LockPoisoned("connection"))?;
         conn.execute(
             "UPDATE tier2_contributions \
-             SET file_mtime_ns = ?4, file_size = ?5, file_hash = ?6 \
+             SET file_mtime_ns = ?4, file_size = ?5, file_hash = ?6, file_ctime_ns = ?7 \
              WHERE category = ?1 AND project_key = ?2 AND file_path = ?3",
             params![
                 category.as_str(),
@@ -1576,6 +1583,7 @@ impl InspectCache {
                 system_time_to_ns(freshness.mtime),
                 freshness.size as i64,
                 hash_to_hex(freshness.content_hash),
+                freshness.changed_ns(),
             ],
         )?;
         sample_committed_writes(&conn);
@@ -1585,7 +1593,7 @@ impl InspectCache {
     pub(crate) fn contribution_freshness(
         &self,
         category: InspectCategory,
-    ) -> Result<Vec<(PathBuf, FileFreshness)>, InspectCacheError> {
+    ) -> Result<Vec<(PathBuf, SourceStamp)>, InspectCacheError> {
         self.refresh_read_marker()?;
         let conn = self
             .conn
@@ -1595,7 +1603,7 @@ impl InspectCache {
             return Ok(Vec::new());
         }
         let mut stmt = conn.prepare(
-            "SELECT file_path, file_mtime_ns, file_size, file_hash \
+            "SELECT file_path, file_mtime_ns, file_size, file_hash, file_ctime_ns \
              FROM tier2_contributions \
              WHERE category = ?1 AND project_key = ?2 \
              ORDER BY file_path ASC",
@@ -1606,19 +1614,16 @@ impl InspectCache {
                 row.get::<_, i64>(1)?,
                 row.get::<_, i64>(2)?,
                 row.get::<_, String>(3)?,
+                row.get::<_, Option<i64>>(4)?,
             ))
         })?;
 
         let mut records = Vec::new();
         for row in rows {
-            let (file_path, mtime_ns, file_size, file_hash) = row?;
+            let (file_path, mtime_ns, file_size, file_hash, ctime_ns) = row?;
             records.push((
                 PathBuf::from(file_path),
-                FileFreshness {
-                    mtime: ns_to_system_time(mtime_ns),
-                    size: file_size.max(0) as u64,
-                    content_hash: hash_from_hex(&file_hash)?,
-                },
+                stamp_from_row(mtime_ns, file_size, &file_hash, ctime_ns)?,
             ));
         }
         Ok(records)
@@ -1785,7 +1790,7 @@ impl ReadonlyInspectCache {
     pub fn contribution_freshness(
         &self,
         category: InspectCategory,
-    ) -> Result<Vec<(PathBuf, FileFreshness)>, InspectCacheError> {
+    ) -> Result<Vec<(PathBuf, SourceStamp)>, InspectCacheError> {
         self.inner.contribution_freshness(category)
     }
 
@@ -1830,7 +1835,7 @@ impl InspectCacheRead for InspectCache {
     fn contribution_freshness(
         &self,
         category: InspectCategory,
-    ) -> Result<Vec<(PathBuf, FileFreshness)>, InspectCacheError> {
+    ) -> Result<Vec<(PathBuf, SourceStamp)>, InspectCacheError> {
         InspectCache::contribution_freshness(self, category)
     }
     fn load_tier2_contributions(
@@ -1868,7 +1873,7 @@ impl<T: InspectCacheRead + ?Sized> InspectCacheRead for Arc<T> {
     fn contribution_freshness(
         &self,
         category: InspectCategory,
-    ) -> Result<Vec<(PathBuf, FileFreshness)>, InspectCacheError> {
+    ) -> Result<Vec<(PathBuf, SourceStamp)>, InspectCacheError> {
         (**self).contribution_freshness(category)
     }
     fn load_tier2_contributions(
@@ -1906,7 +1911,7 @@ impl InspectCacheRead for ReadonlyInspectCache {
     fn contribution_freshness(
         &self,
         category: InspectCategory,
-    ) -> Result<Vec<(PathBuf, FileFreshness)>, InspectCacheError> {
+    ) -> Result<Vec<(PathBuf, SourceStamp)>, InspectCacheError> {
         self.contribution_freshness(category)
     }
     fn load_tier2_contributions(
@@ -2411,15 +2416,16 @@ fn initialize_schema(conn: &Connection) -> Result<(), InspectCacheError> {
             PRIMARY KEY (category, project_key)
         );",
     )?;
-    // A migrated row has no trusted format metadata. Leave it at zero so the
-    // manager rebuilds source facts rather than decoding old payloads as new ones.
-    let has_facts_version = conn
+    let columns = conn
         .prepare("PRAGMA table_info(tier2_contributions)")?
         .query_map([], |row| row.get::<_, String>(1))?
-        .collect::<Result<Vec<_>, _>>()?
-        .iter()
-        .any(|name| name == "facts_version");
-    if !has_facts_version {
+        .collect::<Result<BTreeSet<_>, _>>()?;
+    if !columns.contains("file_ctime_ns") {
+        conn.execute_batch("ALTER TABLE tier2_contributions ADD COLUMN file_ctime_ns INTEGER;")?;
+    }
+    // A migrated row has no trusted format metadata. Leave it at zero so the
+    // manager rebuilds source facts rather than decoding old payloads as new ones.
+    if !columns.contains("facts_version") {
         conn.execute_batch(
             "ALTER TABLE tier2_contributions ADD COLUMN facts_version INTEGER NOT NULL DEFAULT 0;",
         )?;
@@ -2522,23 +2528,33 @@ fn contribution_set_hash_with_version(
     resolver_configs: Option<&ResolverConfigObservation>,
 ) -> Result<String, InspectCacheError> {
     let mut stmt = conn.prepare(
-        "SELECT file_path, file_hash FROM tier2_contributions \
+        "SELECT file_path, file_hash, file_size FROM tier2_contributions \
          WHERE category = ?1 AND project_key = ?2 ORDER BY file_path ASC",
     )?;
     let rows = stmt.query_map(params![category.as_str(), project_key], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, i64>(2)?,
+        ))
     })?;
 
+    let unread = hash_to_hex(crate::cache_freshness::zero_hash());
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"tier2-contributions\0");
     hasher.update(&cache_version.to_le_bytes());
     hasher.update(b"\0");
     for row in rows {
-        let (file_path, file_hash) = row?;
+        let (file_path, file_hash, file_size) = row?;
         hasher.update(file_path.as_bytes());
         hasher.update(b"\0");
         hasher.update(file_hash.as_bytes());
         hasher.update(b"\0");
+        if file_hash == unread {
+            // Neither an oversized file nor a generated one is hashed. Their
+            // sizes keep one from standing for the other.
+            hasher.update(&file_size.to_le_bytes());
+        }
     }
     update_manifest_fingerprint_hash(&mut hasher, project_root)?;
     if matches!(
@@ -2969,6 +2985,20 @@ fn relative_string(project_root: &Path, path: &Path) -> String {
     path.to_string_lossy().to_string()
 }
 
+fn stamp_from_row(
+    mtime_ns: i64,
+    file_size: i64,
+    file_hash: &str,
+    ctime_ns: Option<i64>,
+) -> Result<SourceStamp, InspectCacheError> {
+    let freshness = FileFreshness {
+        mtime: ns_to_system_time(mtime_ns),
+        size: file_size.max(0) as u64,
+        content_hash: hash_from_hex(file_hash)?,
+    };
+    Ok(SourceStamp::from_parts(freshness, ctime_ns))
+}
+
 fn system_time_to_ns(time: SystemTime) -> i64 {
     let nanos = time
         .duration_since(UNIX_EPOCH)
@@ -3393,9 +3423,9 @@ pub(crate) mod tests {
         let result = memo.finish_cached_read(
             &path,
             old,
-            FreshnessVerdict::ContentFresh {
-                new_mtime: UNIX_EPOCH,
-                new_size: 3,
+            ContributionFreshness::Fresh {
+                metadata_changed: true,
+                freshness: collect_freshness(&path),
             },
         );
         assert!(result.is_none(), "a raced read must be retried");
@@ -3522,8 +3552,8 @@ pub(crate) mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
 
-    fn collect_freshness(path: &Path) -> FileFreshness {
-        crate::cache_freshness::collect(path).unwrap()
+    fn collect_freshness(path: &Path) -> SourceStamp {
+        SourceStamp::collect(path).unwrap()
     }
 
     #[test]
@@ -4161,7 +4191,7 @@ pub(crate) mod tests {
             decoded.contribution["exports"][0]["is_type_like"].as_bool(),
             Some(true)
         );
-        assert_eq!(TIER2_CONTRIBUTION_CACHE_VERSION, 44);
+        assert_eq!(TIER2_CONTRIBUTION_CACHE_VERSION, 45);
     }
 
     #[test]

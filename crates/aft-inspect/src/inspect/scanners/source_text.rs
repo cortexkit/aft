@@ -18,6 +18,8 @@ use std::sync::{Condvar, Mutex};
 
 use serde_json::{json, Value};
 
+use crate::cache_freshness::SourceStamp;
+
 /// Reason recorded for a file whose bytes are not valid UTF-8.
 pub(crate) const NOT_VALID_UTF8: &str = "not valid UTF-8";
 
@@ -134,15 +136,12 @@ pub(crate) fn graph_source_excluded(project_root: &Path, path: &Path) -> bool {
     )
 }
 
-pub(crate) fn metadata_freshness(
-    path: &Path,
-) -> std::io::Result<crate::cache_freshness::FileFreshness> {
+pub(crate) fn metadata_freshness(path: &Path) -> std::io::Result<SourceStamp> {
     let metadata = std::fs::metadata(path)?;
-    Ok(crate::cache_freshness::FileFreshness {
-        mtime: metadata.modified().unwrap_or(std::time::UNIX_EPOCH),
-        size: metadata.len(),
-        content_hash: crate::cache_freshness::zero_hash(),
-    })
+    Ok(SourceStamp::new(
+        &metadata,
+        crate::cache_freshness::zero_hash(),
+    ))
 }
 
 impl Drop for SourceScanPermit<'_> {
@@ -206,42 +205,29 @@ fn read_source_bytes_with_limit(path: &Path, limit: u64) -> std::io::Result<Sour
 /// it also covers any source read needed to compute freshness.
 pub(crate) fn source_freshness(
     path: &Path,
-) -> std::io::Result<(
-    crate::cache_freshness::FileFreshness,
-    SourceScanPermit<'static>,
-)> {
+) -> std::io::Result<(SourceStamp, SourceScanPermit<'static>)> {
     source_freshness_with_limit(path, MAX_SOURCE_BYTES)
 }
 
 pub(crate) fn graph_source_freshness(
     path: &Path,
-) -> std::io::Result<(
-    crate::cache_freshness::FileFreshness,
-    SourceScanPermit<'static>,
-)> {
+) -> std::io::Result<(SourceStamp, SourceScanPermit<'static>)> {
     source_freshness_with_limit(path, MAX_GRAPH_SOURCE_BYTES)
 }
 
 fn source_freshness_with_limit(
     path: &Path,
     limit: u64,
-) -> std::io::Result<(
-    crate::cache_freshness::FileFreshness,
-    SourceScanPermit<'static>,
-)> {
+) -> std::io::Result<(SourceStamp, SourceScanPermit<'static>)> {
     let metadata = std::fs::metadata(path)?;
     let permit = SOURCE_SCANS.reserve_with_limit(metadata.len(), limit);
     if metadata.len() > limit {
         return Ok((
-            crate::cache_freshness::FileFreshness {
-                mtime: metadata.modified().unwrap_or(std::time::UNIX_EPOCH),
-                size: metadata.len(),
-                content_hash: crate::cache_freshness::zero_hash(),
-            },
+            SourceStamp::new(&metadata, crate::cache_freshness::zero_hash()),
             permit,
         ));
     }
-    crate::cache_freshness::collect(path).map(|freshness| (freshness, permit))
+    SourceStamp::collect(path).map(|freshness| (freshness, permit))
 }
 
 /// Most skipped files named in a project-wide aggregate. The total is always

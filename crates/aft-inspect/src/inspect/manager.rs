@@ -26,7 +26,7 @@ use super::oxc_engine::{
     AnalyzeOptions, DynamicImportFact, ExportFact, FileFacts, FileId, ImportFact, OxcEngineResult,
     OxcFactsCache, ReExportFact, FACTS_FORMAT_VERSION, OXC_PROVENANCE,
 };
-use crate::cache_freshness::{self, FileFreshness, FreshnessVerdict};
+use crate::cache_freshness::{self, FreshnessVerdict, SourceStamp};
 use crate::callgraph_store::{
     CallGraphStoreError, ProjectionCostEstimates, ProjectionKind, ProjectionVerdict,
     MAX_DELTA_BYTES,
@@ -37,6 +37,8 @@ use shared_flight::{builder_attempt_terminal, BuilderAttemptTerminal, DeferredRe
 
 mod reuse;
 mod shared_flight;
+#[cfg(test)]
+mod source_change_tests;
 mod stale_rollups;
 use stale_rollups::{StaleRollups, UnusedExportsInputs};
 
@@ -108,7 +110,7 @@ impl InFlightRegistration {
 
 struct CachedContributionFreshness {
     file_path: PathBuf,
-    freshness: FileFreshness,
+    freshness: SourceStamp,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -8723,16 +8725,14 @@ pub fn false_helper() -> String { "dead".to_string() }
         let oversized = root.join("oversized.ts");
         std::fs::write(&unchanged, "export const value = 1;\n").expect("write unchanged");
         std::fs::write(&changed, "export const before = 1;\n").expect("write changed baseline");
-        let unchanged_freshness =
-            cache_freshness::collect(&unchanged).expect("unchanged freshness");
-        let changed_freshness = cache_freshness::collect(&changed).expect("changed freshness");
+        let unchanged_freshness = SourceStamp::collect(&unchanged).expect("unchanged freshness");
+        let changed_freshness = SourceStamp::collect(&changed).expect("changed freshness");
         std::fs::write(&changed, "export const after_ = 2;\n").expect("change same-size content");
         let oversized_file = std::fs::File::create(&oversized).expect("create oversized");
         oversized_file
             .set_len(cache_freshness::CONTENT_HASH_SIZE_CAP + 1)
             .expect("size oversized");
-        let oversized_freshness =
-            cache_freshness::collect(&oversized).expect("oversized freshness");
+        let oversized_freshness = SourceStamp::collect(&oversized).expect("oversized freshness");
         let cached = vec![
             CachedContributionFreshness {
                 file_path: PathBuf::from("unchanged.ts"),

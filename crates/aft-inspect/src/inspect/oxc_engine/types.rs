@@ -1,8 +1,10 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+
+use crate::cache_freshness::{zero_hash, SourceStamp};
 
 pub const OXC_PROVENANCE: &str = "oxc";
 
@@ -279,10 +281,60 @@ pub struct OxcEngineResult {
     pub errors: Vec<OxcEngineError>,
     #[serde(default)]
     pub skipped_outside_root: Vec<PathBuf>,
+    /// Each read file's state from before its read, with the hash of the text
+    /// that was analyzed (zero when the read failed).
+    #[serde(skip)]
+    pub(crate) stamps: BTreeMap<PathBuf, SourceStamp>,
 }
 
 impl OxcEngineResult {
     pub fn resolver_config_fingerprint(&self) -> &str {
         &self.resolver_config_fingerprint
+    }
+
+    /// The files of `scope` that resolve outside the project and so were not
+    /// read, each with where it resolves to.
+    pub(crate) fn outside_root(
+        &self,
+        project_root: &Path,
+        scope: &[PathBuf],
+    ) -> BTreeMap<PathBuf, &Path> {
+        let mut files = BTreeMap::new();
+        if self.skipped_outside_root.is_empty() {
+            return files;
+        }
+        for file in scope {
+            let target = super::normalize_input_path(project_root, file);
+            if let Ok(index) = self.skipped_outside_root.binary_search(&target) {
+                files.insert(file.clone(), self.skipped_outside_root[index].as_path());
+            }
+        }
+        // A link can move between the scan and now. Its old target then stands
+        // for it, so the gap is not lost.
+        for target in &self.skipped_outside_root {
+            if !files.values().any(|found| found == target) {
+                files.insert(target.clone(), target);
+            }
+        }
+        files
+    }
+
+    /// The stamp to cache `facts` with.
+    pub(crate) fn facts_stamp(&self, facts: &FileFacts) -> SourceStamp {
+        let hash = blake3::Hash::from_hex(&facts.content_hash).unwrap_or_else(|_| zero_hash());
+        self.stamps
+            .get(&facts.path)
+            .filter(|stamp| stamp.content_hash == hash)
+            .copied()
+            .unwrap_or_else(|| SourceStamp::unproven(hash))
+    }
+
+    /// The stamp to cache a failed read of `path` with, or `None` when the
+    /// file is gone.
+    pub(crate) fn error_stamp(&self, path: &Path) -> Option<SourceStamp> {
+        self.stamps
+            .get(path)
+            .copied()
+            .or_else(|| path.exists().then(|| SourceStamp::unproven(zero_hash())))
     }
 }

@@ -10,7 +10,7 @@ use tree_sitter::Node;
 use super::source_text::{write_skipped_files, NOT_VALID_UTF8};
 #[cfg(test)]
 use crate::cache_freshness;
-use crate::cache_freshness::FileFreshness;
+use crate::cache_freshness::SourceStamp;
 use crate::inspect::{
     FileContribution, InspectCategory, InspectJob, InspectResult, InspectScanSuccess,
 };
@@ -49,7 +49,7 @@ struct ComplexityContribution {
 #[derive(Debug, Clone)]
 struct FileComplexityScan {
     path: PathBuf,
-    freshness: FileFreshness,
+    freshness: SourceStamp,
     contribution: ComplexityContribution,
 }
 
@@ -445,16 +445,12 @@ fn scan_file(project_root: &Path, path: &Path) -> Result<Option<FileComplexitySc
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
-            return Ok(Some(unreadable_scan(project_root, path, 0, &error)));
+            return Ok(Some(unreadable_scan(project_root, path, &error)));
         }
     };
     let _permit = super::source_text::source_scan_permit(metadata.len());
-    let metadata_freshness = FileFreshness {
-        mtime: metadata.modified().unwrap_or(std::time::UNIX_EPOCH),
-        size: metadata.len(),
-        content_hash: crate::cache_freshness::zero_hash(),
-    };
-    let scan = |freshness: FileFreshness,
+    let metadata_freshness = SourceStamp::new(&metadata, crate::cache_freshness::zero_hash());
+    let scan = |freshness: SourceStamp,
                 contribution: ComplexityContribution|
      -> Result<Option<FileComplexityScan>, String> {
         Ok(Some(FileComplexityScan {
@@ -488,19 +484,11 @@ fn scan_file(project_root: &Path, path: &Path) -> Result<Option<FileComplexitySc
         }
         Ok(SourceBytes::Vanished) => return Ok(None),
         Err(error) => {
-            return Ok(Some(unreadable_scan(
-                project_root,
-                path,
-                metadata.len(),
-                &error,
-            )));
+            return Ok(Some(unreadable_scan(project_root, path, &error)));
         }
     };
     // Hash the bytes already read instead of reading the file a second time.
-    let freshness = FileFreshness {
-        content_hash: crate::cache_freshness::hash_bytes(&bytes),
-        ..metadata_freshness
-    };
+    let freshness = metadata_freshness.with_hash(crate::cache_freshness::hash_bytes(&bytes));
     let contribution = match String::from_utf8(bytes) {
         Ok(source) => scan_source(project_root, path, &source),
         Err(_) => unreadable_contribution(project_root, path, NOT_VALID_UTF8),
@@ -516,23 +504,13 @@ pub(crate) fn supports_language(language: LangId) -> bool {
     language_spec(language).is_some()
 }
 
-/// A file whose read failed. Its freshness carries no real mtime and no
-/// content hash, so the cached skip never verifies as fresh and the file is
-/// tried again on the next scan: fixing permissions changes neither its mtime
-/// nor its size.
-fn unreadable_scan(
-    project_root: &Path,
-    path: &Path,
-    size: u64,
-    error: &std::io::Error,
-) -> FileComplexityScan {
+/// A file whose read failed. Its stamp proves nothing, so the cached skip never
+/// verifies as fresh and the file is tried again on the next scan: fixing
+/// permissions changes neither its mtime nor its size.
+fn unreadable_scan(project_root: &Path, path: &Path, error: &std::io::Error) -> FileComplexityScan {
     FileComplexityScan {
         path: path.to_path_buf(),
-        freshness: FileFreshness {
-            mtime: std::time::UNIX_EPOCH,
-            size,
-            content_hash: crate::cache_freshness::zero_hash(),
-        },
+        freshness: SourceStamp::unproven(crate::cache_freshness::zero_hash()),
         contribution: unreadable_contribution(
             project_root,
             path,
@@ -1211,7 +1189,7 @@ mod tests {
         // The freshness still proves the content it was computed from.
         assert_eq!(
             source_scan.freshness,
-            cache_freshness::collect(&source).unwrap()
+            SourceStamp::collect(&source).unwrap()
         );
     }
 

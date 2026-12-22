@@ -50,11 +50,7 @@ impl ScopedFixture {
         FileContribution::new(
             self.category,
             self.snapshot.project_root.join(file),
-            FileFreshness {
-                mtime: UNIX_EPOCH,
-                size: 0,
-                content_hash: blake3::hash(b""),
-            },
+            SourceStamp::unproven(blake3::hash(b"")),
             facts,
         )
     }

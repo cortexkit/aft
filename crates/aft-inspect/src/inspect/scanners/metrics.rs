@@ -7,7 +7,7 @@ use std::time::{Instant, UNIX_EPOCH};
 use rayon::prelude::*;
 use serde::Serialize;
 
-use crate::cache_freshness::{self, FileFreshness};
+use crate::cache_freshness::{self, SourceStamp};
 use crate::inspect::cache::Tier1FileMemo;
 use crate::parser::{detect_language_any, downloaded, FileParser, LangId};
 
@@ -193,7 +193,7 @@ fn scan_file(
     path: &Path,
     deadline: Option<Instant>,
     on_hdl: impl FnOnce(String, Option<&fs::Metadata>, tree_sitter::Tree),
-) -> (Option<FileFreshness>, CachedFileMetric) {
+) -> (Option<SourceStamp>, CachedFileMetric) {
     let metadata = fs::metadata(path).ok();
     let _permit =
         super::source_text::source_scan_permit(metadata.as_ref().map_or(0, fs::Metadata::len));
@@ -249,7 +249,7 @@ fn scan_file(
     (freshness, metric)
 }
 
-fn freshness_from_metadata(metadata: &fs::Metadata, bytes: Option<&[u8]>) -> FileFreshness {
+fn freshness_from_metadata(metadata: &fs::Metadata, bytes: Option<&[u8]>) -> SourceStamp {
     let size = metadata.len();
     let content_hash = if size <= cache_freshness::CONTENT_HASH_SIZE_CAP {
         bytes
@@ -259,11 +259,7 @@ fn freshness_from_metadata(metadata: &fs::Metadata, bytes: Option<&[u8]>) -> Fil
         cache_freshness::zero_hash()
     };
 
-    FileFreshness {
-        mtime: metadata.modified().unwrap_or(UNIX_EPOCH),
-        size,
-        content_hash,
-    }
+    SourceStamp::new(metadata, content_hash)
 }
 
 enum MetricRead {
