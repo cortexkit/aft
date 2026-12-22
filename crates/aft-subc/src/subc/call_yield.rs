@@ -1263,6 +1263,28 @@ mod tests {
         }
     }
 
+    /// Nothing would settle the row later, so a result that meets a busy
+    /// database must wait for it.
+    #[test]
+    fn a_held_watch_settles_after_the_database_was_busy_at_its_end() {
+        crate::subc::lower_hooks::register();
+        let fixture = LiveHeldWatch::new();
+        assert!(fixture.commit_hold());
+        let writer = block_ledger_writes(&fixture.ctx, &fixture._dir.path().join("storage"));
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                let done = json!({"output":"done", "status":"completed"});
+                let done = crate::protocol::Response::success("watch", done);
+                assert!(watch_finished(&fixture.signal, &done));
+            });
+            std::thread::sleep(Duration::from_millis(500));
+            drop(writer);
+        });
+        let db = fixture.ctx.db().unwrap();
+        let row = ledger::get(&db.lock().unwrap(), &fixture.key).unwrap();
+        assert_eq!(row.unwrap().state, ledger::State::Settled);
+    }
+
     #[test]
     fn held_release_after_live_hold_finds_the_original_signal_by_durable_key() {
         let fixture = LiveHeldWatch::new();
