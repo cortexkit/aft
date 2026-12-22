@@ -6155,10 +6155,6 @@ impl AppContext {
         false
     }
 
-    pub(crate) fn record_checkout_pending_watcher_gap(&self) {
-        self.watcher_counters().take_checkout_watcher_gap();
-    }
-
     pub(crate) fn install_callgraph_executor(
         &self,
         executor: crate::executor::RootMaintenanceExecutor,

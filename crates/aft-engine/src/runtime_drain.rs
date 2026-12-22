@@ -3666,6 +3666,69 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn events_lost_during_a_recovery_reach_the_index_store() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::write(root.join("seed.rs"), "fn seed() {}\n").unwrap();
+        let (ctx, watcher_tx) = watcher_context(&root);
+        ctx.update_config(|config| config.indexes.trigram = true);
+        crate::index_test_binding::serve_text_index_for_test(&ctx);
+        let ctx = Arc::new(ctx);
+        let checkout = ctx.data_checkout().unwrap();
+        let has = |path: &str| {
+            checkout
+                .view()
+                .unwrap()
+                .current_state()
+                .get(path.as_bytes())
+                .is_some()
+        };
+        std::fs::write(root.join("first_loss.rs"), "fn first() {}\n").unwrap();
+        let reason = RescanReason::UserDropped;
+        // What the watcher thread does with an overflow: count it, and send a
+        // rescan request unless a recovery is already running.
+        assert!(!ctx.watcher_counters().note_overflow(reason, Vec::new()));
+        watcher_tx
+            .send(WatcherDispatchEvent::RescanRequired(reason))
+            .unwrap();
+        let (entered, release) = install_watcher_rescan_gate_for_test(&ctx);
+        let drain_ctx = ctx.clone();
+        let drain = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while drain_watcher_events_bounded(&drain_ctx, usize::MAX).has_more {
+                assert!(Instant::now() < deadline, "recovery did not finish");
+                std::thread::yield_now();
+            }
+        });
+        entered.recv_timeout(Duration::from_secs(30)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !has("first_loss.rs") || checkout.view().unwrap().rescanning() {
+            assert!(Instant::now() < deadline, "first loss was not compared");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // The queue overflows again while the first recovery still runs.
+        std::fs::write(root.join("second_loss.rs"), "fn second() {}\n").unwrap();
+        assert!(ctx.watcher_counters().note_overflow(reason, Vec::new()));
+        release.send(()).unwrap();
+        drain.join().unwrap();
+        for _ in 0..200 {
+            drain_watcher_events_bounded(&ctx, usize::MAX);
+            if has("second_loss.rs") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let view = checkout.view().unwrap();
+        assert!(!view.rescanning() && !ctx.watcher_counters().rescan_in_progress());
+        assert!(!ctx.watcher_counters().snapshot().loss_unrecovered);
+        assert!(
+            has("second_loss.rs"),
+            "recovery is reported complete and the text index is {:?} without the file",
+            view.status().text
+        );
+    }
+
+    #[test]
     fn watcher_review_non_native_rescan_keeps_checkout_views_eligible() {
         assert!(!watcher_gap_during_rescan(false));
     }
