@@ -172,8 +172,9 @@ pub(crate) struct Fingerprint {
     source_facts: BTreeMap<PathBuf, CachedFacts>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     macro_names: BTreeSet<String>,
+    /// The variables the compiler gets. Never saved: they can hold secrets.
     #[serde(skip)]
-    environment_overrides: BTreeMap<String, String>,
+    compiler_env: BTreeMap<String, String>,
 }
 
 fn expired(deadline: Instant) -> Option<()> {
@@ -359,8 +360,7 @@ fn fingerprint_with_reason(
     let mut inputs = vec![root.join("Cargo.toml")];
     let extra_inputs = previous.map_or_else(Vec::new, |p| p.extra_inputs.clone());
     let extra_env_keys = previous.map_or_else(Vec::new, |p| p.extra_env_keys.clone());
-    let environment_overrides =
-        previous.map_or_else(BTreeMap::new, |p| p.environment_overrides.clone());
+    let compiler_env = previous.map_or_else(BTreeMap::new, |p| p.compiler_env.clone());
     inputs.extend(extra_inputs.clone());
     if root.join("Cargo.lock").is_file() {
         inputs.push(root.join("Cargo.lock"));
@@ -554,7 +554,7 @@ fn fingerprint_with_reason(
         .flat_map(|stamp| &stamp.env_keys)
         .chain(&extra_env_keys)
     {
-        let value = environment_overrides
+        let value = compiler_env
             .get(key)
             .cloned()
             .or_else(|| std::env::var(key).ok());
@@ -587,7 +587,7 @@ fn fingerprint_with_reason(
         extra_env_keys,
         source_facts: source_inputs.facts,
         macro_names,
-        environment_overrides,
+        compiler_env,
     })
 }
 
@@ -745,7 +745,8 @@ impl Runtime {
         // own keys during capture; unrelated launch nonces must not prevent reuse.
         //
         // The build directory is left out. It moves Cargo's intermediate files
-        // without changing what the compiler reports. AFT sets it from a
+        // without changing what the compiler reports, unless source or a build
+        // script reads the variable; capture then adds its value. AFT sets it from a
         // time-limited `cargo metadata` call at each server start and omits it
         // when that call fails, so two starts of an unchanged project can
         // differ in this setting alone.
@@ -816,14 +817,12 @@ impl Runtime {
             extra_env_keys: Vec::new(),
             source_facts: BTreeMap::new(),
             macro_names: BTreeSet::new(),
-            environment_overrides: BTreeMap::new(),
+            compiler_env: BTreeMap::new(),
         });
-        seed.environment_overrides = self
-            .env
-            .iter()
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect();
+        // Source can read any variable the compiler gets, including one passed
+        // only through rust-analyzer's extraEnv settings.
         let env = self.effective_env()?;
+        seed.compiler_env = env.clone();
         if let Some(home) = env.get("CARGO_HOME").map(PathBuf::from).or_else(|| {
             env.get("HOME")
                 .map(|home| PathBuf::from(home).join(".cargo"))
