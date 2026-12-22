@@ -403,6 +403,23 @@ fn align_intended_deltas(name: &str, reference: &Value, found: &mut Value) {
             files
         );
         align_inspect_text(name, reference, found, &text);
+        // A scoped request that names its sections no longer lists the
+        // cross-file checks it didn't ask for (#2219).
+        let summary = found["summary"].as_object_mut().expect("inspect summary");
+        for check in [
+            "dead_code",
+            "unused_exports",
+            "duplicates",
+            "cycles",
+            "complexity",
+        ] {
+            let unasked = &reference["summary"][check];
+            assert_eq!(unasked["not_computed"], json!(true), "{name}: {check}");
+            assert!(
+                summary.insert(check.into(), unasked.clone()).is_none(),
+                "{name}: {check} was not requested"
+            );
+        }
         return;
     }
 
