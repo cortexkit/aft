@@ -352,7 +352,9 @@ const SANDBOXED_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_s
 
 const MAX_PACKET: usize = 1024 * 1024;
 
-/// Tell another program of this call apart from a caller that isn't part of it.
+/// Explain why the connecting process isn't the verified ssh. If it still belongs
+/// to the command's process session (its Job on Windows), it is another program
+/// that the command started. Otherwise the session check gives the refusal.
 fn other_program(image: Result<()>, session: impl FnOnce() -> Result<()>) -> Result<()> {
     image.or_else(|_| {
         session()?;

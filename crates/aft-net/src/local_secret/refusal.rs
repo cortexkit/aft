@@ -132,8 +132,9 @@ pub enum Refusal<'a> {
     SecretCallerUnverified {
         program: Program,
     },
-    /// A program of this command asked, but only `program` itself is served. For
-    /// ssh, this is what `ssh-add` and an ssh from another installation get.
+    /// The command itself started the program that asked, but AFT serves only the
+    /// one named here. `ssh-add` gets this, and so does an ssh from another
+    /// installation than the one AFT verified.
     SecretProgramNotServed {
         program: Program,
     },

@@ -38,9 +38,10 @@ pub fn retain_for_child(env: &mut BTreeMap<String, String>) {
 /// the ssh client in Windows also looks here when `SSH_AUTH_SOCK` is missing.
 const WINDOWS_AGENT: &str = r"\\.\pipe\openssh-ssh-agent";
 
+/// Find the user's own ssh agent, which holds the keys AFT may offer to a call.
 /// Prefer the user setting, then the daemon's cached agent socket, then the agent
 /// in Windows, which may not be running. Neither a repository nor a caller's
-/// request may select the upstream agent.
+/// request may select this agent.
 pub fn upstream_agent(user_env: &BTreeMap<String, String>) -> Option<String> {
     user_env
         .get("SSH_AUTH_SOCK")
