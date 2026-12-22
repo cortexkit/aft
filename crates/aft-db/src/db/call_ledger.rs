@@ -3225,8 +3225,8 @@ pub mod tests {
                 insert_call(&tx, &key, "digest", None, State::DispatchStarted).unwrap();
                 let settled_at = if index < expired { 1 } else { now };
                 tx.execute(
-                    "UPDATE call_ledger SET state='Settled',settled_at=?2 WHERE call_key=?1",
-                    params![key.call_key, settled_at],
+                    "UPDATE call_ledger SET state='Settled',settled_at=?3 WHERE carrier=?1 AND call_key=?2",
+                    params![key.carrier, key.call_key, settled_at],
                 )
                 .unwrap();
             }
