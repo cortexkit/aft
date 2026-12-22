@@ -164,6 +164,16 @@ fn printed_log_keeps_errors_beside_a_compiler_diagnostic() {
 }
 
 #[test]
+fn grouped_cargo_failures_show_their_own_status_and_location() {
+    let stdout = "\nrunning 2 tests\ntest first ... FAILED\ntest second ... FAILED\n\nfailures:\n\n---- first stdout ----\n\nthread 'first' (11) panicked at src/login.rs:5:9:\nrequest failed with status 404\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\n---- second stdout ----\n\nthread 'second' (12) panicked at src/upload.rs:88:9:\nrequest failed with status 500\n\n\nfailures:\n    first\n    second\n\ntest result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n\nerror: test failed, to rerun pass `--lib`\n";
+    let (text, _) = reply_text("cargo test", stdout, "", 101);
+    assert!(
+        text.contains("500") && text.contains("src/upload.rs:88"),
+        "{text}"
+    );
+}
+
+#[test]
 fn terraform_plan_keeps_changes_made_outside_terraform() {
     let stdout = "Refreshing state...\nNote: Objects have changed outside of Terraform\n\nTerraform detected the following changes made outside of Terraform since the last \"terraform apply\":\n\n  # aws_db_instance.main has been deleted\n  - resource \"aws_db_instance\" \"main\" {\n      - id = \"db-1\" -> null\n    }\n\nWarning: Argument is deprecated\n\n  on main.tf line 4: use other_argument instead\n\nNo changes. Your infrastructure still matches the configuration.\n";
     let (text, _) = reply_text("terraform plan", stdout, "", 0);
