@@ -386,7 +386,7 @@ fn watcher_path_has_infra_component(path: &Path) -> bool {
     path.components().any(|c| {
         matches!(c, Component::Normal(name) if matches!(
             name.to_str().unwrap_or(""),
-            ".git" | ".opencode" | ".alfonso" | ".gsd" | "node_modules" | "target"
+            ".git" | "node_modules" | "target"
         ))
     })
 }
@@ -425,7 +425,7 @@ fn watcher_path_is_high_churn_infra(path: &Path) -> bool {
     path.components().any(|c| {
         matches!(c, Component::Normal(name) if matches!(
             name.to_str().unwrap_or(""),
-            ".opencode" | ".alfonso" | ".gsd" | "node_modules" | "target"
+            "node_modules" | "target"
         ))
     })
 }
@@ -3237,7 +3237,7 @@ impl WatcherFilterThread {
         removed: usize,
     ) -> bool {
         for (index, path) in paths.into_iter().enumerate() {
-            // Drop high-churn ignored dirs (target/, node_modules/, agent infra)
+            // Drop high-churn ignored dirs (target/, node_modules/)
             // on the RAW path before canonicalizing. `canonicalize_watcher_path`
             // is a realpath syscall; a build floods FSEvents with hundreds of
             // thousands of target/ paths, and paying a syscall per path only to
@@ -7285,8 +7285,18 @@ mod tests {
             "/proj/node_modules/.bin/x"
         )));
         assert!(watcher_path_is_high_churn_infra(Path::new(
-            "/proj/.alfonso/notes/x"
+            "/proj/.opencode/node_modules/zod/index.js"
         )));
+        // A project can track files in its tools' folders, and the scan indexes
+        // them. Only ignore rules leave them out.
+        for tracked in [
+            "/proj/.opencode/plugin/x.ts",
+            "/proj/.alfonso/notes/x",
+            "/proj/.gsd/plan.md",
+        ] {
+            assert!(!watcher_path_is_high_churn_infra(Path::new(tracked)));
+            assert!(!watcher_path_is_infra_skip(Path::new(tracked)));
+        }
         // .git is deliberately NOT high-churn-skipped: .git/info/exclude must
         // still reach the ignore-relevance check.
         assert!(!watcher_path_is_high_churn_infra(Path::new(

@@ -42,6 +42,8 @@ pub mod parent;
 pub mod parent_query;
 pub mod parent_session;
 #[cfg(test)]
+mod outside_change_tests;
+#[cfg(test)]
 mod publication_tests;
 #[doc(hidden)]
 pub mod query;
