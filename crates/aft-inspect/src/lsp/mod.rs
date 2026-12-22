@@ -3,8 +3,8 @@ mod applicability_cache;
 mod applicability_snapshot;
 pub use applicability_cache::applicability_owner_memory;
 pub use applicability_cache::{
-    release_applicability_walks, retained_applicability_bytes, track_bound_applicability_route,
-    BoundApplicabilityRoute,
+    release_applicability_walks, retained_applicability_bytes, take_applicability_walks,
+    track_bound_applicability_route, BoundApplicabilityRoute, ReleasedWalks,
 };
 #[cfg(any(windows, test))]
 mod biome_windows;

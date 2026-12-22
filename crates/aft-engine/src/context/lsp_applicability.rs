@@ -410,13 +410,14 @@ impl ProjectApplicability {
         }
     }
 
-    /// Give back the evicted folder's walks. The manager keeps which servers
-    /// applied, so a returning folder reports as before until its next walk.
-    pub(super) fn release_walks(&self, root: &Path) {
+    /// Take the evicted folder's walks, for the caller to free. The manager
+    /// keeps which servers applied, so a returning folder reports as before
+    /// until its next walk. `root` is resolved already.
+    pub(super) fn take_walks(&self, root: &Path) -> crate::lsp::ReleasedWalks {
         // Marked first: a walk that has not started yet releases its result
         // itself when it ends.
         self.evicted.store(true, Ordering::SeqCst);
-        crate::lsp::release_applicability_walks(root);
+        crate::lsp::take_applicability_walks(root)
     }
 
     pub(super) fn observe_installer(

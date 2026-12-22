@@ -7313,6 +7313,7 @@ impl AppContext {
                 }
                 lsp.shutdown_all();
             }
+            drop(ctx.take_idle_applicability_walks(|| {}));
             let released = ctx.subc_lifecycle.run_if_unbound(|| {
                 ctx.bash_background.clear_db_pool();
                 ctx.backup.lock().clear_db_pool();
@@ -7320,7 +7321,6 @@ impl AppContext {
                 // macOS an FSEvents run loop). Nothing reloads an unbound
                 // root's config; a rebind's configure starts them again.
                 let watches = ctx.config_live.take_watches();
-                ctx.release_applicability_walks();
                 // A query embedding model is rebuilt on the next semantic
                 // query. A local model holds its ONNX session and a query
                 // thread, which an evicted root has no use for. A model in

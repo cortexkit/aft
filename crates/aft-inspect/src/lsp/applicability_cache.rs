@@ -26,8 +26,8 @@ mod heap_probe;
 #[path = "applicability_snapshot_tests.rs"]
 mod snapshot_tests;
 pub use budget::{
-    release_applicability_walks, retained_applicability_bytes, track_bound_applicability_route,
-    BoundApplicabilityRoute,
+    release_applicability_walks, retained_applicability_bytes, take_applicability_walks,
+    track_bound_applicability_route, BoundApplicabilityRoute, ReleasedWalks,
 };
 use budget::{CacheBudget, FlightLease};
 

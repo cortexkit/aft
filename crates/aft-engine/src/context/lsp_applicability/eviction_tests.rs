@@ -79,6 +79,38 @@ fn evicted_folders_hold_no_applicability_walks_and_find_the_same_servers_again()
     }
 }
 
+#[test]
+fn a_rebind_waits_while_walks_are_taken_but_not_while_they_are_freed() {
+    let (_temp, root, ctx) = folder("rebound");
+    let held = || crate::lsp::retained_applicability_bytes(&root);
+    ctx.mark_subc_unbound();
+    // A rebind between the check and the change finishes there unless the
+    // lifecycle lock holds it back.
+    let taken = ctx.take_idle_applicability_walks(|| {
+        if ctx.try_subc_unbound_quiesced().is_some() {
+            ctx.mark_subc_bound();
+        }
+    });
+    assert!(
+        ctx.subc_unbound_quiesced(),
+        "a rebind finished before the walks were taken"
+    );
+    assert!(taken.as_ref().is_some_and(|walks| walks.count() > 0));
+    assert_eq!(held(), 0);
+    // The walks are still to be freed here, and a rebind does not wait.
+    assert_eq!(ctx.try_subc_unbound_quiesced(), Some(true));
+    ctx.mark_subc_bound();
+    drop(taken);
+
+    ctx.set_config((*ctx.config()).clone());
+    settle(&ctx);
+    assert!(held() > 0);
+    assert!(ctx
+        .take_idle_applicability_walks(|| panic!("a bound root was admitted"))
+        .is_none());
+    assert!(held() > 0, "a bound root lost its walks");
+}
+
 /// A walk can be waiting to start when its folder is evicted, or be asked for
 /// by a change that is reported late. Whatever asked for it, it leaves nothing.
 #[test]

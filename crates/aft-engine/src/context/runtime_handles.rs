@@ -398,18 +398,32 @@ impl AppContext {
         self.bash_background.clear_db_pool();
         self.backup.lock().clear_db_pool();
         self.shutdown_deleted_root_lsp();
-        self.release_applicability_walks();
+        if let Some(root) = self.applicability_walk_root() {
+            drop(self.project_applicability.take_walks(&root));
+        }
     }
 
-    /// Give back the language-server applicability walks of an evicted root.
-    /// Its watcher has stopped, so they could not be reused anyway.
-    pub(super) fn release_applicability_walks(&self) {
-        if let Some(root) = self
-            .canonical_cache_root_opt()
+    /// Takes the language-server applicability walks of an evicted root while a
+    /// rebind waits, so a bound root never loses them. Its watcher has stopped,
+    /// so they could not be reused anyway. The caller frees them, after the
+    /// rebind can go on. `before_taking` runs between the check and the change;
+    /// tests use it to rebind there.
+    pub(super) fn take_idle_applicability_walks(
+        &self,
+        before_taking: impl FnOnce(),
+    ) -> Option<crate::lsp::ReleasedWalks> {
+        let root = self.applicability_walk_root()?;
+        self.subc_lifecycle.run_if_unbound(|| {
+            before_taking();
+            self.project_applicability.take_walks(&root)
+        })
+    }
+
+    /// The root as the shared walk cache names it. Reads the disk.
+    fn applicability_walk_root(&self) -> Option<PathBuf> {
+        self.canonical_cache_root_opt()
             .or_else(|| self.config().project_root.clone())
-        {
-            self.project_applicability.release_walks(&root);
-        }
+            .map(|root| crate::path_identity::canonicalize_normalized(&root))
     }
 
     /// Shut down a deleted root's analyzers before reclaiming their on-disk state.

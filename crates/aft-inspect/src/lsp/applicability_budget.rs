@@ -79,6 +79,25 @@ pub fn release_applicability_walks(root: &Path) {
     shared().release_root(&crate::path_identity::canonicalize_normalized(root));
 }
 
+/// Take those walks out of the shared cache without freeing them. `root` must
+/// come from [`crate::path_identity::canonicalize_normalized`], which reads the
+/// disk, so that a caller can take them under a lock.
+pub fn take_applicability_walks(root: &Path) -> ReleasedWalks {
+    shared().take_root(root)
+}
+
+/// Walks that left the shared cache. Dropping them frees many small
+/// allocations, so drop them outside any lock.
+#[must_use]
+pub struct ReleasedWalks(Vec<Arc<Flight>>);
+
+impl ReleasedWalks {
+    #[doc(hidden)]
+    pub fn count(&self) -> usize {
+        self.0.len()
+    }
+}
+
 /// The bytes the shared cache holds for walks of `root`.
 #[doc(hidden)]
 pub fn retained_applicability_bytes(root: &Path) -> usize {
@@ -219,27 +238,30 @@ impl ApplicabilityCache {
     /// that a lookup or watcher check still holds is dropped when the last of
     /// them ends.
     pub(in crate::lsp) fn release_root(&self, root: &Path) {
-        let mut released = Vec::new();
-        {
-            let mut entries = self.entries.lock();
-            if self.budget.bound_roots.lock().contains_key(root) {
-                return;
-            }
-            entries.retain(|(cached_root, key), flight| {
-                if cached_root != root {
-                    return true;
-                }
-                let Some(idle) = Arc::get_mut(flight) else {
-                    flight.release_requested.store(true, Ordering::Relaxed);
-                    return true;
-                };
-                self.forget_released(root, key, idle);
-                released.push(Arc::clone(flight));
-                false
-            });
-        }
         // Freed after the map lock, which every root's lookups take.
-        drop(released);
+        drop(self.take_root(root));
+    }
+
+    /// [`Self::release_root`], leaving the caller to free what was dropped.
+    fn take_root(&self, root: &Path) -> ReleasedWalks {
+        let mut released = Vec::new();
+        let mut entries = self.entries.lock();
+        if self.budget.bound_roots.lock().contains_key(root) {
+            return ReleasedWalks(released);
+        }
+        entries.retain(|(cached_root, key), flight| {
+            if cached_root != root {
+                return true;
+            }
+            let Some(idle) = Arc::get_mut(flight) else {
+                flight.release_requested.store(true, Ordering::Relaxed);
+                return true;
+            };
+            self.forget_released(root, key, idle);
+            released.push(Arc::clone(flight));
+            false
+        });
+        ReleasedWalks(released)
     }
 
     /// Let go of a leased entry. The reference is given up under the map lock:
