@@ -545,6 +545,7 @@ fn judge_by_name(
                 program == "pkill" || *index == 0 || !word.text.starts_with('-')
             })
             .filter_map(|(_, word)| word.literal())
+            .map(shortest_alternative)
             .filter(|pattern| literal_characters(pattern) < MIN_LITERAL_CHARACTERS)
             .map(|pattern| Problem::ShortPattern {
                 program: program.to_owned(),
@@ -608,6 +609,20 @@ fn signal_option(word: &Word) -> Option<&str> {
 /// Signal 0 only checks that a process exists.
 fn is_null_signal(signal: &str) -> bool {
     signal == "0" || signal.eq_ignore_ascii_case("EXIT")
+}
+
+/// The alternative with the fewest literal characters: in `server|0`, the `0`
+/// alone already matches unrelated programs. Alternatives in a group share the
+/// text around it, and `[|]` or `\|` is a plain character, so such a pattern
+/// stays whole.
+fn shortest_alternative(pattern: &str) -> &str {
+    if pattern.contains(['(', '[', '\\']) {
+        return pattern;
+    }
+    pattern
+        .split('|')
+        .min_by_key(|alternative| literal_characters(alternative))
+        .unwrap_or(pattern)
 }
 
 /// Count the characters a match must contain. A one-character class such as

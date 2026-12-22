@@ -5,5 +5,5 @@
   "fixtures": [
     "harness-goldens"
   ],
-  "note": "Fourth batch: the approval check for held contributor runs reads less and covers runs without a recorded merge; sandboxed ssh finds the known servers through a scrambled copy (local secrets, switched off); AFT accepts a database that an undone upgrade restored; license notices; replies say when a build-server job hasn't started."
+  "note": "Fourth batch: the approval check for held contributor runs reads less and covers runs without a recorded merge; sandboxed ssh finds the known servers through a scrambled copy (local secrets, switched off); AFT accepts a database that an undone upgrade restored; license notices; replies say when a build-server job hasn't started; bash refuses stop commands that would end unrelated programs."
 }

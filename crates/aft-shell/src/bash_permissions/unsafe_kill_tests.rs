@@ -108,6 +108,8 @@ fn short_patterns_are_refused() {
             ("pkill node sh", short_pattern("pkill", "sh")),
             ("pkill -9 -f gate.sh sh", short_pattern("pkill", "sh")),
             ("pkill -u me 0", short_pattern("pkill", "0")),
+            ("pkill -f 'vite dev|0'", short_pattern("pkill", "0")),
+            ("pkill -f '.*|gate.sh'", short_pattern("pkill", ".*")),
             ("pkill -n 0", short_pattern("pkill", "0")),
             ("pkill -- 0", short_pattern("pkill", "0")),
             ("pkill -x \"foo $X\" 0", short_pattern("pkill", "0")),
