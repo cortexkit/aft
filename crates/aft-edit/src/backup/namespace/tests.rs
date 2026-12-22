@@ -7,6 +7,8 @@ use std::fs;
 thread_local! {
     static CRASH_BEFORE_COMMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static BEFORE_REGISTER: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    static WAITING_FOR_REGISTRAR: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    static HAS_REGISTRAR: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
 }
 
 pub(super) fn before_commit() {
@@ -17,6 +19,18 @@ pub(super) fn before_commit() {
 
 pub(super) fn before_register() {
     if let Some(run) = BEFORE_REGISTER.with(|slot| slot.borrow_mut().take()) {
+        run();
+    }
+}
+
+pub(super) fn waiting_for_registrar() {
+    if let Some(run) = WAITING_FOR_REGISTRAR.with(|slot| slot.borrow_mut().take()) {
+        run();
+    }
+}
+
+pub(super) fn has_registrar() {
+    if let Some(run) = HAS_REGISTRAR.with(|slot| slot.borrow_mut().take()) {
         run();
     }
 }
@@ -239,6 +253,96 @@ fn agent_history_parallel_registration_rechecks_the_shared_binding() {
             loser.join().unwrap().is_ok(),
             "matching writer must share the lease"
         );
+    });
+}
+
+#[test]
+fn agent_history_one_contender_drains_writes_and_warm_writes_bypass_it() {
+    let root = tempfile::tempdir().unwrap();
+    let db = db(root.path());
+    let old = route();
+    let next = HeadRoute {
+        native: Namespace::native(&Harness::Opencode, "next"),
+        epoch: old.epoch + 1,
+        ..old.clone()
+    };
+    let held = AgentHistory::enter(root.path(), &db, &old, Access::Write).unwrap();
+    let (registrar, leader_ready) = std::sync::mpsc::channel();
+    let (resume, keep_registering) = std::sync::mpsc::channel();
+    let (waiting, follower_ready) = std::sync::mpsc::channel();
+    let (admitted, leader_admitted) = std::sync::mpsc::channel();
+    let (complete, keep_leader_lease) = std::sync::mpsc::channel();
+    let timeout = Duration::from_secs(10);
+    std::thread::scope(|scope| {
+        let leader = scope.spawn(|| {
+            HAS_REGISTRAR.set(Some(Box::new(move || {
+                registrar.send(()).unwrap();
+                keep_registering.recv_timeout(timeout).unwrap();
+            })));
+            let _lease = AgentHistory::enter(root.path(), &db, &next, Access::Write).unwrap();
+            admitted.send(()).unwrap();
+            keep_leader_lease.recv_timeout(timeout).unwrap();
+        });
+        leader_ready.recv_timeout(timeout).unwrap();
+        let follower = scope.spawn(|| {
+            WAITING_FOR_REGISTRAR.set(Some(Box::new(move || waiting.send(()).unwrap())));
+            AgentHistory::enter(root.path(), &db, &next, Access::Write).map(drop)
+        });
+        follower_ready.recv_timeout(timeout).unwrap();
+        drop(AgentHistory::enter(root.path(), &db, &old, Access::Write).unwrap());
+        drop(held);
+        resume.send(()).unwrap();
+        leader_admitted.recv_timeout(timeout).unwrap();
+        assert!(follower.join().unwrap().is_ok());
+        complete.send(()).unwrap();
+        leader.join().unwrap();
+    });
+}
+
+#[test]
+fn agent_history_epoch_bump_shares_the_unchanged_writer_lease() {
+    let root = tempfile::tempdir().unwrap();
+    let db = db(root.path());
+    let old = route();
+    let next = HeadRoute {
+        epoch: old.epoch + 1,
+        ..old.clone()
+    };
+    let held = AgentHistory::enter(root.path(), &db, &old, Access::Write).unwrap();
+    let budget = crate::bounded_io::Budget::after(Duration::from_millis(500));
+    crate::bounded_io::with_budget(Some(budget), || {
+        let _updated = AgentHistory::enter(root.path(), &db, &next, Access::Write).unwrap();
+        assert!(matches!(
+            AgentHistory::enter(root.path(), &db, &old, Access::Write),
+            Err(EnterError::Stale)
+        ));
+    });
+    assert!(binding(&db.lock().unwrap(), old.agent)
+        .unwrap()
+        .unwrap()
+        .matches(&next));
+    drop(held);
+}
+
+#[test]
+fn detached_history_selection_does_not_hold_the_writer_lease() {
+    let root = tempfile::tempdir().unwrap();
+    let db = db(root.path());
+    let old = route();
+    let next = HeadRoute {
+        native: Namespace::native(&Harness::Opencode, "next"),
+        epoch: old.epoch + 1,
+        ..old.clone()
+    };
+    let held = AgentHistory::enter(root.path(), &db, &old, Access::Write).unwrap();
+    let detached = held.run(&old.native, false, RequestNamespace::capture);
+    drop(held);
+    let budget = crate::bounded_io::Budget::after(Duration::from_millis(500));
+    let _next = crate::bounded_io::with_budget(Some(budget), || {
+        AgentHistory::enter(root.path(), &db, &next, Access::Write).unwrap()
+    });
+    RequestNamespace::run(detached, || {
+        assert_eq!(request_session(&old.native.session).unwrap(), old.agent);
     });
 }
 
