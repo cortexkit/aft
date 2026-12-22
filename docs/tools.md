@@ -274,7 +274,9 @@ abort). A move hunk never deletes the source unless the destination write succee
 *** End Patch
 ```
 
-Context anchors (`@@`) use fuzzy matching to handle whitespace and Unicode differences.
+Context anchors (`@@`) and hunk lines use fuzzy matching to handle whitespace and Unicode
+differences. When a hunk matches only that way, context lines keep the file's own text, added
+lines move to the file's indentation if it differs by one clear prefix, and the reply says so.
 Diagnostics surface through the AFT status bar and `aft_inspect` (or inline on every edit with `lsp.diagnostics_on_edit: true`).
 
 With `validate_on_edit: "full"` (or a binary request's `validate: "full"` override),

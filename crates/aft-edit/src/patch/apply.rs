@@ -4,6 +4,7 @@
 //! `packages/opencode-plugin/src/patch-parser.ts`.
 
 use crate::edit::LineEnding;
+use crate::fuzzy_match::{content_spans, ignored_by_pass, FuzzyMatch, ReindentPlan};
 use crate::patch::matcher::{
     find_nearest_miss, seek_sequence_tiered, seek_sequence_tiered_checked, MatchTier, NearestMiss,
     NearestMissSearch, SequenceMatch, NEAREST_MISS_MAX_FILE_BYTES,
@@ -140,6 +141,187 @@ pub fn apply_update_chunks(
     chunks: &[UpdateFileChunk],
 ) -> Result<String, String> {
     apply_update_chunks_reporting(original_content, file_path, chunks, |_, _| {})
+        .map(|patched| patched.content)
+}
+
+/// A patched file's text, and what to tell the agent about hunks whose lines
+/// were found only by ignoring some difference.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct PatchedText {
+    pub content: String,
+    /// One reply line per kind of loose match, naming its hunks' lines in the
+    /// patched text. Empty when every hunk matched exactly.
+    pub loose_match_notices: Vec<String>,
+}
+
+/// What happened to the lines a loosely matched hunk adds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum AddedLines {
+    /// Nothing to say: the hunk adds no text, or its indentation fits.
+    Unremarkable,
+    Reindented,
+    /// The patch and the file indent these lines differently and no single
+    /// prefix explains it, so they were written as the patch has them.
+    AsWritten,
+}
+
+fn tier_pass(tier: MatchTier) -> u8 {
+    match tier {
+        MatchTier::Exact => 1,
+        MatchTier::Rstrip => 2,
+        MatchTier::Trim | MatchTier::Indent => 3,
+        MatchTier::Unicode => 4,
+        MatchTier::Reflow => 5,
+    }
+}
+
+fn loose_match_notice(pass: u8, added: AddedLines, lines: &[usize]) -> Option<String> {
+    let ignored = ignored_by_pass(pass)?;
+    let listed = lines.iter().map(usize::to_string).collect::<Vec<_>>();
+    let (hunks, its) = if lines.len() == 1 {
+        (format!("The hunk at line {}", listed[0]), "its")
+    } else {
+        (format!("The hunks at lines {}", listed.join(", ")), "their")
+    };
+    let outcome = match added {
+        AddedLines::Unremarkable => String::new(),
+        AddedLines::Reindented => {
+            format!("; {its} added lines were re-indented to match the file")
+        }
+        AddedLines::AsWritten => {
+            format!("; {its} added lines keep the patch's indentation, so check them")
+        }
+    };
+    Some(format!(
+        "{hunks} matched only after ignoring {ignored}{outcome}."
+    ))
+}
+
+/// The lines to write for a loosely matched hunk. The patch only quotes
+/// context lines to say where it applies, so the file keeps its own text for
+/// them. Added lines move by the same rule `edit` uses, when the patch's
+/// indentation differs from the file's by one clear prefix.
+fn loose_replacement(
+    lines: &[&str],
+    file_path: &str,
+    pattern: &[String],
+    new_lines: Vec<String>,
+    context: &[(usize, usize)],
+    sequence_match: SequenceMatch,
+) -> (Vec<String>, AddedLines) {
+    let window = &lines[sequence_match.found..sequence_match.found + sequence_match.line_count];
+    // Drop pairs for a trailing blank line the caller removed from the hunk.
+    let context: Vec<(usize, usize)> = context
+        .iter()
+        .copied()
+        .filter(|&(old, new)| old < pattern.len() && new < new_lines.len())
+        .collect();
+
+    let source = lines.join("\n");
+    let byte_start: usize = lines[..sequence_match.found]
+        .iter()
+        .map(|line| line.len() + 1)
+        .sum();
+    let byte_len = window.iter().map(|line| line.len() + 1).sum::<usize>() - 1;
+    let matches = [FuzzyMatch {
+        byte_start,
+        byte_len,
+        pass: tier_pass(sequence_match.tier),
+    }];
+    let needle = pattern.join("\n");
+    let replacement = new_lines.join("\n");
+    let plan = ReindentPlan::new(
+        &source,
+        &needle,
+        &replacement,
+        Some(std::path::Path::new(file_path)),
+        &matches,
+    );
+    let (shifted, outcome) = match plan.whole_line_replacement(0) {
+        Ok((text, true)) if !new_lines.is_empty() => (
+            text.split('\n').map(str::to_owned).collect(),
+            AddedLines::Reindented,
+        ),
+        Ok(_) => (new_lines, AddedLines::Unremarkable),
+        // Tabs against spaces, uneven differences, or text that may belong to
+        // a multi-line string. `edit` refuses these; a patch still applies
+        // with its lines as written.
+        Err(_) => (new_lines, AddedLines::AsWritten),
+    };
+    let mut old_line_of = vec![None; shifted.len()];
+    for &(old, new) in &context {
+        old_line_of[new] = Some(old);
+    }
+    let adds_text = shifted
+        .iter()
+        .zip(&old_line_of)
+        .any(|(line, old)| old.is_none() && !line.trim().is_empty());
+    let outcome = if adds_text {
+        outcome
+    } else {
+        AddedLines::Unremarkable
+    };
+
+    let segment = if sequence_match.tier == MatchTier::Reflow {
+        keep_reflowed_context(window, pattern, shifted, &old_line_of)
+    } else {
+        let mut segment = shifted;
+        for (old, new) in context {
+            segment[new] = window[old].to_owned();
+        }
+        segment
+    };
+    (segment, outcome)
+}
+
+/// Put the file's own lines back for context in a reflowed hunk. The file
+/// wraps its lines differently there, so a run of context lines can be kept
+/// only when it starts and ends where file lines do. A context line that
+/// shares a file line with changed text keeps the patch's form.
+fn keep_reflowed_context(
+    window: &[&str],
+    pattern: &[String],
+    new_lines: Vec<String>,
+    old_line_of: &[Option<usize>],
+) -> Vec<String> {
+    let file_spans = content_spans(window.iter().copied());
+    let mut pattern_spans = vec![None; pattern.len()];
+    for span in content_spans(pattern.iter().map(String::as_str)) {
+        pattern_spans[span.line] = Some(span);
+    }
+    let mut result = Vec::with_capacity(new_lines.len());
+    let mut new = 0;
+    while new < new_lines.len() {
+        let kept = old_line_of[new].and_then(|old| {
+            let start = pattern_spans[old]?.start;
+            let first = file_spans
+                .binary_search_by_key(&start, |span| span.start)
+                .ok()?;
+            // The longest run of context from here that ends where a file line ends.
+            (0..)
+                .take_while(|&step| old_line_of.get(new + step) == Some(&Some(old + step)))
+                .filter_map(|step| {
+                    let end = pattern_spans[old + step]?.end;
+                    let last = file_spans
+                        .binary_search_by_key(&end, |span| span.end)
+                        .ok()?;
+                    Some((step + 1, file_spans[first].line..=file_spans[last].line))
+                })
+                .last()
+        });
+        match kept {
+            Some((taken, file_lines)) => {
+                result.extend(window[file_lines].iter().map(|line| (*line).to_owned()));
+                new += taken;
+            }
+            None => {
+                result.push(new_lines[new].clone());
+                new += 1;
+            }
+        }
+    }
+    result
 }
 
 /// Like `apply_update_chunks`, but reports a miss with the chunk's zero-based
@@ -151,7 +333,7 @@ pub fn apply_update_chunks_reporting(
     file_path: &str,
     chunks: &[UpdateFileChunk],
     mut report_miss: impl FnMut(usize, PatchMiss<'_>),
-) -> Result<String, String> {
+) -> Result<PatchedText, String> {
     let line_ending = LineEnding::dominant(original_content).as_str();
     // Remember at split time whether the file ended with a newline. The join below
     // must restore the terminator sentinel from this flag: once the lines are in a
@@ -171,6 +353,8 @@ pub fn apply_update_chunks_reporting(
 
     let line_refs = line_refs(&original_lines);
     let mut replacements: Vec<(usize, usize, Vec<String>)> = Vec::new();
+    // Start line, match pass and outcome of every loosely matched hunk.
+    let mut loose_matches: Vec<(usize, u8, AddedLines)> = Vec::new();
     let mut line_index = 0;
 
     let ambiguous =
@@ -249,6 +433,18 @@ pub fn apply_update_chunks_reporting(
         }
 
         if let Some(sequence_match) = matched {
+            if sequence_match.tier != MatchTier::Exact {
+                let (segment, added) = loose_replacement(
+                    &line_refs,
+                    file_path,
+                    &pattern,
+                    new_slice,
+                    &chunk.context,
+                    sequence_match,
+                );
+                new_slice = segment;
+                loose_matches.push((sequence_match.found, tier_pass(sequence_match.tier), added));
+            }
             replacements.push((sequence_match.found, sequence_match.line_count, new_slice));
             line_index = sequence_match.found + sequence_match.line_count;
         } else {
@@ -298,6 +494,7 @@ pub fn apply_update_chunks_reporting(
     }
 
     replacements.sort_by(|left, right| left.0.cmp(&right.0));
+    let loose_match_notices = loose_match_notices(&loose_matches, &replacements);
 
     let mut result = original_lines;
     for (start_idx, old_len, new_segment) in replacements.into_iter().rev() {
@@ -313,7 +510,33 @@ pub fn apply_update_chunks_reporting(
         result.push(String::new());
     }
 
-    Ok(result.join(line_ending))
+    Ok(PatchedText {
+        content: result.join(line_ending),
+        loose_match_notices,
+    })
+}
+
+/// One notice per kind of loose match, with each hunk's 1-based line in the
+/// patched text.
+fn loose_match_notices(
+    loose_matches: &[(usize, u8, AddedLines)],
+    replacements: &[(usize, usize, Vec<String>)],
+) -> Vec<String> {
+    let mut lines_by_kind = std::collections::BTreeMap::<(u8, AddedLines), Vec<usize>>::new();
+    for &(found, pass, added) in loose_matches {
+        let mut line = found + 1;
+        for (start, removed, inserted) in replacements {
+            // A pure insertion at the hunk's own line goes in front of it.
+            if *start < found || (*start == found && *removed == 0) {
+                line = line + inserted.len() - removed;
+            }
+        }
+        lines_by_kind.entry((pass, added)).or_default().push(line);
+    }
+    lines_by_kind
+        .into_iter()
+        .filter_map(|((pass, added), lines)| loose_match_notice(pass, added, &lines))
+        .collect()
 }
 
 #[cfg(test)]
@@ -340,6 +563,7 @@ mod tests {
             new_lines: new_lines.iter().map(|line| (*line).to_owned()).collect(),
             change_context: None,
             is_end_of_file: false,
+            ..Default::default()
         }
     }
 
@@ -349,6 +573,7 @@ mod tests {
             new_lines: new_lines.iter().map(|line| (*line).to_owned()).collect(),
             change_context: Some(context.to_owned()),
             is_end_of_file: false,
+            ..Default::default()
         }
     }
 
@@ -358,6 +583,7 @@ mod tests {
             new_lines: new_lines.iter().map(|line| (*line).to_owned()).collect(),
             change_context: None,
             is_end_of_file: true,
+            ..Default::default()
         }
     }
 
@@ -556,7 +782,7 @@ mod tests {
                 "src/trim.ts",
                 "const value = alpha +\n  beta +\n  gamma;\n  const value = alpha + beta + gamma;\n",
                 vec!["const value = alpha + beta + gamma;"],
-                "const value = alpha +\n  beta +\n  gamma;\nconst value = alpha + beta + delta;\n",
+                "const value = alpha +\n  beta +\n  gamma;\n  const value = alpha + beta + delta;\n",
             ),
             (
                 "src/unicode.ts",
@@ -823,6 +1049,7 @@ mod audit11_regressions {
             new_lines: vec!["new".into()],
             change_context: None,
             is_end_of_file: false,
+            ..Default::default()
         };
         for (source, expected) in [
             ("\u{feff}old\r\n\r\n", "\u{feff}old\r\n\r\nnew\r\n"),
@@ -865,12 +1092,14 @@ mod approved_audit11 {
                 new_lines: vec!["\u{feff}changed".into()],
                 change_context: None,
                 is_end_of_file: false,
+                ..Default::default()
             },
             UpdateFileChunk {
                 old_lines: vec!["target".into()],
                 new_lines: vec!["replacement".into()],
                 change_context: None,
                 is_end_of_file: false,
+                ..Default::default()
             },
         ];
         let result = apply_update_chunks(original, "a.txt", &chunks);
@@ -882,5 +1111,123 @@ mod approved_audit11 {
             "ambiguous fallback must refuse before commit"
         );
         assert_eq!(std::fs::read(path).unwrap(), original.as_bytes());
+    }
+}
+
+#[cfg(test)]
+mod loose_match_tests {
+    use super::*;
+    use crate::patch::parser::parse_update_file_chunks;
+
+    /// Apply the hunk lines in `patch` (with their ` `, `-` and `+` marks).
+    fn apply(original: &str, path: &str, patch: &str) -> PatchedText {
+        let lines: Vec<&str> = patch.split('\n').collect();
+        let (chunks, _) = parse_update_file_chunks(&lines, 0);
+        apply_update_chunks_reporting(original, path, &chunks, |_, _| {}).unwrap()
+    }
+
+    #[test]
+    fn exact_hunks_have_no_notice() {
+        let patched = apply("a\n\n b\n", "f.txt", "@@\n a\n \n- b\n+ c");
+        assert_eq!(patched.content, "a\n\n c\n");
+        assert!(patched.loose_match_notices.is_empty());
+    }
+
+    #[test]
+    fn trailing_whitespace_on_context_lines_stays() {
+        let patched = apply("keep  \nold\n", "f.txt", "@@\n keep\n-old\n+new");
+        assert_eq!(patched.content, "keep  \nnew\n");
+        assert_eq!(
+            patched.loose_match_notices,
+            ["The hunk at line 1 matched only after ignoring trailing whitespace."]
+        );
+    }
+
+    #[test]
+    fn a_hunk_written_too_shallow_or_too_deep_lands_at_the_files_indentation() {
+        let source = "def f(x):\n    if x:\n\n        a = 1\n        b = 2\n    return x\n";
+        let expected = source.replace("b = 2\n", "b = 3\n        if b:\n            c = 4\n");
+        for lead in ["", "    ", "            "] {
+            // Starts with a blank context line, which has no indentation to compare.
+            let patch = format!(
+                "@@\n \n {lead}a = 1\n-{lead}b = 2\n+{lead}b = 3\n+{lead}if b:\n+{lead}    c = 4"
+            );
+            let patched = apply(source, "f.py", &patch);
+            assert_eq!(patched.content, expected, "lead {lead:?}");
+            assert_eq!(patched.loose_match_notices, ["The hunk at line 3 matched only after ignoring indentation and trailing whitespace; its added lines were re-indented to match the file."]);
+        }
+    }
+
+    #[test]
+    fn tabs_against_spaces_keep_the_patch_text_and_say_so() {
+        let patched = apply(
+            "function foo() {\n\tlet a;\n\treturn 42;\n}\n",
+            "foo.ts",
+            "@@\n     let a;\n-    return 42;\n+    return 43;",
+        );
+        assert_eq!(
+            patched.content,
+            "function foo() {\n\tlet a;\n    return 43;\n}\n"
+        );
+        assert_eq!(patched.loose_match_notices, ["The hunk at line 2 matched only after ignoring indentation and trailing whitespace; its added lines keep the patch's indentation, so check them."]);
+    }
+
+    #[test]
+    fn uneven_indentation_keeps_the_patch_text_and_says_so() {
+        let patched = apply(
+            "if a:\n    b()\n    c()\n",
+            "f.py",
+            "@@\n if a:\n   b()\n-  c()\n+  d()",
+        );
+        assert_eq!(patched.content, "if a:\n    b()\n  d()\n");
+        assert!(patched.loose_match_notices[0].contains("keep the patch's indentation"));
+    }
+
+    #[test]
+    fn a_new_multi_line_string_keeps_its_text() {
+        let patched = apply(
+            "def f():\n    a = 1\n    b = 2\n",
+            "f.py",
+            "@@\n-a = 1\n+a = \"\"\"\n+text\n+\"\"\"\n b = 2",
+        );
+        assert_eq!(
+            patched.content,
+            "def f():\n    a = \"\"\"\ntext\n\"\"\"\n    b = 2\n"
+        );
+    }
+
+    #[test]
+    fn a_reflowed_hunk_keeps_context_wrapping_and_shifts_added_lines() {
+        let source = "def f():\n    if x:\n        a = call(1,\n                 2)\n\n        log(a)\n        old()\n";
+        let patched = apply(
+            source,
+            "f.py",
+            "@@\n     a = call(1, 2)\n     log(a)\n-    old()\n+    new()",
+        );
+        assert_eq!(patched.content, source.replace("old()", "new()"));
+        assert_eq!(patched.loose_match_notices, ["The hunk at line 3 matched only after ignoring line breaks and spacing; its added lines were re-indented to match the file."]);
+    }
+
+    #[test]
+    fn a_context_line_sharing_a_file_line_with_a_change_keeps_the_patch_text() {
+        let patched = apply("  f(a, b, c)\n", "f.ts", "@@\n   f(a,\n-  b,\n+  d,\n   c)");
+        assert_eq!(patched.content, "  f(a,\n  d,\n  c)\n");
+    }
+
+    #[test]
+    fn notices_group_hunks_and_count_lines_in_the_patched_file() {
+        let patched = apply(
+            "  a\nx\n  b\nx\n  c \n",
+            "f.txt",
+            "@@\n-a\n+a1\n+a2\n@@\n-b\n+b1\n@@\n-  c\n+  c1",
+        );
+        assert_eq!(patched.content, "  a1\n  a2\nx\n  b1\nx\n  c1\n");
+        assert_eq!(
+            patched.loose_match_notices,
+            [
+                "The hunk at line 6 matched only after ignoring trailing whitespace.",
+                "The hunks at lines 1, 4 matched only after ignoring indentation and trailing whitespace; their added lines were re-indented to match the file.",
+            ]
+        );
     }
 }
