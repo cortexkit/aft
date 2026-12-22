@@ -211,6 +211,10 @@ pub struct LinuxMountPolicy {
     /// Strict credential writes enforced by mounts when active, and still
     /// mandatory Landlock denies on direct fallback.
     pub fallback_write_deny: Vec<PathBuf>,
+    /// Root's files that the call sees read-only as its own, with the same text. ssh
+    /// refuses an included configuration file whose owner is unknown in the sandbox.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub user_owned_files: Vec<PathBuf>,
 }
 
 impl LinuxMountPolicy {

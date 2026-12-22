@@ -463,3 +463,24 @@ fn only_an_admitted_call_in_a_sandbox_has_a_starter() {
         assert!(!starter(fixture.run(SandboxMode::Off, true, true, command)));
     });
 }
+
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "needs the aft binary beside the tests: cargo build -p agent-file-tools --bin aft"
+)]
+#[test]
+fn an_ordinary_sandboxed_ssh_reads_the_system_configuration() {
+    with_home(
+        "an_ordinary_sandboxed_ssh_reads_the_system_configuration",
+        |root| {
+            let fixture = Fixture::new(root);
+            for mode in LEVELS {
+                let output = fixture.run(mode, false, false, "ssh -G example.invalid");
+                assert!(
+                    output.contains("hostname example.invalid"),
+                    "{mode}: {output}"
+                );
+            }
+        },
+    );
+}
