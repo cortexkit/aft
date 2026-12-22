@@ -1379,8 +1379,9 @@ jobs:
     name: Create GitHub Release
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
-    # Allow for notice generation and verification before sequential asset uploads.
-    timeout-minutes: 30
+    # Resolving the Cargo graphs twice for each of the six ZIPs can take nearly
+    # 30 minutes on a busy runner. Leave time for packaging and upload retries.
+    timeout-minutes: 60
     needs:
       - gate
       - build-js-packages
