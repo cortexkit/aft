@@ -15,6 +15,7 @@ use aft::parser::TreeSitterProvider;
 use aft::protocol::{RawRequest, Response};
 use aft::root_identity::key::artifact_cache_key;
 use aft::semantic_index::SemanticIndex;
+use aft_tools::tools_test_support::with_generous_scan_budgets;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -84,6 +85,10 @@ fn request_with_include_tests(
 
 fn response_value(response: Response) -> Value {
     serde_json::to_value(response).expect("serialize response")
+}
+
+fn external_scan(request: &RawRequest, ctx: &AppContext) -> Value {
+    with_generous_scan_budgets(|| response_value(handle_semantic_search(request, ctx)))
 }
 
 fn test_context(project_root: &Path) -> AppContext {
@@ -546,14 +551,14 @@ fn external_absent_cache_degrades_to_lexical_fallback_scan() {
 
     // A signature fragment exercises the generic scan, rather than the
     // definition lookup that a bare `fn needle_symbol` would use.
-    let response = response_value(handle_semantic_search(
+    let response = external_scan(
         &request_with_path(
             "needle_symbol() ->",
             Some("literal"),
             external_project.path(),
         ),
         &ctx,
-    ));
+    );
 
     // An unindexed foreign root must degrade to a bounded lexical scan with a
     // disclosure — not dead-end with a not_indexed error (which pushes agents
@@ -635,7 +640,7 @@ fn external_unindexed_git_subfolder_limits_every_search_route() {
             "top_k": 6,
         }))
         .unwrap();
-        let response = response_value(handle_semantic_search(&req, &ctx));
+        let response = external_scan(&req, &ctx);
         assert_eq!(response["success"], true, "{response}");
         let results = response["results"].as_array().unwrap();
         assert_eq!(
@@ -797,10 +802,10 @@ fn external_plain_folder_returns_unindexed_scan_hits_without_indexing() {
     let ctx = test_context_with_storage(session_project.path(), storage.path());
 
     for query in ["needle_symbol", "fn needle_symbol"] {
-        let response = response_value(handle_semantic_search(
+        let response = external_scan(
             &request_with_path(query, Some("literal"), external_project.path()),
             &ctx,
-        ));
+        );
 
         assert_eq!(response["success"], true, "{response:?}");
         assert_eq!(response["semantic_status"], "external_unindexed");
@@ -836,10 +841,10 @@ fn external_plain_folder_honours_gitignore_and_aftignore() {
     }
     let ctx = test_context(session_project.path());
     for query in ["needle_symbol", "fn needle_symbol"] {
-        let response = response_value(handle_semantic_search(
+        let response = external_scan(
             &request_with_path(query, Some("literal"), external_project.path()),
             &ctx,
-        ));
+        );
         assert_eq!(response["success"], true, "{response:?}");
         let results = response["results"].as_array().expect("results");
         assert_eq!(
@@ -910,7 +915,7 @@ fn external_path_obeys_force_restrict_guard() {
     let ctx = test_context_with_storage(session_project.path(), storage.path());
     let request = request_with_path("needle_symbol", Some("literal"), external_project.path());
 
-    let unrestricted = response_value(handle_semantic_search(&request, &ctx));
+    let unrestricted = external_scan(&request, &ctx);
     assert_eq!(
         unrestricted["success"], true,
         "external search should proceed without force restriction: {unrestricted:?}"
@@ -1032,10 +1037,10 @@ fn external_hyphenated_literal_ranks_the_containing_file_first_and_only_it_is_ex
     let session_project = tempfile::tempdir().expect("session project");
     let ctx = test_context_with_storage(session_project.path(), storage.path());
 
-    let response = response_value(handle_semantic_search(
+    let response = external_scan(
         &request_with_path("residue-source-hash", None, external_project.path()),
         &ctx,
-    ));
+    );
 
     assert_eq!(response["success"], true, "{response}");
     assert_eq!(response["borrowed"], true, "{response}");
@@ -1590,10 +1595,7 @@ fn external_identifier_without_index_returns_every_source_use_and_no_dump() {
     let storage = tempfile::tempdir().expect("storage");
     let ctx = test_context_with_storage(session.path(), storage.path());
 
-    let response = response_value(handle_semantic_search(
-        &external_identifier_request(external.path()),
-        &ctx,
-    ));
+    let response = external_scan(&external_identifier_request(external.path()), &ctx);
 
     assert_eq!(response["success"], true, "{response:#?}");
     assert_eq!(response["semantic_status"], "external_unindexed");

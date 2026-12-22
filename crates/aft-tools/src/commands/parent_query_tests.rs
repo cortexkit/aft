@@ -117,24 +117,28 @@ fn callgraph_request(command: &str, file: &str) -> RawRequest {
 }
 
 fn grep(ctx: &AppContext, pattern: &str) -> Value {
-    crate::commands::grep::handle_grep(
-        &request(json!({
-            "id": "parent-grep",
-            "command": "grep",
-            "pattern": pattern,
-            "max_results": 5_000,
-        })),
-        ctx,
-    )
-    .data
+    crate::tools_test_support::with_generous_scan_budgets(|| {
+        crate::commands::grep::handle_grep(
+            &request(json!({
+                "id": "parent-grep",
+                "command": "grep",
+                "pattern": pattern,
+                "max_results": 5_000,
+            })),
+            ctx,
+        )
+        .data
+    })
 }
 
 fn glob(ctx: &AppContext, pattern: &str) -> Value {
-    crate::commands::glob::handle_glob(
-        &request(json!({"id": "parent-glob", "command": "glob", "pattern": pattern})),
-        ctx,
-    )
-    .data
+    crate::tools_test_support::with_generous_scan_budgets(|| {
+        crate::commands::glob::handle_glob(
+            &request(json!({"id": "parent-glob", "command": "glob", "pattern": pattern})),
+            ctx,
+        )
+        .data
+    })
 }
 
 /// A command as the parent session answers it.
