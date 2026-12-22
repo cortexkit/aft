@@ -477,7 +477,13 @@ pub fn handle_with_task_scopes(
                 response
             };
             if inputs_captured == Some(false) && in_flight {
-                super::bash_orchestrate::with_input_advice(&response, inputs_copied)
+                let mut response =
+                    super::bash_orchestrate::with_input_advice(&response, inputs_copied);
+                // A running task's text leaves out the preview that holds the
+                // advice, and a job counts as running before it is accepted.
+                response.data["remote_input_advice"] =
+                    json!(super::bash_orchestrate::remote_input_advice(inputs_copied));
+                response
             } else {
                 response
             }

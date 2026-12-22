@@ -1119,9 +1119,10 @@ pub fn handback_remote_bash(
 }
 
 /// Shown until the runner accepts a job or says it copied the files (see
-/// [`REMOTE_INPUTS_COPIED_NOTE`]). It copies the files before the job
-/// waits for a build host, but reads the folder itself until acceptance.
-pub const REMOTE_INPUT_CAPTURE_WARNING: &str = "Editing files is safe once the job waits for a build host. Don't remove the folder until the job is accepted.";
+/// [`REMOTE_INPUTS_COPIED_NOTE`]). It names itself as the sign to wait for,
+/// because no status does: a job can be shown as running, or as waiting for a
+/// build host, before any file is copied.
+pub const REMOTE_INPUT_CAPTURE_WARNING: &str = "The build server may still need your files. Don't edit them or remove the folder while bash_status shows this line.";
 
 /// Replaces [`REMOTE_INPUT_CAPTURE_WARNING`] once the build server says it has
 /// copied the files. A server that never says so keeps the warning.
@@ -1162,6 +1163,14 @@ pub fn sync_input_advice(text: &mut String, response: &Response) {
     } else {
         text.push('\n');
         text.push_str(advice);
+    }
+}
+
+/// Add a status reply's advice about the job's files to its rendered text.
+pub(crate) fn append_input_advice(text: &mut String, data: &serde_json::Value) {
+    let advice = data["remote_input_advice"].as_str();
+    if let Some(advice) = advice.filter(|advice| !text.contains(advice)) {
+        text.push_str(&format!("\n{advice}"));
     }
 }
 

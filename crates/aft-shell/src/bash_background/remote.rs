@@ -559,7 +559,11 @@ impl ReattachBudget {
         self.job_end = tokio::time::Instant::now() + until_job_end;
         #[cfg(any(test, feature = "test-support"))]
         {
-            self.clock_job_end = self.clock.as_ref().map(|clock| clock.now() + until_job_end);
+            // A dropped test clock stands at its maximum.
+            self.clock_job_end = self
+                .clock
+                .as_ref()
+                .map(|clock| clock.now().saturating_add(until_job_end));
         }
     }
 

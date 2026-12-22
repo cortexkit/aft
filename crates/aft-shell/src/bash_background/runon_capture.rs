@@ -326,8 +326,9 @@ impl Submission {
 
 // Observes local commands from the submission until the build server says it has
 // copied the files, or until acceptance or the end if it never says so. A server
-// that doesn't report the time copied before its first progress record, so that
-// record marks which commands started too late to matter.
+// that doesn't report the time gives no sign that is better than its first
+// progress record. It can send that record before it copies, so a command that
+// starts between the two goes unnoticed.
 pub(crate) struct Copy {
     id: u64,
     task: Arc<BgTask>,

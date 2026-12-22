@@ -1333,6 +1333,7 @@ fn format_bash_status(
         if let Some(label) = person_note {
             text.push_str(&format!("\n[{label}]"));
         }
+        crate::commands::bash_orchestrate::append_input_advice(&mut text, data);
         return text;
     }
     if let Some(duration_ms) = data.get("duration_ms").and_then(Value::as_u64).filter(|_| {
@@ -1415,6 +1416,7 @@ fn format_bash_status(
             text.push('\n');
             text.push_str(preview);
         }
+        crate::commands::bash_orchestrate::append_input_advice(&mut text, data);
         if running {
             // Mirrors `runningTaskStatusHint` in the plugins.
             text.push_str(if worker_session && bash_watch_available {
@@ -6020,6 +6022,26 @@ mod bash_companion_format_tests {
             text.contains("Task bash-1: running · remote job 0192a64a-1234-7000-8000-000000000001")
         );
         assert!(text.contains("queued on the runner (1 s)"));
+    }
+
+    #[test]
+    fn unaccepted_remote_status_keeps_the_advice_about_its_files() {
+        let advice = "advice about the files";
+        for (status, preview) in [("running", ""), ("starting", advice)] {
+            let text = status_text(
+                json!({
+                    "task_id": "bash-1",
+                    "status": status,
+                    "mode": "pipes",
+                    "output_preview": preview,
+                    "remote_phase_note": "The remote job is waiting for a free build host (3s so far).",
+                    "remote_input_advice": advice,
+                }),
+                None,
+            );
+            assert_eq!(text.lines().nth(1), Some(advice), "{text}");
+            assert_eq!(text.matches(advice).count(), 1, "{text}");
+        }
     }
 
     #[test]

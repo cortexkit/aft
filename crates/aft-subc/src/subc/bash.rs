@@ -9595,58 +9595,60 @@ mod grant_path_tests {
         );
     }
 
-    /// Once the build server says it copied the files, the launch reply, the
-    /// restart handoff and bash_status say so while the job still waits.
+    /// While a job waits, the launch reply, the restart handoff and bash_status
+    /// say whether its files may change. A job with an ID already counts as
+    /// running then, so the status text can't rely on the "starting" status.
     #[cfg(unix)]
     #[tokio::test]
-    async fn waiting_runon_replies_say_when_the_files_are_copied() {
+    async fn waiting_runon_replies_say_whether_the_files_are_copied() {
         use aft_engine::test_bridge::bash_remote::remote_wire::Script;
-        let (daemon, _dir, root, executor, ctx) = capture_fixture_with_claims(
-            Script::CopiedThenGatedAcceptance,
-            &["exec-remote/v1", "exec-remote-progress/v1"],
-        )
-        .await;
-        ctx.update_config(|config| config.foreground_wait_window_ms = 3_000);
-        let mut rx = capture_call(
-            &executor,
-            &root,
-            json!({"command":"uname -s", "runon":"linux", "timeout":600_000}),
-        );
-        let done = tokio::time::timeout(Duration::from_secs(30), rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        let task_id = done.response_for_test().data["task_id"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        let launch = done.text_for_test().unwrap().to_owned();
-        let request = crate::protocol::RawRequest {
-            id: "copied-status".into(),
-            command: "bash_status".into(),
-            params: json!({"task_id": task_id}),
-            session_id: Some("deadline-session".into()),
-            lsp_hints: None,
-        };
-        let status = crate::commands::bash_status::handle(&request, &ctx);
-        let cached = ctx
-            .bash_background()
-            .drain_reply_cache(&task_id, "deadline-session")
-            .snapshot();
-        assert_eq!(cached.inputs_captured, Some(false));
-        assert!(cached.inputs_copied);
-        for text in [
-            launch,
-            status.data["output_preview"].as_str().unwrap().to_owned(),
+        for (script, copied) in [
+            (Script::PlacementWait { job_id: true }, false),
+            (Script::CopiedThenGatedAcceptance, true),
         ] {
-            assert!(text.contains(REMOTE_INPUTS_COPIED_NOTE), "{text}");
-            assert!(!text.contains(REMOTE_INPUT_CAPTURE_WARNING), "{text}");
+            let (daemon, _dir, root, executor, ctx) =
+                capture_fixture_with_claims(script, &["exec-remote/v1", "exec-remote-progress/v1"])
+                    .await;
+            ctx.update_config(|config| config.foreground_wait_window_ms = 3_000);
+            let mut rx = capture_call(
+                &executor,
+                &root,
+                json!({"command":"uname -s", "runon":"linux", "timeout":600_000}),
+            );
+            let done = tokio::time::timeout(Duration::from_secs(30), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let task_id = done.response_for_test().data["task_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let request = crate::protocol::RawRequest {
+                id: "waiting-status".into(),
+                command: "bash_status".into(),
+                params: json!({"task_id": task_id}),
+                session_id: Some("deadline-session".into()),
+                lsp_hints: None,
+            };
+            let status = crate::commands::bash_status::handle(&request, &ctx);
+            assert_eq!(status.data["status"], "running", "{status:?}");
+            let status = crate::subc_format::format_response("bash_status", &status, false);
+            let cached = ctx
+                .bash_background()
+                .drain_reply_cache(&task_id, "deadline-session")
+                .snapshot();
+            assert_eq!(cached.inputs_captured, Some(false));
+            assert_eq!(cached.inputs_copied, copied);
+            for text in [done.text_for_test().unwrap(), status.as_str()] {
+                assert_eq!(text.contains(REMOTE_INPUTS_COPIED_NOTE), copied, "{text}");
+                assert_ne!(
+                    text.contains(REMOTE_INPUT_CAPTURE_WARNING),
+                    copied,
+                    "{text}"
+                );
+            }
+            daemon.acceptance_gate().notify_one();
         }
-        assert!(
-            !status.data.to_string().contains("inputs_cop"),
-            "{status:?}"
-        );
-        daemon.acceptance_gate().notify_one();
     }
 
     /// A remote job the runner accepts and finishes inside the foreground
@@ -10461,7 +10463,7 @@ mod grant_path_tests {
         assert!(response.success, "{response:?}");
         let task = response.data["task_id"].as_str().unwrap();
         assert!(response.data["output"].as_str().unwrap().ends_with(
-            "Editing files is safe once the job waits for a build host. Don't remove the folder until the job is accepted."), "{response:?}");
+            "The build server may still need your files. Don't edit them or remove the folder while bash_status shows this line."), "{response:?}");
         assert!(ctx
             .bash_background()
             .remote_progress(task, "deadline-session")

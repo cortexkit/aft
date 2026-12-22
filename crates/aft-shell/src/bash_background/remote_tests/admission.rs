@@ -414,9 +414,8 @@ async fn short_queued_runon_can_be_recovered_until_its_hour_in_the_queue_has_pas
     assert_eq!(remaining, Duration::from_secs(60 * 60 + 30));
     // One second before the queue wait, run timeout and grace have all passed.
     clock.advance(Duration::from_secs(65 * 60 + 29));
-    daemon
-        .after_refused_connects(*daemon.refused_connects.borrow() + 3)
-        .await;
+    let refused = *daemon.refused_connects.borrow();
+    daemon.after_refused_connects(refused + 3).await;
     assert!(!registry.is_task_terminal(&task_id));
     clock.advance(Duration::from_secs(1));
     let done = terminal(&registry, &task_id).await;

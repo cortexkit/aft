@@ -1079,6 +1079,7 @@ async fn daemon_with_options(
                                 let progress = Progress::new(ProgressPhase::Upload, 14_000, Some("plain <detail>".into())).unwrap();
                                 let mut progress = serde_json::to_value(StreamRecord::Progress(progress)).unwrap();
                                 if matches!(script, Script::CopiedThenGatedAcceptance) {
+                                    progress["job_id"] = json!(id());
                                     progress["inputs_captured_at_ms"] = json!(1);
                                 }
                                 replies.push(reply(FrameType::StreamData, progress));
