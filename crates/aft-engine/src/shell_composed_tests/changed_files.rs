@@ -126,11 +126,13 @@ fn changed_files_with_launch_read_denies(git_budget: Duration) -> bash_changed_f
     .unwrap();
     profile.deny_prefixes = vec![root.path().join("credential-prefix")];
     let profile = profile.canonicalize_for_launch().unwrap();
-    use aft_shell::test_bridge::SpawnPlanTestExt as _;
-    let plan = crate::sandbox_spawn::SpawnPlan::launcher_for_test(
+    let plan = crate::sandbox_spawn::SpawnPlan::Launcher {
         profile,
-        PathBuf::from("unused-test-launcher"),
-    );
+        launcher_path: PathBuf::from("unused-test-launcher"),
+        task_launcher: None,
+        #[cfg(unix)]
+        test_trust_anchor: None,
+    };
     let capture = with_git_capture_budget(git_budget, || {
         bash_changed_files::start_for_spawn(&ctx, "read-floor-test", &plan).unwrap()
     });
