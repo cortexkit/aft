@@ -115,7 +115,14 @@ pub(crate) fn readonly_test_plan(private_directory: &Path) -> crate::sandbox_spa
     let temp =
         aft_base::test_support::manifest_dir().join("../../target/scratch/read-only-trust-writes");
     std::fs::create_dir_all(&temp).unwrap();
-    plan_for_test(crate::config::SandboxMode::Strict, &temp)
+    let mut plan = plan_for_test(crate::config::SandboxMode::Strict, &temp);
+    if let SpawnPlan::Launcher {
+        test_trust_anchor, ..
+    } = &mut plan
+    {
+        *test_trust_anchor = Some(TestTrustAnchor::new(private_directory).unwrap());
+    }
+    plan
 }
 
 /// A sandbox plan of this mode whose only writable folder is `temp`.
@@ -125,6 +132,8 @@ pub fn plan_for_test(
     mode: crate::config::SandboxMode,
     temp: &Path,
 ) -> crate::sandbox_spawn::SpawnPlan {
+    use crate::sandbox_spawn::SpawnPlan;
+
     let profile = serde_json::from_value(serde_json::json!({
         "v":crate::sandbox_profile::SANDBOX_PROFILE_VERSION,"mode":mode,"worker_jail":false,
         "data_policy":{"deny":[],"read_allow":[],"write_allow":[]},
@@ -135,7 +144,7 @@ pub fn plan_for_test(
         profile,
         launcher_path: PathBuf::from("/aft-test-launcher"),
         task_launcher: None,
-        test_trust_anchor: Some(TestTrustAnchor::new(private_directory).unwrap()),
+        test_trust_anchor: None,
     }
 }
 
