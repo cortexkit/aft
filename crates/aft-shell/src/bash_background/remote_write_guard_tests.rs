@@ -187,6 +187,8 @@ fn runon_write_interpreter_scripts_use_the_current_directory() {
         ("python3 -c 'import os; os.chdir(\"/tmp\"); open(\"y.rs\", \"w\")'".into(), None),
         ("python3 -c 'import os; os.chdir(compute_dir()); open(\"y.rs\", \"w\")'".into(), None),
         ("python3 -c 'import os; os.chdir(\"workers/account\"); open(\"src/usage.ts\", \"w\")'".into(), Some("workers/account/src/usage.ts")),
+        ("node -e 'process.chdir(\"/tmp\"); require(\"fs\").writeFileSync(\"y.rs\", \"new\")'".into(), None),
+        ("node -e 'process.chdir(\"workers/account\"); require(\"fs\").writeFileSync(\"src/usage.ts\", \"new\")'".into(), Some("workers/account/src/usage.ts")),
     ];
     let mut failures = Vec::new();
     for (command, path) in scripts {
@@ -276,6 +278,9 @@ fn runon_write_allows_edits_after_cd_into_the_temporary_folder() {
         "cd \"${TMPDIR}/work\" && cp ../y.rs y.rs && sed -i 's/a/b/' y.rs",
         "make > $TMPDIR/build.log; cd $TMPDIR/work; echo x > y.rs",
         "cd workers/account; cd $TMPDIR; sed -i 's/a/b/' src/usage.ts",
+        "S=$TMPDIR/src; mkdir -p \"$S\"; cd \"$S\"; sed -i 's/a/b/' y.rs",
+        "S=/tmp/aft-runon-copy; mkdir -p \"$S\"; cd \"$S\"; sed -i 's/a/b/' y.rs",
+        "S=$(mktemp -d); cd \"$S\"; sed -i 's/a/b/' y.rs",
     ] {
         assert_eq!(runon_write_refusal(command, &request), None, "{command}");
     }

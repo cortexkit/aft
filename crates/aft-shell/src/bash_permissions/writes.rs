@@ -5,7 +5,13 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use tree_sitter::{Node, Parser};
 
-use super::{readability::bare_comparison_word, scan::walk_shell_commands};
+use super::{
+    readability::bare_comparison_word,
+    scan::{
+        walk_write_commands,
+        write_cwd::{expand_word, variable_name},
+    },
+};
 
 mod coverage;
 pub(crate) use coverage::complete_write_paths;
@@ -70,46 +76,8 @@ fn literal(raw: &str) -> Option<String> {
     shell_word(raw, &HashMap::new())
 }
 
-fn variable_name(name: &str) -> bool {
-    let mut chars = name.bytes();
-    chars
-        .next()
-        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
-        && chars.all(|b| b.is_ascii_alphanumeric() || b == b'_')
-}
-
-fn shell_word(mut raw: &str, bindings: &HashMap<&str, String>) -> Option<String> {
-    if raw.starts_with('~') {
-        return None;
-    }
-    let mut text = String::new();
-    let mut quote = None;
-    while let Some(ch) = raw.chars().next() {
-        raw = &raw[ch.len_utf8()..];
-        match (quote, ch) {
-            (None, '\'' | '"') => quote = Some(ch),
-            (Some(open), close) if open == close => quote = None,
-            (None | Some('"'), '$') => {
-                let (name, rest) = if let Some(braced) = raw.strip_prefix('{') {
-                    braced.split_once('}')?
-                } else {
-                    let end = raw
-                        .find(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
-                        .unwrap_or(raw.len());
-                    raw.split_at(end)
-                };
-                if !variable_name(name) {
-                    return None;
-                }
-                text.push_str(bindings.get(name)?);
-                raw = rest;
-            }
-            // Backslashes may be escapes or Windows separators. Neither spelling is guessed.
-            (_, '$' | '`' | '*' | '?' | '[' | '{' | '\\') => return None,
-            _ => text.push(ch),
-        }
-    }
-    quote.is_none().then_some(text)
+fn shell_word(raw: &str, bindings: &HashMap<&str, String>) -> Option<String> {
+    expand_word(raw, |name| bindings.get(name).map(String::as_str))
 }
 
 /// A redirect target with each backslash escape outside quotes rewritten as
@@ -423,7 +391,7 @@ fn patch_input(
         .unwrap_or_default()
 }
 
-fn inline_paths(code: &str, javascript: bool) -> Vec<String> {
+fn inline_paths(code: &str, javascript: bool, cwd: Option<&Path>) -> Vec<LiteralWriteTarget> {
     fn text<'a>(node: Node<'_>, code: &'a str) -> &'a str {
         node.utf8_text(code.as_bytes()).unwrap_or("")
     }
@@ -448,11 +416,29 @@ fn inline_paths(code: &str, javascript: bool) -> Vec<String> {
         }
         None
     }
+    fn straight_line(node: Node<'_>) -> bool {
+        let mut parent = node.parent();
+        while let Some(ancestor) = parent {
+            if !matches!(
+                ancestor.kind(),
+                "module"
+                    | "program"
+                    | "expression_statement"
+                    | "lexical_declaration"
+                    | "variable_declaration"
+            ) {
+                return false;
+            }
+            parent = ancestor.parent();
+        }
+        true
+    }
     fn visit(
         node: Node<'_>,
         code: &str,
         bindings: &mut HashMap<String, String>,
-        out: &mut Vec<String>,
+        cwd: &mut Option<PathBuf>,
+        out: &mut Vec<LiteralWriteTarget>,
     ) {
         if matches!(
             node.kind(),
@@ -477,23 +463,8 @@ fn inline_paths(code: &str, javascript: bool) -> Vec<String> {
             if let Some(left) = left.filter(|left| left.kind() == "identifier") {
                 let name = text(left, code).to_string();
                 // Only straight-line, top-level assignments establish literals.
-                let mut parent = node.parent();
-                let mut straight_line = true;
-                while let Some(ancestor) = parent {
-                    if !matches!(
-                        ancestor.kind(),
-                        "module"
-                            | "program"
-                            | "expression_statement"
-                            | "lexical_declaration"
-                            | "variable_declaration"
-                    ) {
-                        straight_line = false;
-                    }
-                    parent = ancestor.parent();
-                }
                 let value = right
-                    .filter(|_| straight_line)
+                    .filter(|_| straight_line(node))
                     .and_then(|right| path(right, code, bindings));
                 bindings.remove(&name);
                 if let Some(value) = value {
@@ -508,6 +479,12 @@ fn inline_paths(code: &str, javascript: bool) -> Vec<String> {
             ) {
                 let name = text(function, code);
                 let first = arguments.named_child(0);
+                if matches!(name, "os.chdir" | "process.chdir") {
+                    *cwd = first
+                        .filter(|_| straight_line(node))
+                        .and_then(|folder| path(folder, code, bindings))
+                        .and_then(|folder| resolve(&folder, cwd.as_deref()));
+                }
                 let target = if name == "open"
                     && arguments
                         .named_child(1)
@@ -524,14 +501,17 @@ fn inline_paths(code: &str, javascript: bool) -> Vec<String> {
                 } else {
                     None
                 };
-                if let Some(target) = target {
-                    out.push(target);
+                if let Some(path) = target.and_then(|target| resolve(&target, cwd.as_deref())) {
+                    out.push(LiteralWriteTarget {
+                        path,
+                        allows_returned_descendants: false,
+                    });
                 }
             }
         }
         let mut cursor = node.walk();
         for child in node.named_children(&mut cursor) {
-            visit(child, code, bindings, out);
+            visit(child, code, bindings, cwd, out);
         }
     }
     let mut parser = Parser::new();
@@ -547,8 +527,19 @@ fn inline_paths(code: &str, javascript: bool) -> Vec<String> {
         return Vec::new();
     };
     let mut paths = Vec::new();
-    visit(tree.root_node(), code, &mut HashMap::new(), &mut paths);
+    visit(
+        tree.root_node(),
+        code,
+        &mut HashMap::new(),
+        &mut cwd.map(Path::to_owned),
+        &mut paths,
+    );
     paths
+}
+
+enum WritePass<'a> {
+    Shell { has_script: &'a mut bool },
+    Script,
 }
 
 fn command_writes(
@@ -556,6 +547,7 @@ fn command_writes(
     node: Node<'_>,
     cwd: Option<&Path>,
     compounds_within: &[std::ops::Range<usize>],
+    pass: &mut WritePass<'_>,
 ) -> Vec<LiteralWriteTarget> {
     let mut wrapper = node;
     while let Some(parent) = wrapper.parent() {
@@ -576,22 +568,24 @@ fn command_writes(
     }
     let bindings = preceding_bindings(source, node);
     let mut paths = Vec::new();
-    redirected(source, wrapper, &bindings, &mut paths);
     // Also the redirects bash applies to this command that the walk above
     // can miss: those before its name and after a `!`. A compound command's
     // redirects are read once, where it starts (see `compound_writes`),
     // except for compound commands inside `compounds_within`, which the
     // directory walk does not visit.
-    for redirect in super::redirect_args::owned(node).into_iter().chain(
-        super::redirect_args::compound_redirects(node)
-            .into_iter()
-            .filter(|redirect| {
-                compounds_within
-                    .iter()
-                    .any(|range| range.contains(&redirect.start_byte()))
-            }),
-    ) {
-        redirected(source, redirect, &bindings, &mut paths);
+    if matches!(pass, WritePass::Shell { .. }) {
+        redirected(source, wrapper, &bindings, &mut paths);
+        for redirect in super::redirect_args::owned(node).into_iter().chain(
+            super::redirect_args::compound_redirects(node)
+                .into_iter()
+                .filter(|redirect| {
+                    compounds_within
+                        .iter()
+                        .any(|range| range.contains(&redirect.start_byte()))
+                }),
+        ) {
+            redirected(source, redirect, &bindings, &mut paths);
+        }
     }
     let mut cursor = node.walk();
     let mut words: Vec<_> = node
@@ -640,6 +634,35 @@ fn command_writes(
     };
     let args = &words[1..];
     let shape = shape(head);
+    if matches!(shape, Some(Shape::Interpreter)) {
+        let flag = if head == "node" { "-e" } else { "-c" };
+        // Interpreter source is not a shell path, so keep its quotes.
+        let code = parts
+            .windows(2)
+            .find(|pair| pair[0] == flag)
+            .map(|pair| {
+                let raw = pair[1];
+                if raw.len() >= 2
+                    && (raw.starts_with('\'') && raw.ends_with('\'')
+                        || raw.starts_with('"') && raw.ends_with('"'))
+                {
+                    raw[1..raw.len() - 1].to_string()
+                } else {
+                    String::new()
+                }
+            })
+            .or_else(|| heredoc(source, wrapper));
+        match pass {
+            WritePass::Shell { has_script } => **has_script |= code.is_some(),
+            WritePass::Script => {
+                return code
+                    .map(|code| inline_paths(&code, head == "node", cwd))
+                    .unwrap_or_default();
+            }
+        }
+    } else if matches!(pass, WritePass::Script) {
+        return Vec::new();
+    }
     let mut copy_or_move_directory = false;
     let targets: Vec<String> = match shape {
         Some(Shape::Tee) => operands(args, &[]).into_iter().map(str::to_owned).collect(),
@@ -800,27 +823,6 @@ fn command_writes(
                 }
             }
         }
-        Some(Shape::Interpreter) => {
-            let flag = if head == "node" { "-e" } else { "-c" };
-            // Interpreter source is not a shell path, so keep its quotes.
-            let code = parts
-                .windows(2)
-                .find(|pair| pair[0] == flag)
-                .map(|pair| {
-                    let raw = pair[1];
-                    if raw.len() >= 2
-                        && (raw.starts_with('\'') && raw.ends_with('\'')
-                            || raw.starts_with('"') && raw.ends_with('"'))
-                    {
-                        raw[1..raw.len() - 1].to_string()
-                    } else {
-                        String::new()
-                    }
-                })
-                .or_else(|| heredoc(source, wrapper));
-            code.map(|code| inline_paths(&code, head == "node"))
-                .unwrap_or_default()
-        }
         _ => Vec::new(),
     };
     let descendant_eligible = copy_or_move_directory || matches!(shape, Some(Shape::Formatter));
@@ -849,13 +851,9 @@ pub(crate) fn literal_write_targets(
 }
 
 /// The literal write targets of a command that starts in `cwd` within the
-/// checkout `root`. This also checks commands whose folder the scan can't
-/// settle, such as those after `cd "$X"`, or after a `cd` that a command
-/// before it may have made fail. Their relative paths resolve against each
-/// folder the scan guesses: the folder before an unresolved `cd`, the
-/// starting folder and the checkout root. A guess can be wrong, so a guessed
-/// path counts only when it exists now; a guess never makes a new file a
-/// target.
+/// checkout `root`. For shell writes, keep checking existing files in likely
+/// folders after an unresolved `cd`. For interpreter bodies, a guessed base
+/// is not enough to refuse a relative write.
 pub(crate) fn runon_targets(
     command: &str,
     cwd: &Path,
@@ -873,46 +871,65 @@ pub(crate) fn runon_targets(
             }
         }
     };
-    walk_shell_commands(
-        command,
-        cwd,
-        &[root.to_path_buf()],
-        known_directory,
-        &mut |node, cwd, guesses| {
-            let writes = |cwd: Option<&Path>| {
-                // A compound command's redirects open once, before it runs, in the
-                // directory it starts in.
-                let mut targets = compound_writes(command, node, cwd);
-                if !matches!(node.kind(), "command" | "redirected_statement") {
-                    return targets;
+    let mut scan = |mut pass: WritePass<'_>| {
+        let scripts = matches!(pass, WritePass::Script);
+        walk_write_commands(
+            command,
+            cwd,
+            root,
+            known_directory,
+            scripts,
+            &mut |node, cwd, guesses| {
+                let mut writes = |cwd: Option<&Path>| {
+                    // A compound command's redirects open once, before it runs, in the
+                    // directory it starts in.
+                    let mut targets = if scripts {
+                        Vec::new()
+                    } else {
+                        compound_writes(command, node, cwd)
+                    };
+                    if !matches!(node.kind(), "command" | "redirected_statement") {
+                        return targets;
+                    }
+                    targets.extend(command_writes(command, node, cwd, &[], &mut pass));
+                    // The grammar nests what follows a heredoc opener on its line, as in
+                    // `cat <<E | tee out`, under the opener, where the walk doesn't go.
+                    // Those commands all run in this command's directory, and so do the
+                    // compound commands among them.
+                    let heredocs: Vec<_> = super::redirect_args::owned(node)
+                        .into_iter()
+                        .filter(|redirect| redirect.kind() == "heredoc_redirect")
+                        .map(|redirect| redirect.byte_range())
+                        .collect();
+                    for nested in heredoc_line_commands(command, node) {
+                        targets.extend(command_writes(command, nested, cwd, &heredocs, &mut pass));
+                    }
+                    targets
+                };
+                let known = writes(cwd);
+                let mut guessed = Vec::new();
+                if !scripts {
+                    for guess in guesses {
+                        guessed.extend(writes(Some(guess)).into_iter().filter(|target| {
+                            !known.iter().any(|known| known.path == target.path)
+                                && std::fs::symlink_metadata(&target.path).is_ok()
+                        }));
+                    }
                 }
-                targets.extend(command_writes(command, node, cwd, &[]));
-                // The grammar nests what follows a heredoc opener on its line, as in
-                // `cat <<E | tee out`, under the opener, where the walk doesn't go.
-                // Those commands all run in this command's directory, and so do the
-                // compound commands among them.
-                let heredocs: Vec<_> = super::redirect_args::owned(node)
-                    .into_iter()
-                    .filter(|redirect| redirect.kind() == "heredoc_redirect")
-                    .map(|redirect| redirect.byte_range())
-                    .collect();
-                for nested in heredoc_line_commands(command, node) {
-                    targets.extend(command_writes(command, nested, cwd, &heredocs));
-                }
-                targets
-            };
-            let known = writes(cwd);
-            let mut guessed = Vec::new();
-            for guess in guesses {
-                guessed.extend(writes(Some(guess)).into_iter().filter(|target| {
-                    !known.iter().any(|known| known.path == target.path)
-                        && std::fs::symlink_metadata(&target.path).is_ok()
-                }));
-            }
-            add(known);
-            add(guessed);
-        },
-    );
+                add(known);
+                add(guessed);
+            },
+        );
+    };
+    let mut has_script = false;
+    scan(WritePass::Shell {
+        has_script: &mut has_script,
+    });
+    if has_script {
+        // Keep the shell fallback for cd - while letting scripts place writes
+        // in the actual previous directory when it can be recovered.
+        scan(WritePass::Script);
+    }
     if let Some(tree) = super::scan::parse_tree_best_effort(command) {
         // A function's redirects open in the directory it is called from,
         // which is the starting one only if nothing changes directory.
