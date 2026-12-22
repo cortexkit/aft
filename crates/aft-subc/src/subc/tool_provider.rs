@@ -5029,7 +5029,7 @@ mod tests {
             (
                 json!({"compressed":false, "outputOffset":0, "taskId":"bash-dcad1ef2841853fa"}),
                 "compressed",
-                "Argument \"compressed\" is not in the served schema. Served arguments: outputMode, outputOffset, stderrOffset, taskId.",
+                "Argument \"compressed\" is not in the served schema. Served arguments: extend_timeout, outputMode, outputOffset, stderrOffset, taskId.",
             ),
         ] {
             let error =
