@@ -6,7 +6,7 @@ use occipital_lang::chat::{
 use serde_json::Value;
 
 #[test]
-fn read_side_views_cover_every_current_pin_and_no_older_one() {
+fn read_side_views_cover_every_current_pin_but_no_tp1_pin() {
     let mut names = std::collections::BTreeSet::new();
     for tool in versions::current_pin_tools() {
         if !TOOLS.iter().any(|(name, _)| *name == tool.name) {
@@ -40,6 +40,23 @@ fn read_side_views_cover_every_current_pin_and_no_older_one() {
             .values()
             .all(|view| view.tool.as_ref().unwrap().name != old));
     }
+}
+
+#[test]
+fn bash_status_minor_bump_keeps_the_old_row_view_and_publishes_the_new_pin() {
+    let current = pin_for("bash_status").unwrap();
+    assert_ne!(current, BASH_STATUS_V1_PIN);
+    let reply = super::super::answer(json!({"pins":[current, BASH_STATUS_V1_PIN]})).unwrap();
+    let previous = &reply["views"][BASH_STATUS_V1_PIN];
+    let mut next = reply["views"][current].clone();
+    let next_properties = next["tool"]["input_schema"]["properties"]
+        .as_object_mut()
+        .unwrap();
+    assert_eq!(
+        next_properties.remove("extend_timeout").unwrap()["type"],
+        "integer"
+    );
+    assert_eq!(*previous, next);
 }
 
 #[test]
