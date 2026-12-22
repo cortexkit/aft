@@ -6903,6 +6903,7 @@ mod grant_path_tests {
             configured_env_names: Vec::new(),
             return_paths: Vec::new(),
             approved_workdir_folders: Vec::new(),
+            refresh_workdir_folders: None,
             connection_file: REMOTE_RUNON_CONNECTION
                 .lock()
                 .unwrap()

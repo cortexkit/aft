@@ -444,7 +444,7 @@ async fn task_scope_standalone_fallback_never_starts_systemd_run() {
                     .start_remote_worker(
                         task,
                         Some((
-                            request.map_err(RemoteRequestError::Build),
+                            preflight::Request::Ready(request.map_err(RemoteRequestError::Build)),
                             LocalFallback {
                                 plan,
                                 shell_path,
