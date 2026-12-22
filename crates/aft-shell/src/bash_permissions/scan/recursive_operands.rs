@@ -244,7 +244,7 @@ fn report(
     match target {
         PathArgTarget::Path(path) => record(&path),
         PathArgTarget::Paths(paths) => paths.iter().try_for_each(|path| record(path)),
-        PathArgTarget::RelativeToUnknown => Err(Unknown::Folder),
+        PathArgTarget::Process(_) | PathArgTarget::RelativeToUnknown => Err(Unknown::Folder),
         PathArgTarget::Dynamic => Err(Unknown::Tree),
         PathArgTarget::None => Ok(()),
     }

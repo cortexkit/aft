@@ -3,13 +3,19 @@
 use std::borrow::Cow;
 use std::path::Path;
 
-use super::scan::{expanded_text, literal_path_target, PathArgTarget};
+use super::scan::{expanded_text, literal_path_target, PathArgTarget, ProcessPath};
 use crate::bash_parse::{decode_literal_prefix, decode_literal_word};
 
 /// Report the repository and work tree selected by an invocation. Git may run
 /// programs from repository configuration even for nominal reads. Return true
-/// if a repository selector cannot be resolved.
-pub(super) fn targets(args: &[&str], cwd: Option<&Path>, mut report: impl FnMut(&Path)) -> bool {
+/// if a repository selector cannot be resolved, and add the ones that lead
+/// through a per-process folder to `process`.
+pub(super) fn targets(
+    args: &[&str],
+    cwd: Option<&Path>,
+    process: &mut Vec<ProcessPath>,
+    mut report: impl FnMut(&Path),
+) -> bool {
     let shell_word = |raw: &str| {
         decode_literal_word(raw).or_else(|| {
             expanded_text(raw, cwd)
@@ -17,10 +23,15 @@ pub(super) fn targets(args: &[&str], cwd: Option<&Path>, mut report: impl FnMut(
                 .filter(|text| !text.contains(['*', '?', '[']))
         })
     };
-    let resolve = |word: Option<&str>, base: Option<&Path>| match literal_path_target(word?, base) {
-        PathArgTarget::Path(path) => Some(path),
-        _ => None,
-    };
+    let mut resolve =
+        |word: Option<&str>, base: Option<&Path>| match literal_path_target(word?, base) {
+            PathArgTarget::Path(path) => Some(path),
+            PathArgTarget::Process(path) => {
+                process.push(path);
+                None
+            }
+            _ => None,
+        };
 
     let mut args = args.iter().copied();
     let mut start = cwd.map(Cow::Borrowed);

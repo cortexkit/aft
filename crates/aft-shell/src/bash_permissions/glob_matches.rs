@@ -188,6 +188,13 @@ fn list(
             if !spend(1, false) {
                 return None;
             }
+            // Other processes run when the command does, and the shell finds
+            // other files below its own folder. So the first match there
+            // stands for all.
+            let probe = process_probe(&folder, text);
+            if super::path_resolution::process_folder(&probe, &[]).is_some() {
+                return Some(vec![probe]);
+            }
             // A match of the components so far that isn't a folder (or
             // doesn't exist) has no names below it.
             if !folder.is_dir() {
@@ -306,6 +313,22 @@ fn bracket_len(chars: &[char]) -> Option<usize> {
         }
     }
     None
+}
+
+/// A path that leads into a per-process folder when a match of `component`
+/// in `folder` can: `folder/self` when the pattern can match a process
+/// number, `self` or `thread-self`, else `folder` itself.
+pub(super) fn process_probe(folder: &Path, component: &str) -> PathBuf {
+    let tokens = tokens(component);
+    let number = tokens
+        .iter()
+        .all(|token| !matches!(token, Token::Char(ch) if !ch.is_ascii_digit()));
+    let names = ["self", "thread-self"];
+    if number || names.iter().any(|name| component_matches(component, name)) {
+        folder.join("self")
+    } else {
+        folder.to_path_buf()
+    }
 }
 
 /// Whether the glob pattern `component` can match the name `..`, which
