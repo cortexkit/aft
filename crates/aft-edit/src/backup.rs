@@ -1959,7 +1959,7 @@ impl BackupStore {
             if let Some(guard) = &entry.imported_guard {
                 guard.check(key, self.portable_registry.as_deref())?;
             }
-            if self.needs_capture_before_undo(session, &entry, key) {
+            if self.needs_capture_before_undo(session, &entry, key, keys) {
                 capture_targets.push(key.clone());
             }
             match entry.kind {
@@ -2309,7 +2309,7 @@ impl BackupStore {
         if let Some(guard) = &top.imported_guard {
             guard.check(path, self.portable_registry.as_deref())?;
         }
-        let checkpoint = if self.needs_capture_before_undo(session, &top, path) {
+        let checkpoint = if self.needs_capture_before_undo(session, &top, path, &[]) {
             self.ensure_preservable(path)?;
             Some(save_external(&[key.to_path_buf()])?)
         } else {

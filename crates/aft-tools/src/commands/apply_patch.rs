@@ -518,6 +518,12 @@ fn write_patched_file(
         }
         return Err(error);
     }
+    if !snapshot_taken {
+        // An earlier hunk saved this path's undo step for its own content.
+        ctx.backup()
+            .lock()
+            .expect_content_in_step(req.session(), op_id, path, content.as_bytes());
+    }
 
     let params = command_params(req);
     // A file this patch created has nothing from before the call to protect:
