@@ -156,56 +156,126 @@ fn scoped_requests_share_a_result_across_whole_project_requests() {
     }
 }
 
-#[test]
-fn dead_code_keeps_its_result_until_the_call_graph_changes() {
-    let category = InspectCategory::DeadCode;
-    let project = Project::new();
-    let root = &project.snapshot.project_root;
-    let storage = tempfile::tempdir().unwrap();
-    let checkout =
-        crate::data_layer::runtime::DataCheckout::open(root, storage.path(), None).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while !checkout
-        .view()
-        .is_some_and(|view| view.status().callgraph_published)
-    {
-        assert!(Instant::now() < deadline, "the checkout never published");
-        std::thread::sleep(Duration::from_millis(20));
+/// A project whose call graph is published, so dead code reads a kept graph.
+struct PublishedProject {
+    project: Project,
+    checkout: Arc<crate::data_layer::runtime::DataCheckout>,
+    _storage: tempfile::TempDir,
+}
+
+impl PublishedProject {
+    fn new(project: Project) -> Self {
+        let root = &project.snapshot.project_root;
+        let storage = tempfile::tempdir().unwrap();
+        let checkout =
+            crate::data_layer::runtime::DataCheckout::open(root, storage.path(), None).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !checkout
+            .view()
+            .is_some_and(|view| view.status().callgraph_published)
+        {
+            assert!(Instant::now() < deadline, "the checkout never published");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        project.memoized.bind_data_checkout(root, &checkout);
+        Self {
+            project,
+            checkout,
+            _storage: storage,
+        }
     }
-    project.memoized.bind_data_checkout(root, &checkout);
-    let read = |manager: &InspectManager| {
+
+    fn read_with(&self, manager: &InspectManager, folders: &[&str]) -> Value {
+        let root = &self.project.snapshot.project_root;
         let outcome = manager.tier2_read_cached_readonly(
-            project.snapshot.clone(),
-            category,
-            JobScope::from_roots(root, vec![root.join("right")]),
+            self.project.snapshot.clone(),
+            InspectCategory::DeadCode,
+            JobScope::from_roots(
+                root,
+                folders.iter().map(|folder| root.join(folder)).collect(),
+            ),
         );
         assert!(matches!(outcome, JobOutcome::Fresh { .. }), "{outcome:?}");
-        serde_json::to_vec(&outcome).unwrap()
-    };
-    // Reads the graph kept on disk: a new manager holds no earlier result.
-    let read_from_disk = || {
-        let manager = InspectManager::new();
-        manager.bind_data_checkout(root, &checkout);
-        read(&manager)
-    };
-    let kept = || project.memoized.stale_rollups.dead_code().estimated_bytes();
+        outcome.payload().unwrap().clone()
+    }
 
-    project.run_whole_project(category);
-    let first = read(&project.memoized);
-    assert_eq!(first, read_from_disk());
-    assert!(kept() > 0);
-    assert!(project.memoized.stale_rollups.estimated_bytes() >= kept());
-    assert_eq!(read(&project.memoized), first);
+    fn read(&self, folders: &[&str]) -> Value {
+        self.read_with(&self.project.memoized, folders)
+    }
+
+    /// Reads the graph kept on disk: a new manager holds no earlier result.
+    fn read_from_disk(&self, folders: &[&str]) -> Value {
+        let manager = InspectManager::new();
+        manager.bind_data_checkout(&self.project.snapshot.project_root, &self.checkout);
+        self.read_with(&manager, folders)
+    }
+
+    fn kept_bytes(&self) -> u64 {
+        let results = &self.project.memoized.stale_rollups;
+        results.dead_code().estimated_bytes()
+    }
+}
+
+#[test]
+fn dead_code_keeps_its_result_until_the_call_graph_changes() {
+    let published = PublishedProject::new(Project::new());
+    let project = &published.project;
+    project.run_whole_project(InspectCategory::DeadCode);
+    let first = published.read(&["right"]);
+    assert_eq!(first, published.read_from_disk(&["right"]));
+    assert!(published.kept_bytes() > 0);
+    assert!(project.memoized.stale_rollups.estimated_bytes() >= published.kept_bytes());
+    assert_eq!(published.read(&["right"]), first);
 
     project.write("right/c.ts", "export function another() { return 1; }\n");
-    checkout.note_paths(&[root.join("right/c.ts")]);
-    project.run_whole_project(category);
-    let edited = read(&project.memoized);
+    published
+        .checkout
+        .note_paths(&[project.snapshot.project_root.join("right/c.ts")]);
+    project.run_whole_project(InspectCategory::DeadCode);
+    let edited = published.read(&["right"]);
     assert_ne!(edited, first);
-    assert_eq!(edited, read_from_disk());
+    assert_eq!(edited, published.read_from_disk(&["right"]));
 
     project.memoized.evict_idle_caches();
-    assert_eq!(kept(), 0);
+    assert_eq!(published.kept_bytes(), 0);
+}
+
+/// The kept graph is named by a manifest's size and modification time, not its
+/// content, so this edit makes `left` a product folder under the same name.
+#[test]
+fn dead_code_ranks_a_kept_result_again_when_project_roles_change() {
+    const MANIFEST: &str = "left/package.json";
+    let folders = ["left", "right"];
+    let files = |payload: &Value| {
+        let items = payload["items"].as_array().unwrap();
+        items
+            .iter()
+            .map(|item| item["file"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    let project = Project::new();
+    project.write(MANIFEST, r#"{"private":true,"name":"missing.js"}"#);
+    let published = PublishedProject::new(project);
+    let project = &published.project;
+    project.run_whole_project(InspectCategory::DeadCode);
+    let tooling = published.read(&folders);
+    assert!(published.kept_bytes() > 0);
+    assert_eq!(
+        files(&tooling),
+        ["right/b.ts", "right/c.ts", "left/a.ts"],
+        "{tooling:#}"
+    );
+
+    let manifest = project.snapshot.project_root.join(MANIFEST);
+    let modified =
+        filetime::FileTime::from_last_modification_time(&fs::metadata(&manifest).unwrap());
+    project.write(MANIFEST, r#"{"private":true,"main":"missing.js"}"#);
+    filetime::set_file_mtime(&manifest, modified).unwrap();
+    published.checkout.note_paths(&[manifest]);
+    project.run_whole_project(InspectCategory::DeadCode);
+    let product = published.read(&folders);
+    assert_eq!(files(&product), ["left/a.ts", "right/b.ts", "right/c.ts"]);
+    assert_eq!(product, published.read_from_disk(&folders));
 }
 
 #[test]
