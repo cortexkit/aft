@@ -646,6 +646,43 @@ fn one_file(store: &Arc<SnapshotStore>, bytes: &[u8]) -> String {
 }
 
 #[test]
+fn page_collect_snapshot_writes_seven_files_without_syncing() {
+    use aft_store::sync::{count_sync_calls_for_test, sync_all};
+
+    let probe = tempfile::NamedTempFile::new().unwrap();
+    let ((), probe_syncs) = count_sync_calls_for_test(|| {
+        sync_all(probe.as_file(), probe.path()).unwrap();
+    });
+    assert_eq!(probe_syncs, 1, "the counter must observe sync_all");
+
+    let (_dir, store) = store();
+    let owner = owner();
+    let paths = [
+        "index.html",
+        "a.css",
+        "b.png",
+        "c.png",
+        "d.png",
+        "e.js",
+        "f.png",
+    ];
+    let (id, syncs) = count_sync_calls_for_test(|| {
+        let mut builder = store.begin(owner.clone()).unwrap();
+        for path in paths {
+            builder.add(path, path.as_bytes()).unwrap();
+        }
+        builder.commit().0
+    });
+    assert_eq!(syncs, 0, "publishing a private page snapshot must not sync");
+    for path in paths {
+        assert_eq!(
+            store.read(&id, &owner, path, 0, 64).unwrap(),
+            path.as_bytes()
+        );
+    }
+}
+
+#[test]
 fn page_collect_snapshot_read_ranges() {
     let (_dir, store) = store();
     let id = one_file(&store, b"0123456789");

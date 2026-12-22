@@ -4,5 +4,5 @@
   "kind": "harness",
   "fixtures": ["harness-goldens"],
   "slices": ["page-collect-test-deadline"],
-  "note": "Tests only: give page collection completeness checks the full deadline and check that a stalled read and a queued file are both listed as deadline omissions. No changed path matches RANKING_FENCE_PREFIXES."
+  "note": "Page snapshots skip durable flushes for private, short-lived copies. Tests give completeness checks the full deadline and check that a stalled read and a queued file are both listed as deadline omissions. No changed path matches RANKING_FENCE_PREFIXES."
 }
