@@ -640,6 +640,7 @@ fn start_with_scope_source_impl(
                     if let Some(service)=&ready_speech { if speech_pending.remove(&stamp_key(&stamp)) || confirmed.insert(stamp_key(&stamp)) {
                         indexed.mark_dirty();
                         let key = stamp_key(&stamp);
+                        watches.distrust(&key);
                         cleanup_keys.insert(key.clone());
                         accept_confirmed_end(&executor, run_scopes.as_deref(), &control.metrics, &stamp);
                         let service=service.clone();
@@ -776,6 +777,7 @@ fn start_with_scope_source_impl(
                             crate::slog_info!("scope diagnostic phase=describe_ended scope_epoch={}", stamp.scope_epoch);
                             if confirmed.insert(key.clone()) {
                                 indexed.mark_dirty();
+                                watches.distrust(&key);
                                 accept_confirmed_end(&executor, run_scopes.as_deref(), &control.metrics, &stamp);
                                 if strict_end.is_some() {
                                     speech_pending.insert(key.clone());
