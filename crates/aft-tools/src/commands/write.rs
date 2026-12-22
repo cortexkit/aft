@@ -118,7 +118,7 @@ pub fn handle_write(req: &RawRequest, ctx: &AppContext) -> Response {
         return edit::no_change_response(&req.id);
     }
 
-    let _mutation = crate::runtime_drain::record_leaf_file_mutation(ctx, [path.as_path()]);
+    let mut mutation = crate::runtime_drain::record_leaf_file_mutation(ctx, [path.as_path()]);
 
     // Auto-backup existing files before overwriting. For create-only writes,
     // record a tombstone so operation undo removes the created file.
@@ -190,6 +190,7 @@ pub fn handle_write(req: &RawRequest, ctx: &AppContext) -> Response {
         }
     };
 
+    mutation.writes_finished();
     if write_result.rolled_back {
         // A write takes one snapshot of this path. Do not spend rollback's
         // cleanup allowance discovering unrelated stacks in the session.

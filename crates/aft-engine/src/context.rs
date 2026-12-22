@@ -717,94 +717,6 @@ struct HealthMemoryWalks {
     symbols: Option<IndexMemoryWalk<[u64; 5]>>,
 }
 
-/// Progress of the background walks that record which language servers apply
-/// to the project (see `AppContext::refresh_project_applicability`), so a
-/// caller that reports diagnostics state can wait for the current walk instead
-/// of reporting "pending" while it runs.
-#[derive(Default)]
-struct ProjectApplicabilityProgress {
-    /// Identifies the newest request so the worker can skip superseded walks.
-    requested: AtomicU64,
-    /// The highest walk epoch that has finished, however it ended.
-    settled: AtomicU64,
-    gate: parking_lot::Mutex<ApplicabilityWalkGate>,
-    /// Signalled when a walk settles or a test hold is released.
-    changed: parking_lot::Condvar,
-    refresh: parking_lot::Mutex<ApplicabilityRefreshState>,
-    #[cfg(test)]
-    refresh_spawns: std::sync::atomic::AtomicUsize,
-    #[cfg(test)]
-    scans: parking_lot::Mutex<ApplicabilityScanGate>,
-    #[cfg(test)]
-    scan_changed: parking_lot::Condvar,
-}
-
-#[derive(Default)]
-struct ApplicabilityRefreshState {
-    running: bool,
-    pending: Option<ApplicabilityRefresh>,
-}
-
-struct ApplicabilityRefresh {
-    config: Arc<Config>,
-    epoch: u64,
-    root_changed: bool,
-}
-
-#[cfg(test)]
-#[derive(Default)]
-struct ApplicabilityScanGate {
-    held: bool,
-    started: usize,
-}
-
-#[derive(Default)]
-struct ApplicabilityWalkGate {
-    /// Set by a test hold: walks pause before walking until it is released.
-    held: bool,
-    /// Callers currently inside `wait_for_project_applicability`.
-    waiters: usize,
-}
-
-impl ProjectApplicabilityProgress {
-    fn settle(&self, epoch: u64) {
-        self.settled.fetch_max(epoch, Ordering::SeqCst);
-        // Taking the lock after the store means a waiter that read the old
-        // value under the lock is already parked on the condvar.
-        let _gate = self.gate.lock();
-        self.changed.notify_all();
-    }
-
-    fn pause_while_held(&self) {
-        let mut gate = self.gate.lock();
-        while gate.held {
-            self.changed.wait(&mut gate);
-        }
-    }
-
-    #[cfg(test)]
-    fn note_scan_for_test(&self) {
-        let mut scans = self.scans.lock();
-        scans.started += 1;
-        self.scan_changed.notify_all();
-        while scans.held {
-            self.scan_changed.wait(&mut scans);
-        }
-    }
-}
-
-/// Test hook: while this guard lives, every language-server applicability walk
-/// of its context pauses before walking. Dropping it releases them.
-#[doc(hidden)]
-pub struct ProjectApplicabilityHold(Arc<ProjectApplicabilityProgress>);
-
-impl Drop for ProjectApplicabilityHold {
-    fn drop(&mut self) {
-        self.0.gate.lock().held = false;
-        self.0.changed.notify_all();
-    }
-}
-
 #[cfg(any(test, feature = "test-support"))]
 thread_local! {
     /// Memory estimates on this thread that walked at least one of a root's
@@ -2478,6 +2390,7 @@ impl Drop for ForceRestrictGuard<'_> {
 impl Drop for AppContext {
     fn drop(&mut self) {
         drop(self.installer_applicability_observer.take());
+        self.project_applicability.stop_waiting();
         self.subc_lifecycle
             .mark_unbound(self.configure_generation.as_ref());
         if let Some(runtime) = self.watcher_thread.get_mut().take() {
@@ -2584,6 +2497,7 @@ pub fn callgraph_cold_build_spawn_count_for_test() -> usize {
 
 mod lsp_access;
 mod lsp_applicability;
+pub use lsp_applicability::{ProjectApplicabilityHold, ProjectWatcherStart};
 mod post_edit_diagnostics;
 mod revoke_policy;
 mod route_lifetime;
@@ -5222,57 +5136,8 @@ impl AppContext {
         let _ = self.publish_config(|_| Some(config), true);
         let config = self.config();
         let root_changed = previous_root.as_deref() != config.project_root.as_deref();
-        self.refresh_project_applicability(config, root_changed);
+        self.refresh_applicability_for_config(config, root_changed);
         self.note_request();
-    }
-
-    fn refresh_project_applicability(&self, config: Arc<Config>, root_changed: bool) {
-        self.project_applicability.refresh(config, root_changed);
-    }
-
-    /// Whether the latest applicability refresh is still running.
-    pub fn project_applicability_walk_running(&self) -> bool {
-        let progress = &self.project_applicability.progress;
-        let latest = progress.requested.load(Ordering::SeqCst);
-        progress.settled.load(Ordering::SeqCst) < latest
-    }
-
-    /// Waits, at most `timeout`, until the latest language-server applicability
-    /// refresh has finished. Returns
-    /// whether it finished. Callers that turn applicability into a reported
-    /// diagnostics state (blocking inspect, tests reading the status bar right
-    /// after configure) use it so a walk still running is not reported as
-    /// "pending" diagnostics.
-    pub fn wait_for_project_applicability(&self, timeout: Duration) -> bool {
-        let deadline = Instant::now() + timeout;
-        let progress = &self.project_applicability.progress;
-        let mut gate = progress.gate.lock();
-        gate.waiters += 1;
-        let finished = loop {
-            if !self.project_applicability_walk_running() {
-                break true;
-            }
-            if progress.changed.wait_until(&mut gate, deadline).timed_out() {
-                break !self.project_applicability_walk_running();
-            }
-        };
-        gate.waiters -= 1;
-        finished
-    }
-
-    /// Test hook: pause this context's applicability walks before they walk
-    /// until the returned guard is dropped. A walk that clears the previous
-    /// root's result does so before pausing.
-    #[doc(hidden)]
-    pub fn hold_project_applicability_walks_for_test(&self) -> ProjectApplicabilityHold {
-        self.project_applicability.progress.gate.lock().held = true;
-        ProjectApplicabilityHold(Arc::clone(&self.project_applicability.progress))
-    }
-
-    /// Test hook: how many callers are inside `wait_for_project_applicability`.
-    #[doc(hidden)]
-    pub fn project_applicability_waiters_for_test(&self) -> usize {
-        self.project_applicability.progress.gate.lock().waiters
     }
 
     /// Publish `config` only if the published snapshot is still `expected`.
@@ -7578,7 +7443,7 @@ impl AppContext {
                 trigger_path,
                 paths.len(),
             );
-            self.refresh_project_applicability(config, false);
+            self.refresh_applicability_after_change(config);
         }
     }
 
@@ -7599,7 +7464,7 @@ impl AppContext {
         let config = self.config();
         if let Some(root) = &config.project_root {
             crate::lsp::manager::invalidate_applicability_walk(root, cause);
-            self.refresh_project_applicability(config, false);
+            self.refresh_applicability_after_change(config);
         }
     }
 
@@ -11742,7 +11607,7 @@ mod configure_applicability_tests {
             config.clone(),
         );
         let _held_walk = ctx.hold_project_applicability_walks_for_test();
-        ctx.refresh_project_applicability(Arc::new(config), false);
+        ctx.refresh_applicability_after_change(Arc::new(config));
 
         #[cfg(target_os = "linux")]
         let open_under_storage = || {
@@ -11830,7 +11695,7 @@ mod configure_applicability_tests {
             Box::new(crate::parser::TreeSitterProvider::new()),
             config.clone(),
         ));
-        ctx.refresh_project_applicability(Arc::new(config.clone()), false);
+        ctx.refresh_applicability_after_change(Arc::new(config.clone()));
         assert!(ctx.wait_for_project_applicability(Duration::from_secs(10)));
         let spawns = ctx
             .project_applicability
@@ -11880,7 +11745,7 @@ mod configure_applicability_tests {
         );
         let progress = &ctx.project_applicability.progress;
         progress.scans.lock().held = true;
-        ctx.refresh_project_applicability(Arc::new(config), false);
+        ctx.refresh_applicability_after_change(Arc::new(config));
         let deadline = Instant::now() + Duration::from_secs(15);
         let mut scans = progress.scans.lock();
         while scans.started == 0 {
