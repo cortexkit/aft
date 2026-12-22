@@ -4636,7 +4636,7 @@ impl BackupStore {
                     },
                 )
             }
-            None => backup_namespace_admission(namespace_root),
+            None => self.admit_stack_namespace(namespace_root),
         };
         let _namespace = namespace.map_err(|error| AftError::IoError {
             path: namespace_root.display().to_string(),
@@ -4663,7 +4663,7 @@ impl BackupStore {
         let gate = match cleanup_deadline {
             _ if lock_wait == CleanupLockWait::TryOnce => session_gc_gate(&session_dir, false),
             Some(deadline) => session_gc_gate_until(&session_dir, deadline),
-            None => session_gc_gate(&session_dir, true),
+            None => self.admit_stack_session(&session_dir),
         };
         let _gate = gate
             .map_err(|error| AftError::IoError {
@@ -9718,7 +9718,9 @@ mod tests {
         let storage = tempfile::tempdir().unwrap();
         for admission in [true, false] {
             let lock = if admission {
-                backup_namespace_admission(storage.path()).unwrap()
+                BackupStore::new()
+                    .admit_stack_namespace(storage.path())
+                    .unwrap()
             } else {
                 backup_namespace_shared(storage.path(), namespace_wait_deadline())
                     .unwrap()
@@ -9747,6 +9749,46 @@ mod tests {
             drop(lock);
             assert!(session_gc_gate(&session, false).unwrap().is_some());
         }
+    }
+
+    #[test]
+    fn native_stack_admission_still_waits_for_a_busy_namespace() {
+        let storage = tempfile::tempdir().unwrap();
+        let exclusive = backup_namespace_gate(storage.path(), None)
+            .unwrap()
+            .unwrap();
+        set_before_namespace_wait_hook_for_tests(storage.path(), move || drop(exclusive));
+        let budget = crate::bounded_io::Budget::after(Duration::ZERO);
+        crate::bounded_io::with_budget(Some(budget), || {
+            BackupStore::new()
+                .admit_stack_namespace(storage.path())
+                .unwrap()
+        });
+    }
+
+    #[test]
+    fn agent_snapshot_refuses_when_the_session_gate_times_out() {
+        let fixture = tempfile::tempdir().unwrap();
+        let storage = fixture.path();
+        let path = storage.join("tracked.txt");
+        fs::write(&path, "original").unwrap();
+        let mut store = BackupStore::for_history_namespace(storage, namespace::AGENT_SEGMENT);
+        store
+            .snapshot_with_op("agent", &path, "first", Some("one"))
+            .unwrap();
+        let dir = store.session_dir("agent").unwrap();
+        let gate = session_gc_gate(&dir, false).unwrap().unwrap();
+        let budget = crate::bounded_io::Budget::after(Duration::ZERO);
+        let blocked = crate::bounded_io::with_budget(Some(budget), || {
+            store.snapshot_with_op("agent", &path, "second", Some("two"))
+        });
+        let error = blocked.unwrap_err();
+        assert!(
+            error.to_string().contains("session lease timed out"),
+            "{error}"
+        );
+        drop(gate);
+        assert_eq!(store.history("agent", &path).len(), 1);
     }
 
     #[test]
