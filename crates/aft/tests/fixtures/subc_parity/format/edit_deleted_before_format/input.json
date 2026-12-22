@@ -1,0 +1,22 @@
+{
+  "tool_name": "edit",
+  "native_response_json": {
+    "id": "1",
+    "success": true,
+    "replacements": 1,
+    "formatted": false,
+    "format_skipped_reason": "file_deleted",
+    "diff": {
+      "additions": 0,
+      "deletions": 1
+    }
+  },
+  "ctx": {
+    "agent_args": {
+      "path": "src/main.ts",
+      "oldString": "value",
+      "newString": "other"
+    },
+    "project_root": "<PROJECT_ROOT>"
+  }
+}
