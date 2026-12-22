@@ -214,10 +214,10 @@ impl ApplicabilityCache {
     }
 
     /// Drop every configuration's walk of an evicted root. A root without a
-    /// watcher cannot reuse a walk: its return installs a new watcher, which
-    /// invalidates every earlier result. A route bound to the root keeps its
-    /// walks. A walk that a lookup or watcher check still holds is dropped
-    /// when the last of them ends.
+    /// watcher cannot reuse a walk: installing its next watcher invalidates
+    /// every earlier result. A route bound to the root keeps its walks. A walk
+    /// that a lookup or watcher check still holds is dropped when the last of
+    /// them ends.
     pub(in crate::lsp) fn release_root(&self, root: &Path) {
         let mut released = Vec::new();
         {
