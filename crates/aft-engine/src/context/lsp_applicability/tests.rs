@@ -75,11 +75,15 @@ impl Fixture {
     }
 
     fn walk_finds_rust(&self) -> bool {
-        let walk = walk_applicable_area(&self.root, None, &self.config, None).unwrap();
+        // Readers use the published configuration. Publishing gives a test its
+        // own storage folder, which is part of the walk cache's key when
+        // downloaded grammars are compiled in.
+        let config = self.ctx.config();
+        let walk = walk_applicable_area(&self.root, None, &config, None).unwrap();
         !self
             .ctx
             .lsp()
-            .classify_applicable_servers(walk, &self.config)
+            .classify_applicable_servers(walk, &config)
             .server_keys
             .is_empty()
     }
