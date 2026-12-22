@@ -2704,7 +2704,7 @@ fn tool_result_real_reply_validation_report() {
     // Each case exercises both trusted and untrusted replies, including the
     // captured edit and write replies that keep a newer version of the file.
     #[cfg(unix)]
-    assert_eq!(REPLIES.get(), 256, "the real-reply corpus size changed");
+    assert_eq!(REPLIES.get(), 260, "the real-reply corpus size changed");
     println!(
         "Validated {} opted-in replies and {} legacy replies (byte-identical when deliverable); machine codes: {:?}",
         REPLIES.get(),
