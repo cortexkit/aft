@@ -268,6 +268,14 @@ async fn codemode_worker_background_task_is_visible_only_to_catalog_binding_and_
         f.routes[&route_key(2, 1)].spawn_principal,
         "catalog binding must not change shell authority"
     );
+    let policy_key = remote_policy::key(&effective, Some("worker")).unwrap();
+    let noted_use = || {
+        let db = f.ctx.db().unwrap();
+        let noted = db.policy_uses().noted(&policy_key);
+        noted
+    };
+    let noted_by_catalog = noted_use();
+    std::thread::sleep(Duration::from_millis(2));
     let (notice_tx, mut notice_rx) = mpsc::unbounded_channel();
     let sender: ProgressSender = Arc::new(Box::new(move |frame| {
         let _ = notice_tx.send(frame);
@@ -318,7 +326,7 @@ async fn codemode_worker_background_task_is_visible_only_to_catalog_binding_and_
             false,
             false,
             true,
-            remote_policy::RemoteSource::None,
+            remote_policy::source(&effective, Some("worker")),
             // Runner workers hold background calls when late results are supported.
             // End this call's reply budget before releasing the running child.
             Instant::now() + Duration::from_millis(250),
@@ -334,6 +342,10 @@ async fn codemode_worker_background_task_is_visible_only_to_catalog_binding_and_
     assert!(
         response.data.get("output_preview").is_none(),
         "launch guidance must not consume terminal output: {response:?}"
+    );
+    assert!(
+        noted_by_catalog.is_some() && noted_use() > noted_by_catalog,
+        "a started command notes its use of the saved policy"
     );
     let task_id = response.data["task_id"]
         .as_str()

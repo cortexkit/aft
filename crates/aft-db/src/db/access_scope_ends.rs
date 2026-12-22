@@ -11,18 +11,23 @@
 //! this build first sees them.
 
 use super::access_grants::ScopeKey;
+use super::{DbMutex, MaintenanceWriteError};
 use rusqlite::{params, Connection, Transaction, TransactionBehavior};
+use std::time::Duration;
 
 /// How long a tombstone outlives its end before it may be pruned.
 pub const RETENTION_MS: i64 = 7 * 24 * 60 * 60 * 1_000;
-/// Tombstones stamped or pruned per maintenance pass, so one pass holds the
-/// write lock briefly however large the backlog is.
+/// Tombstones stamped or pruned per maintenance pass, so one pass stays short
+/// however large the backlog is.
 const BATCH: i64 = 256;
+/// Tombstones written per transaction. Tool calls wait while one runs, so it
+/// must stay short even when each tombstone's pages come from the disk.
+const STEP: usize = 4;
 /// End-time rows one maintenance pass examines for pruning. Most expired
 /// tombstones can never be pruned (see [`PRUNABLE`]), so a search that ran
-/// until it found a prunable one would read all of them on every pass, while
-/// holding the connection mutex. Instead each pass examines the next rows
-/// after a saved cursor and the next pass continues from there.
+/// until it found a prunable one would read all of them on every pass. Instead
+/// each pass examines the next rows after a saved cursor and the next pass
+/// continues from there.
 const SCAN: i64 = 2_000;
 /// `host_state` key holding the prune scan's position in
 /// `idx_access_scope_ends_at`, as `ended_at_ms:rowid` of the last row
@@ -85,38 +90,107 @@ const PRUNABLE: &str = "s.ended!=0
         AND o.ended=0
         AND (length(o.epoch)<length(s.epoch) OR (length(o.epoch)=length(s.epoch) AND o.epoch<s.epoch)))";
 
+/// One tombstone's key, as stored: owner, scope reference, epoch text.
+type TombstoneKey = (String, String, String);
+
+/// Position of an end-time row in `idx_access_scope_ends_at`: end time, rowid.
+type EndPosition = (i64, i64);
+
 /// One bounded maintenance pass: examine up to [`STAMP_SCAN`] tombstones
 /// from where the previous pass stopped and give up to [`BATCH`] of those
 /// without an end time the current time as first seen, then examine up to
 /// [`SCAN`] expired end times from where the previous pass stopped and
 /// delete up to [`BATCH`] of their tombstones that may go, with their
 /// end-time rows and any paired tombstones under the retired owner. Returns
-/// how many tombstones were deleted. Each step takes the write lock only to
-/// write rows or to move its saved position.
-pub fn sweep(conn: &Connection, now_ms: i64) -> rusqlite::Result<usize> {
-    stamp(conn, now_ms)?;
-    Ok(prune(conn, now_ms)?.pruned)
+/// how many tombstones were deleted.
+///
+/// Examining thousands of rows can wait seconds for the disk, and every tool
+/// call in the process needs the shared connection. So the rows are examined
+/// on a separate read-only connection, and `db` is locked only for write
+/// transactions of at most [`STEP`] rows, each of which checks its rows
+/// again. A pass that can't open the second connection does nothing; the
+/// tombstones wait for a later pass.
+pub(crate) fn sweep(
+    db: &DbMutex,
+    now_ms: i64,
+    wait: Duration,
+) -> Result<usize, MaintenanceWriteError> {
+    sweep_observed(db, now_ms, wait, || {})
 }
 
-/// One tombstone's key, as stored: owner, scope reference, epoch text.
-type TombstoneKey = (String, String, String);
+/// [`sweep`], calling `during_read` once the read-only connection's snapshot
+/// is fixed and before the rows are examined.
+fn sweep_observed(
+    db: &DbMutex,
+    now_ms: i64,
+    wait: Duration,
+    during_read: impl FnOnce(),
+) -> Result<usize, MaintenanceWriteError> {
+    let path = super::patient_maintenance_write(db, wait, |conn| {
+        Ok(conn
+            .path()
+            .filter(|path| !path.is_empty())
+            .map(std::path::PathBuf::from))
+    })?;
+    let Some(path) = path else {
+        crate::slog_debug!("scope tombstone retention skipped: the database has no file");
+        return Ok(0);
+    };
+    let reader = match super::open_readonly(&path) {
+        Ok(reader) => reader,
+        Err(error) => {
+            crate::slog_debug!(
+                "scope tombstone retention skipped: read-only connection failed: {error}"
+            );
+            return Ok(0);
+        }
+    };
+    let (unstamped, prunable) = (|| {
+        let snapshot = reader.unchecked_transaction()?;
+        let stamp_start = stamp_cursor(&snapshot)?;
+        let prune_start = prune_cursor(&snapshot)?;
+        during_read();
+        let unstamped = read_unstamped(&snapshot, stamp_start)?;
+        let prunable = read_prunable(&snapshot, prune_start, now_ms)?;
+        snapshot.commit()?;
+        Ok((unstamped, prunable))
+    })()
+    .map_err(MaintenanceWriteError::Failed)?;
+    drop(reader);
 
-/// What one stamping step did. Only the tests read it.
-#[derive(Debug, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code))]
-struct Stamped {
-    /// Tombstones given an end time.
-    stamped: usize,
-    /// Tombstones read to find them, at most [`STAMP_SCAN`].
+    let mut on_shared = |step: Step<'_>| {
+        let result = super::patient_maintenance_write(db, wait, |conn| step(conn));
+        // The mutex isn't fair: without a pause this thread could take it
+        // again before a waiting tool call wakes up.
+        std::thread::sleep(super::MAINTENANCE_STEP_PAUSE);
+        result
+    };
+    write_stamps(&unstamped, now_ms, &mut on_shared)?;
+    write_prune(&prunable, now_ms, &mut on_shared)
+}
+
+/// A write to run in one hold of the shared connection. It may run more than
+/// once, because an attempt that finds the database busy is repeated.
+type Step<'a> = &'a mut dyn FnMut(&Connection) -> rusqlite::Result<usize>;
+
+/// What one scan found: the tombstones to write, and where the next pass
+/// continues.
+struct Window<C> {
+    due: Vec<TombstoneKey>,
+    /// Rows read to find them. Only the tests read it.
+    #[cfg_attr(not(test), allow(dead_code))]
     examined: usize,
+    start: Option<C>,
+    next: Option<C>,
 }
 
-/// Examine the next [`STAMP_SCAN`] tombstones after the saved cursor, in
-/// `idx_access_scopes_tombstones` order, give up to [`BATCH`] of those
-/// without an end time the current time, and save where to continue. Past
-/// the last tombstone, the next pass starts again from the first.
-fn stamp(conn: &Connection, now_ms: i64) -> rusqlite::Result<Stamped> {
-    let start = stamp_cursor(conn)?;
+/// Examine the next [`STAMP_SCAN`] tombstones after `start`, in
+/// `idx_access_scopes_tombstones` order, for up to [`BATCH`] without an end
+/// time. Past the last tombstone, the next pass starts again from the first.
+fn read_unstamped(
+    conn: &Connection,
+    start: Option<TombstoneKey>,
+) -> rusqlite::Result<Window<TombstoneKey>> {
     // The partial index holds only tombstones and covers this query, so the
     // window reads neither live scopes nor any stored configuration.
     let window_sql = |range: &str, limit: &str| {
@@ -157,45 +231,60 @@ fn stamp(conn: &Connection, now_ms: i64) -> rusqlite::Result<Stamped> {
     let mut next = (examined as i64 == STAMP_SCAN)
         .then(|| window.last().map(|(key, _)| key.clone()))
         .flatten();
-    for (key, unstamped) in &window {
-        if *unstamped {
-            due.push(key);
+    for (key, unstamped) in window {
+        if unstamped {
+            due.push(key.clone());
             if due.len() as i64 == BATCH {
                 // Continue right after the last tombstone this pass handles.
-                next = Some(key.clone());
+                next = Some(key);
                 break;
             }
         }
     }
-    if due.is_empty() && next == start {
-        return Ok(Stamped {
-            stamped: 0,
-            examined,
-        });
-    }
+    Ok(Window {
+        due,
+        examined,
+        start,
+        next,
+    })
+}
 
-    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+/// Give the window's tombstones the current time and save where to continue.
+/// Returns how many got a time.
+fn write_stamps<E>(
+    window: &Window<TombstoneKey>,
+    now_ms: i64,
+    on_shared: &mut impl FnMut(Step<'_>) -> Result<usize, E>,
+) -> Result<usize, E> {
     let mut stamped = 0;
-    for (owner, scope_ref, epoch) in due {
-        stamped += tx.execute(
-            "INSERT OR IGNORE INTO access_scope_ends(owner,scope_ref,epoch,ended_at_ms)
-             SELECT owner,scope_ref,epoch,?4 FROM access_scopes
-             WHERE owner=?1 AND scope_ref=?2 AND epoch=?3 AND ended!=0",
-            params![owner, scope_ref, epoch, now_ms],
-        )?;
+    for keys in window.due.chunks(STEP) {
+        stamped += on_shared(&mut |conn| {
+            let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            let mut stamped = 0;
+            for (owner, scope_ref, epoch) in keys {
+                stamped += tx.execute(
+                    "INSERT OR IGNORE INTO access_scope_ends(owner,scope_ref,epoch,ended_at_ms)
+                     SELECT owner,scope_ref,epoch,?4 FROM access_scopes
+                     WHERE owner=?1 AND scope_ref=?2 AND epoch=?3 AND ended!=0",
+                    params![owner, scope_ref, epoch, now_ms],
+                )?;
+            }
+            tx.commit()?;
+            Ok(stamped)
+        })?;
     }
-    match &next {
-        Some(key) => {
-            let value = serde_json::to_string(key)
+    if window.next != window.start {
+        on_shared(&mut |conn| {
+            let next = window
+                .next
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()
                 .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-            super::state::set_host_state(&tx, STAMP_CURSOR_KEY, &value, now_ms)?;
-        }
-        None => {
-            tx.execute("DELETE FROM host_state WHERE key=?1", [STAMP_CURSOR_KEY])?;
-        }
+            save_cursor(conn, STAMP_CURSOR_KEY, next.as_deref(), now_ms)
+        })?;
     }
-    tx.commit()?;
-    Ok(Stamped { stamped, examined })
+    Ok(stamped)
 }
 
 /// The saved stamping scan position, or `None` to start from the first
@@ -205,22 +294,15 @@ fn stamp_cursor(conn: &Connection) -> rusqlite::Result<Option<TombstoneKey>> {
         .and_then(|value| serde_json::from_str(&value).ok()))
 }
 
-/// What one prune step did.
-#[derive(Debug, PartialEq, Eq)]
-struct Pruned {
-    /// Tombstones deleted.
-    pruned: usize,
-    /// End-time rows read to find them, at most [`SCAN`].
-    examined: usize,
-}
-
-/// Examine the next [`SCAN`] expired end-time rows after the saved cursor,
-/// delete up to [`BATCH`] of their tombstones that may go, and save where to
-/// continue. Past the newest expired end, the next pass starts again from
-/// the oldest. Takes the write lock only to delete or to move the cursor.
-fn prune(conn: &Connection, now_ms: i64) -> rusqlite::Result<Pruned> {
+/// Examine the next [`SCAN`] expired end-time rows after `start` for up to
+/// [`BATCH`] tombstones that may go. Past the newest expired end, the next
+/// pass starts again from the oldest.
+fn read_prunable(
+    conn: &Connection,
+    start: Option<EndPosition>,
+    now_ms: i64,
+) -> rusqlite::Result<Window<EndPosition>> {
     let cutoff = now_ms.saturating_sub(RETENTION_MS);
-    let start = prune_cursor(conn)?;
     // Continue after the cursor in index order: first the rest of the
     // cursor's own end time, then later end times. Each query's conditions
     // on `e` are an index range, so SQLite reads no end-time row it does not
@@ -273,36 +355,65 @@ fn prune(conn: &Connection, now_ms: i64) -> rusqlite::Result<Pruned> {
     let mut next = (examined as i64 == SCAN)
         .then(|| window.last().map(|(at, ..)| *at))
         .flatten();
-    for (at, key, prunable) in &window {
-        if *prunable {
+    for (at, key, prunable) in window {
+        if prunable {
             due.push(key);
             if due.len() as i64 == BATCH {
                 // Continue right after the last tombstone this pass handles.
-                next = Some(*at);
+                next = Some(at);
                 break;
             }
         }
     }
-    if due.is_empty() && next == start {
-        return Ok(Pruned {
-            pruned: 0,
-            examined,
-        });
-    }
+    Ok(Window {
+        due,
+        examined,
+        start,
+        next,
+    })
+}
 
+/// Delete the window's tombstones that may still go and save where to
+/// continue. Returns how many were deleted.
+fn write_prune<E>(
+    window: &Window<EndPosition>,
+    now_ms: i64,
+    on_shared: &mut impl FnMut(Step<'_>) -> Result<usize, E>,
+) -> Result<usize, E> {
+    let cutoff = now_ms.saturating_sub(RETENTION_MS);
+    let mut pruned = 0;
+    for keys in window.due.chunks(STEP) {
+        pruned += on_shared(&mut |conn| prune_step(conn, keys, cutoff))?;
+    }
+    if window.next != window.start {
+        on_shared(&mut |conn| {
+            let next = window.next.map(|(at, rowid)| format!("{at}:{rowid}"));
+            save_cursor(conn, PRUNE_CURSOR_KEY, next.as_deref(), now_ms)
+        })?;
+    }
+    Ok(pruned)
+}
+
+/// Delete those of `keys` that may go now, in one transaction.
+fn prune_step(conn: &Connection, keys: &[TombstoneKey], cutoff: i64) -> rusqlite::Result<usize> {
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     let mut pruned = 0;
     let (retired_owner, current_owner) = super::access_grants::prefrontal_owner_keys();
-    for (owner, scope_ref, epoch) in due {
-        // Check again under the write lock: a scope registered or ended
-        // since the read above can change whether this tombstone may go.
+    for (owner, scope_ref, epoch) in keys {
+        // The keys were chosen from an older snapshot. Check everything again
+        // under the write lock: since then the scope can have come back or
+        // ended anew, or an older epoch can have become live, which requests
+        // must not reach while this tombstone stands above it.
         let deleted = tx.execute(
             &format!(
                 "DELETE FROM access_scopes WHERE rowid IN (
                      SELECT s.rowid FROM access_scopes AS s
-                     WHERE s.owner=?1 AND s.scope_ref=?2 AND s.epoch=?3 AND {PRUNABLE})"
+                     WHERE s.owner=?1 AND s.scope_ref=?2 AND s.epoch=?3 AND {PRUNABLE}
+                     AND EXISTS (SELECT 1 FROM access_scope_ends AS e
+                         WHERE e.owner=s.owner AND e.scope_ref=s.scope_ref AND e.epoch=s.epoch
+                         AND e.ended_at_ms<=?4))"
             ),
-            params![owner, scope_ref, epoch],
+            params![owner, scope_ref, epoch, cutoff],
         )?;
         if deleted == 0 {
             continue;
@@ -323,16 +434,21 @@ fn prune(conn: &Connection, now_ms: i64) -> rusqlite::Result<Pruned> {
             }
         }
     }
-    match next {
-        Some((at, rowid)) => {
-            super::state::set_host_state(&tx, PRUNE_CURSOR_KEY, &format!("{at}:{rowid}"), now_ms)?
-        }
-        None => {
-            tx.execute("DELETE FROM host_state WHERE key=?1", [PRUNE_CURSOR_KEY])?;
-        }
-    }
     tx.commit()?;
-    Ok(Pruned { pruned, examined })
+    Ok(pruned)
+}
+
+/// Save where a scan continues, or that it starts over.
+fn save_cursor(
+    conn: &Connection,
+    key: &str,
+    next: Option<&str>,
+    now_ms: i64,
+) -> rusqlite::Result<usize> {
+    match next {
+        Some(next) => super::state::set_host_state(conn, key, next, now_ms).map(|_| 0),
+        None => conn.execute("DELETE FROM host_state WHERE key=?1", [key]),
+    }
 }
 
 fn finish_prune(
@@ -359,7 +475,7 @@ fn finish_prune(
 
 /// The saved prune scan position, or `None` to start from the oldest end. An
 /// unreadable value also starts over, which is always safe.
-fn prune_cursor(conn: &Connection) -> rusqlite::Result<Option<(i64, i64)>> {
+fn prune_cursor(conn: &Connection) -> rusqlite::Result<Option<EndPosition>> {
     Ok(
         super::state::get_host_state(conn, PRUNE_CURSOR_KEY)?.and_then(|value| {
             let (at, rowid) = value.split_once(':')?;
@@ -368,11 +484,199 @@ fn prune_cursor(conn: &Connection) -> rusqlite::Result<Option<(i64, i64)>> {
     )
 }
 
+/// Both scans on one connection, for tests that need no shared one.
+#[cfg(test)]
+pub(crate) fn sweep_on(conn: &Connection, now_ms: i64) -> rusqlite::Result<usize> {
+    let mut run = |step: Step<'_>| step(conn);
+    let unstamped = read_unstamped(conn, stamp_cursor(conn)?)?;
+    write_stamps(&unstamped, now_ms, &mut run)?;
+    let prunable = read_prunable(conn, prune_cursor(conn)?, now_ms)?;
+    write_prune(&prunable, now_ms, &mut run)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::Config;
     use crate::db::access_grants::{end_scope_grants, register_scope};
+
+    /// What one scan and its writes did, run on one connection.
+    #[derive(Debug, PartialEq, Eq)]
+    struct Stamped {
+        stamped: usize,
+        examined: usize,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct Pruned {
+        pruned: usize,
+        examined: usize,
+    }
+
+    fn stamp(conn: &Connection, now_ms: i64) -> rusqlite::Result<Stamped> {
+        let window = read_unstamped(conn, stamp_cursor(conn)?)?;
+        Ok(Stamped {
+            stamped: write_stamps(&window, now_ms, &mut |step: Step<'_>| step(conn))?,
+            examined: window.examined,
+        })
+    }
+
+    fn prune(conn: &Connection, now_ms: i64) -> rusqlite::Result<Pruned> {
+        let window = read_prunable(conn, prune_cursor(conn)?, now_ms)?;
+        Ok(Pruned {
+            pruned: write_prune(&window, now_ms, &mut |step: Step<'_>| step(conn))?,
+            examined: window.examined,
+        })
+    }
+
+    const WAIT: Duration = Duration::from_secs(10);
+
+    fn shared(dir: &std::path::Path) -> DbMutex {
+        DbMutex::new(crate::db::open(&dir.join("aft.db")).unwrap())
+    }
+
+    /// Insert scopes given as `(scope_ref, epoch, ended_at)`; `None` is live.
+    fn insert_scopes(conn: &Connection, rows: &[(&str, &str, Option<i64>)]) {
+        for (scope_ref, epoch, ended_at) in rows {
+            conn.execute(
+                "INSERT INTO access_scopes(owner,scope_ref,epoch,config,ended)
+                 VALUES ('owner',?1,?2,'{}',?3)",
+                params![scope_ref, epoch, ended_at.is_some()],
+            )
+            .unwrap();
+            if let Some(at) = ended_at {
+                conn.execute(
+                    "INSERT INTO access_scope_ends(owner,scope_ref,epoch,ended_at_ms)
+                     VALUES ('owner',?1,?2,?3)",
+                    params![scope_ref, epoch, at],
+                )
+                .unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn scans_leave_the_shared_connection_free_and_writes_hold_it_briefly() {
+        use crate::db::connection_mutex::test_support::record_holds;
+        let dir = tempfile::tempdir().unwrap();
+        let db = shared(dir.path());
+        let prunable = 3 * STEP + 1;
+        {
+            let conn = db.lock().unwrap();
+            for index in 0..prunable {
+                let scope_ref = format!("w{index:03}");
+                insert_scopes(
+                    &conn,
+                    &[(&scope_ref, "1", Some(0)), (&scope_ref, "2", None)],
+                );
+            }
+        }
+        let mut free_during_read = false;
+        let (pruned, holds) = record_holds(|| {
+            sweep_observed(&db, RETENTION_MS + 1, WAIT, || {
+                free_during_read = !db.is_held();
+            })
+            .unwrap()
+        });
+        assert!(free_during_read, "the scan ran with the shared lock held");
+        assert_eq!(pruned, prunable);
+        // One hold for the path, one per step, and no scan in any of them. A
+        // step runs its transaction, a delete per key and the two statements
+        // that follow each delete, besides the two busy-wait settings.
+        assert_eq!(holds.len(), 1 + prunable.div_ceil(STEP), "{holds:?}");
+        for hold in &holds {
+            assert!(
+                hold.sql.statements <= 4 + 3 * STEP as u64
+                    && !hold.sql.slowest_sql.contains("INDEXED BY"),
+                "{hold:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_scope_that_changed_after_the_scan_keeps_its_tombstone() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = shared(dir.path());
+        let now = 2 * RETENTION_MS;
+        insert_scopes(
+            &db.lock().unwrap(),
+            &[
+                ("back", "1", Some(0)),
+                ("back", "2", None),
+                ("ended-anew", "1", Some(0)),
+                ("ended-anew", "2", None),
+                ("fence", "2", Some(0)),
+                ("fence", "3", None),
+                ("new-epoch", "1", Some(0)),
+                ("unused", "1", Some(0)),
+                ("unused", "2", None),
+            ],
+        );
+        let pruned = sweep_observed(&db, now, WAIT, || {
+            let conn = db.lock().unwrap();
+            conn.execute(
+                "UPDATE access_scopes SET ended=0 WHERE scope_ref='back' AND epoch='1'",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE access_scope_ends SET ended_at_ms=?1 WHERE scope_ref='ended-anew'",
+                [now],
+            )
+            .unwrap();
+            // Epoch 1 is live again, so epoch 2's tombstone must keep a request
+            // between the two from reaching it.
+            register_scope(&conn, &key("fence", 1), None, &Config::default()).unwrap();
+            register_scope(&conn, &key("new-epoch", 2), None, &Config::default()).unwrap();
+        })
+        .unwrap();
+        assert_eq!(pruned, 1);
+        let left: Vec<_> = scopes(&db.lock().unwrap())
+            .into_iter()
+            .map(|(scope_ref, epoch, ended, _)| format!("{scope_ref}:{epoch}:{ended}"))
+            .collect();
+        assert_eq!(
+            left,
+            [
+                "back:1:false",
+                "back:2:false",
+                "ended-anew:1:true",
+                "ended-anew:2:false",
+                "fence:1:false",
+                "fence:2:true",
+                "fence:3:false",
+                "new-epoch:1:true",
+                "new-epoch:2:false",
+                "unused:2:false",
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pass_without_a_read_only_connection_is_skipped_quietly() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = shared(dir.path());
+        insert_scopes(
+            &db.lock().unwrap(),
+            &[("w", "1", Some(0)), ("w", "2", None)],
+        );
+        let path = dir.path().join("aft.db");
+        std::fs::rename(&path, dir.path().join("moved.db")).unwrap();
+        let (pruned, lines) = crate::logging::capture_log_lines(|| {
+            sweep_observed(&db, RETENTION_MS + 1, WAIT, || {
+                panic!("nothing may be read")
+            })
+            .unwrap()
+        });
+        assert_eq!(pruned, 0);
+        assert!(
+            lines.iter().any(|line| line.starts_with("DEBUG ")
+                && line.contains("scope tombstone retention skipped")),
+            "{lines:?}"
+        );
+        assert_eq!(scopes(&db.lock().unwrap()).len(), 2);
+    }
 
     fn key(scope_ref: &str, epoch: u64) -> ScopeKey {
         ScopeKey {
@@ -441,7 +745,7 @@ mod tests {
             [],
         )
         .unwrap();
-        assert_eq!(sweep(&conn, RETENTION_MS + 2).unwrap(), 2);
+        assert_eq!(sweep_on(&conn, RETENTION_MS + 2).unwrap(), 2);
         assert_eq!(scopes(&conn), [row("w", "11", true, Some(1))]);
         drop(conn);
 
@@ -495,7 +799,7 @@ mod tests {
         .unwrap();
 
         let now = RETENTION_MS + 1;
-        assert_eq!(sweep(&conn, now).unwrap(), 1);
+        assert_eq!(sweep_on(&conn, now).unwrap(), 1);
         assert_eq!(
             scopes(&conn),
             [
@@ -515,8 +819,8 @@ mod tests {
             .unwrap();
         assert_eq!(ends, 4);
         // Nothing else is due until the retention window passes again.
-        assert_eq!(sweep(&conn, now).unwrap(), 0);
-        assert_eq!(sweep(&conn, now + RETENTION_MS).unwrap(), 2);
+        assert_eq!(sweep_on(&conn, now).unwrap(), 0);
+        assert_eq!(sweep_on(&conn, now + RETENTION_MS).unwrap(), 2);
         let left: Vec<_> = scopes(&conn)
             .into_iter()
             .filter(|(_, _, ended, _)| *ended)
