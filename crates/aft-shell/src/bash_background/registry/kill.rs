@@ -985,13 +985,13 @@ impl BgTaskRegistry {
                     } else if let Some(marker) =
                         natural_exit_before_signal.filter(|_| !resource_kill)
                     {
-                        let expired = pipe_drain == PipeDrain::Expired;
+                        let gap = pipe_drain.gap();
                         state.metadata = terminal_metadata_from_marker(
                             state.metadata.clone(),
                             marker,
-                            expired.then(|| child_exit::PIPE_DRAIN_EXPIRED.to_owned()),
+                            gap.map(str::to_owned),
                         );
-                        state.metadata.output_incomplete |= expired;
+                        state.metadata.output_incomplete |= gap.is_some();
                     } else {
                         let marker_written = if let Some(handles) = state.io_handles.as_mut() {
                             match handles.write(TaskArtifact::Exit, b"killed") {

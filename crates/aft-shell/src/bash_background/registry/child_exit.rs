@@ -3,9 +3,6 @@
 use super::*;
 use crate::local_secret::scrub::PipeDrain;
 
-pub(super) const PIPE_DRAIN_EXPIRED: &str =
-    "Piped output may be incomplete: output drain deadline expired before EOF";
-
 /// Closes a finished task's pre-opened I/O handles: the pinned session, task,
 /// `io` and `control` directories plus the stdout, stderr, exit and
 /// sandbox-unavailable files (8 descriptors for a piped task). Returns false
@@ -374,8 +371,7 @@ impl BgTaskRegistry {
             .poll_pipe_drain(&task.task_id, super::super::process::TERMINATE_GRACE)
         {
             PipeDrain::Pending => return Ok(()),
-            PipeDrain::Complete => None,
-            PipeDrain::Expired => Some(PIPE_DRAIN_EXPIRED),
+            drained => drained.gap(),
         };
         #[cfg(any(windows, test, feature = "test-support"))]
         let output_incomplete = match self.poll_windows_pty_output_drain(task)? {
