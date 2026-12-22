@@ -65,6 +65,30 @@ fn edit(store: &mut BackupStore, session: &str, path: &Path, op: &str, next: &st
 }
 
 #[test]
+fn undo_skip_comparison_ignores_newer_steps_from_other_sessions() {
+    use crate::backup::BackupSkippedReason;
+
+    let project = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let path = project.path().join("tracked.txt");
+    fs::write(&path, "original").unwrap();
+    let mut store = store(storage.path());
+    store.record_skipped_without_snapshot("skipped", &path, "skip", BackupSkippedReason::Disabled);
+    edit(&mut store, "other", &path, "saved", "other session");
+    with_request_harness("opencode", || {
+        edit(&mut store, "skipped", &path, "saved", "other harness");
+    });
+    assert_eq!(
+        store.latest_skipped_reason_for_undo("skipped", None),
+        Some(BackupSkippedReason::Disabled)
+    );
+    assert_eq!(
+        store.take_latest_skipped_reason_for_undo("skipped", None),
+        Some(BackupSkippedReason::Disabled)
+    );
+}
+
+#[test]
 fn agent_history_starts_empty_and_follows_a_harness_switch() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path();
