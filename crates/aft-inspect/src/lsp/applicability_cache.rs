@@ -589,6 +589,13 @@ pub(super) fn shared() -> &'static ApplicabilityCache {
     CACHE.get_or_init(Default::default)
 }
 
+/// The counters of a root the caller already resolved to its canonical,
+/// normalized form, without another file-system lookup.
+#[doc(hidden)]
+pub fn metrics_for_canonical_root(root: &Path) -> ApplicabilityMetrics {
+    shared().metrics(root)
+}
+
 /// Separate the persistent root history from the budgeted snapshot storage.
 pub fn applicability_owner_memory() -> [aft_base::memory::MemoryEstimate; 2] {
     shared().owner_memory()
