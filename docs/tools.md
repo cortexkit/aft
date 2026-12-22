@@ -240,6 +240,9 @@ To edit multiple files, make parallel `edit` calls in one response.
 
 A glob replaces every match in every file, so `occurrence` isn't accepted with one.
 
+Matching files in `.git`, and files your ignore rules cover, are left out. The reply says how many;
+name an exact path to edit one of them.
+
 **Append to file** — pass `path` + `appendContent`:
 
 ```json

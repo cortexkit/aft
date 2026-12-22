@@ -225,6 +225,45 @@ fn parse_stringified_collection(
     Ok(())
 }
 
+/// Turn an optional list argument into an array of its non-blank strings.
+///
+/// These lists narrow a call: without them it covers the whole project or a
+/// whole checkpoint. A value that cannot be read as a list is therefore
+/// refused, never dropped. A plain string is a list with one entry, and a
+/// string holding a JSON array is that array. Null and blank entries are
+/// placeholders from hosts that fill in every declared property.
+fn normalize_string_list(
+    map: &mut Map<String, Value>,
+    tool: &str,
+    key: &str,
+) -> Result<(), TranslateError> {
+    let items = match map.get(key) {
+        None => return Ok(()),
+        Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => items.clone(),
+        Some(Value::String(text)) => match serde_json::from_str(text) {
+            Ok(Value::Array(items)) => items,
+            _ => vec![Value::String(text.clone())],
+        },
+        Some(other) => vec![other.clone()],
+    };
+    if !items.iter().all(Value::is_string) {
+        return Err(invalid_request(format!(
+            "{tool}: '{key}' must be an array of strings"
+        )));
+    }
+    let items: Vec<Value> = items
+        .into_iter()
+        .filter(|item| item.as_str().is_some_and(|text| !text.trim().is_empty()))
+        .collect();
+    if items.is_empty() {
+        map.remove(key);
+    } else {
+        map.insert(key.to_string(), Value::Array(items));
+    }
+    Ok(())
+}
+
 /// Normalize the aliases accepted by zoom and reject conflicts.
 pub fn normalize_zoom_aliases(map: &mut Map<String, Value>) -> Result<(), TranslateError> {
     normalize_zoom_arguments(map, false)
@@ -387,6 +426,10 @@ pub(crate) fn normalize_tool_arguments(
             normalize_path_alias_pair(map, "toPath", "toFile", false)?;
         }
         "safety" => normalize_path_alias_pair(map, "path", "filePath", false)?,
+        "ast_search" | "ast_replace" => {
+            normalize_string_list(map, bare_name, "paths")?;
+            normalize_string_list(map, bare_name, "globs")?;
+        }
         "grep" if map.get("path").is_some_and(Value::is_array) => {
             let paths = map["path"].as_array().expect("checked by the guard");
             if paths.is_empty() {
@@ -409,6 +452,17 @@ pub(crate) fn normalize_tool_arguments(
             }
         }
         _ => {}
+    }
+    if bare_name == "safety" {
+        let name = aft_base::host_tool_names::reply_tool_name("aft_safety");
+        normalize_string_list(map, name, "files")?;
+        // Undo takes one path. Ignoring a list would undo the whole last
+        // operation, which can cover files the caller did not name.
+        if map.get("op").and_then(Value::as_str) == Some("undo") && map.contains_key("files") {
+            return Err(invalid_request(format!(
+                "{name}: 'files' isn't used by undo; pass 'path' to undo one file, or leave it out to undo the last operation."
+            )));
+        }
     }
 
     Ok(())
@@ -1486,6 +1540,13 @@ fn translate_bash(args: Value, project_root: &Path) -> Result<Translated, Transl
         out.insert("timeout".to_string(), Value::Number(timeout.into()));
     }
 
+    // Ignoring an unreadable folder would run the command in the project root.
+    if map_in
+        .get("workdir")
+        .is_some_and(|value| !value.is_null() && !value.is_string())
+    {
+        return Err(invalid_request("bash: 'workdir' must be a string"));
+    }
     if let Some(workdir) = map_in
         .get("workdir")
         .and_then(Value::as_str)
@@ -2258,10 +2319,18 @@ fn translate_ast_replace(args: Value, project_root: &Path) -> Result<Translated,
     out.insert("lang".to_string(), Value::String(lang.to_string()));
     insert_resolved_path_array(&mut out, &map_in, "paths", project_root);
     insert_non_empty_array(&mut out, &map_in, "globs");
-    let dry_run = map_in
-        .get("dryRun")
-        .or_else(|| map_in.get("dry_run"))
-        .is_some_and(coerce_boolean);
+    // Reading an unclear value as false would write files the caller asked
+    // only to preview.
+    let dry_run = match ["dryRun", "dry_run"]
+        .into_iter()
+        .filter_map(|key| map_in.get(key))
+        .find(|value| !is_null_or_empty_string(Some(value)))
+    {
+        None => false,
+        Some(value) => model_boolean(value).ok_or_else(|| {
+            invalid_request("ast_replace: 'dryRun' must be a boolean, true/false string, or 0/1")
+        })?,
+    };
     out.insert("dry_run".to_string(), Value::Bool(dry_run));
 
     Ok(Translated {
@@ -5322,6 +5391,148 @@ mod placeholder_argument_tests {
                 { "file": abs("src/b.ts"), "symbol": "", "target_label": "src/b.ts", "batch_index": 1 }
             ])
         );
+    }
+
+    /// Dropping one of these lists makes the call cover the whole project, or
+    /// restore a whole checkpoint.
+    #[test]
+    fn scope_lists_accept_strings_and_refuse_other_types() {
+        let replace = json!({"pattern": "a()", "rewrite": "b()", "lang": "typescript"});
+        let search = json!({"pattern": "a()", "lang": "typescript"});
+        let restore = json!({"op": "restore", "name": "cp"});
+        for (tool, args, key) in [
+            ("ast_replace", &replace, "globs"),
+            ("ast_replace", &replace, "paths"),
+            ("ast_search", &search, "globs"),
+            ("ast_search", &search, "paths"),
+            ("safety", &restore, "files"),
+        ] {
+            let translate = |value: Value| {
+                let mut args = args.clone();
+                args[key] = value;
+                subc_translate_owned(tool, args, Path::new("/project"))
+            };
+            let list = |items: &[&str]| {
+                Some(Value::Array(
+                    items
+                        .iter()
+                        .map(|item| match key {
+                            "globs" => json!(item),
+                            _ => json!(abs(item)),
+                        })
+                        .collect(),
+                ))
+            };
+            for (value, expected) in [
+                (json!("src/a b"), list(&["src/a b"])),
+                // Not JSON, so each is one folder name or glob.
+                (json!("[id]/x"), list(&["[id]/x"])),
+                (json!("{app,lib}/x"), list(&["{app,lib}/x"])),
+                (json!("[\"src\", \"lib\"]"), list(&["src", "lib"])),
+                (json!(["src", "", " "]), list(&["src"])),
+                (json!(null), None),
+                (json!(""), None),
+                (json!([]), None),
+            ] {
+                let translated = translate(value.clone())
+                    .unwrap_or_else(|error| panic!("{tool} {key}={value}: {error:?}"));
+                assert_eq!(
+                    translated.args.get(key).cloned(),
+                    expected,
+                    "{tool} {key}={value}"
+                );
+            }
+            for value in [
+                json!(5),
+                json!(true),
+                json!({}),
+                json!({"include": "src"}),
+                json!(["src", 5]),
+                json!([null]),
+                json!("[1]"),
+            ] {
+                let error = translate(value.clone())
+                    .expect_err(&format!("{tool} {key}={value} must be refused"));
+                assert_eq!(error.code, "invalid_request");
+                assert!(
+                    error
+                        .message
+                        .ends_with(&format!(": '{key}' must be an array of strings")),
+                    "{error:?}"
+                );
+            }
+        }
+        let error = subc_translate_owned(
+            "ast_replace",
+            json!({"pattern": "a()", "rewrite": "b()", "lang": "typescript", "paths": "issue://7"}),
+            Path::new("/project"),
+        )
+        .unwrap_err();
+        assert_ne!(error.code, "invalid_request", "{error:?}");
+    }
+
+    #[test]
+    fn safety_undo_refuses_files_instead_of_undoing_the_whole_operation() {
+        let undo = |args: Value| subc_translate_owned("safety", args, Path::new("/project"));
+        for args in [
+            json!({"op": "undo", "files": ["a.ts"]}),
+            json!({"op": "undo", "files": ["a.ts", "b.ts"]}),
+            json!({"op": "undo", "files": "a.ts"}),
+            json!({"op": "undo", "files": ["a.ts"], "path": "a.ts"}),
+        ] {
+            let error = undo(args).unwrap_err();
+            assert_eq!(error.code, "invalid_request");
+            assert_eq!(
+                error.message,
+                "aft_safety: 'files' isn't used by undo; pass 'path' to undo one file, or leave it out to undo the last operation."
+            );
+        }
+        for files in [json!(null), json!(""), json!([]), json!(["", " "])] {
+            let translated = undo(json!({"op": "undo", "files": files})).unwrap();
+            assert_eq!(translated.command, "undo");
+            assert!(translated.args.is_empty(), "{:?}", translated.args);
+        }
+    }
+
+    #[test]
+    fn ast_replace_refuses_an_unclear_dry_run_instead_of_writing() {
+        let translate = |key: &str, value: Value| {
+            let mut args = json!({"pattern": "a()", "rewrite": "b()", "lang": "typescript"});
+            args[key] = value;
+            subc_translate_owned("ast_replace", args, Path::new("/project"))
+        };
+        for key in ["dryRun", "dry_run"] {
+            for value in [json!("yes"), json!(2), json!({}), json!([true])] {
+                let error = translate(key, value).unwrap_err();
+                assert_eq!(
+                    error.message,
+                    "ast_replace: 'dryRun' must be a boolean, true/false string, or 0/1"
+                );
+            }
+            for value in [json!(null), json!("")] {
+                assert_eq!(translate(key, value).unwrap().args["dry_run"], false);
+            }
+        }
+        let both = json!({
+            "pattern": "a()", "rewrite": "b()", "lang": "typescript",
+            "dryRun": null, "dry_run": true,
+        });
+        let translated = subc_translate_owned("ast_replace", both, Path::new("/project"));
+        assert_eq!(translated.unwrap().args["dry_run"], true);
+    }
+
+    #[test]
+    fn bash_refuses_a_workdir_that_is_not_a_string() {
+        for value in [json!(5), json!(["sub"]), json!({"path": "sub"})] {
+            let args = json!({"command": "rm -rf build", "workdir": value});
+            let error = subc_translate_owned("bash", args, Path::new("/project")).unwrap_err();
+            assert_eq!(error.message, "bash: 'workdir' must be a string");
+        }
+        for value in [json!(null), json!("")] {
+            let args = json!({"command": "ls", "workdir": value});
+            let translated = subc_translate_owned("bash", args, Path::new("/project")).unwrap();
+            assert!(!translated.args.contains_key("workdir"));
+        }
     }
 
     #[test]

@@ -120,4 +120,41 @@ describe("AST tool adapters", () => {
     expect(calls[0].command).toBe("tool_call");
     expect((calls[0].params.arguments as Record<string, unknown>).dryRun).toBe(true);
   });
+
+  test("ast tools keep a string scope and refuse one they cannot read", async () => {
+    const { api, tools } = makeMockApi();
+    const { bridge, calls } = makeMockBridge(() => ({ success: true, text: "ok" }));
+    registerAstTools(api, makePluginContext(bridge), { astSearch: true, astReplace: true });
+    for (const [tool, name] of [
+      ["ast_grep_search", "ast_search"],
+      ["ast_grep_replace", "ast_replace"],
+    ]) {
+      const args = { pattern: "foo($A)", rewrite: "bar($A)", lang: "javascript" };
+      const before = calls.length;
+      await executeTool(tools.get(tool)!, { ...args, paths: "lib", globs: "**/*.js" });
+      expect(calls[before].params).toMatchObject({
+        name,
+        arguments: { paths: ["lib"], globs: ["**/*.js"] },
+      });
+      for (const key of ["paths", "globs"]) {
+        await expect(executeTool(tools.get(tool)!, { ...args, [key]: 5 })).rejects.toThrow(
+          `${name}: '${key}' must be an array of strings`,
+        );
+      }
+      expect(calls).toHaveLength(before + 1);
+    }
+  });
+
+  test("ast_grep_replace forwards an unreadable dryRun for the server to refuse", async () => {
+    const { api, tools } = makeMockApi();
+    const { bridge, calls } = makeMockBridge(() => ({ success: true, text: "ok" }));
+    registerAstTools(api, makePluginContext(bridge), { astSearch: false, astReplace: true });
+    await executeTool(tools.get("ast_grep_replace")!, {
+      pattern: "foo($A)",
+      rewrite: "bar($A)",
+      lang: "javascript",
+      dryRun: "yes",
+    });
+    expect((calls[0].params.arguments as Record<string, unknown>).dryRun).toBe("yes");
+  });
 });

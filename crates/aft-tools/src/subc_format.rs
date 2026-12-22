@@ -423,7 +423,10 @@ pub(crate) fn format_response_unbounded(
 
     let data = &response.data;
     if !response.success {
-        let text = format_error(bare_name, data, ctx);
+        let mut text = format_error(bare_name, data, ctx);
+        if bare_name == "edit" {
+            append_ignored_files(&mut text, data);
+        }
         return match bare_name {
             "edit" | "grep" | "glob" => append_ast_skipped_files(text, data.get("skipped_files")),
             "callgraph" => prepend_callgraph_skipped_denied(text, data),
@@ -1536,6 +1539,7 @@ fn format_edit_response(data: &Value) -> String {
             .to_string();
     }
     let mut result = format_edit_summary(data);
+    append_ignored_files(&mut result, data);
 
     if data.get("rollback_skipped_reason").and_then(Value::as_str) == Some("file_changed") {
         result.push_str("\n\nEdit not rolled back: the change produced invalid syntax, but the file changed on disk before it could be restored.");
@@ -2656,6 +2660,17 @@ fn append_ast_skipped_files(output: String, skipped_files: Option<&Value>) -> St
         skipped_file_summary(skipped_files.len()),
         lines.join("\n")
     )
+}
+
+/// Say how many files a glob edit matched but left out, on success and when
+/// leaving them out left nothing to edit.
+fn append_ignored_files(output: &mut String, data: &Value) {
+    if let Some(count) = data.get("ignored_files").and_then(Value::as_u64) {
+        let files = if count == 1 { "file" } else { "files" };
+        output.push_str(&format!(
+            "\n\nNot edited (.git or ignore rules): {count} matching {files}. Name an exact path to edit one."
+        ));
+    }
 }
 
 fn skipped_file_summary(count: impl std::fmt::Display) -> String {

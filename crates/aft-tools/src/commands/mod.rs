@@ -62,6 +62,8 @@ pub mod edit_history;
 pub mod edit_match;
 pub mod edit_symbol;
 #[cfg(test)]
+mod edit_target_tests;
+#[cfg(test)]
 mod executor_tests;
 pub mod extract_function;
 #[cfg(test)]
@@ -70,6 +72,7 @@ mod feature_status_tests;
 mod fifo_mutation_tests;
 pub(crate) mod github_comments;
 pub mod glob;
+mod glob_edit_scope;
 #[cfg(all(
     test,
     not(all(

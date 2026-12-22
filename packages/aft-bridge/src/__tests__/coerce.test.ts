@@ -6,6 +6,7 @@ import {
   coerceStringArray,
   coerceTargetParam,
   isFindReplaceOnlyEdit,
+  requireStringArray,
   usableZoomTargets,
 } from "../coerce.js";
 
@@ -177,5 +178,24 @@ describe("coerceStringArray", () => {
   test("falls back to single-string when JSON is malformed", () => {
     // Looks array-ish but isn't valid JSON -> treat as a single path.
     expect(coerceStringArray("[not json")).toEqual(["[not json"]);
+  });
+});
+
+describe("requireStringArray", () => {
+  test("reads a plain string and a JSON-encoded array as a list, and drops blanks", () => {
+    const list = (value: unknown) => requireStringArray(value, "ast_replace", "globs");
+    expect(list("src/**")).toEqual(["src/**"]);
+    expect(list("[id]/**")).toEqual(["[id]/**"]);
+    expect(list('["src/**","!dist/**"]')).toEqual(["src/**", "!dist/**"]);
+    expect(list(["src/**", "", " "])).toEqual(["src/**"]);
+    for (const value of [undefined, null, "", " ", [], [""]]) expect(list(value)).toEqual([]);
+  });
+
+  test("throws instead of dropping a value it cannot read", () => {
+    for (const value of [5, true, {}, ["src/**", 5], [null], "[1]"]) {
+      expect(() => requireStringArray(value, "ast_replace", "globs")).toThrow(
+        "ast_replace: 'globs' must be an array of strings",
+      );
+    }
   });
 });

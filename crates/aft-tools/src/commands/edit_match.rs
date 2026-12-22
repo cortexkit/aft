@@ -44,6 +44,7 @@ pub(super) fn report_edit_no_match(path: &Path, source: &str, sought: &str, inde
 ///   - Applies match/replace across all matching files
 ///   - `replace_all` is implicitly true
 ///   - `occurrence` is refused
+///   - Files in `.git` or covered by the project's ignore rules are left out; `ignored_files` counts them
 ///   - Returns: `{ ok, files: [{ file, replacements, formatted, format_skipped_reason?, ... }], total_replacements, total_files, format_skipped_count, format_skip_reasons }`
 ///
 /// When `file` is a literal path:
@@ -749,6 +750,7 @@ fn handle_glob_edit_match(
         );
     }
     let mut skipped_files = Vec::new();
+    let mut ignored_files = 0;
     let mut response = handle_glob_edit_match_inner(
         req,
         ctx,
@@ -757,7 +759,11 @@ fn handle_glob_edit_match(
         replacement,
         op_id,
         &mut skipped_files,
+        &mut ignored_files,
     );
+    if ignored_files > 0 {
+        response.data["ignored_files"] = serde_json::json!(ignored_files);
+    }
     if !skipped_files.is_empty() {
         response.data["skipped_files"] = serde_json::json!(skipped_files);
         response.data["complete"] = serde_json::json!(false);
@@ -887,6 +893,7 @@ fn handle_glob_edit_match_inner(
     replacement: &str,
     op_id: &str,
     skipped_files: &mut Vec<SkippedGlobEditFile>,
+    ignored_files: &mut usize,
 ) -> Response {
     // Resolve glob relative to project root (or cwd)
     let config = ctx.config();
@@ -914,6 +921,7 @@ fn handle_glob_edit_match_inner(
                 );
             }
         };
+    *ignored_files = super::glob_edit_scope::drop_ignored_files(&root, &mut paths);
     paths.sort();
 
     if paths.is_empty() {
