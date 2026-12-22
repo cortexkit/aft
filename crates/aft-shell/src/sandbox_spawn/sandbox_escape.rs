@@ -1,6 +1,8 @@
 //! Shared validation and wire data for a person-approved one-command escape.
 
 use crate::config::SandboxMode;
+#[cfg(unix)]
+use aft_db::db::saved_authority::SavedAuthority;
 use serde::{Deserialize, Serialize};
 #[cfg(unix)]
 use std::path::Path;
@@ -36,7 +38,9 @@ pub(super) use grant::consume_host_escalation_grant_at;
 #[cfg(all(unix, test))]
 pub(super) use grant::mint_host_escalation_grant_at;
 #[cfg(unix)]
-pub use grant::{mint_host_escalation_grant, mint_host_escape_card, EscapePayload, PreparedGrant};
+pub use grant::{
+    mint_host_escalation_grant, mint_host_escape_card, CardProof, EscapePayload, PreparedGrant,
+};
 
 #[cfg(all(unix, any(test, feature = "test-support")))]
 pub use super::host_lane_bounds::registration_reads;
@@ -166,13 +170,22 @@ impl ProgramOffer {
     }
 }
 
+/// The programs a card may offer to save, and the saved authority the proof
+/// about them was worked out from.
+#[cfg(unix)]
+#[derive(Clone, Debug)]
+pub(super) struct OfferBasis {
+    programs: std::collections::BTreeSet<PathBuf>,
+    saved: std::sync::Arc<SavedAuthority>,
+}
+
 #[cfg(any(unix, windows))]
 #[derive(Clone, Debug)]
 pub(super) struct EscapeCardApproval {
     worker_minted: bool,
     approved_escape_card: bool,
     #[cfg(unix)]
-    pub(super) programs: Option<std::collections::BTreeSet<PathBuf>>,
+    pub(super) programs: Option<OfferBasis>,
     #[cfg(unix)]
     pub(super) offer: Option<std::sync::Arc<ProgramOffer>>,
     #[cfg(unix)]
@@ -218,30 +231,65 @@ pub fn program_offer(
         .flatten()
 }
 
-/// Freeze the offered member once, when filing the card for this token.
+/// The save offer a card could carry, worked out before the card is filed.
 #[cfg(unix)]
-pub fn make_program_offer(
+pub struct ProgramOfferDraft {
+    grant_id: String,
+    member: AlwaysPrograms,
+    saved: std::sync::Arc<SavedAuthority>,
+}
+
+/// Reads the project's worktree registrations, so call it with the database
+/// lock released. The grant keeps its programs until the draft is offered.
+#[cfg(unix)]
+pub fn draft_program_offer(
     ctx: &dyn super::SandboxHost,
     grant_id: &str,
-) -> Option<std::sync::Arc<ProgramOffer>> {
-    let (root, programs) = {
-        let mut store = ctx.escalation_grants().inner_lock();
-        let grant = store.grants.get_mut(grant_id)?;
-        (grant.root.clone(), grant.escape_card.programs.take()?)
+) -> Option<ProgramOfferDraft> {
+    let (root, basis) = {
+        let store = ctx.escalation_grants().inner_lock();
+        let grant = store.grants.get(grant_id)?;
+        (grant.root.clone(), grant.escape_card.programs.clone()?)
     };
-    let member = AlwaysPrograms::for_project(&root, &programs)?;
-    let mut store = ctx.escalation_grants().inner_lock();
-    let grant = store.grants.get_mut(grant_id)?;
-    if grant.consumed || std::time::Instant::now() >= grant.expires_at {
-        return None;
+    Some(ProgramOfferDraft {
+        grant_id: grant_id.to_owned(),
+        member: AlwaysPrograms::for_project(&root, &basis.programs)?,
+        saved: basis.saved,
+    })
+}
+
+#[cfg(unix)]
+impl ProgramOfferDraft {
+    pub fn grant_id(&self) -> &str {
+        &self.grant_id
     }
-    let offer = std::sync::Arc::new(ProgramOffer {
-        member,
-        save: Default::default(),
-        watch: Default::default(),
-    });
-    grant.escape_card.offer = Some(offer.clone());
-    Some(offer)
+
+    /// Freeze the offered member once, when filing the card for this token.
+    /// `current` must be read under the database lock that files the card. If
+    /// it differs from what the programs were proved against, the card offers
+    /// nothing to save.
+    pub fn offer(
+        self,
+        ctx: &dyn super::SandboxHost,
+        current: &SavedAuthority,
+    ) -> Option<std::sync::Arc<ProgramOffer>> {
+        if !current.program_store_writable || *self.saved != *current {
+            return None;
+        }
+        let mut store = ctx.escalation_grants().inner_lock();
+        let grant = store.grants.get_mut(&self.grant_id)?;
+        if grant.consumed || std::time::Instant::now() >= grant.expires_at {
+            return None;
+        }
+        grant.escape_card.programs.take()?;
+        let offer = std::sync::Arc::new(ProgramOffer {
+            member: self.member,
+            save: Default::default(),
+            watch: Default::default(),
+        });
+        grant.escape_card.offer = Some(offer.clone());
+        Some(offer)
+    }
 }
 
 #[cfg(unix)]

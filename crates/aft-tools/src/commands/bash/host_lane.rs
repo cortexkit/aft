@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use aft_engine::bash_permissions::host_lane_analyzer::{
     analyze_for_project, Analysis, ManagedPathBackend, ProjectInputs,
@@ -420,7 +421,7 @@ impl Escape<'_> {
                 }
                 let known_roots = bound_roots(self.ctx)?;
                 let db = db.as_deref()?;
-                let saved = read_saved(db)?;
+                let saved = Arc::new(read_saved(db)?);
                 let analysis = self.analyze(&saved, &payload, prepared, &known_roots)?;
                 Some((db, saved, analysis))
             })();
@@ -431,7 +432,7 @@ impl Escape<'_> {
                 payload = new_payload()?;
             }
             let (proof, analysis) = match proof {
-                Some((db, saved, analysis)) => (Some((db, saved)), Some(analysis)),
+                Some((db, saved, analysis)) => (Some((db, saved.clone())), Some((analysis, saved))),
                 None => (None, None),
             };
             let mut card = payload.prepare_card(
@@ -446,7 +447,7 @@ impl Escape<'_> {
                 return card.bind(self.ctx);
             };
             if let Ok(conn) = db.lock() {
-                if SavedAuthority::read(&conn).is_ok_and(|now| now == saved) {
+                if SavedAuthority::read(&conn).is_ok_and(|now| now == *saved) {
                     return card.bind(self.ctx);
                 }
             }

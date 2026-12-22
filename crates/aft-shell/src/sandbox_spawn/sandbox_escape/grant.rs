@@ -1,7 +1,12 @@
 use super::super::*;
-use super::EscapeCardApproval;
+use super::{EscapeCardApproval, OfferBasis};
 use crate::bash_background::persistence::{self, ResolvedTask};
 use crate::bash_permissions::host_lane_analyzer::Analysis;
+use aft_db::db::saved_authority::SavedAuthority;
+
+/// A finished analysis and the saved authority it was worked out from. The
+/// card may offer to save the programs only while that authority is unchanged.
+pub type CardProof = (Analysis, Arc<SavedAuthority>);
 
 #[allow(clippy::too_many_arguments)]
 pub fn mint_host_escalation_grant(
@@ -40,9 +45,7 @@ pub fn mint_host_escape_card(
     environment: &ChildEnvironment,
     storage_dir: &Path,
     session_id: &str,
-    analyze: impl FnOnce(
-        &ChildEnvironment,
-    ) -> Option<crate::bash_permissions::host_lane_analyzer::Analysis>,
+    analyze: impl FnOnce(&ChildEnvironment) -> Option<CardProof>,
 ) -> Result<String, String> {
     mint_host_escalation_grant_at(
         ctx,
@@ -71,14 +74,12 @@ pub(in crate::sandbox_spawn) fn mint_host_escalation_grant_at(
     storage_dir: &Path,
     session_id: &str,
     now: Instant,
-    analyze: impl FnOnce(
-        &ChildEnvironment,
-    ) -> Option<crate::bash_permissions::host_lane_analyzer::Analysis>,
+    analyze: impl FnOnce(&ChildEnvironment) -> Option<CardProof>,
 ) -> Result<String, String> {
     let payload = EscapePayload::prepare(storage_dir, session_id, environment)?;
-    let analysis = analyze(payload.environment());
+    let proof = analyze(payload.environment());
     payload
-        .prepare_card_at(principal, command, root, cwd, shell_path, analysis, now)?
+        .prepare_card_at(principal, command, root, cwd, shell_path, proof, now)?
         .bind(ctx)
 }
 
@@ -129,7 +130,7 @@ impl EscapePayload {
     }
 
     /// Write the payload of a card that waits for the person's answer.
-    /// `analysis` names the programs the card may offer to save.
+    /// `proof` names the programs the card may offer to save.
     #[allow(clippy::too_many_arguments)]
     pub fn prepare_card(
         self,
@@ -138,7 +139,7 @@ impl EscapePayload {
         root: &Path,
         cwd: &Path,
         shell_path: &Path,
-        analysis: Option<Analysis>,
+        proof: Option<CardProof>,
     ) -> Result<PreparedGrant, String> {
         self.prepare_card_at(
             principal,
@@ -146,7 +147,7 @@ impl EscapePayload {
             root,
             cwd,
             shell_path,
-            analysis,
+            proof,
             Instant::now(),
         )
     }
@@ -159,15 +160,18 @@ impl EscapePayload {
         root: &Path,
         cwd: &Path,
         shell_path: &Path,
-        analysis: Option<Analysis>,
+        proof: Option<CardProof>,
         now: Instant,
     ) -> Result<PreparedGrant, String> {
         if self.retained_image {
             return Err("a new escape card must not hold an analysis image".into());
         }
         let mut approval = EscapeCardApproval::at_mint();
-        let pin_prefix = analysis.map_or_else(String::new, |analysis| {
-            approval.programs = Some(analysis.programs);
+        let pin_prefix = proof.map_or_else(String::new, |(analysis, saved)| {
+            approval.programs = Some(OfferBasis {
+                programs: analysis.programs,
+                saved,
+            });
             analysis.pin_prefix
         });
         self.materialize(

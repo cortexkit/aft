@@ -1,6 +1,6 @@
 use super::*;
 use crate::db::DbMutex;
-use crate::sandbox_spawn::sandbox_escape::{make_program_offer, registration_reads};
+use crate::sandbox_spawn::sandbox_escape::registration_reads;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -195,4 +195,87 @@ fn sandbox_escape_card_offer_survives_an_unrelated_change_but_not_constant_ones(
         || launch(&req, &ctx),
     );
     assert!(make_program_offer(&ctx, &card(&response)).is_none());
+}
+
+/// How the revoke reader stops vouching for saved programs during a check.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum GateLoss {
+    /// A withdrawal is published but stays unapplied.
+    RevokePending,
+    /// The reader thread ended.
+    ReaderGone,
+    /// The connection dropped and nothing drains it again.
+    Disconnected,
+    /// The connection dropped, and the next one finds nothing to apply.
+    DrainsClean,
+    /// The connection dropped, and the next one applies a withdrawal.
+    DrainsRevoke,
+}
+
+#[test]
+fn sandbox_escape_revoke_reader_lost_during_the_unlocked_check_stops_the_old_proof() {
+    use GateLoss::*;
+    for loss in [RevokePending, ReaderGone, Disconnected, DrainsClean, DrainsRevoke] {
+        let (_dir, base, project, ctx, reader) = drained_project();
+        drop(reader);
+        linked_worktree(&project, &base.join("linked"));
+        let gate = ctx.app().grant_revoke_gate().clone();
+        let req = request("seq 2");
+        // Lose the reader at each read in turn, so also during the last
+        // filesystem pass before the launch is bound.
+        for at in 0.. {
+            let reader = Rc::new(RefCell::new(Some(gate.start_for_test())));
+            gate.drain_for_test();
+            let id = grant(&ctx, &project, &[], &["seq"]);
+            let seen = Rc::new(Cell::new(0));
+            let drained = Rc::new(RefCell::new(None));
+            let response = {
+                let (gate, db) = (gate.clone(), ctx.db().unwrap());
+                let (reader, seen, drained) = (reader.clone(), seen.clone(), drained.clone());
+                let id = id.clone();
+                registration_reads::with_observer(
+                    move |_| {
+                        if seen.replace(seen.get() + 1) != at {
+                            return;
+                        }
+                        match loss {
+                            RevokePending => gate.leave_revoke_pending_for_test(),
+                            ReaderGone => drop(reader.borrow_mut().take()),
+                            Disconnected | DrainsClean | DrainsRevoke => gate.end_session_for_test(),
+                        }
+                        assert!(!gate.programs_ready());
+                        if matches!(loss, DrainsClean | DrainsRevoke) {
+                            let (gate, db, id) = (gate.clone(), db.clone(), id.clone());
+                            // Late enough that the check first sees the
+                            // reader gone, well inside its two-second wait.
+                            *drained.borrow_mut() = Some(std::thread::spawn(move || {
+                                std::thread::sleep(Duration::from_millis(300));
+                                if loss == DrainsRevoke {
+                                    program_grants::revoke(&db.lock().unwrap(), &id).unwrap();
+                                }
+                                gate.drain_for_test();
+                            }));
+                        }
+                    },
+                    || launch(&req, &ctx),
+                )
+            };
+            if let Some(drained) = drained.borrow_mut().take() {
+                drained.join().unwrap();
+            }
+            let lost = seen.get() > at;
+            if !lost || loss == DrainsClean {
+                assert_header(&output(&ctx, &req, &response));
+            } else {
+                assert!(!response.success, "{loss:?} at read {at} launched on the old proof");
+                card(&response);
+                assert_eq!(ctx.bash_background().try_health_counts().unwrap().running, 0);
+            }
+            program_grants::revoke(&ctx.db().unwrap().lock().unwrap(), &id).unwrap();
+            if !lost {
+                assert!(at >= 2, "both passes read registrations, saw {at}");
+                break;
+            }
+        }
+    }
 }

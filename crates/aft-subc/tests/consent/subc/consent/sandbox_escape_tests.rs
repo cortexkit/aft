@@ -2771,9 +2771,8 @@ async fn sandbox_escape_card_approved_after_a_restart_runs_with_the_retry_grant(
     }
     let saved_call_key = {
         let db = f.ctx.db().unwrap();
-        let conn = db.lock().unwrap();
         let Prep::Ask(prep) = escape::prepare(
-            &conn,
+            &db,
             &identity,
             "bash",
             &arguments,

@@ -12,7 +12,7 @@ use rusqlite::Connection;
 use super::{access_grant_rows, program_grants, remote_grant_rows};
 use crate::access_policy::GrantKind;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SavedAuthority {
     /// Whether this connection can hold saved programs at all. A failed probe
     /// counts as no.

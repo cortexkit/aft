@@ -36,6 +36,8 @@ pub(crate) fn registered_worktrees(root: &Path) -> io::Result<Vec<PathBuf>> {
             if !entry.symlink_metadata()?.is_dir() {
                 continue;
             }
+            #[cfg(any(test, feature = "test-support"))]
+            registration_reads::observe(&entry);
             let dot_git = entry.join(pointer(&entry.join("gitdir"), b"")?);
             let Some(folder) = dot_git
                 .parent()
@@ -149,8 +151,7 @@ pub(super) fn checkout_roots(
     Ok(roots)
 }
 
-/// Lets a test run code at each worktree registration read made on its thread
-/// while the write bounds are worked out.
+/// Lets a test run code at each worktree registration read on its thread.
 #[cfg(any(test, feature = "test-support"))]
 pub mod registration_reads {
     use std::cell::RefCell;
