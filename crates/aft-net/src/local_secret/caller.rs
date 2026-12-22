@@ -494,9 +494,6 @@ mod tests {
     ) {
         let scratch = aft_base::test_support::manifest_dir().join("../../target/scratch");
         std::fs::create_dir_all(&scratch).unwrap();
-        for directory in [scratch.parent().unwrap(), &scratch] {
-            std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
         let storage = tempfile::Builder::new()
             .prefix("caller-")
             .tempdir_in(scratch)
@@ -505,6 +502,7 @@ mod tests {
         let image = copy_fixture_image(
             &std::env::current_exe().unwrap(),
             &storage.path().join("caller-image"),
+            storage.path(),
         );
         // A relative path fits Unix socket address limits in deeply nested worktrees.
         let path = std::path::Path::new("../../target/scratch")
@@ -588,6 +586,7 @@ mod tests {
     #[test]
     fn caller_fixture_image_secures_a_group_writable_source_without_changing_it() {
         let (storage, _listener, _path, _image) = listener();
+        let anchor = super::super::trusted_binary::TestTrustAnchor::new(storage.path()).unwrap();
         let source = storage.path().join("group-writable-source");
         std::fs::copy(std::env::current_exe().unwrap(), &source).unwrap();
         std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o775)).unwrap();
@@ -600,10 +599,15 @@ mod tests {
                 &source.canonicalize().unwrap(),
                 uid(),
                 PROGRAM,
+                Some(&anchor),
             ),
             Err(unverified(PROGRAM))
         );
-        let image = copy_fixture_image(&source, &storage.path().join("private-image"));
+        let image = copy_fixture_image(
+            &source,
+            &storage.path().join("private-image"),
+            storage.path(),
+        );
         assert_eq!(
             super::super::trusted_binary::verify_path(image.path(), uid(), &[], PROGRAM),
             Err(unverified(PROGRAM))
@@ -696,6 +700,7 @@ mod tests {
             std::path::Path::new("/bin/sh"),
             uid(),
             PROGRAM,
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -716,6 +721,7 @@ mod tests {
             std::path::Path::new("/bin/sh"),
             uid(),
             PROGRAM,
+            None,
         )
         .unwrap();
         let mut command = Command::new(&image);
@@ -875,6 +881,7 @@ mod tests {
 pub(super) fn copy_fixture_image(
     source: &std::path::Path,
     path: &std::path::Path,
+    private_directory: &std::path::Path,
 ) -> TrustedBinary {
     use std::os::unix::fs::PermissionsExt;
     // Cargo's executable can be group-writable under umask 002. Copying
@@ -901,8 +908,14 @@ pub(super) fn copy_fixture_image(
             "private caller image signing failed: {signed:?}"
         );
     }
-    super::trusted_binary::verify_readonly_for_test(&path, unsafe { libc::geteuid() }, Program::Ssh)
-        .unwrap()
+    let anchor = super::trusted_binary::TestTrustAnchor::new(private_directory).unwrap();
+    super::trusted_binary::verify_readonly_for_test(
+        &path,
+        unsafe { libc::geteuid() },
+        Program::Ssh,
+        Some(&anchor),
+    )
+    .unwrap()
 }
 
 #[cfg(windows)]

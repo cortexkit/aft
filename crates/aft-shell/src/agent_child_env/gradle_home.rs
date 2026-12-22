@@ -82,6 +82,8 @@ mod tests {
             profile,
             launcher_path: std::env::current_exe().unwrap(),
             task_launcher: None,
+            #[cfg(unix)]
+            test_trust_anchor: None,
         };
         let request = HashMap::from([("GRADLE_USER_HOME".into(), "/operator/gradle".into())]);
         approved_environment_for_plan(&plan, &request)
