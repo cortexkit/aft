@@ -8,12 +8,16 @@ use std::sync::{mpsc, Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use crate::data_layer::ignore_rules::IgnoreMatcher;
 use crossbeam_channel::{Receiver, Sender, TrySendError};
-use ignore::gitignore::Gitignore;
 
 pub mod config_events;
 mod directory_arrival;
+#[cfg(test)]
+mod heard_tests;
+mod held;
 mod intake;
+mod permissions;
 pub mod raw_inbox;
 
 pub use raw_inbox::{
@@ -23,7 +27,7 @@ pub use raw_inbox::{
 #[doc(hidden)]
 pub mod test_helpers;
 
-pub type SharedGitignore = Arc<RwLock<Option<Arc<Gitignore>>>>;
+pub type SharedGitignore = Arc<RwLock<Option<Arc<IgnoreMatcher>>>>;
 
 pub const WATCHER_FLUSH_WINDOW: Duration = Duration::from_millis(250);
 pub const WATCHER_MAX_BATCH_PATHS: usize = 1024;
@@ -239,6 +243,8 @@ pub struct WatcherThreadHandle {
     join: Option<JoinHandle<()>>,
     repair: crate::watcher_backend::watch_repair::WatchRepairSlot,
     attachment_reconcile: Option<Arc<AtomicBool>>,
+    /// Set by the thread once its backend reports the root's events.
+    attached: Option<Arc<AtomicBool>>,
 }
 
 /// Result of a bounded watcher-thread join.
@@ -254,7 +260,23 @@ impl WatcherThreadHandle {
             join: Some(join),
             repair: Default::default(),
             attachment_reconcile: None,
+            attached: None,
         }
+    }
+
+    #[doc(hidden)]
+    pub fn set_attached_flag(&mut self, attached: Arc<AtomicBool>) {
+        self.attached = Some(attached);
+    }
+
+    /// The flag this thread sets once its backend reports the root's events,
+    /// when it has. No other watcher has the same one, so holding on to it
+    /// tells this watcher from any that replaces it.
+    #[doc(hidden)]
+    pub fn attached_flag(&self) -> Option<&Arc<AtomicBool>> {
+        self.attached
+            .as_ref()
+            .filter(|attached| attached.load(Ordering::Acquire))
     }
 
     #[doc(hidden)]
@@ -386,7 +408,7 @@ fn watcher_path_has_infra_component(path: &Path) -> bool {
     path.components().any(|c| {
         matches!(c, Component::Normal(name) if matches!(
             name.to_str().unwrap_or(""),
-            ".git" | ".opencode" | ".alfonso" | ".gsd" | "node_modules" | "target"
+            ".git" | "node_modules" | "target"
         ))
     })
 }
@@ -425,14 +447,25 @@ fn watcher_path_is_high_churn_infra(path: &Path) -> bool {
     path.components().any(|c| {
         matches!(c, Component::Normal(name) if matches!(
             name.to_str().unwrap_or(""),
-            ".opencode" | ".alfonso" | ".gsd" | "node_modules" | "target"
+            "node_modules" | "target"
         ))
     })
 }
 
+/// Whether `path` is a file that only shares its name with a folder the scan
+/// leaves out, such as a script called `target`. The scan indexes such a file.
+fn watcher_path_is_file_named_like_infra(root: &Path, path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name == "node_modules" || name == "target")
+        && !path
+            .parent()
+            .is_some_and(|parent| watcher_path_is_infra_skip_under(root, parent))
+        && fs::symlink_metadata(path).is_ok_and(|metadata| !metadata.is_dir())
+}
+
 fn watcher_path_is_ignore_file(path: &Path) -> bool {
     path.file_name()
-        .map(|n| n == ".gitignore" || n == ".aftignore")
+        .map(|n| n == ".gitignore" || n == ".ignore" || n == ".aftignore")
         .unwrap_or(false)
 }
 
@@ -481,10 +514,6 @@ impl WatcherBatchMetadata {
     }
 }
 
-pub fn canonicalize_watcher_path(path: PathBuf) -> PathBuf {
-    intake::canonicalize_watcher_path(path)
-}
-
 pub(crate) fn watcher_path_is_ignored_by_matcher(
     matcher: &SharedGitignore,
     path: &Path,
@@ -531,7 +560,7 @@ pub fn queued_path_is_ignored_by_matcher(matcher: &SharedGitignore, path: &Path)
 
 fn with_matcher_snapshot<T>(
     matcher: &SharedGitignore,
-    apply: impl FnOnce(Option<&Gitignore>) -> T,
+    apply: impl FnOnce(Option<&IgnoreMatcher>) -> T,
 ) -> T {
     // Filesystem work uses an immutable snapshot, not the rebuild writer's lock.
     let snapshot = matcher
@@ -541,7 +570,7 @@ fn with_matcher_snapshot<T>(
     apply(snapshot.as_deref())
 }
 
-fn watcher_path_is_ignored(matcher: Option<&Gitignore>, path: &Path, is_dir: bool) -> bool {
+fn watcher_path_is_ignored(matcher: Option<&IgnoreMatcher>, path: &Path, is_dir: bool) -> bool {
     matcher.is_some_and(|matcher| {
         let joined;
         let path = if path.is_relative() {
@@ -567,14 +596,14 @@ fn watcher_path_is_ignored(matcher: Option<&Gitignore>, path: &Path, is_dir: boo
 /// no longer answers `is_dir()`. Overflow attribution walks the ancestors of
 /// event paths, which are directories by construction, so it states that
 /// instead of asking the filesystem.
-fn watcher_directory_is_ignored(matcher: Option<&Gitignore>, path: &Path) -> bool {
+fn watcher_directory_is_ignored(matcher: Option<&IgnoreMatcher>, path: &Path) -> bool {
     watcher_path_is_ignored(matcher, path, true)
 }
 
 /// True when `path` is an in-tree ignore rule file inside an ignored directory.
 /// A rule file that matches itself still supplies rules for its directory and
 /// must be reloaded when its contents change.
-fn ignore_file_is_ignored(matcher: Option<&Gitignore>, path: &Path) -> bool {
+fn ignore_file_is_ignored(matcher: Option<&IgnoreMatcher>, path: &Path) -> bool {
     if !watcher_path_is_ignore_file(path) {
         return false;
     }
@@ -2521,6 +2550,7 @@ fn filter_canonical_paths(
         // change. A fresh resolution on the next flush observes HEAD/ref and global
         // ignore configuration changes without a process-lifetime cache.
         let metadata = WatcherBatchMetadata::resolve(config);
+        let held = held::HeldPaths::below(&config.project_root);
         // A `.gitignore` written inside a directory the current rules already
         // ignore cannot change the corpus: git never descends into an ignored
         // directory to read one, and neither does the matcher. wrangler, for one,
@@ -2546,7 +2576,8 @@ fn filter_canonical_paths(
                     return true;
                 }
                 if watcher_path_is_infra_skip_under(&config.project_root, path) {
-                    return false;
+                    return held.holds(path)
+                        || watcher_path_is_file_named_like_infra(&config.project_root, path);
                 }
 
                 if metadata.external_ignore_paths.contains(path) {
@@ -2561,7 +2592,7 @@ fn filter_canonical_paths(
                             .matched_path_or_any_parents(path, path.is_dir())
                             .is_ignore()
                 }) {
-                    return false;
+                    return held.holds(path);
                 }
                 true
             })
@@ -2585,7 +2616,7 @@ where
 {
     let raw_paths = raw_paths
         .into_iter()
-        .map(canonicalize_watcher_path)
+        .flat_map(intake::watcher_path_names)
         .collect::<BTreeSet<_>>();
     filter_canonical_paths(config, matcher, raw_paths)
 }
@@ -2754,6 +2785,8 @@ impl WatcherFilterThread {
     }
 
     fn run(&mut self, raw_rx: RawEventReceiver) {
+        // Nobody reported what changed before this watcher started.
+        self.config.counters.note_reporting_break();
         self.intake.attachment_root = raw_rx.attachment_root().map(Path::to_path_buf);
         self.run_until_stopped(raw_rx);
         self.finish_intake_batch("stopped", None);
@@ -2916,6 +2949,8 @@ impl WatcherFilterThread {
                         if !self.push_raw_paths_with_removals(event.paths, content_only, removed) {
                             return;
                         }
+                    } else {
+                        self.config.note_permission_event(&self.matcher, &event);
                     }
                     // A skip-only burst does not arm a dispatch flush. Publish
                     // its counts periodically without adding a receive wakeup.
@@ -2925,9 +2960,14 @@ impl WatcherFilterThread {
                         self.finish_intake_batch("no_paths", Some(0));
                     }
                     for cookie in cookies {
-                        if !self.flush_pending()
-                            || self.send_dispatch(WatcherDispatchEvent::CookieObserved(cookie))
-                                == Dispatch::Closed
+                        if !self.flush_pending() {
+                            return;
+                        }
+                        if self.config.counters.cookie_arrived(&cookie) {
+                            continue;
+                        }
+                        if self.send_dispatch(WatcherDispatchEvent::CookieObserved(cookie))
+                            == Dispatch::Closed
                         {
                             return;
                         }
@@ -2974,9 +3014,17 @@ impl WatcherFilterThread {
             if !crate::watcher_backend::cookie::is_cookie_path(path) {
                 return true;
             }
-            // Only root cookies are controls. Do not unlink a similarly named
-            // file in an auxiliary watch or a nested directory.
-            if path.parent() == Some(self.config.project_root.as_path()) {
+            // Only cookies in the root, or in the folder the backend confirmed
+            // for markers, are controls. Do not unlink a similarly named file
+            // in an auxiliary watch or a nested directory.
+            let markers = crate::watcher_backend::cookie::folder(
+                &self.config.counters,
+                &self.config.project_root,
+            );
+            if path
+                .parent()
+                .is_some_and(|parent| parent == self.config.project_root || parent == markers)
+            {
                 let removed = std::fs::remove_file(path).or_else(|error| {
                     if error.kind() == std::io::ErrorKind::NotFound {
                         Ok(())
@@ -3146,6 +3194,7 @@ impl WatcherFilterThread {
     }
 
     fn log_overflow(&mut self, reason: RescanReason) -> bool {
+        self.config.counters.note_reporting_break();
         let prefixes = self.overflow_prefixes();
         self.config
             .counters
@@ -3237,9 +3286,9 @@ impl WatcherFilterThread {
         removed: usize,
     ) -> bool {
         for (index, path) in paths.into_iter().enumerate() {
-            // Drop high-churn ignored dirs (target/, node_modules/, agent infra)
-            // on the RAW path before canonicalizing. `canonicalize_watcher_path`
-            // is a realpath syscall; a build floods FSEvents with hundreds of
+            // Drop high-churn ignored dirs (target/, node_modules/)
+            // on the RAW path before canonicalizing, which is a realpath
+            // syscall; a build floods FSEvents with hundreds of
             // thousands of target/ paths, and paying a syscall per path only to
             // discard them later pegged this single watcher thread. The full
             // filter still drops these (watcher_path_is_infra_skip), so this is a
@@ -3249,7 +3298,7 @@ impl WatcherFilterThread {
             // batch keeps a lone `.DS_Store` write from arming a flush.
             if self
                 .intake
-                .skip_high_churn(&self.config.project_root, &path)
+                .skip_inside_high_churn(&self.config.project_root, &path)
                 || crate::os_metadata::is_os_metadata_path(&path)
                 || crate::watcher_backend::cookie::is_cookie_path(&path)
             {
@@ -3260,24 +3309,25 @@ impl WatcherFilterThread {
             // /private/var aliasing and matches the callgraph/semantic/search
             // cache keys. Same-file repeats within the window still dedup here;
             // the high-churn flood is already dropped above, before this syscall.
-            let path = self.intake.canonicalize(&self.config.project_root, path);
-            // Published before the flush window ends so that call-graph
-            // answers in the meantime already know these files are changing.
-            self.config
-                .counters
-                .note_unflushed_paths(std::iter::once(&path));
-            #[cfg(feature = "test-timing-hooks")]
-            note_watcher_intake_for_test(&path);
-            let fresh = self.raw_paths.insert(path.clone());
-            if index < removed {
-                self.removed_paths.insert(path.clone());
-            }
-            if content_only && (fresh || self.content_only_paths.contains(&path)) {
-                self.content_only_paths.insert(path);
-            } else {
-                // A create followed by a write is still a create, even when the
-                // debounce window collapses both events to one path.
-                self.content_only_paths.remove(&path);
+            for path in self.intake.names(&self.config.project_root, path) {
+                // Published before the flush window ends so that call-graph
+                // answers in the meantime already know these files are changing.
+                self.config
+                    .counters
+                    .note_unflushed_paths(std::iter::once(&path));
+                #[cfg(feature = "test-timing-hooks")]
+                note_watcher_intake_for_test(&path);
+                let fresh = self.raw_paths.insert(path.clone());
+                if index < removed {
+                    self.removed_paths.insert(path.clone());
+                }
+                if content_only && (fresh || self.content_only_paths.contains(&path)) {
+                    self.content_only_paths.insert(path);
+                } else {
+                    // A create followed by a write is still a create, even when the
+                    // debounce window collapses both events to one path.
+                    self.content_only_paths.remove(&path);
+                }
             }
         }
         if !self.raw_paths.is_empty() && self.flush_deadline.is_none() {
@@ -3474,6 +3524,19 @@ impl WatcherFilterThread {
     /// runs no drains) kept the thread busy indefinitely, and raw events piled
     /// up unread behind it.
     fn send_dispatch(&mut self, event: WatcherDispatchEvent) -> Dispatch {
+        // Noted before the thread goes on to a cookie that came later.
+        match &event {
+            WatcherDispatchEvent::Paths(paths)
+            | WatcherDispatchEvent::ContentOnlyPaths(paths)
+            | WatcherDispatchEvent::PathsWithRemovals { paths, .. } => {
+                self.config.counters.note_heard(paths);
+            }
+            WatcherDispatchEvent::RescanRequired(_)
+            | WatcherDispatchEvent::IgnoreRulesChanged { .. } => {
+                self.config.counters.note_reporting_break();
+            }
+            _ => {}
+        }
         if self.shutdown.load(Ordering::SeqCst) || !self.retry_backlog() {
             return Dispatch::Closed;
         }
@@ -3878,7 +3941,7 @@ mod tests {
         std::fs::write(&cookie, b"").unwrap();
         let mut builder = ignore::gitignore::GitignoreBuilder::new(&root);
         builder.add_line(None, ".aft-cookie-*").unwrap();
-        let matcher = Arc::new(RwLock::new(Some(Arc::new(builder.build().unwrap()))));
+        let matcher = Arc::new(RwLock::new(Some(Arc::new(builder.build().unwrap().into()))));
         let (tx, rx) = watcher_dispatch_channel();
         let (raw_tx, raw_rx) = raw_event_channel();
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -3991,7 +4054,7 @@ mod tests {
         }
         let mut builder = ignore::gitignore::GitignoreBuilder::new(&root);
         builder.add_line(None, "node_modules/").unwrap();
-        let matcher = Arc::new(RwLock::new(Some(Arc::new(builder.build().unwrap()))));
+        let matcher = Arc::new(RwLock::new(Some(Arc::new(builder.build().unwrap().into()))));
         let plan = derive_exclusion_plan(&root, &matcher, None, WatcherExclusionCoverage::Subtree);
         for repo in ["service-a", "group/service-b"] {
             for name in [".git", "node_modules"] {
@@ -4021,7 +4084,7 @@ mod tests {
         for name in ["node_modules/", "target/", ".venv/"] {
             builder.add_line(None, name).unwrap();
         }
-        let matcher = Arc::new(RwLock::new(Some(Arc::new(builder.build().unwrap()))));
+        let matcher = Arc::new(RwLock::new(Some(Arc::new(builder.build().unwrap().into()))));
         let plan = derive_exclusion_plan(&root, &matcher, None, WatcherExclusionCoverage::Subtree);
         for name in ["node_modules", "target", ".venv"] {
             let path = root.join("repo").join(name);
@@ -4278,7 +4341,8 @@ mod tests {
         let matcher = std::sync::Arc::new(std::sync::RwLock::new(Some(std::sync::Arc::new(
             ignore::gitignore::GitignoreBuilder::new(directory.path())
                 .build()
-                .unwrap(),
+                .unwrap()
+                .into(),
         ))));
         super::with_matcher_snapshot(&matcher, |snapshot| {
             assert_eq!(snapshot.unwrap().path(), directory.path());
@@ -4320,7 +4384,7 @@ mod tests {
         let mut builder = ignore::gitignore::GitignoreBuilder::new(root.path());
         builder.add_line(None, "generated/").unwrap();
         builder.add_line(None, "*.tmp").unwrap();
-        let matcher = builder.build().unwrap();
+        let matcher = IgnoreMatcher::from(builder.build().unwrap());
         let generated = root.path().join("generated");
         assert!(watcher_directory_is_ignored(Some(&matcher), &generated));
         assert!(!watcher_path_is_ignored(Some(&matcher), &generated, false));
@@ -5032,7 +5096,7 @@ mod tests {
             fs::create_dir_all(path.join("target/debug")).unwrap();
             let mut builder = GitignoreBuilder::new(&path);
             builder.add_line(None, "/target/").unwrap();
-            let matcher = Arc::new(RwLock::new(Some(Arc::new(builder.build().unwrap()))));
+            let matcher = Arc::new(RwLock::new(Some(Arc::new(builder.build().unwrap().into()))));
             let (release, blocked) = mpsc::channel::<()>();
             releases.push(release);
             let pool = pool.clone();
@@ -5157,7 +5221,7 @@ mod tests {
             for rule in rules {
                 builder.add_line(None, rule).unwrap();
             }
-            Some(Arc::new(builder.build().unwrap()))
+            Some(Arc::new(builder.build().unwrap().into()))
         };
         let matcher: SharedGitignore = Arc::new(std::sync::RwLock::new(make_matcher(&[
             "target/",
@@ -5263,7 +5327,7 @@ mod tests {
         let mut builder = GitignoreBuilder::new(root.path());
         builder.add_line(None, "source/").unwrap();
         let matcher: SharedGitignore = Arc::new(std::sync::RwLock::new(Some(Arc::new(
-            builder.build().unwrap(),
+            builder.build().unwrap().into(),
         ))));
         let initial = WatcherExclusionPlan {
             selected: [
@@ -5291,7 +5355,7 @@ mod tests {
         let mut watched = BTreeSet::from([root.path().to_path_buf()]);
         let mut stream_restarts = 0;
         *matcher.write().unwrap() = Some(Arc::new(
-            GitignoreBuilder::new(root.path()).build().unwrap(),
+            GitignoreBuilder::new(root.path()).build().unwrap().into(),
         ));
         EXCLUSION_TEST_OPENS.with(|opens| opens.borrow_mut().clear());
         for attempt in 0..EXCLUSION_PLAN_MAX_ATTEMPTS {
@@ -5378,7 +5442,7 @@ mod tests {
         builder.add_line(None, "target/").unwrap();
         builder.add_line(None, "node_modules/").unwrap();
         let matcher = Arc::new(std::sync::RwLock::new(Some(Arc::new(
-            builder.build().unwrap(),
+            builder.build().unwrap().into(),
         ))));
         let make_plan = |names: &[&str]| WatcherExclusionPlan {
             selected: names
@@ -5565,7 +5629,7 @@ mod tests {
         fs::create_dir_all(root_path.join("target/debug")).unwrap();
         let mut builder = GitignoreBuilder::new(&root_path);
         builder.add_line(None, "/target/").unwrap();
-        let matcher = Arc::new(RwLock::new(Some(Arc::new(builder.build().unwrap()))));
+        let matcher = Arc::new(RwLock::new(Some(Arc::new(builder.build().unwrap().into()))));
         let in_flight = Arc::new(ExclusionPlannerPool::default());
         let mut releases = Vec::new();
         let mut callers = Vec::new();
@@ -5851,7 +5915,7 @@ mod tests {
                 panic!("gitignore parse error: {error}");
             }
         }
-        let matcher = builder.build().unwrap();
+        let matcher = IgnoreMatcher::from(builder.build().unwrap());
         let matcher = (matcher.num_ignores() > 0).then(|| Arc::new(matcher));
         Arc::new(RwLock::new(matcher))
     }
@@ -7285,8 +7349,18 @@ mod tests {
             "/proj/node_modules/.bin/x"
         )));
         assert!(watcher_path_is_high_churn_infra(Path::new(
-            "/proj/.alfonso/notes/x"
+            "/proj/.opencode/node_modules/zod/index.js"
         )));
+        // A project can track files in its tools' folders, and the scan indexes
+        // them. Only ignore rules leave them out.
+        for tracked in [
+            "/proj/.opencode/plugin/x.ts",
+            "/proj/.alfonso/notes/x",
+            "/proj/.gsd/plan.md",
+        ] {
+            assert!(!watcher_path_is_high_churn_infra(Path::new(tracked)));
+            assert!(!watcher_path_is_infra_skip(Path::new(tracked)));
+        }
         // .git is deliberately NOT high-churn-skipped: .git/info/exclude must
         // still reach the ignore-relevance check.
         assert!(!watcher_path_is_high_churn_infra(Path::new(
@@ -7778,7 +7852,7 @@ mod tests {
         builder
             .add_line(Some(ignore_path.clone()), &rewritten)
             .unwrap();
-        let matcher = Arc::new(RwLock::new(Some(Arc::new(builder.build().unwrap()))));
+        let matcher = Arc::new(RwLock::new(Some(Arc::new(builder.build().unwrap().into()))));
         let config = WatcherFilterConfig::new(root, None);
 
         for _ in 0..REWRITES {

@@ -96,6 +96,8 @@ impl ExternalSearch {
 
     /// Compare a published checkout with disk before the caller checks who
     /// can read its members. Dispatch must not rescan after that check.
+    /// `None` when they could not be compared: nothing watches the checkout,
+    /// so its view may miss any change and the caller reads the files instead.
     #[doc(hidden)]
     pub fn view_for_read_check(&self) -> Option<crate::data_layer::checkout::CheckoutView> {
         if !self.watched
@@ -108,6 +110,7 @@ impl ExternalSearch {
                     "data layer could not compare {} with its files: {error}",
                     self.checkout.root().display()
                 );
+                return None;
             }
         }
         self.checkout.view()
@@ -205,6 +208,52 @@ impl ExternalSearch {
 mod retention_tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn a_failed_comparison_of_an_outside_repository_gives_no_view() {
+        use crate::data_layer::{checkout::Planes, surfaces::index_root};
+        let dirs = tempfile::tempdir().unwrap();
+        let storage = dirs.path().join("storage");
+        std::fs::create_dir(&storage).unwrap();
+        let ctx = crate::context::AppContext::new(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            crate::config::Config {
+                storage_dir: Some(storage.clone()),
+                ..Default::default()
+            },
+        );
+        let root = dirs.path().canonicalize().unwrap().join("external");
+        std::fs::create_dir(&root).unwrap();
+        assert!(std::process::Command::new("git")
+            .args(["init", "--quiet"])
+            .current_dir(&root)
+            .status()
+            .unwrap()
+            .success());
+        std::fs::write(root.join("lib.rs"), "pub fn old_code() {}\n").unwrap();
+        index_root(
+            &root,
+            &storage,
+            Planes {
+                text: true,
+                callgraph: false,
+            },
+        )
+        .unwrap();
+        let search = ExternalSearch::bind(&ctx, &root, |_, _| unreachable!()).unwrap();
+        assert!(search.view_for_read_check().is_some());
+        std::fs::write(root.join("new.rs"), "pub fn added() {}\n").unwrap();
+        let moved = root.with_file_name("moved");
+        std::fs::rename(&root, &moved).unwrap();
+        assert!(search.checkout.checkout().rescan().is_err());
+        assert!(
+            search.view_for_read_check().is_none(),
+            "a view that could not be compared must not answer"
+        );
+        std::fs::rename(&moved, &root).unwrap();
+        let view = search.view_for_read_check().unwrap();
+        assert!(view.current_state().get(b"new.rs").is_some());
+    }
 
     #[test]
     fn memory_retention_external_search_evicts_lru_but_keeps_in_flight_arc() {

@@ -680,10 +680,14 @@ struct Work {
     publication_delay: parking_lot::Mutex<Duration>,
     #[cfg(any(test, feature = "test-support"))]
     publications_started: std::sync::atomic::AtomicUsize,
-    /// A rescan is queued or running.
-    rescanning: Arc<AtomicBool>,
+    /// A comparison with the files is queued, running or waiting to be tried
+    /// again (see [`gap_retry`]).
+    rescanning: AtomicBool,
     retry: std::sync::Mutex<BuildRetry>,
     gap_retry: parking_lot::Mutex<gap_retry::GapRetry>,
+    rebind: parking_lot::Mutex<rebind::Rebind>,
+    /// A comparison that bounds what the watcher may miss is running.
+    comparing_in_background: Arc<AtomicBool>,
     /// Told when a build, refresh or fill round ends (see
     /// [`DataCheckout::on_status_change`]).
     status_listener: std::sync::Mutex<Option<StatusListener>>,
@@ -831,6 +835,7 @@ impl Work {
                     );
                     // Meaning search fills what the published files need.
                     work.start_fill();
+                    work.resume_comparison();
                 }
                 // Runs again when the root is bound and asks for it.
                 Err(DataError::Cancelled) => {}
@@ -1573,44 +1578,6 @@ impl Work {
             || self.rescanning.load(Ordering::Acquire)
     }
 
-    /// Compares the checkout's files with its state, records what changed
-    /// unreported, then catches up as a bind does. The checkout reports its
-    /// call graph building from now until the rescan ends, so a query made
-    /// right after the bind waits for it.
-    fn start_rescan(self: &Arc<Self>, requested: bool) {
-        if self.rescanning.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        self.checkout.begin_rescan();
-        // Ends the rescan even when the executor refuses the job (the root
-        // unbound before it ran), so the call graph is not left building.
-        struct Ended(Arc<Work>);
-        impl Drop for Ended {
-            fn drop(&mut self) {
-                self.0.checkout.end_rescan();
-                self.0.rescanning.store(false, Ordering::Release);
-                self.0.checkout.notify_readiness_change();
-            }
-        }
-        let ended = Ended(Arc::clone(self));
-        self.runner.run(RESCAN_REQUEST, Pool::Refresh, move || {
-            let work = Arc::clone(&ended.0);
-            if let Err(error) = work.checkout.rescan() {
-                if !matches!(error, DataError::Cancelled) {
-                    crate::slog_warn!(
-                        "data layer could not compare {} with its files: {error}",
-                        work.checkout.root().display()
-                    );
-                }
-            }
-            drop(ended);
-            if let Some(settle) = &work.settle {
-                settle.note_change();
-            }
-            work.catch_up(Publish::WhenMany, requested);
-        });
-    }
-
     /// Starts a round of meaning search's fill, unless semantic search is
     /// off, a round is queued or running, or a failed fill is waiting to be
     /// tried again. A round that leaves files starts the next one, so a fill
@@ -1925,6 +1892,7 @@ impl Drop for DataCheckout {
     // pool job still holds Work alive.
     fn drop(&mut self) {
         self.work.stopped.store(true, Ordering::Release);
+        self.work.forget_cookie();
         self.work.complete_stopped_gap();
         self.work.fold_retry.lock().timer.take();
         self.work.resolved_publication.lock().timer.take();
@@ -2131,9 +2099,11 @@ impl DataCheckout {
             publication_delay: parking_lot::Mutex::new(Duration::ZERO),
             #[cfg(any(test, feature = "test-support"))]
             publications_started: std::sync::atomic::AtomicUsize::new(0),
-            rescanning: Arc::new(AtomicBool::new(false)),
+            rescanning: AtomicBool::new(false),
             retry: std::sync::Mutex::default(),
             gap_retry: parking_lot::Mutex::default(),
+            rebind: parking_lot::Mutex::default(),
+            comparing_in_background: Arc::new(AtomicBool::new(false)),
             missing_sources: parking_lot::Mutex::default(),
             status_listener: std::sync::Mutex::new(None),
             #[cfg(any(test, feature = "test-support"))]
@@ -2163,7 +2133,7 @@ impl DataCheckout {
             .zip(work.settle.as_ref())
             .map(|(quiet, settle)| {
                 let listener: Arc<dyn WriteIntentListener> = Arc::new(EditListener {
-                    checkout: Arc::downgrade(&work.checkout),
+                    work: Arc::downgrade(&work),
                     root: std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()),
                     quiet: Arc::clone(quiet),
                     settle: Arc::clone(settle),
@@ -2268,6 +2238,7 @@ impl DataCheckout {
 
     /// Compares the checkout's files with its state and records what
     /// changed, for a watcher that lost events (see [`Work::start_rescan`]).
+    /// Losses reported while a comparison runs share the one that follows.
     #[doc(hidden)]
     pub fn rescan(&self) {
         self.work.start_rescan(false);
@@ -2327,7 +2298,8 @@ impl DataCheckout {
     #[doc(hidden)]
     pub fn note_paths(&self, paths: &[PathBuf]) {
         let root = std::fs::canonicalize(self.root()).unwrap_or_else(|_| self.root().to_path_buf());
-        record(&self.work.checkout, &root, &resolve_paths(paths));
+        record(&self.work, &root, &resolve_paths(paths));
+        self.work.resume_comparison();
         if let Some(settle) = &self.work.settle {
             settle.note_change();
         }
@@ -2346,6 +2318,21 @@ impl DataCheckout {
     #[doc(hidden)]
     pub fn request_refresh(&self) {
         self.work.catch_up(Publish::WhenMany, true);
+        self.work.resume_refused_comparison();
+    }
+
+    /// Whether comparing the checkout with its files failed too often (see
+    /// [`gap_retry`]), so its view may lack changes and must not answer.
+    /// Asking has it tried once more when the last wait is over.
+    #[doc(hidden)]
+    pub fn comparison_failure(&self) -> Option<DataFailure> {
+        let failure = self
+            .work
+            .checkout
+            .last_failure()
+            .filter(|failure| failure.stage == super::checkout::COMPARE_STAGE)?;
+        self.work.resume_comparison();
+        Some(failure)
     }
 
     /// The view for a direct call-graph query, with extra time for the first build.
@@ -2661,74 +2648,12 @@ fn pending(checkout: &Checkout) -> bool {
     status.callgraph_published && status.callgraph_pending > 0
 }
 
-/// Called as a configure of `ctx`'s root succeeds, before its reply: when the
-/// root's checkout was bound before, starts its rescan now, so the call graph
-/// reports building before the reply and a query sent right after it waits
-/// for what the rescan finds. The rescan job owns that state and ends it
-/// however it ends, even unrun; [`root_bound`] in the configure tail starts
-/// it again only if none is running. Binds nothing.
-#[doc(hidden)]
-pub fn rebind_configured(ctx: &dyn crate::data_layer::host::IndexHost) {
-    use crate::data_layer::surfaces::DataCheckoutProbe;
-    if let Some(DataCheckoutProbe::Bound(checkout)) = ctx.probe_data_checkout() {
-        if checkout.bound_once.load(Ordering::Acquire) {
-            checkout.work.start_rescan(true);
-        }
-    }
-}
-
-/// Has a root's checkout catch up as a configure binds the root: binds it on
-/// the root's first bind, then builds it or refreshes its call graph, and
-/// fills meaning search's vectors, as its root's maintenance. A configure
-/// tail calls it, so the work starts when the root is bound rather than at
-/// the first query.
-///
-/// Opening the checkout compared its files with what was published. A later
-/// bind of the same checkout compares them again: files can change while the
-/// root is unbound and nothing watches it, or just before a configure whose
-/// watcher event has not arrived yet.
-#[doc(hidden)]
-pub fn root_bound(ctx: &dyn crate::data_layer::host::IndexHost) {
-    #[cfg(feature = "wasm-grammars")]
-    crate::grammar::configure(&ctx.config());
-    use super::bound_checkouts::{note_root, RootKind};
-    if let Some(root) = ctx.canonical_cache_root_opt() {
-        // A folder of repositories is checked first: configure switches its
-        // own indexes off, which alone would withhold it.
-        let kind = if ctx
-            .config()
-            .project_root
-            .as_deref()
-            .and_then(crate::data_layer::parent_session::session_for_root)
-            .is_some()
-        {
-            RootKind::Repositories
-        } else if ctx.data_layer_withheld().is_some() {
-            RootKind::Withheld
-        } else {
-            RootKind::Own
-        };
-        note_root(&root, kind);
-    }
-    if let Some(checkout) = ctx.data_checkout() {
-        if checkout.bound_once.swap(true, Ordering::AcqRel) {
-            checkout.work.start_rescan(true);
-        } else {
-            checkout.request_refresh();
-        }
-        checkout
-            .work
-            .meaning
-            .configure_for_root(true, || ctx.data_meaning_config());
-        checkout.meaning_and_request_fill();
-    }
-}
-
 /// Records changed `paths` with resolved parents under `root`. The checkout scans each
 /// one again, a folder with everything under it, under the same rules as a
 /// build, so this only turns the paths into checkout-relative form. Returns
 /// how many paths lie under `root`.
-fn record(checkout: &Arc<Checkout>, root: &Path, paths: &[PathBuf]) -> usize {
+/// When they can't be recorded, a comparison with the disk finds them.
+fn record(work: &Arc<Work>, root: &Path, paths: &[PathBuf]) -> usize {
     let mut relative_paths = Vec::new();
     for path in paths {
         let Ok(relative) = path.strip_prefix(root) else {
@@ -2745,13 +2670,20 @@ fn record(checkout: &Arc<Checkout>, root: &Path, paths: &[PathBuf]) -> usize {
     if relative_paths.is_empty() {
         return 0;
     }
-    if let Err(error) = checkout.record_paths(&relative_paths) {
+    if let Err(error) = record_paths(&work.checkout, &relative_paths) {
         crate::slog_warn!(
             "data layer could not record changes under {}: {error}",
-            checkout.root().display()
+            work.checkout.root().display()
         );
+        work.compare_after_failed_recording();
     }
     relative_paths.len()
+}
+
+fn record_paths(checkout: &Checkout, paths: &[Vec<u8>]) -> Result<(), DataError> {
+    #[cfg(test)]
+    gap_retry::before_recording(checkout.root())?;
+    checkout.record_paths(paths)
 }
 
 /// Indexed grep may discover a delete the watcher never reported. Only enqueue
@@ -2824,11 +2756,12 @@ impl MissingSourceJob {
             if missing.is_empty() {
                 continue;
             }
-            if let Err(error) = checkout.record_paths(&missing) {
+            if let Err(error) = record_paths(checkout, &missing) {
                 crate::slog_warn!(
                     "could not reconcile missing text sources under {}: {error}",
                     checkout.root().display()
                 );
+                self.work.compare_after_failed_recording();
                 continue;
             }
             if let Some(settle) = &self.work.settle {
@@ -2850,7 +2783,7 @@ impl Drop for MissingSourceJob {
 
 /// Hears AFT's own edits.
 struct EditListener {
-    checkout: Weak<Checkout>,
+    work: Weak<Work>,
     root: PathBuf,
     quiet: Arc<QuietTimer>,
     settle: Arc<QuietTimer>,
@@ -2863,11 +2796,11 @@ impl WriteIntentListener for EditListener {
         if phase != WritePhase::After {
             return;
         }
-        let Some(checkout) = self.checkout.upgrade() else {
+        let Some(work) = self.work.upgrade() else {
             return;
         };
         // One scan covers every file and folder the mutation changed.
-        let recorded = record(&checkout, &self.root, change.resolved_paths());
+        let recorded = record(&work, &self.root, change.resolved_paths());
         // Every bound checkout hears every AFT edit. Only the checkout that
         // holds an edited path moves its deadlines; the others stay idle.
         if recorded == 0 {
@@ -3272,7 +3205,9 @@ pub fn memory_figure_walks_for_test() -> usize {
 pub mod publication_fixture;
 
 mod gap_retry;
+mod rebind;
 mod resolved_publication;
+pub use rebind::{rebind_configured, root_bound};
 
 #[cfg(test)]
 mod idle_readers;
@@ -3448,50 +3383,6 @@ pub(crate) mod tests {
             original
         );
         assert!(!checkout.work.missing_sources.lock().running);
-    }
-
-    pub(super) static GAP_SCAN_FAILURES: parking_lot::Mutex<
-        std::collections::BTreeMap<PathBuf, std::sync::mpsc::Sender<()>>,
-    > = parking_lot::Mutex::new(std::collections::BTreeMap::new());
-
-    #[test]
-    fn watcher_review2_dropped_checkout_completes_pending_gap() {
-        let fixture = PublicationFixture::new(Duration::from_secs(60), Duration::from_secs(60));
-        let (failed_out, failed_in) = std::sync::mpsc::channel();
-        GAP_SCAN_FAILURES
-            .lock()
-            .insert(fixture.root().to_path_buf(), failed_out);
-        let (done_out, done_in) = std::sync::mpsc::channel();
-        fixture
-            .handle
-            .rescan_watcher_gap(move |scanned| done_out.send(scanned).unwrap());
-        failed_in.recv_timeout(Duration::from_secs(30)).unwrap();
-        drop(fixture);
-        assert_eq!(
-            done_in.recv_timeout(Duration::from_secs(30)),
-            Ok(true),
-            "the removed checkout still counted toward the open gap"
-        );
-    }
-
-    #[test]
-    fn watcher_review_failed_checkout_gap_scan_retries_without_new_events() {
-        let fixture = PublicationFixture::new(Duration::from_secs(60), Duration::from_secs(60));
-        let (failure_tx, failure_rx) = std::sync::mpsc::channel();
-        GAP_SCAN_FAILURES
-            .lock()
-            .insert(fixture.root().to_path_buf(), failure_tx);
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
-        fixture
-            .handle
-            .rescan_watcher_gap(move |scanned| done_tx.send(scanned).unwrap());
-        failure_rx.recv_timeout(Duration::from_secs(30)).unwrap();
-        assert!(
-            done_rx
-                .recv_timeout(Duration::from_secs(15))
-                .expect("the failed gap scan never retried"),
-            "the gap completed with a failure instead of retrying"
-        );
     }
 
     #[test]

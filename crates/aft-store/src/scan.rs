@@ -50,6 +50,11 @@ pub struct ScanPolicy {
     /// ignore file names them: dependency, build and environment folders.
     /// The checkout's root itself is never skipped.
     pub skip_dirs: Vec<String>,
+    /// File names that are never members, chosen by a rule rather than from
+    /// a list: files a running AFT creates and removes for itself.
+    pub skip_file: Option<fn(&Path) -> bool>,
+    /// How many threads walk the checkout; 0 lets the walker choose.
+    pub threads: usize,
 }
 
 impl Default for ScanPolicy {
@@ -76,6 +81,8 @@ impl Default for ScanPolicy {
             ]
             .map(String::from)
             .to_vec(),
+            skip_file: None,
+            threads: 0,
         }
     }
 }
@@ -401,12 +408,14 @@ fn walk_records(
         // the project walk and the watcher's filter apply them.
         .require_git(inside_work_tree(root))
         .follow_links(false)
-        .same_file_system(true);
+        .same_file_system(true)
+        .threads(policy.threads);
     for name in &policy.ignore_files {
         builder.add_custom_ignore_filename(name);
     }
     let skip_names = policy.skip_names.clone();
     let skip_dirs = policy.skip_dirs.clone();
+    let skip_file = policy.skip_file;
     let nested_root = root.to_path_buf();
     builder.filter_entry(move |entry| {
         let name = entry.file_name();
@@ -417,6 +426,9 @@ fn walk_records(
             return false;
         }
         if skip_names.iter().any(|skip| OsStr::new(skip) == name) {
+            return false;
+        }
+        if !is_dir && skip_file.is_some_and(|skip| skip(entry.path())) {
             return false;
         }
         if is_dir && entry.depth() > 0 && skip_dirs.iter().any(|skip| OsStr::new(skip) == name) {

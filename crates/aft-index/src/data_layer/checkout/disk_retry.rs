@@ -431,7 +431,13 @@ impl Checkout {
         if matches!(result, Err(DataError::DiskFull)) {
             self.note_outcome(stage, result);
         } else if result.is_ok() {
-            if self.last_failure().is_some_and(|failure| {
+            let own = self
+                .live
+                .read()
+                .expect("no panics while holding it")
+                .failure
+                .clone();
+            if self.effective_failure(own).is_some_and(|failure| {
                 failure.stage == stage && family_pause_class(&failure).is_none()
             }) {
                 self.note_outcome(stage, result);

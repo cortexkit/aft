@@ -687,10 +687,13 @@ where
         }
     };
 
+    let thread_id = join.thread().id();
+    let mut runtime = WatcherThreadHandle::new(shutdown, join);
+    runtime.set_attached_flag(Arc::clone(&attached));
     let prepared = PreparedWatcher {
         dispatch: dispatch_rx,
-        thread_id: join.thread().id(),
-        runtime: WatcherThreadHandle::new(shutdown, join),
+        thread_id,
+        runtime,
         sees_config: None,
         attached,
         start,
@@ -2857,8 +2860,8 @@ fn handle_configure_prepared(
     register_runtime_hooks();
     let response = configure_prepared(req, ctx, prepared, None);
     if response.success {
-        // The rebind's rescan runs in the configure tail, after this reply;
-        // marking it now keeps a query sent at once from answering without it.
+        // Started before this reply, so a query sent at once waits for what the
+        // comparison with the disk finds. The configure tail then relies on it.
         crate::data_layer::runtime::rebind_configured(ctx);
     }
     response
@@ -10875,6 +10878,10 @@ mod tests {
 #[cfg(test)]
 #[path = "configure_live_reload_tests.rs"]
 mod live_reload_tests;
+
+#[cfg(test)]
+#[path = "configure/rebind_comparison_tests.rs"]
+mod rebind_comparison_tests;
 
 #[cfg(any(test, feature = "test-support"))]
 use aft_engine::test_bridge::display_data::AppContextTestExt as _;

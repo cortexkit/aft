@@ -826,7 +826,7 @@ enum DeletedRootCleanup {
 
 pub(crate) struct PreparedGitignoreRebuild {
     inputs: gitignore_state::IgnoreInputSnapshot,
-    matcher: Option<Arc<ignore::gitignore::Gitignore>>,
+    matcher: Option<Arc<gitignore_state::IgnoreMatcher>>,
     change: IgnoreRuleChange,
 }
 
@@ -2148,7 +2148,7 @@ pub struct AppContext {
     /// The configure generation a standalone AFT last bound the data
     /// layer's checkout after (see
     /// [`crate::runtime_drain::follow_configure_with_data_layer`]).
-    data_layer_followed_configure: AtomicU64,
+    data_layer_configures: index_host::DataLayerConfigures,
     /// Why the last attempt to bind `data_checkout` failed, until one
     /// succeeds; status and health report it. Kept typed, so a store file a
     /// newer build wrote is reported as that refusal.
@@ -2683,7 +2683,7 @@ impl AppContext {
             data_checkout: parking_lot::Mutex::new(None),
             data_checkout_pinned: AtomicBool::new(false),
             watcher_gap: Arc::default(),
-            data_layer_followed_configure: AtomicU64::new(0),
+            data_layer_configures: Default::default(),
             data_bind_failure: parking_lot::Mutex::new(None),
             data_children: Default::default(),
             data_external: Default::default(),
@@ -3248,7 +3248,7 @@ impl AppContext {
 
     /// Borrow the cached project gitignore matcher. Returns `None` when no
     /// project_root is configured or when the project has no gitignore files.
-    pub fn gitignore(&self) -> Option<Arc<ignore::gitignore::Gitignore>> {
+    pub fn gitignore(&self) -> Option<Arc<gitignore_state::IgnoreMatcher>> {
         self.gitignore
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -3260,7 +3260,7 @@ impl AppContext {
         Arc::clone(&self.gitignore)
     }
 
-    fn set_gitignore(&self, matcher: Option<Arc<ignore::gitignore::Gitignore>>) {
+    fn set_gitignore(&self, matcher: Option<Arc<gitignore_state::IgnoreMatcher>>) {
         *self
             .gitignore
             .write()
@@ -5645,9 +5645,7 @@ impl AppContext {
             return false;
         }
         let generation = self.configure_generation();
-        self.data_layer_followed_configure
-            .swap(generation, Ordering::AcqRel)
-            != generation
+        self.data_layer_configures.follow(generation)
     }
 
     /// Whether the data layer's meaning plane serves this root's semantic
@@ -5997,10 +5995,6 @@ impl AppContext {
     /// True only after explicit per-checkout activation, never from defaults.
     pub fn checkout_query_runtime_active(&self) -> bool {
         false
-    }
-
-    pub(crate) fn record_checkout_pending_watcher_gap(&self) {
-        self.watcher_counters().take_checkout_watcher_gap();
     }
 
     pub(crate) fn install_callgraph_executor(

@@ -211,6 +211,15 @@ impl AppContext {
             .unwrap_or(0)
     }
 
+    /// The watcher sends no rescan request for events lost while a recovery
+    /// runs: the project refresh runs again by itself. The index store has to
+    /// be told here, or it keeps the state its first comparison found.
+    pub(crate) fn record_checkout_pending_watcher_gap(&self) {
+        if self.watcher_counters().take_checkout_watcher_gap() {
+            self.data_rescan();
+        }
+    }
+
     #[doc(hidden)]
     pub fn watcher_gap_pending(&self) -> bool {
         self.watcher_gap_epoch() & 1 != 0
