@@ -27,6 +27,19 @@ thread_local! {
 #[cfg(any(debug_assertions, any(test, feature = "test-support")))]
 static WATCHED_HASH_FILE: OnceLock<Mutex<Option<(PathBuf, usize)>>> = OnceLock::new();
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static AFTER_NEXT_HASH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `edit` once, right after this thread next hashed a file.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn after_next_hash_for_test(edit: impl FnOnce() + 'static) {
+    AFTER_NEXT_HASH.with(|hook| *hook.borrow_mut() = Some(Box::new(edit)));
+}
+
 const VERIFY_MEMO_TTL: Duration = Duration::from_secs(10 * 60);
 static VERIFY_MEMO: OnceLock<Mutex<VerifyMemo>> = OnceLock::new();
 
@@ -85,6 +98,131 @@ pub struct FileFreshness {
     pub content_hash: blake3::Hash,
 }
 
+/// The state of a file when the text behind a cached entry was read. Take it
+/// before reading: an edit during or after the read then differs from it, and
+/// the entry is checked against the text's hash instead of being trusted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SourceStamp {
+    freshness: FileFreshness,
+    /// The Unix change time, which moves on every write and which tools that
+    /// restore a file's modification time can't set back. `None` when it
+    /// wasn't recorded: on Windows, where a rewrite can keep it too.
+    changed_ns: Option<i64>,
+}
+
+impl SourceStamp {
+    pub fn new(metadata: &fs::Metadata, content_hash: blake3::Hash) -> Self {
+        Self {
+            freshness: FileFreshness {
+                mtime: metadata.modified().unwrap_or(UNIX_EPOCH),
+                size: metadata.len(),
+                content_hash,
+            },
+            changed_ns: change_time_ns(metadata),
+        }
+    }
+
+    /// The state of `path` followed by a hash of its content. A file over the
+    /// hash limit gets a zero hash.
+    pub fn collect(path: &Path) -> std::io::Result<Self> {
+        let metadata = fs::metadata(path)?;
+        let content_hash = hash_file_if_small(path, metadata.len())?.unwrap_or_else(zero_hash);
+        Ok(Self::new(&metadata, content_hash))
+    }
+
+    /// A stamp for text whose file state at read time is unknown. No file
+    /// matches it, so the entry is rebuilt at its next check.
+    pub fn unproven(content_hash: blake3::Hash) -> Self {
+        Self {
+            freshness: FileFreshness {
+                mtime: UNIX_EPOCH,
+                size: 0,
+                content_hash,
+            },
+            changed_ns: Some(i64::MIN),
+        }
+    }
+
+    /// The stamp of a failed read: the file's state from before it, or an
+    /// unproven one. The text wasn't read, so its hash is zero.
+    pub fn unread(before: Option<&fs::Metadata>) -> Self {
+        before.map_or_else(
+            || Self::unproven(zero_hash()),
+            |metadata| Self::new(metadata, zero_hash()),
+        )
+    }
+
+    pub fn from_parts(freshness: FileFreshness, changed_ns: Option<i64>) -> Self {
+        Self {
+            freshness,
+            changed_ns,
+        }
+    }
+
+    pub fn with_hash(mut self, content_hash: blake3::Hash) -> Self {
+        self.freshness.content_hash = content_hash;
+        self
+    }
+
+    pub fn changed_ns(&self) -> Option<i64> {
+        self.changed_ns
+    }
+
+    pub fn matches_metadata(&self, metadata: &fs::Metadata) -> bool {
+        self.matches_state(&Self::new(metadata, zero_hash()))
+    }
+
+    /// Whether the file was in the state `current` records when this entry's
+    /// text was read. The hashes are not compared.
+    pub fn matches_state(&self, current: &Self) -> bool {
+        self.size == current.size
+            && self.mtime == current.mtime
+            && (self.changed_ns.is_none() || self.changed_ns == current.changed_ns)
+    }
+}
+
+impl std::ops::Deref for SourceStamp {
+    type Target = FileFreshness;
+
+    fn deref(&self) -> &FileFreshness {
+        &self.freshness
+    }
+}
+
+impl From<FileFreshness> for SourceStamp {
+    fn from(freshness: FileFreshness) -> Self {
+        Self::from_parts(freshness, None)
+    }
+}
+
+impl From<&FileFreshness> for SourceStamp {
+    fn from(freshness: &FileFreshness) -> Self {
+        (*freshness).into()
+    }
+}
+
+impl From<&SourceStamp> for SourceStamp {
+    fn from(stamp: &SourceStamp) -> Self {
+        *stamp
+    }
+}
+
+#[cfg(unix)]
+fn change_time_ns(metadata: &fs::Metadata) -> Option<i64> {
+    use std::os::unix::fs::MetadataExt;
+    Some(
+        metadata
+            .ctime()
+            .saturating_mul(1_000_000_000)
+            .saturating_add(metadata.ctime_nsec()),
+    )
+}
+
+#[cfg(not(unix))]
+fn change_time_ns(_metadata: &fs::Metadata) -> Option<i64> {
+    None
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FreshnessVerdict {
     HotFresh,
@@ -121,6 +259,10 @@ pub fn hash_file_if_small(path: &Path, size: u64) -> std::io::Result<Option<blak
     // The same read-policy gate as `project_content::read`, but streamed.
     // The work counters match what that read and `hash_bytes` record.
     let (hash, bytes_read) = hash_small_reader(crate::project_content::open(path)?)?;
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(hook) = AFTER_NEXT_HASH.with(|hook| hook.borrow_mut().take()) {
+        hook();
+    }
     let work = &crate::io_accounting::WORK;
     work.content_read_bytes
         .fetch_add(bytes_read, std::sync::atomic::Ordering::Relaxed);
@@ -157,13 +299,6 @@ fn hash_small_reader(reader: impl std::io::Read) -> std::io::Result<(Option<blak
         }
         hasher.update(&buffer[..read]);
     }
-}
-
-pub fn metadata_matches(path: &Path, cached: &FileFreshness) -> std::io::Result<bool> {
-    let metadata = fs::metadata(path)?;
-    let new_size = metadata.len();
-    let new_mtime = metadata.modified().unwrap_or(UNIX_EPOCH);
-    Ok(new_size == cached.size && new_mtime == cached.mtime)
 }
 
 pub fn zero_hash() -> blake3::Hash {
@@ -599,6 +734,18 @@ pub mod tests {
     }
 
     #[test]
+    fn stamp_describes_the_file_before_it_was_hashed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        write(&path, b"old");
+        let edited = path.clone();
+        after_next_hash_for_test(move || write(&edited, b"edited"));
+        let stamp = SourceStamp::collect(&path).unwrap();
+        assert_eq!(stamp.content_hash, hash_bytes(b"old"));
+        assert!(!stamp.matches_metadata(&fs::metadata(&path).unwrap()));
+    }
+
+    #[test]
     fn hot_fresh_when_mtime_size_match() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.txt");
@@ -624,9 +771,8 @@ pub mod tests {
         write(&path, b"bravo");
         filetime::set_file_mtime(&path, original_mtime).unwrap();
 
-        // Stat-diff freshness intentionally treats same-size, same-mtime edits as
-        // fresh; Tier-2's staleness ceiling heals this accepted residual with a
-        // periodic strict pass instead of hashing every file on each edit.
+        // `FileFreshness` holds no change time, so a same-size, same-mtime edit
+        // looks fresh without a strict check. `SourceStamp` can tell it apart.
         assert_eq!(verify_file(&path, &fresh), FreshnessVerdict::HotFresh);
         assert_eq!(verify_file_strict(&path, &fresh), FreshnessVerdict::Stale);
     }

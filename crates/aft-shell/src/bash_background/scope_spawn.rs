@@ -1,11 +1,14 @@
 use super::*;
 #[cfg(windows)]
+use crate::process_spawn::CommandExt as _;
+#[cfg(windows)]
 use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 use std::process::{Command, Stdio};
 
 pub(super) fn attach_sandbox_metadata(metadata: &mut PersistedTask, spawn_plan: &SpawnPlan) {
     metadata.sandbox_native = spawn_plan.is_native_launcher();
+    metadata.app_launch_denied = spawn_plan.denies_app_launch();
     metadata.sandbox_temp_dir = spawn_plan.temp_dir().map(Path::to_path_buf);
 }
 
@@ -39,6 +42,8 @@ pub(super) fn spawn_detached_child(
     workdir: &Path,
     env: &HashMap<String, String>,
     io_handles: &mut TaskIoHandles,
+    masks: Option<&crate::local_secret::scrub::Sessions>,
+    session_id: &str,
     capture_pipeline_status: bool,
     #[cfg(unix)] memory_gated: bool,
     #[cfg(windows)] suspend: bool,
@@ -46,6 +51,8 @@ pub(super) fn spawn_detached_child(
     #[cfg(windows)] mxc_memory_limit: Option<u64>,
     scope: Option<&super::super::task_scope::ScopeLaunch>,
     #[cfg(unix)] identity_gate: LocalIdentityGate,
+    #[cfg(windows)] local_secret_job: Option<&crate::local_secret::windows_job::WindowsJob>,
+    #[cfg(windows)] local_proxy: Option<&super::super::secrets::SharedRuntime>,
 ) -> Result<Child, String> {
     #[cfg(windows)]
     let _ = capture_pipeline_status;
@@ -61,6 +68,23 @@ pub(super) fn spawn_detached_child(
         let stderr = io_handles
             .clone_file(TaskArtifact::Stderr)
             .map_err(|e| format!("failed to clone stderr capture handle: {e}"))?;
+        let (stdout, stderr) = if let Some(masks) = masks {
+            // Protect the raw pipe until close-on-exec is set on macOS.
+            crate::process_spawn::with_spawn_lock(|_| {
+                masks.pipe_output(session_id, &paths.task_id, stdout, stderr)
+            })
+            .map_err(|error| format!("failed to create masked output pipes: {error}"))?
+        } else {
+            (stdout, stderr)
+        };
+        if crate::local_secret::sudo::pending() {
+            return crate::local_secret::sudo::spawn(command, workdir, stdout, stderr)
+                .map_err(|refusal| {
+                    crate::local_secret::sudo::record_spawn_refusal(refusal);
+                    format!("{}: {}", refusal.code(), refusal.render())
+                })?
+                .ok_or_else(|| "secret_not_approved: sudo handoff disappeared".to_owned());
+        }
         let prepared = spawn_plan
             .prepared_task()
             .ok_or_else(|| "background task payload was not prepared".to_string())?;
@@ -204,11 +228,14 @@ pub(super) fn spawn_detached_child(
         let mut warned_about_waiter = false;
         let attempt =
             crate::windows_shell::spawn_piped_candidates(&candidates, |shell, breakaway| {
-                let flags = if breakaway {
-                    with_breakaway
-                } else {
-                    without_breakaway
-                };
+                let flags = windows_secret_creation_flags(
+                    if breakaway {
+                        with_breakaway
+                    } else {
+                        without_breakaway
+                    },
+                    local_secret_job.is_some(),
+                );
                 // Each attempt consumes its Stdio wrappers, so clone the retained
                 // exclusive capture handles rather than reopening output paths.
                 let stdout = io_handles.clone_file(TaskArtifact::Stdout).map_err(|e| {
@@ -217,6 +244,17 @@ pub(super) fn spawn_detached_child(
                 let stderr = io_handles.clone_file(TaskArtifact::Stderr).map_err(|e| {
                     PipedAttemptError::Setup(format!("failed to clone stderr capture handle: {e}"))
                 })?;
+                let (stdout, stderr) = if let Some(masks) = masks {
+                    masks
+                        .pipe_output(session_id, &paths.task_id, stdout, stderr)
+                        .map_err(|error| {
+                            PipedAttemptError::Setup(format!(
+                                "failed to create masked output pipes: {error}"
+                            ))
+                        })?
+                } else {
+                    (stdout, stderr)
+                };
                 let (mut cmd, waiter_environment) = detached_shell_command_for(
                     shell,
                     command,
@@ -247,13 +285,34 @@ pub(super) fn spawn_detached_child(
                     .stderr(Stdio::from(stderr));
                 crate::agent_child_env::apply_to_command(&mut cmd, env);
                 crate::sandbox_spawn::apply_sandbox_environment(spawn_plan, &mut cmd, env);
+                if let Some(runtime) = local_proxy {
+                    runtime
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .configure_command(&mut cmd, env);
+                }
                 if let Some((key, value)) = waiter_environment {
                     cmd.env(key, value);
                 }
                 if let Some((key, value)) = shell.wrapper_environment(command) {
                     cmd.env(key, value);
                 }
-                cmd.spawn().map_err(PipedAttemptError::Spawn)
+                let mut child = cmd.spawn_locked().map_err(PipedAttemptError::Spawn)?;
+                if let Some(job) = local_secret_job {
+                    // A memory-limited launch resumes the thread itself after
+                    // its own job setup, so only assign the child here.
+                    let assigned = if suspend {
+                        job.assign_keeping_suspended(&mut child)
+                    } else {
+                        job.assign_and_resume(&mut child)
+                    };
+                    assigned.map_err(|error| {
+                        PipedAttemptError::Setup(format!(
+                            "failed to contain suspended shell in call Job: {error}"
+                        ))
+                    })?;
+                }
+                Ok(child)
             });
         match attempt {
             Ok((child, _, without_breakaway)) => {
@@ -302,6 +361,15 @@ pub(super) fn spawn_detached_child(
                 }
             }
         }
+    }
+}
+
+#[cfg(windows)]
+pub(super) fn windows_secret_creation_flags(flags: u32, has_job: bool) -> u32 {
+    if has_job {
+        flags | windows_sys::Win32::System::Threading::CREATE_SUSPENDED
+    } else {
+        flags
     }
 }
 

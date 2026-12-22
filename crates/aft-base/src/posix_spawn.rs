@@ -564,7 +564,7 @@ fn spawn_native(
         #[cfg(not(target_os = "macos"))]
         check((functions.closefrom)(&mut actions.0, 5))?;
         let mut pid = 0;
-        check(libc::posix_spawn(
+        check(crate::process_spawn::posix_spawn(
             &mut pid,
             path.as_ptr(),
             &actions.0,

@@ -271,6 +271,7 @@ fn backup_tombstone_file_undo_uses_same_key_for_relative_created_path() {
         .unwrap();
     fs::create_dir_all(&rel_dir).unwrap();
     fs::write(&rel_path, "created").unwrap();
+    store.record_post_mutation_states();
 
     let (entry, _) = store.restore_latest(SESSION, &rel_path).unwrap();
 
@@ -289,6 +290,7 @@ fn backup_restore_round_trips_binary_bytes() {
 
     store.snapshot(SESSION, &file, "binary").unwrap();
     fs::write(&file, b"changed").unwrap();
+    store.record_post_mutation_states();
     store.restore_latest(SESSION, &file).unwrap();
 
     assert_eq!(fs::read(&file).unwrap(), original);
@@ -305,6 +307,7 @@ fn backup_restore_preserves_unix_permissions() {
     store.snapshot(SESSION, &file, "executable").unwrap();
     fs::write(&file, "changed\n").unwrap();
     fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    store.record_post_mutation_states();
     store.restore_latest(SESSION, &file).unwrap();
 
     let mode = fs::metadata(&file).unwrap().permissions().mode() & 0o777;

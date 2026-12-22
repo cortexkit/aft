@@ -386,6 +386,7 @@ fn storage_floor_ordinary_project_hard_links_still_work() {
         .unwrap()
         .is_some());
     std::fs::write(&alias, "later").unwrap();
+    snapshots.record_post_mutation_states();
     snapshots.restore_latest("ordinary", &alias).unwrap();
     assert_eq!(std::fs::read_to_string(&alias).unwrap(), "changed");
 }

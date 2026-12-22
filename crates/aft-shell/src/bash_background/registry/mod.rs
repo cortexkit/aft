@@ -21,7 +21,7 @@ mod wake_sessions;
 mod watch_delivery;
 use artifact_access::canonical_artifact_root;
 use child_exit::reap_piped_child;
-use child_exit::release_terminal_io_handles;
+pub(super) use child_exit::release_terminal_io_handles;
 use child_exit::terminal_metadata_from_marker;
 use child_exit::ReleaseIoHandlesOnExit;
 #[cfg(test)]
@@ -54,9 +54,9 @@ use launch::UncommittedLayout;
 use launch::LEDGER_SPAWN;
 use recovery::concurrently_replaced;
 use recovery::restart_fate_unknown_reason;
-use recovery::skip_refused_task;
 use recovery::started_instant_from_unix_millis;
 use recovery::task_bundle_is_absent;
+use recovery::{skip_refused_task, skip_unread_task, sweep_keeps_unread_task};
 use status::remote_job_id;
 use status::terminal_db_row_snapshot;
 use status::terminal_metadata_snapshot;
@@ -163,10 +163,15 @@ mod saved_delivery;
 mod session_stop;
 use session_stop::scope_remote_cancel;
 pub use session_stop::{SessionStopEntry, SessionStopKind, SessionStopOutcome, SessionStopTask};
+#[path = "../secret_custody.rs"]
+mod secret_custody;
 mod terminal_preview;
 #[path = "../terminal_transition.rs"]
 mod terminal_transition;
 use saved_delivery::list_delivery_gaps;
+use secret_custody::SecretLaunchGuard;
+#[cfg(test)]
+use secret_custody::AFTER_PROXY_REGISTRATION;
 use terminal_preview::append_bash_output_envelope;
 mod census;
 mod live_delivery;
@@ -278,10 +283,13 @@ pub const RUN_ENDED_REASON: &str = "run_ended";
 pub use kill_state::{person_stop_label, scope_end_label, ShellStop, STOPPED_BY_PERSON_REASON};
 #[path = "../folder_grants.rs"]
 pub mod folder_grants;
+#[path = "../local_edits.rs"]
+pub(crate) mod local_edits;
 #[path = "../remote.rs"]
 pub mod remote;
 #[path = "../return_files.rs"]
 pub mod return_files;
+
 #[cfg(unix)]
 #[path = "../runon_capture.rs"]
 pub(crate) mod runon_capture;
@@ -344,8 +352,9 @@ enum PtyOutputDrainPoll {
 const FIRST_GROUP_SAMPLE_WAIT: Duration = Duration::from_secs(2);
 
 #[cfg(all(test, unix))]
-static TERM_ONLY_KILL_TASKS: std::sync::OnceLock<Mutex<std::collections::HashSet<String>>> =
-    std::sync::OnceLock::new();
+pub(crate) static TERM_ONLY_KILL_TASKS: std::sync::OnceLock<
+    Mutex<std::collections::HashSet<String>>,
+> = std::sync::OnceLock::new();
 #[cfg(all(test, unix))]
 static KILL_SETTLEMENT_NOTICES: std::sync::OnceLock<
     Mutex<HashMap<String, crossbeam_channel::Sender<()>>>,
@@ -573,6 +582,15 @@ pub struct HardKillDeadline {
     pub source: HardKillSource,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum ExtendHardKillError {
+    NotFound,
+    NotRunning,
+    Remote,
+    TooLarge,
+    SaveFailed,
+}
+
 /// A task killed by its hard kill, named by the limit that killed it.
 pub(crate) fn hard_kill_reason(deadline: HardKillDeadline) -> String {
     let limit = crate::shell_format::format_wait_limit(deadline.limit_ms);
@@ -635,6 +653,16 @@ pub struct RemoteRefusal {
     pub message: String,
 }
 
+impl RemoteRefusal {
+    /// Whether an error code names a `runon` task that never started.
+    pub fn is_code(code: &str) -> bool {
+        matches!(
+            code,
+            "remote_unavailable" | "runon_cd_outside_checkout" | "runon_edits_checkout"
+        )
+    }
+}
+
 #[derive(Clone)]
 pub struct RunonLaunchState {
     pub accepted: bool,
@@ -653,6 +681,12 @@ struct CachedRunonLaunchState {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct BgTaskSnapshot {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execution_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sudo_refusal: Option<crate::local_secret::refusal::SudoRefusal>,
+    #[serde(skip_serializing_if = "is_false")]
+    pub app_launch_blocked: bool,
     #[serde(
         rename = "_bash_changed_files",
         skip_serializing_if = "Option::is_none"
@@ -1050,6 +1084,8 @@ mod poll_artifacts;
 mod scratch_retention;
 #[path = "../shell_registry.rs"]
 mod shell_registry;
+#[path = "../shell_viewers.rs"]
+mod shell_viewers;
 mod task_row_mirror;
 #[cfg(test)]
 mod task_row_mirror_tests;
@@ -1058,6 +1094,7 @@ mod terminal_persist;
 mod terminal_watch_ack;
 
 pub use shell_registry::{ShellReader, ShellSnapshot, ShellSnapshotCache, SHELL_MASK_WITHHELD};
+pub use shell_viewers::{ShellViewer, ShellViewers};
 #[path = "../replay_liveness.rs"]
 mod replay_liveness;
 #[path = "../task_image_cleanup.rs"]
@@ -1206,9 +1243,9 @@ struct ProjectReplayDiskBatch {
 }
 
 pub(crate) struct RegistryInner {
-    #[cfg(unix)]
+    local_secret_masks: Arc<crate::local_secret::scrub::Sessions>,
+    local_secret_scrubbing: AtomicBool,
     secret_proxies: Mutex<HashMap<String, super::secrets::SharedRuntime>>,
-    #[cfg(unix)]
     revoked_secret_authorizations: Mutex<HashSet<(String, String, u64)>>,
     memory_monitors: Mutex<HashMap<String, super::memory_limit::Monitor>>,
     task_scopes: super::task_scope::TaskScopes,
@@ -1334,6 +1371,9 @@ pub(crate) struct RegistryInner {
     pub(crate) db_pool: RwLock<Option<Arc<DbMutex>>>,
     runner_completion_delivery_cutover: std::sync::OnceLock<u64>,
     speech_db_path: RwLock<Option<PathBuf>>,
+    /// Where a returned file's newer local version is saved before it is replaced.
+    #[cfg(unix)]
+    undo_store: RwLock<Option<Arc<parking_lot::Mutex<crate::backup::BackupStore>>>>,
     /// Ids of tasks whose aft.db row write found no handle attached. A
     /// configured root opens aft.db after its bind is acknowledged and
     /// releases the handle while it is unbound, so its tasks can be written
@@ -1374,6 +1414,9 @@ pub(crate) struct RegistryInner {
     live_delivery_sessions: Mutex<LiveDelivery>,
     retain_unrouted_completions: AtomicBool,
     completion_delivery_listener: Mutex<Option<completion_listener::Listener>>,
+    /// The apps watching the shells list, once its service has read this
+    /// registry (see `share_shell_viewers`).
+    shell_viewers: RwLock<Option<Arc<ShellViewers>>>,
     live_delivery_lock_diagnostics: Arc<crate::lock_diagnostics::LockDiagnostics>,
     wait_detach: Mutex<WaitDetachState>,
     wait_registered_tasks: Mutex<HashMap<String, HashSet<String>>>,
@@ -2145,16 +2188,23 @@ impl BgTaskRegistry {
     }
 
     pub fn new(progress_sender: SharedProgressSender) -> Self {
+        Self::with_local_secret_masks(progress_sender, Arc::default())
+    }
+
+    pub fn with_local_secret_masks(
+        progress_sender: SharedProgressSender,
+        masks: Arc<crate::local_secret::scrub::Sessions>,
+    ) -> Self {
         #[cfg(unix)]
         crate::posix_spawn::initialize();
         let (wake_tx, wake_rx) = crossbeam_channel::bounded(1);
         let registry = Self {
             inner: Arc::new(RegistryInner {
+                local_secret_masks: masks,
+                local_secret_scrubbing: AtomicBool::new(false),
                 memory_monitors: Mutex::new(HashMap::new()),
                 task_scopes: super::task_scope::TaskScopes::default(),
-                #[cfg(unix)]
                 secret_proxies: Mutex::new(HashMap::new()),
-                #[cfg(unix)]
                 revoked_secret_authorizations: Mutex::new(HashSet::new()),
                 #[cfg(unix)]
                 db_hint_jobs: Mutex::new(HashMap::new()),
@@ -2226,6 +2276,8 @@ impl BgTaskRegistry {
                 db_pool: RwLock::new(None),
                 runner_completion_delivery_cutover: std::sync::OnceLock::new(),
                 speech_db_path: RwLock::new(None),
+                #[cfg(unix)]
+                undo_store: RwLock::new(None),
                 db_writes_awaiting_pool: Mutex::new(HashMap::new()),
                 deferred_watch_acks: Default::default(),
                 db_detached_logged: AtomicBool::new(false),
@@ -2243,6 +2295,7 @@ impl BgTaskRegistry {
                 live_delivery_sessions: Mutex::new(LiveDelivery::default()),
                 retain_unrouted_completions: AtomicBool::new(false),
                 completion_delivery_listener: Mutex::default(),
+                shell_viewers: RwLock::default(),
                 live_delivery_lock_diagnostics: crate::lock_diagnostics::LockDiagnostics::new(
                     file!(),
                 ),
@@ -2290,7 +2343,6 @@ impl BgTaskRegistry {
     pub fn detach(&self) {
         self.inner.detached.store(true, Ordering::SeqCst);
         self.inner.shutdown.store(true, Ordering::SeqCst);
-        #[cfg(unix)]
         {
             let proxies = std::mem::take(
                 &mut *self
@@ -2374,6 +2426,9 @@ mod a02_tests;
 #[cfg(all(test, unix))]
 mod adopted_kill_race_tests;
 
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod app_launch_notice_tests;
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -2402,4 +2457,6 @@ mod tests {
     include!("registry_lifecycle_tests.rs");
     include!("registry_recovery_tests.rs");
     include!("registry_watch_tests.rs");
+    include!("registry_local_secret_tests.rs");
+    include!("shortened_output_tests.rs");
 }

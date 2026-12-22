@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "Which files and repositories an index covers, and how gaps are named. Search routing, scoring and ranking are unchanged."
+}

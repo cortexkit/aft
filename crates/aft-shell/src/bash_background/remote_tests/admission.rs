@@ -191,7 +191,8 @@ async fn runon_queue_wait_has_a_floor_and_a_cap_independent_of_runtime() {
     for (platform, timeout_ms, runtime_s, queue_wait_s) in [
         (None, None, 1800, None),
         (Some(Platform::Linux), None, 1800, None),
-        (Some(Platform::Macos), None, 1800, None),
+        (Some(Platform::Macos), None, 1800, Some(14_400)),
+        (Some(Platform::Macos), Some(30_001), 31, Some(300)),
         (Some(Platform::Windows), None, 1800, Some(14_400)),
         (Some(Platform::Windows), Some(30_001), 31, Some(300)),
         (None, Some(30_001), 31, Some(300)),
@@ -235,7 +236,7 @@ async fn runon_queue_wait_has_a_floor_and_a_cap_independent_of_runtime() {
 }
 
 #[test]
-fn remote_admission_windows_recovery_allows_queue_and_runtime() {
+fn remote_admission_recovery_allows_queue_and_runtime_on_a_single_machine() {
     let dir = tempfile::tempdir().unwrap();
     let (registry, task_id, _) =
         persist_accepted_with_snapshot(dir.path(), dir.path().join("unused"), "true");
@@ -243,7 +244,6 @@ fn remote_admission_windows_recovery_allows_queue_and_runtime() {
     let mut metadata = task.state.lock().unwrap().metadata.clone();
     metadata.started_at = 1_000;
     metadata.timeout_ms = Some(1_800_000);
-    metadata.remote.as_mut().unwrap().requested_platform = Some(Platform::Windows);
     let submission = KeyedSubmission {
         key: "queued-submission".into(),
         created_at_ms: metadata.started_at,
@@ -256,8 +256,11 @@ fn remote_admission_windows_recovery_allows_queue_and_runtime() {
         refusal: None,
     };
     let expected_end = metadata.started_at + (14_400 + 1_800) * 1_000;
-    assert_eq!(ReattachBudget::job_end(&metadata).0, expected_end);
-    assert_eq!(submission.expires_at(&metadata), expected_end);
+    for platform in [Platform::Windows, Platform::Macos] {
+        metadata.remote.as_mut().unwrap().requested_platform = Some(platform);
+        assert_eq!(ReattachBudget::job_end(&metadata).0, expected_end);
+        assert_eq!(submission.expires_at(&metadata), expected_end);
+    }
 }
 
 #[test]
@@ -280,4 +283,32 @@ fn draining_default_backoff_is_bounded() {
     assert_eq!(draining_delay_ms(1, Some(0), |max| max), 6000);
     assert_eq!(draining_delay_ms(1, Some(30_000), |max| max), 36_000);
     assert_eq!(draining_delay_ms(1, Some(u64::MAX), |max| max), u64::MAX);
+}
+
+/// The request must be saved before it is sent. When that write fails nothing
+/// was sent, so the job is refused rather than reported as an unknown outcome.
+#[tokio::test]
+async fn runon_whose_request_cannot_be_saved_is_refused_not_unknown() {
+    let daemon = daemon(Script::GatedRoute, "exec-remote/v1").await;
+    let dir = tempfile::tempdir().unwrap();
+    let registry = registry();
+    let task_id = start_runon_retry(&registry, dir.path(), daemon.connection.clone());
+    let task = registry.task(&task_id).unwrap();
+    // The request file is created exclusively, so this makes its write fail.
+    let control = task.paths.json.parent().unwrap();
+    fs::write(control.join("remote-retry-request"), b"taken").unwrap();
+    daemon.acceptance_gate.notify_one();
+
+    let done = terminal(&registry, &task_id).await;
+    assert_eq!(done.info.status, BgTaskStatus::Failed, "{done:?}");
+    let refusal = done.remote_refusal.expect("a refusal");
+    assert_eq!(refusal.code, "remote_unavailable");
+    assert!(
+        refusal
+            .message
+            .contains("runon refused: remote execution is unavailable; command did not run: "),
+        "{refusal:?}"
+    );
+    let log = daemon.log.lock().unwrap();
+    assert!(!log.iter().any(|(_, body)| body["method"] == "exec.run"));
 }

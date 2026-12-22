@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use super::edit_symbol::{defined_in_another_file, display_from_root};
 use crate::context::AppContext;
 use crate::edit;
 use crate::extract::{detect_scope_conflicts, substitute_params, validate_single_return};
@@ -160,6 +161,24 @@ pub fn handle_inline_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
             &req.id,
             "symbol_not_found",
             format!("inline_symbol: no function '{}' found in {}", symbol, file),
+        );
+    }
+
+    // A match reached through a re-export carries a position in another file,
+    // which in this file can be a different function.
+    if let Some((_, defined_in)) = resolved_matches
+        .iter()
+        .find_map(|found| defined_in_another_file(&path, std::slice::from_ref(found)))
+    {
+        let root = ctx.config().project_root.clone();
+        return Response::error(
+            &req.id,
+            "invalid_request",
+            format!(
+                "inline_symbol: {} only re-exports '{symbol}' from {}. Nothing was changed; only a function defined in the same file can be inlined.",
+                display_from_root(root.as_deref(), &path),
+                display_from_root(root.as_deref(), &defined_in),
+            ),
         );
     }
 
@@ -482,7 +501,7 @@ pub fn handle_inline_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
     };
 
     // --- Write, format, validate ---
-    let _mutation = crate::runtime_drain::record_file_mutation(ctx, [path.as_path()]);
+    let mut mutation = crate::runtime_drain::record_file_mutation(ctx, [path.as_path()]);
     let tool_policy = &crate::sandbox_spawn::ToolLaunchPolicy::for_request(ctx);
     let mut write_result = match edit::write_format_validate_observed(
         tool_policy,
@@ -502,6 +521,7 @@ pub fn handle_inline_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
         }
     };
 
+    mutation.writes_finished();
     // Honesty: write_format_validate reverts the file when the inline produced
     // invalid syntax (e.g. inlining into expression context, or losing let/var).
     // The file is unchanged, so don't return a success response. Fail with the

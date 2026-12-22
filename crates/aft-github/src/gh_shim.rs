@@ -10,6 +10,7 @@
 //! either direction. Operation gating is holder-side classification over the
 //! routed request, not a property of any token the shim can see or hold.
 
+use crate::process_spawn::CommandExt as _;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -61,6 +62,7 @@ mod local_text;
 pub mod manifest_sync;
 mod manifest_wire;
 mod native_guard;
+mod origin_remote;
 mod prefrontal_route;
 #[doc(hidden)]
 pub mod read_contract;
@@ -3272,24 +3274,7 @@ fn repository_key_from_origin(project_root: &Path) -> Option<String> {
     canonical_repository_key(&remote)
 }
 
-fn origin_remote(cwd: &Path) -> Option<String> {
-    if !crate::developer_tools::git_usable() {
-        return None;
-    }
-    let output = crate::effective_path::new_command("git")
-        .build()
-        .current_dir(cwd)
-        .args(["remote", "get-url", "origin"])
-        .output()
-        .ok()?;
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8(output.stdout).ok())
-        .flatten()
-        .map(|remote| remote.trim().to_string())
-        .filter(|remote| !remote.is_empty())
-}
+use origin_remote::origin_remote;
 
 fn gh_session_id(agent_id: &str) -> String {
     format!("gh-shim:{agent_id}")

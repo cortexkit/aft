@@ -24,7 +24,7 @@
 //!
 //! Bad filters are skipped with a warning, never panic.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -34,6 +34,7 @@ use regex::{Regex, RegexBuilder};
 use serde::Deserialize;
 
 use crate::compress::caps::{cap_classified_blocks_with, ClassifiedBlock, DropClass};
+use crate::compress::line_cut::{omitted_marker, truncated_marker};
 use crate::compress::CompressionResult;
 
 /// Approximate per-regex byte budget. Matches the budget RTK uses for its
@@ -575,26 +576,41 @@ fn apply_filter_to_text(
     }
 
     // Phase 3: per-line truncation
-    let truncated: Vec<String> = if filter.line_max == usize::MAX {
-        kept.iter().map(|s| (*s).to_string()).collect()
-    } else {
-        kept.iter()
-            .map(|line| truncate_line(line, filter.line_max))
-            .collect()
-    };
+    let (truncated, cut) = truncate_lines(&kept, filter.line_max);
 
     // Phase 4: class cap replaces plain [cap] when present; the two never stack.
-    if let Some(class_cap) = &filter.class_cap {
-        return cap_class_lines(&truncated, class_cap);
-    }
+    let result = if let Some(class_cap) = &filter.class_cap {
+        cap_class_lines(&truncated, class_cap)
+    } else {
+        // Phase 5: plain line cap
+        cap_lines(
+            &truncated,
+            filter.max_lines,
+            filter.keep,
+            strip_removed_lines,
+        )
+    };
+    with_cut_lines(result, &cut)
+}
 
-    // Phase 5: plain line cap
-    cap_lines(
-        &truncated,
-        filter.max_lines,
-        filter.keep,
-        strip_removed_lines,
-    )
+/// Record how many shown lines are among those `cut` to `line_max`, so the
+/// reply says that output is missing and where to read it. "See remaining from
+/// line N" would skip them, so that hint gives way to the one naming the full
+/// output.
+fn with_cut_lines(mut result: CompressionResult, cut: &HashSet<String>) -> CompressionResult {
+    if cut.is_empty() {
+        return result;
+    }
+    result.cut_lines = result
+        .text
+        .lines()
+        .filter(|line| cut.contains(*line))
+        .count();
+    if result.cut_lines > 0 {
+        result.offset_hint_eligible = false;
+        result.offset_start_line = None;
+    }
+    result
 }
 
 /// Apply a finite plain cap without materializing lines that the cap will discard.
@@ -638,11 +654,22 @@ fn apply_plain_cap_streaming(filter: &TomlFilter, output: &str) -> CompressionRe
     }
 
     head.extend(tail);
-    let selected: Vec<String> = head
-        .into_iter()
-        .map(|line| truncate_line(line, filter.line_max))
-        .collect();
+    let (selected, cut) = truncate_lines(&head, filter.line_max);
+    with_cut_lines(
+        cap_selected_lines(filter, &selected, kept_line_count, strip_removed_lines),
+        &cut,
+    )
+}
 
+/// Join the lines a streaming cap selected and report what it dropped.
+/// `kept_line_count` is how many lines there were before the cap.
+fn cap_selected_lines(
+    filter: &TomlFilter,
+    selected: &[String],
+    kept_line_count: usize,
+    strip_removed_lines: bool,
+) -> CompressionResult {
+    let max_lines = filter.max_lines;
     if kept_line_count <= max_lines {
         return CompressionResult::new(selected.join("\n"));
     }
@@ -659,8 +686,14 @@ fn apply_plain_cap_streaming(filter: &TomlFilter, output: &str) -> CompressionRe
         })
         .expect("more lines than the cap");
         let omitted = kept_line_count - plan.head - plan.tail;
-        let kept = crate::compress::line_cut::render_cut(&selected, plan, omitted, "lines");
+        let kept = crate::compress::line_cut::render_cut(selected, plan, omitted, "lines");
         return CompressionResult::with_inner_drop(kept.join("\n"), false);
+    }
+    if matches!(filter.keep, KeepMode::Middle) {
+        return CompressionResult::with_inner_drop(
+            join_around_cut(selected, max_lines / 2, kept_line_count - max_lines),
+            false,
+        );
     }
     let text = selected.join("\n");
     if matches!(filter.keep, KeepMode::Tail) && !strip_removed_lines {
@@ -672,23 +705,47 @@ fn apply_plain_cap_streaming(filter: &TomlFilter, output: &str) -> CompressionRe
     CompressionResult::with_inner_drop(text, false)
 }
 
-fn truncate_line(line: &str, line_max: usize) -> String {
+/// `lines` with every line over `line_max` cut, and the cut ones.
+fn truncate_lines(lines: &[&str], line_max: usize) -> (Vec<String>, HashSet<String>) {
+    let mut cut_lines = HashSet::new();
+    let lines = lines
+        .iter()
+        .map(|line| match truncate_line(line, line_max) {
+            Some(cut) => {
+                cut_lines.insert(cut.clone());
+                cut
+            }
+            None => (*line).to_string(),
+        })
+        .collect();
+    (lines, cut_lines)
+}
+
+/// `line` with its middle replaced by a marker that counts the bytes left out,
+/// or `None` when it fits in `line_max` characters or the marker would make it
+/// longer. The marker counts toward `line_max`, but a limit too small to hold
+/// it still keeps half its characters of the line itself.
+fn truncate_line(line: &str, line_max: usize) -> Option<String> {
     record_truncate_line_call();
-    if line.chars().count() <= line_max {
-        return line.to_string();
+    // A character is at least one byte, so most lines need no counting.
+    if line.len() <= line_max || line.chars().count() <= line_max {
+        return None;
     }
-    // Reserve 3 chars for the ellipsis marker.
-    let keep_each_side = line_max.saturating_sub(3) / 2;
-    let head: String = line.chars().take(keep_each_side).collect();
-    let tail: String = line
-        .chars()
+    let marker_len = truncated_marker(line.len()).len();
+    let keep_each_side = line_max.saturating_sub(marker_len).max(line_max / 2) / 2;
+    let head = line
+        .char_indices()
+        .nth(keep_each_side)
+        .map_or(line.len(), |(at, _)| at);
+    let tail = line
+        .char_indices()
         .rev()
         .take(keep_each_side)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
-    format!("{head}…{tail}")
+        .last()
+        .map_or(line.len(), |(at, _)| at);
+    let marker = truncated_marker(tail.checked_sub(head)?);
+    (head + marker.len() + line.len() - tail < line.len())
+        .then(|| format!("{}{marker}{}", &line[..head], &line[tail..]))
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -770,7 +827,7 @@ fn cap_lines(
             let tail_count = max_lines - head_count;
             let mut kept: Vec<String> = lines.iter().take(head_count).cloned().collect();
             kept.extend(lines.iter().skip(lines.len() - tail_count).cloned());
-            kept
+            vec![join_around_cut(&kept, head_count, lines.len() - max_lines)]
         }
     };
     if matches!(keep, KeepMode::Tail) && !had_prior_line_drop {
@@ -779,6 +836,15 @@ fn cap_lines(
     } else {
         CompressionResult::with_inner_drop(kept.join("\n"), false)
     }
+}
+
+/// Join the lines a middle cap kept, with a marker where it left `omitted`
+/// lines out after the first `head_count`.
+fn join_around_cut(kept: &[String], head_count: usize, omitted: usize) -> String {
+    let marker = omitted_marker(omitted, "lines");
+    let mut lines: Vec<&str> = kept.iter().map(String::as_str).collect();
+    lines.insert(head_count, &marker);
+    lines.join("\n")
 }
 
 fn parse_drop_class(value: &str) -> Result<DropClass, String> {
@@ -853,16 +919,14 @@ mod tests {
             .filter(|line| !filter.strip.iter().any(|pattern| pattern.is_match(line)))
             .collect();
         let strip_removed_lines = kept.len() < original_line_count;
-        let truncated: Vec<String> = kept
-            .iter()
-            .map(|line| truncate_line(line, filter.line_max))
-            .collect();
-        cap_lines(
+        let (truncated, cut) = truncate_lines(&kept, filter.line_max);
+        let result = cap_lines(
             &truncated,
             filter.max_lines,
             filter.keep,
             strip_removed_lines,
-        )
+        );
+        with_cut_lines(result, &cut)
     }
 
     #[test]
@@ -1038,10 +1102,9 @@ keep = "middle"
         );
         let input = "1\n2\n3\n4\n5\n6\n7\n8";
         let out = apply_filter(&filter, input);
-        assert_eq!(out.text, "1\n2\n7\n8");
+        assert_eq!(out.text, "1\n2\n... 4 lines omitted ...\n7\n8");
         assert!(out.had_inner_drop);
         assert!(!out.offset_hint_eligible);
-        assert_eq!(out.text.lines().count(), 4);
     }
 
     #[test]
@@ -1128,8 +1191,9 @@ keep = "head"
 
     #[test]
     fn streaming_plain_caps_match_materialized_reference() {
-        let input = "keep first\ndrop chatter\nkeep a very long line\nkeep middle\n\
-                     drop more chatter\nkeep penultimate\nkeep last\n";
+        let input = "keep first\ndrop chatter\n\
+                     keep a line that is far too long to fit in the limit of this filter\n\
+                     keep middle\ndrop more chatter\nkeep penultimate\nkeep last\n";
         for keep in ["head", "tail", "middle"] {
             for max_lines in 0..=6 {
                 let filter = parse(&format!(
@@ -1193,11 +1257,31 @@ matches = ["x"]
 line_max = 10
 "#,
         );
-        let input = "shortline\nthis is a very long line indeed";
-        let out = apply_filter(&filter, input).text;
-        assert!(out.contains("shortline"));
-        assert!(out.contains("…"));
-        assert!(out.lines().any(|l| l.chars().count() <= 10));
+        let input = "shortline\nthis is a line that is far longer than its limit indeed";
+        let out = apply_filter(&filter, input);
+        assert_eq!(out.text, "shortline\nth...<truncated 51 bytes>...ed");
+        assert_eq!(out.cut_lines, 1);
+        assert!(out.has_any_drop());
+        assert!(!out.offset_hint_eligible);
+
+        // Cutting this one would make it longer than it is.
+        let short = "a bit over ten characters";
+        let out = apply_filter(&filter, short);
+        assert_eq!(out.text, short);
+        assert!(!out.has_any_drop());
+    }
+
+    #[test]
+    fn a_cut_line_stays_within_its_limit_and_on_character_boundaries() {
+        for line in ["x".repeat(900), "é世".repeat(400)] {
+            let cut = truncate_line(&line, 300).expect("cut");
+            assert!(cut.chars().count() <= 300, "{cut}");
+            assert!(
+                crate::compress::line_cut::is_cut_form_of(&cut, &line),
+                "{cut}"
+            );
+        }
+        assert_eq!(truncate_line(&"é".repeat(300), 300), None);
     }
 
     #[test]

@@ -426,6 +426,15 @@ fn replay(
     let ctx = executor
         .actor_context(&root)
         .ok_or_else(|| "project actor retired during startup recovery".to_string())?;
+    if let Ok(harness) = session.harness.parse() {
+        ctx.backup().lock().select_storage_before_configure(
+            storage.to_path_buf(),
+            harness,
+            ctx.config().checkpoint_ttl_hours,
+            db.clone(),
+            crate::path_identity::project_scope_key(root.as_path()),
+        );
+    }
     let registry = ctx.bash_background();
     registry.set_db_pool(db.clone());
     registry.set_worker_wait_window(Duration::from_millis(
@@ -1110,6 +1119,39 @@ pub(crate) mod tests {
             .windows(b"held-restart-output".len())
             .any(|part| part == b"held-restart-output"));
         restarted.bash_background().detach();
+    }
+
+    /// A recovered job can save a file for undo before any chat binds. The
+    /// entry must outlast the bind that configures the project.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn undo_entry_saved_before_the_first_bind_outlasts_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = dir.path().join("storage");
+        let project = dir.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let old = context(&project, &storage);
+        let (_, _, key) = saved_local(&old, &project);
+        drop(old);
+        let restarted = context(&project, &storage);
+        let executor = startup(&restarted).await;
+        let root = ProjectRootId::from_path(&project).unwrap();
+        let recovered = executor.actor_context(&root).unwrap();
+        let file = root.as_path().join("edited.txt");
+        std::fs::write(&file, "kept").unwrap();
+        crate::backup::with_request_harness("runner", || {
+            let mut store = recovered.backup().lock();
+            assert!(store.agent_history_storage().is_some());
+            store
+                .snapshot_for_background_write("held-worker", &file, "returned", "job")
+                .unwrap()
+                .unwrap();
+            store.set_storage_dir_for_harness(storage, crate::harness::Harness::Opencode, 72);
+            assert_eq!(store.history("held-worker", &file).len(), 1);
+        });
+        std::fs::write(project.join("release"), "").unwrap();
+        settled(&restarted, &key).await;
+        recovered.bash_background().detach();
     }
 
     #[cfg(test)]

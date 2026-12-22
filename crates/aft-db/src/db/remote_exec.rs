@@ -1,6 +1,10 @@
 //! Durable catalog routing rows. Callers decode them into domain values.
 
-use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use super::{DbMutex, MaintenanceWriteError};
+use parking_lot::Mutex;
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PolicyKey {
@@ -97,7 +101,121 @@ pub fn confine(conn: &Connection, key: &PolicyKey) -> rusqlite::Result<()> {
     Ok(())
 }
 
-pub fn lookup(
+/// When admitted calls last used each saved policy, until storage maintenance
+/// writes the times to `last_used`. A call only notes its use here, in memory,
+/// so it never waits for a write to the shared connection.
+///
+/// `last_used` only orders rows that preserved harness names left for the same
+/// worker, scope epoch and preset (see `runner_harness_keys`). Nothing expires
+/// by it, so a time that is written a minute late, or lost in a crash, changes
+/// neither whether a policy exists nor what it allows.
+#[derive(Default)]
+pub struct PendingPolicyUses(Mutex<PendingUses>);
+
+#[derive(Default)]
+struct PendingUses {
+    latest: HashMap<PolicyKey, u64>,
+    written: Option<Instant>,
+}
+
+impl PendingPolicyUses {
+    pub fn note(&self, key: PolicyKey, now_ms: u64) {
+        let mut uses = self.0.lock();
+        let latest = uses.latest.entry(key).or_insert(now_ms);
+        *latest = now_ms.max(*latest);
+    }
+
+    /// The noted time that maintenance has not written yet.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn noted(&self, key: &PolicyKey) -> Option<u64> {
+        self.0.lock().latest.get(key).copied()
+    }
+}
+
+/// Write the noted uses, unless that was done less than `interval` ago, so
+/// each policy row is written at most once per interval. Uses that couldn't be
+/// written stay noted for the next run.
+pub(crate) fn write_policy_uses(
+    db: &DbMutex,
+    interval: Duration,
+    wait: Duration,
+) -> Result<(), MaintenanceWriteError> {
+    let uses: Vec<_> = {
+        let mut pending = db.policy_uses().0.lock();
+        if pending.latest.is_empty() || pending.written.is_some_and(|at| at.elapsed() < interval) {
+            return Ok(());
+        }
+        pending.latest.drain().collect()
+    };
+    let written = super::patient_maintenance_write(db, wait, |conn| {
+        if conn.is_readonly("main")? {
+            return Ok(());
+        }
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        {
+            let mut update = tx.prepare(
+                "UPDATE remote_exec_policies SET last_used=?9
+                 WHERE project_root=?1 AND harness=?2 AND session=?3 AND principal=?4
+                 AND owner=?5 AND scope_ref=?6 AND preset=?7 AND epoch=?8 AND last_used<?9",
+            )?;
+            for (key, now_ms) in &uses {
+                let v = key.values();
+                let epoch = key.epoch.to_string();
+                update.execute(params![
+                    v[0],
+                    v[1],
+                    v[2],
+                    v[3],
+                    v[4],
+                    v[5],
+                    v[6],
+                    epoch,
+                    *now_ms as i64
+                ])?;
+            }
+        }
+        tx.commit()
+    });
+    match written {
+        Ok(()) => db.policy_uses().0.lock().written = Some(Instant::now()),
+        Err(_) => {
+            for (key, now_ms) in uses {
+                db.policy_uses().note(key, now_ms);
+            }
+        }
+    }
+    written
+}
+
+/// The row saved for exactly this scope epoch.
+pub fn exact(conn: &Connection, key: &PolicyKey) -> rusqlite::Result<Option<PolicyRow>> {
+    let v = key.values();
+    conn.query_row(
+        "SELECT params FROM remote_exec_policies
+         WHERE project_root=?1 AND harness=?2 AND session=?3 AND principal=?4
+         AND owner=?5 AND scope_ref=?6 AND preset=?7 AND epoch=?8",
+        params![
+            v[0],
+            v[1],
+            v[2],
+            v[3],
+            v[4],
+            v[5],
+            v[6],
+            key.epoch.to_string()
+        ],
+        |row| {
+            Ok(PolicyRow {
+                params: row.get(0)?,
+            })
+        },
+    )
+    .optional()
+}
+
+/// Copy the newest older epoch's row to this epoch, and return it. The copy
+/// must exist before the older scope's end deletes the row it came from.
+pub fn carry_forward(
     tx: &Transaction<'_>,
     key: &PolicyKey,
     now: u64,
@@ -225,4 +343,69 @@ pub fn forget_scope(
         "DELETE FROM remote_exec_policies WHERE owner=?1 AND scope_ref=?2 AND epoch=?3",
         params![owner, scope_ref, epoch.to_string()],
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn policy_uses_are_written_at_most_once_per_interval_with_the_latest_time() {
+        const HOUR: Duration = Duration::from_secs(3600);
+        const WAIT: Duration = Duration::from_secs(10);
+        let dir = tempfile::tempdir().unwrap();
+        let db = DbMutex::new(crate::db::open(&dir.path().join("aft.db")).unwrap());
+        let key = PolicyKey {
+            project_root: "/project".into(),
+            harness: "broca".into(),
+            session: "one".into(),
+            principal: "reserved:broca".into(),
+            owner: "owner".into(),
+            scope_ref: "work".into(),
+            epoch: 7,
+            preset: "worker".into(),
+        };
+        let row = PolicyRow {
+            params: "{}".into(),
+        };
+        let mut other = key.clone();
+        other.session = "two".into();
+        for key in [&key, &other] {
+            insert(&db.lock().unwrap(), key, &row, 100).unwrap();
+        }
+        let last_used = || -> Vec<i64> {
+            let conn = db.lock().unwrap();
+            let mut rows = conn
+                .prepare("SELECT last_used FROM remote_exec_policies ORDER BY session")
+                .unwrap();
+            let times = rows
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            times
+        };
+
+        {
+            // A call notes its use while another thread uses the connection.
+            let _held = db.lock().unwrap();
+            db.policy_uses().note(key.clone(), 300);
+            db.policy_uses().note(key.clone(), 200);
+        }
+        assert_eq!(last_used(), [100, 100]);
+        write_policy_uses(&db, HOUR, WAIT).unwrap();
+        assert_eq!(last_used(), [300, 100]);
+
+        db.policy_uses().note(key.clone(), 400);
+        write_policy_uses(&db, HOUR, WAIT).unwrap();
+        assert_eq!(last_used(), [300, 100], "the interval has not passed");
+
+        // A failed write keeps the use for the next run.
+        let foreign = Connection::open(dir.path().join("aft.db")).unwrap();
+        foreign.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert!(write_policy_uses(&db, Duration::ZERO, Duration::ZERO).is_err());
+        foreign.execute_batch("ROLLBACK").unwrap();
+        write_policy_uses(&db, Duration::ZERO, WAIT).unwrap();
+        assert_eq!(last_used(), [400, 100]);
+    }
 }

@@ -167,3 +167,168 @@ fn backup_bookkeeping_wrapped_write_keeps_undo_entry_and_post_state() {
     );
     assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
 }
+
+/// Every ordinary way to change a file must leave a finished undo step, so that
+/// undoing it right away overwrites exactly what AFT left and saves nothing.
+#[test]
+fn every_ordinary_mutation_finishes_its_undo_step() {
+    let (root, ctx) = fixture();
+    ctx.update_config(|config| {
+        config.format_on_edit = true;
+        config.formatter = [("rust".to_string(), "rustfmt".to_string())].into();
+        // What a shell command needs before AFT runs it as an edit instead.
+        config.experimental_bash_rewrite = true;
+        config.bash.changed_files = aft::config::BashChangedFiles::Off;
+        config.sandbox.profile.head = aft::config::SandboxMode::Off;
+    });
+    aft::commands::register_shell_handlers();
+    let session = "backup-bookkeeping";
+    let read = |name: &str| std::fs::read_to_string(root.path().join(name)).ok();
+    let bash = |foreground: bool| {
+        request(
+            "bash",
+            serde_json::json!({
+                "command": "cat >> notes.txt << 'EOF'\nappended\nEOF",
+                "foreground_orchestrate": foreground,
+            }),
+        )
+    };
+    let patch = "*** Begin Patch\n*** Update File: notes.txt\n@@\n-before\n+after\n\
+                 *** Add File: added.txt\n+added\n*** End Patch";
+    let tool = |name: &str, arguments: serde_json::Value| {
+        request(
+            "tool_call",
+            serde_json::json!({"name": name, "arguments": arguments}),
+        )
+    };
+    let mutations = [
+        (
+            "create",
+            request(
+                "write",
+                serde_json::json!({"file": "added.txt", "content": "new\n"}),
+            ),
+        ),
+        (
+            "write",
+            tool(
+                "write",
+                serde_json::json!({"path": "notes.txt", "content": "new\n"}),
+            ),
+        ),
+        (
+            "edit",
+            tool(
+                "edit",
+                serde_json::json!({"path": "notes.txt", "oldString": "before", "newString": "after"}),
+            ),
+        ),
+        (
+            "formatted edit",
+            tool(
+                "edit",
+                serde_json::json!({
+                    "path": "small.rs",
+                    "oldString": "pub fn small() {}",
+                    "newString": "pub  fn   formatted( ) { }",
+                }),
+            ),
+        ),
+        (
+            "batch",
+            request(
+                "batch",
+                serde_json::json!({
+                    "file": "notes.txt",
+                    "edits": [{"match": "before", "replacement": "after"}],
+                }),
+            ),
+        ),
+        (
+            "patch",
+            request("apply_patch", serde_json::json!({"patch_text": patch})),
+        ),
+        (
+            "delete",
+            request("delete_file", serde_json::json!({"file": "notes.txt"})),
+        ),
+        (
+            "move",
+            request(
+                "move_file",
+                serde_json::json!({"file": "notes.txt", "destination": "added.txt"}),
+            ),
+        ),
+        ("dispatched bash rewrite", bash(false)),
+        ("foreground bash rewrite", bash(true)),
+    ];
+    for (name, mutation) in mutations {
+        if cfg!(windows) && name.contains("bash") {
+            continue; // Windows shells never take the rewrite.
+        }
+        for leftover in ["added.txt", "notes.txt"] {
+            let _ = std::fs::remove_file(root.path().join(leftover));
+        }
+        std::fs::write(root.path().join("notes.txt"), "before\n").unwrap();
+        std::fs::write(root.path().join("small.rs"), "pub fn small() {}\n").unwrap();
+        let files = ["added.txt", "notes.txt", "small.rs"];
+        let before = files.map(read);
+
+        let DispatchOutcome::Immediate(response) = dispatch_outcome(mutation, &ctx) else {
+            panic!("{name}: a rewritten or direct mutation answers at once");
+        };
+        assert!(response.success, "{name}: {response:?}");
+        let after = files.map(read);
+        assert_ne!(after, before, "{name} must change a file: {response:?}");
+        if name == "formatted edit" {
+            assert_eq!(after[2].as_deref(), Some("pub fn formatted() {}\n"));
+        }
+        for file in files {
+            for entry in ctx
+                .backup()
+                .lock()
+                .history(session, &root.path().join(file))
+            {
+                assert!(entry.post_state.is_some(), "{name}: {file} is unfinished");
+            }
+        }
+
+        let undo = dispatch(request("undo", serde_json::json!({})), &ctx);
+        assert!(undo.success, "{name}: {undo:?}");
+        assert!(
+            undo.data["external_change_checkpoint"].is_null(),
+            "{name}: {undo:?}"
+        );
+        assert_eq!(files.map(read), before, "{name}");
+    }
+}
+
+/// A handler that panics still finishes its step at once. Leaving that to the
+/// next request would record whatever is at the path by then as AFT's result.
+#[test]
+fn a_panicking_mutation_records_what_it_left() {
+    let (root, ctx) = fixture();
+    let path = root.path().join("small.rs");
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _finish = aft::run_tool_call::FinishUndoSteps(&ctx);
+        ctx.backup()
+            .lock()
+            .snapshot_with_op("backup-bookkeeping", &path, "writing", Some("panics"))
+            .unwrap();
+        std::fs::write(&path, "written before the panic").unwrap();
+        panic!("injected handler failure");
+    }));
+    assert!(panicked.is_err());
+    std::fs::write(&path, "written later").unwrap();
+
+    let undo = dispatch(request("undo", serde_json::json!({})), &ctx);
+    assert!(undo.success, "{undo:?}");
+    assert!(
+        undo.data["external_change_checkpoint"].is_string(),
+        "{undo:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "pub fn small() {}\n"
+    );
+}

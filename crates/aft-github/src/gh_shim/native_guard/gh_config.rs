@@ -62,7 +62,8 @@ impl Snapshot {
         if SIGNAL_STATE.load(Ordering::SeqCst) != SNAPSHOT_ACTIVE {
             return Err(io::ErrorKind::Interrupted.into());
         }
-        command.spawn()
+        use crate::process_spawn::CommandExt as _;
+        command.spawn_locked()
     }
 
     pub(in crate::gh_shim) fn forward_signals(&self, child: &Child, group: bool) {

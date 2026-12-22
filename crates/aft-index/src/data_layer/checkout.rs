@@ -52,6 +52,7 @@ pub(super) use build_admission::COLD_BUILD_CAP;
 mod build_report;
 #[cfg(test)]
 mod cold_build_probe;
+mod comparison;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub mod composed_checks;
@@ -70,12 +71,13 @@ mod fold;
 mod grammar;
 mod kept_graph;
 mod memory_profile;
+mod other_readers;
 mod recording;
 use recording::{changed_members, same_member, with_changes};
 mod refresh;
 #[cfg(any(test, feature = "test-support"))]
 mod refresh_test_access;
-pub use refresh::RefreshCounts;
+pub use refresh::{RefreshCounts, SupersededOverlay};
 pub(crate) mod resume;
 pub(crate) mod staged_records;
 mod status_view;
@@ -86,6 +88,8 @@ mod text_query;
 use text_build::TextBuild;
 #[cfg(test)]
 mod grammar_parity_tests;
+#[cfg(test)]
+mod idle_lease_tests;
 #[cfg(test)]
 pub(super) mod publication_tests;
 // CPU time comes from `getrusage`, which Windows lacks.
@@ -132,6 +136,8 @@ pub struct SourceWork {
     /// Passes over the files: a scan reads every file whose stat does not
     /// prove its recorded content, and a build's scan parses what it reads.
     pub scans: usize,
+    /// Those of `scans` that compared the whole checkout with its state.
+    pub comparisons: usize,
     /// Full graph rebuilds, not text-only scans or incremental builds from
     /// another checkout's published graph.
     pub(crate) cold_builds: usize,
@@ -565,6 +571,7 @@ struct Live {
     /// changes nobody reported may be found: until it ends, the call graph
     /// is not reported ready.
     rescanning: bool,
+    comparison: comparison::Comparison,
     /// Whether a build is running.
     building: bool,
     build_waiters: Vec<Box<dyn FnOnce() + Send + Sync>>,
@@ -594,6 +601,7 @@ struct Live {
     failure: Option<Failure>,
 }
 
+pub(crate) use comparison::COMPARE_STAGE;
 pub use status_view::Failure;
 
 /// The files resolved again since a publication, with the paths they were
@@ -1059,18 +1067,7 @@ impl Checkout {
             Err(DataError::Cancelled | DataError::DiskFullWaiting) => {}
             Err(error) => {
                 self.touch_memory();
-                live.failure = Some(Failure {
-                    stage,
-                    error: error.to_string(),
-                    refusal: error.refusal().cloned(),
-                    busy: matches!(error, DataError::Busy(_)),
-                    names_no_member: error.names_no_member(),
-                    at_ms: std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map_or(0, |elapsed| {
-                            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
-                        }),
-                });
+                live.failure = Some(Failure::new(stage, error));
             }
             Ok(_) => {
                 if stage == "build"
@@ -1101,53 +1098,6 @@ impl Checkout {
             .published
             .as_ref()
             .is_none_or(|published| self.planes.callgraph && !published.graph_built)
-    }
-
-    /// Marks a rescan as started: until [`Self::end_rescan`], the call
-    /// graph is reported building, so a reader that needs exact answers
-    /// waits for what the rescan finds instead of answering without it.
-    pub fn begin_rescan(&self) {
-        self.write_live().rescanning = true;
-    }
-
-    /// Ends what [`Self::begin_rescan`] started.
-    pub fn end_rescan(&self) {
-        self.write_live().rescanning = false;
-    }
-
-    /// Compares the checkout's files with its current state and records
-    /// every difference as a change: files edited, added or removed while no
-    /// watcher reported them, because the root was unbound or the event had
-    /// not arrived yet. Like a bind, it reads only files whose stat no longer
-    /// proves their recorded content. Returns how many paths it recorded.
-    ///
-    /// # Errors
-    ///
-    /// When the checkout cannot be scanned.
-    pub fn rescan(&self) -> Result<usize, DataError> {
-        let current = {
-            let live = self.live.read().expect("no panics while holding it");
-            match (&live.state, &live.published) {
-                (Some(state), _) => Arc::clone(state),
-                (None, Some(published)) => Arc::new(published.state.clone()),
-                (None, None) => return Ok(0),
-            }
-        };
-        let scanned = scan(
-            &self.root,
-            &self.layer.policy,
-            Some(&current),
-            &ChangeSink::default(),
-        )
-        .map_err(|error| DataError::Scan(error.to_string()))?;
-        let changed = changed_members(&current, &scanned.state);
-        let mut retry = changed.iter().cloned().collect::<BTreeSet<_>>();
-        retry.extend(current.skipped_directories().keys().cloned());
-        retry.extend(scanned.state.skipped_directories().keys().cloned());
-        // Recording scans each path again under the same rules, so a change
-        // recorded meanwhile is taken from the disk once more, not lost.
-        self.record_paths(&retry.into_iter().collect::<Vec<_>>())?;
-        Ok(changed.len())
     }
 
     /// Records that `paths` (relative to the root, such as a watcher or an
@@ -2176,92 +2126,6 @@ impl Checkout {
         Ok(published)
     }
 
-    /// Segments of the current generation that no other checkout's state
-    /// reads (see [`Self::segments_read_by`]), nor `own`, the state this
-    /// publication publishes, when `own_reads` says it reads from them.
-    /// A build's new segment holds everything its state needs that other
-    /// checkouts do not already read, so a build passes `false`; a
-    /// publication of changes holds only what changed, so its state keeps
-    /// reading the rest from older segments. A unit only the new segment
-    /// holds counts as found nowhere, so it keeps any segment this build
-    /// cannot read; a unit the new segment holds again keeps its older
-    /// holder for one more publication. Vector segments follow their own
-    /// rule ([`super::vectors::needed_vector_segments`]), over every other
-    /// checkout's state and `own`, since no new segment holds vectors.
-    fn unneeded(
-        &self,
-        own: &CheckoutState,
-        own_reads: bool,
-        bound: &[CheckoutState],
-    ) -> Result<Unneeded, DataError> {
-        self.unneeded_besides(self.checkout, own, own_reads, bound)
-    }
-
-    /// [`Self::unneeded`] for a publication of checkout `besides` with the
-    /// state `own`, which may be another checkout of the family than this
-    /// one (a fold on its behalf). The vector rule also keeps what the
-    /// states of `bound` read: checkouts bound in this process, whose
-    /// changes not yet published read vectors no published state names.
-    fn unneeded_besides(
-        &self,
-        besides: CheckoutId,
-        own: &CheckoutState,
-        own_reads: bool,
-        bound: &[CheckoutState],
-    ) -> Result<Unneeded, DataError> {
-        let snapshot = self.family.snapshot().map_err(DataError::store)?;
-        let (states, gone) = match self.states_besides(&snapshot, besides)? {
-            OtherStates::Read { states, gone, .. } => (states, gone),
-            // A state this build cannot read could need any segment.
-            OtherStates::Unreadable { gone } => {
-                return Ok(Unneeded {
-                    segments: Vec::new(),
-                    checkouts: gone,
-                });
-            }
-        };
-        let mut readers = states.iter().collect::<Vec<_>>();
-        if own_reads {
-            readers.push(own);
-        }
-        let read = self.segments_read_by(&snapshot, &readers)?;
-        let mut needed = read.needed;
-        if !own_reads {
-            readers.push(own);
-        }
-        readers.extend(bound);
-        let usable = read
-            .usable
-            .iter()
-            .map(|&index| {
-                read.opened[index]
-                    .as_deref()
-                    .expect("usable segments are open")
-            })
-            .collect::<Vec<_>>();
-        for (&index, vectors) in read
-            .usable
-            .iter()
-            .zip(super::vectors::needed_vector_segments(
-                &usable,
-                &readers,
-                super::vectors::unix_ms(),
-            )?)
-        {
-            needed[index] |= vectors;
-        }
-        Ok(Unneeded {
-            segments: read
-                .entries
-                .iter()
-                .zip(needed)
-                .filter(|(_, needed)| !needed)
-                .map(|(entry, _)| entry.id)
-                .collect(),
-            checkouts: gone,
-        })
-    }
-
     /// For each segment of `snapshot`, in manifest order, whether a member
     /// of `states` reads a text unit, content record or call-graph fragment
     /// from it. For each one a member needs, readers take the newest
@@ -2303,6 +2167,7 @@ impl Checkout {
             .filter(|&index| opened[index].is_some())
             .collect::<Vec<_>>();
         let mut needed = vec![false; entries.len()];
+        let mut unheld = HashSet::new();
         {
             let segment = |index: usize| opened[index].as_ref().expect("usable segments are open");
             // TextLocator numbers only the segments that have a text
@@ -2342,13 +2207,12 @@ impl Checkout {
                             needed[holder] = true;
                             note(member, ReadUnit::Text(record.content), holder);
                         }
-                        Some(_) => {}
-                        None if record.kind == PathKind::Text
-                            && record.stat.size <= self.layer.policy.max_indexed_len =>
-                        {
-                            needs_unusable = true;
+                        located => {
+                            unheld.insert(ReadUnit::Text(record.content));
+                            needs_unusable |= located.is_none()
+                                && record.kind == PathKind::Text
+                                && record.stat.size <= self.layer.policy.max_indexed_len;
                         }
-                        None => {}
                     }
                     if !record.language.is_empty() {
                         let key = crate::data_layer::content::record_key(
@@ -2371,7 +2235,10 @@ impl Checkout {
                                 needed[usable[holder]] = true;
                                 note(member, ReadUnit::Record(key), usable[holder]);
                             }
-                            None => needs_unusable = true,
+                            None => {
+                                unheld.insert(ReadUnit::Record(key));
+                                needs_unusable = true;
+                            }
                         }
                     }
                     if let Some(fragment) = state.fragment(position) {
@@ -2393,7 +2260,10 @@ impl Checkout {
                                 needed[usable[holder]] = true;
                                 note(member, ReadUnit::Fragment(key), usable[holder]);
                             }
-                            None => needs_unusable = true,
+                            None => {
+                                unheld.insert(ReadUnit::Fragment(key));
+                                needs_unusable = true;
+                            }
                         }
                     }
                 }
@@ -2411,13 +2281,8 @@ impl Checkout {
             opened,
             usable,
             needed,
+            unheld,
         })
-    }
-
-    /// The states of the family's other checkouts in `snapshot`, apart from
-    /// those whose folder is gone, which are listed by id.
-    fn other_states(&self, snapshot: &Snapshot) -> Result<OtherStates, DataError> {
-        self.states_besides(snapshot, self.checkout)
     }
 
     /// The current state of every checkout of this family bound through
@@ -2438,84 +2303,9 @@ impl Checkout {
             .iter()
             .filter_map(|live| {
                 let live = live.read().expect("no panics while holding it");
-                live.state.as_deref().cloned().or_else(|| {
-                    live.published
-                        .as_ref()
-                        .map(|published| published.state.clone())
-                })
+                live.current().cloned()
             })
             .collect()
-    }
-
-    /// [`Self::other_states`]: every checkout's state in `snapshot` but
-    /// that of `besides`.
-    fn states_besides(
-        &self,
-        snapshot: &Snapshot,
-        besides: CheckoutId,
-    ) -> Result<OtherStates, DataError> {
-        let mut states = Vec::new();
-        let mut ids = Vec::new();
-        let mut gone = Vec::new();
-        for state_ref in snapshot.manifest().checkouts() {
-            if state_ref.checkout == besides {
-                continue;
-            }
-            match snapshot.checkout_state(state_ref.checkout) {
-                Ok(Some(state)) if state.root().is_some_and(folder_is_gone) => {
-                    gone.push(state_ref.checkout);
-                }
-                Ok(Some(state)) => {
-                    states.push(state);
-                    ids.push(state_ref.checkout);
-                }
-                Ok(None) => {}
-                // A state this build cannot read: an older format version,
-                // or damaged. One a newer build wrote is not among them: it
-                // fails the build with its refusal, so nothing is written,
-                // retired or reclaimed over it.
-                Err(error) if error.is_unusable_file() => {
-                    return Ok(OtherStates::Unreadable { gone });
-                }
-                Err(error) => return Err(DataError::store(error)),
-            }
-        }
-        Ok(OtherStates::Read { states, ids, gone })
-    }
-
-    /// The units the family's other checkouts read, each with the segment
-    /// they read it from; `None` when another checkout's state cannot be
-    /// read, since that state could read anything.
-    fn read_by_others(&self, snapshot: &Snapshot) -> Result<Option<ReadByOthers>, DataError> {
-        self.read_by_others_than(snapshot, self.checkout)
-    }
-
-    /// [`Self::read_by_others`] for the checkouts other than `besides`.
-    fn read_by_others_than(
-        &self,
-        snapshot: &Snapshot,
-        besides: CheckoutId,
-    ) -> Result<Option<ReadByOthers>, DataError> {
-        let OtherStates::Read { states, .. } = self.states_besides(snapshot, besides)? else {
-            return Ok(None);
-        };
-        let mut read = ReadByOthers::default();
-        if states.is_empty() {
-            return Ok(Some(read));
-        }
-        let others = states.iter().collect::<Vec<_>>();
-        self.segments_read_noting(snapshot, &others, |_, unit, holder| match unit {
-            ReadUnit::Text(key) => {
-                read.text.insert(key, holder);
-            }
-            ReadUnit::Record(key) => {
-                read.records.insert(key, holder);
-            }
-            ReadUnit::Fragment(key) => {
-                read.fragments.insert(key, holder);
-            }
-        })?;
-        Ok(Some(read))
     }
 
     /// Leaves out of a build's new segment the text units, content records
@@ -2717,7 +2507,7 @@ impl Checkout {
         let bound = self.bound_states();
         let mut session = self.writer()?;
         let started_from = published
-            ._snapshot
+            .snapshot()
             .manifest()
             .checkout(self.checkout)
             .cloned();
@@ -2736,12 +2526,10 @@ impl Checkout {
         // segment in the store alone, without ever counting it as its own.
         #[cfg(test)]
         publication_tests::next_phase(&mut phase, "reuse");
-        let read_by_others = self.read_by_others(&snapshot)?;
-        let mut shared = read_by_others
-            .as_ref()
-            .map_or_else(SharedUnits::default, |read| {
-                read.leave_out(Some(&mut text_units), None, |_| true)
-            });
+        let others = self.other_readers(&snapshot)?;
+        let mut shared = others.units().map_or_else(SharedUnits::default, |read| {
+            read.leave_out(Some(&mut text_units), None, |_| true)
+        });
         #[cfg(test)]
         publication_tests::next_phase(&mut phase, "write");
         let mut pending = session.create_segment().map_err(DataError::store)?;
@@ -2771,7 +2559,7 @@ impl Checkout {
                     failures.join("; ")
                 )));
             }
-            if let Some(read) = &read_by_others {
+            if let Some(read) = others.units() {
                 let left = read.leave_out(None, Some(&mut sections), |_| true);
                 shared.records = left.records;
                 shared.fragments = left.fragments;
@@ -2815,12 +2603,12 @@ impl Checkout {
         // the store, one more open file each.
         #[cfg(test)]
         publication_tests::next_phase(&mut phase, "retirement");
-        let unneeded = self.unneeded(&state, true, &bound)?;
+        let unneeded = self.unneeded_with(&snapshot, &others, &state, &bound)?;
         let retired_segments = unneeded.segments.len();
         let retired_checkouts = unneeded.checkouts.len();
         #[cfg(test)]
         publication_tests::next_phase(&mut phase, "commit");
-        attempt.commit_delta(
+        let published_as = attempt.commit_delta(
             session,
             &Publication {
                 add_segments: vec![segment],
@@ -2837,13 +2625,8 @@ impl Checkout {
         // shares with it; a build of this checkout leaves those units where
         // they are, so it is not counted. When another checkout's state
         // cannot be read, every segment this checkout reads is.
-        let others_read = match self.other_states(&snapshot)? {
-            OtherStates::Read { states, .. } if !states.is_empty() => {
-                let others = states.iter().collect::<Vec<_>>();
-                self.segments_read_by(&snapshot, &others)?.needed
-            }
-            _ => vec![false; read.needed.len()],
-        };
+        let others_read = self.read_by_others_after(&snapshot, published_as, segment, &others)?;
+        drop(others);
         let report = DeltaReport {
             paths: changes.len(),
             fragments: fragments.len(),
@@ -3251,6 +3034,8 @@ impl Checkout {
             }
             Err(error) => return Err(DataError::store(error)),
         };
+        #[cfg(test)]
+        publication_tests::note_published_open();
         let (segments, unusable) = self.open_segments(&snapshot)?;
         let identity = format!(
             "{}:{}",
@@ -3318,6 +3103,8 @@ struct Published {
     /// The family generation it was read from and its state's digest.
     identity: String,
     state: CheckoutState,
+    /// The generation's segments that hold more than vectors, which the
+    /// meaning plane reads through a lease of its own.
     segments: Vec<Arc<Segment>>,
     /// Each segment's text sections that hold any, checked when the
     /// publication was opened, in `segments` order: a text query rebuilds
@@ -3338,9 +3125,10 @@ struct Published {
     /// by position, read from its segment on first use (see
     /// [`CheckoutView::published_path_text`]).
     path_texts: PathTextMemo,
-    /// Holds the lease that keeps this generation's files on disk while any
-    /// view reads them.
-    _snapshot: Snapshot,
+    /// Holds the lease that keeps `segments` on disk while any view reads
+    /// them. It can move to a later generation that names the same ones (see
+    /// [`Self::move_lease`]), so its generation can be newer than `identity`'s.
+    lease: RwLock<Arc<Snapshot>>,
 }
 
 /// How one plane of a checkout stands.
@@ -3375,8 +3163,11 @@ pub struct CheckoutStatus {
     /// Files in a parsed language that the call graph does not cover,
     /// because extracting them failed. The plane can be ready with some.
     pub unparsed: usize,
+    /// Changes may be missing: the last comparison with the files failed, or
+    /// a change could not be recorded. No plane is ready meanwhile.
+    pub uncompared: bool,
     /// The last build or call-graph refresh failed, and none has succeeded
-    /// since; [`Checkout::failure`] says why.
+    /// since, or the comparison with the files failed too often; [`Checkout::failure`] says why.
     pub failed: bool,
     /// The planes the checkout builds; a plane that is off reports
     /// [`PlaneStatus::Off`].
@@ -3399,6 +3190,8 @@ pub struct CheckoutView {
     /// A rescan was running when the view was taken (see
     /// [`Checkout::rescan`]).
     rescanning: bool,
+    /// The last comparison with the files failed (see [`comparison`]).
+    uncompared: bool,
     graph: Arc<dyn SliceSource + Send + Sync>,
     /// What the call graph resolved since the publication.
     refreshed: Option<Arc<Refreshed>>,
@@ -3419,6 +3212,12 @@ impl Published {
         snapshot: Snapshot,
         memory_epoch: Arc<std::sync::atomic::AtomicU64>,
     ) -> Result<Self, DataError> {
+        // Vectors come and go with every fill of the repository. Held open
+        // here, a merged-away vector segment would keep its disk space.
+        let segments = segments
+            .into_iter()
+            .filter(|segment| !super::vectors::vector_only(segment))
+            .collect::<Vec<_>>();
         let mut sections = Vec::new();
         let mut texts = Vec::new();
         for (index, segment) in segments.iter().enumerate() {
@@ -3497,7 +3296,7 @@ impl Published {
             unparsed,
             dead_code: DeadCodeMemo::new(memory_epoch),
             path_texts,
-            _snapshot: snapshot,
+            lease: RwLock::new(Arc::new(snapshot)),
         })
     }
 
@@ -3538,7 +3337,9 @@ impl CheckoutView {
     /// Names what text answers this view gives: it differs between two
     /// views whenever any text answer can, that is a new publication or any
     /// recorded change (a second edit of one path included). A call-graph
-    /// refresh alone keeps it. For keying caches of text answers.
+    /// refresh alone keeps it, and so does another checkout's publication
+    /// that leaves this one's state and segments as they are. For keying
+    /// caches of text answers.
     #[must_use]
     pub fn text_generation(&self) -> String {
         format!("{}:{}", self.published.identity, self.sequence)
@@ -3591,7 +3392,7 @@ impl CheckoutView {
     pub fn status(&self) -> CheckoutStatus {
         let paths = self.published.state.paths().len();
         let text = match self.published.membership.missing() {
-            0 => PlaneStatus::Ready,
+            0 if !self.uncompared => PlaneStatus::Ready,
             missing => PlaneStatus::Building {
                 done: paths.saturating_sub(missing),
                 total: Some(paths),
@@ -3602,7 +3403,7 @@ impl CheckoutView {
                 done: 0,
                 total: None,
             },
-            0 if self.rescanning => PlaneStatus::Building {
+            0 if self.rescanning || self.uncompared => PlaneStatus::Building {
                 done: 0,
                 total: None,
             },
@@ -3620,6 +3421,7 @@ impl CheckoutView {
             callgraph_pending: self.callgraph_pending.len(),
             building: false,
             unparsed: self.unparsed.len(),
+            uncompared: self.uncompared,
             failed: false,
             planes: self.planes,
         }
@@ -4107,10 +3909,13 @@ struct SegmentsRead {
     usable: Vec<usize>,
     /// By place in the manifest: some given state reads from it.
     needed: Vec<bool>,
+    /// Units the given states name that no segment in `opened` holds. A text
+    /// that is stored without an index counts as one.
+    unheld: HashSet<ReadUnit>,
 }
 
 /// A unit a checkout's state reads from a segment.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum ReadUnit {
     Text(ContentKey),
     Record(RecordKey),
@@ -4225,13 +4030,6 @@ pub struct SharedUnits {
     pub text_units: usize,
     pub records: usize,
     pub fragments: usize,
-}
-
-struct Unneeded {
-    /// Segments no checkout reads any more.
-    segments: Vec<SegmentId>,
-    /// Other checkouts of the family whose folder is gone.
-    checkouts: Vec<CheckoutId>,
 }
 
 /// Whether the checkout folder `root` is confirmed gone: it is not found
@@ -4861,7 +4659,7 @@ impl MemoryParts {
             unparsed,
             dead_code,
             path_texts,
-            _snapshot,
+            lease,
             ..
         } = &**published;
         self.shared += aft_store::heap::COUNTS
@@ -4870,7 +4668,7 @@ impl MemoryParts {
             + identity.heap_bytes(seen)
             + state.heap_bytes(seen)
             + segments.heap_bytes(seen)
-            + _snapshot.heap_bytes(seen);
+            + lease.heap_bytes(seen);
         self.text +=
             texts.heap_bytes(seen) + membership.heap_bytes(seen) + path_texts.heap_bytes(seen);
         self.callgraph +=
@@ -4967,9 +4765,13 @@ impl Checkout {
             parts.text += text_overlay + live.text_members.heap_bytes(seen);
             parts.shared += live.state.heap_bytes(seen)
                 + live.early.heap_bytes(seen)
-                + live.failure.as_ref().map_or(0, |failure| {
-                    failure.error.heap_bytes(seen) + failure.refusal.heap_bytes(seen)
-                });
+                + [&live.failure, &live.comparison.failure]
+                    .into_iter()
+                    .flatten()
+                    .map(|failure| {
+                        failure.error.heap_bytes(seen) + failure.refusal.heap_bytes(seen)
+                    })
+                    .sum::<usize>();
             // A changed path's record is the checkout's; what the call graph
             // reads from it (its parse, or a configuration file's bytes) is
             // the call graph's.
@@ -5135,7 +4937,7 @@ impl CheckoutView {
     /// needs every current path asks the disk instead.
     #[must_use]
     pub fn rescanning(&self) -> bool {
-        self.rescanning
+        self.rescanning || self.uncompared
     }
 }
 
@@ -8493,7 +8295,7 @@ pub fn other() { callee(); }
         let sibling = disk_retry_checkout(store.path(), sibling_root.path(), family());
         sibling.build().unwrap();
         let before = checkout.family.newest_generation().unwrap();
-        assert!(checkout.view().unwrap().published._snapshot.generation() < before);
+        assert!(checkout.view().unwrap().published.snapshot().generation() < before);
         assert!(!checkout.build().unwrap().superseded);
         assert_eq!(checkout.family.newest_generation().unwrap(), before.next());
     }
@@ -8528,7 +8330,7 @@ pub fn other() { callee(); }
             assert!(matches!(result, Err(DataError::DiskFull)), "{result:?}");
             assert_eq!(checkout.family.newest_generation().unwrap(), installed);
             assert_eq!(
-                checkout.view().unwrap().published._snapshot.generation(),
+                checkout.view().unwrap().published.snapshot().generation(),
                 before
             );
             assert!(
@@ -8543,7 +8345,7 @@ pub fn other() { callee(); }
             space.set(Some(100 + (1 << 30)));
             assert!(checkout.publish_changes().unwrap().is_none());
             assert_eq!(
-                checkout.view().unwrap().published._snapshot.generation(),
+                checkout.view().unwrap().published.snapshot().generation(),
                 installed
             );
             assert_eq!(checkout.family.newest_generation().unwrap(), installed);

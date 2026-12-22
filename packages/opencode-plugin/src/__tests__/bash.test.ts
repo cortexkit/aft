@@ -183,6 +183,22 @@ function createHarness(
   return { calls, ctx, tool: createBashTool(ctx, aftSearchRegistered) };
 }
 
+test("local-secret sudo metadata reaches the engine even on a stale off surface", async () => {
+  const sudo = { purpose: "Install", expects: "Installed", undoable: "unknown" };
+  for (const enabled of [false, true]) {
+    const { calls, tool: bash } = createHarness(
+      () => ({ success: true, output: "" }),
+      undefined,
+      false,
+      {
+        secrets: { local: { enabled } },
+      } as PluginContext["config"],
+    );
+    await bash.execute({ command: "sudo apt install x", sudo }, createMockSdkContext());
+    expect(calls.find((call) => call.command === "bash")?.params.sudo).toEqual(sudo);
+  }
+});
+
 function safeParse(schema: unknown, value: unknown): { success: boolean } {
   return (schema as SafeParseSchema).safeParse(value);
 }
@@ -1890,6 +1906,28 @@ describe("bash_status tool", () => {
         `output page (next outputOffset: 13, has_more: false):\ncaptured page${suffix}`,
       );
     }
+  });
+
+  test("bash_status forwards extend_timeout and appends the confirmation once", async () => {
+    const line =
+      "Timeout extended: the task stops at 31 minutes after launch if it is still running.";
+    const { statusTool, calls } = makeCtx(() => ({
+      success: true,
+      status: "running",
+      timeout_extension: line,
+    }));
+    const text = await statusTool.execute(
+      { taskId: "bash-running", extend_timeout: 60_000 },
+      createMockSdkContext(),
+    );
+    expect(text).toContain("Task bash-running: running");
+    expect(
+      String(text)
+        .split("\n")
+        .filter((candidate) => candidate === line),
+    ).toHaveLength(1);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.params.extend_timeout).toBe(60_000);
   });
 
   test("PTY lost exit status uses the approved line and real kills stay killed", async () => {

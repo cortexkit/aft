@@ -10,8 +10,55 @@ fn token(grant: &Permission) -> Option<&str> {
     permissions.first().map(String::as_str)
 }
 
-pub(super) fn freeze(ctx: &AppContext, grant: &Permission) -> Option<Arc<host::ProgramOffer>> {
-    host::make_program_offer(ctx, token(grant)?)
+/// Work out the save offers this card could carry, with the database released
+/// while each reads the project's worktree registrations.
+pub(super) fn draft(
+    db: &crate::db::DbMutex,
+    ctx: &AppContext,
+    key: &AskKey,
+    permission: &Permission,
+) -> Result<OfferDrafts, String> {
+    if !ctx.grant_revoke_gate().programs_ready() {
+        return Ok(Vec::new());
+    }
+    let conn = db.lock().map_err(|error| error.to_string())?;
+    // A worker's escape request can wait for its head's answer before a card is
+    // filed. A retry of such a request may keep the token saved with the first
+    // try, so draft an offer for that one too.
+    let saved = asks::get(&conn, key)
+        .map_err(|error| error.to_string())?
+        .filter(|record| {
+            record
+                .request
+                .as_ref()
+                .and_then(head_route::retry_origin)
+                .is_some()
+        })
+        .and_then(|record| record.pending)
+        .filter(|saved| saved != permission);
+    drop(conn);
+    Ok([Some(permission), saved.as_ref()]
+        .into_iter()
+        .flatten()
+        .filter_map(|grant| host::draft_program_offer(ctx, token(grant)?))
+        .collect())
+}
+
+/// Attach the draft for `grant` if the proof behind it still holds. `conn` is
+/// the connection whose lock files the card.
+pub(super) fn freeze(
+    conn: &rusqlite::Connection,
+    ctx: &AppContext,
+    grant: &Permission,
+    drafts: OfferDrafts,
+) -> Option<Arc<host::ProgramOffer>> {
+    let token = token(grant)?;
+    let draft = drafts.into_iter().find(|draft| draft.grant_id() == token)?;
+    if !ctx.grant_revoke_gate().programs_ready() {
+        return None;
+    }
+    let current = crate::db::saved_authority::SavedAuthority::read(conn).ok()?;
+    draft.offer(ctx, &current)
 }
 
 pub(super) fn existing(ctx: &AppContext, grant: &Permission) -> Option<Arc<host::ProgramOffer>> {

@@ -78,11 +78,11 @@ impl Slot {
             let graph = self.pending.join(GRAPH);
             let projection = GraphProjection::load(published)?;
             let linked = projection.exact_source().and_then(|source| {
-                let entry = published._snapshot.manifest().segment(source.id())?;
+                let len = published.snapshot().manifest().segment(source.id())?.len;
                 // The snapshot pins the immutable source until this link
                 // exists. Reclamation can then unlink either name alone.
                 link(source.path(), &graph).ok()?;
-                Some(entry.len)
+                Some(len)
             });
             let len = if let Some(len) = linked {
                 len
@@ -92,7 +92,9 @@ impl Slot {
                     SegmentMeta {
                         family: family.id(),
                         segment: SegmentId::new(0),
-                        incarnation: WriterIncarnation::new(published._snapshot.generation().get()),
+                        incarnation: WriterIncarnation::new(
+                            published.snapshot().generation().get(),
+                        ),
                         created_unix_ms: 0,
                     },
                 )
@@ -232,7 +234,7 @@ impl Checkout {
             .as_ref()
             .filter(|published| {
                 published.graph_built
-                    && published._snapshot.manifest().checkout(self.checkout) == before
+                    && published.snapshot().manifest().checkout(self.checkout) == before
             })
             .cloned()
     }
@@ -407,7 +409,7 @@ impl Checkout {
                 return Ok(KeptCommit::Skipped);
             };
             if writer.base().checkout(self.checkout)
-                != served._snapshot.manifest().checkout(self.checkout)
+                != served.snapshot().manifest().checkout(self.checkout)
             {
                 return Ok(KeptCommit::Skipped);
             }

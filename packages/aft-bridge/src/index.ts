@@ -198,6 +198,8 @@ export {
   isBlankParam,
   isEmptyParam,
   isFindReplaceOnlyEdit,
+  requireStringArray,
+  UNDO_FILES_REFUSAL,
   usableZoomTargets,
 } from "./coerce.js";
 export {

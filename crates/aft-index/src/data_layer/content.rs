@@ -186,6 +186,9 @@ pub fn scan_policy() -> aft_store::scan::ScanPolicy {
             CSharpProjects::is_membership_config_path(path)
                 .then_some(CSharpProjects::PROJECT_READ_LIMIT)
         }),
+        // A marker exists for a moment, and the watcher never reports its
+        // removal, so a scan that recorded one would keep it for good.
+        skip_file: Some(crate::watcher_markers::is_marker_path),
         ..aft_store::scan::ScanPolicy::default()
     }
 }

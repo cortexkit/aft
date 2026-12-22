@@ -1,5 +1,6 @@
 //! Explicit durable/artifact locations and conservative cache-volume repair.
 
+use crate::process_spawn::CommandExt as _;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io;
@@ -2815,7 +2816,7 @@ fn legacy_process_snapshot(
         command.process_group(0);
     }
     let deadline = Instant::now() + timeout;
-    let mut child = command.spawn().map_err(|error| {
+    let mut child = command.spawn_locked().map_err(|error| {
         io::Error::new(
             error.kind(),
             format!("{label}: cannot start process scan: {error}; cleanup refused"),

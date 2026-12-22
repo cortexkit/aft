@@ -39,7 +39,9 @@ pub fn handle_with_dispatch(
     })
 }
 
-fn handle_on_route(req: &RawRequest, ctx: &AppContext, dispatch: &DispatchFn<'_>) -> Response {
+/// Dispatch a tool for an already pinned SubC route without resolving a
+/// second (standalone) actor from the envelope.
+pub fn handle_on_route(req: &RawRequest, ctx: &AppContext, dispatch: &DispatchFn<'_>) -> Response {
     let Some(name) = req
         .params
         .get("name")

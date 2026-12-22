@@ -247,6 +247,10 @@ pub(super) type Candidates = Vec<(RouteChannel, RouteIdentity)>;
 pub struct CallRead {
     pub(super) owners: Option<Candidates>,
     pub(super) policies: Option<Result<codemode::SavedPolicies, ErrorBody>>,
+    /// The call is already recorded in the call ledger, which owns its answer.
+    /// It keeps this mark while it waits for a read, because recording it again
+    /// would make it wait for its own ledger row.
+    pub(super) recorded: bool,
 }
 
 pub(super) enum FrameAdmission {
@@ -255,13 +259,21 @@ pub(super) enum FrameAdmission {
     Refused(DecodedFrame, ErrorBody),
 }
 
+/// `recorded` is true for a call that the call ledger already admitted.
 pub(super) fn admit_frame(
     routes: &HashMap<RouteChannel, RouteIdentity>,
     route: RouteChannel,
-    decoded: DecodedFrame,
+    mut decoded: DecodedFrame,
+    recorded: bool,
     waits: &mut persistence::DatabaseWaits,
     executor: &Executor,
 ) -> FrameAdmission {
+    if recorded {
+        decoded
+            .codemode_policies
+            .get_or_insert_with(Default::default)
+            .recorded = true;
+    }
     let decide = |decoded: &DecodedFrame| {
         codemode::admit_with_saved(
             routes,
@@ -277,7 +289,11 @@ pub(super) fn admit_frame(
             },
             |identity| {
                 let Some(ctx) = executor.actor_context(&identity.root) else {
-                    return Some(Err(remote_policy::policy_unavailable()));
+                    return Some(Err(remote_policy::policy_unavailable(
+                        &identity.session,
+                        "codemode_owners.admit_frame.context",
+                        "policy route has no executor context",
+                    )));
                 };
                 if ctx.database_runtime_unconfigured()
                     || (remote_policy::key(identity, Some("worker")).is_none()
@@ -328,16 +344,26 @@ pub(super) fn admit_frame(
                     .with_detail(json!({"reason":"cancelled", "call_key":call_key}));
                 FrameAdmission::Refused(decoded, error)
             } else {
+                // Reading the owner's saved policy to choose this route is not
+                // a use; running the call is, once the ledger admitted it.
+                if recorded {
+                    if let Some(ctx) = executor.actor_context(&effective.root) {
+                        remote_policy::note_use(
+                            &ctx,
+                            remote_policy::source(&effective, Some("worker")),
+                        );
+                    }
+                }
                 FrameAdmission::Ready(decoded, Some(effective))
             }
         }
         codemode::Admission::Refused(error) => FrameAdmission::Refused(decoded, error),
-        codemode::Admission::AwaitPolicies(owners) => match waits
-            .read_codemode_policies(decoded, owners, executor)
-        {
-            Ok(()) => FrameAdmission::Deferred,
-            Err(decoded) => FrameAdmission::Refused(decoded, remote_policy::policy_unavailable()),
-        },
+        codemode::Admission::AwaitPolicies(owners) => {
+            match waits.read_codemode_policies(decoded, owners, executor) {
+                Ok(()) => FrameAdmission::Deferred,
+                Err((decoded, error)) => FrameAdmission::Refused(decoded, error),
+            }
+        }
         codemode::Admission::AwaitOwner(_) => unreachable!("saved identity wait already resolved"),
     }
 }

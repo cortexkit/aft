@@ -2,6 +2,10 @@
 
 use super::*;
 
+/// Shown when a remote pipeline exits 0 and the runner sent no status for each
+/// of its parts, so a failure before the last command would go unnoticed.
+pub(crate) const REMOTE_PIPELINE_NOTE: &str = "note: only the last command's exit code is known; an earlier part of the pipe may have failed.";
+
 /// Append the pipeline-failure note after compression and output capping. The
 /// note is intentionally derived from the same scanner used before spawning;
 /// the status file only supplies numeric results for those already-known
@@ -20,36 +24,35 @@ pub(super) fn append_pipeline_warning(
     if metadata.pipeline_segments.len() < 2 {
         return;
     }
-    let mut status_file = match open_task_artifact(paths, TaskArtifact::PipelineStatus) {
-        Ok(file) => file,
-        Err(_) => {
-            let Some(shell) = metadata.pipeline_status_unavailable.as_deref() else {
+    // A remote job's values come from inside the job: they are shown, and
+    // nothing may be decided from them. They describe the last pipeline that
+    // ran, so only one entry per part of this pipeline matches them to names.
+    let status_file = open_task_artifact(paths, TaskArtifact::PipelineStatus).ok();
+    let status_file_missing = status_file.is_none();
+    let statuses = status_file
+        .and_then(|mut file| file.read_all().ok())
+        .and_then(|bytes| {
+            String::from_utf8_lossy(&bytes)
+                .lines()
+                .map(|line| line.trim().parse::<i32>().ok())
+                .collect::<Option<Vec<_>>>()
+        })
+        .filter(|statuses| statuses.len() == metadata.pipeline_segments.len());
+    let Some(statuses) = statuses else {
+        let footer = if metadata.remote.is_some() && !metadata.local_fallback_started {
+            REMOTE_PIPELINE_NOTE.to_string()
+        } else {
+            let shell = metadata.pipeline_status_unavailable.as_deref();
+            let Some(shell) = shell.filter(|_| status_file_missing) else {
                 return;
             };
-            let footer = format!(
+            format!(
                 "note: pipeline status unavailable under {shell}; an upstream failure may be masked by the final segment's exit code."
-            );
-            if cache.output_preview.trim().is_empty() {
-                cache.output_preview = footer;
-            } else {
-                cache.output_preview = format!("{}\n{footer}", cache.output_preview.trim_end());
-            }
-            return;
-        }
-    };
-    let Ok(status_bytes) = status_file.read_all() else {
+            )
+        };
+        append_note(cache, footer);
         return;
     };
-    let Some(statuses) = String::from_utf8_lossy(&status_bytes)
-        .lines()
-        .map(|line| line.trim().parse::<i32>().ok())
-        .collect::<Option<Vec<_>>>()
-    else {
-        return;
-    };
-    if statuses.len() != metadata.pipeline_segments.len() {
-        return;
-    }
     let Some((failing_index, failing_code)) = statuses
         .iter()
         .enumerate()
@@ -71,10 +74,14 @@ pub(super) fn append_pipeline_warning(
         failing_code,
         final_segment,
     );
+    append_note(cache, footer);
+}
+
+fn append_note(cache: &mut TerminalOutputCache, note: String) {
     if cache.output_preview.trim().is_empty() {
-        cache.output_preview = footer;
+        cache.output_preview = note;
     } else {
-        cache.output_preview = format!("{}\n{}", cache.output_preview.trim_end(), footer,);
+        cache.output_preview = format!("{}\n{note}", cache.output_preview.trim_end());
     }
 }
 
@@ -140,15 +147,32 @@ pub(super) fn stream_endings(streams: [&str; 2]) -> Vec<String> {
         .collect()
 }
 
-/// Put back any stream's final line that compression dropped, and return those
-/// final lines so the later byte caps keep them. Summary extractors may see
-/// stderr's final "Finished" line and conclude the tail is intact even though
-/// stdout's verdict vanished.
-pub(super) fn restore_stream_endings(compressed: &mut String, endings: &[String]) -> Vec<String> {
+/// Put back any stream's final line that compression dropped or cut, and
+/// return those final lines so the later byte caps keep them. Summary
+/// extractors may see stderr's final "Finished" line and conclude the tail is
+/// intact even though stdout's verdict vanished.
+pub(super) fn restore_stream_endings(
+    compressed: &mut CompressionResult,
+    endings: &[String],
+) -> Vec<String> {
     for ending in endings {
         let last = ending.lines().last().unwrap();
-        if !compressed.lines().any(|line| line.trim_end() == last) {
-            *compressed = crate::compress::line_cut::ensure_final_lines(ending, compressed);
+        if compressed.text.lines().any(|line| line.trim_end() == last) {
+            continue;
+        }
+        let cut_form = compressed
+            .text
+            .lines()
+            .rfind(|line| crate::compress::line_cut::is_cut_form_of(line.trim_end(), last));
+        if let Some(line) = cut_form {
+            // Appending the whole line would show it twice.
+            let start = line.as_ptr() as usize - compressed.text.as_ptr() as usize;
+            let range = start..start + line.len();
+            compressed.text.replace_range(range, last);
+            compressed.cut_lines = compressed.cut_lines.saturating_sub(1);
+        } else {
+            compressed.text =
+                crate::compress::line_cut::ensure_final_lines(ending, &compressed.text);
         }
     }
     endings
@@ -170,14 +194,14 @@ pub(super) fn render_compressed_with_recovery(
     // the legitimate final newline that `echo` and most commands emit, so
     // agent-facing output diverged from native bash ("hello" vs "hello\n") and
     // broke the no-JSON-envelope contract. Collapse excess trailing blank lines
-    // to one, but keep that one when the content had a trailing newline. NOTE:
-    // the check must read the ORIGINAL text — strip_plain_truncation_marker_lines
-    // rebuilds via `.lines().join("\n")`, which itself drops the trailing newline.
+    // to one, but keep that one when the content had a trailing newline.
+    //
+    // A `...<truncated N bytes>...` line stays where the compressor or the
+    // capture was cut. Without it the lines on both sides read as neighbours,
+    // so a diff's changes appear under another file's header.
     let compression_input_line_count = compressed.input_line_count;
     let had_trailing_newline = compressed.text.ends_with('\n');
-    let mut text = strip_plain_truncation_marker_lines(&compressed.text)
-        .trim_end()
-        .to_string();
+    let mut text = compressed.text.trim_end().to_string();
     if had_trailing_newline && !text.is_empty() {
         text.push('\n');
     }
@@ -189,7 +213,7 @@ pub(super) fn render_compressed_with_recovery(
     let mut recovery = RecoveryContext {
         final_lines,
         dropped_by_class: compressed.dropped_by_class,
-        had_inner_drop: compressed.had_inner_drop,
+        had_inner_drop: compressed.had_inner_drop || compressed.cut_lines > 0,
         offset_hint_eligible: compressed.offset_hint_eligible,
         offset_start_line: compressed.offset_start_line,
         byte_truncated: input_truncated,
@@ -318,14 +342,6 @@ pub(super) fn append_recovery_marker(body: &str, marker: &str) -> String {
     output
 }
 
-fn strip_plain_truncation_marker_lines(input: &str) -> String {
-    input
-        .lines()
-        .filter(|line| !is_plain_truncation_marker(line.trim()))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 /// The cache without its recovery marker lines, remembering where each kept
 /// line sits in the cache. The text equals joining the kept lines with `\n`.
 fn strip_recovery_marker_line_pieces(input: &str) -> super::super::output::PiecedText {
@@ -343,16 +359,6 @@ fn strip_recovery_marker_line_pieces(input: &str) -> super::super::output::Piece
         body.copy(input, start..start + line.len());
     }
     body
-}
-
-fn is_plain_truncation_marker(line: &str) -> bool {
-    let Some(rest) = line.strip_prefix("...<truncated ") else {
-        return false;
-    };
-    let Some(bytes) = rest.strip_suffix(" bytes>...") else {
-        return false;
-    };
-    !bytes.is_empty() && bytes.chars().all(|ch| ch.is_ascii_digit())
 }
 
 /// The completion preview of `cache`, with the cache byte range every copied
@@ -391,7 +397,12 @@ pub(super) fn completion_preview_pieces_for_cache(
                 cache.output_truncated,
             );
         }
-        let body = strip_recovery_marker_line_pieces(&cache.output_preview);
+        // Without a cut there is no marker, only output that may look like one.
+        let body = if recovery.has_visible_drop() {
+            strip_recovery_marker_line_pieces(&cache.output_preview)
+        } else {
+            PiecedText::whole(&cache.output_preview)
+        };
         let mut completion_recovery = recovery.clone();
         completion_recovery.byte_truncated = true;
         if let Some(marker) = recovery_marker(&completion_recovery) {
@@ -651,7 +662,6 @@ impl BgTaskRegistry {
             }
             append_remote_report(&mut snapshot.output_preview, &state.metadata);
         }
-        #[cfg(unix)]
         if let Some(runtime) = self
             .inner
             .secret_proxies

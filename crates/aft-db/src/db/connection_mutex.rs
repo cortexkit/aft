@@ -33,13 +33,21 @@ const SQL_EXCERPT_CHARS: usize = 160;
 /// `get_mut`), so swapping it in changes no locking behaviour.
 pub struct DbMutex {
     inner: Mutex<TrackedConnection>,
+    /// Uses of saved policies that storage maintenance still has to write.
+    /// They sit beside the connection so that noting one never waits for it.
+    policy_uses: super::remote_exec::PendingPolicyUses,
 }
 
 impl DbMutex {
     pub fn new(connection: TrackedConnection) -> Self {
         Self {
             inner: Mutex::new(connection),
+            policy_uses: Default::default(),
         }
+    }
+
+    pub fn policy_uses(&self) -> &super::remote_exec::PendingPolicyUses {
+        &self.policy_uses
     }
 
     /// Blocks until the connection is free. The caller's source location is
@@ -65,6 +73,12 @@ impl DbMutex {
             ))),
             Err(TryLockError::WouldBlock) => Err(TryLockError::WouldBlock),
         }
+    }
+
+    /// Whether some thread holds the connection right now. Unlike `try_lock`
+    /// it records no hold.
+    pub(crate) fn is_held(&self) -> bool {
+        matches!(self.inner.try_lock(), Err(TryLockError::WouldBlock))
     }
 
     pub fn into_inner(self) -> LockResult<TrackedConnection> {

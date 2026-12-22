@@ -126,6 +126,29 @@ describe("aft_safety adapter", () => {
     });
   });
 
+  test("undo refuses files before it previews or undoes anything", async () => {
+    const { api, tools } = makeMockApi();
+    const { bridge, calls } = makeMockBridge(() => ({ success: true, paths: [], text: "ok" }));
+    registerSafetyTool(api, makePluginContext(bridge));
+    const undo = (files: unknown) => executeTool(tools.get("aft_safety")!, { op: "undo", files });
+    for (const files of [["a.ts"], "a.ts"]) {
+      await expect(undo(files)).rejects.toThrow("aft_safety: 'files' isn't used by undo;");
+    }
+    expect(calls).toHaveLength(0);
+    await undo(["", " "]);
+    expect(calls.map((call) => call.command)).toEqual(["undo_preview", "tool_call"]);
+  });
+
+  test("restore refuses files it cannot read instead of restoring everything", async () => {
+    const { api, tools } = makeMockApi();
+    const { bridge, calls } = makeMockBridge();
+    registerSafetyTool(api, makePluginContext(bridge));
+    await expect(
+      executeTool(tools.get("aft_safety")!, { op: "restore", name: "cp", files: { a: 1 } }),
+    ).rejects.toThrow("aft_safety: 'files' must be an array of strings");
+    expect(calls).toHaveLength(0);
+  });
+
   for (const outside_project of ["refuse", "ask"] as const) {
     test(`restore checks every preview path with outside_project=${outside_project}`, async () => {
       const { api, tools } = makeMockApi();

@@ -28,6 +28,10 @@ pub(super) const ALWAYS_CAPABILITY: &str = "sandbox-escape-always/v1";
 #[cfg(unix)]
 #[path = "sandbox_escape/program_offer.rs"]
 mod program_offer;
+#[cfg(unix)]
+type OfferDrafts = Vec<aft_engine::sandbox_spawn::sandbox_escape::ProgramOfferDraft>;
+#[cfg(not(unix))]
+type OfferDrafts = ();
 
 #[path = "sandbox_escape/head_route.rs"]
 pub(in crate::subc) mod head_route;
@@ -675,9 +679,13 @@ fn answered_by_person(metadata: &serde_json::Map<String, Value>) -> bool {
 
 /// Prepare a sandbox card in the same access_asks row machinery as a shell
 /// permission. The row's added variant remains readable as Shell by old builds.
+///
+/// `offer_context` carries whether the card service accepts save offers.
+/// Working an offer out reads the project's files, so this takes the database
+/// unlocked and locks it only to read and write the ask's records.
 #[allow(clippy::too_many_arguments)]
 pub fn prepare(
-    conn: &rusqlite::Connection,
+    db: &crate::db::DbMutex,
     identity: &RouteIdentity,
     tool: &str,
     arguments: &Value,
@@ -685,15 +693,47 @@ pub fn prepare(
     own_holder: Option<&str>,
     card_check: CardCheck,
     offer_context: Option<(&AppContext, bool)>,
-) -> rusqlite::Result<Prep> {
-    let stamp =
-        consent_stamp(identity).expect("sandbox escape preflight requires an approval scope");
+) -> Result<Prep, String> {
     // Key the ask to the caller so a codemode retry keeps approvals for paths
     // flagged by the shell scanner, even though its session owns the card.
     let key = AskKey {
         scope: access_grants::scope_key(identity),
         args_hash: args_hash(identity, tool, arguments),
     };
+    #[cfg(unix)]
+    let drafts = match offer_context {
+        Some((ctx, true)) => program_offer::draft(db, ctx, &key, permission)?,
+        _ => OfferDrafts::default(),
+    };
+    #[cfg(not(unix))]
+    let drafts = ();
+    let conn = db.lock().map_err(|error| error.to_string())?;
+    prepare_locked(
+        &conn,
+        identity,
+        key,
+        permission,
+        own_holder,
+        card_check,
+        offer_context.map(|(ctx, _)| ctx),
+        drafts,
+    )
+    .map_err(|error| error.to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_locked(
+    conn: &rusqlite::Connection,
+    identity: &RouteIdentity,
+    key: AskKey,
+    permission: &Permission,
+    own_holder: Option<&str>,
+    card_check: CardCheck,
+    ctx: Option<&AppContext>,
+    drafts: OfferDrafts,
+) -> rusqlite::Result<Prep> {
+    let stamp =
+        consent_stamp(identity).expect("sandbox escape preflight requires an approval scope");
     let selector = selector(stamp);
     let mut existing_person_ask = false;
     if let Some(record) = asks::get(conn, &key)? {
@@ -705,7 +745,7 @@ pub fn prepare(
                 let request = request_params(call_key, grant, card_check);
                 let grant =
                     refreshed_grant(conn, &key, call_key, &request, grant.clone(), permission)?;
-                let request = offered_request(conn, request, &grant, offer_context);
+                let request = offered_request(conn, request, &grant, ctx, drafts);
                 return Ok(Prep::Ask(Prepared {
                     key,
                     call_key: call_key.clone(),
@@ -728,7 +768,7 @@ pub fn prepare(
         ) {
             #[cfg(unix)]
             let grant = if recovery_is_live_only(&request) {
-                if let Some((ctx, _)) = offer_context {
+                if let Some(ctx) = ctx {
                     if let Some(offer) = program_offer::existing(ctx, &grant) {
                         request
                             .as_object_mut()
@@ -774,11 +814,12 @@ pub fn prepare(
         conn,
         request_params(&call_key, permission, card_check),
         permission,
-        offer_context,
+        ctx,
+        drafts,
     );
     let mut stored = stored_request(&request);
     let head_request = (!existing_person_ask
-        && offer_context.is_some_and(|(ctx, _)| head_route::eligible(identity, ctx, permission)))
+        && ctx.is_some_and(|ctx| head_route::eligible(identity, ctx, permission)))
     .then(|| {
         head_route::mark_owned(&mut stored);
         head_route::RequestOrigin::New
@@ -830,20 +871,15 @@ fn offered_request(
     conn: &rusqlite::Connection,
     #[cfg_attr(not(unix), allow(unused_mut))] mut request: Value,
     permission: &Permission,
-    offer_context: Option<(&AppContext, bool)>,
+    ctx: Option<&AppContext>,
+    drafts: OfferDrafts,
 ) -> Value {
     #[cfg(unix)]
-    if let Some((ctx, true)) = offer_context {
-        if ctx.grant_revoke_gate().programs_ready()
-            && crate::db::program_grants::writable_store(conn).unwrap_or(false)
-        {
-            if let Some(offer) = program_offer::freeze(ctx, permission) {
-                request["sandbox_escape"][ALWAYS_PROGRAMS] = json!(&offer.member);
-            }
-        }
+    if let Some(offer) = ctx.and_then(|ctx| program_offer::freeze(conn, ctx, permission, drafts)) {
+        request["sandbox_escape"][ALWAYS_PROGRAMS] = json!(&offer.member);
     }
     #[cfg(not(unix))]
-    let _ = (conn, permission, offer_context);
+    let _ = (conn, permission, ctx, drafts);
     request
 }
 

@@ -130,6 +130,7 @@ fn launcher_plans_disable_pipeline_status_capture() {
     let launcher = SpawnPlan::launcher_for_test(
         crate::sandbox_profile::SandboxProfile {
             secret_proxy: false,
+            local_secret: None,
             data_policy: Default::default(),
             v: crate::sandbox_profile::SANDBOX_PROFILE_VERSION,
             mode: crate::config::SandboxMode::Strict,

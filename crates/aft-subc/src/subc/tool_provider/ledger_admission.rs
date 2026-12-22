@@ -74,8 +74,10 @@ impl LedgerEdge {
         let check = metrics
             .step_order
             .begin_key_check(decoded, identity, candidate.clone())?;
-        let sweep_due = self.sweep_due(&identity.root, Instant::now());
-        let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+        let (timing_tx, timing_rx) = tokio::sync::oneshot::channel();
+        // Stored by the job itself: a session stop may already have queued the
+        // next ledger job, which needs the result.
+        let slot = check.slot();
         let request_id = id.clone();
         let root = identity.root.clone();
         let submitted = Instant::now();
@@ -84,51 +86,52 @@ impl LedgerEdge {
             Lane::CallLedger,
             id.clone(),
             Box::new(move |ctx| {
-                let result = timing::measure_queued(submitted, || {
-                    run(
-                        ctx,
-                        &id,
-                        candidate,
-                        None,
-                        include_tool_result_body,
-                        sweep_due,
-                    )
-                    .map(|result| result.map(|(admission, _)| admission))
+                let checked = timing::measure_queued(submitted, || {
+                    run(ctx, &id, candidate, None, include_tool_result_body)
+                        .map(|result| result.map(|(admission, _)| admission))
                 });
-                let _ = result_tx.send(result);
+                let timing = checked.1;
+                *slot.lock().unwrap() = Some(checked);
+                let _ = timing_tx.send(timing);
                 Response::success(id, json!({}))
             }),
         );
         let metrics = metrics.clone();
         tokio::spawn(async move {
             let response = await_executor_response(rx, "ledger-admission".into()).await;
-            let checked = result_rx
-                .await
-                .unwrap_or((Err(response), Default::default()));
+            let timing = timing_rx.await.unwrap_or_else(|_| {
+                *check.slot().lock().unwrap() = Some((Err(response), Default::default()));
+                Default::default()
+            });
             // Past its deadline the gate admits the call without this probe
             // and drops its timings. The admission then queues behind the
             // probe in the same per-root lane, so a slow probe's split is
             // the only record of what that admission waited for.
-            if KeyCheckResult::abandoned(&check) && checked.1.total() >= SLOW_ABANDONED_PROBE {
+            if KeyCheckResult::abandoned(&check)
+                && check.is_unread()
+                && timing.total() >= SLOW_ABANDONED_PROBE
+            {
                 log::warn!(
                     "slow step-key probe finished after the gate stopped waiting: request={request_id} root={} {}",
                     root.as_path().display(),
-                    checked.1.summary()
+                    timing.summary()
                 );
             }
-            metrics.step_order.key_checked_with_timing(&check, checked);
+            metrics.step_order.key_check_finished();
         });
         Ok(())
     }
 }
 
+/// Admit one call, or only look its key up when `create_state` is `None`.
+/// The call waits for this, so it does nothing else: storage maintenance
+/// removes expired ledger rows (`call_ledger::sweep_backlog`).
 pub(super) fn run(
     ctx: &AppContext,
     request_id: &str,
     call: LedgerCall,
     create_state: Option<State>,
     include_body: bool,
-    sweep_due: bool,
 ) -> Result<Option<Admitted>, Response> {
     // A keyed read needs the same durable admission as a keyed writer.
     if let Some(refusal) = ctx.database_runtime_refusal(request_id, "bash") {
@@ -152,32 +155,26 @@ pub(super) fn run(
             "Call ledger database mutex is poisoned",
         )
     })?;
-    let now = ledger::now_ms();
-    if sweep_due {
-        ledger::sweep(&conn, now).map_err(|error| unavailable(error.to_string()))?;
-    }
-    ledger::reduce_expired(&conn, &call.key, now)
-        .and_then(|_| {
-            ledger::admit_or_probe(
-                &conn,
-                &call.key,
-                &call.digest,
-                call.scope.as_ref(),
-                create_state,
-                include_body,
+    ledger::admit_or_probe(
+        &conn,
+        &call.key,
+        &call.digest,
+        call.scope.as_ref(),
+        create_state,
+        include_body,
+        ledger::now_ms(),
+    )
+    .map(|result| {
+        result.map(|(admission, event_id)| {
+            (
+                admission,
+                event_id.map(|event_id| Undispatched {
+                    db: db.clone(),
+                    key: call.key,
+                    event_id,
+                }),
             )
         })
-        .map(|result| {
-            result.map(|(admission, event_id)| {
-                (
-                    admission,
-                    event_id.map(|event_id| Undispatched {
-                        db: db.clone(),
-                        key: call.key,
-                        event_id,
-                    }),
-                )
-            })
-        })
-        .map_err(|error| unavailable(error.to_string()))
+    })
+    .map_err(|error| unavailable(error.to_string()))
 }

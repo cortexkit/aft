@@ -1573,7 +1573,7 @@ mod tests {
         std::fs::create_dir(&target).unwrap();
         let mut builder = GitignoreBuilder::new(&root);
         builder.add_line(None, "target/").unwrap();
-        let matcher = Arc::new(RwLock::new(Some(Arc::new(builder.build().unwrap()))));
+        let matcher = Arc::new(RwLock::new(Some(Arc::new(builder.build().unwrap().into()))));
         let (tx, rx) = mpsc::channel();
         let watcher = ProjectWatcher::create(
             root.clone(),
@@ -1861,7 +1861,7 @@ mod tests {
 
         let mut builder = GitignoreBuilder::new(&canonical_root);
         builder.add(canonical_root.join(".gitignore"));
-        *matcher.write().unwrap() = Some(Arc::new(builder.build().unwrap()));
+        *matcher.write().unwrap() = Some(Arc::new(builder.build().unwrap().into()));
         // Deliver the write to the old callback before starting the new
         // stream; that callback is suppressed in this test so replay must
         // recover the event from the journal without a full rescan.
@@ -2017,7 +2017,7 @@ mod tests {
         let target = canonical_root.join("target");
         let mut builder = GitignoreBuilder::new(&canonical_root);
         builder.add(root.path().join(".gitignore"));
-        let matcher = Arc::new(RwLock::new(Some(Arc::new(builder.build().unwrap()))));
+        let matcher = Arc::new(RwLock::new(Some(Arc::new(builder.build().unwrap().into()))));
         let exclusions =
             derive_excluded_subtrees(&canonical_root, &matcher, Some(WATCHER_EXCLUSION_LIMIT));
         let exclusion_paths = watcher_exclusion_paths(&exclusions);
@@ -2079,7 +2079,7 @@ mod tests {
         let excluded = canonical_root.join("node_modules");
         let mut builder = GitignoreBuilder::new(&canonical_root);
         builder.add(root.path().join(".gitignore"));
-        let matcher = Arc::new(RwLock::new(Some(Arc::new(builder.build().unwrap()))));
+        let matcher = Arc::new(RwLock::new(Some(Arc::new(builder.build().unwrap().into()))));
         let generation = Arc::new(AtomicU64::new(1));
         let config = WatcherFilterConfig::new(canonical_root.clone(), None);
         let counters = crate::watcher_backend::counters::watcher_counters_for_root(&canonical_root);
@@ -2191,7 +2191,7 @@ mod tests {
         let canonical_root = std::fs::canonicalize(root).unwrap();
         let mut builder = GitignoreBuilder::new(&canonical_root);
         builder.add(root.join(".gitignore"));
-        let matcher = Arc::new(RwLock::new(Some(Arc::new(builder.build().unwrap()))));
+        let matcher = Arc::new(RwLock::new(Some(Arc::new(builder.build().unwrap().into()))));
         let generation = Arc::new(AtomicU64::new(1));
         let (tx, rx) = mpsc::channel();
         let watcher = ProjectWatcher::create(
@@ -2361,7 +2361,7 @@ mod tests {
         let nested = root.join("packages/plugin/node_modules");
         let mut builder = GitignoreBuilder::new(&root);
         builder.add(root.join(".gitignore"));
-        let matcher = Arc::new(RwLock::new(Some(Arc::new(builder.build().unwrap()))));
+        let matcher = Arc::new(RwLock::new(Some(Arc::new(builder.build().unwrap().into()))));
         let plan =
             derive_watcher_exclusion_plan(&root, &matcher, Some(WATCHER_EXCLUSION_LIMIT)).unwrap();
         let exclusion_paths = watcher_exclusion_paths(&plan.selected);

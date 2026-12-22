@@ -1,3 +1,5 @@
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+
 #[cfg(feature = "test-hooks")]
 mod conformance_custody_gate;
 #[cfg(feature = "test-hooks")]
@@ -292,6 +294,62 @@ mod db_unit_test_fence {
     }
 }
 
+fn is_local_secret_helper_invocation(
+    program: &std::ffi::OsStr,
+    first_arg: Option<&std::ffi::OsStr>,
+) -> bool {
+    std::path::Path::new(program)
+        .file_name()
+        .is_some_and(|name| name == std::ffi::OsStr::new("aft-local-secret-helper"))
+        || first_arg == Some(std::ffi::OsStr::new("local-secret-helper"))
+}
+
+#[cfg(test)]
+mod local_secret_helper_dispatch_tests {
+    use super::is_local_secret_helper_invocation;
+    use std::ffi::OsStr;
+    use std::path::Path;
+
+    #[test]
+    fn explicit_helper_entry_requires_the_first_argument() {
+        let program = OsStr::new("aft");
+        assert!(is_local_secret_helper_invocation(
+            program,
+            Some(OsStr::new("local-secret-helper"))
+        ));
+        assert!(!is_local_secret_helper_invocation(program, None));
+        for arg in ["--version", "sandbox-launch", "--local-secret-helper"] {
+            assert!(!is_local_secret_helper_invocation(
+                program,
+                Some(OsStr::new(arg))
+            ));
+        }
+    }
+
+    #[test]
+    fn askpass_entry_uses_the_program_basename_not_the_prompt() {
+        for program in [
+            Path::new("aft-local-secret-helper").to_path_buf(),
+            Path::new("helpers").join("aft-local-secret-helper"),
+        ] {
+            for first_arg in [
+                None,
+                Some(OsStr::new("Password:")),
+                Some(OsStr::new("--version")),
+            ] {
+                assert!(is_local_secret_helper_invocation(
+                    program.as_os_str(),
+                    first_arg
+                ));
+            }
+        }
+        assert!(!is_local_secret_helper_invocation(
+            Path::new("aft-local-secret-helper").join("aft").as_os_str(),
+            Some(OsStr::new("Password:"))
+        ));
+    }
+}
+
 /// Stack for the thread that runs AFT's entry point and the standalone request
 /// loop. The loop handles every tool call itself, including compiling and
 /// running downloaded WebAssembly grammars, which needs several MiB of stack
@@ -354,6 +412,12 @@ fn run_entry() -> std::process::ExitCode {
     let mut argv = std::env::args_os();
     let executable = argv.next().unwrap_or_default();
     let args: Vec<_> = argv.collect();
+    // sudo askpass receives only the prompt as an argument, so it selects the
+    // helper by executable name instead of the explicit helper-mode token.
+    // Check before argument parsing, which would reject the prompt as a command.
+    if is_local_secret_helper_invocation(&executable, args.first().map(|arg| arg.as_os_str())) {
+        std::process::exit(1);
+    }
     // Both GitHub CLI entry points give the shim the entire argument list,
     // including help and flags that look like AFT options.
     let invocation = if aft::gh_shim::is_shim_invocation(&executable, &args) {
@@ -1795,7 +1859,8 @@ fn dispatch_on_route(req: RawRequest, ctx: &AppContext) -> Response {
     let (watcher_pending, callgraph_pending) =
         aft::response_finalize::query_pending(ctx, &req.command);
     let requester = (req.id.clone(), req.session().to_owned());
-    let backup_bookkeeping = !aft::run_tool_call::is_read_only_request(&req);
+    let _finish_undo_steps = (!aft::run_tool_call::is_read_only_request(&req))
+        .then(|| aft::run_tool_call::FinishUndoSteps(ctx));
     let close_data_walks = matches!(
         req.command.as_str(),
         "grep" | "glob" | "semantic_search" | "outline" | "zoom"
@@ -1826,11 +1891,6 @@ fn dispatch_on_route(req: RawRequest, ctx: &AppContext) -> Response {
         &requester.0,
         &requester.1,
     );
-    // Every mutation this request made is on disk now; record what it left so
-    // a later undo can tell AFT's own result from a change made outside AFT.
-    if backup_bookkeeping {
-        ctx.backup().lock().record_post_mutation_states();
-    }
     response
 }
 
@@ -2221,7 +2281,11 @@ fn dispatch_outcome_on_route(req: RawRequest, ctx: &Arc<AppContext>) -> Dispatch
         // `dispatch` and observe their own calls, so only this entry observes.
         let repeat = aft::commands::bash_orchestrate::raw_bash_repeat(&req);
         let outcome = if aft::commands::bash_orchestrate::foreground_orchestrate_enabled(&req) {
-            let spawn_response = aft::commands::bash::handle(&req, ctx);
+            // This path skips `dispatch`, but a rewritten command can edit files.
+            let spawn_response = {
+                let _finish_undo_steps = aft::run_tool_call::FinishUndoSteps(ctx);
+                aft::commands::bash::handle(&req, ctx)
+            };
             aft::commands::bash_orchestrate::build_bash_outcome_with_wake(
                 &req,
                 ctx,

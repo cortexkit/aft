@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "Only call-graph answers change: parameter names, callers sharing a line, and what a trace says it could not resolve or read. Search retrieval and ranking are unchanged."
+}

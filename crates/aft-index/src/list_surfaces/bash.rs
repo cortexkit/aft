@@ -28,9 +28,9 @@ pub const REASON_KIND: ReasonKind = ReasonKind::Selecting;
 /// Narrowing parameters: bash accepts no narrowing parameter.
 pub const NARROW: &[&str] = &[];
 
-/// Count output lines, excluding recovery metadata, the omitted-lines marker a
-/// compressor puts where it cut, the line naming a finished task, and the
-/// `shown N of M lines (cap)` trailer added when the output was cut.
+/// Count output lines, excluding recovery metadata, the marker lines a
+/// compressor or a byte cap puts where it cut, the line naming a finished task,
+/// and the `shown N of M lines (cap)` trailer added when the output was cut.
 #[inline]
 pub fn count_output_lines(output: &str) -> usize {
     output
@@ -54,6 +54,7 @@ pub fn count_output_lines(output: &str) -> usize {
                 && !trailer
                 && !is_foreground_task_line(line)
                 && !aft_compress::compress::line_cut::is_omitted_lines_marker(line)
+                && !aft_compress::compress::line_cut::is_truncated_marker_line(line)
         })
         .count()
 }

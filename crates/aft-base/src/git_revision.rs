@@ -80,7 +80,8 @@ where
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     crate::process_group::isolate_in_process_group(&mut command);
-    let mut child = command.spawn().map_err(GitFailure::Spawn)?;
+    use crate::process_spawn::CommandExt as _;
+    let mut child = command.spawn_locked().map_err(GitFailure::Spawn)?;
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
     let overflow = Arc::new(AtomicBool::new(false));

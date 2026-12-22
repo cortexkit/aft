@@ -1,3 +1,4 @@
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -126,6 +127,26 @@ pub struct StoreUnresolvedCallers {
     pub sites_list_envelope: Option<ListEnvelope>,
 }
 
+impl StoreUnresolvedCallers {
+    /// `sites` are the first of `total`; `None` when there are none.
+    fn new(name: &str, total: usize, sites: Vec<StoreUnresolvedCallerSite>) -> Option<Self> {
+        (total > 0).then(|| Self {
+            name: name.to_string(),
+            total,
+            sites_list_envelope: (total > sites.len()).then(|| {
+                ListEnvelope::new(
+                    sites.len(),
+                    crate::list_envelope::Total::Exact(total),
+                    Unit::Sites,
+                    vec![crate::list_envelope::Reason::Cap],
+                    &["includeTests"],
+                )
+            }),
+            sites,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct StoreUnresolvedCallerSite {
     pub file: String,
@@ -154,29 +175,46 @@ pub fn empty_receiver_note(
     receiver_note(store, target, count, include_tests)
 }
 
+/// Unresolved calls that could add callers to the `count` found: those of the
+/// target's name, or with none found any in its language.
 fn receiver_note(
     store: &impl CallGraphRead,
     target: &StoreNode,
     count: usize,
     include_tests: bool,
 ) -> StoreAdapterResult<Option<StoreIncompleteNote>> {
-    let (unresolved_call_sites, template) = if count == 0 {
-        (
-            store.unresolved_call_site_count(target.lang, include_tests)?,
-            UNRESOLVED_CALLERS_NOTE,
-        )
-    } else {
-        (
-            store.unresolved_call_site_count_named(&target.name, target.lang, include_tests)?,
-            UNRESOLVED_NAMED_CALLERS_NOTE,
-        )
-    };
+    if count > 0 {
+        return named_callers_note(store, target, include_tests);
+    }
+    let unresolved = store.unresolved_call_site_count(target.lang, include_tests)?;
+    Ok(incomplete_note(UNRESOLVED_CALLERS_NOTE, unresolved, target))
+}
+
+fn named_callers_note(
+    store: &impl CallGraphRead,
+    target: &StoreNode,
+    include_tests: bool,
+) -> StoreAdapterResult<Option<StoreIncompleteNote>> {
+    let unresolved =
+        store.unresolved_call_site_count_named(&target.name, target.lang, include_tests)?;
+    Ok(incomplete_note(
+        UNRESOLVED_NAMED_CALLERS_NOTE,
+        unresolved,
+        target,
+    ))
+}
+
+fn incomplete_note(
+    template: &str,
+    unresolved_call_sites: usize,
+    target: &StoreNode,
+) -> Option<StoreIncompleteNote> {
     let count_text = if unresolved_call_sites == UNRESOLVED_CALL_SITE_COUNT_LIMIT {
         format!("at least {unresolved_call_sites}")
     } else {
         unresolved_call_sites.to_string()
     };
-    Ok((unresolved_call_sites > 0).then(|| StoreIncompleteNote {
+    (unresolved_call_sites > 0).then(|| StoreIncompleteNote {
         complete: false,
         unresolved_call_sites,
         incomplete_reason: template
@@ -187,7 +225,30 @@ fn receiver_note(
             )
             .replace("{language}", &format!("{:?}", target.lang))
             .replace("{symbol}", &target.name),
-    }))
+    })
+}
+
+/// The unresolved calls that name `target`: possible callers of it.
+fn unresolved_callers_named(
+    store: &impl CallGraphRead,
+    target: &StoreNode,
+    include_tests: bool,
+) -> StoreAdapterResult<Option<StoreUnresolvedCallers>> {
+    let (total, sites) = store.unresolved_call_sites_named(
+        &target.name,
+        target.lang,
+        include_tests,
+        UNRESOLVED_CALLER_SITES_LIMIT,
+    )?;
+    let sites = sites
+        .into_iter()
+        .map(|site| StoreUnresolvedCallerSite {
+            file: site.file,
+            line: site.line,
+            calling_function: site.caller_symbol,
+        })
+        .collect();
+    Ok(StoreUnresolvedCallers::new(&target.name, total, sites))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -355,6 +416,16 @@ pub struct StoreTraceToResult {
     /// Paths the trace stopped before a root: at the depth limit, or where
     /// every caller was already on the path.
     pub truncated_paths: usize,
+    /// `Some(false)` when unresolved calls name a function a shown path ends
+    /// at with no caller found.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub complete: Option<bool>,
+    /// Those calls, when the traced symbol itself is such a root.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unresolved_callers: Option<StoreUnresolvedCallers>,
+    /// One line for each other such root's name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub incomplete_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -374,6 +445,11 @@ pub struct StoreTraceToSymbolResult {
     pub complete: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// With reason `unresolved_call`: unresolved calls of the target's name in
+    /// the functions the search reached. A call through a renamed value isn't
+    /// among them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unresolved_callers: Option<StoreUnresolvedCallers>,
 }
 
 #[derive(Clone)]
@@ -846,33 +922,7 @@ pub fn callers_result(
     };
 
     let unresolved_callers = if post_filter_count + via_count == 0 {
-        let (total, sites) = store.unresolved_call_sites_named(
-            &target.representative.name,
-            target.representative.lang,
-            include_tests,
-            UNRESOLVED_CALLER_SITES_LIMIT,
-        )?;
-        (total > 0).then(|| StoreUnresolvedCallers {
-            name: target.representative.name.clone(),
-            total,
-            sites_list_envelope: (total > sites.len()).then(|| {
-                ListEnvelope::new(
-                    sites.len(),
-                    crate::list_envelope::Total::Exact(total),
-                    Unit::Sites,
-                    vec![crate::list_envelope::Reason::Cap],
-                    &["includeTests"],
-                )
-            }),
-            sites: sites
-                .into_iter()
-                .map(|site| StoreUnresolvedCallerSite {
-                    file: site.file,
-                    line: site.line,
-                    calling_function: site.caller_symbol,
-                })
-                .collect(),
-        })
+        unresolved_callers_named(store, &target.representative, include_tests)?
     } else {
         None
     };
@@ -1631,8 +1681,15 @@ fn trace_to_result_with_budget(
         None
     };
 
+    let (unresolved_callers, incomplete_reason) =
+        unresolved_root_callers(store, &target.representative, &paths, include_tests)?;
+    let complete = (unresolved_callers.is_some() || incomplete_reason.is_some()).then_some(false);
+
     Ok((
         StoreTraceToResult {
+            complete,
+            unresolved_callers,
+            incomplete_reason,
             target_symbol: target.representative.symbol,
             target_file: target.representative.file,
             total_paths,
@@ -1645,6 +1702,43 @@ fn trace_to_result_with_budget(
         },
         expansions,
     ))
+}
+
+/// Calls that could not be resolved but name a function one of `paths` ends
+/// at with no caller found: the sites when it is the traced symbol itself, a
+/// counting line for any other root.
+fn unresolved_root_callers(
+    store: &impl CallGraphRead,
+    target: &StoreNode,
+    paths: &[StoreTracePath],
+    include_tests: bool,
+) -> StoreAdapterResult<(Option<StoreUnresolvedCallers>, Option<String>)> {
+    let mut of_target = None;
+    let mut lines = Vec::new();
+    let mut seen = HashSet::new();
+    for path in paths {
+        let Some(root) = path
+            .hops
+            .first()
+            .filter(|_| path.root == RootKind::NoCallerFound)
+        else {
+            continue;
+        };
+        if path.hops.len() == 1 {
+            of_target = unresolved_callers_named(store, target, include_tests)?;
+            continue;
+        }
+        let Some(root) = resolve_exact_symbol(store, &root.file, &root.symbol, None)? else {
+            continue;
+        };
+        let root = root.representative;
+        if seen.insert((root.name.clone(), root.lang)) {
+            lines.extend(
+                named_callers_note(store, &root, include_tests)?.map(|note| note.incomplete_reason),
+            );
+        }
+    }
+    Ok((of_target, (!lines.is_empty()).then(|| lines.join("\n"))))
 }
 
 pub fn ensure_symbol_resolves(
@@ -1690,6 +1784,7 @@ pub fn trace_to_symbol_result(
             path: Some(vec![start_hop]),
             complete: true,
             reason: None,
+            unresolved_callers: None,
         });
     }
 
@@ -1763,6 +1858,7 @@ pub fn trace_to_symbol_result(
                         path: Some(next_path),
                         complete: true,
                         reason: None,
+                        unresolved_callers: None,
                     });
                 }
                 queue.push_back((callee.file, callee.symbol, next_path, depth + 1));
@@ -1770,19 +1866,72 @@ pub fn trace_to_symbol_result(
         }
     }
 
-    if max_depth_exhausted {
-        Ok(StoreTraceToSymbolResult {
-            path: None,
-            complete: false,
-            reason: Some("max_depth_exhausted".to_string()),
-        })
+    // A search the depth limit cut is incomplete already.
+    let unresolved_callers = if max_depth_exhausted {
+        None
     } else {
-        Ok(StoreTraceToSymbolResult {
-            path: None,
-            complete: true,
-            reason: Some("no_path_found".to_string()),
-        })
+        unresolved_calls_reached(store, &visited, to_symbol)?
+    };
+    let reason = if max_depth_exhausted {
+        "max_depth_exhausted"
+    } else if unresolved_callers.is_some() {
+        "unresolved_call"
+    } else {
+        "no_path_found"
+    };
+    Ok(StoreTraceToSymbolResult {
+        path: None,
+        complete: !max_depth_exhausted && unresolved_callers.is_none(),
+        reason: Some(reason.to_string()),
+        unresolved_callers,
+    })
+}
+
+/// Calls in the `reached` functions that could not be resolved but name
+/// `to_symbol`: any of them could complete a path to it. Other unresolved
+/// calls say nothing about this target, and nearly every function has some.
+fn unresolved_calls_reached(
+    store: &impl CallGraphRead,
+    reached: &HashSet<(String, String)>,
+    to_symbol: &str,
+) -> StoreAdapterResult<Option<StoreUnresolvedCallers>> {
+    let name = unqualified_name(to_symbol);
+    // Ordered by file and position. A call is stored for every symbol around
+    // it; one of them is its caller.
+    let mut calls = BTreeMap::<(String, usize, usize), StoreUnresolvedCall>::new();
+    for (file, symbol) in reached {
+        for node in store.nodes_for_stored(file, symbol)? {
+            if node.symbol != *symbol {
+                continue;
+            }
+            let unresolved = store
+                .unresolved_calls_of(&node)?
+                .into_iter()
+                .chain(macro_template_calls(store, &node)?.1);
+            for call in unresolved {
+                if unqualified_name(&call.symbol) != name {
+                    continue;
+                }
+                let kept = calls
+                    .entry((file.clone(), call.byte_start, call.byte_end))
+                    .or_insert_with(|| call.clone());
+                if caller_rank(&call.caller) < caller_rank(&kept.caller) {
+                    *kept = call;
+                }
+            }
+        }
     }
+    let total = calls.len();
+    let sites = calls
+        .into_values()
+        .take(UNRESOLVED_CALLER_SITES_LIMIT)
+        .map(|call| StoreUnresolvedCallerSite {
+            file: call.caller.file,
+            line: call.line,
+            calling_function: Some(call.caller.symbol),
+        })
+        .collect();
+    Ok(StoreUnresolvedCallers::new(name, total, sites))
 }
 
 #[derive(Debug, Default)]
@@ -2353,51 +2502,8 @@ fn check_call_for_data_flow(
         return Ok(());
     };
 
-    let mut arg_positions = Vec::new();
-    let mut arg_idx = 0usize;
-    let mut cursor = args_node.walk();
-    if cursor.goto_first_child() {
-        loop {
-            let child = cursor.node();
-            let child_kind = child.kind();
-            if child_kind == "(" || child_kind == ")" || child_kind == "," {
-                if !cursor.goto_next_sibling() {
-                    break;
-                }
-                continue;
-            }
-
-            let arg_text = trace_node_text(child, source);
-            if child_kind == "spread_element" || child_kind == "dictionary_splat" {
-                if tracked_reference_approximation(child, source, tracked).is_some() {
-                    hops.push(callgraph::DataFlowHop {
-                        file: rel_file.to_string(),
-                        symbol: symbol.to_string(),
-                        variable: arg_text,
-                        line: child.start_position().row as u32 + 1,
-                        flow_type: "parameter".to_string(),
-                        approximate: true,
-                    });
-                }
-                if !cursor.goto_next_sibling() {
-                    break;
-                }
-                arg_idx += 1;
-                continue;
-            }
-
-            if let Some(approximate) = tracked.approximation(&arg_text) {
-                arg_positions.push((arg_idx, arg_text, approximate));
-            }
-
-            arg_idx += 1;
-            if !cursor.goto_next_sibling() {
-                break;
-            }
-        }
-    }
-
-    if arg_positions.is_empty() {
+    let arguments = flow_arguments(args_node, source, tracked, symbol, rel_file, hops);
+    if arguments.is_empty() {
         return Ok(());
     }
 
@@ -2416,58 +2522,67 @@ fn check_call_for_data_flow(
                 *depth_limited = true;
                 return Ok(());
             }
-            let params = target
-                .signature
-                .as_deref()
-                .map(|signature| callgraph::extract_parameters(signature, target.lang))
-                .unwrap_or_default();
             let target_file = store.project_root().join(&target.file);
-            for (pos, _tracked, approximate) in &arg_positions {
-                if let Some(param_name) = params.get(*pos) {
-                    // The incoming hop uses the stored parameter name and location.
-                    // Check the destination's parsed content before emitting that hop,
-                    // not only when the recursive body walk starts afterwards.
-                    let target_stale = match files.load(&target_file)? {
-                        Some(facts) => {
-                            !content_matches_store(store, &target.file, facts.content_hash)?
-                        }
-                        None => false,
-                    };
-                    let approximate = *approximate || target_stale;
-                    hops.push(callgraph::DataFlowHop {
-                        file: target.file.clone(),
-                        symbol: target.symbol.clone(),
-                        variable: param_name.clone(),
-                        line: target.line,
-                        flow_type: "parameter".to_string(),
-                        approximate,
-                    });
-                    trace_data_inner(
-                        store,
-                        symbol_cache,
-                        files,
-                        &target_file,
-                        &target.symbol,
-                        param_name,
-                        approximate,
-                        max_depth,
-                        current_depth + 1,
+            // The incoming hop uses the stored parameter name and location.
+            // Check the destination's parsed content before emitting that hop,
+            // not only when the recursive body walk starts afterwards.
+            let target_facts = files.load(&target_file)?;
+            let target_stale = match &target_facts {
+                Some(facts) => !content_matches_store(store, &target.file, facts.content_hash)?,
+                None => false,
+            };
+            let params = target_parameters(&target, target_facts.as_deref());
+            let passes_receiver = passes_receiver_as_argument(node, source, &target);
+            for argument in &arguments {
+                let Some(param_name) = params
+                    .as_ref()
+                    .and_then(|params| argument.parameter(params, passes_receiver))
+                else {
+                    // The value goes into the call, but which parameter takes
+                    // it is unknown.
+                    push_unresolved_parameter_hops(
                         hops,
-                        depth_limited,
-                        visited,
-                    )?;
-                }
+                        rel_file,
+                        &target.symbol,
+                        std::slice::from_ref(argument),
+                        node,
+                    );
+                    continue;
+                };
+                let approximate = argument.approximate || target_stale;
+                hops.push(callgraph::DataFlowHop {
+                    file: target.file.clone(),
+                    symbol: target.symbol.clone(),
+                    variable: param_name.to_string(),
+                    line: target.line,
+                    flow_type: "parameter".to_string(),
+                    approximate,
+                });
+                trace_data_inner(
+                    store,
+                    symbol_cache,
+                    files,
+                    &target_file,
+                    &target.symbol,
+                    param_name,
+                    approximate,
+                    max_depth,
+                    current_depth + 1,
+                    hops,
+                    depth_limited,
+                    visited,
+                )?;
             }
         }
         Some(TraceForwardCall::Unresolved(call)) => {
-            push_unresolved_parameter_hops(hops, rel_file, &call.symbol, &arg_positions, node);
+            push_unresolved_parameter_hops(hops, rel_file, &call.symbol, &arguments, node);
         }
         // A call into a file the request may not read is shown the way a
         // call nothing resolves is, so the hop does not reveal the target.
         Some(TraceForwardCall::Omitted { .. }) | None => {
             let (_full_callee, short_callee) = extract_callee_names(node, source);
             if let Some(callee_name) = short_callee {
-                push_unresolved_parameter_hops(hops, rel_file, &callee_name, &arg_positions, node);
+                push_unresolved_parameter_hops(hops, rel_file, &callee_name, &arguments, node);
             }
         }
     }
@@ -2475,18 +2590,183 @@ fn check_call_for_data_flow(
     Ok(())
 }
 
+/// An argument whose value is a tracked binding.
+struct FlowArgument {
+    slot: ArgumentSlot,
+    /// The tracked binding.
+    binding: String,
+    approximate: bool,
+}
+
+enum ArgumentSlot {
+    Position(usize),
+    Keyword(String),
+}
+
+impl FlowArgument {
+    /// The parameter that receives this argument. `passes_receiver` says the
+    /// first argument is the object the method is called on.
+    fn parameter<'a>(
+        &self,
+        params: &'a callgraph::ParameterList,
+        passes_receiver: bool,
+    ) -> Option<&'a str> {
+        let receiver = params.receiver.as_deref().filter(|_| passes_receiver);
+        match &self.slot {
+            ArgumentSlot::Position(position) => receiver
+                .into_iter()
+                .chain(params.names.iter().map(String::as_str))
+                .nth(*position),
+            ArgumentSlot::Keyword(keyword) => params
+                .names
+                .iter()
+                .map(String::as_str)
+                .find(|name| name == keyword),
+        }
+    }
+}
+
+/// The arguments of a call that pass a tracked binding, plain or borrowed. A
+/// tracked value spread into the arguments has no single parameter: it gets
+/// its own approximate hop here.
+fn flow_arguments(
+    args_node: Node<'_>,
+    source: &str,
+    tracked: &TrackedBindings,
+    symbol: &str,
+    rel_file: &str,
+    hops: &mut Vec<callgraph::DataFlowHop>,
+) -> Vec<FlowArgument> {
+    let mut arguments = Vec::new();
+    let mut position = 0usize;
+    let mut position_uncertain = false;
+    for child in args_node.children(&mut args_node.walk()) {
+        // A comment between arguments is not one.
+        if child.is_extra() || matches!(child.kind(), "(" | ")" | ",") {
+            continue;
+        }
+        if matches!(
+            child.kind(),
+            "spread_element" | "list_splat" | "dictionary_splat" | "variadic_argument"
+        ) {
+            if tracked_reference_approximation(child, source, tracked).is_some() {
+                hops.push(callgraph::DataFlowHop {
+                    file: rel_file.to_string(),
+                    symbol: symbol.to_string(),
+                    variable: trace_node_text(child, source),
+                    line: child.start_position().row as u32 + 1,
+                    flow_type: "parameter".to_string(),
+                    approximate: true,
+                });
+            }
+            position += 1;
+            // It can fill any number of parameters before the next argument.
+            position_uncertain = true;
+            continue;
+        }
+        let keyword = (child.kind() == "keyword_argument")
+            .then(|| {
+                Some((
+                    child.child_by_field_name("name")?,
+                    child.child_by_field_name("value")?,
+                ))
+            })
+            .flatten();
+        let (slot, value) = match keyword {
+            Some((name, value)) => (ArgumentSlot::Keyword(trace_node_text(name, source)), value),
+            None => {
+                position += 1;
+                (ArgumentSlot::Position(position - 1), child)
+            }
+        };
+        let binding = trace_node_text(borrowed_value(value, source), source);
+        if let Some(approximate) = tracked.approximation(&binding) {
+            let uncertain = position_uncertain && matches!(slot, ArgumentSlot::Position(_));
+            arguments.push(FlowArgument {
+                slot,
+                binding,
+                approximate: approximate || uncertain,
+            });
+        }
+    }
+    arguments
+}
+
+/// The value behind `&`, `&mut` and `*`: a reference to a binding still
+/// carries its value.
+fn borrowed_value<'tree>(mut node: Node<'tree>, source: &str) -> Node<'tree> {
+    loop {
+        let inner = match node.kind() {
+            "reference_expression" => node.child_by_field_name("value"),
+            "unary_expression" | "pointer_expression" => {
+                let borrows = node.child(0).is_some_and(|operator| {
+                    matches!(trace_node_text(operator, source).as_str(), "&" | "*")
+                });
+                let children = node.named_children(&mut node.walk()).collect::<Vec<_>>();
+                children.last().copied().filter(|_| borrows)
+            }
+            _ => None,
+        };
+        match inner {
+            Some(inner) => node = inner,
+            None => return node,
+        }
+    }
+}
+
+/// The target's parameters. The stored signature is only the declaration's
+/// first line, so a list that continues below it is read from the source.
+fn target_parameters(
+    target: &StoreNode,
+    facts: Option<&TraceFile>,
+) -> Option<callgraph::ParameterList> {
+    let signature = target.signature.as_deref()?;
+    callgraph::parameter_list(signature, target.lang).or_else(|| {
+        let first_line = signature.lines().next_back()?.trim_end_matches('…');
+        let source = &facts?.source;
+        let from = line_col_to_byte(source, target.line.saturating_sub(1), 0);
+        let declaration = from + source.get(from..)?.find(first_line)?;
+        callgraph::parameter_list(&source[declaration..], target.lang)
+    })
+}
+
+/// Whether the call passes the object a method is called on as its first
+/// argument: `Store::put(store, key)` in Rust, `Store.put(store, key)` in
+/// Python and Go. Only the type before the method tells it from
+/// `store.put(key)` in the latter two.
+fn passes_receiver_as_argument(call: Node<'_>, source: &str, target: &StoreNode) -> bool {
+    let Some(mut callee) = call.child_by_field_name("function") else {
+        return false;
+    };
+    if callee.kind() == "generic_function" {
+        callee = callee.child_by_field_name("function").unwrap_or(callee);
+    }
+    let object = match callee.kind() {
+        "scoped_identifier" => return target.lang == crate::parser::LangId::Rust,
+        "attribute" => callee.child_by_field_name("object"),
+        "selector_expression" => callee.child_by_field_name("operand"),
+        _ => None,
+    };
+    let Some(object) = object else {
+        return false;
+    };
+    let object = trace_node_text(object, source);
+    let owner = object.trim_matches(['(', ')', '*']).rsplit('.').next();
+    owner.is_some() && owner == target.symbol.rsplit("::").nth(1)
+}
+
 fn push_unresolved_parameter_hops(
     hops: &mut Vec<callgraph::DataFlowHop>,
     rel_file: &str,
     callee_name: &str,
-    arg_positions: &[(usize, String, bool)],
+    arguments: &[FlowArgument],
     call_node: Node<'_>,
 ) {
-    for (_pos, tracked, _approximate) in arg_positions {
+    for argument in arguments {
         hops.push(callgraph::DataFlowHop {
             file: rel_file.to_string(),
             symbol: callee_name.to_string(),
-            variable: tracked.clone(),
+            variable: argument.binding.clone(),
             line: call_node.start_position().row as u32 + 1,
             flow_type: "parameter".to_string(),
             approximate: true,
@@ -3581,23 +3861,36 @@ fn forward_resolved_callees(calls: Vec<StoreCallSite>) -> Vec<(StoreNode, EdgeMa
         .collect()
 }
 
+/// One entry per caller, line and target.
+///
+/// A call is stored for every symbol around it: nested functions, and the
+/// variable or class that holds them. Only one of them is its caller, while
+/// different callers can share a line.
 fn dedup_call_sites(sites: Vec<StoreCallSite>) -> Vec<StoreCallSite> {
-    let mut seen = HashSet::new();
-    let mut deduped = Vec::new();
+    let mut calls: Vec<StoreCallSite> = Vec::new();
+    let mut by_call = HashMap::new();
     for site in sites {
-        if seen.insert(call_site_key(&site)) {
-            deduped.push(site);
+        let call = (call_site_key(&site), site.byte_start, site.byte_end);
+        match by_call.entry(call) {
+            Entry::Vacant(entry) => {
+                entry.insert(calls.len());
+                calls.push(site);
+            }
+            Entry::Occupied(entry) => {
+                let kept = &mut calls[*entry.get()];
+                if caller_rank(&site.caller) < caller_rank(&kept.caller) {
+                    *kept = site;
+                }
+            }
         }
     }
-    deduped
+    let mut seen = HashSet::new();
+    calls.retain(|site| seen.insert((call_site_key(site), site.caller.symbol.clone())));
+    calls
 }
 
-fn dedup_call_site_count(sites: Vec<StoreCallSite>) -> usize {
-    sites
-        .into_iter()
-        .map(|site| call_site_key(&site))
-        .collect::<HashSet<_>>()
-        .len()
+pub(super) fn dedup_call_site_count(sites: Vec<StoreCallSite>) -> usize {
+    dedup_call_sites(sites).len()
 }
 
 fn call_site_key(site: &StoreCallSite) -> (String, u32, String, String, String) {
@@ -3607,6 +3900,17 @@ fn call_site_key(site: &StoreCallSite) -> (String, u32, String, String, String) 
         site.target_file.clone(),
         site.target_symbol.clone(),
         site.kind.clone(),
+    )
+}
+
+/// Orders the symbols around one call, its caller first: functions before the
+/// variables and types that also contain the call, then the innermost, by the
+/// lines they span and, for those on the same lines, by how deep their scope is.
+fn caller_rank(caller: &StoreNode) -> (bool, u32, std::cmp::Reverse<usize>) {
+    (
+        !matches!(caller.kind.as_str(), "function" | "method"),
+        caller.end_line.saturating_sub(caller.line),
+        std::cmp::Reverse(caller.symbol.matches("::").count()),
     )
 }
 
@@ -3755,6 +4059,17 @@ fn absolute_file(store: &impl CallGraphRead, file: &Path) -> PathBuf {
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub mod trace_budget_fixture;
+
+#[cfg(test)]
+mod answer_fixture;
+#[cfg(test)]
+mod caller_identity_tests;
+#[cfg(test)]
+mod parameter_flow_tests;
+#[cfg(test)]
+mod unread_file_tests;
+#[cfg(test)]
+mod unresolved_call_tests;
 
 #[cfg(test)]
 pub(crate) mod trace_to_tests {

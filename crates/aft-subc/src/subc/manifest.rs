@@ -117,6 +117,31 @@ pub(super) fn remote_tool(preset: Option<&str>, name: &str) -> Option<(Value, Op
     Some((schema, description))
 }
 
+static SUBC_LOCAL_SECRET_TOOL_SCHEMAS: LazyLock<serde_json::Map<String, Value>> =
+    LazyLock::new(|| {
+        serde_json::from_str(include_str!("../subc_tool_local_secret_schemas.json"))
+            .unwrap_or_else(|e| panic!("subc_tool_local_secret_schemas.json: {e}"))
+    });
+
+/// Enabled-only sudo fields and text, composed with the remote-run surface.
+pub(super) fn local_secret_tool(
+    preset: Option<&str>,
+    name: &str,
+    remote_runs: bool,
+) -> Option<(Value, Option<String>)> {
+    let mut schema = SUBC_LOCAL_SECRET_TOOL_SCHEMAS
+        .get(if remote_runs { "remote" } else { "local" })?
+        .get(preset.unwrap_or("head"))?
+        .get(name)?
+        .clone();
+    let description = schema
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    strip_consumer_only_properties(&mut schema);
+    Some((schema, description))
+}
+
 /// Enabled-only `read`, `outline` and `zoom` schemas carrying the `ref`
 /// (git revision) argument. Kept apart from the default artifacts for the
 /// same reason as the remote bash overrides: a session whose
@@ -1344,7 +1369,6 @@ mod tests {
             "callgraph",
             "conflicts",
             "ast_search",
-            "bash_status",
         ] {
             assert_eq!(
                 by_name[name].execution_mode,
@@ -1363,15 +1387,30 @@ mod tests {
             "delete",
             "move",
             "safety",
+            "bash_status",
             "bash_kill",
             "bash_write",
         ] {
             assert_eq!(
                 by_name[name].execution_mode,
                 ExecutionMode::Mutating,
-                "{name} writes files and must be Mutating"
+                "{name} can change observable state and must be Mutating"
             );
         }
+        // A retry can add the same time twice. The catalog marks the tool as
+        // mutating, but dispatch still treats an ordinary snapshot as a read.
+        assert!(!tool_call_is_mutating(
+            "bash_status",
+            &json!({"taskId": "task"})
+        ));
+        assert!(tool_call_is_mutating(
+            "bash_status",
+            &json!({"taskId": "task", "extend_timeout": 1})
+        ));
+        assert!(tool_call_is_mutating(
+            "bash_status",
+            &json!({"params": {"task_id": "task", "extend_timeout": 1}})
+        ));
     }
 
     #[test]
@@ -1600,7 +1639,7 @@ mod tests {
         }
         tools.extend(
             [
-                ("bash_status", "pure"),
+                ("bash_status", "mutating"),
                 ("bash_kill", "mutating"),
                 ("bash_write", "mutating"),
             ]

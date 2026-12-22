@@ -7,6 +7,7 @@ use super::{
 use crate::db::call_ledger::{Admission as LedgerAdmission, Key as LedgerKey, ScopeIdentity};
 use crate::protocol::Response;
 use cortexkit_role_tool_provider::call::{self, CallStep};
+use cortexkit_role_tool_provider::stop_session::SessionKey as StopKey;
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -195,6 +196,16 @@ pub(super) struct LedgerCall {
     pub scope: Option<ScopeIdentity>,
 }
 
+/// A call a session stop took out of the gate before it could start.
+pub(super) struct StoppedCall {
+    pub frame: DecodedFrame,
+    pub owner: RouteIdentity,
+    pub ledger: Option<LedgerCall>,
+    /// The lookup of the call's key, when the gate had not read its result
+    /// yet. An earlier call may have run under the key.
+    pub check: Option<Arc<KeyCheckResult>>,
+}
+
 struct KeyCheck {
     frame: DecodedFrame,
     owner: RouteIdentity,
@@ -204,9 +215,26 @@ struct KeyCheck {
 }
 
 #[derive(Default)]
-pub(super) struct KeyCheckResult(Mutex<Option<CheckedKey>>);
+pub(super) struct KeyCheckResult(Arc<KeyCheckSlot>);
+
+/// Shared with the lookup's own job, which stores the result here, so the
+/// ledger job that runs next can read it. `abandoned` counts references to
+/// `KeyCheckResult`, so the lookup job holds only this slot.
+type KeyCheckSlot = Mutex<Option<CheckedKey>>;
 
 impl KeyCheckResult {
+    pub(super) fn slot(&self) -> Arc<KeyCheckSlot> {
+        self.0.clone()
+    }
+
+    pub(super) fn take(&self) -> Option<CheckedKey> {
+        self.0.lock().unwrap().take()
+    }
+
+    pub(super) fn is_unread(&self) -> bool {
+        self.0.lock().unwrap().is_some()
+    }
+
     /// True once the gate has dropped its reference to this probe's outcome:
     /// it stopped waiting at the deadline (or the request left the gate), so a
     /// result stored now is never read, and neither are its timings.
@@ -921,11 +949,12 @@ impl StepOrder {
         outcome: &KeyCheckResult,
         result: Result<Option<LedgerAdmission>, Response>,
     ) {
-        self.key_checked_with_timing(outcome, (result, Default::default()));
+        *outcome.0.lock().unwrap() = Some((result, Default::default()));
+        self.key_check_finished();
     }
 
-    pub(super) fn key_checked_with_timing(&self, outcome: &KeyCheckResult, result: CheckedKey) {
-        *outcome.0.lock().unwrap() = Some(result);
+    /// Wakes the gate to read a result already stored in a check's slot.
+    pub(super) fn key_check_finished(&self) {
         self.changed.notify_one();
     }
 
@@ -952,14 +981,16 @@ impl StepOrder {
                         resume: Resume::Retry,
                     };
                 }
-                if let Some((&request, _)) = registry.checks.iter().find(|(_, check)| {
-                    now >= check.until || check.outcome.0.lock().unwrap().is_some()
-                }) {
+                if let Some((&request, _)) = registry
+                    .checks
+                    .iter()
+                    .find(|(_, check)| now >= check.until || check.outcome.is_unread())
+                {
                     let mut check = registry
                         .checks
                         .remove(&request)
                         .expect("checked step request");
-                    let result = check.outcome.0.lock().unwrap().take();
+                    let result = check.outcome.take();
                     let result = result.map(|(result, timing)| {
                         check
                             .frame
@@ -1155,6 +1186,59 @@ impl StepOrder {
         };
         self.changed.notify_one();
         Some(meta(&frame))
+    }
+
+    /// Removes every call of the session that has not left the gate. Take them
+    /// before anything of the session is stopped: an ended call settles its
+    /// position, and that would start the calls waiting behind it.
+    pub(super) fn stop_session(&self, session: &StopKey) -> Vec<StoppedCall> {
+        let mut registry = self.registry.lock().unwrap();
+        let mut checks: HashMap<_, _> = registry
+            .checks
+            .iter()
+            .map(|(&request, check)| (request, check.outcome.clone()))
+            .collect();
+        let mut owners = HashMap::new();
+        let pending = registry.take_pending(false, Reason::SessionStopped, |owner, request, _| {
+            let matches = super::stop_session::key_for_route(owner).as_ref() == Some(session);
+            if matches {
+                owners.insert(request, owner.clone());
+            }
+            matches
+        });
+        drop(registry);
+        if !pending.is_empty() {
+            self.changed.notify_one();
+        }
+        pending
+            .into_iter()
+            .map(|(frame, ledger)| {
+                let request = request(&frame.frame);
+                StoppedCall {
+                    owner: owners.remove(&request).expect("matched step owner"),
+                    check: checks.remove(&request),
+                    frame,
+                    ledger,
+                }
+            })
+            .collect()
+    }
+
+    /// The arrival of the oldest waiting code-mode call. The gate knows only
+    /// the run's own route, so a stop of the session the run works for cannot
+    /// find the call here; it is refused once its owner is resolved.
+    pub(super) fn oldest_unresolved_owner(&self) -> Option<u64> {
+        self.registry
+            .lock()
+            .unwrap()
+            .waiters
+            .values()
+            .filter(|waiter| {
+                waiter.owner.call_mode == subc_protocol::call_mode::CallMode::Codemode
+                    && waiter.owner.run_owner.is_none()
+            })
+            .map(|waiter| waiter.frame.phase_trace.arrival_order())
+            .min()
     }
 
     pub(super) fn withdraw(

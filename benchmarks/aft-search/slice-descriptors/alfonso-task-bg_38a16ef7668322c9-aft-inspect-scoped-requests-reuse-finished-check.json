@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "Inspect reuses finished results and its opening file census, and a glob without matches counts files from the index; no search ranking or routing changes."
+}

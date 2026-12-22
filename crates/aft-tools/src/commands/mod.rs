@@ -55,10 +55,14 @@ mod data_surface_tests;
 pub mod delete_file;
 pub(crate) mod delete_tree;
 #[cfg(test)]
+mod edit_behavior_tests;
+#[cfg(test)]
 mod edit_boundary_tests;
 pub mod edit_history;
 pub mod edit_match;
 pub mod edit_symbol;
+#[cfg(test)]
+mod edit_target_tests;
 #[cfg(test)]
 mod executor_tests;
 pub mod extract_function;
@@ -68,6 +72,7 @@ mod feature_status_tests;
 mod fifo_mutation_tests;
 pub(crate) mod github_comments;
 pub mod glob;
+mod glob_edit_scope;
 #[cfg(all(
     test,
     not(all(
@@ -102,6 +107,8 @@ mod meaning_query_tests;
 pub mod memory_census;
 pub mod move_file;
 pub mod move_symbol;
+#[cfg(test)]
+mod mutation_scan_tests;
 pub mod policy_environment;
 pub use crate::grep_executor::multi_path;
 #[cfg(test)]
@@ -191,6 +198,8 @@ mod callgraph_session_latency_bench;
 mod callgraph_side_copies_tests;
 pub(crate) mod data_callgraph;
 pub(crate) mod data_search;
+#[cfg(test)]
+mod idle_eviction_tests;
 pub mod parent_query;
 #[cfg(test)]
 mod parent_query_tests;

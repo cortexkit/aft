@@ -178,6 +178,7 @@ impl Computer {
             roots: vec![root.clone()],
         });
         let identity = ResolvedSession {
+            agent_id: None,
             registered_ref: SESSION_REF.into(),
             project_root: root,
             harness: "pi".into(),

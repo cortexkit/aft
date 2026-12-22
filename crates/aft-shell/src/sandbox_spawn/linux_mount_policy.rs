@@ -13,7 +13,7 @@ use super::{
     worker_reads::{grant_worker_pool_reads, worker_cargo_configs, worker_target_roots},
 };
 #[cfg(target_os = "linux")]
-use crate::sandbox_profile::LinuxMountPolicy;
+use crate::sandbox_profile::{LinuxMountPolicy, LoginSession};
 use crate::{
     bash_background::profile_steps::{enter_profile_step, ProfileStep},
     config::SandboxMode,
@@ -79,7 +79,7 @@ pub(super) fn permissive(
     ctx: &dyn SandboxHost,
     home: &Path,
 ) -> Result<(), String> {
-    let mounts = if profile.mode == SandboxMode::Credentials {
+    let mut mounts = if profile.mode == SandboxMode::Credentials {
         LinuxMountPolicy {
             credential_masks: profile.read_deny.clone(),
             ..Default::default()
@@ -101,6 +101,7 @@ pub(super) fn permissive(
             ..Default::default()
         }
     };
+    mounts.login_session = Some(LoginSession::from_env());
     profile.linux_mounts = Some(mounts);
     Ok(())
 }
@@ -130,6 +131,7 @@ pub(super) fn strict(
         read_masks: profile.read_deny.clone(),
         credential_masks: configured_shell_read_denies(ctx, env_home)?,
         read_only,
+        login_session: Some(LoginSession::from_env()),
         ..Default::default()
     });
     Ok(())
@@ -324,6 +326,7 @@ pub(super) fn build_relaxed_profile(
     };
     let mut profile = SandboxProfile {
         secret_proxy: false,
+        local_secret: None,
         v: crate::sandbox_profile::SANDBOX_PROFILE_VERSION,
         mode: SandboxMode::Standard,
         worker_jail: false,

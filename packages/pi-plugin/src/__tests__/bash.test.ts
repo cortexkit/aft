@@ -198,6 +198,31 @@ function makeMockContext(
   };
 }
 
+test("local-secret sudo metadata reaches the engine even on a stale off surface", async () => {
+  const sudo = { purpose: "Install", expects: "Installed", undoable: "unknown" };
+  for (const enabled of [false, true]) {
+    const tools = new Map<string, MockToolDef>();
+    const { bridge, calls } = makeTrackableMockBridge({ output: "" });
+    const ctx = makeMockContext(bridge, {
+      secrets: { local: { enabled } },
+    } as PluginContext["config"]);
+    registerBashTool(makeMockApi(tools), ctx);
+    await tools
+      .get("bash")!
+      .execute("sudo", { command: "sudo apt install x", sudo }, undefined, undefined, {
+        cwd: process.cwd(),
+      });
+    expect(
+      calls.some(
+        (call) =>
+          (call as [string, Record<string, unknown>])[0] === "bash" &&
+          JSON.stringify((call as [string, Record<string, unknown>])[1].sudo) ===
+            JSON.stringify(sudo),
+      ),
+    ).toBe(true);
+  }
+});
+
 async function spill(contents: string): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), "aft-pi-bash-status-test-"));
   const file = join(dir, "task.out");
@@ -2231,6 +2256,34 @@ describe("bash tool adapter", () => {
         `output page (next output_offset: 13, has_more: false):\ncaptured page${suffix}`,
       );
     }
+  });
+
+  test("bash_status forwards extend_timeout with paging and appends the confirmation once", async () => {
+    const line =
+      "Timeout extended: the task stops at 31 minutes after launch if it is still running.";
+    const { bridge, calls } = makeTrackableMockBridge({
+      status: "running",
+      output_page_text: "captured page",
+      output_next_offset: 13,
+      output_has_more: false,
+      timeout_extension: line,
+    });
+    const tools = new Map<string, MockToolDef>();
+    registerBashTool(makeMockApi(tools), makeMockContext(bridge));
+    const result = await tools
+      .get("bash_status")!
+      .execute(
+        "call",
+        { task_id: "bash-running", output_offset: 0, extend_timeout: 60_000 },
+        undefined,
+        undefined,
+        { cwd: projectRoot },
+      );
+    expect(toolText(result)).toBe(
+      `output page (next output_offset: 13, has_more: false):\ncaptured page\n${line}`,
+    );
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.[1]).toMatchObject({ extend_timeout: 60_000, output_offset: 0 });
   });
 
   test("PTY lost exit status uses the approved line and real kills stay killed", async () => {

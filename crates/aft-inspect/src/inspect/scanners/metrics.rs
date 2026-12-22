@@ -7,7 +7,7 @@ use std::time::{Instant, UNIX_EPOCH};
 use rayon::prelude::*;
 use serde::Serialize;
 
-use crate::cache_freshness::{self, FileFreshness};
+use crate::cache_freshness::{self, SourceStamp};
 use crate::inspect::cache::Tier1FileMemo;
 use crate::parser::{detect_language_any, downloaded, FileParser, LangId};
 
@@ -110,12 +110,14 @@ fn run_metrics_scan_with_memo(
     memo.reserve_for_scan(job.scope_files.len());
     let progress = crate::tool_progress::FileProgress::current();
     let generation = job.symbol_cache.read().ok().map(|cache| cache.generation());
+    let census = crate::inspect::inventory::current(&job.project_root);
+    let census = census.as_deref();
     let cached_files = job
         .scope_files
         .par_iter()
         .map(|path| {
             let mut hdl_symbols = None;
-            let cached = memo.get_or_insert_with(path, |path| {
+            let cached = memo.get_or_insert_in_census(path, census, |path| {
                 scan_file(path, deadline, |source, metadata, tree| {
                     hdl_symbols = Some(within_deadline(deadline, || {
                         FileParser::with_symbol_cache_generation(
@@ -132,7 +134,9 @@ fn run_metrics_scan_with_memo(
             } else if cached.language == "unknown" && downloaded::ambiguous_hdl_path(path) {
                 Some(0)
             } else {
-                hdl_symbols.unwrap_or_else(|| symbol_count(&cached.path, job, generation, deadline))
+                hdl_symbols.unwrap_or_else(|| {
+                    symbol_count(&cached.path, job, census, generation, deadline)
+                })
             };
             (cached, symbols)
         })
@@ -193,7 +197,7 @@ fn scan_file(
     path: &Path,
     deadline: Option<Instant>,
     on_hdl: impl FnOnce(String, Option<&fs::Metadata>, tree_sitter::Tree),
-) -> (Option<FileFreshness>, CachedFileMetric) {
+) -> (Option<SourceStamp>, CachedFileMetric) {
     let metadata = fs::metadata(path).ok();
     let _permit =
         super::source_text::source_scan_permit(metadata.as_ref().map_or(0, fs::Metadata::len));
@@ -249,7 +253,7 @@ fn scan_file(
     (freshness, metric)
 }
 
-fn freshness_from_metadata(metadata: &fs::Metadata, bytes: Option<&[u8]>) -> FileFreshness {
+fn freshness_from_metadata(metadata: &fs::Metadata, bytes: Option<&[u8]>) -> SourceStamp {
     let size = metadata.len();
     let content_hash = if size <= cache_freshness::CONTENT_HASH_SIZE_CAP {
         bytes
@@ -259,11 +263,7 @@ fn freshness_from_metadata(metadata: &fs::Metadata, bytes: Option<&[u8]>) -> Fil
         cache_freshness::zero_hash()
     };
 
-    FileFreshness {
-        mtime: metadata.modified().unwrap_or(UNIX_EPOCH),
-        size,
-        content_hash,
-    }
+    SourceStamp::new(metadata, content_hash)
 }
 
 enum MetricRead {
@@ -291,16 +291,22 @@ fn read_file_bytes(path: &Path) -> MetricRead {
 fn symbol_count(
     path: &Path,
     job: &crate::inspect::InspectJob,
+    census: Option<&crate::inspect::inventory::InspectInventory>,
     generation: Option<u64>,
     deadline: Option<Instant>,
 ) -> Option<usize> {
-    let metadata = fs::metadata(path).ok()?;
-    let mtime = metadata.modified().unwrap_or(UNIX_EPOCH);
+    let (mtime, size) = match census.and_then(|census| census.stamp(path)) {
+        Some(stamp) => (stamp.mtime, stamp.size),
+        None => {
+            let metadata = fs::metadata(path).ok()?;
+            (metadata.modified().unwrap_or(UNIX_EPOCH), metadata.len())
+        }
+    };
     let count = job
         .symbol_cache
         .read()
         .ok()?
-        .symbol_count_if_metadata_matches(path, mtime, metadata.len());
+        .symbol_count_if_metadata_matches(path, mtime, size);
     if let Some(count) = count {
         return Some(count);
     }
@@ -312,7 +318,7 @@ fn symbol_count(
         return Some(0);
     }
     let parse = || {
-        let _permit = super::source_text::source_scan_permit(metadata.len());
+        let _permit = super::source_text::source_scan_permit(size);
         if aft_base::work_deadline::expired() {
             return None;
         }
@@ -528,6 +534,20 @@ mod tests {
         ] {
             assert_eq!(line_count_bytes(content), expected, "{content:?}");
         }
+    }
+
+    #[test]
+    fn file_changed_after_its_read_is_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lib.rs");
+        fs::write(&path, "fn good() {}\n").unwrap();
+        super::super::source_text::replace_after_next_read(&path, "// edited\n");
+        let (stamp, metric) = scan_file(&path, None, |_, _, _| {});
+        assert_eq!(metric.loc, 1);
+        assert_eq!(
+            crate::inspect::verify_contribution_file(&path, stamp.unwrap()),
+            crate::inspect::ContributionFreshness::Stale
+        );
     }
 
     #[test]
@@ -774,6 +794,34 @@ mod tests {
         assert!(retry.get("skipped_files").is_none());
         // Even a scan without time to parse can now use both tables.
         assert_eq!(scan(&job, Instant::now()), retry);
+    }
+
+    #[test]
+    fn a_counted_file_in_the_census_is_not_read_or_statted_again() {
+        use crate::inspect::inventory::InspectInventory;
+
+        let project = tempfile::tempdir().unwrap();
+        let root = crate::path_identity::canonicalize_normalized(project.path());
+        let file = root.join("lib.rs");
+        fs::write(&file, "fn alpha() {}\n").unwrap();
+        let job = metrics_job(&root, vec![file.clone()]);
+        let memo = Tier1FileMemo::default();
+        let scan = || {
+            run_metrics_scan_with_memo(&job, &memo, None)
+                .outcome
+                .unwrap()
+                .aggregate
+        };
+        let first = scan();
+        assert_eq!(first["files"], 1);
+
+        let mut census = InspectInventory::collect(&root, || true);
+        census.record_census(&[(file.clone(), SourceStamp::collect(&file).unwrap())]);
+        let census = std::sync::Arc::new(census).install();
+        fs::remove_file(&file).unwrap();
+        assert_eq!(scan(), first);
+        drop(census);
+        assert_eq!(scan()["files"], 0);
     }
 
     #[cfg(unix)]

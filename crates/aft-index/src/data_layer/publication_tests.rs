@@ -1000,6 +1000,57 @@ fn first_rust_update_from_a_publication_reads_nothing_one_file_at_a_time() {
     assert!(problems.is_empty(), "{problems:#?}");
 }
 
+/// An engine keeps, of a file it only read, the surface it read and not the
+/// file's binding, which nothing reads until the file itself changes or is
+/// resolved again. A later edit of such a file must still be diffed against
+/// what it was bound to before.
+#[test]
+fn an_engine_keeps_bindings_only_of_the_files_it_worked_on() {
+    let base = Tree::default()
+        .file("Cargo.toml", "[package]\nname = \"demo\"\n")
+        .file(
+            "src/lib.rs",
+            "mod shapes;\nmod util;\npub fn start() {\n    util::helper();\n}\n",
+        )
+        .file("src/shapes.rs", "pub mod circle;\npub fn area() {}\n")
+        .file("src/shapes/circle.rs", "pub fn round() {}\n")
+        .file(
+            "src/util.rs",
+            "pub fn helper() {\n    crate::shapes::area();\n}\n",
+        );
+    let edited = base.clone().file(
+        "src/util.rs",
+        "pub fn helper() {\n    crate::shapes::area();\n    crate::shapes::circle::round();\n}\n",
+    );
+    // Moves `area` out of a file the first edit only read.
+    let moved = edited
+        .clone()
+        .file("src/shapes.rs", "pub mod circle;\npub fn volume() {}\n");
+    let (base, edited, moved) = (base.fixture(), edited.fixture(), moved.fixture());
+    let dir = tempfile::tempdir().unwrap();
+    let (segment, fragments) = write(&base, dir.path(), 1);
+    let mut engine = Engine::published("publication", &base, vec![segment], &fragments);
+    let mut before = &base;
+    for (after, kept) in [
+        (&edited, vec!["src/util.rs"]),
+        (&moved, vec!["src/shapes.rs", "src/util.rs"]),
+    ] {
+        let changed = changed(&before.inputs, &after.inputs);
+        let inputs = next(&engine.live.inputs, after, &changed);
+        engine.live.update(inputs, &changed).unwrap();
+        let (surfaces, bindings) = engine.live.bound_files_for_test();
+        assert!(
+            surfaces.contains("src/lib.rs"),
+            "the module tree was not read: {surfaces:?}"
+        );
+        assert_eq!(bindings.iter().collect::<Vec<_>>(), kept);
+        let cold = resolve_checkout(&after.inputs, 1).unwrap();
+        let problems = differences(&engine.live, &cold);
+        assert!(problems.is_empty(), "{problems:#?}");
+        before = after;
+    }
+}
+
 /// Every kind of edit a checkout sees, in turn, on one Go module: each step
 /// must move an answer of a file it did not edit, except the symlink
 /// retarget. The Go resolver follows neither a symlinked package folder nor

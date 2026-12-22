@@ -258,11 +258,14 @@ impl CompactSnapshot {
     }
 
     pub(super) fn covers_watch_inputs(&self, watch: &WatchInputs) -> bool {
-        watch.dependencies.keys().all(|path| {
+        watch.dependencies.iter().all(|(path, state)| {
             self.paths.lookup(path).is_some_and(|id| {
                 self.dependencies
                     .binary_search_by_key(&id, |(id, _)| *id)
-                    .is_ok()
+                    .is_ok_and(|index| {
+                        !state.has_directory_contents()
+                            || self.dependencies[index].1.has_directory_contents()
+                    })
             })
         }) && watch.inputs.iter().all(|path| self.contains_input(path))
             && watch

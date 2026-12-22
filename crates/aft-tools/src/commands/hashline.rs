@@ -14,7 +14,7 @@ use crate::hashline::integration::{
 };
 use crate::hashline::syntax::{
     parse_hashline_patch, resolve_patch_sections_with_error as resolve_patch_sections, Baseline,
-    HashlineRejection, Operation, Patch,
+    HashlineRejection, Operation, Patch, PatchSection,
 };
 use crate::hashline::transaction::{
     run_transaction, ExecuteContext, FileRole, MvDestinationInput, TransactionEnvelope,
@@ -116,6 +116,10 @@ pub fn handle_edit(req: &RawRequest, ctx: &AppContext) -> Response {
         let resolved = resolve_patch_sections(binding.snapshots_mut(), &patch, |requested| {
             resolve_write_path(req, ctx, &root, requested)
         })?;
+
+        for section in &patch.sections {
+            refuse_symlink_removal(&root, section)?;
+        }
 
         let mut baselines = BTreeMap::<PathBuf, Baseline>::new();
         for section in &resolved {
@@ -388,6 +392,34 @@ pub(super) fn effective_binding(
         .hashline_bindings()
         .capture(&root, req.session().to_string())?;
     effective_for_capture(Some(&guard)).then_some((guard, root))
+}
+
+/// Refuse REM and MV when the last part of the section's path is a symlink.
+///
+/// Sections work on the file a link resolves to, so both would delete that
+/// file and leave the link dangling. Files reached through a linked folder and
+/// line edits through a link do not remove a link's target and stay allowed.
+fn refuse_symlink_removal(project_root: &Path, section: &PatchSection) -> Result<(), EditFailure> {
+    let action = section
+        .operations
+        .iter()
+        .find_map(|operation| match operation {
+            Operation::Rem(_) => Some("delete"),
+            Operation::Mv(_) => Some("move"),
+            _ => None,
+        });
+    let Some(action) = action else {
+        return Ok(());
+    };
+    let requested = section.header.requested_path.as_str();
+    let path = crate::subc_translate::resolve_path_from_project_root(project_root, requested);
+    if fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+        return Err(HashlineRejection::untaggable_path(format!(
+            "edit: refusing to {action} symlink '{requested}'; symlink undo is not supported"
+        ))
+        .into());
+    }
+    Ok(())
 }
 
 fn resolve_write_path(
@@ -1112,6 +1144,15 @@ mod tests {
 
         let undo = crate::commands::undo::handle_undo(&request("undo", json!({})), &ctx);
         assert!(undo.success, "{}", undo.data);
+        if !case_insensitive {
+            // Nothing finished the step, as after a crash, but the content the
+            // move wrote where REM had removed the file is still recognised.
+            assert!(
+                undo.data["external_change_checkpoint"].is_null(),
+                "{}",
+                undo.data
+            );
+        }
         assert_eq!(fs::read(&source).unwrap(), b"source\n");
         assert!(has_entry("dest.txt"));
         assert!(!has_entry("DEST.txt"));

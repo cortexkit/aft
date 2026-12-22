@@ -60,8 +60,11 @@ impl Fixture {
             r#"#!/bin/sh
 if [ "$1" = "--version" ]; then printf '2.0.0\n'; exit 0; fi
 for file in "$@"; do :; done
+file="${{file#--stdin-file-path=}}"
+[ -f "$file" ] || file="$PWD/main.rs"
 pwd -P > "$file.format-cwd"
-printf '// formatted: {label}\n' >> "$file"
+sed '/^$/d'
+printf '// formatted: {label}\n'
 "#
         );
         link_cached_executable(path, script.as_bytes()).unwrap();

@@ -4,10 +4,11 @@
 //! partial writes and rollback can all change bytes before the error returns.
 //! Only whoever indexes the paths may resolve it, by reading their bytes again.
 
-use std::cell::OnceCell;
-use std::collections::HashMap;
+use std::cell::{OnceCell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 /// Notifications bracket an AFT mutation: Before precedes any filesystem write;
@@ -34,30 +35,30 @@ impl WriteIntent {
     }
 }
 
-/// One event in a dispatch. Listeners share resolved paths within each phase;
-/// the mutation can change the filesystem between Before and After.
+/// Everything one mutation changes, delivered to each listener in one call per
+/// phase. Listeners share resolved paths within a phase; the mutation can
+/// change the filesystem between Before and After.
 pub struct WriteNotification<'a> {
     changes: &'a [WriteIntent],
-    resolved: &'a OnceCell<Vec<Vec<PathBuf>>>,
-    index: usize,
+    resolved: &'a OnceCell<Vec<PathBuf>>,
 }
 
 impl WriteNotification<'_> {
-    /// The original event, including the path spelling supplied by the caller.
-    pub fn intent(&self) -> &WriteIntent {
-        &self.changes[self.index]
+    /// The original events, including the path spelling supplied by the caller.
+    pub fn intents(&self) -> &[WriteIntent] {
+        self.changes
     }
 
     /// Paths with canonical parents where available, for comparison to a canonical root.
-    /// The first request resolves parents across both directory and file events.
+    /// The first request resolves parents across all directory and file events.
     pub fn resolved_paths(&self) -> &[PathBuf] {
-        &self.resolved.get_or_init(|| {
+        self.resolved.get_or_init(|| {
             let mut parents = ParentResolver::default();
             self.changes
                 .iter()
-                .map(|change| parents.resolve(change.paths()))
+                .flat_map(|change| parents.resolve(change.paths()))
                 .collect()
-        })[self.index]
+        })
     }
 }
 
@@ -99,6 +100,8 @@ pub fn resolve_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
 /// under its shared revision/snapshot lock. Listeners filter paths to their
 /// owning root. Callbacks must not write files, which would recurse into intent.
 pub trait WriteIntentListener: Send + Sync {
+    /// Called once per phase of a mutation, however many files and folders it
+    /// changes, so a listener that scans can cover all of them in one scan.
     fn record_change(&self, change: &WriteNotification<'_>, phase: WritePhase);
 }
 
@@ -114,24 +117,55 @@ pub fn register_listener(listener: &Arc<dyn WriteIntentListener>) {
     registered.push(Arc::downgrade(listener));
 }
 
+fn live_listeners() -> Vec<Weak<dyn WriteIntentListener>> {
+    let mut registered = listeners().lock().unwrap_or_else(|e| e.into_inner());
+    registered.retain(|listener| listener.strong_count() != 0);
+    registered.clone()
+}
+
 fn notify(
     registered: &[Weak<dyn WriteIntentListener>],
     changes: &[WriteIntent],
     phase: WritePhase,
 ) {
+    if changes.is_empty() {
+        return;
+    }
     let resolved = OnceCell::new();
     for listener in registered {
         if let Some(listener) = listener.upgrade() {
-            for index in 0..changes.len() {
-                let change = WriteNotification {
-                    changes,
-                    resolved: &resolved,
-                    index,
-                };
-                listener.record_change(&change, phase);
-            }
+            let change = WriteNotification {
+                changes,
+                resolved: &resolved,
+            };
+            listener.record_change(&change, phase);
         }
     }
+}
+
+/// The files a mutation in progress will report when it ends.
+struct Mutation {
+    files: HashSet<PathBuf>,
+    reported: AtomicBool,
+}
+
+thread_local! {
+    /// Mutations in progress on this thread. A command that writes several
+    /// files holds one guard over all of them while the shared write helper
+    /// takes another guard for each file.
+    static IN_PROGRESS: RefCell<Vec<Weak<Mutation>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The mutation in progress on this thread that will report every one of
+/// `files`, if there is one.
+fn enclosing_mutation(files: &[&Path]) -> Option<Arc<Mutation>> {
+    IN_PROGRESS.with_borrow_mut(|mutations| {
+        mutations.retain(|mutation| mutation.strong_count() != 0);
+        mutations.iter().filter_map(Weak::upgrade).find(|mutation| {
+            !mutation.reported.load(Ordering::Acquire)
+                && files.iter().all(|file| mutation.files.contains(*file))
+        })
+    })
 }
 
 #[cfg(test)]
@@ -153,53 +187,81 @@ fn is_directory(path: &Path) -> bool {
 /// Called before the first possible filesystem mutation, not after success.
 /// Directory intents invalidate the whole watcher epoch: their descendants
 /// (including newly created names) cannot safely be enumerated from an index.
+///
+/// A guard taken while another guard on the same thread covers the same files
+/// reports nothing itself: the outer guard reports every file once, after the
+/// last write. Without this, a patch of N files made each listener scan N + 1
+/// times.
 pub fn record_paths<'a>(paths: impl IntoIterator<Item = &'a Path>) -> IntentGuard {
-    let listener_snapshot = {
-        let mut registered = listeners().lock().unwrap_or_else(|e| e.into_inner());
-        registered.retain(|listener| listener.strong_count() != 0);
-        registered.clone()
-    };
+    let listener_snapshot = live_listeners();
     if listener_snapshot.is_empty() {
+        return IntentGuard::default();
+    }
+    let (directories, files): (Vec<_>, Vec<_>) =
+        paths.into_iter().partition(|path| is_directory(path));
+    let covered_by = directories
+        .is_empty()
+        .then(|| enclosing_mutation(&files))
+        .flatten();
+    let mut changes = directories
+        .into_iter()
+        .map(|path| WriteIntent::Directory(path.to_path_buf()))
+        .collect::<Vec<_>>();
+    let files = files.into_iter().map(Path::to_path_buf).collect::<Vec<_>>();
+    if covered_by.is_some() {
         return IntentGuard {
-            listeners: Vec::new(),
-            changes: Vec::new(),
+            changes: vec![WriteIntent::Paths(files)],
+            covered_by,
+            mutation: None,
         };
     }
-    let paths = paths
-        .into_iter()
-        .map(|path| (path, is_directory(path)))
-        .collect::<Vec<_>>();
-    let mut changes = paths
-        .iter()
-        .filter(|(_, is_dir)| *is_dir)
-        .map(|(path, _)| WriteIntent::Directory(path.to_path_buf()))
-        .collect::<Vec<_>>();
-    let files = paths
-        .iter()
-        .filter(|(_, is_dir)| !*is_dir)
-        .map(|(path, _)| path.to_path_buf())
-        .collect::<Vec<_>>();
+    let mutation = Arc::new(Mutation {
+        files: files.iter().cloned().collect(),
+        reported: AtomicBool::new(false),
+    });
     if !files.is_empty() {
         changes.push(WriteIntent::Paths(files));
     }
     notify(&listener_snapshot, &changes, WritePhase::Before);
+    IN_PROGRESS.with_borrow_mut(|mutations| mutations.push(Arc::downgrade(&mutation)));
     IntentGuard {
-        listeners: listener_snapshot,
         changes,
+        covered_by: None,
+        mutation: Some(mutation),
     }
 }
 
 /// Keeps concurrent reconciliation from resolving pending intent or marking
-/// the watcher healthy while a filesystem mutation is still running.
+/// the watcher healthy while a filesystem mutation is still running. Dropping
+/// it reports the final bytes, so drop it once the last write is done and
+/// before slower work that writes nothing.
 #[must_use]
+#[derive(Default)]
 pub struct IntentGuard {
-    listeners: Vec<Weak<dyn WriteIntentListener>>,
     changes: Vec<WriteIntent>,
+    covered_by: Option<Arc<Mutation>>,
+    mutation: Option<Arc<Mutation>>,
 }
 
 impl Drop for IntentGuard {
     fn drop(&mut self) {
-        notify(&self.listeners, &self.changes, WritePhase::After);
+        if let Some(outer) = &self.covered_by {
+            // The outer guard reports after this write, unless it already has.
+            if !outer.reported.load(Ordering::Acquire) {
+                return;
+            }
+        }
+        if let Some(mutation) = &self.mutation {
+            // Set before the listeners read the files, so a covered guard that
+            // still sees `false` finished its writes before that read.
+            mutation.reported.store(true, Ordering::Release);
+        }
+        if self.changes.is_empty() {
+            return;
+        }
+        // Ask for the listeners again: one that registered during the mutation
+        // may have read a file before it was written.
+        notify(&live_listeners(), &self.changes, WritePhase::After);
     }
 }
 
@@ -227,17 +289,18 @@ pub mod tests {
     }
     impl WriteIntentListener for Listener {
         fn record_change(&self, change: &WriteNotification<'_>, phase: WritePhase) {
-            let change = change.intent();
-            let paths = change.paths();
-            if paths.iter().any(|path| path.starts_with(&self.root)) {
-                let bytes = paths
-                    .first()
-                    .and_then(|path| std::fs::read(path).ok())
-                    .unwrap_or_default();
-                self.events
-                    .lock()
-                    .unwrap()
-                    .push((change.clone(), phase, bytes));
+            for change in change.intents() {
+                let paths = change.paths();
+                if paths.iter().any(|path| path.starts_with(&self.root)) {
+                    let bytes = paths
+                        .first()
+                        .and_then(|path| std::fs::read(path).ok())
+                        .unwrap_or_default();
+                    self.events
+                        .lock()
+                        .unwrap()
+                        .push((change.clone(), phase, bytes));
+                }
             }
         }
     }
@@ -268,11 +331,16 @@ pub mod tests {
 
         impl WriteIntentListener for ResolvingListener {
             fn record_change(&self, change: &WriteNotification<'_>, phase: WritePhase) {
-                if phase == WritePhase::After && change.intent().paths()[0].starts_with(&self.root)
-                {
+                let changed = change
+                    .intents()
+                    .iter()
+                    .flat_map(WriteIntent::paths)
+                    .cloned()
+                    .collect::<Vec<_>>();
+                if phase == WritePhase::After && changed[0].starts_with(&self.root) {
                     // The deleted parent falls back to the original path. The other
                     // paths already use canonical spelling.
-                    assert_eq!(change.resolved_paths(), change.intent().paths());
+                    assert_eq!(change.resolved_paths(), changed);
                     self.callbacks.fetch_add(1, Ordering::Relaxed);
                 }
             }
@@ -304,12 +372,102 @@ pub mod tests {
         std::fs::remove_dir(&removed).unwrap();
         drop(guard);
 
-        assert_eq!(callbacks.load(Ordering::Relaxed), LISTENERS * 2);
+        // One folder and three files are one mutation, so one call each.
+        assert_eq!(callbacks.load(Ordering::Relaxed), LISTENERS);
         assert_eq!(PARENT_RESOLUTIONS.with(|count| count.get()), 2);
 
         drop(record_paths([paths[1].as_path()]));
-        assert_eq!(callbacks.load(Ordering::Relaxed), LISTENERS * 3);
+        assert_eq!(callbacks.load(Ordering::Relaxed), LISTENERS * 2);
         assert_eq!(PARENT_RESOLUTIONS.with(|count| count.get()), 3);
         drop(listeners);
+    }
+
+    fn listen(root: &Path) -> (Arc<dyn WriteIntentListener>, Events) {
+        let events = Events::default();
+        let listener: Arc<dyn WriteIntentListener> = Arc::new(Listener {
+            root: root.to_path_buf(),
+            events: Arc::clone(&events),
+        });
+        register_listener(&listener);
+        (listener, events)
+    }
+
+    #[test]
+    fn a_batch_reports_its_files_once_after_the_last_write() {
+        let root = tempfile::tempdir().unwrap();
+        let files = ["a", "b"].map(|name| root.path().join(name));
+        let (_listener, events) = listen(root.path());
+        let batch = record_paths(files.iter().map(PathBuf::as_path));
+        for file in &files {
+            let each = record_paths([file.as_path()]);
+            std::fs::write(file, b"new").unwrap();
+            drop(each);
+        }
+        let whole = WriteIntent::Paths(files.to_vec());
+        assert_eq!(
+            *events.lock().unwrap(),
+            [(whole.clone(), WritePhase::Before, Vec::new())]
+        );
+        drop(batch);
+        assert_eq!(
+            events.lock().unwrap()[1..],
+            [(whole, WritePhase::After, b"new".to_vec())]
+        );
+    }
+
+    #[test]
+    fn a_write_the_batch_does_not_report_is_reported_by_its_own_guard() {
+        let root = tempfile::tempdir().unwrap();
+        let inside = root.path().join("inside");
+        let other = root.path().join("other");
+        let (_listener, events) = listen(root.path());
+        let after = |path: &Path| {
+            let wanted = WriteIntent::Paths(vec![path.to_path_buf()]);
+            events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(intent, phase, _)| *phase == WritePhase::After && *intent == wanted)
+                .count()
+        };
+        let batch = record_paths([inside.as_path()]);
+
+        // A file the batch did not name.
+        drop(record_paths([other.as_path()]));
+        assert_eq!(after(&other), 1);
+
+        // The same file on another thread, whose writes the batch cannot order.
+        std::thread::scope(|scope| {
+            scope.spawn(|| drop(record_paths([inside.as_path()])));
+        });
+        assert_eq!(after(&inside), 1);
+
+        // A guard still open when the batch reports, and one taken afterwards.
+        let late = record_paths([inside.as_path()]);
+        drop(batch);
+        assert_eq!(after(&inside), 2);
+        drop(late);
+        assert_eq!(after(&inside), 3);
+        drop(record_paths([inside.as_path()]));
+        assert_eq!(after(&inside), 4);
+    }
+
+    #[test]
+    fn a_listener_registered_during_a_mutation_hears_its_end() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("file");
+        let (_first, _) = listen(root.path());
+        let batch = record_paths([file.as_path()]);
+        let (_second, events) = listen(root.path());
+        std::fs::write(&file, b"new").unwrap();
+        drop(batch);
+        assert_eq!(
+            *events.lock().unwrap(),
+            [(
+                WriteIntent::Paths(vec![file]),
+                WritePhase::After,
+                b"new".to_vec()
+            )]
+        );
     }
 }

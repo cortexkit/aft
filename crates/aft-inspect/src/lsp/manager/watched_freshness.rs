@@ -4,6 +4,9 @@ use super::*;
 mod pyright_refresh;
 pub(crate) use pyright_refresh::PyrightRefresh;
 pub(in crate::lsp) use pyright_refresh::RESTART_PYRIGHT;
+#[path = "sourcekit_sync.rs"]
+mod sourcekit_sync;
+pub(crate) use sourcekit_sync::SourceKitLegacyWait;
 #[path = "typescript_refresh.rs"]
 mod typescript_refresh;
 pub(in crate::lsp) use typescript_refresh::TypescriptProjectCache;

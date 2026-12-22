@@ -42,7 +42,7 @@ pub const TOP_LEVEL_SYMBOL: &str = "<top-level>";
 #[derive(Debug, Default)]
 pub struct FileAnalysis {
     pub oversized: bool,
-    pub freshness: Option<crate::cache_freshness::FileFreshness>,
+    pub freshness: Option<crate::cache_freshness::SourceStamp>,
     pub rust_api: Option<RustApiFacts>,
     pub go_dispatch: Option<GoDispatchFacts>,
     pub raw_imports: Vec<RawImportContribution>,

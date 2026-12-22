@@ -20,6 +20,7 @@ mod linux {
     const TASK_SLICE: &str = "aft.slice";
     const TASK_UNIT_PREFIX: &str = "aft-task-";
     const TIMEOUT_MARGIN: Duration = Duration::from_secs(60);
+    const EXTENSION_BACKSTOP_FLOOR: Duration = Duration::from_secs(24 * 60 * 60);
     const FAILED_LAUNCHER_PROBE_BACKOFF: Duration = Duration::from_secs(30);
     const SCOPE_OOM_POLICY_VERSION: u32 = 253;
     const EXPAND_ENVIRONMENT_VERSION: u32 = 254;
@@ -476,9 +477,19 @@ mod linux {
 
     pub(crate) fn backstop(hard_kill: HardKill, ceiling: Duration) -> Duration {
         match hard_kill {
-            HardKill::After(limit) => limit.saturating_add(TIMEOUT_MARGIN),
+            // These scopes are daemon-only. AFT enforces the command timeout
+            // and adopts or stops the task on restart. Leave room to extend
+            // the timeout without changing the live scope. If AFT dies and
+            // never returns, a short command may run for up to a day.
+            HardKill::After(limit) => {
+                timeout_with_margin(limit).max(EXTENSION_BACKSTOP_FLOOR.min(ceiling))
+            }
             HardKill::Default => ceiling,
         }
+    }
+
+    pub(crate) fn timeout_with_margin(limit: Duration) -> Duration {
+        limit.saturating_add(TIMEOUT_MARGIN)
     }
 
     use std::{
@@ -548,6 +559,7 @@ mod linux {
     }
 
     fn run(command: &mut Command, limit: Duration) -> Result<Output, String> {
+        use crate::process_spawn::CommandExt as _;
         let deadline = Instant::now() + limit;
         if limit.is_zero() {
             return Err("task scope command timed out".into());
@@ -558,7 +570,7 @@ mod linux {
             .stderr(Stdio::piped());
         super::super::process::start_new_session(command);
         let mut child = command
-            .spawn()
+            .spawn_locked()
             .map_err(|e| format!("task scope command failed to start: {e}"))?;
         let mut stdout = child.stdout.take().ok_or("task scope stdout missing")?;
         let mut stderr = child.stderr.take().ok_or("task scope stderr missing")?;
@@ -1057,6 +1069,11 @@ mod linux {
 
     pub(crate) fn matches_membership(task_id: &str, proc_cgroup: &str) -> bool {
         membership_path(task_id, proc_cgroup).is_some()
+    }
+
+    pub(crate) fn process_in_task_scope(task_id: &str, pid: u32) -> bool {
+        std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
+            .is_ok_and(|text| matches_membership(task_id, &text))
     }
 
     fn lookup_state_with(systemctl: &Path, task_id: &str) -> Result<ScopeLookup, String> {
@@ -1743,7 +1760,11 @@ mod linux {
             for (limit, expected) in [
                 (
                     HardKill::After(Duration::from_millis(1500)),
-                    "--property=RuntimeMaxSec=61500ms",
+                    "--property=RuntimeMaxSec=7200000ms",
+                ),
+                (
+                    HardKill::After(Duration::from_secs(10_800)),
+                    "--property=RuntimeMaxSec=10860000ms",
                 ),
                 (HardKill::Default, "--property=RuntimeMaxSec=7200000ms"),
             ] {
@@ -1893,7 +1914,14 @@ mod tests {
                 HardKill::After(Duration::from_millis(1500)),
                 Duration::from_secs(86400)
             ),
-            Duration::from_millis(61500)
+            Duration::from_secs(86400)
+        );
+        assert_eq!(
+            backstop(
+                HardKill::After(Duration::from_secs(1500)),
+                Duration::from_secs(172800)
+            ),
+            Duration::from_secs(86400)
         );
         assert_eq!(
             backstop(HardKill::Default, Duration::from_secs(86400)),

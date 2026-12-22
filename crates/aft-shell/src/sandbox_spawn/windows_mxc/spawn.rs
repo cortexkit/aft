@@ -295,7 +295,7 @@ fn start_process(
             .stdin(Stdio::piped())
             .stdout(stdout)
             .stderr(stderr)
-            .spawn()
+            .spawn_locked()
     };
     let flags = NO_WINDOW | NEW_PROCESS_GROUP;
     start(flags | BREAKAWAY_FROM_JOB).or_else(|error| {

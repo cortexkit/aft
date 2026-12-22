@@ -52,6 +52,7 @@ use rollup_timing::RollupStepTimer;
 use root_evidence::{
     health_failure_evidence, health_failure_field, health_nondefault, RootEvidenceGaps,
 };
+mod runtime_metrics;
 use standing_roots::{standing_health_entries, StandingHealthEntry};
 
 /// Why the idle reaper kept an existing, unbound root that is past its idle
@@ -639,6 +640,10 @@ pub struct DispatchPathMetrics {
     pub(super) reliable_push_budget_deferrals: AtomicU64,
     pub(super) maintenance_budget_deferrals: AtomicU64,
     pub(super) response_tasks_live: AtomicUsize,
+    /// Replies the reply lane has accepted and not sent yet. Unlike
+    /// `response_tasks_live`, it leaves out maintenance jobs and binds.
+    #[cfg(test)]
+    pub(super) lane_replies_live: AtomicUsize,
     bg_subscriptions: AtomicUsize,
     bg_wake_pending: AtomicUsize,
     pub(super) bg_wake_unacked_total: AtomicUsize,
@@ -697,6 +702,8 @@ impl DispatchPathMetrics {
             reliable_push_budget_deferrals: AtomicU64::new(0),
             maintenance_budget_deferrals: AtomicU64::new(0),
             response_tasks_live: AtomicUsize::new(0),
+            #[cfg(test)]
+            lane_replies_live: AtomicUsize::new(0),
             bg_subscriptions: AtomicUsize::new(0),
             bg_wake_pending: AtomicUsize::new(0),
             bg_wake_unacked_total: AtomicUsize::new(0),
@@ -4360,7 +4367,7 @@ pub fn build_health_diagnostic_rollup_from_actors(
             &census_snapshot,
             census_rows,
         );
-        super::memory_owners::append_route_owners(&mut memory_census["owners"]);
+        super::memory_owners::append_route_owners(&mut memory_census);
         memory_census["cache_roots"] = json!(cache_roots);
         memory_census["cache_unavailable"] = json!(cache_unavailable);
         if let Some(rows) = memory_census
@@ -4749,23 +4756,7 @@ pub fn assemble_health_report(
     metrics.insert("generated_at_ms".to_string(), json!(rollup.generated_at_ms));
     metrics.insert("stale".to_string(), json!(stale_reason.is_some()));
     metrics.insert("stale_reason".to_string(), json!(stale_reason));
-    metrics.insert(
-        "durable_log".to_string(),
-        crate::logging::durable_log_health(),
-    );
-    metrics.insert(
-        "gh_speech".to_string(),
-        json!({"unconfigured_binding_refusals_total": crate::gh_shim_speech::service::unconfigured_binding_refusals_total()}),
-    );
-    metrics.insert(
-        "full_sync_fallbacks".to_string(),
-        json!(aft_store::sync::full_sync_fallbacks()),
-    );
-    metrics.insert("sync_mode".to_string(), json!(aft_store::sync::mode()));
-    metrics.insert(
-        "memory_profile".to_string(),
-        json!(crate::memory::profile::current_effective()),
-    );
+    runtime_metrics::record(&mut metrics, executor);
     metrics.insert(
         "runtime".to_string(),
         json!({

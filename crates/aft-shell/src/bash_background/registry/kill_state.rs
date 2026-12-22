@@ -119,6 +119,8 @@ pub(super) enum KillSignalPlan {
     },
     /// The task had already exited; close its retired PTY runtime, if any.
     RetirePty(Option<PtyRuntime>),
+    /// The shell exited before the stop, but its masked output is still draining.
+    DrainPipes(ExitMarker),
     /// A Windows PTY has an exit marker, but its reader must drain before a
     /// natural completion can be published, even when observed by a kill.
     #[cfg(any(windows, test, feature = "test-support"))]

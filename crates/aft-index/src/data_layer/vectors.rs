@@ -52,6 +52,7 @@ use crate::semantic_index::{
 use crate::symbols::SymbolKind;
 
 mod compaction_log;
+mod merge_memory;
 
 use compaction_log::{Check as MergeCheck, Outcome as MergeOutcome, Phase as MergePhase};
 
@@ -493,12 +494,16 @@ fn survey(
 /// The newest generation of the family the plane has read vectors from.
 struct Loaded {
     generation: Generation,
+    /// The generation `shared`, `maps` and `open` were read from. Later ones
+    /// with the same vector segments keep them, and with them the members
+    /// prepared for them.
+    vectors_from: Generation,
     /// Keeps the generation's files on disk while the plane reads them.
     _snapshot: Option<Snapshot>,
     /// The model's vectors in the generation's segments.
-    shared: Option<SharedVectorIndex>,
+    shared: Option<Arc<SharedVectorIndex>>,
     /// Each chunk map's newest holder: a position in the index's segments.
-    maps: HashMap<ChunkMapKey, u32>,
+    maps: Arc<HashMap<ChunkMapKey, u32>>,
     /// The generation's segments that hold no vectors of this model, so
     /// the next generation opens none of them again.
     other: HashSet<SegmentId>,
@@ -511,9 +516,10 @@ impl Loaded {
     fn empty() -> Self {
         Self {
             generation: Generation::EMPTY,
+            vectors_from: Generation::EMPTY,
             _snapshot: None,
             shared: None,
-            maps: HashMap::new(),
+            maps: Arc::default(),
             other: HashSet::new(),
             open: HashMap::new(),
         }
@@ -537,11 +543,41 @@ impl Loaded {
             }
             let segment = match previous.open.get(&entry.id) {
                 Some(segment) => Arc::clone(segment),
-                None => snapshot
-                    .open_shared_segment(entry.id, &parts.known, parts.cache)
-                    .map_err(store_error)?,
+                None => {
+                    let segment = snapshot
+                        .open_shared_segment(entry.id, &parts.known, parts.cache)
+                        .map_err(store_error)?;
+                    // Only the section list: opening the vectors reads and
+                    // checks every scan row, which building the index does.
+                    if !segment
+                        .sections()
+                        .any(|(_, section)| is_vector_section(&section))
+                    {
+                        other.insert(entry.id);
+                        continue;
+                    }
+                    segment
+                }
             };
             segments.push(segment);
+        }
+        if previous._snapshot.is_some()
+            && segments.len() == previous.open.len()
+            && segments
+                .iter()
+                .all(|segment| previous.open.contains_key(&segment.id()))
+        {
+            // Segments never change, so the same ones hold the same vectors
+            // and chunk maps at the same positions.
+            return Ok(Self {
+                generation: snapshot.generation(),
+                vectors_from: previous.vectors_from,
+                _snapshot: Some(snapshot),
+                shared: previous.shared.clone(),
+                maps: Arc::clone(&previous.maps),
+                other,
+                open: previous.open.clone(),
+            });
         }
         let shared = match &previous.shared {
             Some(shared) => shared.rebuild(segments.iter().cloned()),
@@ -567,9 +603,10 @@ impl Loaded {
         }
         Ok(Self {
             generation: snapshot.generation(),
+            vectors_from: snapshot.generation(),
             _snapshot: Some(snapshot),
-            shared: (shared.vectors() > 0 || !maps.is_empty()).then_some(shared),
-            maps,
+            shared: (shared.vectors() > 0 || !maps.is_empty()).then(|| Arc::new(shared)),
+            maps: Arc::new(maps),
             other,
             open,
         })
@@ -623,11 +660,11 @@ struct SearchFile {
 struct Members {
     /// Filtered reads replace the subset cache without changing the text view.
     memory_epoch: Arc<std::sync::atomic::AtomicU64>,
-    /// The view's text generation, and the generation the members were
-    /// read from: the cache key.
+    /// The view's text generation, and the generation the vectors were read
+    /// from ([`Loaded::vectors_from`]): the cache key.
     view: String,
     parse_gaps: aft_store::ids::Digest128,
-    generation: Generation,
+    vectors_from: Generation,
     files: Vec<SearchFile>,
     /// Every chunk with a vector, in path then chunk order.
     members: Vec<Member>,
@@ -654,8 +691,8 @@ struct Subset {
 }
 
 impl Members {
-    fn matches(&self, view: &str, parse_gaps: Digest128, generation: Generation) -> bool {
-        self.view == view && self.parse_gaps == parse_gaps && self.generation == generation
+    fn matches(&self, view: &str, parse_gaps: Digest128, vectors_from: Generation) -> bool {
+        self.view == view && self.parse_gaps == parse_gaps && self.vectors_from == vectors_from
     }
 
     /// The members of the files `included` names, by file, prepared for
@@ -688,12 +725,12 @@ impl Members {
         Ok(subset)
     }
 
-    fn empty(view: &CheckoutView, generation: Generation) -> Self {
+    fn empty(view: &CheckoutView, vectors_from: Generation) -> Self {
         Self {
             memory_epoch: view.memory_epoch_counter(),
             view: view.text_generation(),
             parse_gaps: view.parse_gaps_identity(),
-            generation,
+            vectors_from,
             files: Vec::new(),
             members: Vec::new(),
             file_of: Vec::new(),
@@ -708,7 +745,7 @@ impl Members {
     fn build(view: &CheckoutView, loaded: &Loaded, max_files: usize) -> Result<Self, DataError> {
         #[cfg(any(test, feature = "test-support"))]
         STATUS_MEMBER_BUILDS.with(|count| count.set(count.get() + 1));
-        let index = loaded.shared.as_ref().map(SharedVectorIndex::index);
+        let index = loaded.shared.as_deref().map(SharedVectorIndex::index);
         let surveyed = survey(view, loaded, index.as_ref(), max_files)?;
         let absolute = |path: &[u8]| {
             view.root()
@@ -716,7 +753,7 @@ impl Members {
         };
         let overlaps_data =
             crate::project_content::root_may_contain_closed_cortexkit_data(view.root());
-        let mut members = Self::empty(view, loaded.generation);
+        let mut members = Self::empty(view, loaded.vectors_from);
         members.coverage.files = surveyed.len();
         // The same snapshot serves requests with CortexKit data open or closed.
         // Count both gaps without keeping another list of paths in memory.
@@ -1294,10 +1331,11 @@ fn no_files(value: &usize) -> bool {
 }
 
 /// Vector segments of the plane's model a family keeps before a fill round
-/// tries to merge them. Each round publishes one, folds never copy vectors,
-/// and without merging a vector segment leaves only once no checkout reaches
-/// any of its vectors. After three days, vectors occupied 133 of one family's
-/// 212 segments and 291 of another's 335.
+/// tries to merge them, not counting those too large to merge with each
+/// other. Each round publishes one, folds never copy vectors, and without
+/// merging a vector segment leaves only once no checkout reaches any of its
+/// vectors. After three days, vectors occupied 133 of one family's 212
+/// segments and 291 of another's 335.
 const MERGE_AT: usize = 8;
 
 /// A larger segment joins a merge only when the smaller segments selected
@@ -1473,7 +1511,7 @@ impl VectorPlane {
     /// When the store cannot be read.
     pub fn stored_vector(&self, text: &str) -> Result<Option<Vec<f32>>, DataError> {
         let loaded = self.load()?;
-        let Some(index) = loaded.shared.as_ref().map(SharedVectorIndex::index) else {
+        let Some(index) = loaded.shared.as_deref().map(SharedVectorIndex::index) else {
             return Ok(None);
         };
         let Some(unit) = index.locate(TextDigest::of(text.as_bytes())) else {
@@ -1530,7 +1568,8 @@ impl VectorPlane {
     ) -> Result<Arc<Members>, DataError> {
         let key = view.text_generation();
         let parse_gaps = view.parse_gaps_identity();
-        let matches = |members: &Arc<Members>| members.matches(&key, parse_gaps, loaded.generation);
+        let matches =
+            |members: &Arc<Members>| members.matches(&key, parse_gaps, loaded.vectors_from);
         let cached = self.members.lock().expect("no panics while holding it");
         if let Some(members) = cached.as_ref().filter(|members| matches(members)) {
             return Ok(Arc::clone(members));
@@ -1541,7 +1580,7 @@ impl VectorPlane {
             // Keep both identities stable through installation. Searches
             // that pinned older inputs still get their own coherent survey.
             let current = self.loaded.lock().expect("no panics while holding it");
-            if current.generation != loaded.generation {
+            if current.vectors_from != loaded.vectors_from {
                 return (Arc::clone(&members), None);
             }
             let mut cached = self.members.lock().expect("no panics while holding it");
@@ -1600,7 +1639,7 @@ impl VectorPlane {
             let cached = self.members.try_lock().ok()?;
             let members = cached
                 .as_ref()
-                .filter(|members| members.matches(&key, parse_gaps, loaded.generation))?;
+                .filter(|members| members.matches(&key, parse_gaps, loaded.vectors_from))?;
             (Arc::clone(&loaded), Arc::clone(members))
         };
         Some(MeaningSnapshot {
@@ -1652,6 +1691,16 @@ impl VectorPlane {
     /// When the store cannot be read.
     pub fn refresh(&self) -> Result<(), DataError> {
         self.load().map(drop)
+    }
+
+    /// How many generations older than `newest` the one the plane keeps on
+    /// disk is; 0 when it has read none.
+    pub(super) fn generations_behind(&self, newest: Generation) -> u64 {
+        let loaded = self.loaded.lock().expect("no panics while holding it");
+        match loaded._snapshot {
+            Some(_) => newest.get().saturating_sub(loaded.generation.get()),
+            None => 0,
+        }
     }
 
     /// The producer whose vectors this plane reads and fills.
@@ -1737,7 +1786,7 @@ impl FillQueue {
     fn survey(view: &CheckoutView, loaded: &Loaded, max_files: usize) -> Result<Self, DataError> {
         #[cfg(test)]
         FILL_SURVEYS.with(|surveys| surveys.set(surveys.get() + 1));
-        let index = loaded.shared.as_ref().map(SharedVectorIndex::index);
+        let index = loaded.shared.as_deref().map(SharedVectorIndex::index);
         let mut queue = Self {
             text: view.text_generation(),
             parse_gaps: view.parse_gaps_identity(),
@@ -2015,7 +2064,7 @@ impl VectorPlane {
             let mut wanted: Vec<(TextDigest, String)> = Vec::new();
             let mut imported: HashMap<TextDigest, Vec<f32>> = HashMap::new();
             {
-                let index = loaded.shared.as_ref().map(SharedVectorIndex::index);
+                let index = loaded.shared.as_deref().map(SharedVectorIndex::index);
                 let stored = |digest: &TextDigest| {
                     index
                         .as_ref()
@@ -2122,7 +2171,7 @@ impl VectorPlane {
                 Some(lock)
             };
             let current = Arc::clone(&loaded);
-            let index = current.shared.as_ref().map(SharedVectorIndex::index);
+            let index = current.shared.as_deref().map(SharedVectorIndex::index);
             let stored = |digest: &TextDigest| {
                 index
                     .as_ref()
@@ -2324,14 +2373,30 @@ impl VectorPlane {
         }
         let parts = self.checkout.vector_parts();
         if let Some(snapshot) = &loaded._snapshot {
-            let segments = loaded.open.values().map(|segment| {
+            let open = loaded.open.values().collect::<Vec<_>>();
+            let segments = open.iter().map(|segment| {
                 let entry = snapshot
                     .manifest()
                     .segment(segment.id())
                     .expect("loaded segment");
                 (segment.as_ref(), entry.len)
             });
-            let rejected = merge_group(segments, self.merge, merge_now_ms()).is_err();
+            let now = merge_now_ms();
+            let live = merge_memory::recall(family, self.producer.model.id(), now);
+            // A segment written since the last attempt has no measured size.
+            // Counting it as empty can only make a merge look possible, never
+            // hide one, so a merge that would fit the remembered sizes always
+            // reaches the writer.
+            let live_bytes = |segment: &Segment| {
+                live.as_ref()
+                    .and_then(|live| live.get(&segment.id()).copied())
+                    .unwrap_or_default()
+            };
+            let rejected =
+                merge_group(segments, self.merge, now, live_bytes).map_or(true, |group| {
+                    let mut candidates = group.candidates(|place| live_bytes(open[place]));
+                    choose_merge(&mut candidates, self.merge.budget, group.pressure).is_empty()
+                });
             // Confirm only a rejection. A concurrent publication, a damaged
             // manifest, or an unreadable directory leaves the decision to
             // the writer rather than letting an old view veto the merge.
@@ -2486,7 +2551,8 @@ impl VectorPlane {
 /// When a merge of vector segments runs and how much it copies.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct MergeLimits {
-    /// Segments of the model the family must hold more of.
+    /// Segments of the model that count (see [`MergeLimits::counts`]) the
+    /// family must hold more of.
     pub(crate) merge_at: usize,
     /// The vector bytes one merge copies at most.
     pub(crate) budget: usize,
@@ -2508,14 +2574,30 @@ impl MergeLimits {
     fn grace_ms(self) -> u64 {
         u64::try_from(self.grace.as_millis()).unwrap_or(u64::MAX)
     }
+
+    /// Whether a segment with `live_bytes` in use counts towards `merge_at`.
+    /// Any two that do fit one merge together. When larger ones counted too, a
+    /// family with more than `merge_at` of them merged every small new segment
+    /// into a large one, copying the large one's live data each time. Now a
+    /// large segment is only rewritten once the small ones merging with it add
+    /// up to a quarter of its size (see [`MERGE_SIZE_RATIO`]).
+    fn counts(self, live_bytes: usize) -> bool {
+        live_bytes <= self.budget / 2
+    }
 }
 
-fn vector_only(segment: &Segment) -> bool {
-    segment.sections().all(|(_, section)| {
-        aft_store::vector::KNOWN
-            .iter()
-            .any(|known| known.kind == section.id.kind)
-    })
+/// Whether `segment` holds vectors and nothing else, so no text, record or
+/// fragment is read from it.
+pub(super) fn vector_only(segment: &Segment) -> bool {
+    segment
+        .sections()
+        .all(|(_, section)| is_vector_section(&section))
+}
+
+fn is_vector_section(section: &aft_store::segment::SectionInfo) -> bool {
+    aft_store::vector::KNOWN
+        .iter()
+        .any(|known| known.kind == section.id.kind)
 }
 
 fn merge_now_ms() -> u64 {
@@ -2542,21 +2624,40 @@ struct MergeGroup {
     pressure: bool,
 }
 
+impl MergeGroup {
+    fn candidates(&self, live_bytes: impl Fn(usize) -> usize) -> Vec<MergeCandidate> {
+        self.eligible
+            .iter()
+            .map(|&(place, size)| MergeCandidate {
+                place,
+                size,
+                copy_bytes: live_bytes(place),
+            })
+            .collect()
+    }
+}
+
 /// A group starts with two segments within the size ratio. If every sorted
 /// adjacent pair fails that test and there is no fan-out pressure, no group
 /// can merge even if the vectors that checkouts still use fit the copy budget.
+/// `live_bytes` is how much of a segment checkouts still use, or 0 where that
+/// is not known.
 fn merge_group<'s>(
-    segments: impl ExactSizeIterator<Item = (&'s Segment, u64)>,
+    segments: impl Iterator<Item = (&'s Segment, u64)>,
     limits: MergeLimits,
     now: u64,
+    live_bytes: impl Fn(&Segment) -> usize,
 ) -> Result<MergeGroup, MergeOutcome> {
-    if segments.len() <= limits.merge_at {
+    let segments = segments.collect::<Vec<_>>();
+    let counts = |place: usize| limits.counts(live_bytes(segments[place].0));
+    if (0..segments.len()).filter(|&place| counts(place)).count() <= limits.merge_at {
         return Err(MergeOutcome::InsufficientAgeOrCount);
     }
     let grace = limits.grace_ms();
     let mut eligible = segments
+        .iter()
         .enumerate()
-        .filter_map(|(place, (segment, len))| {
+        .filter_map(|(place, &(segment, len))| {
             (vector_only(segment) && now.saturating_sub(segment.created_unix_ms()) >= grace)
                 .then_some((place, len))
         })
@@ -2565,7 +2666,7 @@ fn merge_group<'s>(
         return Err(MergeOutcome::InsufficientAgeOrCount);
     }
     eligible.sort_unstable_by_key(|&(place, len)| (len, place));
-    let pressure = eligible.len() > limits.merge_at;
+    let pressure = eligible.iter().filter(|&&(place, _)| counts(place)).count() > limits.merge_at;
     if !pressure
         && !eligible
             .windows(2)
@@ -2625,13 +2726,14 @@ fn choose_merge(candidates: &mut [MergeCandidate], budget: usize, pressure: bool
 }
 
 /// Merges vector segments of `model` into one new segment, when the
-/// newest generation holds more than `limits.merge_at` of them.
+/// newest generation holds more than `limits.merge_at` of them that are
+/// small enough to merge with each other (see [`MergeLimits::counts`]).
 ///
 /// It groups vector-only segments older than `limits.grace` by file size,
 /// starting with the smallest segment that can merge with at least one
 /// other within `limits.budget` of reached vector bytes. When more than
-/// `limits.merge_at` segments are eligible but none can be grouped, it tries
-/// the cheapest pair. The new segment keeps the maps and vectors readers
+/// `limits.merge_at` small ones are eligible but none can be grouped, it
+/// tries the cheapest pair. The new segment keeps the maps and vectors readers
 /// reach, by the rule in [`needed_vector_segments`]: each chunk map of a
 /// checkout's path from the newest segment holding it, and each vector its
 /// chunks name from the newest segment holding that. The readers are every
@@ -2713,20 +2815,20 @@ fn merge_vector_segments(
     };
     let now = merge_now_ms();
     let manifest = snapshot.manifest();
-    let lengths = ours.iter().map(|vectors| {
-        let segment = vectors.segment();
-        let entry = manifest
-            .segment(segment.id())
-            .expect("opened under this manifest");
-        (segment, entry.len)
-    });
-    let MergeGroup { eligible, pressure } = match merge_group(lengths, limits, now) {
-        Ok(group) => group,
-        Err(outcome) => {
-            check.outcome(outcome);
-            return Ok(None);
-        }
+    let lengths = || {
+        ours.iter().map(|vectors| {
+            let segment = vectors.segment();
+            let entry = manifest
+                .segment(segment.id())
+                .expect("opened under this manifest");
+            (segment, entry.len)
+        })
     };
+    // Settles what it can before reading what every checkout still uses.
+    if let Err(outcome) = merge_group(lengths(), limits, now, |_| 0) {
+        check.outcome(outcome);
+        return Ok(None);
+    }
     check.phase(MergePhase::ReachabilitySelection);
 
     // The newest holder of each chunk map and vector of the model.
@@ -2794,22 +2896,32 @@ fn merge_vector_segments(
     }
 
     let per_vector = VectorSectionsBuilder::bytes_per_vector(model.dimensions as usize);
-    let mut candidates: Vec<MergeCandidate> = eligible
-        .into_iter()
-        .map(|(place, size)| MergeCandidate {
-            place,
-            size,
-            copy_bytes: reached_texts
-                .get(&place)
-                .map_or(0, HashSet::len)
-                .saturating_mul(per_vector),
+    let live: merge_memory::LiveBytes = ours
+        .iter()
+        .enumerate()
+        .map(|(place, segment)| {
+            let vectors = reached_texts.get(&place).map_or(0, HashSet::len);
+            (segment.segment().id(), vectors.saturating_mul(per_vector))
         })
         .collect();
-    let mut taken = choose_merge(&mut candidates, limits.budget, pressure);
-    if taken.is_empty() {
-        check.outcome(MergeOutcome::BudgetRejected);
-        return Ok(None);
-    }
+    let chosen =
+        merge_group(lengths(), limits, now, |segment| live[&segment.id()]).and_then(|group| {
+            let mut candidates = group.candidates(|place| live[&ours[place].segment().id()]);
+            let taken = choose_merge(&mut candidates, limits.budget, group.pressure);
+            if taken.is_empty() {
+                Err(MergeOutcome::BudgetRejected)
+            } else {
+                Ok(taken)
+            }
+        });
+    let mut taken = match chosen {
+        Ok(taken) => taken,
+        Err(outcome) => {
+            merge_memory::remember(parts.family.dir(), model.id(), now, live);
+            check.outcome(outcome);
+            return Ok(None);
+        }
+    };
     check.phase(MergePhase::CopyPublish);
     taken.sort_unstable();
 
@@ -3011,6 +3123,7 @@ aft_store::heap_bytes_of_fields!(Coverage {
 });
 aft_store::heap_bytes_of_fields!(Loaded {
     generation,
+    vectors_from,
     _snapshot,
     shared,
     maps,
@@ -3027,7 +3140,7 @@ aft_store::heap_bytes_of_fields!(Members {
     memory_epoch,
     view,
     parse_gaps,
-    generation,
+    vectors_from,
     files,
     members,
     file_of,
@@ -3072,6 +3185,8 @@ impl VectorPlane {
 
 #[cfg(test)]
 mod tests {
+    mod compaction;
+
     use std::collections::BTreeSet;
 
     use aft_store::ids::{Digest128, FamilyId};
@@ -3388,10 +3503,117 @@ mod tests {
         // The caller still sees its pinned generation, but it cannot replace
         // the survey that a later caller published for the new generation.
         let latest = latest.unwrap();
-        assert_eq!(survey.generation, old.generation);
+        assert_eq!(survey.vectors_from, old.generation);
         assert!(latest.loaded.generation > old.generation);
         let cached = plane.cached_snapshot(&view).expect("new survey was lost");
         assert!(Arc::ptr_eq(&cached.members, &latest.members));
+    }
+
+    /// A sibling's publication that adds no vectors leaves the plane's
+    /// members and fill queue as they are; one that adds vectors is read.
+    #[test]
+    fn meaning_survey_runs_again_only_when_the_vectors_change() {
+        let store = tempfile::tempdir().unwrap();
+        let (dir, sibling_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        project(dir.path());
+        project(sibling_dir.path());
+        let head = bind(store.path(), dir.path());
+        let sibling = bind(store.path(), sibling_dir.path());
+        let plane = VectorPlane::new(Arc::clone(&head), producer(), 100);
+        fill(&plane, &mut Recorder::default(), 100);
+        assert!(!plane.fill_waiting().unwrap());
+        let answer = |plane: &VectorPlane| {
+            let view = head.view().unwrap();
+            plane
+                .search(&view, &vector_of("pub fn"), 10, &|_| true)
+                .unwrap()
+                .results
+                .iter()
+                .map(|result| format!("{result:?}"))
+                .collect::<Vec<_>>()
+        };
+        let before = answer(&plane);
+        assert!(!before.is_empty());
+        let newest = || head.vector_parts().family.newest_generation().unwrap();
+        // Surveys for a fill, member lists built, and chunk maps read.
+        let work = |plane: &VectorPlane| {
+            head.advance_idle_publication(newest()).unwrap();
+            FILL_SURVEYS.with(|count| count.set(0));
+            STATUS_MEMBER_BUILDS.with(|count| count.set(0));
+            SURVEY_MAP_LOADS.with(|count| count.set(0));
+            assert!(!plane.fill_waiting().unwrap());
+            plane.snapshot(&head.view().unwrap()).unwrap();
+            assert_eq!(plane.loaded.lock().unwrap().generation, newest());
+            (
+                FILL_SURVEYS.with(std::cell::Cell::get),
+                STATUS_MEMBER_BUILDS.with(std::cell::Cell::get),
+                SURVEY_MAP_LOADS.with(std::cell::Cell::get),
+            )
+        };
+        for round in 0..2 {
+            write(
+                sibling_dir.path(),
+                "src/sibling.rs",
+                &format!("pub fn sibling_{round}() {{}}\n"),
+            );
+            sibling.record_paths(&[b"src/sibling.rs".to_vec()]).unwrap();
+            sibling.refresh_callgraph().unwrap();
+            assert!(sibling.publish_changes().unwrap().is_some());
+            assert_eq!(work(&plane), (0, 0, 0), "round {round}");
+        }
+        assert_eq!(answer(&plane), before);
+
+        let mut vectors = VectorSectionsBuilder::new(producer().model).unwrap();
+        vectors
+            .add_vector(TextDigest::of(b"new"), &vector_of("new"))
+            .unwrap();
+        publish_vectors(&sibling, vectors).unwrap();
+        // Until the plane reads the new vectors, a search reuses its members.
+        head.advance_idle_publication(newest()).unwrap();
+        STATUS_MEMBER_BUILDS.with(|count| count.set(0));
+        plane.snapshot(&head.view().unwrap()).unwrap();
+        assert_eq!(STATUS_MEMBER_BUILDS.with(std::cell::Cell::get), 0);
+        let (surveys, members, _) = work(&plane);
+        assert_eq!((surveys, members), (1, 1), "new vectors must be read");
+        assert_eq!(answer(&plane), before);
+    }
+
+    /// Opening a segment's vectors reads and checks every scan row, so a
+    /// plane does it once for each new vector segment, and never for one
+    /// that holds no vectors.
+    #[test]
+    fn a_new_generation_checks_only_its_new_vectors_and_only_once() {
+        use aft_store::vector::scan_checks_for_test;
+
+        let store = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        project(root.path());
+        let checkout = bind(store.path(), root.path());
+        let plane = VectorPlane::new(Arc::clone(&checkout), producer(), 100);
+        fill(&plane, &mut Recorder::default(), 100);
+        let refresh_checks = || {
+            let before = scan_checks_for_test();
+            plane.refresh().unwrap();
+            assert_eq!(
+                plane.loaded.lock().unwrap().generation,
+                checkout.vector_parts().family.newest_generation().unwrap()
+            );
+            scan_checks_for_test() - before
+        };
+        for text in ["first", "second"] {
+            let mut vectors = VectorSectionsBuilder::new(producer().model).unwrap();
+            vectors
+                .add_vector(TextDigest::of(text.as_bytes()), &vector_of(text))
+                .unwrap();
+            publish_vectors(&checkout, vectors).unwrap();
+            assert_eq!(refresh_checks(), 1, "{text}");
+            assert!(plane.stored_vector(text).unwrap().is_some());
+        }
+        write(root.path(), "src/added.rs", "pub fn added() {}\n");
+        checkout.record_paths(&[b"src/added.rs".to_vec()]).unwrap();
+        checkout.refresh_callgraph().unwrap();
+        assert!(checkout.publish_changes().unwrap().is_some());
+        assert_eq!(refresh_checks(), 0, "a segment without vectors");
     }
 
     #[test]

@@ -1903,6 +1903,53 @@ mod tests {
         })
     }
 
+    /// An agent paging through output can hold an offset from before the front
+    /// of the capture was removed. It gets the bytes it hasn't read that are
+    /// still there, and every page says how many are gone.
+    #[test]
+    fn status_pages_after_a_cut_name_the_removed_bytes_and_continue() {
+        let output: Vec<u8> = (0..3 * PAGE).map(|at| b'a' + (at / 7 % 26) as u8).collect();
+        let (dir, _job) = terminal_watch_with_stdout(&output);
+        cut_fixture_stdout(&dir, 1024);
+        let ctx = context(dir.path(), dir.path());
+        let removed = output.len() - 1024;
+        for (offset, first) in [
+            (0, removed),
+            (24, removed + 24),
+            (100_000, removed),
+            (removed + 1000, removed + 1000),
+            (output.len(), output.len()),
+        ] {
+            let reply = with_authenticated_principal(principal(dir.path()), || {
+                crate::commands::bash_status::handle(
+                    &RawRequest {
+                        id: "page".into(),
+                        command: "bash_status".into(),
+                        lsp_hints: None,
+                        session_id: Some(SESSION.into()),
+                        params: json!({"task_id": TASK, "output_offset": offset}),
+                    },
+                    &ctx,
+                )
+            });
+            let expected = std::str::from_utf8(&output[first..]).unwrap();
+            assert_eq!(reply.data["output_page_text"], expected, "offset {offset}");
+            assert_eq!(reply.data["output_next_offset"], 1024);
+            assert_eq!(reply.data["output_has_more"], false);
+            let rendered = crate::subc_format::format_response_with_context(
+                "bash_status",
+                &reply,
+                &crate::subc_format::FormatContext::default(),
+            );
+            assert!(
+                rendered.contains(&format!(
+                    "\n[The first {removed} bytes of output were removed to limit its size; offsets count from what is left.]\noutput page (next "
+                )),
+                "offset {offset}: {rendered}"
+            );
+        }
+    }
+
     /// Scan `job`'s output page by page until it matches or runs out.
     fn scan_to_end(
         job: &WatchJob,

@@ -193,13 +193,34 @@ pub fn covers(
     conn: &Connection,
     session_root: &Path,
     programs: &[PathBuf],
-    mut is_registered_worktree_of: impl FnMut(&Path) -> bool,
+    is_registered_worktree_of: impl FnMut(&Path) -> bool,
 ) -> rusqlite::Result<bool> {
     if programs.is_empty() || !writable_store(conn)? {
         return Ok(false);
     }
+    let rows = list(conn, None)?;
+    Ok(rows_cover(
+        &rows,
+        session_root,
+        programs,
+        is_registered_worktree_of,
+    ))
+}
+
+/// The relation check of [`covers`] over rows read earlier. It holds only for
+/// those rows, so the caller must still call `covers` under the database lock
+/// before it binds a launch.
+pub fn rows_cover(
+    rows: &[Row],
+    session_root: &Path,
+    programs: &[PathBuf],
+    mut is_registered_worktree_of: impl FnMut(&Path) -> bool,
+) -> bool {
+    if programs.is_empty() {
+        return false;
+    }
     let mut remaining: HashSet<&Path> = programs.iter().map(PathBuf::as_path).collect();
-    for row in list(conn, None)? {
+    for row in rows {
         if row.project_root == session_root
             || (row.worktrees.iter().any(|tree| tree == session_root)
                 && is_registered_worktree_of(&row.project_root))
@@ -208,11 +229,11 @@ pub fn covers(
                 remaining.remove(program.as_path());
             }
             if remaining.is_empty() {
-                return Ok(true);
+                return true;
             }
         }
     }
-    Ok(false)
+    false
 }
 
 /// Every project folder this database records: saved program grants (root

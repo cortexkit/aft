@@ -993,10 +993,11 @@ class ReleaseRehearsalWorkflowTests(unittest.TestCase):
                 self.assertEqual(names.count("Record build provenance"), 1)
                 self.assertLess(names.index("Record build provenance"), names.index("Sync versions from tag"))
 
-    def test_reusable_macos_builds_forward_the_toolchain_and_both_holds(self):
+    def test_reusable_macos_builds_forward_both_toolchains_and_holds(self):
         outputs = self.macos["on"]["workflow_call"]["outputs"]
         self.assertEqual({name: output["value"] for name, output in outputs.items()}, {
             "rust_version": "${{ jobs.build-darwin-arm64.outputs.rust_version }}",
+            "darwin_x64_rust_version": "${{ jobs.build-darwin-x64.outputs.rust_version }}",
             "darwin_arm64_hold_granted": "${{ jobs.build-darwin-arm64.outputs.hold_granted }}",
             "darwin_x64_hold_granted": "${{ jobs.build-darwin-x64.outputs.hold_granted }}",
         })
