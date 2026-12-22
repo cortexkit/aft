@@ -233,13 +233,13 @@ describe("OpenCode 2 with bash.match_unreadable_text", () => {
 
   test("an ask rule for a hidden command gives a prompt", async () => {
     const { exit, prompts, ran } = await runShell(
-      'echo $(/usr/bin/lsattr "$p")',
+      'echo $(/usr/bin/curl "$p")',
       unreadable,
       ALLOW_ALL_BUT_TAG,
-      { sessionRules: [{ action: "shell", resource: "lsattr *", effect: "ask" }] },
+      { sessionRules: [{ action: "shell", resource: "curl *", effect: "ask" }] },
     );
     expect(prompts).toHaveLength(1);
-    expect(prompts[0]?.resources).toContain("lsattr $p)");
+    expect(prompts[0]?.resources).toContain("curl $p)");
     expect(ran).toBe(1);
     expect(exit._tag).toBe("Success");
   });

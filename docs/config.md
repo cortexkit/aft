@@ -833,7 +833,11 @@ An agent that works alone can stop on many of these questions. `bash.match_unrea
 
 **What you give up:** this is a comparison of text. **A denied command that is built from variables, or read from a file, can run without a question.** With a rule that denies `git stash *` and allows all other commands, `x=stash; git $x` and `bash "$script"` run, although they can start `git stash`. Leave the setting off if you rely on a `deny` rule to stop such commands.
 
-AFT leaves out text that no program in the command runs, such as a comment, the words of a `grep` search, or a Python script in a here-document. A Python script can start a denied command itself; this comparison does not find that. A rule that starts with `*` still applies to this text.
+AFT leaves out text that no program in the command runs, such as a comment, the words of a `grep` search, or a Python script in a here-document. A Python script can start a denied command itself. This comparison does not find that.
+
+A here-document can also write a text file, for example `cat > notes.md <<'E'`. AFT leaves out this text only when each program that the command starts is on a short list of programs that do not run a file, such as `ls`, `wc` or `git add`. With a different program in the command, AFT compares the text of the file also.
+
+A rule that starts with `*` applies to all text that AFT leaves out.
 
 The comparison can also refuse a command that only contains the text of a denied command, for example in a quoted string.
 

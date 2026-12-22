@@ -27,8 +27,8 @@ test.each([
   ["assignment", "BIN=/tmp/bin/opencode RUN=1 bun test $(echo 1)", "BIN=/tmp/bin/opencode"],
   [
     "substitution redirection",
-    'bash ./outer.sh -- env RUN=1 bash ./inner.sh "$(< seed)" --build-record /x/bin/opencode record',
-    "/x/bin/opencode record",
+    'bash ./outer.sh -- env RUN=1 bash ./inner.sh "$(< input)" --output /x/bin/opencode copy',
+    "/x/bin/opencode copy",
   ],
 ])("%s does not turn a path into a program", (_label: string, command: string, path: string) => {
   const patterns = unreadableShellPatterns(command);
@@ -39,7 +39,7 @@ test.each([
 test.each([
   "X=1 /usr/bin/opencode run $(echo 1)",
   '"$(< f)" ; /x/bin/opencode run',
-  "bash ./outer.sh < seed /x/bin/opencode record",
+  "bash ./outer.sh < input /x/bin/opencode copy",
 ])("an actual program or unclear outer redirection keeps its basename: %s", (command: string) => {
   expect(
     unreadableShellPatterns(command).some((pattern) => hostWildcardMatches(pattern, "opencode *")),
@@ -148,14 +148,14 @@ test.each(["<<", "<<-", "<<<"])("here-document operator adds a bare program: %s"
   expect(patterns).toContain("bash");
 });
 
-const OPENCODE = "~/hosts/bin/opencode";
+const OPENCODE = "~/tools/bin/opencode";
 
 test.each([
   ["a script value", `fish -n -c 'bash ./run.sh fixed ${OPENCODE}'`],
-  ["a script value with a later word", `fish -n -c 'bash ./run.sh ${OPENCODE} --baseline'`],
+  ["a script value with a later word", `fish -n -c 'bash ./run.sh ${OPENCODE} --verbose'`],
   [
     "each command of a nested script value",
-    `bash ./slot.sh --wait 9 -- nice -n 10 bash -c 'python3 t.py ${OPENCODE} a > a.out 2>&1; x=$?; python3 t.py ${OPENCODE} b'`,
+    `bash ./wrap.sh --wait 9 -- nice -n 10 bash -c 'python3 t.py ${OPENCODE} a > a.out 2>&1; x=$?; python3 t.py ${OPENCODE} b'`,
   ],
   [
     "a runner with a quoted assignment",
@@ -171,8 +171,8 @@ test.each([
     "A='\u{1F600} b' bun /x/check --repo org/opencode",
   ],
   ["a plain program in a script value", "bash -c 'ls ~/.config/opencode && wc -l x'"],
-  ["a script value with a variable", 'bash ./slot.sh -- bash -c "cd $W && ls ~/.config/opencode"'],
-  ["a script in a variable folder", 'bash $D/run.sh "$(< seed)" ~/bin/opencode'],
+  ["a script value with a variable", 'bash ./wrap.sh -- bash -c "cd $W && ls ~/.config/opencode"'],
+  ["a script in a variable folder", 'bash $D/run.sh "$(< input)" ~/bin/opencode'],
   [
     "a remote script value",
     "ssh -i key host 'readlink /opt/opencode; sha256sum /opt/bin/opencode'",
@@ -341,7 +341,15 @@ test("a long line of assignments does not make the reader slow", () => {
 test.each([
   ["a comment line", "X=1 foo\n# the way back is git tag probe\nbar"],
   ["a comment after a command", "X=1 foo # git tag probe"],
-  ["a file that cat writes", "X=1 foo\ncat > $D/a.py <<'E'\ngit tag probe\nx = \"it's\"\nE\nbar"],
+  [
+    "a file that cat writes",
+    "X=1 ls\ncat > $D/a.py <<'E'\ngit tag probe\nx = \"it's\"\nE\nwc -l $D/a.py",
+  ],
+  ["a file that sed prints", "X=1 ls\ncat > a.py <<'E'\ngit tag probe\nE\nsed -n '1,5p' a.py"],
+  [
+    "a file that Git commits",
+    "X=1 ls\ncat > a.py <<'E'\ngit tag probe\nE\ngit -C \"$D\" add a.py && git --no-pager diff --stat",
+  ],
   ["a file that cat appends", "X=1 cat <<E >>notes.md\ngit tag probe\nE"],
   ["a Python script", "X=1 foo; python3 -B - a <<'E' 2>&1 | head\ngit tag probe\nE\nbar"],
   ["a Python script with a wrapper", "X=1 timeout 9 python3 <<'E'\ngit tag probe\nE"],
@@ -351,7 +359,7 @@ test.each([
   ["an operand of a file program", "X=1 ls a git tag probe; foo"],
   [
     "a file that a different line names",
-    "cat > a.py <<'E'\ngit tag probe\nE\npython3 a.py\nfoo $x",
+    "cat > a.py <<'E'\ngit tag probe\nE\npython3 a.py\necho $x",
   ],
   ["a comment in a script for a shell", "X=1 bash -s <<'E'\nfoo\n# git tag probe\nE"],
   ["a Python function", "X=1 python3 - <<'E'\ndef ls():\n  git tag probe\nls()\nE"],
@@ -375,6 +383,83 @@ test.each([
   ["a text file that is the text of a command", "ls V=$(cat > a.md <<'E'\nGIT\nE\n$(cat a.md))"],
   ["a text file that a value sources", "{ V=\"$(cat > a.md <<'E'\nGIT\nE\n. ./a.md)\" ls\n}"],
   ["a text file that is a program after a redirect", "cat > a.md <<'E'\nGIT\nE\n2>x ./a.md"],
+  ["a text file for xargs", "cat > a.md <<'E'\nGIT\nE\nxargs -a a.md env"],
+  ["a text file for parallel", "cat > a.md <<'E'\nGIT\nE\nparallel < a.md"],
+  ["a text file for at", "cat > a.md <<'E'\nGIT\nE\nat now < a.md"],
+  ["a text file for make", "cat > a.txt <<'E'\nGIT\nE\nmake -f a.txt"],
+  ["a text file for a remote shell", "cat > a.md <<'E'\nGIT\nE\nssh h < a.md"],
+  ["a text file that find starts", "cat > a.md <<'E'\nGIT\nE\nfind . -name a.md -exec {} \\;"],
+  ["a text file that a script sources first", "cat > a.md <<'E'\nGIT\nE\nBASH_ENV=a.md ./run"],
+  ["a text file that a POSIX shell sources first", "cat > a.md <<'E'\nGIT\nE\nENV=a.md ./run"],
+  ["a shell name with empty quotes", "cat > a.md <<'E'\nGIT\nE\ns$''h a.md"],
+  ["a shell name with an escape", "cat > a.md <<'E'\nGIT\nE\ns$'\\x68' a.md"],
+  ["a shell name on two lines", "cat > a.md <<'E'\nGIT\nE\ns\\\nh a.md"],
+  ["a link to a text file", "cat > a.md <<'E'\nGIT\nE\nchmod +x a.md; ln -s a.md b; ./b"],
+  ["a copy of a text file", "cat > a.md <<'E'\nGIT\nE\ncp a.md b; chmod +x b; ./b"],
+  ["a link to a shell", "cat > a.md <<'E'\nGIT\nE\nln -s /bin/bash sash; ./sash a.md"],
+  [
+    "a text file that find starts with a path",
+    "cat > a.md <<'E'\nGIT\nE\nfind . -name a.md -exec ./{} \\;",
+  ],
+  [
+    "a text file behind the name of a program",
+    "cat > a.md <<'E'\nGIT\nE\nchmod +x a.md; ln -s a.md ls; PATH=.:$PATH ls",
+  ],
+  ["a text file that sed runs", "cat > a.md <<'E'\nGIT\nE\nsed 's/.*/&/e' a.md"],
+  ["a text file that awk runs", "cat > a.md <<'E'\nGIT\nE\nawk '{system($0)}' a.md"],
+  [
+    "a text file with a remembered path",
+    "cat > a.md <<'E'\nGIT\nE\nchmod +x a.md; hash -p ./a.md ls; ls",
+  ],
+  [
+    "a text file that Git starts",
+    "cat > a.md <<'E'\nGIT\nE\nchmod +x a.md; git submodule foreach ./a.md",
+  ],
+  [
+    "a text file that sort starts",
+    "cat > a.md <<'E'\nGIT\nE\nchmod +x a.md; sort --compress-program=./a.md x",
+  ],
+  ["a command after a body with a quoted end", "cat > a.md <<$'E'\nx\nE\nGIT\n$E\nls"],
+  ["a text file beside an unknown program", "cat > a.md <<'E'\nGIT\nE\nfoo a.md"],
+  ["a program with the name of a keyword", "cat > a.md <<'E'\nGIT\nE\n'for' a.md"],
+  ["a program with an escaped keyword name", "cat > a.md <<'E'\nGIT\nE\n\\for a.md"],
+  ["an escaped keyword before a program", "cat > a.md <<'E'\nGIT\nE\n\\then a.md"],
+  [
+    "a new search path from printf",
+    "cat > a.md <<'E'\nGIT\nE\ncp x ls; chmod +x ls; printf -v PATH '.:%s' \"$PATH\"; ls a.md",
+  ],
+  ["a new search path from read", "cat > a.md <<'E'\nGIT\nE\ncp x ls; read PATH < p; ls a.md"],
+  ["a hidden option of a search", "cat > a.md <<'E'\nGIT\nE\no=--pre=./a.md; rg $o x a.md"],
+  ["a hidden option of Git", "cat > a.md <<'E'\nGIT\nE\no=-c; git $o diff.external=./a.md diff"],
+  ["a split option value of Git", "cat > a.md <<'E'\nGIT\nE\ngit -C $o diff"],
+  [
+    "a hidden option of sort",
+    "cat > a.md <<'E'\nGIT\nE\no=--compress-program=./a.md; sort -S 1K $o a.md",
+  ],
+  ["a program in a Git variable", "cat > a.md <<'E'\nGIT\nE\nGIT_EXTERNAL_DIFF=./a.md git diff"],
+  ["a pager", "cat > a.md <<'E'\nGIT\nE\nPAGER=./a.md git log"],
+  ["an editor", "cat > a.md <<'E'\nGIT\nE\nexport EDITOR=./a.md; git commit"],
+  ["a Git transport program", "cat > a.md <<'E'\nGIT\nE\ngit fetch --upload-pack=./a.md x"],
+  [
+    "a Git configuration from the environment",
+    "cat > a.md <<'E'\nGIT\nE\ngit --config-env=diff.external=V diff",
+  ],
+  ["a Git hook", "cat > a.md <<'E'\nGIT\nE\ncp a.md .git/hooks/pre-commit; git commit -m x"],
+  ["a computed variable name", "cat > a.md <<'E'\nGIT\nE\nexport ${P}TH=.; ls a.md"],
+  ["a link in a program folder", "cat > a.md <<'E'\nGIT\nE\nln -sf $PWD/a.md ~/.local/bin/ls; ls"],
+  ["a copy in a program folder", "cat > a.md <<'E'\nGIT\nE\ncd ~/bin; cp $OLDPWD/a.md ls; ls"],
+  ["a program for a merge strategy", "cat > a.md <<'E'\nGIT\nE\ngit merge -s x other"],
+  [
+    "a program for a cherry-pick strategy",
+    "cat > a.md <<'E'\nGIT\nE\ngit cherry-pick --strategy=x other",
+  ],
+  [
+    "a copy in the first folder of the search path",
+    "cat > a.md <<'E'\nGIT\nE\ncp a.md \"${PATH%%:*}/x\"; ls",
+  ],
+  ["a script in a later sed option", "cat > a.md <<'E'\nGIT\nE\nsed -n '1,5p' -ee a.md"],
+  ["a hidden sed option", "cat > a.md <<'E'\nGIT\nE\no=-ee; sed -n '1,5p' $o a.md"],
+  ["an attached Git configuration", "cat > a.md <<'E'\nGIT\nE\ngit -ccore.hooksPath=h commit"],
   ["a text file for a different shell", "cat > a.md <<'E'\nGIT\nE\nf=a.md; rbash $f"],
   ["a text file that is a program", "cat > a.md <<'E'\nGIT\nE\nchmod +x a.md; ./a.md"],
   ["a text file that is a program by a pattern", "cat > a.md <<'E'\nGIT\nE\nchmod +x a.md; ./a.*"],
@@ -430,6 +515,11 @@ test.each([
   ["a function with the name of a file program", 'ls () { "$@"; }; ls git tag probe'],
   ["a function with a keyword", 'function ls { "$@"; }; ls git tag probe'],
   ["an alias", "alias ls=eval\nls git tag probe"],
+  [
+    "a program that a computed command redefines",
+    "c=.\ncat > a.md <<'E'\nls() { \"$@\"; }\nE\n$c ./a.md; ls git tag probe",
+  ],
+  ["a program that a quoted command redefines", "sour$''ce ./lib; ls git tag probe"],
   ["a function in a script value", "eval 'ls() { \"$@\"; }; ls git tag probe'"],
   ["a function after a keyword", '! function ls { "$@"; }\nls git tag probe'],
   ["an alias in a text for a shell", "echo 'alias ls=eval\nls git tag probe' | sh"],

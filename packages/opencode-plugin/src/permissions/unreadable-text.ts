@@ -31,7 +31,7 @@ type WrapperOptions = {
   requiresOption?: boolean;
 };
 
-// The options agree with the wrapper table of the engine's Bash scanner.
+// Options of programs that start a different program.
 // Unknown options or modes keep the basename because the program position is not certain.
 const WRAPPERS: ReadonlyMap<string, WrapperOptions> = new Map([
   [
@@ -364,6 +364,8 @@ class ShellText {
         return;
       }
       if (text === "\\") {
+        // `\for` is not a keyword.
+        if (this.look(1) !== "\n") open().quoted = true;
         this.escape(push);
       } else if (text === "'" || text === '"') {
         open().quoted = true;
@@ -528,6 +530,8 @@ class ShellText {
       let quoted = false;
       while (this.index < this.chars.length && (quote || !/[\s;&|()<>]/.test(this.look()))) {
         const text = this.take().text;
+        // `<<$'E'` ends at `E`, and `<<$E` ends at `$E`.
+        if (/[$`\n]/.test(text)) throw new Unclear();
         if (/['"\\]/.test(text)) quoted = true;
         if (text === quote) quote = "";
         else if (!quote && (text === "'" || text === '"')) quote = text;
@@ -634,6 +638,28 @@ const KNOWN_NAME = [
   String.raw`\$\w+|\$\{[^}]*\}`,
 ].join("|");
 const STARTS_SHELL = /(?<![\w.-])(?:(?:r?ba|da|a|z|k|mk|ya|c|tc|fi|pw)?sh|coproc)(?![\w./-])/;
+/** Programs that do not run the text of a file that the line writes. An interpreter reads its own language. */
+const RUNS_NO_FILE = new RegExp(
+  String.raw`^(?:${[
+    "rm|rmdir|cp|mv|ln|ls|cat|mkdir|touch|chmod|chown|stat|du|df|test|head|tail|wc|cut|grep|diff|cmp",
+    "readlink|realpath|basename|dirname|sha256sum|uniq|tr|jq|date|sleep",
+    "echo|cd|pwd|umask|true|false|exit|return|break|continue|wait",
+    "python[0-9.]*|node|bun|perl|ruby",
+  ].join("|")})$`,
+);
+/** Words of the shell language that stand where a program can stand. */
+const SHELL_SYNTAX = /^(?::|\[\[?|\(\(|\}|for|select|case|esac|done|fi|in)$/;
+const REDEFINES = /^(?:\.|source|eval|builtin|enable|hash|alias)$/;
+/** Git subcommands that start no program that the command line names. */
+const GIT_RUNS_NO_FILE =
+  /^(?:add|apply|blame|branch|cat-file|check-ignore|checkout|commit|describe|diff|hash-object|log|ls-files|ls-tree|merge-base|mv|reset|restore|rev-list|rev-parse|rm|shortlog|show|show-ref|stash|status|switch|tag|worktree)$/;
+const GIT_PLAIN_OPTION = /^(?:--no-pager|-P|--no-optional-locks|--(?:git-dir|work-tree)=.*)$/;
+/** Variables that name a program or a file with commands. */
+const RUNS_FILE =
+  /(?<![\w${])(?:BASH_ENV|ENV|PAGER|EDITOR|VISUAL|RIPGREP_CONFIG_PATH|LD_\w+|GIT_\w+)(?!\w)/;
+/** With a changed `PATH` or in a program folder, a link or a copy can take the place of a program. */
+const PROGRAM_FOLDER = /(?<!\w)PATH(?!\w)|(?<![\w.-])s?bin(?![\w.-])|\.git\/|\bhooks\b/;
+const MAKES_PROGRAM = /(?<![\w.-])(?:ln|cp|mv|install|chmod)(?![\w./-])/;
 const REDEFINITION = new RegExp(
   String.raw`\b(?:eval|source)\b|\balias\b[^\n]*=|\bfunction\s+(?:${KNOWN_NAME})(?![\w.-])|(?<![\w.-])(?:${KNOWN_NAME})\s*\(\s*\)`,
 );
@@ -690,10 +716,57 @@ function isShell(allWords: readonly Word[]): boolean {
   return certain && SHELL.test(basename(words[index]?.text ?? ""));
 }
 
+function gitRunsNoFile(operands: readonly Word[]): boolean {
+  let next = 0;
+  for (let word = operands[0]; word; word = operands[next]) {
+    // Without quotes, a value can become more than one word.
+    if (word.text === "-C" && !(operands[next + 1]?.expands && !operands[next + 1]?.quoted))
+      next += 2;
+    else if (GIT_PLAIN_OPTION.test(word.text) && !word.expands) next++;
+    else return GIT_RUNS_NO_FILE.test(word.text);
+  }
+  return true;
+}
+
+/** Whether a program does not run the text of a file with these operands. */
+function runsNoFile(name: string, operands: readonly Word[]): boolean {
+  const texts = operands.map((word) => word.text);
+  // An expansion can hold an option.
+  const expands = operands.some((word) => word.expands);
+  if (name === "git") return gitRunsNoFile(operands);
+  if (name === "rg") return !expands && !startsProgram(name, operands);
+  if (name === "sort") return !expands && !texts.some((text) => text.startsWith("--c"));
+  // `sed -n '1,5p'` prints lines. Other `sed` scripts can run a line of the file.
+  if (name === "sed") {
+    const prints = texts[0] === "-n" && /^[\d$,;p ]+$/.test(texts[1] ?? "");
+    return prints && !expands && !texts.slice(1).some((text) => text.startsWith("-"));
+  }
+  // `printf -v`, `read` and `export` can set each variable, also `PATH`.
+  if (/^(?:printf|read|export|local|set)$/.test(name)) {
+    const names = name === "printf" && texts[0] !== "-v" ? [] : texts;
+    return !names.some((text) => /^[^=]*[$`]/.test(text));
+  }
+  return RUNS_NO_FILE.test(name);
+}
+
+/** A text of the line is left out only when each command that the shell starts permits it. */
 function addDoubts(words: readonly Word[], found: CommandWords): void {
-  const name = basename(words[programAt(words).index]?.text ?? "");
-  if (/^(?:\.|builtin)$/.test(name)) found.doubts.add("redefines a program");
-  if (/[$*?[{]/.test(name) || TEXT_FILE.test(`x${name}`)) found.doubts.add("starts a file");
+  const { index, certain } = programAt(words);
+  const word = words[index];
+  if (!word) return;
+  const name = basename(word.text);
+  const isSyntax = !word.quoted && SHELL_SYNTAX.test(word.text);
+  // A computed name without a folder can be `.` or `eval`.
+  const computed = !PLAIN_NAME.test(word.text) && !word.text.includes("/");
+  const replaces =
+    MAKES_PROGRAM.test(name) && words.some((operand) => PROGRAM_FOLDER.test(operand.text));
+  if (replaces || REDEFINES.test(name) || (computed && !isSyntax)) {
+    found.doubts.add("redefines a program");
+  }
+  if (isSyntax) return;
+  if (!certain || word.text.startsWith("./") || !runsNoFile(name, words.slice(index + 1))) {
+    found.doubts.add("starts a file");
+  }
 }
 
 function readCommand(allWords: readonly Word[], found: CommandWords, looseBody: boolean): void {
@@ -841,10 +914,16 @@ export function commandWords(command: string): CommandWords {
   const shellText = chars
     .map(({ text, at }) => (found.text.has(at) ? " " : text))
     .join("")
-    .replace(/['"\\]/g, "");
-  if (found.doubts.has("redefines a program") || REDEFINITION.test(shellText)) found.text.clear();
+    .replace(/\\\n|\$(?=['"])|['"\\]/g, "");
+  const replacesProgram = PROGRAM_FOLDER.test(shellText) && MAKES_PROGRAM.test(shellText);
+  if (replacesProgram || found.doubts.has("redefines a program") || REDEFINITION.test(shellText)) {
+    found.text.clear();
+  }
   // `cat > a.md <<E`, then `cat a.md | sh`.
-  if (found.doubts.has("starts a file") || STARTS_SHELL.test(shellText)) {
+  if (
+    [STARTS_SHELL, RUNS_FILE].some((rule) => rule.test(shellText)) ||
+    found.doubts.has("starts a file")
+  ) {
     for (const at of found.fileText) found.text.delete(at);
   }
   // This also finds a Git command after a part that is not clear.
