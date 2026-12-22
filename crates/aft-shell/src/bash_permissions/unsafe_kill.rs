@@ -714,11 +714,25 @@ fn literal_characters(pattern: &str) -> usize {
 /// Read a character class up to its `]` and count its members.
 fn class_members(chars: impl Iterator<Item = char>) -> usize {
     let mut members = 0;
+    let mut previous = None;
+    let mut named = None;
     for member in chars {
-        if member == ']' && members > 0 {
+        if let Some(sign) = named {
+            // A named class such as `[:space:]` has its own `]`.
+            if member == ']' && previous == Some(sign) {
+                named = None;
+            }
+        } else if previous == Some('[') && matches!(member, ':' | '.' | '=') {
+            named = Some(member);
+            members += 1;
+            previous = None;
+            continue;
+        } else if member == ']' && members > 0 {
             break;
+        } else {
+            members += 1;
         }
-        members += 1;
+        previous = Some(member);
     }
     members
 }
