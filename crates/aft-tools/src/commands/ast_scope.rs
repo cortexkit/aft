@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use crate::context::{AppContext, WorkerSearchTool};
 use crate::protocol::Response;
@@ -12,7 +13,18 @@ pub(crate) struct AstScope {
     pub files: Vec<PathBuf>,
     pub scope_warnings: Vec<String>,
     pub no_files_matched_scope: bool,
+    /// Folders a replacement left out because of their name although they hold
+    /// files it was asked to change, relative to the project root. Always
+    /// empty for searches.
+    pub skipped_folders: Vec<String>,
 }
+
+/// Folder names that usually hold build output or dependencies, so the walk
+/// leaves them out. A project can also keep its own source in one of them.
+const OUTPUT_FOLDER_NAMES: [&str; 4] = ["build", "dist", "target", "venv"];
+
+/// Output-named folders a walk left out. Ignored folders never get here.
+type SkippedFolders = Arc<Mutex<Vec<PathBuf>>>;
 
 struct SearchRoot {
     path: PathBuf,
@@ -56,16 +68,62 @@ pub(crate) fn collect_ast_files(
             serde_json::json!({"complete": false}),
         )
     };
-    let files = walk_roots(project_root, &roots, lang, globs).map_err(incomplete)?;
+    let skipped = SkippedFolders::default();
+    let files = walk_roots(project_root, &roots, lang, globs, &skipped).map_err(incomplete)?;
     let scope_warnings =
         scope_warnings(project_root, &roots, lang, globs, &files).map_err(incomplete)?;
     let no_files_matched_scope = files.is_empty();
+    let skipped_folders = if read_session.is_none() {
+        let skipped = std::mem::take(&mut *skipped.lock().expect("skipped folder list"));
+        folders_with_files(project_root, skipped, lang, globs, &files).map_err(incomplete)?
+    } else {
+        Vec::new()
+    };
 
     Ok(AstScope {
         files,
         scope_warnings,
         no_files_matched_scope,
+        skipped_folders,
     })
+}
+
+/// The skipped folders that hold a file of this language the globs allow and
+/// no other root covered, as sorted display paths.
+fn folders_with_files(
+    project_root: &Path,
+    skipped: Vec<PathBuf>,
+    lang: &AstLanguage,
+    globs: &[String],
+    files: &[PathBuf],
+) -> Result<Vec<String>, ignore::Error> {
+    let mut folders = Vec::new();
+    for path in skipped {
+        if files.iter().any(|file| file.starts_with(&path)) {
+            continue;
+        }
+        let root = SearchRoot { path, label: None };
+        let found = walk_root(
+            project_root,
+            &root,
+            lang,
+            globs,
+            1,
+            &SkippedFolders::default(),
+        )?;
+        if !found.is_empty() {
+            folders.push(
+                root.path
+                    .strip_prefix(project_root)
+                    .unwrap_or(&root.path)
+                    .to_string_lossy()
+                    .replace(std::path::MAIN_SEPARATOR, "/"),
+            );
+        }
+    }
+    folders.sort();
+    folders.dedup();
+    Ok(folders)
 }
 
 fn resolve_roots(
@@ -147,7 +205,15 @@ fn scope_warnings(
             // case, do one unfiltered walk for the explicit root so we preserve
             // the existing diagnostic distinction: path has no files vs. glob
             // matched no files.
-            !walk_root(project_root, root, lang, &[])?.is_empty()
+            !walk_root(
+                project_root,
+                root,
+                lang,
+                &[],
+                usize::MAX,
+                &SkippedFolders::default(),
+            )?
+            .is_empty()
         } else {
             false
         };
@@ -215,17 +281,18 @@ fn walk_roots(
     roots: &[SearchRoot],
     lang: &AstLanguage,
     globs: &[String],
+    skipped: &SkippedFolders,
 ) -> Result<Vec<PathBuf>, ignore::Error> {
     // One walk never yields a path twice (symlinks are not followed), so
     // canonicalizing every file to dedupe is only needed when several roots
     // can overlap. Canonicalizing is a filesystem call per file.
     if let [root] = roots {
-        return walk_root(project_root, root, lang, globs);
+        return walk_root(project_root, root, lang, globs, usize::MAX, skipped);
     }
     let mut seen = HashSet::new();
     let mut files = Vec::new();
     for root in roots {
-        for file in walk_root(project_root, root, lang, globs)? {
+        for file in walk_root(project_root, root, lang, globs, usize::MAX, skipped)? {
             #[cfg(test)]
             work_counters::FILE_CANONICALIZATIONS.with(|count| count.set(count.get() + 1));
             if seen.insert(canonical_key(&file)) {
@@ -248,11 +315,15 @@ mod work_counters {
     }
 }
 
+/// Files of `lang` under `root` that the globs allow, at most `limit` of
+/// them. Output-named folders it leaves out are added to `skipped`.
 fn walk_root(
     project_root: &Path,
     root: &SearchRoot,
     lang: &AstLanguage,
     globs: &[String],
+    limit: usize,
+    skipped: &SkippedFolders,
 ) -> Result<Vec<PathBuf>, ignore::Error> {
     use ignore::WalkBuilder;
 
@@ -263,6 +334,7 @@ fn walk_root(
     };
     let overrides = build_overrides(filter_root, globs);
 
+    let skipped = Arc::clone(skipped);
     let mut builder = WalkBuilder::new(&root.path);
     // Prevent a disappearing child mount from making ReadDir::drop abort on ENXIO.
     builder.same_file_system(true).hidden(true);
@@ -275,24 +347,23 @@ fn walk_root(
             crate::project_walk::IgnoreFileAccess::Allowed
         },
     )
-    .filter_entry(|entry| {
+    .filter_entry(move |entry| {
         if entry.depth() == 0 {
             return true;
         }
 
         let name = entry.file_name().to_string_lossy();
         if entry.file_type().map_or(false, |ft| ft.is_dir()) {
+            if OUTPUT_FOLDER_NAMES.contains(&name.as_ref()) {
+                skipped
+                    .lock()
+                    .expect("skipped folder list")
+                    .push(entry.path().to_path_buf());
+                return false;
+            }
             return !matches!(
                 name.as_ref(),
-                "node_modules"
-                    | "target"
-                    | "venv"
-                    | ".venv"
-                    | ".git"
-                    | "__pycache__"
-                    | ".tox"
-                    | "dist"
-                    | "build"
+                "node_modules" | ".venv" | ".git" | "__pycache__" | ".tox"
             );
         }
         true
@@ -315,6 +386,9 @@ fn walk_root(
         crate::tool_progress::report();
         if entry.file_type().is_some_and(|kind| kind.is_file()) && lang.matches_path(entry.path()) {
             files.push(entry.into_path());
+            if files.len() == limit {
+                break;
+            }
         }
     }
     Ok(files)
@@ -411,7 +485,7 @@ mod tests {
                 label: Some("src/inner".into()),
             },
         ];
-        let mut files = walk_roots(&root, &roots, &lang, &[]).unwrap();
+        let mut files = walk_roots(&root, &roots, &lang, &[], &SkippedFolders::default()).unwrap();
         files.sort();
         assert_eq!(
             files,

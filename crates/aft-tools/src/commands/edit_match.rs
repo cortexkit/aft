@@ -1,6 +1,7 @@
 //! Handler for the `edit_match` command: content-based string matching with
 //! disambiguation for multiple occurrences.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -42,7 +43,7 @@ pub(super) fn report_edit_no_match(path: &Path, source: &str, sought: &str, inde
 /// When `file` is a glob pattern:
 ///   - Applies match/replace across all matching files
 ///   - `replace_all` is implicitly true
-///   - `occurrence` is ignored
+///   - `occurrence` is refused
 ///   - Returns: `{ ok, files: [{ file, replacements, formatted, format_skipped_reason?, ... }], total_replacements, total_files, format_skipped_count, format_skip_reasons }`
 ///
 /// When `file` is a literal path:
@@ -126,6 +127,16 @@ pub fn handle_edit_match(req: &RawRequest, ctx: &AppContext) -> Response {
     handle_single_file_edit_match(req, ctx, file, match_str, replacement, &op_id)
 }
 
+/// Appended text with the line endings of the file it goes to. A file without
+/// a line break has none to follow, so it gets the text as given.
+fn appended_with_file_endings<'a>(existing: &str, appended: &'a str) -> Cow<'a, str> {
+    if existing.contains('\n') {
+        edit::LineEnding::dominant(existing).normalize(appended)
+    } else {
+        Cow::Borrowed(appended)
+    }
+}
+
 fn handle_append(req: &RawRequest, ctx: &AppContext, op_id: &str) -> Response {
     handle_append_with_open(req, ctx, op_id, open_append_file)
 }
@@ -203,6 +214,7 @@ fn handle_append_with_open(
         } else {
             String::new()
         };
+        let append_content = &*appended_with_file_endings(&before_content, append_content);
         let final_content = format!("{}{}", before_content, append_content);
         let mut result = serde_json::json!({
             "ok": true,
@@ -278,6 +290,7 @@ fn handle_append_with_open(
     } else {
         String::new()
     };
+    let append_content = &*appended_with_file_endings(&before_content, append_content);
 
     let (mut file_handle, read_access) = match open(path.as_path()) {
         Ok(opened) => opened,
@@ -724,6 +737,17 @@ fn handle_glob_edit_match(
     replacement: &str,
     op_id: &str,
 ) -> Response {
+    if req
+        .params
+        .get("occurrence")
+        .is_some_and(|value| !value.is_null())
+    {
+        return Response::error(
+            &req.id,
+            "invalid_request",
+            "edit: glob targets replace every match; 'occurrence' needs a concrete file path",
+        );
+    }
     let mut skipped_files = Vec::new();
     let mut response = handle_glob_edit_match_inner(
         req,
@@ -745,12 +769,114 @@ fn handle_glob_edit_match(
 #[serde(rename_all = "snake_case")]
 enum GlobEditSkipReason {
     DeniedFloor,
+    /// The searched text is in the file, but the file isn't valid UTF-8, so
+    /// it can't be edited as text.
+    NotUtf8,
+    /// The file couldn't be read, so whether it holds the text is unknown.
+    Unreadable,
 }
 
 #[derive(serde::Serialize)]
 struct SkippedGlobEditFile {
     file: String,
     reason: GlobEditSkipReason,
+}
+
+/// The spellings of a glob edit's searched text. Files matched by one glob can
+/// use different line endings, so text with line breaks is searched for with
+/// both.
+fn line_ending_variants(needle: &str) -> Vec<Cow<'_, str>> {
+    let mut variants = vec![Cow::Borrowed(needle)];
+    if needle.contains('\n') {
+        for ending in [edit::LineEnding::Lf, edit::LineEnding::Crlf] {
+            let variant = ending.normalize(needle);
+            if !variants.contains(&variant) {
+                variants.push(variant);
+            }
+        }
+    }
+    variants
+}
+
+/// Byte ranges of every occurrence of any variant, left to right. Where two
+/// overlap the earlier one wins, so text starting with a line break takes the
+/// whole CRLF pair.
+fn literal_matches(source: &str, variants: &[Cow<'_, str>]) -> Vec<(usize, usize)> {
+    let mut found: Vec<(usize, usize)> = variants
+        .iter()
+        .flat_map(|variant| {
+            source
+                .match_indices(variant.as_ref())
+                .map(|(start, text)| (start, start + text.len()))
+        })
+        .collect();
+    if variants.len() > 1 {
+        found.sort_unstable();
+        let mut end = 0;
+        found.retain(|range| {
+            let keep = range.0 >= end;
+            if keep {
+                end = range.1;
+            }
+            keep
+        });
+    }
+    found
+}
+
+/// Undo a glob edit, except in files that changed after it. `written` pairs
+/// each written file with the text the edit left there, or `None` when the
+/// file had already changed by the time that was read. Returns the files left
+/// alone; their undo entries stay, so the original is still recoverable. The
+/// caller holds the files' locks and re-reads what it needs afterwards.
+fn roll_back_glob_edit(
+    ctx: &AppContext,
+    session: &str,
+    op_id: &str,
+    checkpoint: &str,
+    written: &[(&Path, Option<&str>)],
+) -> Result<Vec<String>, String> {
+    let (ours, changed): (Vec<_>, Vec<_>) = written.iter().partition(|(path, left)| {
+        left.is_some_and(|left| {
+            edit::mutation::read_regular_text(path).is_ok_and(|current| current == left)
+        })
+    });
+    let paths: Vec<PathBuf> = ours.iter().map(|(path, _)| path.to_path_buf()).collect();
+    let restored = restore_glob_checkpoint(ctx, session, checkpoint, &paths);
+    delete_glob_checkpoint(ctx, session, checkpoint);
+    restored?;
+    let mut backup = ctx.backup().lock();
+    if changed.is_empty() {
+        backup.discard_operation_entries(session, op_id);
+    } else {
+        for path in &paths {
+            backup.discard_latest_operation_entry_for_path(session, op_id, path);
+        }
+    }
+    Ok(changed
+        .iter()
+        .map(|(path, _)| path.display().to_string())
+        .collect())
+}
+
+/// Up to five file names for an error message, then how many more there are.
+fn summarize_files(files: &[String]) -> String {
+    if files.len() <= 5 {
+        files.join(", ")
+    } else {
+        format!("{} (+{} more)", files[..5].join(", "), files.len() - 5)
+    }
+}
+
+/// The sentence naming files a rollback left alone, empty when it left none.
+fn not_rolled_back_note(changed: &[String]) -> String {
+    if changed.is_empty() {
+        return String::new();
+    }
+    format!(
+        ". Not rolled back, because they no longer hold what the edit wrote: {}",
+        summarize_files(changed)
+    )
 }
 
 fn handle_glob_edit_match_inner(
@@ -818,6 +944,7 @@ fn handle_glob_edit_match_inner(
         count: usize,
     }
     let mut pending: Vec<PendingEdit> = Vec::new();
+    let needles = line_ending_variants(match_str);
 
     for path in &paths {
         // Floors protect content reads too. Root and write authorization belong
@@ -837,21 +964,41 @@ fn handle_glob_edit_match_inner(
             continue;
         }
         let mut version = edit::mutation::Version::existing(path, std::sync::Arc::from([]));
-        let (source, capture) = match CapturedRegularFile::read_text(path) {
-            Ok(Some((capture, source))) => (source, Some(capture)),
-            Ok(None) => match std::fs::read_to_string(path) {
-                Ok(source) => (source, None),
-                Err(_) => continue,
-            },
-            Err(_) => continue,
+        let read = match CapturedRegularFile::read(path) {
+            Ok(Some(capture)) => Ok((capture.bytes().to_vec(), Some(capture))),
+            Ok(None) => std::fs::read(path).map(|bytes| (bytes, None)),
+            Err(error) => Err(error),
+        };
+        let (bytes, capture) = match read {
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                skipped_files.push(SkippedGlobEditFile {
+                    file: path.display().to_string(),
+                    reason: GlobEditSkipReason::Unreadable,
+                });
+                continue;
+            }
+        };
+        let source = match String::from_utf8(bytes) {
+            Ok(source) => source,
+            Err(error) => {
+                // A wide glob reaches images and other binary files. Only
+                // one that holds the searched text was left out of the edit.
+                if needles.iter().any(|needle| {
+                    memchr::memmem::find(error.as_bytes(), needle.as_bytes()).is_some()
+                }) {
+                    skipped_files.push(SkippedGlobEditFile {
+                        file: path.display().to_string(),
+                        reason: GlobEditSkipReason::NotUtf8,
+                    });
+                }
+                continue;
+            }
         };
 
-        let positions: Vec<usize> = source
-            .match_indices(match_str)
-            .map(|(idx, _)| idx)
-            .collect();
-
-        if positions.is_empty() {
+        let matches = literal_matches(&source, &needles);
+        if matches.is_empty() {
             continue;
         }
 
@@ -866,9 +1013,16 @@ fn handle_glob_edit_match_inner(
             }
             Err(resp) => return resp,
         };
-        let count = positions.len();
+        let count = matches.len();
         let replacement = edit::LineEnding::dominant(&source).normalize(replacement);
-        let new_source = source.replace(match_str, &replacement);
+        let mut new_source = String::with_capacity(source.len());
+        let mut copied_through = 0;
+        for (start, end) in matches {
+            new_source.push_str(&source[copied_through..start]);
+            new_source.push_str(&replacement);
+            copied_through = end;
+        }
+        new_source.push_str(&source[copied_through..]);
         let file_str = path.display().to_string();
         version.set_bytes(std::sync::Arc::from(source.as_bytes()));
 
@@ -997,7 +1151,7 @@ fn handle_glob_edit_match_inner(
         if let Err(e) = checkpoint_result {
             return Response::error(&req.id, e.code(), e.to_string());
         }
-        Some(name)
+        name
     };
 
     for edit in &pending {
@@ -1018,9 +1172,7 @@ fn handle_glob_edit_match_inner(
                 }
             });
         if let Err(e) = backup_result {
-            if let Some(name) = &checkpoint_name {
-                delete_glob_checkpoint(ctx, req.session(), name);
-            }
+            delete_glob_checkpoint(ctx, req.session(), &checkpoint_name);
             return Response::error(&req.id, e.code(), e.to_string());
         }
     }
@@ -1028,38 +1180,36 @@ fn handle_glob_edit_match_inner(
     // Write all changed files under a checkpoint-backed transaction. If any
     // write fails, restore files already written so callers never observe a
     // partially-applied glob edit.
-    let mut written_paths: Vec<PathBuf> = Vec::new();
-
-    for edit in &pending {
+    for (index, edit) in pending.iter().enumerate() {
         if let Err(e) = edit::atomic_write_source(&edit.path, edit.new_source.as_bytes()) {
-            let mut rollback_ok = true;
-            if let Some(name) = &checkpoint_name {
-                rollback_ok =
-                    restore_glob_checkpoint(ctx, req.session(), name, &written_paths).is_ok();
-                delete_glob_checkpoint(ctx, req.session(), name);
-            }
-            if let Err(rollback_error) =
-                edit::atomic_write_source(&edit.path, edit.original_source.as_bytes())
-            {
+            let attempted_restored =
+                edit::atomic_write_source(&edit.path, edit.original_source.as_bytes());
+            if let Err(rollback_error) = &attempted_restored {
                 crate::slog_warn!(
                     "glob edit_match rollback: failed to restore attempted file {}: {}",
                     edit.path.display(),
                     rollback_error
                 );
-                rollback_ok = false;
             }
-            if rollback_ok {
-                ctx.backup()
-                    .lock()
-                    .discard_operation_entries(req.session(), op_id);
-            }
+            // The attempted file counts as changed when it could not be put
+            // back, so its undo entry stays and the error names it.
+            let attempted = attempted_restored
+                .is_ok()
+                .then_some(edit.original_source.as_str());
+            let written: Vec<_> = pending[..index]
+                .iter()
+                .map(|edit| (edit.path.as_path(), Some(edit.new_source.as_str())))
+                .chain(std::iter::once((edit.path.as_path(), attempted)))
+                .collect();
+            let note = roll_back_glob_edit(ctx, req.session(), op_id, &checkpoint_name, &written)
+                .map(|changed| not_rolled_back_note(&changed))
+                .unwrap_or_default();
             return Response::error(
                 &req.id,
                 "write_error",
-                format!("failed to write {}: {}", edit.file_str, e),
+                format!("failed to write {}: {}{}", edit.file_str, e, note),
             );
         }
-        written_paths.push(edit.path.clone());
         crate::tool_progress::report();
     }
 
@@ -1067,18 +1217,38 @@ fn handle_glob_edit_match_inner(
 
     // --- Phase 2: Format all changed files (after all writes are done) ---
     //
-    // Atomicity rule for glob edit_match: if ANY file ends up syntax-invalid
-    // after the replacement+format pass, we restore the entire batch from the
-    // pre-edit checkpoint and return an error. The agent then sees a clear
-    // "no files changed because the replacement would have broken N file(s)"
-    // signal and can revise the replacement instead of being left with a
-    // partially-applied glob and a per-file `syntax_valid: false` they may
-    // miss. Single-file `edit_match` deliberately keeps the per-file syntax
-    // honesty (the agent has full visibility on one file); the multi-file
-    // glob path makes silent partial breakage too easy.
+    // Atomicity rule for glob edit_match: if the replacement+format pass breaks
+    // the syntax of ANY file, we restore the entire batch from the pre-edit
+    // checkpoint and return an error. A file that already failed to parse
+    // before the edit is not the replacement's fault and doesn't count. The
+    // agent then sees a clear "no files changed because the replacement would
+    // have broken N file(s)" signal and can revise the replacement instead of
+    // being left with a partially-applied glob and a per-file
+    // `syntax_valid: false` they may miss. Single-file `edit_match`
+    // deliberately keeps the per-file syntax honesty (the agent has full
+    // visibility on one file); the multi-file glob path makes silent partial
+    // breakage too easy.
     let mut syntax_failures: Vec<String> = Vec::new();
     let mut format_skipped_count: usize = 0;
     let mut format_skip_reasons = std::collections::BTreeSet::new();
+    // The text this edit left in each file formatted so far; `None` when
+    // someone else changed the file before it could be read.
+    let mut left: Vec<Option<Cow<'_, str>>> = Vec::with_capacity(pending.len());
+    let roll_back = |left: &[Option<Cow<'_, str>>]| {
+        let _locks = edit::mutation::lock_files(&lock_paths);
+        let written: Vec<_> = pending
+            .iter()
+            .enumerate()
+            .map(|(index, edit)| {
+                let text = match left.get(index) {
+                    Some(text) => text.as_deref(),
+                    None => Some(edit.new_source.as_str()),
+                };
+                (edit.path.as_path(), text)
+            })
+            .collect();
+        roll_back_glob_edit(ctx, req.session(), op_id, &checkpoint_name, &written)
+    };
     for edit in &pending {
         let file_str = edit.path.display().to_string();
         let (formatted, format_skipped_reason) =
@@ -1087,26 +1257,25 @@ fn handle_glob_edit_match_inner(
             format_skipped_count += 1;
             format_skip_reasons.insert(reason.clone());
         }
+        left.push(match edit::mutation::read_regular_text(&edit.path) {
+            Ok(text) if text == edit.new_source => Some(Cow::Borrowed(edit.new_source.as_str())),
+            Ok(text) if formatted => Some(Cow::Owned(text)),
+            _ => None,
+        });
         let syntax = match check_edited_file_syntax(&edit.path) {
             Ok(valid) => valid,
             Err(e) => {
-                if let Some(name) = &checkpoint_name {
-                    let paths = pending
-                        .iter()
-                        .map(|edit| edit.path.clone())
-                        .collect::<Vec<_>>();
-                    if restore_glob_checkpoint(ctx, req.session(), name, &paths).is_ok() {
-                        ctx.backup()
-                            .lock()
-                            .discard_operation_entries(req.session(), op_id);
-                    }
-                    delete_glob_checkpoint(ctx, req.session(), name);
-                }
-                return Response::error(&req.id, e.code(), e.to_string());
+                let note = roll_back(&left)
+                    .map(|changed| not_rolled_back_note(&changed))
+                    .unwrap_or_default();
+                return Response::error(&req.id, e.code(), format!("{e}{note}"));
             }
         };
 
-        if syntax.valid == Some(false) {
+        if syntax.valid == Some(false)
+            && edit::check_edited_source_syntax(&edit.path, &edit.original_source).valid
+                != Some(false)
+        {
             syntax_failures.push(file_str.clone());
         }
 
@@ -1145,38 +1314,17 @@ fn handle_glob_edit_match_inner(
     // batch back to the pre-edit checkpoint. Don't leave the project in a
     // partially-broken state across many files at once.
     if !syntax_failures.is_empty() {
-        let mut rollback: Option<Result<(), String>> = None;
-        if let Some(name) = &checkpoint_name {
-            let paths = pending
-                .iter()
-                .map(|edit| edit.path.clone())
-                .collect::<Vec<_>>();
-            rollback = Some(restore_glob_checkpoint(ctx, req.session(), name, &paths));
-            delete_glob_checkpoint(ctx, req.session(), name);
-            // Re-notify LSP so any cached diagnostics for the rolled-back
-            // files reflect the restored content, not the broken edits.
-            for path in &paths {
-                if let Ok(restored) = std::fs::read_to_string(path) {
-                    ctx.lsp_notify_file_changed(path, &restored);
-                }
+        let rollback = roll_back(&left);
+        // Re-notify LSP so any cached diagnostics for the rolled-back
+        // files reflect the restored content, not the broken edits.
+        for edit in &pending {
+            if let Ok(restored) = std::fs::read_to_string(&edit.path) {
+                ctx.lsp_notify_file_changed(&edit.path, &restored);
             }
         }
-        let summary = if syntax_failures.len() <= 5 {
-            syntax_failures.join(", ")
-        } else {
-            format!(
-                "{} (+{} more)",
-                syntax_failures[..5].join(", "),
-                syntax_failures.len() - 5
-            )
-        };
-        if rollback.as_ref().map_or(true, |result| result.is_ok()) {
-            ctx.backup()
-                .lock()
-                .discard_operation_entries(req.session(), op_id);
-        }
+        let summary = summarize_files(&syntax_failures);
         return match rollback {
-            Some(Err(reason)) => Response::error_with_data(
+            Err(reason) => Response::error_with_data(
                 &req.id,
                 "syntax_invalid",
                 format!(
@@ -1188,23 +1336,22 @@ fn handle_glob_edit_match_inner(
                 ),
                 serde_json::json!({ "rollback_succeeded": false }),
             ),
-            _ => Response::error_with_data(
+            Ok(changed) => Response::error_with_data(
                 &req.id,
                 "syntax_invalid",
                 format!(
-                    "edit_match (glob): replacement would leave {} of {} file(s) syntax-invalid; rolled back. Affected: {}",
+                    "edit_match (glob): replacement would leave {} of {} file(s) syntax-invalid; rolled back. Affected: {}{}",
                     syntax_failures.len(),
                     pending.len(),
-                    summary
+                    summary,
+                    not_rolled_back_note(&changed),
                 ),
-                serde_json::json!({ "rollback_succeeded": true }),
+                serde_json::json!({ "rollback_succeeded": changed.is_empty() }),
             ),
         };
     }
 
-    if let Some(name) = &checkpoint_name {
-        delete_glob_checkpoint(ctx, req.session(), name);
-    }
+    delete_glob_checkpoint(ctx, req.session(), &checkpoint_name);
 
     log::debug!(
         "edit_match (glob): {} replacements across {} files",

@@ -202,7 +202,7 @@ The main editing tool. Mode is determined by which parameters you pass:
 
 Matching uses a 4-pass fuzzy fallback: exact match first, then trailing-whitespace trim, then
 both-ends trim, then Unicode normalization. Returns an error if multiple matches exist — use
-`occurrence: N` (0-indexed) to pick one, or `replaceAll: true` to replace all.
+`occurrence: N` (1-based) to pick one, or `replaceAll: true` to replace all.
 
 **Symbol replace** — pass `path` + `symbol` + `content`:
 
@@ -237,6 +237,8 @@ To edit multiple files, make parallel `edit` calls in one response.
 ```json
 { "path": "src/**/*.ts", "oldString": "oldName", "newString": "newName", "replaceAll": true }
 ```
+
+A glob replaces every match in every file, so `occurrence` isn't accepted with one.
 
 **Append to file** — pass `path` + `appendContent`:
 
@@ -274,7 +276,9 @@ abort). A move hunk never deletes the source unless the destination write succee
 *** End Patch
 ```
 
-Context anchors (`@@`) use fuzzy matching to handle whitespace and Unicode differences.
+Context anchors (`@@`) and hunk lines use fuzzy matching to handle whitespace and Unicode
+differences. When a hunk matches only that way, context lines keep the file's own text, added
+lines move to the file's indentation if it differs by one clear prefix, and the reply says so.
 Diagnostics surface through the AFT status bar and `aft_inspect` (or inline on every edit with `lsp.diagnostics_on_edit: true`).
 
 With `validate_on_edit: "full"` (or a binary request's `validate: "full"` override),

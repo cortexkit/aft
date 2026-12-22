@@ -55,6 +55,8 @@ mod data_surface_tests;
 pub mod delete_file;
 pub(crate) mod delete_tree;
 #[cfg(test)]
+mod edit_behavior_tests;
+#[cfg(test)]
 mod edit_boundary_tests;
 pub mod edit_history;
 pub mod edit_match;

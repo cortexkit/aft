@@ -101,6 +101,8 @@ struct AppliedHunkResult {
     after: String,
     delete_lines: Option<usize>,
     rollback_skipped_reason: Option<&'static str>,
+    /// Reply lines about hunks that matched only loosely.
+    loose_match_notices: Vec<String>,
 }
 
 struct DiffEntry {
@@ -899,6 +901,7 @@ fn apply_add(
         after: written.final_content,
         delete_lines: None,
         rollback_skipped_reason: None,
+        loose_match_notices: Vec::new(),
     })
 }
 
@@ -933,6 +936,7 @@ fn apply_delete(
         after: String::new(),
         delete_lines: Some(deletions),
         rollback_skipped_reason: None,
+        loose_match_notices: Vec::new(),
     })
 }
 
@@ -954,7 +958,7 @@ fn apply_update(
 ) -> Result<AppliedHunkResult, UpdateFailure> {
     let original = edit::mutation::read_regular_text(&resolved.source.abs)
         .map_err(|error| format!("failed to read file: {error}"))?;
-    let new_content = apply_update_chunks_reporting(
+    let patched = apply_update_chunks_reporting(
         &original,
         &path_string(&resolved.source.abs),
         chunks,
@@ -976,7 +980,7 @@ fn apply_update(
             resolved,
             dest,
             original,
-            new_content,
+            patched.content,
             op_id,
             backed_paths,
             target_created_in_call,
@@ -989,7 +993,7 @@ fn apply_update(
             req,
             ctx,
             &resolved.source.abs,
-            &new_content,
+            &patched.content,
             op_id,
             &format!("{}: pre-update backup", req.host_tool_names().patch()),
             backed_paths,
@@ -1008,8 +1012,13 @@ fn apply_update(
             after: written.final_content,
             delete_lines: None,
             rollback_skipped_reason: written.rollback_skipped_reason,
+            loose_match_notices: Vec::new(),
         })
     }
+    .map(|mut applied| {
+        applied.loose_match_notices = patched.loose_match_notices;
+        applied
+    })
 }
 
 fn apply_move_update(
@@ -1165,6 +1174,7 @@ fn apply_move_update(
         after: written.final_content,
         delete_lines: None,
         rollback_skipped_reason: None,
+        loose_match_notices: Vec::new(),
     })
 }
 
@@ -1584,6 +1594,7 @@ fn apply_patch(
                         } else {
                             output_lines.push(format!("Updated {path}"));
                         }
+                        output_lines.append(&mut result.loose_match_notices);
                         applied.push(result);
                     }
                     Err(error) => {
@@ -2000,6 +2011,7 @@ mod tests {
                 after: String::new(),
                 delete_lines: Some(1),
                 rollback_skipped_reason: None,
+                loose_match_notices: Vec::new(),
             }];
             let (_, files, _) = metadata_files(&applied, Some(&root), &HashMap::new());
             assert_eq!(files.len(), 1);
@@ -2031,6 +2043,7 @@ mod tests {
                 after: after.into(),
                 delete_lines: None,
                 rollback_skipped_reason: None,
+                loose_match_notices: Vec::new(),
             })
             .collect();
         aft_engine::test_bridge::search_misc::edit::A03_DIFF_CONSTRUCTIONS
