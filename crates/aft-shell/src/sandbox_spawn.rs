@@ -5236,8 +5236,8 @@ pub(crate) fn sandboxed_child_environment(
         // dynamic-loader or shell/interpreter startup hook here would execute
         // code OUTSIDE confinement, so those keys are dropped even though they
         // arrived through the (otherwise honored) request environment.
-        // Workers also drop session-bus discovery; Linux still reports that
-        // direct connections to a known bus path are not isolated by Landlock.
+        // Workers also drop session-bus discovery. Bubblewrap hides the bus
+        // itself; the Landlock fallback can't and reports that.
         if crate::bash_env::is_preexec_hijack_env_key(key.as_str())
             || key == crate::bash_background::registry::LINUX_SCOPE_ENV
             || key == crate::privacy_spawn::CONTROL_ENV

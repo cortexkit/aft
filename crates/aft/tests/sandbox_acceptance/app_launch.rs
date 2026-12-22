@@ -46,7 +46,8 @@ fn check(root: &Path, worker: bool) {
                 appears(&marker),
                 "{label}: the app must start here for this test to mean anything"
             );
-            // Without the rule the same message has another cause.
+            // This level blocks nothing, so AFT must not blame its sandbox for a
+            // failure that prints the same text.
             let printed =
                 "echo '_LSOpenURLsWithCompletionHandler() failed with error -54.' >&2; exit 1";
             let (task, transcript) = shell.finish_task(mode, printed, false);
@@ -209,7 +210,8 @@ fn check(root: &Path, worker: bool) {
             continue;
         }
         assert!(!transcript.contains("session_dbus_keyring"), "{transcript}");
-        // A place that a later bus could take again is named, not silent.
+        // Only the socket that exists now is hidden. The launcher reports its
+        // path, because a bus started there later would be reachable.
         assert!(
             transcript.contains(&format!("app_launch_session_bus:{}", elsewhere.display())),
             "{label}: {transcript}"
