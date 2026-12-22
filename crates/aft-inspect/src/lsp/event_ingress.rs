@@ -212,7 +212,7 @@ impl EventIngress {
         self.controls.lock().insert(
             instance,
             Control {
-                progress: analysis_progress::uses_analysis_progress(&key.kind)
+                progress: analysis_progress::tracks_work_done_progress(&key.kind)
                     .then(AnalysisProgressShadow::default),
                 key,
                 last_dropped: 0,

@@ -113,6 +113,26 @@ impl RegisteredPulls {
 }
 
 impl LspManager {
+    pub(super) fn drain_before_ingesting_document_report(
+        &mut self,
+        kind: &ServerKind,
+        report: &DocumentDiagnosticReportResult,
+    ) {
+        // A full pull supersedes any diagnostics the server pushed before
+        // replying. For SourceKit, even an unchanged reply can restore cached
+        // rows discarded at index completion, so apply its progress first.
+        if *kind == ServerKind::SourceKit
+            || matches!(
+                report,
+                DocumentDiagnosticReportResult::Report(DocumentDiagnosticReport::Full(_))
+            )
+        {
+            let drained = self.drain_events_inner(usize::MAX, true);
+            self.pending_diagnostic_observations
+                .extend(drained.accepted_snapshots);
+        }
+    }
+
     /// Validate successful pulls under the same manager lock that reads their
     /// diagnostics. A language server that exited or was replaced may no
     /// longer hold a diagnostic report for this file.

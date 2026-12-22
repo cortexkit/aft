@@ -319,6 +319,19 @@ impl LspManager {
             kind: server_kind.clone(),
             root: root.clone(),
         };
+        if key.kind == ServerKind::SourceKit {
+            if let Some((client, order)) = self.clients.get_mut(&key).zip(receipt.receive_order) {
+                if client.sourcekit_index.record(token, transition, order) {
+                    // Reports (and their incremental result IDs) obtained
+                    // during indexing must not carry over to the next sweep.
+                    // Advance the epoch as well so an in-flight reply cannot
+                    // restore the reports after they have been discarded.
+                    client.watched_epoch = client.watched_epoch.wrapping_add(1);
+                    self.invalidate_server_diagnostics(&key);
+                }
+            }
+            return;
+        }
         if let Some(client) = self
             .clients
             .get_mut(&key)
@@ -331,6 +344,15 @@ impl LspManager {
                 self.diagnostics.current_epoch(),
             );
         }
+    }
+
+    pub(crate) fn sourcekit_index_certificate(
+        &self,
+        key: &ServerKey,
+    ) -> Option<(ServerInstanceId, Option<u64>)> {
+        self.clients
+            .get(key)
+            .map(|client| (client.instance, client.sourcekit_index.certificate()))
     }
 
     pub(super) fn handle_rust_status(&mut self, receipt: &ReceivedLspEvent) {
@@ -435,7 +457,13 @@ impl LspManager {
                     rust_status,
                 } => {
                     let client = self.clients.get_mut(&key).unwrap();
-                    if let Some(progress) = progress {
+                    if key.kind == ServerKind::SourceKit {
+                        // The dropped events may include an indexing completion.
+                        client.watched_epoch = client.watched_epoch.wrapping_add(1);
+                        if let Some(progress) = progress {
+                            client.sourcekit_index.recover(progress);
+                        }
+                    } else if let Some(progress) = progress {
                         client
                             .recover_analysis_progress(progress, self.diagnostics.current_epoch());
                     } else if key.kind == ServerKind::Rust {
