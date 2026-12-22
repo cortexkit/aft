@@ -4,7 +4,7 @@ set -euo pipefail
 cargo --version
 # The bubblewrap memory case also matches `task_scope`, but it needs active
 # bubblewrap and a built launcher; the sandbox acceptance workflow runs it.
-for selection in aft-engine:1 aft-shell:19 aft-tools:1; do
+for selection in aft-engine:1 aft-shell:20 aft-tools:1; do
   package=${selection%:*}
   expected=${selection#*:}
   inventory="$RUNNER_TEMP/task-scope-$package-inventory.txt"
