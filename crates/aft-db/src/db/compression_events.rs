@@ -8,6 +8,10 @@ use rusqlite::{params, Connection};
 
 use super::TrackedConnection;
 
+pub(crate) mod totals_index;
+#[cfg(test)]
+mod totals_tests;
+
 pub struct CompressionEventRow<'a> {
     pub harness: &'a str,
     pub session_id: Option<&'a str>,
@@ -110,10 +114,7 @@ impl AggregateSnapshot {
                 .iter()
                 .any(|entry| entry.is_none_or(|entry| entry.snapshot.watermark != watermark))
         {
-            let external = conn
-                .prepare_cached("PRAGMA main.data_version")?
-                .query_row([], |row| row.get(0))?;
-            Some((external, conn.compression_fold_revision()))
+            Some(rollup_revision(conn)?)
         } else {
             None
         };
@@ -121,6 +122,31 @@ impl AggregateSnapshot {
             watermark,
             rollup_revision,
         })
+    }
+}
+
+/// Changes whenever another connection commits or this one folds events.
+fn rollup_revision(conn: &TrackedConnection) -> rusqlite::Result<(i64, u64)> {
+    let external = conn
+        .prepare_cached("PRAGMA main.data_version")?
+        .query_row([], |row| row.get(0))?;
+    Ok((external, conn.compression_fold_revision()))
+}
+
+/// Whether a caller may queue to get the shared connection back.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SharedWait {
+    Queue,
+    Never,
+}
+
+impl SharedWait {
+    #[track_caller]
+    fn lock(self, db: &crate::db::DbMutex) -> Option<crate::db::DbGuard<'_>> {
+        match self {
+            Self::Queue => db.lock().ok(),
+            Self::Never => db.try_lock().ok(),
+        }
     }
 }
 
@@ -142,6 +168,9 @@ struct CompressionAggregateCacheInner {
 pub struct CompressionAggregateCache {
     inner: Mutex<CompressionAggregateCacheInner>,
     refreshing: Mutex<std::collections::HashSet<(usize, SessionAggregateKey)>>,
+    /// Background refreshes run one at a time: each session asks for its own,
+    /// and the first one's project total then serves the others.
+    one_refresh: Mutex<()>,
     epoch: AtomicU64,
     #[cfg(any(test, feature = "test-support"))]
     aggregate_scan_count: AtomicUsize,
@@ -174,19 +203,9 @@ impl CompressionAggregateCache {
             .then(|| conn.unchecked_transaction())
             .transpose()?;
         let watermark = compression_event_watermark(conn)?;
-        let project_key = ProjectAggregateKey::new(harness, project_key);
-        let session_key = SessionAggregateKey::new(harness, &project_key.project_key, session_id);
-        let (cached_project, cached_session) = {
-            let mut inner = self.inner.lock();
-            if self.epoch.load(std::sync::atomic::Ordering::Acquire) != epoch {
-                return Err(rusqlite::Error::InvalidQuery);
-            }
-            reset_for_connection_change(&mut inner, conn);
-            (
-                inner.projects.get(&project_key).copied(),
-                inner.sessions.get(&session_key).copied(),
-            )
-        };
+        let session_key = SessionAggregateKey::new(harness, project_key, session_id);
+        let project_key = session_key.project.clone();
+        let [cached_project, cached_session] = self.entries_at_epoch(conn, &session_key, epoch)?;
         let snapshot = AggregateSnapshot::for_cache(
             conn,
             watermark,
@@ -226,14 +245,212 @@ impl CompressionAggregateCache {
         if let Some(read) = read {
             read.commit()?;
         }
+        self.store_entries(conn, session_key, epoch, [project, session]);
+        Ok((project.aggregate, session.aggregate))
+    }
+
+    fn entries_at_epoch(
+        &self,
+        conn: &Connection,
+        key: &SessionAggregateKey,
+        epoch: u64,
+    ) -> rusqlite::Result<[Option<CachedAggregate>; 2]> {
+        let mut inner = self.inner.lock();
+        if self.epoch.load(std::sync::atomic::Ordering::Acquire) != epoch {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        reset_for_connection_change(&mut inner, conn);
+        Ok([
+            inner.projects.get(&key.project).copied(),
+            inner.sessions.get(key).copied(),
+        ])
+    }
+
+    fn store_entries(
+        &self,
+        conn: &Connection,
+        key: SessionAggregateKey,
+        epoch: u64,
+        [project, session]: [CachedAggregate; 2],
+    ) {
         let mut inner = self.inner.lock();
         if inner.connection_identity == Some(std::ptr::from_ref::<Connection>(conn) as usize)
             && self.epoch.load(std::sync::atomic::Ordering::Acquire) == epoch
         {
-            inner.projects.insert(project_key, project);
-            inner.sessions.insert(session_key, session);
+            inner.projects.insert(key.project.clone(), project);
+            inner.sessions.insert(key, session);
         }
-        Ok((project.aggregate, session.aggregate))
+    }
+
+    /// Exact totals for a status request that already holds the connection.
+    /// Totals that are cold or out of date are summed after releasing it.
+    /// `None` means they could only be summed on the shared connection, and
+    /// another caller has it.
+    pub fn aggregates_for_status(
+        &self,
+        db: &crate::db::DbMutex,
+        conn: crate::db::DbGuard<'_>,
+        harness: &str,
+        project_key: &str,
+        session_id: &str,
+    ) -> rusqlite::Result<Option<(CompressionAggregate, CompressionAggregate)>> {
+        let epoch = self.epoch.load(std::sync::atomic::Ordering::Acquire);
+        if let Some(totals) = self.validated_for_status(&conn, harness, project_key, session_id)? {
+            return Ok(Some(totals));
+        }
+        let key = SessionAggregateKey::new(harness, project_key, session_id);
+        self.sum_beside_shared_connection(db, conn, &key, epoch, SharedWait::Never, || {})
+    }
+
+    /// Bring one key's totals up to date without holding the shared connection
+    /// while SQLite reads event history.
+    ///
+    /// The sums run on a separate read-only connection, inside one read
+    /// transaction, so both describe the same instant however long they take.
+    /// `conn` is held only to copy the cached totals. The shared connection is
+    /// then taken once more, briefly, to add the few events committed while the
+    /// sums ran and to store the result, so that the next insert on it can
+    /// extend the totals. If `wait` forbids queueing for that, the sums are
+    /// returned without being stored. `during_sum` runs once the read
+    /// transaction has fixed its snapshot.
+    fn sum_beside_shared_connection(
+        &self,
+        db: &crate::db::DbMutex,
+        conn: crate::db::DbGuard<'_>,
+        key: &SessionAggregateKey,
+        epoch: u64,
+        wait: SharedWait,
+        during_sum: impl FnOnce(),
+    ) -> rusqlite::Result<Option<(CompressionAggregate, CompressionAggregate)>> {
+        let sum_on_shared = |conn: &TrackedConnection| {
+            self.aggregates_for_session_at_epoch(
+                conn,
+                &key.project.harness,
+                &key.project.project_key,
+                &key.session_id,
+                epoch,
+            )
+            .map(Some)
+        };
+        let Some(path) = conn
+            .path()
+            .filter(|path| !path.is_empty())
+            .map(std::path::PathBuf::from)
+        else {
+            // An in-memory database has no second connection.
+            return sum_on_shared(&conn);
+        };
+        let [cached_project, cached_session] = self.entries_at_epoch(&conn, key, epoch)?;
+        // Read before the separate snapshot begins. An event folded while the
+        // sums run then has a later revision, so the next reader checks it.
+        let revision = rollup_revision(&conn)?;
+        drop(conn);
+
+        let Ok(history) = crate::db::open_readonly(&path) else {
+            return match wait.lock(db) {
+                Some(conn) => sum_on_shared(&conn),
+                None => Ok(None),
+            };
+        };
+        let read = history.unchecked_transaction()?;
+        // No revision: the cached one belongs to the shared connection, so the
+        // folded counts must be compared here.
+        let snapshot = AggregateSnapshot {
+            watermark: compression_event_watermark(&history)?,
+            rollup_revision: None,
+        };
+        during_sum();
+        let sum = |cached, session| -> rusqlite::Result<CachedAggregate> {
+            let mut summed = match current_aggregate(
+                &history,
+                cached,
+                &key.project,
+                session,
+                snapshot,
+                AggregateRead::IncludeNewRows,
+            )? {
+                Some(current) => current,
+                None => {
+                    self.note_aggregate_scan();
+                    read_aggregate(&history, &key.project, session, snapshot)?
+                }
+            };
+            summed.snapshot.rollup_revision.get_or_insert(revision);
+            Ok(summed)
+        };
+        let summed = [
+            sum(cached_project, None)?,
+            sum(cached_session, Some(&key.session_id))?,
+        ];
+        read.commit()?;
+        drop(history);
+
+        let Some(conn) = wait.lock(db) else {
+            return Ok(Some((summed[0].aggregate, summed[1].aggregate)));
+        };
+        let (latest, caught_up) = self.catch_up(&conn, key, epoch, summed)?;
+        self.store_entries(&conn, key.clone(), epoch, latest);
+        // Report two totals from the same instant, even if only one caught up.
+        let [project, session] = if caught_up { latest } else { summed };
+        Ok(Some((project.aggregate, session.aggregate)))
+    }
+
+    /// Add the events committed since `summed` was read. Totals that would
+    /// need another full sum, because one of those events was folded already,
+    /// stay as they were at their own snapshot; the next status read sees that
+    /// they are out of date and asks for a new refresh. The flag says whether
+    /// both totals now include every committed event.
+    fn catch_up(
+        &self,
+        conn: &TrackedConnection,
+        key: &SessionAggregateKey,
+        epoch: u64,
+        summed: [CachedAggregate; 2],
+    ) -> rusqlite::Result<([CachedAggregate; 2], bool)> {
+        let read = conn
+            .is_autocommit()
+            .then(|| conn.unchecked_transaction())
+            .transpose()?;
+        let watermark = compression_event_watermark(conn)?;
+        // Sessions share their project's entry, so another refresh may have
+        // stored a newer project total meanwhile. Never go back from it.
+        let cached = self.entries_at_epoch(conn, key, epoch)?;
+        let newest = |summed: CachedAggregate, cached: Option<CachedAggregate>| {
+            cached
+                .filter(|cached| {
+                    (summed.snapshot.watermark + 1..=watermark).contains(&cached.snapshot.watermark)
+                })
+                .unwrap_or(summed)
+        };
+        let project = newest(summed[0], cached[0]);
+        let session = newest(summed[1], cached[1]);
+        let snapshot = AggregateSnapshot::for_cache(
+            conn,
+            watermark,
+            read.is_some(),
+            [Some(project), Some(session)],
+        )?;
+        let advance = |entry, session| {
+            current_aggregate(
+                conn,
+                Some(entry),
+                &key.project,
+                session,
+                snapshot,
+                AggregateRead::IncludeNewRows,
+            )
+        };
+        let current_project = advance(project, None)?;
+        let current_session = advance(session, Some(&key.session_id))?;
+        let caught_up = current_project.is_some() && current_session.is_some();
+        if let Some(read) = read {
+            read.commit()?;
+        }
+        let latest = [
+            current_project.unwrap_or(project),
+            current_session.unwrap_or(session),
+        ];
+        Ok((latest, caught_up))
     }
 
     /// Validate warm totals without reading historical event payloads. A
@@ -319,16 +536,19 @@ impl CompressionAggregateCache {
         if std::thread::Builder::new()
             .name("aft-status-compression".into())
             .spawn(move || {
+                let one_refresh = own.one_refresh.lock();
                 let completed = db.lock().ok().is_some_and(|conn| {
-                    own.aggregates_for_session_at_epoch(
-                        &conn,
-                        &harness,
-                        &project_key,
-                        &session_id,
+                    own.sum_beside_shared_connection(
+                        &db,
+                        conn,
+                        &key.1,
                         epoch,
+                        SharedWait::Queue,
+                        || {},
                     )
-                    .is_ok()
+                    .is_ok_and(|totals| totals.is_some())
                 });
+                drop(one_refresh);
                 own.refreshing.lock().remove(&key);
                 if completed {
                     notify();
@@ -477,28 +697,50 @@ pub fn aggregate_for_session(
     .aggregate)
 }
 
-const PROJECT_AGGREGATE_SQL: &str = "
+macro_rules! project_aggregate_sql {
+    ($index:literal) => {
+        concat!(
+            "
     SELECT SUM(events), SUM(original), SUM(compressed), SUM(folded) FROM (
         SELECT COUNT(*) AS events, COALESCE(SUM(original_tokens), 0) AS original,
                COALESCE(SUM(compressed_tokens), 0) AS compressed, 0 AS folded
-        FROM compression_events INDEXED BY idx_compression_project_key
+        FROM compression_events INDEXED BY ",
+            $index,
+            "
         WHERE harness = ?1 AND project_key = ?2
         UNION ALL
         SELECT events, original_tokens, compressed_tokens, events
         FROM compression_event_rollups WHERE harness = ?1 AND project_key = ?2
-    )";
+    )"
+        )
+    };
+}
 
-const SESSION_AGGREGATE_SQL: &str = "
+macro_rules! session_aggregate_sql {
+    ($index:literal) => {
+        concat!(
+            "
     SELECT SUM(events), SUM(original), SUM(compressed), SUM(folded) FROM (
         SELECT COUNT(*) AS events, COALESCE(SUM(original_tokens), 0) AS original,
                COALESCE(SUM(compressed_tokens), 0) AS compressed, 0 AS folded
-        FROM compression_events INDEXED BY idx_compression_session
+        FROM compression_events INDEXED BY ",
+            $index,
+            "
         WHERE harness = ?1 AND project_key = ?2 AND session_id = ?3
         UNION ALL
         SELECT events, original_tokens, compressed_tokens, events
         FROM compression_event_rollups
         WHERE harness = ?1 AND project_key = ?2 AND session_is_null = 0 AND session_id = ?3
-    )";
+    )"
+        )
+    };
+}
+
+const PROJECT_AGGREGATE_SQL: &str = project_aggregate_sql!("idx_compression_totals");
+const SESSION_AGGREGATE_SQL: &str = session_aggregate_sql!("idx_compression_totals");
+// For a store whose covering index is not built yet; see `totals_index`.
+const PROJECT_AGGREGATE_UNCOVERED_SQL: &str = project_aggregate_sql!("idx_compression_project_key");
+const SESSION_AGGREGATE_UNCOVERED_SQL: &str = session_aggregate_sql!("idx_compression_session");
 
 fn read_aggregate(
     conn: &Connection,
@@ -513,13 +755,24 @@ fn read_aggregate(
             snapshot,
         })
     };
+    let covered = totals_index::exists(conn)?;
     // Without statistics the planner can prefer the project index, visiting
     // every session in the project instead of just the requested session.
     if let Some(session) = session {
-        conn.prepare_cached(SESSION_AGGREGATE_SQL)?
+        let sql = if covered {
+            SESSION_AGGREGATE_SQL
+        } else {
+            SESSION_AGGREGATE_UNCOVERED_SQL
+        };
+        conn.prepare_cached(sql)?
             .query_row(params![key.harness, key.project_key, session], read)
     } else {
-        conn.prepare_cached(PROJECT_AGGREGATE_SQL)?
+        let sql = if covered {
+            PROJECT_AGGREGATE_SQL
+        } else {
+            PROJECT_AGGREGATE_UNCOVERED_SQL
+        };
+        conn.prepare_cached(sql)?
             .query_row(params![key.harness, key.project_key], read)
     }
 }
@@ -1467,11 +1720,24 @@ pub fn maybe_spawn_retention(
             // defer to the next run instead of holding the connection mutex for
             // the steady busy timeout, which would stall every request's reads.
             run_write_chores(&db, i64::try_from(now).unwrap_or(i64::MAX));
+            build_totals_index(&db);
             IN_FLIGHT.store(false, Ordering::Release);
         })
     {
         IN_FLIGHT.store(false, Ordering::Release);
         crate::slog_warn!("compression retention worker failed: {}", error);
+    }
+}
+
+fn build_totals_index(db: &SharedDb) {
+    let started = std::time::Instant::now();
+    match totals_index::build_if_missing(db) {
+        Ok(totals_index::Build::NotNeeded) => {}
+        Ok(outcome) => crate::slog_debug!(
+            "compression totals index: outcome={outcome:?} elapsed_ms={}",
+            started.elapsed().as_millis()
+        ),
+        Err(error) => crate::slog_warn!("compression totals index build failed: {error}"),
     }
 }
 
@@ -2279,11 +2545,23 @@ pub mod tests {
             (
                 PROJECT_AGGREGATE_SQL,
                 params!["opencode", "project-a"],
-                "idx_compression_project_key",
+                "USING COVERING INDEX idx_compression_totals (harness=? AND project_key=?)",
                 false,
             ),
             (
                 SESSION_AGGREGATE_SQL,
+                params!["opencode", "project-a", "session-1"],
+                "USING COVERING INDEX idx_compression_totals (harness=? AND project_key=? AND session_id=?)",
+                false,
+            ),
+            (
+                PROJECT_AGGREGATE_UNCOVERED_SQL,
+                params!["opencode", "project-a"],
+                "idx_compression_project_key",
+                false,
+            ),
+            (
+                SESSION_AGGREGATE_UNCOVERED_SQL,
                 params!["opencode", "project-a", "session-1"],
                 "idx_compression_session",
                 false,
