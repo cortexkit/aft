@@ -75,7 +75,7 @@ impl Server {
             format!(
                 "ListenAddress 127.0.0.1\nPort {port}\nHostKey \"{}\"\nAuthorizedKeysFile \"{}\"\n\
                  PidFile none\nStrictModes no\nUsePAM no\nPasswordAuthentication no\n\
-                 KbdInteractiveAuthentication no\nSubsystem sftp internal-sftp\n",
+                 KbdInteractiveAuthentication no\nLogLevel VERBOSE\nSubsystem sftp internal-sftp\n",
                 host_file.display(),
                 authorized.display()
             ),
@@ -132,7 +132,7 @@ struct Fixture {
     server: Server,
     user: String,
     _upstream: Upstream,
-    _launcher: Box<dyn Drop>,
+    _launcher: Box<dyn std::any::Any>,
 }
 
 impl Fixture {
@@ -254,6 +254,7 @@ impl Fixture {
                 )
                 .unwrap();
             if status.info.status.is_terminal() {
+                println!("server log:\n{}", self.server.log());
                 return status.output_preview;
             }
             assert!(
