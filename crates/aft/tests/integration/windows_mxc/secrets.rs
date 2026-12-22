@@ -36,6 +36,8 @@ use subc_protocol::scope::ScopeStamp;
 
 #[path = "https_git.rs"]
 mod https_git;
+#[path = "ssh_clients.rs"]
+mod ssh_clients;
 #[path = "ssh_server.rs"]
 mod ssh_server;
 
@@ -59,6 +61,24 @@ fn eligible(stamp: &ScopeStamp, upstream_agent: Option<String>) -> EligibleCall 
         },
         form: EligibilityForm::DirectHead,
         upstream_ssh_auth_sock: upstream_agent,
+    }
+}
+
+/// Where a call's command runs, and what the request adds to its environment.
+#[derive(Clone, Copy, Debug)]
+struct Launch<'a> {
+    shell: BashShell,
+    sandboxed: bool,
+    env: &'a [(&'a str, &'a str)],
+}
+
+impl Launch<'static> {
+    const fn sandboxed(shell: BashShell) -> Self {
+        Self {
+            shell,
+            sandboxed: true,
+            env: &[],
+        }
     }
 }
 
@@ -100,7 +120,10 @@ impl Calls {
         call: impl Into<Option<EligibleCall>>,
         memory_mib: Option<u64>,
     ) -> Result<String, String> {
-        let call = call.into();
+        self.launch(command, Launch::sandboxed(shell), call.into(), memory_mib)
+    }
+
+    fn sandbox_plan(&self) -> SpawnPlan {
         let storage = &self.fixture.storage;
         // Fixture::new checked support using the real AFT binary. The test process
         // isn't a launcher, so point the plan at that binary too.
@@ -118,6 +141,26 @@ impl Calls {
             panic!("expected a native sandbox plan: {plan:?}");
         };
         *launcher_path = self.fixture.binary.clone();
+        plan
+    }
+
+    fn launch(
+        &self,
+        command: &str,
+        launch: Launch<'_>,
+        call: Option<EligibleCall>,
+        memory_mib: Option<u64>,
+    ) -> Result<String, String> {
+        let plan = if launch.sandboxed {
+            self.sandbox_plan()
+        } else {
+            SpawnPlan::Unsandboxed
+        };
+        let environment = launch
+            .env
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect();
         let scope = call
             .as_ref()
             .map(|call| call.scopes.lifetime.stamp().clone());
@@ -126,14 +169,14 @@ impl Calls {
             self.registry.spawn_with_shell(
                 plan,
                 command,
-                shell,
+                launch.shell,
                 PathBuf::from("pwsh.exe"),
                 SESSION.into(),
                 self.fixture.project.clone(),
-                HashMap::new(),
+                environment,
                 HardKill::After(Duration::from_secs(150)),
                 memory_mib,
-                storage.clone(),
+                self.fixture.storage.clone(),
                 4,
                 false,
                 false,
@@ -790,12 +833,22 @@ impl Approved {
         command: &str,
         upstream: Option<String>,
     ) -> Result<String, String> {
+        self.run_in(calls, Launch::sandboxed(BashShell::Bash), command, upstream)
+    }
+
+    fn run_in(
+        &self,
+        calls: &Calls,
+        launch: Launch<'_>,
+        command: &str,
+        upstream: Option<String>,
+    ) -> Result<String, String> {
         let call = eligible(&self.context.stamp, upstream);
         let _context = git_context_scope(self.context.clone(), self.database.clone());
         let task = with_sources(self.sources.clone(), || {
-            calls.spawn(command, BashShell::Bash, call, None)
+            calls.launch(command, launch, Some(call), None)
         })
-        .unwrap_or_else(|error| panic!("the sandboxed call did not start: {error}"));
+        .unwrap_or_else(|error| panic!("the call did not start: {error}"));
         let live = calls.registry.local_secret_call_for_test(&task);
         let mut refusals = Vec::new();
         while !calls.registry.is_task_terminal(&task) {
@@ -864,6 +917,9 @@ fn diagnosis(result: Result<String, String>) -> String {
 /// so a wrong test machine is reported as that and not as a sandbox failure.
 fn end_to_end_calls() -> Option<(Calls, PathBuf)> {
     let calls = Calls::new()?;
+    // AFT's launcher debug line would precede the version ssh prints to the same
+    // stream, and AFT must see that version alone.
+    std::env::remove_var("AFT_MXC_LAUNCHER_DEBUG");
     let bash = std::env::var_os("AFT_TEST_WINDOWS_MXC_BASH").expect("pinned Git Bash");
     let git = Path::new(&bash)
         .ancestors()
@@ -1010,6 +1066,13 @@ struct UpstreamAgent {
 
 impl UpstreamAgent {
     fn start(key: ssh_server::Key) -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let number = NEXT.fetch_add(1, Ordering::SeqCst);
+        let pipe = format!(r"\\.\pipe\aft-mxc-proof-{}-{number}", std::process::id());
+        Self::start_at(pipe, key)
+    }
+
+    fn start_at(pipe: String, key: ssh_server::Key) -> Self {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         use tokio::net::windows::named_pipe::ServerOptions;
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -1017,7 +1080,6 @@ impl UpstreamAgent {
             .enable_all()
             .build()
             .unwrap();
-        let pipe = format!(r"\\.\pipe\aft-mxc-proof-{}", std::process::id());
         let lists = Arc::new(AtomicUsize::new(0));
         let signatures = Arc::new(AtomicUsize::new(0));
         let (listed, signed, name) = (lists.clone(), signatures.clone(), pipe.clone());
@@ -1027,7 +1089,7 @@ impl UpstreamAgent {
             ServerOptions::new()
                 .first_pipe_instance(true)
                 .create(&name)
-                .unwrap()
+                .unwrap_or_else(|error| panic!("{name} is already in use: {error}"))
         };
         runtime.spawn(async move {
             loop {
@@ -1083,7 +1145,7 @@ impl UpstreamAgent {
 fn host_login_works(calls: &Calls, agent: &UpstreamAgent, public: Vec<u8>) {
     let host = ssh_server::Key::generate();
     let line = host.known_hosts_line(std::net::SocketAddr::from(([127, 0, 0, 1], 1)));
-    let (address, server) = ssh_server::serve_login(host, "alice", public);
+    let (address, server) = ssh_server::serve_login(host, "alice", public, Vec::new());
     let known_hosts = calls.fixture.storage.join("host_known_hosts");
     std::fs::write(
         &known_hosts,
@@ -1125,14 +1187,15 @@ fn host_login_works(calls: &Calls, agent: &UpstreamAgent, public: Vec<u8>) {
     agent.signatures.store(0, Ordering::SeqCst);
 }
 
-/// Print which ssh a user gets without naming one, and whether the ssh that comes
-/// with Git for Windows reaches the call's agent. AFT serves only the ssh client in
-/// Windows, so this records the current behaviour and asserts nothing.
+/// Print whether the ssh tools that come with Git for Windows, and Windows' own
+/// ssh-add, reach the call's agent. AFT serves only the ssh client in Windows, so
+/// this records the current behaviour and asserts nothing.
 fn report_bundled_ssh(calls: &Calls, approved: &Approved, agent: &UpstreamAgent) {
     let host = ssh_server::Key::generate();
     let line = host.known_hosts_line(std::net::SocketAddr::from(([127, 0, 0, 1], 1)));
     // This server's thread ends when the client disconnects or its accept times out.
-    let (address, _server) = ssh_server::serve_login(host, "alice", b"no key is accepted".to_vec());
+    let (address, _server) =
+        ssh_server::serve_login(host, "alice", b"no key is accepted".to_vec(), Vec::new());
     std::fs::write(
         calls.fixture.project.join("bundled_known_hosts"),
         line.replace("]:1 ", &format!("]:{} ", address.port())),
@@ -1147,11 +1210,6 @@ fn report_bundled_ssh(calls: &Calls, approved: &Approved, agent: &UpstreamAgent)
         address.port()
     );
     let bash = [
-        ("ssh in Git Bash", "type -a ssh; ssh -V 2>&1"),
-        (
-            "ssh for Git's remotes in Git Bash",
-            "git -c alias.which-ssh='!command -v ssh' which-ssh 2>&1",
-        ),
         (
             "ssh-add in Windows, which AFT refuses once it reaches the agent",
             "\"$SYSTEMROOT/System32/OpenSSH/ssh-add.exe\" -l 2>&1",
@@ -1163,23 +1221,10 @@ fn report_bundled_ssh(calls: &Calls, approved: &Approved, agent: &UpstreamAgent)
         let result = approved.run(calls, command, Some(agent.pipe.clone()));
         println!("REPORT {what}: {}", diagnosis(result));
     }
-    let task = calls
-        .spawn(
-            "git -c 'alias.which-ssh=!command -v ssh' which-ssh; where.exe ssh; exit 0",
-            BashShell::Powershell,
-            eligible(&stamp("ssh-report"), None),
-            None,
-        )
-        .unwrap();
-    let output = calls.finish(&task);
-    println!("REPORT ssh for Git's remotes, then on PATH, in PowerShell: {output:?}");
 }
 
 #[test]
 fn windows_mxc_secrets_end_to_end_ssh_lists_a_key_and_signs_a_login() {
-    // AFT's launcher debug line would precede the version ssh prints to the same
-    // stream, and AFT must see that version alone.
-    std::env::remove_var("AFT_MXC_LAUNCHER_DEBUG");
     let Some((calls, _)) = end_to_end_calls() else {
         return;
     };
@@ -1190,7 +1235,7 @@ fn windows_mxc_secrets_end_to_end_ssh_lists_a_key_and_signs_a_login() {
     let host = ssh_server::Key::generate();
     let probe = std::net::SocketAddr::from(([127, 0, 0, 1], 1));
     let known_host = host.known_hosts_line(probe);
-    let (address, server) = ssh_server::serve_login(host, "alice", public);
+    let (address, server) = ssh_server::serve_login(host, "alice", public, Vec::new());
     let known_host = known_host.replace("]:1 ", &format!("]:{} ", address.port()));
     // AFT trusts only the user's own known hosts file, never one the sandbox can
     // write. The guest can't read that file, so its ssh gets a copy.

@@ -152,11 +152,19 @@ $testBinary = $build | ForEach-Object { $_ | ConvertFrom-Json } |
     Where-Object { $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'integration' -and $_.executable } |
     Select-Object -Last 1 -ExpandProperty executable
 if (-not $testBinary) { throw 'Cargo did not report the integration test binary.' }
+# A sandboxed ssh can't read the user's known hosts, and Git gives its ssh no option
+# for another file. Let the tests write the machine-wide file, and let sandboxed
+# programs read it, on this disposable machine only.
+$knownHosts = Join-Path $env:ProgramData 'ssh\ssh_known_hosts'
+$null = New-Item -ItemType Directory -Force (Split-Path $knownHosts)
+$null = New-Item -ItemType File -Force $knownHosts
 $user = 'aftproof'
 $password = 'Aa1!' + [guid]::NewGuid().ToString('N').Substring(0, 10)
 net user $user $password /add | Out-Null
 icacls $proof /grant "${user}:(OI)(CI)M" /Q
 icacls $PWD.Path /grant "${user}:(OI)(CI)RX" /Q
+# The two groups hold every sandboxed app.
+icacls $knownHosts /grant "${user}:M" '*S-1-15-2-1:R' '*S-1-15-2-2:R' /Q
 $inner = Join-Path $proof 'run.ps1'
 @"
 `$PSNativeCommandUseErrorActionPreference = `$false
@@ -176,6 +184,7 @@ Remove-Item -ErrorAction Ignore Env:CARGO_HOME, Env:RUSTUP_HOME
 `$env:AFT_MXC_LAUNCHER_DEBUG = '1'
 `$env:AFT_TEST_WINDOWS_MXC_BASH = '$programGit\bin\bash.exe'
 `$env:AFT_TEST_WINDOWS_MXC_GUEST = '$guest'
+`$env:AFT_TEST_WINDOWS_MXC_KNOWN_HOSTS = '$knownHosts'
 `$env:RUST_BACKTRACE = '1'
 whoami /groups | Select-String 'Mandatory|S-1-5-32-544' | Out-File -Append '$proof\log.txt'
 C:\Windows\System32\OpenSSH\ssh.exe -V *>> '$proof\log.txt'
@@ -185,7 +194,7 @@ Set-Content -LiteralPath '$proof\exit.txt' `$LASTEXITCODE
 $credential = [pscredential]::new($user, (ConvertTo-SecureString $password -AsPlainText -Force))
 $child = Start-Process -FilePath (Get-Command pwsh).Source -Credential $credential -LoadUserProfile -WindowStyle Hidden -PassThru `
     -WorkingDirectory $proof -ArgumentList @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $inner)
-$deadline = (Get-Date).AddMinutes(10)
+$deadline = (Get-Date).AddMinutes(20)
 $exitPath = Join-Path $proof 'exit.txt'
 while (-not (Test-Path $exitPath) -and (Get-Date) -lt $deadline) {
     Start-Sleep -Seconds 2
@@ -198,9 +207,9 @@ $log = Join-Path $proof 'log.txt'
 if (Test-Path $log) { Get-Content $log }
 $endToEndExit = if (Test-Path $exitPath) { (Get-Content $exitPath).Trim() } else { 'none' }
 Write-Host "MXC end-to-end secret tests as a standard user: exit $endToEndExit"
-# Both tests must have run; a filter that matches nothing also exits 0.
+# Every test must have run; a filter that matches nothing also exits 0.
 $endToEndPassed = $endToEndExit -eq '0' -and
-    (Select-String -Quiet -LiteralPath $log -Pattern 'test result: ok\. 2 passed')
+    (Select-String -Quiet -LiteralPath $log -Pattern 'test result: ok\. 6 passed')
 # Report every group before failing, so one run shows all of them.
 if ($suiteExit -ne 0 -or $failures -ne 0 -or -not $endToEndPassed) {
     # Windows may record a process crash shortly after the test runner sees the exit.

@@ -1,6 +1,6 @@
 //! A one-connection SSH server for a synthetic host and login. It offers one
 //! modern algorithm of each kind, accepts one Ed25519 user key, and answers any
-//! command with [`REPLY`]. It proves that a real `ssh` client got a usable
+//! command with [`REPLY`], or Git's fetch command with a fixed list of refs. It proves that a real `ssh` client got a usable
 //! signature from the call's agent; it is not a general SSH implementation.
 
 use base64::Engine as _;
@@ -325,7 +325,7 @@ fn authenticate(
     }
 }
 
-fn run_session(transport: &mut Transport) -> io::Result<()> {
+fn run_session(transport: &mut Transport, refs: &[u8]) -> io::Result<()> {
     loop {
         let packet = transport.receive()?;
         let mut reader = Reader(&packet);
@@ -344,7 +344,7 @@ fn run_session(transport: &mut Transport) -> io::Result<()> {
                     confirm.extend_from_slice(&value.to_be_bytes());
                 }
                 transport.send(&confirm)?;
-                run_command(transport, channel)?;
+                run_command(transport, channel, refs)?;
                 return Ok(());
             }
             _ => {}
@@ -352,7 +352,7 @@ fn run_session(transport: &mut Transport) -> io::Result<()> {
     }
 }
 
-fn run_command(transport: &mut Transport, channel: u32) -> io::Result<()> {
+fn run_command(transport: &mut Transport, channel: u32, refs: &[u8]) -> io::Result<()> {
     let message = |kind: u8| {
         let mut packet = vec![kind];
         packet.extend_from_slice(&channel.to_be_bytes());
@@ -372,9 +372,27 @@ fn run_command(transport: &mut Transport, channel: u32) -> io::Result<()> {
         if request != b"exec" && request != b"shell" {
             continue;
         }
+        let command = if request == b"exec" {
+            reader.string()?
+        } else {
+            b""
+        };
+        let fetch = command.starts_with(b"git-upload-pack ");
         let mut data = message(94);
-        put_string(&mut data, format!("{REPLY}\n").as_bytes());
+        if fetch {
+            put_string(&mut data, refs);
+        } else {
+            put_string(&mut data, format!("{REPLY}\n").as_bytes());
+        }
         transport.send(&data)?;
+        // Git answers the list with "0000" when it wants no objects. Ending the
+        // session before that makes Git report a broken connection.
+        while fetch {
+            let packet = transport.receive()?;
+            if matches!(packet[0], 94 | 96 | 97) {
+                break;
+            }
+        }
         let mut status = message(98);
         put_string(&mut status, b"exit-status");
         status.extend_from_slice(&[0; 5]);
@@ -388,11 +406,13 @@ fn run_command(transport: &mut Transport, channel: u32) -> io::Result<()> {
 }
 
 /// Serve one login on its own thread. The result says whether a client logged
-/// in with a signature that verified against `user_key`.
+/// in with a signature that verified against `user_key`. Git's fetch command gets
+/// `refs`, the opening message of `git upload-pack`.
 pub fn serve_login(
     host: Key,
     user: &'static str,
     user_key: Vec<u8>,
+    refs: Vec<u8>,
 ) -> (SocketAddr, std::thread::JoinHandle<io::Result<()>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
@@ -419,7 +439,7 @@ pub fn serve_login(
         };
         let session = key_exchange(&mut transport, &host)?;
         authenticate(&mut transport, &session, user, &user_key)?;
-        run_session(&mut transport)
+        run_session(&mut transport, &refs)
     });
     (address, server)
 }
