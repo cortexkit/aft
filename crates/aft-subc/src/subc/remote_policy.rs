@@ -906,7 +906,7 @@ pub enum RemoteSource {
     Head {
         harness: String,
         session: String,
-        has_project_folders: bool,
+        project_folder_id: Option<String>,
     },
     /// A delegated worker: only the policy frozen from its plan decides, and
     /// a worker whose route carries no frozen policy has none.
@@ -925,12 +925,12 @@ pub(super) fn source(identity: &RouteIdentity, preset: Option<&str>) -> RemoteSo
         RemoteSource::Head {
             harness: identity.harness.clone(),
             session: identity.session.clone(),
-            has_project_folders: owner_route.trust == BindTrust::FirstParty
-                && owner_route
-                    .scope
-                    .as_ref()
-                    .and_then(super::project_folders::project_id)
-                    .is_some(),
+            project_folder_id: owner_route
+                .scope
+                .as_ref()
+                .filter(|_| owner_route.trust == BindTrust::FirstParty)
+                .and_then(super::project_folders::project_id)
+                .map(str::to_owned),
         }
     }
 }
@@ -953,13 +953,20 @@ pub(super) fn lookup(
         RemoteSource::Head {
             harness,
             session,
-            has_project_folders,
+            project_folder_id,
         } => {
             let config = ctx.config();
-            config
-                .remote_exec
-                .enabled
-                .then(|| crate::bash_background::RemoteLaunch {
+            config.remote_exec.enabled.then(|| {
+                let connection_file = connection_file(ctx);
+                #[cfg(unix)]
+                let refresh_workdir_folders = (|| {
+                    Some(super::project_folders::runon::for_project(
+                        connection_file.clone()?,
+                        ctx.canonical_cache_root_opt()?,
+                        project_folder_id.clone()?,
+                    ))
+                })();
+                crate::bash_background::RemoteLaunch {
                     explicit_runon: false,
                     params: crate::exec_remote::FrozenParams {
                         remote_exec: Some(crate::exec_remote::policy::RemoteExecPolicy {
@@ -969,7 +976,7 @@ pub(super) fn lookup(
                         }),
                         ..Default::default()
                     },
-                    connection_file: connection_file(ctx),
+                    connection_file,
                     harness: harness.clone(),
                     session: session.clone(),
                     requested_platform: None,
@@ -978,12 +985,15 @@ pub(super) fn lookup(
                     requested_network: false,
                     configured_env_names: Vec::new(),
                     return_paths: Vec::new(),
-                    approved_workdir_folders: if *has_project_folders {
+                    approved_workdir_folders: if project_folder_id.is_some() {
                         ctx.approved_project_folder_identities(session)
                     } else {
                         Vec::new()
                     },
-                })
+                    #[cfg(unix)]
+                    refresh_workdir_folders,
+                }
+            })
         }
         RemoteSource::Worker(key) => {
             let key = key.as_ref()?;
@@ -1001,6 +1011,8 @@ pub(super) fn lookup(
                 configured_env_names: Vec::new(),
                 return_paths: Vec::new(),
                 approved_workdir_folders: Vec::new(),
+                #[cfg(unix)]
+                refresh_workdir_folders: None,
             })
         }
     }

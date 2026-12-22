@@ -4165,7 +4165,7 @@ async fn exec_remote_bash_post_spawn_persistence_failure_never_claims_no_run() {
                 .start_remote_worker(
                     task,
                     Some((
-                        request.map_err(RemoteRequestError::Build),
+                        preflight::Request::Ready(request.map_err(RemoteRequestError::Build)),
                         LocalFallback {
                             plan,
                             shell_path,
