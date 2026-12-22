@@ -3722,16 +3722,39 @@ pub fn format_callgraph(op: &str, response_data: &Value, include_unresolved: boo
                 == Some(crate::commands::callgraph_store_adapter::coverage::CODE)
         })
         .filter_map(|gap| string_field(gap, "message"));
+    let unread = callgraph_unread_files(record);
     let mut lines: Vec<&str> = ["borrowed_callgraph", "borrowed_coverage"]
         .into_iter()
         .filter_map(notice)
         .chain(coverage)
+        .chain(unread.as_deref())
         .collect();
     if lines.is_empty() {
         return body;
     }
     lines.push(&body);
     lines.join("\n")
+}
+
+/// The source files the call graph has nothing of, a few of them by name.
+fn callgraph_unread_files(record: &serde_json::Map<String, Value>) -> Option<String> {
+    let count = number_field(record, "skipped_files_count")?.max(0) as usize;
+    let files = records_field(record, "skipped_files");
+    if files.is_empty() {
+        return None;
+    }
+    let mut lines = vec![skipped_file_summary(count)];
+    lines.extend(files.iter().map(|file| {
+        format!(
+            "  {}: {}",
+            string_field(file, "file").unwrap_or_default(),
+            string_field(file, "reason").unwrap_or_default()
+        )
+    }));
+    if count > files.len() {
+        lines.push(format!("  and {} more", count - files.len()));
+    }
+    Some(lines.join("\n"))
 }
 
 fn missing_callgraph_collection(
@@ -4122,9 +4145,8 @@ fn format_callers_sections(record: &serde_json::Map<String, Value>) -> Vec<Strin
         visible_callers.to_string()
     };
     let callback_note = callback_reference_count_suffix(record);
-    let unresolved = record.get("unresolved_callers").and_then(Value::as_object);
     let incomplete_reason = string_field(record, "incomplete_reason");
-    let mut sections = if unresolved.is_some() {
+    let mut sections = if record.contains_key("unresolved_callers") {
         vec!["No resolved callers.".to_string()]
     } else {
         let qualifier = if incomplete_reason.is_some() {
@@ -4157,37 +4179,7 @@ fn format_callers_sections(record: &serde_json::Map<String, Value>) -> Vec<Strin
             },
         );
     }
-    if let Some(unresolved) = unresolved {
-        let total = number_field(unresolved, "total").unwrap_or(0).max(0) as usize;
-        let name = string_field(unresolved, "name").unwrap_or_default();
-        let site_phrase = if total == 1 {
-            "site names"
-        } else {
-            "sites name"
-        };
-        let mut lines = vec![format!(
-            "{total} unresolved call {site_phrase} `{name}` (possible callers, targets not confirmed)."
-        )];
-        let sites = records_field(unresolved, "sites");
-        for site in &sites {
-            lines.push(format!(
-                "  {}:{} — {}",
-                string_field(site, "file").unwrap_or_default(),
-                number_field(site, "line").unwrap_or(0),
-                string_field(site, "calling_function").unwrap_or("<top level>"),
-            ));
-        }
-        if let Some(trailer) = unresolved
-            .get("sites_list_envelope")
-            .and_then(|value| {
-                serde_json::from_value::<crate::list_envelope::ListEnvelope>(value.clone()).ok()
-            })
-            .and_then(|envelope| render_envelope_trailer(&envelope))
-        {
-            lines.push(trailer);
-        }
-        sections.push(lines.join("\n"));
-    }
+    sections.extend(unresolved_callers_section(record));
     if let Some(summary) = hub_summary {
         sections.push(summary);
     }
@@ -4213,6 +4205,42 @@ fn format_callers_sections(record: &serde_json::Map<String, Value>) -> Vec<Strin
         }
     }
     sections
+}
+
+/// The unresolved calls that name the symbol asked about, a few by place.
+fn unresolved_callers_section(record: &serde_json::Map<String, Value>) -> Option<String> {
+    let unresolved = record
+        .get("unresolved_callers")
+        .and_then(Value::as_object)?;
+    let total = number_field(unresolved, "total").unwrap_or(0).max(0) as usize;
+    let name = string_field(unresolved, "name").unwrap_or_default();
+    let site_phrase = if total == 1 {
+        "site names"
+    } else {
+        "sites name"
+    };
+    let mut lines = vec![format!(
+        "{total} unresolved call {site_phrase} `{name}` (possible callers, targets not confirmed)."
+    )];
+    let sites = records_field(unresolved, "sites");
+    for site in &sites {
+        lines.push(format!(
+            "  {}:{} — {}",
+            string_field(site, "file").unwrap_or_default(),
+            number_field(site, "line").unwrap_or(0),
+            string_field(site, "calling_function").unwrap_or("<top level>"),
+        ));
+    }
+    if let Some(trailer) = unresolved
+        .get("sites_list_envelope")
+        .and_then(|value| {
+            serde_json::from_value::<crate::list_envelope::ListEnvelope>(value.clone()).ok()
+        })
+        .and_then(|envelope| render_envelope_trailer(&envelope))
+    {
+        lines.push(trailer);
+    }
+    Some(lines.join("\n"))
 }
 
 fn render_callers_group_lines(group: &serde_json::Map<String, Value>) -> Vec<String> {
@@ -4279,10 +4307,12 @@ fn format_trace_to_symbol_sections(record: &serde_json::Map<String, Value>) -> V
         } else {
             "No path"
         };
-        return vec![match reason {
+        let mut sections = vec![match reason {
             Some(reason) => format!("{prefix} ({reason})"),
             None => prefix.to_string(),
         }];
+        sections.extend(unresolved_callers_section(record));
+        return sections;
     }
 
     let mut lines = vec![format!(
@@ -4350,6 +4380,8 @@ fn format_trace_to_sections(record: &serde_json::Map<String, Value>) -> Vec<Stri
     if let Some(summary) = hub_summary {
         sections.push(summary);
     }
+    sections.extend(string_field(record, "incomplete_reason").map(str::to_string));
+    sections.extend(unresolved_callers_section(record));
     if paths.is_empty() {
         sections.push("No paths found.".to_string());
     }

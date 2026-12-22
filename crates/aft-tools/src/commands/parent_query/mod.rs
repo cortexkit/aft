@@ -198,12 +198,13 @@ fn data_layer_callgraph(
         return response;
     }
     match answer {
-        Ok(mut value) => {
-            prefix_paths(&mut value, &child.relative);
+        Ok(value) => {
             let mut response = Response::success(&req.id, value);
             adapter::coverage::disclose(&mut response, &view, &[file], |path| {
                 member_readable(req, ctx, &view, path)
             });
+            // Last, because the disclosure adds more child-relative paths.
+            prefix_paths(&mut response.data, &child.relative);
             response
         }
         Err(response) => response,

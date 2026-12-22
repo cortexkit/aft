@@ -170,6 +170,32 @@ pub static LIST_SURFACES: &[SurfaceEntry] = &[
     SurfaceEntry {
         requires: None,
         command: "callgraph",
+        mode: "trace_to",
+        list_id: "payload.unresolved_callers.sites",
+        unit: Unit::Sites,
+        narrow: &["includeTests"],
+        reasons: &[ReasonEntry {
+            reason: Reason::Cap,
+            kind: ReasonKind::Selecting,
+            predicate_name: "UNRESOLVED_CALLER_SITES_LIMIT, unresolved_call_sites_named: sites.len() < limit",
+        }],
+    },
+    SurfaceEntry {
+        requires: None,
+        command: "callgraph",
+        mode: "trace_to_symbol",
+        list_id: "payload.unresolved_callers.sites",
+        unit: Unit::Sites,
+        narrow: &["includeTests"],
+        reasons: &[ReasonEntry {
+            reason: Reason::Cap,
+            kind: ReasonKind::Selecting,
+            predicate_name: "UNRESOLVED_CALLER_SITES_LIMIT, unresolved_calls_reached",
+        }],
+    },
+    SurfaceEntry {
+        requires: None,
+        command: "callgraph",
         mode: "call_tree",
         list_id: "payload.tree",
         unit: Unit::Items,
@@ -1867,6 +1893,12 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
         enclosing_item: "disclose_parse_gaps",
         location_or_primitive: "INDEX_GAP_PREVIEW",
         reason: "parse-coverage preview; skipped_parses and skipped_parses_omitted retain full counts; parse_gaps_list and its standard trailer disclose the preview cap",
+    },
+    ExclusionEntry {
+        file: "data_layer/callgraph_store_adapter/coverage.rs",
+        enclosing_item: "disclose_unread_files",
+        location_or_primitive: "INDEX_GAP_PREVIEW",
+        reason: "coverage-gap preview, not a findings page; skipped_files_count counts every unread source file, and the rendered text says how many are not named",
     },
     ExclusionEntry {
         file: "commands/semantic_search/checkout_gaps.rs",
