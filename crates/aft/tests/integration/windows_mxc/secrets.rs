@@ -745,8 +745,14 @@ impl Approved {
         }
     }
 
-    /// Run a Git Bash command as one call that may use these sources.
-    fn run(&self, calls: &Calls, command: &str, upstream: Option<String>) -> String {
+    /// Run a Git Bash command as one call that may use these sources. A failed
+    /// command or a refused request is an error that carries everything seen.
+    fn run(
+        &self,
+        calls: &Calls,
+        command: &str,
+        upstream: Option<String>,
+    ) -> Result<String, String> {
         let call = eligible(&self.context.stamp, upstream);
         let _context = git_context_scope(self.context.clone(), self.database.clone());
         let task = with_sources(self.sources.clone(), || {
@@ -767,10 +773,54 @@ impl Approved {
             std::thread::sleep(Duration::from_millis(100));
         }
         let (code, output) = calls.finish(&task);
-        assert_eq!(code, Some(0), "refusals: {refusals:?}\noutput:\n{output}");
-        assert_eq!(refusals, Vec::<String>::new(), "{output}");
-        output
+        if code == Some(0) && refusals.is_empty() {
+            Ok(output)
+        } else {
+            Err(format!(
+                "exit {code:?}, refusals {refusals:?}, output:\n{output}"
+            ))
+        }
     }
+}
+
+/// Collects the failures of a test's steps, so one run on the hosted Windows
+/// machine shows all of them.
+#[derive(Default)]
+struct Failures(Vec<String>);
+
+impl Failures {
+    fn check(&mut self, step: &str, holds: bool, detail: impl std::fmt::Debug) {
+        if !holds {
+            self.0.push(format!("{step}: {detail:?}"));
+        }
+    }
+
+    fn output(&mut self, step: &str, result: Result<String, String>, expected: &str) -> String {
+        match result {
+            Ok(output) if output.contains(expected) => return output,
+            Ok(output) => self.0.push(format!(
+                "{step}: {expected:?} is missing from the output:\n{output}"
+            )),
+            Err(error) => self.0.push(format!("{step}: {error}")),
+        }
+        String::new()
+    }
+
+    /// Fail the test with every recorded failure and what `diagnose` finds.
+    fn finish(self, diagnose: impl FnOnce() -> String) {
+        if !self.0.is_empty() {
+            panic!(
+                "{}\n--- diagnosis ---\n{}",
+                self.0.join("\n--- next failure ---\n"),
+                diagnose()
+            );
+        }
+    }
+}
+
+/// The output of a diagnostic command, whether it succeeded or not.
+fn diagnosis(result: Result<String, String>) -> String {
+    result.unwrap_or_else(|error| error)
 }
 
 /// Use Git Bash for the call, and check the installations AFT must trust first,
@@ -845,15 +895,29 @@ fn windows_mxc_secrets_end_to_end_git_clones_and_pushes_over_https() {
         }),
     );
 
+    // Work in a project that is a repository, as a user's normally is. In a plain
+    // folder AFT denies the missing `.git` name, so nobody can plant hooks there,
+    // and Git then stops with "error reading '.git'" before it does anything.
+    host_git(&git, &calls.fixture.project, &["init", "-q", "-b", "main"]);
+
+    let mut failures = Failures::default();
     let url = format!("https://localhost:{}/org/repo.git", server.address.port());
+    let initial = host_git(&git, &bare, &["rev-parse", "refs/heads/main"]);
+    // An installation can use either TLS library. Both must accept the proxy's CA.
+    for backend in ["schannel", "openssl"] {
+        let listed = approved.run(
+            &calls,
+            &format!("git -c http.sslBackend={backend} ls-remote {url} refs/heads/main"),
+            None,
+        );
+        failures.output(&format!("ls-remote with {backend}"), listed, &initial);
+    }
     let cloned = approved.run(
         &calls,
         &format!("git clone -q {url} clone && cat clone/proof.txt"),
         None,
     );
-    assert!(cloned.contains("initial"), "{cloned}");
-    assert_eq!(approved.approvals.0.load(Ordering::SeqCst), 1);
-
+    let cloned = failures.output("clone", cloned, "initial");
     let pushed = approved.run(
         &calls,
         concat!(
@@ -864,23 +928,39 @@ fn windows_mxc_secrets_end_to_end_git_clones_and_pushes_over_https() {
         None,
     );
     let landed = host_git(&git, &bare, &["rev-parse", "refs/heads/main"]);
-    assert!(pushed.contains(&landed), "{pushed}\nremote: {landed}");
-    assert_eq!(host_git(&git, &bare, &["show", "main:proof.txt"]), "pushed");
-    assert_eq!(approved.approvals.0.load(Ordering::SeqCst), 2);
-    // An installation can use either TLS library. Both must accept the proxy's CA.
-    for backend in ["schannel", "openssl"] {
-        let listed = approved.run(
-            &calls,
-            &format!("git -c http.sslBackend={backend} ls-remote {url} refs/heads/main"),
-            None,
-        );
-        assert!(listed.contains(&landed), "{backend}: {listed}");
-    }
-    // Clone and push each need an authorized discovery request and a POST.
-    assert!(server.authorized.load(Ordering::SeqCst) >= 4);
+    let pushed = failures.output("push", pushed, &landed);
+    let content = host_git(&git, &bare, &["show", "main:proof.txt"]);
+    failures.check("pushed content", content == "pushed", content);
+    // One approval for each of the four calls. Clone and push each need an
+    // authorized discovery request and a POST; each listing needs one request.
+    let approvals = approved.approvals.0.load(Ordering::SeqCst);
+    failures.check("approvals", approvals == 4, approvals);
+    let authorized = server.authorized.load(Ordering::SeqCst);
+    failures.check("authorized requests", authorized >= 6, authorized);
     for text in [&cloned, &pushed] {
-        assert!(!text.contains(https_git::TOKEN) && !text.contains(&https_git::basic_credential()));
+        let leaked =
+            text.contains(https_git::TOKEN) || text.contains(&https_git::basic_credential());
+        failures.check("credential in the output", !leaked, leaked);
     }
+    failures.finish(|| {
+        ["schannel", "openssl"]
+            .map(|backend| {
+                diagnosis(approved.run(
+                    &calls,
+                    &format!(
+                        concat!(
+                            "exec 2>&1; git --version; ls -la . clone; git rev-parse --git-dir; ",
+                            "GIT_TRACE=1 GIT_TRACE_SETUP=1 GIT_TRACE_CURL=1 ",
+                            "GIT_TRACE_CURL_NO_DATA=1 git -c http.sslBackend={} ls-remote {} ",
+                            "| tail -n 70"
+                        ),
+                        backend, url
+                    ),
+                    None,
+                ))
+            })
+            .join("\n")
+    });
 }
 
 /// The user's own agent, outside the sandbox, holding one synthetic key.
@@ -1033,28 +1113,53 @@ fn windows_mxc_secrets_end_to_end_ssh_lists_a_key_and_signs_a_login() {
     std::fs::write(calls.fixture.project.join("known_hosts"), &known_host).unwrap();
 
     let approved = Approved::new(&calls, "ssh-proof", None);
-    // ssh writes its log to a file, because an early failure can lose its stderr.
+    let ssh = "\"$SYSTEMROOT/System32/OpenSSH/ssh.exe\"";
+    let login = format!(
+        concat!(
+            "-vvv -F none -o BatchMode=yes -o ConnectTimeout=60 ",
+            "-o UserKnownHostsFile=known_hosts -p {} alice@127.0.0.1 proof"
+        ),
+        address.port()
+    );
+    let mut failures = Failures::default();
     let output = approved.run(
         &calls,
-        &format!(
-            concat!(
-                "\"$SYSTEMROOT/System32/OpenSSH/ssh.exe\" -vvv -E ssh.log -F none ",
-                "-o BatchMode=yes -o ConnectTimeout=60 -o UserKnownHostsFile=known_hosts ",
-                "-p {port} alice@127.0.0.1 proof 2>&1\ncode=$?\n",
-                "if [ $code -ne 0 ]; then echo \"ssh exited $code\"; cat ssh.log; ",
-                "\"$SYSTEMROOT/System32/OpenSSH/ssh.exe\" -V 2>&1; echo \"version: $?\"; ",
-                "\"$SYSTEMROOT/System32/whoami.exe\" 2>&1; echo \"account: $?\"; fi\nexit $code",
-            ),
-            port = address.port()
-        ),
+        &format!("{ssh} {login} 2> ssh.log\ncode=$?\n[ $code -eq 0 ] || cat ssh.log\nexit $code"),
         Some(agent.pipe.clone()),
     );
-    assert!(output.contains(ssh_server::REPLY), "{output}");
-    server
-        .join()
-        .unwrap()
-        .expect("the server never verified a login signature");
-    assert_eq!(agent.lists.load(Ordering::SeqCst), 1);
-    assert_eq!(agent.signatures.load(Ordering::SeqCst), 1);
-    assert_eq!(approved.approvals.0.load(Ordering::SeqCst), 1);
+    let output = failures.output("login", output, ssh_server::REPLY);
+    let used = [&agent.lists, &agent.signatures, &approved.approvals.0]
+        .map(|count| count.load(Ordering::SeqCst));
+    failures.check(
+        "key lists, signatures and approvals",
+        used == [1, 1, 1],
+        used,
+    );
+    // The server thread ends only after a login, so don't wait for it otherwise.
+    if !output.is_empty() {
+        let verified = server.join().unwrap();
+        failures.check("server's signature check", verified.is_ok(), &verified);
+    }
+    failures.finish(|| {
+        diagnosis(approved.run(
+            &calls,
+            &format!(
+                concat!(
+                    "exec 2>&1\n",
+                    "try() {{ echo \"== $*\"; \"$@\"; echo \"-> $?\"; }}\n",
+                    "try ./guest.exe ssh-startup\n",
+                    "try {ssh} -V\n",
+                    "try env -u SSH_AUTH_SOCK {ssh} -V\n",
+                    "try {ssh} -G {login}\n",
+                    "try ./guest.exe agent-request\n",
+                    "try command -v ssh\n",
+                    "try /usr/bin/ssh -V\n",
+                    "try /usr/bin/ssh-add -l\n",
+                ),
+                ssh = ssh,
+                login = login.replace("-vvv ", ""),
+            ),
+            Some(agent.pipe.clone()),
+        ))
+    });
 }

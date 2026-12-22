@@ -128,6 +128,7 @@ fn main() -> io::Result<()> {
         ))?,
         "proxy-request" => proxy_request(&args[1])?,
         "pipe-serve" => pipe_serve(&args[1], &args[2])?,
+        "ssh-startup" => ssh_startup(),
         _ => panic!("unknown MXC guest test mode"),
     };
     std::process::exit(code);
@@ -213,6 +214,64 @@ fn pipe_serve(pipe: &str, name: &str) -> io::Result<i32> {
     let inside = Command::new(std::env::current_exe()?).args(["agent-request", pipe]).output()?;
     print!("FROM_INSIDE {}", String::from_utf8_lossy(&inside.stdout));
     Ok(0)
+}
+
+/// Repeat what the ssh client in Windows does before it reads its options, and
+/// open the agent pipe the way it does. It can't report an early failure itself.
+fn ssh_startup() -> i32 {
+    use std::ffi::c_void;
+    use std::os::windows::fs::OpenOptionsExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThreadId() -> u32;
+        fn OpenThread(access: u32, inherit: i32, thread: u32) -> *mut c_void;
+        fn GetCurrentProcess() -> *mut c_void;
+    }
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn OpenProcessToken(process: *mut c_void, access: u32, token: *mut *mut c_void) -> i32;
+        fn GetTokenInformation(token: *mut c_void, class: u32, data: *mut c_void, size: u32, used: *mut u32) -> i32;
+        fn LookupAccountSidW(
+            system: *const u16, sid: *mut c_void, name: *mut u16, name_size: *mut u32,
+            domain: *mut u16, domain_size: *mut u32, kind: *mut u32,
+        ) -> i32;
+    }
+    let report = |step: &str, worked: bool| {
+        let error = io::Error::last_os_error();
+        if worked { println!("{step}: ok") } else { println!("{step}: {error}") }
+    };
+    println!("ProgramData: {:?}", std::env::var_os("ProgramData"));
+    // THREAD_SET_CONTEXT and SYNCHRONIZE.
+    let thread = unsafe { OpenThread(0x0010_0010, 0, GetCurrentThreadId()) };
+    report("open own thread", !thread.is_null());
+    let mut token = std::ptr::null_mut();
+    // TOKEN_QUERY, then the TokenUser class.
+    report("open own token", unsafe { OpenProcessToken(GetCurrentProcess(), 8, &mut token) } != 0);
+    let mut user = [0u64; 32];
+    let mut used = 0;
+    let read = unsafe { GetTokenInformation(token, 1, user.as_mut_ptr().cast(), 256, &mut used) } != 0;
+    report("read token user", read);
+    if read {
+        let (mut name, mut domain) = ([0u16; 257], [0u16; 257]);
+        let (mut name_size, mut domain_size, mut kind) = (257, 257, 0);
+        // TOKEN_USER starts with the pointer to the user's SID.
+        let found = unsafe {
+            LookupAccountSidW(
+                std::ptr::null(), user[0] as *mut c_void, name.as_mut_ptr(), &mut name_size,
+                domain.as_mut_ptr(), &mut domain_size, &mut kind,
+            )
+        } != 0;
+        report("look up the user's account", found);
+        println!("account type: {kind}");
+    }
+    println!("open NUL: {:?}", std::fs::OpenOptions::new().read(true).write(true).open("NUL").map(drop));
+    if let Some(pipe) = std::env::var_os("SSH_AUTH_SOCK") {
+        // No sharing, overlapped, and identification-level impersonation.
+        let opened = std::fs::OpenOptions::new().read(true).write(true).share_mode(0)
+            .custom_flags(0x4000_0000).security_qos_flags(0x0001_0000).open(pipe);
+        println!("open agent pipe: {:?}", opened.map(drop));
+    }
+    0
 }
 
 /// A reply type no ssh agent uses.
