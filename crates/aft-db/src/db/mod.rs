@@ -914,6 +914,7 @@ fn run_migrations_supported(conn: &mut Connection, supported: u32) -> Result<u32
 test_support_visibility! {
 fn ensure_additive_indexes(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(ADDITIVE_INDEXES)?;
+    compression_events::totals_index::install_if_small(conn)?;
     // The watch ACK table first exists at v24, but older databases can
     // receive the bash-task indexes without changing their schema version.
     if conn
@@ -1399,6 +1400,7 @@ pub mod tests {
         "idx_compression_session",
         "idx_compression_session_created",
         "idx_compression_project_key",
+        "idx_compression_totals",
         "idx_compression_event_identity",
         "idx_backups_session_path",
         "idx_backups_session_op",

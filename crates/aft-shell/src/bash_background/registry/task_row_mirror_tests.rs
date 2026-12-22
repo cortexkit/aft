@@ -158,3 +158,76 @@ fn scope_background_tasks_store_registry_drop_releases_pending_watch_ack() {
     );
     assert_eq!(store_writes::outstanding(storage.path()), 0);
 }
+
+/// A real piped launch saves its row as starting, then with the child's PID
+/// before the child may run, then as running. The save in the middle must not
+/// rewrite the columns and indexes that it leaves unchanged.
+#[cfg(unix)]
+#[test]
+fn piped_launch_checkpoints_the_child_pid_without_rewriting_the_row() {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    static SAVES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    let (storage, registry, db, _) = scope_task_store_fixture();
+    db.lock()
+        .unwrap()
+        .trace_v2(
+            TraceEventCodes::SQLITE_TRACE_PROFILE,
+            Some(|event: TraceEvent<'_>| {
+                if let TraceEvent::Profile(statement, _) = event {
+                    let sql = statement.expanded_sql().unwrap_or_default();
+                    if sql.contains("bash_tasks") && !sql.starts_with("SELECT") {
+                        SAVES.lock().unwrap().push(sql);
+                    }
+                }
+            }),
+        )
+        .unwrap();
+    let task_id = registry
+        .spawn(
+            SpawnPlan::Unsandboxed,
+            "true",
+            "session".to_string(),
+            storage.path().to_path_buf(),
+            HashMap::new(),
+            crate::bash_background::HardKill::After(Duration::from_secs(30)),
+            None,
+            storage.path().to_path_buf(),
+            10,
+            true,
+            false,
+            Some(storage.path().to_path_buf()),
+        )
+        .unwrap();
+    // `spawn` returns after the running row is saved.
+    let saves: Vec<_> = SAVES
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|sql| sql.contains(&task_id))
+        .cloned()
+        .collect();
+    let pid = registry
+        .task(&task_id)
+        .unwrap()
+        .lock_state()
+        .unwrap()
+        .metadata
+        .child_pid;
+    let _ = registry.kill(&task_id, "session");
+
+    let pid = pid.expect("a piped launch has a child");
+    assert!(saves.len() >= 2, "{saves:?}");
+    assert!(
+        saves[0].starts_with("INSERT INTO bash_tasks") && saves[0].contains("'starting'"),
+        "{saves:?}"
+    );
+    assert!(
+        saves[1].starts_with("UPDATE bash_tasks") && saves[1].contains(&format!("pid = {pid}")),
+        "{saves:?}"
+    );
+    assert!(
+        saves[2..].iter().all(|sql| !sql.contains("'starting'")),
+        "the PID checkpoint was saved twice: {saves:?}"
+    );
+}
