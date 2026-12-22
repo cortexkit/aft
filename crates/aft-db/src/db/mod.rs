@@ -45,6 +45,7 @@ pub mod removal;
 pub mod rich_ui;
 pub mod runner_harness_keys;
 pub mod sandbox_escape_records;
+pub mod saved_authority;
 pub mod standing_roots;
 pub mod state;
 

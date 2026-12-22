@@ -9,6 +9,9 @@ mod arguments {
 mod managed_path {
     include!("host_lane_tests/managed_path.rs");
 }
+mod unlocked_check {
+    include!("host_lane_tests/unlocked_check.rs");
+}
 
 const HEADER: &str = "sandbox escape: ran outside the sandbox (programs allowed for this project)";
 

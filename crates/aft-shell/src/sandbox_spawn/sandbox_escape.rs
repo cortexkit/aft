@@ -36,7 +36,10 @@ pub(super) use grant::consume_host_escalation_grant_at;
 #[cfg(all(unix, test))]
 pub(super) use grant::mint_host_escalation_grant_at;
 #[cfg(unix)]
-pub use grant::{mint_host_escalation_grant, mint_host_escape_card, EscapePayload};
+pub use grant::{mint_host_escalation_grant, mint_host_escape_card, EscapePayload, PreparedGrant};
+
+#[cfg(all(unix, any(test, feature = "test-support")))]
+pub use super::host_lane_bounds::registration_reads;
 
 #[cfg(unix)]
 pub fn is_registered_worktree_of(root: &Path, worktree: &Path) -> bool {

@@ -77,9 +77,9 @@ pub(in crate::sandbox_spawn) fn mint_host_escalation_grant_at(
 ) -> Result<String, String> {
     let payload = EscapePayload::prepare(storage_dir, session_id, environment)?;
     let analysis = analyze(payload.environment());
-    payload.mint_card_at(
-        ctx, principal, command, root, cwd, shell_path, analysis, now,
-    )
+    payload
+        .prepare_card_at(principal, command, root, cwd, shell_path, analysis, now)?
+        .bind(ctx)
 }
 
 /// Owns an unbound task layout and its final environment. If coverage fails,
@@ -128,19 +128,19 @@ impl EscapePayload {
             .io_dir
     }
 
+    /// Write the payload of a card that waits for the person's answer.
+    /// `analysis` names the programs the card may offer to save.
     #[allow(clippy::too_many_arguments)]
-    pub fn mint_card(
+    pub fn prepare_card(
         self,
-        ctx: &dyn SandboxHost,
         principal: &AuthenticatedPrincipal,
         command: &[u8],
         root: &Path,
         cwd: &Path,
         shell_path: &Path,
         analysis: Option<Analysis>,
-    ) -> Result<String, String> {
-        self.mint_card_at(
-            ctx,
+    ) -> Result<PreparedGrant, String> {
+        self.prepare_card_at(
             principal,
             command,
             root,
@@ -152,9 +152,8 @@ impl EscapePayload {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn mint_card_at(
+    fn prepare_card_at(
         self,
-        ctx: &dyn SandboxHost,
         principal: &AuthenticatedPrincipal,
         command: &[u8],
         root: &Path,
@@ -162,7 +161,7 @@ impl EscapePayload {
         shell_path: &Path,
         analysis: Option<Analysis>,
         now: Instant,
-    ) -> Result<String, String> {
+    ) -> Result<PreparedGrant, String> {
         if self.retained_image {
             return Err("a new escape card must not hold an analysis image".into());
         }
@@ -171,30 +170,26 @@ impl EscapePayload {
             approval.programs = Some(analysis.programs);
             analysis.pin_prefix
         });
-        self.mint(
-            ctx, principal, command, root, cwd, shell_path, now, approval, pin_prefix,
+        self.materialize(
+            principal, command, root, cwd, shell_path, now, approval, pin_prefix,
         )
     }
 
-    /// The caller must hold the owning database lock from coverage through this
-    /// binding, so a revoke cannot commit between the check and mint.
-    #[allow(clippy::too_many_arguments)]
-    pub fn mint_list_match(
+    /// Write the payload of a launch that saved programs already cover.
+    pub fn prepare_list_match(
         self,
-        ctx: &dyn SandboxHost,
         principal: &AuthenticatedPrincipal,
         command: &[u8],
         root: &Path,
         cwd: &Path,
         shell_path: &Path,
         analysis: Analysis,
-    ) -> Result<String, String> {
+    ) -> Result<PreparedGrant, String> {
         let mut approval = EscapeCardApproval::at_mint();
         approval.approved_escape_card = true;
         approval.retained_image = self.retained_image;
         let pin_prefix = crate::bash_background::escape_output::launch_prefix(analysis.pin_prefix);
-        self.mint(
-            ctx,
+        self.materialize(
             principal,
             command,
             root,
@@ -207,9 +202,8 @@ impl EscapePayload {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn mint(
-        mut self,
-        ctx: &dyn SandboxHost,
+    fn materialize(
+        self,
         principal: &AuthenticatedPrincipal,
         command: &[u8],
         root: &Path,
@@ -218,7 +212,7 @@ impl EscapePayload {
         now: Instant,
         approval: EscapeCardApproval,
         pin_prefix: String,
-    ) -> Result<String, String> {
+    ) -> Result<PreparedGrant, String> {
         let task = self
             .task
             .as_ref()
@@ -236,9 +230,6 @@ impl EscapePayload {
             shell_path,
             &self.environment,
         )?;
-        let mut store = ctx.escalation_grants().inner_lock();
-        let grant_id = store.mint_id()?;
-        let unclaimable = store.take_unclaimable_payloads(now);
         let grant = EscalationGrant {
             principal: principal.clone(),
             root: root.to_path_buf(),
@@ -253,11 +244,45 @@ impl EscapePayload {
             provider_snapshot: None,
             pin_prefix: pin_prefix.into(),
         };
+        Ok(PreparedGrant {
+            payload: self,
+            grant: Some(grant),
+            now,
+            unclaimable: Vec::new(),
+        })
+    }
+}
+
+/// A written and verified payload that no token can launch yet. Dropping it
+/// unbound removes the payload.
+pub struct PreparedGrant {
+    payload: EscapePayload,
+    grant: Option<EscalationGrant>,
+    now: Instant,
+    unclaimable: Vec<(PathBuf, String)>,
+}
+
+impl PreparedGrant {
+    /// Issue the one-shot token. This only changes memory, so a caller whose
+    /// analysis depends on saved authority can hold the owning database lock
+    /// from its last check of that authority through this call: a revoke then
+    /// cannot commit in between. Payloads that expired meanwhile are deleted
+    /// when this value drops; drop it after releasing the lock.
+    pub fn bind(&mut self, ctx: &dyn SandboxHost) -> Result<String, String> {
+        let mut store = ctx.escalation_grants().inner_lock();
+        let grant_id = store.mint_id()?;
+        let grant = self.grant.take().ok_or("the escape is already bound")?;
+        self.unclaimable = store.take_unclaimable_payloads(self.now);
         store.grants.insert(grant_id.clone(), grant);
-        self.task = None;
-        drop(store);
-        delete_unclaimable_payloads(unclaimable);
+        // The token owns the payload from here.
+        self.payload.task = None;
         Ok(grant_id)
+    }
+}
+
+impl Drop for PreparedGrant {
+    fn drop(&mut self) {
+        delete_unclaimable_payloads(std::mem::take(&mut self.unclaimable));
     }
 }
 
