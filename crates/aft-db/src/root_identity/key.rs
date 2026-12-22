@@ -69,6 +69,10 @@ pub struct ArtifactCacheKeyProbeError {
 }
 
 impl ArtifactCacheKeyProbeError {
+    pub(crate) fn is_git_timeout(&self) -> bool {
+        self.failure == ArtifactCacheKeyFailure::GitTimedOut
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }

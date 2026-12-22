@@ -16,11 +16,12 @@ use parking_lot::Mutex;
 use crate::config::{Config, IndexKind};
 use crate::context::Executor;
 use crate::context::{App, AppContext};
-use crate::executor::{Lane, MaintenanceCoalesceKey};
+use crate::executor::{JobCancellation, Lane, MaintenanceCoalesceKey};
 use crate::path_identity::ProjectRootId;
 use crate::root_cache;
 use crate::root_identity::key::bind_git;
-use crate::standing_roots::{StandingRootEntry, StandingRoots};
+use crate::scoped_key::ScopedKeyError;
+use crate::standing_roots::{StandingRootEntry, StandingRoots, StandingRootsError};
 
 /// The standing cadence is intentionally the same arm cadence that already
 /// drives `due_maintenance_jobs`; no standing timer or scheduler is created.
@@ -30,18 +31,19 @@ const CURRENT_STANDING_RECHECK_INTERVAL: std::time::Duration = std::time::Durati
 
 pub(super) struct StandingWorker {
     requests: Option<std::sync::mpsc::SyncSender<()>>,
-    shutdown: Arc<AtomicBool>,
+    shutdown: JobCancellation,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
 impl StandingWorker {
     pub(super) fn start(mut work: impl FnMut() + Send + 'static) -> Self {
         let (requests, rx) = std::sync::mpsc::sync_channel(1);
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let worker_shutdown = Arc::clone(&shutdown);
+        let shutdown = JobCancellation::new();
+        let worker_shutdown = shutdown.clone();
         let worker = std::thread::spawn(move || {
+            let _cancel = crate::executor::install_job_cancellation(worker_shutdown);
             while rx.recv().is_ok() {
-                if worker_shutdown.load(Ordering::Acquire) {
+                if crate::executor::current_job_cancelled() {
                     break;
                 }
                 work();
@@ -68,7 +70,7 @@ impl Drop for StandingWorker {
         // Reconciliation can own a SQLite connection even after the transport
         // has disconnected. Stop queued passes and join the current pass so its
         // owning connection closes before the module loop releases storage.
-        self.shutdown.store(true, Ordering::Release);
+        self.shutdown.request_cancel();
         self.requests.take();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
@@ -92,19 +94,38 @@ struct ReconciliationFailureLog {
     suppressed_repeats: u64,
 }
 
+type StandingBasis = (Option<PathBuf>, Vec<crate::config::IndexRootConfig>);
+
+fn standing_basis(config: &Config) -> StandingBasis {
+    (config.storage_dir.clone(), config.index.roots.clone())
+}
+
+#[derive(Default)]
+struct Reconciliation {
+    basis: StandingBasis,
+    git_retry_at: HashMap<String, std::time::Instant>,
+}
+
+impl Reconciliation {
+    fn observe(&mut self, config: &Config) {
+        let basis = standing_basis(config);
+        if self.basis != basis {
+            self.basis = basis;
+            self.git_retry_at.clear();
+        }
+    }
+}
+
 #[derive(Default)]
 struct ReconciliationBackoff {
-    snapshot: Option<(
-        Option<std::path::PathBuf>,
-        Vec<crate::config::IndexRootConfig>,
-    )>,
+    snapshot: Option<StandingBasis>,
     retry_at: Option<std::time::Instant>,
     failures: u32,
 }
 
 impl ReconciliationBackoff {
     fn ready(&mut self, config: &Config, now: std::time::Instant) -> bool {
-        let snapshot = (config.storage_dir.clone(), config.index.roots.clone());
+        let snapshot = standing_basis(config);
         if self.snapshot.as_ref() != Some(&snapshot) {
             *self = Self {
                 snapshot: Some(snapshot),
@@ -115,7 +136,7 @@ impl ReconciliationBackoff {
     }
 
     fn failed(&mut self, config: &Config, now: std::time::Instant) {
-        self.snapshot = Some((config.storage_dir.clone(), config.index.roots.clone()));
+        self.snapshot = Some(standing_basis(config));
         let seconds = 60_u64
             .saturating_mul(1_u64 << self.failures.min(4))
             .min(900);
@@ -256,7 +277,7 @@ pub struct StandingActor {
     app: Arc<App>,
     executor: Arc<Executor>,
     roots: StandingRoots,
-    reconciliation: Mutex<()>,
+    reconciliation: Mutex<Reconciliation>,
     /// Once a nonempty snapshot is observed, every bind must serialize with
     /// standing reconciliation, including binds that remove the last entry.
     handoff_required: AtomicBool,
@@ -299,7 +320,7 @@ impl StandingActor {
             app,
             executor,
             roots: StandingRoots::default(),
-            reconciliation: Mutex::new(()),
+            reconciliation: Mutex::new(Reconciliation::default()),
             handoff_required: AtomicBool::new(false),
             startup: std::sync::Once::new(),
             startup_config: config.clone(),
@@ -349,7 +370,7 @@ impl StandingActor {
 
     /// Prefer the resolved snapshot from a bound session. Without one, use the
     /// process context, which receives only user settings, never project tiers.
-    fn observe_config_snapshot(&self) {
+    fn observe_config_snapshot(&self) -> Config {
         let owned = self.owned_actors.lock().clone();
         let snapshot = self
             .executor
@@ -380,9 +401,11 @@ impl StandingActor {
                     .as_ref()
                     .map(|ctx| ctx.config_unpinned())
             });
+        let mut observed = self.observed_config.lock();
         if let Some(snapshot) = snapshot {
-            *self.observed_config.lock() = snapshot.as_ref().clone();
+            *observed = snapshot.as_ref().clone();
         }
+        observed.clone()
     }
 
     /// Begin the standing half of a session bind before the session owns the
@@ -405,7 +428,8 @@ impl StandingActor {
             return;
         }
         ctx.begin_configure_ack_step("reconciliation_lock");
-        let _reconciliation = self.reconciliation.lock();
+        let mut reconciliation = self.reconciliation.lock();
+        reconciliation.observe(&snapshot);
         // Empty-store initialization belongs to the standing worker, not the
         // bind ACK. Keep the lock while checking both snapshots so an existing
         // standing publisher can never be skipped by this fast path.
@@ -422,6 +446,11 @@ impl StandingActor {
                 self.log_reconciliation_outcome(&report.refused);
                 // The next tick will not see these removals again.
                 self.retire_removed_actors(&report.removed, Some(ctx));
+            }
+            // Only the standing worker can run the long probe. Don't put its
+            // first attempt behind a snapshot-wide backoff.
+            Err(error @ StandingRootsError::Resolution(ScopedKeyError::GitTimedOut { .. })) => {
+                self.log_reconciliation_refusal(&error.to_string());
             }
             Err(error) => self.record_reconciliation_failure(
                 &snapshot,
@@ -610,44 +639,108 @@ impl StandingActor {
     }
 
     fn tick_at(&self, now: std::time::Instant) {
-        bind_git::foreground(|| self.tick_scoped(now));
+        self.tick_with_probe(now, bind_git::PreparedGit::probe_standing);
     }
 
-    fn tick_scoped(&self, now: std::time::Instant) {
+    fn tick_with_probe(
+        &self,
+        now: std::time::Instant,
+        probe: impl FnOnce(PathBuf) -> Option<Arc<bind_git::PreparedGit>>,
+    ) {
         self.refresh_cache_roots(now);
-        let _reconciliation = self.reconciliation.lock();
-        self.reconcile_startup_once();
-        self.observe_config_snapshot();
-        let snapshot = self.observed_config.lock().clone();
-        if !self.reconciliation_backoff.lock().ready(&snapshot, now) {
+        let mut state = self.reconciliation.lock();
+        let snapshot = self.observe_config_snapshot();
+        state.observe(&snapshot);
+        let Some((literal, target)) =
+            bind_git::foreground(|| self.tick_scoped(now, &mut state, snapshot, None))
+        else {
             return;
+        };
+        // Resolve at most one cold history per worker turn. Reconciliation
+        // returned, so neither its database nor the identity lock is held.
+        let basis = state.basis.clone();
+        drop(state);
+        let prepared = probe(target);
+        let mut state = self.reconciliation.lock();
+        if crate::executor::current_job_cancelled() {
+            return;
+        }
+        // An unrelated bind may have completed during the walk. Its current
+        // claims matter, but only a changed standing selection supersedes us.
+        let snapshot = self.observe_config_snapshot();
+        if state.basis != basis || standing_basis(&snapshot) != basis {
+            return;
+        }
+        let finished = now.max(std::time::Instant::now());
+        if prepared.is_none() {
+            state.git_retry_at.insert(
+                literal.clone(),
+                finished + std::time::Duration::from_secs(60),
+            );
+        }
+        // Recheck pins under the normal short budget. A second cold root
+        // gets its own turn on the next tick.
+        let replay = prepared.as_ref().map(|git| (literal.as_str(), git));
+        let _ = bind_git::foreground(|| self.tick_scoped(finished, &mut state, snapshot, replay));
+    }
+
+    fn tick_scoped(
+        &self,
+        now: std::time::Instant,
+        state: &mut Reconciliation,
+        snapshot: Config,
+        prepared: Option<(&str, &Arc<bind_git::PreparedGit>)>,
+    ) -> Option<(String, PathBuf)> {
+        self.reconcile_startup_once();
+        if !self.reconciliation_backoff.lock().ready(&snapshot, now) {
+            return None;
         }
         if !snapshot.index.roots.is_empty() {
             self.handoff_required.store(true, Ordering::Release);
         }
-        let report = match self.roots.reconcile_background(&snapshot) {
+        let deferred = |path: &str| state.git_retry_at.contains_key(path);
+        let report = match self
+            .roots
+            .reconcile_background_with_git(&snapshot, prepared, &deferred)
+        {
             Ok(report) => report,
+            Err(StandingRootsError::Resolution(ScopedKeyError::GitTimedOut {
+                literal_path,
+                target,
+            })) => return Some((literal_path, target)),
             Err(error) => {
                 self.record_reconciliation_failure(&snapshot, &error.to_string(), now);
-                return;
+                return None;
             }
         };
         *self.reconciliation_backoff.lock() = ReconciliationBackoff::default();
         self.log_reconciliation_outcome(&report.refused);
 
         self.retire_removed_actors(&report.removed, None);
-        let contended = self.resume_entries_without_bound_session(&report.active_entries);
+        let claims = self.resume_entries_without_bound_session(&report.active_entries);
         for entry in report.active_entries {
-            if contended.iter().any(|claim| claim.covers(&entry)) {
+            if claims.iter().any(|claim| claim.covers(&entry)) {
                 self.pass_log.outcome(
                     &entry.literal_path,
                     "session_busy",
-                    format_args!("session lifecycle admission busy"),
+                    format_args!("session owns this family or lifecycle admission is busy"),
                 );
             } else {
                 let _ = self.submit_entry_pass_at(entry, &snapshot, now);
             }
         }
+        // A slow probe can outlast another root's cooldown. Keep all failures
+        // deferred through dispatch, then retry only the oldest due one next.
+        if let Some(path) = state
+            .git_retry_at
+            .iter()
+            .filter(|(_, at)| **at <= now)
+            .min_by_key(|(_, at)| **at)
+            .map(|(path, _)| path.clone())
+        {
+            state.git_retry_at.remove(&path);
+        }
+        None
     }
 
     fn record_reconciliation_failure(
@@ -697,15 +790,20 @@ impl StandingActor {
         &self,
         entries: &[StandingRootEntry],
     ) -> Vec<SessionClaim> {
-        let mut contended = Vec::new();
         if entries.is_empty() {
-            return contended;
+            return Vec::new();
         }
+        let owned = self.owned_actors.lock().clone();
         let sessions = self
             .executor
             .actor_entries()
             .into_iter()
             .filter_map(|(root_id, ctx)| {
+                if ctx.config().harness.is_none()
+                    && owned.values().any(|(id, here)| *here && *id == root_id)
+                {
+                    return None;
+                }
                 let root = ctx
                     .canonical_cache_root_opt()
                     .or_else(|| ctx.config().project_root.clone())?;
@@ -721,14 +819,20 @@ impl StandingActor {
                             "standing roots skipping {} this pass: root lifecycle admission busy",
                             root_id.as_path().display()
                         );
-                        contended.push(claim.clone());
                         Some(claim)
                     }
                 }
             })
             .collect::<Vec<_>>();
         for entry in entries {
-            if !sessions.iter().any(|claim| claim.covers(entry)) {
+            if sessions.iter().any(|claim| claim.covers(entry)) {
+                if let Err(error) = self.roots.pause_for_bound_session(&entry.literal_path) {
+                    log::warn!(
+                        "standing root pause refused for {}: {error}",
+                        entry.literal_path
+                    );
+                }
+            } else {
                 // No session can prove any standing kind fresh after unbind, so
                 // resume marks the whole selected set strict before its next pass.
                 if let Err(error) = self.roots.resume_after_session(&entry.literal_path, &[]) {
@@ -740,7 +844,7 @@ impl StandingActor {
                 }
             }
         }
-        contended
+        sessions
     }
 
     /// `binding` is the context of a session bind in progress, if any. When
@@ -756,16 +860,17 @@ impl StandingActor {
         let mut owned = self.owned_actors.lock();
         for literal_path in removed {
             if let Some((root_id, owned_here)) = owned.remove(literal_path) {
-                self.executor.cancel_queued_maintenance(&root_id);
-                let ctx = self.executor.actor_context(&root_id);
-                if let Some(ctx) = &ctx {
-                    ctx.set_standing_artifact_exempt(false);
-                }
-                let taken_over = ctx
-                    .as_ref()
-                    .zip(binding)
-                    .is_some_and(|(ctx, binding)| std::ptr::eq(Arc::as_ptr(ctx), binding));
-                if owned_here && !taken_over {
+                let Some(ctx) = self.executor.actor_context(&root_id) else {
+                    continue;
+                };
+                ctx.set_standing_artifact_exempt(false);
+                // Claimed entries skip ensure_actor, so ownership recorded
+                // before a session took over may no longer be current.
+                if owned_here
+                    && ctx.config().harness.is_none()
+                    && !binding.is_some_and(|binding| std::ptr::eq(Arc::as_ptr(&ctx), binding))
+                {
+                    self.executor.cancel_queued_maintenance(&root_id);
                     self.executor.remove_actor(&root_id);
                 }
             }
@@ -1053,38 +1158,25 @@ fn after_verify_for_test(literal_path: &str) {
 /// its bind pauses them (`begin_session_bind`), and standing maintenance does
 /// not resume them while the session stays bound.
 #[derive(Clone, Debug)]
-enum SessionClaim {
-    /// Every standing entry with the session's artifact key, whatever its
-    /// path: a sibling clone of the same repository shares the family.
-    Key(String),
-    /// A session whose last bind left its identity provisional has no key
-    /// yet. That bind published no key and turned its indexes off, so it
-    /// reads and writes no shared artifact family; it claims only the
-    /// standing entry for its own folder, which it takes over once its
-    /// identity settles.
-    ///
-    /// Deriving a key here instead would ask Git on every maintenance tick
-    /// (no failed Git answer is cached), and would claim the wrong entries
-    /// anyway: the key Git alone gives can differ from the settled key, and
-    /// from the key the standing entry for the same folder resolved, which
-    /// may keep an older path or repository pin.
-    Root(PathBuf),
+struct SessionClaim {
+    // The session always owns its folder, including while it still uses a
+    // saved key and standing maintenance has verified a different history.
+    root: PathBuf,
+    // A settled key additionally claims sibling clones. Provisional sessions
+    // have none; do not ask Git for a speculative key on every tick.
+    key: Option<String>,
 }
 
 impl SessionClaim {
     fn of(ctx: &AppContext, root: &Path) -> Self {
-        match ctx.settled_artifact_cache_key(root) {
-            Some(key) => Self::Key(key),
-            // Spelled as the standing resolver spells `resolved_target`.
-            None => Self::Root(std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())),
+        Self {
+            root: std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()),
+            key: ctx.settled_artifact_cache_key(root),
         }
     }
 
     fn covers(&self, entry: &StandingRootEntry) -> bool {
-        match self {
-            Self::Key(key) => entry.artifact_key == *key,
-            Self::Root(root) => entry.resolved_target == *root,
-        }
+        entry.resolved_target == self.root || self.key.as_ref() == Some(&entry.artifact_key)
     }
 }
 
@@ -2237,6 +2329,194 @@ mod tests {
             self.session
                 .update_config(|config| config.index.roots.clear());
         }
+    }
+
+    #[test]
+    fn standing_git_recovery_yields_to_a_bind_and_fences_the_recovered_family() {
+        let _git = crate::test_env::hermetic_git_env_guard();
+        let fixture = OwnedActorFixture::new();
+        let actor = &fixture.actor;
+        let session = &fixture.session;
+        let root = session.canonical_cache_root_opt().unwrap();
+        let literal = root.display().to_string();
+        let git = |args: &[&str]| {
+            let output = crate::git_test_support::git_command()
+                .current_dir(&root)
+                .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+        };
+        git(&["init", "-q"]);
+        git(&["commit", "--allow-empty", "-qm", "first"]);
+        session.set_harness(crate::harness::Harness::Opencode);
+        session.update_config(|config| {
+            config.index.roots.insert(
+                0,
+                crate::config::IndexRootConfig {
+                    path: literal.clone(),
+                    indexes: vec![IndexKind::Search],
+                },
+            );
+        });
+        let key = session.memoized_artifact_cache_key(&root);
+        let mut probes = Vec::new();
+        bind_git::expired_for_test(|| {
+            // Even plain folders need a probe under the expired clock. A
+            // bind of the same selection during every walk must not starve it.
+            for _ in 0..2 {
+                actor.tick_with_probe(std::time::Instant::now(), |target| {
+                    assert!(actor.reconciliation.try_lock().is_some());
+                    actor.begin_session_bind(session);
+                    session.mark_subc_bound();
+                    probes.push(target.clone());
+                    bind_git::PreparedGit::probe_standing(target)
+                });
+            }
+        });
+        assert_eq!(
+            probes,
+            [root.clone(), fixture.standing_root.as_path().to_owned()]
+        );
+        let entries = actor.roots.entries();
+        assert_eq!(entries.len(), 2);
+        assert!(entries.iter().any(|entry| entry.artifact_key == key));
+        assert!(actor.roots.admit_build(&literal).is_none());
+        assert!(fixture.standing_actor_registered());
+
+        // The session still owns this folder under the saved key, even if
+        // standing recovery verifies a different family at the same path.
+        git(&["checkout", "-q", "--orphan", "replacement"]);
+        git(&["commit", "--allow-empty", "-qm", "second"]);
+        bind_git::expired_for_test(|| {
+            assert!(matches!(
+                actor.roots.reconcile_background(&session.config()),
+                Err(StandingRootsError::Resolution(
+                    ScopedKeyError::GitTimedOut { .. }
+                ))
+            ));
+            // A stamp change after the walk refuses only the stale result.
+            actor.tick_with_probe(std::time::Instant::now(), |target| {
+                let prepared = bind_git::PreparedGit::probe_standing(target).unwrap();
+                git(&["commit", "--allow-empty", "-qm", "advance"]);
+                Some(prepared)
+            });
+            assert_eq!(actor.reconciliation_backoff.lock().failures, 0);
+            assert!(actor.roots.entries().iter().any(|e| e.artifact_key == key));
+            actor.tick_with_probe(std::time::Instant::now(), |target| {
+                actor.begin_session_bind(session);
+                bind_git::PreparedGit::probe_standing(target)
+            });
+            actor.roots.reconcile_background(&session.config()).unwrap();
+        });
+        let replacement = actor
+            .roots
+            .entries()
+            .into_iter()
+            .find(|entry| entry.literal_path == literal)
+            .unwrap();
+        assert_ne!(replacement.artifact_key, key);
+        assert_eq!(session.settled_artifact_cache_key(&root), Some(key));
+        assert!(actor.roots.admit_build(&literal).is_none());
+        session.mark_subc_unbound();
+        actor.tick();
+        assert!(actor.roots.admit_build(&literal).is_some());
+    }
+
+    #[test]
+    fn standing_git_recovery_discards_a_superseded_selection() {
+        let _git = crate::test_env::hermetic_git_env_guard();
+        let fixture = OwnedActorFixture::new();
+        let actor = &fixture.actor;
+        let old = fixture.session.config();
+        bind_git::expired_for_test(|| {
+            actor.tick_with_probe(std::time::Instant::now(), |target| {
+                let git = bind_git::PreparedGit::probe_standing(target).unwrap();
+                fixture.remove_standing_root_from_config();
+                actor.begin_session_bind(&fixture.session);
+                Some(git)
+            });
+            assert!(actor.observed_config.lock().index.roots.is_empty());
+            assert!(actor.roots.entries().is_empty());
+            // Replaying the stale answer would have left a reusable record.
+            assert!(matches!(
+                actor.roots.reconcile_background(&old),
+                Err(StandingRootsError::Resolution(
+                    ScopedKeyError::GitTimedOut { .. }
+                ))
+            ));
+        });
+    }
+
+    #[test]
+    fn standing_git_failures_stay_deferred_until_healthy_dispatch() {
+        let _git = crate::test_env::hermetic_git_env_guard();
+        let fixture = OwnedActorFixture::new();
+        let actor = &fixture.actor;
+        actor.reconcile_at_startup();
+        actor.roots.reconcile(&fixture.session.config()).unwrap();
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let a = a.path().canonicalize().unwrap();
+        let b = b.path().canonicalize().unwrap();
+        let literal = a.display().to_string();
+        fixture.session.update_config(|config| {
+            for root in [&a, &b] {
+                config.index.roots.push(crate::config::IndexRootConfig {
+                    path: root.display().to_string(),
+                    indexes: vec![IndexKind::Search],
+                });
+            }
+        });
+        let now = std::time::Instant::now();
+        bind_git::expired_for_test(|| {
+            actor.tick_with_probe(now, |target| {
+                assert_eq!(target, a);
+                actor.begin_session_bind(&fixture.session);
+                None
+            });
+            actor.tick_with_probe(now, |target| {
+                assert_eq!(target, b);
+                actor.begin_session_bind(&fixture.session);
+                // A's cooldown expires while B's long probe is running.
+                let mut state = actor.reconciliation.lock();
+                *state.git_retry_at.get_mut(&literal).unwrap() = now;
+                None
+            });
+        });
+        assert!(fixture.standing_actor_registered());
+        assert_eq!(actor.roots.entries().len(), 1);
+        let retry_at = {
+            let state = actor.reconciliation.lock();
+            assert!(!state.git_retry_at.contains_key(&literal));
+            state.git_retry_at[&b.display().to_string()]
+        };
+        actor.tick_at(retry_at);
+        assert_eq!(actor.roots.entries().len(), 2);
+        actor.tick_at(retry_at);
+        assert_eq!(actor.roots.entries().len(), 3);
+    }
+
+    #[test]
+    fn standing_removal_preserves_the_actor_taken_over_by_a_session() {
+        let fixture = OwnedActorFixture::new();
+        fixture.actor.tick();
+        let context = || {
+            fixture
+                .executor
+                .actor_context(&fixture.standing_root)
+                .unwrap()
+        };
+        let session = context();
+        session.update_config(|config| config.harness = Some(crate::harness::Harness::Opencode));
+        session.mark_subc_bound();
+        fixture.actor.begin_session_bind(&session);
+        fixture.actor.tick();
+        fixture.remove_standing_root_from_config();
+        fixture.actor.begin_session_bind(&fixture.session);
+        assert!(fixture.actor.roots.entries().is_empty());
+        assert!(Arc::ptr_eq(&session, &context()));
     }
 
     /// A session bind can be the first to observe that a standing root was

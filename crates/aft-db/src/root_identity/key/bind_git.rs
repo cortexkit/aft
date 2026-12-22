@@ -117,6 +117,16 @@ enum Evidence {
 }
 
 impl PreparedGit {
+    /// Standing maintenance has no new session to admit on a failed probe.
+    /// In particular, do not repeat an unstamped walk under the record lock.
+    pub fn probe_standing(root: PathBuf) -> Option<Arc<Self>> {
+        let git = Self::probe(root, Instant::now() + BACKGROUND)?;
+        match git.evidence {
+            Evidence::Reprobe | Evidence::Repository(_, RootCommitResolution::Failed(_)) => None,
+            _ => Some(Arc::new(git)),
+        }
+    }
+
     /// A pure probe: no identity record lock, legacy memo, or database access.
     pub fn probe(root: PathBuf, retry_until: Instant) -> Option<Self> {
         let now = Instant::now();
