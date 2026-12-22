@@ -140,11 +140,11 @@ fn eviction_leaves_a_folder_in_use_whole() {
         let counts = ctx.session_callgraph_read_counts();
         let ctx = &ctx;
         scope.spawn(move || {
-            counts.view_admission(ctx, "settling", "settling", "view".into(), |_, _| {
+            counts.view_admission(ctx, "settling", "settling", "view".into(), |_| {
                 computing.send(()).unwrap();
                 let _ = parked.recv();
                 ViewAdmission {
-                    statics: Default::default(),
+                    verdicts: Default::default(),
                     dynamic: Vec::new(),
                     static_denied: 0,
                     static_denied_graph: 0,

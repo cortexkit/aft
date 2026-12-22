@@ -13,6 +13,9 @@ use crate::parent_search::external::ExternalSearch;
 
 use super::{App, AppContext};
 
+mod member_verdicts;
+pub use member_verdicts::MemberVerdicts;
+
 /// A snapshot of route-held index readers and their status associations.
 /// The loop owns the holds; merely looking one up cannot keep it bound.
 #[derive(Default)]
@@ -422,9 +425,8 @@ pub struct SideCallgraph {
 /// computed once and reused. Every other member is dynamic and is checked
 /// live on every request.
 pub struct ViewAdmission {
-    /// Each static member's verdict, by path: whether the request may read
-    /// it. Kept as the policy's known verdicts for the next view.
-    pub statics: Arc<StaticDecisions>,
+    /// Each member's verdict, and what the next view reuses of it.
+    pub verdicts: Arc<MemberVerdicts>,
     /// Members to check live on every request.
     pub dynamic: Vec<Vec<u8>>,
     /// How many static members the policy refuses.
@@ -435,16 +437,9 @@ pub struct ViewAdmission {
     pub uncheckable: usize,
 }
 
-/// Per member path: a fingerprint of its record, and whether it was a
-/// regular file with one name when that record was seen.
-pub type MemberIdentities = HashMap<Vec<u8>, (u64, bool)>;
-
-/// Static members' verdicts by path, valid for one read policy.
-pub type StaticDecisions = HashMap<Vec<u8>, bool>;
-
 /// One checkout's admission state, kept across requests. Each recent policy
-/// retains the member identities behind its static verdicts, so changes seen
-/// under one policy do not accidentally validate another policy's verdicts.
+/// retains the members its verdicts were settled for, so changes seen under
+/// one policy do not accidentally validate another policy's verdicts.
 /// The session checkout, each held checkout and each side copy have their own.
 #[derive(Default)]
 pub struct ReadCountCache {
@@ -457,8 +452,7 @@ pub(super) struct AdmissionSlots(VecDeque<PolicySlot>);
 
 struct PolicySlot {
     policy: PolicyKey,
-    identities: MemberIdentities,
-    statics: Arc<StaticDecisions>,
+    /// The view the policy last settled, by name.
     view: Option<(String, Arc<ViewAdmission>)>,
 }
 
@@ -488,11 +482,11 @@ impl ReadCountCache {
         let mut seen = Seen::new();
         let mut bytes = slots.0.capacity() * size_of::<PolicySlot>();
         for slot in &slots.0 {
-            bytes += slot.identities.heap_bytes(&mut seen) + slot.statics.heap_bytes(&mut seen);
             if let Some((view, admission)) = &slot.view {
                 bytes += view.capacity()
                     + COUNTS
                     + size_of::<ViewAdmission>()
+                    + admission.verdicts.heap_bytes(&mut seen)
                     + admission.dynamic.heap_bytes(&mut seen);
             }
         }
@@ -502,26 +496,22 @@ impl ReadCountCache {
     }
 
     /// The admission summary of the view named `view` under the request's
-    /// read policy, cached until either changes. `compute` updates, in
-    /// place, the member identities and the policy's static verdicts (fresh
-    /// when the policy changed) for this view, and returns the summary; its
-    /// `statics` is filled in here from the verdicts.
+    /// read policy, cached until either changes. `compute` settles this view
+    /// from the policy's verdicts for an earlier one, which are empty when
+    /// the policy is new or changed.
     pub fn view_admission(
         &self,
         ctx: &AppContext,
         req_id: &str,
         session: &str,
         view: String,
-        compute: impl FnOnce(&mut MemberIdentities, &mut StaticDecisions) -> ViewAdmission,
+        compute: impl FnOnce(&MemberVerdicts) -> ViewAdmission,
     ) -> Arc<ViewAdmission> {
         let (Ok(policy), Ok(unrestored)) = (
             ctx.access_policy(req_id),
             ctx.unrestored_launch_grants(req_id),
         ) else {
-            let mut statics = StaticDecisions::new();
-            let mut admission = compute(&mut MemberIdentities::new(), &mut statics);
-            admission.statics = Arc::new(statics);
-            return Arc::new(admission);
+            return Arc::new(compute(&MemberVerdicts::default()));
         };
         let policy = PolicyKey {
             policy,
@@ -543,19 +533,21 @@ impl ReadCountCache {
             if slots.len() == POLICY_SLOTS {
                 slots.pop_front();
             }
-            PolicySlot {
-                policy,
-                identities: MemberIdentities::new(),
-                statics: Arc::default(),
-                view: None,
-            }
+            PolicySlot { policy, view: None }
         };
         let admission = match slot.view.take() {
             Some((cached, admission)) if cached == view => admission,
-            _ => {
-                // Drop the previous summary before updating its verdicts.
-                let mut admission = compute(&mut slot.identities, Arc::make_mut(&mut slot.statics));
-                admission.statics = Arc::clone(&slot.statics);
+            earlier => {
+                let mut admission = match &earlier {
+                    Some((_, earlier)) => compute(&earlier.verdicts),
+                    None => compute(&MemberVerdicts::default()),
+                };
+                // Policies that settled the same view keep one member list.
+                if let Some(verdicts) = Arc::get_mut(&mut admission.verdicts) {
+                    for (_, other) in slots.iter().filter_map(|slot| slot.view.as_ref()) {
+                        verdicts.share_members(&other.verdicts);
+                    }
+                }
                 Arc::new(admission)
             }
         };
