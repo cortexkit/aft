@@ -26,7 +26,8 @@ fn input_with_caller(uses: &str, caller_uses: &str) -> CheckoutInputs {
         "pub trait Run { fn run(&self); }\npub trait Walk { fn run(&self); }\npub struct Kit;\n\
                pub mod deep { pub struct Deep; pub struct More; }\n\
                #[macro_export] macro_rules! make { () => {}; }\n";
-    let reader = "fn read() { make().get(); make().len(); }\n";
+    let reader = "fn read(list: &[u8]) {\n    let one = list[0];\n    one.get();\n    \
+                  list.iter().map(|each| each.get());\n    one.next().get();\n}\n";
     let mut files = vec![
         (
             "Cargo.toml",
@@ -90,8 +91,8 @@ fn a_use_line_no_fact_names_resolves_only_its_own_file_again() {
                 "{after:?}"
             );
             for reader in READERS {
-                let sites = &cold[reader].sites;
-                assert!(!sites.is_empty(), "{reader} must read `get`: {sites:?}");
+                let read = &cold[reader].site_dependencies;
+                assert!(read.contains("m:get"), "{reader} must read `get`: {read:?}");
             }
         }
     }
