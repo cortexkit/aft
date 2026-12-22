@@ -297,6 +297,9 @@ fn auth_status_names_service_connections_as_the_source() {
     );
 }
 
+// Windows can refuse to open a file during its replacement; a shell then
+// refuses the write, and bot writes are not offered on Windows at all.
+#[cfg(unix)]
 #[test]
 fn shells_that_read_while_the_daemon_writes_always_see_a_whole_list() {
     let temp = tempfile::tempdir().unwrap();
@@ -341,7 +344,6 @@ fn shells_that_read_while_the_daemon_writes_always_see_a_whole_list() {
         1,
         "no temporary file stays behind"
     );
-    #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
         let mode = fs::metadata(&path).unwrap().permissions().mode();
