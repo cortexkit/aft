@@ -5,7 +5,7 @@
 /// <reference path="../bun-test.d.ts" />
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { BridgePool } from "@cortexkit/aft-bridge";
@@ -16,7 +16,8 @@ import type { PluginContext } from "../types.js";
 let projectRoot: string;
 
 beforeAll(() => {
-  projectRoot = mkdtempSync(join(tmpdir(), "aft-test-repo-"));
+  // The tools send resolved paths, and the temp folder of macOS is a link.
+  projectRoot = realpathSync(mkdtempSync(join(tmpdir(), "aft-test-repo-")));
 });
 
 afterAll(() => {
