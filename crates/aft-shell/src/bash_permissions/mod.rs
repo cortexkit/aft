@@ -52,6 +52,8 @@ mod parse_coverage;
 mod path_lookup;
 mod path_resolution;
 mod powershell;
+#[cfg(all(test, target_os = "linux"))]
+mod process_folder_tests;
 mod readability;
 #[cfg(test)]
 mod readability_tests;
