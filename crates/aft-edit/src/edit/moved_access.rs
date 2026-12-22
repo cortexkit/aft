@@ -304,15 +304,24 @@ mod windows_tests {
         std::fs::write(&source, "old").unwrap();
         let folder_default = dir.path().join("default.txt");
         std::fs::write(&folder_default, "").unwrap();
-        // Stop inheriting and admit only this user.
-        let user = std::env::var("USERNAME").unwrap();
+        // Anonymous logons may not write. No new file gets this entry by
+        // default, so the two lists differ whatever the folder hands down.
         let status = std::process::Command::new("icacls")
             .arg(&source)
-            .args(["/inheritance:r", "/grant:r", &format!("{user}:F")])
+            .args(["/deny", "*S-1-5-7:(W)"])
             .status()
             .unwrap();
         assert!(status.success());
-        assert!(!windows_dacl::matches(&source, &folder_default).unwrap());
+        let listing = |path: &std::path::Path| {
+            let output = std::process::Command::new("icacls").arg(path).output();
+            String::from_utf8_lossy(&output.unwrap().stdout).into_owned()
+        };
+        assert!(
+            !windows_dacl::matches(&source, &folder_default).unwrap(),
+            "{}{}",
+            listing(&source),
+            listing(&folder_default)
+        );
 
         let moved = dir.path().join("moved.txt");
         let outcome = atomic_create_source(&moved, b"new", &source).unwrap();
