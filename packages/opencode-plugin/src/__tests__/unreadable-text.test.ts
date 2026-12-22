@@ -546,17 +546,6 @@ test.each([
   expect(patterns.some((pattern) => hostWildcardMatches(pattern, "*/service.json*"))).toBe(true);
 });
 
-test.each([
-  ["rm -rf $X", "rm *"],
-  ['cat "$f"', "cat *"],
-  ["grep -n x $F", "grep *"],
-  ["ls a # $X", "ls *"],
-  ["python3 - <<'E'\nx\nE", "python3 *"],
-])("a rule for one program does not permit an unreadable line: %s", (command, rule) => {
-  const patterns = unreadableShellPatterns(command);
-  expect(patterns.every((pattern) => hostWildcardMatches(pattern, rule))).toBe(false);
-});
-
 test("a line with text and a command keeps its full form", () => {
   const patterns = unreadableShellPatterns("X=1 rg 'a\nb' x; opencode run");
   expect(patterns.some((pattern) => hostWildcardMatches(pattern, "*; opencode *"))).toBe(true);

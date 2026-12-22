@@ -826,10 +826,10 @@ Some shell commands contain a part that AFT cannot read, for example a variable 
 
 An agent that works alone can stop on many of these questions. `bash.match_unreadable_text: true` makes AFT compare the text of the command with your rules instead:
 
-- A rule is compared with the full command and with the text from each position where a program can start: after a separator such as `;` or `&&`, in a substitution, and after a wrapper such as `env`, `timeout` or `sudo`. AFT also compares forms without the folder of a program, without Git options before the subcommand, and without redirects.
-- The strictest result decides. If one form matches a `deny` rule, the command is refused. If one form matches an `ask` rule, or no rule, AFT asks you.
-- An agent that has only narrow `allow` rules, such as `git status *`, still gets the question.
-- The question never offers to save the answer.
+- A rule is compared with each line of the command and with the text from each position where a program can start: after a separator such as `;` or `&&`, in a substitution, and after a wrapper such as `env`, `timeout` or `sudo`. AFT also compares forms without the folder of a program, without Git options before the subcommand, and without redirects.
+- For each text, the last rule that matches decides, as for all commands. Of these results, the strictest counts: `deny` refuses the command, and `ask` gives the question. A text that no rule matches also gives the question.
+- The request also contains `*`, which only a rule for all commands matches. An agent that has only narrow `allow` rules, such as `git status *`, thus still gets the question. If its rules deny all other commands, the command is refused.
+- AFT gives OpenCode nothing to save, so the answer is for this command only.
 
 **What you give up:** this is a comparison of text. **A denied command that is built from variables, or read from a file, can run without a question.** With a rule that denies `git stash *` and allows all other commands, `x=stash; git $x` and `bash "$script"` run, although they can start `git stash`. Leave the setting off if you rely on a `deny` rule to stop such commands.
 
@@ -841,7 +841,9 @@ A rule that starts with `*` applies to all text that AFT leaves out.
 
 The comparison can also refuse a command that only contains the text of a denied command, for example in a quoted string.
 
-The setting is off by default. Only your user config can turn it on; AFT ignores it in a project config and reports that. It applies to OpenCode 2 and to commands on this machine. Commands that use `runon` keep the question. Changes apply to the next command.
+The setting is off by default. Only your user config can turn it on; AFT ignores it in a project config and reports that. It applies to OpenCode 2 and to commands on this machine. Commands that use `runon` keep the question. AFT reads a change of the config file without a restart.
+
+A managed policy of your organization can deny some shell commands (rules that start with `shell:`). From OpenCode 2.4.4, OpenCode then still asks about a command that AFT cannot read. OpenCode before 2.4.4 does not do this. On these versions, the setting also applies when a managed policy denies some shell commands. A denied command that the text shows is still refused.
 
 ## OpenCode 2 background wakes over subc
 

@@ -284,12 +284,17 @@ async function withPermissionLoop(
           runtime.hostVersion === 2 && ask.kind === "bash" && !unreadable ? "aftReason" : "reason";
         const request = {
           permission,
-          patterns: matchText ? unreadableShellPatterns(params.command) : (ask.patterns ?? []),
+          // Only a rule for all commands allows `*`. Without `*`, a rule such as
+          // `rm *` or `*true` can match each text and skip the prompt.
+          patterns: matchText
+            ? [...unreadableShellPatterns(params.command), "*"]
+            : (ask.patterns ?? []),
           always: matchText ? [] : (ask.always ?? []),
           metadata: {
             ...(ask.reason ? { [reasonKey]: ask.reason } : {}),
-            // The user's setting must not relax a managed policy of the host,
-            // which asks about each shell request that has a string here.
+            // From OpenCode 2.4.4, a managed policy that denies some shell commands
+            // asks about each shell request that has a string here. Earlier
+            // versions ignore it.
             ...(matchText && !ask.reason ? { reason: "" } : {}),
             ...(unreadable && runtime.hostVersion === 2
               ? { input: { command: params.command } }

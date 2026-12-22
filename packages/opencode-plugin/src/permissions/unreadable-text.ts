@@ -1072,11 +1072,7 @@ function addLineVariants(patterns: Set<string>, source: Source, words: CommandWo
   const hereDoc = normalized.includes("<<");
   for (const token of normalized.matchAll(TOKEN)) {
     const offset = source.at[token.index] as number;
-    if (words.text.has(offset)) {
-      // Without this form, a rule that permits only `rm *` would permit each unreadable `rm` line.
-      patterns.add(`<< ${normalized}`);
-      continue;
-    }
+    if (words.text.has(offset)) continue;
     const programPosition = !words.arguments.has(offset);
     const gitSubcommand = words.gitSubcommands.has(offset);
     const texts = [normalized.slice(token.index)];

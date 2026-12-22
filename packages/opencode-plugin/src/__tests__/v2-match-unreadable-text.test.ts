@@ -262,6 +262,11 @@ describe("OpenCode 2 with bash.match_unreadable_text", () => {
     ["ls *", "ls $(git tag probe)"],
     ["rm *", "rm -rf $x"],
     ["cat *", 'cat "$f"'],
+    ["git status *", "git status $x"],
+    ["grep *", "grep -n x $f"],
+    ["ls *", "ls a # $x"],
+    ["python3 *", "python3 - <<'E'\nx\nE"],
+    ["*true", "GIT_FUTURE_OPTION=fixture true"],
   ])("an agent with only `%s` allowed still gets a prompt: %s", async (resource, command) => {
     const allow: V2PermissionRule = { action: "shell", resource, effect: "allow" };
     for (const rules of [
@@ -271,6 +276,21 @@ describe("OpenCode 2 with bash.match_unreadable_text", () => {
       const { prompts } = await runShell(command, unreadable, rules);
       expect(prompts).toMatchObject([{ save: [] }]);
     }
+  });
+
+  test("an agent with all commands allowed gets no prompt, and its deny rules still apply", async () => {
+    const rules: V2PermissionRule[] = [
+      { action: "shell", resource: "*", effect: "allow" },
+      { action: "shell", resource: "git stash *", effect: "deny" },
+    ];
+    const allowed = await runShell('ls "$x"', unreadable, rules);
+    expect(allowed.calls[0]?.resources).toContain("*");
+    expect(allowed.prompts).toHaveLength(0);
+    expect(allowed.ran).toBe(1);
+    const denied = await runShell("git stash $x", unreadable, rules);
+    expect(denied.prompts).toHaveLength(0);
+    expect(denied.exit._tag).toBe("Failure");
+    expect(denied.ran).toBe(0);
   });
 
   // docs/config.md tells the user about this limit of a text comparison.
