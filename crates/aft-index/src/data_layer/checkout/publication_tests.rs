@@ -6,6 +6,7 @@ use std::sync::{mpsc, Mutex};
 use std::time::Duration;
 
 thread_local! {
+    static STATE_DECODES: Cell<usize> = const { Cell::new(0) };
     static REUSE: Cell<bool> = const { Cell::new(true) };
     static HOLDER_PROBES: Cell<usize> = const { Cell::new(0) };
     static TIMINGS: RefCell<Option<Vec<(&'static str, f64, f64)>>> = const { RefCell::new(None) };
@@ -19,6 +20,18 @@ pub(super) fn observe_adoption_view(checkout: &Checkout) {
             .send(checkout.view().expect("adoption installed a publication"))
             .unwrap();
     }
+}
+
+/// Counts each other checkout's state a publication, build or fold reads.
+pub(super) fn note_state_decode() {
+    STATE_DECODES.with(|count| count.set(count.get() + 1));
+}
+
+/// What `run` returned, and how many states of other checkouts it read.
+fn counting_state_decodes<T>(run: impl FnOnce() -> T) -> (T, usize) {
+    STATE_DECODES.with(|count| count.set(0));
+    let result = run();
+    (result, STATE_DECODES.with(Cell::get))
 }
 
 struct DeltaCommitGate {
@@ -258,6 +271,19 @@ fn pin_retirement(checkout: &Checkout, own: &CheckoutState) {
             "retirement, own_reads={own_reads}"
         );
     }
+    // A publication of changes combines what the other checkouts read with
+    // what it reads itself, instead of looking all of them up together.
+    let snapshot = checkout.family.snapshot().unwrap();
+    let others = checkout.other_readers(&snapshot).unwrap();
+    let combined = checkout
+        .unneeded_with(&snapshot, &others, own, &[])
+        .unwrap();
+    let together = checkout.unneeded(own, true, &[]).unwrap();
+    assert_eq!(
+        (combined.segments, combined.checkouts),
+        (together.segments, together.checkouts),
+        "retirement from the states read once"
+    );
 }
 
 #[test]
@@ -335,6 +361,151 @@ fn publication_holder_memo_preserves_retirement_and_member_holders() {
         checkout.publish_changes().unwrap().unwrap();
         pin_retirement(checkout, checkout.view().unwrap().state());
     }
+}
+
+/// `count` checkouts with one shared and one private file, all built.
+fn small_family(dir: &Path, count: usize) -> Vec<Checkout> {
+    let layer = Arc::new(DataLayer::new(8 << 20, 2));
+    (0..count)
+        .map(|index| {
+            let root = dir.join(format!("checkout-{index}"));
+            write(&root, "src/shared.rs", "pub fn shared() {}\n");
+            write(
+                &root,
+                "src/own.rs",
+                &format!("pub fn own_{index}() {{ crate::shared::shared(); }}\n"),
+            );
+            let checkout =
+                Checkout::bind(Arc::clone(&layer), &dir.join("store"), family(), &root).unwrap();
+            checkout.build().unwrap();
+            checkout
+        })
+        .collect()
+}
+
+fn publish_edit(checkout: &Checkout, path: &str, text: &str) -> DeltaReport {
+    write(checkout.root(), path, text);
+    checkout.record_paths(&[path.as_bytes().to_vec()]).unwrap();
+    checkout.refresh_callgraph().unwrap();
+    checkout.publish_changes().unwrap().unwrap()
+}
+
+/// The report's segment counts, worked out again from every stored state.
+fn recounted(checkout: &Checkout) -> (usize, usize) {
+    let snapshot = checkout.family.snapshot().unwrap();
+    let own = snapshot.checkout_state(checkout.checkout).unwrap().unwrap();
+    let own = checkout.segments_read_by(&snapshot, &[&own]).unwrap();
+    let states = snapshot
+        .manifest()
+        .checkouts()
+        .iter()
+        .filter(|entry| entry.checkout != checkout.checkout)
+        .map(|entry| snapshot.checkout_state(entry.checkout).unwrap().unwrap())
+        .collect::<Vec<_>>();
+    let others = checkout
+        .segments_read_by(&snapshot, &states.iter().collect::<Vec<_>>())
+        .unwrap();
+    let only_own = own
+        .needed
+        .iter()
+        .zip(&others.needed)
+        .filter(|(own, other)| **own && !**other)
+        .count();
+    (only_own, own.needed.iter().filter(|own| **own).count())
+}
+
+#[test]
+fn publishing_an_edit_reads_each_sibling_state_once() {
+    for siblings in [1, 4] {
+        let dir = scratch();
+        let checkouts = small_family(dir.path(), siblings + 1);
+        for round in 0..3 {
+            let (_, decodes) = counting_state_decodes(|| {
+                publish_edit(
+                    &checkouts[0],
+                    "src/own.rs",
+                    &format!("pub fn edited_{round}() {{}}\n"),
+                )
+            });
+            assert_eq!(decodes, siblings, "round {round}");
+        }
+    }
+}
+
+#[test]
+fn publication_report_counts_match_a_recount_of_every_state() {
+    let dir = scratch();
+    let checkouts = small_family(dir.path(), 4);
+    for round in 0..3 {
+        for (index, checkout) in checkouts.iter().enumerate() {
+            // Every other edit stores contents a sibling already reads.
+            let text = if round == 1 {
+                "pub fn same_everywhere() {}\n".to_string()
+            } else {
+                format!("pub fn edited_{index}_{round}() {{}}\n")
+            };
+            for path in ["src/own.rs", "src/shared.rs"] {
+                let report = publish_edit(checkout, path, &text);
+                assert_eq!(
+                    (report.segments, report.read_segments),
+                    recounted(checkout),
+                    "round {round}, checkout {index}, {path}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_unit_siblings_were_missing_counts_as_theirs_once_published() {
+    let dir = scratch();
+    let checkouts = small_family(dir.path(), 2);
+    let checkout = &checkouts[0];
+    let text = "pub fn missing_elsewhere() {}\n";
+    // A sibling state that names contents no segment holds yet.
+    let state = checkout.view().unwrap().state().clone();
+    let mut paths = state.paths().to_vec();
+    paths[0].content = ContentKey::of(text.as_bytes());
+    let sibling_root = dir.path().join("missing");
+    std::fs::create_dir_all(&sibling_root).unwrap();
+    let missing = CheckoutState::new(Vec::new(), Digest128::of(b"missing"), paths)
+        .unwrap()
+        .with_root(&sibling_root);
+    let mut session = checkout.writer().unwrap();
+    let written = session
+        .write_checkout_state(CheckoutId::from_digest(Digest128::of(b"missing")), &missing)
+        .unwrap();
+    session
+        .publish(&Publication {
+            states: vec![written],
+            ..Publication::default()
+        })
+        .unwrap();
+    drop(session);
+
+    let (report, decodes) = counting_state_decodes(|| publish_edit(checkout, "src/own.rs", text));
+    assert_eq!((report.segments, report.read_segments), recounted(checkout));
+    assert_eq!(decodes, 2 * 2, "the siblings now read the new segment");
+}
+
+#[test]
+fn a_later_generation_reads_the_sibling_states_again_for_the_report() {
+    let dir = scratch();
+    let checkouts = small_family(dir.path(), 2);
+    let checkout = &checkouts[0];
+    let before = checkout.family.snapshot().unwrap();
+    let others = checkout.other_readers(&before).unwrap();
+    publish_edit(&checkouts[1], "src/own.rs", "pub fn moved_on() {}\n");
+    let after = checkout.family.snapshot().unwrap();
+    let segment = after.manifest().segments().last().unwrap().id;
+    let (read, decodes) = counting_state_decodes(|| {
+        checkout
+            .read_by_others_after(&after, before.generation(), segment, &others)
+            .unwrap()
+    });
+    assert_eq!(decodes, 1);
+    assert_eq!(read, checkout.other_readers(&after).unwrap().needed);
+    assert!(read.last().unwrap(), "the sibling reads its new segment");
 }
 
 fn copy_tree(from: &Path, to: &Path) {

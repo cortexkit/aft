@@ -289,15 +289,15 @@ impl DiskWrite<'_> {
         &mut self,
         mut session: WriteSession<'_>,
         change: &Publication,
-    ) -> Result<(), DataError> {
+    ) -> Result<Generation, DataError> {
         #[cfg(any(test, feature = "test-support"))]
         crate::disk_full::inject_for_test(self.checkout.family.dir(), "publish")
             .map_err(DataError::store)?;
-        self.publish(&mut session, change)?;
+        let generation = self.publish(&mut session, change)?;
         #[cfg(test)]
         super::publication_tests::after_delta_commit();
         let _ = session.reclaim();
-        Ok(())
+        Ok(generation)
     }
 
     fn fence_disk_full(&mut self) {

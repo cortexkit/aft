@@ -70,6 +70,7 @@ mod fold;
 mod grammar;
 mod kept_graph;
 mod memory_profile;
+mod other_readers;
 mod recording;
 use recording::{changed_members, same_member, with_changes};
 mod refresh;
@@ -2174,92 +2175,6 @@ impl Checkout {
         Ok(published)
     }
 
-    /// Segments of the current generation that no other checkout's state
-    /// reads (see [`Self::segments_read_by`]), nor `own`, the state this
-    /// publication publishes, when `own_reads` says it reads from them.
-    /// A build's new segment holds everything its state needs that other
-    /// checkouts do not already read, so a build passes `false`; a
-    /// publication of changes holds only what changed, so its state keeps
-    /// reading the rest from older segments. A unit only the new segment
-    /// holds counts as found nowhere, so it keeps any segment this build
-    /// cannot read; a unit the new segment holds again keeps its older
-    /// holder for one more publication. Vector segments follow their own
-    /// rule ([`super::vectors::needed_vector_segments`]), over every other
-    /// checkout's state and `own`, since no new segment holds vectors.
-    fn unneeded(
-        &self,
-        own: &CheckoutState,
-        own_reads: bool,
-        bound: &[CheckoutState],
-    ) -> Result<Unneeded, DataError> {
-        self.unneeded_besides(self.checkout, own, own_reads, bound)
-    }
-
-    /// [`Self::unneeded`] for a publication of checkout `besides` with the
-    /// state `own`, which may be another checkout of the family than this
-    /// one (a fold on its behalf). The vector rule also keeps what the
-    /// states of `bound` read: checkouts bound in this process, whose
-    /// changes not yet published read vectors no published state names.
-    fn unneeded_besides(
-        &self,
-        besides: CheckoutId,
-        own: &CheckoutState,
-        own_reads: bool,
-        bound: &[CheckoutState],
-    ) -> Result<Unneeded, DataError> {
-        let snapshot = self.family.snapshot().map_err(DataError::store)?;
-        let (states, gone) = match self.states_besides(&snapshot, besides)? {
-            OtherStates::Read { states, gone, .. } => (states, gone),
-            // A state this build cannot read could need any segment.
-            OtherStates::Unreadable { gone } => {
-                return Ok(Unneeded {
-                    segments: Vec::new(),
-                    checkouts: gone,
-                });
-            }
-        };
-        let mut readers = states.iter().collect::<Vec<_>>();
-        if own_reads {
-            readers.push(own);
-        }
-        let read = self.segments_read_by(&snapshot, &readers)?;
-        let mut needed = read.needed;
-        if !own_reads {
-            readers.push(own);
-        }
-        readers.extend(bound);
-        let usable = read
-            .usable
-            .iter()
-            .map(|&index| {
-                read.opened[index]
-                    .as_deref()
-                    .expect("usable segments are open")
-            })
-            .collect::<Vec<_>>();
-        for (&index, vectors) in read
-            .usable
-            .iter()
-            .zip(super::vectors::needed_vector_segments(
-                &usable,
-                &readers,
-                super::vectors::unix_ms(),
-            )?)
-        {
-            needed[index] |= vectors;
-        }
-        Ok(Unneeded {
-            segments: read
-                .entries
-                .iter()
-                .zip(needed)
-                .filter(|(_, needed)| !needed)
-                .map(|(entry, _)| entry.id)
-                .collect(),
-            checkouts: gone,
-        })
-    }
-
     /// For each segment of `snapshot`, in manifest order, whether a member
     /// of `states` reads a text unit, content record or call-graph fragment
     /// from it. For each one a member needs, readers take the newest
@@ -2301,6 +2216,7 @@ impl Checkout {
             .filter(|&index| opened[index].is_some())
             .collect::<Vec<_>>();
         let mut needed = vec![false; entries.len()];
+        let mut unheld = HashSet::new();
         {
             let segment = |index: usize| opened[index].as_ref().expect("usable segments are open");
             // TextLocator numbers only the segments that have a text
@@ -2340,13 +2256,12 @@ impl Checkout {
                             needed[holder] = true;
                             note(member, ReadUnit::Text(record.content), holder);
                         }
-                        Some(_) => {}
-                        None if record.kind == PathKind::Text
-                            && record.stat.size <= self.layer.policy.max_indexed_len =>
-                        {
-                            needs_unusable = true;
+                        located => {
+                            unheld.insert(ReadUnit::Text(record.content));
+                            needs_unusable |= located.is_none()
+                                && record.kind == PathKind::Text
+                                && record.stat.size <= self.layer.policy.max_indexed_len;
                         }
-                        None => {}
                     }
                     if !record.language.is_empty() {
                         let key = crate::data_layer::content::record_key(
@@ -2369,7 +2284,10 @@ impl Checkout {
                                 needed[usable[holder]] = true;
                                 note(member, ReadUnit::Record(key), usable[holder]);
                             }
-                            None => needs_unusable = true,
+                            None => {
+                                unheld.insert(ReadUnit::Record(key));
+                                needs_unusable = true;
+                            }
                         }
                     }
                     if let Some(fragment) = state.fragment(position) {
@@ -2391,7 +2309,10 @@ impl Checkout {
                                 needed[usable[holder]] = true;
                                 note(member, ReadUnit::Fragment(key), usable[holder]);
                             }
-                            None => needs_unusable = true,
+                            None => {
+                                unheld.insert(ReadUnit::Fragment(key));
+                                needs_unusable = true;
+                            }
                         }
                     }
                 }
@@ -2409,6 +2330,7 @@ impl Checkout {
             opened,
             usable,
             needed,
+            unheld,
         })
     }
 
@@ -2459,6 +2381,8 @@ impl Checkout {
             if state_ref.checkout == besides {
                 continue;
             }
+            #[cfg(test)]
+            publication_tests::note_state_decode();
             match snapshot.checkout_state(state_ref.checkout) {
                 Ok(Some(state)) if state.root().is_some_and(folder_is_gone) => {
                     gone.push(state_ref.checkout);
@@ -2479,41 +2403,6 @@ impl Checkout {
             }
         }
         Ok(OtherStates::Read { states, ids, gone })
-    }
-
-    /// The units the family's other checkouts read, each with the segment
-    /// they read it from; `None` when another checkout's state cannot be
-    /// read, since that state could read anything.
-    fn read_by_others(&self, snapshot: &Snapshot) -> Result<Option<ReadByOthers>, DataError> {
-        self.read_by_others_than(snapshot, self.checkout)
-    }
-
-    /// [`Self::read_by_others`] for the checkouts other than `besides`.
-    fn read_by_others_than(
-        &self,
-        snapshot: &Snapshot,
-        besides: CheckoutId,
-    ) -> Result<Option<ReadByOthers>, DataError> {
-        let OtherStates::Read { states, .. } = self.states_besides(snapshot, besides)? else {
-            return Ok(None);
-        };
-        let mut read = ReadByOthers::default();
-        if states.is_empty() {
-            return Ok(Some(read));
-        }
-        let others = states.iter().collect::<Vec<_>>();
-        self.segments_read_noting(snapshot, &others, |_, unit, holder| match unit {
-            ReadUnit::Text(key) => {
-                read.text.insert(key, holder);
-            }
-            ReadUnit::Record(key) => {
-                read.records.insert(key, holder);
-            }
-            ReadUnit::Fragment(key) => {
-                read.fragments.insert(key, holder);
-            }
-        })?;
-        Ok(Some(read))
     }
 
     /// Leaves out of a build's new segment the text units, content records
@@ -2734,12 +2623,10 @@ impl Checkout {
         // segment in the store alone, without ever counting it as its own.
         #[cfg(test)]
         publication_tests::next_phase(&mut phase, "reuse");
-        let read_by_others = self.read_by_others(&snapshot)?;
-        let mut shared = read_by_others
-            .as_ref()
-            .map_or_else(SharedUnits::default, |read| {
-                read.leave_out(Some(&mut text_units), None, |_| true)
-            });
+        let others = self.other_readers(&snapshot)?;
+        let mut shared = others.units().map_or_else(SharedUnits::default, |read| {
+            read.leave_out(Some(&mut text_units), None, |_| true)
+        });
         #[cfg(test)]
         publication_tests::next_phase(&mut phase, "write");
         let mut pending = session.create_segment().map_err(DataError::store)?;
@@ -2769,7 +2656,7 @@ impl Checkout {
                     failures.join("; ")
                 )));
             }
-            if let Some(read) = &read_by_others {
+            if let Some(read) = others.units() {
                 let left = read.leave_out(None, Some(&mut sections), |_| true);
                 shared.records = left.records;
                 shared.fragments = left.fragments;
@@ -2813,12 +2700,12 @@ impl Checkout {
         // the store, one more open file each.
         #[cfg(test)]
         publication_tests::next_phase(&mut phase, "retirement");
-        let unneeded = self.unneeded(&state, true, &bound)?;
+        let unneeded = self.unneeded_with(&snapshot, &others, &state, &bound)?;
         let retired_segments = unneeded.segments.len();
         let retired_checkouts = unneeded.checkouts.len();
         #[cfg(test)]
         publication_tests::next_phase(&mut phase, "commit");
-        attempt.commit_delta(
+        let published_as = attempt.commit_delta(
             session,
             &Publication {
                 add_segments: vec![segment],
@@ -2835,13 +2722,8 @@ impl Checkout {
         // shares with it; a build of this checkout leaves those units where
         // they are, so it is not counted. When another checkout's state
         // cannot be read, every segment this checkout reads is.
-        let others_read = match self.other_states(&snapshot)? {
-            OtherStates::Read { states, .. } if !states.is_empty() => {
-                let others = states.iter().collect::<Vec<_>>();
-                self.segments_read_by(&snapshot, &others)?.needed
-            }
-            _ => vec![false; read.needed.len()],
-        };
+        let others_read = self.read_by_others_after(&snapshot, published_as, segment, &others)?;
+        drop(others);
         let report = DeltaReport {
             paths: changes.len(),
             fragments: fragments.len(),
@@ -4111,10 +3993,13 @@ struct SegmentsRead {
     usable: Vec<usize>,
     /// By place in the manifest: some given state reads from it.
     needed: Vec<bool>,
+    /// Units the given states name that no segment in `opened` holds. A text
+    /// that is stored without an index counts as one.
+    unheld: HashSet<ReadUnit>,
 }
 
 /// A unit a checkout's state reads from a segment.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum ReadUnit {
     Text(ContentKey),
     Record(RecordKey),
@@ -4229,13 +4114,6 @@ pub struct SharedUnits {
     pub text_units: usize,
     pub records: usize,
     pub fragments: usize,
-}
-
-struct Unneeded {
-    /// Segments no checkout reads any more.
-    segments: Vec<SegmentId>,
-    /// Other checkouts of the family whose folder is gone.
-    checkouts: Vec<CheckoutId>,
 }
 
 /// Whether the checkout folder `root` is confirmed gone: it is not found
