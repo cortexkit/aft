@@ -256,7 +256,8 @@ fn glob_edit_matches_multiline_text_whatever_the_files_line_endings() {
     assert_eq!(text(&windows), "3\r\n4\r\n");
 }
 
-/// Install `body` as the project's prettier: `$1` is `--write`, `$2` the file.
+/// Install `body` as the project's prettier. It reads the text on stdin and
+/// gets the file's name as `$2`.
 #[cfg(unix)]
 fn formatting_context(root: &Path, body: &str) -> AppContext {
     use std::os::unix::fs::PermissionsExt;
@@ -283,12 +284,12 @@ fn glob_rollback_keeps_a_later_save_and_names_the_file() {
     let breaks = put(&root, "b.ts", "export const oldName = 1;\n");
     let formatted = put(&root, "c.ts", "export const c = 'oldName';\n");
     let later = "export const a = 'saved in the editor';\n";
-    // Formatting b.ts stands in for an editor saving a.ts meanwhile. c.ts is
-    // really changed by the formatter, which must not count as a later save.
+    // Formatting b.ts stands in for an editor saving a.ts meanwhile. The
+    // formatter really changes every file, which must not count as a later save.
     let ctx = formatting_context(
         &root,
         &format!(
-            "case \"$2\" in *b.ts) printf '%s' \"{later}\" > '{}';; *c.ts) echo '// formatted' >> \"$2\";; esac",
+            "case \"$2\" in *b.ts) printf '%s' \"{later}\" > '{}';; esac\ncat\necho '// formatted'",
             saved.display()
         ),
     );
