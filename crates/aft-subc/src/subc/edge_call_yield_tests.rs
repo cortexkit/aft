@@ -291,6 +291,9 @@ impl Watching {
         let body = String::from_utf8(frame.body.clone()).unwrap();
         let body = body.replace(&self.task, "TASK");
         let body = body.replace(self.root.as_path().to_str().unwrap(), "ROOT");
+        // macOS reaches its temporary folder through a link, so the command can
+        // name the same folder without the resolved prefix.
+        let body = body.replace(self.dir.path().to_str().unwrap(), "ROOT");
         // Any reply can come between the end of a task and the first check for
         // processes it left behind.
         let body = body.replace(
