@@ -191,6 +191,9 @@ impl SlowReplies {
         })
         .await;
         let database = hold_database(&ctx).await;
+        // On a slow machine the maintenance that follows a bind comes due only
+        // now, and its jobs wait for the database too. Always run that order.
+        tokio::time::sleep(DRAIN_TICK_PERIOD).await;
         drop(stopped);
         Self {
             daemon,
@@ -205,7 +208,7 @@ impl SlowReplies {
         until("the frame loop accepts the deferred replies", || {
             self.daemon
                 .metrics
-                .response_tasks_live
+                .lane_replies_live
                 .load(Ordering::Relaxed)
                 == count
         })
