@@ -389,6 +389,29 @@ impl AppContext {
         self.clear_tsconfig_membership_cache();
     }
 
+    /// Final cleanup for an actor whose project directory no longer exists.
+    /// The executor invokes this only after proving the actor has no queued or
+    /// running jobs, and always from a detached teardown thread.
+    pub(crate) fn teardown_deleted_root(&self) {
+        self.inspect_manager.cancel_root_work();
+        self.bash_background.detach();
+        self.bash_background.clear_db_pool();
+        self.backup.lock().clear_db_pool();
+        self.shutdown_deleted_root_lsp();
+        self.release_applicability_walks();
+    }
+
+    /// Give back the language-server applicability walks of an evicted root.
+    /// Its watcher has stopped, so they could not be reused anyway.
+    pub(super) fn release_applicability_walks(&self) {
+        if let Some(root) = self
+            .canonical_cache_root_opt()
+            .or_else(|| self.config().project_root.clone())
+        {
+            self.project_applicability.release_walks(&root);
+        }
+    }
+
     /// Shut down a deleted root's analyzers before reclaiming their on-disk state.
     pub(super) fn shutdown_deleted_root_lsp(&self) {
         let cache_dir = self.cache_dir();

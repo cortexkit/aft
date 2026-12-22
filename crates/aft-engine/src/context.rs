@@ -7455,6 +7455,7 @@ impl AppContext {
                 // macOS an FSEvents run loop). Nothing reloads an unbound
                 // root's config; a rebind's configure starts them again.
                 let watches = ctx.config_live.take_watches();
+                ctx.release_applicability_walks();
                 // A query embedding model is rebuilt on the next semantic
                 // query. A local model holds its ONNX session and a query
                 // thread, which an evicted root has no use for. A model in
@@ -7499,17 +7500,6 @@ impl AppContext {
         }
         self.release_idle_reopenable_resources_in_background();
         true
-    }
-
-    /// Final cleanup for an actor whose project directory no longer exists.
-    /// The executor invokes this only after proving the actor has no queued or
-    /// running jobs, and always from a detached teardown thread.
-    pub(crate) fn teardown_deleted_root(&self) {
-        self.inspect_manager.cancel_root_work();
-        self.bash_background.detach();
-        self.bash_background.clear_db_pool();
-        self.backup.lock().clear_db_pool();
-        self.shutdown_deleted_root_lsp();
     }
 
     /// Make a running rust-analyzer reload its workspace when its Cargo

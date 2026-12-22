@@ -2801,3 +2801,70 @@ fn applicability_walk_rechecks_missing_external_shim_sdk_inputs() {
     walk();
     assert_eq!(cache.metrics(&root).full_walks, 3);
 }
+
+#[test]
+fn releasing_a_root_frees_its_walks_and_keeps_bound_busy_and_other_roots() {
+    const ROOTS: usize = 6;
+    let temp = tempfile::tempdir().unwrap();
+    let parent = crate::path_identity::canonicalize_normalized(temp.path());
+    let cache = ApplicabilityCache::default();
+    let deadline = || Instant::now() + Duration::from_secs(30);
+    let roots = (0..ROOTS)
+        .map(|index| {
+            let root = parent.join(format!("root-{index}"));
+            std::fs::create_dir(&root).unwrap();
+            std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+            std::fs::write(root.join("lib.rs"), "fn f() {}\n").unwrap();
+            root
+        })
+        .collect::<Vec<_>>();
+    // Two configurations of one root have an entry each.
+    let ty = |root: &Path| Config {
+        experimental_lsp_ty: true,
+        ..config(root)
+    };
+    let ask = |root: &Path, config: &Config| {
+        signature(
+            &cache
+                .walk(root, config, deadline(), || Ok(scan(root, config)))
+                .unwrap(),
+        )
+    };
+    let before = roots
+        .iter()
+        .map(|root| (ask(root, &config(root)), ask(root, &ty(root))))
+        .collect::<Vec<_>>();
+    let flights = || cache.owner_memory()[1].counts["flights"];
+    assert_eq!(flights(), 2 * ROOTS as u64);
+
+    let (bound, rest) = roots.split_first().unwrap();
+    let (busy, idle) = rest.split_first().unwrap();
+    cache.add_bound_route_for_test(bound.clone());
+    cache.release_root(bound);
+    assert_eq!(flights(), 2 * ROOTS as u64, "a bound root was released");
+
+    // A lookup in progress keeps its own entry, and only that one.
+    cache.invalidate(busy, InvalidationCause::WatcherRemoved);
+    cache
+        .walk(busy, &config(busy), deadline(), || {
+            cache.release_root(busy);
+            assert_eq!(flights(), 2 * ROOTS as u64 - 1);
+            Ok(scan(busy, &config(busy)))
+        })
+        .unwrap();
+    cache.release_root(busy);
+    for root in idle {
+        cache.release_root(root);
+        assert_eq!(cache.retained_root_bytes(root), 0);
+    }
+    assert_eq!(flights(), 2);
+    assert_eq!(
+        cache.retained_bytes_for_test(),
+        cache.retained_root_bytes(bound)
+    );
+
+    for (root, before) in roots.iter().zip(before) {
+        assert_eq!((ask(root, &config(root)), ask(root, &ty(root))), before);
+    }
+    assert_eq!(flights(), 2 * ROOTS as u64);
+}

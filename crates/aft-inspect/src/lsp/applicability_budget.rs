@@ -74,6 +74,17 @@ pub fn track_bound_applicability_route(root: &Path) -> BoundApplicabilityRoute {
     BoundApplicabilityRoute(root)
 }
 
+/// Give back the completed walks of a root whose project folder was evicted.
+pub fn release_applicability_walks(root: &Path) {
+    shared().release_root(&crate::path_identity::canonicalize_normalized(root));
+}
+
+/// The bytes the shared cache holds for walks of `root`.
+#[doc(hidden)]
+pub fn retained_applicability_bytes(root: &Path) -> usize {
+    shared().retained_root_bytes(&crate::path_identity::canonicalize_normalized(root))
+}
+
 impl Drop for BoundApplicabilityRoute {
     fn drop(&mut self) {
         shared().budget.remove_bound_route(&self.0);
@@ -197,6 +208,47 @@ impl ApplicabilityCache {
         let bytes = flight.retained_bytes.load(Ordering::SeqCst);
         self.budget.retained.fetch_sub(bytes, Ordering::SeqCst);
         bytes
+    }
+
+    /// Drop every configuration's walk of an evicted root. A root without a
+    /// watcher cannot reuse a walk: its return installs a new watcher, which
+    /// invalidates every earlier result. A route bound to the root, or a
+    /// lookup still using a walk, keeps it.
+    pub(in crate::lsp) fn release_root(&self, root: &Path) {
+        let mut released = Vec::new();
+        {
+            let mut entries = self.entries.lock();
+            if self.budget.bound_roots.lock().contains_key(root) {
+                return;
+            }
+            entries.retain(|(cached_root, key), flight| {
+                if cached_root != root {
+                    return true;
+                }
+                let Some(idle) = Arc::get_mut(flight) else {
+                    return true;
+                };
+                self.forget_flight_size(idle);
+                let state = idle.state.get_mut();
+                // The root's next walk logs why this one could not be reused.
+                if let Some(cause) = state.cause.filter(|_| state.result.is_none()) {
+                    self.record_removal(root, key, RemovedFlight::Invalidated(cause));
+                }
+                released.push(Arc::clone(flight));
+                false
+            });
+        }
+        // Freed after the map lock, which every root's lookups take.
+        drop(released);
+    }
+
+    pub(in crate::lsp) fn retained_root_bytes(&self, root: &Path) -> usize {
+        self.entries
+            .lock()
+            .iter()
+            .filter(|((cached_root, _), _)| cached_root == root)
+            .map(|(_, flight)| flight.retained_bytes.load(Ordering::SeqCst))
+            .sum()
     }
 
     fn trim_to_budget(&self) {
