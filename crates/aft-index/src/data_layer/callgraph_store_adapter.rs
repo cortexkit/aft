@@ -2353,51 +2353,8 @@ fn check_call_for_data_flow(
         return Ok(());
     };
 
-    let mut arg_positions = Vec::new();
-    let mut arg_idx = 0usize;
-    let mut cursor = args_node.walk();
-    if cursor.goto_first_child() {
-        loop {
-            let child = cursor.node();
-            let child_kind = child.kind();
-            if child_kind == "(" || child_kind == ")" || child_kind == "," {
-                if !cursor.goto_next_sibling() {
-                    break;
-                }
-                continue;
-            }
-
-            let arg_text = trace_node_text(child, source);
-            if child_kind == "spread_element" || child_kind == "dictionary_splat" {
-                if tracked_reference_approximation(child, source, tracked).is_some() {
-                    hops.push(callgraph::DataFlowHop {
-                        file: rel_file.to_string(),
-                        symbol: symbol.to_string(),
-                        variable: arg_text,
-                        line: child.start_position().row as u32 + 1,
-                        flow_type: "parameter".to_string(),
-                        approximate: true,
-                    });
-                }
-                if !cursor.goto_next_sibling() {
-                    break;
-                }
-                arg_idx += 1;
-                continue;
-            }
-
-            if let Some(approximate) = tracked.approximation(&arg_text) {
-                arg_positions.push((arg_idx, arg_text, approximate));
-            }
-
-            arg_idx += 1;
-            if !cursor.goto_next_sibling() {
-                break;
-            }
-        }
-    }
-
-    if arg_positions.is_empty() {
+    let arguments = flow_arguments(args_node, source, tracked, symbol, rel_file, hops);
+    if arguments.is_empty() {
         return Ok(());
     }
 
@@ -2416,58 +2373,67 @@ fn check_call_for_data_flow(
                 *depth_limited = true;
                 return Ok(());
             }
-            let params = target
-                .signature
-                .as_deref()
-                .map(|signature| callgraph::extract_parameters(signature, target.lang))
-                .unwrap_or_default();
             let target_file = store.project_root().join(&target.file);
-            for (pos, _tracked, approximate) in &arg_positions {
-                if let Some(param_name) = params.get(*pos) {
-                    // The incoming hop uses the stored parameter name and location.
-                    // Check the destination's parsed content before emitting that hop,
-                    // not only when the recursive body walk starts afterwards.
-                    let target_stale = match files.load(&target_file)? {
-                        Some(facts) => {
-                            !content_matches_store(store, &target.file, facts.content_hash)?
-                        }
-                        None => false,
-                    };
-                    let approximate = *approximate || target_stale;
-                    hops.push(callgraph::DataFlowHop {
-                        file: target.file.clone(),
-                        symbol: target.symbol.clone(),
-                        variable: param_name.clone(),
-                        line: target.line,
-                        flow_type: "parameter".to_string(),
-                        approximate,
-                    });
-                    trace_data_inner(
-                        store,
-                        symbol_cache,
-                        files,
-                        &target_file,
-                        &target.symbol,
-                        param_name,
-                        approximate,
-                        max_depth,
-                        current_depth + 1,
+            // The incoming hop uses the stored parameter name and location.
+            // Check the destination's parsed content before emitting that hop,
+            // not only when the recursive body walk starts afterwards.
+            let target_facts = files.load(&target_file)?;
+            let target_stale = match &target_facts {
+                Some(facts) => !content_matches_store(store, &target.file, facts.content_hash)?,
+                None => false,
+            };
+            let params = target_parameters(&target, target_facts.as_deref());
+            let passes_receiver = passes_receiver_as_argument(node, source, &target);
+            for argument in &arguments {
+                let Some(param_name) = params
+                    .as_ref()
+                    .and_then(|params| argument.parameter(params, passes_receiver))
+                else {
+                    // The value goes into the call, but which parameter takes
+                    // it is unknown.
+                    push_unresolved_parameter_hops(
                         hops,
-                        depth_limited,
-                        visited,
-                    )?;
-                }
+                        rel_file,
+                        &target.symbol,
+                        std::slice::from_ref(argument),
+                        node,
+                    );
+                    continue;
+                };
+                let approximate = argument.approximate || target_stale;
+                hops.push(callgraph::DataFlowHop {
+                    file: target.file.clone(),
+                    symbol: target.symbol.clone(),
+                    variable: param_name.to_string(),
+                    line: target.line,
+                    flow_type: "parameter".to_string(),
+                    approximate,
+                });
+                trace_data_inner(
+                    store,
+                    symbol_cache,
+                    files,
+                    &target_file,
+                    &target.symbol,
+                    param_name,
+                    approximate,
+                    max_depth,
+                    current_depth + 1,
+                    hops,
+                    depth_limited,
+                    visited,
+                )?;
             }
         }
         Some(TraceForwardCall::Unresolved(call)) => {
-            push_unresolved_parameter_hops(hops, rel_file, &call.symbol, &arg_positions, node);
+            push_unresolved_parameter_hops(hops, rel_file, &call.symbol, &arguments, node);
         }
         // A call into a file the request may not read is shown the way a
         // call nothing resolves is, so the hop does not reveal the target.
         Some(TraceForwardCall::Omitted { .. }) | None => {
             let (_full_callee, short_callee) = extract_callee_names(node, source);
             if let Some(callee_name) = short_callee {
-                push_unresolved_parameter_hops(hops, rel_file, &callee_name, &arg_positions, node);
+                push_unresolved_parameter_hops(hops, rel_file, &callee_name, &arguments, node);
             }
         }
     }
@@ -2475,18 +2441,183 @@ fn check_call_for_data_flow(
     Ok(())
 }
 
+/// An argument whose value is a tracked binding.
+struct FlowArgument {
+    slot: ArgumentSlot,
+    /// The tracked binding.
+    binding: String,
+    approximate: bool,
+}
+
+enum ArgumentSlot {
+    Position(usize),
+    Keyword(String),
+}
+
+impl FlowArgument {
+    /// The parameter that receives this argument. `passes_receiver` says the
+    /// first argument is the object the method is called on.
+    fn parameter<'a>(
+        &self,
+        params: &'a callgraph::ParameterList,
+        passes_receiver: bool,
+    ) -> Option<&'a str> {
+        let receiver = params.receiver.as_deref().filter(|_| passes_receiver);
+        match &self.slot {
+            ArgumentSlot::Position(position) => receiver
+                .into_iter()
+                .chain(params.names.iter().map(String::as_str))
+                .nth(*position),
+            ArgumentSlot::Keyword(keyword) => params
+                .names
+                .iter()
+                .map(String::as_str)
+                .find(|name| name == keyword),
+        }
+    }
+}
+
+/// The arguments of a call that pass a tracked binding, plain or borrowed. A
+/// tracked value spread into the arguments has no single parameter: it gets
+/// its own approximate hop here.
+fn flow_arguments(
+    args_node: Node<'_>,
+    source: &str,
+    tracked: &TrackedBindings,
+    symbol: &str,
+    rel_file: &str,
+    hops: &mut Vec<callgraph::DataFlowHop>,
+) -> Vec<FlowArgument> {
+    let mut arguments = Vec::new();
+    let mut position = 0usize;
+    let mut position_uncertain = false;
+    for child in args_node.children(&mut args_node.walk()) {
+        // A comment between arguments is not one.
+        if child.is_extra() || matches!(child.kind(), "(" | ")" | ",") {
+            continue;
+        }
+        if matches!(
+            child.kind(),
+            "spread_element" | "list_splat" | "dictionary_splat" | "variadic_argument"
+        ) {
+            if tracked_reference_approximation(child, source, tracked).is_some() {
+                hops.push(callgraph::DataFlowHop {
+                    file: rel_file.to_string(),
+                    symbol: symbol.to_string(),
+                    variable: trace_node_text(child, source),
+                    line: child.start_position().row as u32 + 1,
+                    flow_type: "parameter".to_string(),
+                    approximate: true,
+                });
+            }
+            position += 1;
+            // It can fill any number of parameters before the next argument.
+            position_uncertain = true;
+            continue;
+        }
+        let keyword = (child.kind() == "keyword_argument")
+            .then(|| {
+                Some((
+                    child.child_by_field_name("name")?,
+                    child.child_by_field_name("value")?,
+                ))
+            })
+            .flatten();
+        let (slot, value) = match keyword {
+            Some((name, value)) => (ArgumentSlot::Keyword(trace_node_text(name, source)), value),
+            None => {
+                position += 1;
+                (ArgumentSlot::Position(position - 1), child)
+            }
+        };
+        let binding = trace_node_text(borrowed_value(value, source), source);
+        if let Some(approximate) = tracked.approximation(&binding) {
+            let uncertain = position_uncertain && matches!(slot, ArgumentSlot::Position(_));
+            arguments.push(FlowArgument {
+                slot,
+                binding,
+                approximate: approximate || uncertain,
+            });
+        }
+    }
+    arguments
+}
+
+/// The value behind `&`, `&mut` and `*`: a reference to a binding still
+/// carries its value.
+fn borrowed_value<'tree>(mut node: Node<'tree>, source: &str) -> Node<'tree> {
+    loop {
+        let inner = match node.kind() {
+            "reference_expression" => node.child_by_field_name("value"),
+            "unary_expression" | "pointer_expression" => {
+                let borrows = node.child(0).is_some_and(|operator| {
+                    matches!(trace_node_text(operator, source).as_str(), "&" | "*")
+                });
+                let children = node.named_children(&mut node.walk()).collect::<Vec<_>>();
+                children.last().copied().filter(|_| borrows)
+            }
+            _ => None,
+        };
+        match inner {
+            Some(inner) => node = inner,
+            None => return node,
+        }
+    }
+}
+
+/// The target's parameters. The stored signature is only the declaration's
+/// first line, so a list that continues below it is read from the source.
+fn target_parameters(
+    target: &StoreNode,
+    facts: Option<&TraceFile>,
+) -> Option<callgraph::ParameterList> {
+    let signature = target.signature.as_deref()?;
+    callgraph::parameter_list(signature, target.lang).or_else(|| {
+        let first_line = signature.lines().next_back()?.trim_end_matches('…');
+        let source = &facts?.source;
+        let from = line_col_to_byte(source, target.line.saturating_sub(1), 0);
+        let declaration = from + source.get(from..)?.find(first_line)?;
+        callgraph::parameter_list(&source[declaration..], target.lang)
+    })
+}
+
+/// Whether the call passes the object a method is called on as its first
+/// argument: `Store::put(store, key)` in Rust, `Store.put(store, key)` in
+/// Python and Go. Only the type before the method tells it from
+/// `store.put(key)` in the latter two.
+fn passes_receiver_as_argument(call: Node<'_>, source: &str, target: &StoreNode) -> bool {
+    let Some(mut callee) = call.child_by_field_name("function") else {
+        return false;
+    };
+    if callee.kind() == "generic_function" {
+        callee = callee.child_by_field_name("function").unwrap_or(callee);
+    }
+    let object = match callee.kind() {
+        "scoped_identifier" => return target.lang == crate::parser::LangId::Rust,
+        "attribute" => callee.child_by_field_name("object"),
+        "selector_expression" => callee.child_by_field_name("operand"),
+        _ => None,
+    };
+    let Some(object) = object else {
+        return false;
+    };
+    let object = trace_node_text(object, source);
+    let owner = object.trim_matches(['(', ')', '*']).rsplit('.').next();
+    owner.is_some() && owner == target.symbol.rsplit("::").nth(1)
+}
+
 fn push_unresolved_parameter_hops(
     hops: &mut Vec<callgraph::DataFlowHop>,
     rel_file: &str,
     callee_name: &str,
-    arg_positions: &[(usize, String, bool)],
+    arguments: &[FlowArgument],
     call_node: Node<'_>,
 ) {
-    for (_pos, tracked, _approximate) in arg_positions {
+    for argument in arguments {
         hops.push(callgraph::DataFlowHop {
             file: rel_file.to_string(),
             symbol: callee_name.to_string(),
-            variable: tracked.clone(),
+            variable: argument.binding.clone(),
             line: call_node.start_position().row as u32 + 1,
             flow_type: "parameter".to_string(),
             approximate: true,
@@ -3755,6 +3886,11 @@ fn absolute_file(store: &impl CallGraphRead, file: &Path) -> PathBuf {
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub mod trace_budget_fixture;
+
+#[cfg(test)]
+mod answer_fixture;
+#[cfg(test)]
+mod parameter_flow_tests;
 
 #[cfg(test)]
 pub(crate) mod trace_to_tests {
