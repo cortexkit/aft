@@ -414,15 +414,7 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
         "search_ms": (search_ms * 1000.0).round() / 1000.0,
     });
     if let Some(entries) = ignored_scope {
-        body["ignored_entries"] = serde_json::json!(entries.names);
-        body["ignored_entries_total"] =
-            serde_json::json!((!entries.truncated).then_some(entries.total));
-        body["ignored_entries_truncated"] =
-            serde_json::json!(entries.truncated || entries.total > entries.names.len());
-        if let Some(envelope) = crate::list_surfaces::grep::build_ignored_entries_envelope(&body) {
-            body["ignored_entries_list_envelope"] =
-                serde_json::to_value(envelope).unwrap_or_default();
-        }
+        attach_ignored_entries(&mut body, &entries);
     }
     if let Some(counts) = phases.walk_counts {
         body["entries_examined"] = serde_json::json!(counts.entries_visited);
@@ -792,6 +784,21 @@ fn grep_tool_footer(result: &GrepResult, display_status: IndexStatus) -> String 
         index_status_label(display_status),
         direct_read_coverage(result)
     )
+}
+
+/// The fields behind [`ignored_scope_note`].
+pub(super) fn attach_ignored_entries(
+    body: &mut serde_json::Value,
+    entries: &grep_executor::IgnoredScopeEntries,
+) {
+    body["ignored_entries"] = serde_json::json!(entries.names);
+    body["ignored_entries_total"] =
+        serde_json::json!((!entries.truncated).then_some(entries.total));
+    body["ignored_entries_truncated"] =
+        serde_json::json!(entries.truncated || entries.total > entries.names.len());
+    if let Some(envelope) = crate::list_surfaces::grep::build_ignored_entries_envelope(body) {
+        body["ignored_entries_list_envelope"] = serde_json::to_value(envelope).unwrap_or_default();
+    }
 }
 
 pub(super) fn ignored_scope_note(entries: &grep_executor::IgnoredScopeEntries) -> Option<String> {

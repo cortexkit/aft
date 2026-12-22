@@ -2133,12 +2133,31 @@ fn scope_ignored_entries_cancellable(
     let [root] = scope.roots.as_slice() else {
         return None;
     };
-    if cancelled.load(Ordering::Acquire) || aft_db::read_fence::active() || root.ignored_target {
+    if cancelled.load(Ordering::Acquire) || root.ignored_target {
         return None;
     }
-    let filter_root = root.filter_root.clone();
+    bounded_ignored_entries(&root.filter_root, &root.search_root, cancelled)
+}
+
+/// The ignored entries directly inside `folder`, never those further down.
+/// `None` when a limit was reached before they were known.
+#[doc(hidden)]
+pub fn folder_ignored_entries(folder: &Path) -> Option<IgnoredScopeEntries> {
+    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    bounded_ignored_entries(folder, folder, cancelled)
+}
+
+fn bounded_ignored_entries(
+    filter_root: &Path,
+    search_root: &Path,
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
+) -> Option<IgnoredScopeEntries> {
+    if aft_db::read_fence::active() {
+        return None;
+    }
+    let filter_root = filter_root.to_path_buf();
     let deadline = crate::bounded_io::deadline_before_io_timeout(
-        &root.search_root,
+        search_root,
         fallback_walk_budget(),
         FALLBACK_WALK_RETURN_MARGIN,
     );
@@ -2152,11 +2171,11 @@ fn scope_ignored_entries_cancellable(
         crate::bounded_io::Budget::after(deadline.saturating_duration_since(Instant::now()))
             .capped(deadline);
     crate::bounded_io::with_budget(Some(budget), || {
-        if !crate::bounded_io::metadata(&root.search_root).is_ok_and(|meta| meta.is_dir()) {
+        if !crate::bounded_io::metadata(search_root).is_ok_and(|meta| meta.is_dir()) {
             return None;
         }
         let cancellation = crate::executor::current_job_cancellation();
-        crate::bounded_io::run(&root.search_root, None, move |search_root| {
+        crate::bounded_io::run(search_root, None, move |search_root| {
             let _cancellation = cancellation.map(crate::executor::install_job_cancellation);
             Ok(ignored_entries_in_folder(
                 &filter_root,
