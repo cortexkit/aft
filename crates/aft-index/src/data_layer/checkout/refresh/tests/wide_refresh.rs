@@ -57,10 +57,10 @@ fn assert_matches_cold(checkout: &Checkout, root: &Path, files: usize) {
 }
 
 /// The same edit, reaching the same files: refreshed in place where they are
-/// a part of the checkout, rebuilt cold where they are nearly all of it.
+/// a third of the checkout at most, rebuilt cold where they are most of it.
 #[test]
 fn a_fan_out_past_1024_files_is_refreshed_in_place_only_in_a_large_enough_checkout() {
-    for (others, in_place) in [(700, true), (400, false)] {
+    for (others, in_place) in [(2_300, true), (700, false)] {
         let (root, _store, checkout) = edited(others);
         let stats = checkout.refresh_callgraph().unwrap().unwrap();
         assert_eq!(!stats.cold_build, in_place, "{others}: {stats:?}");
@@ -84,7 +84,7 @@ fn a_fan_out_past_1024_files_is_refreshed_in_place_only_in_a_large_enough_checko
 /// the published graph as it was.
 #[test]
 fn a_wide_refresh_leaves_readers_alone_and_stops_when_cancelled() {
-    let (root, _store, checkout) = edited(700);
+    let (root, _store, checkout) = edited(2_300);
     let token = JobCancellation::new();
     let (entered, working) = mpsc::channel();
     let (release, proceed) = mpsc::channel::<()>();
@@ -133,5 +133,5 @@ fn a_wide_refresh_leaves_readers_alone_and_stops_when_cancelled() {
 
     let stats = checkout.refresh_callgraph().unwrap().unwrap();
     assert!(!stats.cold_build, "{stats:?}");
-    assert_matches_cold(&checkout, root.path(), CALLERS + 702);
+    assert_matches_cold(&checkout, root.path(), CALLERS + 2_302);
 }

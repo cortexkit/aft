@@ -7535,7 +7535,7 @@ pub fn other() { callee(); }
     }
 
     /// Past the 1,024 files always admitted, a method-name fan-out that
-    /// reaches nearly every file of its checkout still gives way to a cold
+    /// reaches most files of its checkout still gives way to a cold
     /// build, which answers as before.
     #[test]
     fn a_method_name_fan_out_past_the_limit_still_builds_cold() {
