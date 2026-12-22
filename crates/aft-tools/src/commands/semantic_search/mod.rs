@@ -141,7 +141,7 @@ use crate::pattern_compile::{self, CompileOpts, CompileResult};
 use crate::protocol::{RawRequest, Response};
 use crate::query_shape::{self, QueryKind, QueryShape};
 use crate::search_index::{
-    sort_grep_matches_by_mtime_desc, GrepMatch, GrepResult, IndexStatus, PathFilters, SearchIndex,
+    sort_grep_matches_by_mtime_desc, GrepMatch, GrepResult, IndexStatus, SearchIndex,
     INTERACTIVE_ARTIFACT_READ_BUDGET,
 };
 use crate::semantic_index::{
@@ -1235,12 +1235,9 @@ fn handle_split_search<'a>(
         search_index_ready(ctx)
     };
     let patterns = match external {
-        Some(corpus) => match corpus.collect(compiled, include_tests) {
-            Ok(collection) => {
-                split_query::PatternList::from_collection(collection, project_root, pattern)
-            }
-            Err(error) => split_query::PatternList::from_index_failure(pattern, error),
-        },
+        Some(corpus) => {
+            split_query::PatternList::from_collection(corpus.matches(), project_root, pattern)
+        }
         None => {
             match collect_pattern_list(req, ctx, project_root, compiled, include_tests, pattern) {
                 Ok(patterns) => patterns,
@@ -2506,11 +2503,11 @@ fn handle_grep_search(
     // With a ready index, rank every file the trigram index admits before the
     // page is cut. Without one, the bounded grep scan below is all there is.
     let ranked = match external {
-        Some(corpus) => Some(
-            corpus
-                .collect(&compiled, include_tests)
-                .map(|collection| rank_regex_collection(collection, project_root, query)),
-        ),
+        Some(corpus) => Some(Ok(rank_regex_collection(
+            corpus.matches(),
+            project_root,
+            query,
+        ))),
         None => ranked_regex_route_result(ctx, project_root, &compiled, include_tests, query),
     };
     let ranked = match ranked {
@@ -5461,11 +5458,8 @@ fn run_engine_ranking(
             },
         };
         let pattern_file = split.and_then(|split| split.patterns.file(&ranked.path));
-        let definition_line = pattern_sites
-            .as_ref()
-            .and_then(|sites| sites.get(&ranked.path))
-            .copied();
-        if pattern_file.is_some_and(|file| file.show_matching_symbol(definition_line, &mut result))
+        if pattern_file
+            .is_some_and(|file| file.show_matching_symbol(ctx, pattern_sites.as_ref(), &mut result))
         {
             result.exact = exact_lane::public_exact(&result, public_query, plan.shape);
             results.push(result);
@@ -16269,6 +16263,54 @@ mod split_request_tests {
         }
     }
 
+    /// A pattern preview names its symbol from the symbol cache while the
+    /// entry describes the file, parses otherwise, and never fills the cache:
+    /// how full it is decides which ranking a later search uses.
+    #[test]
+    fn pattern_previews_read_the_symbol_cache_and_never_fill_it() {
+        let (_dir, root) = project();
+        let ctx = context(&root);
+        let loader = root.join("src").join("loader.rs");
+        let shape = || ctx.symbol_cache().read().unwrap().memory_shape();
+        let preview = || {
+            let reply = search(
+                &ctx,
+                serde_json::json!({"query": "scheduler drains the work queue", "pattern": "load_config"}),
+            );
+            let row = file_names(&reply)
+                .iter()
+                .position(|name| name == "loader.rs")
+                .unwrap_or_else(|| panic!("the definition is shown: {reply}"));
+            reply["results"][row]["name"].clone()
+        };
+
+        let empty = shape();
+        assert_eq!(preview(), "load_config");
+        assert_eq!(shape(), empty, "a parsed preview is not kept");
+
+        // A renamed symbol under the file's real content shows which source
+        // the preview came from.
+        let source = std::fs::read_to_string(&loader).unwrap();
+        let mut symbols = crate::parser::FileParser::new()
+            .extract_symbols(&loader)
+            .unwrap();
+        symbols[0].name = "from_the_cache".to_string();
+        ctx.symbol_cache().write().unwrap().insert(
+            loader.clone(),
+            std::time::SystemTime::UNIX_EPOCH,
+            source.len() as u64,
+            crate::parser::content_hash_for_source(&source),
+            symbols,
+        );
+        let filled = shape();
+        assert_eq!(preview(), "from_the_cache");
+        assert_eq!(shape(), filled, "a cached preview leaves the cache alone");
+
+        std::fs::write(&loader, format!("// moved\n{source}")).unwrap();
+        assert_eq!(preview(), "load_config", "an edited file is parsed");
+        assert_eq!(shape(), filled);
+    }
+
     fn git_init(root: &Path) {
         assert!(std::process::Command::new("git")
             .args(["init", "-q"])
@@ -16390,42 +16432,98 @@ mod split_request_tests {
         let params = serde_json::json!({
             "query": "scheduler drains the work queue", "pattern": "load_config", "path": root,
         });
-        let bounded = crate::tools_test_support::with_generous_scan_budgets(|| {
-            regex_route::with_examination_budget_for_test(Duration::ZERO, || {
-                serde_json::to_value(handle_semantic_search(&request(params.clone()), &ctx))
-                    .expect("response")
-            })
+        let no_read_budget = external_disk_check::Budgets {
+            reread: Duration::ZERO,
+            ..external_disk_check::GENEROUS_BUDGETS
+        };
+        let bounded = external_disk_check::with_budgets_for_test(no_read_budget, || {
+            serde_json::to_value(handle_semantic_search(&request(params.clone()), &ctx))
+                .expect("response")
         });
         assert_eq!(bounded["success"], true, "{bounded}");
-        assert_eq!(bounded["unindexed_scan"]["complete"], true, "{bounded}");
-        let summary = &bounded["pattern_summary"];
-        assert_eq!(summary["examination_capped"], true, "{bounded}");
-        assert_eq!(summary["candidate_files"], 3, "{bounded}");
-        assert_eq!(summary["files_examined"], 0, "{bounded}");
-        assert_eq!(summary["files_matched"], 0, "{bounded}");
-        assert!(
-            bounded["text"]
-                .as_str()
-                .unwrap()
-                .contains("The pattern examination was bounded"),
+        assert_eq!(
+            bounded["unindexed_scan"]["pattern_complete"], false,
             "{bounded}"
         );
+        assert!(
+            bounded.get("pattern_coverage_complete").is_none(),
+            "{bounded}"
+        );
+        let summary = &bounded["pattern_summary"];
+        assert_eq!(summary["examination_capped"], true, "{bounded}");
+        assert_eq!(summary["candidate_files"], 5, "{bounded}");
+        assert_eq!(summary["files_examined"], 0, "{bounded}");
+        assert_eq!(summary["files_matched"], 0, "{bounded}");
+        let text = bounded["text"].as_str().unwrap();
+        assert!(
+            text.contains(
+                "The bounded lexical scan reached 5 files on disk and resolved 0 before its time limit (5 not read; walk complete: true); the query was ranked over 0 of them before its time limit."
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("The pattern examination was bounded"),
+            "{text}"
+        );
 
-        let response = search(&ctx, params);
+        let response =
+            crate::tools_test_support::with_generous_scan_budgets(|| search(&ctx, params.clone()));
         assert_external_split(&response, &root);
         assert_eq!(
             response["pattern_summary"]["examination_capped"], false,
             "{response}"
         );
+        // Without an index every file is a candidate, not only the three
+        // whose text could hold the pattern.
         assert_eq!(
-            response["pattern_summary"]["files_examined"], 3,
+            response["pattern_summary"]["files_examined"], 5,
             "{response}"
         );
         assert_eq!(response["unindexed_scan"]["reread"], 5, "{response}");
         let text = response["text"].as_str().unwrap();
         assert!(text.contains("No AFT index"), "{text}");
-        assert!(text.contains("5 files"), "{text}");
+        assert!(
+            text.contains(
+                "The bounded lexical scan checked all 5 files on disk; the pattern and query were searched over the text files admitted by that scan."
+            ),
+            "{text}"
+        );
         assert!(response.get("saved_index_check").is_none(), "{response}");
+
+        // Too little time to index every file: the pattern is still complete,
+        // and only the query is reported as partly ranked.
+        std::fs::write(
+            root.join("src/loader_test.rs"),
+            "fn t() { load_config(); }\n",
+        )
+        .unwrap();
+        external_disk_check::WORK_LIMIT_FOR_TEST.with(|limit| limit.set(Some(2)));
+        let partly_ranked = search(&ctx, params);
+        external_disk_check::WORK_LIMIT_FOR_TEST.with(|limit| limit.set(None));
+        assert_eq!(
+            partly_ranked["pattern_summary"]["files_matched"], 3,
+            "{partly_ranked}"
+        );
+        assert_eq!(partly_ranked["complete"], false, "{partly_ranked}");
+        assert_eq!(
+            partly_ranked["pattern_coverage_complete"], true,
+            "{partly_ranked}"
+        );
+        assert_eq!(
+            partly_ranked["unindexed_scan"]["query_files_ranked"], 2,
+            "{partly_ranked}"
+        );
+        let text = partly_ranked["text"].as_str().unwrap();
+        assert!(
+            text.contains(
+                "The bounded lexical scan checked the pattern in all 5 non-test files on disk; the query was ranked over 2 of them."
+            ),
+            "{text}"
+        );
+        assert!(
+            !text.contains("The pattern examination was bounded"),
+            "{text}"
+        );
     }
 
     #[test]

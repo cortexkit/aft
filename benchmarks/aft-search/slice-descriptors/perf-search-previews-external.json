@@ -1,0 +1,7 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["crates/aft/tests/integration/tool_call_parity_test.rs"],
+  "note": "Pattern previews read the symbol cache, with unchanged replies. Searches of another project without an AFT index check a pattern in every non-test file before indexing any; that changes which files such a search ranks. Indexed projects, which this gate replays, keep their ranking, routing and result order."
+}
