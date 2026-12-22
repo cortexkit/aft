@@ -75,7 +75,7 @@ On Linux, daemon mode puts non-PTY bash tasks in systemd user scopes by default 
 
 Use user config to set `bash.linux_scope: false` and disable these scopes. Projects cannot change this option or its ceiling. Changes apply to future tasks only. Standalone mode, PTY tasks, and native-sandbox launches do not use these scopes. If `systemd-run`, the user manager, or the unified cgroup view is unavailable, AFT uses its usual process-group launch path.
 
-`bash.linux_scope_max_runtime_secs` is a user-only integer from `1` through `4294967295`. Its default is `86400` (24 hours). With no explicit `timeout`, a new worker wait does not extend the scope ceiling. With an explicit `timeout`, the scope limit is that timeout plus 60 seconds. AFT's per-call timeout and default background-task deadline still apply.
+`bash.linux_scope_max_runtime_secs` is a user-only integer from `1` through `4294967295`. Its default is `86400` (24 hours). With no explicit `timeout`, a new worker wait does not extend the scope ceiling. With an explicit `timeout`, the scope limit is that timeout plus 60 seconds, or the smaller of this setting and 24 hours if that is longer, so that a running task's timeout can still be extended. AFT itself ends the command at its timeout; the scope limit matters only if AFT stops and doesn't come back. AFT's per-call timeout and default background-task deadline still apply.
 
 A same-user command can move processes with `systemd-run --user` to a different cgroup, where the memory limit, scope kill, and time limit do not apply.
 
