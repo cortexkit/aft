@@ -13,8 +13,11 @@ use crossbeam_channel::{Receiver, Sender, TrySendError};
 
 pub mod config_events;
 mod directory_arrival;
+#[cfg(test)]
+mod heard_tests;
 mod held;
 mod intake;
+mod permissions;
 pub mod raw_inbox;
 
 pub use raw_inbox::{
@@ -240,6 +243,8 @@ pub struct WatcherThreadHandle {
     join: Option<JoinHandle<()>>,
     repair: crate::watcher_backend::watch_repair::WatchRepairSlot,
     attachment_reconcile: Option<Arc<AtomicBool>>,
+    /// Set by the thread once its backend reports the root's events.
+    attached: Option<Arc<AtomicBool>>,
 }
 
 /// Result of a bounded watcher-thread join.
@@ -255,7 +260,23 @@ impl WatcherThreadHandle {
             join: Some(join),
             repair: Default::default(),
             attachment_reconcile: None,
+            attached: None,
         }
+    }
+
+    #[doc(hidden)]
+    pub fn set_attached_flag(&mut self, attached: Arc<AtomicBool>) {
+        self.attached = Some(attached);
+    }
+
+    /// The flag this thread sets once its backend reports the root's events,
+    /// when it has. No other watcher has the same one, so holding on to it
+    /// tells this watcher from any that replaces it.
+    #[doc(hidden)]
+    pub fn attached_flag(&self) -> Option<&Arc<AtomicBool>> {
+        self.attached
+            .as_ref()
+            .filter(|attached| attached.load(Ordering::Acquire))
     }
 
     #[doc(hidden)]
@@ -2764,6 +2785,8 @@ impl WatcherFilterThread {
     }
 
     fn run(&mut self, raw_rx: RawEventReceiver) {
+        // Nobody reported what changed before this watcher started.
+        self.config.counters.note_reporting_break();
         self.intake.attachment_root = raw_rx.attachment_root().map(Path::to_path_buf);
         self.run_until_stopped(raw_rx);
         self.finish_intake_batch("stopped", None);
@@ -2926,6 +2949,8 @@ impl WatcherFilterThread {
                         if !self.push_raw_paths_with_removals(event.paths, content_only, removed) {
                             return;
                         }
+                    } else {
+                        self.config.note_permission_event(&self.matcher, &event);
                     }
                     // A skip-only burst does not arm a dispatch flush. Publish
                     // its counts periodically without adding a receive wakeup.
@@ -2935,9 +2960,14 @@ impl WatcherFilterThread {
                         self.finish_intake_batch("no_paths", Some(0));
                     }
                     for cookie in cookies {
-                        if !self.flush_pending()
-                            || self.send_dispatch(WatcherDispatchEvent::CookieObserved(cookie))
-                                == Dispatch::Closed
+                        if !self.flush_pending() {
+                            return;
+                        }
+                        if self.config.counters.cookie_arrived(&cookie) {
+                            continue;
+                        }
+                        if self.send_dispatch(WatcherDispatchEvent::CookieObserved(cookie))
+                            == Dispatch::Closed
                         {
                             return;
                         }
@@ -2984,9 +3014,17 @@ impl WatcherFilterThread {
             if !crate::watcher_backend::cookie::is_cookie_path(path) {
                 return true;
             }
-            // Only root cookies are controls. Do not unlink a similarly named
-            // file in an auxiliary watch or a nested directory.
-            if path.parent() == Some(self.config.project_root.as_path()) {
+            // Only cookies in the root, or in the folder the backend confirmed
+            // for markers, are controls. Do not unlink a similarly named file
+            // in an auxiliary watch or a nested directory.
+            let markers = crate::watcher_backend::cookie::folder(
+                &self.config.counters,
+                &self.config.project_root,
+            );
+            if path
+                .parent()
+                .is_some_and(|parent| parent == self.config.project_root || parent == markers)
+            {
                 let removed = std::fs::remove_file(path).or_else(|error| {
                     if error.kind() == std::io::ErrorKind::NotFound {
                         Ok(())
@@ -3156,6 +3194,7 @@ impl WatcherFilterThread {
     }
 
     fn log_overflow(&mut self, reason: RescanReason) -> bool {
+        self.config.counters.note_reporting_break();
         let prefixes = self.overflow_prefixes();
         self.config
             .counters
@@ -3485,6 +3524,19 @@ impl WatcherFilterThread {
     /// runs no drains) kept the thread busy indefinitely, and raw events piled
     /// up unread behind it.
     fn send_dispatch(&mut self, event: WatcherDispatchEvent) -> Dispatch {
+        // Noted before the thread goes on to a cookie that came later.
+        match &event {
+            WatcherDispatchEvent::Paths(paths)
+            | WatcherDispatchEvent::ContentOnlyPaths(paths)
+            | WatcherDispatchEvent::PathsWithRemovals { paths, .. } => {
+                self.config.counters.note_heard(paths);
+            }
+            WatcherDispatchEvent::RescanRequired(_)
+            | WatcherDispatchEvent::IgnoreRulesChanged { .. } => {
+                self.config.counters.note_reporting_break();
+            }
+            _ => {}
+        }
         if self.shutdown.load(Ordering::SeqCst) || !self.retry_backlog() {
             return Dispatch::Closed;
         }

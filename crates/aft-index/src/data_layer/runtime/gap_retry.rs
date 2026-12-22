@@ -12,6 +12,7 @@
 //! finished build tries once more, no sooner than the last wait allows.
 
 use super::*;
+use crate::data_layer::host::WatcherCoverage;
 
 /// The wait after the first failed comparison; each failure in a row doubles
 /// it, up to [`COMPARE_RETRY_MAX`].
@@ -39,6 +40,11 @@ pub(super) struct GapRetry {
     /// A request came from a bind, whose follow-up refresh runs even when
     /// only worker routes bind the root.
     requested: bool,
+    /// The newest request that only a comparison of every file covers. The
+    /// watcher may cover a request made by a bind (see [`rebind`]).
+    whole: u64,
+    /// How the watcher covered the root at the newest bind.
+    pub(super) coverage: Option<WatcherCoverage>,
     /// The newest configure of the root that made a request, as
     /// [`IndexHost::configures`](crate::data_layer::host::IndexHost::configures)
     /// counts them.
@@ -65,6 +71,16 @@ impl GapRetry {
         self.covered < self.request
     }
 
+    /// Whether a bind made one of the open requests.
+    pub(super) fn requested(&self) -> bool {
+        self.requested
+    }
+
+    /// The newest request, when the watcher may cover every one still open.
+    pub(super) fn open_for_the_watcher(&self) -> Option<u64> {
+        (self.whole <= self.covered).then_some(self.request)
+    }
+
     fn wait(&self, in_a_row: u32) -> Duration {
         #[cfg(test)]
         if let Some(first) = self.first_wait {
@@ -80,16 +96,23 @@ impl Work {
     /// call graph building from now until a comparison covers this request,
     /// so a query made right after a bind waits for it.
     pub(super) fn start_rescan(self: &Arc<Self>, requested: bool) {
-        self.request_comparison(requested, None, false);
+        self.request_comparison(requested, None, false, true);
     }
 
     /// As [`Self::start_rescan`], for the root's `configure`th configure.
-    pub(super) fn compare_for_configure(self: &Arc<Self>, configure: u64) {
+    /// `coverage` is how the watcher covers the root now: it can make a
+    /// comparison of every file unnecessary.
+    pub(super) fn compare_for_configure(
+        self: &Arc<Self>,
+        configure: u64,
+        coverage: Option<WatcherCoverage>,
+    ) {
         {
             let mut gap = self.gap_retry.lock();
             gap.configure = gap.configure.max(Some(configure));
+            gap.coverage = coverage;
         }
-        self.start_rescan(true);
+        self.request_comparison(true, None, false, false);
     }
 
     /// Whether the root's first `configures` configures have made their
@@ -101,16 +124,22 @@ impl Work {
     /// As [`Self::start_rescan`], and calls `done` once a comparison made
     /// after this request has succeeded or the checkout is gone.
     pub(super) fn request_gap_scan(self: &Arc<Self>, done: Done) {
-        self.request_comparison(false, Some(done), false);
+        self.request_comparison(false, Some(done), false, true);
     }
 
     /// As [`Self::start_rescan`], for a change that was reported but could
     /// not be recorded: until a comparison finds it, no plane is ready.
     pub(super) fn compare_after_failed_recording(self: &Arc<Self>) {
-        self.request_comparison(false, None, true);
+        self.request_comparison(false, None, true, true);
     }
 
-    fn request_comparison(self: &Arc<Self>, requested: bool, done: Option<Done>, missed: bool) {
+    fn request_comparison(
+        self: &Arc<Self>,
+        requested: bool,
+        done: Option<Done>,
+        missed: bool,
+        whole: bool,
+    ) {
         {
             let mut gap = self.gap_retry.lock();
             if self.stopped.load(Ordering::Acquire) {
@@ -129,6 +158,9 @@ impl Work {
             gap.request += 1;
             gap.requested |= requested;
             let request = gap.request;
+            if whole {
+                gap.whole = request;
+            }
             gap.done.extend(done.map(|done| (request, done)));
             if missed {
                 self.checkout.note_uncompared(None);
@@ -136,6 +168,9 @@ impl Work {
             if !gap.failed {
                 self.begin_comparing();
             }
+        }
+        if whole {
+            self.stop_waiting_for_cookie();
         }
         self.resume_comparison();
     }
@@ -205,10 +240,8 @@ impl Work {
             request,
             outcome: GapOutcome::Refused,
         };
-        self.runner.run(RESCAN_REQUEST, Pool::Refresh, move || {
-            let mut attempt = attempt;
-            attempt.run();
-        });
+        self.runner
+            .run(RESCAN_REQUEST, Pool::Refresh, move || attempt.run());
     }
 
     /// Returns whether a timer now waits for `at`.
@@ -262,7 +295,7 @@ impl Work {
         let mut finished = Vec::new();
         let mut report = false;
         match outcome {
-            GapOutcome::Compared { covers } => {
+            GapOutcome::Compared { covers, by_watcher } => {
                 if covers {
                     gap.covered = request;
                 }
@@ -277,8 +310,10 @@ impl Work {
                 if gap.owed() {
                     // Repeat at once the first time. A flood of lost events
                     // would otherwise keep the scan running without a pause.
-                    gap.unfinished += 1;
-                    if gap.unfinished > 1 {
+                    // Binds that keep coming cost no scan when the watcher
+                    // covers them, so they need no pause.
+                    gap.unfinished += u32::from(!by_watcher);
+                    if !by_watcher && gap.unfinished > 1 {
                         let wait = gap.wait(gap.unfinished - 1).min(COMPARE_REPEAT_MAX);
                         gap.retry.at = Some(Instant::now() + wait);
                         self.checkout.note_uncompared(None);
@@ -346,18 +381,34 @@ enum GapOutcome {
     /// scanned the files earlier published while it ran.
     Compared {
         covers: bool,
+        /// The watcher proved most files unchanged, so none of them was read.
+        by_watcher: bool,
     },
 }
 
-struct GapAttempt {
-    work: Arc<Work>,
+pub(super) struct GapAttempt {
+    pub(super) work: Arc<Work>,
     request: u64,
     outcome: GapOutcome,
 }
 
 impl GapAttempt {
-    fn run(&mut self) {
-        let work = &self.work;
+    /// Covers the requests up to `request`, made before the attempt goes on.
+    pub(super) fn cover(&mut self, request: u64) {
+        self.request = request;
+    }
+
+    /// Notes that the watcher and the few paths it does not report covered
+    /// the requests.
+    pub(super) fn covered_by_watcher(&mut self) {
+        self.outcome = GapOutcome::Compared {
+            covers: true,
+            by_watcher: true,
+        };
+    }
+
+    fn run(mut self) {
+        let work = Arc::clone(&self.work);
         if work.stopped.load(Ordering::Acquire) {
             return;
         }
@@ -370,6 +421,22 @@ impl GapAttempt {
             self.outcome = GapOutcome::WaitingForBuild;
             return;
         }
+        if building {
+            self.compare_every_file();
+        } else {
+            self.compare_what_the_watcher_leaves();
+        }
+    }
+
+    /// Scans the whole checkout.
+    pub(super) fn compare_every_file(mut self) {
+        let work = Arc::clone(&self.work);
+        if work.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        let building = work.checkout.is_building();
+        let proof = work.begin_proof();
+        self.cover(work.gap_retry.lock().request);
         // Left in place if the scan panics.
         self.outcome =
             GapOutcome::Failed(DataError::Scan("the scan stopped unexpectedly".to_string()));
@@ -377,7 +444,15 @@ impl GapAttempt {
             Ok(_) if building && work.defer_gap_scan_for_build(self.request, true) => {
                 GapOutcome::WaitingForBuild
             }
-            Ok(_) => GapOutcome::Compared { covers: !building },
+            Ok(_) => {
+                if !building {
+                    work.end_proof(proof);
+                }
+                GapOutcome::Compared {
+                    covers: !building,
+                    by_watcher: false,
+                }
+            }
             Err(DataError::Cancelled) => GapOutcome::Refused,
             Err(_) if crate::executor::current_job_cancelled() => GapOutcome::Refused,
             Err(error) => GapOutcome::Failed(error),

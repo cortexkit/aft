@@ -20,6 +20,13 @@ pub(super) struct Comparison {
 }
 
 impl Live {
+    /// The state queries see now, or `None` before the first publication.
+    pub(super) fn current(&self) -> Option<&CheckoutState> {
+        self.state
+            .as_deref()
+            .or_else(|| self.published.as_ref().map(|published| &published.state))
+    }
+
     /// The failure to report. An index that may lack changes is the wider
     /// problem, so it goes before a failed build or refresh.
     pub(super) fn reported_failure(&self) -> Option<Failure> {
@@ -78,21 +85,26 @@ impl Checkout {
     ///
     /// When the checkout cannot be scanned.
     pub fn rescan(&self) -> Result<usize, DataError> {
-        let current = {
-            let live = self.live.read().expect("no panics while holding it");
-            match (&live.state, &live.published) {
-                (Some(state), _) => Arc::clone(state),
-                (None, Some(published)) => Arc::new(published.state.clone()),
-                (None, None) => return Ok(0),
-            }
+        self.rescan_under(&self.layer.policy)
+            .map(|changed| changed.len())
+    }
+
+    /// [`Self::rescan`] on one thread, for a comparison nobody waits for.
+    /// Returns the paths that differed.
+    pub(crate) fn rescan_on_one_thread(&self) -> Result<Vec<Vec<u8>>, DataError> {
+        self.rescan_under(&ScanPolicy {
+            threads: 1,
+            ..self.layer.policy.clone()
+        })
+    }
+
+    fn rescan_under(&self, policy: &ScanPolicy) -> Result<Vec<Vec<u8>>, DataError> {
+        let Some(current) = self.state_now() else {
+            return Ok(Vec::new());
         };
-        let scanned = scan(
-            &self.root,
-            &self.layer.policy,
-            Some(&current),
-            &ChangeSink::default(),
-        )
-        .map_err(|error| DataError::Scan(error.to_string()))?;
+        note_source_work(&self.root, |work| work.comparisons += 1);
+        let scanned = scan(&self.root, policy, Some(&current), &ChangeSink::default())
+            .map_err(|error| DataError::Scan(error.to_string()))?;
         let changed = changed_members(&current, &scanned.state);
         let mut retry = changed.iter().cloned().collect::<BTreeSet<_>>();
         retry.extend(current.skipped_directories().keys().cloned());
@@ -100,6 +112,34 @@ impl Checkout {
         // Recording scans each path again under the same rules, so a change
         // recorded meanwhile is taken from the disk once more, not lost.
         self.record_paths(&retry.into_iter().collect::<Vec<_>>())?;
-        Ok(changed.len())
+        Ok(changed)
+    }
+
+    /// The state queries see now, or `None` before the first publication.
+    pub(crate) fn state_now(&self) -> Option<Arc<CheckoutState>> {
+        let live = self.live.read().expect("no panics while holding it");
+        live.state
+            .clone()
+            .or_else(|| live.current().cloned().map(Arc::new))
+    }
+
+    /// Folders and files that could not be read. Becoming readable changes
+    /// no content, so no watcher reports it reliably.
+    pub(crate) fn unread_paths(&self) -> BTreeSet<Vec<u8>> {
+        let Some(state) = self.state_now() else {
+            return BTreeSet::new();
+        };
+        state
+            .skipped_directories()
+            .keys()
+            .chain(
+                state
+                    .paths()
+                    .iter()
+                    .filter(|record| record.kind == PathKind::Unreadable)
+                    .map(|record| &record.path),
+            )
+            .cloned()
+            .collect()
     }
 }

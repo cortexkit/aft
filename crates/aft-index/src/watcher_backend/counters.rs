@@ -164,6 +164,7 @@ pub struct WatcherCounters {
     ))]
     pub(super) matcher_registration_gate: Mutex<Option<super::activity_tests::RegistrationGate>>,
     pub(super) bash_changes: super::change_sink::WatcherChanges,
+    pub(super) reporting: super::reporting::Reporting,
     overflow_ignore_evidence: AtomicU8,
     /// Legacy rescan work coalesces repeated drops, but a newly installed views
     /// snapshot must still learn that delivery was lost during that work.
@@ -605,15 +606,23 @@ impl WatcherCounters {
         paths: Vec<PathBuf>,
         candidates_dropped: Vec<PathBuf>,
     ) {
-        *self
-            .backend_exclusions
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = WatcherBackendExclusions {
-            matcher_generation,
-            paths,
-            candidates_dropped,
-            queue_depth: None,
-        };
+        let before = std::mem::replace(
+            &mut *self
+                .backend_exclusions
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            WatcherBackendExclusions {
+                matcher_generation,
+                paths,
+                candidates_dropped,
+                queue_depth: None,
+            },
+        );
+        if before.matcher_generation != matcher_generation {
+            // A folder that is watched only now may have changed since the
+            // rules stopped leaving it out.
+            self.note_reporting_break();
+        }
     }
 
     #[cfg(any(

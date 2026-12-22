@@ -133,6 +133,8 @@ pub struct SourceWork {
     /// Passes over the files: a scan reads every file whose stat does not
     /// prove its recorded content, and a build's scan parses what it reads.
     pub scans: usize,
+    /// Those of `scans` that compared the whole checkout with its state.
+    pub comparisons: usize,
     /// Full graph rebuilds, not text-only scans or incremental builds from
     /// another checkout's published graph.
     pub(crate) cold_builds: usize,
@@ -2383,11 +2385,7 @@ impl Checkout {
             .iter()
             .filter_map(|live| {
                 let live = live.read().expect("no panics while holding it");
-                live.state.as_deref().cloned().or_else(|| {
-                    live.published
-                        .as_ref()
-                        .map(|published| published.state.clone())
-                })
+                live.current().cloned()
             })
             .collect()
     }

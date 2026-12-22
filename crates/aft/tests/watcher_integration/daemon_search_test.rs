@@ -41,6 +41,10 @@ impl Daemon {
     }
 
     async fn start_with_attach_gate(root: &Path, state: &Path, gate: Option<&Path>) -> Self {
+        Self::start_with(root, state, gate, false).await
+    }
+
+    async fn start_with(root: &Path, state: &Path, gate: Option<&Path>, callgraph: bool) -> Self {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(state, std::fs::Permissions::from_mode(0o700)).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -67,7 +71,7 @@ impl Daemon {
             config.join("aft.jsonc"),
             json!({
                 "storage_dir": state.join("storage"),
-                "indexes": {"trigram": true, "semantic": false, "callgraph": false},
+                "indexes": {"trigram": true, "semantic": false, "callgraph": callgraph},
                 "git": {"co_author": "off"},
                 "bash": {"shell": "/bin/bash"},
             })
@@ -94,6 +98,10 @@ impl Daemon {
             .stderr(std::fs::File::create(state.join("daemon.stderr")).unwrap());
         if let Some(gate) = gate {
             command.env("AFT_TEST_WATCHER_ATTACH_GATE_FILE", gate);
+        }
+        if callgraph {
+            // How a bind compared the files is said in debug lines only.
+            command.env("RUST_LOG", "debug");
         }
         let child = command.spawn().unwrap();
         let (mut stream, _) = tokio::time::timeout(Duration::from_secs(30), listener.accept())
@@ -133,13 +141,24 @@ impl Daemon {
         )
         .await
         .unwrap();
+        let mut daemon = Self {
+            child,
+            stream,
+            corr: 10,
+        };
+        daemon.bind(root, 1, "watcher-search").await;
+        daemon
+    }
+
+    /// Binds one more route to `root` and waits for the reply.
+    async fn bind(&mut self, root: &Path, channel: u16, session: &str) {
         let bind = ModuleControlRequest::RouteBind {
-            route_channel: 1,
+            route_channel: channel,
             epoch: 1,
             target: RouteTarget::ToolProvider {
                 module_id: "aft".into(),
             },
-            identity: BindIdentity::new("opencode", "watcher-search"),
+            identity: BindIdentity::new("opencode", session),
             principal: Some(Principal::Direct),
             consumer_capabilities: None,
             admission_facts: Default::default(),
@@ -151,7 +170,7 @@ impl Daemon {
         let mut bind = serde_json::to_value(bind).unwrap();
         bind["identity"]["project_root"] = json!(root);
         write_frame(
-            &mut stream,
+            &mut self.stream,
             &Frame::build(
                 FrameType::Request,
                 Flags::new(false, Priority::Passive, false),
@@ -164,15 +183,16 @@ impl Daemon {
         )
         .await
         .unwrap();
-        let ack = receive(&mut stream).await;
-        assert_eq!(
-            serde_json::from_slice::<ModuleControlResponse>(&ack.body).unwrap(),
-            ModuleControlResponse::RouteBindAck {}
-        );
-        Self {
-            child,
-            stream,
-            corr: 10,
+        loop {
+            // Routes bound before may push frames of their own meanwhile.
+            let ack = receive(&mut self.stream).await;
+            if ack.header.ty == FrameType::Response && ack.header.corr == 1 {
+                assert_eq!(
+                    serde_json::from_slice::<ModuleControlResponse>(&ack.body).unwrap(),
+                    ModuleControlResponse::RouteBindAck {}
+                );
+                return;
+            }
         }
     }
 
@@ -713,4 +733,56 @@ fn file_window_token_found(reply: &Value, tool: &str, relative: &str, token: &st
                 }
         })
     })
+}
+
+/// How many binds of the daemon's root relied on its watcher so far.
+fn binds_proven_by_the_watcher(state: &Path) -> usize {
+    std::fs::read_to_string(state.join("daemon.stderr"))
+        .unwrap()
+        .lines()
+        .filter(|line| line.contains("data layer relies on the watcher of"))
+        .count()
+}
+
+#[tokio::test]
+async fn a_file_written_just_before_a_rebind_is_in_the_daemons_next_callgraph_answer() {
+    const BINDS: u16 = 8;
+    let _serial = crate::helpers::watcher_serial_lock();
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    let state = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src/shared.ts"), "export function shared() {}\n").unwrap();
+    git(root, &["init", "-q"]);
+    let mut daemon = Daemon::start_with(root, state.path(), None, true).await;
+    let callers = json!({"op": "callers", "filePath": "src/shared.ts", "symbol": "shared"});
+    daemon.call("callgraph", callers.clone()).await;
+    wait_watcher_intake(&mut daemon, root).await;
+
+    let mut slowest = Duration::ZERO;
+    for bind in 0..BINDS {
+        let caller = format!("caller{bind}");
+        std::fs::write(
+            root.join(format!("src/{caller}.ts")),
+            format!(
+                "import {{ shared }} from './shared';\nexport function {caller}() {{ shared(); }}\n"
+            ),
+        )
+        .unwrap();
+        daemon
+            .bind(root, bind + 2, &format!("session-{bind}"))
+            .await;
+        let asked = Instant::now();
+        let answer = daemon.call("callgraph", callers.clone()).await;
+        slowest = slowest.max(asked.elapsed());
+        assert!(answer.to_string().contains(&caller), "{caller}: {answer}");
+    }
+    let proven = binds_proven_by_the_watcher(state.path());
+    println!("binds proven by the watcher: {proven} of {BINDS}; slowest answer: {slowest:?}");
+    // A bind compares every file when the watcher is slow to report the
+    // marker file it waits for, which a busy host can cause now and then.
+    assert!(
+        proven > usize::from(BINDS) / 2,
+        "the watcher proved only {proven} of {BINDS} binds"
+    );
 }

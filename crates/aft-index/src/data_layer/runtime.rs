@@ -664,6 +664,9 @@ struct Work {
     rescanning: AtomicBool,
     retry: std::sync::Mutex<BuildRetry>,
     gap_retry: parking_lot::Mutex<gap_retry::GapRetry>,
+    rebind: parking_lot::Mutex<rebind::Rebind>,
+    /// A comparison that bounds what the watcher may miss is running.
+    comparing_in_background: Arc<AtomicBool>,
     /// Told when a build, refresh or fill round ends (see
     /// [`DataCheckout::on_status_change`]).
     status_listener: std::sync::Mutex<Option<StatusListener>>,
@@ -1855,6 +1858,7 @@ impl Drop for DataCheckout {
     // pool job still holds Work alive.
     fn drop(&mut self) {
         self.work.stopped.store(true, Ordering::Release);
+        self.work.forget_cookie();
         self.work.complete_stopped_gap();
         self.work.fold_retry.lock().timer.take();
         if let Some(quiet) = &self.quiet {
@@ -2061,6 +2065,8 @@ impl DataCheckout {
             rescanning: AtomicBool::new(false),
             retry: std::sync::Mutex::default(),
             gap_retry: parking_lot::Mutex::default(),
+            rebind: parking_lot::Mutex::default(),
+            comparing_in_background: Arc::new(AtomicBool::new(false)),
             missing_sources: parking_lot::Mutex::default(),
             status_listener: std::sync::Mutex::new(None),
             #[cfg(any(test, feature = "test-support"))]

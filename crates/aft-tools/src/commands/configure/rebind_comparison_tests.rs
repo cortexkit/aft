@@ -9,6 +9,7 @@ struct Project {
     ctx: Arc<AppContext>,
     root: PathBuf,
     storage: PathBuf,
+    drain: Option<Drain>,
     _temp: tempfile::TempDir,
 }
 
@@ -51,6 +52,7 @@ impl Project {
             ctx,
             root,
             storage,
+            drain: None,
             _temp: temp,
         };
         project.configure("first");
@@ -94,6 +96,51 @@ impl Project {
         crate::data_layer::runtime::root_bound(self.ctx.as_ref());
     }
 
+    /// A bound root as the daemon holds it: its background work runs on an
+    /// executor, and its watcher runs and is drained on a thread of its own.
+    fn watched() -> Self {
+        let mut project = Self::bound();
+        let executor = crate::context::Executor::new();
+        let root = crate::path_identity::ProjectRootId::from_path(&project.root).unwrap();
+        assert!(executor.register_actor(root, Arc::clone(&project.ctx)));
+        project.ctx.mark_subc_bound();
+        project.drain = Some(Drain::start(Arc::clone(&project.ctx), executor));
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while project.ctx.watcher_coverage().is_none() {
+            assert!(Instant::now() < deadline, "the watcher did not start");
+            thread::sleep(Duration::from_millis(10));
+        }
+        // The first bind after the watcher started compares every file.
+        project.bind("watched");
+        project.settle();
+        project
+    }
+
+    fn bind(&self, session: &str) {
+        self.configure(session);
+        self.tail();
+    }
+
+    fn comparisons(&self) -> usize {
+        source_work_for_test(&self.root).comparisons
+    }
+
+    fn write(&self, relative: &str, text: &str) {
+        let path = self.root.join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    /// The view a call-graph query sent now answers from.
+    fn answer(&self) -> crate::data_layer::checkout::CheckoutView {
+        use crate::data_layer::runtime::Fresh;
+        match self.ctx.data_checkout().unwrap().fresh_callgraph_view() {
+            Fresh::Ready(view) => view,
+            Fresh::Building => panic!("the call graph is still building"),
+            Fresh::Failed(failure) => panic!("the call graph failed: {}", failure.error),
+        }
+    }
+
     fn settle(&self) {
         self.ctx
             .data_checkout()
@@ -104,6 +151,89 @@ impl Project {
     fn scans(&self) -> usize {
         source_work_for_test(&self.root).scans
     }
+}
+
+/// Drains the watcher as the daemon's maintenance does.
+struct Drain {
+    stop: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
+    _executor: crate::context::Executor,
+}
+
+impl Drain {
+    fn start(ctx: Arc<AppContext>, executor: crate::context::Executor) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        let thread = thread::spawn(move || {
+            while !stopped.load(Ordering::SeqCst) {
+                crate::runtime_drain::drain_watcher_events_bounded(
+                    &ctx,
+                    crate::runtime_drain::WATCHER_PATH_DRAIN_BATCH_CAP,
+                );
+                thread::sleep(Duration::from_millis(20));
+            }
+        });
+        Self {
+            stop,
+            thread: Some(thread),
+            _executor: executor,
+        }
+    }
+}
+
+impl Drain {
+    fn halt(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for Drain {
+    fn drop(&mut self) {
+        self.halt();
+    }
+}
+
+#[test]
+fn a_file_written_just_before_a_rebind_is_in_the_next_answer() {
+    const BINDS: usize = 10;
+    let _git_env = crate::test_env::hermetic_git_env_guard();
+    let mut project = Project::watched();
+    // The daemon can have no worker free to drain the watcher while the
+    // query waits.
+    project.drain.as_mut().unwrap().halt();
+    let before = project.comparisons();
+    for bind in 0..BINDS {
+        let file = format!("src/added{bind}.rs");
+        project.write(&file, &format!("pub fn added{bind}() {{}}\n"));
+        project.configure(&format!("bind-{bind}"));
+        assert!(project.answer().callgraph_has_file(&file), "{file}");
+        project.tail();
+    }
+    project.settle();
+    // A bind compares every file when the watcher is slow to report the
+    // marker file it waits for, which a busy host can cause now and then.
+    assert!(
+        project.comparisons() - before < BINDS / 2,
+        "the watcher proves the files unchanged"
+    );
+}
+
+#[test]
+fn a_bind_after_an_unbind_compares_every_file() {
+    let _git_env = crate::test_env::hermetic_git_env_guard();
+    let project = Project::watched();
+    let before = project.comparisons();
+    project.ctx.mark_subc_unbound();
+    project.write("src/unbound.rs", "pub fn unbound() {}\n");
+    project.configure("again");
+    project.ctx.mark_subc_bound();
+    project.tail();
+    assert!(project.answer().callgraph_has_file("src/unbound.rs"));
+    project.settle();
+    assert!(project.comparisons() > before);
 }
 
 #[test]

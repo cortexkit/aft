@@ -216,6 +216,8 @@ impl ProjectWatcher {
         }
         // Edits in a directory inotify couldn't watch reach the index only at
         // the next rescan, so name the gaps where an operator will look.
+        let unwatched = !gaps.is_empty();
+        counters.set_reporting_incomplete(unwatched);
         if let Some(first) = gaps.first() {
             crate::slog_warn!(
                 "watcher could not watch {} path(s) under {}; first: {} ({:?})",
@@ -345,6 +347,10 @@ impl ProjectWatcher {
                                 }
                                 thread_count.store(watched_directories.len(), Ordering::Release);
                                 rebuild_needed = false;
+                                // Files in the folders watched from here on may
+                                // have changed unreported until now.
+                                counters.note_reporting_break();
+                                counters.set_reporting_incomplete(unwatched);
                                 if let Some(sequence) = work.repair_sequence {
                                     // A loss during the walk needs a new walk; acknowledge
                                     // only what was pending when this walk started.
@@ -402,6 +408,7 @@ impl ProjectWatcher {
                         );
                         thread_count.store(watched_directories.len(), Ordering::Release);
                         rebuild_needed = true;
+                        counters.set_reporting_incomplete(true);
                         observed_generation = Some(generation);
 
                         counters.set_backend_exclusions(

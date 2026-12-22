@@ -25,6 +25,34 @@ pub struct TextSource {
     pub checkout: Arc<DataCheckout>,
 }
 
+/// Under which circumstances a root's watcher reports every change. Two equal
+/// values mean that the same watcher ran the whole time between them, lost
+/// no event, and that neither the root's configuration nor the ignore rules
+/// it loaded changed.
+#[derive(Clone, Debug)]
+pub struct WatcherCoverage {
+    /// The watcher itself: no other one has the same flag.
+    #[doc(hidden)]
+    pub watcher: Arc<std::sync::atomic::AtomicBool>,
+    /// Its count of lost events and changed ignore rules.
+    #[doc(hidden)]
+    pub breaks: u64,
+    /// The generation of the ignore rules it applies.
+    #[doc(hidden)]
+    pub rules: u64,
+    /// The root's configure generation, which an unbind changes too.
+    #[doc(hidden)]
+    pub configured: u64,
+}
+
+impl PartialEq for WatcherCoverage {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.watcher, &other.watcher)
+            && (self.breaks, self.rules, self.configured)
+                == (other.breaks, other.rules, other.configured)
+    }
+}
+
 pub type ExternalMemberCheck<'a> = Box<dyn Fn(&Path, bool) -> bool + 'a>;
 
 /// Runtime-owned state, exposed without giving the index an application context.
@@ -43,6 +71,11 @@ pub trait IndexHost: Send + Sync {
     /// How many configures of this root have succeeded.
     fn configures(&self) -> u64 {
         0
+    }
+    /// How the root's watcher covers it now, or `None` when changes can go
+    /// unreported: no watcher runs, or a gap in its reports is still open.
+    fn watcher_coverage(&self) -> Option<WatcherCoverage> {
+        None
     }
     fn data_meaning_config(&self) -> Option<SemanticBackendConfig>;
     fn data_layer_withheld(&self) -> Option<Withheld>;
@@ -98,6 +131,9 @@ impl<T: IndexHost + ?Sized> IndexHost for Arc<T> {
     }
     fn configures(&self) -> u64 {
         (**self).configures()
+    }
+    fn watcher_coverage(&self) -> Option<WatcherCoverage> {
+        (**self).watcher_coverage()
     }
     fn data_meaning_config(&self) -> Option<SemanticBackendConfig> {
         (**self).data_meaning_config()

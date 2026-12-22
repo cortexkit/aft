@@ -670,10 +670,13 @@ where
         }
     };
 
+    let thread_id = join.thread().id();
+    let mut runtime = WatcherThreadHandle::new(shutdown, join);
+    runtime.set_attached_flag(Arc::clone(&attached));
     let prepared = PreparedWatcher {
         dispatch: dispatch_rx,
-        thread_id: join.thread().id(),
-        runtime: WatcherThreadHandle::new(shutdown, join),
+        thread_id,
+        runtime,
         sees_config: None,
         attached,
     };

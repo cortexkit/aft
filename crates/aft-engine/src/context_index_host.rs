@@ -126,6 +126,9 @@ impl IndexHost for AppContext {
     fn configures(&self) -> u64 {
         self.data_layer_configures.succeeded.load(Ordering::Acquire)
     }
+    fn watcher_coverage(&self) -> Option<crate::data_layer::host::WatcherCoverage> {
+        self.watcher_coverage()
+    }
     fn data_meaning_config(&self) -> Option<crate::config::SemanticBackendConfig> {
         self.data_meaning_config()
     }
