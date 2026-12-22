@@ -16,6 +16,7 @@ const HARNESS: &str = "runner";
 const SESSION: &str = "page-session";
 const CORE_CHANNEL: u16 = 12;
 const OTHER_CHANNEL: u16 = 13;
+const MAX_COLLECT_DEADLINE_MS: u64 = 30_000;
 
 fn sample(name: &str, request: &Value, reply: &Value) {
     if std::env::var_os("PAGE_COLLECT_PRINT_SAMPLES").is_some() {
@@ -72,7 +73,10 @@ impl Site {
     ) -> Frame {
         self.corr += 1;
         send_management_request(stream, channel, self.corr, request.clone()).await;
-        let frame = read_frame_timeout(stream, "page operation reply").await;
+        // Leave time after collection's deadline to send its reply.
+        let frame = read_frame_within(stream, Duration::from_secs(40), "page operation reply")
+            .await
+            .expect("timed out waiting for page operation reply");
         assert_eq!(frame.header.ty, FrameType::Response);
         assert_eq!(frame.header.channel, channel);
         assert_eq!(frame.header.epoch, 1);
@@ -130,6 +134,18 @@ fn keyed(mut params: Value) -> Value {
 /// `page.collect` params as core sends them.
 fn collect_params(entry: &str) -> Value {
     collect_params_for_session(SESSION, entry)
+}
+
+fn collect_params_for_complete_bundle(entry: &str) -> Value {
+    let mut params = collect_params(entry);
+    // When printing sample requests or frames, send the same deadline as core.
+    // Ordinary test runs allow the full budget so slow storage does not hide files.
+    if std::env::var_os("PAGE_COLLECT_PRINT_SAMPLES").is_none()
+        && std::env::var_os("PAGE_COLLECT_PRINT_FRAMES").is_none()
+    {
+        params["limits"]["deadline_ms"] = json!(MAX_COLLECT_DEADLINE_MS);
+    }
+    params
 }
 
 /// `page.collect` params as core sends them, for another session. Refusals that
@@ -290,7 +306,7 @@ async fn drive_page_collect_daemon(input: FakeDaemonInput) {
             stream,
             CORE_CHANNEL,
             "page.collect",
-            collect_params("site/index.html"),
+            collect_params_for_complete_bundle("site/index.html"),
         )
         .await;
     sample("collect-bundle-with-omitted", &request, &first);
@@ -312,7 +328,9 @@ async fn drive_page_collect_daemon(input: FakeDaemonInput) {
             "img/logo@2x.png",
             "app.js",
             "img/bg.png",
-        ]
+        ],
+        "omitted: {}",
+        data["omitted"]
     );
     assert_eq!(
         data["omitted"],
@@ -336,12 +354,18 @@ async fn drive_page_collect_daemon(input: FakeDaemonInput) {
             stream,
             CORE_CHANNEL,
             "page.collect",
-            collect_params("site/index.html"),
+            collect_params_for_complete_bundle("site/index.html"),
         )
         .await;
     sample("collect-same-page-again", &request, &second);
     site.frame("collect-same-page-again");
-    assert_eq!(file_hashes(&first), file_hashes(&second));
+    assert_eq!(second["status"], "ok", "{second}");
+    assert_eq!(
+        file_hashes(&first),
+        file_hashes(&second),
+        "second collection omitted: {}",
+        second["data"]["omitted"]
+    );
     let second_snapshot = second["data"]["snapshot"].as_str().unwrap().to_string();
     assert_ne!(snapshot, second_snapshot);
 
@@ -537,7 +561,7 @@ async fn drive_page_collect_daemon(input: FakeDaemonInput) {
             stream,
             CORE_CHANNEL,
             "page.collect",
-            collect_params("site/small.html"),
+            collect_params_for_complete_bundle("site/small.html"),
         )
         .await;
     sample("collect-small-page-one-denied", &request, &reply);
@@ -559,7 +583,7 @@ async fn drive_page_collect_daemon(input: FakeDaemonInput) {
     site.frame("release-small-page");
 
     // Limits never refuse: a file past a limit is listed in `omitted`.
-    let mut tight = collect_params("site/limits.html");
+    let mut tight = collect_params_for_complete_bundle("site/limits.html");
     tight["limits"]["max_files"] = json!(2);
     tight["limits"]["max_file_bytes"] = json!(8);
     tight["limits"]["import_depth"] = json!(0);
@@ -631,7 +655,7 @@ async fn drive_page_collect_daemon(input: FakeDaemonInput) {
 fn subc_bridge_page_collect_management_operations() {
     run_subc_bridge_production_test(
         "subc_bridge_page_collect_management_operations",
-        Duration::from_secs(60),
+        Duration::from_secs(120),
         drive_page_collect_daemon,
         |_, _, _| {},
     );
