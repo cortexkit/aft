@@ -148,6 +148,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
+      - name: Resolve Linux x64 release notices
+        timeout-minutes: 2
+        uses: cortexkit/commons/.github/actions/third-party-notices@1ea438a063c3b98a566cbf6f8e8b99b2ae873d2e
+        with:
+          manifest-paths: crates/aft/Cargo.toml
+          target: x86_64-unknown-linux-gnu
+          features: wasm-grammars
+          program-name: ck-aft
+          output: ${{ runner.temp }}/THIRD-PARTY-NOTICES.md
       - uses: ./.github/actions/setup-bun
         with:
           bun-version-file: .bun-version

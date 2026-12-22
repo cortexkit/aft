@@ -6,6 +6,9 @@ on:
       rust_version:
         description: Rust version used to build the shipped ARM64 binary
         value: ${{ jobs.build-darwin-arm64.outputs.rust_version }}
+      darwin_x64_rust_version:
+        description: Rust version used to build the shipped x64 binary
+        value: ${{ jobs.build-darwin-x64.outputs.rust_version }}
       darwin_arm64_hold_granted:
         description: Whether MOTOR granted the ARM64 build a Mac mini hold
         value: ${{ jobs.build-darwin-arm64.outputs.hold_granted }}
@@ -97,6 +100,7 @@ jobs:
     timeout-minutes: 200
     outputs:
       hold_granted: ${{ steps.hold.outputs.granted }}
+      rust_version: ${{ steps.bundle.outputs.rust_version }}
     env:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: sccache
@@ -117,6 +121,7 @@ jobs:
           release-window: "true"
 
       - name: Build and package macOS x64
+        id: bundle
         if: steps.hold.outputs.granted == 'true'
         uses: ./.github/actions/release-darwin-x64
         timeout-minutes: 150

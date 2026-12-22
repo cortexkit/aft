@@ -1,0 +1,29 @@
+# Third-party notices for the installer ZIPs
+
+The release workflow runs the shared notice generator for the six shipped Rust
+targets. Windows resolves both `crates/aft` and `crates/aft-mxc-launch`. The
+same target, release features, and Rust version are used to check the finished
+ZIP. The Cargo section varies by target; the supplemental component list is
+shared and identifies components that only ship on some targets.
+
+## Components and inclusion evidence
+
+| Component | How it gets into the ZIP |
+| --- | --- |
+| SQLite | [`crates/aft/Cargo.toml`](../crates/aft/Cargo.toml) enables `rusqlite/bundled`. The locked `libsqlite3-sys` 0.40.0 build script compiles `sqlite3/sqlite3.c`. The shared action detects the bundled copy and lists its public-domain blessing separately from the Rust bindings' MIT license. |
+| jemalloc | [`crates/aft-base/Cargo.toml`](../crates/aft-base/Cargo.toml) enables the allocator only on Linux. The locked `tikv-jemalloc-sys` runs the embedded jemalloc build and links the static library; its BSD notice is separate from the Rust bindings' license. |
+| liblzma | `lzma-sys` 0.1.20 builds `xz-5.2/src/liblzma` and two `tuklib` C files on MSVC. On other targets it does so if it cannot use system liblzma or static linking is requested. Its `COPYING` covers this public-domain code, not the crate's Rust bindings or the non-shipped XZ command-line tools. |
+| Tree-sitter native runtime and grammars | [`crates/aft-parse/Cargo.toml`](../crates/aft-parse/Cargo.toml) lists the locked `tree-sitter` and grammar crates. Their build scripts compile the native runtime and parser/scanner C code; their crate notices cover that code. The generator omits CortexKit's own crates, including the SCSS fork, so we list that grammar's upstream license separately. Tree-sitter also includes the ICU and portable endian headers in `lib/src/unicode.h`; their terms are independent of Tree-sitter's MIT license. |
+| Wasmtime and Pulley | AFT's `wasm-grammars` feature enables the Wasmtime-backed runtime in [`crates/aft-parse`](../crates/aft-parse/Cargo.toml). The locked Wasmtime crates cover their bundled helper C/assembly sources under their declared license, including its LLVM exception. The C runtime embeds Tree-sitter's own MIT-licensed WASM standard library (`wasm_store.c` includes `wasm-stdlib.h`). The separate WASM programs in the grammar cache do not ship with the binary. |
+| MXC SDK | Windows release jobs separately build [`aft-mxc-launch`](../crates/aft-mxc-launch/Cargo.toml), which links the pinned Microsoft `mxc-sdk` with its default (empty) feature set. The launcher ships next to `ck-aft.exe`; the SDK's optional WSL and microVM bundles are not enabled. |
+| ai-tokenizer | [`aft-tokenizer`](../crates/aft-tokenizer/README.md) compiles `claude_data.rs`, generated from the npm package's Claude encoding. The source version is recorded in [`benchmarks/compression-tokens/bun.lock`](../benchmarks/compression-tokens/bun.lock). No Node modules are needed to build or run the binary. |
+| Public Suffix List | [`psl.rs`](../crates/secret-rules/src/scope/psl.rs) pins the original dataset and includes it with `include_str!`. The component entry links to the exact MPL source. |
+
+The release links ONNX Rust bindings with `load-dynamic`. The ONNX Runtime
+shared library and embedding/reranking model and tokenizer snapshots are
+installed separately; none are included in these ZIPs. The repository's
+[`grammars/`](../grammars/README.md) pins, test fixtures and grammar release
+pipeline do not supply packaged binaries here; AFT embeds its own download
+manifest and fetches actual WASM grammars separately. The JavaScript packages
+and their built web assets are not embedded. AFT-authored configuration, tool
+schemas and templates are not third-party components.
