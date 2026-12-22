@@ -11,16 +11,79 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{bounded, select_biased, Sender};
+use crossbeam_channel::{
+    bounded, select_biased, Receiver, RecvTimeoutError, SendTimeoutError, Sender,
+};
 
 use super::{initialize_cancellation::InitializeCancellation, transport, LspError};
 
+// Running-server callers may hold the manager lock on an executor thread.
+// Do not make them wait for a wedged server to drain its pipe.
 pub(crate) const STDIN_WRITE_TIMEOUT: Duration = Duration::from_millis(250);
+
+#[derive(Clone)]
+pub(super) struct InitializeWrite {
+    pub(super) deadline: Instant,
+    pub(super) cancellation: Option<Arc<InitializeCancellation>>,
+}
+
+impl InitializeWrite {
+    fn cancelled(&self) -> Option<Instant> {
+        self.cancellation
+            .as_deref()
+            .and_then(InitializeCancellation::deadline)
+    }
+
+    fn check_dispatch(&self) -> Result<(), LspError> {
+        if self.cancelled().is_some() {
+            Err(LspError::ProjectClosed)
+        } else if Instant::now() >= self.deadline {
+            Err(initialize_write_timeout())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn poll_until(&self, until: Instant) -> Instant {
+        // Process exit can shorten the cancellation grace while the writer
+        // is blocked. Recheck that cutoff without interrupting the frame.
+        if self.cancellation.is_some() {
+            until.min(Instant::now() + Duration::from_millis(50))
+        } else {
+            until
+        }
+    }
+
+    fn wait_for_ack(
+        &self,
+        rx: &Receiver<Result<u64, LspError>>,
+    ) -> Result<Result<u64, LspError>, RecvTimeoutError> {
+        loop {
+            let until = self
+                .cancelled()
+                .map_or(self.deadline, |cancelled| cancelled.min(self.deadline));
+            let result = rx.recv_deadline(self.poll_until(until));
+            if matches!(result, Err(RecvTimeoutError::Timeout)) && Instant::now() < until {
+                continue;
+            }
+            // A successful write means initialize may already be in flight.
+            // Let the client wait for the reply up to the cancellation cutoff.
+            if !matches!(result, Ok(Ok(_))) && self.cancelled().is_some() {
+                return Ok(Err(LspError::ProjectClosed));
+            }
+            return result;
+        }
+    }
+}
+
+fn initialize_write_timeout() -> LspError {
+    LspError::Timeout("stdin write exceeded the initialize deadline".into())
+}
 
 struct WriteJob {
     payload: String,
     done: Sender<Result<u64, LspError>>,
-    startup: Option<Arc<InitializeCancellation>>,
+    startup: Option<InitializeWrite>,
 }
 
 #[derive(Clone)]
@@ -61,10 +124,10 @@ impl LspWriter {
                         let _guard = worker_lock
                             .lock()
                             .map_err(|_| LspError::Io(io::Error::other("writer lock poisoned")))?;
-                        // Check at dispatch, not at enqueue: a frame waiting in
-                        // the writer queue must not start after cancellation.
-                        if job.startup.as_ref().is_some_and(|s| s.deadline().is_some()) {
-                            return Err(LspError::ProjectClosed);
+                        // A queued handshake frame must not start after its
+                        // deadline or after the project closed.
+                        if let Some(startup) = &job.startup {
+                            startup.check_dispatch()?;
                         }
                         // Order actual FIFO dispatch, not time spent waiting
                         // in the writer queue. Only successful sends expose
@@ -123,44 +186,62 @@ impl LspWriter {
     }
 
     pub(crate) fn send_ordered(&self, payload: String) -> Result<u64, LspError> {
-        self.send_startup(payload, None)
+        self.send_with_budget(payload, None)
     }
 
-    pub(super) fn send_startup(
+    pub(super) fn send_with_budget(
         &self,
         payload: String,
-        startup: Option<Arc<InitializeCancellation>>,
+        startup: Option<InitializeWrite>,
     ) -> Result<u64, LspError> {
         if self.is_unresponsive() {
             return Err(LspError::ServerNotReady("server not responding".into()));
         }
         let observed = self.received_count();
-        let deadline = Instant::now() + STDIN_WRITE_TIMEOUT;
+        let deadline = startup.as_ref().map_or_else(
+            || Instant::now() + STDIN_WRITE_TIMEOUT,
+            |startup| startup.deadline,
+        );
         let (done, rx) = bounded(1);
-        if self
-            .tx
-            .send_deadline(
-                WriteJob {
-                    payload,
-                    done,
-                    startup,
-                },
-                deadline,
-            )
-            .is_err()
-        {
-            self.mark_unresponsive_if_silent(observed);
-            return Err(LspError::ServerNotReady(
-                "server not responding: stdin writer unavailable".into(),
-            ));
+        let mut job = WriteJob {
+            payload,
+            done,
+            startup: startup.clone(),
+        };
+        loop {
+            if let Some(startup) = &startup {
+                startup.check_dispatch()?;
+            }
+            let until = startup
+                .as_ref()
+                .map_or(deadline, |startup| startup.poll_until(deadline));
+            match self.tx.send_deadline(job, until) {
+                Ok(()) => break,
+                Err(SendTimeoutError::Timeout(queued)) if startup.is_some() => job = queued,
+                Err(_) => {
+                    self.mark_unresponsive_if_silent(observed);
+                    return Err(LspError::ServerNotReady(
+                        "server not responding: stdin writer unavailable".into(),
+                    ));
+                }
+            }
         }
-        match rx.recv_deadline(deadline) {
+        let result = match &startup {
+            Some(startup) => startup.wait_for_ack(&rx),
+            None => rx.recv_deadline(deadline),
+        };
+        match result {
             Ok(result) => result,
+            Err(RecvTimeoutError::Disconnected) if startup.is_some() => Err(
+                LspError::ServerNotReady("stdin writer disconnected during initialize".into()),
+            ),
             Err(_) => {
                 self.mark_unresponsive_if_silent(observed);
-                Err(LspError::Timeout(
-                    "server not responding: stdin write exceeded 250ms".into(),
-                ))
+                Err(if startup.is_some() {
+                    initialize_write_timeout()
+                } else {
+                    LspError::Timeout("server not responding: stdin write exceeded 250ms".into())
+                })
             }
         }
     }
@@ -228,5 +309,32 @@ impl LspWriter {
             panic!("poison lsp writer for test");
         })
         .join();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancelled_initialize_preserves_the_ack_for_a_dispatched_write() {
+        let cancellation = Arc::new(InitializeCancellation::default());
+        let initialize = InitializeWrite {
+            deadline: Instant::now() + Duration::from_secs(30),
+            cancellation: Some(Arc::clone(&cancellation)),
+        };
+        let (done, ack) = bounded(1);
+
+        initialize.check_dispatch().unwrap();
+        // The server can receive the frame and the project can close before
+        // the startup worker observes the write acknowledgement.
+        cancellation.cancel(None);
+        done.send(Ok(7)).unwrap();
+
+        assert_eq!(initialize.wait_for_ack(&ack).unwrap().unwrap(), 7);
+        assert!(matches!(
+            initialize.check_dispatch(),
+            Err(LspError::ProjectClosed)
+        ));
     }
 }

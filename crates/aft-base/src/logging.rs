@@ -303,7 +303,8 @@ fn canonical_slog_target(target: &str) -> std::borrow::Cow<'_, str> {
     match target.split_once("::") {
         Some((
             "aft_base" | "aft_db" | "aft_parse" | "aft_engine" | "aft_tools" | "aft_subc"
-            | "aft_edit" | "aft_index" | "aft_inspect" | "aft_github" | "aft_shell",
+            | "aft_edit" | "aft_index" | "aft_inspect" | "aft_github" | "aft_shell"
+            | "aft_compress" | "aft_net",
             module,
         )) => format!("aft::{module}").into(),
         _ => target.into(),
@@ -2352,12 +2353,12 @@ pub fn take_slow_tool_call_logs_for_test() -> Vec<String> {
 /// Log level for a tool call that exceeded `SLOW_TOOL_CALL_THRESHOLD`.
 ///
 /// Plugin plumbing calls (completion drains, status polls, detach checks) run
-/// in the background and made up about half of all slow-call warnings, which
+/// in the background and made up about half of all slow-call records, which
 /// buried the slow calls an agent actually waited on. They still log at debug
 /// so a slow drain can be investigated with debug logging on.
 fn slow_tool_call_level(caller: ToolCallCaller) -> log::Level {
     match caller {
-        ToolCallCaller::Agent => log::Level::Warn,
+        ToolCallCaller::Agent => log::Level::Info,
         ToolCallCaller::Plumbing => log::Level::Debug,
     }
 }
@@ -2369,7 +2370,7 @@ pub fn note_tool_call_trace(
     name: &str,
     session: &str,
     root: &Path,
-    channel: u16,
+    (channel, epoch): (u16, u32),
     corr: u64,
     phases: ToolCallPhaseDurations,
     caller: ToolCallCaller,
@@ -2440,7 +2441,7 @@ pub fn note_tool_call_trace(
         use std::fmt::Write as _;
         let _ = write!(
             detail,
-            " pre_dispatch_ms={:.3} pre_dispatch_other_ms={:.3}",
+            " epoch={epoch} pre_dispatch_ms={:.3} pre_dispatch_other_ms={:.3}",
             duration_millis_f64(phases.pre_dispatch),
             duration_millis_f64(phases.pre_dispatch_other),
         );
@@ -3651,7 +3652,7 @@ pub mod tests {
             name,
             "test-session",
             Path::new("/repo"),
-            7,
+            (7, 42),
             1,
             slow_phases(),
             caller,
@@ -3661,7 +3662,9 @@ pub mod tests {
                 .borrow_mut()
                 .drain(..)
                 .inspect(|(_, message)| {
-                    assert!(message.starts_with(&format!("slow tool_call name={name} ")))
+                    assert!(message.starts_with(&format!("slow tool_call name={name} ")));
+                    assert!(message.contains(" channel=7 corr=1 "));
+                    assert!(message.contains(" epoch=42 "));
                 })
                 .map(|(level, _)| level)
                 .collect()
@@ -3684,7 +3687,7 @@ pub mod tests {
     }
 
     #[test]
-    fn slow_plumbing_call_logs_at_debug_while_slow_agent_call_warns() {
+    fn slow_plumbing_call_logs_at_debug_while_slow_agent_call_logs_at_info() {
         assert_eq!(
             slow_call_levels("bash_drain_completions", ToolCallCaller::Plumbing),
             vec![log::Level::Debug]
@@ -3695,16 +3698,16 @@ pub mod tests {
         );
         assert_eq!(
             slow_call_levels("bash_status", ToolCallCaller::Agent),
-            vec![log::Level::Warn]
+            vec![log::Level::Info]
         );
         assert_eq!(
             slow_call_levels("read", ToolCallCaller::Agent),
-            vec![log::Level::Warn]
+            vec![log::Level::Info]
         );
     }
 
     #[test]
-    fn slow_intentional_wait_excludes_execution_but_warns_for_overhead() {
+    fn slow_intentional_wait_excludes_execution_but_logs_overhead() {
         let mut phases = slow_phases();
         phases.intentional_wait = true;
         phases.execute = Duration::from_secs(120);
@@ -3714,7 +3717,7 @@ pub mod tests {
             "bash_watch",
             "waiting-session",
             Path::new("/repo"),
-            7,
+            (7, 1),
             1,
             phases.clone(),
             ToolCallCaller::Agent,
@@ -3727,14 +3730,14 @@ pub mod tests {
             "bash_watch",
             "waiting-session",
             Path::new("/repo"),
-            7,
+            (7, 1),
             2,
             phases.clone(),
             ToolCallCaller::Agent,
         );
         let lines = SLOW_TOOL_CALL_CAPTURE.with(|captured| captured.take());
         assert_eq!(lines.len(), 1);
-        assert_eq!(lines[0].0, log::Level::Warn);
+        assert_eq!(lines[0].0, log::Level::Info);
 
         phases.intentional_wait = false;
         phases.queue = Duration::ZERO;
@@ -3743,14 +3746,14 @@ pub mod tests {
             "bash",
             "waiting-session",
             Path::new("/repo"),
-            7,
+            (7, 1),
             3,
             phases,
             ToolCallCaller::Agent,
         );
         let lines = SLOW_TOOL_CALL_CAPTURE.with(|captured| captured.take());
         assert_eq!(lines.len(), 1);
-        assert_eq!(lines[0].0, log::Level::Warn);
+        assert_eq!(lines[0].0, log::Level::Info);
     }
 
     #[test]
@@ -3762,7 +3765,7 @@ pub mod tests {
             "read",
             "test-session",
             Path::new("/repo"),
-            7,
+            (7, 1),
             1,
             phases,
             ToolCallCaller::Agent,
@@ -3779,7 +3782,7 @@ pub mod tests {
             "tool.catalog",
             "catalog-fast",
             Path::new("/repo"),
-            7,
+            (7, 1),
             1,
             phases,
             ToolCallCaller::Agent,

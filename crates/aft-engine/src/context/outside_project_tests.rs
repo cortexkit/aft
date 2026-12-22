@@ -7,7 +7,7 @@ use crate::config::{Config, OutsideProject};
 use crate::db::access_grants::{self, ScopeKey};
 use crate::language::StubProvider;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 struct Fixture {
     _dir: tempfile::TempDir,
@@ -70,7 +70,7 @@ fn outside_project_read_and_write_matrix() {
     let f = Fixture::new();
     let owner = Arc::new(());
     let _temp = access_policy::temp::override_roots_for_test(Vec::new());
-    let db = Arc::new(Mutex::new(
+    let db = Arc::new(crate::db::DbMutex::new(
         crate::db::open(&f.ctx.storage_dir().join("aft.db")).unwrap(),
     ));
     f.ctx.set_db(db.clone());
@@ -611,7 +611,7 @@ fn outside_project_distinguishes_powershell_reads_and_writes() {
         assert_eq!(saved[0].path, crate::policy_path::policy_path(&target));
         assert_ne!(saved[0].path, target, "Windows grant keys are not verbatim");
     }
-    f.ctx.set_db(Arc::new(Mutex::new(db)));
+    f.ctx.set_db(Arc::new(crate::db::DbMutex::new(db)));
     let _scope = access_policy::scope_guard(Some(key));
 
     for setting in [OutsideProject::Refuse, OutsideProject::Allow] {
@@ -683,7 +683,7 @@ fn saved_outside_grant_probe_requires_scope_operation_and_unblocked_path() {
         },
     )
     .unwrap();
-    f.ctx.set_db(Arc::new(Mutex::new(db)));
+    f.ctx.set_db(Arc::new(crate::db::DbMutex::new(db)));
     f.set(OutsideProject::Refuse);
     assert!(!covered(AccessOperation::Read, GrantKind::File));
     let _scope = access_policy::scope_guard(Some(key));
@@ -768,7 +768,7 @@ fn outside_project_read_grant_does_not_cover_working_directory_writes() {
         },
     )
     .unwrap();
-    f.ctx.set_db(Arc::new(Mutex::new(db)));
+    f.ctx.set_db(Arc::new(crate::db::DbMutex::new(db)));
     let _scope = access_policy::scope_guard(Some(key));
     f.set(OutsideProject::Refuse);
     let check = |line| {

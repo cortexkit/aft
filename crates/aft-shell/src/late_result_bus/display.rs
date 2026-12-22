@@ -129,7 +129,7 @@ pub(super) fn invalidate_reader() {
 }
 
 pub(super) fn reader() -> Result<Option<String>, subc_protocol::ErrorBody> {
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     if let Some(reader) = TEST_READER.with(|reader| reader.borrow().clone()) {
         return Ok(reader);
     }
@@ -137,7 +137,7 @@ pub(super) fn reader() -> Result<Option<String>, subc_protocol::ErrorBody> {
 }
 
 pub(super) fn reader_for_read() -> Result<Option<DisplayReader>, subc_protocol::ErrorBody> {
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     if let Some(reader) = TEST_READER.with(|reader| reader.borrow().clone()) {
         return Ok(reader.map(|module_id| DisplayReader {
             module_id,
@@ -147,12 +147,12 @@ pub(super) fn reader_for_read() -> Result<Option<DisplayReader>, subc_protocol::
     READER.lock().for_read(&REFRESH_READER)
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(feature = "test-support")]
 thread_local! {
     static TEST_READER: std::cell::RefCell<Option<Option<String>>> = const { std::cell::RefCell::new(None) };
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(feature = "test-support")]
 pub(crate) fn with_test_reader<T>(reader: Option<&str>, run: impl FnOnce() -> T) -> T {
     struct Restore(Option<Option<String>>);
     impl Drop for Restore {

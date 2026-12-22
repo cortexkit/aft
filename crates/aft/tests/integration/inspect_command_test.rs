@@ -847,18 +847,17 @@ fn scoped_inspect_does_not_wait_for_blocked_tier2() {
                 response["summary"]["diagnostics"].is_object(),
                 "{response:#}"
             );
-            assert_eq!(
-                response["summary"]["duplicates"]["complete"], true,
-                "{response:#}"
-            );
-            assert_eq!(
-                response["summary"]["duplicates"]["not_computed"], true,
-                "{response:#}"
-            );
-            assert!(
-                response["summary"]["duplicates"].get("count").is_none(),
-                "{response:#}"
-            );
+            if diagnostics_only {
+                let summary = &response["summary"];
+                let state = &response["scanner_state"];
+                assert!(summary.get("duplicates").is_none(), "{response:#}");
+                assert!(state.get("tier2_last_run").is_none(), "{response:#}");
+            } else {
+                let duplicates = &response["summary"]["duplicates"];
+                assert_eq!(duplicates["complete"], true, "{response:#}");
+                assert_eq!(duplicates["not_computed"], true, "{response:#}");
+                assert!(duplicates.get("count").is_none(), "{response:#}");
+            }
             let phases = response["wait_stamp"]["phases"]
                 .as_array()
                 .expect("completed phase log");
@@ -2580,13 +2579,11 @@ fn rust_inspect_explicit_cargo_deadline_is_partial_and_kills_the_check() {
     // process a moment later; a loaded runner can take longer than one check.
     // A check that was never signalled stays alive for its full 30 s sleep.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while aft::bash_background::process::is_process_alive(pid)
-        && std::time::Instant::now() < deadline
-    {
+    while aft_inspect::process::is_process_alive(pid) && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     assert!(
-        !aft::bash_background::process::is_process_alive(pid),
+        !aft_inspect::process::is_process_alive(pid),
         "timed-out check must be terminated"
     );
     ctx.lsp().shutdown_all();

@@ -1,3 +1,4 @@
+use crate::process_spawn::CommandExt as _;
 use std::path::Path;
 use std::sync::atomic::Ordering;
 
@@ -58,7 +59,7 @@ pub(super) fn git_policy_output(
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .spawn()?;
+        .spawn_locked()?;
     GIT_POLICY_COUNTERS[3].fetch_add(1, Ordering::Relaxed);
     crate::bash_background::profile_steps::note_git_helper_spawned();
     #[cfg(feature = "test-support")]

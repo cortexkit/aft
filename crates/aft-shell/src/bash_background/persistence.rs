@@ -388,6 +388,13 @@ pub(super) struct RemoteCaptureNotes {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PersistedTask {
+    /// Absent in older task files. Approved sudo is direct host execution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sudo_refusal: Option<crate::local_secret::refusal::SudoRefusal>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub output_withheld: bool,
     pub schema_version: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shell_call: Option<super::shell_metadata::ShellCall>,
@@ -593,14 +600,19 @@ pub struct PersistedTask {
     /// so retry backoff survives daemon restarts; it is not a delivery limit.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub runner_completion_offers: usize,
-    /// The first notice fixes optional wire members and reminder timing for
-    /// this task. Discovery or config changes must not change a send's identity.
+    /// Frozen reminder timing and the most recent reminder's wire policy. A
+    /// later notice may discover more capabilities without changing an old send.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runner_notice_policy: Option<RunnerNoticePolicy>,
     /// Scheduled elapsed time of the latest reminder, also embedded in its
     /// send_id. Replay must reuse it rather than measure elapsed time again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runner_reminder_elapsed_ms: Option<u64>,
+    /// Send IDs of every reminder this task may have handed to the runner.
+    /// The runner can stage a reminder without delivering it; after a restart
+    /// these IDs are what the completion retracts before it is sent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runner_reminder_sends: Vec<String>,
     /// Freeze the exact runner send before its first attempt. A restart must
     /// reuse the same text and delivery list even if task observations change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -735,6 +747,7 @@ impl PersistedTask {
             compressed,
             completion_has_secret_placeholders,
             completion_has_env_secrets: None,
+            output_withheld: false,
             completion_has_non_ticket_env_secrets: None,
             completion_ticket_digest: None,
             completion_preview: None,
@@ -742,6 +755,8 @@ impl PersistedTask {
             pty_cols: None,
             scanner_report: Vec::new(),
             sandbox_native: false,
+            execution_mode: None,
+            sudo_refusal: None,
             sandbox_temp_dir: None,
             sandbox_temp_delete_at: None,
             status_reason: None,
@@ -767,6 +782,7 @@ impl PersistedTask {
             runner_completion_offers: 0,
             runner_notice_policy: None,
             runner_reminder_elapsed_ms: None,
+            runner_reminder_sends: Vec::new(),
             runner_completion_notice: None,
             runner_completion_delivery: None,
             folder_grants: super::registry::folder_grants::for_spawn(),
@@ -777,25 +793,6 @@ impl PersistedTask {
 
     pub fn is_terminal(&self) -> bool {
         self.status.is_terminal()
-    }
-
-    pub(crate) fn has_safe_completion_redaction_after_restart(&self) -> bool {
-        if self.completion_has_secret_placeholders != Some(false) {
-            return false;
-        }
-        if self.completion_has_non_ticket_env_secrets != Some(false) {
-            return false;
-        }
-        match self.completion_has_env_secrets {
-            Some(false) => true,
-            Some(true) => self
-                .completion_ticket_digest
-                .as_deref()
-                .is_some_and(|digest| {
-                    digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
-                }),
-            None => false,
-        }
     }
 
     pub(super) fn record_child_identity(&mut self, child_pid: u32) {
@@ -951,6 +948,7 @@ impl From<BashTaskRow> for PersistedTask {
             compressed: row.compressed,
             completion_has_secret_placeholders: None,
             completion_has_env_secrets: None,
+            output_withheld: false,
             completion_has_non_ticket_env_secrets: None,
             completion_ticket_digest: None,
             completion_preview: None,
@@ -958,6 +956,8 @@ impl From<BashTaskRow> for PersistedTask {
             pty_cols: None,
             scanner_report: Vec::new(),
             sandbox_native: false,
+            execution_mode: None,
+            sudo_refusal: None,
             sandbox_temp_dir: None,
             sandbox_temp_delete_at: None,
             status_reason: None,
@@ -985,6 +985,7 @@ impl From<BashTaskRow> for PersistedTask {
             runner_completion_delivery: None,
             runner_notice_policy: None,
             runner_reminder_elapsed_ms: None,
+            runner_reminder_sends: Vec::new(),
             folder_grants: None,
         }
     }
@@ -1244,7 +1245,7 @@ pub(crate) fn remove_empty_session_directory_locked(session_dir: &Path) -> io::R
 
 fn create_private_task_store(session_dir: &Path) -> io::Result<()> {
     crate::production_storage::refuse_write(session_dir)?;
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(any(feature = "test-support", all(test, unix)))]
     task_io_fault_for_test(false)?;
     let root = session_dir.parent().and_then(Path::parent).ok_or_else(|| {
         io::Error::new(
@@ -1773,7 +1774,7 @@ fn write_task_in_dir(
     crate::production_storage::refuse_write(&dir.path().join(name))?;
     #[cfg(test)]
     record_writes::record(&task.task_id);
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     TASK_IO_FAULT.with(|slot| {
         if matches!(slot.get(), Some(TaskIoFault::RecordWriteNotFound)) {
             // Fail one record write without moving live output directories.
@@ -1788,7 +1789,7 @@ fn write_task_in_dir(
             Ok(())
         }
     })?;
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(any(feature = "test-support", all(test, unix)))]
     if task.status == BgTaskStatus::Running {
         task_io_fault_for_test(true)?;
     }
@@ -1804,7 +1805,7 @@ fn write_task_in_dir(
     {
         return Err(task_storage_full_for_test());
     }
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     if task.status == BgTaskStatus::Starting {
         starting_write_delay_for_test();
     }
@@ -1909,14 +1910,21 @@ pub(crate) use test_faults::with_task_io_fault;
 pub(crate) use test_faults::TaskIoFault;
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) mod test_faults {
-    use super::*;
+    #[cfg(feature = "test-support")]
+    use std::io;
+
     #[derive(Clone, Copy)]
     pub enum TaskIoFault {
+        #[cfg(feature = "test-support")]
         LayoutEnospc,
+        #[cfg(feature = "test-support")]
         RecordWriteNotFound,
+        #[cfg(any(unix, feature = "test-support"))]
         OutputHandlesEnospc,
+        #[cfg(feature = "test-support")]
         OutputHandlesMisleadingText,
         SyncFailureAfter(usize),
+        #[cfg(any(unix, feature = "test-support"))]
         RunningEnospc,
         #[cfg(all(test, unix))]
         KillingEnospc,
@@ -1924,13 +1932,13 @@ pub(crate) mod test_faults {
         TerminalEnospc,
         #[cfg(unix)]
         RunningDelay(std::time::Duration),
+        #[cfg(feature = "test-support")]
         RunningHook(fn() -> io::Result<()>),
-        #[cfg(unix)]
+        #[cfg(all(unix, feature = "test-support"))]
         StartingHook(fn()),
         /// Delays the starting-record write, which happens before the spawn
         /// receipt commits, so a test can push that commit past the reply deadline.
-        /// Only the Unix startup tests construct it.
-        #[cfg_attr(not(unix), allow(dead_code))]
+        #[cfg(feature = "test-support")]
         StartingDelay(std::time::Duration),
     }
 
@@ -1955,9 +1963,10 @@ pub(crate) mod test_faults {
 #[cfg(any(test, feature = "test-support"))]
 use test_faults::TASK_IO_FAULT;
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(feature = "test-support", all(test, unix)))]
 fn task_io_fault_for_test(running: bool) -> io::Result<()> {
     TASK_IO_FAULT.with(|slot| match slot.get() {
+        #[cfg(feature = "test-support")]
         Some(TaskIoFault::LayoutEnospc) if !running => Err(task_storage_full_for_test()),
         Some(TaskIoFault::RunningEnospc) if running => Err(task_storage_full_for_test()),
         #[cfg(unix)]
@@ -1965,12 +1974,13 @@ fn task_io_fault_for_test(running: bool) -> io::Result<()> {
             std::thread::sleep(delay);
             Ok(())
         }
+        #[cfg(feature = "test-support")]
         Some(TaskIoFault::RunningHook(hook)) if running => hook(),
         _ => Ok(()),
     })
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(feature = "test-support")]
 fn starting_write_delay_for_test() {
     #[cfg(unix)]
     if let Some(TaskIoFault::StartingHook(hook)) = TASK_IO_FAULT.with(std::cell::Cell::get) {
@@ -3133,9 +3143,10 @@ impl TaskIoHandles {
         mode: BgMode,
         capture_pipeline_status: bool,
     ) -> io::Result<Self> {
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(any(feature = "test-support", all(test, unix)))]
         match TASK_IO_FAULT.with(std::cell::Cell::get) {
             Some(TaskIoFault::OutputHandlesEnospc) => return Err(task_storage_full_for_test()),
+            #[cfg(feature = "test-support")]
             Some(TaskIoFault::OutputHandlesMisleadingText) => {
                 return Err(io::Error::other(
                     "storage limit exceeded; startup deadline expired",
@@ -3802,6 +3813,26 @@ mod tests {
 
     fn valid_id(suffix: u64) -> String {
         format!("bash-{suffix:016x}")
+    }
+
+    #[test]
+    fn sudo_fields_are_optional_and_older_task_readers_ignore_them() {
+        let directory = tempfile::tempdir().unwrap();
+        let (resolved, mut task) = counted_task(directory.path());
+        let mut value = serde_json::to_value(&task).unwrap();
+        value.as_object_mut().unwrap().remove("execution_mode");
+        value.as_object_mut().unwrap().remove("sudo_refusal");
+        std::fs::write(&resolved.paths.json, serde_json::to_vec(&value).unwrap()).unwrap();
+        let old = read_task_at(&resolved).unwrap();
+        assert!(old.execution_mode.is_none() && old.sudo_refusal.is_none());
+        task.execution_mode = Some("host_sudo".into());
+        task.sudo_refusal = Some(crate::local_secret::refusal::SudoRefusal::PasswordRejected);
+        write_task_at(&resolved, &task).unwrap();
+        let bytes = std::fs::read(&resolved.paths.json).unwrap();
+        assert_eq!(read_scope_blind_v7(&bytes).unwrap().task_id, task.task_id);
+        let actual = read_task_at(&resolved).unwrap();
+        assert_eq!(actual.execution_mode, task.execution_mode);
+        assert_eq!(actual.sudo_refusal, task.sudo_refusal);
     }
 
     fn counted_task(storage: &Path) -> (ResolvedTask, PersistedTask) {

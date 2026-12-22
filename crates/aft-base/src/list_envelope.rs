@@ -143,6 +143,21 @@ impl ListEnvelope {
     }
 }
 
+/// The named files skipped by the read ceiling, with an exact omitted count.
+pub fn skipped_files_envelope(shown: usize, total: usize) -> ListEnvelope {
+    ListEnvelope::new(
+        shown,
+        Total::Exact(total),
+        Unit::Files,
+        if shown < total {
+            vec![Reason::Cap]
+        } else {
+            vec![]
+        },
+        &["path"],
+    )
+}
+
 /// Format a total count in the envelope's form: bare integer for Exact,
 /// prefixed with `≥` for AtLeast, and clamped to `≥999999999` if >= 1e9 (R23).
 pub fn render_total(total: &Total) -> String {

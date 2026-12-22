@@ -1,13 +1,13 @@
 //! Real proxy requests using routes authenticated as AFT's module identity.
 //! A consent transport double records phone cards and supplies allow or decline.
 
-use aft_base::secret_proxy::tests::{Client, Server, K1, MARKER};
-use aft_engine::secret::transport::fake::FakeClaustrum;
-use aft_engine::secret::ConsentOutcome;
-use aft_engine::secret_proxy::SecretProxy;
+use aft_net::secret::transport::fake::FakeClaustrum;
+use aft_net::secret::ConsentOutcome;
+use aft_net::secret_proxy::tests::{Client, Server, K1, MARKER};
+use aft_net::secret_proxy::SecretProxy;
 use serde_json::json;
 
-use aft_base::secret_proxy::tests::vault_tests::{
+use aft_net::secret_proxy::tests::vault_tests::{
     condition, live_config, record, Clock, PhoneGuard,
 };
 
@@ -20,7 +20,7 @@ async fn live_vault_fetch_uses_the_concrete_target_and_holds_for_the_phone() {
     let cfg = live_config(&daemon, server.address.port(), Clock::new());
     let root = tempfile::tempdir().unwrap();
     let project = root.path().to_owned();
-    let options = aft_engine::url_fetch::UrlFetchOptions {
+    let options = aft_net::url_fetch::UrlFetchOptions {
         allow_private: true,
         tls_config: Some(server.client_tls.clone()),
         ..Default::default()
@@ -35,7 +35,7 @@ async fn live_vault_fetch_uses_the_concrete_target_and_holds_for_the_phone() {
             &project,
             cfg.authorization_scope.stamp().clone(),
             || {
-                let secrets = aft_engine::url_fetch::SecretFetch {
+                let secrets = aft_net::url_fetch::SecretFetch {
                     vault: cfg.vault.clone(),
                     authorization: Some(cfg.authorization_scope.clone()),
                     labels: vec!["test".into()],
@@ -43,9 +43,8 @@ async fn live_vault_fetch_uses_the_concrete_target_and_holds_for_the_phone() {
                     call_id: "fetch-live-vault".into(),
                     cancellation: Default::default(),
                 };
-                let result = aft_engine::url_fetch::fetch_url_with_secrets(
-                    &url, &project, options, &secrets,
-                );
+                let result =
+                    aft_net::url_fetch::fetch_url_with_secrets(&url, &project, options, &secrets);
                 result.map(|path| std::fs::read_to_string(path).unwrap())
             },
         )
@@ -90,7 +89,7 @@ async fn a_fetch_and_proxy_request_share_one_once_card_then_raise_exactly_one_su
     let cfg = live_config(&daemon, server.address.port(), Clock::new());
     let fetch_vault = cfg.vault.clone();
     let fetch_scope = cfg.authorization_scope.clone();
-    let proxy = SecretProxy::start_with_tls(cfg, server.client_tls.clone()).unwrap();
+    let proxy = SecretProxy::start_for_test(cfg, server.client_tls.clone()).unwrap();
     let mut client = Client::spawn(&proxy, &server);
     proxy.arm_command(client.process.id()).unwrap();
     client.connect(false);
@@ -102,7 +101,7 @@ async fn a_fetch_and_proxy_request_share_one_once_card_then_raise_exactly_one_su
     let root = tempfile::tempdir().unwrap();
     let project = root.path().to_owned();
     let port = server.address.port();
-    let options = aft_engine::url_fetch::UrlFetchOptions {
+    let options = aft_net::url_fetch::UrlFetchOptions {
         allow_private: true,
         tls_config: Some(server.client_tls.clone()),
         ..Default::default()
@@ -112,7 +111,7 @@ async fn a_fetch_and_proxy_request_share_one_once_card_then_raise_exactly_one_su
             &project,
             fetch_scope.stamp().clone(),
             || {
-                let secrets = aft_engine::url_fetch::SecretFetch {
+                let secrets = aft_net::url_fetch::SecretFetch {
                     vault: fetch_vault,
                     authorization: Some(fetch_scope),
                     labels: vec!["test".into()],
@@ -120,7 +119,7 @@ async fn a_fetch_and_proxy_request_share_one_once_card_then_raise_exactly_one_su
                     call_id: "concurrent-fetch".into(),
                     cancellation: Default::default(),
                 };
-                aft_engine::url_fetch::fetch_url_with_secrets(
+                aft_net::url_fetch::fetch_url_with_secrets(
                     &format!("https://localhost:{port}/approved/doc.md?key={MARKER}"),
                     &project,
                     options,

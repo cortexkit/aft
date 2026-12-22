@@ -503,6 +503,10 @@ impl BgTaskRegistry {
                 alive
             };
             if !alive {
+                // A kill another registry in this process started after the
+                // replay's first check may be what ended the command; wait for
+                // it to write its marker before taking the outcome as lost.
+                self.await_foreign_kill(metadata);
                 // The wrapper writes its exit marker before exiting. Check it
                 // again after detecting death before declaring the outcome lost.
                 marker = read_exit_marker(paths).ok().flatten();

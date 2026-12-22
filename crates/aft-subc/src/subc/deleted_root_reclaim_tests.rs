@@ -95,7 +95,7 @@ fn deleted_root_delivered_completions_settle_once_after_descendants_exit() {
     let mut fixture = ReclaimFixture::new();
     let registry = fixture.ctx.bash_background().clone();
     registry.set_harness(crate::harness::Harness::Opencode);
-    let db = Arc::new(std::sync::Mutex::new(
+    let db = Arc::new(crate::db::DbMutex::new(
         crate::db::open(&fixture.storage.path().join("aft.db")).unwrap(),
     ));
     registry.set_db_pool(Arc::clone(&db));
@@ -245,7 +245,7 @@ fn deleted_root_is_not_blocked_by_another_roots_running_task() {
 
 #[test]
 fn deleted_root_reclaim_retries_after_failed_terminal_group_sample() {
-    use crate::bash_background::process::LiveDescendantsUnavailable;
+    use aft_base::protocol::LiveDescendantsUnavailable;
     use aft_engine::test_bridge::bash_remote::bash_background::registry::install_kill_signal_gate_for_test;
     use aft_engine::test_bridge::bash_remote::scoped_listing_failure;
 

@@ -5,6 +5,14 @@ use crate::edit::report_file as file;
 mod file_page_samples;
 #[path = "tests/hashline_samples.rs"]
 mod hashline_samples;
+#[cfg(unix)]
+#[path = "tests/read_side_cost.rs"]
+mod read_side_cost;
+#[cfg(unix)]
+#[path = "tests/read_side_samples.rs"]
+mod read_side_samples;
+#[path = "tests/writer_route.rs"]
+mod writer_route;
 
 #[test]
 fn display_read_with_no_discovered_server_returns_module_warming() {
@@ -805,6 +813,44 @@ fn created_deleted_moved_and_repeated_hunks_count_actual_final_states() {
 }
 
 #[test]
+fn multi_file_edit_details_name_each_files_run_of_hunks() {
+    let f = fixture("edit", "display-edit-file-hunks");
+    let _active = enter(Some(&f.key));
+    // Changes on lines 2 and 18 sit too far apart to share a hunk.
+    let far_apart = |changed: &str| {
+        let mut lines: Vec<String> = (1..=20).map(|n| n.to_string()).collect();
+        lines[1] = changed.to_owned();
+        lines[17] = changed.to_owned();
+        lines.join("\n") + "\n"
+    };
+    for (name, before, after) in [
+        ("a.rs", "old\n".to_owned(), "new\n".to_owned()),
+        ("b.rs", far_apart("old"), far_apart("new")),
+    ] {
+        let path = f._dir.path().join(name);
+        std::fs::write(&path, &after).unwrap();
+        file(
+            path.to_str().unwrap(),
+            None,
+            Some(&before),
+            Some(&after),
+            "modified",
+        );
+    }
+    let (record, detail) = file_bodies(&f.capture.lock().unwrap(), true);
+    let detail = detail.unwrap();
+    assert_eq!(record["fileCount"], 2);
+    assert_eq!(detail["hunks"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        detail["files"],
+        json!([
+            {"change":"modified","path":"a.rs","firstHunk":0,"hunkCount":1},
+            {"change":"modified","path":"b.rs","firstHunk":1,"hunkCount":2}
+        ])
+    );
+}
+
+#[test]
 fn exact_file_producer_matches_frozen_example_before_the_canonical_limit() {
     for tool in ["write", "patch", "apply_patch", "edit"] {
         let f = fixture(tool, &format!("display-file-exact-{tool}"));
@@ -837,20 +883,27 @@ fn exact_file_producer_matches_frozen_example_before_the_canonical_limit() {
 
 #[test]
 fn retries_stop_on_real_divergence_and_success_but_not_ack_loss() {
-    assert!(!retry_reply(br#"{"result":"stored"}"#));
-    assert!(!retry_reply(br#"{"result":"already_stored"}"#));
+    assert_eq!(write_reply(br#"{"result":"stored"}"#), WriteReply::Stored);
+    assert_eq!(
+        write_reply(br#"{"result":"already_stored"}"#),
+        WriteReply::Stored
+    );
     for code in [
         "display_write_conflict",
         "display_too_large",
         "display_writer_unverified",
         "invalid_params",
     ] {
-        assert!(!retry_reply(
-            &serde_json::to_vec(&json!({"code":code})).unwrap()
-        ));
+        assert_eq!(
+            write_reply(&serde_json::to_vec(&json!({"code":code})).unwrap()),
+            WriteReply::Refused
+        );
     }
-    assert!(retry_reply(br#"{"code":"module_warming"}"#));
-    assert!(retry_reply(b"lost ack"));
+    assert_eq!(
+        write_reply(br#"{"code":"module_warming"}"#),
+        WriteReply::Retry
+    );
+    assert_eq!(write_reply(b"lost ack"), WriteReply::Retry);
 }
 
 #[test]
@@ -1299,7 +1352,7 @@ fn native_partial_patch_keeps_raw_errors_and_publishes_only_project_mismatches()
     assert_eq!(detail["patchFileCount"], 4);
     assert_eq!(
         detail["patchFailures"],
-        json!([{"path":"second.txt","kind":"expected_lines","hunks":[
+        json!([{"path":"second.txt","kind":"expected_lines","hunkIndex":0,"hunks":[
             {"title":"Looked for","lines":[{"kind":"plain","text":"missing"}]}
         ]}])
     );

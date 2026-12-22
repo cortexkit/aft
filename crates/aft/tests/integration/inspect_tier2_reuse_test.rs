@@ -1173,7 +1173,7 @@ fn inspect_tier2_reuse_rescans_mtime_advancing_same_size_change_and_matches_cold
 }
 
 #[test]
-fn inspect_tier2_reuse_treats_mtime_preserving_same_size_change_as_fresh_until_ceiling() {
+fn inspect_tier2_reuse_sees_mtime_preserving_same_size_change_where_change_time_exists() {
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let root = temp_dir.path().join("project-mtime-preserving");
     fs::create_dir_all(&root).expect("create project");
@@ -1201,13 +1201,15 @@ fn inspect_tier2_reuse_treats_mtime_preserving_same_size_change_as_fresh_until_c
         InspectCategory::UnusedExports,
     );
 
-    // Accepted stat-diff residual: same-size content changed while mtime was
-    // preserved looks fresh, trading rare stale advisory Code Health for a
-    // stat-only per-edit path. The 30-minute staleness ceiling's strict pass
-    // heals this case; do not reintroduce per-edit hash-all to catch it here.
-    assert!(second.scanned_files.is_empty());
-    assert_eq!(second.aggregate, first.aggregate);
-    assert_eq!(second.aggregate["items"][0]["symbol"], "one");
+    // Unix also records a change time, which this edit moves, so the check stays
+    // stat-only and still sees it. Windows has no such time to compare: there the
+    // edit looks fresh. Do not hash every file on each edit to catch it.
+    let seen = cfg!(unix);
+    assert_eq!(second.scanned_files.len(), usize::from(seen));
+    assert_eq!(
+        second.aggregate["items"][0]["symbol"],
+        if seen { "two" } else { "one" }
+    );
 
     let cold_inspect_dir = temp_dir.path().join("inspect-cold-mtime-preserving");
     let cold_manager = InspectManager::new();
@@ -1217,10 +1219,7 @@ fn inspect_tier2_reuse_treats_mtime_preserving_same_size_change_as_fresh_until_c
         InspectCategory::UnusedExports,
     );
     assert_eq!(cold.aggregate["items"][0]["symbol"], "two");
-    assert_ne!(
-        second.aggregate, cold.aggregate,
-        "cold scan proves the preserved-mtime edit changed content even though stat-diff reused the cached aggregate"
-    );
+    assert_eq!(second.aggregate == cold.aggregate, seen);
 }
 
 fn unused_contribution_payloads(

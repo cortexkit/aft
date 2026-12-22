@@ -1,8 +1,8 @@
-pub use aft_base::secret::transport::*;
+use aft_net::secret::transport::SubcSecretUseTransport;
 
 #[cfg(test)]
 #[allow(unused_imports)]
-use super::vault::SecretUseTransport;
+use aft_net::secret::vault::SecretUseTransport;
 
 #[cfg(test)]
 #[allow(unused_imports)]

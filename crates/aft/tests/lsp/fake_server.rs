@@ -828,6 +828,17 @@ pub(crate) fn main() -> io::Result<()> {
     let mut held_reopen = None;
     let mut held_hover = None;
     let mut client_dynamic_pull = false;
+    let swift_index_fixture = std::env::var_os("AFT_FAKE_LSP_SWIFT_INDEX").is_some();
+    let swift_synchronize = std::env::var("AFT_FAKE_LSP_SWIFT_SYNCHRONIZE").ok();
+    let swift_push_fixture = std::env::var_os("AFT_FAKE_LSP_PULL").is_none() && matches!(
+        swift_synchronize.as_deref(),
+        Some("ready" | "silent_once" | "progress_only" | "unsupported_push")
+    );
+    let mut swift_synchronize_requests = 0;
+    let mut client_work_done_progress = false;
+    let mut swift_dependency_changed = false;
+    let mut swift_index_updated = false;
+    let mut swift_index_end_on_pull = None;
     let mut client_disables_pull = false;
     let mut diagnostic_registered = false;
     let mut pyright_restart_progress = false;
@@ -1085,6 +1096,7 @@ pub(crate) fn main() -> io::Result<()> {
                     client_disables_pull = params.as_ref().and_then(|p| p.pointer("/initializationOptions/disablePullDiagnostics")).and_then(Value::as_bool) == Some(true);
                     check_workspace = params.as_ref().and_then(|p| p.pointer("/initializationOptions/check/workspace")).and_then(Value::as_bool) != Some(false);
                     client_dynamic_pull = !client_disables_pull && params.as_ref().and_then(|p| p.pointer("/capabilities/textDocument/diagnostic/dynamicRegistration")).and_then(Value::as_bool) == Some(true);
+                    client_work_done_progress = params.as_ref().and_then(|p| p.pointer("/capabilities/window/workDoneProgress")).and_then(Value::as_bool) == Some(true);
                     if dynamic_pull { record_pull_event(&format!("initialize dynamic={client_dynamic_pull} disabled={client_disables_pull}"))?; }
                     workspace_root = params
                         .as_ref()
@@ -1217,6 +1229,21 @@ pub(crate) fn main() -> io::Result<()> {
                     }
                     let args = &params["arguments"];
                     let command = args[0].as_str().unwrap_or_default();
+                    // Project commands do not carry the diagnostics file arguments.
+                    // When the SDK may not acknowledge a reload, AFT sends status
+                    // afterward to confirm the server processed the reload first.
+                    if matches!(command, "reloadProjects" | "status") {
+                        assert_eq!(params["command"], "typescript.tsserverRequest");
+                        assert_eq!(args[2]["executionTarget"], 0);
+                        let reply = if args[2]["expectsResult"] == false {
+                            Value::Null
+                        } else {
+                            let body = (command == "status").then(|| json!({"version": "5.9.3"}));
+                            json!({"type": "response", "command": command, "success": true, "body": body})
+                        };
+                        write_response(&mut writer, id, reply)?;
+                        continue;
+                    }
                     let mode = std::env::var("AFT_FAKE_LSP_TYPESCRIPT_SYNC").unwrap_or_default();
                     if mode == "timeout" {
                         continue;
@@ -1309,6 +1336,40 @@ pub(crate) fn main() -> io::Result<()> {
                     }
                 }
                 "textDocument/hover" => {
+                    if swift_index_fixture {
+                        let (line, cycle) = request_position(&params);
+                        if line == 7 {
+                            // Update the module without sending another index cycle.
+                            swift_index_updated = cycle == 0 && swift_dependency_changed;
+                            write_response(&mut writer, id, Value::Null)?;
+                            continue;
+                        }
+                        if line == 8 {
+                            write_publish_diagnostics(&mut writer, document_uri(&params), json!([{
+                                "range": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 7}},
+                                "severity": 1, "message": "diagnostic from before the legacy wait"
+                            }]))?;
+                            write_response(&mut writer, id, Value::Null)?;
+                            continue;
+                        }
+                        if client_work_done_progress {
+                            let token = if line == 3 { "unrelated.fixture".into() } else { format!("indexing.fixture-{cycle}") };
+                            if matches!(line, 4 | 5) {
+                                swift_index_end_on_pull = Some((token.clone(), line == 5));
+                            }
+                            let value = if matches!(line, 2 | 6) {
+                                if line == 2 {
+                                    swift_index_updated = swift_dependency_changed;
+                                }
+                                json!({"kind": "end"})
+                            } else {
+                                json!({"kind": "begin", "title": "Indexing"})
+                            };
+                            write_notification(&mut writer, &Notification::new("$/progress", Some(json!({"token": token, "value": value}))))?;
+                        }
+                        write_response(&mut writer, id, Value::Null)?;
+                        continue;
+                    }
                     if let Some(uri) = held_reopen.take() {
                         write_publish_diagnostics(&mut writer, held_close.take().unwrap(), json!([]))?;
                         write_publish_diagnostics(&mut writer, uri, json!([]))?;
@@ -1430,7 +1491,54 @@ pub(crate) fn main() -> io::Result<()> {
                         write_response(&mut writer, id, Value::Null)?;
                     }
                 }
+                "workspace/synchronize" if swift_index_fixture => {
+                    swift_synchronize_requests += 1;
+                    match swift_synchronize.as_deref() {
+                        Some("progress_only") => panic!("a completed index cycle should not require workspace/synchronize"),
+                        Some("unsupported" | "unsupported_push") => {
+                            assert_eq!(swift_synchronize_requests, 1, "cache method-not-found for this process");
+                            write_json_message(&mut writer, &json!({"jsonrpc": "2.0", "id": id,
+                                "error": {"code": -32601, "message": "method not found"}}))?;
+                        }
+                        Some("silent_once") if swift_synchronize_requests == 1 => {}
+                        Some("ready" | "silent_once") => {
+                            assert_eq!(params.as_ref().and_then(|params| params["index"].as_bool()), Some(true));
+                            swift_index_updated = swift_dependency_changed;
+                            write_response(&mut writer, id, json!({}))?;
+                        }
+                        _ => {
+                            // Existing progress fixtures must use the index
+                            // events, not assume a failed request means unsupported.
+                            write_json_message(&mut writer, &json!({"jsonrpc": "2.0", "id": id,
+                                "error": {"code": -32000, "message": "index synchronization unavailable"}}))?;
+                        }
+                    }
+                }
                 "textDocument/diagnostic" => {
+                    if swift_index_fixture {
+                        const STALE_RESULT_ID: &str = "before-swift-index-update";
+                        let items = if swift_index_updated { json!([]) } else { json!([{
+                            "range": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 7}},
+                            "severity": 1, "message": "'homeDirectory' is inaccessible due to 'private' protection level"
+                        }]) };
+                        let mut report = json!({"kind": "full", "items": items});
+                        if !swift_index_updated {
+                            report["resultId"] = json!(STALE_RESULT_ID);
+                        }
+                        if let Some((token, unchanged)) = swift_index_end_on_pull.take() {
+                            if unchanged {
+                                assert_eq!(params.as_ref().and_then(|p| p["previousResultId"].as_str()), Some(STALE_RESULT_ID));
+                                report = json!({"kind": "unchanged", "resultId": STALE_RESULT_ID});
+                            }
+                            // This request used the old module, but indexing finishes
+                            // before SourceKit sends the already-computed report.
+                            swift_index_updated = swift_dependency_changed;
+                            write_notification(&mut writer, &Notification::new("$/progress", Some(json!({"token": token, "value": {"kind": "end"}}))))?;
+                        }
+                        write_response(&mut writer, id, report)?;
+                        record_pull_event("swift diagnostic pull")?;
+                        continue;
+                    }
                     if std::env::var_os("AFT_FAKE_LSP_MULTIPLE_PULL").is_some() {
                         let params = params.unwrap_or_default();
                         let provider = params["identifier"].as_str().unwrap();
@@ -1926,6 +2034,11 @@ pub(crate) fn main() -> io::Result<()> {
                     }
                 }
                 "workspace/didChangeWatchedFiles" => {
+                    if swift_index_fixture {
+                        swift_dependency_changed |= params.as_ref().and_then(|params| params["changes"].as_array()).is_some_and(|changes| changes.iter().any(|change| {
+                            change["uri"].as_str().is_some_and(|uri| uri.ends_with("/Library.swift"))
+                        }));
+                    }
                     if let Some(path) = std::env::var_os("AFT_FAKE_LSP_WATCHED_LOG") {
                         let mut log = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
                         writeln!(log, "{}", serde_json::to_string(&params)?)?;
@@ -1948,12 +2061,28 @@ pub(crate) fn main() -> io::Result<()> {
                             write_request(&mut writer, 22_001, "workspace/diagnostic/refresh", json!(null))?;
                         }
                     }
-                    write_notification(
-                        &mut writer,
-                        &Notification::new("custom/watchedFilesChanged", params),
-                    )?;
+                    if swift_synchronize.as_deref() != Some("silent_once") {
+                        write_notification(
+                            &mut writer,
+                            &Notification::new("custom/watchedFilesChanged", params),
+                        )?;
+                    }
                 }
                 "textDocument/didOpen" => {
+                    if swift_index_fixture {
+                        if swift_push_fixture {
+                            // SourceKit can finish an incremental update without
+                            // another progress cycle. It publishes only on reopen.
+                            let items = if swift_index_updated { json!([]) } else { json!([{
+                                "range": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 7}},
+                                "severity": 1, "message": "'homeDirectory' is inaccessible due to 'private' protection level"
+                            }]) };
+                            write_publish_diagnostics(&mut writer, document_uri(&params), items)?;
+                        }
+                        // The pull fixture must not publish here: a push would
+                        // let scoped inspect skip the pull under test.
+                        continue;
+                    }
                     let uri = document_uri(&params);
                     let version = document_version(&params);
                     if held_close.as_ref() == Some(&uri) {
@@ -2239,6 +2368,9 @@ pub(crate) fn main() -> io::Result<()> {
                     }
                 }
                 "textDocument/didClose" => {
+                    if swift_index_fixture {
+                        continue;
+                    }
                     let uri = document_uri(&params);
                     if let Some(uri) = uri.as_str() {
                         open_documents.remove(uri);

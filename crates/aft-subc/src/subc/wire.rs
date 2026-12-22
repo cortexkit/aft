@@ -154,6 +154,10 @@ pub struct WriterFrame {
     pub(super) bash_display_handoff: Option<super::bash::DisplayHandoff>,
     /// The drain reply ends the request, but the shell still owns the ledger outcome.
     pub(super) bash_drain_detach: bool,
+    /// An error code for logging when the response body omits it on purpose.
+    pub(super) native_error_code: Option<Box<str>>,
+    /// The replay was rebuilt from a terminal frame already stored in the ledger.
+    pub(super) retained_call_replay: bool,
     /// Keep the recipient policy after retention consumes result_projection.
     response_policy: Option<ToolResponsePolicy>,
     result_projection: Option<(ToolResponsePolicy, usize, Option<ToolCallResult>)>,
@@ -190,6 +194,8 @@ impl WriterFrame {
             held_mark: None,
             bash_display_handoff: None,
             bash_drain_detach: false,
+            native_error_code: None,
+            retained_call_replay: false,
             response_policy: None,
             result_projection: None,
             prepared_projection: None,
@@ -220,6 +226,8 @@ impl WriterFrame {
             held_mark: None,
             bash_display_handoff: None,
             bash_drain_detach: false,
+            native_error_code: None,
+            retained_call_replay: false,
             response_policy: None,
             result_projection: None,
             prepared_projection: None,
@@ -347,11 +355,23 @@ impl WriterFrame {
         if policy.tool_result_body {
             let source = if outgoing.header.ty == FrameType::Response {
                 if outgoing.frame.body.len() >= super::result_body::MAX_RESULT_BYTES {
-                    let response = super::result_body::too_large(
-                        "retained-tool-reply",
-                        outgoing.frame.body.len(),
-                        "narrow the call with paths, pattern, or offset/limit",
-                    );
+                    let data = retained_tool_result(&outgoing.frame.body)
+                        .ok()
+                        .map(|result| result.response.data);
+                    let response = if let Some(data) = data.as_ref() {
+                        super::result_body::too_large_for_data(
+                            "retained-tool-reply",
+                            outgoing.frame.body.len(),
+                            data,
+                            "narrow the call with paths, pattern, or offset/limit",
+                        )
+                    } else {
+                        super::result_body::too_large(
+                            "retained-tool-reply",
+                            outgoing.frame.body.len(),
+                            "narrow the call with paths, pattern, or offset/limit",
+                        )
+                    };
                     Some(ToolCallResult {
                         text: response.data["message"].as_str().unwrap().into(),
                         response,
@@ -401,6 +421,26 @@ impl WriterFrame {
         else {
             return Self::retained_tool_response(frame, policy, image_alt);
         };
+        let pdf_size = super::retained_result::pdf_attachment_size(&source);
+        if let Some(byte_size) =
+            pdf_size.filter(|byte_size| *byte_size >= super::result_body::MAX_RESULT_BYTES)
+        {
+            let response =
+                aft_tools::response_finalize::pdf_too_large("response_too_large", byte_size);
+            let result = ToolCallResult {
+                text: response.data["message"].as_str().unwrap().into(),
+                response,
+            };
+            return build_tool_response_frame(
+                frame.header.ver,
+                super::route_key(frame.header.channel, frame.header.epoch),
+                frame.header.corr,
+                frame.header.flags,
+                &result,
+                policy,
+            )
+            .expect("bounded retained-result refusal must serialize");
+        }
         let rendered = super::retained_result::render(
             &source,
             &frame.body,
@@ -417,6 +457,20 @@ impl WriterFrame {
                     cortexkit_role_tool_provider::result::validate(&result).is_ok()
                 });
                 if valid {
+                    if let Some(byte_size) = pdf_size {
+                        let result = retained_tool_result(&rendered.bytes)
+                            .expect("valid retained tool reply must decode");
+                        let projected = pdf_not_shown_projection(&result, byte_size);
+                        return build_tool_response_frame(
+                            frame.header.ver,
+                            super::route_key(frame.header.channel, frame.header.epoch),
+                            frame.header.corr,
+                            frame.header.flags,
+                            &projected,
+                            policy,
+                        )
+                        .expect("bounded PDF omission must serialize");
+                    }
                     let mut outgoing = Self::plain(frame);
                     outgoing.response_policy = Some(policy);
                     outgoing.prepared_projection = Some(Arc::new(rendered.bytes));
@@ -429,14 +483,18 @@ impl WriterFrame {
                 )
             }
             Ok(rendered) => {
-                let action = super::retained_result::oversized_match_action(&source);
-                super::result_body::too_large(
-                    "response_too_large",
-                    rendered.size,
-                    action
-                        .as_deref()
-                        .unwrap_or("narrow the call with paths, pattern, or offset/limit"),
-                )
+                if let Some(byte_size) = pdf_size {
+                    aft_tools::response_finalize::pdf_too_large("response_too_large", byte_size)
+                } else {
+                    let action = super::retained_result::oversized_match_action(&source);
+                    super::result_body::too_large(
+                        "response_too_large",
+                        rendered.size,
+                        action
+                            .as_deref()
+                            .unwrap_or("narrow the call with paths, pattern, or offset/limit"),
+                    )
+                }
             }
             Err(_) => Response::error(
                 "retained-tool-reply",
@@ -474,9 +532,10 @@ impl WriterFrame {
             .map_err(SubcError::Json)?;
         if source.size >= limit {
             let action = super::result_body::oversized_match_action(&result.response.data);
-            let response = super::result_body::too_large(
+            let response = super::result_body::too_large_for_data(
                 "response_too_large",
                 source.size,
+                &result.response.data,
                 action
                     .as_deref()
                     .unwrap_or("narrow the call with paths, pattern, or offset/limit"),
@@ -1290,12 +1349,16 @@ fn response_too_large_frame(
     tool_result_body: bool,
     source: &Value,
 ) -> Frame {
-    let message = super::result_body::oversized_match_action(source)
-        .filter(|action| action.len() < max_body_len / 8)
-        .map_or_else(
-            || transport_limit_message(body_len, max_body_len),
-            |action| format!("tool response serialized to {body_len} bytes, exceeding the daemon transport limit of {max_body_len} bytes; {action}"),
-        );
+    let message = if let Some(byte_size) = super::result_body::pdf_attachment_size(source) {
+        aft_tools::response_finalize::pdf_too_large_message(byte_size)
+    } else {
+        super::result_body::oversized_match_action(source)
+            .filter(|action| action.len() < max_body_len / 8)
+            .map_or_else(
+                || transport_limit_message(body_len, max_body_len),
+                |action| format!("tool response serialized to {body_len} bytes, exceeding the daemon transport limit of {max_body_len} bytes; {action}"),
+            )
+    };
     let response = Response::error_with_data(
         format!("subc-{}-{corr}", route.channel),
         RESPONSE_TOO_LARGE_CODE,
@@ -1647,6 +1710,11 @@ pub(super) fn build_tool_response_frame_with_limit(
         result
     };
     let legacy_structured = policy.trust.into();
+    let native_error_code = if !result.response.success && policy.trust == BindTrust::Untrusted {
+        result.response.data["code"].as_str().map(Box::from)
+    } else {
+        None
+    };
     if !policy.tool_result_body {
         let legacy_limit = if policy.model_only {
             MAX_FRAME_BODY_LEN as usize
@@ -1685,6 +1753,7 @@ pub(super) fn build_tool_response_frame_with_limit(
             None
         };
         let mut outgoing = WriterFrame::plain(frame);
+        outgoing.native_error_code = native_error_code;
         outgoing.response_policy = Some(policy);
         outgoing.prepared_projection = projection.map(Arc::new);
         outgoing.cancelled_calls = cancelled_calls;
@@ -1737,6 +1806,7 @@ pub(super) fn build_tool_response_frame_with_limit(
         }
     }
     let mut outgoing = WriterFrame::plain(frame);
+    outgoing.native_error_code = native_error_code;
     outgoing.cancelled_calls = cancelled_calls;
     outgoing.response_policy = Some(policy.clone());
     outgoing.result_projection = Some((policy, max_body_len, Some(source)));
@@ -1772,6 +1842,7 @@ fn build_legacy_tool_response_frame(
     let text_limit = tool_response_text_limit(effective_max_body_len, include_structured);
     let rendered_text = truncate_rendered_text(&result.text, text_limit);
     let transport_truncated = matches!(rendered_text, Cow::Owned(_));
+    let pdf_size = super::result_body::pdf_attachment_size(&result.response.data);
     let body = serialize_tool_response_body_with_text(
         result,
         structured,
@@ -1781,7 +1852,9 @@ fn build_legacy_tool_response_frame(
     )
     .map_err(SubcError::Json)?;
 
-    if body.len() > effective_max_body_len {
+    if pdf_size.is_some_and(|byte_size| byte_size >= super::result_body::MAX_RESULT_BYTES)
+        || body.len() > effective_max_body_len
+    {
         return Ok(response_too_large_frame(
             ver,
             route,
@@ -1898,6 +1971,39 @@ fn complete_image_dimensions(result: &mut ToolCallResult) -> Result<(), String> 
     Ok(())
 }
 
+/// Omit a PDF from a text/image projection without discarding the finalized call.
+/// The original result remains available for retention, including its attachment.
+fn pdf_not_shown_projection(result: &ToolCallResult, byte_size: usize) -> ToolCallResult {
+    let omission = aft_tools::response_finalize::pdf_not_shown(&result.response.id, byte_size);
+    let approved = omission.data["content"].as_str().unwrap();
+    let text = result.response.data["content"]
+        .as_str()
+        .filter(|claim| !claim.is_empty())
+        .and_then(|claim| result.text.strip_prefix(claim))
+        .map_or_else(
+            || approved.to_owned(),
+            |suffix| format!("{approved}{suffix}"),
+        );
+    let mut data = result.response.data.clone();
+    if let Some(fields) = data.as_object_mut() {
+        if let Some(parts) = fields.get_mut("attachments").and_then(Value::as_array_mut) {
+            parts.retain(|part| part["kind"] != "pdf" && part["mime"] != "application/pdf");
+        }
+        for key in ["content", "complete", "byte_size"] {
+            fields.insert(key.to_owned(), omission.data[key].clone());
+        }
+    }
+    ToolCallResult {
+        text,
+        response: Response {
+            id: result.response.id.clone(),
+            success: result.response.success,
+            data,
+            notices: Default::default(),
+        },
+    }
+}
+
 fn build_result_body_frame(
     ver: u8,
     route: RouteChannel,
@@ -1908,19 +2014,30 @@ fn build_result_body_frame(
     max_body_len: usize,
 ) -> Result<(Frame, ToolCallResult), SubcError> {
     let structured = policy.structured_content();
+    let pdf_size = super::result_body::pdf_attachment_size(&result.response.data);
+    let oversized_pdf =
+        pdf_size.filter(|byte_size| *byte_size >= super::result_body::MAX_RESULT_BYTES);
     let mut body =
         serialize_tool_response_body_with_text(&result, structured, &result.text, false, true)
             .map_err(SubcError::Json)?;
     // The result contract is strictly below 3 MiB, independently of the transport cap.
-    if body.len() >= super::result_body::MAX_RESULT_BYTES || body.len() > max_body_len {
+    if oversized_pdf.is_some()
+        || body.len() >= super::result_body::MAX_RESULT_BYTES
+        || body.len() > max_body_len
+    {
         let action = super::result_body::oversized_match_action(&result.response.data);
-        let mut response = super::result_body::too_large(
-            "response_too_large",
-            body.len(),
-            action
-                .as_deref()
-                .unwrap_or("narrow the call with paths, pattern, or offset/limit"),
-        );
+        let mut response = if let Some(byte_size) = oversized_pdf {
+            aft_tools::response_finalize::pdf_too_large("response_too_large", byte_size)
+        } else {
+            super::result_body::too_large_for_data(
+                "response_too_large",
+                body.len(),
+                &result.response.data,
+                action
+                    .as_deref()
+                    .unwrap_or("narrow the call with paths, pattern, or offset/limit"),
+            )
+        };
         if result.response.data["task_id"].is_string() {
             if let (Value::Object(fields), Some(data)) = (
                 truncation_data(&result.response.data),
@@ -1936,6 +2053,20 @@ fn build_result_body_frame(
         body =
             serialize_tool_response_body_with_text(&result, structured, &result.text, false, true)
                 .map_err(SubcError::Json)?;
+    } else if let Some(byte_size) = pdf_size {
+        // tool-result/v1 emits text and image content blocks, not PDF content
+        // blocks. Replace only the outgoing claim, after the size check. The
+        // returned native result keeps its attachment; only the outgoing
+        // response omits it.
+        let projected = pdf_not_shown_projection(&result, byte_size);
+        body = serialize_tool_response_body_with_text(
+            &projected,
+            structured,
+            &projected.text,
+            false,
+            true,
+        )
+        .map_err(SubcError::Json)?;
     }
     Frame::build_with_version(
         ver,

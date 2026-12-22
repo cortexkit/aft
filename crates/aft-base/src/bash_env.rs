@@ -264,6 +264,63 @@ pub(crate) const PROJECT_ONLY_BLOCKED_ENV_SUBSTRINGS: &[&str] = &[
 /// Prefixes refused at the project tier only (credentials and identity).
 pub(crate) const PROJECT_ONLY_BLOCKED_ENV_PREFIXES: &[&str] = &["AWS_", "GH_", "GITHUB_"];
 
+/// How a setting that moves a credential store names the store's files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CredentialLocation {
+    /// The value is the store's file or folder.
+    Path,
+    /// The store is each of these entries inside the folder the value names.
+    Inside(&'static [&'static str]),
+    /// The value is a list of files in the platform's path-list syntax.
+    PathList,
+}
+
+/// Settings that move a tool's credential store away from its default place.
+/// The sandbox's credential floor follows each one to the store it names.
+pub const CREDENTIAL_LOCATION_ENV_VARS: &[(&str, CredentialLocation)] = &[
+    ("GNUPGHOME", CredentialLocation::Path),
+    ("GH_CONFIG_DIR", CredentialLocation::Path),
+    ("CLOUDSDK_CONFIG", CredentialLocation::Path),
+    ("AZURE_CONFIG_DIR", CredentialLocation::Path),
+    ("AWS_CONFIG_FILE", CredentialLocation::Path),
+    ("AWS_SHARED_CREDENTIALS_FILE", CredentialLocation::Path),
+    (
+        "DOCKER_CONFIG",
+        CredentialLocation::Inside(&["config.json"]),
+    ),
+    (
+        "XDG_CONFIG_HOME",
+        CredentialLocation::Inside(&["gh", "gcloud", "git/credentials"]),
+    ),
+    ("KUBECONFIG", CredentialLocation::PathList),
+];
+
+/// Other settings that point a program at a credential or trust file. A head's
+/// one-time run outside the sandbox refuses these and the names above.
+const CREDENTIAL_FILE_ENV_VARS: &[&str] = &[
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "SSH_AUTH_SOCK",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "NODE_EXTRA_CA_CERTS",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+    "PIP_CONFIG_FILE",
+    "NETRC",
+    "CURL_HOME",
+    "NPM_CONFIG_USERCONFIG",
+];
+
+/// Whether setting `key` points a program at a credential or trust file,
+/// compared without case.
+pub fn points_to_credential_file(key: &str) -> bool {
+    CREDENTIAL_LOCATION_ENV_VARS
+        .iter()
+        .map(|(name, _)| name)
+        .chain(CREDENTIAL_FILE_ENV_VARS)
+        .any(|name| matches_name(key, name))
+}
+
 /// Which tier a `bash.env` map came from. The strength of the deny list and
 /// the disclosure wording both depend on it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -285,7 +342,7 @@ fn matches_name(key: &str, name: &str) -> bool {
     key.eq_ignore_ascii_case(name)
 }
 
-fn starts_with_prefix(key: &str, prefix: &str) -> bool {
+pub fn starts_with_prefix(key: &str, prefix: &str) -> bool {
     // Compare bytes rather than slicing at a byte index: a configured name may
     // be non-ASCII, and a cut inside a multi-byte character would panic.
     let key = key.as_bytes();

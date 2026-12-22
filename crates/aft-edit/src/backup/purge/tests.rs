@@ -9,14 +9,14 @@ const S2: &str = "purge-session-two";
 struct Fixture {
     project: tempfile::TempDir,
     storage: tempfile::TempDir,
-    db: Arc<Mutex<TrackedConnection>>,
+    db: Arc<crate::db::DbMutex>,
 }
 
 impl Fixture {
     fn new() -> Self {
         let project = tempfile::tempdir().unwrap();
         let storage = tempfile::tempdir().unwrap();
-        let db = Arc::new(Mutex::new(
+        let db = Arc::new(crate::db::DbMutex::new(
             crate::db::open(&storage.path().join("aft.db")).unwrap(),
         ));
         Self {
@@ -407,6 +407,7 @@ fn concurrent_append_during_purge_keeps_the_stack_consistent() {
             writer.snapshot(S1, &writer_file, "race edit").unwrap();
             fs::write(&writer_file, format!("c{}", round + 2)).unwrap();
         }
+        writer.record_post_mutation_states();
         writer
     });
     for _ in 0..8 {

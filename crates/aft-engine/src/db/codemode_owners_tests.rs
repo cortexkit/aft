@@ -11,11 +11,12 @@ fn scope(scope_ref: &str, epoch: u64) -> ScopeKey {
 }
 
 #[test]
-fn codemode_owners_install_on_open_and_allow_schema_29_rollback() {
+fn codemode_owners_install_on_open_and_allow_same_schema_rollback() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("aft.db");
     let fresh = super::open(&path).unwrap();
-    assert_eq!(super::current_schema_version(&fresh).unwrap(), 29);
+    let version = super::CURRENT_SCHEMA_VERSION;
+    assert_eq!(super::current_schema_version(&fresh).unwrap(), version);
     // Model a database created before the optional table existed.
     fresh
         .execute_batch(
@@ -32,12 +33,12 @@ fn codemode_owners_install_on_open_and_allow_schema_29_rollback() {
     save(&upgraded, &scope, "runner", "identity", 1).unwrap();
     drop(upgraded);
 
-    // The prior reader uses the same version check and knows nothing of the cache.
+    // A reader at the same schema version need not know about the optional table.
     let mut rollback = Connection::open(&path).unwrap();
-    assert_eq!(super::peek_schema_version(&path), Some(29));
+    assert_eq!(super::peek_schema_version(&path), Some(version));
     assert_eq!(
-        super::run_migrations_supported(&mut rollback, 29).unwrap(),
-        29
+        super::run_migrations_supported(&mut rollback, version).unwrap(),
+        version
     );
     let preserved: String = rollback
         .query_row(

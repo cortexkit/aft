@@ -67,6 +67,268 @@ fn opted_in(trust: BindTrust) -> wire::ToolResponsePolicy {
     }
 }
 
+fn read_pdf_result(byte_size: usize) -> ToolCallResult {
+    let project = scratch_project();
+    let root = project.path();
+    let mut bytes = vec![0; byte_size];
+    bytes[..5].copy_from_slice(b"%PDF-");
+    let path = root.join("doc.pdf");
+    std::fs::write(&path, bytes).unwrap();
+    let ctx = context(root);
+    run(&ctx, root, "read", json!({"path": path}), &|req, ctx| {
+        crate::commands::read::handle_read(&req, ctx)
+    })
+}
+
+fn project_pdf_reply(result: &ToolCallResult, tool_result_body: bool) -> Value {
+    let mut policy = opted_in(BindTrust::FirstParty);
+    policy.tool_result_body = tool_result_body;
+    project_pdf_reply_with_policy(result, policy)
+}
+
+fn project_pdf_reply_with_policy(
+    result: &ToolCallResult,
+    policy: wire::ToolResponsePolicy,
+) -> Value {
+    let frame = project_frame(
+        wire::build_tool_response_frame(
+            PROTOCOL_VERSION,
+            route_key(1, 1),
+            1,
+            control_flags(),
+            result,
+            policy,
+        )
+        .unwrap(),
+    );
+    serde_json::from_slice(&frame.body).unwrap()
+}
+
+fn replay_pdf_reply(result: &ToolCallResult, policy: wire::ToolResponsePolicy) -> Value {
+    let legacy = wire::tests::legacy_tool_response_body(result, true);
+    let source = super::retained_result::encode(result, &legacy, 4 * result_body::MAX_RESULT_BYTES)
+        .unwrap()
+        .bytes;
+    let frame = Frame::build(FrameType::Response, control_flags(), 1, 1, 1, legacy).unwrap();
+    let replay = project_frame(wire::WriterFrame::retained_tool_response_with_source(
+        frame,
+        policy,
+        None,
+        Some(source),
+    ));
+    serde_json::from_slice(&replay.body).unwrap()
+}
+
+#[test]
+fn tool_provider_pdf_not_shown_on_a_text_and_image_only_route() {
+    const EXPECTED: &str = "PDF not shown: this chat can't receive PDF attachments. Render its pages to images (for example with pdftoppm or PDFKit) and read those.";
+    let result = read_pdf_result(46);
+    let body = project_pdf_reply(&result, true);
+    assert_eq!(body["isError"], false, "{body}");
+    assert_eq!(body["content"][0]["text"], EXPECTED);
+    assert_eq!(body["structuredContent"]["attachments"], json!([]));
+    assert_eq!(body["structuredContent"]["complete"], false);
+
+    let mut outgoing = wire::build_tool_response_frame(
+        PROTOCOL_VERSION,
+        route_key(1, 1),
+        1,
+        control_flags(),
+        &result,
+        opted_in(BindTrust::FirstParty),
+    )
+    .unwrap();
+    let source = outgoing
+        .tool_result_source_for_retention()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        super::retained_result::pdf_attachment_size(&source),
+        Some(46),
+        "retention must not adopt the caller's PDF omission"
+    );
+    let frame = Frame::build(
+        FrameType::Response,
+        control_flags(),
+        1,
+        1,
+        1,
+        outgoing.frame.body.clone(),
+    )
+    .unwrap();
+    let replay = project_frame(wire::WriterFrame::retained_tool_response_with_source(
+        frame,
+        opted_in(BindTrust::FirstParty),
+        None,
+        Some(source),
+    ));
+    let body: Value = serde_json::from_slice(&replay.body).unwrap();
+    assert_eq!(body["content"][0]["text"], EXPECTED);
+    assert_eq!(body["structuredContent"]["attachments"], json!([]));
+}
+
+#[test]
+fn tool_provider_oversized_pdf_names_the_real_recovery_on_every_route() {
+    let mut result = read_pdf_result(3 * 1024 * 1024 + 300 * 1024);
+    for tool_result_body in [false, true] {
+        let body = project_pdf_reply(&result, tool_result_body);
+        assert_eq!(body["isError"], true, "{tool_result_body}: {body}");
+        assert_eq!(
+            body["content"][0]["text"],
+            "PDF not shown: it is too large to send (3.3 MiB, limit 3 MiB). Render its pages to images (for example with pdftoppm or PDFKit) and read those.",
+            "{tool_result_body}: {body}"
+        );
+        if tool_result_body {
+            assert_eq!(body["errorCode"], "response_too_large");
+        } else {
+            assert_eq!(body["structuredContent"]["code"], "response_too_large");
+        }
+    }
+
+    result.response.data["attachments"][0]["kind"] = json!("file");
+    result.response.data["attachments"][0]["mime"] = json!("application/octet-stream");
+    let body = project_pdf_reply(&result, true);
+    let text = body["content"][0]["text"].as_str().unwrap();
+    assert!(text.starts_with("reply too large to send ("), "{text}");
+    assert!(
+        text.contains("narrow the call with paths, pattern, or offset/limit"),
+        "{text}"
+    );
+}
+
+#[test]
+fn tool_provider_oversized_pdf_retention_keeps_the_named_recovery() {
+    const EXPECTED: &str = "PDF not shown: it is too large to send (3.3 MiB, limit 3 MiB). Render its pages to images (for example with pdftoppm or PDFKit) and read those.";
+    let result = read_pdf_result(3 * 1024 * 1024 + 300 * 1024);
+
+    let mut outgoing = wire::build_tool_response_frame(
+        PROTOCOL_VERSION,
+        route_key(1, 1),
+        1,
+        control_flags(),
+        &result,
+        opted_in(BindTrust::FirstParty),
+    )
+    .unwrap();
+    let retained = outgoing
+        .tool_result_source_for_retention()
+        .unwrap()
+        .unwrap();
+    assert!(retained.len() < result_body::MAX_RESULT_BYTES);
+    let body: Value = serde_json::from_slice(&project_frame(outgoing).body).unwrap();
+    assert_eq!(body["content"][0]["text"], EXPECTED);
+
+    let legacy = wire::tests::legacy_tool_response_body(&result, true);
+    let source =
+        super::retained_result::encode(&result, &legacy, 4 * result_body::MAX_RESULT_BYTES)
+            .unwrap()
+            .bytes;
+    let frame = Frame::build(FrameType::Response, control_flags(), 1, 1, 1, legacy).unwrap();
+    let replay = project_frame(wire::WriterFrame::retained_tool_response_with_source(
+        frame,
+        opted_in(BindTrust::FirstParty),
+        None,
+        Some(source),
+    ));
+    let body: Value = serde_json::from_slice(&replay.body).unwrap();
+    assert_eq!(body["content"][0]["text"], EXPECTED);
+}
+
+#[test]
+fn tool_provider_oversized_pdf_precedes_projection_on_every_route_and_replay() {
+    const EXPECTED: &str = "PDF not shown: it is too large to send (3.3 MiB, limit 3 MiB). Render its pages to images (for example with pdftoppm or PDFKit) and read those.";
+    let result = read_pdf_result(3 * 1024 * 1024 + 300 * 1024);
+    let mut model_only = opted_in(BindTrust::FirstParty);
+    model_only.model_only = true;
+    let untrusted = opted_in(BindTrust::Untrusted);
+
+    for (route, policy) in [("model_only", model_only), ("untrusted", untrusted)] {
+        let direct = project_pdf_reply_with_policy(&result, policy.clone());
+        let replay = replay_pdf_reply(&result, policy);
+        for (delivery, body) in [("direct", direct), ("replay", replay)] {
+            assert!(
+                body.get("structuredContent").is_none(),
+                "{route} {delivery}: {body}"
+            );
+            assert_eq!(body["isError"], true, "{route} {delivery}: {body}");
+            assert_eq!(
+                body["errorCode"], "response_too_large",
+                "{route} {delivery}: {body}"
+            );
+            assert_eq!(
+                body["content"][0]["text"], EXPECTED,
+                "{route} {delivery}: {body}"
+            );
+        }
+    }
+
+    let mut legacy_untrusted = opted_in(BindTrust::Untrusted);
+    legacy_untrusted.tool_result_body = false;
+    let body = project_pdf_reply_with_policy(&result, legacy_untrusted);
+    assert!(body.get("structuredContent").is_none(), "{body}");
+    assert_eq!(body["isError"], true, "{body}");
+    assert_eq!(body["content"][0]["text"], EXPECTED, "{body}");
+}
+
+#[test]
+fn tool_provider_pdf_omission_preserves_sidecars_and_appended_notices_on_replay() {
+    const EXPECTED: &str = "PDF not shown: this chat can't receive PDF attachments. Render its pages to images (for example with pdftoppm or PDFKit) and read those.";
+    const REMINDER: &str = "<system-reminder>\nRepeated call: wait for the background task instead.\n</system-reminder>";
+    let completions = json!([{"task_id": "bash-abc", "status": "completed"}]);
+    let mut result = read_pdf_result(46);
+    result.response.data["bg_completions"] = completions.clone();
+    result.response.data["preserved_sidecar"] = json!("still here");
+    result.text.push('\n');
+    result.text.push_str(REMINDER);
+    let expected_text = format!("{EXPECTED}\n{REMINDER}");
+
+    let policy = opted_in(BindTrust::FirstParty);
+    let direct = project_pdf_reply_with_policy(&result, policy.clone());
+    let replay = replay_pdf_reply(&result, policy);
+    for (delivery, body) in [("direct", direct), ("replay", replay)] {
+        assert_eq!(
+            body["content"][0]["text"], expected_text,
+            "{delivery}: {body}"
+        );
+        assert_eq!(
+            body["structuredContent"]["content"], EXPECTED,
+            "{delivery}: {body}"
+        );
+        assert_eq!(
+            body["structuredContent"]["bg_completions"], completions,
+            "{delivery}: {body}"
+        );
+        assert_eq!(
+            body["structuredContent"]["preserved_sidecar"], "still here",
+            "{delivery}: {body}"
+        );
+        assert_eq!(
+            body["structuredContent"]["attachments"],
+            json!([]),
+            "{delivery}: {body}"
+        );
+        assert_eq!(
+            body["structuredContent"]["complete"], false,
+            "{delivery}: {body}"
+        );
+    }
+}
+
+#[test]
+fn tool_provider_delivered_pdf_reply_is_unchanged() {
+    let result = read_pdf_result(46);
+    let body = project_pdf_reply(&result, false);
+    assert_eq!(body["isError"], false, "{body}");
+    assert_eq!(
+        body["content"][0]["text"],
+        "Read PDF attachment (46 bytes)."
+    );
+    assert_eq!(
+        body["structuredContent"]["attachments"],
+        result.response.data["attachments"]
+    );
+}
+
 #[test]
 fn tool_result_too_large_instructions_are_complete() {
     for action in [
@@ -1408,7 +1670,9 @@ async fn tool_result_ledger_records_before_projection_and_replays_by_route() {
     let (dir, root) = test_support::test_root("result-projection-ledger");
     let ctx = test_support::test_ctx();
     let path = dir.path().join("aft.db");
-    ctx.set_db(Arc::new(StdMutex::new(crate::db::open(&path).unwrap())));
+    ctx.set_db(Arc::new(crate::db::DbMutex::new(
+        crate::db::open(&path).unwrap(),
+    )));
     let executor = Arc::new(Executor::new());
     let _actors = FixtureActors(executor.clone());
     executor.register_actor(root.clone(), ctx);
@@ -1560,7 +1824,9 @@ async fn assert_keyed_projection_replay_is_exact(
     let (dir, root) = test_support::test_root("exact-projection-replay");
     let ctx = test_support::test_ctx();
     let path = dir.path().join("aft.db");
-    ctx.set_db(Arc::new(StdMutex::new(crate::db::open(&path).unwrap())));
+    ctx.set_db(Arc::new(crate::db::DbMutex::new(
+        crate::db::open(&path).unwrap(),
+    )));
     let executor = Arc::new(Executor::new());
     let _actors = FixtureActors(executor.clone());
     executor.register_actor(root.clone(), ctx.clone());
@@ -1730,7 +1996,9 @@ async fn assert_keyed_projection_replay_is_exact(
     drop(conn);
     // A new ledger edge and database connection rule out an in-memory replay cache.
     let (restarted, _ready) = tool_provider::LedgerEdge::new();
-    ctx.set_db(Arc::new(StdMutex::new(crate::db::open(&path).unwrap())));
+    ctx.set_db(Arc::new(crate::db::DbMutex::new(
+        crate::db::open(&path).unwrap(),
+    )));
     for (enabled, corr) in [(true, 11), (false, 12)] {
         assert!(restarted
             .defer(

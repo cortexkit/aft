@@ -7,6 +7,7 @@
 //! way an agent's edit tool applies them. Runs from
 //! `examples/edit_gate.rs`.
 
+use crate::process_spawn::CommandExt as _;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::BufRead;
 use std::path::Path;
@@ -360,7 +361,10 @@ pub fn bench_file(root: &Path, file: &str, iterations: usize) -> Result<(), Stri
         .arg("-C")
         .arg(root)
         .args(["ls-files", "-z"])
-        .output()
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .output_locked()
         .map_err(|error| error.to_string())?;
     let mut files = Files::default();
     for path in listed
@@ -376,7 +380,8 @@ pub fn bench_file(root: &Path, file: &str, iterations: usize) -> Result<(), Stri
     }
     let inputs = files.inputs();
     let error = |error: crate::callgraph_store::join::ManifestJoinError| error.to_string();
-    super::callgraph::pool(1).map_err(error)?.install(|| {
+    use super::callgraph::resolver_pool::{pool, Priority};
+    pool(1, Priority::Awaited).map_err(error)?.install(|| {
         let paths = inputs.parses.keys().collect::<Vec<_>>();
         let bound = super::callgraph::BindCache::default();
         bound.bind_missing(&inputs, &paths).map_err(error)?;

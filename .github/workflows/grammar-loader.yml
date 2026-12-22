@@ -31,6 +31,12 @@ on:
     branches: [main]
   workflow_dispatch:
 
+# A new push to a pull request cancels its older run. On main a run that has
+# started finishes, and only the newest commit waits behind it.
+concurrency:
+  group: grammar-loader-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 

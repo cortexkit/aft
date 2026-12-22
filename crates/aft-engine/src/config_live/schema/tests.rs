@@ -271,6 +271,94 @@ fn config_settings_editor_keeps_plugin_preferences() {
 }
 
 #[test]
+fn config_settings_hides_plugin_only_settings_but_accepts_their_values() {
+    let schema = validated();
+    let declaration = settings_declaration();
+    for path in PLUGIN_ONLY_KEYS.iter().chain(STACK_HIDDEN_SETTINGS) {
+        let pointer = format!("/properties/{}", path.replace('.', "/properties/"));
+        for (name, served) in [
+            ("declaration", &declaration),
+            ("normalized declaration", schema.normalized()),
+        ] {
+            let node = served
+                .pointer(&pointer)
+                .unwrap_or_else(|| panic!("{path} is declared in the {name}"));
+            assert_eq!(node["x-ck-hidden"], true, "{path} in the {name}");
+            assert!(node.get("x-ck-level").is_none(), "{path} in the {name}");
+        }
+    }
+    // The mark sits on the map itself; the daemon refuses marks inside it.
+    let overrides = &declaration["properties"]["harnesses"]["patternProperties"][MAP_KEY];
+    assert!(overrides.get("x-ck-hidden").is_none());
+
+    // A settings file shared with the plugins still validates unchanged.
+    let user = json!({
+        "$schema": "https://example.invalid/aft.schema.json",
+        "auto_update": false,
+        "configure_warnings_delivery": "chat",
+        "bridge": {"request_timeout_ms": 1000},
+        "pi": {"tool_presentation": "top_level", "external_access_ask": true},
+        "bash": {
+            "powershell_tool": true, "host_fallback": false,
+            "subagent_background": true, "detach_on_user_message": false
+        },
+        "subc": {"connection_file": "/mock/subc-connection.json", "client_reaper": false},
+        "disabled_tools": ["aft_delete", "aft_move", "read"],
+        "harnesses": {"opencode": {
+            "edit_mode": "hashline",
+            "bash": {"subagent_background": false, "env": {"EXAMPLE": "example"}},
+            "pi": {"external_access_ask": false},
+            "disabled_tools": []
+        }}
+    });
+    let context = ValidationContext::new("aft", None);
+    schema
+        .validate_layer(Layer::User, &user, &context)
+        .expect("the daemon accepts plugin-only settings");
+    let effective = schema
+        .review_tuple(&[LayerValue::new(Layer::User, user.clone())], &context)
+        .unwrap()
+        .effective;
+    for pointer in [
+        "/subc/connection_file",
+        "/harnesses/opencode",
+        "/pi",
+        "/bridge",
+        "/disabled_tools",
+    ] {
+        assert_eq!(
+            effective.pointer(pointer),
+            user.pointer(pointer),
+            "{pointer}"
+        );
+    }
+}
+
+#[test]
+fn config_settings_hides_local_secrets_but_accepts_user_opt_in() {
+    let schema = validated();
+    let declaration = settings_declaration();
+    for path in [
+        "/properties/secrets",
+        "/properties/secrets/properties/local",
+        "/properties/secrets/properties/local/properties/enabled",
+    ] {
+        for served in [&declaration, schema.normalized()] {
+            let node = served.pointer(path).expect("local secret setting exists");
+            assert_eq!(node["x-ck-hidden"], true, "{path}");
+            assert!(node.get("x-ck-level").is_none(), "{path}");
+        }
+    }
+    schema
+        .validate_layer(
+            Layer::User,
+            &json!({"secrets": {"local": {"enabled": true}}}),
+            &ValidationContext::new("aft", None),
+        )
+        .expect("hidden local settings still accept user opt-in");
+}
+
+#[test]
 fn config_settings_visible_stack_settings_have_levels() {
     fn walk(node: &Value, parent: &str, counts: &mut [usize; 3]) {
         if node["type"] != "object" || node.get("oneOf").is_some() || node["x-ck-kind"] == "json" {
@@ -301,7 +389,8 @@ fn config_settings_visible_stack_settings_have_levels() {
     let schema = validated();
     let mut counts = [0; 3];
     walk(schema.normalized(), "", &mut counts);
-    assert_eq!(counts, [15, 80, 33]);
+    // The page excludes secrets, secrets.local, and secrets.local.enabled.
+    assert_eq!(counts, [15, 77, 31]);
 
     for (path, expected) in [
         ("indexes", "simple"),
@@ -583,6 +672,14 @@ fn config_settings_preserves_existing_descriptions_word_for_word() {
                 continue;
             }
         }
+        // The Settings page words these settings in its own text, checked by
+        // `config_settings_page_descriptions_and_choice_names`.
+        if page::DESCRIPTIONS
+            .iter()
+            .any(|(setting, _)| path == format!("/{}/description", setting.replace('.', "/")))
+        {
+            continue;
+        }
         assert!(
             actual.contains(&(path.clone(), text)),
             "description drift at {path}"
@@ -786,7 +883,7 @@ fn project_filters_declaration_is_advanced_live_and_user_only() {
     let fields = &schema.normalized()["properties"]["bash"]["properties"];
     let setting = &fields["project_filters"];
     assert_eq!(setting["title"], "Project output filters");
-    assert_eq!(setting["description"], "Choose whether Bash uses output filters from projects you have not trusted. This setting has no effect when Bash output compression is off. Default: `trusted_only`.");
+    assert_eq!(setting["description"], "Choose whether Bash uses output filters from projects you have not trusted. This setting has no effect when Bash output compression is off.");
     assert_eq!(setting["default"], "trusted_only");
     assert_eq!(setting["x-ck-level"], "advanced");
     assert_eq!(setting["x-ck-apply"], "live");
@@ -815,13 +912,44 @@ fn project_filters_declaration_is_advanced_live_and_user_only() {
 }
 
 #[test]
+fn config_settings_sandbox_close_cortexkit_data_is_live_and_raise_only() {
+    let schema = validated();
+    let fields = &schema.normalized()["properties"];
+    let setting = &fields["sandbox"]["properties"]["close_cortexkit_data"];
+    assert_eq!(
+        setting["title"],
+        "Keep file tools out of the CortexKit data folder"
+    );
+    assert_eq!(setting["description"], "When on, file tools refuse every path in the CortexKit data folder, as in AFT 0.68.0. A session can still read its own command output, worker checkouts and the staging folder.");
+    assert_eq!(setting["type"], "boolean");
+    assert_eq!(setting["default"], false);
+    assert_eq!(setting["x-ck-level"], "advanced");
+    assert_eq!(setting["x-ck-apply"], "live");
+    assert_eq!(setting["x-ck-bound"], "raise_only");
+    assert_eq!(setting["x-ck-ordering"], json!([false, true]));
+    let context = ValidationContext::default();
+    let close = json!({"sandbox": {"close_cortexkit_data": true}});
+    for layer in [Layer::User, Layer::Project] {
+        assert!(schema.validate_layer(layer, &close, &context).is_ok());
+    }
+    assert!(
+        fields["harnesses"]["patternProperties"][MAP_KEY]["properties"]["sandbox"]["properties"]
+            .get("close_cortexkit_data")
+            .is_none()
+    );
+}
+
+#[test]
 fn sandbox_escape_declaration_is_advanced_live_and_user_only() {
     let schema = validated();
     let fields = &schema.normalized()["properties"];
     let setting = &fields["sandbox"]["properties"]["escape"];
     assert_eq!(setting["title"], "Sandbox escape");
-    assert_eq!(setting["description"], "Choose whether a sandboxed main agent needs your approval to run a command outside its sandbox. This setting does not apply to workers. Default: `ask`.");
-    assert_eq!(setting["enum"], json!(["allow", "ask"]));
+    assert_eq!(setting["description"], "Choose whether a Fonso needs your approval to run a command outside its sandbox. Workers always need approval.");
+    assert_eq!(
+        setting["oneOf"],
+        json!([{"const": "allow", "title": "Allow"}, {"const": "ask", "title": "Ask me"}])
+    );
     assert_eq!(setting["default"], "ask");
     assert_eq!(setting["x-ck-level"], "advanced");
     assert_eq!(setting["x-ck-apply"], "live");
@@ -891,8 +1019,8 @@ fn card_check_declaration_is_advanced_live_and_user_only() {
     let check = &section["properties"]["card_check"];
     assert_eq!(section["title"], "Approvals");
     assert_eq!(section["description"], "Settings for AFT approval cards.");
-    assert_eq!(check["title"], "Approval card check");
-    assert_eq!(check["description"], "Choose whether to require an identity check when you approve file access, a Bash command, a folder request from another computer, or a request to leave the sandbox. This setting does not change prompts from your coding app or approvals for secrets. Default: `tap`.");
+    assert_eq!(check["title"], "Verify it's you for approvals");
+    assert_eq!(check["description"], "Choose whether you verify it's you when you approve file access, a Bash command, a folder request from another computer, or a request to leave the sandbox. This setting does not change prompts from your coding app or approvals for secrets.");
     assert_eq!(check["default"], "tap");
     assert_eq!(check["x-ck-level"], "advanced");
     assert_eq!(check["x-ck-apply"], "live");
@@ -1317,5 +1445,206 @@ fn config_settings_titled_string_choices_keep_titles_and_refuse_unknown() {
             .unwrap_err();
         assert_eq!(refused.path, format!("/{name}"));
         assert_eq!(refused.code, RefusalCode::ValueInvalid);
+    }
+}
+
+#[test]
+fn config_settings_page_descriptions_and_choice_names() {
+    let schema = validated();
+    let editor = editor_schema();
+    let served = schema.normalized();
+    for (path, text) in page::DESCRIPTIONS {
+        let node = served
+            .pointer(&format!("/properties{}", page::pointer(path)))
+            .unwrap_or_else(|| panic!("{path}"));
+        let description = node["description"].as_str().unwrap();
+        let expected = if layers::next_session(path) {
+            format!("{text} {}", layers::NEXT_SESSION)
+        } else {
+            (*text).to_owned()
+        };
+        assert_eq!(description, expected, "{path}");
+    }
+    let context = ValidationContext::default();
+    for (path, choices) in [
+        (
+            "validate_on_edit",
+            &[("syntax", "Syntax only"), ("full", "Syntax and types")][..],
+        ),
+        (
+            "file_access.outside_project",
+            &[("allow", "Allow"), ("ask", "Ask me"), ("refuse", "Refuse")][..],
+        ),
+        (
+            "sandbox.profile.worker",
+            &[
+                ("off", "Off"),
+                ("credentials", "Credentials only"),
+                ("standard", "Standard"),
+                ("strict", "Strict"),
+            ][..],
+        ),
+        (
+            "sandbox.profile.head",
+            &[
+                ("off", "Off"),
+                ("credentials", "Credentials only"),
+                ("standard", "Standard"),
+                ("strict", "Strict"),
+            ][..],
+        ),
+        (
+            "sandbox.escape",
+            &[("allow", "Allow"), ("ask", "Ask me")][..],
+        ),
+        (
+            "approvals.card_check",
+            &[
+                ("tap", "Tap to approve"),
+                ("tap_and_check", "Verify it's you to approve"),
+            ][..],
+        ),
+        (
+            "bash.changed_files",
+            &[
+                ("off", "Off"),
+                ("list", "List of files"),
+                ("diff", "Changes"),
+            ][..],
+        ),
+        (
+            "bash.project_filters",
+            &[
+                ("always", "Always"),
+                ("trusted_only", "Trusted projects only"),
+            ][..],
+        ),
+        (
+            "shell.env_provider.kind",
+            &[
+                ("mise", "mise"),
+                ("direnv", "direnv"),
+                ("custom", "Your own command"),
+            ][..],
+        ),
+        (
+            "lsp.python",
+            &[("pyright", "Pyright"), ("ty", "ty"), ("auto", "Automatic")][..],
+        ),
+        ("memory", &[("lean", "Lean"), ("balanced", "Balanced")][..]),
+    ] {
+        let pointer = format!("/properties{}", page::pointer(path));
+        let node = served.pointer(&pointer).unwrap();
+        let expected: Vec<Value> = choices
+            .iter()
+            .map(|(value, title)| json!({"const": value, "title": title}))
+            .collect();
+        assert_eq!(node["oneOf"], Value::Array(expected), "{path}");
+        assert!(node.get("enum").is_none(), "{path}");
+        // Naming the choices keeps the accepted values and the default.
+        let editor_node = editor.pointer(&pointer).unwrap();
+        let values: Vec<_> = choices.iter().map(|(value, _)| json!(value)).collect();
+        assert_eq!(editor_node["enum"], Value::Array(values), "{path}");
+        if let Some(default) = editor_node.get("default") {
+            assert_eq!(node.get("default"), Some(default), "{path}");
+        }
+        let layer = |value: Value| {
+            path.rsplit('.')
+                .fold(value, |inner, key| json!({ (key): inner }))
+        };
+        for (value, _) in choices {
+            schema
+                .validate_layer(Layer::User, &layer(json!(value)), &context)
+                .unwrap_or_else(|error| panic!("{path} accepts {value}: {error:?}"));
+        }
+        let refused = schema
+            .validate_layer(Layer::User, &layer(json!("not a choice")), &context)
+            .unwrap_err();
+        assert_eq!(
+            refused.path,
+            format!("/{}", path.replace('.', "/")),
+            "{path}"
+        );
+        assert_eq!(refused.code, RefusalCode::ValueInvalid, "{path}");
+    }
+}
+
+#[test]
+fn config_settings_page_order_and_sections() {
+    let schema = validated();
+    let declaration = settings_declaration();
+    for served in [&declaration, schema.normalized()] {
+        let fields = served["properties"].as_object().unwrap();
+        let mut placed = Vec::new();
+        for (name, field) in fields {
+            if field["x-ck-hidden"] == true {
+                assert!(field.get("x-ck-order").is_none(), "{name}");
+                assert!(field.get("x-ck-section").is_none(), "{name}");
+                continue;
+            }
+            let order = field["x-ck-order"]
+                .as_u64()
+                .unwrap_or_else(|| panic!("visible {name} has no place on the page"));
+            placed.push((order, name.as_str(), field["x-ck-section"].as_str()));
+        }
+        placed.sort();
+        assert_eq!(
+            placed,
+            [
+                (10, "file_access", None),
+                (20, "sandbox", None),
+                (30, "approvals", None),
+                (40, "bash", None),
+                (50, "edit_mode", Some("Edits")),
+                (51, "format_on_edit", Some("Edits")),
+                (52, "formatter", Some("Edits")),
+                (53, "formatter_timeout_secs", Some("Edits")),
+                (54, "validate_on_edit", Some("Edits")),
+                (55, "checker", Some("Edits")),
+                (56, "type_checker_timeout_secs", Some("Edits")),
+                (60, "backup", None),
+                (70, "github", None),
+                (71, "git", None),
+                (80, "indexes", None),
+                (81, "search", None),
+                (82, "semantic", None),
+                (90, "inspect", None),
+                (91, "lsp", None),
+                (100, "revision_reads", Some("Tools")),
+                (101, "url_fetch_allow_private", Some("Tools")),
+                (110, "remote_exec", None),
+                (111, "shell", None),
+                (112, "index", None),
+                (113, "gh_shim", None),
+                (120, "storage", None),
+                (121, "durability", None),
+                (122, "idle", None),
+                (123, "experimental", None),
+                (130, "memory", None),
+            ]
+        );
+    }
+    // Only top-level settings are placed; nothing below them, including the
+    // per-app overrides under the `harnesses` setting, carries either mark.
+    fn marks(node: &Value, path: &str, found: &mut Vec<String>) {
+        match node {
+            Value::Object(map) => {
+                for (key, child) in map {
+                    if matches!(key.as_str(), "x-ck-order" | "x-ck-section") {
+                        found.push(path.to_owned());
+                    }
+                    marks(child, &format!("{path}/{key}"), found);
+                }
+            }
+            Value::Array(items) => items.iter().for_each(|item| marks(item, path, found)),
+            _ => {}
+        }
+    }
+    for (name, field) in declaration["properties"].as_object().unwrap() {
+        let mut found = Vec::new();
+        for (key, child) in field.as_object().unwrap() {
+            marks(child, &format!("/{name}/{key}"), &mut found);
+        }
+        assert!(found.is_empty(), "{found:?}");
     }
 }

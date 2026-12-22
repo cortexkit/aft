@@ -1,11 +1,13 @@
 use std::fs;
 use std::path::PathBuf;
 
-use aft::compress::builtin_filters::ALL;
-use aft::compress::find::build_lebench_find_fixture;
-use aft::compress::ls::build_lebench_ls_la_fixture;
-use aft::compress::toml_filter::{apply_filter, build_registry, parse_filter, FilterSource};
-use aft::compress::tree::{
+use aft_compress::compress::builtin_filters::ALL;
+use aft_compress::compress::find::build_lebench_find_fixture;
+use aft_compress::compress::ls::build_lebench_ls_la_fixture;
+use aft_compress::compress::toml_filter::{
+    apply_filter, build_registry, parse_filter, FilterSource,
+};
+use aft_compress::compress::tree::{
     build_lebench_tree_c_locale_ascii_fixture, build_lebench_tree_fixture,
     build_lebench_tree_utf8_nbsp_fixture,
 };
@@ -21,7 +23,7 @@ fn normalize_newlines(text: &str) -> String {
     text.replace("\r\n", "\n")
 }
 
-fn load_filter(name: &str) -> aft::compress::toml_filter::TomlFilter {
+fn load_filter(name: &str) -> aft_compress::compress::toml_filter::TomlFilter {
     let (_, content) = ALL
         .iter()
         .find(|(n, _)| *n == name)
@@ -242,15 +244,18 @@ strip = false
         None,
     );
 
-    let actual =
-        aft::compress::compress_with_registry("ansi-raw", "\u{1b}[31mred\u{1b}[0m", &registry);
+    let actual = aft_compress::compress::compress_with_registry(
+        "ansi-raw",
+        "\u{1b}[31mred\u{1b}[0m",
+        &registry,
+    );
 
     assert_eq!(actual, "matched raw ansi");
 }
 
 fn compress_builtin(command: &str, output: &str) -> String {
     let registry = build_registry(ALL, None, None);
-    aft::compress::compress_with_registry(command, output, &registry).text
+    aft_compress::compress::compress_with_registry(command, output, &registry).text
 }
 
 #[test]

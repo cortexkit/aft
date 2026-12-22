@@ -492,6 +492,12 @@
             "type": "string"
           }
         },
+        "close_cortexkit_data": {
+          "description": "When on, file tools refuse every path in the CortexKit data folder, as in AFT 0.68.0. A session can still read its own command output, worker checkouts and the staging folder.",
+          "type": "boolean",
+          "default": false,
+          "title": "Keep file tools out of the CortexKit data folder"
+        },
         "escape": {
           "description": "Choose whether a sandboxed main agent needs your approval to run a command outside its sandbox. This setting does not apply to workers. Default: `ask`.",
           "type": "string",
@@ -520,14 +526,14 @@
       "type": "object",
       "properties": {
         "card_check": {
-          "description": "Choose whether to require an identity check when you approve file access, a Bash command, a folder request from another computer, or a request to leave the sandbox. This setting does not change prompts from your coding app or approvals for secrets. Default: `tap`.",
+          "description": "Choose whether you verify it's you when you approve file access, a Bash command, a folder request from another computer, or a request to leave the sandbox. This setting does not change prompts from your coding app or approvals for secrets. Default: `tap`.",
           "type": "string",
           "enum": [
             "tap",
             "tap_and_check"
           ],
           "default": "tap",
-          "title": "Approval card check"
+          "title": "Verify it's you for approvals"
         }
       },
       "additionalProperties": false,
@@ -859,13 +865,9 @@
           "type": "string"
         },
         "api_key": {
-          "description": "Name the CortexKit vault credential for the embedding provider using a {vault:<credential id>} reference.",
+          "description": "Name the CortexKit vault credential for the embedding provider using a {vault:<credential id>} reference. In standalone mode, use an {env:NAME} reference instead.",
           "type": "string",
-          "pattern": "^\\{vault:[\\x21-\\x7A\\x7C\\x7E]+\\}$"
-        },
-        "api_key_env": {
-          "description": "Name the environment variable that holds the API key for the embedding provider.",
-          "type": "string"
+          "pattern": "^\\{(vault:[\\x21-\\x7A\\x7C\\x7E]+|env:[A-Za-z_][A-Za-z0-9_]*)\\}$"
         },
         "timeout_ms": {
           "description": "Set the starting time limit, in milliseconds, for each embedding request; AFT raises it for large or slow batches.",
@@ -930,13 +932,9 @@
               "type": "string"
             },
             "api_key": {
-              "description": "Name the CortexKit vault credential for the remote reranking server using a {vault:<credential id>} reference.",
+              "description": "Name the CortexKit vault credential for the remote reranking server using a {vault:<credential id>} reference. In standalone mode, use an {env:NAME} reference instead.",
               "type": "string",
-              "pattern": "^\\{vault:[\\x21-\\x7A\\x7C\\x7E]+\\}$"
-            },
-            "api_key_env": {
-              "description": "Name the environment variable that holds the API key for the remote reranking server.",
-              "type": "string"
+              "pattern": "^\\{(vault:[\\x21-\\x7A\\x7C\\x7E]+|env:[A-Za-z_][A-Za-z0-9_]*)\\}$"
             },
             "top_n": {
               "description": "Set how many of the top search results get reordered.",
@@ -983,6 +981,23 @@
           "type": "boolean"
         }
       }
+    },
+    "secrets": {
+      "type": "object",
+      "properties": {
+        "local": {
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "description": "Turns on approval-gated local secrets for sudo, ssh signing and git over HTTPS. Off by default. Only the base of the user config may set it; project files and harness blocks are ignored. A change takes effect after AFT restarts. On Linux a shell can still reach the user's own ssh agent socket directly, so the ssh approval there is a convenience, not a protection. A git command's own -c credential.helper=… option can bypass the credential helper list AFT clears in agent shells.",
+              "type": "boolean",
+              "default": false
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
     },
     "remote_exec": {
       "description": "Run commands on a remote build server when an agent asks for it.",
@@ -1810,13 +1825,9 @@
                 "type": "string"
               },
               "api_key": {
-                "description": "Name the CortexKit vault credential for the embedding provider using a {vault:<credential id>} reference.",
+                "description": "Name the CortexKit vault credential for the embedding provider using a {vault:<credential id>} reference. In standalone mode, use an {env:NAME} reference instead.",
                 "type": "string",
-                "pattern": "^\\{vault:[\\x21-\\x7A\\x7C\\x7E]+\\}$"
-              },
-              "api_key_env": {
-                "description": "Name the environment variable that holds the API key for the embedding provider.",
-                "type": "string"
+                "pattern": "^\\{(vault:[\\x21-\\x7A\\x7C\\x7E]+|env:[A-Za-z_][A-Za-z0-9_]*)\\}$"
               },
               "timeout_ms": {
                 "description": "Set the starting time limit, in milliseconds, for each embedding request; AFT raises it for large or slow batches.",
@@ -1881,13 +1892,9 @@
                     "type": "string"
                   },
                   "api_key": {
-                    "description": "Name the CortexKit vault credential for the remote reranking server using a {vault:<credential id>} reference.",
+                    "description": "Name the CortexKit vault credential for the remote reranking server using a {vault:<credential id>} reference. In standalone mode, use an {env:NAME} reference instead.",
                     "type": "string",
-                    "pattern": "^\\{vault:[\\x21-\\x7A\\x7C\\x7E]+\\}$"
-                  },
-                  "api_key_env": {
-                    "description": "Name the environment variable that holds the API key for the remote reranking server.",
-                    "type": "string"
+                    "pattern": "^\\{(vault:[\\x21-\\x7A\\x7C\\x7E]+|env:[A-Za-z_][A-Za-z0-9_]*)\\}$"
                   },
                   "top_n": {
                     "description": "Set how many of the top search results get reordered.",
@@ -1934,6 +1941,23 @@
                 "type": "boolean"
               }
             }
+          },
+          "secrets": {
+            "type": "object",
+            "properties": {
+              "local": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "description": "Turns on approval-gated local secrets for sudo, ssh signing and git over HTTPS. Off by default. Only the base of the user config may set it; project files and harness blocks are ignored. A change takes effect after AFT restarts. On Linux a shell can still reach the user's own ssh agent socket directly, so the ssh approval there is a convenience, not a protection. A git command's own -c credential.helper=… option can bypass the credential helper list AFT clears in agent shells.",
+                    "type": "boolean",
+                    "default": false
+                  }
+                },
+                "additionalProperties": false
+              }
+            },
+            "additionalProperties": false
           },
           "remote_exec": {
             "description": "Run commands on a remote build server when an agent asks for it.",

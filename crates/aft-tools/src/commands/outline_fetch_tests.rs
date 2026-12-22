@@ -6,6 +6,7 @@ use crate::bounded_io::{with_budget, Budget};
 /// servers that are slow in a known phase.
 #[allow(hidden_glob_reexports)]
 mod deadline_tests;
+mod heading_tests;
 mod redirect_tests;
 
 /// Give each call its own budget so content assertions don't depend on how

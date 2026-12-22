@@ -4,6 +4,7 @@ import {
   type AftProjectTransport,
   type BashAckTarget,
   type BashLongRunningPayload,
+  BashReminderFreshness,
   type BgNudgeRef,
   bashAckKey,
   bashAckRequest,
@@ -92,6 +93,7 @@ type SessionBgState = {
   outstandingTaskIds: Set<string>;
   pendingCompletions: BgCompletion[];
   pendingLongRunning: BgLongRunningReminder[];
+  reminderFreshness: BashReminderFreshness;
   pendingPatternMatches: PatternMatchEntry[];
   batchAdmissions: WatchBatchAdmissions;
   explicitControlTasks: Set<string>;
@@ -302,6 +304,7 @@ interface WakeAdmission {
   drainContext: DrainContext;
   taskIDs: string[];
   watchId?: string;
+  refreshReminder?: () => Promise<string>;
   confirmationTimer: NodeJS.Timeout | null;
   refireTimer: NodeJS.Timeout | null;
   refireQueued: boolean;
@@ -358,6 +361,7 @@ export function consumeBgCompletion(sessionID: string | undefined, taskId: strin
   // frame for this task may still arrive on this session, and we need the
   // entry there to drop it.
   const state = stateFor(sessionID);
+  state.reminderFreshness.rememberTerminal(taskId);
   state.pendingCompletions = state.pendingCompletions.filter((c) => c.task_id !== taskId);
   state.pendingLongRunning = state.pendingLongRunning.filter((item) => item.task_id !== taskId);
   state.pendingPatternMatches = state.pendingPatternMatches.filter(
@@ -400,6 +404,7 @@ export async function markBgCompletionDelivered(
   // NOT route this through consumedTaskIds — that set is also used pre-delivery
   // by markTaskWaiting, so re-acking all of it would be wrong.)
   const state = stateFor(drainContext.sessionID);
+  state.reminderFreshness.rememberTerminal(taskId);
   markDeliveredAwaitingAck(state, [taskId]);
   const acked = await ackCompletions(drainContext, [{ task_id: taskId }]);
   if (acked) confirmAcked(state, [taskId]);
@@ -528,6 +533,9 @@ export function markHeldBgCompletions(sessionID: string): void {
 }
 
 function queuePendingPatternMatch(state: SessionBgState, entry: PatternMatchEntry): void {
+  if (entry.reason === "task_exit" || entry.batch?.terminal_summary) {
+    state.reminderFreshness.rememberTerminal(entry.task_id);
+  }
   const normalized: PatternMatchEntry = entry.reason
     ? entry
     : { ...entry, reason: "pattern_match" };
@@ -603,6 +611,7 @@ export function ingestBgCompletions(
   const accepted: BgCompletion[] = [];
   for (const completion of completions) {
     if (!isBgCompletion(completion)) continue;
+    state.reminderFreshness.rememberTerminal(completion.task_id);
     // Suppress completions for tasks already consumed inline by a
     // bash_status wait — the late-arriving frame would otherwise queue
     // a duplicate reminder. We still delete from outstandingTaskIds so
@@ -655,6 +664,10 @@ export async function handlePushedBgLongRunning(
   await triggerWakeIfPending(drainContext, true, true, false, true);
 }
 
+export function existingBgReminderFreshness(sessionID: string): BashReminderFreshness | undefined {
+  return sessionBgStates.get(sessionID)?.reminderFreshness;
+}
+
 export async function appendInTurnBgCompletions(
   drainContext: DrainContext,
   output: { output?: string } | undefined,
@@ -687,24 +700,38 @@ export async function appendInTurnBgCompletions(
     await drainCompletions(drainContext);
   }
   routeExplicitControlCompletions(state, drainContext.sessionID);
+  const checkedReminders = state.pendingLongRunning.slice();
+  const freshReminders = checkedReminders.length
+    ? await state.reminderFreshness.retainCurrent(checkedReminders, drainContext.sessionID, () =>
+        bridgeForDrain(drainContext),
+      )
+    : [];
+  const deliveredLongRunning = freshReminders.filter((item) =>
+    state.pendingLongRunning.includes(item),
+  );
+  state.pendingLongRunning = state.pendingLongRunning.filter(
+    (item) => !checkedReminders.includes(item),
+  );
   if (
     state.pendingCompletions.length === 0 &&
-    state.pendingLongRunning.length === 0 &&
+    deliveredLongRunning.length === 0 &&
     state.pendingPatternMatches.length === 0
-  )
+  ) {
+    clearWakeTimerIfNoPending(state);
     return;
+  }
 
   const deliveredCompletions = [...state.pendingCompletions];
   const deliveredPatternMatches = [...state.pendingPatternMatches];
   const inTurnTasks = new Set(
-    [...deliveredCompletions, ...deliveredPatternMatches, ...state.pendingLongRunning].map(
+    [...deliveredCompletions, ...deliveredPatternMatches, ...deliveredLongRunning].map(
       (item) => item.task_id,
     ),
   );
   const completionAcks = completionAcksForDelivery(deliveredCompletions, deliveredPatternMatches);
   const reminder = formatCombinedSystemReminder(
     state.pendingCompletions,
-    state.pendingLongRunning,
+    deliveredLongRunning,
     state.batchAdmissions.unseen(deliveredPatternMatches),
   );
   if (reminder) output.output = appendReminder(output.output ?? "", reminder);
@@ -717,7 +744,7 @@ export async function appendInTurnBgCompletions(
   sessionLog(drainContext.sessionID, `${LOG_PREFIX} in-turn append`, {
     event: "bash_completion_in_turn_append",
     task_ids: deliveredCompletions.map((c) => c.task_id),
-    long_running_task_ids: state.pendingLongRunning.map((r) => r.task_id),
+    long_running_task_ids: deliveredLongRunning.map((r) => r.task_id),
     reminder_sha256: hashReminder(reminder),
     reminder_chars: reminder.length,
   });
@@ -729,7 +756,6 @@ export async function appendInTurnBgCompletions(
   for (const completion of deliveredCompletions) {
     state.wakeDeferredTaskIds.delete(completion.task_id);
   }
-  state.pendingLongRunning = [];
   state.pendingPatternMatches = [];
   state.retryDelayMs = null;
   state.wakeRetryAttempts = 0;
@@ -1112,9 +1138,17 @@ function queueWakeRefire(state: SessionBgState, admission: WakeAdmission): void 
     admission.refireQueued = false;
     const refireMessageID = wakeMessageID();
     admission.admittedMessageIDs.add(refireMessageID);
-    const refireBody = { ...admission.requestBody, messageID: refireMessageID };
     void (async () => {
       try {
+        const refireBody = { ...admission.requestBody, messageID: refireMessageID };
+        if (admission.refreshReminder) {
+          const reminder = await admission.refreshReminder();
+          if (!reminder || state.wakeAdmissions.get(admission.deliveryID) !== admission) {
+            clearWakeAdmission(state, admission);
+            return;
+          }
+          Object.assign(refireBody, wakePromptParts(reminder));
+        }
         const response = await withBgHopTimeout(
           Promise.resolve(
             admission.sessionApi.promptAsync({
@@ -1155,6 +1189,10 @@ function queueWakeRefire(state: SessionBgState, admission: WakeAdmission): void 
     })();
   }, 0);
   admission.refireTimer.unref?.();
+}
+
+function wakePromptParts(reminder: string) {
+  return { parts: [{ type: "text", text: reminder, synthetic: true }] };
 }
 
 function registerWakeAdmission(
@@ -1347,7 +1385,7 @@ async function triggerWakeIfPending(
 
   scheduleWake(
     state,
-    async (reminder, deliveredCompletions, deliveredPatternMatches, batch) => {
+    async (reminder, deliveredCompletions, deliveredPatternMatches, batch, refreshReminder) => {
       const liveSession = getActiveSessionId() ?? drainContext.sessionID;
       if (liveSession && drainContext.sessionID && drainContext.sessionID !== liveSession) {
         logDroppedForeignSessionFrame(drainContext, drainContext.sessionID, liveSession);
@@ -1436,7 +1474,7 @@ async function triggerWakeIfPending(
           //     byte-stable and never busts the cache.
           // NEVER pair synthetic with `ignored` — `ignored` strips it from the
           // model call entirely, so the wake would not reach the agent.
-          parts: [{ type: "text", text: reminder, synthetic: true }],
+          ...wakePromptParts(reminder),
         };
         if (promptContext?.agent) body.agent = promptContext.agent;
         if (promptContext?.model) {
@@ -1451,7 +1489,17 @@ async function triggerWakeIfPending(
           attemptBody: Record<string, unknown>,
           mode: "mirrored-context" | "model-free-fallback",
         ): Promise<{ deliveryID: string; accepted: boolean }> => {
-          const requestBody = { ...attemptBody, messageID: admittedMessageID };
+          const text = refreshReminder ? await refreshReminder() : reminder;
+          if (closedWakeContexts.has(drainContext.ctx)) {
+            batch.cancelled();
+            return { deliveryID, accepted: false };
+          }
+          if (!text) return { deliveryID, accepted: true };
+          const requestBody = {
+            ...attemptBody,
+            ...wakePromptParts(text),
+            messageID: admittedMessageID,
+          };
           const wakeMeta = {
             delivery_id: deliveryID,
             admitted_message_id: admittedMessageID,
@@ -1459,8 +1507,8 @@ async function triggerWakeIfPending(
             task_ids: taskIDs,
             ...(watchId ? { watch_id: watchId, watch_ids: watchIds } : {}),
             directory: drainContext.directory,
-            reminder_sha256: hashReminder(reminder),
-            reminder_chars: reminder.length,
+            reminder_sha256: hashReminder(text),
+            reminder_chars: text.length,
             injection_mode: mode,
             prompt_context: promptContext
               ? {
@@ -1490,6 +1538,12 @@ async function triggerWakeIfPending(
               requestBody,
               sessionApi,
               pending: state.pendingWakeAdmissions,
+              refreshRecoveryBody:
+                refreshReminder &&
+                (async () => {
+                  const refreshed = await refreshReminder();
+                  return refreshed ? { ...requestBody, ...wakePromptParts(refreshed) } : undefined;
+                }),
               timeoutMs: bgHopTimeoutMs,
               taskIDs: batch.taskIDs,
               onUnknown: (cause) =>
@@ -1576,6 +1630,7 @@ async function triggerWakeIfPending(
               drainContext,
               taskIDs: [...taskIDs],
               watchId,
+              refreshReminder,
             });
           return { deliveryID, accepted: true };
         };
@@ -1641,7 +1696,7 @@ async function triggerWakeIfPending(
         });
       }
     },
-    drainContext.sessionID,
+    drainContext,
     includeDeferredCompletions,
   );
 }
@@ -2007,11 +2062,13 @@ function scheduleWake(
     completions: readonly BashAckTarget[],
     patternMatches: readonly PatternMatchEntry[] | undefined,
     batch: WakeBatchCallbacks,
+    refreshReminder?: () => Promise<string>,
   ) => Promise<void>,
   onSendFailure: (err: unknown, hardStopped: boolean) => void,
-  sessionID?: string,
+  drainContext: DrainContext,
   includeDeferredCompletions = true,
 ): void {
+  const { sessionID } = drainContext;
   if (state.wakeHardStopped) return;
   // Race model: JS state changes are synchronous; awaits only happen before scheduling
   // drains and during final prompt delivery. Multiple hook invocations can interleave
@@ -2075,16 +2132,23 @@ function scheduleWake(
       pendingPatternMatches.length === 0
     )
       return;
-    const reminder = formatCombinedSystemReminder(
-      pending,
-      pendingLongRunning,
-      state.batchAdmissions.unseen(pendingPatternMatches),
-    );
+    const unseenMatches = state.batchAdmissions.unseen(pendingPatternMatches);
+    const reminder = formatCombinedSystemReminder(pending, pendingLongRunning, unseenMatches);
+    let remainingReminders = pendingLongRunning;
+    const refreshReminder =
+      pendingLongRunning.length === 0
+        ? undefined
+        : async () => {
+            remainingReminders = await state.reminderFreshness.retainCurrent(
+              remainingReminders,
+              sessionID,
+              () => bridgeForDrain(drainContext),
+            );
+            return formatCombinedSystemReminder(pending, remainingReminders, unseenMatches);
+          };
 
-    // Wake-chain log, second step: timer actually fired and we captured a non-empty
-    // pending set. The matching wake_prompt_async_start MUST follow within
-    // ~milliseconds — its absence means sendWake threw synchronously
-    // before reaching client.session.promptAsync.
+    // Trace the captured batch. The injection trace is only emitted if
+    // something remains to deliver after checking the still-running reminders.
     sessionLog(sessionID, `${LOG_PREFIX} wake fire`, {
       event: "bash_completion_wake_fire",
       task_ids: pending.map((c) => c.task_id),
@@ -2161,7 +2225,7 @@ function scheduleWake(
       },
       cancelled: () => batch.pending(),
     };
-    void sendWake(reminder, completionAcks, pendingPatternMatches, batch)
+    void sendWake(reminder, completionAcks, pendingPatternMatches, batch, refreshReminder)
       .then(() => {
         state.retryDelayMs = null;
         state.wakeRetryAttempts = 0;
@@ -2195,7 +2259,7 @@ function scheduleWake(
         }
         state.retryDelayMs = Math.min((delay || DEBOUNCE_STEP_MS) * 2, DEBOUNCE_CAP_MS);
         onSendFailure(err, false);
-        scheduleWake(state, sendWake, onSendFailure, sessionID, includeDeferredCompletions);
+        scheduleWake(state, sendWake, onSendFailure, drainContext, includeDeferredCompletions);
       });
   }, delay);
   state.debounceTimer.unref?.();
@@ -2211,6 +2275,7 @@ function stateFor(sessionID: string | undefined): SessionBgState {
       outstandingTaskIds: new Set(),
       pendingCompletions: [],
       pendingLongRunning: [],
+      reminderFreshness: new BashReminderFreshness(),
       pendingPatternMatches: [],
       batchAdmissions: new WatchBatchAdmissions(),
       explicitControlTasks: new Set(),
@@ -2265,6 +2330,7 @@ function ingestDrainedBgCompletions(
   const accepted: BgCompletion[] = [];
   for (const completion of completions) {
     if (!isBgCompletion(completion)) continue;
+    state.reminderFreshness.rememberTerminal(completion.task_id);
     state.outstandingTaskIds.delete(completion.task_id);
     if (state.explicitControlTasks.has(completion.task_id)) {
       state.explicitControlTasks.delete(completion.task_id);

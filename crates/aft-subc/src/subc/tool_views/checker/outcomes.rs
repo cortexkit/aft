@@ -130,11 +130,15 @@ fn earlier_bash_pages_keep_the_previous_output_as_the_live_shell_fallback() {
         .iter()
         .filter(|(_, entry)| entry.tool.name == "bash")
     {
+        let (_, history) = entry
+            .history
+            .split_last()
+            .expect("shortened-output revision");
         let history = if current_bash_pins.contains_key(pin) {
             // Argument help has its own revision but leaves the page unchanged.
-            entry.history.split_last().unwrap().1
+            history.split_last().unwrap().1
         } else {
-            entry.history.as_slice()
+            history
         };
         let [.., previous, _, _, current, _retained_output] = history else {
             panic!("expected a live shell output revision for {pin}");
@@ -356,6 +360,161 @@ fn patch_page_removes_only_the_diff_line_prefix() {
             );
         }
     }
+}
+
+#[test]
+fn bash_page_says_when_retained_output_was_shortened() {
+    const NOTICE: &str = "Output was shortened to fit; the end may be missing.";
+    let mut checked = 0;
+    for pin in SHIPPED.keys().chain(VERSIONED_VIEW_PINS.iter()) {
+        let manifest = view(pin).unwrap();
+        let tool = manifest.tool.as_ref().unwrap();
+        if tool.name != "bash" {
+            continue;
+        }
+        for (detail, output, shown) in [
+            // The detail lost its end and nothing else holds the output.
+            (
+                json!({"stdout":"first part","stderr":"","truncated":true}),
+                None,
+                true,
+            ),
+            (
+                json!({"stdout":"","stderr":"first part","truncated":true}),
+                Some(""),
+                true,
+            ),
+            // Whole output, or the reply's own output text.
+            (json!({"stdout":"whole\n","stderr":""}), None, false),
+            (
+                json!({"stdout":"first part","stderr":"","truncated":true}),
+                Some("reply\n"),
+                false,
+            ),
+            // Nothing kept: the page already says so.
+            (
+                json!({"stdout":"","stderr":"","truncated":true}),
+                None,
+                false,
+            ),
+        ] {
+            let sample = json!({
+                "input":{"command":"printf done","description":"Print done"},
+                "record":{"durationMs":8,"outcome":"error","phase":"foreground_finished","execution":"local","endReason":"exited","exitCode":1},
+                "detail":detail, "output":output,
+            });
+            let page = evaluate(
+                pin,
+                &manifest.template["page"],
+                &manifest.record_schema,
+                &tool.input_schema,
+                &sample,
+                Profile::ToolPage,
+            );
+            let (_, fallback) = shell_output(&page);
+            let notice = fallback
+                .iter()
+                .find(|node| string_prop(node, "ToolText", "text") == Some(NOTICE));
+            assert_eq!(notice.is_some(), shown, "{pin}: {sample}");
+            if let Some(notice) = notice {
+                assert_eq!(string_prop(notice, "ToolText", "tone"), Some("warning"));
+                // The warning sits between the output heading and the output.
+                let position =
+                    |wanted: &TreeNode| fallback.iter().position(|node| std::ptr::eq(node, wanted));
+                let code = fallback
+                    .iter()
+                    .find(|node| string_prop(node, "CodeBlock", "codeString").is_some())
+                    .unwrap();
+                assert_eq!(position(notice).unwrap() + 1, position(code).unwrap());
+            }
+            checked += 1;
+        }
+    }
+    assert!(checked > 0, "no Bash views checked");
+}
+
+#[test]
+fn hashline_edit_page_draws_each_files_hunks_under_its_name() {
+    let hashline = versions::current_pin_tools()
+        .find(|tool| tool.name == "edit" && tool.input_schema["properties"].get("patch").is_some())
+        .unwrap();
+    let pin = hashline.schema_pin().encode().unwrap();
+    let manifest = view(&pin).unwrap();
+    let hunk = |title: &str| json!({"title":title,"oldStart":1,"newStart":1,"lines":[{"kind":"delete","text":"old"},{"kind":"add","text":"new"}]});
+    let render = |files: Value, hunks: Value| {
+        let sample = json!({
+            "input":{"patch":"[src/a.rs#ABCD]\nPUT 1:\n+new"},
+            "record":{"durationMs":1,"outcome":"success"},
+            "completion":{"durationMs":12,"outcome":"success","fileCount":2,"modifiedCount":2,"createdCount":0,"deletedCount":0,"movedCount":0,"addedLines":3,"removedLines":3},
+            "detail":{"schema":"aft/files-detail/1","revision":1,"files":files,"hunks":hunks},
+        });
+        let page = evaluate(
+            &pin,
+            &manifest.template["page"],
+            &manifest.record_schema,
+            &hashline.input_schema,
+            &sample,
+            Profile::ToolPage,
+        );
+        let diffs: Vec<_> = page
+            .blocks
+            .iter()
+            .filter_map(|node| match prop(node, "Diff", "hunks")? {
+                TreeValue::List(hunks) => Some((
+                    string_prop(node, "Diff", "path").map(str::to_owned),
+                    hunks.len(),
+                )),
+                other => panic!("expected a hunk list: {other:?}"),
+            })
+            .collect();
+        let names: Vec<_> = page
+            .blocks
+            .iter()
+            .filter_map(|node| string_prop(node, "ToolText", "text"))
+            .filter(|text| text.starts_with("src/"))
+            .map(str::to_owned)
+            .collect();
+        (diffs, names)
+    };
+    let three = json!([
+        hunk("Change 1 · line 1"),
+        hunk("Change 2 · line 1"),
+        hunk("Change 3 · line 9")
+    ]);
+    let named = |path: &str| Some(path.to_owned());
+
+    // Each file's run of hunks is drawn in its own diff, headed by its name.
+    let (diffs, names) = render(
+        json!([
+            {"change":"modified","path":"src/a.rs","firstHunk":0,"hunkCount":1},
+            {"change":"modified","path":"src/b.rs","firstHunk":1,"hunkCount":2}
+        ]),
+        three.clone(),
+    );
+    assert_eq!(diffs, [(named("src/a.rs"), 1), (named("src/b.rs"), 2)]);
+    assert!(names.is_empty(), "{names:?}");
+
+    // A cut that removed a file's hunks still names that file.
+    let (diffs, names) = render(
+        json!([
+            {"change":"modified","path":"src/a.rs","firstHunk":0,"hunkCount":1},
+            {"change":"modified","path":"src/b.rs","firstHunk":1,"hunkCount":2}
+        ]),
+        json!([hunk("Change 1 · line 1")]),
+    );
+    assert_eq!(diffs, [(named("src/a.rs"), 1)]);
+    assert_eq!(names, ["src/b.rs"]);
+
+    // A record written before files named their hunks keeps one combined diff.
+    let (diffs, names) = render(
+        json!([
+            {"change":"modified","path":"src/a.rs"},
+            {"change":"modified","path":"src/b.rs"}
+        ]),
+        three,
+    );
+    assert_eq!(diffs, [(None, 3)]);
+    assert_eq!(names, ["src/a.rs", "src/b.rs"]);
 }
 
 fn shell_output(page: &Tree) -> (&TreeNode, &[TreeNode]) {

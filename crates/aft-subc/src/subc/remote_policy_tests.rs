@@ -601,7 +601,7 @@ async fn keyed_call_waits_for_slow_policy_store_before_confinement_admission() {
             .await
             .is_err()
     );
-    ctx.set_db(Arc::new(std::sync::Mutex::new(db)));
+    ctx.set_db(Arc::new(crate::db::DbMutex::new(db)));
     ctx.finish_database_runtime(Ok(()));
     let decoded = tokio::time::timeout(Duration::from_secs(30), waits.next())
         .await
@@ -727,7 +727,7 @@ async fn failed_policy_store_frame_read_fails_closed_after_off_loop_wait() {
     // refusal must not hide a blocking read that incorrectly returned false.
     assert_eq!(
         decoded.confinement.as_ref().map(|read| &read.read),
-        Some(&Err(policy_unavailable()))
+        Some(&Err(policy_unavailable_error()))
     );
     assert_eq!(
         admit_confined_on_frame_loop(&ctx, &route, "read", decoded.confinement.as_ref())
@@ -769,7 +769,7 @@ async fn opening_policy_store_past_wait_budget_fails_closed() {
         .await
         .unwrap();
     holder.join().unwrap();
-    assert_eq!(read, Err(policy_unavailable()));
+    assert_eq!(read, Err(policy_unavailable_error()));
 
     let decoded = waits
         .read_confinement(expired, &routes, &executor)
@@ -777,7 +777,7 @@ async fn opening_policy_store_past_wait_budget_fails_closed() {
         .expect("the opening wait already exhausted the read budget");
     assert_eq!(
         decoded.confinement.as_ref().map(|read| &read.read),
-        Some(&Err(policy_unavailable()))
+        Some(&Err(policy_unavailable_error()))
     );
     assert_eq!(
         admit_confined_on_frame_loop(&ctx, &route, "grep", decoded.confinement.as_ref())
@@ -872,6 +872,96 @@ fn context(root: &Path, storage: &Path, connection: Option<PathBuf>) -> AppConte
     context_with_user_remote(root, storage, connection, true)
 }
 
+#[test]
+fn local_secret_worker_plan_freezes_opt_in_and_off_loop_refusal() {
+    let root = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let worker = identity(root.path(), "local-secret-frozen-off", 7, true);
+    let ctx = context(root.path(), storage.path(), None);
+    catalog(fetch(&plan("broca-worker")), &worker, &ctx).unwrap();
+    let policy_key = key(&worker, Some("worker")).unwrap();
+    assert!(saved_policy(&ctx, &policy_key)
+        .unwrap()
+        .unwrap()
+        .local_secrets
+        .is_none());
+    drop(ctx);
+    let ctx = context(root.path(), storage.path(), None);
+    ctx.update_config(crate::local_secret::setting::enable_for_test);
+    let answer = catalog(json!({"preset":"worker"}), &worker, &ctx).unwrap();
+    let bash = answer["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "bash")
+        .unwrap();
+    assert!(bash["input_schema"]["properties"].get("sudo").is_none());
+    let args = json!({"command":"sudo id", "sudo":{"purpose":"Check", "expects":"Identity", "undoable":"yes"}});
+    let error = with_call_policy(&ctx, &worker, "frozen-off", "bash", args, |_| {
+        panic!("a frozen-off sudo must not dispatch")
+    })
+    .unwrap_err();
+    let expected = cortexkit_role_tool_provider::errors::invalid_request(
+        "sudo",
+        "argument is absent from the served schema",
+    );
+    assert_eq!(error.data["code"], expected.code);
+    assert_eq!(error.data["message"], expected.message);
+    assert_eq!(error.data["detail"], expected.detail.unwrap());
+
+    let on = identity(root.path(), "local-secret-frozen-on", 7, true);
+    let first = catalog(fetch(&plan("broca-worker")), &on, &ctx).unwrap();
+    assert!(saved_policy(&ctx, &key(&on, Some("worker")).unwrap())
+        .unwrap()
+        .unwrap()
+        .local_secrets
+        .unwrap());
+    let refetch = catalog(json!({"preset":"worker"}), &on, &ctx).unwrap();
+    assert_eq!(first["tools"], refetch["tools"]);
+    let bash = refetch["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "bash")
+        .unwrap();
+    assert!(bash["input_schema"]["properties"].get("sudo").is_some());
+}
+
+#[test]
+fn local_secret_paramless_worker_is_refused_after_process_opt_out() {
+    let root = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let worker = identity(root.path(), "local-secret-paramless", 7, true);
+    let ctx = context(root.path(), storage.path(), None);
+    ctx.update_config(crate::local_secret::setting::enable_for_test);
+    let answer = catalog(json!({"preset":"worker"}), &worker, &ctx).unwrap();
+    assert!(answer["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "bash")
+        .unwrap()["input_schema"]["properties"]
+        .get("sudo")
+        .is_some());
+    assert!(saved_policy(&ctx, &key(&worker, Some("worker")).unwrap())
+        .unwrap()
+        .is_none());
+    drop(ctx);
+    let off = context(root.path(), storage.path(), None);
+    let args = json!({"command":"sudo id", "sudo":{}});
+    let error = with_call_policy(&off, &worker, "paramless-off", "bash", args, |_| {
+        panic!("opted-out sudo must not dispatch")
+    })
+    .unwrap_err();
+    let expected = cortexkit_role_tool_provider::errors::invalid_request(
+        "sudo",
+        "argument is absent from the served schema",
+    );
+    assert_eq!(error.data["code"], expected.code);
+    assert_eq!(error.data["message"], expected.message);
+    assert_eq!(error.data["detail"], expected.detail.unwrap());
+}
+
 fn context_with_user_remote(
     root: &Path,
     storage: &Path,
@@ -886,7 +976,7 @@ fn context_with_user_remote(
     config.remote_exec.enabled = enabled;
     config.semantic.subc_connection_file = connection;
     let ctx = crate::test_context(Box::new(crate::parser::TreeSitterProvider::new()), config);
-    ctx.set_db(Arc::new(StdMutex::new(
+    ctx.set_db(Arc::new(crate::db::DbMutex::new(
         crate::db::open(&storage.join("aft.db")).unwrap(),
     )));
     ctx
@@ -2231,7 +2321,8 @@ fn stamped_host_heads_keep_role_tools_and_user_remote_runner() {
         &ctx,
         &RemoteSource::Head {
             harness: "opencode".into(),
-            session: "host-head".into()
+            session: "host-head".into(),
+            project_folder_id: None,
         }
     )
     .is_none());
@@ -2441,6 +2532,252 @@ async fn exec_remote_catalog_route_fetch_then_call_after_restart_routes() {
         None,
     )
     .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn runon_reads_current_head_project_folders_but_worker_is_refused() {
+    use aft_base::dir_identity::dir_identity;
+    use aft_engine::context::external_checkouts::ProjectFolderReaders;
+    use aft_engine::test_bridge::bash_remote::remote_support::{exec_runs, terminal};
+    use aft_engine::test_bridge::bash_remote::remote_wire::{daemon_with_clients, Script};
+    use subc_protocol::scope::ScopeKind;
+
+    let daemon = daemon_with_clients(Script::Plain, "exec-remote/v1", 4).await;
+    let root = tempfile::tempdir().unwrap();
+    let external = tempfile::tempdir().unwrap();
+    let external_root = external.path().canonicalize().unwrap();
+    let approved = external_root.join("approved");
+    let storage = tempfile::tempdir().unwrap();
+    init_remote_git_fixture(root.path());
+    init_remote_git_fixture(&approved);
+    let ctx = context(
+        root.path(),
+        storage.path(),
+        Some(daemon.connection().clone()),
+    );
+    let mut head = identity(root.path(), "session", 7, true);
+    let mut worker = identity(root.path(), "session", 7, true);
+    ctx.set_canonical_cache_root(head.root.as_path().to_path_buf());
+    for (route, kind) in [
+        (&mut head, ScopeKind::Head),
+        (&mut worker, ScopeKind::Worker),
+    ] {
+        let stamp = Arc::get_mut(&mut route.0).unwrap().scope.as_mut().unwrap();
+        stamp.kind = kind;
+        stamp.project_id = Some("project-one".into());
+    }
+    catalog(fetch(&plan("broca-worker")), &worker, &ctx).unwrap();
+    let head_source = source(&head, Some("head"));
+    let worker_source = source(&worker, Some("worker"));
+    assert!(lookup(&ctx, &head_source)
+        .unwrap()
+        .approved_workdir_folders
+        .is_empty());
+
+    let mut folders = ProjectFolderReaders::default();
+    let approved_identity = dir_identity(&approved).unwrap();
+    folders.record_approved(
+        head.root.as_path(),
+        &head.session,
+        &approved,
+        approved_identity,
+    );
+    ctx.app().publish_project_folder_readers(folders);
+    assert_eq!(
+        ctx.approved_project_folders(&head.session),
+        [approved.clone()]
+    );
+    // Both routes deliberately use the same session key. Only the head can
+    // consume the published project folders, even if the worker asks as a head.
+    let pretends_to_be_head = lookup(&ctx, &source(&worker, Some("head"))).unwrap();
+    assert!(pretends_to_be_head.approved_workdir_folders.is_empty());
+    assert!(pretends_to_be_head.refresh_workdir_folders.is_none());
+    assert!(lookup(&ctx, &worker_source)
+        .unwrap()
+        .refresh_workdir_folders
+        .is_none());
+    let submit = |source| {
+        let response = crate::tools_test_support::handle_with_policy(
+            &ctx,
+            Some(lookup(&ctx, source).unwrap()),
+            json!({"command":"printf remote", "workdir":approved, "runon":"linux", "background":true}),
+        );
+        assert!(response.success, "{response:?}");
+        response.data["task_id"].as_str().unwrap().to_owned()
+    };
+    let completed = terminal(ctx.bash_background(), &submit(&head_source)).await;
+    assert_eq!(
+        completed.info.status,
+        crate::bash_background::BgTaskStatus::Completed,
+        "{completed:?}"
+    );
+
+    let worker_result = terminal(ctx.bash_background(), &submit(&worker_source)).await;
+    assert!(
+        worker_result
+            .output_preview
+            .contains("belongs to a different repository"),
+        "{worker_result:?}"
+    );
+
+    let original = external_root.join("original");
+    std::fs::rename(&approved, &original).unwrap();
+    init_remote_git_fixture(&approved);
+    let replaced = terminal(ctx.bash_background(), &submit(&head_source)).await;
+    assert!(
+        replaced
+            .output_preview
+            .contains("belongs to a different repository"),
+        "{replaced:?}"
+    );
+
+    std::fs::remove_dir_all(&approved).unwrap();
+    std::fs::rename(original, &approved).unwrap();
+    ctx.app()
+        .publish_project_folder_readers(ProjectFolderReaders::default());
+    let removed = terminal(ctx.bash_background(), &submit(&head_source)).await;
+    assert!(
+        removed
+            .output_preview
+            .contains("To build there, add that repository as a folder of this chat's project."),
+        "{removed:?}"
+    );
+
+    let runs = exec_runs(&daemon);
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(runs[0]["workspace_key"], json!(approved));
+    assert_eq!(runs[0]["repository_root"], json!(approved));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn runon_workdir_admits_fresh_project_folders_without_reconcile() {
+    use aft_base::dir_identity::dir_identity;
+    use aft_engine::test_bridge::bash_remote::remote_support::{exec_runs, terminal};
+    use aft_engine::test_bridge::bash_remote::remote_wire::{daemon_with_clients, Script};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let daemon = daemon_with_clients(Script::Plain, "exec-remote/v1", 4).await;
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let origin = base.join("origin");
+    let added = base.join("added");
+    let never_approved = base.join("never-approved");
+    for path in [&origin, &added, &never_approved] {
+        init_remote_git_fixture(path);
+    }
+    let storage = base.join("storage");
+    std::fs::create_dir(&storage).unwrap();
+    let ctx = context(&origin, &storage, Some(daemon.connection().clone()));
+    let mut head = identity(&origin, "session", 7, true);
+    ctx.set_canonical_cache_root(head.root.as_path().to_path_buf());
+    let scope = Arc::get_mut(&mut head.0).unwrap().scope.as_mut().unwrap();
+    scope.kind = subc_protocol::scope::ScopeKind::Head;
+    scope.project_id = Some("project-one".into());
+    let head_source = source(&head, Some("head"));
+
+    let generation = Arc::new(AtomicUsize::new(1));
+    let resolve_generation = Arc::clone(&generation);
+    let enumerate_generation = Arc::clone(&generation);
+    let enumerations = Arc::new(AtomicUsize::new(0));
+    let enumerate_count = Arc::clone(&enumerations);
+    let registered = added.clone();
+    let (volume, index) = dir_identity(&registered).unwrap();
+    let refresh = super::super::project_folders::runon::with_registry(
+        daemon.connection().clone(),
+        "project-one".into(),
+        move || {
+            let origin = origin.clone();
+            let generation = Arc::clone(&resolve_generation);
+            async move {
+                Ok(serde_json::from_value(json!({
+                    "projectId": "project-one", "via": "root", "gone": false,
+                    "canonicalRoot": origin, "incarnation": "fixture", "generation": generation.load(Ordering::SeqCst)
+                })).unwrap())
+            }
+        },
+        move || {
+            let registered = registered.clone();
+            let generation = Arc::clone(&enumerate_generation);
+            let count = Arc::clone(&enumerate_count);
+            async move {
+                count.fetch_add(1, Ordering::SeqCst);
+                let generation = generation.load(Ordering::SeqCst);
+                let state = if generation == 1 {
+                    "unapproved"
+                } else {
+                    "approved"
+                };
+                Ok(serde_json::from_value(json!({
+                    "workspaces": [], "generation": generation, "incarnation": "fixture", "projects": [{
+                        "projectId": "project-one", "name": "Project", "implicit": false, "refKind": "local",
+                        "roots": [registered], "rootRecords": [{
+                            "root": registered, "remotes": [], "identity": "bound", "incarnation": null,
+                            "fileId": format!("unix:{volume}:{index}"), "registrationEpoch": null,
+                            "approval": {"state": state, "journalSeq": null},
+                            "rootKey": {"kind": "label", "rootKey": "registered"}
+                        }]
+                    }]
+                })).unwrap())
+            }
+        },
+    );
+    let submit = |workdir: &Path, command: &str| {
+        let mut launch = lookup(&ctx, &head_source).unwrap();
+        assert!(launch.approved_workdir_folders.is_empty());
+        assert!(launch
+            .refresh_workdir_folders
+            .replace(refresh.clone())
+            .is_some());
+        let response = crate::tools_test_support::handle_with_policy(
+            &ctx,
+            Some(launch),
+            json!({"command":command, "workdir":workdir, "runon":"linux", "background":true}),
+        );
+        assert!(response.success, "{response:?}");
+        response.data["task_id"].as_str().unwrap().to_owned()
+    };
+    let refused = [
+        submit(&added, "printf remote"),
+        submit(&never_approved, "printf remote"),
+    ];
+    for task in refused {
+        let result = terminal(ctx.bash_background(), &task).await;
+        assert!(
+            result
+                .output_preview
+                .contains("belongs to a different repository"),
+            "{result:?}"
+        );
+    }
+    assert_eq!(enumerations.load(Ordering::SeqCst), 1);
+    // The generation changes after the route is bound and a negative result is cached.
+    generation.store(2, Ordering::SeqCst);
+    let admitted = submit(&added, "printf remote");
+    let result = terminal(ctx.bash_background(), &admitted).await;
+    assert_eq!(enumerations.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        result.info.status,
+        crate::bash_background::BgTaskStatus::Completed,
+        "{result:?}"
+    );
+    for (command, code) in [
+        ("cd ../origin && printf remote", "runon_cd_outside_checkout"),
+        ("printf changed > tracked.txt", "runon_edits_checkout"),
+    ] {
+        let task = submit(&added, command);
+        let result = terminal(ctx.bash_background(), &task).await;
+        assert_eq!(
+            result.remote_refusal.as_ref().map(|refusal| refusal.code),
+            Some(code),
+            "{result:?}"
+        );
+    }
+    let runs = exec_runs(&daemon);
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(runs[0]["workspace_key"], json!(added));
+    assert!(ctx.approved_project_folders(&head.session).is_empty());
 }
 
 #[cfg(unix)]
@@ -2712,6 +3049,9 @@ async fn exec_remote_scope_drain_detaches_but_explicit_cancel_kills() {
                     requested_network: false,
                     configured_env_names: Vec::new(),
                     return_paths: Vec::new(),
+                    approved_workdir_folders: Vec::new(),
+                    #[cfg(unix)]
+                    refresh_workdir_folders: None,
                 },
                 crate::sandbox_spawn::SpawnPlan::Unsandboxed,
                 "cargo test",
@@ -2900,6 +3240,9 @@ async fn drained_remote_call_names_its_task_and_remote_job() {
                 requested_network: false,
                 configured_env_names: Vec::new(),
                 return_paths: Vec::new(),
+                approved_workdir_folders: Vec::new(),
+                #[cfg(unix)]
+                refresh_workdir_folders: None,
             },
             crate::sandbox_spawn::SpawnPlan::Unsandboxed,
             "cargo test",
@@ -3992,7 +4335,7 @@ fn worker_catalog_offers_runon_only_with_an_enabled_frozen_plan() {
     off.sandbox.profile.head = crate::config::SandboxMode::Off;
     off.remote_exec.project_off = true;
     let off_ctx = crate::test_context(Box::new(crate::parser::TreeSitterProvider::new()), off);
-    off_ctx.set_db(Arc::new(StdMutex::new(
+    off_ctx.set_db(Arc::new(crate::db::DbMutex::new(
         crate::db::open(&storage.path().join("aft.db")).unwrap(),
     )));
     let project_off = catalog(
@@ -4038,6 +4381,7 @@ fn head_sessions_take_remote_runs_from_the_user_config_only() {
     let head = RemoteSource::Head {
         harness: "opencode".into(),
         session: "head".into(),
+        project_folder_id: None,
     };
     let ctx = context_with_user_remote(root.path(), storage.path(), None, false);
     assert!(lookup(&ctx, &head).is_none());

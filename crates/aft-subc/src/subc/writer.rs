@@ -100,7 +100,7 @@ where
                             &completed.name,
                             &session,
                             &completed.root,
-                            completed.channel,
+                            (completed.channel, queued.header.epoch),
                             completed.corr,
                             completed.phases,
                             completed.caller,

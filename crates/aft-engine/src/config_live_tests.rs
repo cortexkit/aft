@@ -103,10 +103,10 @@ fn outside_project_reload_holds_all_concurrent_project_loosenings() {
 
 #[test]
 fn project_filters_change_the_next_compression_after_reload_or_configure() {
-    use crate::compress::{
+    use crate::harness::Harness;
+    use aft_compress::compress::{
         compress, compress_with_registry_exit_code, project_filter_dir, user_filter_dir,
     };
-    use crate::harness::Harness;
 
     const PROJECT_COMMAND: &str = "project-filter-fixture";
     const USER_COMMAND: &str = "user-filter-fixture";
@@ -198,7 +198,7 @@ fn project_filters_change_the_next_compression_after_reload_or_configure() {
             let published = ctx.config();
             assert_eq!(published.bash.project_filters, policy);
             assert_eq!(published.project_root.as_deref(), Some(root.as_path()));
-            assert!(!crate::compress::trust::is_project_trusted(
+            assert!(!aft_compress::compress::trust::is_project_trusted(
                 published.storage_dir.as_deref(),
                 &root
             ));
@@ -488,6 +488,38 @@ fn vault_key_reaches_parent_folder_query_on_live_reload() {
 }
 
 #[test]
+fn local_secret_setting_live_change_requires_restart() {
+    use crate::config_resolve::resolve_config_for_harness;
+    use aft_base::feature_config::LOCAL_SECRET_ENABLED_PATH;
+    use aft_net::local_secret::setting::enabled;
+
+    for (before, after) in [(false, true), (true, false)] {
+        let resolve = |value| {
+            resolve_config_for_harness(
+                &[ConfigTier {
+                    tier: "user".into(),
+                    source: "user.jsonc".into(),
+                    doc: json!({"secrets":{"local":{"enabled": value}}}).to_string(),
+                }],
+                None,
+            )
+        };
+        let published = resolve(before);
+        let candidate = resolve(after);
+        assert!(published.errors.is_empty());
+        assert!(candidate.errors.is_empty());
+        let live = apply_live_config(&published.config, &candidate.config, &published.config);
+        assert!(live.applied.is_empty());
+        assert_eq!(live.deferred, vec![LOCAL_SECRET_ENABLED_PATH]);
+        assert_eq!(enabled(&live.next), before);
+        let log = reload_log_line("project", &live.applied, &live.deferred, &[]);
+        assert!(log.contains(LOCAL_SECRET_ENABLED_PATH));
+        assert!(log.contains("next connect/restart"));
+        assert_eq!(enabled(&resolve(after).config), after);
+    }
+}
+
+#[test]
 fn remote_switch_and_project_refusal_apply_live_but_demand_waits_for_reconnect() {
     let mut published = Config::default();
     published.remote_exec.enabled = true;
@@ -591,6 +623,28 @@ fn assert_worker_sandbox(ctx: &AppContext, explicit: bool, mode: crate::config::
         )),
         mode
     );
+}
+
+#[test]
+fn sandbox_close_cortexkit_data_reloads_live_without_project_loosening() {
+    const KEY: &str = "sandbox.close_cortexkit_data";
+    const CLOSE: &str = r#"{"sandbox":{"close_cortexkit_data":true}}"#;
+    const OPEN: &str = r#"{"sandbox":{"close_cortexkit_data":false}}"#;
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, _, project) = sandbox_profile_context(dir.path(), "{}", "{}");
+    assert!(!ctx.config().sandbox.close_cortexkit_data);
+    std::fs::write(&project, CLOSE).unwrap();
+    reload_worker_sandbox(&ctx, &[KEY], &[]);
+    assert!(ctx.config().sandbox.close_cortexkit_data);
+    std::fs::write(&project, OPEN).unwrap();
+    reload_worker_sandbox(&ctx, &[], &[KEY]);
+    assert!(ctx.config().sandbox.close_cortexkit_data);
+
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, user, _) = sandbox_profile_context(dir.path(), CLOSE, "{}");
+    std::fs::write(&user, OPEN).unwrap();
+    reload_worker_sandbox(&ctx, &[KEY], &[]);
+    assert!(!ctx.config().sandbox.close_cortexkit_data);
 }
 
 #[test]

@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "readiness",
+  "fixtures": ["harness-goldens"],
+  "note": "Test-only: one consent scope test gets the test probe budget. No change to search routing, scoring, or result order."
+}

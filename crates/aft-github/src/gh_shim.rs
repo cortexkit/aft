@@ -10,6 +10,7 @@
 //! either direction. Operation gating is holder-side classification over the
 //! routed request, not a property of any token the shim can see or hold.
 
+use crate::process_spawn::CommandExt as _;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -47,6 +48,7 @@ mod enable_gate;
 mod environment_admin;
 pub(crate) mod governed_state;
 mod manifest_acceptance;
+mod native_commands;
 use manifest_acceptance::{load_verified_manifest, manifest_acceptance_lock, resolve_manifest};
 mod manifest_guard;
 #[cfg(test)]
@@ -60,6 +62,7 @@ mod local_text;
 pub mod manifest_sync;
 mod manifest_wire;
 mod native_guard;
+mod origin_remote;
 mod prefrontal_route;
 #[doc(hidden)]
 pub mod read_contract;
@@ -78,7 +81,8 @@ mod worker_reads;
 mod workflow_approval;
 
 use api_rules::{
-    api_request_shape, api_rule_matches_path, api_tuple, is_api_tuple, ApiRequestShape,
+    api_invocation_writes, api_request_shape, api_rule_matches_path, api_tuple, command_head,
+    is_api_tuple, ApiRequestShape,
 };
 use bypass_audit::{append_bypass_audit, append_bypass_audit_record, append_label_bypass_audit};
 use captured_dispatch::run_captured_protected;
@@ -392,13 +396,8 @@ const READ_ONLY_ACTION_TUPLES: &[&str] = &[
 /// that takes no subcommand. `command_head` reads the first two positional
 /// words to build the tuple.
 ///
-/// Not listed, on purpose: `extension exec` and any extension or alias invoked
-/// by name. Both run code the shim cannot inspect (an extension is a program,
-/// an alias can expand to `api --method POST` or to a shell command), and
-/// either can write with the operator's token, so they are refused on an
-/// unbound target like any unknown verb. Every `gh auth` subcommand other
-/// than `auth status` is refused before this list is consulted (see
-/// `operator_credential_use`).
+/// Aliases and extensions run code the shim cannot inspect (`native_commands`).
+/// `operator_credential_use` handles `gh auth` before this list is consulted.
 const UNBOUND_SAFE_COMMANDS: &[&str] = &[
     // Reads beyond `READ_ONLY_ACTION_TUPLES`. They only fetch from GitHub.
     // (That table also feeds classification on bound repositories, so these
@@ -808,12 +807,22 @@ fn run_with_native(
         print_self_report(&paths, status_audit_requested(args));
         return 0;
     }
+    if let Err(text) = native_guard::check_host() {
+        return refuse(RefusalCode::WorkflowApprovalRefused, text);
+    }
     let relay = relay_client::CommandRelay::from_process();
     if enable_gate::operator_disabled() {
         return native_dispatch(None, args, &relay);
     }
+    if let Some(status) = workflow_approval::refuse_unsafe_api(args) {
+        return status;
+    }
     let manifest_guard = manifest_guard::ManifestGuard::new(&paths);
-    let mut delegate = |args: &[OsString]| native_dispatch(Some(&manifest_guard), args, &relay);
+    let mut native = |checked: &[OsString]| {
+        native_commands::refuse_native(checked)
+            .unwrap_or_else(|| native_dispatch(Some(&manifest_guard), checked, &relay))
+    };
+    let mut delegate = |args: &[OsString]| workflow_approval::guard_native(args, &mut native);
     if local_text::for_captured_head(args) {
         return delegate(args);
     }
@@ -889,7 +898,7 @@ fn run_with_native(
         return refuse(RefusalCode::UnsupportedFlag, OPERATOR_PR_LABEL_ROW_TEXT);
     }
     if workflow_approval::targets_approval(args) {
-        return workflow_approval::dispatch(args, &paths, now, delegate);
+        return workflow_approval::dispatch(args, &paths, now, native);
     }
     if let Some(status) = environment_admin::dispatch(args, &paths, &cwd, now, &mut delegate) {
         return status;
@@ -971,6 +980,9 @@ fn run_with_native(
             if let Some(status) = refuse_bypass_bot_credentials(&manifest.detectors) {
                 return status;
             }
+        }
+        if let Some(status) = native_commands::refuse_direct(args) {
+            return status;
         }
         // The operator's token works on every repository, bound or not, and
         // an agent holding it could reach GitHub around the shim, so this
@@ -1788,7 +1800,7 @@ where
 fn operator_credentials_refusal_text(command: &str, credential_use: CredentialUse) -> String {
     let effect = match credential_use {
         CredentialUse::RevealsToken => "prints the operator's GitHub token into this agent's session, and with it an agent could call the GitHub API directly, around the shim",
-        CredentialUse::ChangesCredentials => "changes the operator's gh login or git credential configuration",
+        CredentialUse::ChangesCredentials => return native_commands::CONFIG_CHANGES.to_owned(),
     };
     format!(
         "`{command}` {effect}. The operator can approve it: re-run with GH_SHIM_BYPASS=operator, and the shim records an operator-attributed audit line."
@@ -2104,125 +2116,12 @@ fn nested_action(args: &[OsString]) -> Option<String> {
         .map(str::to_ascii_lowercase)
 }
 
-/// Whether a `gh api` call (arguments from `api` on) writes.
-fn api_invocation_writes(args: &[OsString]) -> bool {
-    let Some(shape) = api_request_shape(args) else {
-        return true;
-    };
-    let method = shape.effective_method();
-    if shape.path == "/graphql" {
-        return !graphql_query_is_read_only(args);
-    }
-    if matches!(method.as_str(), "GET" | "HEAD") {
-        return false;
-    }
-    true
-}
-
 /// Admit only inline documents consisting entirely of query operations.
 /// External payloads and unknown argv forms cannot establish that the actual
 /// document sent by gh is the one inspected here, so they fail closed.
 fn graphql_query_is_read_only(args: &[OsString]) -> bool {
-    let mut queries = Vec::new();
-    let mut endpoint_seen = false;
-    let mut index = 1;
-    while index < args.len() {
-        let Some(value) = args[index].to_str() else {
-            return false;
-        };
-        index += 1;
-        if value == "--input" || value.starts_with("--input=") {
-            return false;
-        }
-        let field = if matches!(value, "-f" | "-F" | "--field" | "--raw-field") {
-            let Some(field) = args.get(index).and_then(|arg| arg.to_str()) else {
-                return false;
-            };
-            index += 1;
-            Some(field)
-        } else if let Some(field) = value
-            .strip_prefix("--field=")
-            .or_else(|| value.strip_prefix("--raw-field="))
-        {
-            Some(field)
-        } else if value.len() > 2 && (value.starts_with("-f") || value.starts_with("-F")) {
-            Some(&value[2..])
-        } else {
-            None
-        };
-        if let Some(field) = field {
-            let Some((key, text)) = field.split_once('=') else {
-                return false;
-            };
-            if key == "query" {
-                // gh expands repository/branch placeholders in typed fields.
-                // A branch name can contain GraphQL punctuation, so the bytes
-                // inspected here would not necessarily be the document sent.
-                let magic =
-                    value == "--field" || value.starts_with("--field=") || value.starts_with("-F");
-                if magic
-                    && ["{owner}", "{repo}", "{branch}"]
-                        .iter()
-                        .any(|placeholder| text.contains(placeholder))
-                {
-                    return false;
-                }
-                queries.push(text);
-            } else if key.starts_with("query[") {
-                // gh's bracket syntax can replace a scalar with an array or
-                // object. Do not let another field overwrite the inspected query.
-                return false;
-            }
-        } else if matches!(value, "graphql" | "/graphql") && !endpoint_seen {
-            endpoint_seen = true;
-        } else if matches!(
-            value,
-            "--method"
-                | "-X"
-                | "--header"
-                | "-H"
-                | "--hostname"
-                | "--cache"
-                | "--jq"
-                | "-q"
-                | "--template"
-                | "-t"
-        ) {
-            if args.get(index).and_then(|arg| arg.to_str()).is_none() {
-                return false;
-            }
-            index += 1;
-        } else if matches!(
-            value,
-            "--paginate" | "--slurp" | "--silent" | "--include" | "-i" | "--verbose"
-        ) || [
-            "--method=",
-            "-X",
-            "--header=",
-            "-H",
-            "--hostname=",
-            "--cache=",
-            "--jq=",
-            "-q",
-            "--template=",
-            "-t",
-        ]
-        .iter()
-        .any(|prefix| {
-            value
-                .strip_prefix(prefix)
-                .is_some_and(|rest| !rest.is_empty())
-        }) {
-            // These flags do not supply or replace the request document.
-        } else {
-            return false;
-        }
-    }
-    endpoint_seen
-        && !queries.is_empty()
-        && queries
-            .iter()
-            .all(|query| graphql_document_is_read_only(query))
+    api_rules::inline_graphql_queries(args)
+        .is_some_and(|queries| queries.into_iter().all(graphql_document_is_read_only))
 }
 
 fn graphql_document_is_read_only(document: &str) -> bool {
@@ -2296,12 +2195,9 @@ fn graphql_document_shape(document: &str) -> GraphqlDocumentShape {
 fn write_target(args: &[OsString], target: &TargetRepository, cwd: &Path) -> WriteTarget {
     if let Some((verb, subcommand, head_index)) = command_head(args) {
         if verb == "api" {
-            // `{owner}/{repo}` placeholders are filled by upstream `gh` from
-            // `GH_REPO` or the origin, so those endpoints resolve below.
             if let Some(shape) = api_request_shape(&args[head_index..]) {
                 // A review-thread mutation names its thread by node id, so
-                // its repository comes from `GH_REPO` or the origin below,
-                // like an endpoint written with `{owner}/{repo}`.
+                // its repository comes from `GH_REPO` or the origin below.
                 let review_thread =
                     shape.path == "/graphql" && review_thread_mutation(args).is_ok();
                 if !shape.path.starts_with("/repos/") && !review_thread {
@@ -3378,24 +3274,7 @@ fn repository_key_from_origin(project_root: &Path) -> Option<String> {
     canonical_repository_key(&remote)
 }
 
-fn origin_remote(cwd: &Path) -> Option<String> {
-    if !crate::developer_tools::git_usable() {
-        return None;
-    }
-    let output = crate::effective_path::new_command("git")
-        .build()
-        .current_dir(cwd)
-        .args(["remote", "get-url", "origin"])
-        .output()
-        .ok()?;
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8(output.stdout).ok())
-        .flatten()
-        .map(|remote| remote.trim().to_string())
-        .filter(|remote| !remote.is_empty())
-}
+use origin_remote::origin_remote;
 
 fn gh_session_id(agent_id: &str) -> String {
     format!("gh-shim:{agent_id}")
@@ -4579,32 +4458,6 @@ fn classify(args: &[OsString], manifest: &Manifest, platform: &str) -> Classific
         // matching classifier allowlist entry.
         Some(Tier::Governed | Tier::Admin) | None => Classification::Unclassified,
     }
-}
-
-fn command_head(args: &[OsString]) -> Option<(String, Option<String>, usize)> {
-    let mut positionals = Vec::new();
-    let mut skip_next = false;
-    for (index, raw) in args.iter().enumerate() {
-        let value = raw.to_str()?;
-        if skip_next {
-            skip_next = false;
-            continue;
-        }
-        if matches!(value, "--repo" | "-R" | "--hostname" | "--config-dir") {
-            skip_next = true;
-            continue;
-        }
-        if value.starts_with('-') {
-            continue;
-        }
-        positionals.push((value.to_ascii_lowercase(), index));
-        if positionals.len() == 2 || positionals[0].0 == "api" {
-            break;
-        }
-    }
-    let (verb, index) = positionals.first()?.clone();
-    let subcommand = positionals.get(1).map(|(value, _)| value.clone());
-    Some((verb, subcommand, index))
 }
 
 fn classify_api(args: &[OsString], manifest: &Manifest, platform: &str) -> Classification {

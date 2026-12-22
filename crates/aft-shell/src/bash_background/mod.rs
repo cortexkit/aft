@@ -15,6 +15,9 @@ mod gc_cursor;
 mod gc_memo;
 #[doc(hidden)]
 pub mod gh_ticket;
+mod hard_kill_timer;
+#[cfg(all(test, unix))]
+mod hard_kill_timer_tests;
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub mod held_release_hooks;
@@ -74,9 +77,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashMap;
 use std::path::PathBuf;
+#[cfg(unix)]
+use std::sync::Arc;
 use std::time::Duration;
 
 pub use gc_memo::{persisted_gc_health, PersistedGcFailure, PersistedGcHealth, PersistedGcSummary};
+pub use registry::registry_owner_memory;
 pub use registry::{BgCompletion, BgTaskHealthCounts, BgTaskRegistry, WatchdogPassCause};
 
 #[cfg(all(test, unix))]
@@ -97,6 +103,7 @@ pub struct SpawnReceipt {
     state: std::sync::Mutex<SpawnReceiptState>,
     deadline: std::time::Instant,
     reply_clock: crate::blocking_wait::ReplyBudget,
+    log_route: Option<(u16, u32, u64)>,
     startup_steps: std::sync::Mutex<StartupSteps>,
     // Sample successful profile helper spawns without taking either receipt lock.
     #[cfg(unix)]
@@ -323,6 +330,13 @@ impl SpawnReceipt {
         self
     }
 
+    /// Correlate the local spawn log with the provider's tool call, not its arguments.
+    #[doc(hidden)]
+    pub fn with_log_route(mut self, channel: u16, epoch: u32, corr: u64) -> Self {
+        self.log_route = Some((channel, epoch, corr));
+        self
+    }
+
     #[doc(hidden)]
     pub fn bind_changed_files_deadline(
         &self,
@@ -351,6 +365,7 @@ impl SpawnReceipt {
             changed_files_deadline: std::sync::OnceLock::new(),
             deadline,
             reply_clock: crate::blocking_wait::ReplyBudget::new(startup_started_at, None),
+            log_route: None,
             startup_steps: std::sync::Mutex::new(StartupSteps::new(startup_started_at)),
             #[cfg(unix)]
             profile_git_helpers: std::sync::atomic::AtomicUsize::new(0),
@@ -505,7 +520,9 @@ thread_local! {
 
 /// Overrides only the receipt's clock on this thread, leaving other startups
 /// and the real process/persistence path untouched.
-#[cfg(any(test, feature = "test-support"))]
+// Only the test-support bridge sets the commit clock; no test in this crate
+// calls it directly, so plain test builds leave it unused.
+#[cfg(feature = "test-support")]
 pub(crate) fn with_spawn_commit_time_for_test<T>(
     now: std::time::Instant,
     run: impl FnOnce() -> T,
@@ -533,6 +550,11 @@ pub fn with_spawn_receipt<T>(receipt: std::sync::Arc<SpawnReceipt>, run: impl Fn
     let _restore = Restore(previous);
     run()
 }
+
+fn spawn_log_route() -> Option<(u16, u32, u64)> {
+    CURRENT_SPAWN_RECEIPT.with(|slot| slot.borrow().as_ref()?.log_route)
+}
+
 #[doc(hidden)]
 pub fn changed_files_deadline_for_spawn() -> Option<crate::bash_changed_files::SharedCallDeadline> {
     CURRENT_SPAWN_RECEIPT.with(|slot| {
@@ -848,6 +870,28 @@ pub struct RemoteLaunch {
     /// only for an explicit `runon` call that passed `return_paths`.
     #[cfg_attr(not(unix), allow(dead_code))]
     pub return_paths: Vec<String>,
+    /// Currently approved project folders for this head's runon workdir.
+    /// Each path carries the directory identity recorded at approval time.
+    /// They do not grant file access or cause additional checkouts to be copied.
+    pub approved_workdir_folders: Vec<(PathBuf, aft_base::dir_identity::DirIdentity)>,
+    #[cfg(unix)]
+    pub refresh_workdir_folders: Option<WorkdirFolderRefresh>,
+}
+
+#[cfg(unix)]
+type WorkdirFolders = Vec<(PathBuf, aft_base::dir_identity::DirIdentity)>;
+
+/// A registry read deferred until an explicit runon misses its published folders.
+#[cfg(unix)]
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct WorkdirFolderRefresh(pub Arc<dyn Fn() -> WorkdirFolders + Send + Sync>);
+
+#[cfg(unix)]
+impl std::fmt::Debug for WorkdirFolderRefresh {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WorkdirFolderRefresh")
+    }
 }
 
 /// Decide where a bash call that set `runon` runs, before anything is spawned.
@@ -1435,7 +1479,11 @@ pub fn spawn_with_secrets(
     };
     let session_dir = persistence::session_tasks_dir(&storage_dir, session_id);
     #[cfg(unix)]
-    let (spawn_plan, unregistered_task) = if secret_launch.is_some()
+    let (spawn_plan, unregistered_task) = if crate::local_secret::sudo::pending() {
+        // The consumed sudo approval covers precisely its direct argv at host
+        // tier. No shell payload or host-escalation grant is involved.
+        (crate::sandbox_spawn::SpawnPlan::Unsandboxed, None)
+    } else if secret_launch.is_some()
         || sandbox_requirement.is_some()
         || (native_sandbox_enforced(ctx, &principal) && host_escalation.is_none())
     {
@@ -1836,7 +1884,7 @@ pub fn spawn_with_secrets(
     }
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(feature = "test-support", all(test, unix)))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn(
     request_id: &str,
@@ -1922,7 +1970,7 @@ fn provision_worker_read_broker(
         ] {
             env.remove(key);
         }
-        crate::gh_shim_worker_broker::log_unavailable(task_id, reason);
+        crate::gh_shim_worker_broker::log_unavailable(task_id, reason, remote);
         return;
     }
     crate::gh_shim_worker_broker::provision_optional(

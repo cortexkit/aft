@@ -349,7 +349,7 @@ async fn flow_read_daemon_parent_confirmation() {
         Box::new(crate::parser::TreeSitterProvider::new()),
         config,
     ));
-    ctx.set_db(Arc::new(StdMutex::new(
+    ctx.set_db(Arc::new(crate::db::DbMutex::new(
         crate::db::open(&ctx.storage_dir().join("aft.db")).unwrap(),
     )));
     access_grants::register(&parent, &ctx).unwrap();
@@ -708,7 +708,7 @@ fn flow_read_head_stamp_bind_preserves_scope_state() {
             seed: &|carrier, ctx| {
                 let scope = access_grants::scope_key(&head);
                 assert_eq!(scope, access_grants::scope_key(carrier));
-                ctx.set_db(Arc::new(StdMutex::new(
+                ctx.set_db(Arc::new(crate::db::DbMutex::new(
                     crate::db::open(&ctx.storage_dir().join("aft.db")).unwrap(),
                 )));
                 access_grants::register(&head, ctx).unwrap();
@@ -770,7 +770,7 @@ fn flow_read_parent_root_and_grants() {
     config.project_root = Some(root.clone());
     config.storage_dir = Some(dir.path().join("store"));
     let ctx = crate::test_context(Box::new(crate::parser::TreeSitterProvider::new()), config);
-    ctx.set_db(Arc::new(StdMutex::new(
+    ctx.set_db(Arc::new(crate::db::DbMutex::new(
         crate::db::open(&ctx.storage_dir().join("aft.db")).unwrap(),
     )));
     access_grants::register(&head, &ctx).unwrap();
@@ -833,7 +833,7 @@ fn flow_read_parent_floor_from_stored_policy() {
         Box::new(crate::parser::TreeSitterProvider::new()),
         config.clone(),
     );
-    let db = Arc::new(StdMutex::new(
+    let db = Arc::new(crate::db::DbMutex::new(
         crate::db::open(&head_ctx.storage_dir().join("aft.db")).unwrap(),
     ));
     head_ctx.set_db(db.clone());
@@ -910,7 +910,7 @@ fn read_fixture() -> (
         Box::new(crate::parser::TreeSitterProvider::new()),
         config,
     ));
-    ctx.set_db(Arc::new(StdMutex::new(
+    ctx.set_db(Arc::new(crate::db::DbMutex::new(
         crate::db::open(&ctx.storage_dir().join("aft.db")).unwrap(),
     )));
     access_grants::register(&parent, &ctx).unwrap();
@@ -1227,14 +1227,18 @@ fn confirm_live(pending: &readiness::PendingControlReplies, corr: u64, parent: &
     ));
 }
 
+fn set_scope_expiry(child: &mut RouteIdentity, after: Duration) {
+    Arc::get_mut(&mut child.0)
+        .unwrap()
+        .scope
+        .as_mut()
+        .unwrap()
+        .expires_at_ms = Some(crate::db::call_ledger::now_ms() as u64 + after.as_millis() as u64);
+}
+
 fn dispatch_limit(child: &mut RouteIdentity, expires: bool) -> Duration {
     if expires {
-        Arc::get_mut(&mut child.0)
-            .unwrap()
-            .scope
-            .as_mut()
-            .unwrap()
-            .expires_at_ms = Some(crate::db::call_ledger::now_ms() as u64 + 400);
+        set_scope_expiry(child, Duration::from_millis(400));
         Duration::from_secs(10)
     } else {
         Duration::from_millis(400)
@@ -1253,6 +1257,10 @@ async fn deadline_error(output: &mut mpsc::Receiver<WriterFrame>, expires: bool,
         started.elapsed() >= Duration::from_millis(399),
         "the read must not time out before its deadline"
     );
+    assert_deadline_error(answer, expires);
+}
+
+fn assert_deadline_error(answer: WriterFrame, expires: bool) {
     let body: Value = serde_json::from_slice(&answer.body).unwrap();
     assert_eq!(answer.header.ty, FrameType::Error, "{body}");
     if expires {
@@ -1385,53 +1393,90 @@ async fn flow_read_describe_deadline_replies_once_without_daemon_answer() {
     }
 }
 
-#[tokio::test]
-async fn flow_read_running_job_deadline_discards_answer_without_cancelling() {
+const RUNNING_READ_WATCHDOG: Duration = Duration::from_secs(30);
+
+#[test]
+fn flow_read_running_job_deadline_discards_answer_without_cancelling() {
     for expires in [false, true] {
-        let (_dir, ctx, parent, mut child) = read_fixture();
-        let executor = Arc::new(Executor::new());
-        executor.register_actor(parent.root.clone(), ctx);
-        let (started, running) = oneshot::channel();
-        let (release, held) = std::sync::mpsc::channel::<()>();
-        let started_at = Instant::now();
-        let limit = dispatch_limit(&mut child, expires);
-        let (mut output, pending, corr) = start_read(
-            &executor,
-            &parent,
-            child,
-            limit,
-            DispatchHooks {
-                submitted: None,
-                before_read: Some(Box::new(move || {
-                    let _ = started.send(crate::executor::current_job_cancellation().unwrap());
-                    let _ = held.recv();
-                })),
-            },
-        )
-        .await;
-        confirm_live(&pending, corr, &parent);
-        let cancellation = tokio::time::timeout(Duration::from_secs(30), running)
-            .await
-            .expect("read is executing before its deadline")
+        // Each case converts a real instant to Tokio time. Start a fresh
+        // clock so the first case's advance cannot expire the second early.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
             .unwrap();
-        deadline_error(&mut output, expires, started_at).await;
-        assert!(
-            !cancellation.cancel_already_requested(),
-            "running reads finish normally"
-        );
-        release.send(()).unwrap();
-        let drained = executor.submit_async(
-            parent.root.clone(),
-            Lane::Mutating,
-            "drained".into(),
-            Box::new(|_| Response::success("drained", json!({}))),
-        );
-        tokio::time::timeout(Duration::from_secs(30), drained)
-            .await
-            .expect("the late read releases its executor reservation")
-            .unwrap();
-        no_second_frame(&mut output).await;
+        runtime.block_on(async {
+            // While the executor runs on its own thread, the blocking task
+            // prevents Tokio from auto-advancing and bounds real time.
+            let (unfreeze, frozen) = std::sync::mpsc::channel::<()>();
+            let mut watchdog =
+                tokio::task::spawn_blocking(move || frozen.recv_timeout(RUNNING_READ_WATCHDOG));
+            tokio::select! {
+                biased;
+                _ = &mut watchdog => panic!("the running read deadline case stalled (scope expiry: {expires})"),
+                () = running_job_deadline_case(expires) => {}
+            }
+            unfreeze.send(()).unwrap();
+            watchdog.await.unwrap().unwrap();
+        });
     }
+}
+
+async fn running_job_deadline_case(expires: bool) {
+    let (_dir, ctx, parent, mut child) = read_fixture();
+    let executor = Arc::new(Executor::with_config(crate::executor::ExecutorConfig {
+        actor_cap: 1,
+        ..Default::default()
+    }));
+    executor.register_actor(parent.root.clone(), ctx);
+    let (started, running) = oneshot::channel();
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    // Both bounds are beyond the wall-clock watchdog. Move virtual time past
+    // the first bound, but not the second, once the executor is holding the read.
+    let first = RUNNING_READ_WATCHDOG * 2;
+    let second = first * 2;
+    set_scope_expiry(&mut child, if expires { first } else { second });
+    let (mut output, pending, corr) = start_read(
+        &executor,
+        &parent,
+        child,
+        if expires { second } else { first },
+        DispatchHooks {
+            submitted: None,
+            before_read: Some(Box::new(move || {
+                let _ = started.send(crate::executor::current_job_cancellation().unwrap());
+                let _ = held.recv();
+            })),
+        },
+    )
+    .await;
+    confirm_live(&pending, corr, &parent);
+    let cancellation = running.await.expect("the read enters its executor closure");
+    assert!(matches!(
+        output.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    tokio::time::advance(first + RUNNING_READ_WATCHDOG).await;
+    let answer = output
+        .recv()
+        .await
+        .expect("the deadline answers while the read is held");
+    assert_deadline_error(answer, expires);
+    assert!(
+        !cancellation.cancel_already_requested(),
+        "the deadline must not cancel an executing read"
+    );
+    release.send(()).unwrap();
+    let drained = executor.submit_async(
+        parent.root.clone(),
+        Lane::Mutating,
+        "drained".into(),
+        Box::new(|_| Response::success("drained", json!({}))),
+    );
+    drained
+        .await
+        .expect("the late read releases its executor reservation");
+    no_second_frame(&mut output).await;
 }
 
 #[tokio::test]
@@ -1470,7 +1515,7 @@ async fn flow_read_waits_for_parent_database_and_scope_registration() {
     let mut output = start_live_read(&executor, &parent, child, Duration::from_secs(10)).await;
     assert_still_waiting(&mut output, Duration::from_millis(300)).await;
 
-    ctx.set_db(Arc::new(StdMutex::new(
+    ctx.set_db(Arc::new(crate::db::DbMutex::new(
         crate::db::open(&ctx.storage_dir().join("aft.db")).unwrap(),
     )));
     ctx.finish_database_runtime(Ok(()));
@@ -1496,7 +1541,7 @@ async fn flow_read_waits_for_parent_database_and_scope_registration() {
 async fn flow_read_refuses_after_bound_when_parent_never_registers() {
     let bound = Duration::from_millis(400);
     let (_dir, ctx, executor, parent, child) = unregistered_parent();
-    ctx.set_db(Arc::new(StdMutex::new(
+    ctx.set_db(Arc::new(crate::db::DbMutex::new(
         crate::db::open(&ctx.storage_dir().join("aft.db")).unwrap(),
     )));
     ctx.finish_database_runtime(Ok(()));

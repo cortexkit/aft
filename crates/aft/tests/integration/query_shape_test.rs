@@ -1,4 +1,4 @@
-use aft::query_shape::{classify, QueryKind, ShapeWeights};
+use aft_index::query_shape::{classify, QueryKind, ShapeWeights};
 
 fn assert_shape(query: &str, kind: QueryKind, weights: ShapeWeights) {
     let first = classify(query);

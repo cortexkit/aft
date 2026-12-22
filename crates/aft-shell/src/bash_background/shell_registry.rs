@@ -59,26 +59,33 @@ impl FileStamp {
     }
 }
 
-/// The watchdog's view of one task's output files. Children write to the
+/// The last stamps of one task's output files. Children write to the
 /// capture files directly, so file stamps are the only sign of new output.
-/// The watchdog stamps every task it polls once per pass and advances
-/// `revision` on a change, which lets the shell feed compare a number in
-/// memory instead of stamping those tasks on every collection.
+/// While an app watches the shell feed, the watchdog stamps every task it
+/// polls once per pass and advances `revision` on a change, which lets the
+/// feed compare a number in memory instead of stamping those tasks on every
+/// collection. Otherwise each read stamps the files itself.
 #[derive(Default)]
 pub(crate) struct ShellOutputWatch {
     stamps: Option<Vec<Option<FileStamp>>>,
     revision: u64,
+    /// The [`ShellViewers`] generation of the watchdog's last stamps. Only
+    /// the watchdog sets it: it alone comes back to stamp the task again.
+    polled: Option<u64>,
 }
 
 impl ShellOutputWatch {
-    /// `None` until the watchdog has stamped the task at least once.
+    /// `None` until the task has been stamped at least once.
+    #[cfg(any(test, feature = "test-support"))]
     fn revision(&self) -> Option<u64> {
         self.stamps.as_ref().map(|_| self.revision)
     }
 }
 
 impl BgTask {
-    #[cfg(any(test, feature = "test-support"))]
+    // Only the test-support bridge reads output revisions; no test in this
+    // crate calls it directly, so plain test builds leave it unused.
+    #[cfg(feature = "test-support")]
     pub(crate) fn shell_output_revision(&self) -> Option<u64> {
         self.shell_output
             .lock()
@@ -90,24 +97,58 @@ impl BgTask {
 /// What a cached live snapshot's output sizes were sampled against.
 #[derive(Clone, PartialEq, Eq)]
 enum OutputKey {
-    /// The watchdog's output revision, for a task the watchdog polls.
+    /// The task's output revision, for a task the watchdog polls.
     Watched(u64),
     /// File stamps the collection took itself, for every other task.
     Stamped(Vec<Option<FileStamp>>),
 }
 
+/// The tasks the watchdog polls, and which of its stamps are current.
+struct WatchedShells {
+    tasks: HashSet<*const BgTask>,
+    /// The viewers' generation while an app watches. `None` means the
+    /// watchdog takes no stamps, so none of the earlier ones are current.
+    generation: Option<u64>,
+}
+
 impl BgTask {
-    fn shell_output_key(&self, watched: &HashSet<*const BgTask>, mode: &BgMode) -> OutputKey {
-        if watched.contains(&(self as *const BgTask)) {
+    fn shell_output_key(&self, watched: &WatchedShells, mode: &BgMode) -> OutputKey {
+        if !watched.tasks.contains(&(self as *const BgTask)) {
+            return OutputKey::Stamped(output_stamps(&self.paths, mode));
+        }
+        if watched.generation.is_some() {
             let watch = self
                 .shell_output
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(revision) = watch.revision() {
-                return OutputKey::Watched(revision);
+            if watch.polled == watched.generation {
+                return OutputKey::Watched(watch.revision);
             }
         }
-        OutputKey::Stamped(output_stamps(&self.paths, mode))
+        OutputKey::Watched(self.stamp_shell_output(mode, None))
+    }
+
+    /// Stamp the output files and return the output revision. An advance wakes
+    /// the shell feed, whoever took the stamps. `polled` is the viewers'
+    /// generation read before this call, when the watchdog takes them.
+    fn stamp_shell_output(&self, mode: &BgMode, polled: Option<u64>) -> u64 {
+        let stamps = output_stamps(&self.paths, mode);
+        let mut watch = self
+            .shell_output
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if polled.is_some() {
+            watch.polled = polled;
+        }
+        if watch.stamps.as_ref() == Some(&stamps) {
+            return watch.revision;
+        }
+        watch.stamps = Some(stamps);
+        watch.revision = watch.revision.wrapping_add(1);
+        let revision = watch.revision;
+        drop(watch);
+        crate::bash_background::shell_metadata::changed();
+        revision
     }
 }
 
@@ -222,7 +263,9 @@ impl ShellReader {
             .pop()
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    // Only the test-support bridge rebuilds readers from rows; no test in
+    // this crate calls it directly, so plain test builds leave it unused.
+    #[cfg(feature = "test-support")]
     pub(crate) fn persisted(row: BashTaskRow) -> Option<(ShellSnapshot, Self)> {
         Self::persisted_observed(row).map(|(snapshot, reader, _)| (snapshot, reader))
     }
@@ -506,7 +549,9 @@ impl ShellReader {
 }
 
 impl BgTaskRegistry {
-    #[cfg(any(test, feature = "test-support"))]
+    // Only the test-support bridge plants shell fixtures; in-crate tests read
+    // snapshots through the live registry, so plain test builds leave these unused.
+    #[cfg(feature = "test-support")]
     pub(crate) fn insert_shell_fixture(
         &self,
         metadata: PersistedTask,
@@ -515,7 +560,7 @@ impl BgTaskRegistry {
         self.insert_rehydrated_task(metadata, paths, false)
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     pub(crate) fn update_shell_fixture(
         &self,
         task_id: &str,
@@ -545,7 +590,7 @@ impl BgTaskRegistry {
             persisted_terminal: false,
         })
     }
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(any(feature = "test-support", all(test, unix)))]
     pub(crate) fn shell_snapshots(&self) -> Vec<ShellSnapshot> {
         let tasks: Vec<_> = self
             .inner
@@ -611,16 +656,54 @@ impl BgTaskRegistry {
             .collect()
     }
 
-    fn shell_watched_tasks(&self) -> HashSet<*const BgTask> {
+    fn shell_viewers(&self) -> Option<Arc<ShellViewers>> {
         self.inner
-            .watchdog_tasks
-            .lock()
-            .map(|tasks| tasks.values().map(Arc::as_ptr).collect())
-            .unwrap_or_default()
+            .shell_viewers
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Let this registry's watchdog passes see who watches the shells list.
+    #[doc(hidden)]
+    pub fn share_shell_viewers(&self, viewers: &Arc<ShellViewers>) {
+        if self
+            .shell_viewers()
+            .is_some_and(|shared| Arc::ptr_eq(&shared, viewers))
+        {
+            return;
+        }
+        *self
+            .inner
+            .shell_viewers
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(viewers));
+    }
+
+    /// Whether an app is watching the shells list now.
+    #[doc(hidden)]
+    pub fn shells_watched(&self) -> bool {
+        self.shell_viewers()
+            .is_some_and(|viewers| viewers.watched())
+    }
+
+    fn shell_watched_tasks(&self) -> WatchedShells {
+        WatchedShells {
+            tasks: self
+                .inner
+                .watchdog_tasks
+                .lock()
+                .map(|tasks| tasks.values().map(Arc::as_ptr).collect())
+                .unwrap_or_default(),
+            generation: self
+                .shell_viewers()
+                .filter(|viewers| viewers.watched())
+                .map(|viewers| viewers.generation()),
+        }
     }
 
     /// Check the output of retained live rows without opening their capture
-    /// or metadata files. Reuse the watchdog's revision for tasks it polls.
+    /// or metadata files. Reuse the watchdog's current revisions.
     #[doc(hidden)]
     pub fn shell_outputs_changed(
         &self,
@@ -673,8 +756,9 @@ impl BgTaskRegistry {
         cache: &mut ShellSnapshotCache,
         retained: impl Fn(&PersistedTask) -> bool,
     ) -> Vec<ShellSnapshot> {
-        // The watchdog stamps the output of every task in its index on each
-        // pass (`note_shell_output`), so those tasks need no stamps here.
+        // While an app watches, the watchdog stamps the output of every task
+        // in its index on each pass (`note_shell_output`), so those tasks need
+        // no stamps here once it has seen the latest watch or request.
         let watched = self.shell_watched_tasks();
         tasks
             .into_iter()
@@ -765,21 +849,14 @@ impl BgTaskRegistry {
         let Ok(mode) = task.lock_state().map(|state| state.metadata.mode.clone()) else {
             return;
         };
-        let stamps = output_stamps(&task.paths, &mode);
-        let mut watch = task
-            .shell_output
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if watch.stamps.as_ref() == Some(&stamps) {
-            return;
-        }
-        watch.stamps = Some(stamps);
-        watch.revision = watch.revision.wrapping_add(1);
-        drop(watch);
-        crate::bash_background::shell_metadata::changed();
+        // Read before the files: a request arriving meanwhile starts a newer
+        // generation, and these stamps must not pass for current in it.
+        let polled = self.shell_viewers().map(|viewers| viewers.generation());
+        task.stamp_shell_output(&mode, polled);
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    // Only the test-support bridge plants shell fixtures (see above).
+    #[cfg(feature = "test-support")]
     pub(crate) fn watchdog_started_for_test(&self) -> bool {
         self.inner.watchdog_started.load(Ordering::SeqCst)
     }
@@ -810,3 +887,7 @@ impl BgTaskRegistry {
             .max(crate::log_redact::TICKET_HALO_BYTES + 1)
     }
 }
+
+#[cfg(test)]
+#[path = "shell_viewers_tests.rs"]
+mod viewers_tests;

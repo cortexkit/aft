@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use crate::data_layer::runtime::DataCheckout;
+use crate::memory::MemoryEstimate;
 use crate::path_identity::{canonicalize_normalized, normalize_path};
 
 /// Every checkout this process has bound, for the TODO count: it runs on
@@ -13,6 +14,21 @@ static BOUND: Mutex<Vec<Weak<DataCheckout>>> = Mutex::new(Vec::new());
 /// Normalized roots the data layer never binds and folders of repositories,
 /// as their last configure left them.
 static ROOTS: Mutex<Vec<(PathBuf, RootKind)>> = Mutex::new(Vec::new());
+
+/// Sample root history independently of the weak checkout registry.
+pub fn roots_memory() -> MemoryEstimate {
+    ROOTS
+        .try_lock()
+        .map_or_else(|_| MemoryEstimate::busy(), |roots| measure_roots(&roots))
+}
+
+fn measure_roots(roots: &Vec<(PathBuf, RootKind)>) -> MemoryEstimate {
+    let bytes = roots.capacity() * size_of::<(PathBuf, RootKind)>()
+        + roots.iter().map(|(root, _)| root.capacity()).sum::<usize>();
+    MemoryEstimate::estimated(bytes as u64)
+        .count("entries", roots.len())
+        .count("capacity", roots.capacity())
+}
 
 /// How the data layer serves a configured root.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,4 +92,22 @@ pub fn bound_checkout_roots() -> Vec<(PathBuf, Arc<DataCheckout>)> {
         .filter_map(Weak::upgrade)
         .map(|checkout| (canonicalize_normalized(checkout.root()), checkout))
         .collect()
+}
+
+#[cfg(test)]
+mod census_tests {
+    use super::*;
+
+    #[test]
+    fn owner_census_bound_root_history_counts_paths_and_spare_slots() {
+        let mut roots = Vec::new();
+        roots.push((PathBuf::from("root-history"), RootKind::Own));
+        let filled = measure_roots(&roots);
+        assert_eq!(filled.counts["entries"], 1);
+        roots.clear();
+        let empty = measure_roots(&roots);
+        assert_eq!(empty.counts["entries"], 0);
+        assert_eq!(filled.counts["capacity"], empty.counts["capacity"]);
+        assert!(filled.estimated_bytes > empty.estimated_bytes);
+    }
 }

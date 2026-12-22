@@ -21,6 +21,7 @@
 //! names) are dropped from what it materializes and reported, matching what
 //! the resolver would ignore anyway.
 
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs::{self, File, Permissions, TryLockError};
 use std::io::{self, Write as _};
@@ -48,23 +49,27 @@ pub enum FixTier {
 pub struct Migration {
     pub text: String,
     pub changed: bool,
+    /// Old setting names and aliases removed or rewritten. A name appears once
+    /// even if it was used in both the base settings and a per-harness override.
+    pub retired_keys: BTreeSet<String>,
     /// Human-readable notes about repairs and settings left in place.
     pub notes: Vec<String>,
 }
 
-struct Document(String);
+struct Document(String, BTreeSet<String>);
 
 impl Document {
     fn value(&self) -> Result<Value, String> {
-        parse_document(&self.0).map_err(|error| format!("parse document at /: {error}"))
+        parse_document(&self.0).map_err(|error| format!("parse document at /: {}", error.reason))
     }
 
-    fn set(&mut self, path: &[&str], value: &Value) -> Result<(), String> {
+    /// Set a value and return whether it replaced a different value.
+    fn set(&mut self, path: &[&str], value: &Value) -> Result<bool, String> {
         let pointer = jsonc_edit::pointer(path);
         let current = self.value()?;
         let old = current.pointer(&pointer);
         if old == Some(value) {
-            return Ok(());
+            return Ok(false);
         }
         if let (Some(Value::Array(old)), Value::Array(new)) = (old, value) {
             for (i, (old, new)) in old.iter().zip(new).enumerate() {
@@ -90,7 +95,7 @@ impl Document {
         if self.value()?.pointer(&pointer) != Some(value) {
             return Err(format!("verify set at {pointer}: edited value is shadowed"));
         }
-        Ok(())
+        Ok(old.is_some())
     }
 
     fn remove(&mut self, path: &[&str]) -> Result<(), String> {
@@ -116,16 +121,59 @@ impl Document {
         }
         Ok(())
     }
+
+    fn remove_retired(&mut self, prefix: &[String], path: &[&str]) -> Result<(), String> {
+        self.remove(&path_of(prefix, path))?;
+        self.1.insert(path.join("."));
+        Ok(())
+    }
+
+    fn rewrite_retired(
+        &mut self,
+        prefix: &[String],
+        path: &[&str],
+        value: &Value,
+    ) -> Result<(), String> {
+        if self.set(&path_of(prefix, path), value)? {
+            self.1.insert(path.join("."));
+        }
+        Ok(())
+    }
 }
 
-fn parse_document(text: &str) -> Result<Value, String> {
-    let strict = subc_jsonc::jsonc_to_json(text)?;
+/// A syntax error in the original settings file, before attempting any edits.
+#[derive(Debug)]
+pub struct SettingsSyntax {
+    pub line: Option<usize>,
+    pub reason: String,
+}
+
+pub fn check_settings_syntax(text: &str) -> Result<(), SettingsSyntax> {
+    parse_document(text).map(drop)
+}
+
+fn parse_document(text: &str) -> Result<Value, SettingsSyntax> {
+    let strict = subc_jsonc::jsonc_to_json(text).map_err(|reason| SettingsSyntax {
+        line: jsonc_edit::syntax_error_line(text),
+        reason,
+    })?;
     if strict.trim().is_empty() {
         return Ok(Value::Object(Map::new()));
     }
-    let value: Value = serde_json::from_str(&strict).map_err(|error| error.to_string())?;
+    let value: Value = serde_json::from_str(&strict).map_err(|error| SettingsSyntax {
+        line: (error.line() != 0).then_some(error.line()),
+        reason: error.to_string(),
+    })?;
     if !value.is_object() {
-        return Err("the root value must be an object".to_string());
+        return Err(SettingsSyntax {
+            line: Some(
+                1 + strict[..strict.len() - strict.trim_start().len()]
+                    .bytes()
+                    .filter(|&byte| byte == b'\n')
+                    .count(),
+            ),
+            reason: "the root value must be an object".to_string(),
+        });
     }
     Ok(value)
 }
@@ -202,7 +250,7 @@ fn repair_outside_project(
     let old_path = path_of(prefix, &[old]);
     let old_key = old_path.join(".");
     if tier == FixTier::Project {
-        doc.remove(&old_path)?;
+        doc.remove_retired(prefix, &[old])?;
         notes.push(format!(
             "Removed {old_key}. This setting had no effect in a project file."
         ));
@@ -222,7 +270,7 @@ fn repair_outside_project(
     if canonical.is_none() {
         doc.set(&new_path, &Value::from(value))?;
     }
-    doc.remove(&old_path)?;
+    doc.remove_retired(prefix, &[old])?;
     notes.push(format!("Removed {old_key}. {new_key} is set to {value}."));
     Ok(true)
 }
@@ -260,14 +308,14 @@ fn repair_github_aliases(
         ),
     ];
     if block.contains_key("gh_read") {
-        doc.remove(&path_of(prefix, &["gh_read"]))?;
+        doc.remove_retired(prefix, &["gh_read"])?;
     }
     if block
         .get("gh_shim")
         .and_then(Value::as_object)
         .is_some_and(|shim| shim.contains_key("enabled"))
     {
-        doc.remove(&path_of(prefix, &["gh_shim", "enabled"]))?;
+        doc.remove_retired(prefix, &["gh_shim", "enabled"])?;
         doc.remove_if_empty_object(&path_of(prefix, &["gh_shim"]))?;
     }
     for (alias, leaf, alias_value) in aliases {
@@ -318,6 +366,9 @@ fn migrate_block(
     notes: &mut Vec<String>,
 ) -> Result<(), String> {
     let label = block_label(prefix);
+    if tier == FixTier::User && removed_keys == RemovedKeys::Delete {
+        migrate_provider_env_keys(doc, prefix, raw)?;
+    }
     let mut emptied = Vec::new();
     remove_retired_members(doc, prefix, raw, removed_keys, &mut emptied)?;
     let document_tier = if tier == FixTier::User {
@@ -330,16 +381,10 @@ fn migrate_block(
     // before writing their replacements into the staged text.
     edits.sort_by_key(|edit| edit.value.is_some());
     for edit in edits {
-        let path: Vec<_> = prefix
-            .iter()
-            .chain(&edit.path)
-            .map(String::as_str)
-            .collect();
+        let old: Vec<_> = edit.path.iter().map(String::as_str).collect();
         match edit.value {
-            Some(value) => doc.set(&path, &value)?,
-            None => {
-                doc.remove(&path)?;
-            }
+            Some(value) => doc.rewrite_retired(prefix, &old, &value)?,
+            None => doc.remove_retired(prefix, &old)?,
         }
     }
     if let Some(Value::Object(profile)) = translated
@@ -358,7 +403,7 @@ fn migrate_block(
             for role in ["worker", "head"] {
                 if let Some(value) = profile.get(role) {
                     if previous.and_then(|previous| previous.get(role)) != Some(value) {
-                        doc.set(&path_of(prefix, &["sandbox", "profile", role]), value)?;
+                        doc.rewrite_retired(prefix, &["sandbox", "profile", role], value)?;
                     }
                 }
             }
@@ -398,6 +443,12 @@ fn migrate_block(
                 &path_of(prefix, &["disabled_tools"]),
                 &Value::Array(kept.into_iter().map(Value::String).collect()),
             )?;
+            doc.1.extend(
+                current
+                    .into_iter()
+                    .flatten()
+                    .filter(|name| feature_config::legacy_tool_alias(name).is_some()),
+            );
         }
     }
 
@@ -480,6 +531,45 @@ fn migrate_block(
     Ok(())
 }
 
+fn migrate_provider_env_keys(
+    doc: &mut Document,
+    prefix: &[String],
+    raw: &Map<String, Value>,
+) -> Result<(), String> {
+    for (parents, block) in [
+        (&["semantic"][..], raw.get("semantic")),
+        (
+            &["search", "rerank"][..],
+            raw.get("search").and_then(|search| search.get("rerank")),
+        ),
+    ] {
+        let Some(block) = block.and_then(Value::as_object) else {
+            continue;
+        };
+        let Some(old) = block.get("api_key_env") else {
+            continue;
+        };
+        let mut path = parents.to_vec();
+        if !block.contains_key("api_key") {
+            if let Some(name) = old
+                .as_str()
+                .map(str::trim)
+                .filter(|name| crate::config::valid_env_name(name))
+            {
+                path.push("api_key");
+                doc.set(
+                    &path_of(prefix, &path),
+                    &Value::String(format!("{{env:{name}}}")),
+                )?;
+                path.pop();
+            }
+        }
+        path.push("api_key_env");
+        doc.remove_retired(prefix, &path)?;
+    }
+    Ok(())
+}
+
 fn remove_retired_members(
     doc: &mut Document,
     prefix: &[String],
@@ -515,7 +605,7 @@ fn remove_retired_members(
             _ => false,
         };
         if present {
-            doc.remove(&path_of(prefix, &segments))?;
+            doc.remove_retired(prefix, &segments)?;
             // An empty bash object keeps its precedence over retired
             // experimental bash defaults after the old remote gate is gone.
             if segments.len() == 2 && path != "bash.runon_enabled" {
@@ -547,7 +637,7 @@ fn migrate_config_text_with(
     tier: FixTier,
     removed_keys: RemovedKeys,
 ) -> Result<Migration, String> {
-    let mut doc = Document(text.to_string());
+    let mut doc = Document(text.to_string(), BTreeSet::new());
     let mut notes = Vec::new();
 
     let original = doc.value()?;
@@ -607,6 +697,7 @@ fn migrate_config_text_with(
     Ok(Migration {
         text: doc.0,
         changed,
+        retired_keys: doc.1,
         notes,
     })
 }
@@ -821,7 +912,7 @@ fn lock_migration_file(mut open: impl FnMut() -> io::Result<File>) -> LockAttemp
 }
 
 /// The old bytes may contain credentials, even if the settings file is public.
-fn write_backup(dir: &Path, text: &str) -> io::Result<PathBuf> {
+pub fn write_backup(dir: &Path, text: &str) -> io::Result<PathBuf> {
     crate::production_storage::refuse_write(dir)?;
     crate::private_storage::create_dir_all(dir)?;
     let stamp = std::time::SystemTime::now()

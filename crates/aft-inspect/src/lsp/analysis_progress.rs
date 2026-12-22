@@ -12,6 +12,10 @@ pub(super) fn uses_analysis_progress(kind: &ServerKind) -> bool {
         || matches!(kind, ServerKind::Custom(id) if id.as_ref() == "basedpyright")
 }
 
+pub(super) fn tracks_work_done_progress(kind: &ServerKind) -> bool {
+    *kind == ServerKind::SourceKit || uses_analysis_progress(kind)
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Transition {
     Announce,
@@ -21,8 +25,9 @@ pub(super) enum Transition {
 
 impl Transition {
     pub(super) fn from_event(event: &LspEvent) -> Option<(&Value, Self)> {
-        let (params, transition) = match event {
+        let (kind, params, transition) = match event {
             LspEvent::Notification {
+                server_kind,
                 method,
                 params: Some(params),
                 ..
@@ -32,16 +37,27 @@ impl Transition {
                     "end" => Self::End,
                     _ => return None,
                 };
-                (params, transition)
+                (server_kind, params, transition)
             }
             LspEvent::ServerRequest {
+                server_kind,
                 method,
                 params: Some(params),
                 ..
-            } if method == "window/workDoneProgress/create" => (params, Self::Announce),
+            } if method == "window/workDoneProgress/create" => {
+                (server_kind, params, Self::Announce)
+            }
             _ => return None,
         };
-        Some((params.get("token")?, transition))
+        let token = params.get("token")?;
+        if *kind == ServerKind::SourceKit
+            && !token
+                .as_str()
+                .is_some_and(|token| token.starts_with("indexing."))
+        {
+            return None;
+        }
+        Some((token, transition))
     }
 }
 
@@ -90,6 +106,8 @@ pub(super) struct AnalysisProgressShadow {
     pub(super) last_start: u64,
     pub(super) last_completion: u64,
     pub(super) last_transition: u64,
+    cycle_start: u64,
+    pub(super) completed_cycle_start: u64,
 }
 
 impl AnalysisProgressShadow {
@@ -98,10 +116,14 @@ impl AnalysisProgressShadow {
             if self.tokens.needs_new_slot(&token) && self.tokens.at_limit() {
                 return false;
             }
+            if !self.tokens.running() {
+                self.cycle_start = order;
+            }
             self.last_start = order;
         }
         if self.tokens.record(token, transition) {
             self.last_completion = order;
+            self.completed_cycle_start = self.cycle_start;
         }
         self.last_transition = order;
         true

@@ -64,7 +64,7 @@ fn refused_sibling_message(error: SiblingValidationError) -> String {
 #[test]
 fn siblings_busy_grant_store_preserves_read_error_instead_of_missing_grant_refusal() {
     use crate::access_policy::{AccessGrant, AccessOperation, GrantKind};
-    use std::sync::{mpsc, Arc, Mutex};
+    use std::sync::{mpsc, Arc};
     use std::time::{Duration, Instant};
 
     let root = tempfile::tempdir().unwrap();
@@ -80,7 +80,7 @@ fn siblings_busy_grant_store_preserves_read_error_instead_of_missing_grant_refus
             ..Default::default()
         },
     );
-    let db = Arc::new(Mutex::new(
+    let db = Arc::new(crate::db::DbMutex::new(
         crate::db::open(&storage.path().join("aft.db")).unwrap(),
     ));
     ctx.set_db(db.clone());
@@ -111,16 +111,23 @@ fn siblings_busy_grant_store_preserves_read_error_instead_of_missing_grant_refus
         .validate_siblings(&ctx, "runon", "worker", &[])
         .unwrap();
     for preflight in [vec![], vec![grant]] {
-        let budget = crate::bounded_io::Budget::after(Duration::from_secs(1));
-        let release_at = budget.deadline + Duration::from_millis(20);
         let (locked_tx, locked_rx) = mpsc::channel();
+        let (release_at_tx, release_at_rx) = mpsc::channel::<Instant>();
         let held_db = db.clone();
         let holder = std::thread::spawn(move || {
             let _held = held_db.lock().unwrap();
             locked_tx.send(()).unwrap();
+            let release_at = release_at_rx.recv().unwrap();
             std::thread::sleep(release_at.saturating_duration_since(Instant::now()));
         });
         locked_rx.recv().unwrap();
+        // Start the budget only after the holder owns the store. Otherwise an
+        // overloaded runner can spend the whole budget scheduling the holder,
+        // and validation fails before it reaches the grant-store read.
+        let budget = crate::bounded_io::Budget::after(Duration::from_secs(1));
+        release_at_tx
+            .send(budget.deadline + Duration::from_millis(20))
+            .unwrap();
         let result = {
             let _budget = crate::bounded_io::enter(Some(budget));
             params.validate_siblings(&ctx, "runon", "worker", &preflight)

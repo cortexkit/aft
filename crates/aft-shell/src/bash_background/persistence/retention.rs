@@ -2,11 +2,12 @@
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::db::bash_tasks::{self, RetentionHooks, TerminalPruneCandidate, TerminalRowsPrune};
 use crate::db::compression_events::{self, RetentionGuard, RetentionSweepOutcome, RetentionTick};
+use crate::db::DbMutex;
 use crate::db::TrackedConnection;
 
 use super::{resolve_task_layout, session_tasks_dir, uninitialized_layout_is_recent};
@@ -56,7 +57,7 @@ pub fn prune_retention_tick(
 /// Drain a retention backlog through independently committed, bounded transactions.
 /// Contention between batches stops the sweep so interactive work always wins the mutex.
 pub fn prune_retention_sweep(
-    db: &Arc<Mutex<TrackedConnection>>,
+    db: &Arc<DbMutex>,
     now_ms: i64,
     registries: Option<&[BgTaskRegistry]>,
 ) -> Result<RetentionSweepOutcome, String> {
@@ -67,7 +68,7 @@ pub fn prune_retention_sweep(
 /// A process can have only one sweep in flight and attempts at most once a
 /// minute, or a few seconds after a sweep skipped for lack of the mutex.
 pub fn maybe_spawn_retention(
-    db: Option<Arc<Mutex<TrackedConnection>>>,
+    db: Option<Arc<DbMutex>>,
     registries: impl FnOnce() -> Option<Vec<BgTaskRegistry>>,
 ) {
     compression_events::maybe_spawn_retention(db, || guard(registries().as_deref()));
@@ -76,7 +77,7 @@ pub fn maybe_spawn_retention(
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub fn prune_retention_sweep_observed(
-    db: &Arc<Mutex<TrackedConnection>>,
+    db: &Arc<DbMutex>,
     now_ms: i64,
     registries: Option<&[BgTaskRegistry]>,
     observe: impl FnMut(compression_events::RetentionCountPhase, usize),
@@ -87,7 +88,7 @@ pub fn prune_retention_sweep_observed(
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub fn prune_retention_once_observed(
-    db: &Arc<Mutex<TrackedConnection>>,
+    db: &Arc<DbMutex>,
     now_ms: i64,
     registries: Option<&[BgTaskRegistry]>,
     observe: impl FnOnce(),

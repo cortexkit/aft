@@ -3,6 +3,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use crate::sandbox_profile::SandboxProfile;
+use aft_base::bash_env::{CredentialLocation, CREDENTIAL_LOCATION_ENV_VARS};
 
 /// Credential clients may use HOME, the password database, or explicit config
 /// overrides. Include read/write denies for every location at every non-Off level,
@@ -235,24 +236,23 @@ fn credential_paths_with_resolver(
     let mut cargo_homes = vec![home.join(".cargo")];
     cargo_homes.extend(paths("CARGO_HOME", ""));
     let mut denies = vec![home.join(".kube/config")];
-    for key in [
-        "GNUPGHOME",
-        "GH_CONFIG_DIR",
-        "CLOUDSDK_CONFIG",
-        "AZURE_CONFIG_DIR",
-    ] {
-        denies.extend(paths(key, ""));
-    }
-    for key in ["AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE"] {
-        denies.extend(paths(key, ""));
-    }
-    denies.extend(paths("DOCKER_CONFIG", "config.json"));
-    for suffix in ["gh", "gcloud", "git/credentials"] {
-        denies.extend(paths("XDG_CONFIG_HOME", suffix));
-    }
-    if let Some(value) = getenv("KUBECONFIG") {
-        for path in std::env::split_paths(&value).filter(|path| !path.as_os_str().is_empty()) {
-            denies.extend(resolve("KUBECONFIG", path.into_os_string(), ""));
+    for &(key, location) in CREDENTIAL_LOCATION_ENV_VARS {
+        match location {
+            CredentialLocation::Path => denies.extend(paths(key, "")),
+            CredentialLocation::Inside(entries) => {
+                for suffix in entries {
+                    denies.extend(paths(key, suffix));
+                }
+            }
+            CredentialLocation::PathList => {
+                if let Some(value) = getenv(key) {
+                    for path in
+                        std::env::split_paths(&value).filter(|path| !path.as_os_str().is_empty())
+                    {
+                        denies.extend(resolve(key, path.into_os_string(), ""));
+                    }
+                }
+            }
         }
     }
     // RUSTUP_HOME holds toolchains and settings, not a credential store. Denying

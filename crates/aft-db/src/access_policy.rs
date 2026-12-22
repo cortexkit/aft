@@ -615,6 +615,7 @@ pub struct AccessPolicy {
     pub outside: AccessDecision,
     pub absolute_floor: Vec<PathBuf>,
     floor_rules: Vec<PolicyFloor>,
+    close_cortexkit_data: bool,
     /// Built-in protected paths only. User read_deny retains the native shell's
     /// existing read-only restriction rather than denying the enclosing write root.
     pub shell_write_floor: Vec<PathBuf>,
@@ -833,6 +834,7 @@ impl AccessPolicy {
             outside: OutsideRoots::from_config(config).decision(config.project_root.is_some()),
             absolute_floor,
             floor_rules,
+            close_cortexkit_data: config.sandbox.close_cortexkit_data,
             shell_write_floor,
             grants: Vec::new(),
             worker_read_grants: Vec::new(),
@@ -1136,7 +1138,7 @@ impl AccessPolicy {
             }) {
                 floor.rule = FloorRule::SubcConnection;
             }
-            if let Some(message) = cortexkit_data_denial_message(floor.rule, original) {
+            if let Some(message) = self.cortexkit_file_denial_message(&floor, identity, original) {
                 return message;
             }
             match floor.rule {
@@ -1233,6 +1235,11 @@ impl AccessPolicy {
             .iter()
             .any(|carveout| path.starts_with(carveout));
         if view == FloorView::FileTools && !in_worktree {
+            if !(operation == AccessOperation::Read && owned_artifact) {
+                if let Some(floor) = self.closed_cortexkit_data_floor(path, contains) {
+                    return Some(floor);
+                }
+            }
             if let Some(floor) = self.cortexkit_file_floor(operation, path) {
                 return Some(floor);
             }
@@ -1280,8 +1287,43 @@ impl AccessPolicy {
         {
             return None;
         }
-        let floor = self.cortexkit_file_floor(AccessOperation::Write, path)?;
-        cortexkit_data_denial_message(floor.rule, path)
+        let floor = self
+            .closed_cortexkit_data_floor(path, floor_contains_resolved)
+            .or_else(|| self.cortexkit_file_floor(AccessOperation::Write, path))?;
+        self.cortexkit_file_denial_message(&floor, path, path)
+    }
+
+    fn closed_cortexkit_data_floor(
+        &self,
+        path: &Path,
+        contains: fn(&Path, &Path) -> bool,
+    ) -> Option<PolicyFloor> {
+        if !self.close_cortexkit_data {
+            return None;
+        }
+        self.floor_rules
+            .iter()
+            .find(|floor| {
+                floor.rule == FloorRule::CortexkitModuleData
+                    && cortexkit_data::closed_within(&floor.path, path, contains)
+            })
+            .cloned()
+    }
+
+    fn cortexkit_file_denial_message(
+        &self,
+        floor: &PolicyFloor,
+        identity: &Path,
+        original: &Path,
+    ) -> Option<String> {
+        if self.close_cortexkit_data && floor.rule == FloorRule::CortexkitModuleData {
+            return Some(cortexkit_data::closed_denial_message(
+                &floor.path,
+                identity,
+                original,
+            ));
+        }
+        cortexkit_data_denial_message(floor.rule, original)
     }
 
     fn cortexkit_file_floor(&self, operation: AccessOperation, path: &Path) -> Option<PolicyFloor> {
@@ -2011,6 +2053,61 @@ mod tests {
             );
             assert_eq!(policy.floor_denial_message(AccessOperation::Write, &path, &path, false),
                 format!("path '{}' is in a CortexKit message-bus data folder. AFT's file tools never write there, because the module rewrites these files while it runs.", path.display()));
+        }
+    }
+
+    #[test]
+    fn cortexkit_data_full_floor_keeps_only_owned_artifact_reads_and_carveouts() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = policy_path(temp.path()).join("home");
+        let data = home.join(cortexkit_data::HOME_DATA_DIR);
+        let storage = data.join("aft");
+        let mut config = Config::default();
+        config.sandbox.close_cortexkit_data = true;
+        let policy = AccessPolicy::from_config(&config, &storage, vec![home.clone()], &home);
+
+        for path in [&data, &data.join("module/note.txt"), &data.join("note.txt")] {
+            for operation in [AccessOperation::Read, AccessOperation::Write] {
+                assert_eq!(
+                    policy.decide(operation, path, false),
+                    AccessDecision::Deny(AccessDenial::Floor),
+                    "{} should be closed even inside a project root",
+                    path.display()
+                );
+            }
+        }
+        let module_file = data.join("module/note.txt");
+        assert_eq!(
+            policy.floor_denial_message(AccessOperation::Read, &module_file, &module_file, false),
+            format!("path '{}' is in the module module's data folder. AFT's file tools never open it, because it can hold live databases. Use the module module's own commands, or ask the agent that owns it.", module_file.display())
+        );
+
+        for artifact in [
+            storage.join("tasks/command.stdout"),
+            storage.join("output/tool.txt"),
+        ] {
+            assert_eq!(
+                policy.decide(AccessOperation::Read, &artifact, true),
+                AccessDecision::Allow
+            );
+            assert_eq!(
+                policy.decide(AccessOperation::Read, &artifact, false),
+                AccessDecision::Deny(AccessDenial::Floor)
+            );
+            assert_eq!(
+                policy.decide(AccessOperation::Write, &artifact, true),
+                AccessDecision::Deny(AccessDenial::Floor)
+            );
+        }
+        for relative in ["staging/note.txt", "alfonso/worktrees/checkout/src/lib.rs"] {
+            // File tools strip the `\\?\` prefix returned by Windows
+            // `fs::canonicalize` before comparing paths to policy roots.
+            let identity = policy_path(&data.join(relative));
+            assert_eq!(
+                policy.decide_resolved(AccessOperation::Read, &identity, false),
+                AccessDecision::Allow,
+                "{relative} should remain readable"
+            );
         }
     }
 

@@ -22,6 +22,9 @@ mod program_approvals {
     include!("consent_held_update_tests.rs");
     include!("consent_security_audit_tests.rs");
     include!("consent_speech_end_tests.rs");
+    mod rich_ui_records {
+        include!("rich_ui_records.rs");
+    }
     #[cfg(test)]
     mod outside_project_bash {
         use super::*;
@@ -1063,6 +1066,7 @@ struct Fixture {
     metrics: StdMutex<HashMap<u64, Arc<DispatchPathMetrics>>>,
     deadlines: StdMutex<HashMap<u64, u64>>,
     production_os_access_cap: bool,
+    _directory_scope_probe_budget: Option<DirectoryScopeProbeBudgetOverride>,
 }
 
 // Some macOS runners put TMPDIR in a system tree that only permits file grants.
@@ -1105,7 +1109,7 @@ fn fixture_with_worker_directory(
         Box::new(aft_engine::parser::TreeSitterProvider::new()),
         config,
     ));
-    ctx.set_db(Arc::new(StdMutex::new(
+    ctx.set_db(Arc::new(aft_engine::db::DbMutex::new(
         aft_engine::db::open(&dir.path().join("store").join("aft.db")).unwrap(),
     )));
     let head = identity(&head_root, Some(stamp("head", "head", None)));
@@ -1135,6 +1139,9 @@ fn fixture_with_worker_directory(
         metrics: StdMutex::default(),
         deadlines: StdMutex::default(),
         production_os_access_cap: false,
+        // A permission reply can probe the parent directory under a separate
+        // deadline. Keep that probe from masking the policy decision on slow CI.
+        _directory_scope_probe_budget: Some(DirectoryScopeProbeBudgetOverride::generous()),
     }
 }
 impl Drop for Fixture {
@@ -1190,6 +1197,12 @@ fn ast_search_dispatch(request: RawRequest, ctx: &AppContext) -> Response {
 }
 
 impl Fixture {
+    #[cfg(unix)]
+    fn with_production_directory_scope_probe_budget(mut self) -> Self {
+        drop(self._directory_scope_probe_budget.take());
+        self
+    }
+
     fn with_production_os_access_cap(mut self) -> Self {
         self.production_os_access_cap = true;
         self
@@ -2094,7 +2107,7 @@ async fn consent_late_folder_approval_is_confined_to_its_scope_and_epoch() {
 
 #[cfg(unix)]
 fn reopen_consent_database(f: &Fixture) {
-    f.ctx.set_db(Arc::new(StdMutex::new(
+    f.ctx.set_db(Arc::new(aft_engine::db::DbMutex::new(
         aft_engine::db::open(&f.dir.path().join("store").join("aft.db")).unwrap(),
     )));
     let scope = access_grants::scope_key(&f.worker);
@@ -2271,7 +2284,6 @@ async fn consent_folder_grant_resumes_all_three_parallel_covered_reads_once() {
     }
 
     let _lock = CONSENT_TEST_LOCK.lock().await;
-    let _probe = DirectoryScopeProbeBudgetOverride::generous();
     let f = fixture(FakeCingulate::up());
     set_hold_budget_for_test(Some(Duration::from_secs(5)));
     SUCCESSFUL_READS.store(0, Ordering::SeqCst);
@@ -2368,7 +2380,6 @@ fn assert_two_sibling_consent_asks(f: &Fixture, a: &Path, b: &Path) -> Vec<Value
 #[cfg(unix)]
 async fn folder_grant_settles_and_withdraws_covered_sibling(recover_unreceipted: bool) {
     let _lock = CONSENT_TEST_LOCK.lock().await;
-    let _probe = DirectoryScopeProbeBudgetOverride::generous();
     let f = fixture(FakeCingulate::up());
     set_hold_budget_for_test(Some(Duration::from_secs(5)));
     let sub = f.head_root.join("sharedir");
@@ -2508,7 +2519,6 @@ impl ConsentTransport for DelayedSiblingRequest {
 #[tokio::test]
 async fn consent_folder_grant_withdraws_sibling_after_delayed_request_reply() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
-    let _probe = DirectoryScopeProbeBudgetOverride::generous();
     let f = fixture(FakeCingulate::up());
     set_hold_budget_for_test(Some(Duration::from_secs(30)));
     let received = Arc::new(Notify::new());
@@ -2624,7 +2634,6 @@ async fn consent_folder_grant_leaves_uncovered_asks_pending() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
     // Sibling folder: a grant for one directory never covers another.
     {
-        let _probe = DirectoryScopeProbeBudgetOverride::generous();
         let f = fixture(FakeCingulate::up());
         set_hold_budget_for_test(Some(Duration::from_millis(600)));
         let sub_a = f.head_root.join("sub_a");
@@ -2655,7 +2664,6 @@ async fn consent_folder_grant_leaves_uncovered_asks_pending() {
     }
     // Different operation: a read folder grant never covers a write ask.
     {
-        let _probe = DirectoryScopeProbeBudgetOverride::generous();
         let f = fixture(FakeCingulate::up());
         set_hold_budget_for_test(Some(Duration::from_millis(600)));
         let sub = f.head_root.join("opdir");
@@ -2692,7 +2700,6 @@ async fn consent_folder_grant_leaves_uncovered_asks_pending() {
     }
     // Another epoch: same session and path shape, different scope epoch.
     {
-        let _probe = DirectoryScopeProbeBudgetOverride::generous();
         let f = fixture(FakeCingulate::up());
         set_hold_budget_for_test(Some(Duration::from_millis(600)));
         let sub = f.head_root.join("epochdir");
@@ -2739,7 +2746,6 @@ async fn consent_folder_grant_leaves_uncovered_asks_pending() {
 #[tokio::test]
 async fn consent_folder_grant_request_wait_ignores_replayed_sibling() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
-    let _probe = DirectoryScopeProbeBudgetOverride::generous();
     let f = fixture(FakeCingulate::up());
     set_hold_budget_for_test(Some(Duration::from_secs(5)));
     let sub = f.head_root.join("replaydir");

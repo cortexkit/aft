@@ -2130,7 +2130,7 @@ fn handle_external_unindexed_fallback(
             &terms,
             None,
             params.include_tests,
-            Instant::now() + external_exact::SWEEP_BUDGET,
+            Instant::now() + grep_executor::fallback_walk_budget(),
             |path| folder_scope::can_read_external_member(req, ctx, path),
         );
         if search_cancellation_requested() {
@@ -2274,12 +2274,11 @@ fn external_fallback_response(
     external_root: &Path,
     body: ExternalFallbackBody,
 ) -> Response {
-    let borrow_metadata = ExternalBorrowMetadata::default();
     let text = body.text;
 
     let mut warnings = vec![format!(
         "No AFT index exists for {} — returning a bounded lexical scan (no semantic ranking). Open a session in that project for full indexed search.",
-        folder_scope::folder().as_deref().unwrap_or(external_root).display()
+        aft_base::windows_path::display_path_text(folder_scope::folder().as_deref().unwrap_or(external_root))
     )];
     if body.walk_truncated {
         warnings.push(
@@ -2287,7 +2286,7 @@ fn external_fallback_response(
         );
     }
 
-    let mut extras = external_response_extras(external_root, &borrow_metadata)
+    let mut extras = external_response_extras(external_root, &ExternalBorrowMetadata::default())
         .as_object()
         .cloned()
         .unwrap_or_default();
@@ -5780,6 +5779,7 @@ fn handle_engine_only_search(
     );
     drop(format_cost);
     if let Some(answer) = &ranked.not_found {
+        entry::capture::discard_snippets();
         text = answer.render(project_root);
     }
     // Every reply served without the semantic lane says why, so a reader never
@@ -6221,6 +6221,7 @@ fn handle_semantic_or_hybrid_search(
         engine_ranking.literal_absent.as_deref(),
     );
     if let Some(answer) = &engine_ranking.not_found {
+        entry::capture::discard_snippets();
         text = answer.render(project_root);
     }
     if let Some(line) = engine_ranking.confidence_line {
@@ -6378,6 +6379,7 @@ fn zero_result_escalation_response(
         ranked.literal_absent.as_deref(),
     );
     if let Some(answer) = &ranked.not_found {
+        entry::capture::discard_snippets();
         text = answer.render(display_root);
     }
     text.push('\n');
@@ -6646,6 +6648,7 @@ fn semantic_unavailable_or_fallback_response(
             ranked.literal_absent.as_deref(),
         );
         if let Some(answer) = &ranked.not_found {
+            entry::capture::discard_snippets();
             text = answer.render(project_root);
         }
         if snippets_incomplete && !ranked.results.is_empty() {
@@ -8178,8 +8181,8 @@ fn semantic_backend_unavailable_disclosure(ctx: &AppContext) -> Option<String> {
     let url = ctx
         .config()
         .semantic
-        .base_url
-        .clone()
+        .display_base_url()
+        .map(str::to_owned)
         .filter(|url| !url.trim().is_empty());
     let mut disclosure = "Semantic backend unavailable".to_string();
     if let Some(url) = url {
@@ -8695,7 +8698,7 @@ fn unindexed_scan_text(
             format!("{count} {noun}s")
         }
     }
-    let root = searched.display();
+    let root = aft_base::windows_path::display_path_text(searched);
     let found = if result.total_matches == 0 {
         "found no line containing it".to_string()
     } else {
@@ -9508,12 +9511,9 @@ fn format_result_sections_counted(
         } else {
             "\n\n".to_string()
         };
-        match matching_line {
-            Some((_, result)) => header.push_str(&format!(
-                "{file}:{}",
-                display_line_number(result.start_line)
-            )),
-            None => header.push_str(file),
+        header.push_str(&aft_base::windows_path::display_path_text(Path::new(file)));
+        if let Some((_, result)) = matching_line {
+            header.push_str(&format!(":{}", display_line_number(result.start_line)));
         }
         let exact = groups[file].iter().any(|(_, result)| result.exact);
         let lexical = groups[file]
@@ -9543,9 +9543,9 @@ fn format_result_sections_counted(
         if !out.push(&header) {
             break;
         }
-        if let Some((_, result)) = matching_line {
+        if let Some((index, result)) = matching_line {
             shown += 1;
-            if !push_snippet_lines(&mut out, &result.snippet) {
+            if !snippet_bounds::push_snippet_lines(&mut out, *index, &result.snippet) {
                 break;
             }
         }
@@ -9583,7 +9583,9 @@ fn format_result_sections_counted(
                 break 'groups;
             }
             shown += 1;
-            if !result.snippet.trim().is_empty() && !push_snippet_lines(&mut out, &result.snippet) {
+            if !result.snippet.trim().is_empty()
+                && !snippet_bounds::push_snippet_lines(&mut out, *index, &result.snippet)
+            {
                 break 'groups;
             }
         }
@@ -9598,15 +9600,6 @@ fn format_result_sections_counted(
         ));
     }
     (text, shown)
-}
-
-/// Append a result's snippet lines at the snippet indent, each line capped by
-/// `snippet_bounds`. Returns false once the reply's byte budget refuses a line.
-fn push_snippet_lines(out: &mut snippet_bounds::BudgetedText, snippet: &str) -> bool {
-    snippet.lines().all(|line| {
-        let line = snippet_bounds::cap_snippet_line(line);
-        out.push(&format!("\n      {line}"))
-    })
 }
 
 fn blast_radius_annotations(ctx: &AppContext, results: &[HybridResult]) -> Vec<Option<String>> {
@@ -10326,10 +10319,17 @@ mod tests {
                 );
             }
             assert!(!first_text_index_wait_needed(&ctx));
-            let started = Instant::now();
+            // The hook signals immediately before a readiness condition-variable wait.
+            let (started, waiting) = std::sync::mpsc::channel();
+            STARTED.set(Some(started));
             let response = handle_semantic_search(&semantic_request("first_index_needle", 5), &ctx);
+            let hook = STARTED.take();
             assert!(!response.success, "{:?}", response.data);
-            assert!(started.elapsed() < Duration::from_millis(500));
+            assert!(matches!(
+                waiting.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Empty)
+            ));
+            drop(hook);
         }
     }
 
@@ -10457,6 +10457,8 @@ mod tests {
         let (resume, held) = tokio::sync::oneshot::channel();
         let wake = DeferredResponseWake::default();
         let setup_wake = wake.clone();
+        let cold_slot = crate::capture::Slot::new(2048);
+        let setup_slot = cold_slot.clone();
         let reply_deadline = Instant::now() + Duration::from_secs(60);
         let hang_deadline = tokio::time::Instant::from_std(reply_deadline);
         let (setup, _) = executor.submit_cancellable_async(
@@ -10465,6 +10467,7 @@ mod tests {
             "cold-search-setup".into(),
             Box::new(move |_| {
                 let _wake = setup_wake.install();
+                let _display = crate::capture::enter(Some(setup_slot));
                 BEFORE_WAIT.set(Some(BeforeWait {
                     arrived,
                     resume: held,
@@ -10529,6 +10532,34 @@ mod tests {
             .expect("search must signal completion after publication");
         let response = (pending.poll)(&ctx).expect("completion wake delivers the search reply");
         assert!(response.success, "{:?}", response.data);
+
+        let warm_slot = crate::capture::Slot::new(cold_slot.detail_limit());
+        let _display = crate::capture::enter(Some(warm_slot.clone()));
+        let warm = handle_semantic_search(&semantic_request("first_index_needle", 5), &ctx);
+        assert!(warm.success, "{:?}", warm.data);
+
+        let record = |slot: crate::capture::Slot| {
+            let Some(crate::capture::Facts::Search(facts)) = slot.take() else {
+                panic!("a successful search must capture counts and results");
+            };
+            assert!(facts.shown_results > 0);
+            assert_eq!(facts.shown_files, 1);
+            let counts = (
+                facts.shown_results,
+                facts.shown_files,
+                facts.result_count,
+                facts.file_count,
+            );
+            let detail = facts
+                .detail(serde_json::Map::new(), slot.detail_limit())
+                .unwrap();
+            assert_eq!(detail["files"][0]["path"], "main.rs");
+            assert!(detail["files"][0]["results"][0]["snippet"]
+                .as_str()
+                .is_some_and(|text| text.contains("first_index_needle")));
+            (counts, detail)
+        };
+        assert_eq!(record(cold_slot), record(warm_slot));
     }
 
     #[test]
@@ -10638,6 +10669,8 @@ mod tests {
                 .success());
         }
         let external = std::fs::canonicalize(external).unwrap();
+        let requested = crate::path_identity::normalize_path(&external);
+        assert!(!requested.to_string_lossy().starts_with(r"\\?\"));
         let session = std::fs::canonicalize(session).unwrap();
         let context = |root: &Path| {
             let ctx = test_context(root);
@@ -10691,14 +10724,25 @@ mod tests {
                 }
                 let mut req = semantic_request("", 5);
                 req.params = params.clone();
-                req.params["path"] = serde_json::json!(external);
-                let response = handle_semantic_search(&req, &caller);
+                req.params["path"] = serde_json::json!(requested);
+                let response = crate::tools_test_support::with_generous_scan_budgets(|| {
+                    handle_semantic_search(&req, &caller)
+                });
                 assert!(response.success, "{route}, ready={ready}: {response:?}");
                 let text = response.data["text"].as_str().expect("text");
                 assert!(
-                    text.contains(&external.join("src/lib.rs").display().to_string()),
+                    text.contains(&requested.join(&relative).display().to_string()),
                     "{route}, ready={ready}: {text}"
                 );
+                assert!(!text.contains(r"\\?\"), "{route}, ready={ready}: {text}");
+                if !ready && matches!(*route, "pattern" | "split") {
+                    for prefix in ["No AFT index is available for", "Use grep with path"] {
+                        assert!(
+                            text.contains(&format!("{prefix} {}", requested.display())),
+                            "{route}: {text}"
+                        );
+                    }
+                }
                 assert!(
                     !text.lines().any(|line| line.starts_with(&relative)),
                     "{route}, ready={ready}: {text}"
@@ -10724,7 +10768,7 @@ mod tests {
         let response = handle_semantic_search(&semantic_request("handle_request", 5), &indexed);
         let text = response.data["text"].as_str().unwrap();
         assert!(text.contains(&relative), "{text}");
-        assert!(!text.contains(&external.display().to_string()), "{text}");
+        assert!(!text.contains(&requested.display().to_string()), "{text}");
     }
 
     #[test]
@@ -11324,7 +11368,7 @@ mod tests {
                     backend: SemanticBackend::OpenAiCompatible,
                     model: "test-embedding".to_string(),
                     base_url: None,
-                    api_key_env: None,
+                    base_url_template: None,
                     api_key: None,
                     timeout_ms: 5_000,
                     query_timeout_ms: 3_000,
@@ -13898,7 +13942,7 @@ mod tests {
                     backend: SemanticBackend::OpenAiCompatible,
                     model: "test-embedding".to_string(),
                     base_url: Some(base_url),
-                    api_key_env: None,
+                    base_url_template: None,
                     api_key: None,
                     timeout_ms: 5_000,
                     query_timeout_ms: 3_000,
@@ -13948,7 +13992,7 @@ mod tests {
                     backend: SemanticBackend::OpenAiCompatible,
                     model: "test-embedding".to_string(),
                     base_url: Some(base_url),
-                    api_key_env: None,
+                    base_url_template: None,
                     api_key: None,
                     timeout_ms: 5_000,
                     query_timeout_ms: 3_000,
@@ -16117,7 +16161,9 @@ mod split_request_tests {
     }
 
     fn search(ctx: &AppContext, params: serde_json::Value) -> serde_json::Value {
-        serde_json::to_value(handle_semantic_search(&request(params), ctx)).expect("response")
+        crate::tools_test_support::with_generous_scan_budgets(|| {
+            serde_json::to_value(handle_semantic_search(&request(params), ctx)).expect("response")
+        })
     }
 
     fn file_names(response: &serde_json::Value) -> Vec<String> {
@@ -16452,13 +16498,41 @@ mod split_request_tests {
         let (_dir, root) = project();
         git_init(&root);
         let ctx = external_context(session.path(), storage.path(), false);
-        let response = search(
-            &ctx,
-            serde_json::json!({
-                "query": "scheduler drains the work queue", "pattern": "load_config", "path": root,
-            }),
+        let params = serde_json::json!({
+            "query": "scheduler drains the work queue", "pattern": "load_config", "path": root,
+        });
+        let bounded = crate::tools_test_support::with_generous_scan_budgets(|| {
+            regex_route::with_examination_budget_for_test(Duration::ZERO, || {
+                serde_json::to_value(handle_semantic_search(&request(params.clone()), &ctx))
+                    .expect("response")
+            })
+        });
+        assert_eq!(bounded["success"], true, "{bounded}");
+        assert_eq!(bounded["unindexed_scan"]["complete"], true, "{bounded}");
+        let summary = &bounded["pattern_summary"];
+        assert_eq!(summary["examination_capped"], true, "{bounded}");
+        assert_eq!(summary["candidate_files"], 3, "{bounded}");
+        assert_eq!(summary["files_examined"], 0, "{bounded}");
+        assert_eq!(summary["files_matched"], 0, "{bounded}");
+        assert!(
+            bounded["text"]
+                .as_str()
+                .unwrap()
+                .contains("The pattern examination was bounded"),
+            "{bounded}"
         );
+
+        let response = search(&ctx, params);
         assert_external_split(&response, &root);
+        assert_eq!(
+            response["pattern_summary"]["examination_capped"], false,
+            "{response}"
+        );
+        assert_eq!(
+            response["pattern_summary"]["files_examined"], 3,
+            "{response}"
+        );
+        assert_eq!(response["unindexed_scan"]["reread"], 5, "{response}");
         let text = response["text"].as_str().unwrap();
         assert!(text.contains("No AFT index"), "{text}");
         assert!(text.contains("5 files"), "{text}");

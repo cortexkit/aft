@@ -12,6 +12,8 @@ use crate::protocol::{RawRequest, Response};
 
 #[cfg(unix)]
 mod host_lane;
+#[cfg(any(unix, windows))]
+pub mod run_once_check;
 
 // Foreground bash no longer has a 30s default kill cap. When `params.timeout`
 // is `None`, the spawn path passes `None` through and the registry applies
@@ -28,6 +30,8 @@ const MAX_PTY_COLS: u16 = 140;
 #[derive(Debug, Deserialize)]
 struct BashParams {
     command: String,
+    #[serde(default)]
+    sudo: Option<SudoFields>,
     #[serde(default)]
     timeout: Option<u64>,
     #[serde(default)]
@@ -66,6 +70,15 @@ struct BashParams {
     return_paths: Vec<String>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(not(unix), allow(dead_code))]
+struct SudoFields {
+    purpose: String,
+    expects: String,
+    undoable: crate::local_secret::statement::Undoable,
+}
+
 /// The hard kill for a bash request: the caller's explicit `timeout`, or the
 /// registry's default. Every session's blocking call gets the default
 /// like every other call; its wait is capped by `bash.worker_wait_max_ms`
@@ -100,6 +113,15 @@ fn handle_with_preflight(
         .get("params")
         .cloned()
         .unwrap_or_else(|| req.params.clone());
+    if raw_params.get("sudo").is_some() && !crate::local_secret::setting::enabled(&ctx.config()) {
+        let mut response = Response::error(
+            &req.id,
+            "invalid_request",
+            "argument is absent from the served schema",
+        );
+        response.data["detail"] = serde_json::json!({"field": "sudo"});
+        return response;
+    }
     let mut params = match serde_json::from_value::<BashParams>(raw_params) {
         Ok(params) => params,
         Err(e) => {
@@ -141,6 +163,57 @@ fn handle_with_preflight(
             params.shell.is_powershell(),
         )
         .is_some();
+    // Keep one scope and upstream-agent snapshot for the ssh-agent and git-route
+    // launch hand-off. Ineligible calls retain the existing environment path.
+    let local_secret_call = crate::local_secret::eligibility::decide(
+        &ctx.config(),
+        remote_requested,
+        params.pty,
+        has_secrets,
+    );
+    if crate::local_secret::setting::enabled(&ctx.config()) {
+        use crate::local_secret::sudo_shape::RouteContext;
+        #[cfg(unix)]
+        use crate::local_secret::sudo_shape::SudoRoute;
+        let route = crate::local_secret::sudo_shape::route(
+            &params.command,
+            RouteContext {
+                feature_on: true,
+                has_sudo_fields: params.sudo.is_some(),
+                runon: remote_requested,
+                legacy_remote: false,
+                pty: params.pty,
+                background: params.background,
+                unix: cfg!(unix),
+                route_eligible: local_secret_call.eligible().is_some(),
+                has_secret_placeholder: has_secrets,
+                statement_command_bytes: 0,
+                request_invalid: None,
+                sudo_binary_trusted: true,
+            },
+        );
+        match route {
+            Err(refusal) => return Response::error(&req.id, refusal.code(), refusal.render()),
+            #[cfg(unix)]
+            Ok(SudoRoute::Managed(command)) => {
+                return handle_sudo(
+                    req,
+                    ctx,
+                    &params,
+                    command,
+                    local_secret_call
+                        .eligible()
+                        .expect("sudo routing requires verified scopes"),
+                )
+            }
+            _ => {}
+        }
+    }
+    if local_secret_call.eligible().is_some() {
+        if let Err(refusal) = crate::local_secret::env_names::check_request(&params.env) {
+            return Response::error(&req.id, refusal.code(), refusal.render());
+        }
+    }
     let _runon_timings =
         remote_requested.then(|| crate::bash_background::RunonTimingScope::start(launch_started));
     let principal = crate::sandbox_spawn::current_authenticated_principal();
@@ -237,6 +310,10 @@ fn handle_with_preflight(
     } else {
         crate::commands::bash_remote_env::RemoteEnvPlan::default()
     };
+    // The agent's own per-call `env`, before configured values join it. A
+    // head's Run once checks these values (see `run_once_check`); the user's
+    // and the trusted project's configured values are theirs to set.
+    let request_env = params.env.clone();
     let mut applied_env = Vec::new();
     // Every configured name, including one a remote job does receive: the
     // remote request drops them all from its shell environment, so a value is
@@ -258,10 +335,13 @@ fn handle_with_preflight(
         // keeps a value the request already carries; configured thread counts
         // must not reach it, and a value rejected at load could not apply
         // anyway. The disclosure still names them, so nothing is silent.
-        let names = names
+        let mut names = names
             .into_iter()
             .filter(|(key, _)| !crate::agent_child_env::is_worker_test_thread_env_name(key))
             .collect::<std::collections::BTreeMap<_, _>>();
+        if local_secret_call.eligible().is_some() {
+            crate::local_secret::env_names::retain_for_child(&mut names);
+        }
         // The request map is the process-creation channel, with call-specific
         // values taking precedence over the configured stable defaults.
         for (key, value) in &names {
@@ -274,6 +354,11 @@ fn handle_with_preflight(
             names,
             tier: configured.tier,
         });
+    }
+    if local_secret_call.eligible().is_some() {
+        // Mask the daemon's upstream socket until exec-time injection replaces
+        // it with the listener created for this call.
+        params.env.insert("SSH_AUTH_SOCK".into(), String::new());
     }
     let disclosure = crate::commands::bash_remote_env::Disclosure::build(
         &applied_env,
@@ -441,11 +526,7 @@ fn handle_with_preflight(
     }
 
     if let Some(blocked) = blocked_env_var(&params.env) {
-        return Response::error(
-            &req.id,
-            "blocked_env_var",
-            format!("bash env contains blocked variable: {blocked}"),
-        );
+        return blocked_env_var_refusal(&req.id, blocked);
     }
     crate::shell_env_provider::clear_request_control(&mut params.env);
 
@@ -463,6 +544,22 @@ fn handle_with_preflight(
 
     crate::bash_background::enter_runon_phase("workdir_return_paths");
     let requested_workdir = resolve_workdir(params.workdir.as_deref(), ctx);
+    // Diagnose a missing working folder before checking where the runner's
+    // output files would be copied back.
+    if params.runon.is_some()
+        && requested_workdir
+            .metadata()
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    {
+        return Response::error(
+            &req.id,
+            "remote_run_refused",
+            format!(
+                "runon refused: the working folder {} doesn't exist; the command did not run",
+                requested_workdir.display()
+            ),
+        );
+    }
     // A leading cd provides a base for interpreting relative paths, but the
     // shell must perform the cd to set PWD and OLDPWD itself.
     // Bash can search CDPATH for a relative cd operand; it may come from the
@@ -586,33 +683,85 @@ fn handle_with_preflight(
         };
         let no_responder = crate::bash_permissions::no_shell_permission_responder();
         if params.escape_sandbox.is_some() && (no_responder || host_grant_id.is_none()) {
-            // Host questions come before escape approval, including approval
-            // from the project's program list on Unix. Without a host responder,
-            // keep safety asks but leave ordinary host-pattern approval to the
-            // escape card or, on Unix, the saved program list.
+            let check_arguments = host_grant_id.is_none() && !req.worker_session();
+            let scanner_required = no_responder
+                || params.permissions_requested
+                || ctx.config().bash_permissions
+                || params.shell.is_powershell();
+            // Check protected paths and answer file-access questions before
+            // either opening a card or matching saved programs. Without a
+            // host responder, the escape decision replaces approval of
+            // ordinary shell command patterns, not file-access checks.
             let scan = || {
-                scanner_permission_asks(
+                let mut asks = scanner_permission_asks(
                     &params,
                     ctx,
                     analysis_command,
                     analysis_workdir,
                     req.session(),
-                    no_responder,
+                    no_responder || check_arguments,
                     None,
                     crate::agent_child_env::bash_launch_locale_is_safe(None),
                     may_use_cdpath,
                     use_mxc_shell,
-                )
-            };
-            let mut asks = if no_responder {
-                let (asks, omitted) = crate::bash_permissions::scan::capture_omitted_targets(scan);
-                if let Err(response) = ctx.check_shell_escape_targets(&req.id, &asks, &omitted) {
-                    return response;
+                );
+                // A scan run only to collect arguments must not introduce
+                // ordinary shell asks on a route with those asks disabled.
+                if !scanner_required {
+                    asks.clear();
                 }
                 asks
-            } else {
-                scan()
             };
+            let scan_for_escape = || {
+                if no_responder {
+                    let (asks, omitted) =
+                        crate::bash_permissions::scan::capture_omitted_targets(scan);
+                    ctx.check_shell_escape_targets(&req.id, &asks, &omitted)?;
+                    Ok(asks)
+                } else {
+                    Ok(scan())
+                }
+            };
+            let project_root = ctx.config().project_root.clone();
+            let powershell = params.shell.is_powershell().then_some((
+                analysis_command,
+                analysis_workdir,
+                project_root.as_deref(),
+            ));
+            let (asks, arguments) = if check_arguments {
+                run_once_check::capture(powershell, scan_for_escape)
+            } else {
+                (scan_for_escape(), Default::default())
+            };
+            let mut asks = match asks {
+                Ok(asks) => asks,
+                Err(response) => return response,
+            };
+            // A shell permission answer cannot authorize a protected path, and
+            // a saved program does not either: check the whole words and the
+            // paths written inside them before asks and saved programs.
+            if let Err(response) =
+                ctx.check_shell_escape_argument_targets(&req.id, &arguments.targets)
+            {
+                return response;
+            }
+            if check_arguments {
+                if let Err(response) = run_once_check::check_written(
+                    ctx,
+                    &req.id,
+                    &params.command,
+                    &request_env,
+                    &[analysis_workdir, cwd.as_path()],
+                    arguments.written,
+                ) {
+                    return response;
+                }
+                if let Err(response) =
+                    run_once_check::refuse_unplaced(&req.id, arguments.unplaced_relative)
+                {
+                    return response;
+                }
+            }
             if let Err(response) =
                 ctx.filter_bash_outside_asks(&req.id, &mut asks, local_trusted_shell)
             {
@@ -926,6 +1075,63 @@ fn handle_with_preflight(
         },
         None => None,
     };
+    // An approved Run once card: check the paths again now, just before the
+    // command starts, since a link may have changed while the card waited
+    // for the person. A match refuses and runs nothing.
+    #[cfg(any(unix, windows))]
+    if host_grant_id.is_some() && !req.worker_session() {
+        let project_root = ctx.config().project_root.clone();
+        let powershell = params.shell.is_powershell().then_some((
+            analysis_command,
+            analysis_workdir,
+            project_root.as_deref(),
+        ));
+        if let Err(response) = run_once_check::recheck_at_launch(
+            ctx,
+            &req.id,
+            &params.command,
+            &request_env,
+            &[analysis_workdir, spawn_workdir.as_path()],
+            powershell,
+            || {
+                scanner_permission_asks(
+                    &params,
+                    ctx,
+                    analysis_command,
+                    analysis_workdir,
+                    req.session(),
+                    true,
+                    None,
+                    crate::agent_child_env::bash_launch_locale_is_safe(None),
+                    may_use_cdpath,
+                    use_mxc_shell,
+                );
+            },
+        ) {
+            return response;
+        }
+    }
+    let _local_delivery =
+        crate::bash_background::secrets::local_call_scope(local_secret_call.eligible().cloned());
+    let _git_context = local_secret_call.eligible().and_then(|call| {
+        let db = ctx.db()?;
+        Some(crate::bash_background::secrets::git_context_scope(
+            crate::local_secret::approval::Context {
+                stamp: call.scopes.authorization.stamp().clone(),
+                project_root: ctx
+                    .config()
+                    .project_root
+                    .clone()
+                    .unwrap_or_else(|| spawn_workdir.clone()),
+                session: req.session().into(),
+                argv: Vec::new(),
+                workdir: String::new(),
+                agent: req.session().into(),
+                purpose: String::new(),
+            },
+            db,
+        ))
+    });
     let mut response = crate::bash_background::spawn_with_secrets(
         &req.id,
         req.session(),
@@ -973,6 +1179,127 @@ fn handle_with_preflight(
         }
     }
     response
+}
+
+#[cfg(unix)]
+fn handle_sudo(
+    req: &RawRequest,
+    ctx: &AppContext,
+    params: &BashParams,
+    command: crate::local_secret::sudo_shape::SudoCommand,
+    eligible: &crate::local_secret::eligibility::EligibleCall,
+) -> Response {
+    use crate::local_secret::{approval, refusal::Refusal, statement, sudo};
+    let fail = |refusal: Refusal<'_>| Response::error(&req.id, refusal.code(), refusal.render());
+    if let Err(error) = crate::local_secret::env_names::check_request(&params.env) {
+        return fail(error);
+    }
+    if let Err(error) = sudo::validate_account(&command) {
+        return fail(error);
+    }
+    let fields = params.sudo.as_ref().expect("managed sudo has fields");
+    let workdir = resolve_workdir(params.workdir.as_deref(), ctx);
+    let argv_text = match statement::quote_argv(&command.argv) {
+        Ok(text) => text,
+        Err(e) => return fail(e),
+    };
+    let context = approval::Context {
+        stamp: eligible.scopes.authorization.stamp().clone(),
+        project_root: ctx
+            .config()
+            .project_root
+            .clone()
+            .unwrap_or_else(|| workdir.clone()),
+        session: req.session().into(),
+        argv: command.argv.clone(),
+        workdir: workdir.to_string_lossy().into_owned(),
+        agent: req.session().into(),
+        purpose: fields.purpose.clone(),
+    };
+    if let Err(e) = statement::Request::sudo_password(
+        &context.stamp,
+        statement::Command {
+            argv: &context.argv,
+            workdir: &context.workdir,
+        },
+        statement::SudoTarget {
+            user: command.account.clone(),
+        },
+        statement::SudoDetails {
+            purpose: &fields.purpose,
+            expects: &fields.expects,
+            undoable: fields.undoable,
+        },
+    ) {
+        return fail(e);
+    }
+    if let Err(path) = sudo::verify_binary() {
+        return fail(Refusal::SudoBinaryUntrusted {
+            path: &path.to_string_lossy(),
+        });
+    }
+    let Some(db) = ctx.db() else {
+        return fail(Refusal::SecretApprovalUnavailable);
+    };
+    let Some(authorization) = crate::local_secret::authorization::for_call(
+        &context.stamp,
+        eligible.scopes.lifetime.stamp(),
+    ) else {
+        return fail(Refusal::SecretNotApproved {
+            program: crate::local_secret::refusal::Program::Sudo,
+        });
+    };
+    let broker = match approval::Broker::production_sudo(context, db, authorization) {
+        Ok(b) => b,
+        Err(e) => return fail(e),
+    };
+    let (invoking_user, computer) = sudo::invoking_identity();
+    let approved = match sudo::run_async(broker.sudo(approval::SudoRequest {
+        target_user: command.account,
+        invoking_user,
+        computer,
+        expects: fields.expects.clone(),
+        undoable: fields.undoable,
+    })) {
+        Ok(a) => a,
+        Err(e) => return fail(e),
+    };
+    ctx.bash_background().set_local_secret_scrubbing(true);
+    let handoff = sudo::Handoff {
+        argv: command.argv,
+        approved,
+        registry: ctx.bash_background().clone(),
+        session: req.session().into(),
+        mask_scope: eligible.scopes.authorization.stamp().clone(),
+    };
+    match sudo::with_handoff(handoff, || {
+        crate::bash_background::spawn_with_secrets(
+            &req.id,
+            req.session(),
+            req.worker_session(),
+            &argv_text,
+            crate::bash_background::BashShell::Bash,
+            PathBuf::from(crate::local_secret::sudo_shape::SUDO_PATH),
+            Some(workdir),
+            None,
+            hard_kill_for(params),
+            ctx,
+            false,
+            params.notify_on_completion,
+            params.compressed,
+            false,
+            DEFAULT_PTY_ROWS,
+            DEFAULT_PTY_COLS,
+            Vec::new(),
+            false,
+            None,
+            None,
+            None,
+        )
+    }) {
+        Ok(response) => response,
+        Err(e) => fail(e),
+    }
 }
 
 fn sandbox_escape_unavailable(id: &str) -> Response {
@@ -1040,6 +1367,14 @@ fn project_env_trusted(ctx: &AppContext) -> bool {
 
 fn blocked_env_var(env: &HashMap<String, String>) -> Option<&str> {
     crate::bash_env::first_blocked_env_key(env)
+}
+
+fn blocked_env_var_refusal(id: &str, name: &str) -> Response {
+    Response::error(
+        id,
+        "blocked_env_var",
+        format!("bash env contains blocked variable: {name}"),
+    )
 }
 
 fn permissions_granted_cover(
@@ -2621,6 +2956,335 @@ mod tests {
         )
     }
 
+    #[test]
+    fn local_secret_sudo_is_unknown_while_off_before_any_spawn() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        let marker = root.path().join("spawned");
+        let ctx = spawn_test_context(root.path(), storage.path());
+        let mut req = spawn_test_request("sudo-off", &format!("touch {}", marker.display()), false);
+        req.params["params"]["sudo"] =
+            json!({"purpose":"Install", "expects":"Installed", "undoable":"yes"});
+        let response = handle(&req, &ctx);
+        assert!(!response.success);
+        assert_eq!(response.data["code"], "invalid_request");
+        assert_eq!(
+            response.data["message"],
+            "argument is absent from the served schema"
+        );
+        assert_eq!(response.data["detail"], json!({"field":"sudo"}));
+        assert!(!marker.exists());
+        ctx.update_config(crate::local_secret::setting::enable_for_test);
+        req.params["params"]["command"] = json!(42);
+        let response = handle(&req, &ctx);
+        assert!(response.data["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("bash: invalid params:"));
+        assert!(!marker.exists());
+    }
+
+    fn with_local_secret_head<R>(root: &Path, run: impl FnOnce() -> R) -> R {
+        let stamp = serde_json::from_value(json!({
+            "owner": {"kind": "reserved", "module_id": "prefrontal-core"},
+            "ref": "local-secret-head", "scope_epoch": 7, "kind": "head",
+            "owner_authorized": true, "attributes": {"agent_id": "local-secret-head"}
+        }))
+        .unwrap();
+        use aft_net::secret::{call_context, CallScopes, EligibilityForm, SecretScope};
+        let scope = SecretScope::from_stamp(&stamp);
+        let _identity = call_context::install_identity(
+            Some((root.to_path_buf(), "sandbox-spawn-test".into())),
+            Some(scope.clone()),
+        );
+        let _scopes = call_context::SecretScopeGuard::install(Some(Ok((
+            CallScopes {
+                authorization: scope.clone(),
+                lifetime: scope,
+            },
+            EligibilityForm::DirectHead,
+        ))));
+        run()
+    }
+
+    #[test]
+    fn local_secret_reserved_request_names_are_checked_before_config_merge_or_spawn() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        let marker = root.path().join("spawned");
+        let ctx = spawn_test_context(root.path(), storage.path());
+        ctx.update_config(|config| {
+            crate::local_secret::setting::enable_for_test(config);
+            config
+                .bash
+                .env
+                .insert("SSH_AUTH_SOCK".into(), "configured-agent".into());
+        });
+        with_local_secret_head(root.path(), || {
+            for background in [false, true] {
+                for name in [
+                    "SUDO_ASKPASS",
+                    "SSH_AUTH_SOCK",
+                    "GIT_CONFIG_COUNT",
+                    "git_config_key_0",
+                ] {
+                    let mut req = spawn_test_request(
+                        "reserved",
+                        &format!("touch {}", marker.display()),
+                        background,
+                    );
+                    req.params["params"]["env"] =
+                        json!({name: "caller-value", "LD_PRELOAD": "also-blocked"});
+                    let response = handle(&req, &ctx);
+                    assert!(!response.success);
+                    assert_eq!(response.data["code"], "secret_env_reserved");
+                    assert_eq!(response.data["message"], format!("{name} is set by AFT for approved secrets and cannot be passed in `env`; the command did not run."));
+                    assert!(!marker.exists());
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn local_secret_ineligible_requests_keep_the_existing_environment_gate() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        let ctx = spawn_test_context(root.path(), storage.path());
+        let mut req = spawn_test_request("env-golden", "printf unchanged", false);
+        req.params["params"]["env"] = json!({"git_config_key_0": "old-key"});
+        // The unchanged handler returns these exact bytes before creating a task.
+        let golden = br#"{"id":"env-golden","success":false,"code":"blocked_env_var","message":"bash env contains blocked variable: git_config_key_0"}"#;
+        with_local_secret_head(root.path(), || {
+            assert_eq!(serde_json::to_vec(&handle(&req, &ctx)).unwrap(), golden);
+        });
+        ctx.update_config(crate::local_secret::setting::enable_for_test);
+        // No installed route is still an ordinary call, not a helper call.
+        assert_eq!(serde_json::to_vec(&handle(&req, &ctx)).unwrap(), golden);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_secret_off_and_ineligible_calls_preserve_the_configured_child_environment() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        let ctx = spawn_test_context(root.path(), storage.path());
+        // bash.env refuses SUDO_ASKPASS whatever the local-secret setting, so
+        // only names a user can configure are compared here.
+        ctx.update_config(|config| {
+            config.bash.env.extend([
+                ("SSH_AUTH_SOCK".into(), "golden-user-agent".into()),
+                ("ORDINARY_LOCAL_ENV".into(), "configured-default".into()),
+            ]);
+        });
+        let mut req = spawn_test_request(
+            "env-unchanged",
+            "printf '%s|%s\\n' \"$SSH_AUTH_SOCK\" \"$ORDINARY_LOCAL_ENV\"",
+            true,
+        );
+        req.params["params"]["env"] = json!({"ORDINARY_LOCAL_ENV": "caller-wins"});
+        let before = with_local_secret_head(root.path(), || {
+            bash_output_for_test(&ctx, root.path(), &req, false)
+        });
+        assert_eq!(before, "golden-user-agent|caller-wins\n");
+        ctx.update_config(crate::local_secret::setting::enable_for_test);
+        let after = bash_output_for_test(&ctx, root.path(), &req, false);
+        assert_eq!(after.as_bytes(), before.as_bytes());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_proxy_feature_off_environment_is_golden_and_eligible_calls_get_git_only_config() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        let ctx = spawn_test_context(root.path(), storage.path());
+        ctx.update_config(|config| {
+            config.git.co_author = "off".into();
+            config
+                .bash
+                .env
+                .extend([("HTTPS_PROXY".into(), "golden-non-git-proxy".into())]);
+        });
+        let command = "printf '%s|%s|%s|%s|%s|%s|%s\\n' \"${GIT_CONFIG_COUNT-unset}\" \"$GIT_CONFIG_KEY_0\" \"$GIT_CONFIG_VALUE_0\" \"${GIT_CONFIG_KEY_1-unset}\" \"${GIT_CONFIG_KEY_2-unset}\" \"${GIT_ASKPASS-unset}\" \"$HTTPS_PROXY\"; if test \"$GIT_CONFIG_KEY_1\" = http.sslCAInfo; then test -r \"$GIT_CONFIG_VALUE_1\" || exit 3; fi";
+        for background in [false, true] {
+            let req = spawn_test_request("git-proxy-env", command, background);
+            let before = with_local_secret_head(root.path(), || {
+                bash_output_for_test(&ctx, root.path(), &req, false)
+            });
+            assert_eq!(before, "unset|||unset|unset|unset|golden-non-git-proxy\n");
+            ctx.update_config(crate::local_secret::setting::enable_for_test);
+            assert_eq!(bash_output_for_test(&ctx, root.path(), &req, false), before);
+            let enabled = with_local_secret_head(root.path(), || {
+                bash_output_for_test(&ctx, root.path(), &req, false)
+            });
+            assert!(enabled.starts_with("5|http.proxy|http://"), "{enabled}");
+            assert!(
+                enabled.ends_with("|http.sslCAInfo|credential.helper|unset|golden-non-git-proxy\n"),
+                "{enabled}"
+            );
+            ctx.update_config(|config| config.secrets = Default::default());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn local_proxy_strict_seatbelt_call_reads_but_cannot_write_its_bundle() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        let launcher =
+            cortexkit_test_support::cargo_profile_dir_of(&std::env::current_exe().unwrap())
+                .unwrap()
+                .join("aft");
+        assert!(
+            launcher.is_file(),
+            "build the native aft launcher before this test"
+        );
+        let _launcher =
+            crate::sandbox_spawn::install_sandbox_launcher_for_test(root.path(), launcher);
+        let ctx = spawn_test_context(root.path(), storage.path());
+        ctx.update_config(|config| {
+            config.git.co_author = "off".into();
+            crate::local_secret::setting::enable_for_test(config);
+            config.sandbox.profile.head = crate::config::SandboxMode::Strict;
+        });
+        let req = spawn_test_request("git-proxy-seatbelt", "IFS= read -r first < \"$GIT_CONFIG_VALUE_1\" || exit 3; test \"$first\" = '-----BEGIN CERTIFICATE-----' || exit 4; if { printf x >> \"$GIT_CONFIG_VALUE_1\"; } 2>/dev/null; then exit 5; fi; printf 'strict-bundle-readable-and-readonly\\n'", false);
+        let output = with_local_secret_head(root.path(), || {
+            bash_output_for_test(&ctx, root.path(), &req, false)
+        });
+        assert_eq!(output, "strict-bundle-readable-and-readonly\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_secret_daemon_agent_is_upstream_only_on_unsandboxed_calls() {
+        const CHILD: &str = "AFT_LOCAL_SECRET_CHILD_ENV_TEST_CHILD";
+        const DAEMON: &str = "local-secret-ambient-daemon-agent";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "commands::bash::tests::local_secret_daemon_agent_is_upstream_only_on_unsandboxed_calls",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("SSH_AUTH_SOCK", DAEMON)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("1 passed;"),
+                "{output:?}"
+            );
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        let ctx = spawn_test_context(root.path(), storage.path());
+        ctx.update_config(|config| {
+            config.sandbox.profile.head = crate::config::SandboxMode::Off;
+            config.sandbox.profile.worker = crate::config::SandboxMode::Off;
+            config
+                .bash
+                .project_env
+                .insert("SSH_AUTH_SOCK".into(), "untrusted-project-agent".into());
+        });
+        let command =
+            "printf 'present:%s value:%s' \"${SSH_AUTH_SOCK+x}\" \"${SSH_AUTH_SOCK-unset}\"";
+        let req = spawn_test_request("ambient-env", command, true);
+        let before = with_local_secret_head(root.path(), || {
+            bash_output_for_test(&ctx, root.path(), &req, false)
+        });
+        assert_eq!(before, format!("present:x value:{DAEMON}"));
+        ctx.update_config(crate::local_secret::setting::enable_for_test);
+        let ineligible = bash_output_for_test(&ctx, root.path(), &req, false);
+        assert_eq!(ineligible.as_bytes(), before.as_bytes());
+        with_local_secret_head(root.path(), || {
+            let decision =
+                crate::local_secret::eligibility::decide(&ctx.config(), false, false, false);
+            assert_eq!(
+                decision
+                    .eligible()
+                    .unwrap()
+                    .upstream_ssh_auth_sock
+                    .as_deref(),
+                Some(DAEMON)
+            );
+            for background in [false, true] {
+                let req = spawn_test_request("ambient-env-eligible", command, background);
+                let output = bash_output_for_test(&ctx, root.path(), &req, false);
+                assert!(output.starts_with("present:x value:"), "{output}");
+                assert!(output.contains("/aft-secret-"), "{output}");
+                assert!(output.ends_with("/agent.sock"), "{output}");
+                assert!(!output.contains(DAEMON), "{output}");
+            }
+            ctx.update_config(|config| {
+                config
+                    .bash
+                    .env
+                    .insert("SSH_AUTH_SOCK".into(), "explicit-user-agent".into());
+            });
+            let decision =
+                crate::local_secret::eligibility::decide(&ctx.config(), false, false, false);
+            assert_eq!(
+                decision
+                    .eligible()
+                    .unwrap()
+                    .upstream_ssh_auth_sock
+                    .as_deref(),
+                Some("explicit-user-agent")
+            );
+            let output = bash_output_for_test(&ctx, root.path(), &req, false);
+            assert!(output.contains("/aft-secret-"), "{output}");
+            assert!(!output.contains("explicit-user-agent"), "{output}");
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_secret_configured_helper_names_never_reach_an_eligible_child() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        let ctx = spawn_test_context(root.path(), storage.path());
+        ctx.update_config(|config| {
+            crate::local_secret::setting::enable_for_test(config);
+            config.bash.env.extend([
+                (
+                    "SSH_AUTH_SOCK".into(),
+                    "configured-user-agent-must-stay-in-aft".into(),
+                ),
+                (
+                    "SUDO_ASKPASS".into(),
+                    "configured-askpass-must-not-run".into(),
+                ),
+                (
+                    "git_config_custom".into(),
+                    "configured-git-entry-must-not-apply".into(),
+                ),
+                ("ORDINARY_LOCAL_ENV".into(), "kept".into()),
+            ]);
+        });
+        for background in [false, true] {
+            let req = spawn_test_request("helper-env", "test -S \"$SSH_AUTH_SOCK\" && test \"${SUDO_ASKPASS-}\" != configured-askpass-must-not-run && test \"${git_config_custom-}\" != configured-git-entry-must-not-apply && printf 'ordinary:%s\\n' \"$ORDINARY_LOCAL_ENV\"", background);
+            with_local_secret_head(root.path(), || {
+                let decision =
+                    crate::local_secret::eligibility::decide(&ctx.config(), false, false, false);
+                assert_eq!(
+                    decision
+                        .eligible()
+                        .unwrap()
+                        .upstream_ssh_auth_sock
+                        .as_deref(),
+                    Some("configured-user-agent-must-stay-in-aft")
+                );
+                let output = bash_output_for_test(&ctx, root.path(), &req, false);
+                assert!(output.contains("ordinary:kept"), "{output}");
+                assert!(
+                    !output.contains("configured-user-agent-must-stay-in-aft"),
+                    "{output}"
+                );
+            });
+        }
+    }
+
     fn spawn_test_request(id: &str, command: &str, background: bool) -> RawRequest {
         serde_json::from_value(json!({
             "id": id,
@@ -3048,8 +3712,8 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn worker_preset_bash_reads_budget_file_and_defaults_missing_or_garbage_to_four() {
-        // Defaults apply only when the child inherits no caller-selected budget.
+    fn worker_preset_bash_reads_valid_budget_and_skips_missing_or_garbage() {
+        // The budget applies only when the child inherits no caller-selected value.
         // Nextest itself sets NEXTEST_TEST_THREADS in the fixture's environment.
         let _environment = without_test_thread_environment();
         let container = tempfile::tempdir().unwrap();
@@ -3077,7 +3741,7 @@ mod tests {
                 &worker_thread_output_request("budget-missing"),
                 true
             ),
-            "4|4"
+            "unset|unset"
         );
 
         std::fs::write(&budget_path, "garbage\n").unwrap();
@@ -3088,7 +3752,7 @@ mod tests {
                 &worker_thread_output_request("budget-invalid"),
                 true
             ),
-            "4|4"
+            "unset|unset"
         );
     }
 

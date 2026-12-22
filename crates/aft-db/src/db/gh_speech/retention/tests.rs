@@ -1,5 +1,5 @@
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use rusqlite::{params, Connection};
@@ -11,8 +11,10 @@ const HOUR_MS: i64 = 60 * 60 * 1000;
 const NOW_MS: i64 = 400 * 24 * HOUR_MS;
 const DAY_MS: i64 = 24 * HOUR_MS;
 
-fn shared(dir: &Path) -> Arc<Mutex<TrackedConnection>> {
-    Arc::new(Mutex::new(crate::db::open(&dir.join("aft.db")).unwrap()))
+fn shared(dir: &Path) -> Arc<crate::db::DbMutex> {
+    Arc::new(crate::db::DbMutex::new(
+        crate::db::open(&dir.join("aft.db")).unwrap(),
+    ))
 }
 
 /// Insert an authority row directly. The sweep never decodes `record_json`, so
@@ -149,7 +151,7 @@ fn batch_deletes_at_most_its_limit_and_resumes_after_its_cursor() {
         );
     }
     let cutoff = NOW_MS - DAY_MS;
-    let batch = |conn: &mut TrackedConnection, after: &str| {
+    let batch = |conn: &mut crate::db::TrackedConnection, after: &str| {
         delete_revoked_batch(conn, after, cutoff, 2).unwrap()
     };
     let first = batch(&mut conn, "");
@@ -236,6 +238,288 @@ fn candidate_selection_never_scans_authority_rows() {
             "{joined}"
         );
     }
+}
+
+/// After the first full pass, a tick reads only the revocations recorded since
+/// the previous tick, so its work follows the rows that just became old enough
+/// to delete, not the authorities kept for their day of margin.
+#[test]
+fn ticks_after_the_full_pass_cost_follows_the_rows_that_crossed_the_cutoff() {
+    const KEPT: usize = 2000;
+    let dir = tempfile::tempdir().unwrap();
+    let db = shared(dir.path());
+    {
+        let conn = db.lock().unwrap();
+        // Revocations are recorded in time order, so insert them that way.
+        for index in 0..3 {
+            insert(
+                &conn,
+                &format!("old-{index}"),
+                "revoked",
+                Some(NOW_MS - 2 * DAY_MS),
+            );
+        }
+        // Young at NOW_MS, a day old one minute later.
+        for index in 0..5 {
+            insert(
+                &conn,
+                &format!("cross-{index}"),
+                "revoked",
+                Some(NOW_MS - DAY_MS + 30_000),
+            );
+        }
+        for index in 0..KEPT {
+            insert(
+                &conn,
+                &format!("young-{index:05}"),
+                "revoked",
+                Some(NOW_MS - HOUR_MS),
+            );
+        }
+    }
+    let mut progress = Progress::new();
+
+    // A full pass that runs out of budget is resumed by the next tick.
+    let starved = tick(&db, &mut progress, NOW_MS, Duration::ZERO, BATCH_ROWS).unwrap();
+    assert_eq!(
+        (starved.recent, starved.stopped),
+        (false, Some("time_budget"))
+    );
+    assert_eq!(progress.revocations_through, None);
+    let full = tick(
+        &db,
+        &mut progress,
+        NOW_MS,
+        Duration::from_secs(60),
+        BATCH_ROWS,
+    )
+    .unwrap();
+    assert_eq!(
+        (full.recent, full.deleted, full.exhausted),
+        (false, 3, true),
+        "{full:?}"
+    );
+    // The walk resumes after the old rows: the last ones recorded more than a
+    // day and an hour before the pass started.
+    assert_eq!(progress.revocations_through, Some(3));
+
+    let minute_later = NOW_MS + 60_000;
+    let recent = tick(
+        &db,
+        &mut progress,
+        minute_later,
+        Duration::from_secs(60),
+        BATCH_ROWS,
+    )
+    .unwrap();
+    // What a full pass at the same time costs, with nothing left to delete.
+    let reference = sweep(
+        &db,
+        &mut String::new(),
+        minute_later,
+        Duration::from_secs(60),
+        BATCH_ROWS,
+    )
+    .unwrap();
+    eprintln!(
+        "recent tick vm_steps={} for {} deleted; full pass vm_steps={} over {KEPT} kept",
+        recent.vm_steps, recent.deleted, reference.vm_steps
+    );
+    assert_eq!(reference.deleted, 0);
+    assert!(
+        recent.vm_steps * 20 < reference.vm_steps,
+        "recent {recent:?} full {reference:?}"
+    );
+    assert_eq!(
+        (
+            recent.recent,
+            recent.examined,
+            recent.deleted,
+            recent.exhausted
+        ),
+        (true, 5, 5, true),
+        "{recent:?}"
+    );
+    assert_eq!(progress.revocations_through, Some(8));
+    assert_eq!(authorities(&db.lock().unwrap()).len(), KEPT);
+}
+
+/// The revocation walk deletes exactly what the full pass would: it keeps live
+/// rows and rows a legacy dispatch names, and stops at the first revocation
+/// younger than a day, so one recorded out of order waits behind it.
+#[test]
+fn recent_ticks_keep_live_and_legacy_rows_and_stop_at_the_first_young_revocation() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = shared(dir.path());
+    let mut progress = Progress::new();
+    insert(
+        &db.lock().unwrap(),
+        "old",
+        "revoked",
+        Some(NOW_MS - 2 * DAY_MS),
+    );
+    let full = tick(
+        &db,
+        &mut progress,
+        NOW_MS,
+        Duration::from_secs(60),
+        BATCH_ROWS,
+    )
+    .unwrap();
+    assert_eq!((full.recent, full.deleted), (false, 1));
+    {
+        let conn = db.lock().unwrap();
+        let crossing = Some(NOW_MS - DAY_MS + 10_000);
+        insert(&conn, "cross-revoked", "revoked", crossing);
+        insert(&conn, "cross-legacy", "revoked", crossing);
+        conn.execute(
+            "INSERT INTO gh_speech_legacy_dispatch(request_nonce,incarnation,forwarding_run,state,enqueued_at_ms)
+             VALUES('nonce','cross-legacy','run','queued',1)",
+            [],
+        )
+        .unwrap();
+        insert(&conn, "cross-active", "active", crossing);
+        // A revocation for a task that never stored an authority.
+        conn.execute(
+            "INSERT INTO gh_speech_task_revocations(incarnation,reason,recorded_at_ms) VALUES('no-authority','terminal',?1)",
+            [crossing],
+        )
+        .unwrap();
+        insert(&conn, "live", "active", None);
+        insert(&conn, "young", "revoked", Some(NOW_MS - HOUR_MS));
+        // Recorded after the wall clock was set back.
+        insert(&conn, "late", "revoked", Some(NOW_MS - DAY_MS + 20_000));
+    }
+
+    let minute = tick(
+        &db,
+        &mut progress,
+        NOW_MS + 60_000,
+        Duration::from_secs(60),
+        2,
+    )
+    .unwrap();
+    assert_eq!(
+        (
+            minute.recent,
+            minute.batches,
+            minute.examined,
+            minute.deleted,
+            minute.exhausted
+        ),
+        (true, 3, 4, 1, true),
+        "{minute:?}"
+    );
+    assert_eq!(
+        authorities(&db.lock().unwrap()),
+        ["cross-active", "cross-legacy", "late", "live", "young"]
+    );
+
+    let day = tick(
+        &db,
+        &mut progress,
+        NOW_MS + DAY_MS,
+        Duration::from_secs(60),
+        2,
+    )
+    .unwrap();
+    assert_eq!(
+        (day.examined, day.deleted, day.exhausted),
+        (2, 2, true),
+        "{day:?}"
+    );
+    assert_eq!(
+        authorities(&db.lock().unwrap()),
+        ["cross-active", "cross-legacy", "live"]
+    );
+    // Every revocation is kept.
+    assert_eq!(revocations(&db.lock().unwrap()), 7);
+}
+
+/// Progress belongs to one shared connection. A configure that opens another
+/// storage directory installs a new connection, whose revocation rowids are
+/// unrelated to the old database's, so its ticks start with a full pass
+/// instead of resuming at the old database's rowid.
+#[test]
+fn progress_saved_for_one_database_is_not_used_on_another() {
+    let first_dir = tempfile::tempdir().unwrap();
+    let second_dir = tempfile::tempdir().unwrap();
+    let first = shared(first_dir.path());
+    let second = shared(second_dir.path());
+    {
+        let conn = first.lock().unwrap();
+        for index in 0..5 {
+            insert(
+                &conn,
+                &format!("first-{index}"),
+                "revoked",
+                Some(NOW_MS - 2 * DAY_MS),
+            );
+        }
+    }
+    {
+        // Old rows at rowids the first database's walk has already passed.
+        let conn = second.lock().unwrap();
+        for index in 0..3 {
+            insert(
+                &conn,
+                &format!("second-{index}"),
+                "revoked",
+                Some(NOW_MS - 2 * DAY_MS),
+            );
+        }
+    }
+    let mut slot = None;
+    let full = tick(
+        &first,
+        progress_for(&mut slot, &first),
+        NOW_MS,
+        Duration::from_secs(60),
+        BATCH_ROWS,
+    )
+    .unwrap();
+    assert_eq!((full.recent, full.deleted), (false, 5));
+    assert_eq!(progress_for(&mut slot, &first).revocations_through, Some(5));
+
+    let other = tick(
+        &second,
+        progress_for(&mut slot, &second),
+        NOW_MS,
+        Duration::from_secs(60),
+        BATCH_ROWS,
+    )
+    .unwrap();
+    assert_eq!((other.recent, other.deleted), (false, 3), "{other:?}");
+    assert!(authorities(&second.lock().unwrap()).is_empty());
+
+    // Going back to the first connection starts it over too.
+    assert_eq!(progress_for(&mut slot, &first).revocations_through, None);
+}
+
+#[test]
+fn revocations_recorded_through_finds_the_last_revocation_at_or_before_the_cutoff() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = crate::db::open(&dir.path().join("aft.db")).unwrap();
+    assert_eq!(revocations_recorded_through(&conn, NOW_MS).unwrap(), 0);
+    for (index, at) in [10, 20, 30, 40, 50].into_iter().enumerate() {
+        conn.execute(
+            "INSERT INTO gh_speech_task_revocations(incarnation,reason,recorded_at_ms) VALUES(?1,'terminal',?2)",
+            params![format!("r{index}"), at],
+        )
+        .unwrap();
+    }
+    let through = |cutoff| revocations_recorded_through(&conn, cutoff).unwrap();
+    assert_eq!(
+        [
+            through(5),
+            through(10),
+            through(29),
+            through(30),
+            through(49),
+            through(100)
+        ],
+        [0, 1, 2, 3, 4, 5]
+    );
 }
 
 fn page_counts(conn: &Connection) -> (i64, i64) {
@@ -415,4 +699,118 @@ fn bench_revoked_retention_on_large_rows() {
             );
         }
     }
+}
+
+/// Compares one full pass with one revocation walk on a database shaped like a
+/// day of launches. Not part of the suite.
+///
+/// `AFT_SPEECH_TICK_BENCH_DIR` names the directory for the database
+/// (required); `AFT_SPEECH_TICK_BENCH_KEPT` the young revoked authorities kept
+/// for their day of margin (default 14400, ten launches a minute);
+/// `AFT_SPEECH_TICK_BENCH_HISTORY` older revocations whose authorities are
+/// already gone (default 200000). Before each measured tick a second
+/// connection writes, as the GitHub shim processes do, so the measured
+/// connection starts with an invalidated page cache.
+#[test]
+#[ignore = "benchmark that writes hundreds of megabytes; see its doc comment"]
+fn bench_full_pass_against_revocation_walk() {
+    let env = |name: &str| std::env::var(name).ok();
+    let dir = std::path::PathBuf::from(env("AFT_SPEECH_TICK_BENCH_DIR").expect("bench dir"));
+    let kept: usize = env("AFT_SPEECH_TICK_BENCH_KEPT").map_or(14_400, |v| v.parse().unwrap());
+    let history: usize =
+        env("AFT_SPEECH_TICK_BENCH_HISTORY").map_or(200_000, |v| v.parse().unwrap());
+    let path = dir.join("aft.db");
+    let payload = "7,".repeat(8 * 1024);
+    let incarnation = |label: &str, index: usize| {
+        format!(
+            "{:032x}-{label}",
+            (index as u128).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        )
+    };
+    {
+        let mut conn = crate::db::open(&path).unwrap();
+        let tx = conn.transaction().unwrap();
+        for index in 0..history {
+            tx.execute(
+                "INSERT INTO gh_speech_task_revocations(incarnation,reason,recorded_at_ms) VALUES(?1,'terminal',?2)",
+                params![incarnation("gone", index), NOW_MS - 3 * DAY_MS],
+            )
+            .unwrap();
+        }
+        let authority = |label: &str, index: usize, at: i64| {
+            let id = incarnation(label, index);
+            tx.execute(
+                "INSERT INTO gh_speech_authorities(incarnation,minting_run,harness,session_id,task_id,record_json,record_digest,phase)
+                 VALUES(?1,'run','test','session',?1,?2,?3,'revoked')",
+                params![id, payload, [0_u8; 32].as_slice()],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO gh_speech_task_revocations(incarnation,reason,recorded_at_ms) VALUES(?1,'terminal',?2)",
+                params![id, at],
+            )
+            .unwrap();
+        };
+        for index in 0..10 {
+            authority("a", index, NOW_MS - DAY_MS + 30_000);
+        }
+        for index in 0..10 {
+            authority("b", index, NOW_MS - DAY_MS + 90_000);
+        }
+        for index in 0..kept {
+            authority("kept", index, NOW_MS - HOUR_MS);
+        }
+        tx.commit().unwrap();
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+            .unwrap();
+    }
+    let db = shared(&dir);
+    let other = crate::db::open(&path).unwrap();
+    let foreign_write = || {
+        other
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS bench_touch(x); INSERT INTO bench_touch VALUES(1);",
+            )
+            .unwrap();
+    };
+    let mut progress = Progress::new();
+    let first = tick(
+        &db,
+        &mut progress,
+        NOW_MS,
+        Duration::from_secs(600),
+        BATCH_ROWS,
+    )
+    .unwrap();
+    assert_eq!(
+        (first.recent, first.deleted, first.exhausted),
+        (false, 0, true)
+    );
+
+    foreign_write();
+    let full = sweep(
+        &db,
+        &mut String::new(),
+        NOW_MS + 60_000,
+        Duration::from_secs(600),
+        BATCH_ROWS,
+    )
+    .unwrap();
+    foreign_write();
+    let recent = tick(
+        &db,
+        &mut progress,
+        NOW_MS + 120_000,
+        Duration::from_secs(600),
+        BATCH_ROWS,
+    )
+    .unwrap();
+    eprintln!(
+        "kept={kept} history={history} full: deleted={} vm_steps={} elapsed={:?}; recent: deleted={} examined={} vm_steps={} elapsed={:?}",
+        full.deleted, full.vm_steps, full.elapsed, recent.deleted, recent.examined, recent.vm_steps, recent.elapsed
+    );
+    assert_eq!(
+        (full.deleted, recent.deleted, recent.recent),
+        (10, 10, true)
+    );
 }

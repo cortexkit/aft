@@ -19,7 +19,9 @@ pub(super) use retained_handoff::{
 
 use super::awaited_work::Promotion as AwaitedPromotion;
 use super::*;
+mod finished_reply;
 mod handoff;
+pub(super) use self::finished_reply::deliver_bash_completion;
 use self::handoff::build_drain_detach_reply;
 #[cfg(all(test, unix))]
 mod step_order_tests;
@@ -599,6 +601,7 @@ mod frame_loop_lock_tests {
                 },
                 Arc::new(drain::BashCallClaim::default()),
                 None,
+                true,
                 false,
                 crate::blocking_wait::ReplyBudget::new(Instant::now(), None),
                 None,
@@ -2070,10 +2073,18 @@ fn finish_bash_poll_done(
     format_context: &crate::subc_format::FormatContext,
     text_tx: &mut Option<oneshot::Sender<String>>,
     control_tx: &mut Option<oneshot::Sender<BashPollControl>>,
+    allow_bg_completions: bool,
     control: BashPollControl,
 ) -> Response {
     let terminal = matches!(control, BashPollControl::Done);
-    let result = finalized_bash_result(response, ctx, session_id, format_context, terminal, None);
+    let result = finalized_bash_result(
+        response,
+        ctx,
+        session_id,
+        format_context,
+        terminal && allow_bg_completions,
+        None,
+    );
     let ToolCallResult { text, response } = result;
     if let Some(tx) = text_tx.take() {
         let _ = tx.send(text);
@@ -2185,6 +2196,9 @@ fn submit_admitted_bash(
     let scope_stamp = cancel.scope.clone();
     let speech_seed = cancel.speech_seed.clone();
     let secret_identity = super::secret_consent::current_identity();
+    let allow_bg_completions = secret_identity
+        .as_ref()
+        .is_none_or(|identity| identity.allows_inline_bg_completions());
     let program_held = secret_identity.as_ref().is_some_and(running_hold_route);
     let task_identity = secret_identity
         .as_ref()
@@ -2226,6 +2240,8 @@ fn submit_admitted_bash(
     let grant_scope = crate::access_policy::current_scope();
     let grant_denial = crate::access_policy::scope_grants_denial();
     let ask_route = crate::access_policy::current_ask_route();
+    let follows_approval =
+        program_approval::follows_approval(permissions_granted.as_deref(), &ask_route);
     let ask_unavailable =
         run_scoped && matches!(ask_route, crate::access_policy::AskRoute::Unavailable);
     let shell_permission_responder = matches!(
@@ -2457,7 +2473,8 @@ fn submit_admitted_bash(
             startup_deadline,
             startup_started_at,
         )
-        .with_reply_clock(reply_budget),
+        .with_reply_clock(reply_budget)
+        .with_log_route(route.channel, route.epoch, corr),
     );
     metrics.record_bash_startup_timing(route, corr, &receipt);
     let changed_files_budget = (spawn_ctx.config().bash.changed_files
@@ -2570,8 +2587,8 @@ fn submit_admitted_bash(
     let submit_request_id = request_id.clone();
     let awaited_for_spawn = awaited.clone();
     let identity_for_reply = task_identity.clone();
-    let step_metrics =
-        super::step_order::shell_starts_in_background(raw_args).then(|| Arc::clone(metrics));
+    let step_order = Arc::clone(&metrics.step_order);
+    let step_background_shell = super::step_order::shell_starts_in_background(raw_args);
     // Even submission can wait for a scheduler lock. The reply timer below
     // lives on the frame runtime; submission and every spawn syscall do not.
     let spawn_submission = tokio::task::spawn_blocking(move || {
@@ -2655,7 +2672,7 @@ fn submit_admitted_bash(
                                 &format_context_for_spawn,
                                 &mut spawn_text_tx,
                                 &mut spawn_control_tx,
-                                true,
+                                allow_bg_completions,
                                 &mut repeat_for_spawn,
                             );
                         }
@@ -2710,7 +2727,7 @@ fn submit_admitted_bash(
                             return finish_bash_spawn_immediate(
                                 Response::error(&request_id_for_spawn, &error.code, error.message),
                                 ctx, &session_for_spawn, &format_context_for_spawn,
-                                &mut spawn_text_tx, &mut spawn_control_tx, true, &mut repeat_for_spawn,
+                                &mut spawn_text_tx, &mut spawn_control_tx, allow_bg_completions, &mut repeat_for_spawn,
                             );
                         }
                     }
@@ -2735,20 +2752,21 @@ fn submit_admitted_bash(
                     if program_call {
                         if let Err(response) = super::tool_provider::check_program_scope(ctx, &request_id_for_spawn, secret_identity.as_ref().expect("program call has an authenticated identity")) {
                             return finish_bash_spawn_immediate(response, ctx, &session_for_spawn,
-                                &format_context_for_spawn, &mut spawn_text_tx, &mut spawn_control_tx, true, &mut repeat_for_spawn);
+                                &format_context_for_spawn, &mut spawn_text_tx, &mut spawn_control_tx, allow_bg_completions, &mut repeat_for_spawn);
                         }
                     }
                     if program_approval {
                         if let Some(key) = &ledger_key {
                             if let Err(response) = super::tool_provider::begin_approved_call(ctx, key, &request_id_for_spawn, secret_identity.as_ref().expect("program approval has an authenticated identity")) {
                                 return finish_bash_spawn_immediate(response, ctx, &session_for_spawn,
-                                    &format_context_for_spawn, &mut spawn_text_tx, &mut spawn_control_tx, true, &mut repeat_for_spawn);
+                                    &format_context_for_spawn, &mut spawn_text_tx, &mut spawn_control_tx, allow_bg_completions, &mut repeat_for_spawn);
                             }
                         }
                     }
                     let _display = super::rich_ui::display::enter(ledger_key.as_ref());
                     let (response, storage_dir) =
                         crate::sandbox_spawn::with_authenticated_principal(spawn_principal, || {
+                            let history_route = secret_identity.clone();
                             let _awaited = awaited_for_spawn.as_ref().map(|item| item.prepare(ctx.bash_background()));
                             // Declared first so its test-only drop check runs after
                             // both guards restore this exact executor thread.
@@ -2799,6 +2817,20 @@ fn submit_admitted_bash(
                                                                            })
                                                                       })
                                                                   };
+                                                                    let run_dispatch = || match history_route {
+                                                                        Some(identity) => crate::bash_rewrite::dispatch::with_edit_route(
+                                                                            move |request, ctx, execute| super::persistence::history::run(
+                                                                                &identity, ctx, request.clone(),
+                                                                                |request| {
+                                                                                    let response = execute(&request);
+                                                                                    ctx.backup().lock().record_post_mutation_states();
+                                                                                    response
+                                                                                },
+                                                                                |refusal| refusal,
+                                                                            ), run_dispatch,
+                                                                        ),
+                                                                        None => run_dispatch(),
+                                                                    };
                                                                     let run_dispatch = || crate::bash_permissions::with_no_shell_permission_responder(no_shell_permission_responder, run_dispatch);
                                                                    #[cfg(not(any(test, all(unix, feature = "test-hooks"))))]
                                                                    let response = crate::bash_background::with_schema_pin(schema_pin, run_dispatch);
@@ -2827,20 +2859,10 @@ fn submit_admitted_bash(
                             })
                             })
                         });
-                     if response.success && response.data["task_id"].is_string() {
-                         if let Some(metrics) = &step_metrics {
-                             metrics.step_order.shell_started(route, corr);
-                         }
+                     if let Some(task_id) = response.data["task_id"].as_str().filter(|_| response.success) {
+                         step_order.shell_started(route, corr, step_background_shell, task_id);
                      }
-                     if let (Some(key), Some(db)) = (&ledger_key, ctx.db()) {
-                        if let Ok(conn) = db.lock() {
-                            if let Err(error) =
-                                crate::db::call_ledger::note_native_outcome(&conn, key, &response)
-                            {
-                                log::warn!("call ledger shell outcome recording failed: {error}");
-                            }
-                        }
-                    }
+                    super::tool_provider::note_native_outcome(ctx, ledger_key.as_ref(), &response, follows_approval);
                     if !response.success {
                         return finish_bash_spawn_immediate(
                             response,
@@ -2849,7 +2871,7 @@ fn submit_admitted_bash(
                             &format_context_for_spawn,
                             &mut spawn_text_tx,
                             &mut spawn_control_tx,
-                            true,
+                            allow_bg_completions,
                             &mut repeat_for_spawn,
                         );
                     }
@@ -2867,7 +2889,7 @@ fn submit_admitted_bash(
                             &format_context_for_spawn,
                             &mut spawn_text_tx,
                             &mut spawn_control_tx,
-                            true,
+                            allow_bg_completions,
                             &mut repeat_for_spawn,
                         );
                     };
@@ -2910,7 +2932,7 @@ fn submit_admitted_bash(
                             &format_context_for_spawn,
                             &mut spawn_text_tx,
                             &mut spawn_control_tx,
-                            true,
+                            allow_bg_completions,
                             &mut repeat_for_spawn,
                         );
                     }
@@ -3218,7 +3240,14 @@ fn submit_admitted_bash(
                                 } else {
                                     launch
                                 };
-                                finalized_bash_result(launch, &ctx, &session, &format, true, repeat)
+                                finalized_bash_result(
+                                    launch,
+                                    &ctx,
+                                    &session,
+                                    &format,
+                                    allow_bg_completions,
+                                    repeat,
+                                )
                             })
                             .await
                             .ok()
@@ -3498,6 +3527,7 @@ fn submit_admitted_bash(
                     cancel,
                     claim.clone(),
                     repeat,
+                    allow_bg_completions,
                     server_completion,
                     reply_budget,
                     awaited_promotion.clone(),
@@ -3956,6 +3986,7 @@ async fn run_deferred_bash_wait(
     cancel: BashWaitCancel,
     claim: Arc<drain::BashCallClaim>,
     repeat: Option<crate::run_tool_call::RepeatObservation>,
+    allow_bg_completions: bool,
     server_completion: bool,
     reply_budget: crate::blocking_wait::ReplyBudget,
     awaited_promotion: Option<AwaitedPromotion>,
@@ -4254,6 +4285,7 @@ async fn run_deferred_bash_wait(
                                     &format_context_for_poll,
                                     &mut poll_text_tx,
                                     &mut poll_control_tx,
+                                    allow_bg_completions,
                                     BashPollControl::Done,
 
                                 );
@@ -4293,6 +4325,7 @@ async fn run_deferred_bash_wait(
                                     &format_context_for_poll,
                                     &mut poll_text_tx,
                                     &mut poll_control_tx,
+                                    allow_bg_completions,
                                     BashPollControl::HandedOff,
 
                                 );
@@ -4328,6 +4361,7 @@ async fn run_deferred_bash_wait(
                                     &format_context_for_poll,
                                     &mut poll_text_tx,
                                     &mut poll_control_tx,
+                                    allow_bg_completions,
                                     BashPollControl::HandedOff,
 
                                 );
@@ -4371,6 +4405,7 @@ async fn run_deferred_bash_wait(
                                     &format_context_for_poll,
                                     &mut poll_text_tx,
                                     &mut poll_control_tx,
+                                    allow_bg_completions,
                                     BashPollControl::TimedHandback,
                                 );
                             }
@@ -4418,6 +4453,7 @@ async fn run_deferred_bash_wait(
                                         &format_context_for_poll,
                                         &mut poll_text_tx,
                                         &mut poll_control_tx,
+                                        allow_bg_completions,
                                         BashPollControl::Done,
                                     )
                                 }
@@ -5383,7 +5419,7 @@ mod grant_path_tests {
             config.project_root = Some(dir.path().into());
             config.storage_dir = Some(dir.path().join("storage"));
         });
-        let db = std::sync::Arc::new(std::sync::Mutex::new(
+        let db = std::sync::Arc::new(crate::db::DbMutex::new(
             crate::db::open(&dir.path().join("aft.db")).unwrap(),
         ));
         ctx.set_db(std::sync::Arc::clone(&db));
@@ -5590,7 +5626,7 @@ mod grant_path_tests {
             );
             assert_eq!(response.data["resolve_calls"], usize::from(stamped));
             assert!(matches!(
-                crate::context::call_context::current_call_scopes(),
+                aft_net::secret::call_context::current_call_scopes(),
                 Err(crate::secret::Ineligibility::NoScope)
             ));
         }
@@ -6877,6 +6913,8 @@ mod grant_path_tests {
             requested_network: false,
             configured_env_names: Vec::new(),
             return_paths: Vec::new(),
+            approved_workdir_folders: Vec::new(),
+            refresh_workdir_folders: None,
             connection_file: REMOTE_RUNON_CONNECTION
                 .lock()
                 .unwrap()
@@ -11757,6 +11795,123 @@ mod grant_path_tests {
             &crate::sandbox_spawn::AuthenticatedPrincipal::FirstParty,
         )
         .expect("the append rewrite accepts this command")
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agent_history_routes_shell_rewrites_and_deletes_on_one_project() {
+        use crate::backup::namespace::{with_request_harness, AgentHistory, Namespace};
+        use crate::harness::Harness;
+
+        crate::commands::register_shell_handlers();
+        let (dir, root) = super::super::test_support::test_root("routed-history");
+        let path = root.as_path().join("notes.txt");
+        std::fs::write(&path, "before\n").unwrap();
+        let storage = dir.path().join("storage");
+        std::fs::create_dir(&storage).unwrap();
+        let ctx = super::super::test_support::test_ctx();
+        ctx.update_config(|config| {
+            config.project_root = Some(root.as_path().into());
+            config.storage_dir = Some(storage.clone());
+            config.experimental_bash_rewrite = true;
+            config.sandbox.profile.head = crate::config::SandboxMode::Off;
+        });
+        ctx.backup()
+            .lock()
+            .set_storage_dir_for_harness(storage.clone(), Harness::Runner, 0);
+        ctx.set_db(Arc::new(crate::db::DbMutex::new(
+            crate::db::open(&storage.join("aft.db")).unwrap(),
+        )));
+        let executor = Arc::new(Executor::new());
+        executor.register_actor(root.clone(), ctx.clone());
+        let mut deletions = Vec::new();
+        for (harness, kind, expected) in [
+            ("pi", Some("worker"), "pi"),
+            ("opencode", None, "opencode"),
+            ("pi", Some("head"), "agent"),
+        ] {
+            let mut identity = super::super::route_test_fixtures::route_identity_with_harness(
+                &root,
+                DEADLINE_SESSION,
+                BindTrust::FirstParty,
+                harness,
+            );
+            if let Some(kind) = kind {
+                Arc::get_mut(&mut identity.0).unwrap().scope = Some(serde_json::from_value(json!({
+                    "owner":{"kind":"reserved", "module_id":"prefrontal"}, "ref":kind, "scope_epoch":1,
+                    "kind":kind, "owner_authorized":true, "attributes":{"agent_id":"head-agent"}
+                })).unwrap());
+            }
+            let mut rx = {
+                let _route =
+                    super::super::secret_consent::SecretIdentityGuard::install(identity.clone());
+                deadline_test_call_owned(
+                    &executor,
+                    &root,
+                    prompt_rewrite_stub,
+                    json!({"command":"unused"}),
+                    Instant::now(),
+                    false,
+                )
+            };
+            let done = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                done.response_for_test().success,
+                "{:?}",
+                done.response_for_test()
+            );
+            let deleted = root.as_path().join(format!("delete-{expected}.txt"));
+            std::fs::write(&deleted, "deleted\n").unwrap();
+            let request: RawRequest = serde_json::from_value(
+                json!({"id":"delete", "command":"delete_file", "session_id":DEADLINE_SESSION, "file":deleted}),
+            )
+            .unwrap();
+            let outcome = super::super::tool_dispatch::dispatch_delete_with_history(
+                &identity, &ctx, &ctx, request, false,
+            );
+            let crate::response_finalize::DispatchOutcome::Immediate(response) = outcome else {
+                panic!("a backed-up delete must not detach");
+            };
+            assert!(response.success, "{response:?}");
+            assert!(!deleted.exists());
+            deletions.push((expected, deleted));
+        }
+
+        let assert_bucket = |bucket: &str| {
+            let store = ctx.backup().lock();
+            assert_eq!(
+                store.history(DEADLINE_SESSION, &path).len(),
+                usize::from(bucket != "runner"),
+                "append history in {bucket}"
+            );
+            for (expected, path) in &deletions {
+                assert_eq!(
+                    store.history(DEADLINE_SESSION, path).len(),
+                    usize::from(bucket == *expected),
+                    "delete history in {bucket} for {path:?}"
+                );
+            }
+        };
+        for harness in ["pi", "opencode", "runner"] {
+            with_request_harness(harness, || assert_bucket(harness));
+        }
+        let read = AgentHistory::for_alias(&storage, "head-agent", false).unwrap();
+        let native = Namespace::native(&Harness::Pi, DEADLINE_SESSION);
+        read.run(&native, true, || assert_bucket("agent"));
+
+        let undo_append = || {
+            ctx.backup()
+                .lock()
+                .restore_latest(DEADLINE_SESSION, &path)
+                .unwrap();
+        };
+        read.run(&native, false, undo_append);
+        with_request_harness("opencode", undo_append);
+        with_request_harness("pi", undo_append);
+        assert_eq!(std::fs::read(&path).unwrap(), b"before\n");
     }
 
     #[cfg(unix)]

@@ -211,6 +211,7 @@ impl PlainToolRun {
                         &identity_for_run.session,
                         &bare_name,
                         bind_trust.allows_bash_observation()
+                            && identity_for_run.allows_inline_bg_completions()
                             && !crate::context::confinement::active(),
                         agent_visible,
                     );
@@ -237,7 +238,12 @@ impl PlainToolRun {
                                         if observation_only && bare_name == "bash_status" {
                                             crate::commands::bash_status::handle_with_observation_only(&request,ctx,observation_only)
                                         } else {
-                                            dispatch(request, ctx)
+                                            persistence::history::run_dispatch(
+                                                &identity_for_run,
+                                                ctx,
+                                                request,
+                                                &dispatch,
+                                            )
                                         }
                                     };
                                     crate::run_tool_call::run_tool_call_with_reply_visibility(
@@ -308,6 +314,8 @@ impl PlainToolRun {
                                 ctx,
                                 ledger_key.as_ref(),
                                 &result.response,
+                                // Only an approved run follows one that asked.
+                                approved_io_window.is_some(),
                             );
                             let response = result.response;
                             rich_ui::display::handler_ready(ledger_key.as_ref(), &response);
@@ -556,6 +564,32 @@ pub async fn handle_tool_call(
         rich_ui::session::ProofCapabilities::from_manifest(&manifest::build_manifest()),
     )
     .await
+}
+
+pub(super) fn dispatch_delete_with_history(
+    identity: &RouteIdentity,
+    ctx: &AppContext,
+    deferred_ctx: &Arc<AppContext>,
+    request: RawRequest,
+    force_restrict: bool,
+) -> DispatchOutcome {
+    persistence::history::run(
+        identity,
+        ctx,
+        request,
+        |request| {
+            let outcome = crate::commands::delete_file::handle_delete_deferred_with_restriction(
+                &request,
+                Arc::clone(deferred_ctx),
+                force_restrict,
+            );
+            if matches!(&outcome, DispatchOutcome::Immediate(_)) {
+                deferred_ctx.backup().lock().record_post_mutation_states();
+            }
+            outcome
+        },
+        DispatchOutcome::Immediate,
+    )
 }
 
 /// Route-channel tool call: `{name, arguments}` → executor lane → dispatch to
@@ -866,6 +900,14 @@ pub(super) async fn handle_tool_call_with_capabilities(
             return send_provider_error(tx, metrics, frame, error).await;
         }
         if let Err(error) = rich_ui::admission::reject_non_carrier(&call.arguments) {
+            return send_provider_error(tx, metrics, frame, error).await;
+        }
+        let local_secrets = executor
+            .actor_context(&identity.root)
+            .is_some_and(|ctx| crate::local_secret::setting::enabled(&ctx.config()));
+        if let Some(error) =
+            tool_provider::local_secret_argument_refusal(&call.name, &call.arguments, local_secrets)
+        {
             return send_provider_error(tx, metrics, frame, error).await;
         }
         // Plugin approvals are host metadata, not model arguments. Scoped
@@ -1448,6 +1490,11 @@ pub(super) async fn handle_tool_call_with_capabilities(
                     expires_at: reply_budget.cap(Instant::now() + bash_elicitation_timeout()),
                 },
             );
+            metrics.step_order.shell_phase(
+                route_id,
+                frame.header.corr,
+                super::step_order::BashPhase::PermissionAsk,
+            );
             return send_reliable_writer_frame(tx, metrics, ask_frame, "bash elicitation request")
                 .await;
         }
@@ -1694,6 +1741,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
                             ctx,
                             ledger_key_for_setup.as_ref(),
                             &result.response,
+                            false,
                         );
                         let response = result.response;
                         let _ = setup_tx.send(DeferredSetupOutcome::Immediate {
@@ -1717,6 +1765,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
                                 &request,
                             ));
                             let wait_fields = phase_trace.deferred_search_wait_fields();
+                            let _display = rich_ui::display::enter(ledger_key_for_setup.as_ref());
                             crate::commands::semantic_search::handle_first_index_search_deferred(
                                 &request,
                                 Arc::clone(&deferred_ctx),
@@ -1725,12 +1774,15 @@ pub(super) async fn handle_tool_call_with_capabilities(
                                 Some(wait_fields),
                             )
                         } else if bare_name_for_run == "delete" {
-                            crate::commands::delete_file::handle_delete_deferred_with_restriction(
-                                &request,
-                                Arc::clone(&deferred_ctx),
+                            dispatch_delete_with_history(
+                                &identity_for_run,
+                                ctx,
+                                &deferred_ctx,
+                                request,
                                 matches!(bind_trust, BindTrust::Untrusted),
                             )
                         } else if bare_name_for_run == "bash_watch" {
+                            let _display = rich_ui::display::enter(ledger_key_for_setup.as_ref());
                             crate::commands::bash_watch::handle_deferred_yieldable(
                                 &request,
                                 Arc::clone(&deferred_ctx),
@@ -1789,7 +1841,8 @@ pub(super) async fn handle_tool_call_with_capabilities(
                                         ctx,
                                         &identity_for_run.session,
                                         &bare_name_for_run,
-                                        bind_trust.allows_bash_observation(),
+                                        bind_trust.allows_bash_observation()
+                                            && identity_for_run.allows_inline_bg_completions(),
                                     );
                                 };
                                 let result = finish_tool_call_response(
@@ -1804,6 +1857,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
                                     ctx,
                                     ledger_key_for_setup.as_ref(),
                                     &result.response,
+                                    false,
                                 );
                                 let response = result.response;
                                 let _ = setup_tx.send(DeferredSetupOutcome::Immediate {
@@ -2236,6 +2290,11 @@ pub(super) fn admit_confined_call_name(
     confinement: Option<&remote_policy::CarriedConfinement>,
 ) -> Result<(), subc_protocol::ErrorBody> {
     let ctx = executor.actor_context(&identity.root).ok_or_else(|| {
+        remote_policy::warn_policy_unavailable(
+            &identity.session,
+            "admit_confined_call_name.context",
+            "session context unavailable",
+        );
         subc_protocol::ErrorBody::new("confine_policy_unavailable", "session context unavailable")
     })?;
     if remote_policy::admit_confined_on_frame_loop(&ctx, identity, name, confinement)?

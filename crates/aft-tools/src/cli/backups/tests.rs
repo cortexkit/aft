@@ -1,11 +1,11 @@
 use super::*;
 use aft::backup::purge::purge_as_owner;
 use aft::backup::BackupStore;
-use aft::db::TrackedConnection;
+use aft::db::DbMutex;
 use aft::harness::Harness;
 use std::fs;
 use std::path::Path;
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc};
 
 const SESSION: &str = "cli-purge-session";
 
@@ -42,7 +42,7 @@ fn allow_temp_backups() {
     std::env::set_var("AFT_TEST_ALLOW_TEMP_BACKUPS", "1");
 }
 
-fn store_for(storage: &Path, db: &Arc<Mutex<TrackedConnection>>) -> BackupStore {
+fn store_for(storage: &Path, db: &Arc<DbMutex>) -> BackupStore {
     let mut store = BackupStore::new();
     store.set_storage_dir_for_harness(storage.to_path_buf(), Harness::Opencode, 72);
     store.set_db_harness(Harness::Opencode);
@@ -92,7 +92,7 @@ impl StoreOwner for ThreadOwner {
 
 fn spawn_owner(
     store: Arc<parking_lot::Mutex<BackupStore>>,
-    db: Arc<Mutex<TrackedConnection>>,
+    db: Arc<DbMutex>,
 ) -> (ThreadOwner, std::thread::JoinHandle<()>) {
     let (requests, incoming) = mpsc::channel::<OwnerCall>();
     let handle = std::thread::spawn(move || {
@@ -114,7 +114,7 @@ fn purge_goes_through_the_live_owner_and_its_next_undo_finds_no_history() {
     allow_temp_backups();
     let project = tempfile::tempdir().unwrap();
     let storage = tempfile::tempdir().unwrap();
-    let db = Arc::new(Mutex::new(
+    let db = Arc::new(crate::db::DbMutex::new(
         aft::db::open(&storage.path().join("aft.db")).unwrap(),
     ));
     let file = project.path().join("tree/data.txt");
@@ -182,7 +182,7 @@ fn dry_run_without_owner_reports_and_removes_nothing() {
     allow_temp_backups();
     let project = tempfile::tempdir().unwrap();
     let storage = tempfile::tempdir().unwrap();
-    let db = Arc::new(Mutex::new(
+    let db = Arc::new(crate::db::DbMutex::new(
         aft::db::open(&storage.path().join("aft.db")).unwrap(),
     ));
     let file = project.path().join("keep.txt");
@@ -208,7 +208,7 @@ fn dry_run_without_owner_reports_and_removes_nothing() {
     assert_eq!(body["report"]["removed"]["stacks"], 0);
     assert!(body["ran_by"].as_str().unwrap().starts_with("this process"));
 
-    let db = Arc::new(Mutex::new(
+    let db = Arc::new(crate::db::DbMutex::new(
         aft::db::open(&storage.path().join("aft.db")).unwrap(),
     ));
     let store = store_for(storage.path(), &db);
@@ -220,7 +220,7 @@ fn a_failed_owner_is_not_bypassed() {
     allow_temp_backups();
     let project = tempfile::tempdir().unwrap();
     let storage = tempfile::tempdir().unwrap();
-    let db = Arc::new(Mutex::new(
+    let db = Arc::new(crate::db::DbMutex::new(
         aft::db::open(&storage.path().join("aft.db")).unwrap(),
     ));
     let file = project.path().join("owned.txt");

@@ -62,12 +62,21 @@ fn format_slot_age(age: Duration) -> String {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Task-state locks taken through [`BgTask::lock_state`] on this thread.
+    pub(super) static TASK_STATE_LOCKS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
 impl BgTask {
     /// Unwinding does not make a process terminal. Recover the same state used
     /// by snapshots so timeout, marker and reap paths can settle the task.
     pub(crate) fn lock_state(
         &self,
     ) -> std::sync::LockResult<std::sync::MutexGuard<'_, BgTaskState>> {
+        #[cfg(test)]
+        TASK_STATE_LOCKS.with(|locks| locks.set(locks.get() + 1));
         #[cfg(any(test, feature = "test-support"))]
         TASK_STATE_LOCKS_FORBIDDEN.with(|flag| {
             assert!(
@@ -110,11 +119,11 @@ impl BgTask {
         let Some(remote) = state.metadata.remote.as_ref().filter(|r| r.explicit_runon) else {
             return;
         };
-        let launch = RunonLaunchState {
+        let launch = CachedRunonLaunchState {
             accepted: remote.accepted,
             progress: remote::RemoteProgress::of(remote),
-            admission_note: (!remote.accepted && !state.metadata.is_terminal())
-                .then(|| state.remote_admission_note.clone())
+            admission_progress: (!remote.accepted && !state.metadata.is_terminal())
+                .then(|| state.remote_admission_progress.clone())
                 .flatten(),
             // Before Accepted there is no command output; an accepted refusal
             // also never started. Accepted results keep the launch task handle.
@@ -148,7 +157,10 @@ impl BgTask {
                 .then(|| self.elapsed_for_metadata(metadata).as_millis() as u64)
         });
         let (output_preview, output_truncated) = self.poll_output_preview(state, preview_bytes);
+        let (display_command, description) = self.cached_display_text(state);
         BgTaskSnapshot {
+            execution_mode: metadata.execution_mode.clone(),
+            sudo_refusal: metadata.sudo_refusal.clone(),
             changed_files: None,
             info: BgTaskInfo {
                 task_id: self.task_id.clone(),
@@ -167,6 +179,9 @@ impl BgTask {
                 duration_ms,
                 status_reason: metadata.status_reason.clone(),
             },
+            display_command,
+            description,
+            finished_at: metadata.finished_at,
             exit_code: metadata.exit_code,
             timeout_cleanup: metadata.timeout_cleanup,
             exit_marker_unavailable: metadata.exit_marker_unavailable.clone(),
@@ -220,18 +235,20 @@ impl BgTask {
             elapsed_ms: (!metadata.status.is_terminal())
                 .then(|| self.elapsed_for_metadata(metadata).as_millis() as u64),
             remote_job_id: remote_job_id(metadata),
-            remote_phase_note: state
-                .remote_admission_note
-                .as_ref()
-                .filter(|_| !metadata.is_terminal())
-                .filter(|_| metadata.child_pid.is_none())
-                .filter(|_| {
-                    metadata.remote.as_ref().is_some_and(|r| {
-                        !r.accepted && remote::RemotePhase::of(r) != remote::RemotePhase::Running
+            remote_phase_note: metadata.remote.as_ref().and_then(|remote| {
+                let now_ms = remote::admission_now_ms(Some(&self.project_root));
+                state
+                    .remote_admission_progress
+                    .as_ref()
+                    .filter(|_| {
+                        !metadata.is_terminal()
+                            && metadata.child_pid.is_none()
+                            && !remote.accepted
+                            && remote::RemotePhase::of(remote) != remote::RemotePhase::Running
                     })
-                })
-                .cloned()
-                .or_else(|| remote::remote_phase_note(metadata, unix_millis())),
+                    .map(|progress| progress.render(now_ms))
+                    .or_else(|| remote::remote_phase_note(metadata, now_ms))
+            }),
         }
     }
 
@@ -490,9 +507,56 @@ impl BgTaskRegistry {
         Some(false)
     }
 
+    /// Hand a published task to the watchdog. The unwatched mark goes only
+    /// after the insertion, so at every moment one of the two sets lists the
+    /// task. The two locks are never held together.
+    pub(crate) fn enter_watchdog(&self, task: &Arc<BgTask>) -> Result<(), &'static str> {
+        self.inner
+            .watchdog_tasks
+            .lock()
+            .map_err(|_| "background watchdog lock poisoned")?
+            .insert(task.task_id.clone(), Arc::clone(task));
+        self.forget_unwatched_task(&task.task_id);
+        Ok(())
+    }
+
+    fn forget_unwatched_task(&self, task_id: &str) {
+        if let Ok(mut tasks) = self.inner.tasks.lock() {
+            tasks.clear_unwatched(task_id);
+        }
+    }
+
+    /// Tasks scope discovery must consider besides the watchdog's own. A task
+    /// that finished without reaching the watchdog is dropped from the set
+    /// here, because a finished task never runs again.
+    pub(in crate::bash_background) fn unwatched_tasks(&self) -> Vec<Arc<BgTask>> {
+        let tasks: Vec<_> = self
+            .inner
+            .tasks
+            .lock()
+            .map(|tasks| tasks.unwatched().cloned().collect())
+            .unwrap_or_default();
+        tasks
+            .into_iter()
+            .filter(|task| {
+                let finished = task.is_terminal();
+                if finished {
+                    self.forget_unwatched_task(&task.task_id);
+                }
+                !finished
+            })
+            .collect()
+    }
+
     pub(crate) fn retire_watchdog_task(&self, task_id: &str) {
+        // Mark an unfinished task before the watchdog lets go of it, so scope
+        // discovery can still find it.
+        if let Ok(mut tasks) = self.inner.tasks.lock() {
+            tasks.mark_unwatched(task_id);
+        }
         if let Ok(mut tasks) = self.inner.watchdog_tasks.lock() {
-            if tasks.remove(task_id).is_some() {
+            if let Some(task) = tasks.remove(task_id) {
+                super::super::hard_kill_timer::cancel(self, &task);
                 aft_base::scope_watch_events::changed(aft_base::scope_watch_events::Source::Shell);
             }
         }
@@ -564,6 +628,11 @@ impl BgTaskRegistry {
         wait_on_rehydrated_registration_gate_for_test(&task_id);
         let mut task = BgTask {
             #[cfg(windows)]
+            local_secret_job: Mutex::new(None),
+            #[cfg(windows)]
+            local_secret_job_released: std::sync::Condvar::new(),
+            local_secret_listeners: Mutex::new(Some(Vec::new())),
+            #[cfg(windows)]
             windows_job: scope_spawn::reopen_windows_job_on_replay(&metadata),
             start_view: Mutex::new(None),
             #[cfg(unix)]
@@ -623,6 +692,8 @@ impl BgTaskRegistry {
             #[cfg(unix)]
             remote_cancel_notify: tokio::sync::Notify::new(),
             #[cfg(unix)]
+            remote_control: Default::default(),
+            #[cfg(unix)]
             local_capture_command: Default::default(),
             #[cfg(unix)]
             runon_copy_overlaps: Mutex::default(),
@@ -632,7 +703,7 @@ impl BgTaskRegistry {
             remote_worker_running: AtomicBool::new(false),
             terminal_render: Mutex::new(()),
             state: Mutex::new(BgTaskState {
-                remote_admission_note: None,
+                remote_admission_progress: None,
                 temp_cleanup: None,
                 temp_cleanup_retry: Default::default(),
                 removed_temp_dir: None,
@@ -658,6 +729,7 @@ impl BgTaskRegistry {
                 root_reclaim_group_unowned: false,
                 kill_in_flight: false,
                 buffer: BgBuffer::registered(&paths, mode.clone()),
+                display_text_cache: Default::default(),
                 terminal_output_cache: None,
                 terminal_output_revision: 0,
                 terminal_output_cache_bytes: 0,
@@ -698,11 +770,8 @@ impl BgTaskRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push_back(task_id.clone());
         if task.is_running() || !self.cleanup_terminal_task_temp(&task).unwrap_or(false) {
-            self.inner
-                .watchdog_tasks
-                .lock()
-                .map_err(|_| "background watchdog lock poisoned")?
-                .insert(task_id.clone(), Arc::clone(&task));
+            self.enter_watchdog(&task)?;
+            super::super::hard_kill_timer::arm(self, &task);
         }
         // Re-arm durable pattern watches after the task is addressable again so
         // gap matches (bytes written while the bridge was down) are scanned and

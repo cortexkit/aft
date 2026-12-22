@@ -170,7 +170,7 @@ fn stage_card_runs_the_floor_gate_before_staging_the_card() {
         .find("mv \"$TMP\" \"$STAGING/$CARD\"")
         .expect("stage-card stages the card");
     let current = script
-        .find("> \"$STAGING/ck-aft.current\"")
+        .find("ck_aft_declare_card \"$STAGING\"")
         .expect("stage-card declares the current card");
     assert!(
         gate < staged && gate < current,
@@ -180,6 +180,19 @@ fn stage_card_runs_the_floor_gate_before_staging_the_card() {
         script[gate..staged].contains("exit 2"),
         "a refused card must stop stage-card"
     );
+}
+
+#[test]
+fn stage_card_declares_the_candidate_revision_unless_current_is_kept() {
+    let script = fs::read_to_string(repo_root().join("scripts/stage-card.sh")).unwrap();
+    assert!(script.contains("CARD_REVISION=\"$(ck_aft_card_revision \"$TMP\")\""));
+    let keep = script.find("if [ \"$KEEP_CURRENT\" -eq 1 ]; then").unwrap();
+    let declare = script[keep..]
+        .find("ck_aft_declare_card \"$STAGING\"")
+        .unwrap()
+        + keep;
+    assert!(script[keep..declare].contains("else\n"));
+    assert!(script[declare..].contains("\"$CARD_REVISION\""));
 }
 
 /// Test-launched candidate probes must not borrow the production executable name.

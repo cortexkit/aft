@@ -493,12 +493,16 @@ fn survey(
 /// The newest generation of the family the plane has read vectors from.
 struct Loaded {
     generation: Generation,
+    /// The generation `shared`, `maps` and `open` were read from. Later ones
+    /// with the same vector segments keep them, and with them the members
+    /// prepared for them.
+    vectors_from: Generation,
     /// Keeps the generation's files on disk while the plane reads them.
     _snapshot: Option<Snapshot>,
     /// The model's vectors in the generation's segments.
-    shared: Option<SharedVectorIndex>,
+    shared: Option<Arc<SharedVectorIndex>>,
     /// Each chunk map's newest holder: a position in the index's segments.
-    maps: HashMap<ChunkMapKey, u32>,
+    maps: Arc<HashMap<ChunkMapKey, u32>>,
     /// The generation's segments that hold no vectors of this model, so
     /// the next generation opens none of them again.
     other: HashSet<SegmentId>,
@@ -511,9 +515,10 @@ impl Loaded {
     fn empty() -> Self {
         Self {
             generation: Generation::EMPTY,
+            vectors_from: Generation::EMPTY,
             _snapshot: None,
             shared: None,
-            maps: HashMap::new(),
+            maps: Arc::default(),
             other: HashSet::new(),
             open: HashMap::new(),
         }
@@ -537,11 +542,41 @@ impl Loaded {
             }
             let segment = match previous.open.get(&entry.id) {
                 Some(segment) => Arc::clone(segment),
-                None => snapshot
-                    .open_shared_segment(entry.id, &parts.known, parts.cache)
-                    .map_err(store_error)?,
+                None => {
+                    let segment = snapshot
+                        .open_shared_segment(entry.id, &parts.known, parts.cache)
+                        .map_err(store_error)?;
+                    // Only the section list: opening the vectors reads and
+                    // checks every scan row, which building the index does.
+                    if !segment
+                        .sections()
+                        .any(|(_, section)| is_vector_section(&section))
+                    {
+                        other.insert(entry.id);
+                        continue;
+                    }
+                    segment
+                }
             };
             segments.push(segment);
+        }
+        if previous._snapshot.is_some()
+            && segments.len() == previous.open.len()
+            && segments
+                .iter()
+                .all(|segment| previous.open.contains_key(&segment.id()))
+        {
+            // Segments never change, so the same ones hold the same vectors
+            // and chunk maps at the same positions.
+            return Ok(Self {
+                generation: snapshot.generation(),
+                vectors_from: previous.vectors_from,
+                _snapshot: Some(snapshot),
+                shared: previous.shared.clone(),
+                maps: Arc::clone(&previous.maps),
+                other,
+                open: previous.open.clone(),
+            });
         }
         let shared = match &previous.shared {
             Some(shared) => shared.rebuild(segments.iter().cloned()),
@@ -567,9 +602,10 @@ impl Loaded {
         }
         Ok(Self {
             generation: snapshot.generation(),
+            vectors_from: snapshot.generation(),
             _snapshot: Some(snapshot),
-            shared: (shared.vectors() > 0 || !maps.is_empty()).then_some(shared),
-            maps,
+            shared: (shared.vectors() > 0 || !maps.is_empty()).then(|| Arc::new(shared)),
+            maps: Arc::new(maps),
             other,
             open,
         })
@@ -623,11 +659,11 @@ struct SearchFile {
 struct Members {
     /// Filtered reads replace the subset cache without changing the text view.
     memory_epoch: Arc<std::sync::atomic::AtomicU64>,
-    /// The view's text generation, and the generation the members were
-    /// read from: the cache key.
+    /// The view's text generation, and the generation the vectors were read
+    /// from ([`Loaded::vectors_from`]): the cache key.
     view: String,
     parse_gaps: aft_store::ids::Digest128,
-    generation: Generation,
+    vectors_from: Generation,
     files: Vec<SearchFile>,
     /// Every chunk with a vector, in path then chunk order.
     members: Vec<Member>,
@@ -639,6 +675,7 @@ struct Members {
     /// holds no vectors of the model.
     set: Option<MemberSet>,
     coverage: Coverage,
+    past_cap_outside_closed_data: usize,
     /// The last subset a search kept, with which files it kept: searches
     /// mostly ask for the same files (aft_search leaves tests out unless
     /// asked), and preparing a subset sorts every member.
@@ -653,8 +690,8 @@ struct Subset {
 }
 
 impl Members {
-    fn matches(&self, view: &str, parse_gaps: Digest128, generation: Generation) -> bool {
-        self.view == view && self.parse_gaps == parse_gaps && self.generation == generation
+    fn matches(&self, view: &str, parse_gaps: Digest128, vectors_from: Generation) -> bool {
+        self.view == view && self.parse_gaps == parse_gaps && self.vectors_from == vectors_from
     }
 
     /// The members of the files `included` names, by file, prepared for
@@ -687,12 +724,12 @@ impl Members {
         Ok(subset)
     }
 
-    fn empty(view: &CheckoutView, generation: Generation) -> Self {
+    fn empty(view: &CheckoutView, vectors_from: Generation) -> Self {
         Self {
             memory_epoch: view.memory_epoch_counter(),
             view: view.text_generation(),
             parse_gaps: view.parse_gaps_identity(),
-            generation,
+            vectors_from,
             files: Vec::new(),
             members: Vec::new(),
             file_of: Vec::new(),
@@ -700,20 +737,39 @@ impl Members {
             set: None,
             subset: Mutex::new(None),
             coverage: Coverage::default(),
+            past_cap_outside_closed_data: 0,
         }
     }
 
     fn build(view: &CheckoutView, loaded: &Loaded, max_files: usize) -> Result<Self, DataError> {
         #[cfg(any(test, feature = "test-support"))]
         STATUS_MEMBER_BUILDS.with(|count| count.set(count.get() + 1));
-        let index = loaded.shared.as_ref().map(SharedVectorIndex::index);
+        let index = loaded.shared.as_deref().map(SharedVectorIndex::index);
         let surveyed = survey(view, loaded, index.as_ref(), max_files)?;
         let absolute = |path: &[u8]| {
             view.root()
                 .join(native_path(path).expect("surveyed paths have a native form"))
         };
-        let mut members = Self::empty(view, loaded.generation);
+        let overlaps_data =
+            crate::project_content::root_may_contain_closed_cortexkit_data(view.root());
+        let mut members = Self::empty(view, loaded.vectors_from);
         members.coverage.files = surveyed.len();
+        // The same snapshot serves requests with CortexKit data open or closed.
+        // Count both gaps without keeping another list of paths in memory.
+        let record_unembedded = |members: &mut Self, file: &Surveyed| {
+            if file.admitted {
+                members.coverage.pending.push(absolute(&file.path));
+            } else {
+                members.coverage.past_cap += 1;
+                if !overlaps_data
+                    || !crate::project_content::is_cortexkit_data_outside_carveouts(&absolute(
+                        &file.path,
+                    ))
+                {
+                    members.past_cap_outside_closed_data += 1;
+                }
+            }
+        };
         for file in &surveyed {
             let coverage = &mut members.coverage;
             if let Some(reason) = &file.gap {
@@ -737,11 +793,7 @@ impl Members {
                 _ => {}
             }
             let (Some(index), Some((holder, chunks))) = (index.as_ref(), &file.map) else {
-                if file.admitted {
-                    coverage.pending.push(absolute(&file.path));
-                } else {
-                    coverage.past_cap += 1;
-                }
+                record_unembedded(&mut members, file);
                 continue;
             };
             let details = || Loaded::details(index, *holder, file.content, &file.path);
@@ -788,10 +840,8 @@ impl Members {
             }
             if !missing {
                 coverage.files_embedded += 1;
-            } else if file.admitted {
-                coverage.pending.push(absolute(&file.path));
             } else {
-                coverage.past_cap += 1;
+                record_unembedded(&mut members, file);
             }
             if members.file_of.last() == Some(&file_index) {
                 members.files.push(SearchFile {
@@ -837,6 +887,10 @@ impl std::fmt::Debug for MeaningSnapshot {
 }
 
 impl MeaningSnapshot {
+    pub(super) fn past_cap_outside_closed_data(&self) -> usize {
+        self.members.past_cap_outside_closed_data
+    }
+
     /// With no semantic paths, there are no vectors to read and no model to identify.
     pub(super) fn empty(view: &CheckoutView) -> Self {
         Self {
@@ -1455,7 +1509,7 @@ impl VectorPlane {
     /// When the store cannot be read.
     pub fn stored_vector(&self, text: &str) -> Result<Option<Vec<f32>>, DataError> {
         let loaded = self.load()?;
-        let Some(index) = loaded.shared.as_ref().map(SharedVectorIndex::index) else {
+        let Some(index) = loaded.shared.as_deref().map(SharedVectorIndex::index) else {
             return Ok(None);
         };
         let Some(unit) = index.locate(TextDigest::of(text.as_bytes())) else {
@@ -1512,7 +1566,8 @@ impl VectorPlane {
     ) -> Result<Arc<Members>, DataError> {
         let key = view.text_generation();
         let parse_gaps = view.parse_gaps_identity();
-        let matches = |members: &Arc<Members>| members.matches(&key, parse_gaps, loaded.generation);
+        let matches =
+            |members: &Arc<Members>| members.matches(&key, parse_gaps, loaded.vectors_from);
         let cached = self.members.lock().expect("no panics while holding it");
         if let Some(members) = cached.as_ref().filter(|members| matches(members)) {
             return Ok(Arc::clone(members));
@@ -1523,7 +1578,7 @@ impl VectorPlane {
             // Keep both identities stable through installation. Searches
             // that pinned older inputs still get their own coherent survey.
             let current = self.loaded.lock().expect("no panics while holding it");
-            if current.generation != loaded.generation {
+            if current.vectors_from != loaded.vectors_from {
                 return (Arc::clone(&members), None);
             }
             let mut cached = self.members.lock().expect("no panics while holding it");
@@ -1582,7 +1637,7 @@ impl VectorPlane {
             let cached = self.members.try_lock().ok()?;
             let members = cached
                 .as_ref()
-                .filter(|members| members.matches(&key, parse_gaps, loaded.generation))?;
+                .filter(|members| members.matches(&key, parse_gaps, loaded.vectors_from))?;
             (Arc::clone(&loaded), Arc::clone(members))
         };
         Some(MeaningSnapshot {
@@ -1634,6 +1689,16 @@ impl VectorPlane {
     /// When the store cannot be read.
     pub fn refresh(&self) -> Result<(), DataError> {
         self.load().map(drop)
+    }
+
+    /// How many generations older than `newest` the one the plane keeps on
+    /// disk is; 0 when it has read none.
+    pub(super) fn generations_behind(&self, newest: Generation) -> u64 {
+        let loaded = self.loaded.lock().expect("no panics while holding it");
+        match loaded._snapshot {
+            Some(_) => newest.get().saturating_sub(loaded.generation.get()),
+            None => 0,
+        }
     }
 
     /// The producer whose vectors this plane reads and fills.
@@ -1719,7 +1784,7 @@ impl FillQueue {
     fn survey(view: &CheckoutView, loaded: &Loaded, max_files: usize) -> Result<Self, DataError> {
         #[cfg(test)]
         FILL_SURVEYS.with(|surveys| surveys.set(surveys.get() + 1));
-        let index = loaded.shared.as_ref().map(SharedVectorIndex::index);
+        let index = loaded.shared.as_deref().map(SharedVectorIndex::index);
         let mut queue = Self {
             text: view.text_generation(),
             parse_gaps: view.parse_gaps_identity(),
@@ -1997,7 +2062,7 @@ impl VectorPlane {
             let mut wanted: Vec<(TextDigest, String)> = Vec::new();
             let mut imported: HashMap<TextDigest, Vec<f32>> = HashMap::new();
             {
-                let index = loaded.shared.as_ref().map(SharedVectorIndex::index);
+                let index = loaded.shared.as_deref().map(SharedVectorIndex::index);
                 let stored = |digest: &TextDigest| {
                     index
                         .as_ref()
@@ -2104,7 +2169,7 @@ impl VectorPlane {
                 Some(lock)
             };
             let current = Arc::clone(&loaded);
-            let index = current.shared.as_ref().map(SharedVectorIndex::index);
+            let index = current.shared.as_deref().map(SharedVectorIndex::index);
             let stored = |digest: &TextDigest| {
                 index
                     .as_ref()
@@ -2492,12 +2557,18 @@ impl MergeLimits {
     }
 }
 
-fn vector_only(segment: &Segment) -> bool {
-    segment.sections().all(|(_, section)| {
-        aft_store::vector::KNOWN
-            .iter()
-            .any(|known| known.kind == section.id.kind)
-    })
+/// Whether `segment` holds vectors and nothing else, so no text, record or
+/// fragment is read from it.
+pub(super) fn vector_only(segment: &Segment) -> bool {
+    segment
+        .sections()
+        .all(|(_, section)| is_vector_section(&section))
+}
+
+fn is_vector_section(section: &aft_store::segment::SectionInfo) -> bool {
+    aft_store::vector::KNOWN
+        .iter()
+        .any(|known| known.kind == section.id.kind)
 }
 
 fn merge_now_ms() -> u64 {
@@ -2993,6 +3064,7 @@ aft_store::heap_bytes_of_fields!(Coverage {
 });
 aft_store::heap_bytes_of_fields!(Loaded {
     generation,
+    vectors_from,
     _snapshot,
     shared,
     maps,
@@ -3009,13 +3081,14 @@ aft_store::heap_bytes_of_fields!(Members {
     memory_epoch,
     view,
     parse_gaps,
-    generation,
+    vectors_from,
     files,
     members,
     file_of,
     chunk_of,
     set,
     coverage,
+    past_cap_outside_closed_data,
     subset,
 });
 
@@ -3369,10 +3442,117 @@ mod tests {
         // The caller still sees its pinned generation, but it cannot replace
         // the survey that a later caller published for the new generation.
         let latest = latest.unwrap();
-        assert_eq!(survey.generation, old.generation);
+        assert_eq!(survey.vectors_from, old.generation);
         assert!(latest.loaded.generation > old.generation);
         let cached = plane.cached_snapshot(&view).expect("new survey was lost");
         assert!(Arc::ptr_eq(&cached.members, &latest.members));
+    }
+
+    /// A sibling's publication that adds no vectors leaves the plane's
+    /// members and fill queue as they are; one that adds vectors is read.
+    #[test]
+    fn meaning_survey_runs_again_only_when_the_vectors_change() {
+        let store = tempfile::tempdir().unwrap();
+        let (dir, sibling_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        project(dir.path());
+        project(sibling_dir.path());
+        let head = bind(store.path(), dir.path());
+        let sibling = bind(store.path(), sibling_dir.path());
+        let plane = VectorPlane::new(Arc::clone(&head), producer(), 100);
+        fill(&plane, &mut Recorder::default(), 100);
+        assert!(!plane.fill_waiting().unwrap());
+        let answer = |plane: &VectorPlane| {
+            let view = head.view().unwrap();
+            plane
+                .search(&view, &vector_of("pub fn"), 10, &|_| true)
+                .unwrap()
+                .results
+                .iter()
+                .map(|result| format!("{result:?}"))
+                .collect::<Vec<_>>()
+        };
+        let before = answer(&plane);
+        assert!(!before.is_empty());
+        let newest = || head.vector_parts().family.newest_generation().unwrap();
+        // Surveys for a fill, member lists built, and chunk maps read.
+        let work = |plane: &VectorPlane| {
+            head.advance_idle_publication(newest()).unwrap();
+            FILL_SURVEYS.with(|count| count.set(0));
+            STATUS_MEMBER_BUILDS.with(|count| count.set(0));
+            SURVEY_MAP_LOADS.with(|count| count.set(0));
+            assert!(!plane.fill_waiting().unwrap());
+            plane.snapshot(&head.view().unwrap()).unwrap();
+            assert_eq!(plane.loaded.lock().unwrap().generation, newest());
+            (
+                FILL_SURVEYS.with(std::cell::Cell::get),
+                STATUS_MEMBER_BUILDS.with(std::cell::Cell::get),
+                SURVEY_MAP_LOADS.with(std::cell::Cell::get),
+            )
+        };
+        for round in 0..2 {
+            write(
+                sibling_dir.path(),
+                "src/sibling.rs",
+                &format!("pub fn sibling_{round}() {{}}\n"),
+            );
+            sibling.record_paths(&[b"src/sibling.rs".to_vec()]).unwrap();
+            sibling.refresh_callgraph().unwrap();
+            assert!(sibling.publish_changes().unwrap().is_some());
+            assert_eq!(work(&plane), (0, 0, 0), "round {round}");
+        }
+        assert_eq!(answer(&plane), before);
+
+        let mut vectors = VectorSectionsBuilder::new(producer().model).unwrap();
+        vectors
+            .add_vector(TextDigest::of(b"new"), &vector_of("new"))
+            .unwrap();
+        publish_vectors(&sibling, vectors).unwrap();
+        // Until the plane reads the new vectors, a search reuses its members.
+        head.advance_idle_publication(newest()).unwrap();
+        STATUS_MEMBER_BUILDS.with(|count| count.set(0));
+        plane.snapshot(&head.view().unwrap()).unwrap();
+        assert_eq!(STATUS_MEMBER_BUILDS.with(std::cell::Cell::get), 0);
+        let (surveys, members, _) = work(&plane);
+        assert_eq!((surveys, members), (1, 1), "new vectors must be read");
+        assert_eq!(answer(&plane), before);
+    }
+
+    /// Opening a segment's vectors reads and checks every scan row, so a
+    /// plane does it once for each new vector segment, and never for one
+    /// that holds no vectors.
+    #[test]
+    fn a_new_generation_checks_only_its_new_vectors_and_only_once() {
+        use aft_store::vector::scan_checks_for_test;
+
+        let store = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        project(root.path());
+        let checkout = bind(store.path(), root.path());
+        let plane = VectorPlane::new(Arc::clone(&checkout), producer(), 100);
+        fill(&plane, &mut Recorder::default(), 100);
+        let refresh_checks = || {
+            let before = scan_checks_for_test();
+            plane.refresh().unwrap();
+            assert_eq!(
+                plane.loaded.lock().unwrap().generation,
+                checkout.vector_parts().family.newest_generation().unwrap()
+            );
+            scan_checks_for_test() - before
+        };
+        for text in ["first", "second"] {
+            let mut vectors = VectorSectionsBuilder::new(producer().model).unwrap();
+            vectors
+                .add_vector(TextDigest::of(text.as_bytes()), &vector_of(text))
+                .unwrap();
+            publish_vectors(&checkout, vectors).unwrap();
+            assert_eq!(refresh_checks(), 1, "{text}");
+            assert!(plane.stored_vector(text).unwrap().is_some());
+        }
+        write(root.path(), "src/added.rs", "pub fn added() {}\n");
+        checkout.record_paths(&[b"src/added.rs".to_vec()]).unwrap();
+        checkout.refresh_callgraph().unwrap();
+        assert!(checkout.publish_changes().unwrap().is_some());
+        assert_eq!(refresh_checks(), 0, "a segment without vectors");
     }
 
     #[test]

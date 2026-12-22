@@ -220,9 +220,9 @@ Values: `allow`, `ask`. This setting must be at the top level of the user settin
 
 ## approvals.card_check
 
-**Approval card check.** Choose whether to require an identity check when you approve file access, a Bash command, a folder request from another computer, or a request to leave the sandbox. This setting does not change prompts from your coding app or approvals for secrets. Default: `tap`.
+**Verify it's you for approvals.** Choose whether you verify it's you when you approve file access, a Bash command, a folder request from another computer, or a request to leave the sandbox. This setting does not change prompts from your coding app or approvals for secrets. Default: `tap`.
 
-Values: `tap`, `tap_and_check`. This setting must be at the top level of the user settings file.
+Values: `tap` (Tap to approve), `tap_and_check` (Verify it's you to approve). This setting must be at the top level of the user settings file.
 
 ## bash
 
@@ -394,11 +394,7 @@ Base URL of the backend API endpoint. Required for openai_compatible. Default fo
 
 ## semantic.api_key
 
-Name the CortexKit vault credential for the embedding provider using a `{vault:<credential id>}` reference. User config only; requires the CortexKit stack. Do not paste the key itself.
-
-## semantic.api_key_env
-
-Environment variable name containing the API key (e.g. 'OPENAI_API_KEY'). Standalone mode only. Project-scoped configs cannot set this field — only user-scoped configs can.
+Name the CortexKit vault credential for the embedding provider using a `{vault:<credential id>}` reference. In standalone mode, use an `{env:NAME}` reference instead. User config only. Do not paste the key itself.
 
 ## semantic.timeout_ms
 
@@ -442,11 +438,7 @@ Base URL of the remote rerank endpoint; AFT appends /rerank. Prefix with tei+ fo
 
 ## search.rerank.api_key
 
-Name the CortexKit vault credential for the remote reranking server using a `{vault:<credential id>}` reference. User config only; requires the CortexKit stack. Do not paste the key itself.
-
-## search.rerank.api_key_env
-
-Environment variable holding the remote rerank endpoint's API key. Standalone mode only. User config only.
+Name the CortexKit vault credential for the remote reranking server using a `{vault:<credential id>}` reference. In standalone mode, use an `{env:NAME}` reference instead. User config only. Do not paste the key itself.
 
 ## search.rerank.top_n
 

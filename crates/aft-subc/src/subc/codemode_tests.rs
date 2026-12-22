@@ -9,6 +9,8 @@ use subc_protocol::scope::ScopeStamp;
 
 const OWNER: &str = "prefrontal";
 
+#[path = "codemode_completion_tests.rs"]
+mod completions;
 #[path = "codemode_restart_tests.rs"]
 mod restart;
 
@@ -454,19 +456,45 @@ fn audited_read(
     file: &Path,
 ) -> (String, Vec<String>) {
     std::fs::write(file, "audited contents\n").unwrap();
+    routed_call(
+        routes,
+        root,
+        call("read", json!({"path": file})),
+        9,
+        audit_read,
+    )
+}
+
+fn routed_call(
+    routes: &HashMap<RouteChannel, RouteIdentity>,
+    root: &ProjectRootId,
+    body: Value,
+    route_channel: u16,
+    dispatch: DispatchFn,
+) -> (String, Vec<String>) {
     let ctx = crate::subc::test_support::test_ctx();
     ctx.update_config(|config| config.project_root = Some(root.as_path().to_path_buf()));
     let executor = Arc::new(Executor::new());
     assert!(executor.register_actor(root.clone(), ctx));
-    let body = call("read", json!({"path": file}));
-    let effective = owner(admit(routes, channel(9), Some(&body)));
-    let routes = overlay(routes, channel(9), effective);
+    let routes = if route_channel == 9 {
+        let effective = owner(admit(routes, channel(9), Some(&body)));
+        overlay(routes, channel(9), effective)
+    } else {
+        routes.clone()
+    };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
     crate::logging::capture_log_lines(|| {
-        runtime.block_on(dispatch_read(&routes, channel(9), 77, &executor, &body))
+        runtime.block_on(dispatch_read(
+            &routes,
+            channel(route_channel),
+            77,
+            &executor,
+            &body,
+            dispatch,
+        ))
     })
 }
 
@@ -476,7 +504,34 @@ async fn dispatch_read(
     corr: u64,
     executor: &Arc<Executor>,
     body: &Value,
+    dispatch: DispatchFn,
 ) -> String {
+    let mut replies = dispatch_call(routes, route, corr, executor, body, dispatch)
+        .await
+        .plain;
+    let mut reply = tokio::time::timeout(Duration::from_secs(30), replies.recv())
+        .await
+        .expect("the read terminates")
+        .expect("writer stays open");
+    reply.project_tool_result().unwrap();
+    String::from_utf8_lossy(&reply.body).into_owned()
+}
+
+struct CallReplies {
+    plain: mpsc::Receiver<WriterFrame>,
+    bash: mpsc::Receiver<bash::BashDeferredCompletion>,
+    deferred: mpsc::UnboundedReceiver<PendingSubcResponse>,
+    metrics: Arc<DispatchPathMetrics>,
+}
+
+async fn dispatch_call(
+    routes: &HashMap<RouteChannel, RouteIdentity>,
+    route: RouteChannel,
+    corr: u64,
+    executor: &Arc<Executor>,
+    body: &Value,
+    dispatch: DispatchFn,
+) -> CallReplies {
     let frame = Frame::build(
         FrameType::Request,
         control_flags(),
@@ -486,10 +541,11 @@ async fn dispatch_read(
         serde_json::to_vec(body).unwrap(),
     )
     .unwrap();
-    let (writer, mut replies) = mpsc::channel(8);
-    let (bash_tx, _bash_rx) = mpsc::channel(8);
+    let (writer, plain) = mpsc::channel(8);
+    let (bash_tx, bash) = mpsc::channel(8);
     let (touch_tx, _touch_rx) = mpsc::channel(8);
-    let (entries, _deferred_rx) = mpsc::unbounded_channel();
+    let (entries, deferred) = mpsc::unbounded_channel();
+    let metrics = Arc::new(DispatchPathMetrics::new());
     let deferred_tx = DeferredResponseSender {
         entries,
         wake: crate::pending_response::DeferredResponseWake::default(),
@@ -511,7 +567,7 @@ async fn dispatch_read(
         &PersistentCancelSignal::new(),
         &bash_tx,
         &touch_tx,
-        &Arc::new(DispatchPathMetrics::new()),
+        &metrics,
         &mut HashMap::new(),
         &mut HashMap::new(),
         &mut 1,
@@ -519,7 +575,7 @@ async fn dispatch_read(
         &mut HashMap::new(),
         &mut HashMap::new(),
         &mut HashMap::new(),
-        audit_read,
+        dispatch,
         &deferred_tx,
         false,
         1024 * 1024,
@@ -528,11 +584,96 @@ async fn dispatch_read(
     )
     .await
     .unwrap();
-    let reply = tokio::time::timeout(Duration::from_secs(30), replies.recv())
-        .await
-        .expect("the read terminates")
-        .expect("writer stays open");
-    String::from_utf8_lossy(&reply.body).into_owned()
+    CallReplies {
+        plain,
+        bash,
+        deferred,
+        metrics,
+    }
+}
+
+#[tokio::test]
+async fn codemode_reads_leave_background_completion_for_top_level_delivery() {
+    use crate::bash_background::persistence::{create_task_layout, write_task_at, PersistedTask};
+    use crate::bash_background::{task_identity_scope, BgTaskStatus};
+
+    let f = linked_fixture();
+    let head = channel(1);
+    let run = channel(9);
+    let identity = f.routes[&head].task_identity();
+    let session = &identity.session;
+    let root = f.head_root.as_path();
+    let ctx = crate::subc::test_support::test_ctx();
+    ctx.update_config(|config| config.project_root = Some(root.to_path_buf()));
+    let executor = Arc::new(Executor::new());
+    assert!(executor.register_actor(f.head_root.clone(), ctx.clone()));
+
+    let task_id = "bash-0123456789abcdef";
+    let storage = root.join("task-storage");
+    let task = create_task_layout(&storage, session, task_id).unwrap();
+    let mut metadata = PersistedTask::starting(
+        task_id.into(),
+        session.clone(),
+        "echo background-output".into(),
+        root.into(),
+        Some(root.into()),
+        None,
+        true,
+        false,
+    );
+    metadata.harness = Some(identity.harness.clone());
+    metadata.launching_identity = Some(identity.clone());
+    metadata.mark_terminal(BgTaskStatus::Completed, Some(0), None);
+    write_task_at(&task, &metadata).unwrap();
+    std::fs::write(&task.paths.stdout, "background-output\n").unwrap();
+    std::fs::write(&task.paths.stderr, "").unwrap();
+    std::fs::write(&task.paths.exit, "0\n").unwrap();
+    let registry = ctx.bash_background();
+    registry.replay_session(&storage, session).unwrap();
+
+    let path = root.join("notes.txt");
+    std::fs::write(&path, "read contents\n").unwrap();
+    let body = call("read", json!({"path": path}));
+    let effective = owner(admit(&f.routes, run, Some(&body)));
+    let routes = overlay(&f.routes, run, effective);
+    for corr in 1..=3 {
+        let reply = dispatch_read(&routes, run, corr, &executor, &body, audit_read).await;
+        assert!(
+            reply.contains("read contents"),
+            "read must succeed: {reply}"
+        );
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        let structured = reply["structuredContent"]
+            .as_object()
+            .expect("code-mode receives structured results");
+        assert!(
+            !structured.contains_key("bg_completions"),
+            "nested read {corr} carried a background completion: {}",
+            structured["bg_completions"][0]["task_id"]
+        );
+    }
+
+    let reply = dispatch_read(&f.routes, head, 4, &executor, &body, audit_read).await;
+    let reply: Value = serde_json::from_str(&reply).unwrap();
+    let completions = reply["structuredContent"]["bg_completions"]
+        .as_array()
+        .expect("the owning session should receive its pending completion");
+    assert_eq!(completions.len(), 1);
+    assert_eq!(completions[0]["task_id"], task_id);
+    {
+        let _identity = task_identity_scope(Some(identity.clone()));
+        assert_eq!(
+            registry.ack_completions_for_session(Some(session), &[task_id.into()]),
+            [task_id]
+        );
+    }
+    let reply = dispatch_read(&f.routes, head, 5, &executor, &body, audit_read).await;
+    assert!(
+        reply.contains("read contents"),
+        "read must succeed: {reply}"
+    );
+    let reply: Value = serde_json::from_str(&reply).unwrap();
+    assert!(reply["structuredContent"].get("bg_completions").is_none());
 }
 
 #[test]
@@ -570,8 +711,15 @@ fn codemode_program_reads_do_not_count_toward_repeat_breaker() {
         runtime.block_on(async {
             let mut nudges = Vec::new();
             for (index, (body, contents)) in reads.iter().enumerate() {
-                let reply =
-                    dispatch_read(routes, route, first_corr + index as u64, &executor, body).await;
+                let reply = dispatch_read(
+                    routes,
+                    route,
+                    first_corr + index as u64,
+                    &executor,
+                    body,
+                    audit_read,
+                )
+                .await;
                 assert!(reply.contains(contents), "read must succeed: {reply}");
                 if reply.contains(crate::response_finalize::IDENTICAL_OBSERVATION)
                     || reply.contains("The call is being repeated with the same arguments")
@@ -601,6 +749,52 @@ fn codemode_program_reads_do_not_count_toward_repeat_breaker() {
 
     assert!(run_reads(&f.routes, head, 30).is_empty());
     assert_eq!(run_reads(&f.routes, head, 34).len(), reads.len());
+}
+
+#[test]
+fn local_secret_classic_and_codemode_off_unknown_field_bytes() {
+    let mut f = fixture(run_stamp("agent-a", "head-a", Some("linked")));
+    for route in f.routes.values_mut() {
+        Arc::get_mut(&mut route.0).unwrap().role = tool_provider::RouteRole::ToolProviderV1;
+    }
+    let args = json!({"command":"sudo id", "sudo":{"purpose":"Check", "expects":"Identity", "undoable":"yes"}});
+    fn never_dispatch(_: crate::protocol::RawRequest, _: &AppContext) -> Response {
+        panic!("an unknown sudo argument must not spawn or dispatch")
+    }
+    let expected = serde_json::to_value(cortexkit_role_tool_provider::errors::invalid_request(
+        "sudo",
+        "argument is absent from the served schema",
+    ))
+    .unwrap();
+    fn find_error(value: &Value) -> Option<&Value> {
+        if value.get("code").is_some() && value.get("message").is_some() {
+            return Some(value);
+        }
+        match value {
+            Value::Object(object) => object.values().find_map(find_error),
+            Value::Array(array) => array.iter().find_map(find_error),
+            _ => None,
+        }
+    }
+    let mut replies = Vec::new();
+    for route_channel in [1, 9] {
+        let (reply, _) = routed_call(
+            &f.routes,
+            &f.head_root,
+            call("bash", args.clone()),
+            route_channel,
+            never_dispatch,
+        );
+        let value: Value = serde_json::from_str(&reply).unwrap();
+        let error =
+            find_error(&value).unwrap_or_else(|| panic!("unknown-field error missing: {reply}"));
+        assert_eq!(
+            serde_json::to_vec(error).unwrap(),
+            serde_json::to_vec(&expected).unwrap()
+        );
+        replies.push(error.clone());
+    }
+    assert_eq!(replies[0], replies[1]);
 }
 
 /// Change the agent-a head route (channel 1) in place.
@@ -997,7 +1191,7 @@ fn saved_policy_fixture() -> (Fixture, tempfile::TempDir, Arc<AppContext>) {
             ..Default::default()
         },
     );
-    ctx.set_db(Arc::new(std::sync::Mutex::new(
+    ctx.set_db(Arc::new(crate::db::DbMutex::new(
         crate::db::open(&storage.path().join("aft.db")).unwrap(),
     )));
     (f, storage, Arc::new(ctx))
@@ -1233,7 +1427,7 @@ fn codemode_worker_with_unreadable_saved_policy_refuses() {
         .unwrap();
     let policies = SavedPolicies::read(vec![(worker.clone(), Arc::clone(&ctx))]);
     let error = policies.get(&ctx, &worker).unwrap().unwrap_err();
-    assert_eq!(error.code, remote_policy::policy_unavailable().code);
+    assert_eq!(error.code, "confine_policy_unavailable");
 }
 
 #[test]
@@ -1243,9 +1437,9 @@ fn codemode_saved_policy_read_errors_refuse() {
         &f.routes,
         channel(9),
         Some(&call("read", json!({"path":"notes.txt"}))),
-        |_| Some(Err(remote_policy::policy_unavailable())),
+        |_| Some(Err(remote_policy::policy_unavailable_error())),
     ));
-    assert_eq!(error.code, remote_policy::policy_unavailable().code);
+    assert_eq!(error.code, "confine_policy_unavailable");
 }
 
 #[test]

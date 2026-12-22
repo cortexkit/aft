@@ -10,19 +10,28 @@ use super::{
     records,
 };
 use crate::bash_background::frames::BashBodies;
+use aft_base::protocol::catalog_presence::CatalogPresence;
 use cortexkit_role_tool_display::{
     schema::{validate_completion, validate_record},
-    DisplayKind,
+    DisplayKind, DisplayLimits,
 };
 use serde_json::{json, Value};
-use subc_protocol::Principal;
+use subc_client_rs::{CallError, CallOptions, CloseRouteOptions, RouteHandle, SubcConsumer};
+use subc_protocol::{BindIdentity, Principal, RouteTarget};
 
 pub(crate) mod bash_tail;
+mod capture;
+mod catalog_watch;
 pub(super) mod counters;
 mod diagnostics;
 mod edit_hunks;
 mod notice_pull;
 mod store;
+#[cfg(test)]
+pub(in crate::subc) use capture::with_detail_byte_limit_for_test;
+#[cfg(any(test, all(unix, feature = "test-hooks")))]
+pub use capture::{test_record_pin, with_test_resolver};
+use catalog_watch::CatalogWatch;
 use counters::{count, Counter::*};
 pub(crate) use notice_pull::publish_awaited_notice;
 #[cfg(all(test, unix))]
@@ -81,13 +90,15 @@ pub(crate) struct Capture {
     processing_ms: u64,
     held_at: Option<Instant>,
     held_ms: Option<u64>,
+    consent_denied: bool,
+    read_side: Option<capture::ReadSideRecord>,
     record_sent: bool,
     launch_admitted: bool,
     deferred_persisted: bool,
     finished: bool,
     files: Vec<FileChange>,
     page_failure: Option<&'static str>,
-    patch_misses: HashMap<usize, Value>,
+    patch_misses: HashMap<usize, PatchMissDiagnostic>,
     patch_miss_bytes: usize,
     file_snapshot: Option<(Value, Option<Value>)>,
     bash: Option<BashBodies>,
@@ -99,6 +110,11 @@ pub(crate) struct Capture {
     // shows a reply was produced for a deferred call and no completion was
     // attempted yet, so the completion is written exactly once.
     completion_claimed: bool,
+}
+
+struct PatchMissDiagnostic {
+    hunk_index: usize,
+    body: Value,
 }
 
 #[derive(Clone)]
@@ -126,13 +142,13 @@ struct Publication {
 }
 #[cfg(test)]
 thread_local! { static TEST_SINK: RefCell<Option<Vec<Publication>>> = const { RefCell::new(None) }; }
-#[cfg(all(feature = "test-hooks", unix))]
+#[cfg(all(unix, any(test, feature = "test-hooks")))]
 mod routed_test_sink;
-#[cfg(all(feature = "test-hooks", unix))]
+#[cfg(all(unix, any(test, feature = "test-hooks")))]
 pub use routed_test_sink::RoutedTestSink;
 
 pub(crate) fn enabled() -> bool {
-    #[cfg(all(feature = "test-hooks", unix))]
+    #[cfg(all(unix, any(test, feature = "test-hooks")))]
     if routed_test_sink::active() {
         return true;
     }
@@ -150,6 +166,10 @@ fn writer_enabled() -> bool {
 /// The most bytes a detail body may hold once published; text past it is cut.
 /// Producers can stop reading their output there.
 pub(crate) fn detail_byte_limit() -> u64 {
+    #[cfg(test)]
+    if let Some(limit) = capture::detail_byte_limit_override() {
+        return limit;
+    }
     SENDER
         .get()
         .and_then(|writer| {
@@ -208,7 +228,7 @@ fn register_in(
         return;
     }
     let enabled = writer_enabled();
-    #[cfg(all(feature = "test-hooks", unix))]
+    #[cfg(all(unix, any(test, feature = "test-hooks")))]
     let enabled = enabled || routed_test_sink::contains(&key(ledger_key));
     if !enabled {
         count(RegisterDisabled);
@@ -217,10 +237,17 @@ fn register_in(
         }
         return;
     }
-    if !matches!(
-        call.name.as_str(),
-        "bash" | "edit" | "write" | "patch" | "apply_patch"
-    ) {
+    let candidate_pin = match &call.origin {
+        Some(origin) => origin.schema_pin.as_deref(),
+        None => call.schema_pin.as_deref(),
+    };
+    let read_side = capture::resolve_on_registration(&call.name, candidate_pin);
+    let shipped_tool = read_side.is_some()
+        || matches!(
+            call.name.as_str(),
+            "bash" | "edit" | "write" | "patch" | "apply_patch"
+        );
+    if !shipped_tool {
         count(RegisterUnsupportedTool);
         return;
     }
@@ -271,7 +298,9 @@ fn register_in(
         count(RegisterInvalidPin);
         return;
     }
-    if crate::subc::tool_views::view(&schema_pin).is_none() {
+    // A read-side producer was admitted for this exact pin above.
+    let known_view = read_side.is_some() || crate::subc::tool_views::view(&schema_pin).is_some();
+    if !known_view {
         count(RegisterUnknownView);
         return;
     }
@@ -280,6 +309,8 @@ fn register_in(
         call_key,
         schema_pin,
     };
+    // Only test-pin calls publish a detail next to the read-side record.
+    let keeps_detail = capture::is_test_pin(&call.name, &identity.schema_pin);
     if let Ok(mut calls) = registry.lock() {
         calls.retain(|_, capture| capture.try_lock().map_or(true, |capture| !capture.finished));
         if calls.len() >= 64 {
@@ -306,6 +337,10 @@ fn register_in(
                 processing_ms: 0,
                 held_at: None,
                 held_ms: None,
+                consent_denied: false,
+                read_side: read_side.map(|entry| {
+                    capture::ReadSideRecord::new(entry, &call.arguments, keeps_detail)
+                }),
                 record_sent: false,
                 launch_admitted: false,
                 deferred_persisted: false,
@@ -327,7 +362,8 @@ fn register_in(
     }
 }
 
-pub(crate) struct Guard(Option<Arc<Mutex<Capture>>>);
+struct Guard(Option<Arc<Mutex<Capture>>>);
+
 impl Drop for Guard {
     fn drop(&mut self) {
         ACTIVE.with(|slot| {
@@ -336,16 +372,28 @@ impl Drop for Guard {
     }
 }
 
-pub(crate) fn enter(key_value: Option<&crate::db::call_ledger::Key>) -> Guard {
+pub(crate) struct ActiveCall {
+    _display: Guard,
+    _tool_facts: aft_tools::capture::Guard,
+}
+
+pub(crate) fn enter(key_value: Option<&crate::db::call_ledger::Key>) -> ActiveCall {
     crate::subc::lower_hooks::register();
     let capture = key_value.and_then(|key_value| CALLS.lock().ok()?.get(&key(key_value)).cloned());
+    let mut facts = None;
     if let Some(capture) = &capture {
         if let Ok(mut capture) = capture.lock() {
             capture.began.get_or_insert_with(Instant::now);
             end_person_wait(&mut capture);
+            if let Some(read_side) = &capture.read_side {
+                facts = Some(read_side.facts.clone());
+            }
         }
     }
-    Guard(ACTIVE.with(|slot| slot.replace(capture)))
+    ActiveCall {
+        _display: Guard(ACTIVE.with(|slot| slot.replace(capture))),
+        _tool_facts: aft_tools::capture::enter(facts),
+    }
 }
 
 pub(crate) fn file(
@@ -455,6 +503,8 @@ fn file_bodies(capture: &Capture, success: bool) -> (Value, Option<Value>) {
     let mut record = json!({"outcome": if success {"success"} else if capture.files.is_empty() {"error"} else {"partial"}, "fileCount":0,"modifiedCount":0,"createdCount":0,"deletedCount":0,"movedCount":0});
     let mut files = Vec::new();
     let mut hunks = edit_hunks::Hunks::default();
+    // Each edited file's place in the shared hunk list: (file index, first hunk, hunk count).
+    let mut file_hunks = Vec::new();
     let (mut added, mut removed, mut known) = (0u64, 0u64, true);
     let mut changes = capture.files.clone();
     changes.sort_by(|a, b| a.path.cmp(&b.path));
@@ -512,7 +562,9 @@ fn file_bodies(capture: &Capture, success: bool) -> (Value, Option<Value>) {
             added += counts["additions"].as_u64().unwrap_or(0);
             removed += counts["deletions"].as_u64().unwrap_or(0);
             if capture.tool == "edit" {
+                let first = hunks.items.len();
                 edit_hunks::diff(&mut hunks, before, after);
+                file_hunks.push((files.len(), first, hunks.items.len() - first));
             } else {
                 let relative_paths = path
                     .as_deref()
@@ -524,6 +576,15 @@ fn file_bodies(capture: &Capture, success: bool) -> (Value, Option<Value>) {
             known = false;
         }
         files.push(entry);
+    }
+    if files.len() > 1 {
+        // An edit's hunks share one list in file order. With two or more files,
+        // each file names its own run of hunks so the page can draw them under
+        // that file's name. A page about one file needs no split.
+        for (index, first, count) in file_hunks {
+            files[index]["firstHunk"] = json!(first);
+            files[index]["hunkCount"] = json!(count);
+        }
     }
     if !success {
         record["outcome"] = json!(if files.is_empty() { "error" } else { "partial" });
@@ -610,6 +671,7 @@ pub(crate) fn file_page_failure(failure: crate::commands::FilePageFailure<'_>) {
             FilePageFailure::PatchMiss {
                 path,
                 failure_index,
+                hunk_index,
                 miss,
             } if patch && relative(&capture.root, path).is_some() => {
                 let mut diagnostic = edit_hunks::patch_miss(miss);
@@ -622,7 +684,13 @@ pub(crate) fn file_page_failure(failure: crate::commands::FilePageFailure<'_>) {
                 } else {
                     capture.patch_miss_bytes += bytes;
                 }
-                capture.patch_misses.insert(failure_index, diagnostic);
+                capture.patch_misses.insert(
+                    failure_index,
+                    PatchMissDiagnostic {
+                        hunk_index,
+                        body: diagnostic,
+                    },
+                );
             }
             _ => {}
         }
@@ -634,11 +702,21 @@ fn emit(capture: &Capture, kind: DisplayKind, body: Value) -> bool {
 }
 
 fn emit_batch(capture: &Capture, mut snapshots: Vec<(DisplayKind, Value)>) -> bool {
-    let Some(view) = crate::subc::tool_views::view(&capture.identity.schema_pin) else {
-        count(EmitUnknownView);
-        return false;
+    let read_side_schema = capture
+        .read_side
+        .as_ref()
+        .map(capture::ReadSideRecord::schema);
+    let shipped_view;
+    let schema = if let Some(schema) = read_side_schema.as_ref() {
+        schema
+    } else {
+        let Some(view) = crate::subc::tool_views::view(&capture.identity.schema_pin) else {
+            count(EmitUnknownView);
+            return false;
+        };
+        shipped_view = view;
+        &shipped_view.record_schema
     };
-    let schema = &view.record_schema;
     snapshots.retain(|(kind, body)| {
         let Some(map) = body.as_object() else {
             count(EmitNotObject);
@@ -662,7 +740,7 @@ fn emit_batch(capture: &Capture, mut snapshots: Vec<(DisplayKind, Value)>) -> bo
     if snapshots.is_empty() {
         return false;
     }
-    #[cfg(all(feature = "test-hooks", unix))]
+    #[cfg(all(unix, any(test, feature = "test-hooks")))]
     if routed_test_sink::publish(&capture.capture_key, &snapshots) {
         for _ in &snapshots {
             count(Emitted);
@@ -688,6 +766,11 @@ fn emit_batch(capture: &Capture, mut snapshots: Vec<(DisplayKind, Value)>) -> bo
             count(Emitted);
         }
         return true;
+    }
+    if capture.uses_read_side() && capture::is_test_pin(&capture.tool, &capture.identity.schema_pin)
+    {
+        count(EmitNoSender);
+        return false;
     }
     let Some(writer) = SENDER.get() else {
         count(EmitNoSender);
@@ -875,6 +958,11 @@ fn publish_reply(capture: &mut Capture, held: bool, error: bool, reason: Option<
                     None,
                 )
             })
+    } else if capture.uses_read_side() {
+        (
+            json!({"outcome": if error { "error" } else { "success" }}),
+            None,
+        )
     } else {
         capture.file_snapshot.clone().unwrap_or_else(|| {
             if capture.files.is_empty() {
@@ -926,6 +1014,30 @@ fn publish_reply(capture: &mut Capture, held: bool, error: bool, reason: Option<
             "failed"
         });
     }
+    let detail = if let Some(read_side) = &capture.read_side {
+        match read_side.build(
+            &mut body,
+            &capture.root,
+            error,
+            completion && capture.consent_denied,
+        ) {
+            Ok(detail) => detail,
+            Err(()) => {
+                // The tool reply is already settled. Drop this call's record
+                // rather than publish one a failed producer may have left half
+                // written.
+                count(ReadSideBuildFailed);
+                log::warn!(
+                    "tool display dropped a record stage=read_side_build tool={}",
+                    capture.tool
+                );
+                capture.finished = true;
+                return;
+            }
+        }
+    } else {
+        detail
+    };
     let mut foreground_completion = None;
     if !capture.deferred {
         if let Some(tail) = tail {
@@ -997,12 +1109,10 @@ pub(crate) fn start(connection_file: &Path, app: &Arc<crate::context::App>, stor
 }
 
 async fn send_loop(connection_file: PathBuf, mut receiver: tokio::sync::mpsc::Receiver<()>) {
-    use subc_client_rs::{CallOptions, CloseRouteOptions, ConsumerOptions};
-    use subc_protocol::BindIdentity;
+    use subc_client_rs::ConsumerOptions;
     let writer = SENDER.get().expect("display writer started");
     let mut consumer = None;
-    let mut presence = aft_base::protocol::catalog_presence::CatalogPresence::default();
-    let mut catalog_epoch = None;
+    let mut provider = DisplayProvider::default();
     while let Some(entry) = next_display_entry(&writer.outbox, &mut receiver).await {
         if consumer.is_none() {
             let options = ConsumerOptions {
@@ -1016,109 +1126,10 @@ async fn send_loop(connection_file: PathBuf, mut receiver: tokio::sync::mpsc::Re
                 Err(_) => count(WriterConnect),
             }
         }
-        let mut retry = true;
-        if let Some(client) = consumer.as_ref() {
-            // Present display providers may still be warming. Resolve
-            // again for every attempt, even when a prior route was usable.
-            let epoch_before_list = client.current_epoch();
-            let module_id = match client.catalog_list().await {
-                Ok(mut catalog) => {
-                    let epoch = Some(client.current_epoch());
-                    if catalog_epoch != epoch {
-                        presence = Default::default();
-                        catalog_epoch = epoch;
-                    }
-                    if epoch == Some(epoch_before_list) {
-                        presence.update(&mut catalog.modules);
-                    }
-                    let display = declared_display(&catalog.modules);
-                    if display.is_none() {
-                        let present =
-                            crate::late_result_bus::display::display_claimants(&catalog.modules)
-                                .next()
-                                .is_some();
-                        count(if present {
-                            WriterAmbiguousDisplay
-                        } else {
-                            WriterNoDisplay
-                        });
-                    }
-                    display
-                }
-                Err(_) => {
-                    presence = Default::default();
-                    count(WriterCatalog);
-                    None
-                }
-            };
-            if let Some(module_id) = module_id {
-                match client
-                    .open_route(
-                        subc_protocol::RouteTarget::ToolProvider { module_id },
-                        BindIdentity::new("aft", "tool-display"),
-                        CallOptions::default(),
-                    )
-                    .await
-                {
-                    Ok(route) => {
-                        let description = client
-                            .request(
-                                &route,
-                                br#"{"name":"role.describe","arguments":{}}"#.to_vec(),
-                                CallOptions::default(),
-                            )
-                            .await;
-                        let limits = match description {
-                            Ok(bytes) => display_limits(&bytes),
-                            Err(_) => {
-                                count(WriterDescribe);
-                                None
-                            }
-                        };
-                        if let Some(limits) = limits {
-                            *writer.limits.lock() = limits.clone();
-                            // An admitted body cannot be rebuilt for a smaller store.
-                            // Lose that optional kind rather than change its first bytes.
-                            if entry.body.len() as u64 <= limits.max_bytes(&entry.kind).unwrap_or(0)
-                            {
-                                match client
-                                    .request(&route, entry.frame.clone(), CallOptions::default())
-                                    .await
-                                    .map_err(aft_base::protocol::preserve_module_call_error)
-                                {
-                                    Ok(bytes) => {
-                                        retry = retry_reply(&bytes);
-                                    }
-                                    Err(subc_client_rs::CallError::Module(error)) => {
-                                        retry = error.code == "module_warming";
-                                        count(if retry {
-                                            WriterModuleWarming
-                                        } else {
-                                            WriterModuleRefused
-                                        });
-                                    }
-                                    Err(_) => count(WriterRequest),
-                                }
-                            } else {
-                                count(WriterTooLarge);
-                                retry = false;
-                            }
-                        }
-                        if client
-                            .close_handle(&route, CloseRouteOptions::default())
-                            .await
-                            .is_err()
-                        {
-                            count(WriterCloseRoute);
-                        }
-                    }
-                    Err(error) => {
-                        count(WriterOpenRoute);
-                        diagnostics::route_open(&error);
-                    }
-                }
-            }
-        }
+        let retry = match consumer.as_ref() {
+            Some(client) => provider.send(client, &writer.limits, &entry).await,
+            None => true,
+        };
         if retry {
             writer.outbox.lock().retry(entry, Instant::now());
         } else {
@@ -1128,6 +1139,193 @@ async fn send_loop(connection_file: PathBuf, mut receiver: tokio::sync::mpsc::Re
                 .reads
                 .push_finished(&entry.record_id, Instant::now());
         }
+    }
+}
+
+#[derive(Default)]
+struct DisplayProvider {
+    presence: CatalogPresence,
+    catalog_epoch: u64,
+    watch: CatalogWatch,
+    route: Option<DisplayRoute>,
+}
+
+struct DisplayRoute {
+    handle: RouteHandle,
+    limits: DisplayLimits,
+    generation: u64,
+}
+
+impl DisplayProvider {
+    async fn send(
+        &mut self,
+        client: &SubcConsumer,
+        writer_limits: &parking_lot::Mutex<DisplayLimits>,
+        entry: &outbox::Entry,
+    ) -> bool {
+        let epoch = client.current_epoch();
+        if self.catalog_epoch != epoch {
+            // The old connection owns the old route. Neither its handle nor
+            // its last running declarations carry over to a reconnect.
+            self.route = None;
+            self.presence = CatalogPresence::default();
+            self.watch = CatalogWatch::default();
+            self.catalog_epoch = epoch;
+        }
+        // Check already delivered catalog events before trusting a retained route.
+        self.watch.drain();
+        let route = match self.route.take() {
+            Some(route) if self.watch.covers(route.generation) => route,
+            stale => {
+                if let Some(route) = stale {
+                    close_display_route(client, &route.handle).await;
+                }
+                let Some(route) = self.resolve(client, epoch).await else {
+                    return true;
+                };
+                *writer_limits.lock() = route.limits.clone();
+                route
+            }
+        };
+
+        // An admitted body cannot be rebuilt for a smaller store.
+        // Lose that optional kind rather than change its first bytes.
+        if entry.body.len() as u64 > route.limits.max_bytes(&entry.kind).unwrap_or(0) {
+            count(WriterTooLarge);
+            self.retain_or_close(client, route).await;
+            return false;
+        }
+
+        let retry = match client
+            .request(&route.handle, entry.frame.clone(), CallOptions::default())
+            .await
+            .map_err(aft_base::protocol::preserve_module_call_error)
+        {
+            Ok(bytes) => match write_reply(&bytes) {
+                WriteReply::Stored => {
+                    self.retain_or_close(client, route).await;
+                    return false;
+                }
+                WriteReply::Refused => false,
+                WriteReply::Retry => true,
+            },
+            Err(CallError::Module(error)) => {
+                let warming = error.code == "module_warming";
+                count(if warming {
+                    WriterModuleWarming
+                } else {
+                    WriterModuleRefused
+                });
+                warming
+            }
+            Err(_) => {
+                count(WriterRequest);
+                true
+            }
+        };
+        close_display_route(client, &route.handle).await;
+        retry
+    }
+
+    async fn retain_or_close(&mut self, client: &SubcConsumer, route: DisplayRoute) {
+        if self.watch.covers(route.generation) {
+            self.route = Some(route);
+        } else {
+            close_display_route(client, &route.handle).await;
+        }
+    }
+
+    async fn resolve(&mut self, client: &SubcConsumer, epoch: u64) -> Option<DisplayRoute> {
+        let mut catalog = match client.catalog_list().await {
+            Ok(catalog) => catalog,
+            Err(_) => {
+                self.presence = CatalogPresence::default();
+                count(WriterCatalog);
+                return None;
+            }
+        };
+        if client.current_epoch() != epoch {
+            // catalog.list can reconnect internally; its reply is not tagged
+            // with a transport epoch. Retry without projecting this snapshot.
+            return None;
+        }
+        let generation = catalog.generation;
+        self.watch
+            .start_if_supported(client, &catalog.subc_ops)
+            .await;
+        self.watch.drain();
+        if client.current_epoch() != epoch || self.watch.newer_than(generation) {
+            return None;
+        }
+        self.presence.update(&mut catalog.modules);
+        let Some(module_id) = declared_display(&catalog.modules) else {
+            let present = crate::late_result_bus::display::display_claimants(&catalog.modules)
+                .next()
+                .is_some();
+            count(if present {
+                WriterAmbiguousDisplay
+            } else {
+                WriterNoDisplay
+            });
+            // The catalog can change while a provider starts, without a reconnect.
+            return None;
+        };
+        let handle = match client
+            .open_route(
+                RouteTarget::ToolProvider { module_id },
+                BindIdentity::new("aft", "tool-display"),
+                CallOptions::default(),
+            )
+            .await
+        {
+            Ok(handle) => handle,
+            Err(error) => {
+                count(WriterOpenRoute);
+                diagnostics::route_open(&error);
+                return None;
+            }
+        };
+        if client.current_epoch() != epoch {
+            close_display_route(client, &handle).await;
+            return None;
+        }
+        let limits = match client
+            .request(
+                &handle,
+                br#"{"name":"role.describe","arguments":{}}"#.to_vec(),
+                CallOptions::default(),
+            )
+            .await
+        {
+            Ok(bytes) => display_limits(&bytes),
+            Err(_) => {
+                count(WriterDescribe);
+                None
+            }
+        };
+        self.watch.drain();
+        if let Some(limits) =
+            limits.filter(|_| client.current_epoch() == epoch && !self.watch.newer_than(generation))
+        {
+            Some(DisplayRoute {
+                handle,
+                limits,
+                generation,
+            })
+        } else {
+            close_display_route(client, &handle).await;
+            None
+        }
+    }
+}
+
+async fn close_display_route(client: &SubcConsumer, handle: &RouteHandle) {
+    if client
+        .close_handle(handle, CloseRouteOptions::default())
+        .await
+        .is_err()
+    {
+        count(WriterCloseRoute);
     }
 }
 
@@ -1165,7 +1363,7 @@ async fn next_display_entry(
     }
 }
 
-fn display_limits(bytes: &[u8]) -> Option<cortexkit_role_tool_display::DisplayLimits> {
+fn display_limits(bytes: &[u8]) -> Option<DisplayLimits> {
     let value: Value = match serde_json::from_slice(bytes) {
         Ok(value) => value,
         Err(_) => {
@@ -1177,7 +1375,7 @@ fn display_limits(bytes: &[u8]) -> Option<cortexkit_role_tool_display::DisplayLi
         count(WriterDescriptionMissing);
         return None;
     };
-    match serde_json::from_value::<cortexkit_role_tool_display::DisplayLimits>(value.clone()) {
+    match serde_json::from_value::<DisplayLimits>(value.clone()) {
         Ok(limits) if limits.validate().is_ok() => Some(limits),
         _ => {
             count(WriterDescriptionLimits);
@@ -1186,10 +1384,17 @@ fn display_limits(bytes: &[u8]) -> Option<cortexkit_role_tool_display::DisplayLi
     }
 }
 
-fn retry_reply(bytes: &[u8]) -> bool {
+#[derive(Debug, PartialEq, Eq)]
+enum WriteReply {
+    Stored,
+    Refused,
+    Retry,
+}
+
+fn write_reply(bytes: &[u8]) -> WriteReply {
     let Ok(reply) = serde_json::from_slice::<Value>(bytes) else {
         count(WriterReplyJson);
-        return true;
+        return WriteReply::Retry;
     };
     if let Some(result @ ("stored" | "already_stored")) = reply["result"].as_str() {
         count(if result == "stored" {
@@ -1197,7 +1402,7 @@ fn retry_reply(bytes: &[u8]) -> bool {
         } else {
             AlreadyStored
         });
-        return false;
+        return WriteReply::Stored;
     }
     let refused = matches!(
         reply["code"].as_str(),
@@ -1208,12 +1413,13 @@ fn retry_reply(bytes: &[u8]) -> bool {
                 | "display_too_large"
         )
     );
-    count(if refused {
-        WriterReplyRefused
+    if refused {
+        count(WriterReplyRefused);
+        WriteReply::Refused
     } else {
-        WriterReplyUnknown
-    });
-    !refused
+        count(WriterReplyUnknown);
+        WriteReply::Retry
+    }
 }
 
 pub(crate) use crate::bash_background::frames::TaskDisplay;
@@ -1295,6 +1501,10 @@ fn bash_reply_persisted_in(registry: &Captures, display: &TaskDisplay) {
 }
 
 impl Capture {
+    fn uses_read_side(&self) -> bool {
+        self.read_side.is_some()
+    }
+
     fn can_retire(&self) -> bool {
         if self.deferred {
             // A terminal result seen before the launch record stays in memory
@@ -1401,6 +1611,8 @@ pub(crate) fn bash_terminal(
             processing_ms: 0,
             held_at: None,
             held_ms: display.held_ms,
+            consent_denied: false,
+            read_side: None,
             record_sent: true,
             launch_admitted: true,
             deferred_persisted: true,
@@ -1583,6 +1795,18 @@ pub(crate) fn person_answered(ledger_key: &crate::db::call_ledger::Key) {
     }
 }
 
+pub(in crate::subc) fn consent_denied(ledger_key: &crate::db::call_ledger::Key) {
+    let capture = CALLS
+        .lock()
+        .ok()
+        .and_then(|calls| calls.get(&key(ledger_key)).cloned());
+    if let Some(capture) = capture {
+        if let Ok(mut capture) = capture.lock() {
+            capture.consent_denied = true;
+        }
+    }
+}
+
 pub(crate) fn handler_ready(
     ledger_key: Option<&crate::db::call_ledger::Key>,
     response: &crate::protocol::Response,
@@ -1596,7 +1820,10 @@ pub(crate) fn handler_ready(
                     .processing_ms
                     .saturating_add(began.elapsed().as_millis() as u64);
             }
-            if capture.tool != "bash" && capture.file_snapshot.is_none() {
+            if !capture.uses_read_side()
+                && capture.tool != "bash"
+                && capture.file_snapshot.is_none()
+            {
                 let (mut record, mut detail) = file_bodies(&capture, response.success);
                 let patch = matches!(capture.tool.as_str(), "patch" | "apply_patch");
                 let misses = std::mem::take(&mut capture.patch_misses);
@@ -1641,7 +1868,7 @@ fn attach_patch_failures(
     capture: &Capture,
     detail: &mut Option<Value>,
     data: &Value,
-    mut misses: HashMap<usize, Value>,
+    mut misses: HashMap<usize, PatchMissDiagnostic>,
 ) {
     let Some(failures) = data["failures"]
         .as_array()
@@ -1671,7 +1898,16 @@ fn attach_patch_failures(
                     .unwrap_or(attempted),
             );
             let path = path?;
-            let mut item = misses.remove(&index).unwrap_or_else(|| json!({}));
+            let mut item = if let Some(PatchMissDiagnostic {
+                hunk_index,
+                mut body,
+            }) = misses.remove(&index)
+            {
+                body["hunkIndex"] = json!(hunk_index);
+                body
+            } else {
+                json!({})
+            };
             item["path"] = json!(path);
             Some(item)
         })

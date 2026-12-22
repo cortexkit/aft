@@ -1,13 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use super::super::registry::{import_path, PortablePath};
-use super::super::{DropCounts, ExpectedState, FileRecord, ProjectRegistry, SnapshotGroup};
+use super::super::snapshot::ProjectedGroups;
+use super::super::{DropCounts, ExpectedState, FileRecord, SnapshotGroup};
+use super::paths::{CopyPath, CopyPaths};
 use crate::backup::BackupStore;
 
-pub(in crate::agent_data) type Projection = Vec<(SnapshotGroup, Vec<PathBuf>)>;
+pub(in crate::agent_data) type Projection = ProjectedGroups<CopyPath>;
 
 /// A pending receipt commits to the target paths and saved records, without
 /// storing another copy of their blobs. Keep the checkpoint restore guards:
@@ -17,6 +18,9 @@ pub(crate) struct Plan {
     pub undo: BTreeSet<String>,
     pub checkpoints: BTreeMap<String, CheckpointPlan>,
     pub dropped: DropCounts,
+    // Older pending receipts contain portable paths only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -33,19 +37,19 @@ fn digest(value: impl Serialize) -> Result<String, String> {
 
 pub(crate) fn checkpoint_file_id(
     path: &Path,
-    portable_path: &PortablePath,
+    history_path: &CopyPath,
     mode: Option<u32>,
     before: &[u8],
 ) -> Result<String, String> {
     digest((
         path.as_os_str().as_encoded_bytes(),
-        portable_path,
+        history_path,
         mode,
         blake3::hash(before).to_hex().as_str(),
     ))
 }
 
-fn projected_checkpoint_id(file: &FileRecord, path: &Path) -> Result<String, String> {
+fn projected_checkpoint_id(file: &FileRecord<CopyPath>, path: &Path) -> Result<String, String> {
     checkpoint_file_id(
         path,
         &file.path,
@@ -62,7 +66,7 @@ pub(crate) struct UndoRecord<'a> {
     pub timestamp: u64,
     pub mode: Option<u32>,
     pub before: Option<&'a [u8]>,
-    pub portable_path: &'a PortablePath,
+    pub history_path: &'a CopyPath,
     pub expected: &'a ExpectedState,
 }
 
@@ -77,13 +81,17 @@ impl UndoRecord<'_> {
             self.mode,
             self.before
                 .map(|bytes| blake3::hash(bytes).to_hex().to_string()),
-            self.portable_path,
+            self.history_path,
             self.expected,
         ))
     }
 }
 
-fn projected_undo_id(operation: &str, file: &FileRecord, path: &Path) -> Result<String, String> {
+fn projected_undo_id(
+    operation: &str,
+    file: &FileRecord<CopyPath>,
+    path: &Path,
+) -> Result<String, String> {
     UndoRecord {
         target_path: &BackupStore::path_key(path),
         operation,
@@ -92,18 +100,23 @@ fn projected_undo_id(operation: &str, file: &FileRecord, path: &Path) -> Result<
         timestamp: file.timestamp,
         mode: file.mode,
         before: file.before.as_deref(),
-        portable_path: &file.path,
+        history_path: &file.path,
         expected: &file.expected,
     }
     .digest()
 }
 
 impl Plan {
-    pub(super) fn new(projection: &Projection, dropped: DropCounts) -> Result<Self, String> {
+    pub(super) fn new(
+        projection: &Projection,
+        dropped: DropCounts,
+        local: bool,
+    ) -> Result<Self, String> {
         let mut plan = Self {
             undo: BTreeSet::new(),
             checkpoints: BTreeMap::new(),
             dropped,
+            local,
         };
         for (group, paths) in projection {
             match group {
@@ -146,10 +159,9 @@ impl Plan {
 
     pub(super) fn resume(
         &self,
-        groups: Vec<SnapshotGroup>,
-        registry: &dyn ProjectRegistry,
+        groups: Vec<SnapshotGroup<CopyPath>>,
+        copy_paths: &mut CopyPaths<'_>,
     ) -> Result<Option<Projection>, String> {
-        let roots = registry.enumerate()?;
         let mut undo = self.undo.clone();
         let mut checkpoints: BTreeSet<_> = self.checkpoints.keys().collect();
         let mut projection = Vec::new();
@@ -161,7 +173,7 @@ impl Plan {
                     let mut paths = Vec::new();
                     let mut retained = Vec::new();
                     for file in std::mem::take(files) {
-                        let Ok(path) = import_path(&file.path, &roots) else {
+                        let Ok(path) = copy_paths.project(&file.path)? else {
                             continue;
                         };
                         if undo.remove(&projected_undo_id(id, &file, &path)?) {
@@ -193,7 +205,7 @@ impl Plan {
                     let mut paths = Vec::new();
                     let mut guards = planned.files.clone();
                     for file in files {
-                        let Ok(path) = import_path(&file.path, &roots) else {
+                        let Ok(path) = copy_paths.project(&file.path)? else {
                             return Ok(None);
                         };
                         let Some(guard) = guards.remove(&projected_checkpoint_id(file, &path)?)

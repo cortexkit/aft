@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "Publishing an edit reads sibling checkouts once, and an idle checkout keeps its index view when a sibling's publication changes nothing it reads. Search ranking and routing are unchanged."
+}

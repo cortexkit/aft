@@ -3,7 +3,7 @@ use super::{ConsentError, ConsentTransport, HeldCall, Hold, Prepared, SubcConsen
 use crate::context::App;
 use crate::db::access_asks::AskKey;
 use crate::db::access_grants::ScopeKey;
-use crate::db::TrackedConnection;
+use crate::db::DbMutex;
 use rusqlite::{params, Connection};
 use serde_json::json;
 use std::collections::HashMap;
@@ -17,7 +17,7 @@ const SWEEP_PERIOD: Duration = Duration::from_secs(60);
 const SWEEP_BUDGET: Duration = Duration::from_secs(5);
 const ROW_LIMIT: i64 = 32;
 
-type Db = Arc<Mutex<TrackedConnection>>;
+type Db = Arc<DbMutex>;
 
 enum Lease {
     Waiting(usize),
@@ -374,7 +374,7 @@ mod tests {
     #[tokio::test]
     async fn daemon_edge_idle_sweep_forgets_failed_withdrawals_for_removed_rows() {
         let dir = tempfile::tempdir().unwrap();
-        let db = Arc::new(std::sync::Mutex::new(
+        let db = Arc::new(crate::db::DbMutex::new(
             crate::db::open(&dir.path().join("aft.db")).unwrap(),
         ));
         let key = AskKey {
@@ -434,18 +434,40 @@ pub fn start(app: Arc<App>, path: PathBuf) -> watch::Sender<()> {
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut sweep = Sweep::default();
         let mut db = None;
+        let mut local_card_recovery = None;
         loop {
             // Finish any withdrawal already sent before stopping the worker.
             tokio::select! {
                 biased;
                 _ = shutdown.changed() => break,
+                _ = async {
+                    match &mut local_card_recovery {
+                        Some(recovery) => recovery.await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    local_card_recovery = None;
+                    continue;
+                }
                 _ = interval.tick() => {},
             }
             if db.is_none() {
                 let app = Arc::clone(&app);
                 let path = path.clone();
-                db = match tokio::task::spawn_blocking(move || app.open_db(&path)).await {
-                    Ok(Ok(db)) => Some(db),
+                // Reuse the idle expiry worker's open and blocking hop. The
+                // extra SELECT stops at the first card and never writes.
+                db = match tokio::task::spawn_blocking(move || {
+                    let db = app.open_db(&path)?;
+                    let pending = super::secret_consent::probe_local_cards(&db);
+                    Ok::<_, crate::db::OpenError>((db, pending))
+                })
+                .await
+                {
+                    Ok(Ok((db, pending))) => {
+                        local_card_recovery =
+                            super::secret_consent::recover_local_cards(&db, pending).map(Box::pin);
+                        Some(db)
+                    }
                     Ok(Err(error)) => {
                         log::warn!("idle consent sweep could not open aft.db: {error}");
                         None

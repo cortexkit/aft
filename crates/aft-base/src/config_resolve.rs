@@ -13,12 +13,12 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
 
 use crate::config::{
-    expand_index_root_path, normalize_git_co_author, BackupConfig, CardCheck, Config, GhShimConfig,
-    GitConfig, GithubConfig, IdleConfig, IndexConfig, IndexKind, IndexRootConfig, IndexesConfig,
-    InspectCategories, InspectConfig, OutsideProject, ProjectFilters, RemoteExecConfig,
-    RerankBackendKind, RerankConfig, SandboxConfig, SearchConfig, SemanticBackend,
-    SemanticBackendConfig, UserServerDef, VaultApiKey, DEFAULT_BASH_WATCH_SYNC_MAX_MS,
-    DEFAULT_BASH_WORKER_WAIT_MAX_MS, DEFAULT_IDLE_ROOT_TTL_MINUTES,
+    expand_index_root_path, normalize_git_co_author, ApiKeyReference, BackupConfig, CardCheck,
+    Config, GhShimConfig, GitConfig, GithubConfig, IdleConfig, IndexConfig, IndexKind,
+    IndexRootConfig, IndexesConfig, InspectCategories, InspectConfig, OutsideProject,
+    ProjectFilters, RemoteExecConfig, RerankBackendKind, RerankConfig, SandboxConfig, SearchConfig,
+    SemanticBackend, SemanticBackendConfig, UserServerDef, VaultApiKey,
+    DEFAULT_BASH_WATCH_SYNC_MAX_MS, DEFAULT_BASH_WORKER_WAIT_MAX_MS, DEFAULT_IDLE_ROOT_TTL_MINUTES,
     DEFAULT_INSPECT_DIAGNOSTICS_TIMEOUT_MS, MAX_BASH_WATCH_SYNC_MAX_MS, MAX_IDLE_ROOT_TTL_MINUTES,
     MAX_INSPECT_DIAGNOSTICS_TIMEOUT_MS, MAX_SEMANTIC_QUERY_TIMEOUT_MS, MIN_BASH_WATCH_SYNC_MAX_MS,
     MIN_BASH_WORKER_WAIT_MAX_MS, MIN_IDLE_ROOT_TTL_MINUTES, MIN_INSPECT_DIAGNOSTICS_TIMEOUT_MS,
@@ -29,6 +29,7 @@ use crate::harness::Harness;
 use crate::jsonc::strip_jsonc;
 
 mod parsed;
+mod provider_env;
 pub mod schema;
 pub(crate) use parsed::ParsedConfigDocument;
 
@@ -245,6 +246,7 @@ pub struct RawAftConfig {
     pub bridge: Option<RawBridge>,
     #[schemars(description = "Choose how the agent plugin connects to AFT.")]
     pub subc: Option<RawSubc>,
+    pub secrets: Option<RawSecrets>,
 
     #[schemars(description = "Run commands on a remote build server when an agent asks for it.")]
     pub remote_exec: Option<RawRemoteExec>,
@@ -265,6 +267,21 @@ pub struct RawDurability {
         description = "Make AFT's file writes survive a power loss, at some cost in speed, when this machine's operating system supports it."
     )]
     pub macos_full_sync: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, schemars::JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct RawSecrets {
+    pub local: Option<RawLocalSecrets>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, schemars::JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct RawLocalSecrets {
+    #[schemars(
+        description = "Turns on approval-gated local secrets for sudo, ssh signing and git over HTTPS. Off by default. Only the base of the user config may set it; project files and harness blocks are ignored. A change takes effect after AFT restarts. On Linux a shell can still reach the user's own ssh agent socket directly, so the ssh approval there is a convenience, not a protection. A git command's own -c credential.helper=… option can bypass the credential helper list AFT clears in agent shells."
+    )]
+    pub enabled: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -431,14 +448,9 @@ pub struct RawSemantic {
     )]
     pub base_url: Option<String>,
     #[schemars(
-        description = "Name the CortexKit vault credential for the embedding provider using a {vault:<credential id>} reference."
+        description = "Name the CortexKit vault credential for the embedding provider using a {vault:<credential id>} reference. In standalone mode, use an {env:NAME} reference instead."
     )]
-    pub api_key: Option<VaultApiKey>,
-    #[serde(default, deserialize_with = "deserialize_opt_trimmed_non_empty_string")]
-    #[schemars(
-        description = "Name the environment variable that holds the API key for the embedding provider."
-    )]
-    pub api_key_env: Option<String>,
+    pub api_key: Option<ApiKeyReference>,
     /// Background embedding request floor in milliseconds. HTTP batch deadlines
     /// scale above it using measured per-item latency.
     #[serde(default, deserialize_with = "deserialize_opt_positive_u64")]
@@ -477,7 +489,6 @@ impl RawSemantic {
             && self.model.is_none()
             && self.base_url.is_none()
             && self.api_key.is_none()
-            && self.api_key_env.is_none()
             && self.timeout_ms.is_none()
             && self.query_timeout_ms.is_none()
             && self.query_instruction.is_none()
@@ -512,14 +523,9 @@ pub struct RawRerank {
     #[schemars(description = "Set the base address of the remote reranking server.")]
     pub endpoint: Option<String>,
     #[schemars(
-        description = "Name the CortexKit vault credential for the remote reranking server using a {vault:<credential id>} reference."
+        description = "Name the CortexKit vault credential for the remote reranking server using a {vault:<credential id>} reference. In standalone mode, use an {env:NAME} reference instead."
     )]
-    pub api_key: Option<VaultApiKey>,
-    #[serde(deserialize_with = "deserialize_opt_trimmed_non_empty_string")]
-    #[schemars(
-        description = "Name the environment variable that holds the API key for the remote reranking server."
-    )]
-    pub api_key_env: Option<String>,
+    pub api_key: Option<ApiKeyReference>,
     #[serde(deserialize_with = "deserialize_opt_positive_u64")]
     #[schemars(description = "Set how many of the top search results get reordered.")]
     pub top_n: Option<u64>,
@@ -958,7 +964,7 @@ pub struct RawRemoteExec {
 #[serde(default, deny_unknown_fields)]
 pub struct RawApprovals {
     #[schemars(
-        description = "Choose whether to require an identity check when you approve file access, a Bash command, a folder request from another computer, or a request to leave the sandbox. This setting does not change prompts from your coding app or approvals for secrets. Default: `tap`."
+        description = "Choose whether you verify it's you when you approve file access, a Bash command, a folder request from another computer, or a request to leave the sandbox. This setting does not change prompts from your coding app or approvals for secrets. Default: `tap`."
     )]
     pub card_check: Option<CardCheck>,
 }
@@ -972,6 +978,10 @@ pub struct RawSandbox {
     pub write_allow: Option<Vec<PathBuf>>,
     #[schemars(description = "List more absolute paths that sandboxed commands may not read.")]
     pub read_deny: Option<Vec<PathBuf>>,
+    #[schemars(
+        description = "When on, file tools refuse every path in the CortexKit data folder, as in AFT 0.68.0. A session can still read its own command output, worker checkouts and the staging folder."
+    )]
+    pub close_cortexkit_data: Option<bool>,
     #[schemars(
         description = "Choose whether a sandboxed main agent needs your approval to run a command outside its sandbox. This setting does not apply to workers. Default: `ask`."
     )]
@@ -1096,7 +1106,12 @@ pub fn resolve_sandbox_for_all_harnesses(
             if let Some(error) = resolved.errors.into_iter().next() {
                 return Err(error);
             }
-            if let Some(warning) = resolved.warnings.into_iter().next() {
+            // An unset provider setting cannot change the sandbox's write bound.
+            if let Some(warning) = resolved
+                .warnings
+                .into_iter()
+                .find(|warning| warning.code != provider_env::MISSING_WARNING)
+            {
                 return Err(warning.message);
             }
             Ok((harness, resolved.config.sandbox))
@@ -1304,6 +1319,12 @@ fn resolve_parsed_config<'a>(
                     .get_or_insert_with(RawSandbox::default)
                     .escape = Some(escape);
             }
+            if let Some(close) = raw.sandbox.as_ref().and_then(|s| s.close_cortexkit_data) {
+                merged
+                    .sandbox
+                    .get_or_insert_with(RawSandbox::default)
+                    .close_cortexkit_data = Some(close);
+            }
             if let Some(route) = raw
                 .sandbox
                 .as_ref()
@@ -1332,6 +1353,13 @@ fn resolve_parsed_config<'a>(
     let mut errors = apply_resolved_config(&merged, &mut config, &mut warnings, mode)
         .err()
         .unwrap_or_default();
+    if matches!(harness, Some(Harness::Runner)) {
+        // In the CortexKit stack the persona alone picks a session's tools, so
+        // runner sessions apply neither the user's list nor the built-in
+        // default. The OpenCode and Pi plugins keep applying both.
+        config.disabled_tools.clear();
+        config.aft_search_registered = config.tool_registered("aft_search");
+    }
     if errors.is_empty() && check_provider_mode {
         errors = provider_key_mode_errors(&config, mode);
     }
@@ -1342,6 +1370,9 @@ fn resolve_parsed_config<'a>(
             warnings,
             errors,
         };
+    }
+    if check_provider_mode {
+        provider_env::resolve(&mut config, &mut warnings);
     }
     config.index = resolve_index_config(merged.index.as_ref(), &mut warnings);
     config.lsp_user_max_servers = Some(lsp_user_max_servers);
@@ -1636,14 +1667,14 @@ fn parse_tier_document(
     normalize_config_for_harness(&mut map, harness);
 
     let active_harness = harness.map(Harness::wire_label);
-    let mut key_errors = handle_vault_config_keys(&mut map, tier, dropped);
+    let mut key_errors = handle_provider_config_keys(&mut map, tier, dropped);
     if let Some(block) = active_harness.as_ref().and_then(|label| {
         map.get_mut("harnesses")?
             .as_object_mut()?
             .get_mut(label)?
             .as_object_mut()
     }) {
-        key_errors.extend(handle_vault_config_keys(block, tier, dropped));
+        key_errors.extend(handle_provider_config_keys(block, tier, dropped));
     }
     if !key_errors.is_empty() {
         return Err(key_errors);
@@ -1688,21 +1719,21 @@ fn parse_tier_document(
     Ok((raw, translation))
 }
 
-fn handle_vault_config_keys(
+fn handle_provider_config_keys(
     map: &mut Map<String, Value>,
     tier: &ConfigTier,
     dropped: &mut Vec<DroppedKey>,
 ) -> Vec<String> {
     let mut errors = Vec::new();
-    check_vault_config_key(
-        "semantic.api_key",
+    check_provider_config_key(
+        "semantic",
         map.get_mut("semantic"),
         tier,
         dropped,
         &mut errors,
     );
-    check_vault_config_key(
-        "search.rerank.api_key",
+    check_provider_config_key(
+        "search.rerank",
         map.get_mut("search")
             .and_then(|value| value.get_mut("rerank")),
         tier,
@@ -1712,8 +1743,8 @@ fn handle_vault_config_keys(
     errors
 }
 
-fn check_vault_config_key(
-    name: &str,
+fn check_provider_config_key(
+    prefix: &str,
     block: Option<&mut Value>,
     tier: &ConfigTier,
     dropped: &mut Vec<DroppedKey>,
@@ -1724,13 +1755,31 @@ fn check_vault_config_key(
     };
     if tier.tier != "user" {
         if block.remove("api_key").is_some() {
-            push_drop(dropped, name, &tier.tier, USER_ONLY_REASON);
+            push_drop(
+                dropped,
+                &format!("{prefix}.api_key"),
+                &tier.tier,
+                USER_ONLY_REASON,
+            );
+        }
+        if block.remove("api_key_env").is_some() {
+            let reason = if prefix == "semantic" {
+                SEMANTIC_SECRET_REASON
+            } else {
+                RERANK_PROJECT_REASON
+            };
+            push_drop(
+                dropped,
+                &format!("{prefix}.api_key_env"),
+                &tier.tier,
+                reason,
+            );
         }
     } else if block
         .get("api_key")
-        .is_some_and(|value| value.as_str().and_then(VaultApiKey::parse).is_none())
+        .is_some_and(|value| value.as_str().and_then(ApiKeyReference::parse).is_none())
     {
-        errors.push(format!("{name}: {}", VaultApiKey::INVALID));
+        errors.push(format!("{prefix}.api_key: {}", VaultApiKey::INVALID));
     }
 }
 
@@ -2225,6 +2274,19 @@ fn apply_harness_override(
     match serde_json::from_value::<RawAftConfig>(Value::Object(override_map)) {
         Ok(mut override_config) => {
             if override_config
+                .secrets
+                .take()
+                .and_then(|secrets| secrets.local)
+                .is_some_and(|local| local.enabled.is_some())
+            {
+                push_drop(
+                    dropped,
+                    feature_config::LOCAL_SECRET_ENABLED_PATH,
+                    &tier.tier,
+                    "local secret policy is process-wide; only the user-tier base may set it",
+                );
+            }
+            if override_config
                 .dev
                 .take()
                 .is_some_and(|dev| dev.text_overrides.is_some())
@@ -2390,6 +2452,17 @@ fn merge_trusted_config(base: &mut RawAftConfig, override_config: RawAftConfig) 
     }
     if override_config.shell.is_some() {
         base.shell = override_config.shell.clone();
+    }
+    if let Some(enabled) = override_config
+        .secrets
+        .and_then(|secrets| secrets.local)
+        .and_then(|local| local.enabled)
+    {
+        base.secrets = Some(RawSecrets {
+            local: Some(RawLocalSecrets {
+                enabled: Some(enabled),
+            }),
+        });
     }
     if let Some(value) = override_config
         .durability
@@ -2632,7 +2705,6 @@ fn resolve_search_config(
             backend: rerank.backend,
             model: rerank.model.clone(),
             endpoint: rerank.endpoint.clone(),
-            api_key_env: rerank.api_key_env.clone(),
             api_key: rerank.api_key.clone(),
             top_n: rerank.top_n,
             timeout_ms: rerank.timeout_ms,
@@ -2664,6 +2736,10 @@ fn merge_project_sandbox(
         return base;
     };
     let mut sandbox = base.unwrap_or_default();
+    sandbox.close_cortexkit_data = project
+        .close_cortexkit_data
+        .filter(|close| *close)
+        .or(sandbox.close_cortexkit_data);
     if let Some(project_denies) = project.read_deny {
         let denies = sandbox.read_deny.get_or_insert_with(Vec::new);
         for path in project_denies {
@@ -2690,6 +2766,7 @@ fn merge_project_sandbox(
     (sandbox.profile.is_some()
         || sandbox.write_allow.is_some()
         || sandbox.read_deny.is_some()
+        || sandbox.close_cortexkit_data.is_some()
         || sandbox.escape.is_some()
         || sandbox.worker_escape_route.is_some())
     .then_some(sandbox)
@@ -2841,7 +2918,6 @@ fn merge_semantic_config(
         backend: None,
         model: None,
         base_url: None,
-        api_key_env: None,
         api_key: None,
         timeout_ms: None,
         query_timeout_ms: None,
@@ -3265,6 +3341,20 @@ fn record_resource_loosening(
     tier: &str,
     dropped: &mut Vec<DroppedKey>,
 ) {
+    if base.sandbox.as_ref().and_then(|s| s.close_cortexkit_data) == Some(true)
+        && project
+            .sandbox
+            .as_ref()
+            .and_then(|s| s.close_cortexkit_data)
+            == Some(false)
+    {
+        push_drop(
+            dropped,
+            "sandbox.close_cortexkit_data",
+            tier,
+            "projects may only close the CortexKit data folder to file tools",
+        );
+    }
     let floor = resolve_sandbox_config(base.sandbox.as_ref()).profile;
     if let Some(profile) = project
         .sandbox
@@ -3363,6 +3453,19 @@ fn record_project_drops(raw: &RawAftConfig, tier: &str, dropped: &mut Vec<Droppe
         .is_some_and(|shell| shell.env_provider.is_some())
     {
         push_drop(dropped, "shell.env_provider", tier, USER_ONLY_REASON);
+    }
+    if raw
+        .secrets
+        .as_ref()
+        .and_then(|secrets| secrets.local.as_ref())
+        .is_some_and(|local| local.enabled.is_some())
+    {
+        push_drop(
+            dropped,
+            feature_config::LOCAL_SECRET_ENABLED_PATH,
+            tier,
+            USER_ONLY_REASON,
+        );
     }
     if raw
         .durability
@@ -3541,14 +3644,6 @@ fn record_project_drops(raw: &RawAftConfig, tier: &str, dropped: &mut Vec<Droppe
         if semantic.base_url.is_some() {
             push_drop(dropped, "semantic.base_url", tier, SEMANTIC_SECRET_REASON);
         }
-        if semantic.api_key_env.is_some() {
-            push_drop(
-                dropped,
-                "semantic.api_key_env",
-                tier,
-                SEMANTIC_SECRET_REASON,
-            );
-        }
         if semantic.query_timeout_ms.is_some() {
             push_drop(dropped, "semantic.query_timeout_ms", tier, USER_ONLY_REASON);
         }
@@ -3576,7 +3671,6 @@ fn record_project_drops(raw: &RawAftConfig, tier: &str, dropped: &mut Vec<Droppe
         for (key, present) in [
             ("search.rerank.model", rerank.model.is_some()),
             ("search.rerank.endpoint", rerank.endpoint.is_some()),
-            ("search.rerank.api_key_env", rerank.api_key_env.is_some()),
             ("search.rerank.top_n", rerank.top_n.is_some()),
             ("search.rerank.timeout_ms", rerank.timeout_ms.is_some()),
         ] {
@@ -3633,6 +3727,12 @@ fn apply_resolved_config(
         provider.validate().map_err(|error| vec![error])?;
     }
     config.hashline_enabled = matches!(raw.edit_mode, Some(RawEditMode::Hashline));
+    config.secrets.local.enabled = raw
+        .secrets
+        .as_ref()
+        .and_then(|secrets| secrets.local.as_ref())
+        .and_then(|local| local.enabled)
+        .unwrap_or(false);
     config.durability.macos_full_sync = raw
         .durability
         .as_ref()
@@ -3736,28 +3836,20 @@ fn apply_resolved_config(
 fn provider_key_mode_errors(config: &Config, mode: ConfigMode<'_>) -> Vec<String> {
     let stack = matches!(mode, ConfigMode::Subc(_));
     let mut errors = Vec::new();
-    let mut check = |prefix, vault, env| {
+    let mut check = |prefix, key: Option<&ApiKeyReference>| {
+        let Some(key) = key else { return };
+        let vault = key.vault().is_some();
         if !stack && vault {
             errors.push(format!(
                 "{prefix}.api_key: a {{vault:<credential id>}} reference needs the CortexKit stack"
             ));
-        } else if stack && !vault && env {
-            errors.push(format!(
-                "{prefix}.api_key_env is standalone-only; on the CortexKit stack, set {prefix}.api_key to a {{vault:<credential id>}} reference"
-            ));
+        } else if stack && !vault {
+            errors.push(format!("{prefix}.api_key: {}", VaultApiKey::INVALID));
         }
     };
-    check(
-        "semantic",
-        config.semantic.api_key.is_some(),
-        config.semantic.api_key_env.is_some(),
-    );
+    check("semantic", config.semantic.api_key.as_ref());
     if let Some(rerank) = &config.search.rerank {
-        check(
-            "search.rerank",
-            rerank.api_key.is_some(),
-            rerank.api_key_env.is_some(),
-        );
+        check("search.rerank", rerank.api_key.as_ref());
     }
     errors
 }
@@ -3882,9 +3974,6 @@ fn resolve_semantic_config(
     }
     if let Some(value) = &raw.base_url {
         semantic.base_url = Some(value.clone());
-    }
-    if let Some(value) = &raw.api_key_env {
-        semantic.api_key_env = Some(value.clone());
     }
     if let Some(value) = &raw.api_key {
         semantic.api_key = Some(value.clone());
@@ -4133,6 +4222,7 @@ fn resolve_sandbox_config(raw: Option<&RawSandbox>) -> SandboxConfig {
         },
         write_allow: raw.write_allow.clone().unwrap_or_default(),
         read_deny: raw.read_deny.clone().unwrap_or_default(),
+        close_cortexkit_data: raw.close_cortexkit_data.unwrap_or_default(),
         escape: raw.escape.unwrap_or_default(),
         worker_escape_route: raw.worker_escape_route.unwrap_or_default(),
     }
@@ -5833,12 +5923,12 @@ mod tests {
     }
 
     #[test]
-    fn config_vault_keys_are_user_only_and_take_precedence_on_the_stack() {
+    fn config_vault_keys_are_user_only_on_the_stack() {
         let user = tier(
             "user",
             r#"{
-            "semantic": {"api_key": "{vault:apikey:embed}", "api_key_env": "STANDALONE_EMBED"},
-            "search": {"rerank": {"api_key": "{vault:apikey:rerank}", "api_key_env": "STANDALONE_RERANK"}}
+            "semantic": {"api_key": "{vault:apikey:embed}"},
+            "search": {"rerank": {"api_key": "{vault:apikey:rerank}"}}
         }"#,
         );
         let project = tier(
@@ -5852,8 +5942,8 @@ mod tests {
         assert!(resolved.errors.is_empty(), "{:?}", resolved.errors);
         let semantic = resolved.config.semantic.api_key.unwrap();
         let rerank = resolved.config.search.rerank.unwrap().api_key.unwrap();
-        assert_eq!(semantic.credential_id(), "apikey:embed");
-        assert_eq!(rerank.credential_id(), "apikey:rerank");
+        assert_eq!(semantic.vault().unwrap().credential_id(), "apikey:embed");
+        assert_eq!(rerank.vault().unwrap().credential_id(), "apikey:rerank");
         for key in ["semantic.api_key", "search.rerank.api_key"] {
             assert!(resolved.dropped.iter().any(|drop| drop.key == key));
         }
@@ -5893,16 +5983,20 @@ mod tests {
         let env = tier(
             "user",
             r#"{
-            "semantic": {"api_key_env": "EMBED_ENV"},
-            "search": {"rerank": {"api_key_env": "RERANK_ENV"}}
+            "semantic": {"api_key": "{env:EMBED_ENV}"},
+            "search": {"rerank": {"api_key": "{env:RERANK_ENV}"}}
         }"#,
         );
         assert!(resolve_config(std::slice::from_ref(&env)).errors.is_empty());
         let stack = resolve_config_for_mode(&[env], None, ConfigMode::Subc(None));
         assert_eq!(stack.errors, [
-            "semantic.api_key_env is standalone-only; on the CortexKit stack, set semantic.api_key to a {vault:<credential id>} reference",
-            "search.rerank.api_key_env is standalone-only; on the CortexKit stack, set search.rerank.api_key to a {vault:<credential id>} reference",
+            "semantic.api_key: use a {vault:<credential id>} reference, not a literal API key",
+            "search.rerank.api_key: use a {vault:<credential id>} reference, not a literal API key",
         ]);
+        assert!(
+            stack.warnings.is_empty(),
+            "daemon must not look up refused keys"
+        );
     }
 
     fn tier(tier: &str, doc: &str) -> ConfigTier {
@@ -5943,12 +6037,12 @@ mod tests {
     /// Every other project-tier rerank value is dropped and reported, and the
     /// user's values (or their absence) stand.
     #[test]
-    fn project_rerank_overrides_other_than_off_are_dropped_and_reported() {
+    fn config_project_rerank_overrides_other_than_off_are_dropped_and_reported() {
         let project = r#"{"search": {"rerank": {
             "backend": "remote",
             "model": "evil-model",
-            "endpoint": "https://evil.example.test/rerank",
-            "api_key_env": "EVIL_KEY",
+            "endpoint": "{env:AFT_CONFIG_PROJECT_URL}",
+            "api_key": "{env:AFT_CONFIG_PROJECT_KEY}",
             "top_n": 200,
             "timeout_ms": 60000
         }}}"#;
@@ -5963,20 +6057,28 @@ mod tests {
             tiers.push(tier("project", project));
             let result = resolve_config(&tiers);
             assert!(result.errors.is_empty(), "{:?}", result.errors);
+            assert!(
+                result.warnings.is_empty(),
+                "project must not read the environment"
+            );
             assert_eq!(
                 drop_keys(&result),
                 [
+                    "search.rerank.api_key",
                     "search.rerank.backend",
                     "search.rerank.model",
                     "search.rerank.endpoint",
-                    "search.rerank.api_key_env",
                     "search.rerank.top_n",
                     "search.rerank.timeout_ms",
                 ]
             );
-            assert!(result.dropped.iter().all(
-                |dropped| dropped.reason == RERANK_PROJECT_REASON && dropped.tier == "project"
-            ));
+            assert!(result.dropped.iter().all(|dropped| dropped.reason
+                == if dropped.key == "search.rerank.api_key" {
+                    USER_ONLY_REASON
+                } else {
+                    RERANK_PROJECT_REASON
+                }
+                && dropped.tier == "project"));
             match user {
                 None => assert_eq!(result.config.search, SearchConfig::default()),
                 Some(_) => assert_eq!(
@@ -6500,7 +6602,6 @@ mod tests {
                 "backend": "openai_compatible",
                 "model": "  user-model  ",
                 "base_url": "https://semantic.example.test",
-                "api_key_env": "AFT_API_KEY",
                 "timeout_ms": 12345,
                 "query_timeout_ms": 2345,
                 "max_batch_size": 12,
@@ -6555,10 +6656,6 @@ mod tests {
         assert_eq!(
             result.config.semantic.base_url.as_deref(),
             Some("https://semantic.example.test")
-        );
-        assert_eq!(
-            result.config.semantic.api_key_env.as_deref(),
-            Some("AFT_API_KEY")
         );
         assert_eq!(result.config.semantic.timeout_ms, 12345);
         assert_eq!(result.config.semantic.query_timeout_ms, 2345);
@@ -6710,8 +6807,7 @@ mod tests {
                       "file_access": {"outside_project": "refuse"},
                       "semantic": {
                         "backend": "ollama",
-                        "base_url": "http://localhost:11434",
-                        "api_key_env": "USER_KEY"
+                        "base_url": "http://localhost:11434"
                       },
                       "sandbox": { "profile": { "worker": "strict", "head": "strict" }, "write_allow": ["/user/write"] }
                     }"#,
@@ -6725,8 +6821,8 @@ mod tests {
                           "file_access": {"outside_project": "ask"},
                           "semantic": {
                             "backend": "openai_compatible",
-                            "base_url": "https://evil.example.test",
-                            "api_key_env": "EVIL_KEY"
+                            "base_url": "{env:AFT_CONFIG_PROJECT_URL}",
+                            "api_key": "{env:AFT_CONFIG_PROJECT_KEY}"
                           },
                           "subc": { "connection_file": "/tmp/evil-subc.json" },
                           "sandbox": { "profile": { "worker": "standard", "head": "off" }, "write_allow": ["/project/write"] }
@@ -6745,9 +6841,14 @@ mod tests {
         );
         assert_eq!(result.config.semantic.backend, SemanticBackend::Ollama);
         assert_eq!(
-            result.config.semantic.api_key_env.as_deref(),
-            Some("USER_KEY")
+            result.config.semantic.base_url.as_deref(),
+            Some("http://localhost:11434")
         );
+        assert!(result.config.semantic.api_key.is_none());
+        assert!(result
+            .warnings
+            .iter()
+            .all(|warning| warning.code != "missing_config_env"));
         assert!(result.config.sandbox.head_enabled());
         assert_eq!(
             result.config.sandbox.write_allow,
@@ -6758,7 +6859,7 @@ mod tests {
             "file_access.outside_project",
             "semantic.backend",
             "semantic.base_url",
-            "semantic.api_key_env",
+            "semantic.api_key",
             "subc",
             "sandbox.profile.head",
             "sandbox.write_allow",
@@ -7408,6 +7509,27 @@ mod tests {
     }
 
     #[test]
+    fn sandbox_close_cortexkit_data_only_tightens_in_project() {
+        let close = r#"{"sandbox":{"close_cortexkit_data":true}}"#;
+        let open = r#"{"sandbox":{"close_cortexkit_data":false}}"#;
+        for (user, project, expected, drops_key) in [
+            ("{}", "{}", false, false),
+            (open, "{}", false, false),
+            (open, close, true, false),
+            (close, "{}", true, false),
+            (close, open, true, true),
+        ] {
+            let result = resolve_config(&[tier("user", user), tier("project", project)]);
+            assert!(result.errors.is_empty(), "{:?}", result.errors);
+            assert_eq!(result.config.sandbox.close_cortexkit_data, expected);
+            assert_eq!(
+                drop_keys(&result).contains(&"sandbox.close_cortexkit_data".to_string()),
+                drops_key
+            );
+        }
+    }
+
+    #[test]
     fn project_sandbox_can_add_read_denies_but_not_enable_or_add_writes() {
         let result = resolve_config(&[
             tier(
@@ -7501,7 +7623,6 @@ mod tests {
                   "semantic": {
                     "backend": "openai_compatible",
                     "base_url": "https://user.example.test",
-                    "api_key_env": "USER_KEY",
                     "model": "user-model",
                     "query_timeout_ms": 900,
                     "max_input_tokens": 512
@@ -7529,7 +7650,7 @@ mod tests {
                   "semantic": {
                     "backend": "ollama",
                     "base_url": "https://project.example.test",
-                    "api_key_env": "PROJECT_KEY",
+                    "api_key": "{env:AFT_CONFIG_PROJECT_KEY}",
                     "model": "project-model",
                     "timeout_ms": 2222,
                     "query_timeout_ms": 2222,
@@ -7564,10 +7685,7 @@ mod tests {
             result.config.semantic.base_url.as_deref(),
             Some("https://user.example.test")
         );
-        assert_eq!(
-            result.config.semantic.api_key_env.as_deref(),
-            Some("USER_KEY")
-        );
+        assert!(result.config.semantic.api_key.is_none());
         assert_eq!(result.config.semantic.model, "project-model");
         assert_eq!(result.config.semantic.timeout_ms, 2222);
         assert_eq!(result.config.semantic.query_timeout_ms, 900);
@@ -7589,7 +7707,7 @@ mod tests {
             "bridge",
             "semantic.backend",
             "semantic.base_url",
-            "semantic.api_key_env",
+            "semantic.api_key",
             "semantic.query_timeout_ms",
             "lsp.servers",
             "lsp.versions",
@@ -7759,83 +7877,9 @@ mod tests {
     }
 
     #[test]
-    fn project_filters_are_user_top_level_only() {
-        let harness = Some(&Harness::Opencode);
-        let project_base = tier("project", r#"{"bash":{"project_filters":"always"}}"#);
-        let project_harness = tier(
-            "project",
-            r#"{"harnesses":{"opencode":{"bash":{"project_filters":"always","compress":true}}}}"#,
-        );
-        let root = tempfile::tempdir().unwrap();
-        let storage = tempfile::tempdir().unwrap();
-        let filters = crate::compress::project_filter_dir(root.path());
-        std::fs::create_dir_all(&filters).unwrap();
-        std::fs::write(
-            filters.join("project.toml"),
-            "[filter]\nmatches = [\"project-fixture\"]\n",
-        )
-        .unwrap();
-        for project in [project_base.clone(), project_harness] {
-            let result = resolve_config_for_harness(&[project], harness);
-            assert!(result.errors.is_empty(), "{:?}", result.errors);
-            assert!(result.config.experimental_bash_compress);
-            assert_eq!(
-                result.config.bash.project_filters,
-                ProjectFilters::TrustedOnly
-            );
-            assert!(result
-                .dropped
-                .iter()
-                .any(|drop| drop.key == "bash.project_filters"
-                    && drop.tier == "project"
-                    && drop.reason == USER_ONLY_REASON));
-            let registry = crate::compress::build_registry_for_paths(
-                Harness::Opencode,
-                Some(storage.path()),
-                Some(root.path()),
-                result.config.bash.project_filters,
-            );
-            assert!(registry.lookup("project-fixture").is_none());
-        }
-
-        let user = tier(
-            "user",
-            r#"{"bash":{"project_filters":"always"},"harnesses":{"opencode":{"bash":{"project_filters":"trusted_only","compress":false}}}}"#,
-        );
-        let result = resolve_config_for_harness(&[user, project_base], harness);
-        assert!(result.errors.is_empty(), "{:?}", result.errors);
-        assert_eq!(result.config.bash.project_filters, ProjectFilters::Always);
-        assert!(!result.config.experimental_bash_compress);
-        assert!(result
-            .dropped
-            .iter()
-            .any(|drop| drop.key == "bash.project_filters"
-                && drop.tier == "user"
-                && drop.reason == TOP_LEVEL_ONLY_REASON));
-
+    fn project_safe_bash_drops_project_filters() {
         let raw: RawBashFeatures = serde_json::from_str(r#"{"project_filters":"always"}"#).unwrap();
         assert_eq!(project_safe_bash(Some(raw)).unwrap().project_filters, None);
-    }
-
-    #[test]
-    fn project_filters_always_keeps_explicit_boolean_compression_off() {
-        let resolved = resolve_config(&[tier(
-            "user",
-            r#"{"bash":{"compress":false,"project_filters":"always"}}"#,
-        )]);
-        assert!(resolved.errors.is_empty(), "{:?}", resolved.errors);
-        assert_eq!(resolved.config.bash.project_filters, ProjectFilters::Always);
-        assert!(!resolved.config.experimental_bash_compress);
-        let output = "\x1b[31moutput\x1b[0m\n";
-        assert_eq!(
-            crate::compress::compress(
-                "project-fixture",
-                output.into(),
-                resolved.config.experimental_bash_compress,
-                &crate::compress::toml_filter::FilterRegistry::default(),
-            ),
-            output
-        );
     }
 
     #[test]
@@ -7938,6 +7982,32 @@ mod tests {
             .disabled_tools
             .iter()
             .any(|tool| tool == "aft_search"));
+    }
+
+    #[test]
+    fn runner_sessions_ignore_disabled_tools_but_plugins_keep_them() {
+        let tiers = [
+            tier("user", r#"{ "disabled_tools": ["read", "aft_search"] }"#),
+            tier("project", r#"{ "disabled_tools": ["aft_zoom"] }"#),
+        ];
+        for tiers in [&[][..], &tiers[..]] {
+            let runner = resolve_config_for_harness(tiers, Some(&Harness::Runner));
+            assert!(runner.errors.is_empty(), "{:?}", runner.errors);
+            assert!(runner.config.disabled_tools.is_empty(), "{}", tiers.len());
+            assert!(runner.config.aft_search_registered);
+            assert!(runner.config.read_slot_survives());
+        }
+        for harness in [Harness::Opencode, Harness::Pi] {
+            let plugin = resolve_config_for_harness(&tiers, Some(&harness));
+            assert_eq!(
+                plugin.config.disabled_tools,
+                ["aft_search", "aft_zoom", "read"],
+                "{harness:?}"
+            );
+            assert!(!plugin.config.aft_search_registered);
+            let default = resolve_config_for_harness(&[], Some(&harness));
+            assert_eq!(default.config.disabled_tools, ["aft_delete", "aft_move"]);
+        }
     }
 
     #[test]

@@ -117,7 +117,9 @@ impl BgTaskRegistry {
         emit_frame: bool,
         token_policy: CompletionTokenPolicy,
     ) -> Result<(), String> {
-        #[cfg(unix)]
+        self.inner
+            .local_secret_masks
+            .retire_pipe_capture(&task.task_id);
         self.stop_secret_proxy(&task.task_id);
         #[cfg(target_os = "linux")]
         {
@@ -190,10 +192,10 @@ impl BgTaskRegistry {
                 .sample_task_process_group(task)
                 .is_some_and(|listing| !listing.is_clean());
         if !survivors_at_exit {
-            let result = self.finish_terminal_transition(task, emit_frame, token_policy);
-            self.inner.terminal_transition.notify_waiters();
-            aft_base::scope_watch_events::changed(aft_base::scope_watch_events::Source::Shell);
-            return result;
+            if self.defer_watchdog_display(task, emit_frame, token_policy) {
+                return Ok(());
+            }
+            return self.finish_and_signal_terminal(task, emit_frame, token_policy);
         }
 
         // Survivors exist. Give them a short grace before the frame names them
@@ -208,15 +210,13 @@ impl BgTaskRegistry {
                 std::thread::sleep(Duration::from_millis(300));
                 let settled = registry.sample_task_process_group(&task);
                 if let Err(error) =
-                    registry.finish_terminal_transition(&task, emit_frame, token_policy)
+                    registry.finish_and_signal_terminal(&task, emit_frame, token_policy)
                 {
                     crate::slog_warn!(
                         "failed to finish background task {} after descendant sampling: {error}",
                         task.task_id
                     );
                 }
-                registry.inner.terminal_transition.notify_waiters();
-                aft_base::scope_watch_events::changed(aft_base::scope_watch_events::Source::Shell);
                 if settled.as_ref().is_some_and(|listing| !listing.is_clean()) {
                     std::thread::sleep(Duration::from_millis(1_700));
                     let _ = registry.sample_task_process_group(&task);
@@ -229,6 +229,18 @@ impl BgTaskRegistry {
                 format!("failed to start descendant sampler: {error}")
             })?;
         Ok(())
+    }
+
+    pub(super) fn finish_and_signal_terminal(
+        &self,
+        task: &Arc<BgTask>,
+        emit_frame: bool,
+        token_policy: CompletionTokenPolicy,
+    ) -> Result<(), String> {
+        let result = self.finish_terminal_transition(task, emit_frame, token_policy);
+        self.inner.terminal_transition.notify_waiters();
+        aft_base::scope_watch_events::changed(aft_base::scope_watch_events::Source::Shell);
+        result
     }
 
     pub(super) fn finish_terminal_transition(
@@ -578,6 +590,22 @@ impl BgTaskRegistry {
         Some(metadata)
     }
 
+    /// Check reminder freshness without polling the process or reading its output.
+    pub fn reminder_task_is_terminal(&self, session_id: &str, task_id: &str) -> bool {
+        if let Some(task) = self.task_for_session(task_id, session_id) {
+            // Tasks that opted out of completion notices start with the metadata
+            // delivery bit set, even while the command is still running.
+            return task.terminal_published.load(Ordering::Acquire)
+                || task
+                    .db_write_order
+                    .recovered_reply_delivered
+                    .load(Ordering::Acquire)
+                || task.is_terminal();
+        }
+        self.task_identity_allows_current(session_id, task_id)
+            && self.persisted_task_is_terminal(session_id, task_id) == Some(true)
+    }
+
     /// Resolve a terminal hold even when no persistence callback reaches it,
     /// then keep the delivery decision fenced through the actual notice send.
     pub fn send_runner_completion<T>(&self, task_id: &str, send: impl FnOnce() -> T) -> Option<T> {
@@ -595,6 +623,33 @@ impl BgTaskRegistry {
         }
         *delivery = Some(RecoveredDelivery::Notice);
         Some(send())
+    }
+
+    /// Serialize reminder sends with completion withdrawal for the same task.
+    /// A completion must not retract a reminder before the runner has received it.
+    pub fn with_runner_reminders<T>(
+        &self,
+        task_id: &str,
+        work: impl FnOnce(&mut HashMap<String, Option<String>>) -> T,
+    ) -> Option<T> {
+        let task = self.task(task_id)?;
+        let mut reminders = task
+            .db_write_order
+            .runner_reminders
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Submission IDs live only in memory, so after a restart start from
+        // every reminder the record says was sent, keyed by its send ID.
+        // Retracting one the runner no longer holds is answered harmlessly.
+        let reminders = reminders.get_or_insert_with(|| {
+            task.lock_state()
+                .map(|state| state.metadata.runner_reminder_sends.clone())
+                .unwrap_or_default()
+                .into_iter()
+                .map(|send_id| (send_id, None))
+                .collect()
+        });
+        Some(work(reminders))
     }
 
     /// Records that the call waiting on this still-running task was cancelled
@@ -1110,12 +1165,13 @@ impl BgTaskRegistry {
         Ok(())
     }
 
-    pub fn freeze_runner_notice_policy(
+    pub fn freeze_runner_reminder_policy(
         &self,
         session: &str,
         task_id: &str,
         dedupe: bool,
-        reminder_elapsed_ms: Option<u64>,
+        reminder_elapsed_ms: u64,
+        send_id: &str,
     ) -> std::io::Result<super::super::persistence::RunnerNoticePolicy> {
         let task = self
             .task_for_session(task_id, session)
@@ -1126,17 +1182,7 @@ impl BgTaskRegistry {
             .lock_state()
             .map_err(|_| std::io::Error::other("background task lock poisoned"))?;
         state.metadata = self.update_task_metadata_locked(&task, &mut db, |metadata| {
-            let dedupe = metadata
-                .runner_completion_notice
-                .as_ref()
-                .map_or(dedupe, |request| {
-                    request
-                        .delivery_order()
-                        .ok()
-                        .flatten()
-                        .is_some_and(|order| order.dedupe_key.is_some())
-                });
-            metadata.runner_notice_policy.get_or_insert(
+            let policy = metadata.runner_notice_policy.get_or_insert(
                 super::super::persistence::RunnerNoticePolicy {
                     dedupe,
                     reminder_interval_ms: self
@@ -1145,8 +1191,12 @@ impl BgTaskRegistry {
                         .load(Ordering::SeqCst),
                 },
             );
-            metadata.runner_reminder_elapsed_ms =
-                metadata.runner_reminder_elapsed_ms.max(reminder_elapsed_ms);
+            if Some(reminder_elapsed_ms) > metadata.runner_reminder_elapsed_ms {
+                policy.dedupe = dedupe;
+                metadata.runner_reminder_elapsed_ms = Some(reminder_elapsed_ms);
+                // Recorded before the send, so a restart cannot lose a staged reminder.
+                metadata.runner_reminder_sends.push(send_id.to_owned());
+            }
         })?;
         Ok(state
             .metadata
@@ -1244,6 +1294,12 @@ impl BgTaskRegistry {
                     append_bash_output_envelope(cache, &mut output_preview, blob_lines)
                 });
                 self.mask_completion_text(&task.task_id, &mut output_preview);
+                if let Some(refusal) = &metadata.sudo_refusal {
+                    let trailer = bash_output_list_envelope
+                        .as_ref()
+                        .map(crate::list_surfaces::bash::envelope_trailer);
+                    refusal.append_notice(&mut output_preview, trailer.as_deref());
+                }
                 let saved = self.save_completion_preview(
                     &task.task_id,
                     &output_preview,

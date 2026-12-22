@@ -532,7 +532,9 @@ impl Fixture {
             Box::new(crate::parser::TreeSitterProvider::new()),
             config,
         ));
-        let pool = Arc::new(Mutex::new(crate::db::open(&root.join("aft.db")).unwrap()));
+        let pool = Arc::new(crate::db::DbMutex::new(
+            crate::db::open(&root.join("aft.db")).unwrap(),
+        ));
         ctx.set_db(pool.clone());
         ctx.bash_background().set_db_pool(pool);
         ctx.bash_background()

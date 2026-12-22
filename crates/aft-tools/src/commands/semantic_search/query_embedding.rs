@@ -2,6 +2,10 @@
 
 use super::{waits, AppContext, EmbeddingModel, QueryBudget};
 
+#[cfg(test)]
+#[path = "query_embedding_tests.rs"]
+mod tests;
+
 thread_local! {
     /// A query vector the caller already computed for one query text; see
     /// [`with_precomputed_query_vector`].
@@ -64,7 +68,7 @@ pub(super) fn embed_query_for_dimension(
     let query_budget = QueryBudget::from_config(&semantic_config);
     let needs_model = |model: Option<&EmbeddingModel>| {
         model.is_none_or(|model| {
-            !model.uses_vault_key(semantic_config.api_key.as_ref())
+            !model.uses_api_key_reference(semantic_config.api_key.as_ref())
                 || pin.is_some_and(|pin| !model.uses_synapse_default_pin(pin))
         })
     };

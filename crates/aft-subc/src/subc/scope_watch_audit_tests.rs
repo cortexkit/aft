@@ -222,7 +222,7 @@ async fn scope_watch_pending_push_with_already_ended_answer_kills_once() {
         config.project_root = Some(root.as_path().into());
         config.storage_dir = Some(dir.path().join("store"));
     });
-    ctx.set_db(Arc::new(StdMutex::new(
+    ctx.set_db(Arc::new(crate::db::DbMutex::new(
         crate::db::open(&dir.path().join("aft.db")).unwrap(),
     )));
     let executor = Arc::new(Executor::new());
@@ -599,7 +599,7 @@ fn database_fixture(
 ) -> (
     tempfile::TempDir,
     Arc<AppContext>,
-    Arc<StdMutex<crate::db::TrackedConnection>>,
+    Arc<crate::db::DbMutex>,
     Arc<Executor>,
 ) {
     let (dir, root) = test_support::test_root(name);
@@ -608,7 +608,7 @@ fn database_fixture(
         config.project_root = Some(root.as_path().into());
         config.storage_dir = Some(dir.path().join("store"));
     });
-    let db = Arc::new(StdMutex::new(
+    let db = Arc::new(crate::db::DbMutex::new(
         crate::db::open(&dir.path().join("aft.db")).unwrap(),
     ));
     ctx.set_db(db.clone());
@@ -683,7 +683,7 @@ async fn scope_watch_census_skips_bad_grant_and_held_rows_without_hiding_valid_s
     }
     let (control, _pending, _frames) = control(&["scope.describe", "scope.watch"]);
     let runs = Arc::new(run_scope::RunScopes::new(control));
-    let inventory = work_scopes(executor, runs).await;
+    let inventory = work_scopes(executor, runs, scope_watch::Census::Full).await;
     assert!(
         inventory.failed.is_empty(),
         "row corruption is not a database read failure"
@@ -768,4 +768,117 @@ async fn scope_watch_confirmed_grant_cleanup_keeps_retrying_under_full_coverage(
     );
     worker.abort();
     let _ = worker.await;
+}
+
+/// A ledger-only change must not read the shell inventory again, and must not
+/// lose it either. A shell hint, a failed shell read and the backstop must.
+#[tokio::test(start_paused = true)]
+async fn scope_census_reads_shells_again_only_after_a_shell_change_or_a_failed_read() {
+    use scope_watch::{Census, Inventory, Source};
+    let (control, pending, mut frames) = control(&["scope.describe", "scope.watch"]);
+    let hints = Arc::new(TestHints::default());
+    let reads = Arc::new(StdMutex::new(Vec::new()));
+    let shells = Arc::new(StdMutex::new(Some(vec![stamp(0)])));
+    let held = Arc::new(StdMutex::new(Vec::new()));
+    let (seen, shell_source, held_source) = (reads.clone(), shells.clone(), held.clone());
+    let (_handle, mut ended, worker) = start_with_scope_source_impl(
+        control,
+        Arc::new(Executor::new()),
+        Duration::from_secs(60),
+        erase_scope_source(move |census| {
+            seen.lock().unwrap().push(census);
+            let mut inventory = Inventory::default();
+            match (census, shell_source.lock().unwrap().clone()) {
+                (Census::KeepShell, _) => inventory.keep_shell = true,
+                (Census::Full, Some(shells)) => inventory.add(Source::Shell, shells),
+                (Census::Full, None) => inventory = Inventory::unread(),
+            }
+            inventory.add(Source::Held, held_source.lock().unwrap().clone());
+            std::future::ready(inventory)
+        }),
+        None,
+        None,
+        None,
+        Some(hints.clone()),
+    );
+    let watch = request(&mut frames, "scope.watch").await;
+    assert_eq!(snapshot(&pending, &watch), 1);
+    turns().await;
+    let settle = || async {
+        turns().await;
+        tokio::time::advance(scope_watch::DEBOUNCE).await;
+        turns().await;
+    };
+    let take = || std::mem::take(&mut *reads.lock().unwrap());
+    assert_eq!(take(), [Census::Full], "the first read covers everything");
+
+    for _ in 0..3 {
+        hints.changed(Source::Held);
+        settle().await;
+    }
+    assert_eq!(take(), [Census::KeepShell; 3]);
+    assert!(
+        frames.try_recv().is_err(),
+        "the unread shell scope must stay watched"
+    );
+
+    hints.changed(Source::Held);
+    hints.changed(Source::Shell);
+    settle().await;
+    assert_eq!(take(), [Census::Full]);
+
+    // A failed read proves nothing about the shells, so the next change of any
+    // source must try them again while the last known scope stays watched.
+    *shells.lock().unwrap() = None;
+    hints.changed(Source::Shell);
+    settle().await;
+    hints.changed(Source::Held);
+    settle().await;
+    assert_eq!(take(), [Census::Full; 2]);
+    assert!(frames.try_recv().is_err());
+
+    *shells.lock().unwrap() = Some(vec![stamp(0)]);
+    hints.changed(Source::Held);
+    settle().await;
+    hints.changed(Source::Held);
+    settle().await;
+    assert_eq!(take(), [Census::Full, Census::KeepShell]);
+    assert!(ended.try_recv().is_err());
+    worker.abort();
+    let _ = worker.await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ledger_only_census_leaves_every_shell_registry_unread() {
+    use crate::db::call_ledger as ledger;
+    let (_dir, ctx, db, executor) = database_fixture("scope-watch-ledger-census");
+    let root = ProjectRootId::from_path(ctx.config().project_root.as_ref().unwrap()).unwrap();
+    let scope = stamp(1);
+    spawn_scoped(&ctx, &root, &scope, "sleep 30");
+    let _stop = aft_engine::test_bridge::bash_remote::registry_support::registry_cases::KillTasksOnDrop::new(ctx.bash_background().clone());
+    ledger::admit(
+        &db.lock().unwrap(),
+        &ledger::Key {
+            carrier: "direct".into(),
+            call_key: "ledger-only".into(),
+        },
+        "digest",
+        Some(&ledger::ScopeIdentity {
+            owner: "direct".into(),
+            scope_ref: "held-only".into(),
+            scope_epoch: 1,
+        }),
+        ledger::State::Prepared,
+    )
+    .unwrap();
+    let (control, _pending, _frames) = control(&["scope.describe", "scope.watch"]);
+    let runs = Arc::new(run_scope::RunScopes::new(control));
+    let full = work_scopes(executor.clone(), runs.clone(), scope_watch::Census::Full).await;
+    assert_eq!(full.sources[0].len(), 1);
+    let mut held = work_scopes(executor, runs, scope_watch::Census::KeepShell).await;
+    assert!(held.sources[0].is_empty(), "no shell registry was read");
+    assert_eq!(held.sources[2].len(), 1);
+    held.retain_unread(&full);
+    assert_eq!(held.scopes(), full.scopes());
 }

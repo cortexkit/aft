@@ -1,0 +1,9 @@
+export const outcome = view.completion.outcome ?? view.record.outcome
+
+export const reason = view.completion.reason ?? view.record.reason ?? ""
+
+export const failed = outcome == "error" || (outcome == null && view.call.isError == true)
+
+export const denied = reason == "consent" || Contains(reason, "denied") || Contains(reason, "outside") || Contains(reason, "not_allowed") || Contains(reason, "declined")
+
+export const failure = failed ? (denied ? $W{not_allowed} : (Contains(reason, "not_found") ? $W{not_found} : $W{failed})) : null

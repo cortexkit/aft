@@ -4,6 +4,7 @@
 //! children. AFT never edits the user's shell startup files or global Git
 //! configuration, so an operator's terminal keeps its existing behavior.
 
+use crate::process_spawn::CommandExt as _;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
@@ -24,6 +25,8 @@ pub(crate) use launch_names::launch_locale_is_safe;
 #[doc(hidden)]
 pub use launch_names::{bash_launch_environment_names, bash_launch_locale_is_safe};
 
+#[cfg(all(test, unix))]
+mod hook_resolver_tests;
 #[cfg(unix)]
 mod host_path;
 #[cfg(unix)]
@@ -35,7 +38,6 @@ pub(crate) use host_path::ManagedPathEntry;
 
 pub const GIT_HOOKS_DIR_NAME: &str = "git-hooks";
 const ALFONSO_TEST_THREADS_FILE: &str = "alfonso-test-threads";
-const DEFAULT_WORKER_TEST_THREADS: u32 = 4;
 const MAX_WORKER_TEST_THREADS: u32 = 256;
 const NEXT_TEST_THREADS_ENV: &str = "NEXTEST_TEST_THREADS";
 const RUST_TEST_THREADS_ENV: &str = "RUST_TEST_THREADS";
@@ -98,8 +100,6 @@ const SUBC_IDENTITY_ENV_KEYS: [&str; 3] = [
 ];
 
 static WORKER_TEST_THREAD_LOGGED_WORKTREES: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
-static WORKER_TEST_THREAD_OVERSIZE_LOGGED_WORKTREES: OnceLock<Mutex<HashSet<PathBuf>>> =
-    OnceLock::new();
 
 #[derive(Debug, PartialEq, Eq)]
 enum WorkerTestThreadBudgetIssue {
@@ -129,10 +129,14 @@ fn inject_worker_test_threads_with(
         return;
     }
 
-    let (threads, issue) = worker_test_thread_budget(project_root);
-    if let Some(issue) = issue {
-        log_worker_test_thread_fallback_once(project_root, issue);
-    }
+    let threads = match worker_test_thread_budget(project_root) {
+        Ok(Some(threads)) => threads,
+        Ok(None) => return,
+        Err(issue) => {
+            log_worker_test_thread_skipped_once(project_root, issue);
+            return;
+        }
+    };
     let threads = threads.to_string();
     for name in missing {
         environment.insert(name.to_string(), threads.clone());
@@ -170,106 +174,89 @@ fn worker_test_thread_budget_path(project_root: &Path) -> Option<PathBuf> {
 
 /// Reject oversized budgets instead of letting a corrupt file overwhelm the
 /// shared machine; valid values are always between one and 256 threads.
-fn worker_test_thread_budget(project_root: &Path) -> (u32, Option<WorkerTestThreadBudgetIssue>) {
+fn worker_test_thread_budget(
+    project_root: &Path,
+) -> Result<Option<u32>, WorkerTestThreadBudgetIssue> {
     let Some(path) = worker_test_thread_budget_path(project_root) else {
-        return (
-            DEFAULT_WORKER_TEST_THREADS,
-            Some(WorkerTestThreadBudgetIssue::Invalid(
-                "worktree has no parent directory",
-            )),
-        );
+        return Err(WorkerTestThreadBudgetIssue::Invalid(
+            "worktree has no parent directory",
+        ));
     };
     let contents = match fs::read(&path) {
         Ok(contents) => contents,
-        Err(_) => {
-            return (
-                DEFAULT_WORKER_TEST_THREADS,
-                Some(WorkerTestThreadBudgetIssue::Invalid(
-                    "budget file is absent or unreadable",
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return match fs::symlink_metadata(&path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                _ => Err(WorkerTestThreadBudgetIssue::Invalid(
+                    "budget file is unreadable",
                 )),
-            )
+            };
+        }
+        Err(_) => {
+            return Err(WorkerTestThreadBudgetIssue::Invalid(
+                "budget file is unreadable",
+            ))
         }
     };
     let Ok(contents) = std::str::from_utf8(&contents) else {
-        return (
-            DEFAULT_WORKER_TEST_THREADS,
-            Some(WorkerTestThreadBudgetIssue::Invalid(
-                "budget file is not valid UTF-8",
-            )),
-        );
+        return Err(WorkerTestThreadBudgetIssue::Invalid(
+            "budget file is not valid UTF-8",
+        ));
     };
     let Some(digits) = contents.strip_suffix('\n') else {
-        return (
-            DEFAULT_WORKER_TEST_THREADS,
-            Some(WorkerTestThreadBudgetIssue::Invalid(
-                "budget file must contain a decimal integer and newline",
-            )),
-        );
+        return Err(WorkerTestThreadBudgetIssue::Invalid(
+            "budget file must contain a decimal integer and newline",
+        ));
     };
     if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-        return (
-            DEFAULT_WORKER_TEST_THREADS,
-            Some(WorkerTestThreadBudgetIssue::Invalid(
-                "budget file does not contain a positive decimal integer",
-            )),
-        );
+        return Err(WorkerTestThreadBudgetIssue::Invalid(
+            "budget file does not contain a positive decimal integer",
+        ));
     }
     let significant = digits.trim_start_matches('0');
     if significant.is_empty() {
-        return (
-            DEFAULT_WORKER_TEST_THREADS,
-            Some(WorkerTestThreadBudgetIssue::Invalid(
-                "budget file does not contain a positive decimal integer",
-            )),
-        );
+        return Err(WorkerTestThreadBudgetIssue::Invalid(
+            "budget file does not contain a positive decimal integer",
+        ));
     }
     if significant.len() > 3 || (significant.len() == 3 && significant > "256") {
-        return (
-            DEFAULT_WORKER_TEST_THREADS,
-            Some(WorkerTestThreadBudgetIssue::Oversized(digits.to_string())),
-        );
+        return Err(WorkerTestThreadBudgetIssue::Oversized(digits.to_string()));
     }
-    match significant.parse::<u32>() {
-        Ok(threads) => (threads, None),
-        Err(_) => (
-            DEFAULT_WORKER_TEST_THREADS,
-            Some(WorkerTestThreadBudgetIssue::Invalid(
-                "budget file does not contain a positive decimal integer",
-            )),
-        ),
-    }
+    significant.parse::<u32>().map(Some).map_err(|_| {
+        WorkerTestThreadBudgetIssue::Invalid(
+            "budget file does not contain a positive decimal integer",
+        )
+    })
 }
 
-fn log_worker_test_thread_fallback_once(worktree: &Path, issue: WorkerTestThreadBudgetIssue) {
-    match issue {
+fn log_worker_test_thread_skipped_once(worktree: &Path, issue: WorkerTestThreadBudgetIssue) {
+    with_worker_test_thread_log_once(worktree, || match issue {
         WorkerTestThreadBudgetIssue::Invalid(reason) => {
-            let logged = WORKER_TEST_THREAD_LOGGED_WORKTREES.get_or_init(Default::default);
-            let Ok(mut logged) = logged.lock() else {
-                return;
-            };
-            if logged.insert(worktree.to_path_buf()) {
-                log::debug!(
-                    "using {DEFAULT_WORKER_TEST_THREADS} test threads for worker bash in {}: {reason}",
-                    worktree.display()
-                );
-            }
+            log::debug!(
+                "skipping worker test thread budget for {}: {reason}",
+                worktree.display()
+            );
         }
         WorkerTestThreadBudgetIssue::Oversized(value) => {
-            let logged = WORKER_TEST_THREAD_OVERSIZE_LOGGED_WORKTREES.get_or_init(Default::default);
-            let Ok(mut logged) = logged.lock() else {
-                return;
-            };
-            if logged.insert(worktree.to_path_buf()) {
-                let path = worker_test_thread_budget_path(worktree)
-                    .unwrap_or_else(|| PathBuf::from(ALFONSO_TEST_THREADS_FILE));
-                log::warn!(
-                    "worker test thread budget file {} contains value {}; using {DEFAULT_WORKER_TEST_THREADS} threads for {} because budgets above {MAX_WORKER_TEST_THREADS} are invalid",
+            let path = worker_test_thread_budget_path(worktree)
+                .unwrap_or_else(|| PathBuf::from(ALFONSO_TEST_THREADS_FILE));
+            log::warn!(
+                    "worker test thread budget file {} contains value {}; skipping budget for {} because budgets above {MAX_WORKER_TEST_THREADS} are invalid",
                     path.display(),
                     value,
                     worktree.display()
                 );
-            }
         }
+    });
+}
+
+fn with_worker_test_thread_log_once(worktree: &Path, log: impl FnOnce()) {
+    let logged = WORKER_TEST_THREAD_LOGGED_WORKTREES.get_or_init(Default::default);
+    let Ok(mut logged) = logged.lock() else {
+        return;
+    };
+    if logged.insert(worktree.to_path_buf()) {
+        log();
     }
 }
 
@@ -352,6 +339,14 @@ probe_value() {
   fi
   return 0
 }
+
+# Like probe_value, but returns the resolver's own exit status when it neither
+# timed out nor lost its output, so a caller can tell an absent config key (1)
+# from an option this Git does not know (129).
+probe_value_status() {
+  probe_value "$@" || return
+  return "$probe_status"
+}
 if [ -z "$reentered" ]; then
   : # Most hooks have no attribution pre-dispatch step.
 @PRE_DISPATCH@
@@ -369,27 +364,144 @@ dispatch_candidate() {
   fi
 }
 
-repo_root=$(probe_value git rev-parse --show-toplevel) || exit 1
-if [ -z "$repo_root" ]; then
-  repo_root=$(probe_value git rev-parse --absolute-git-dir) || exit 1
+nl='
+'
+tab=$(printf '\t')
+
+is_absolute_dir() {
+  case "$1" in
+    /*|[A-Za-z]:[\\/]*) [ -d "$1" ] ;;
+    *) return 1 ;;
+  esac
+}
+
+# Every resolver call starts a Git process, and reference-transaction runs for
+# each phase of every ref update, so one call reads the repository layout. Git
+# prints one line per option, in order. In a bare repository, or inside a Git
+# directory, --show-toplevel fails with 128 before printing anything; the
+# absolute Git directory then stands in for the work tree.
+#
+# Git prints paths verbatim, so a newline inside a path adds a line and the
+# lines no longer map to the options. Only the expected number of lines, with
+# the absolute paths naming existing directories, is accepted; anything else
+# (a newline in a path, or older Git that printed nothing for --show-toplevel
+# in a bare repository) falls back to one query per value, each captured whole.
+repo_root=
+git_dir=
+layout_known=
+repo_info=$(probe_value git rev-parse --show-toplevel --absolute-git-dir --git-common-dir) || exit 1
+if [ -n "$repo_info" ]; then
+  case "$repo_info" in
+    *"$nl"*"$nl"*"$nl"*) ;;
+    *"$nl"*"$nl"*)
+      repo_root=${repo_info%%"$nl"*}
+      rest=${repo_info#*"$nl"}
+      absolute_git_dir=${rest%%"$nl"*}
+      git_dir=${rest#*"$nl"}
+      if is_absolute_dir "$repo_root" && is_absolute_dir "$absolute_git_dir" && [ -n "$git_dir" ]; then
+        layout_known=1
+      fi
+      ;;
+  esac
+else
+  repo_info=$(probe_value git rev-parse --absolute-git-dir --git-common-dir) || exit 1
+  if [ -z "$repo_info" ]; then
+    # Not inside a repository at all.
+    exit 0
+  fi
+  case "$repo_info" in
+    *"$nl"*"$nl"*) ;;
+    *"$nl"*)
+      repo_root=${repo_info%%"$nl"*}
+      git_dir=${repo_info#*"$nl"}
+      if is_absolute_dir "$repo_root" && [ -n "$git_dir" ]; then
+        layout_known=1
+      fi
+      ;;
+  esac
+fi
+if [ -z "$layout_known" ]; then
+  git_dir=
+  repo_root=$(probe_value git rev-parse --show-toplevel) || exit 1
+  if [ -z "$repo_root" ]; then
+    repo_root=$(probe_value git rev-parse --absolute-git-dir) || exit 1
+  fi
 fi
 if [ -z "$repo_root" ]; then
   exit 0
 fi
 
 # Resolve core.hooksPath from configuration scopes in descending precedence:
-# worktree > local > global > system. We query each scope explicitly because
-# the ambient environment injects a command-scope core.hooksPath pointing to this
-# dispatcher; scoped queries exclude command-scope overrides and reflect the
-# hook path Git would have resolved natively.
+# worktree > local > global > system. The ambient environment injects a
+# command-scope core.hooksPath pointing to this dispatcher, so command-scope
+# values are ignored; the remaining scopes reflect the hook path Git would have
+# resolved natively. Within a scope the last value wins, and an empty value
+# counts as unset, as with `git config <scope> --get`. Include directives stay
+# unread, as they are for a query naming one scope.
 configured_hooks=
 if [ -z "$reentered" ]; then
-for scope in --worktree --local --global --system; do
-  configured_hooks=$(probe_value git config "$scope" --get core.hooksPath) || exit 1
-  if [ -n "$configured_hooks" ]; then
-    break
-  fi
-done
+config_values=$(probe_value_status git config --no-includes --show-scope --get-all core.hooksPath)
+config_status=$?
+case "$config_status" in
+  124|125) exit 1 ;;
+  0|1) scoped_config=1 ;;
+  # Git before 2.26 has no --show-scope.
+  *) scoped_config= ;;
+esac
+if [ -n "$scoped_config" ]; then
+  # Status 1 means no scope sets the key. Each line is "<scope><TAB><value>",
+  # and Git reads the scopes in the order system, global, local, worktree,
+  # command. Values are printed verbatim, so a newline inside a value splits it
+  # across lines: any line that is not a known scope and a tab, or a scope that
+  # comes before the previous line's scope, means the records cannot be
+  # trusted, and the per-scope queries below read each value whole instead.
+  worktree_hooks=
+  local_hooks=
+  global_hooks=
+  system_hooks=
+  previous_rank=0
+  rest=$config_values
+  while [ -n "$rest" ]; do
+    line=${rest%%"$nl"*}
+    case "$rest" in
+      *"$nl"*) rest=${rest#*"$nl"} ;;
+      *) rest= ;;
+    esac
+    case "$line" in
+      *"$tab"*) ;;
+      *) scoped_config=; break ;;
+    esac
+    scope=${line%%"$tab"*}
+    value=${line#*"$tab"}
+    case "$scope" in
+      system) rank=1; system_hooks=$value ;;
+      global) rank=2; global_hooks=$value ;;
+      local) rank=3; local_hooks=$value ;;
+      worktree) rank=4; worktree_hooks=$value ;;
+      command) rank=5 ;;
+      *) scoped_config=; break ;;
+    esac
+    if [ "$rank" -lt "$previous_rank" ]; then
+      scoped_config=
+      break
+    fi
+    previous_rank=$rank
+  done
+fi
+if [ -n "$scoped_config" ]; then
+  for configured_hooks in "$worktree_hooks" "$local_hooks" "$global_hooks" "$system_hooks"; do
+    if [ -n "$configured_hooks" ]; then
+      break
+    fi
+  done
+else
+  for scope in --worktree --local --global --system; do
+    configured_hooks=$(probe_value git config "$scope" --get core.hooksPath) || exit 1
+    if [ -n "$configured_hooks" ]; then
+      break
+    fi
+  done
+fi
 
 if [ -n "$configured_hooks" ]; then
   case "$configured_hooks" in
@@ -415,7 +527,12 @@ if [ "${AFT_GIT_HOOK_NATIVE_OWNER:-}" = "$$:$hook_name" ]; then
 fi
 AFT_GIT_HOOK_NATIVE_OWNER="$$:$hook_name"
 export AFT_GIT_HOOK_NATIVE_OWNER
-git_dir=$(probe_value git rev-parse --git-common-dir) || exit 1
+# The layout query above supplied the common Git directory. When that query
+# could not be trusted, ask for it separately, then for the Git directory if
+# the common one is empty.
+if [ -z "$layout_known" ]; then
+  git_dir=$(probe_value git rev-parse --git-common-dir) || exit 1
+fi
 if [ -z "$git_dir" ]; then
   git_dir=$(probe_value git rev-parse --git-dir) || exit 1
 fi
@@ -608,6 +725,41 @@ fn append_managed_git_config(environment: &mut HashMap<String, String>, storage_
     );
 }
 
+const SECRET_PROXY_GIT_KEYS: [&str; 5] = [
+    "http.proxy",
+    "http.sslCAInfo",
+    "credential.helper",
+    "core.askPass",
+    "http.proxyAuthMethod",
+];
+
+/// Append per-call Git transport settings after existing Git configuration entries.
+/// These values are injected at exec only, never into the persisted task payload.
+pub(crate) fn append_secret_proxy_git_config(
+    environment: &mut HashMap<String, String>,
+    proxy: &str,
+    bundle: &Path,
+) {
+    environment.retain(|name, _| {
+        !name.eq_ignore_ascii_case("GIT_ASKPASS") && !name.eq_ignore_ascii_case("SSH_ASKPASS")
+    });
+    environment.insert("GIT_TERMINAL_PROMPT".into(), "0".into());
+    let count = git_config_count(environment).unwrap_or(0);
+    // Git's default waits for a challenge. The call already has its proxy
+    // credentials, so send Basic on the first CONNECT instead of retrying.
+    let values = [proxy, &bundle.to_string_lossy(), "", "", "basic"];
+    for (offset, (key, value)) in SECRET_PROXY_GIT_KEYS.into_iter().zip(values).enumerate() {
+        let index = count + offset;
+        environment.insert(format!("GIT_CONFIG_KEY_{index}"), key.into());
+        environment.insert(format!("GIT_CONFIG_VALUE_{index}"), value.into());
+    }
+    environment.insert(
+        "GIT_CONFIG_COUNT".into(),
+        (count + SECRET_PROXY_GIT_KEYS.len()).to_string(),
+    );
+    environment.insert("AFT_MANAGED_GIT_PROXY".into(), count.to_string());
+}
+
 fn remove_managed_git_config<V: AsRef<std::ffi::OsStr> + From<String> + Clone>(
     environment: &mut HashMap<String, V>,
     storage_root: &Path,
@@ -615,8 +767,33 @@ fn remove_managed_git_config<V: AsRef<std::ffi::OsStr> + From<String> + Clone>(
     let Some(count) = git_config_count(environment) else {
         return;
     };
+    let proxy_len = SECRET_PROXY_GIT_KEYS.len();
+    let managed_proxy = environment
+        .remove("AFT_MANAGED_GIT_PROXY")
+        .and_then(|value| {
+            value
+                .as_ref()
+                .to_str()
+                .and_then(|value| value.parse::<usize>().ok())
+        })
+        .filter(|start| start.checked_add(proxy_len).is_some_and(|end| end <= count))
+        .filter(|start| {
+            SECRET_PROXY_GIT_KEYS
+                .into_iter()
+                .enumerate()
+                .all(|(offset, key)| {
+                    environment[&format!("GIT_CONFIG_KEY_{}", start + offset)].as_ref()
+                        == std::ffi::OsStr::new(key)
+                })
+        });
+    if managed_proxy.is_some() {
+        environment.remove("GIT_TERMINAL_PROMPT");
+    }
     let mut entries = Vec::new();
     for index in 0..count {
+        if managed_proxy.is_some_and(|start| (start..start + proxy_len).contains(&index)) {
+            continue;
+        }
         let key = environment[&format!("GIT_CONFIG_KEY_{index}")].clone();
         let value = environment[&format!("GIT_CONFIG_VALUE_{index}")].clone();
         if key.as_ref() != std::ffi::OsStr::new("core.hooksPath")
@@ -1229,7 +1406,7 @@ fn probe_gh_shim_binary_with_budget(
         command.process_group(0);
     }
     let mut child = command
-        .spawn()
+        .spawn_locked()
         .map_err(|error| format!("could not execute --shim-version probe: {error}"))?;
     let deadline = Instant::now() + budget;
     let status = loop {
@@ -1300,7 +1477,7 @@ fn existing_gh_entry_is_valid(shims_dir: &Path) -> bool {
         return false;
     };
     let Some(binary) = wrapper
-        .strip_prefix("@echo off\r\n\"")
+        .strip_prefix(crate::gh_shim_paths::WINDOWS_GH_CMD_PREFIX)
         .and_then(|line| line.strip_suffix("\" gh-shim %*\r\n"))
         .map(|path| PathBuf::from(path.replace("%%", "%")))
     else {
@@ -2156,7 +2333,8 @@ fn windows_gh_posix(binary: &Path) -> Vec<u8> {
         .to_string_lossy()
         .replace('\\', "/")
         .replace('\'', "'\\''");
-    format!("#!/bin/sh\nexec '{rendered}' gh-shim \"$@\"\n").into_bytes()
+    let enabled = crate::gh_shim_paths::GH_SHIM_ENABLED_ENV;
+    format!("#!/bin/sh\nexport {enabled}=1\nexec '{rendered}' gh-shim \"$@\"\n").into_bytes()
 }
 
 #[cfg(test)]
@@ -2338,12 +2516,20 @@ mod tests {
     }
 
     #[test]
-    fn worker_thread_budget_defaults_invalid_and_oversized_files() {
+    fn worker_thread_budget_skips_absent_invalid_and_oversized_files() {
         let container = tempfile::tempdir().unwrap();
         let root = container.path().join("worktree");
         fs::create_dir(&root).unwrap();
 
-        assert_eq!(worker_test_thread_budget(&root).0, 4);
+        assert_eq!(worker_test_thread_budget(&root), Ok(None));
+        let mut environment = HashMap::new();
+        inject_worker_test_threads_with(&root, &mut environment, |_| false);
+        assert!(environment.is_empty());
+        assert!(!WORKER_TEST_THREAD_LOGGED_WORKTREES
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap()
+            .contains(&root));
         for contents in [
             b"\n".as_slice(),
             b"garbage\n",
@@ -2353,25 +2539,42 @@ mod tests {
             b"\xff\n",
         ] {
             test_thread_file(&root, Some(contents));
-            assert_eq!(worker_test_thread_budget(&root).0, 4, "{contents:?}");
+            assert!(
+                matches!(
+                    worker_test_thread_budget(&root),
+                    Err(WorkerTestThreadBudgetIssue::Invalid(_))
+                ),
+                "{contents:?}"
+            );
+            inject_worker_test_threads_with(&root, &mut environment, |_| false);
+            assert!(environment.is_empty());
         }
+        assert!(WORKER_TEST_THREAD_LOGGED_WORKTREES
+            .get()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .contains(&root));
+        let mut extra_logs = 0;
+        with_worker_test_thread_log_once(&root, || extra_logs += 1);
+        assert_eq!(extra_logs, 0);
         test_thread_file(&root, Some(b"9\n"));
-        assert_eq!(worker_test_thread_budget(&root), (9, None));
+        assert_eq!(worker_test_thread_budget(&root), Ok(Some(9)));
+        inject_worker_test_threads_with(&root, &mut environment, |_| false);
+        assert_eq!(environment[NEXT_TEST_THREADS_ENV], "9");
+        assert_eq!(environment[RUST_TEST_THREADS_ENV], "9");
         test_thread_file(&root, Some(b"256\n"));
-        assert_eq!(worker_test_thread_budget(&root), (256, None));
+        assert_eq!(worker_test_thread_budget(&root), Ok(Some(256)));
         test_thread_file(&root, Some(b"257\n"));
         assert_eq!(
             worker_test_thread_budget(&root),
-            (
-                DEFAULT_WORKER_TEST_THREADS,
-                Some(WorkerTestThreadBudgetIssue::Oversized("257".into()))
-            )
+            Err(WorkerTestThreadBudgetIssue::Oversized("257".into()))
         );
         test_thread_file(&root, Some(b"999999999999999999999999999999999\n"));
-        assert_eq!(
-            worker_test_thread_budget(&root).0,
-            DEFAULT_WORKER_TEST_THREADS
-        );
+        assert!(matches!(
+            worker_test_thread_budget(&root),
+            Err(WorkerTestThreadBudgetIssue::Oversized(_))
+        ));
 
         let path = root
             .parent()
@@ -2380,14 +2583,46 @@ mod tests {
             .join(ALFONSO_TEST_THREADS_FILE);
         fs::remove_file(&path).unwrap();
         fs::create_dir(&path).unwrap();
-        assert_eq!(
-            worker_test_thread_budget(&root).0,
-            DEFAULT_WORKER_TEST_THREADS
-        );
+        assert!(matches!(
+            worker_test_thread_budget(&root),
+            Err(WorkerTestThreadBudgetIssue::Invalid(_))
+        ));
     }
 
     #[test]
-    fn worker_thread_defaults_preserve_inherited_and_call_environment_values() {
+    fn worker_thread_oversized_budget_logs_once_without_injection() {
+        let container = tempfile::tempdir().unwrap();
+        let root = container.path().join("worktree");
+        fs::create_dir(&root).unwrap();
+        test_thread_file(&root, Some(b"257\n"));
+        let mut environment = HashMap::new();
+        for _ in 0..2 {
+            inject_worker_test_threads_with(&root, &mut environment, |_| false);
+            assert!(environment.is_empty());
+        }
+        let mut extra_logs = 0;
+        with_worker_test_thread_log_once(&root, || extra_logs += 1);
+        assert_eq!(extra_logs, 0);
+        assert!(WORKER_TEST_THREAD_LOGGED_WORKTREES
+            .get()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .contains(&root));
+    }
+
+    #[test]
+    fn worker_thread_log_once_is_shared_between_issue_kinds() {
+        let container = tempfile::tempdir().unwrap();
+        let root = container.path().join("worktree");
+        let mut logs = 0;
+        with_worker_test_thread_log_once(&root, || logs += 1);
+        with_worker_test_thread_log_once(&root, || logs += 1);
+        assert_eq!(logs, 1);
+    }
+
+    #[test]
+    fn worker_thread_budget_preserves_inherited_and_call_environment_values() {
         let container = tempfile::tempdir().unwrap();
         let root = container.path().join("worktree");
         fs::create_dir(&root).unwrap();
@@ -2564,11 +2799,13 @@ mod tests {
         let registry_sources = registry_sources!(
             "artifact_access.rs",
             "cancelled_notices.rs",
+            "census.rs",
             "child_exit.rs",
             "completion.rs",
             "completion_listener.rs",
             "composition.rs",
             "database.rs",
+            "display_finish.rs",
             "foreground_wait.rs",
             "garbage_collection.rs",
             "git_blob.rs",
@@ -2644,8 +2881,8 @@ mod tests {
             .unwrap();
         let sandbox = include_str!("sandbox_spawn.rs");
 
-        // Unix uses the native/fallback adapter; Windows retains Command::spawn.
-        let detached_spawns = detached.matches(".spawn()").count()
+        // Unix uses the native/fallback adapter; Windows locks shell creation.
+        let detached_spawns = detached.matches(".spawn_locked()").count()
             + detached
                 .matches("sandbox_spawn::spawn_detached_for_plan(")
                 .count();
@@ -2658,7 +2895,7 @@ mod tests {
             "every detached spawn must apply the scrubbed child environment"
         );
 
-        let pty_spawns = pty.matches(".spawn_command(").count();
+        let pty_spawns = pty.matches("process_spawn::spawn_pty(").count();
         // The macOS opt-in branch has its own privacy-aware fork/exec setup;
         // these inherited alternatives are mutually exclusive cfg paths.
         assert_eq!(pty_spawns, 2, "agent PTY spawn inventory drifted");
@@ -2768,7 +3005,7 @@ mod tests {
     fn windows_wrapper_uses_the_explicit_gh_shim_dispatch_form() {
         assert_eq!(
             String::from_utf8(windows_gh_cmd(Path::new(r"C:\AFT Dev\aft.exe"))).unwrap(),
-            "@echo off\r\n\"C:\\AFT Dev\\aft.exe\" gh-shim %*\r\n"
+            "@echo off\r\nsetlocal\r\nset \"AFT_GH_SHIM_ENABLED=1\"\r\n\"C:\\AFT Dev\\aft.exe\" gh-shim %*\r\n"
         );
     }
 
@@ -2796,11 +3033,11 @@ mod tests {
         ensure_windows_gh_entries(temp.path(), binary).unwrap();
         assert_eq!(
             fs::read_to_string(temp.path().join("gh.cmd")).unwrap(),
-            "@echo off\r\n\"C:\\AFT's 100%% Dev\\aft.exe\" gh-shim %*\r\n"
+            "@echo off\r\nsetlocal\r\nset \"AFT_GH_SHIM_ENABLED=1\"\r\n\"C:\\AFT's 100%% Dev\\aft.exe\" gh-shim %*\r\n"
         );
         assert_eq!(
             fs::read_to_string(temp.path().join("gh")).unwrap(),
-            "#!/bin/sh\nexec 'C:/AFT'\\''s 100% Dev/aft.exe' gh-shim \"$@\"\n"
+            "#!/bin/sh\nexport AFT_GH_SHIM_ENABLED=1\nexec 'C:/AFT'\\''s 100% Dev/aft.exe' gh-shim \"$@\"\n"
         );
     }
 
@@ -3538,6 +3775,79 @@ mod tests {
         assert_eq!(environment["GIT_CONFIG_VALUE_0"], "Original");
         assert_eq!(environment["GIT_CONFIG_VALUE_1"], "/user/hooks");
         assert!(!environment.contains_key("GIT_CONFIG_KEY_2"));
+    }
+
+    #[test]
+    fn local_proxy_git_config_appends_with_or_without_co_author() {
+        for co_author in [false, true] {
+            let storage = tempfile::tempdir().unwrap();
+            let mut environment = HashMap::from([
+                ("GIT_CONFIG_COUNT".into(), "1".into()),
+                ("GIT_CONFIG_KEY_0".into(), "user.name".into()),
+                ("GIT_CONFIG_VALUE_0".into(), "Original".into()),
+            ]);
+            if co_author {
+                append_managed_git_config(&mut environment, storage.path());
+            }
+            let offset = if co_author { 2 } else { 1 };
+            environment.insert("GIT_ASKPASS".into(), "must-not-run".into());
+            environment.insert("SSH_ASKPASS".into(), "must-not-run".into());
+            environment.insert("GIT_TERMINAL_PROMPT".into(), "1".into());
+            append_secret_proxy_git_config(
+                &mut environment,
+                "http://per-call-proxy",
+                Path::new("/public/ca.pem"),
+            );
+            assert_eq!(environment["GIT_CONFIG_COUNT"], (offset + 5).to_string());
+            assert_eq!(environment["GIT_CONFIG_VALUE_0"], "Original");
+            for (index, (key, value)) in [
+                ("http.proxy", "http://per-call-proxy"),
+                ("http.sslCAInfo", "/public/ca.pem"),
+                ("credential.helper", ""),
+                ("core.askPass", ""),
+                ("http.proxyAuthMethod", "basic"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                assert_eq!(
+                    environment[&format!("GIT_CONFIG_KEY_{}", offset + index)],
+                    key
+                );
+                assert_eq!(
+                    environment[&format!("GIT_CONFIG_VALUE_{}", offset + index)],
+                    value
+                );
+            }
+            assert!(!environment.contains_key("GIT_ASKPASS"));
+            assert!(!environment.contains_key("SSH_ASKPASS"));
+            assert_eq!(environment["GIT_TERMINAL_PROMPT"], "0");
+            assert_eq!(
+                environment
+                    .keys()
+                    .filter(|key| key.starts_with("GIT_CONFIG_KEY_"))
+                    .count(),
+                offset + 5
+            );
+        }
+    }
+
+    #[test]
+    fn nested_feature_off_drops_only_managed_proxy_git_entries() {
+        let storage = tempfile::tempdir().unwrap();
+        let original = HashMap::from([
+            ("GIT_CONFIG_COUNT".into(), "1".into()),
+            ("GIT_CONFIG_KEY_0".into(), "http.proxy".into()),
+            ("GIT_CONFIG_VALUE_0".into(), "user-proxy".into()),
+        ]);
+        let mut inherited = original.clone();
+        append_secret_proxy_git_config(
+            &mut inherited,
+            "http://per-call-token@127.0.0.1:1",
+            Path::new("/call/git-trust.pem"),
+        );
+        remove_managed_git_config(&mut inherited, storage.path());
+        assert_eq!(inherited, original);
     }
 
     #[test]

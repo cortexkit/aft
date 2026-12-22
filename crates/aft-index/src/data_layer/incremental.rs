@@ -43,6 +43,7 @@ fn is_config_named(path: &str, name: &str) -> bool {
 
 use aft_store::graph::TermKind;
 
+use super::callgraph::resolver_pool::{engine_pool, Priority};
 use super::callgraph::{
     bind_all_checked, dispatch_targets, resolve_files, resolve_files_checked, resolver_index,
     BindCache, CheckoutFacts, CheckoutInputs, FileResolution, MethodCallInputs, OwnedHeapMemo,
@@ -52,6 +53,13 @@ use super::graph_store::StoredSlices;
 use super::refresh_budget::{RefreshBudget, RefreshLimit, Stage};
 use super::refresh_memory::{RefreshChecks, RefreshMemory, RefreshStop};
 use super::subjects::{affected_by, subjects, Subject};
+
+fn standalone_pool() -> Result<Arc<rayon::ThreadPool>, ManifestJoinError> {
+    let requested = crate::memory::profile::current()
+        .resolver_threads
+        .unwrap_or(usize::MAX);
+    engine_pool(requested, Priority::Awaited)
+}
 
 /// What one update did, for measurement.
 #[derive(Clone, Debug, Default)]
@@ -373,7 +381,7 @@ pub struct LiveCheckout {
     pub(crate) resolved: Resolutions,
     calls: MethodCallInputs,
     reverse: ReverseInputs,
-    pool: Arc<rayon::ThreadPool>,
+    owner: super::owner_memory::LiveOwner,
 }
 
 /// Files whose recorded checkout reads now get different answers, by the
@@ -613,7 +621,7 @@ impl LiveCheckout {
     ///
     /// When resolution fails on a file.
     pub(crate) fn cold(inputs: CheckoutInputs) -> Result<Self, ManifestJoinError> {
-        let pool = super::callgraph::engine_pool()?;
+        let pool = standalone_pool()?;
         let bound = BindCache::default();
         let (resolved, calls) = crate::alloc_trace::install(&pool, || {
             let paths = inputs.parses.keys().collect::<Vec<_>>();
@@ -642,38 +650,29 @@ impl LiveCheckout {
             resolved: resolved.into(),
             calls,
             reverse,
-            pool,
+            owner: super::owner_memory::ENGINES.track(size_of::<Self>() as u64),
         })
     }
 
     /// A checkout's resolution from what a publication stored: every file's
-    /// resolution as `resolved` holds it, adding each step's time to
-    /// `timings`. Binds nothing: a file is bound when an update or a
-    /// resolution first needs it. The files' reverse inputs are read from
-    /// `stored`'s terms, not built.
-    ///
-    /// # Errors
-    ///
-    /// When the process's engine pool cannot start.
-    pub(crate) fn from_resolved_timed(
+    /// resolution as `resolved` holds it. Binds nothing: a file is bound
+    /// when an update or a resolution first needs it. The files' reverse
+    /// inputs are read from `stored`'s terms, not built.
+    pub(crate) fn from_resolved(
         inputs: CheckoutInputs,
         resolved: Resolutions,
         stored: Arc<StoredSlices>,
-        timings: &mut Vec<(&'static str, f64)>,
-    ) -> Result<Self, ManifestJoinError> {
-        let started = Instant::now();
-        let pool = super::callgraph::engine_pool()?;
-        timings.push(("thread pool", started.elapsed().as_secs_f64() * 1000.0));
+    ) -> Self {
         let calls = MethodCallInputs::stored(Arc::clone(&stored));
         let reverse = ReverseInputs::new(Some(stored));
-        Ok(Self {
+        Self {
             inputs,
             bound: BindCache::default(),
             resolved,
             calls,
             reverse,
-            pool,
-        })
+            owner: super::owner_memory::ENGINES.track(size_of::<Self>() as u64),
+        }
     }
 
     /// Replaces the inputs with `next`, whose paths in `changed` were
@@ -688,7 +687,8 @@ impl LiveCheckout {
         changed: &BTreeSet<String>,
     ) -> Result<UpdateStats, ManifestJoinError> {
         let mut stats = UpdateStats::default();
-        self.update_with_budget(next, changed, None, None, &mut stats)
+        let pool = standalone_pool()?;
+        self.update_with_budget(next, changed, None, None, &mut stats, &pool)
             .map_err(UpdateError::unguarded)?;
         Ok(stats)
     }
@@ -702,11 +702,11 @@ impl LiveCheckout {
         budget: Option<&mut RefreshBudget>,
         guard: Option<&RefreshMemory>,
         stats: &mut UpdateStats,
+        pool: &rayon::ThreadPool,
     ) -> Result<(), UpdateError> {
         stats.changed_paths = changed.len();
         let started = Instant::now();
-        let pool = Arc::clone(&self.pool);
-        crate::alloc_trace::install(&pool, || {
+        crate::alloc_trace::install(pool, || {
             self.update_in_pool(next, changed, budget, guard, stats)?;
             guard.boundary()?;
             #[cfg(feature = "test-hooks")]
@@ -724,7 +724,7 @@ impl LiveCheckout {
 
     /// This engine moved onto `stored`, a publication of exactly what it
     /// resolved, over `state`: the engine a start from that publication
-    /// gives ([`Self::from_resolved_timed`]), keeping what it bound and
+    /// gives ([`Self::from_resolved`]), keeping what it bound and
     /// computed so far. A file's binding and its method-call inputs follow
     /// from its parse, the checkout's paths and its configuration, all
     /// unchanged, so each stays as the new engine would compute it; every
@@ -772,20 +772,8 @@ impl LiveCheckout {
             resolved,
             calls,
             reverse: ReverseInputs::new(Some(stored)),
-            pool: self.pool,
+            owner: self.owner,
         })
-    }
-
-    /// Runs `op` on the engine's thread pool, which every engine of the
-    /// process shares (see `callgraph::engine_pool`).
-    pub(crate) fn install<R: Send>(&self, op: impl FnOnce() -> R + Send) -> R {
-        crate::alloc_trace::install(&self.pool, op)
-    }
-
-    /// Whether this engine and `other` resolve on the same thread pool.
-    #[cfg(test)]
-    pub(crate) fn shares_pool_with(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.pool, &other.pool)
     }
 
     /// The files resolution itself bound, and the files whose method-call
@@ -1466,7 +1454,7 @@ impl LiveCheckout {
     /// module describes: the bytes of its copy of the checkout's state, and
     /// the bytes of everything else (the parses and resolutions decoded so
     /// far, the bound files, and the inputs and reverse inputs of each
-    /// pass). Its thread pool owns threads, not heap, and is not counted.
+    /// pass).
     pub(crate) fn memory(&self, seen: &mut aft_store::heap::Seen) -> (usize, usize) {
         use aft_store::heap::HeapBytes as _;
         let Self {
@@ -1480,7 +1468,7 @@ impl LiveCheckout {
             resolved,
             calls,
             reverse,
-            pool: _,
+            ..
         } = self;
         #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
         let mut timer = crate::test_allocations::profile::Timer::new();
@@ -1499,6 +1487,8 @@ impl LiveCheckout {
             + part!(resolved, "engine / resolutions")
             + part!(calls, "engine / method calls")
             + part!(reverse, "engine / reverse inputs");
+        self.owner
+            .set_bytes((size_of::<Self>() + state + rest) as u64);
         (state, rest)
     }
 
@@ -1520,7 +1510,7 @@ impl LiveCheckout {
             resolved,
             calls,
             reverse,
-            pool: _,
+            ..
         } = self;
         vec![
             ("engine_state", state.heap_bytes(seen)),

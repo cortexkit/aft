@@ -1,4 +1,4 @@
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -90,7 +90,7 @@ async fn step_order_live_replay_cannot_follow_an_acknowledged_and_reused_key() {
     use cortexkit_role_tool_provider::call::{step_body, CallStep};
 
     let (dir, root) = test_support::test_root("step-order-reused-ledger-key");
-    let db = Arc::new(Mutex::new(
+    let db = Arc::new(crate::db::DbMutex::new(
         crate::db::open(&dir.path().join("aft.db")).unwrap(),
     ));
     let scope = ScopeIdentity {
@@ -114,9 +114,17 @@ async fn step_order_live_replay_cannot_follow_an_acknowledged_and_reused_key() {
     let saved_probe = {
         let conn = db.lock().unwrap();
         ledger::admit(&conn, &key, &digest, Some(&scope), State::DispatchStarted).unwrap();
-        let (saved, _) = ledger::admit_or_probe(&conn, &key, &digest, Some(&scope), None, false)
-            .unwrap()
-            .unwrap();
+        let (saved, _) = ledger::admit_or_probe(
+            &conn,
+            &key,
+            &digest,
+            Some(&scope),
+            None,
+            false,
+            ledger::now_ms(),
+        )
+        .unwrap()
+        .unwrap();
         let ledger::Admission::Repeat(first) = &saved else {
             panic!("expected a live repeat")
         };
@@ -207,7 +215,7 @@ async fn step_order_live_replay_cannot_follow_an_acknowledged_and_reused_key() {
 #[tokio::test]
 async fn late_results_head_bound_ack_preserves_the_retired_cursor() {
     let (dir, root) = test_support::test_root("late-results-custody");
-    let db = Arc::new(Mutex::new(
+    let db = Arc::new(crate::db::DbMutex::new(
         crate::db::open(&dir.path().join("aft.db")).unwrap(),
     ));
     let scope = ScopeIdentity {

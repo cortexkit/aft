@@ -105,7 +105,7 @@ fn read_harness(dir: &Path) -> Harness {
 
 /// Whether the plugins refuse this user file before the engine sees it: they
 /// refuse the removed OpenCode prompt-server keys in every tier and the removed
-/// data-layer keys in user config. Older retired names still translate.
+/// data-layer and provider environment keys in user config. Older retired names still translate.
 fn plugins_refuse_user_file(user: &ConfigTier) -> bool {
     resolve_config_for_harness(std::slice::from_ref(user), None)
         .errors
@@ -117,6 +117,7 @@ fn plugins_refuse_user_file(user: &ConfigTier) -> bool {
                     .any(|(path, _)| error.contains(path))
                     || aft::feature_config::REMOVED_DATA_LAYER_PATHS
                         .iter()
+                        .chain(&aft::feature_config::REMOVED_PROVIDER_ENV_PATHS)
                         .any(|path| error.contains(path)))
         })
 }
@@ -155,6 +156,23 @@ fn assert_case(dir: &Path) -> Option<String> {
         &fs::read_to_string(dir.join("expected.json")).expect("read expected.json"),
     ))
     .expect("parse expected.json");
+
+    if case.starts_with("local_secrets_") {
+        let want = golden
+            .pointer("/secrets/local/enabled")
+            .and_then(Value::as_bool)
+            .expect("local secret fixture must explicitly pin the opt-in");
+        assert_eq!(aft::local_secret::setting::enabled(&result.config), want);
+        let dropped = result.dropped.iter().any(|drop| {
+            drop.key == aft::feature_config::LOCAL_SECRET_ENABLED_PATH
+                && if case == "local_secrets_project_attempt" {
+                    drop.tier == "project" && drop.reason.contains("only honors user-level config")
+                } else {
+                    drop.tier == "user" && drop.reason.contains("only the user-tier base")
+                }
+        });
+        assert_eq!(dropped, case != "local_secrets_absent", "case `{case}`");
+    }
 
     // A rejected TypeScript load must be rejected by Rust with the same codes.
     if let Some(rejected) = golden.get("rejected") {
@@ -302,7 +320,16 @@ fn config_resolver_matches_typescript_golden_fixtures() {
         cases.len()
     );
 
+    let _env = crate::test_helpers::process_env_lock();
+    const KEY: &str = "AFT_CONFIG_PARITY_PROVIDER_KEY";
+    let previous = std::env::var_os(KEY);
+    std::env::set_var(KEY, "fixture-provider-key");
     let failures: Vec<String> = cases.iter().filter_map(|dir| assert_case(dir)).collect();
+    if let Some(previous) = previous {
+        std::env::set_var(KEY, previous);
+    } else {
+        std::env::remove_var(KEY);
+    }
     assert!(
         failures.is_empty(),
         "{} parity mismatch(es):\n\n{}",

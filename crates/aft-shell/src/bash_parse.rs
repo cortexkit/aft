@@ -28,7 +28,9 @@ thread_local! {
     static PARSE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-#[cfg(any(test, feature = "test-support"))]
+// Only the test-support bridge takes the parse counter; the production
+// parser above keeps the counter alive in test builds.
+#[cfg(feature = "test-support")]
 pub(crate) fn take_parse_calls() -> usize {
     PARSE_CALLS.with(|calls| calls.replace(0))
 }
@@ -252,18 +254,36 @@ fn read_next_redirect_target(
 }
 
 fn tokenize_word(input: &str) -> Option<(String, usize)> {
-    tokenize_literal_word(input, false, false, false)
+    tokenize_literal_word(input, false, false, false, false)
 }
 
 /// Decode one complete shell word, retaining an explicitly empty argument.
 pub(crate) fn decode_literal_word(input: &str) -> Option<String> {
-    let (word, consumed) = tokenize_literal_word(input, true, true, false)?;
+    let (word, consumed) = tokenize_literal_word(input, true, true, false, false)?;
     (!input.is_empty() && consumed == input.len()).then_some(word)
+}
+
+/// Read a protected-path candidate from a word with checked shell boundaries.
+/// `Ok(None)` means the word visibly expands; `Err(())` means the word could
+/// not be decoded, even as the fixed prefix of an expansion.
+pub(crate) fn decode_escape_argument_word(input: &str) -> Result<Option<String>, ()> {
+    let (word, consumed) = tokenize_literal_word(input, true, true, true, true).ok_or(())?;
+    let tail = &input[consumed..];
+    if tail.is_empty() {
+        Ok(Some(word))
+    } else if tail.starts_with(['$', '`', '*', '?', '[', '{', '~'])
+        || tail.starts_with("<(")
+        || tail.starts_with(">(")
+    {
+        Ok(None)
+    } else {
+        Err(())
+    }
 }
 
 /// Decode the fixed beginning of a parsed word, stopping at shell expansion.
 pub(crate) fn decode_literal_prefix(input: &str) -> String {
-    tokenize_literal_word(input, true, true, true).map_or_else(String::new, |(word, _)| word)
+    tokenize_literal_word(input, true, true, true, false).map_or_else(String::new, |(word, _)| word)
 }
 
 /// `word` with each ANSI-C quoted part (`$'…'`) replaced by a single-quoted
@@ -323,6 +343,7 @@ fn tokenize_literal_word(
     top_level: bool,
     ansi_c: bool,
     prefix: bool,
+    escape_argument: bool,
 ) -> Option<(String, usize)> {
     let mut token = String::new();
     let mut quote = Quote::None;
@@ -390,6 +411,21 @@ fn tokenize_literal_word(
                 '&' if matches!(chars.peek(), Some((_, '&'))) => {
                     return prefix.then_some((token, idx))
                 }
+                // Tilde expansion starts a word or an assignment value.
+                // Elsewhere, as in a Git revision, it is a literal byte.
+                '~' if escape_argument && !token.is_empty() && !token.ends_with(['=', ':']) => {
+                    token.push(ch)
+                }
+                // A plain brace group with no list or range is literal, as
+                // in Git's @{upstream} selector.
+                '{' if escape_argument
+                    && input[idx + 1..].split_once('}').is_some_and(|(body, _)| {
+                        body.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    }) =>
+                {
+                    token.push(ch)
+                }
+                '}' if escape_argument => token.push(ch),
                 ch if !word_character_is_literal(ch, quote) => {
                     return prefix.then_some((token, idx))
                 }
@@ -510,14 +546,14 @@ pub fn parse_top_level(line: &str) -> Option<Vec<Vec<String>>> {
                 tail = &tail[1..];
             }
             tail = tail.trim_start_matches([' ', '\t', '\r']);
-            let (target, consumed) = tokenize_literal_word(tail, true, false, false)?;
+            let (target, consumed) = tokenize_literal_word(tail, true, false, false, false)?;
             if target != "/dev/null" {
                 return None;
             }
             rest = &tail[consumed..];
             continue;
         }
-        let (word, consumed) = tokenize_literal_word(rest, true, false, false)?;
+        let (word, consumed) = tokenize_literal_word(rest, true, false, false, false)?;
         if consumed == 0 {
             return None;
         }

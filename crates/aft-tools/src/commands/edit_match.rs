@@ -1002,18 +1002,21 @@ fn handle_glob_edit_match_inner(
 
     for edit in &pending {
         let description = format!("glob_edit_match: {}", match_str);
-        let backup_result = if let Some(capture) = captures.get(&edit.path) {
-            edit::auto_backup_from_capture(
-                ctx,
-                req.session(),
-                &edit.path,
-                &description,
-                Some(op_id),
-                capture,
-            )
-        } else {
-            edit::auto_backup(ctx, req.session(), &edit.path, &description, Some(op_id))
-        };
+        let backup_result =
+            crate::backup::with_expected_content(edit.new_source.as_bytes(), || {
+                if let Some(capture) = captures.get(&edit.path) {
+                    edit::auto_backup_from_capture(
+                        ctx,
+                        req.session(),
+                        &edit.path,
+                        &description,
+                        Some(op_id),
+                        capture,
+                    )
+                } else {
+                    edit::auto_backup(ctx, req.session(), &edit.path, &description, Some(op_id))
+                }
+            });
         if let Err(e) = backup_result {
             if let Some(name) = &checkpoint_name {
                 delete_glob_checkpoint(ctx, req.session(), name);
@@ -1381,14 +1384,14 @@ mod tests {
     fn run_wal_checkpoint_edit_latency_probe(disk_writer: bool) {
         use std::io::Write;
         use std::sync::atomic::{AtomicBool, Ordering};
-        use std::sync::{Arc, Mutex};
+        use std::sync::Arc;
         use std::time::Instant;
 
         let project = tempfile::tempdir().unwrap();
         let storage = tempfile::tempdir().unwrap();
         let path = project.path().join("edited.txt");
         fs::write(&path, "value-0\n").unwrap();
-        let pool = Arc::new(Mutex::new(
+        let pool = Arc::new(crate::db::DbMutex::new(
             crate::db::open(&storage.path().join("aft.db")).unwrap(),
         ));
         pool.lock()
@@ -2193,14 +2196,17 @@ fn handle_single_file_edit_match(
     } else {
         format!("edit_match: {}", match_str)
     };
-    let backup_id = match edit::auto_backup_observed(
-        ctx,
-        req.session(),
-        path.as_path(),
-        &label,
-        Some(op_id),
-        &observation,
-    ) {
+    let backup = crate::backup::with_expected_content(new_source.as_bytes(), || {
+        edit::auto_backup_observed(
+            ctx,
+            req.session(),
+            path.as_path(),
+            &label,
+            Some(op_id),
+            &observation,
+        )
+    });
+    let backup_id = match backup {
         Ok(id) => id,
         Err(e) => {
             return Response::error(&req.id, e.code(), e.to_string());

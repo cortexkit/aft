@@ -4,6 +4,46 @@ use crate::harness::Harness;
 use serde_json::json;
 
 #[test]
+fn config_fix_reports_removed_and_rewritten_names_but_not_new_names() {
+    let original = r#"{
+        "bash": false,
+        "disabled_tools": ["aft_read", "aft_zoom"],
+        "inspect": {"duplicates": {"expected_mirrors": [["src/**", "mirror/**"]]}},
+        "lsp": {"idle_minutes": "never", "servers": {"rust": {"initialization_options": {}}}},
+        "sandbox": {"enabled": true, "profile": {"worker": "relaxed"}},
+        "search": {"rerank": {"api_key_env": "NOT VALID"}},
+        "semantic": {"api_key_env": "OLD_KEY", "api_key": "{env:CURRENT_KEY}"},
+        "storage": {"cache_dir": null},
+        "harnesses": {"pi": {"bash": true, "semantic": {"api_key_env": "PI_KEY"}}}
+    }"#;
+    let migration = migrate_config_text(original, FixTier::User).unwrap();
+    assert_eq!(
+        migration.retired_keys,
+        BTreeSet::from(
+            [
+                "aft_read",
+                "bash",
+                "inspect.duplicates.expected_mirrors",
+                "lsp.idle_minutes",
+                "lsp.servers.rust.initialization_options",
+                "sandbox.enabled",
+                "sandbox.profile.worker",
+                "search.rerank.api_key_env",
+                "semantic.api_key_env",
+                "storage.cache_dir",
+            ]
+            .map(str::to_owned)
+        )
+    );
+    let value = parse_document(&migration.text).unwrap();
+    assert_eq!(value["semantic"], json!({"api_key": "{env:CURRENT_KEY}"}));
+    assert_eq!(value["search"]["rerank"], json!({}));
+    let second = migrate_config_text(&migration.text, FixTier::User).unwrap();
+    assert!(!second.changed);
+    assert!(second.retired_keys.is_empty());
+}
+
+#[test]
 fn outside_project_retirement_rewrites_user_jsonc_once() {
     use crate::config::OutsideProject;
 

@@ -6,6 +6,8 @@
 //! watched loops publish and nonblocking diagnostic snapshots, so it keeps running when those loops are wedged on a
 //! lock or descheduled, and it can capture evidence while the stall is live.
 
+#[cfg(target_os = "macos")]
+use aft_base::process_spawn::CommandExt as _;
 use std::io;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -140,7 +142,7 @@ impl StallCapture for PlatformCapture {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(stderr)
-            .spawn()
+            .spawn_locked()
             .map(CaptureStarted::Spawned)
     }
 
@@ -1522,7 +1524,7 @@ mod tests {
             },
         ));
         ctx.set_harness(crate::harness::Harness::Opencode);
-        let db = Arc::new(Mutex::new(
+        let db = Arc::new(crate::db::DbMutex::new(
             crate::db::open(&storage.path().join("aft.db")).unwrap(),
         ));
         ctx.bash_background().set_db_pool(Arc::clone(&db));
@@ -2109,8 +2111,7 @@ mod tests {
         let recent = write(2, "stderr", now);
         let unknown = write(3, "profiler", old);
         let active = write(4, "stderr", old);
-        let child =
-            crate::bash_background::process::ProcessIdentity::of(std::process::id()).unwrap();
+        let child = aft_base::process_identity::ProcessIdentity::of(std::process::id()).unwrap();
         let active_marker = mark(
             4,
             ArtifactOwner {

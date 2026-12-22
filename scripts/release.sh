@@ -246,7 +246,7 @@ cargo fmt --check 2>&1 || { echo "Error: cargo fmt --check failed (run 'cargo fm
 echo "  crates.io package sizes..."
 crate_limit=$((10 * 1024 * 1024))
 crate_dir=$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')/package
-release_crates=(aft-tokenizer aft-secret-rules aft-store aft-base aft-db aft-parse aft-edit aft-index aft-inspect aft-github aft-shell aft-lsp-install aft-engine aft-tools aft-subc agent-file-tools)
+release_crates=(aft-tokenizer aft-secret-rules aft-store aft-base aft-compress aft-net aft-db aft-parse aft-edit aft-index aft-inspect aft-github aft-shell aft-lsp-install aft-engine aft-tools aft-subc agent-file-tools)
 # Package the crates in one command: a crate whose path dependency is not on
 # crates.io yet (aft-store before its first release) only packages when cargo
 # resolves that dependency from the other packages in the same run, as the
@@ -385,6 +385,13 @@ echo "→ Rebuilding local binary with new version..."
 # client that held an idle socket while the server compiled other seats' crates;
 # the release link is a single crate and gains nothing from the cache.
 bash scripts/check-cmake.sh
+if [[ -z "$(git status --porcelain)" ]]; then
+  export AFT_BUILD_GIT_SHA="$(git rev-parse HEAD)"
+  unset AFT_BUILD_GIT_SHA_ABSENCE_REASON
+else
+  unset AFT_BUILD_GIT_SHA
+  export AFT_BUILD_GIT_SHA_ABSENCE_REASON=dirty_tree
+fi
 RUSTC_WRAPPER= cargo build --features wasm-grammars --release -p agent-file-tools --quiet 2>&1 || { echo "Error: Release build failed"; exit 1; }
 
 # Update versioned cache only — never write to the flat cache path because

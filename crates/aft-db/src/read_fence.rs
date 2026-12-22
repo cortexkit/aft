@@ -18,6 +18,7 @@ thread_local! {
             gate: None,
             floor_omissions: None,
             floor_filter_root: None,
+            close_cortexkit_data: false,
         })
     };
     #[cfg(any(test, feature = "test-support"))]
@@ -35,6 +36,7 @@ pub struct Fence {
     gate: Option<Arc<ReadGate>>,
     floor_omissions: Option<Arc<parking_lot::Mutex<FloorOmissions>>>,
     floor_filter_root: Option<PathBuf>,
+    close_cortexkit_data: bool,
 }
 
 #[derive(Default)]
@@ -47,6 +49,7 @@ impl PartialEq for Fence {
     fn eq(&self, other: &Self) -> bool {
         self.requests == other.requests
             && self.remote_mutation == other.remote_mutation
+            && self.close_cortexkit_data == other.close_cortexkit_data
             && self.floor_filter_root == other.floor_filter_root
             && match (&self.floor_omissions, &other.floor_omissions) {
                 (Some(left), Some(right)) => Arc::ptr_eq(left, right),
@@ -149,6 +152,12 @@ impl Fence {
     /// how many paths were left out. Unconfined walks admit everything.
     #[doc(hidden)]
     pub fn admits_walk_entry(&self, path: &Path) -> bool {
+        if self.close_cortexkit_data
+            && crate::project_content::is_cortexkit_data_outside_carveouts(path)
+        {
+            self.record_floor(path);
+            return false;
+        }
         if !self.active() {
             return true;
         }
@@ -179,6 +188,7 @@ mod ignore_probe_tests {
             gate: Some(Arc::clone(&gate)),
             floor_omissions: Some(Arc::clone(&omissions)),
             floor_filter_root: None,
+            close_cortexkit_data: false,
         };
         let detached = original.clone().without_floor_disclosure();
         assert_eq!(detached.requests, original.requests);
@@ -331,6 +341,7 @@ fn replace_fence(fence: Fence) -> Fence {
             Ok(Box::new(move || Ok(Box::new(FenceScope::enter(fence)))))
         }))
     };
+    crate::project_content::set_close_cortexkit_data(fence.close_cortexkit_data);
     let previous = FENCE.with(|current| current.replace(fence));
     let restore = previous.clone();
     crate::bounded_io::replace_carry_factory(
@@ -362,6 +373,17 @@ impl Drop for FenceScope {
 pub fn inherit<R>(fence: Fence, run: impl FnOnce() -> R) -> R {
     let _scope = FenceScope::enter(fence);
     run()
+}
+
+#[doc(hidden)]
+pub fn with_closed_cortexkit_data<R>(close: bool, run: impl FnOnce() -> R) -> R {
+    if close {
+        let mut fence = capture();
+        fence.close_cortexkit_data = true;
+        inherit(fence, run)
+    } else {
+        run()
+    }
 }
 
 /// How many paths this thread's confined call has left out of its walks
@@ -414,10 +436,13 @@ pub fn disclose_denied(body: &mut Value) {
 /// the confined root and admitted by the read policy. The request's earlier
 /// path check normally refuses such a root first; this keeps the walk itself
 /// from starting outside the fence when a caller skipped that check.
-/// Unconfined walks always may start. A refused root is not counted among the
-/// call's skipped entries, because the call is refused rather than trimmed.
+/// A refused root is not counted among the call's skipped entries, because
+/// the call is refused rather than trimmed.
 #[doc(hidden)]
 pub fn admits_walk_root(root: &Path) -> bool {
+    if crate::project_content::is_in_closed_cortexkit_data(root) {
+        return false;
+    }
     FENCE.with(|fence| {
         let fence = fence.borrow();
         // A confined thread without its read policy fails closed.
@@ -429,6 +454,15 @@ pub fn admits_walk_root(root: &Path) -> bool {
 /// refusal the confined path check gives.
 #[doc(hidden)]
 pub fn check_walk_root(id: &str, root: &Path) -> Result<(), Response> {
+    if crate::project_content::closes_cortexkit_data() {
+        if let Some(data_root) = crate::project_content::cortexkit_data_floor_root(root) {
+            return Err(Response::error(
+                id,
+                "denied_floor",
+                aft_base::cortexkit_data::closed_denial_message(data_root, root, root),
+            ));
+        }
+    }
     if admits_walk_root(root) {
         Ok(())
     } else {

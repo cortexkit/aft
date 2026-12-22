@@ -9,6 +9,7 @@ use occipital_registry::{view as registry, Template};
 use serde_json::json;
 
 mod outcomes;
+pub(in crate::subc) mod read_side;
 
 const FINISHED_NOTICE: &str = "nv1:aft:bash_finished:1";
 
@@ -32,11 +33,7 @@ fn export_occipital_check_inputs() {
 fn export_includes_every_served_tool_and_notice_view() {
     let directory = tempfile::tempdir().unwrap();
     export_occipital_check_inputs_to(directory.path());
-    for pin in SHIPPED
-        .keys()
-        .chain(VERSIONED_VIEW_PINS.iter())
-        .chain(notice_view_pins())
-    {
+    for pin in tool_view_pins().chain(notice_view_pins()) {
         let file = directory
             .path()
             .join(format!("{}.json", pin.replace(':', "_")));
@@ -46,11 +43,7 @@ fn export_includes_every_served_tool_and_notice_view() {
 
 fn export_occipital_check_inputs_to(dir: &std::path::Path) {
     std::fs::create_dir_all(dir).unwrap();
-    for pin in SHIPPED
-        .keys()
-        .chain(VERSIONED_VIEW_PINS.iter())
-        .chain(notice_view_pins())
-    {
+    for pin in tool_view_pins().chain(notice_view_pins()) {
         let (input_schema, view, samples) = if let Some(view) = view(pin) {
             let tool = view.tool.as_ref().unwrap();
             let samples = tool_samples(&tool.name, &tool.input_schema, &view.record_schema);
@@ -108,7 +101,7 @@ fn notice_manifest(view: &cortexkit_role_tool_provider::views::NoticeView) -> Va
 
 #[test]
 fn tool_pages_evaluate_before_call_data_arrives() {
-    for pin in SHIPPED.keys().chain(VERSIONED_VIEW_PINS.iter()) {
+    for pin in tool_view_pins() {
         let manifest = view(pin).unwrap();
         let tool = manifest.tool.as_ref().unwrap();
         let schema = &manifest.record_schema;
@@ -131,7 +124,7 @@ fn tool_pages_evaluate_before_call_data_arrives() {
 
 #[test]
 fn tool_templates_separate_declarations_and_evaluate() {
-    for pin in SHIPPED.keys().chain(VERSIONED_VIEW_PINS.iter()) {
+    for pin in tool_view_pins() {
         let manifest = view(pin).unwrap();
         let tool = manifest.tool.as_ref().unwrap();
         let schema = &manifest.record_schema;
@@ -191,12 +184,23 @@ fn tool_samples(name: &str, schema: &Value, record_schema: &RecordSchema) -> Vec
             } else {
                 json!({"path":path,"edits":[{"oldString":"old","newString":"new"}]})
             };
-            vec![json!({
-                "input":input,
-                "record":{"durationMs":1,"outcome":"held","reason":"consent"},
-                "completion":{"durationMs":12,"heldMs":2000,"outcome":"success","fileCount":1,"modifiedCount":1,"createdCount":0,"deletedCount":0,"movedCount":0,"addedLines":1,"removedLines":1,"path":path},
-                "detail":{"schema":"aft/files-detail/1","revision":1,"files":[{"change":"modified","path":path}],"hunks":[{"title":"Change 1 · line 1","oldStart":1,"newStart":1,"lines":[{"kind":"delete","text":"old"},{"kind":"add","text":"new"}]}]},
-            })]
+            let hunk = |title: &str| json!({"title":title,"oldStart":1,"newStart":1,"lines":[{"kind":"delete","text":"old"},{"kind":"add","text":"new"}]});
+            vec![
+                json!({
+                    "input":input,
+                    "record":{"durationMs":1,"outcome":"held","reason":"consent"},
+                    "completion":{"durationMs":12,"heldMs":2000,"outcome":"success","fileCount":1,"modifiedCount":1,"createdCount":0,"deletedCount":0,"movedCount":0,"addedLines":1,"removedLines":1,"path":path},
+                    "detail":{"schema":"aft/files-detail/1","revision":1,"files":[{"change":"modified","path":path}],"hunks":[hunk("Change 1 · line 1")]},
+                }),
+                // Two files, each naming its own run of the shared hunks.
+                json!({
+                    "input":input,
+                    "record":{"durationMs":12,"outcome":"success","fileCount":2,"modifiedCount":2,"createdCount":0,"deletedCount":0,"movedCount":0,"addedLines":2,"removedLines":2},
+                    "detail":{"schema":"aft/files-detail/1","revision":1,
+                        "files":[{"change":"modified","path":path,"firstHunk":0,"hunkCount":1},{"change":"modified","path":"src/other.rs","firstHunk":1,"hunkCount":1}],
+                        "hunks":[hunk("Change 1 · line 1"), hunk("Change 2 · line 1")]},
+                }),
+            ]
         }
         "write" | "patch" | "apply_patch" => {
             let files: BTreeMap<String, Vec<Value>> =
@@ -204,7 +208,7 @@ fn tool_samples(name: &str, schema: &Value, record_schema: &RecordSchema) -> Vec
             let samples = if name == "patch" { "apply_patch" } else { name };
             files[samples].clone()
         }
-        _ => unreachable!(),
+        name => read_side::samples(name),
     }
 }
 
@@ -212,6 +216,9 @@ fn bash_samples(input_schema: &Value, has_tail: bool) -> Vec<Value> {
     let input = json!({"command":"printf ok"});
     let success = json!({"durationMs":8,"outcome":"success","phase":"foreground_finished","outputBytes":3,"endReason":"exited","exitCode":0,"execution":"local"});
     let mut samples = vec![json!({"input":input,"record":success,"output":"ok\n"})];
+    // Retained output whose end was cut to fit the detail.
+    samples.push(json!({"input":input,"record":success,
+        "detail":{"stdout":"first part of the output","stderr":"","truncated":true,"omittedBytes":4096}}));
     samples.extend(outcomes::bash_samples(has_tail));
     let record = json!({"durationMs":8,"outcome":"success","phase":"background_started","taskId":"bash-demo1","outputBytes":0,"execution":"local"});
     let mut completion = json!({"outcome":"error","phase":"background_finished","taskId":"bash-demo1","exitCode":1,"runDurationMs":2400,"outputBytes":3,"endReason":"exited","execution":"local"});

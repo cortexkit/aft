@@ -34,6 +34,20 @@ pub(super) fn configure_background_scope(registry: &BgTaskRegistry, app: &App, c
     );
 }
 
+pub(super) fn new_background_registry(
+    progress_sender: SharedProgressSender,
+    app: &App,
+    config: &Config,
+) -> BgTaskRegistry {
+    let registry = BgTaskRegistry::with_local_secret_masks(
+        progress_sender,
+        Arc::clone(&app.local_secret_masks),
+    );
+    registry.set_local_secret_scrubbing(aft_net::local_secret::setting::enabled(config));
+    configure_background_scope(&registry, app, config);
+    registry
+}
+
 pub(super) fn history_stores(app: &App, config: &Config) -> (BackupStore, CheckpointStore) {
     #[cfg(any(test, feature = "test-support"))]
     let mut backup = if app.has_isolated_test_storage() {
@@ -55,6 +69,10 @@ pub(super) fn history_stores(app: &App, config: &Config) -> (BackupStore, Checkp
 }
 
 impl AppContext {
+    pub fn bash_background(&self) -> &BgTaskRegistry {
+        &self.bash_background
+    }
+
     pub fn watcher_runtime_matches(&self, root: &Path, gitignore_generation: u64) -> bool {
         let _runtime_guard = self.watcher_runtime_lock.lock();
         let thread_live = self
@@ -135,6 +153,14 @@ impl AppContext {
         }
         semantic_index.take();
         backup.release_memory();
+        let has_batch = embedding_model.is_some()
+            || refresh_events.is_some()
+            || refresh_requests.is_some()
+            || refresh_worker.is_some()
+            || data_checkout.is_some()
+            || !data_external.is_empty()
+            || !side_callgraphs.is_empty()
+            || data_children.has_slots();
         let released = (
             embedding_model.take(),
             refresh_events.take(),
@@ -159,9 +185,23 @@ impl AppContext {
             side_callgraphs,
         ));
         // Checkout, native session and worker teardown may block the frame loop.
+        let queued = aft_index::data_layer::owner_memory::track_detached_drop(
+            released
+                .4
+                .as_ref()
+                .map(|checkout| checkout.cached_owner_bytes()),
+        );
         let _ = std::thread::Builder::new()
             .name("aft-embedding-release".into())
-            .spawn(move || drop(released));
+            .spawn(move || {
+                drop(released);
+                drop(queued);
+                if has_batch {
+                    crate::memory::request_checkout_allocator_relief(
+                        crate::memory::CheckoutReliefSource::CheckoutTeardown,
+                    );
+                }
+            });
         drop((semantic_index, backup));
         self.inspect_manager.evict_idle_caches();
         self.reset_symbol_cache();
@@ -209,7 +249,7 @@ impl AppContext {
         }
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     pub(crate) async fn await_watcher_gap_rescan_for_test(&self) {
         while self.watcher_gap_pending() {
             let cleared = self.watcher_gap.cleared.notified();

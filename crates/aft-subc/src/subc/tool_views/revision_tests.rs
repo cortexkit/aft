@@ -164,7 +164,7 @@ fn record_schema_changes_require_growth_and_a_higher_template_revision() {
 }
 
 #[test]
-fn higher_template_revision_allows_new_help_but_not_changed_reads_or_older_tool_version() {
+fn higher_template_revision_allows_new_help_and_reads_but_not_an_older_tool_version() {
     let mut old = sample_manifest();
     let revision = old["template_revision"].as_u64().unwrap();
     old["tool"].as_object_mut().unwrap().remove("semantics");
@@ -175,8 +175,13 @@ fn higher_template_revision_allows_new_help_but_not_changed_reads_or_older_tool_
     new["template_revision"] = json!(revision + 1);
     assert_eq!(compatibility_error(&old, &new), None);
 
+    // Since tool-provider 0.15.35 a view may declare new reads in a higher
+    // template revision (a view filled when it opens), but not in the same one.
     new["reads"] = json!([{"op": "new-read"}]);
+    assert_eq!(compatibility_error(&old, &new), None);
+    new["template_revision"] = json!(revision);
     assert_eq!(compatibility_error(&old, &new), CONFLICT);
+    new["template_revision"] = json!(revision + 1);
     new["reads"] = old["reads"].clone();
     new["tool"]["version"] = json!(ToolVersion::new(1, 0, 0));
     assert_eq!(compatibility_error(&old, &new), CONFLICT);

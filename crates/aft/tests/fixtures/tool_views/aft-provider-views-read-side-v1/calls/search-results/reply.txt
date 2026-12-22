@@ -1,0 +1,7 @@
+src/display.rs:3 [exact]
+      fn retire() {}
+
+Found 1 result(s).
+trigram: ready
+semantic: unavailable: disabled
+Search status: partial/incomplete.

@@ -1,0 +1,1 @@
+{"arguments":{"body":{"coverage":"complete","durationMs":7,"outcome":"success","path":"src/display.rs","symbolCount":3,"symbols":["publish","emit","retire"],"targetCount":1},"call_key":"zoom-symbols","kind":"record","runner":{"kind":"reserved","module_id":"broca"},"schema_pin":"tp2:zoom:0c709b2d562766296a0e4601b4a16304488d2ffff6e8ac4ccfc4b68e1fe9be39:1"},"name":"display.write"}

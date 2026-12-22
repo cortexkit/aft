@@ -115,7 +115,10 @@ views: use `read`, not `aft_outline` or `aft_zoom`. Diff failures never use cach
 
 Returns line-numbered content (e.g. `1: const x = 1`). Directories return sorted entries with
 trailing `/` for subdirectories. Binary files return a size-only message. Image and PDF files
-return metadata suitable for UI preview. Output is capped at 50KB.
+return metadata suitable for UI preview. On text/image-only chat protocols, a PDF reply says
+plainly that the chat cannot receive it and suggests rendering its pages to images. A PDF too
+large for the 3 MiB tool-result limit gets the same recovery with its size. Output is capped at
+50KB.
 
 For symbol inspection with call-graph annotations, use `aft_zoom`.
 
@@ -315,7 +318,7 @@ recommended tool surface; experimental flags gate advanced behavior, not the too
 
 Runner heads and daemon-stamped workers are offered `escape_sandbox` on macOS and Linux when their shell uses a sandbox. The tool list reflects the sandbox level when the session fetches it; a call is still refused if the sandbox has since been turned off. The plugins register their schema using the head's sandbox level; plugin-hosted subagents cannot file approval cards.
 
-Calls admitted under the `worker` catalog preset set `NEXTEST_TEST_THREADS` and `RUST_TEST_THREADS` for local bash children from `../.cargo/alfonso-test-threads` (one decimal integer plus newline), defaulting to 4 when the file is missing, invalid, or above 256; valid values through 256 are preserved. Existing inherited or per-call values take precedence, and shell command prefixes still override them; head sessions and unscoped plugin worker flags receive no defaults, and exec-remote requests never carry these variables.
+For calls admitted under the `worker` catalog preset, AFT sets `NEXTEST_TEST_THREADS` and `RUST_TEST_THREADS` for local bash children only when the private budget file `../.cargo/alfonso-test-threads` exists and contains a decimal integer from 1 through 256 followed by a newline. If the file is missing, unreadable, or invalid, AFT injects neither variable. Existing inherited or per-call values take precedence, and shell command prefixes still override them; head sessions and unscoped plugin worker flags receive no injected budget, and exec-remote requests never carry these variables.
 
 **Command environment:**
 

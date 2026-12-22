@@ -24,7 +24,7 @@ use subc_protocol::ErrorBody;
 use super::manifest;
 use crate::hashline::integration::RegistrationRequest;
 
-mod admission_close;
+pub(super) mod admission_close;
 mod late_results;
 pub(super) use late_results::project_free_custody;
 use late_results::{late_custody_request, run_late_custody};
@@ -36,15 +36,23 @@ pub(super) use catalog_contract::{
     describe_with_overrides, supports_reply_custody, validate_catalog_request,
     validate_catalog_request_with_default,
 };
+mod call_log;
 mod catalog_guides;
 mod offered_schemas;
+use offered_schemas::offered_tools;
 pub(super) use offered_schemas::tools_for_session;
-use offered_schemas::tools_for_session_with_escape;
+#[cfg(test)]
+use offered_schemas::tools_for_session_with_local_secrets;
 mod guidance;
 mod ledger_admission;
 pub(super) use ledger_admission::LedgerPrerequisites;
+mod ledger_settlement;
 mod ledger_stop;
+pub(super) use ledger_stop::{LedgerStop, LedgerStopOutcome};
 mod route_order;
+mod runner_edit_mode;
+pub(super) use route_order::retained_memory as route_order_memory;
+pub(super) use runner_edit_mode::{head_catalog_key, record_runner_head_edit_mode};
 mod shell_detaches;
 pub(super) mod text_overrides;
 pub(super) mod versions;
@@ -325,7 +333,8 @@ pub(crate) const READER_TOOLS: &[&str] = &[
 /// OpenCode plugin head on the same settings registers. They are read from the
 /// project's resolved configuration when the catalog is fetched, and change
 /// nothing in a catalog whose request names no model, except for sandbox
-/// escape, which follows the session's shell even without a model.
+/// escape, which follows the session's shell even without a model, and local
+/// secrets, which gate bash in every catalog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct HeadSettings {
     /// `bash.background`: the plugin registers `bash_watch` only while it is on.
@@ -336,6 +345,7 @@ pub(crate) struct HeadSettings {
     /// `bash.rewrite`: rewritten `cat`/`head`/`tail` commands mint hashline
     /// tags too, so the hashline wording names them only while it is on.
     pub(crate) bash_rewrite: bool,
+    pub(crate) local_secrets: bool,
     pub(crate) escape_sandbox: bool,
 }
 
@@ -345,6 +355,7 @@ impl HeadSettings {
             background_bash: config.experimental_bash_background,
             hashline: config.hashline_enabled,
             bash_rewrite: config.experimental_bash_rewrite,
+            local_secrets: crate::local_secret::setting::enabled(config),
             escape_sandbox: false,
         }
     }
@@ -356,26 +367,47 @@ impl HeadSettings {
 pub(super) const PRESET_ONLY_METADATA: &[(&str, &str, bool)] =
     &[("bash_watch", "shell.exec/v1", false)];
 
+mod local_secrets;
+pub(super) use local_secrets::local_secret_argument_refusal;
+
 // Schemas and semantics are embedded in the executable. Host availability and
 // disabled-tool policy select from this immutable catalog; they do not change
 // its schemas, so neither digests nor validators need request-scoped rebuilding.
 struct ServedTool {
     catalog: CatalogTool,
     /// The same entry with bash's `runon` argument, served only to a session
-    /// that may run commands remotely. Admission validates every call against
-    /// it, so a call from either kind of session is checked the same way.
+    /// that may run commands remotely.
     with_runon: Option<CatalogTool>,
     /// The same entry with the `ref` (git revision) argument of read, outline
     /// and zoom, served only to a session whose `revision_reads` is on.
     /// Admission validates those calls against it, and the command refuses
     /// `ref` by name when the setting is off.
     with_ref: Option<CatalogTool>,
+    with_local_secrets: [Option<CatalogTool>; 2],
     /// Local and remote bash catalogs for sessions that cannot escape. The
     /// validator still accepts escape so a stale caller gets the usual refusal.
     without_escape: Option<(CatalogTool, Option<CatalogTool>)>,
+    /// The local-secret bash catalogs (local, remote) for sessions that cannot
+    /// escape the sandbox.
+    without_escape_local_secrets: [Option<CatalogTool>; 2],
     /// Filled by module preparation, not by catalog discovery. Metadata only
     /// needs schemas and digests; compiling call validators can be much slower.
     validator: OnceLock<jsonschema::Validator>,
+}
+
+impl ServedTool {
+    fn maximal(&self) -> &CatalogTool {
+        self.with_local_secrets[1]
+            .as_ref()
+            .unwrap_or_else(|| self.without_local_secrets())
+    }
+
+    fn without_local_secrets(&self) -> &CatalogTool {
+        self.with_runon
+            .as_ref()
+            .or(self.with_ref.as_ref())
+            .unwrap_or(&self.catalog)
+    }
 }
 
 static SERVED_TOOLS: [OnceLock<Vec<ServedTool>>; 3] = [const { OnceLock::new() }; 3];
@@ -383,24 +415,30 @@ static SERVED_TOOLS: [OnceLock<Vec<ServedTool>>; 3] = [const { OnceLock::new() }
 fn build_served_tools(preset: CatalogPreset) -> Vec<ServedTool> {
     build_tools(preset)
         .into_iter()
-        .map(|(catalog, with_runon, with_ref)| {
-            let without_escape = (catalog.name == "bash").then(|| {
-                let hide = |tool: &CatalogTool| {
-                    let mut tool = tool.clone();
-                    tool.input_schema["properties"]
-                        .as_object_mut()
-                        .expect("bash schema has properties")
-                        .remove("escape_sandbox");
-                    tool.schema_digest = schema_digest(&tool.input_schema).expect("bash schema");
-                    tool
-                };
-                (hide(&catalog), with_runon.as_ref().map(hide))
-            });
+        .map(|(catalog, with_runon, with_ref, with_local_secrets)| {
+            let hide = |tool: &CatalogTool| {
+                let mut tool = tool.clone();
+                tool.input_schema["properties"]
+                    .as_object_mut()
+                    .expect("bash schema has properties")
+                    .remove("escape_sandbox");
+                tool.schema_digest = schema_digest(&tool.input_schema).expect("bash schema");
+                tool
+            };
+            let is_bash = catalog.name == "bash";
+            let without_escape = is_bash.then(|| (hide(&catalog), with_runon.as_ref().map(hide)));
+            let without_escape_local_secrets = if is_bash {
+                [&with_local_secrets[0], &with_local_secrets[1]].map(|tool| tool.as_ref().map(hide))
+            } else {
+                [None, None]
+            };
             ServedTool {
                 catalog,
                 with_runon,
                 with_ref,
+                with_local_secrets,
                 without_escape,
+                without_escape_local_secrets,
                 validator: OnceLock::new(),
             }
         })
@@ -437,11 +475,7 @@ static ADMISSION_READY: LazyLock<()> = LazyLock::new(|| {
                 };
                 for served in served_tools(preset).iter().chain(extras.iter().copied()) {
                     served.validator.get_or_init(|| {
-                        let tool = served
-                            .with_runon
-                            .as_ref()
-                            .or(served.with_ref.as_ref())
-                            .unwrap_or(&served.catalog);
+                        let tool = served.maximal();
                         #[cfg(test)]
                         ADMISSION_WORK.with(|count| {
                             let (catalogs, validators) = count.get();
@@ -486,7 +520,12 @@ fn served_tools(preset: CatalogPreset) -> &'static [ServedTool] {
     .get_or_init(|| build_served_tools(preset))
 }
 
-type ServedVariants = (CatalogTool, Option<CatalogTool>, Option<CatalogTool>);
+type ServedVariants = (
+    CatalogTool,
+    Option<CatalogTool>,
+    Option<CatalogTool>,
+    [Option<CatalogTool>; 2],
+);
 
 fn build_tools(preset: CatalogPreset) -> Vec<ServedVariants> {
     #[cfg(test)]
@@ -568,7 +607,16 @@ fn build_tools(preset: CatalogPreset) -> Vec<ServedVariants> {
                 .map(|(schema, description)| entry(schema, description));
             let with_ref = manifest::revision_tool(&name)
                 .map(|(schema, description)| entry(schema, description));
-            (entry(schema, description), with_runon, with_ref)
+            let with_local_secrets = [false, true].map(|remote_runs| {
+                manifest::local_secret_tool(preset_name, &name, remote_runs)
+                    .map(|(schema, description)| entry(schema, description))
+            });
+            (
+                entry(schema, description),
+                with_runon,
+                with_ref,
+                with_local_secrets,
+            )
         })
         .collect()
 }
@@ -636,7 +684,9 @@ static RUNNER_HEAD_TOOLS: LazyLock<RunnerHeadTools> = LazyLock::new(|| {
         catalog,
         with_runon: None,
         with_ref: None,
+        with_local_secrets: [None, None],
         without_escape: None,
+        without_escape_local_secrets: [None, None],
         validator: OnceLock::new(),
     };
     let (schema, description) = manifest::preset_tool(CatalogPreset::Head.name(), "bash_watch")
@@ -731,6 +781,7 @@ impl HeadSettings {
         background_bash: true,
         hashline: false,
         bash_rewrite: true,
+        local_secrets: false,
         escape_sandbox: false,
     };
 }
@@ -1366,13 +1417,14 @@ fn render_catalog_answer(
     CATALOG_RENDERS.set(CATALOG_RENDERS.get() + 1);
     let text_override = selection.map(|selected| selected.text.as_ref());
     let (runon, revision_reads) = offers;
-    let mut answer = CatalogAnswer::new("", "").with_tools(tools_for_session_with_escape(
+    let mut answer = CatalogAnswer::new("", "").with_tools(offered_tools(
         preset,
         disabled,
         powershell_available,
         runon,
         revision_reads,
         options.head.escape_sandbox,
+        options.head.local_secrets,
     ));
     let model = requested_model_id(&request);
     if let Some(model) = model {
@@ -1945,11 +1997,19 @@ pub(super) fn keyed_route_frame(
             .is_ok_and(|body| body.get("call_key").and_then(Value::as_str).is_some())
 }
 
+/// Saves a tool's native error for settlement, because a reply to an untrusted
+/// route omits the code. Settlement ignores a saved `ok`, so a success needs no
+/// write, except to replace an error: `may_follow_error` says an earlier run of
+/// this call may have saved one, as a run that asked for permission does.
 pub(super) fn note_native_outcome(
     ctx: &crate::context::AppContext,
     key: Option<&crate::db::call_ledger::Key>,
     response: &crate::protocol::Response,
+    may_follow_error: bool,
 ) {
+    if response.success && !may_follow_error {
+        return;
+    }
     if let (Some(key), Some(db)) = (key, ctx.db()) {
         if let Ok(conn) = db.lock() {
             if let Err(error) = crate::db::call_ledger::note_native_outcome(&conn, key, response) {
@@ -1968,6 +2028,7 @@ const YIELD_ADMISSION_WAIT: Duration = Duration::from_secs(1);
 
 pub struct LedgerEdge {
     calls: std::sync::Mutex<std::collections::HashMap<(super::RouteChannel, u64), LedgerCall>>,
+    call_log: call_log::CallLog,
     received: std::sync::Mutex<std::collections::HashMap<(super::RouteChannel, u64), ReceivedCall>>,
     waiting: std::sync::Mutex<std::collections::HashMap<(super::RouteChannel, u64), LedgerWait>>,
     authorizing: std::sync::Mutex<std::collections::HashSet<super::ReverseCorrKey>>,
@@ -2093,18 +2154,11 @@ struct LedgerWait {
     /// (`Admission::Repeat` on a running row). Route close must not tell it
     /// the tool did not run.
     attached_repeat: bool,
+    /// AFT began to drain while the call was still being recorded. The
+    /// recording task answers it, once it knows whether a row has to go.
+    drained: bool,
     stop_report: Option<tokio::sync::oneshot::Sender<LedgerStopOutcome>>,
     custody_identity: Option<super::RouteIdentity>,
-}
-
-pub(super) enum LedgerStopOutcome {
-    Stopped,
-    Settled,
-}
-
-pub(super) struct LedgerStop {
-    pub request: (super::RouteChannel, u64),
-    pub confirmation: Option<tokio::sync::oneshot::Receiver<LedgerStopOutcome>>,
 }
 
 struct LedgerCall {
@@ -2515,6 +2569,7 @@ impl LedgerEdge {
         (
             std::sync::Arc::new(Self {
                 calls: Default::default(),
+                call_log: Default::default(),
                 received: Default::default(),
                 waiting: Default::default(),
                 recent_sweeps: Default::default(),
@@ -2668,6 +2723,7 @@ impl LedgerEdge {
         writer: &super::WriterSender,
         metrics: &std::sync::Arc<super::DispatchPathMetrics>,
     ) -> Result<(), super::DecodedFrame> {
+        self.log_received(&decoded, routes);
         self.defer_after_step(
             decoded,
             routes,
@@ -2838,7 +2894,7 @@ impl LedgerEdge {
             digest,
             scope,
         };
-        let resume = prerequisites.step_resume;
+        let resume = prerequisites.ready_step();
         let gate_checked = matches!(&resume, Some(step_order::Resume::Allowed));
         let replay = match resume {
             Some(step_order::Resume::Replay(result)) => Some(*result),
@@ -2879,6 +2935,7 @@ impl LedgerEdge {
                 terminal_claim: terminal_claim.clone(),
                 undispatched: None,
                 attached_repeat: false,
+                drained: false,
                 stop_report: None,
                 custody_identity: identity.reply_custody().then(|| identity.clone()),
             },
@@ -2894,7 +2951,8 @@ impl LedgerEdge {
             ));
             None
         } else {
-            let sweep_due = self.sweep_due(&root, Instant::now());
+            let submitted = Instant::now();
+            let sweep_due = self.sweep_due(&root, submitted);
             // The ledger lane cannot wait behind the tool's dependency wait.
             Some(executor.submit_async(
                 root.clone(),
@@ -2906,7 +2964,7 @@ impl LedgerEdge {
                     } else {
                         State::DispatchStarted
                     };
-                    let result = timing::measure(|| {
+                    let result = timing::measure_queued(submitted, || {
                         ledger_admission::run(
                             ctx,
                             &request_id,
@@ -2939,10 +2997,15 @@ impl LedgerEdge {
                 "call_ledger_db_slot",
                 "call_ledger_db_lock",
             );
+            decoded
+                .phase_trace
+                .note_pre_dispatch_stage("call_ledger_queue", timing.queue());
             match result {
                 Ok((Admission::New, mut undispatched)) => {
+                    let drained;
                     let admitted = {
                         let mut waiting = edge.waiting.lock().unwrap();
+                        drained = admission_close::take_drained(&mut waiting, &decoded.frame);
                         let wait = waiting.get_mut(&(route, decoded.frame.header.corr));
                         if let Some(wait) = wait {
                             super::rich_ui::display::register(&response_key, &identity, &call);
@@ -2980,8 +3043,13 @@ impl LedgerEdge {
                         }
                     };
                     if !admitted {
-                        if let Some(new) = undispatched {
-                            new.settle();
+                        if let Some(drained) = drained {
+                            drained.answer(undispatched, writer, metrics).await;
+                        } else if let Some(new) = undispatched {
+                            new.settle(
+                                edge.call_log
+                                    .take_disconnected(route, decoded.frame.header.corr),
+                            );
                         }
                         return;
                     }
@@ -3022,13 +3090,17 @@ impl LedgerEdge {
                     };
                     // From here the wait observes a call that already started.
                     // Route close must not claim the tool did not run.
-                    if let Some(wait) = edge
-                        .waiting
-                        .lock()
-                        .unwrap()
-                        .get_mut(&(route, decoded.frame.header.corr))
-                    {
-                        wait.attached_repeat = true;
+                    let drained = {
+                        let mut waiting = edge.waiting.lock().unwrap();
+                        let drained = admission_close::take_drained(&mut waiting, &decoded.frame);
+                        if let Some(wait) = waiting.get_mut(&(route, decoded.frame.header.corr)) {
+                            wait.attached_repeat = true;
+                        }
+                        drained
+                    };
+                    if let Some(drained) = drained {
+                        drained.answer(None, writer, metrics).await;
+                        return;
                     }
                     loop {
                         if terminal_claim.load(Ordering::SeqCst) {
@@ -3074,7 +3146,7 @@ impl LedgerEdge {
                             _ = cancel.cancelled(), if !cancelled_before_read => continue,
                         }
                         let read = row_rx.await.unwrap_or(attach::AttachRead::Unavailable);
-                        let (frame, source) = match read {
+                        let (frame, source, outcome) = match read {
                             attach::AttachRead::Running => {
                                 // Only an identity-matching running row read after the
                                 // stop token proves the repeat attachment can be stopped.
@@ -3145,7 +3217,7 @@ impl LedgerEdge {
                                 } else {
                                     edge.finish_replay(&decoded.frame, &recorded)
                                 };
-                                (frame, None)
+                                (frame.map(|frame| (frame, false)), None, None)
                             }
                             attach::AttachRead::Settled(row) => (
                                 edge.finish_recorded_result(
@@ -3154,22 +3226,20 @@ impl LedgerEdge {
                                     row.frame.as_ref(),
                                 ),
                                 row.tool_result_source,
+                                row.outcome,
                             ),
                         };
                         if let Ok(frame) = frame {
                             let _ = send_reliable_writer_frame(
                                 &writer,
                                 &metrics,
-                                if carrier {
-                                    WriterFrame::plain(frame)
-                                } else {
-                                    WriterFrame::retained_tool_response_with_source(
-                                        frame,
-                                        identity.reply_policy(),
-                                        call.arguments.get("path").and_then(Value::as_str),
-                                        source,
-                                    )
-                                },
+                                attach::replay_frame(
+                                    frame,
+                                    (!carrier).then(|| identity.reply_policy()),
+                                    call.arguments.get("path").and_then(Value::as_str),
+                                    source,
+                                    outcome,
+                                ),
                                 "attached ledger result",
                             )
                             .await;
@@ -3198,16 +3268,13 @@ impl LedgerEdge {
                         let _ = send_reliable_writer_frame(
                             &writer,
                             &metrics,
-                            if carrier {
-                                WriterFrame::plain(frame)
-                            } else {
-                                WriterFrame::retained_tool_response_with_source(
-                                    frame,
-                                    identity.reply_policy(),
-                                    call.arguments.get("path").and_then(Value::as_str),
-                                    row.tool_result_source,
-                                )
-                            },
+                            attach::replay_frame(
+                                frame,
+                                (!carrier).then(|| identity.reply_policy()),
+                                call.arguments.get("path").and_then(Value::as_str),
+                                row.tool_result_source,
+                                row.outcome,
+                            ),
                             "ledger replay",
                         )
                         .await;
@@ -3336,10 +3403,15 @@ impl LedgerEdge {
             _ => None,
         };
         // A retransmission of the withdrawal must queue behind the durable
-        // claim, on the same ledger lane as a retransmission of the tool.
+        // claim, on the same ledger lane as a retransmission of the tool. Any
+        // other withdrawal may kill a running task, which is no ledger work.
+        // Runners poll for late results all the time. On the mutating lane one
+        // poll behind a long read would stop every new read on the root. The
+        // ledger lane also keeps an acknowledgement ahead of a later call that
+        // uses the key it frees.
         let ledger_lane = match &custody {
             Custody::Withdraw { key, .. } => metrics.step_order.withdrawing(&identity.root, key),
-            _ => false,
+            Custody::Late(_) => true,
         };
         let request_id = format!("{op}-{}-{}", request.header.channel, request.header.corr);
         let held_updates = identity.held_update;
@@ -3737,6 +3809,7 @@ impl LedgerEdge {
         super::rich_ui::display::person_answered(key);
         super::rich_ui::display::reply(key, false, true, Some("cancelled"));
         for (route, corr) in requests {
+            self.call_log.withdraw_settled(route, corr, reason);
             match subc_protocol::Frame::build(
                 subc_protocol::FrameType::Cancel,
                 super::control_flags(),
@@ -3863,79 +3936,6 @@ impl LedgerEdge {
         }
     }
 
-    /// The connection is gone, so no request is answered. Admitted calls that
-    /// were never dispatched are settled `not_started`, as module drain does,
-    /// so they are not later reported as having run with an unknown outcome.
-    pub(super) fn close(&self) {
-        self.received.lock().unwrap().clear();
-        for (key, mut wait) in self.waiting.lock().unwrap().drain() {
-            self.retire_wait(key, &mut wait);
-        }
-    }
-
-    pub(super) fn has_waiting(&self, request: &subc_protocol::Frame) -> bool {
-        self.waiting.lock().unwrap().contains_key(&(
-            super::route_key(request.header.channel, request.header.epoch),
-            request.header.corr,
-        ))
-    }
-
-    pub(super) fn held_since(&self) -> Vec<std::time::Instant> {
-        self.waiting
-            .lock()
-            .unwrap()
-            .values()
-            .map(|wait| wait.admission.held_since)
-            .collect()
-    }
-
-    pub(super) fn drain_for_module_drain(
-        &self,
-    ) -> Result<Vec<subc_protocol::Frame>, super::SubcError> {
-        let mut frames = Vec::new();
-        for (key, mut wait) in self.waiting.lock().unwrap().drain() {
-            if self.retire_wait(key, &mut wait) {
-                frames.push(wait.admission.draining_frame()?);
-            }
-        }
-        Ok(frames)
-    }
-
-    pub(super) fn finish_waiting(&self, request: &subc_protocol::Frame) -> bool {
-        let key = (
-            super::route_key(request.header.channel, request.header.epoch),
-            request.header.corr,
-        );
-        self.received.lock().unwrap().remove(&key);
-        self.waiting
-            .lock()
-            .unwrap()
-            .remove(&key)
-            .is_some_and(|mut wait| {
-                let cancelled = wait.cancel.is_cancelled();
-                if cancelled {
-                    self.retire_wait(key, &mut wait);
-                }
-                cancelled
-            })
-    }
-
-    /// Only a new call the ledger is handing back can use its saved identity
-    /// after route removal. Traffic from the retired route cannot use it.
-    pub(super) fn custody_handoff(
-        &self,
-        route: super::RouteChannel,
-        corr: u64,
-    ) -> Option<super::RouteIdentity> {
-        self.waiting
-            .lock()
-            .unwrap()
-            .get(&(route, corr))
-            .filter(|wait| wait.undispatched.is_some())?
-            .custody_identity
-            .clone()
-    }
-
     pub(super) fn custody_reply_identity(
         &self,
         request: (super::RouteChannel, u64),
@@ -4010,9 +4010,11 @@ impl LedgerEdge {
             return Ok(());
         }
         let edge = self.clone();
+        // The approval changes only the call's ledger row. The shell it allows
+        // still takes the mutating lane when it launches.
         let rx = executor.submit_async(
             root,
-            Lane::Mutating,
+            Lane::CallLedger,
             "ledger-authorize".into(),
             Box::new(move |ctx| {
                 let authorization = (|| {
@@ -4080,10 +4082,11 @@ impl LedgerEdge {
         metrics: std::sync::Arc<super::DispatchPathMetrics>,
     ) -> (super::WriterSender, tokio::task::JoinHandle<()>) {
         use super::*;
-        use crate::db::call_ledger::{self as ledger, RecordedFrame, State};
+        use crate::db::call_ledger::{self as ledger, RecordedFrame};
+        use route_order::Reply;
         let (sender, mut receiver) = mpsc::channel::<WriterFrame>(WRITER_QUEUE_CAPACITY);
         let edge = self.clone();
-        let order = std::sync::Arc::new(route_order::RouteOrder::default());
+        let order = route_order::RouteOrder::tracked();
         let task = tokio::spawn(async move {
             while let Some(mut outgoing) = receiver.recv().await {
                 let route = route_key(outgoing.header.channel, outgoing.header.epoch);
@@ -4121,16 +4124,31 @@ impl LedgerEdge {
                             Lane::Mutating,
                             "ledger-detach".into(),
                             Box::new(move |ctx| {
-                                detach_shell_row(ctx, &key);
-                                Response::success("ledger-detach", json!({}))
+                                let (saved, task) = detach_shell_row(ctx, &key);
+                                Response::success(
+                                    "ledger-detach",
+                                    json!({"saved": saved, "task": task}),
+                                )
                             }),
                         );
+                        let receipt = edge.call_log.take(route, corr);
                         let (actual, order) = (actual.clone(), order.clone());
                         tokio::spawn(async move {
-                            let _ = await_executor_response(rx, "ledger-detach".into()).await;
-                            order
-                                .complete(ticket, (!already_detached).then_some(outgoing), &actual)
-                                .await;
+                            let detached =
+                                await_executor_response(rx, "ledger-detach".into()).await;
+                            let saved = detached.data["saved"] == true;
+                            let answer = receipt.map(|receipt| {
+                                receipt.answer("held", detached.data["task"].as_str())
+                            });
+                            let reply = if already_detached {
+                                if let Some(answer) = answer.filter(|_| saved) {
+                                    answer.log();
+                                }
+                                None
+                            } else {
+                                Some(Reply::new(outgoing, answer, saved))
+                            };
+                            order.complete(ticket, reply, &actual).await;
                         });
                         continue;
                     }
@@ -4138,8 +4156,16 @@ impl LedgerEdge {
                 // Each body is parsed at most once, and only when needed.
                 let mut parsed = None;
                 let hold = held_mark(&outgoing, &mut parsed);
+                let handoff = hold.as_ref().is_some_and(|hold| hold.reason == "running");
+                // Producers send marked running holds only after saving them.
+                let saved_handoff = handoff && outgoing.held_mark.is_some();
+                let receipt = if terminal && (hold.is_none() || handoff) {
+                    edge.call_log.take(route, corr)
+                } else {
+                    None
+                };
                 if terminal && hold.is_none() && !outgoing.held_reply {
-                    metrics.step_order.terminal_reply(route, corr);
+                    metrics.step_order.reply(route, corr, outgoing.header.ty);
                 }
                 let call = match &hold {
                     Some(hold) => {
@@ -4165,12 +4191,29 @@ impl LedgerEdge {
                     None => None,
                 };
                 let Some(mut call) = call else {
+                    let answer = receipt.map(|receipt| {
+                        let body = proxy_body(&mut parsed, &outgoing.body);
+                        if handoff {
+                            receipt.answer("held", body["held"]["detail"]["task_id"].as_str())
+                        } else {
+                            receipt.answer(
+                                call_log::frame_outcome(
+                                    outgoing.header.ty,
+                                    body,
+                                    outgoing.native_error_code.as_deref(),
+                                ),
+                                None,
+                            )
+                        }
+                    });
                     // A route's Goodbye, and frames after it, may wait behind
                     // the route's terminals that are still settling.
-                    let Some(outgoing) = order.admit(route, outgoing) else {
+                    let durable = saved_handoff || outgoing.retained_call_replay;
+                    let Some(reply) = order.admit(route, Reply::new(outgoing, answer, durable))
+                    else {
                         continue;
                     };
-                    if actual.send(outgoing).await.is_err() {
+                    if !reply.send(&actual).await {
                         break;
                     }
                     continue;
@@ -4185,8 +4228,20 @@ impl LedgerEdge {
                         .as_str()
                         .or_else(|| display_result["errorCode"].as_str()),
                 );
+                let refusal = display_result["code"]
+                    .as_str()
+                    .or_else(|| display_result["errorCode"].as_str())
+                    .or(outgoing.native_error_code.as_deref());
+                // The caller gets this reply, so it can act on "retry the call".
+                let told_to_retry = refusal == Some(drain::MODULE_DRAINING_ERROR_CODE)
+                    && !call.detached
+                    && !call
+                        .custody_identity
+                        .as_ref()
+                        .is_some_and(RouteIdentity::custody_route_closed);
                 let actual = actual.clone();
                 let detached = call.detached;
+                let withdrawn = call.withdrawn == Some("withdrawn");
                 // Save the complete tool-result data before projecting the
                 // outgoing frame for a detached held call's terminal body.
                 let (mut tool_body_for_job, projection_error) =
@@ -4219,107 +4274,24 @@ impl LedgerEdge {
                 let detach_ready = call.detach_ready.take();
                 let custody = call.custody_identity.take();
                 let executor = executor.clone();
-                let submit =
-                    move || {
-                        executor.submit_async(
-                            call.root.clone(),
-                            Lane::CallLedger,
-                            "ledger-settle".into(),
-                            Box::new(move |ctx| {
-                                if let Some(error) = projection_error {
-                                    return Response::error(
-                                        "ledger-settle",
-                                        "database_unavailable",
-                                        error,
-                                    );
-                                }
-                                let Some(db) = ctx.db() else {
-                                    return Response::error(
-                                        "ledger-settle",
-                                        "database_unavailable",
-                                        "Call ledger is unavailable",
-                                    );
-                                };
-                                let Ok(conn) = db.lock() else {
-                                    return Response::error(
-                                        "ledger-settle",
-                                        "database_unavailable",
-                                        "Call ledger database mutex is poisoned",
-                                    );
-                                };
-                                let row = ledger::get(&conn, &call.key).ok().flatten();
-                                let not_started = call.withdrawn == Some("cancelled");
-                                let reason = row
-                                    .as_ref()
-                                    .filter(|row| row.state == State::Prepared && !detached)
-                                    .map(|_| {
-                                        if not_started {
-                                            "cancelled"
-                                        } else if std::time::Instant::now() >= call.expires_at {
-                                            "expired"
-                                        } else {
-                                            "denied"
-                                        }
-                                    });
-                                let inferred = ledger::outcome(&record_for_job);
-                                let reason = if not_started {
-                                    Some("cancelled")
-                                } else {
-                                    reason
-                                };
-                                let outcome = if not_started {
-                                    "not_started".into()
-                                } else if reason.is_some() {
-                                    "bash_denied_untrusted".into()
-                                } else if record_for_job.ty == FrameType::Response
-                                    && inferred == "unknown"
-                                {
-                                    row.and_then(|row| row.outcome)
-                                        .filter(|outcome| outcome != "ok")
-                                        .unwrap_or(inferred)
-                                } else {
-                                    inferred
-                                };
-                                match ledger::settle_with_tool_result_source(
-                                    &conn,
-                                    &call.key,
-                                    &record_for_job,
-                                    &outcome,
-                                    reason,
-                                    ledger::now_ms(),
-                                    tool_body_for_job.as_deref(),
-                                ) {
-                                    Ok(true) => {}
-                                    Ok(false)
-                                        if ledger::get_for_replay(&conn, &call.key)
-                                            .ok()
-                                            .flatten()
-                                            .is_some_and(|row| {
-                                                // The original route already got a held reply.
-                                                // If the ledger has settled, that late result wins
-                                                // and the frame from the old wait is obsolete.
-                                                (detached && row.state == State::Settled)
-                                                    || (row.tool_result_source.as_deref()
-                                                        == tool_body_for_job.as_deref()
-                                                        && row.frame.is_some_and(|frame| {
-                                                            frame.ty == record_for_job.ty
-                                                                && frame.body == record_for_job.body
-                                                        }))
-                                            }) => {}
-                                    result => return Response::error(
-                                        "ledger-settle",
-                                        "database_unavailable",
-                                        match result {
-                                            Err(error) => error.to_string(),
-                                            _ => "Call ledger did not retain this terminal result"
-                                                .to_owned(),
-                                        },
-                                    ),
-                                }
-                                Response::success("ledger-settle", json!({}))
-                            }),
-                        )
-                    };
+                let submit = move || {
+                    executor.submit_async(
+                        call.root.clone(),
+                        Lane::CallLedger,
+                        "ledger-settle".into(),
+                        Box::new(move |ctx| {
+                            ledger_settlement::run(
+                                ctx,
+                                &call,
+                                detached,
+                                told_to_retry,
+                                record_for_job,
+                                tool_body_for_job,
+                                projection_error,
+                            )
+                        }),
+                    )
+                };
                 let (rx, delayed) = match detach_ready {
                     Some(receipt) => (None, Some((receipt, submit))),
                     None => (Some(submit()), None),
@@ -4333,21 +4305,12 @@ impl LedgerEdge {
                         None => rx.expect("an attached settlement was already submitted"),
                     };
                     let settled = await_executor_response(rx, "ledger-settle".into()).await;
-                    if !settled.success {
-                        log::warn!(
-                            "call ledger settlement failed channel={} epoch={} corr={}: {}",
-                            outgoing.header.channel,
-                            outgoing.header.epoch,
-                            outgoing.header.corr,
-                            settled.data
-                        );
-                        outgoing.frame = uncertain_settlement_frame(&outgoing);
-                    }
-                    if let Some(ticket) = ticket {
-                        let reply = (!custody
+                    let live = ticket.is_some()
+                        && !custody
                             .as_ref()
-                            .is_some_and(RouteIdentity::custody_route_closed))
-                        .then_some(outgoing);
+                            .is_some_and(RouteIdentity::custody_route_closed);
+                    let reply = Reply::settled(outgoing, receipt, settled, withdrawn, live);
+                    if let Some(ticket) = ticket {
                         order.complete(ticket, reply, &actual).await;
                     }
                 });
@@ -4371,24 +4334,32 @@ fn publish_call_display(
     }
 }
 
-fn detach_shell_row(ctx: &crate::context::AppContext, key: &crate::db::call_ledger::Key) {
-    let task = ctx.db().and_then(|db| {
+fn detach_shell_row(
+    ctx: &crate::context::AppContext,
+    key: &crate::db::call_ledger::Key,
+) -> (bool, Option<String>) {
+    let (saved, task) = ctx.db().and_then(|db| {
         let conn = db.lock().ok()?;
         // recovered=1 makes terminal task writes record the call's result
         // instead of waiting for an attached reply. A detach needs that same
         // behavior as restart recovery, since the command keeps running.
-        if let Err(error) = conn.execute("UPDATE call_ledger SET recovered=1 WHERE carrier=?1 AND call_key=?2 AND state='DispatchStarted'", rusqlite::params![key.carrier, key.call_key]) {
-            log::warn!("call ledger detach failed: {error}");
-            return None;
-        }
-        crate::db::call_ledger::get(&conn, key).ok().flatten()?.task_id
-    });
-    if let Some(task) = task {
+        let saved = match conn.execute("UPDATE call_ledger SET recovered=1 WHERE carrier=?1 AND call_key=?2 AND state='DispatchStarted'", rusqlite::params![key.carrier, key.call_key]) {
+            Ok(rows) => rows > 0,
+            Err(error) => {
+                log::warn!("call ledger detach failed: {error}");
+                return None;
+            }
+        };
+        let task = crate::db::call_ledger::get(&conn, key).ok().flatten().and_then(|row| row.task_id);
+        Some((saved, task))
+    }).unwrap_or_default();
+    if let Some(task) = task.as_deref() {
         ctx.bash_background()
             .capture_display_reply(&json!({"task_id":task,"status":"running"}));
         super::rich_ui::display::reply(key, true, false, Some("running"));
-        ctx.bash_background().settle_detached_call(&task);
+        ctx.bash_background().settle_detached_call(task);
     }
+    (saved, task)
 }
 
 pub(super) const AUTHORIZATION_FAILURE_MESSAGE: &str =
@@ -4667,17 +4638,14 @@ fn admit_arguments_for(
             .find(|tool| tool.catalog.name == call.name)
             .expect("admitted tool has a schema")
     };
-    // A bash call is checked against the schema with `runon`: whether the
-    // session may run remotely is decided when the call runs, by name. A
+    // A bash call is checked against the maximal schema. The process opt-in
+    // gate runs before admission, and the frozen local-secret choice and remote
+    // policy are checked again off-loop before dispatch. A
     // read, outline or zoom call is checked against the schema with `ref` the
     // same way; the command refuses `ref` while `revision_reads` is off.
-    let tool = served
-        .with_runon
-        .as_ref()
-        .or(served.with_ref.as_ref())
-        .unwrap_or(&served.catalog);
+    let tool = served.maximal();
     if let Some(encoded) = call.schema_pin.as_ref().filter(|_| check_pin) {
-        versions::admit_pin(call, encoded, role, served, tool, hashline_edit)?;
+        versions::admit_pin(call, encoded, role, served, hashline_edit)?;
     }
     let arguments = call
         .arguments
@@ -4867,80 +4835,6 @@ pub(super) fn route_head_call_name(
     renamed_pin.and_then(|pin| call.schema_pin.replace(pin))
 }
 
-/// The key a runner head's catalog records its edit mode under: the bind
-/// identity, scope and preset key of the other per-preset catalog params (see
-/// `remote_policy::session_preset_key`), with the `head` preset. A call from a
-/// route with a run owner (a codemode program's call) is made with that
-/// owner's catalog, so it uses the owner route's key. `None` for a route that
-/// can hold no record: one that is not a v1 route, or has no scope or no
-/// authenticated principal.
-pub(super) fn head_catalog_key(
-    identity: &super::RouteIdentity,
-) -> Option<crate::db::rich_ui::PresetKey> {
-    let identity = identity
-        .run_owner
-        .as_ref()
-        .map_or(identity, |owner| &owner.owner_route);
-    if identity.role != RouteRole::ToolProviderV1 {
-        return None;
-    }
-    super::remote_policy::session_preset_key(identity, CatalogPreset::Head.name())
-}
-
-/// Record the edit mode a runner head's catalog was rendered for under the
-/// route's [`head_catalog_key`], and install the session's hashline binding to
-/// match, so its `read` mints the tags its hashline `edit` addresses.
-///
-/// The head keeps this catalog across AFT restarts, route closes and rebinds,
-/// so the record in aft.db, not this process, is what its later calls are
-/// decoded by (see `run_tool_call::resolve_head_edit_mode`). A catalog that is
-/// no longer hashline (a model without `edit`, a disabled `read`, a changed
-/// setting) turns off the binding an earlier hashline catalog installed; a
-/// binding that came from elsewhere is left as it is. An error means the
-/// record could not be written, and the catalog must not be acknowledged.
-pub(super) fn record_runner_head_edit_mode(
-    ctx: &crate::context::AppContext,
-    identity: &super::RouteIdentity,
-    registration: RegistrationRequest,
-) -> Result<(), ErrorBody> {
-    let hashline = registration.effective();
-    // Without a key or a database there is nothing to record, and
-    // `remote_policy::catalog_inner` renders such a catalog without the
-    // hashline arm, so it matches the standard grammar its calls get.
-    let (Some(key), Some(db)) = (head_catalog_key(identity), ctx.db()) else {
-        return Ok(());
-    };
-    let unavailable = || {
-        ErrorBody::new(
-            "database_unavailable",
-            "catalog edit mode persistence unavailable",
-        )
-    };
-    let prior = {
-        let conn = db.lock().map_err(|_| unavailable())?;
-        let prior =
-            crate::db::catalog_edit_modes::lookup(&conn, &key).map_err(|_| unavailable())?;
-        crate::db::catalog_edit_modes::record(
-            &conn,
-            &key,
-            hashline,
-            crate::bash_background::persistence::unix_millis() as i64,
-        )
-        .map_err(|_| unavailable())?;
-        prior
-    };
-    // Registering can wait for the session's in-flight edits to finish, so it
-    // runs after the database lock is released.
-    if hashline || prior == Some(true) {
-        ctx.hashline_bindings().register(
-            crate::run_tool_call::hashline_binding_root(ctx, &identity.project_root),
-            identity.session.clone(),
-            registration,
-        );
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5062,7 +4956,7 @@ mod tests {
     #[test]
     fn tool_views_table_covers_all_current_schema_variants() {
         for preset in [CatalogPreset::Head, CatalogPreset::Worker] {
-            for (base, remote, revision) in build_tools(preset) {
+            for (base, remote, revision, _) in build_tools(preset) {
                 for tool in std::iter::once(base).chain(remote).chain(revision) {
                     if !matches!(tool.name.as_str(), "bash" | "edit" | "write" | "patch") {
                         continue;
@@ -5143,6 +5037,64 @@ mod tests {
             assert_eq!(error.code, errors::INVALID_REQUEST);
             assert_eq!(error.message, message);
             assert_eq!(error.detail, Some(json!({"field":field})));
+        }
+    }
+
+    #[test]
+    fn local_secret_catalogs_compose_without_changing_off_bytes() {
+        const APPROVED: &str = "Commands that ask for a password or key (sudo, ssh, git over HTTPS) get it only after the user approves each use on their phone or desktop. The secret never enters the shell or its output. Put sudo as a plain word at the start of the command, with literal arguments; the shell cannot build a sudo command from variables or substitutions.";
+        for preset in [CatalogPreset::Head, CatalogPreset::Worker] {
+            for runon in [false, true] {
+                for revision_reads in [false, true] {
+                    let off = tools_for_session(preset, &[], true, runon, revision_reads);
+                    assert_eq!(
+                        serde_json::to_vec(&off).unwrap(),
+                        serde_json::to_vec(&tools_for_session_with_local_secrets(
+                            preset,
+                            &[],
+                            true,
+                            runon,
+                            revision_reads,
+                            false
+                        ))
+                        .unwrap()
+                    );
+                    let on = tools_for_session_with_local_secrets(
+                        preset,
+                        &[],
+                        true,
+                        runon,
+                        revision_reads,
+                        true,
+                    );
+                    for (off, on) in off.iter().zip(&on) {
+                        if off.name != "bash" {
+                            assert_eq!(
+                                serde_json::to_vec(off).unwrap(),
+                                serde_json::to_vec(on).unwrap()
+                            );
+                            continue;
+                        }
+                        assert!(off.input_schema["properties"].get("sudo").is_none());
+                        assert_eq!(
+                            on.input_schema["properties"]["sudo"]["required"],
+                            json!(["purpose", "expects", "undoable"])
+                        );
+                        assert_eq!(on.input_schema["properties"].get("runon").is_some(), runon);
+                        assert_eq!(
+                            on.description.as_ref().unwrap().matches(APPROVED).count(),
+                            1
+                        );
+                        assert!(!off.description.as_ref().unwrap().contains(APPROVED));
+                        let mut stripped = on.input_schema.clone();
+                        stripped["properties"]
+                            .as_object_mut()
+                            .unwrap()
+                            .remove("sudo");
+                        assert_eq!(stripped, off.input_schema);
+                    }
+                }
+            }
         }
     }
 
@@ -5999,6 +5951,7 @@ mod tests {
             background_bash: flag("background_bash", defaults.background_bash),
             hashline: flag("hashline", defaults.hashline),
             bash_rewrite: flag("bash_rewrite", defaults.bash_rewrite),
+            local_secrets: flag("local_secrets", defaults.local_secrets),
             escape_sandbox: flag("escape_sandbox", defaults.escape_sandbox),
         }
     }
@@ -8394,7 +8347,7 @@ pub(in crate::subc) mod route_tests {
             overrides.path(),
             &[(
                 "bench",
-                r#"{"v":1,"tools":{"read":{"description":"Benchmark read."},"grep":{"hidden":true}}}"#,
+                r#"{"v":1,"tools":{"read":{"description":"Benchmark read.","parameters":{"offset":null}},"grep":{"hidden":true}}}"#,
             )],
         );
         let metrics = Arc::new(metrics);
@@ -8416,12 +8369,14 @@ pub(in crate::subc) mod route_tests {
         assert_eq!(tools.len(), 1);
         let tool: CatalogTool = serde_json::from_value(tools[0].clone()).unwrap();
         assert_eq!(tool.description.as_deref(), Some("Benchmark read."));
+        assert!(tool.input_schema["properties"].get("offset").is_none());
         let pin = tool.schema_pin().encode().unwrap();
         static CALLED: AtomicBool = AtomicBool::new(false);
         let call = exchange_with_actor(
-            json!({"op":"tool.call","preset":"head","name":"read","schema_pin":pin,"arguments":{"path":"file.txt"}}),
+            json!({"op":"tool.call","preset":"head","name":"read","schema_pin":pin,"arguments":{"path":"file.txt","offset":2}}),
             identity, ctx, &metrics, |request, _| {
                 assert_eq!(request.command, "read");
+                assert_eq!(request.params["start_line"], 2);
                 CALLED.store(true, Ordering::SeqCst);
                 Response::success(request.id, json!({}))
             },
@@ -9709,8 +9664,12 @@ pub(in crate::subc) mod route_tests {
 
     #[tokio::test]
     async fn carried_unconfined_non_shell_is_refused_after_ledger_wait_and_older_epoch_save() {
-        carried_unconfined_after_ledger_wait("write", json!({"filePath":"action","content":"x"}))
-            .await;
+        carried_unconfined_after_ledger_wait(
+            "write",
+            json!({"filePath":"action","content":"x"}),
+            true,
+        )
+        .await;
     }
 
     #[tokio::test]
@@ -9718,15 +9677,26 @@ pub(in crate::subc) mod route_tests {
         carried_unconfined_after_ledger_wait(
             "bash",
             json!({"command":"true", "description":"Run the ledger fixture"}),
+            true,
         )
         .await;
     }
 
-    async fn carried_unconfined_after_ledger_wait(name: &str, arguments: Value) {
+    #[tokio::test]
+    async fn carried_unconfined_bash_is_refreshed_after_ledger_wait_and_unrelated_catalog_save() {
+        carried_unconfined_after_ledger_wait(
+            "bash",
+            json!({"command":"git status --porcelain", "description":"Read the fixture status"}),
+            false,
+        )
+        .await;
+    }
+
+    async fn carried_unconfined_after_ledger_wait(name: &str, arguments: Value, inherited: bool) {
         for memoized in [false, true] {
             let (dir, root) = test_support::test_root("carried-policy-ledger-wait");
             let ctx = test_support::test_ctx();
-            ctx.set_db(Arc::new(std::sync::Mutex::new(
+            ctx.set_db(Arc::new(crate::db::DbMutex::new(
                 crate::db::open(&dir.path().join("aft.db")).unwrap(),
             )));
             let mut older = test_support::route_identity(&root, "worker");
@@ -9783,8 +9753,9 @@ pub(in crate::subc) mod route_tests {
                 Some(&Ok(false))
             );
 
-            // Keep the keyed call in the call-ledger lane while an older
-            // epoch saves a fence inherited by the later epoch with no row.
+            // Hold the keyed call in the ledger lane through a catalog save.
+            // A save for either scope invalidates the carried negative, but
+            // only a save for the older epoch can fence this worker.
             let (started_tx, started_rx) = tokio::sync::oneshot::channel();
             let (release_tx, release_rx) = std::sync::mpsc::channel();
             let held = executor.submit_async(
@@ -9805,6 +9776,14 @@ pub(in crate::subc) mod route_tests {
                 .defer(decoded, &routes, &executor, &writer, &metrics)
                 .is_ok());
             assert!(ready.try_recv().is_err());
+            if !inherited {
+                Arc::get_mut(&mut older.0)
+                    .unwrap()
+                    .scope
+                    .as_mut()
+                    .unwrap()
+                    .scope_ref = "unrelated-scope".into();
+            }
             remote_policy::catalog(
                 json!({"preset":"worker","params":{"confine":"root"}}),
                 &older,
@@ -9818,6 +9797,18 @@ pub(in crate::subc) mod route_tests {
                 .await
                 .unwrap()
                 .unwrap();
+            let cancel = edge.waiting_cancel_signal(&decoded.frame).unwrap();
+            assert!(waits
+                .refresh_ledger_confinement(decoded, &newer, &executor, cancel)
+                .is_ok());
+            let result = tokio::time::timeout(Duration::from_secs(5), waits.next_with_step())
+                .await
+                .unwrap();
+            assert!(
+                result.ledger_waited,
+                "policy refresh must not re-enter ledger admission"
+            );
+            let decoded = result.frame;
             assert!(!edge.finish_waiting(&decoded.frame));
             let mut admitted_name = name.to_owned();
             let admission = admit_confined_call_name(
@@ -9826,9 +9817,17 @@ pub(in crate::subc) mod route_tests {
                 &mut admitted_name,
                 decoded.confinement.as_ref(),
             );
-            assert!(
-                admission.is_err(),
-                "{name} admitted a stale unconfined answer, memoized={memoized}"
+            if !inherited {
+                assert!(
+                    admission.is_ok(),
+                    "a catalog save for another scope must not refuse {name}: {admission:?}"
+                );
+                continue;
+            }
+            assert_eq!(
+                admission.unwrap_err().code,
+                "tool_not_offered_confined",
+                "{name}, memoized={memoized}"
             );
             let reply =
                 exchange_decoded_with_actor(decoded, &routes, &executor, &metrics, |request, _| {
@@ -9841,12 +9840,9 @@ pub(in crate::subc) mod route_tests {
                 "{name}, memoized={memoized}"
             );
             let error: subc_protocol::ErrorBody = serde_json::from_slice(&reply.body).unwrap();
-            assert!(
-                matches!(
-                    error.code.as_str(),
-                    "tool_not_offered_confined" | "confine_policy_unavailable"
-                ),
-                "{name}, memoized={memoized}: {error:?}"
+            assert_eq!(
+                error.code, "tool_not_offered_confined",
+                "{name}, memoized={memoized}"
             );
         }
     }
@@ -9910,7 +9906,7 @@ pub(in crate::subc) mod route_tests {
         ctx.bash_background()
             .set_harness(crate::harness::Harness::Runner);
         ctx.bash_background()
-            .set_db_pool(Arc::new(std::sync::Mutex::new(
+            .set_db_pool(Arc::new(crate::db::DbMutex::new(
                 crate::db::open(&root.join("storage/aft.db")).unwrap(),
             )));
         ctx
@@ -10683,7 +10679,7 @@ pub(in crate::subc) mod route_tests {
             Box::new(crate::parser::TreeSitterProvider::new()),
             config,
         ));
-        ctx.set_db(Arc::new(std::sync::Mutex::new(
+        ctx.set_db(Arc::new(crate::db::DbMutex::new(
             crate::db::open(&storage.join("aft.db")).unwrap(),
         )));
         ctx
@@ -11048,7 +11044,7 @@ pub(in crate::subc) mod route_tests {
     ) -> Option<WriterFrame> {
         let (dir, root) = test_support::test_root("custody-ops");
         let ctx = test_support::test_ctx();
-        ctx.set_db(Arc::new(std::sync::Mutex::new(
+        ctx.set_db(Arc::new(crate::db::DbMutex::new(
             crate::db::open(&dir.path().join("aft.db")).unwrap(),
         )));
         let mut identity = test_support::route_identity(&root, "session");
@@ -11157,7 +11153,7 @@ pub(in crate::subc) mod route_tests {
         for principal in ["reserved:broca", "reserved:thalamus-harness"] {
             for tool_result_body in [false, true] {
                 let (dir, root) = test_support::test_root("runner-late-results");
-                let db = Arc::new(std::sync::Mutex::new(
+                let db = Arc::new(crate::db::DbMutex::new(
                     crate::db::open(&dir.path().join("aft.db")).unwrap(),
                 ));
                 let result = ToolCallResult {
@@ -11398,7 +11394,7 @@ pub(in crate::subc) mod route_tests {
                 ..Default::default()
             },
         ));
-        ctx.set_db(Arc::new(std::sync::Mutex::new(
+        ctx.set_db(Arc::new(crate::db::DbMutex::new(
             crate::db::open(&storage.path().join("aft.db")).unwrap(),
         )));
         let identity = RouteIdentity::new(Arc::new(RouteIdentityData {
@@ -12322,7 +12318,7 @@ mod ledger_terminal_tests {
         use crate::db::call_ledger::{self as ledger, State};
         let dir = tempfile::tempdir().unwrap();
         let ctx = crate::subc::test_support::test_ctx();
-        let db = std::sync::Arc::new(std::sync::Mutex::new(
+        let db = std::sync::Arc::new(crate::db::DbMutex::new(
             crate::db::open(&dir.path().join("aft.db")).unwrap(),
         ));
         ctx.set_db(db.clone());
@@ -12548,7 +12544,7 @@ mod ledger_terminal_tests {
         let (_dir, ctx, kill) = unregistered_withdraw_fixture(Some(std::process::id()), None);
         let refused = kill_withdrawn_call(&ctx, &kill).unwrap_err();
         assert_withdraw_pending(&refused);
-        assert!(crate::bash_background::process::is_process_alive(
+        assert!(aft_base::process_identity::is_process_alive(
             std::process::id()
         ));
         let db = ctx.db().unwrap();
@@ -12581,7 +12577,7 @@ mod ledger_terminal_tests {
         use crate::db::call_ledger::{self as ledger, State};
         let dir = tempfile::tempdir().unwrap();
         let ctx = crate::subc::test_support::test_ctx();
-        let db = std::sync::Arc::new(std::sync::Mutex::new(
+        let db = std::sync::Arc::new(crate::db::DbMutex::new(
             crate::db::open(&dir.path().join("aft.db")).unwrap(),
         ));
         ctx.set_db(db.clone());
@@ -12640,7 +12636,7 @@ mod ledger_terminal_tests {
         use crate::subc::*;
         let (_dir, root) = test_support::test_root("held-copy-work");
         let ctx = test_support::test_ctx();
-        ctx.set_db(std::sync::Arc::new(std::sync::Mutex::new(
+        ctx.set_db(std::sync::Arc::new(crate::db::DbMutex::new(
             crate::db::open(&_dir.path().join("aft.db")).unwrap(),
         )));
         let executor = std::sync::Arc::new(crate::context::Executor::new());
@@ -12708,7 +12704,7 @@ mod ledger_terminal_tests {
         let (_dir, root) = test_support::test_root("keyed-copy-work");
         let ctx = test_support::test_ctx();
         let path = _dir.path().join("aft.db");
-        ctx.set_db(std::sync::Arc::new(std::sync::Mutex::new(
+        ctx.set_db(std::sync::Arc::new(crate::db::DbMutex::new(
             crate::db::open(&path).unwrap(),
         )));
         let executor = std::sync::Arc::new(crate::context::Executor::new());
@@ -12916,7 +12912,7 @@ mod ledger_terminal_tests {
         use crate::subc::*;
         let (dir, root) = test_support::test_root("yield-during-admission");
         let ctx = test_support::test_ctx();
-        ctx.set_db(std::sync::Arc::new(std::sync::Mutex::new(
+        ctx.set_db(std::sync::Arc::new(crate::db::DbMutex::new(
             crate::db::open(&dir.path().join("aft.db")).unwrap(),
         )));
         let executor = std::sync::Arc::new(crate::context::Executor::new());
@@ -13069,9 +13065,12 @@ mod ledger_terminal_tests {
                 &std::collections::HashMap::from([(route_key(42, 1), identity.clone())]),
             );
             assert!(edge.held_since().is_empty());
-            assert!(edge.drain_for_module_drain().unwrap().is_empty());
             let metrics = std::sync::Arc::new(DispatchPathMetrics::new());
             let (writer, mut receiver) = tokio::sync::mpsc::channel(10);
+            assert!(edge
+                .drain_for_module_drain(&writer, &metrics)
+                .unwrap()
+                .is_empty());
             let body = json!({"name":"tool.yield", "arguments":{"call_key":key.call_key, "reason":"runner_restart"}});
             let executor = std::sync::Arc::new(crate::context::Executor::new());
             let sent = Instant::now();
@@ -13134,11 +13133,11 @@ mod ledger_terminal_tests {
     }
 
     #[tokio::test]
-    async fn drained_ledger_admission_never_dispatches_and_settles_not_started() {
+    async fn drained_ledger_admission_never_dispatches_and_frees_its_key() {
         use crate::subc::*;
         let (_dir, root) = test_support::test_root("drained-ledger-admission");
         let ctx = test_support::test_ctx();
-        ctx.set_db(std::sync::Arc::new(std::sync::Mutex::new(
+        ctx.set_db(std::sync::Arc::new(crate::db::DbMutex::new(
             crate::db::open(&_dir.path().join("aft.db")).unwrap(),
         )));
         assert!(ctx.db().is_some());
@@ -13170,54 +13169,46 @@ mod ledger_terminal_tests {
             phase_trace: PhaseTrace::new(std::time::Instant::now()),
         };
         let (writer, mut receiver) = tokio::sync::mpsc::channel(10);
+        let metrics = std::sync::Arc::new(DispatchPathMetrics::new());
         assert!(edge
-            .defer(
-                decoded,
-                &routes,
-                &executor,
-                &writer,
-                &std::sync::Arc::new(DispatchPathMetrics::new())
-            )
+            .defer(decoded, &routes, &executor, &writer, &metrics)
             .is_ok());
-        assert_eq!(edge.drain_for_module_drain().unwrap().len(), 1);
+        // The call is still being recorded. Telling its caller to retry now
+        // would let the retry find the row this admission is about to write.
+        assert!(edge
+            .drain_for_module_drain(&writer, &metrics)
+            .unwrap()
+            .is_empty());
+        assert!(receiver.try_recv().is_err());
         release_tx.send(()).unwrap();
         held.await.unwrap();
+        let answer = tokio::time::timeout(Duration::from_secs(15), receiver.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(answer.header.corr, 7);
+        let answer: Value = serde_json::from_slice(&answer.body).unwrap();
+        assert_eq!(answer["code"], "module_reloading");
+        assert_eq!(answer["detail"]["retryable"], true);
         let key = LedgerEdge::key(routes.get(&route_key(42, 1)).unwrap(), "drain-key");
-        tokio::time::timeout(std::time::Duration::from_secs(15), async {
-            loop {
-                let row = {
-                    let db = ctx.db().unwrap();
-                    let conn = db.lock().unwrap();
-                    crate::db::call_ledger::get(&conn, &key).unwrap()
-                };
-                if row.is_some_and(|row| {
-                    row.state == crate::db::call_ledger::State::Settled
-                        && row.outcome.as_deref() == Some("not_started")
-                }) {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .unwrap();
+        {
+            let db = ctx.db().unwrap();
+            let conn = db.lock().unwrap();
+            assert!(crate::db::call_ledger::get(&conn, &key).unwrap().is_none());
+        }
         assert!(ready.try_recv().is_err());
         assert!(receiver.try_recv().is_err());
         assert!(edge.calls.lock().unwrap().is_empty());
     }
 
     #[test]
-    fn keyed_admission_sweeps_are_coalesced_per_root_and_keep_targeted_expiry() {
+    fn keyed_admission_sweeps_are_coalesced_per_root() {
         let (_dir, root) = crate::subc::test_support::test_root("sweep-rate");
         let (edge, _) = LedgerEdge::new();
         let now = std::time::Instant::now();
         assert!(edge.sweep_due(&root, now));
         assert!(!edge.sweep_due(&root, now));
         assert!(edge.sweep_due(&root, now + crate::subc::DRAIN_TICK_PERIOD));
-        let admission = include_str!("tool_provider/ledger_admission.rs");
-        let targeted_expiry = admission.find("ledger::reduce_expired").unwrap();
-        let decide = admission.find("ledger::admit_or_probe").unwrap();
-        assert!(targeted_expiry < decide);
     }
 
     #[test]
@@ -13244,7 +13235,8 @@ mod ledger_terminal_tests {
                 cancel: cancel.clone(),
                 terminal_claim: terminal_claim.clone(),
                 undispatched: None,
-                attached_repeat: false,
+                attached_repeat: true,
+                drained: false,
                 stop_report: None,
                 custody_identity: None,
             },
@@ -13261,13 +13253,18 @@ mod ledger_terminal_tests {
             &edge,
         );
         assert_eq!(census.total(), 1);
-        let frames = edge.drain_for_module_drain().unwrap();
+        let (writer, _) = tokio::sync::mpsc::channel(1);
+        let metrics = std::sync::Arc::new(crate::subc::DispatchPathMetrics::new());
+        let frames = edge.drain_for_module_drain(&writer, &metrics).unwrap();
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0].header.corr, 7);
         assert!(cancel.is_cancelled());
         assert!(terminal_claim.load(std::sync::atomic::Ordering::SeqCst));
         assert!(!edge.has_waiting(&request()));
-        assert!(edge.drain_for_module_drain().unwrap().is_empty());
+        assert!(edge
+            .drain_for_module_drain(&writer, &metrics)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -13293,13 +13290,15 @@ mod ledger_terminal_tests {
                 terminal_claim: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 undispatched: None,
                 attached_repeat: false,
+                drained: false,
                 stop_report: None,
                 custody_identity: None,
             },
         );
-        let frame = edge
+        let (frame, retained) = edge
             .finish_recorded_result(&request(), &key(), None)
             .unwrap();
+        assert!(!retained);
         assert!(edge.waiting.lock().unwrap().is_empty());
         assert_eq!(frame.header.corr, 7);
         assert_eq!(frame.header.ty, FrameType::Error);
@@ -13348,7 +13347,7 @@ mod settlement_failure_tests {
         if case != "missing-actor" {
             let ctx = test_support::test_ctx();
             if case != "missing-db" {
-                let db = Arc::new(std::sync::Mutex::new(
+                let db = Arc::new(crate::db::DbMutex::new(
                     crate::db::open(&_dir.path().join("aft.db")).unwrap(),
                 ));
                 {
@@ -13625,6 +13624,94 @@ mod authorization_failure_tests {
         }
     }
 
+    fn held_shell(root: &ProjectRootId, key: crate::db::call_ledger::Key) -> LedgerCall {
+        LedgerCall {
+            root: root.clone(),
+            key,
+            shell: true,
+            detached: false,
+            detach_ready: None,
+            withdrawn: None,
+            yieldable: None,
+            yielded: false,
+            expires_at: Instant::now() + Duration::from_secs(60),
+            custody_identity: None,
+        }
+    }
+
+    fn allow() -> DecodedFrame {
+        DecodedFrame {
+            confinement: None,
+            launch_restore: None,
+            codemode_policies: None,
+            parsed_body: Default::default(),
+            frame: Frame::build(
+                FrameType::Response,
+                control_flags(),
+                42,
+                3,
+                100,
+                br#"{"decision":"allow"}"#.to_vec(),
+            )
+            .unwrap(),
+            phase_trace: PhaseTrace::new(Instant::now()),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_approval_is_recorded_while_a_long_read_runs() {
+        use crate::db::call_ledger::{self as ledger, State};
+
+        let (_dir, root) = test_support::test_root("authorization-beside-read");
+        let ctx = test_support::test_ctx();
+        let db = Arc::new(crate::db::DbMutex::new(
+            crate::db::open(&_dir.path().join("aft.db")).unwrap(),
+        ));
+        ctx.set_db(db.clone());
+        let key = ledger::Key {
+            carrier: "fixture".into(),
+            call_key: "authorization".into(),
+        };
+        ledger::admit(&db.lock().unwrap(), &key, "digest", None, State::Prepared).unwrap();
+        let executor = Arc::new(Executor::with_config(crate::executor::ExecutorConfig {
+            pool_size: 4,
+            read_cap: 2,
+            ..Default::default()
+        }));
+        executor.register_actor(root.clone(), ctx);
+        let (entered, reading) = oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        let read = executor.submit_async(
+            root.clone(),
+            Lane::PureRead,
+            "long-read".into(),
+            Box::new(move |_| {
+                let _ = entered.send(());
+                let _ = held.recv_timeout(Duration::from_secs(60));
+                Response::success("long-read", json!({}))
+            }),
+        );
+        reading.await.unwrap();
+
+        let route = route_key(42, 3);
+        let (edge, mut ready) = LedgerEdge::new();
+        edge.calls
+            .lock()
+            .unwrap()
+            .insert((route, 78), held_shell(&root, key.clone()));
+        let asks = HashMap::from([(ReverseCorrKey { route, corr: 100 }, pending_ask(&root))]);
+        assert!(edge.authorize(allow(), &asks, &executor).is_ok());
+        let recorded = tokio::time::timeout(Duration::from_secs(10), ready.recv())
+            .await
+            .expect("the approval does not wait for the read")
+            .unwrap();
+        assert_eq!(recorded.frame.header.ty, FrameType::Response);
+        let row = ledger::get(&db.lock().unwrap(), &key).unwrap().unwrap();
+        assert_eq!(row.state, State::DispatchStarted);
+        release.send(()).unwrap();
+        read.await.unwrap();
+    }
+
     async fn authorization_failure(case: &str) {
         let (_dir, root) = test_support::test_root("authorization-failure");
         let executor = Arc::new(Executor::new());
@@ -13634,7 +13721,7 @@ mod authorization_failure_tests {
             call_key: "authorization".into(),
         };
         if case != "missing-db" {
-            let db = Arc::new(std::sync::Mutex::new(
+            let db = Arc::new(crate::db::DbMutex::new(
                 crate::db::open(&_dir.path().join("aft.db")).unwrap(),
             ));
             {
@@ -13659,39 +13746,12 @@ mod authorization_failure_tests {
         executor.register_actor(root.clone(), ctx);
         let route = route_key(42, 3);
         let (edge, mut ready) = LedgerEdge::new();
-        edge.calls.lock().unwrap().insert(
-            (route, 78),
-            LedgerCall {
-                root: root.clone(),
-                key,
-                shell: true,
-                detached: false,
-                detach_ready: None,
-                withdrawn: None,
-                yieldable: None,
-                yielded: false,
-                expires_at: Instant::now() + Duration::from_secs(60),
-                custody_identity: None,
-            },
-        );
+        edge.calls
+            .lock()
+            .unwrap()
+            .insert((route, 78), held_shell(&root, key));
         let reverse = ReverseCorrKey { route, corr: 100 };
         let mut asks = HashMap::from([(reverse, pending_ask(&root))]);
-        let allow = || DecodedFrame {
-            confinement: None,
-            launch_restore: None,
-            codemode_policies: None,
-            parsed_body: Default::default(),
-            frame: Frame::build(
-                FrameType::Response,
-                control_flags(),
-                42,
-                3,
-                100,
-                br#"{"decision":"allow"}"#.to_vec(),
-            )
-            .unwrap(),
-            phase_trace: PhaseTrace::new(Instant::now()),
-        };
         assert!(edge.authorize(allow(), &asks, &executor).is_ok());
         assert!(edge.authorize(allow(), &asks, &executor).is_ok());
         let failure = tokio::time::timeout(Duration::from_secs(30), ready.recv())

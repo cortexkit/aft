@@ -53,6 +53,11 @@ impl<'a> Source<'a> {
         String::from_utf16_lossy(self.units(start, end))
     }
 
+    pub fn byte_distance(&self, start: usize, end: usize) -> usize {
+        // The delimiter and the start of its word are both character boundaries.
+        self.byte_offsets[end].unwrap() - self.byte_offsets[start].unwrap()
+    }
+
     pub(super) fn suffix(&self, at: usize) -> &str {
         self.byte_offsets
             .get(at)
@@ -462,7 +467,7 @@ pub(super) fn here_string(
                 continue;
             }
             if c == '$' {
-                context.unreadable_effects |= effects::unreadable_access(input.suffix(at));
+                context.note_unreadable(effects::unreadable_access(input.suffix(at)));
             }
             if c == '$' && next == '{' {
                 at = braced_variable(input, index, skipped)?;

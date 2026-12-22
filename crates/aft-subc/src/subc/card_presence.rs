@@ -5,8 +5,9 @@ use std::{future::Future, pin::Pin};
 
 pub(super) const CAPABILITY: &str = "card-presence/v1";
 pub const FILING_REFUSAL: &str =
-    "This action requires an identity check, but the approval service could not request one.";
-pub const ANSWER_REFUSAL: &str = "The approval did not include the required identity check. Retry the request to ask for approval with a check.";
+    "This action needs you to verify it's you, but the approval service couldn't ask for it.";
+pub const ANSWER_REFUSAL: &str =
+    "Not approved. Verifying it's you didn't complete. Retry the request to ask for approval again.";
 pub(super) const ANSWER_CODE: &str = "access_declined";
 
 pub type CapabilityFuture = Pin<Box<dyn Future<Output = bool> + Send>>;

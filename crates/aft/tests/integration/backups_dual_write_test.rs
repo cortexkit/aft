@@ -2,7 +2,7 @@ use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use aft::backup::{hash_session, BackupStore};
 use aft::db::backups::{upsert_backup, BackupRow};
@@ -39,13 +39,13 @@ struct DbBackupRow {
     restore_meta: Option<String>,
 }
 
-fn store_with_db(storage: &Path, harness: Harness) -> (BackupStore, Arc<Mutex<Connection>>) {
+fn store_with_db(storage: &Path, harness: Harness) -> (BackupStore, Arc<aft::db::DbMutex>) {
     let mut store = BackupStore::new();
     store.set_storage_dir(storage.to_path_buf(), 72);
     store.set_db_harness(harness);
     store.set_db_project_key(PROJECT_KEY.to_string());
     let conn = aft::db::open(&storage.join("aft.db")).expect("open test DB");
-    let shared = Arc::new(Mutex::new(conn));
+    let shared = Arc::new(aft::db::DbMutex::new(conn));
     store.set_db_pool(shared.clone());
     (store, shared)
 }
@@ -63,7 +63,7 @@ fn temp_executable(dir: &Path, name: &str, content: &str) -> PathBuf {
     path
 }
 
-fn fetch_rows(conn: &Arc<Mutex<Connection>>, order_by: &str) -> Vec<DbBackupRow> {
+fn fetch_rows(conn: &Arc<aft::db::DbMutex>, order_by: &str) -> Vec<DbBackupRow> {
     let conn = conn.lock().unwrap();
     let sql = format!(
         "SELECT backup_id, harness, session_id, project_key, op_id, order_blob, file_path,
@@ -271,6 +271,7 @@ fn backup_tombstone_file_undo_uses_same_key_for_relative_created_path() {
         .unwrap();
     fs::create_dir_all(&rel_dir).unwrap();
     fs::write(&rel_path, "created").unwrap();
+    store.record_post_mutation_states();
 
     let (entry, _) = store.restore_latest(SESSION, &rel_path).unwrap();
 
@@ -289,6 +290,7 @@ fn backup_restore_round_trips_binary_bytes() {
 
     store.snapshot(SESSION, &file, "binary").unwrap();
     fs::write(&file, b"changed").unwrap();
+    store.record_post_mutation_states();
     store.restore_latest(SESSION, &file).unwrap();
 
     assert_eq!(fs::read(&file).unwrap(), original);
@@ -305,6 +307,7 @@ fn backup_restore_preserves_unix_permissions() {
     store.snapshot(SESSION, &file, "executable").unwrap();
     fs::write(&file, "changed\n").unwrap();
     fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    store.record_post_mutation_states();
     store.restore_latest(SESSION, &file).unwrap();
 
     let mode = fs::metadata(&file).unwrap().permissions().mode() & 0o777;

@@ -15,6 +15,8 @@
 pub mod restart;
 
 use std::sync::atomic::{AtomicBool, Ordering};
+
+pub(crate) mod capture;
 use std::sync::{mpsc, Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -189,6 +191,7 @@ struct Waited {
     elapsed_ms: u64,
     limit_ms: u64,
     matched: Option<(String, u64, Option<&'static str>)>,
+    masked_match: Option<String>,
     /// The task exited without a match, but the regex window dropped bytes.
     scan_incomplete: bool,
     /// The terminal cap removed output from the front of a capture before
@@ -630,6 +633,7 @@ pub fn handle_deferred_yieldable(
         restart::WatchWait::new(Arc::clone(&ctx), req.clone(), budget, limit_ms)
             .with_observation_only(observation_only)
     });
+    let capture = crate::capture::current();
     if let Err(error) = crate::bash_background::worker_thread::spawn(
         crate::bash_background::worker_thread::Worker::Watch,
         move || {
@@ -696,7 +700,10 @@ pub fn handle_deferred_yieldable(
                 } else {
                     None
                 };
-                let reply = |snapshot: BgTaskSnapshot, waited: &Waited| {
+                let reply = |mut snapshot: BgTaskSnapshot, waited: &mut Waited| {
+                    if let Some(slot) = &capture {
+                        capture::store(slot, &mut snapshot, waited);
+                    }
                     let terminal = snapshot.info.status.is_terminal();
                     let mut response = watch.reply(&thread_id, snapshot, waited);
                     if terminal {
@@ -723,9 +730,12 @@ pub fn handle_deferred_yieldable(
                 if let (Some(signal), Some(wait)) = (&watch.yield_signal, restart_wait) {
                     restart::watch_waiting(signal, wait);
                 }
-                let (waited, snapshot) = loop {
-                    let Some(waited) = watch.wait_with_timing(&worker_cancellation, &mut timing)
-                    else {
+                let (mut waited, snapshot) = loop {
+                    let Some(mut waited) = watch.wait_with_timing(
+                        &worker_cancellation,
+                        &mut timing,
+                        capture.is_some(),
+                    ) else {
                         // Cancelled: the transport already answered the call.
                         return;
                     };
@@ -745,12 +755,18 @@ pub fn handle_deferred_yieldable(
                         (Some(signal), Some(snapshot))
                             if snapshot.info.status != BgTaskStatus::FateUnknown =>
                         {
-                            let response = measure(&mut timing.format, || reply(snapshot, &waited));
+                            let response =
+                                measure(&mut timing.format, || reply(snapshot, &mut waited));
                             if measure(&mut timing.settle, || {
                                 restart::offer_release(signal, &response)
                             }) {
                                 send(response, &watch.task_id, &timing);
                                 return;
+                            }
+                            if let Some(slot) = &capture {
+                                // The release did not commit, so its facts do not
+                                // belong to the result of the continuing wait.
+                                slot.take();
                             }
                         }
                         (_, snapshot) => break (waited, snapshot),
@@ -767,7 +783,7 @@ pub fn handle_deferred_yieldable(
                         restart::watch_unknown(watch.yield_signal.as_ref().unwrap());
                         return;
                     }
-                    Some(snapshot) => measure(&mut timing.format, || reply(snapshot, &waited)),
+                    Some(snapshot) => measure(&mut timing.format, || reply(snapshot, &mut waited)),
                     None => Response::error(
                         &thread_id,
                         "task_not_found",
@@ -861,7 +877,7 @@ impl WatchJob {
 
     #[cfg(test)]
     fn wait(&self, cancellation: &crate::executor::JobCancellation) -> Option<Waited> {
-        self.wait_with_timing(cancellation, &mut WatchReplyTiming::default())
+        self.wait_with_timing(cancellation, &mut WatchReplyTiming::default(), false)
     }
 
     /// Waits until the task exits, the pattern matches, or the limit passes.
@@ -870,6 +886,7 @@ impl WatchJob {
         &self,
         cancellation: &crate::executor::JobCancellation,
         timing: &mut WatchReplyTiming,
+        capture_match: bool,
     ) -> Option<Waited> {
         // A request may arrive before the waiter is registered. The request
         // flag is also checked before parking, without taking the waiter lock.
@@ -888,6 +905,7 @@ impl WatchJob {
             elapsed_ms: self.budget.elapsed().as_millis() as u64,
             limit_ms: deadline.saturating_duration_since(started).as_millis() as u64,
             matched,
+            masked_match: None,
             scan_incomplete: false,
             output_skipped: false,
         };
@@ -929,10 +947,19 @@ impl WatchJob {
                 cancellation.report_progress();
             }
             if let (Some(pattern), Some(snapshot)) = (&self.pattern, &snapshot) {
+                let mut masked_match = None;
                 if let Some(found) = measure(&mut timing.scan, || {
-                    self.scan(pattern, snapshot, &mut stdout, &mut stderr)
+                    self.scan_with_capture(
+                        pattern,
+                        snapshot,
+                        &mut stdout,
+                        &mut stderr,
+                        capture_match.then_some(&mut masked_match),
+                    )
                 }) {
-                    return Some(waited(WaitReason::Matched, Some(found)));
+                    let mut result = waited(WaitReason::Matched, Some(found));
+                    result.masked_match = masked_match;
+                    return Some(result);
                 }
                 // Task exit is not the end of a paged scan. Check unread
                 // captured bytes before reporting a terminal non-match.
@@ -1041,15 +1068,27 @@ impl WatchJob {
         }
     }
 
-    /// Reads the task's new output and looks for the pattern in it. The
-    /// streams are scanned apart, so a stdout tail and a stderr head never
-    /// form a match together; stdout is checked first.
+    #[cfg(test)]
     fn scan(
         &self,
         pattern: &WaitPattern,
         snapshot: &BgTaskSnapshot,
         stdout: &mut StreamScan,
         stderr: &mut StreamScan,
+    ) -> Option<(String, u64, Option<&'static str>)> {
+        self.scan_with_capture(pattern, snapshot, stdout, stderr, None)
+    }
+
+    /// Reads the task's new output and looks for the pattern in it. The
+    /// streams are scanned apart, so a stdout tail and a stderr head never
+    /// form a match together; stdout is checked first.
+    fn scan_with_capture(
+        &self,
+        pattern: &WaitPattern,
+        snapshot: &BgTaskSnapshot,
+        stdout: &mut StreamScan,
+        stderr: &mut StreamScan,
+        masked_match: Option<&mut Option<String>>,
     ) -> Option<(String, u64, Option<&'static str>)> {
         let pty = snapshot.info.mode == BgMode::Pty;
         let streams: [(&mut StreamScan, TaskArtifact, Option<&'static str>); 2] = if pty {
@@ -1147,6 +1186,19 @@ impl WatchJob {
                     && scan.has_more
                     && found.end() == scan.buffer.len();
                 if !end_dependent {
+                    if let Some(masked_match) = masked_match {
+                        // A capped file's new first byte is not necessarily the
+                        // start of a line or of a credential in the original output.
+                        let starts_capture = scan.base == 0 && page.removed_prefix == 0;
+                        let ends_capture = snapshot.info.status.is_terminal() && !scan.has_more;
+                        *masked_match = self.registry.masked_watch_match(
+                            &self.task_id,
+                            &self.session,
+                            &scan.buffer,
+                            found.range(),
+                            (starts_capture, ends_capture),
+                        );
+                    }
                     return Some((
                         String::from_utf8_lossy(found.as_bytes()).into_owned(),
                         scan.base + found.start() as u64,
@@ -1681,6 +1733,7 @@ mod tests {
             elapsed_ms: 120_009,
             limit_ms: 120_000,
             matched: None,
+            masked_match: None,
             scan_incomplete: false,
             output_skipped: false,
         };
@@ -1917,7 +1970,7 @@ mod tests {
         output[2 * PAGE + 100..2 * PAGE + 111].copy_from_slice(b"FINAL-MATCH");
         let (dir, mut job) = terminal_watch_with_stdout(&output);
         job.pattern = Some(literal_pattern("FINAL-MATCH"));
-        let snapshot = job
+        let mut snapshot = job
             .registry
             .observed_status(&job.task_id, &job.session, 0)
             .unwrap();
@@ -1937,13 +1990,14 @@ mod tests {
         assert_eq!(scan_to_end(&job, &mut stdout, &mut stderr), None);
         assert!(stdout.skipped, "the skipped output must be recorded");
 
-        let waited = Waited {
+        let mut waited = Waited {
             reason: WaitReason::Exited,
             elapsed_ms: 0,
             limit_ms: 1_000,
             matched: None,
+            masked_match: None,
             scan_incomplete: false,
-            output_skipped: true,
+            output_skipped: stdout.skipped,
         };
         let response = job.reply("cut", snapshot.clone(), &waited);
         assert_eq!(response.data["waited"]["scan_incomplete"], json!(true));
@@ -1960,6 +2014,14 @@ mod tests {
             !text.contains(REGEX_WINDOW_SCAN_INCOMPLETE),
             "the regex window sentence does not describe a cut: {text}"
         );
+        let slot = crate::capture::Slot::new(256);
+        capture::store(&slot, &mut snapshot, &mut waited);
+        let Some(crate::capture::Facts::BashWatch(facts)) = slot.take() else {
+            panic!("the exited watch must capture its scan result");
+        };
+        assert_eq!(facts.watch_end, "finished");
+        assert!(facts.scan_incomplete && facts.output_dropped);
+        assert!(facts.matched.is_none());
     }
 
     fn regex_pattern(source: &str) -> WaitPattern {
@@ -2537,6 +2599,110 @@ mod tests {
             .is_none());
     }
 
+    #[test]
+    fn observation_of_erased_watch_does_not_capture_task_facts() {
+        use aft_engine::test_bridge::bash_remote::registry_support::{
+            insert_terminal_piped_task, register_unpersisted_watch,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path(), dir.path());
+        let db = Arc::new(crate::db::DbMutex::new(
+            crate::db::open(&dir.path().join("aft.db")).unwrap(),
+        ));
+        ctx.set_db(db.clone());
+        let registry = ctx.bash_background();
+        registry.set_db_pool(db.clone());
+        registry.set_harness(Harness::Opencode);
+        let _launch = crate::bash_background::shell_metadata::enter(
+            crate::bash_background::shell_metadata::ShellCall {
+                description: Some("private description".into()),
+                session: "session".into(),
+                call_id: None,
+                kind: "bash".into(),
+            },
+        );
+        let (id, _task) = insert_terminal_piped_task(
+            registry,
+            &dir,
+            "private command",
+            "private output",
+            "",
+            false,
+        );
+        register_unpersisted_watch(
+            registry,
+            id.clone(),
+            crate::bash_background::watches::WatchPattern::Substring("never emitted".into()),
+            false,
+        );
+        crate::db::bash_tasks::delete_bash_task(&db.lock().unwrap(), "opencode", "session", &id)
+            .unwrap();
+        assert!(registry.has_erased_watch_reference(&id));
+
+        let slot = crate::capture::Slot::new(256);
+        let _capture = crate::capture::enter(Some(slot.clone()));
+        let DispatchOutcome::Immediate(response) = handle_deferred_with_observation_only(
+            &request(&id, "session"),
+            ctx,
+            Instant::now().into(),
+            true,
+        ) else {
+            panic!("a tombstoned watch must be refused before waiting");
+        };
+        assert!(!response.success);
+        assert_eq!(response.data["code"], "task_erased");
+        assert!(!response.data.to_string().contains("private"));
+        assert!(slot.take().is_none());
+    }
+
+    #[tokio::test]
+    async fn bash_watch_facts_mask_even_a_match_inside_a_secret() {
+        use aft_engine::test_bridge::bash_remote::registry_support::{
+            insert_terminal_piped_task, with_secret,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path(), dir.path());
+        let secret = "left-half-hidden-watch-right-half";
+        let (id, task) = insert_terminal_piped_task(
+            ctx.bash_background(),
+            &dir,
+            &format!("echo {secret}"),
+            &format!("prefix {secret} suffix\n"),
+            "",
+            false,
+        );
+        with_secret(&task, secret);
+        let mut req = request(&id, "session");
+        req.params["pattern"] = json!("hidden-watch");
+        let wake = crate::response_finalize::DeferredResponseWake::default();
+        let slot = crate::capture::Slot::new(256);
+        let outcome = {
+            let _capture = crate::capture::enter(Some(slot.clone()));
+            let _wake = wake.install();
+            handle_deferred(&req, ctx.clone())
+        };
+        let DispatchOutcome::Deferred(mut pending) = outcome else {
+            panic!("the authorized watch must run");
+        };
+        tokio::time::timeout(Duration::from_secs(10), wake.notified())
+            .await
+            .unwrap();
+        let reply = (pending.poll)(&ctx).unwrap();
+        assert_eq!(reply.data["waited"]["match"], "hidden-watch");
+        let Some(crate::capture::Facts::BashWatch(facts)) = slot.take() else {
+            panic!("the admitted watch must write facts");
+        };
+        let matched = facts
+            .matched
+            .expect("the scan has the secret's full context");
+        assert_eq!(matched.text, aft_base::log_redact::SECRET_PLACEHOLDER);
+        assert_eq!(matched.offset, 17);
+        assert_eq!(matched.stream, Some("stdout"));
+        assert!(!facts.command.unwrap().contains(secret));
+    }
+
     fn params(value: Value) -> BashWatchParams {
         serde_json::from_value(value).unwrap()
     }
@@ -2676,7 +2842,7 @@ mod tests {
         struct StopChild(i32);
         impl Drop for StopChild {
             fn drop(&mut self) {
-                let _ = crate::bash_background::process::terminate_pgid(self.0, None);
+                let _ = aft_inspect::process::terminate_pgid(self.0, None);
             }
         }
         let _stop = StopChild(metadata.pgid.unwrap());

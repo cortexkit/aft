@@ -644,10 +644,7 @@ const LOCK_RETRY_MAX: Duration = Duration::from_millis(20);
 /// read past its time limit. Polling with `try_lock` leaves no thread behind
 /// still waiting for the lock once the read has given up. The lock is always
 /// tried once, so a free lock is taken even when the deadline has passed.
-fn lock_by(
-    db: &StdMutex<crate::db::TrackedConnection>,
-    deadline: Instant,
-) -> Result<std::sync::MutexGuard<'_, crate::db::TrackedConnection>, Refusal> {
+fn lock_by(db: &crate::db::DbMutex, deadline: Instant) -> Result<crate::db::DbGuard<'_>, Refusal> {
     let mut pause = Duration::from_millis(1);
     loop {
         match db.try_lock() {

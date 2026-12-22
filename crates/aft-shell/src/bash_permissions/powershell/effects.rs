@@ -15,12 +15,32 @@ pub(super) fn type_operator(input: &Source<'_>, at: usize) -> bool {
 }
 
 pub(super) fn unreadable_write(words: &[String]) -> bool {
+    has_write_effect(words, unreadable_variable_write)
+}
+
+pub(super) fn unreadable_location_write(words: &[String]) -> bool {
+    has_write_effect(words, |raw| {
+        if let Some((drive, name)) = variable_name(raw).and_then(|name| name.split_once(':')) {
+            if drive.eq_ignore_ascii_case("env") {
+                // Ordinary environment values are not location changes. These
+                // names can alter command lookup or module loading, which can
+                // run a different script or module in the current runspace.
+                return ["PATH", "PATHEXT", "PSModulePath"]
+                    .iter()
+                    .any(|lookup| name.eq_ignore_ascii_case(lookup));
+            }
+        }
+        unreadable_variable_write(raw)
+    })
+}
+
+fn has_write_effect(words: &[String], variable_write: impl Fn(&str) -> bool) -> bool {
     words.iter().any(|raw| {
         // A property setter or index write can change objects that the reader
         // does not track, even when the target is stored in a local variable.
         raw.contains(['.', '[', ']'])
             || raw.contains("::")
-            || raw.split('$').skip(1).any(unreadable_variable_write)
+            || raw.split('$').skip(1).any(&variable_write)
     })
 }
 

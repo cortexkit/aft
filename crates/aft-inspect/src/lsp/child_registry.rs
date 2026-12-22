@@ -11,6 +11,7 @@
 //! poll). Signal handlers must finish quickly. Graceful shutdown still
 //! happens on the natural stdin-closed exit path via `LspManager::shutdown_all`.
 
+use crate::process_spawn::CommandExt as _;
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -210,7 +211,7 @@ impl LspChildRegistry {
             .inner
             .lock()
             .map_err(|_| io::Error::other("LSP child registry mutex poisoned"))?;
-        let child = command.spawn()?;
+        let child = command.spawn_locked()?;
         let process = TrackedProcess::from_spawned(
             &child,
             kind,
@@ -645,7 +646,7 @@ impl LspChildRegistry {
             let pid = process.pid();
             if std::process::Command::new("taskkill")
                 .args(["/F", "/T", "/PID", &pid.to_string()])
-                .status()
+                .status_locked()
                 .is_ok()
             {
                 killed += 1;
@@ -1001,7 +1002,7 @@ mod tests {
         let now = Instant::now();
         let reaped = registry.reap_orphans_at(now);
         let tracked = registry.pids();
-        let grace = aft_base::process::TERMINATE_GRACE;
+        let grace = crate::process::TERMINATE_GRACE;
         let during_grace = registry.reap_orphans_at(now + grace / 2);
         let before_wait = registry.reap_orphans_at(now + grace);
         // Close stdin even on a missed escalation so the fixture always exits.

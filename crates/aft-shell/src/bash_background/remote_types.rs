@@ -74,6 +74,9 @@ impl DrainingRetryTestExt for DrainingRetry {
 
 #[cfg(unix)]
 pub struct TaskSink {
+    pub(super) stdout_mask: Option<crate::local_secret::scrub::Sink>,
+    pub(super) stderr_mask: Option<crate::local_secret::scrub::Sink>,
+    pub(super) unknown_mask: Option<crate::local_secret::scrub::Sink>,
     pub(super) registry: BgTaskRegistry,
     pub(super) task: Arc<BgTask>,
     pub(super) stdout: fs::File,
@@ -85,6 +88,7 @@ pub struct TaskSink {
     // metadata until the files are synced. Cancellation also saves that metadata.
     pub(super) output_progress: OutputProgress,
     pub(super) last_progress_persist: Instant,
+    pub(super) last_queue_wait_write: Option<Instant>,
     pub(super) sent_at: Option<Instant>,
     #[cfg(any(test, feature = "test-support"))]
     pub(super) progress_clock: Option<Arc<dyn Fn() -> Instant + Send + Sync>>,

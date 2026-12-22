@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "Changes session stop, late-result polling, settings refresh and worker escape requests at the daemon edge. Search routing, candidates, and ranking are unchanged."
+}

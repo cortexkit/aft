@@ -30,6 +30,9 @@ impl BgTaskRegistry {
         self.inner.watchdog_started.store(true, Ordering::SeqCst);
     }
 
+    // Only the Linux control-rollback tests replay live tasks, and the
+    // test-support bridge re-exports this for daemon tests.
+    #[cfg(any(feature = "test-support", all(test, target_os = "linux")))]
     pub(crate) fn replay_live_task_for_test(&self, storage: &Path, session: &str, task: &str) {
         let resolved =
             crate::bash_background::persistence::resolve_task(storage, session, task).unwrap();
@@ -272,7 +275,7 @@ pub fn registry_with_db_and_frames(
     storage: &Path,
 ) -> (
     BgTaskRegistry,
-    Arc<Mutex<TrackedConnection>>,
+    Arc<crate::db::DbMutex>,
     Arc<Mutex<Vec<PushFrame>>>,
 ) {
     let frames = Arc::new(Mutex::new(Vec::new()));
@@ -284,7 +287,7 @@ pub fn registry_with_db_and_frames(
     let registry = BgTaskRegistry::new(Arc::new(Mutex::new(Some(sender))));
     registry.set_harness(Harness::Opencode);
     let conn = crate::db::open(&storage.join("aft.db")).expect("open test DB");
-    let shared = Arc::new(Mutex::new(conn));
+    let shared = Arc::new(crate::db::DbMutex::new(conn));
     registry.set_db_pool(shared.clone());
     (registry, shared, frames)
 }

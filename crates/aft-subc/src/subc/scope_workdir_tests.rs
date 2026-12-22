@@ -775,7 +775,9 @@ fn scope_workdir_stamp_recovers_legacy_catalog_state_for_same_path() {
         .with_workdir(Some(project.to_string_lossy().into_owned()))
         .with_project_id(Some("daemon-project-id-not-a-path".into()));
     bind_observed(&bind_folder, Some(scope), &project, |_, identity, ctx| {
-        ctx.set_db(Arc::new(StdMutex::new(crate::db::open(&db_path).unwrap())));
+        ctx.set_db(Arc::new(crate::db::DbMutex::new(
+            crate::db::open(&db_path).unwrap(),
+        )));
         let key = remote_policy::key(identity, Some("worker")).unwrap();
         let db = ctx.db().unwrap();
         let conn = db.lock().unwrap();

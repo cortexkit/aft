@@ -1,0 +1,8 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "slices": ["runon-return-paths"],
+  "note": "Report missing runon working folders before validating returned paths, while allowing new output directories in existing linked worktrees. No search routing or ranking changes."
+}

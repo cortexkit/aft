@@ -1,0 +1,40 @@
+ 1: fn publish() {}
+ 2: fn emit() {}
+ 3: fn retire() {}
+ 4: // synthetic line 4
+ 5: // synthetic line 5
+ 6: // synthetic line 6
+ 7: // synthetic line 7
+ 8: // synthetic line 8
+ 9: // synthetic line 9
+10: // synthetic line 10
+11: // synthetic line 11
+12: // synthetic line 12
+13: // synthetic line 13
+14: // synthetic line 14
+15: // synthetic line 15
+16: // synthetic line 16
+17: // synthetic line 17
+18: // synthetic line 18
+19: // synthetic line 19
+20: // synthetic line 20
+21: // synthetic line 21
+22: // synthetic line 22
+23: // synthetic line 23
+24: // synthetic line 24
+25: // synthetic line 25
+26: // synthetic line 26
+27: // synthetic line 27
+28: // synthetic line 28
+29: // synthetic line 29
+30: // synthetic line 30
+31: // synthetic line 31
+32: // synthetic line 32
+33: // synthetic line 33
+34: // synthetic line 34
+35: // synthetic line 35
+36: // synthetic line 36
+37: // synthetic line 37
+38: // synthetic line 38
+39: // synthetic line 39
+40: // synthetic line 40

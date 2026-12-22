@@ -55,7 +55,7 @@ impl Fixture {
             config.project_root = Some(root.as_path().into());
             config.storage_dir = Some(dir.path().join("store"));
         });
-        ctx.set_db(Arc::new(StdMutex::new(
+        ctx.set_db(Arc::new(crate::db::DbMutex::new(
             crate::db::open(&dir.path().join("aft.db")).unwrap(),
         )));
         let executor = Arc::new(Executor::new());
@@ -77,7 +77,9 @@ impl Fixture {
             control,
             executor,
             Duration::from_millis(80),
-            erase_scope_source(move || work_scopes(source_executor.clone(), watched_runs.clone())),
+            erase_scope_source(move |census| {
+                work_scopes(source_executor.clone(), watched_runs.clone(), census)
+            }),
             Some(crate::subc::speech_startup::Readiness::from_started_service_for_test(speech)),
             Some(runs),
             grant_sweep,

@@ -146,6 +146,7 @@ pub enum FilePageFailure<'a> {
     PatchMiss {
         path: &'a std::path::Path,
         failure_index: usize,
+        hunk_index: usize,
         miss: crate::patch::apply::PatchMiss<'a>,
     },
 }

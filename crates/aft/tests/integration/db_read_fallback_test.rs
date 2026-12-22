@@ -11,7 +11,6 @@ use aft::bash_background::persistence::{
     resolve_task_layout, session_tasks_dir, task_paths, write_task, PersistedTask, TaskPaths,
 };
 use aft::bash_background::{BgTaskRegistry, BgTaskStatus};
-use aft::db::TrackedConnection as Connection;
 use aft::harness::Harness;
 
 const SESSION: &str = "db-read-fallback-session";
@@ -23,16 +22,16 @@ fn non_temp_dir() -> std::io::Result<tempfile::TempDir> {
     tempfile::Builder::new().prefix("case-").tempdir_in(parent)
 }
 
-fn registry_with_db(storage: &Path) -> (BgTaskRegistry, Arc<Mutex<Connection>>) {
+fn registry_with_db(storage: &Path) -> (BgTaskRegistry, Arc<aft::db::DbMutex>) {
     let registry = BgTaskRegistry::new(Arc::new(Mutex::new(None)));
     registry.set_harness(Harness::Opencode);
     let conn = aft::db::open(&storage.join("aft.db")).unwrap();
-    let shared = Arc::new(Mutex::new(conn));
+    let shared = Arc::new(aft::db::DbMutex::new(conn));
     registry.set_db_pool(shared.clone());
     (registry, shared)
 }
 
-fn fresh_registry(conn: Arc<Mutex<Connection>>) -> BgTaskRegistry {
+fn fresh_registry(conn: Arc<aft::db::DbMutex>) -> BgTaskRegistry {
     let registry = BgTaskRegistry::new(Arc::new(Mutex::new(None)));
     registry.set_harness(Harness::Opencode);
     registry.set_db_pool(conn);
@@ -103,18 +102,18 @@ fn write_disk_task(storage: &Path, project: &Path, task_id: &str, command: &str)
     fs::write(&paths.exit, "0").unwrap();
 }
 
-fn backup_store_with_db(storage: &Path) -> (BackupStore, Arc<Mutex<Connection>>) {
+fn backup_store_with_db(storage: &Path) -> (BackupStore, Arc<aft::db::DbMutex>) {
     let mut store = BackupStore::new();
     store.set_storage_dir(storage.to_path_buf(), 72);
     store.set_db_harness(Harness::Opencode);
     store.set_db_project_key(PROJECT_KEY.to_string());
     let conn = aft::db::open(&storage.join("aft.db")).unwrap();
-    let shared = Arc::new(Mutex::new(conn));
+    let shared = Arc::new(aft::db::DbMutex::new(conn));
     store.set_db_pool(shared.clone());
     (store, shared)
 }
 
-fn fresh_backup_store(storage: &Path, conn: Arc<Mutex<Connection>>) -> BackupStore {
+fn fresh_backup_store(storage: &Path, conn: Arc<aft::db::DbMutex>) -> BackupStore {
     let mut store = BackupStore::new();
     store.set_storage_dir(storage.to_path_buf(), 72);
     store.set_db_harness(Harness::Opencode);
@@ -129,14 +128,14 @@ fn temp_file(project: &Path, name: &str, content: &str) -> PathBuf {
     path
 }
 
-fn db_backup_count(conn: &Arc<Mutex<Connection>>) -> i64 {
+fn db_backup_count(conn: &Arc<aft::db::DbMutex>) -> i64 {
     conn.lock()
         .unwrap()
         .query_row("SELECT COUNT(*) FROM backups", [], |row| row.get(0))
         .unwrap()
 }
 
-fn latest_backup_path(storage: &Path, conn: &Arc<Mutex<Connection>>) -> PathBuf {
+fn latest_backup_path(storage: &Path, conn: &Arc<aft::db::DbMutex>) -> PathBuf {
     let (session_id, path_hash, backup_path): (String, String, String) = conn
         .lock()
         .unwrap()
@@ -383,6 +382,7 @@ fn db_read_fallback_backup_pop_prefers_db_when_present() {
     fs::write(&file, "v3").unwrap();
     store.snapshot(SESSION, &file, "third").unwrap();
     fs::write(&file, "current").unwrap();
+    store.record_post_mutation_states();
     let latest_path = latest_backup_path(storage.path(), &conn);
 
     let mut fresh = fresh_backup_store(storage.path(), conn.clone());
@@ -402,6 +402,7 @@ fn db_read_fallback_backup_pop_falls_back_to_disk_when_db_empty() {
     let file = temp_file(project.path(), "disk-pop.txt", "before");
     store.snapshot(SESSION, &file, "disk only").unwrap();
     fs::write(&file, "after").unwrap();
+    store.record_post_mutation_states();
     let (_db_store, conn) = backup_store_with_db(storage.path());
 
     let mut fresh = fresh_backup_store(storage.path(), conn.clone());
@@ -466,6 +467,7 @@ fn db_read_fallback_db_unavailable_falls_back_to_disk_for_all_ops() {
     let file = temp_file(project.path(), "no-db-backup.txt", "before");
     disk_store.snapshot(SESSION, &file, "no db backup").unwrap();
     fs::write(&file, "after").unwrap();
+    disk_store.record_post_mutation_states();
 
     let mut fresh = BackupStore::new();
     fresh.set_storage_dir(storage.path().to_path_buf(), 72);

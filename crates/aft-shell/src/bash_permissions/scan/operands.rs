@@ -138,7 +138,9 @@ pub(super) fn file_operands<'a>(
                                 destination,
                                 cwd,
                                 settled,
-                            ) {
+                            )
+                            .is_some_and(super::recursive_operands::copy_landing::Landing::record)
+                        {
                             // Keep the named container check, but scope subtree
                             // checks to the paths that receive the copy.
                             File

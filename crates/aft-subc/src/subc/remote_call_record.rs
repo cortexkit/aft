@@ -3,7 +3,7 @@
 use super::*;
 use crate::db::{call_ledger as ledger, remote_audit_rows as audit};
 
-pub(super) type Db = Arc<StdMutex<crate::db::TrackedConnection>>;
+pub(super) type Db = Arc<crate::db::DbMutex>;
 
 #[derive(Clone)]
 pub(super) struct Record {
@@ -53,17 +53,17 @@ impl Record {
         scope: &ScopeStamp,
     ) -> Result<ledger::Admission, ErrorBody> {
         let conn = self.db.lock().map_err(store_error)?;
-        ledger::reduce_expired(&conn, key, ledger::now_ms())
-            .and_then(|_| {
-                ledger::admit(
-                    &conn,
-                    key,
-                    digest,
-                    Some(&tool_provider::ledger_scope(scope)),
-                    ledger::State::Prepared,
-                )
-            })
-            .map_err(store_error)
+        ledger::admit_or_probe(
+            &conn,
+            key,
+            digest,
+            Some(&tool_provider::ledger_scope(scope)),
+            Some(ledger::State::Prepared),
+            false,
+            ledger::now_ms(),
+        )
+        .map(|result| result.expect("admission permits creating an absent key").0)
+        .map_err(store_error)
     }
 
     pub(super) fn begin_with_grant(

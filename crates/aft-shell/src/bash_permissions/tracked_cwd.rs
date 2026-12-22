@@ -422,7 +422,7 @@ fn flatten<'tree>(node: Node<'tree>, links: &mut Vec<Link<'tree>>) {
 /// The nodes bash runs in a child process, by id: subshells, command and
 /// process substitutions, each stage of a pipeline, and each job started
 /// with `&`.
-fn child_shells(root: Node<'_>) -> HashSet<usize> {
+pub(super) fn child_shells(root: Node<'_>) -> HashSet<usize> {
     child_processes(root, true)
 }
 
@@ -480,7 +480,7 @@ fn child_processes(root: Node<'_>, waited: bool) -> HashSet<usize> {
 }
 
 /// Whether `node` is a loop whose body bash may run more than once.
-fn is_loop(node: Node<'_>) -> bool {
+pub(super) fn is_loop(node: Node<'_>) -> bool {
     matches!(
         node.kind(),
         "for_statement" | "c_style_for_statement" | "while_statement"

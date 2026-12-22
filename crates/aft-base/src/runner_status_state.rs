@@ -8,6 +8,8 @@ use std::{
 };
 use tokio::sync::Notify;
 
+use crate::memory::MemoryEstimate;
+
 static CHANGED: Notify = Notify::const_new();
 static SESSIONS: LazyLock<parking_lot::Mutex<Sessions>> = LazyLock::new(|| {
     let start = SystemTime::now()
@@ -55,6 +57,35 @@ struct Sessions {
 }
 }
 impl Sessions {
+    fn retained_memory(&self) -> MemoryEstimate {
+        let mut bytes = self.live.capacity() * size_of::<(Arc<str>, Session)>();
+        let mut routes = 0;
+        let mut segments = 0;
+        let mut rendered_bytes = 0;
+        for (key, session) in &self.live {
+            routes += session.routes.len();
+            bytes += key.len() + session.routes.capacity() * size_of::<usize>();
+            if let Some(segment) = &session.segment {
+                segments += 1;
+                rendered_bytes += segment.text.capacity()
+                    + segment.key.get().map_or(0, String::capacity)
+                    + segment
+                        .value
+                        .get()
+                        .and_then(Option::as_ref)
+                        .map_or(0, Bytes::len);
+                bytes += size_of::<Segment>() + size_of::<OnceLock<String>>();
+            }
+        }
+        MemoryEstimate::partial((bytes + rendered_bytes) as u64)
+            .count("sessions", self.live.len())
+            .count("capacity", self.live.capacity())
+            .count("routes", routes)
+            .count("segments", segments)
+            .count("rendered_bytes", rendered_bytes)
+            .gap("transport_readers_and_shared_buffer_spare_capacity")
+    }
+
     test_support_visibility! {
         fn new(start_ms: u64) -> Self {
             Self {
@@ -126,6 +157,13 @@ impl Sessions {
 pub fn initialize() {
     LazyLock::force(&SESSIONS);
 }
+
+/// Report session and segment storage without waiting for status publication.
+pub fn retained_memory() -> MemoryEstimate {
+    SESSIONS
+        .try_lock()
+        .map_or_else(MemoryEstimate::busy, |sessions| sessions.retained_memory())
+}
 pub fn route_bound(route: usize, session: &str) {
     SESSIONS.lock().bound(route, session);
 }
@@ -155,4 +193,30 @@ pub fn segment_for_test(session: &str) -> Option<Arc<Segment>> {
         .live
         .get(session)
         .and_then(|live| live.segment.clone())
+}
+
+#[cfg(test)]
+mod census_tests {
+    use super::*;
+
+    #[test]
+    fn owner_census_runner_sessions_follow_route_lifetime() {
+        let mut sessions = Sessions::new(0);
+        sessions.bound(1, "session");
+        sessions.bound(2, "session");
+        sessions.publish("session", "first segment");
+        let active = sessions.retained_memory();
+        assert_eq!(active.counts["sessions"], 1);
+        assert_eq!(active.counts["segments"], 1);
+        assert_eq!(active.counts["routes"], 2);
+        assert!(active.counts["rendered_bytes"] > 0);
+        sessions.unbound(1, "session");
+        assert_eq!(sessions.retained_memory().counts["routes"], 1);
+        sessions.unbound(2, "session");
+        let closed = sessions.retained_memory();
+        assert_eq!(closed.counts["sessions"], 0);
+        assert_eq!(closed.counts["segments"], 0);
+        assert_eq!(closed.counts["rendered_bytes"], 0);
+        assert!(closed.estimated_bytes < active.estimated_bytes);
+    }
 }

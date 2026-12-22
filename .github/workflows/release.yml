@@ -27,7 +27,7 @@ env:
   # with the daemon. The crate has no build script, so the release sets it here;
   # cross runs the Linux builds in a container and needs it passed through.
   AFT_BUILD_GIT_SHA: ${{ github.sha }}
-  CROSS_BUILD_ENV_PASSTHROUGH: AFT_BUILD_GIT_SHA CARGO_INCREMENTAL
+  CROSS_BUILD_ENV_PASSTHROUGH: AFT_BUILD_GIT_SHA AFT_BUILD_GIT_SHA_ABSENCE_REASON CARGO_INCREMENTAL
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
   SCCACHE_IDLE_TIMEOUT: "0"
   # Tags restore the main baseline without creating tag-private compiler caches.
@@ -265,6 +265,10 @@ jobs:
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      - name: Record build provenance
+        shell: bash
+        run: bash scripts/ci-build-provenance.sh
+
       - name: Sync versions from tag
         if: startsWith(github.ref, 'refs/tags/v')
         run: node scripts/version-sync.mjs --from-tag
@@ -298,7 +302,7 @@ jobs:
         env:
           # ARM64 Linux kernels use 4K, 16K or 64K pages; build for the largest.
           JEMALLOC_SYS_WITH_LG_PAGE: "16"
-          CROSS_BUILD_ENV_PASSTHROUGH: AFT_BUILD_GIT_SHA CARGO_INCREMENTAL JEMALLOC_SYS_WITH_LG_PAGE
+          CROSS_BUILD_ENV_PASSTHROUGH: AFT_BUILD_GIT_SHA AFT_BUILD_GIT_SHA_ABSENCE_REASON CARGO_INCREMENTAL JEMALLOC_SYS_WITH_LG_PAGE
           # Cross runs this script inside the target build image, before Cargo.
           CROSS_TARGET_AARCH64_UNKNOWN_LINUX_GNU_PRE_BUILD: scripts/check-cmake.sh
           CROSS_BUILD_OPTS: --no-cache
@@ -346,6 +350,10 @@ jobs:
           shared-key: release-linux-x64
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Record build provenance
+        shell: bash
+        run: bash scripts/ci-build-provenance.sh
 
       - name: Sync versions from tag
         if: startsWith(github.ref, 'refs/tags/v')
@@ -433,6 +441,7 @@ jobs:
           # Install a native ARM64 toolchain, not just ARM64 target libraries.
           toolchain: stable-aarch64-pc-windows-msvc
           targets: aarch64-pc-windows-msvc
+          components: llvm-tools
 
       - name: Check CMake for wasm-grammars
         shell: bash
@@ -449,6 +458,10 @@ jobs:
           shared-key: release-win32-arm64
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Record build provenance
+        shell: bash
+        run: bash scripts/ci-build-provenance.sh
 
       - name: Sync versions from tag
         if: startsWith(github.ref, 'refs/tags/v')
@@ -534,6 +547,11 @@ jobs:
           cargo fetch --locked --target aarch64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --release --locked --offline --target aarch64-pc-windows-msvc --target-dir target -p aft-mxc-launch
+
+      - name: Check shipped Windows binaries for Visual C++ Redistributable imports
+        shell: pwsh
+        run: python scripts/check-windows-crt.py target/aarch64-pc-windows-msvc/release/aft.exe target/aarch64-pc-windows-msvc/release/aft-mxc-launch.exe
+
       - uses: actions/upload-artifact@v4
         with:
           name: windows-arm64-pdb
@@ -594,6 +612,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
+          components: llvm-tools
 
       - name: Check CMake for wasm-grammars
         shell: bash
@@ -610,6 +629,10 @@ jobs:
           shared-key: release-win32-x64
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Record build provenance
+        shell: bash
+        run: bash scripts/ci-build-provenance.sh
 
       - name: Sync versions from tag
         if: startsWith(github.ref, 'refs/tags/v')
@@ -661,6 +684,10 @@ jobs:
           cargo fetch --locked --target x86_64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --release --locked --offline --target x86_64-pc-windows-msvc --target-dir target -p aft-mxc-launch
+
+      - name: Check shipped Windows binaries for Visual C++ Redistributable imports
+        shell: pwsh
+        run: python scripts/check-windows-crt.py target/x86_64-pc-windows-msvc/release/aft.exe target/x86_64-pc-windows-msvc/release/aft-mxc-launch.exe
 
       - name: Bundle shipped Windows binary
         id: bundle
@@ -982,12 +1009,12 @@ jobs:
       # Cargo's local registry overlay, without needing unpublished siblings on
       # crates.io. Stable Cargo >=1.90 supports this selection mode.
       - name: Rehearse crates.io publishing
-        run: cargo publish --dry-run --locked --allow-dirty -p aft-tokenizer -p aft-secret-rules -p aft-store -p aft-base -p aft-db -p aft-parse -p aft-edit -p aft-index -p aft-inspect -p aft-github -p aft-shell -p aft-lsp-install -p aft-engine -p aft-tools -p aft-subc -p agent-file-tools
+        run: cargo publish --dry-run --locked --allow-dirty -p aft-tokenizer -p aft-secret-rules -p aft-store -p aft-base -p aft-compress -p aft-net -p aft-db -p aft-parse -p aft-edit -p aft-index -p aft-inspect -p aft-github -p aft-shell -p aft-lsp-install -p aft-engine -p aft-tools -p aft-subc -p agent-file-tools
 
       # Cargo can discard the dry-run staging archives after verification.
       # Keep a package copy for inspection without compiling the crates again.
       - name: Materialize crate archives for inspection
-        run: cargo package --locked --allow-dirty --no-verify -p aft-tokenizer -p aft-secret-rules -p aft-store -p aft-base -p aft-db -p aft-parse -p aft-edit -p aft-index -p aft-inspect -p aft-github -p aft-shell -p aft-lsp-install -p aft-engine -p aft-tools -p aft-subc -p agent-file-tools
+        run: cargo package --locked --allow-dirty --no-verify -p aft-tokenizer -p aft-secret-rules -p aft-store -p aft-base -p aft-compress -p aft-net -p aft-db -p aft-parse -p aft-edit -p aft-index -p aft-inspect -p aft-github -p aft-shell -p aft-lsp-install -p aft-engine -p aft-tools -p aft-subc -p agent-file-tools
 
       # Mirrors the inline 10 MiB check in scripts/release.sh (crates.io package
       # sizes). A publish dry run does not enforce the registry's upload limit.
@@ -1006,7 +1033,7 @@ jobs:
           crate_dir = Path(metadata["target_directory"]) / "package"
           # Check both top-level archives and any copies in Cargo's staging folders.
           crates = sorted(crate_dir.rglob("*.crate"))
-          expected = {"aft-tokenizer", "aft-secret-rules", "aft-store", "aft-base", "aft-db", "aft-parse", "aft-edit", "aft-index", "aft-inspect", "aft-github", "aft-shell", "aft-lsp-install", "aft-engine", "aft-tools", "aft-subc", "agent-file-tools"}
+          expected = {"aft-tokenizer", "aft-secret-rules", "aft-store", "aft-base", "aft-compress", "aft-net", "aft-db", "aft-parse", "aft-edit", "aft-index", "aft-inspect", "aft-github", "aft-shell", "aft-lsp-install", "aft-engine", "aft-tools", "aft-subc", "agent-file-tools"}
           filenames = {crate.name for crate in crates}
           found = {
               package["name"] for package in metadata["packages"]

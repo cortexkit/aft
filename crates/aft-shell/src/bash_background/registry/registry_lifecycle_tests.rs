@@ -558,6 +558,81 @@ fn lifecycle_watchdog_pass_does_not_wait_for_timeout_signaling() {
 }
 
 #[test]
+fn lifecycle_watchdog_releases_handles_after_a_terminal_wrapper_exits() {
+    let registry = BgTaskRegistry::default();
+    let dir = tempfile::tempdir().unwrap();
+    let task_id = random_slug();
+    let layout = create_task_layout(dir.path(), "session", &task_id).unwrap();
+    let mut handles = TaskIoHandles::create(&layout, BgMode::Pipes, false).unwrap();
+    #[cfg(unix)]
+    let mut command = {
+        let mut command = std::process::Command::new("/bin/sh");
+        command.args(["-c", "read release"]);
+        command
+    };
+    #[cfg(windows)]
+    let mut command = {
+        let mut command = std::process::Command::new("cmd.exe");
+        command.args(["/d", "/c", "set /p release="]);
+        command
+    };
+    let mut child = command.stdin(std::process::Stdio::piped()).spawn().unwrap();
+    let gate = child.stdin.take().unwrap();
+    let mut metadata = PersistedTask::starting(
+        task_id.clone(),
+        "session".into(),
+        "fixture".into(),
+        dir.path().into(),
+        Some(dir.path().into()),
+        None,
+        false,
+        false,
+    );
+    metadata.mark_running(child.id(), child.id() as i32);
+    handles.write(TaskArtifact::Exit, b"0").unwrap();
+    write_task_at(&layout, &metadata).unwrap();
+    registry.insert_rehydrated_task(metadata, layout.paths, false).unwrap();
+    let task = registry.task(&task_id).unwrap();
+    {
+        let mut state = task.lock_state().unwrap();
+        state.runtime = TaskRuntime::Piped(Some(child.into()));
+        state.io_handles = Some(handles);
+    }
+    #[cfg(windows)]
+    let job = {
+        let job = Arc::new(crate::local_secret::windows_job::WindowsJob::new().unwrap());
+        let weak = Arc::downgrade(&job);
+        *task.local_secret_job.lock().unwrap() = Some(job);
+        weak
+    };
+
+    registry.finalize_from_marker(&task, ExitMarker::Code(0), None).unwrap();
+    assert_eq!(task.snapshot(0).info.status, BgTaskStatus::Completed);
+    let mut awaiting_reader = HashMap::new();
+    let pass = |awaiting_reader: &mut HashMap<_, _>| {
+        super::super::watchdog::run_pass(&registry, WatchdogPassCause::Tick, awaiting_reader);
+        registry.inner.watchdog_tasks.lock().unwrap().contains_key(&task_id)
+    };
+    assert!(pass(&mut awaiting_reader), "the live wrapper must stay watched");
+    assert!(task.lock_state().unwrap().io_handles.is_some());
+    #[cfg(windows)]
+    assert!(job.upgrade().is_some());
+
+    drop(gate);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while pass(&mut awaiting_reader) {
+        assert!(Instant::now() < deadline, "the exited wrapper was not retired");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let state = task.lock_state().unwrap();
+    assert!(state.child_exit_observed);
+    assert!(matches!(state.runtime, TaskRuntime::Piped(None)));
+    assert!(state.io_handles.is_none(), "retirement left the I/O handles open");
+    #[cfg(windows)]
+    assert!(job.upgrade().is_none(), "retirement retained the per-call Job");
+}
+
+#[test]
 fn lifecycle_terminal_observation_survives_persist_failure_and_retries() {
     let registry = BgTaskRegistry::default();
     let dir = tempfile::tempdir().unwrap();
@@ -2155,7 +2230,7 @@ fn cancel_commits_before_process_is_signalled() {
     let registry = BgTaskRegistry::new(Arc::new(Mutex::new(None)));
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("aft.db");
-    let pool = Arc::new(Mutex::new(crate::db::open(&path).unwrap()));
+    let pool = Arc::new(crate::db::DbMutex::new(crate::db::open(&path).unwrap()));
     registry.set_db_pool(pool);
     let task_id = spawn_unsandboxed_for_kill_test(&registry, dir.path(), LONG_RUNNING_COMMAND);
     let scope = subc_protocol::scope::ScopeStamp::new(

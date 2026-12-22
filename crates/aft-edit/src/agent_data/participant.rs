@@ -30,6 +30,8 @@ pub struct ResolvedSession {
     pub harness: String,
     pub session: String,
     pub storage_harness: crate::harness::Harness,
+    /// Agent ID from the trusted session registry, not the portable request.
+    pub agent_id: Option<String>,
 }
 
 impl ResolvedSession {
@@ -62,8 +64,9 @@ impl RefResolver for UnbindableRefs {
 
 /// A `SessionActivity::acquire` implementation must return a `SessionBarrier`
 /// that excludes file/safety mutations, history pruning, bash launches and
-/// approvals for the selected sessions until drop. Freeze and release must
-/// survive process restart and refuse subsequent local admission. Unknown
+/// approvals for the selected sessions, including their shared agent history,
+/// until drop. Freeze and release must survive process restart and refuse
+/// subsequent local admission. Unknown
 /// activity is never idle. The daemon does not yet implement this fence, so its
 /// production fallback refuses acquisition and discovery must remain disabled.
 pub trait SessionBarrier {
@@ -813,7 +816,11 @@ impl Participant {
         Ok(reply)
     }
     fn baseline_path(&self, session: &ResolvedSession) -> PathBuf {
-        let key = sha256(format!("{}\0{}", session.harness, session.session).as_bytes());
+        let (harness, id) = match session.agent_id.as_deref().filter(|id| !id.is_empty()) {
+            Some(agent) => (crate::backup::namespace::AGENT_SEGMENT, agent),
+            None => (session.harness.as_str(), session.session.as_str()),
+        };
+        let key = sha256(format!("{harness}\0{id}").as_bytes());
         self.directory.join(format!("baseline-{key}.json"))
     }
     fn save_baseline(&self, session: &ResolvedSession) -> Result<(), ErrorBody> {
@@ -882,12 +889,13 @@ fn incompatible(found: impl std::fmt::Display) -> ErrorBody {
 }
 fn import_error(reason: String) -> ErrorBody {
     match reason.as_str() {
-        "cut_not_published" | "cut_takeover_closed" | "cut_range_not_local" => {
+        "cut_takeover_closed" | "cut_range_not_local" => {
             let mut refusal = error(RefusalCode::ParticipantFailed, &reason);
             refusal.detail = Some(json!({"reason": reason}));
             refusal
         }
-        "cut_import_pending" | "not_found" => {
+        // The import driver owns the retry limit for cuts that may still become readable.
+        "cut_not_published" | "cut_import_pending" | "not_found" => {
             error(RefusalCode::CutNotReady, "cut is not published")
         }
         "digest_mismatch"
@@ -968,8 +976,8 @@ mod tests {
     import_refusal_test!(
         import_cut_not_published,
         "cut_not_published",
-        ParticipantFailed,
-        Abort
+        CutNotReady,
+        RetryWithinStep
     );
     import_refusal_test!(import_busy, "busy", Unavailable, Retry);
     import_refusal_test!(

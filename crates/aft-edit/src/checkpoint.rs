@@ -13,11 +13,13 @@ use crate::backup::{hash_session, BackupStore, CapturedRegularFile, DiskFileVers
 use crate::error::AftError;
 use crate::fs_lock;
 
+use crate::backup::namespace;
+
 const CHECKPOINT_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Named checkpoints are deliberately bounded per session so a busy session
 /// cannot grow an unbounded durable artifact store.
-const MAX_NAMED_CHECKPOINTS_PER_SESSION: usize = 20;
+pub(crate) const MAX_NAMED_CHECKPOINTS_PER_SESSION: usize = 20;
 
 // Status is a bounded observation, not hydration. Generous session budgets keep
 // normal stores numeric; larger or ambiguous stores report null and `list`
@@ -95,7 +97,8 @@ mod ordinary_format_tests;
 mod portable;
 const UNBOUND_HARNESS_SEGMENT: &str = "unbound";
 
-static CHECKPOINT_MAINTENANCE_KEYS: LazyLock<Mutex<HashSet<(PathBuf, String)>>> =
+type CheckpointMaintenanceKey = (PathBuf, String, Option<String>);
+static CHECKPOINT_MAINTENANCE_KEYS: LazyLock<Mutex<HashSet<CheckpointMaintenanceKey>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
 
 /// User-visible explanation when no durable checkpoints were found after hydration.
@@ -372,6 +375,7 @@ pub struct CheckpointStore {
     lock_timeout: Duration,
     storage_dir: Option<PathBuf>,
     storage_harness: Option<String>,
+    configured_harness: Option<String>,
     blob_counter: AtomicU64,
     /// Namespace selected by configure but not yet applied; see
     /// [`CheckpointNamespaceRequest`].
@@ -445,6 +449,7 @@ impl CheckpointStore {
         // Configure replaces this isolated namespace with the concrete harness.
         store.storage_dir = Some(storage_dir);
         store.storage_harness = Some(UNBOUND_HARNESS_SEGMENT.to_string());
+        store.configured_harness = store.storage_harness.clone();
         store
     }
 
@@ -460,6 +465,7 @@ impl CheckpointStore {
         let mut store = Self::with_lock_path(lock_path, CHECKPOINT_LOCK_TIMEOUT);
         store.storage_dir = Some(storage_dir.to_path_buf());
         store.storage_harness = Some(UNBOUND_HARNESS_SEGMENT.to_string());
+        store.configured_harness = store.storage_harness.clone();
         store
     }
 
@@ -477,6 +483,7 @@ impl CheckpointStore {
     pub fn set_lock_path_for_test(&mut self, lock_path: PathBuf) {
         self.storage_dir = lock_path.parent().map(Path::to_path_buf);
         self.storage_harness = Some("test".to_string());
+        self.configured_harness = self.storage_harness.clone();
         self.lock_path = lock_path;
     }
 
@@ -487,12 +494,12 @@ impl CheckpointStore {
     /// so it belongs in deferred maintenance, never before a bind reply; use
     /// [`CheckpointNamespaceRequest`] there instead.
     pub fn set_storage_dir_for_harness(&mut self, dir: PathBuf, harness: crate::harness::Harness) {
-        self.select_namespace(dir, harness.storage_segment());
+        self.configure_namespace(dir, harness.storage_segment());
         // Configure may have published a namespace request after the job that
         // called this was queued; the latest request wins.
         self.apply_namespace_request();
         if self.pending_unbound_migration.is_some() {
-            match self.acquire_mutation_lock() {
+            match self.acquire_mutation_lock(None) {
                 Ok(_lock) => self.run_pending_unbound_migration_locked(),
                 // Left pending: the next operation retries under its own lock.
                 Err(error) => crate::slog_warn!(
@@ -525,11 +532,6 @@ impl CheckpointStore {
         {
             return;
         }
-        if self.storage_dir.as_ref() == Some(&dir)
-            && self.storage_harness.as_deref() == Some(UNBOUND_HARNESS_SEGMENT)
-        {
-            self.pending_unbound_migration = Some((dir.clone(), harness.clone()));
-        }
         self.storage_dir = Some(dir);
         self.storage_harness = Some(harness);
         self.checkpoints.clear();
@@ -541,7 +543,7 @@ impl CheckpointStore {
 
     fn apply_namespace_request(&mut self) {
         if let Some((dir, harness)) = self.namespace_request.take() {
-            self.select_namespace(dir, harness);
+            self.configure_namespace(dir, harness);
         }
         // A root actor serves routes from several harnesses. Configure records
         // whichever one bound last, not necessarily the route issuing this
@@ -549,10 +551,21 @@ impl CheckpointStore {
         // lookup and creation, clearing the derived cache when it changes.
         if let (Some(dir), Some(harness)) = (
             self.storage_dir.clone(),
-            crate::backup::request_harness_segment(),
+            crate::backup::request_harness_segment().or_else(|| self.configured_harness.clone()),
         ) {
             self.select_namespace(dir, harness);
         }
+    }
+
+    fn configure_namespace(&mut self, dir: PathBuf, harness: String) {
+        if self.storage_dir.as_ref() == Some(&dir)
+            && self.configured_harness.as_deref() == Some(UNBOUND_HARNESS_SEGMENT)
+            && harness != UNBOUND_HARNESS_SEGMENT
+        {
+            self.pending_unbound_migration = Some((dir.clone(), harness.clone()));
+        }
+        self.configured_harness = Some(harness.clone());
+        self.select_namespace(dir, harness);
     }
 
     /// Caller holds the checkpoint mutation lock.
@@ -571,6 +584,7 @@ impl CheckpointStore {
             lock_timeout,
             storage_dir: None,
             storage_harness: None,
+            configured_harness: None,
             blob_counter: AtomicU64::new(0),
             namespace_request: CheckpointNamespaceRequest::default(),
             pending_unbound_migration: None,
@@ -579,13 +593,32 @@ impl CheckpointStore {
         }
     }
 
-    fn acquire_mutation_lock(&self) -> Result<CheckpointLockGuard, AftError> {
+    fn mutation_lock_path(&self, session: Option<&str>) -> PathBuf {
+        use crate::backup::namespace::AGENT_SEGMENT;
+        let harness =
+            crate::backup::request_harness_segment().or_else(|| self.configured_harness.clone());
+        if let Some((storage, session)) = self
+            .storage_dir
+            .as_ref()
+            .filter(|_| harness.as_deref() == Some(AGENT_SEGMENT))
+            .zip(session)
+        {
+            return agent_checkpoint_lock_path(storage, &hash_session(session));
+        }
+        self.lock_path.clone()
+    }
+
+    fn acquire_mutation_lock(
+        &self,
+        session: Option<&str>,
+    ) -> Result<CheckpointLockGuard, AftError> {
         #[cfg(any(test, feature = "test-support"))]
         STATUS_MUTATION_LOCKS.with(|count| count.set(count.get() + 1));
-        let scope_dir = self.lock_path.parent().map(Path::to_path_buf);
+        let lock_path = self.mutation_lock_path(session);
+        let scope_dir = lock_path.parent();
         let deadline = Instant::now() + self.lock_timeout;
         let acquire_result = loop {
-            if let Some(parent) = scope_dir.as_deref() {
+            if let Some(parent) = scope_dir {
                 crate::backup::create_private_dir_all(parent).map_err(|error| {
                     AftError::IoError {
                         path: parent.display().to_string(),
@@ -594,7 +627,7 @@ impl CheckpointStore {
                 })?;
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
-            match fs_lock::try_acquire(&self.lock_path, remaining) {
+            match fs_lock::try_acquire(&lock_path, remaining) {
                 // The cleanup sweep may remove an empty scope directory between
                 // our create_dir_all and the lock-file creation. Recreate it and
                 // keep trying until the caller's deadline, however many times it
@@ -609,11 +642,11 @@ impl CheckpointStore {
         };
         let guard = acquire_result.map_err(|error| match error {
             fs_lock::AcquireError::Timeout => AftError::IoError {
-                path: self.lock_path.display().to_string(),
+                path: lock_path.display().to_string(),
                 message: "timed out acquiring checkpoint mutation lock".to_string(),
             },
             fs_lock::AcquireError::Io(error) => AftError::IoError {
-                path: self.lock_path.display().to_string(),
+                path: lock_path.display().to_string(),
                 message: format!("failed to acquire checkpoint mutation lock: {error}"),
             },
         })?;
@@ -707,12 +740,16 @@ impl CheckpointStore {
         mut captures: Option<&mut HashMap<PathBuf, CapturedRegularFile>>,
         explicit_request: bool,
     ) -> Result<CheckpointInfo, AftError> {
-        let _mutation_lock = self.acquire_mutation_lock()?;
+        let native_session = session;
+        let session = &*namespace::request_session(native_session)?;
+        let _mutation_lock = self.acquire_mutation_lock(Some(session))?;
         validate_checkpoint_name(name)?;
-        self.run_process_maintenance_once_locked()?;
+        self.run_process_maintenance_once_locked(session)?;
         self.hydrate_session_locked(session)?;
         let file_list = match backup_store {
-            Some(backup_store) if files.is_empty() => backup_store.try_tracked_files(session)?,
+            Some(backup_store) if files.is_empty() => {
+                backup_store.try_tracked_files(native_session)?
+            }
             _ => files,
         };
 
@@ -813,8 +850,9 @@ impl CheckpointStore {
 
     /// Restore a checkpoint by overwriting files with stored content.
     pub fn restore(&mut self, session: &str, name: &str) -> Result<CheckpointInfo, AftError> {
-        let _mutation_lock = self.acquire_mutation_lock()?;
-        self.run_process_maintenance_once_locked()?;
+        let session = &*crate::backup::namespace::request_session(session)?;
+        let _mutation_lock = self.acquire_mutation_lock(Some(session))?;
+        self.run_process_maintenance_once_locked(session)?;
         self.hydrate_session_locked(session)?;
         let storage_path = self.durable_checkpoint_dir(session, name);
         let checkpoint = self.get(session, name)?;
@@ -846,8 +884,9 @@ impl CheckpointStore {
         name: &str,
         validated_paths: &[PathBuf],
     ) -> Result<CheckpointInfo, AftError> {
-        let _mutation_lock = self.acquire_mutation_lock()?;
-        self.run_process_maintenance_once_locked()?;
+        let session = &*crate::backup::namespace::request_session(session)?;
+        let _mutation_lock = self.acquire_mutation_lock(Some(session))?;
+        self.run_process_maintenance_once_locked(session)?;
         self.hydrate_session_locked(session)?;
         let storage_path = self.durable_checkpoint_dir(session, name);
         let checkpoint = self.get(session, name)?;
@@ -888,9 +927,9 @@ impl CheckpointStore {
 
     /// Return the file paths stored for a checkpoint.
     pub fn file_paths(&mut self, session: &str, name: &str) -> Result<Vec<PathBuf>, AftError> {
-        let _mutation_lock = self.acquire_mutation_lock()?;
-        self.run_process_maintenance_once_locked()?;
-        self.hydrate_session_locked(session)?;
+        let session = &*crate::backup::namespace::request_session(session)?;
+        let _mutation_lock = self.acquire_mutation_lock(Some(session))?;
+        self.hydrate_for_read(session)?;
         let checkpoint = self.get(session, name)?;
         Ok(checkpoint.file_contents.keys().cloned().collect())
     }
@@ -917,9 +956,9 @@ impl CheckpointStore {
         &mut self,
         session: &str,
     ) -> Result<Vec<(String, PathBuf)>, AftError> {
-        let _mutation_lock = self.acquire_mutation_lock()?;
-        self.run_process_maintenance_once_locked()?;
-        self.hydrate_session_locked(session)?;
+        let session = &*crate::backup::namespace::request_session(session)?;
+        let _mutation_lock = self.acquire_mutation_lock(Some(session))?;
+        self.hydrate_for_read(session)?;
         let mut paths = self
             .checkpoints
             .get(session)
@@ -953,44 +992,36 @@ impl CheckpointStore {
 
     /// Delete a checkpoint from a session. Returns true when a checkpoint was removed.
     pub fn delete(&mut self, session: &str, name: &str) -> bool {
-        let _mutation_lock = match self.acquire_mutation_lock() {
-            Ok(lock) => lock,
+        match self.delete_from_history(session, name) {
+            Ok(removed) => removed,
             Err(error) => {
-                crate::slog_warn!("checkpoint delete lock failed for {}: {}", name, error);
-                return false;
+                crate::slog_warn!("checkpoint delete failed for {name}: {error}");
+                false
             }
-        };
-        if let Err(error) = self.run_process_maintenance_once_locked() {
-            crate::slog_warn!(
-                "checkpoint delete maintenance failed for {}: {}",
-                name,
-                error
-            );
-            return false;
         }
-        if let Err(error) = self.hydrate_session_locked(session) {
-            crate::slog_warn!("checkpoint delete hydration failed for {}: {}", name, error);
-            return false;
-        }
+    }
+
+    fn delete_from_history(&mut self, session: &str, name: &str) -> Result<bool, AftError> {
+        let session = &*namespace::request_session(session)?;
+        let _mutation_lock = self.acquire_mutation_lock(Some(session))?;
+        self.run_process_maintenance_once_locked(session)?;
+        self.hydrate_session_locked(session)?;
         if self
             .checkpoints
             .get(session)
             .is_none_or(|checkpoints| !checkpoints.contains_key(name))
         {
-            return false;
+            return Ok(false);
         }
-        if let Err(error) = self.remove_checkpoint_from_disk_locked(session, name) {
-            crate::slog_warn!("checkpoint delete failed for {}: {}", name, error);
-            return false;
-        }
+        self.remove_checkpoint_from_disk_locked(session, name)?;
         let Some(session_checkpoints) = self.checkpoints.get_mut(session) else {
-            return false;
+            return Ok(false);
         };
         let removed = session_checkpoints.remove(name).is_some();
         if session_checkpoints.is_empty() {
             self.checkpoints.remove(session);
         }
-        removed
+        Ok(removed)
     }
 
     /// Permanently remove every file `matches` selects from this session's
@@ -1007,8 +1038,9 @@ impl CheckpointStore {
         session: &str,
         matches: &dyn Fn(&Path) -> bool,
     ) -> Result<CheckpointPurge, AftError> {
-        let _mutation_lock = self.acquire_mutation_lock()?;
-        self.run_process_maintenance_once_locked()?;
+        let session = &*crate::backup::namespace::request_session(session)?;
+        let _mutation_lock = self.acquire_mutation_lock(Some(session))?;
+        self.run_process_maintenance_once_locked(session)?;
         self.hydrate_session_locked(session)?;
         let mut names = self
             .checkpoints
@@ -1206,9 +1238,11 @@ impl CheckpointStore {
     /// List all checkpoints for this session with metadata, hydrating from the
     /// authoritative durable tree before returning.
     pub fn list(&mut self, session: &str) -> Result<Vec<CheckpointInfo>, AftError> {
-        let _mutation_lock = self.acquire_mutation_lock()?;
-        self.run_process_maintenance_once_locked()?;
-        self.hydrate_session_locked(session)?;
+        let newest_first =
+            namespace::request_harness_segment().as_deref() == Some(namespace::AGENT_SEGMENT);
+        let session = &*crate::backup::namespace::request_session(session)?;
+        let _mutation_lock = self.acquire_mutation_lock(Some(session))?;
+        self.hydrate_for_read(session)?;
         let mut list = self
             .checkpoints
             .get(session)
@@ -1228,7 +1262,13 @@ impl CheckpointStore {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        list.sort_by(|left, right| left.name.cmp(&right.name));
+        if newest_first {
+            list.sort_by_key(|info| {
+                std::cmp::Reverse(self.checkpoints[session][&info.name].created_order)
+            });
+        } else {
+            list.sort_by(|left, right| left.name.cmp(&right.name));
+        }
         Ok(list)
     }
 
@@ -1374,7 +1414,7 @@ impl CheckpointStore {
     /// The limit is intentionally not configurable: named checkpoints protect
     /// irreplaceable decisions, while predictable retention keeps the store bounded.
     pub fn cleanup(&mut self) {
-        let _mutation_lock = match self.acquire_mutation_lock() {
+        let _mutation_lock = match self.acquire_mutation_lock(None) {
             Ok(lock) => lock,
             Err(error) => {
                 crate::slog_warn!("checkpoint cleanup lock failed: {}", error);
@@ -1383,8 +1423,42 @@ impl CheckpointStore {
         };
         self.apply_namespace_request();
         self.run_pending_unbound_migration_locked();
-        if let Err(error) = self.cleanup_locked() {
+        if let Err(error) = self.cleanup_locked(None) {
             crate::slog_warn!("checkpoint cleanup failed: {}", error);
+        }
+    }
+
+    /// Sweep the shared agent directory even if no route uses checkpoints.
+    /// Skip a busy store and let the next maintenance pass retry.
+    pub fn sweep_agent_storage(storage: &Path) {
+        use crate::backup::namespace::AGENT_SEGMENT;
+        let Some(boundary) = crate::interrupted_storage::storage_child_dir(storage, AGENT_SEGMENT)
+        else {
+            return;
+        };
+        let checkpoints = storage.join(AGENT_SEGMENT).join("checkpoints");
+        if !checkpoint_sweep_directory(&checkpoints)
+            || !boundary.should_descend(&checkpoints).unwrap_or(false)
+        {
+            return;
+        }
+        let now = current_timestamp();
+        let Ok(entries) = fs::read_dir(checkpoints) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let session_dir = entry.path();
+            let name = entry.file_name();
+            let Some(hash) = name
+                .to_str()
+                .filter(|name| crate::interrupted_storage::hex_name(name, 16))
+            else {
+                continue;
+            };
+            let path = agent_checkpoint_lock_path(storage, hash);
+            if let Ok(Some(_lock)) = try_checkpoint_fence(&path) {
+                sweep_expired_checkpoint_session(&session_dir, &boundary, now);
+            }
         }
     }
 
@@ -1414,7 +1488,7 @@ impl CheckpointStore {
             .map(|session_dir| session_dir.join(name))
     }
 
-    fn run_process_maintenance_once_locked(&mut self) -> Result<(), AftError> {
+    fn run_process_maintenance_once_locked(&mut self, session: &str) -> Result<(), AftError> {
         // Every operation passes through here right after taking the mutation
         // lock, so a namespace configure selected, and any move of unbound
         // checkpoints it implies, takes effect before this operation reads or
@@ -1427,7 +1501,8 @@ impl CheckpointStore {
         let Some(harness) = self.storage_harness.clone() else {
             return Ok(());
         };
-        let key = (storage_dir, harness);
+        let agent_session = (harness == crate::backup::namespace::AGENT_SEGMENT).then_some(session);
+        let key = (storage_dir, harness, agent_session.map(str::to_owned));
         if !CHECKPOINT_MAINTENANCE_KEYS
             .lock()
             .unwrap()
@@ -1435,7 +1510,7 @@ impl CheckpointStore {
         {
             return Ok(());
         }
-        if !self.cleanup_locked()? {
+        if !self.cleanup_locked(agent_session)? {
             CHECKPOINT_MAINTENANCE_KEYS.lock().unwrap().remove(&key);
         }
         self.tighten_permissions_locked();
@@ -1453,7 +1528,7 @@ impl CheckpointStore {
         }
     }
 
-    fn cleanup_locked(&mut self) -> Result<bool, AftError> {
+    fn cleanup_locked(&mut self, agent_session: Option<&str>) -> Result<bool, AftError> {
         self.hydrated_checkpoints
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1478,7 +1553,14 @@ impl CheckpointStore {
                 if checkpoint_sweep_directory(&checkpoints_dir)
                     && boundary.should_descend(&checkpoints_dir).unwrap_or(false)
                 {
-                    swept = sweep_expired_durable_checkpoints(&checkpoints_dir, now);
+                    if harness == crate::backup::namespace::AGENT_SEGMENT {
+                        if let Some(session) = agent_session {
+                            let dir = checkpoints_dir.join(hash_session(session));
+                            sweep_expired_checkpoint_session(&dir, &boundary, now);
+                        }
+                    } else {
+                        swept = sweep_expired_durable_checkpoints(&checkpoints_dir, now);
+                    }
                 }
             }
         }
@@ -1497,6 +1579,16 @@ impl CheckpointStore {
 
     fn hydrate_session_locked(&mut self, session: &str) -> Result<(), AftError> {
         self.hydrate_session(session, true)
+    }
+
+    fn hydrate_for_read(&mut self, session: &str) -> Result<(), AftError> {
+        if crate::backup::namespace::request_is_read_only() {
+            self.apply_namespace_request();
+            self.hydrate_session(session, false)
+        } else {
+            self.run_process_maintenance_once_locked(session)?;
+            self.hydrate_session_locked(session)
+        }
     }
 
     fn hydrate_session(&mut self, session: &str, repair: bool) -> Result<(), AftError> {
@@ -1598,8 +1690,11 @@ impl CheckpointStore {
             path: checkpoint_dir.display().to_string(),
             message: format!("failed to create durable checkpoint directory: {error}"),
         };
-        let _namespace_writer =
-            lock_durable_checkpoint_writer(&checkpoints_dir).map_err(creation_error)?;
+        let _namespace_writer = (self.storage_harness.as_deref()
+            != Some(crate::backup::namespace::AGENT_SEGMENT))
+        .then(|| lock_durable_checkpoint_writer(&checkpoints_dir))
+        .transpose()
+        .map_err(creation_error)?;
         crate::backup::create_private_durable_dir(&checkpoint_dir).map_err(creation_error)?;
         if let Some(root) = self.storage_dir.as_deref() {
             crate::private_storage::tighten_open_dir(root, &checkpoint_dir);
@@ -1754,6 +1849,10 @@ impl CheckpointStore {
     }
 
     pub fn session_is_empty(&self, session: &str) -> bool {
+        let Ok(session) = crate::backup::namespace::request_session(session) else {
+            return true;
+        };
+        let session = &*session;
         self.checkpoints.get(session).is_none_or(HashMap::is_empty)
     }
 }
@@ -2282,6 +2381,24 @@ fn prune_unreferenced_checkpoint_blobs(
     Ok(())
 }
 
+fn agent_checkpoint_lock_path(storage: &Path, hash: &str) -> PathBuf {
+    // Keep the lock outside the data directory so expiry cannot remove it.
+    storage
+        .join(crate::backup::namespace::AGENT_SEGMENT)
+        .join(".checkpoint-locks")
+        .join(hash)
+}
+
+fn try_checkpoint_fence(lock_path: &Path) -> Result<Option<fs_lock::LockGuard>, String> {
+    let parent = lock_path.parent().ok_or("invalid checkpoint lock path")?;
+    crate::backup::create_private_dir_all(parent).map_err(|error| error.to_string())?;
+    match fs_lock::try_acquire_until(lock_path, Instant::now()) {
+        Ok(guard) => Ok(Some(guard)),
+        Err(fs_lock::AcquireError::Timeout) => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 fn open_checkpoint_namespace_lock(checkpoints_dir: &Path) -> io::Result<fs::File> {
     // Keep the coordination inode next to the namespace so migration can
     // rename the checkpoint directory without moving the lock with it.
@@ -2343,49 +2460,7 @@ fn sweep_expired_durable_checkpoints(checkpoints_dir: &Path, now: u64) -> bool {
     };
     for session_entry in session_entries.flatten() {
         let session_dir = session_entry.path();
-        if !checkpoint_sweep_directory(&session_dir) {
-            continue;
-        }
-        if !boundary.should_descend(&session_dir).unwrap_or(false) {
-            skipped_foreign_mounts += 1;
-            continue;
-        }
-        let Ok(checkpoint_entries) = fs::read_dir(&session_dir) else {
-            continue;
-        };
-        for checkpoint_entry in checkpoint_entries.flatten() {
-            let checkpoint_dir = checkpoint_entry.path();
-            if !checkpoint_sweep_directory(&checkpoint_dir) {
-                continue;
-            }
-            if !boundary.should_descend(&checkpoint_dir).unwrap_or(false) {
-                skipped_foreign_mounts += 1;
-                continue;
-            }
-            let meta_path = checkpoint_dir.join("meta.json");
-            let expired = match fs::read(&meta_path) {
-                Ok(bytes) => {
-                    serde_json::from_slice::<DiskCheckpointMeta>(&bytes).is_ok_and(|meta| {
-                        now.saturating_sub(meta.created_at) >= NAMED_CHECKPOINT_RETENTION_SECS
-                    })
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    incomplete_checkpoint_expired(&checkpoint_dir, &meta_path, &boundary, now)
-                }
-                Err(_) => false,
-            };
-            if !expired {
-                continue;
-            }
-            if let Err(error) = fs::remove_dir_all(&checkpoint_dir) {
-                crate::slog_warn!(
-                    "failed to remove expired durable checkpoint {}: {}",
-                    checkpoint_dir.display(),
-                    error
-                );
-            }
-        }
-        let _ = fs::remove_dir(&session_dir);
+        skipped_foreign_mounts += sweep_expired_checkpoint_session(&session_dir, &boundary, now);
     }
     if skipped_foreign_mounts > 0 {
         crate::slog_warn!(
@@ -2395,6 +2470,54 @@ fn sweep_expired_durable_checkpoints(checkpoints_dir: &Path, now: u64) -> bool {
         );
     }
     true
+}
+
+fn sweep_expired_checkpoint_session(
+    session_dir: &Path,
+    boundary: &crate::walk_boundary::DeviceBoundary,
+    now: u64,
+) -> usize {
+    if !checkpoint_sweep_directory(session_dir) {
+        return 0;
+    }
+    if !boundary.should_descend(session_dir).unwrap_or(false) {
+        return 1;
+    }
+    let Ok(checkpoint_entries) = fs::read_dir(session_dir) else {
+        return 0;
+    };
+    let mut skipped_foreign_mounts = 0;
+    for checkpoint_entry in checkpoint_entries.flatten() {
+        let checkpoint_dir = checkpoint_entry.path();
+        if !checkpoint_sweep_directory(&checkpoint_dir) {
+            continue;
+        }
+        if !boundary.should_descend(&checkpoint_dir).unwrap_or(false) {
+            skipped_foreign_mounts += 1;
+            continue;
+        }
+        let meta_path = checkpoint_dir.join("meta.json");
+        let expired = match fs::read(&meta_path) {
+            Ok(bytes) => serde_json::from_slice::<DiskCheckpointMeta>(&bytes).is_ok_and(|meta| {
+                now.saturating_sub(meta.created_at) >= NAMED_CHECKPOINT_RETENTION_SECS
+            }),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                incomplete_checkpoint_expired(&checkpoint_dir, &meta_path, boundary, now)
+            }
+            Err(_) => false,
+        };
+        if expired {
+            if let Err(error) = fs::remove_dir_all(&checkpoint_dir) {
+                crate::slog_warn!(
+                    "failed to remove expired durable checkpoint {}: {}",
+                    checkpoint_dir.display(),
+                    error
+                );
+            }
+        }
+    }
+    let _ = fs::remove_dir(session_dir);
+    skipped_foreign_mounts
 }
 
 fn checkpoint_sweep_directory(path: &Path) -> bool {
@@ -3339,7 +3462,7 @@ mod tests {
             created_order: u64::MAX,
         };
         {
-            let _lock = first.acquire_mutation_lock().unwrap();
+            let _lock = first.acquire_mutation_lock(None).unwrap();
             first
                 .persist_checkpoint_locked(DEFAULT_SESSION_ID, &checkpoint)
                 .unwrap();
@@ -3380,7 +3503,7 @@ mod tests {
         fs::create_dir(&scope_dir).expect("scope dir");
         let lock_path = scope_dir.join("checkpoint.lock");
         let mut store = CheckpointStore::with_lock_path(lock_path, CHECKPOINT_LOCK_TIMEOUT);
-        store.cleanup_locked().expect("cleanup");
+        store.cleanup_locked(None).expect("cleanup");
         assert!(
             victim.exists(),
             "cleanup must not sweep empty dirs outside a `checkpoints` root"
@@ -3446,7 +3569,7 @@ mod tests {
         let namespace = writer.durable_checkpoints_dir().unwrap();
         assert_eq!(sweeper.durable_checkpoints_dir().as_ref(), Some(&namespace));
         assert_ne!(sweeper.lock_path, writer.lock_path);
-        let project_lock = writer.acquire_mutation_lock().unwrap();
+        let project_lock = writer.acquire_mutation_lock(None).unwrap();
         let namespace_lock = lock_durable_checkpoint_writer(&namespace).unwrap();
         let dir = writer
             .durable_checkpoint_dir(DEFAULT_SESSION_ID, "interrupted")
@@ -3461,9 +3584,9 @@ mod tests {
         filetime::set_file_mtime(blob, old).unwrap();
         filetime::set_file_mtime(&dir, old).unwrap();
 
-        let mutation_lock = sweeper.acquire_mutation_lock().unwrap();
+        let mutation_lock = sweeper.acquire_mutation_lock(None).unwrap();
         assert!(
-            !sweeper.cleanup_locked().unwrap(),
+            !sweeper.cleanup_locked(None).unwrap(),
             "the sweep should not wait for a different project's writer"
         );
         assert!(dir.is_dir());
@@ -3527,6 +3650,58 @@ mod tests {
         assert!(
             !durable_path.exists(),
             "fourteen-day cleanup must remove the durable checkpoint directory"
+        );
+    }
+
+    #[test]
+    fn agent_checkpoints_do_not_wait_for_another_agent_lock() {
+        let (path, _files) = temp_file("independent-agent-checkpoints.txt", "content");
+        let storage = tempfile::tempdir().unwrap();
+        let holder = CheckpointStore::for_portable_history(storage.path().to_owned(), "agent");
+        let mut other = CheckpointStore::for_portable_history(storage.path().to_owned(), "agent");
+        other.lock_timeout = Duration::ZERO;
+        let held = holder.acquire_mutation_lock(Some("agent-a")).unwrap();
+        assert!(other
+            .try_copy_checkpoint_fence("agent-a")
+            .unwrap()
+            .is_none());
+        assert!(other
+            .try_copy_checkpoint_fence("agent-b")
+            .unwrap()
+            .is_some());
+        assert!(other.list("agent-b").unwrap().is_empty());
+        other
+            .create_for_files("agent-b", "saved", vec![path])
+            .unwrap();
+        assert_eq!(other.list("agent-b").unwrap()[0].name, "saved");
+        drop(held);
+    }
+
+    #[test]
+    fn agent_checkpoints_expire_on_a_later_maintenance_pass() {
+        let (path, _files) = temp_file("agent-checkpoint-gc.txt", "content");
+        let storage = tempfile::tempdir().unwrap();
+        let mut store = CheckpointStore::for_portable_history(storage.path().to_owned(), "agent");
+        let durable = store
+            .create_for_files("agent-1", "saved", vec![path])
+            .unwrap()
+            .storage_path
+            .unwrap();
+        CheckpointStore::sweep_agent_storage(storage.path());
+        assert!(durable.is_dir(), "a fresh checkpoint survives maintenance");
+        let meta = durable.join("meta.json");
+        let mut value: DiskCheckpointMeta =
+            serde_json::from_slice(&fs::read(&meta).unwrap()).unwrap();
+        value.created_at = current_timestamp() - NAMED_CHECKPOINT_RETENTION_SECS;
+        fs::write(&meta, serde_json::to_vec(&value).unwrap()).unwrap();
+        let held = store.try_copy_checkpoint_fence("agent-1").unwrap().unwrap();
+        CheckpointStore::sweep_agent_storage(storage.path());
+        assert!(durable.is_dir(), "maintenance leaves a locked agent alone");
+        drop(held);
+        CheckpointStore::sweep_agent_storage(storage.path());
+        assert!(
+            !durable.exists(),
+            "a later pass expires the same checkpoint"
         );
     }
 
@@ -3875,13 +4050,13 @@ mod tests {
                 .join("checkpoint.lock");
             let holder =
                 CheckpointStore::with_lock_path(lock_path.clone(), CHECKPOINT_LOCK_TIMEOUT);
-            let held = holder.acquire_mutation_lock().unwrap();
+            let held = holder.acquire_mutation_lock(None).unwrap();
             let waiters: Vec<_> = (0..5)
                 .map(|_| {
                     let path = lock_path.clone();
                     std::thread::spawn(move || {
                         let store = CheckpointStore::with_lock_path(path, CHECKPOINT_LOCK_TIMEOUT);
-                        store.acquire_mutation_lock().map(|guard| {
+                        store.acquire_mutation_lock(None).map(|guard| {
                             std::thread::sleep(Duration::from_millis(50));
                             drop(guard);
                         })

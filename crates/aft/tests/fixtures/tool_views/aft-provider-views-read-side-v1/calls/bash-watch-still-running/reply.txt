@@ -1,0 +1,3 @@
+Task bash-10071356cda2513a: running
+Waited 2ms (limit 20000ms); matched "synthetic ready" in stdout at offset 0.
+AFT kills this task at 2026-12-19 13:33:19.739Z, when it has run 30 minutes (its default background limit) unless you pass a longer `timeout`; about 30 minutes remain.

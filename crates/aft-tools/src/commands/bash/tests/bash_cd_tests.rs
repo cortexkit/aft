@@ -265,7 +265,7 @@ fn outside_workdir_uses_saved_read_and_write_grants() {
     use crate::access_policy::{scope_guard, AccessGrant, AccessOperation, GrantKind};
     use crate::config::OutsideProject;
     use crate::db::access_grants::{self, ScopeKey};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     let project = tempfile::tempdir().unwrap();
     let storage = tempfile::tempdir().unwrap();
@@ -277,7 +277,7 @@ fn outside_workdir_uses_saved_read_and_write_grants() {
     let dir = outside.path().canonicalize().unwrap();
     let ctx = local_context(project.path(), storage.path());
     ctx.update_config(|config| config.bash_permissions = true);
-    let db = Arc::new(Mutex::new(
+    let db = Arc::new(crate::db::DbMutex::new(
         crate::db::open(&storage.path().join("aft.db")).unwrap(),
     ));
     ctx.set_db(db.clone());

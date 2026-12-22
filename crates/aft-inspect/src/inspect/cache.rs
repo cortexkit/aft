@@ -1,3 +1,4 @@
+use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::fs;
@@ -37,11 +38,12 @@ static INSPECT_SCOPE_SWEEP_CURSORS: OnceLock<Mutex<HashMap<PathBuf, InspectScope
 
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 
-use crate::cache_freshness::{FileFreshness, FreshnessVerdict};
+use crate::cache_freshness::{FileFreshness, SourceStamp};
 use crate::config::Config;
-use crate::db::{SqliteStore, TrackedConnection};
+use crate::db::{DbMutex, SqliteStore, TrackedConnection};
 use crate::jsonc::strip_jsonc;
 
+use super::freshness::{verify_contribution_file, ContributionFreshness};
 use super::job::{
     contribution_with_type_ref_names, type_ref_names_from_contribution, FileContribution,
     InspectCategory, JobKey,
@@ -51,7 +53,7 @@ use super::job::{
 pub(crate) struct Tier2ContributionUpdates {
     pub upserts: Vec<FileContribution>,
     pub deletes: Vec<PathBuf>,
-    pub metadata_updates: Vec<(PathBuf, FileFreshness)>,
+    pub metadata_updates: Vec<(PathBuf, SourceStamp)>,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -205,7 +207,11 @@ impl From<serde_json::Error> for InspectCacheError {
 /// v44: dead-code and unused-export readers admit at most 4 MiB of source,
 /// omit generated/minified JS/TS, and invalidate graph-wide deadness claims
 /// when a source file exceeds the limit.
-pub(crate) const TIER2_CONTRIBUTION_CACHE_VERSION: u32 = 44;
+/// v45: a file edited during a scan could store the old text's facts as those
+/// of the new file. Rows now keep the file state from before the read, and its
+/// change time. An unused-exports or cycles row also names no skipped file but
+/// its own, so a skip ends when its file goes.
+pub(crate) const TIER2_CONTRIBUTION_CACHE_VERSION: u32 = 45;
 // Reserved metadata category: its integer is an epoch, never a scan timestamp.
 const CACHE_VERSION_CATEGORY: &str = "__cache_version__";
 
@@ -250,7 +256,7 @@ thread_local! {
 pub struct ContributionRecord {
     pub category: InspectCategory,
     pub file_path: PathBuf,
-    pub freshness: FileFreshness,
+    pub freshness: SourceStamp,
     pub contribution: serde_json::Value,
     pub type_ref_names: BTreeSet<String>,
 }
@@ -356,7 +362,7 @@ const MAX_SCOPED_MEMORY_AGGREGATES: usize = 128;
 
 #[derive(Debug, Clone)]
 struct Tier1MemoEntry<T> {
-    freshness: FileFreshness,
+    freshness: SourceStamp,
     value: T,
     generation: u64,
 }
@@ -530,7 +536,7 @@ impl<T> Tier1FileMemo<T> {
 impl<T: Clone> Tier1FileMemo<T> {
     pub(crate) fn get_or_insert_with<F>(&self, path: &Path, scan: F) -> T
     where
-        F: FnOnce(&Path) -> (Option<FileFreshness>, T),
+        F: FnOnce(&Path) -> (Option<SourceStamp>, T),
     {
         if let Some(cached) = self.cached_value(path) {
             return cached;
@@ -561,7 +567,7 @@ impl<T: Clone> Tier1FileMemo<T> {
             .ok()
             .and_then(|state| state.entries.get(path).cloned())?;
 
-        let verdict = crate::cache_freshness::verify_file(path, &cached.freshness);
+        let verdict = verify_contribution_file(path, &cached.freshness);
         self.finish_cached_read(path, cached, verdict)
     }
 
@@ -569,7 +575,7 @@ impl<T: Clone> Tier1FileMemo<T> {
         &self,
         path: &Path,
         cached: Tier1MemoEntry<T>,
-        verdict: FreshnessVerdict,
+        verdict: ContributionFreshness,
     ) -> Option<T> {
         let mut state = self.state.lock().ok()?;
         let current = state.entries.get_mut(path)?;
@@ -579,21 +585,13 @@ impl<T: Clone> Tier1FileMemo<T> {
             return None;
         }
         match verdict {
-            FreshnessVerdict::HotFresh => {
+            ContributionFreshness::Fresh { freshness, .. } => {
+                current.freshness = freshness;
                 state.touch(path);
                 Some(cached.value)
             }
-            FreshnessVerdict::ContentFresh {
-                new_mtime,
-                new_size,
-            } => {
-                current.freshness.mtime = new_mtime;
-                current.freshness.size = new_size;
-                state.touch(path);
-                Some(cached.value)
-            }
-            FreshnessVerdict::Stale => None,
-            FreshnessVerdict::Deleted => {
+            ContributionFreshness::Stale => None,
+            ContributionFreshness::Deleted => {
                 state.remove(path);
                 None
             }
@@ -615,7 +613,7 @@ pub struct InspectCache {
     sqlite_path: PathBuf,
     writer_lease: Option<Arc<crate::root_cache::WriterLease>>,
     read_marker: Option<crate::root_cache::ReadMarker>,
-    conn: Arc<Mutex<TrackedConnection>>,
+    conn: Arc<DbMutex>,
     memory: RwLock<MemoryAggregates>,
     writer_retry_at: Option<Instant>,
 }
@@ -697,7 +695,7 @@ pub trait InspectCacheRead {
     fn contribution_freshness(
         &self,
         category: InspectCategory,
-    ) -> Result<Vec<(PathBuf, FileFreshness)>, InspectCacheError>;
+    ) -> Result<Vec<(PathBuf, SourceStamp)>, InspectCacheError>;
     fn load_tier2_contributions(
         &self,
         category: InspectCategory,
@@ -841,7 +839,7 @@ impl InspectCache {
         read_marker: Option<crate::root_cache::ReadMarker>,
         conn: TrackedConnection,
     ) -> Self {
-        let conn = Arc::new(Mutex::new(conn));
+        let conn = Arc::new(crate::db::DbMutex::new(conn));
         crate::db::deferred_checkpoint::register(&conn);
         Self {
             memory_clock: AtomicU64::new(0),
@@ -992,6 +990,15 @@ impl InspectCache {
         key: &JobKey,
         config: Option<&Config>,
     ) -> Result<Option<Arc<serde_json::Value>>, InspectCacheError> {
+        self.get_aggregated_shared_with_resolver_configs(key, config, None)
+    }
+
+    fn get_aggregated_shared_with_resolver_configs(
+        &self,
+        key: &JobKey,
+        config: Option<&Config>,
+        resolver_configs: Option<&ResolverConfigObservation>,
+    ) -> Result<Option<Arc<serde_json::Value>>, InspectCacheError> {
         self.refresh_read_marker()?;
         if !key.category.is_tier2() {
             return Ok(self
@@ -1015,6 +1022,7 @@ impl InspectCache {
             &self.project_key,
             &self.project_root,
             config,
+            resolver_configs,
         )?;
 
         let had_entry = {
@@ -1107,16 +1115,19 @@ impl InspectCache {
                 contribution.contribution.clone(),
                 &contribution.type_ref_names,
             ))?;
+            let unhashed_entry = unhashed_entry(&contribution.freshness, &blob);
             tx.execute(
                 "INSERT INTO tier2_contributions \
-                 (category, project_key, file_path, file_mtime_ns, file_size, file_hash, contribution, generated_at, facts_version) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
+                 (category, project_key, file_path, file_mtime_ns, file_size, file_hash, contribution, generated_at, facts_version, file_ctime_ns, unhashed_entry) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
                  ON CONFLICT(category, project_key, file_path) DO UPDATE SET \
                  file_mtime_ns = excluded.file_mtime_ns, \
                  file_size = excluded.file_size, \
                  file_hash = excluded.file_hash, \
                  contribution = excluded.contribution, \
-                 generated_at = excluded.generated_at, facts_version = excluded.facts_version",
+                 generated_at = excluded.generated_at, facts_version = excluded.facts_version, \
+                 file_ctime_ns = excluded.file_ctime_ns, \
+                 unhashed_entry = excluded.unhashed_entry",
                 params![
                     contribution.category.as_str(),
                     self.project_key,
@@ -1127,6 +1138,8 @@ impl InspectCache {
                     blob,
                     now,
                     contribution_facts_version(contribution),
+                    contribution.freshness.changed_ns(),
+                    unhashed_entry,
                 ],
             )?;
         }
@@ -1137,6 +1150,7 @@ impl InspectCache {
             &self.project_key,
             &self.project_root,
             config,
+            None,
         )?;
         let aggregate_blob = serde_json::to_vec(&aggregate)?;
         tx.execute(
@@ -1209,7 +1223,7 @@ impl InspectCache {
         for (relative_file, freshness) in updates.metadata_updates {
             tx.execute(
                 "UPDATE tier2_contributions \
-                 SET file_mtime_ns = ?4, file_size = ?5, file_hash = ?6 \
+                 SET file_mtime_ns = ?4, file_size = ?5, file_hash = ?6, file_ctime_ns = ?7 \
                  WHERE category = ?1 AND project_key = ?2 AND file_path = ?3",
                 params![
                     category.as_str(),
@@ -1218,6 +1232,7 @@ impl InspectCache {
                     system_time_to_ns(freshness.mtime),
                     freshness.size as i64,
                     hash_to_hex(freshness.content_hash),
+                    freshness.changed_ns(),
                 ],
             )?;
         }
@@ -1228,16 +1243,19 @@ impl InspectCache {
                 contribution.contribution.clone(),
                 &contribution.type_ref_names,
             ))?;
+            let unhashed_entry = unhashed_entry(&contribution.freshness, &blob);
             tx.execute(
                 "INSERT INTO tier2_contributions \
-                 (category, project_key, file_path, file_mtime_ns, file_size, file_hash, contribution, generated_at, facts_version) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
+                 (category, project_key, file_path, file_mtime_ns, file_size, file_hash, contribution, generated_at, facts_version, file_ctime_ns, unhashed_entry) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
                  ON CONFLICT(category, project_key, file_path) DO UPDATE SET \
                  file_mtime_ns = excluded.file_mtime_ns, \
                  file_size = excluded.file_size, \
                  file_hash = excluded.file_hash, \
                  contribution = excluded.contribution, \
-                 generated_at = excluded.generated_at, facts_version = excluded.facts_version",
+                 generated_at = excluded.generated_at, facts_version = excluded.facts_version, \
+                 file_ctime_ns = excluded.file_ctime_ns, \
+                 unhashed_entry = excluded.unhashed_entry",
                 params![
                     contribution.category.as_str(),
                     self.project_key,
@@ -1248,6 +1266,8 @@ impl InspectCache {
                     blob,
                     now,
                     contribution_facts_version(&contribution),
+                    contribution.freshness.changed_ns(),
+                    unhashed_entry,
                 ],
             )?;
         }
@@ -1258,6 +1278,7 @@ impl InspectCache {
             &self.project_key,
             &self.project_root,
             config,
+            None,
         )?;
         tx.commit()?;
         sample_committed_writes(&conn);
@@ -1464,7 +1485,7 @@ impl InspectCache {
             return Ok(Vec::new());
         }
         let mut stmt = conn.prepare(
-            "SELECT file_path, file_mtime_ns, file_size, file_hash, contribution \
+            "SELECT file_path, file_mtime_ns, file_size, file_hash, contribution, file_ctime_ns \
              FROM tier2_contributions \
              WHERE category = ?1 AND project_key = ?2 \
              ORDER BY file_path ASC",
@@ -1475,12 +1496,20 @@ impl InspectCache {
             let file_size: i64 = row.get(2)?;
             let file_hash: String = row.get(3)?;
             let contribution: Vec<u8> = row.get(4)?;
-            Ok((file_path, mtime_ns, file_size, file_hash, contribution))
+            let ctime_ns: Option<i64> = row.get(5)?;
+            Ok((
+                file_path,
+                mtime_ns,
+                file_size,
+                file_hash,
+                contribution,
+                ctime_ns,
+            ))
         })?;
 
         let mut records = Vec::new();
         for row in rows {
-            let (file_path, mtime_ns, file_size, file_hash, contribution) = row?;
+            let (file_path, mtime_ns, file_size, file_hash, contribution, ctime_ns) = row?;
             #[cfg(test)]
             CONTRIBUTION_LOAD_WORK.with(|work| {
                 let (selects, rows, bytes) = work.get();
@@ -1491,11 +1520,7 @@ impl InspectCache {
             records.push(ContributionRecord {
                 category,
                 file_path: PathBuf::from(file_path),
-                freshness: FileFreshness {
-                    mtime: ns_to_system_time(mtime_ns),
-                    size: file_size.max(0) as u64,
-                    content_hash: hash_from_hex(&file_hash)?,
-                },
+                freshness: stamp_from_row(mtime_ns, file_size, &file_hash, ctime_ns)?,
                 contribution,
                 type_ref_names,
             });
@@ -1545,8 +1570,9 @@ impl InspectCache {
         &self,
         category: InspectCategory,
         relative_file: &Path,
-        freshness: &FileFreshness,
+        freshness: impl Into<SourceStamp>,
     ) -> Result<(), InspectCacheError> {
+        let freshness = freshness.into();
         self.verify_writer_lease()?;
         let conn = self
             .conn
@@ -1554,7 +1580,7 @@ impl InspectCache {
             .map_err(|_| InspectCacheError::LockPoisoned("connection"))?;
         conn.execute(
             "UPDATE tier2_contributions \
-             SET file_mtime_ns = ?4, file_size = ?5, file_hash = ?6 \
+             SET file_mtime_ns = ?4, file_size = ?5, file_hash = ?6, file_ctime_ns = ?7 \
              WHERE category = ?1 AND project_key = ?2 AND file_path = ?3",
             params![
                 category.as_str(),
@@ -1563,6 +1589,7 @@ impl InspectCache {
                 system_time_to_ns(freshness.mtime),
                 freshness.size as i64,
                 hash_to_hex(freshness.content_hash),
+                freshness.changed_ns(),
             ],
         )?;
         sample_committed_writes(&conn);
@@ -1572,7 +1599,7 @@ impl InspectCache {
     pub(crate) fn contribution_freshness(
         &self,
         category: InspectCategory,
-    ) -> Result<Vec<(PathBuf, FileFreshness)>, InspectCacheError> {
+    ) -> Result<Vec<(PathBuf, SourceStamp)>, InspectCacheError> {
         self.refresh_read_marker()?;
         let conn = self
             .conn
@@ -1582,7 +1609,7 @@ impl InspectCache {
             return Ok(Vec::new());
         }
         let mut stmt = conn.prepare(
-            "SELECT file_path, file_mtime_ns, file_size, file_hash \
+            "SELECT file_path, file_mtime_ns, file_size, file_hash, file_ctime_ns \
              FROM tier2_contributions \
              WHERE category = ?1 AND project_key = ?2 \
              ORDER BY file_path ASC",
@@ -1593,19 +1620,16 @@ impl InspectCache {
                 row.get::<_, i64>(1)?,
                 row.get::<_, i64>(2)?,
                 row.get::<_, String>(3)?,
+                row.get::<_, Option<i64>>(4)?,
             ))
         })?;
 
         let mut records = Vec::new();
         for row in rows {
-            let (file_path, mtime_ns, file_size, file_hash) = row?;
+            let (file_path, mtime_ns, file_size, file_hash, ctime_ns) = row?;
             records.push((
                 PathBuf::from(file_path),
-                FileFreshness {
-                    mtime: ns_to_system_time(mtime_ns),
-                    size: file_size.max(0) as u64,
-                    content_hash: hash_from_hex(&file_hash)?,
-                },
+                stamp_from_row(mtime_ns, file_size, &file_hash, ctime_ns)?,
             ));
         }
         Ok(records)
@@ -1642,6 +1666,7 @@ impl InspectCache {
             &self.project_key,
             &self.project_root,
             config,
+            None,
         )
     }
 
@@ -1664,6 +1689,7 @@ impl InspectCache {
             &self.project_root,
             Some(config),
             version,
+            None,
         )
     }
 
@@ -1749,6 +1775,17 @@ impl ReadonlyInspectCache {
         self.inner.get_aggregated_for_config(key, config)
     }
 
+    pub(super) fn get_aggregated_with_resolver_configs(
+        &self,
+        key: &JobKey,
+        config: &Config,
+        resolver_configs: &ResolverConfigObservation,
+    ) -> Result<Option<serde_json::Value>, InspectCacheError> {
+        self.inner
+            .get_aggregated_shared_with_resolver_configs(key, Some(config), Some(resolver_configs))
+            .map(|payload| payload.map(Arc::unwrap_or_clone))
+    }
+
     pub fn latest_aggregate_any_hash(
         &self,
         category: InspectCategory,
@@ -1759,7 +1796,7 @@ impl ReadonlyInspectCache {
     pub fn contribution_freshness(
         &self,
         category: InspectCategory,
-    ) -> Result<Vec<(PathBuf, FileFreshness)>, InspectCacheError> {
+    ) -> Result<Vec<(PathBuf, SourceStamp)>, InspectCacheError> {
         self.inner.contribution_freshness(category)
     }
 
@@ -1804,7 +1841,7 @@ impl InspectCacheRead for InspectCache {
     fn contribution_freshness(
         &self,
         category: InspectCategory,
-    ) -> Result<Vec<(PathBuf, FileFreshness)>, InspectCacheError> {
+    ) -> Result<Vec<(PathBuf, SourceStamp)>, InspectCacheError> {
         InspectCache::contribution_freshness(self, category)
     }
     fn load_tier2_contributions(
@@ -1842,7 +1879,7 @@ impl<T: InspectCacheRead + ?Sized> InspectCacheRead for Arc<T> {
     fn contribution_freshness(
         &self,
         category: InspectCategory,
-    ) -> Result<Vec<(PathBuf, FileFreshness)>, InspectCacheError> {
+    ) -> Result<Vec<(PathBuf, SourceStamp)>, InspectCacheError> {
         (**self).contribution_freshness(category)
     }
     fn load_tier2_contributions(
@@ -1880,7 +1917,7 @@ impl InspectCacheRead for ReadonlyInspectCache {
     fn contribution_freshness(
         &self,
         category: InspectCategory,
-    ) -> Result<Vec<(PathBuf, FileFreshness)>, InspectCacheError> {
+    ) -> Result<Vec<(PathBuf, SourceStamp)>, InspectCacheError> {
         self.contribution_freshness(category)
     }
     fn load_tier2_contributions(
@@ -2385,15 +2422,20 @@ fn initialize_schema(conn: &Connection) -> Result<(), InspectCacheError> {
             PRIMARY KEY (category, project_key)
         );",
     )?;
-    // A migrated row has no trusted format metadata. Leave it at zero so the
-    // manager rebuilds source facts rather than decoding old payloads as new ones.
-    let has_facts_version = conn
+    let columns = conn
         .prepare("PRAGMA table_info(tier2_contributions)")?
         .query_map([], |row| row.get::<_, String>(1))?
-        .collect::<Result<Vec<_>, _>>()?
-        .iter()
-        .any(|name| name == "facts_version");
-    if !has_facts_version {
+        .collect::<Result<BTreeSet<_>, _>>()?;
+    for (column, kind) in [("file_ctime_ns", "INTEGER"), ("unhashed_entry", "TEXT")] {
+        if !columns.contains(column) {
+            conn.execute_batch(&format!(
+                "ALTER TABLE tier2_contributions ADD COLUMN {column} {kind};"
+            ))?;
+        }
+    }
+    // A migrated row has no trusted format metadata. Leave it at zero so the
+    // manager rebuilds source facts rather than decoding old payloads as new ones.
+    if !columns.contains("facts_version") {
         conn.execute_batch(
             "ALTER TABLE tier2_contributions ADD COLUMN facts_version INTEGER NOT NULL DEFAULT 0;",
         )?;
@@ -2473,6 +2515,7 @@ fn contribution_set_hash_with_conn(
     project_key: &str,
     project_root: &Path,
     config: Option<&Config>,
+    resolver_configs: Option<&ResolverConfigObservation>,
 ) -> Result<String, InspectCacheError> {
     contribution_set_hash_with_version(
         conn,
@@ -2481,6 +2524,7 @@ fn contribution_set_hash_with_conn(
         project_root,
         config,
         TIER2_CONTRIBUTION_CACHE_VERSION,
+        resolver_configs,
     )
 }
 
@@ -2491,13 +2535,18 @@ fn contribution_set_hash_with_version(
     project_root: &Path,
     config: Option<&Config>,
     cache_version: u32,
+    resolver_configs: Option<&ResolverConfigObservation>,
 ) -> Result<String, InspectCacheError> {
     let mut stmt = conn.prepare(
-        "SELECT file_path, file_hash FROM tier2_contributions \
+        "SELECT file_path, file_hash, unhashed_entry FROM tier2_contributions \
          WHERE category = ?1 AND project_key = ?2 ORDER BY file_path ASC",
     )?;
     let rows = stmt.query_map(params![category.as_str(), project_key], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, Option<String>>(2)?,
+        ))
     })?;
 
     let mut hasher = blake3::Hasher::new();
@@ -2505,18 +2554,22 @@ fn contribution_set_hash_with_version(
     hasher.update(&cache_version.to_le_bytes());
     hasher.update(b"\0");
     for row in rows {
-        let (file_path, file_hash) = row?;
+        let (file_path, file_hash, unhashed_entry) = row?;
         hasher.update(file_path.as_bytes());
         hasher.update(b"\0");
         hasher.update(file_hash.as_bytes());
         hasher.update(b"\0");
+        if let Some(entry) = unhashed_entry {
+            hasher.update(entry.as_bytes());
+            hasher.update(b"\0");
+        }
     }
     update_manifest_fingerprint_hash(&mut hasher, project_root)?;
     if matches!(
         category,
         InspectCategory::DeadCode | InspectCategory::UnusedExports | InspectCategory::Cycles
     ) {
-        update_resolver_config_fingerprint_hash(&mut hasher, project_root)?;
+        update_resolver_config_fingerprint_hash(&mut hasher, project_root, resolver_configs)?;
     }
     update_inspect_config_fingerprint_hash(&mut hasher, category, config);
     Ok(hasher.finalize().to_hex().to_string())
@@ -2543,13 +2596,69 @@ fn update_inspect_config_fingerprint_hash(
     }
 }
 
+type ResolverConfigEntries = Vec<(String, blake3::Hash)>;
+
+/// A lazy observation shared by read-only aggregate lookups in one inspect request.
+/// Start a new observation for every request so changes to configs and resolution
+/// candidates are seen even when no source file changed.
+pub struct ResolverConfigObservation {
+    root: PathBuf,
+    entries: OnceCell<Result<ResolverConfigEntries, Arc<std::io::Error>>>,
+}
+
+impl ResolverConfigObservation {
+    pub fn new(root: PathBuf) -> Self {
+        Self {
+            root,
+            entries: OnceCell::new(),
+        }
+    }
+
+    fn entries(&self) -> Result<&[(String, blake3::Hash)], std::io::Error> {
+        self.entries
+            .get_or_init(|| {
+                let mut entries = Vec::new();
+                visit_resolver_config_fingerprint_entries(&self.root, |path, hash| {
+                    entries.push((path.to_owned(), hash));
+                })
+                .map(|()| entries)
+                .map_err(Arc::new)
+            })
+            .as_deref()
+            .map_err(|error| std::io::Error::new(error.kind(), Arc::clone(error)))
+    }
+}
+
 fn update_resolver_config_fingerprint_hash(
     hasher: &mut blake3::Hasher,
     project_root: &Path,
+    resolver_configs: Option<&ResolverConfigObservation>,
 ) -> Result<(), InspectCacheError> {
+    hasher.update(b"ts-js-resolver-configs\0");
+    let mut update = |path: &str, hash: blake3::Hash| {
+        hasher.update(path.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(hash.as_bytes());
+        hasher.update(b"\0");
+    };
+    if let Some(observation) =
+        resolver_configs.filter(|observation| observation.root == project_root)
+    {
+        for (path, hash) in observation.entries()? {
+            update(path, *hash);
+        }
+    } else {
+        visit_resolver_config_fingerprint_entries(project_root, update)?;
+    }
+    Ok(())
+}
+
+fn visit_resolver_config_fingerprint_entries(
+    project_root: &Path,
+    mut visit: impl FnMut(&str, blake3::Hash),
+) -> std::io::Result<()> {
     let manifest_root =
         fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
-    hasher.update(b"ts-js-resolver-configs\0");
     for config in collect_resolver_config_dependency_files(project_root) {
         let relative_path = config
             .strip_prefix(&manifest_root)
@@ -2557,10 +2666,7 @@ fn update_resolver_config_fingerprint_hash(
             .to_string_lossy()
             .replace('\\', "/");
         let content_hash = blake3::hash(&crate::bounded_io::read(&config, None)?);
-        hasher.update(relative_path.as_bytes());
-        hasher.update(b"\0");
-        hasher.update(content_hash.as_bytes());
-        hasher.update(b"\0");
+        visit(&relative_path, content_hash);
     }
     Ok(())
 }
@@ -2605,7 +2711,22 @@ fn collect_resolver_config_dependency_files(project_root: &Path) -> BTreeSet<Pat
     configs
 }
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static RESOLVER_CONFIG_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn resolver_config_walk_count_for_test() -> usize {
+    RESOLVER_CONFIG_WALKS.with(std::cell::Cell::get)
+}
+
 fn walk_resolver_config_files(project_root: &Path) -> BTreeSet<PathBuf> {
+    #[cfg(any(test, feature = "test-support"))]
+    RESOLVER_CONFIG_WALKS.with(|count| count.set(count.get() + 1));
+    #[cfg(any(test, feature = "test-support"))]
+    let _profile = super::walk_profile::Walk::start("resolver_config_walk");
     // Prevent a disappearing child mount from making ReadDir::drop abort on ENXIO.
     let mut builder = ignore::WalkBuilder::new(project_root);
     builder.same_file_system(true).hidden(true);
@@ -2622,6 +2743,8 @@ fn walk_resolver_config_files(project_root: &Path) -> BTreeSet<PathBuf> {
         },
     )
     .filter_entry(move |entry| {
+        #[cfg(any(test, feature = "test-support"))]
+        super::walk_profile::entry();
         if crate::search_index::is_nested_worktree_entry(entry, &worktrees) {
             return false;
         }
@@ -2870,6 +2993,28 @@ fn relative_string(project_root: &Path, path: &Path) -> String {
     path.to_string_lossy().to_string()
 }
 
+/// The hash of an entry whose file has no content hash. Oversized, generated and
+/// unreadable files all share the zero hash, so the key of a stored result needs
+/// what the entry says about the file to tell them apart.
+fn unhashed_entry(stamp: &SourceStamp, entry: &[u8]) -> Option<String> {
+    (stamp.content_hash == crate::cache_freshness::zero_hash())
+        .then(|| hash_to_hex(blake3::hash(entry)))
+}
+
+fn stamp_from_row(
+    mtime_ns: i64,
+    file_size: i64,
+    file_hash: &str,
+    ctime_ns: Option<i64>,
+) -> Result<SourceStamp, InspectCacheError> {
+    let freshness = FileFreshness {
+        mtime: ns_to_system_time(mtime_ns),
+        size: file_size.max(0) as u64,
+        content_hash: hash_from_hex(file_hash)?,
+    };
+    Ok(SourceStamp::from_parts(freshness, ctime_ns))
+}
+
 fn system_time_to_ns(time: SystemTime) -> i64 {
     let nanos = time
         .duration_since(UNIX_EPOCH)
@@ -2947,6 +3092,43 @@ pub(crate) mod tests {
     use super::*;
 
     #[test]
+    fn resolver_config_observation_preserves_legacy_fingerprint_bytes() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        let config = br#"{"extends":"./settings"}"#;
+        let settings = b"{}";
+        fs::write(root.join("tsconfig.json"), config).unwrap();
+        fs::write(root.join("settings.json"), settings).unwrap();
+
+        let legacy_bytes = |settings_path: &str| {
+            let mut bytes = b"ts-js-resolver-configs\0".to_vec();
+            bytes.extend_from_slice(settings_path.as_bytes());
+            bytes.push(0);
+            bytes.extend_from_slice(blake3::hash(settings).as_bytes());
+            bytes.extend_from_slice(b"\0tsconfig.json\0");
+            bytes.extend_from_slice(blake3::hash(config).as_bytes());
+            bytes.push(0);
+            blake3::hash(&bytes)
+        };
+        let fingerprint = |observation| {
+            let mut hasher = blake3::Hasher::new();
+            update_resolver_config_fingerprint_hash(&mut hasher, root, observation).unwrap();
+            hasher.finalize()
+        };
+
+        let first = ResolverConfigObservation::new(root.to_path_buf());
+        assert_eq!(fingerprint(Some(&first)), legacy_bytes("settings.json"));
+        assert_eq!(fingerprint(None), legacy_bytes("settings.json"));
+
+        // The resolver now picks the previously missing exact path, with the
+        // same bytes as the fallback. The path change also changes the hash.
+        fs::write(root.join("settings"), settings).unwrap();
+        let second = ResolverConfigObservation::new(root.to_path_buf());
+        assert_eq!(fingerprint(Some(&second)), legacy_bytes("settings"));
+        assert_eq!(fingerprint(None), legacy_bytes("settings"));
+    }
+
+    #[test]
     fn resolver_configs_skip_nested_linked_worktrees() {
         // tsconfig files inside a nested linked worktree belong to that
         // checkout's own scope, not this one's.
@@ -3005,6 +3187,7 @@ pub(crate) mod tests {
             &root,
             None,
             marker.unwrap_or(41),
+            None,
         )
         .unwrap();
         cache
@@ -3256,9 +3439,9 @@ pub(crate) mod tests {
         let result = memo.finish_cached_read(
             &path,
             old,
-            FreshnessVerdict::ContentFresh {
-                new_mtime: UNIX_EPOCH,
-                new_size: 3,
+            ContributionFreshness::Fresh {
+                metadata_changed: true,
+                freshness: collect_freshness(&path),
             },
         );
         assert!(result.is_none(), "a raced read must be retried");
@@ -3385,8 +3568,8 @@ pub(crate) mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
 
-    fn collect_freshness(path: &Path) -> FileFreshness {
-        crate::cache_freshness::collect(path).unwrap()
+    fn collect_freshness(path: &Path) -> SourceStamp {
+        SourceStamp::collect(path).unwrap()
     }
 
     #[test]
@@ -4024,7 +4207,7 @@ pub(crate) mod tests {
             decoded.contribution["exports"][0]["is_type_like"].as_bool(),
             Some(true)
         );
-        assert_eq!(TIER2_CONTRIBUTION_CACHE_VERSION, 44);
+        assert_eq!(TIER2_CONTRIBUTION_CACHE_VERSION, 45);
     }
 
     #[test]
@@ -4042,6 +4225,7 @@ pub(crate) mod tests {
                 &cache.project_root,
                 Some(&config),
                 40,
+                None,
             )
             .unwrap();
             cache
@@ -4107,6 +4291,7 @@ pub(crate) mod tests {
             &cache.project_root,
             Some(&config),
             34,
+            None,
         )
         .unwrap();
 

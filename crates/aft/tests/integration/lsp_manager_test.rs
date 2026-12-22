@@ -1135,11 +1135,11 @@ fn shutdown_taken_clients_shares_deadline_across_roots_and_reaps_every_server() 
     assert_eq!(outcome.forced, 6);
     for pid in pids {
         let deadline = Instant::now() + Duration::from_secs(30);
-        while aft::bash_background::process::is_process_alive(pid) && Instant::now() < deadline {
+        while aft_inspect::process::is_process_alive(pid) && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(20));
         }
         assert!(
-            !aft::bash_background::process::is_process_alive(pid),
+            !aft_inspect::process::is_process_alive(pid),
             "orphaned pid {pid}"
         );
     }
@@ -1175,11 +1175,11 @@ fn shutdown_all_bounds_unresponsive_servers_and_reaps_them() {
 
     let deadline = Instant::now() + Duration::from_secs(5);
     for pid in pids {
-        while aft::bash_background::process::is_process_alive(pid) && Instant::now() < deadline {
+        while aft_inspect::process::is_process_alive(pid) && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(20));
         }
         assert!(
-            !aft::bash_background::process::is_process_alive(pid),
+            !aft_inspect::process::is_process_alive(pid),
             "timed-out LSP pid {pid} must be terminated"
         );
     }
@@ -1215,13 +1215,16 @@ fn shutdown_all_force_kills_servers_ignoring_sigterm_within_the_budget_with_dela
     let pids = registry.pids();
     assert_eq!(pids.len(), 6, "each fixture must have its own LSP child");
 
-    let started = Instant::now();
     let outcome = manager.shutdown_all();
-    let elapsed = started.elapsed();
-    eprintln!("delayed-exit shutdown: {outcome:?} wall={elapsed:?}");
+    eprintln!("delayed-exit shutdown: {outcome:?}");
+    // shutdown_deadline_does_not_wait_for_registry_cleanup in child_registry.rs
+    // checks the exact 1.2 s dispatch and 1.5 s reap deadlines. The elapsed
+    // time here also includes scheduling delays for the caller and real reap workers.
+    let scheduling_allowance = Duration::from_millis(500);
     assert!(
-        elapsed <= LSP_SHUTDOWN_ALL_BUDGET + Duration::from_millis(150),
-        "LSP shutdown ran past its {LSP_SHUTDOWN_ALL_BUDGET:?} ceiling: {outcome:?} wall={elapsed:?}"
+        outcome.elapsed <= LSP_SHUTDOWN_ALL_BUDGET + scheduling_allowance,
+        "LSP shutdown exceeded the {LSP_SHUTDOWN_ALL_BUDGET:?} budget plus \
+         {scheduling_allowance:?} scheduling allowance: {outcome:?}"
     );
     assert_eq!(outcome.graceful, 0, "{outcome:?}");
     assert_eq!(outcome.forced, 6, "{outcome:?}");
@@ -1231,11 +1234,11 @@ fn shutdown_all_force_kills_servers_ignoring_sigterm_within_the_budget_with_dela
     // every server is gone shortly after, long before its 30 s linger ends.
     let deadline = Instant::now() + Duration::from_secs(2);
     for pid in pids {
-        while aft::bash_background::process::is_process_alive(pid) && Instant::now() < deadline {
+        while aft_inspect::process::is_process_alive(pid) && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(20));
         }
         assert!(
-            !aft::bash_background::process::is_process_alive(pid),
+            !aft_inspect::process::is_process_alive(pid),
             "LSP pid {pid} ignored SIGTERM and survived the shutdown ({outcome:?})"
         );
     }
@@ -1404,6 +1407,9 @@ fn sourcekit_scratch_path_is_per_checkout_and_outside_workspace() {
         .map(|line| serde_json::from_str::<Value>(line).unwrap())
         .collect::<Vec<_>>();
     assert_eq!(requests.len(), 2);
+    assert!(requests
+        .iter()
+        .all(|request| request["workDoneProgressDebounceDuration"] == 0));
     let scratch_paths = requests
         .iter()
         .map(|request| {
@@ -1506,7 +1512,8 @@ fn sourcekit_user_initialization_options_win() {
                     "scratchPath": override_scratch.to_string_lossy(),
                     "userSwiftPMSetting": true
                 },
-                "userTopLevelSetting": "kept"
+                "userTopLevelSetting": "kept",
+                "workDoneProgressDebounceDuration": 2
             })),
             disabled: false,
         }],
@@ -1531,6 +1538,7 @@ fn sourcekit_user_initialization_options_win() {
     );
     assert_eq!(request["swiftPM"]["userSwiftPMSetting"], true);
     assert_eq!(request["userTopLevelSetting"], "kept");
+    assert_eq!(request["workDoneProgressDebounceDuration"], 2);
 }
 
 fn swift_fixture(root: &std::path::Path) -> PathBuf {
@@ -2207,7 +2215,7 @@ fn transient_handshake_timeout_is_retried_after_backoff_window() {
     assert_eq!(first.deadline_exceeded, None, "first start: {first:?}");
     let first_reason = first.failures[0].reason();
     assert!(
-        first_reason.starts_with("transient failure, will retry after 30s: "),
+        first_reason.starts_with("transient failure, will retry after 2s: "),
         "first reason: {first_reason}"
     );
     assert!(
@@ -2227,7 +2235,7 @@ fn transient_handshake_timeout_is_retried_after_backoff_window() {
     }
 
     // Inside the backoff window the cached failure is replayed: no spawn.
-    offset.fetch_add(29_000, Ordering::SeqCst);
+    offset.fetch_add(1_000, Ordering::SeqCst);
     let (_, inside_window) = start();
     assert!(inside_window.successful.is_empty(), "{inside_window:?}");
     assert_eq!(inside_window.failures.len(), 1, "{inside_window:?}");
@@ -2270,6 +2278,8 @@ fn transient_handshake_timeout_on_file_events_is_retried_after_backoff_window() 
     fs::create_dir_all(&pid_dir).unwrap();
     let (clock, offset) = movable_retry_clock();
     let mut manager = LspManager::new();
+    let registry = LspChildRegistry::new();
+    manager.set_child_registry(registry.clone());
     manager.override_binary(ServerKind::Rust, fake_server_path());
     manager.set_retry_clock(clock);
     manager.set_extra_env("AFT_TEST_LSP_INITIALIZE_TIMEOUT_MS", "300");
@@ -2288,12 +2298,42 @@ fn transient_handshake_timeout_on_file_events_is_retried_after_backoff_window() 
         panic!("expected a spawn failure: {first:?}");
     };
     assert!(
-        reason.starts_with("transient failure, will retry after 30s: "),
+        reason.starts_with("transient failure, will retry after 2s: "),
         "{reason}"
     );
     assert!(
         reason.contains("timed out waiting for 'initialize' response"),
         "{reason}"
+    );
+    let tracked_pids = registry.pids();
+    assert!(
+        tracked_pids.is_empty(),
+        "timeout left PIDs tracked: {tracked_pids:?}"
+    );
+    // The parent-side reader knows the PID even if the child timed out before
+    // it could write a marker file.
+    let until = Instant::now() + Duration::from_secs(10);
+    let pid = loop {
+        if let Some(pid) = manager
+            .drain_events()
+            .events
+            .into_iter()
+            .find_map(|event| match event {
+                LspEvent::ServerExited { pid, .. } => Some(pid),
+                _ => None,
+            })
+        {
+            break pid;
+        }
+        assert!(
+            Instant::now() < until,
+            "no exit event for the timed-out server"
+        );
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert!(
+        !aft::bash_background::process::is_process_alive(pid),
+        "timeout left the first server alive at pid {pid}"
     );
     // The short timeout and the silent server only provoke the first failure.
     // Later children answer `initialize` under the normal handshake budget, so
@@ -2306,7 +2346,7 @@ fn transient_handshake_timeout_on_file_events_is_retried_after_backoff_window() 
 
     // Every file event inside the window replays the failure.
     for _ in 0..5 {
-        offset.fetch_add(5_000, Ordering::SeqCst);
+        offset.fetch_add(300, Ordering::SeqCst);
         let replay = crate::test_helpers::settled_lsp(&mut manager, |startup_manager| {
             startup_manager.ensure_server_for_file_detailed(&lib_rs, &Config::default())
         });
@@ -2318,7 +2358,7 @@ fn transient_handshake_timeout_on_file_events_is_retried_after_backoff_window() 
         "no spawn inside the window"
     );
 
-    offset.fetch_add(5_000, Ordering::SeqCst);
+    offset.fetch_add(500, Ordering::SeqCst);
     let retried = crate::test_helpers::settled_lsp(&mut manager, |startup_manager| {
         startup_manager.ensure_server_for_file_detailed(&main_rs, &Config::default())
     });

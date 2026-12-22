@@ -995,7 +995,7 @@ fn cross_session_project_restart_sweep_retires_fate_unknown_without_delivery() {
 
     let registry = registry();
     registry.set_harness(aft::harness::Harness::Opencode);
-    let conn = Arc::new(Mutex::new(
+    let conn = Arc::new(aft::db::DbMutex::new(
         aft::db::open(&storage.path().join("aft.db")).unwrap(),
     ));
     {
@@ -1050,7 +1050,7 @@ fn replay_retires_old_id_once_without_touching_valid_id() {
     fs::write(&old_bundle, b"legacy bundle").unwrap();
     let registry = registry();
     registry.set_harness(aft::harness::Harness::Opencode);
-    let conn = Arc::new(Mutex::new(
+    let conn = Arc::new(aft::db::DbMutex::new(
         aft::db::open(&storage.path().join("aft.db")).unwrap(),
     ));
     for id in [old_id, valid_id] {
@@ -1131,7 +1131,7 @@ fn foreign_replay_retires_orphan_when_gc_already_removed_its_layout() {
 
     let registry = registry();
     registry.set_harness(aft::harness::Harness::Opencode);
-    let conn = Arc::new(Mutex::new(
+    let conn = Arc::new(aft::db::DbMutex::new(
         aft::db::open(&storage.path().join("aft.db")).unwrap(),
     ));
     {
@@ -1184,7 +1184,7 @@ fn foreign_harness_replay_preserves_missing_layout_until_owner_retires_once() {
         true,
     );
     metadata.mark_terminal(BgTaskStatus::Completed, Some(0), None);
-    let conn = Arc::new(Mutex::new(
+    let conn = Arc::new(aft::db::DbMutex::new(
         aft::db::open(&storage.path().join("aft.db")).unwrap(),
     ));
     let stored_row = metadata.to_bash_task_row("pi", &paths).unwrap();
@@ -1271,7 +1271,7 @@ fn replay_delete_failure_keeps_later_live_tasks_and_retries_orphan() {
         );
         orphan.started_at = 1;
         orphan.mark_terminal(BgTaskStatus::Completed, Some(0), None);
-        let conn = Arc::new(Mutex::new(
+        let conn = Arc::new(aft::db::DbMutex::new(
             aft::db::open(&storage.path().join("aft.db")).unwrap(),
         ));
         aft::db::bash_tasks::upsert_bash_task(

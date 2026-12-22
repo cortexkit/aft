@@ -2,12 +2,12 @@
 
 use super::*;
 
+pub(super) mod history;
 pub(super) mod timing;
 
 /// How long a call may wait for its root's persistence before it is admitted
 /// anyway and answered by its ordinary refusal path.
 pub(super) const WAIT_BUDGET: Duration = Duration::from_secs(10);
-const KEYED_OPEN_BUDGET: Duration = Duration::from_secs(3);
 const MAX_WAITERS: usize = 256;
 const MAX_CONFINEMENT_READS: usize = 8;
 
@@ -65,9 +65,39 @@ fn carrier_precheck_failed(identity: &RouteIdentity, body: &Value) -> bool {
                 .is_err())
 }
 
+pub(super) struct Ready {
+    pub(super) frame: DecodedFrame,
+    pub(super) step_resume: Option<step_order::Resume>,
+    pub(super) ledger_waited: bool,
+}
+
+impl Ready {
+    fn before_ledger(frame: DecodedFrame, step_resume: Option<step_order::Resume>) -> Self {
+        Self {
+            frame,
+            step_resume,
+            ledger_waited: false,
+        }
+    }
+
+    /// A codemode read can also run again for a call the ledger already
+    /// recorded. That call must not enter the ledger a second time.
+    fn after_codemode_read(frame: DecodedFrame) -> Self {
+        Self {
+            ledger_waited: frame.recorded(),
+            frame,
+            step_resume: None,
+        }
+    }
+}
+
+// After durable admission the ledger owns cancellation and the terminal reply,
+// even while a database task refreshes the carried policy.
+type Pending = (tokio::task::AbortHandle, Option<AdmissionWait>);
+
 pub struct DatabaseWaits {
-    tasks: tokio::task::JoinSet<DecodedFrame>,
-    pending: HashMap<(RouteChannel, u64), (tokio::task::AbortHandle, AdmissionWait)>,
+    tasks: tokio::task::JoinSet<Ready>,
+    pending: HashMap<(RouteChannel, u64), Pending>,
     confinement_reads: Arc<tokio::sync::Semaphore>,
     launch_restores: Arc<tokio::sync::Semaphore>,
     stop_fences:
@@ -90,15 +120,22 @@ impl DatabaseWaits {
     fn oldest_unresolved_owner(&self) -> Option<u64> {
         self.pending
             .values()
-            .filter_map(|(_, wait)| wait.unresolved_owner_at)
+            .filter_map(|(_, wait)| wait.as_ref()?.unresolved_owner_at)
             .min()
     }
 
-    pub(super) fn prune_stop_fences(&mut self) {
+    /// Drops the fences that no call sent before their stop can still reach.
+    /// `step_waiting` is the arrival of the oldest call that waits for its
+    /// step's order with its owner unresolved; such a call also needs them.
+    pub(super) fn prune_stop_fences(&mut self, step_waiting: impl FnOnce() -> Option<u64>) {
         if self.stop_fences.is_empty() {
             return;
         }
-        let oldest = self.oldest_unresolved_owner();
+        let oldest = self
+            .oldest_unresolved_owner()
+            .into_iter()
+            .chain(step_waiting())
+            .min();
         self.stop_fences
             .retain(|_, stop| oldest.is_some_and(|arrival| arrival < *stop));
     }
@@ -115,10 +152,13 @@ impl DatabaseWaits {
         &mut self,
         owner: &cortexkit_role_tool_provider::stop_session::SessionKey,
         order: u64,
+        step_waiting: Option<u64>,
     ) {
         if self
             .oldest_unresolved_owner()
-            .is_some_and(|arrival| arrival < order)
+            .into_iter()
+            .chain(step_waiting)
+            .any(|arrival| arrival < order)
         {
             self.stop_fences.insert(owner.clone(), order);
         }
@@ -166,8 +206,10 @@ impl DatabaseWaits {
         };
         let route = route_key(decoded.frame.header.channel, decoded.frame.header.epoch);
         let key = (route, decoded.frame.header.corr);
-        let admission = AdmissionWait::from_decoded(&decoded, "tool.call")
-            .with_unresolved_owner(decoded.phase_trace.arrival_order());
+        let admission = (!decoded.recorded()).then(|| {
+            AdmissionWait::from_decoded(&decoded, "tool.call")
+                .with_unresolved_owner(decoded.phase_trace.arrival_order())
+        });
         let run = run.clone();
         decoded
             .phase_trace
@@ -187,7 +229,7 @@ impl DatabaseWaits {
                 .codemode_policies
                 .get_or_insert_with(Default::default)
                 .owners = Some(owners);
-            decoded
+            Ready::after_codemode_read(decoded)
         });
         if let Some((old, _)) = self.pending.insert(key, (handle, admission)) {
             old.abort();
@@ -203,18 +245,24 @@ impl DatabaseWaits {
         mut decoded: DecodedFrame,
         heads: Vec<RouteIdentity>,
         executor: &Executor,
-    ) -> Result<(), DecodedFrame> {
-        let Some(candidates) = heads
-            .into_iter()
-            .map(|identity| {
-                executor
-                    .actor_context(&identity.root)
-                    .map(|ctx| (identity, ctx))
-            })
-            .collect::<Option<Vec<_>>>()
-        else {
-            return Err(decoded);
-        };
+    ) -> Result<(), (DecodedFrame, subc_protocol::ErrorBody)> {
+        let session = heads
+            .first()
+            .map_or_else(String::new, |head| head.session.clone());
+        let mut candidates = Vec::with_capacity(heads.len());
+        for identity in heads {
+            let Some(ctx) = executor.actor_context(&identity.root) else {
+                return Err((
+                    decoded,
+                    remote_policy::policy_unavailable(
+                        &identity.session,
+                        "codemode_owners.admit_frame.policy_context",
+                        "candidate root has no executor context",
+                    ),
+                ));
+            };
+            candidates.push((identity, ctx));
+        }
         let deadline = wait_deadline(
             &decoded,
             decoded
@@ -223,16 +271,33 @@ impl DatabaseWaits {
                 .and_then(|body| body.get("deadline_ms"))
                 .and_then(Value::as_u64),
         );
-        if deadline <= Instant::now() || self.pending.len() >= MAX_WAITERS {
-            return Err(decoded);
+        if deadline <= Instant::now() {
+            return Err((
+                decoded,
+                remote_policy::policy_unavailable(
+                    &session,
+                    "codemode_owners.admit_frame.deadline",
+                    "policy read deadline already expired",
+                ),
+            ));
         }
-        let Ok(permit) = self.confinement_reads.clone().try_acquire_owned() else {
-            return Err(decoded);
-        };
+        if self.pending.len() >= MAX_WAITERS {
+            return Err((
+                decoded,
+                remote_policy::policy_unavailable(
+                    &session,
+                    "codemode_owners.admit_frame.waiters",
+                    "database waiter limit reached",
+                ),
+            ));
+        }
+        let reads = self.confinement_reads.clone();
         let route = route_key(decoded.frame.header.channel, decoded.frame.header.epoch);
         let key = (route, decoded.frame.header.corr);
-        let admission = AdmissionWait::from_decoded(&decoded, "tool.call")
-            .with_unresolved_owner(decoded.phase_trace.arrival_order());
+        let admission = (!decoded.recorded()).then(|| {
+            AdmissionWait::from_decoded(&decoded, "tool.call")
+                .with_unresolved_owner(decoded.phase_trace.arrival_order())
+        });
         let launches_shell_task = codemode::launches_shell_task(decoded.body().ok());
         decoded.confinement = None;
         decoded
@@ -245,9 +310,23 @@ impl DatabaseWaits {
                     ctx.wait_for_database_open(deadline).await;
                 }
             }
-            let read = if deadline <= Instant::now() {
-                Err(remote_policy::policy_unavailable())
-            } else {
+            let read = async {
+                if deadline <= Instant::now() {
+                    return Err(remote_policy::policy_unavailable(
+                        &session,
+                        "read_codemode_policies.open",
+                        "deadline expired waiting for aft.db to open",
+                    ));
+                }
+                let permit = wait_for_policy_permit(reads, deadline)
+                    .await
+                    .map_err(|cause| {
+                        remote_policy::policy_unavailable(
+                            &session,
+                            "read_codemode_policies.permit",
+                            cause,
+                        )
+                    })?;
                 let result = tokio::time::timeout_at(
                     tokio::time::Instant::from_std(deadline),
                     tokio::task::spawn_blocking(move || {
@@ -268,14 +347,24 @@ impl DatabaseWaits {
                         );
                         Ok(result)
                     }
-                    _ => Err(remote_policy::policy_unavailable()),
+                    Ok(Err(error)) => Err(remote_policy::policy_unavailable(
+                        &session,
+                        "read_codemode_policies.worker",
+                        error,
+                    )),
+                    Err(error) => Err(remote_policy::policy_unavailable(
+                        &session,
+                        "read_codemode_policies.deadline",
+                        error,
+                    )),
                 }
-            };
+            }
+            .await;
             decoded
                 .codemode_policies
                 .get_or_insert_with(Default::default)
                 .policies = Some(read);
-            decoded
+            Ready::after_codemode_read(decoded)
         });
         if let Some((old, _)) = self.pending.insert(key, (handle, admission)) {
             old.abort();
@@ -333,7 +422,13 @@ impl DatabaseWaits {
         if ctx.launch_grants_materialized(&scope) {
             return Err(decoded);
         }
-        let deadline = wait_deadline(&decoded, body.get("deadline_ms").and_then(Value::as_u64));
+        // A keyed call may already have spent more than the default budget
+        // waiting for persistence. Restore grants within the same caller deadline.
+        let deadline = if tool_provider::keyed_route_frame(&decoded, routes) {
+            keyed_wait_deadline(&decoded)
+        } else {
+            wait_deadline(&decoded, body.get("deadline_ms").and_then(Value::as_u64))
+        };
         let admission = AdmissionWait::from_decoded(&decoded, name);
         let permit = self.launch_restores.clone().try_acquire_owned();
         if deadline <= Instant::now() || self.pending.len() >= MAX_WAITERS || permit.is_err() {
@@ -388,9 +483,9 @@ impl DatabaseWaits {
                 }
             });
             decoded.phase_trace.note_launch_restore_wait(restore_started.elapsed());
-            decoded
+            Ready::before_ledger(decoded, None)
         });
-        if let Some((old, _)) = self.pending.insert(key, (handle, admission)) {
+        if let Some((old, _)) = self.pending.insert(key, (handle, Some(admission))) {
             old.abort();
         }
         Ok(())
@@ -577,18 +672,25 @@ impl DatabaseWaits {
     pub(super) fn defer_keyed_call(
         &mut self,
         decoded: DecodedFrame,
+        step_resume: Option<step_order::Resume>,
         route: RouteChannel,
         ctx: &Arc<AppContext>,
         name: &str,
-        deadline_ms: Option<u64>,
     ) -> Result<(), DecodedFrame> {
-        let deadline = keyed_open_deadline(&decoded, wait_deadline(&decoded, deadline_ms));
+        let deadline = keyed_wait_deadline(&decoded);
         // A resumed request can still see an opening store. Do not park it
         // again once its original budget has elapsed.
         if tokio::time::Instant::from_std(deadline) <= tokio::time::Instant::now() {
             return Err(decoded);
         }
-        self.wait_with_deadline(decoded, route, ctx, name.to_owned(), deadline, true)
+        self.wait_with_deadline(
+            (decoded, step_resume),
+            route,
+            ctx,
+            name.to_owned(),
+            deadline,
+            true,
+        )
     }
 
     /// Read a scoped worker route's saved confinement on a blocking thread
@@ -601,9 +703,8 @@ impl DatabaseWaits {
     /// not admitted before then. Opening the database and reading its policy
     /// share the bounded persistence wait budget. Memory answers are carried
     /// forward too, since a later nonblocking probe may find a busy slot.
-    /// Past the waiter limit the frame comes back unchanged, and
-    /// admission refuses it for want of a policy (see
-    /// `remote_policy::admit_confined_on_frame_loop`).
+    /// A full reader pool queues the call without starting blocking work.
+    /// The caller's deadline and the waiter limit bound the queue.
     pub fn read_confinement(
         &mut self,
         mut decoded: DecodedFrame,
@@ -670,74 +771,113 @@ impl DatabaseWaits {
                 return Err(decoded);
             }
         }
-        let name = body
-            .get("name")
-            .or_else(|| body.get("op"))
-            .and_then(Value::as_str)
-            .unwrap_or("tool.call")
-            .to_owned();
-        let deadline = wait_deadline(&decoded, body.get("deadline_ms").and_then(Value::as_u64));
-        let open_deadline = if opening && tool_provider::keyed_route_frame(&decoded, routes) {
-            keyed_open_deadline(&decoded, deadline)
+        let deadline_ms = body.get("deadline_ms").and_then(Value::as_u64);
+        let deadline = if opening && tool_provider::keyed_route_frame(&decoded, routes) {
+            keyed_wait_deadline(&decoded)
         } else {
-            deadline
+            wait_deadline(&decoded, deadline_ms)
         };
-        if open_deadline <= Instant::now() {
-            decoded.confinement = Some(remote_policy::CarriedConfinement::unavailable());
+        self.queue_confinement(decoded, identity, ctx, deadline, None)
+    }
+
+    /// The ledger wait can outlive a catalog save that invalidates a negative
+    /// read, and a recorded program call that reread its policies carries no
+    /// read at all. Refresh only when the current memo cannot replace it. The
+    /// resumed frame still belongs to the ledger and must not enter it again.
+    pub(super) fn refresh_ledger_confinement(
+        &mut self,
+        decoded: DecodedFrame,
+        identity: &RouteIdentity,
+        executor: &Executor,
+        cancel: PersistentCancelSignal,
+    ) -> Result<(), DecodedFrame> {
+        let Some(ctx) = executor.actor_context(&identity.root) else {
+            return Err(decoded);
+        };
+        let read = decoded.confinement.as_ref();
+        if cancel.is_cancelled()
+            || !read.map_or(decoded.recorded(), |read| read.is_stale(&ctx))
+            || remote_policy::current_confinement(&ctx, identity, read).is_some()
+        {
+            return Err(decoded);
+        }
+        let deadline =
+            keyed_wait_deadline(&decoded).min(decoded.phase_trace.received_at() + WAIT_BUDGET);
+        self.queue_confinement(decoded, identity, ctx, deadline, Some(cancel))
+    }
+
+    fn queue_confinement(
+        &mut self,
+        mut decoded: DecodedFrame,
+        identity: &RouteIdentity,
+        ctx: Arc<AppContext>,
+        deadline: Instant,
+        ledger_cancel: Option<PersistentCancelSignal>,
+    ) -> Result<(), DecodedFrame> {
+        let ledger_waited = ledger_cancel.is_some();
+        let unavailable =
+            |path, cause| confinement_unavailable(identity, ledger_waited, path, cause);
+        if deadline <= Instant::now() {
+            decoded.confinement = Some(unavailable(
+                "read_confinement.deadline",
+                "policy read deadline already expired",
+            ));
             return Err(decoded);
         }
         if self.pending.len() >= MAX_WAITERS {
+            decoded.confinement = Some(unavailable(
+                "read_confinement.waiters",
+                "database waiter limit reached",
+            ));
             return Err(decoded);
         }
-        let Ok(permit) = self.confinement_reads.clone().try_acquire_owned() else {
-            return Err(decoded);
-        };
+        let route = route_key(decoded.frame.header.channel, decoded.frame.header.epoch);
         let key = (route, decoded.frame.header.corr);
-        let admission = AdmissionWait::from_decoded(&decoded, &name);
+        let admission = (!ledger_waited).then(|| {
+            let name = decoded
+                .body()
+                .ok()
+                .and_then(|body| {
+                    body.get("name")
+                        .or_else(|| body.get("op"))
+                        .and_then(Value::as_str)
+                })
+                .unwrap_or("tool.call");
+            AdmissionWait::from_decoded(&decoded, name)
+        });
         let identity = identity.clone();
-        if opening {
-            crate::database_open::dispatch(&ctx);
-        }
-        decoded.phase_trace.begin_pre_dispatch_wait("confinement");
+        let reads = self.confinement_reads.clone();
+        decoded
+            .phase_trace
+            .begin_pre_dispatch_wait(if ledger_waited {
+                "confinement_refresh"
+            } else {
+                "confinement"
+            });
         let handle = self.tasks.spawn(async move {
-            // Read the saved policy only after the open; the ledger checks
-            // database readiness separately before durable admission.
-            if opening {
-                ctx.wait_for_database_open(open_deadline).await;
-                if ctx.database_runtime_initializing() {
-                    decoded.confinement = Some(remote_policy::CarriedConfinement::unavailable());
-                    return decoded;
+            let refresh = read_worker_confinement(
+                ctx,
+                identity,
+                reads,
+                deadline,
+                ledger_waited,
+                &mut decoded.phase_trace,
+            );
+            let read = if let Some(cancel) = ledger_cancel {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => None,
+                    read = refresh => Some(read),
                 }
+            } else {
+                Some(refresh.await)
+            };
+            decoded.confinement = read;
+            Ready {
+                frame: decoded,
+                step_resume: None,
+                ledger_waited,
             }
-            if deadline <= Instant::now() {
-                decoded.confinement = Some(remote_policy::CarriedConfinement::unavailable());
-                return decoded;
-            }
-            let read = tokio::time::timeout_at(
-                tokio::time::Instant::from_std(deadline),
-                tokio::task::spawn_blocking(move || {
-                    // A timed-out or cancelled waiter cannot stop this blocking
-                    // read. Count it until it finishes, including time queued
-                    // in Tokio's blocking pool or waiting for the database slot.
-                    let _permit = permit;
-                    timing::measure(|| remote_policy::CarriedConfinement::read(&ctx, &identity))
-                }),
-            )
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .map(|(read, timing)| {
-                timing.record(
-                    &mut decoded.phase_trace,
-                    "confinement_worker",
-                    "confinement_db_slot",
-                    "confinement_db_lock",
-                );
-                read
-            })
-            .unwrap_or_else(remote_policy::CarriedConfinement::unavailable);
-            decoded.confinement = Some(read);
-            decoded
         });
         if let Some((old, _)) = self.pending.insert(key, (handle, admission)) {
             old.abort();
@@ -772,12 +912,12 @@ impl DatabaseWaits {
             // another synchronous open wait on an executor worker.
             deadline = deadline.min(decoded.phase_trace.received_at() + Duration::from_secs(2));
         }
-        self.wait_with_deadline(decoded, route, ctx, name, deadline, any_command)
+        self.wait_with_deadline((decoded, None), route, ctx, name, deadline, any_command)
     }
 
     fn wait_with_deadline(
         &mut self,
-        mut decoded: DecodedFrame,
+        (mut decoded, step_resume): (DecodedFrame, Option<step_order::Resume>),
         route: RouteChannel,
         ctx: &Arc<AppContext>,
         name: String,
@@ -821,22 +961,25 @@ impl DatabaseWaits {
                     }
                 }
             }
-            decoded
+            Ready::before_ledger(decoded, step_resume)
         });
-        if let Some((old, _)) = self.pending.insert(key, (handle, admission)) {
+        if let Some((old, _)) = self.pending.insert(key, (handle, Some(admission))) {
             old.abort();
         }
         Ok(())
     }
 
+    #[cfg(any(test, feature = "test-hooks"))]
     pub async fn next(&mut self) -> DecodedFrame {
+        self.next_with_step().await.frame
+    }
+
+    pub(super) async fn next_with_step(&mut self) -> Ready {
         loop {
             match self.tasks.join_next_with_id().await {
-                Some(Ok((id, decoded))) => {
-                    let key = (
-                        route_key(decoded.frame.header.channel, decoded.frame.header.epoch),
-                        decoded.frame.header.corr,
-                    );
+                Some(Ok((id, ready))) => {
+                    let header = &ready.frame.frame.header;
+                    let key = (route_key(header.channel, header.epoch), header.corr);
                     // A completed task can survive abort in the JoinSet. Only
                     // the currently tracked task may resume this correlation.
                     if !self
@@ -847,7 +990,7 @@ impl DatabaseWaits {
                         continue;
                     }
                     self.pending.remove(&key);
-                    return decoded;
+                    return ready;
                 }
                 Some(Err(_)) => continue,
                 None => std::future::pending::<()>().await,
@@ -858,7 +1001,7 @@ impl DatabaseWaits {
     pub(super) fn cancel(&mut self, route: RouteChannel, corr: u64) -> Option<RequestFrameMeta> {
         let (handle, meta) = self.pending.remove(&(route, corr))?;
         handle.abort();
-        Some(meta.meta)
+        meta.map(|wait| wait.meta)
     }
 
     pub(super) fn stop_for_owner(
@@ -869,7 +1012,7 @@ impl DatabaseWaits {
             .pending
             .iter()
             .filter_map(|(&key, (_, wait))| {
-                (wait.stop_owner.as_ref() == Some(owner)).then_some(key)
+                (wait.as_ref()?.stop_owner.as_ref() == Some(owner)).then_some(key)
             })
             .collect();
         keys.into_iter()
@@ -880,7 +1023,7 @@ impl DatabaseWaits {
     pub(super) fn held_since(&self) -> Vec<Instant> {
         self.pending
             .values()
-            .map(|(_, wait)| wait.held_since)
+            .filter_map(|(_, wait)| wait.as_ref().map(|wait| wait.held_since))
             .collect()
     }
 
@@ -888,16 +1031,130 @@ impl DatabaseWaits {
         self.tasks.abort_all();
         self.pending
             .drain()
-            .map(|(_, (task, wait))| {
+            .filter_map(|(_, (task, wait))| {
                 task.abort();
-                wait.draining_frame()
+                wait.map(|wait| wait.draining_frame())
             })
             .collect()
     }
 }
 
-fn keyed_open_deadline(decoded: &DecodedFrame, deadline: Instant) -> Instant {
-    deadline.min(decoded.phase_trace.received_at() + KEYED_OPEN_BUDGET)
+async fn wait_for_policy_permit(
+    reads: Arc<tokio::sync::Semaphore>,
+    deadline: Instant,
+) -> Result<tokio::sync::OwnedSemaphorePermit, &'static str> {
+    let deadline = tokio::time::Instant::from_std(deadline);
+    if deadline <= tokio::time::Instant::now() {
+        return Err("policy read deadline expired before acquiring a reader permit");
+    }
+    match tokio::time::timeout_at(deadline, reads.acquire_owned()).await {
+        Ok(Ok(permit)) if tokio::time::Instant::now() < deadline => Ok(permit),
+        Ok(Err(_)) => Err("policy reader semaphore is closed"),
+        Ok(Ok(_)) | Err(_) => Err("policy read deadline expired waiting for a reader permit"),
+    }
+}
+
+fn confinement_unavailable(
+    identity: &RouteIdentity,
+    refresh_after_ledger: bool,
+    path: &'static str,
+    cause: impl std::fmt::Display,
+) -> remote_policy::CarriedConfinement {
+    let stage = if refresh_after_ledger {
+        "carried unconfined answer invalidated during ledger admission"
+    } else {
+        "initial confinement read"
+    };
+    remote_policy::CarriedConfinement::unavailable(
+        &identity.session,
+        path,
+        format_args!("{stage}: {cause}"),
+    )
+}
+
+async fn read_worker_confinement(
+    ctx: Arc<AppContext>,
+    identity: RouteIdentity,
+    reads: Arc<tokio::sync::Semaphore>,
+    deadline: Instant,
+    ledger_waited: bool,
+    trace: &mut PhaseTrace,
+) -> remote_policy::CarriedConfinement {
+    if remote_policy::awaits_policy_store(&ctx, &identity) {
+        crate::database_open::dispatch(&ctx);
+        ctx.wait_for_database_open(deadline).await;
+        if ctx.database_runtime_initializing() {
+            return confinement_unavailable(
+                &identity,
+                ledger_waited,
+                "read_confinement.open",
+                "deadline expired waiting for aft.db to open",
+            );
+        }
+    }
+    let permit = match wait_for_policy_permit(reads, deadline).await {
+        Ok(permit) => permit,
+        Err(cause) => {
+            return confinement_unavailable(
+                &identity,
+                ledger_waited,
+                "read_confinement.permit",
+                cause,
+            )
+        }
+    };
+    if let Some(read) = remote_policy::CarriedConfinement::from_memory(&ctx, &identity) {
+        return read;
+    }
+    let read_identity = identity.clone();
+    let read = tokio::time::timeout_at(
+        tokio::time::Instant::from_std(deadline),
+        tokio::task::spawn_blocking(move || {
+            // A cancelled or timed-out waiter cannot stop this blocking read.
+            // Count it until it finishes, even if it is waiting for aft.db.
+            let _permit = permit;
+            timing::measure(|| remote_policy::CarriedConfinement::read(&ctx, &read_identity))
+        }),
+    )
+    .await;
+    match read {
+        Ok(Ok((read, timing))) => {
+            timing.record(
+                trace,
+                "confinement_worker",
+                "confinement_db_slot",
+                "confinement_db_lock",
+            );
+            read
+        }
+        Ok(Err(error)) => {
+            confinement_unavailable(&identity, ledger_waited, "read_confinement.worker", error)
+        }
+        Err(error) => confinement_unavailable(
+            &identity,
+            ledger_waited,
+            "read_confinement.read_deadline",
+            error,
+        ),
+    }
+}
+
+fn keyed_wait_deadline(decoded: &DecodedFrame) -> Instant {
+    // Anchor the caller's deadline at receipt so a resumed call cannot move
+    // the timeout by translating it with a fresh wall-clock sample.
+    let received_at = decoded.phase_trace.received_at();
+    let Some(unix_ms) = decoded
+        .body()
+        .ok()
+        .and_then(|body| body.get("deadline_ms"))
+        .and_then(Value::as_u64)
+    else {
+        return received_at + WAIT_BUDGET;
+    };
+    let remaining = unix_ms.saturating_sub(decoded.phase_trace.received_at_unix_ms());
+    received_at
+        .checked_add(Duration::from_millis(remaining))
+        .unwrap_or(received_at)
 }
 
 fn wait_deadline(decoded: &DecodedFrame, deadline_ms: Option<u64>) -> Instant {
@@ -920,6 +1177,34 @@ fn wait_deadline(decoded: &DecodedFrame, deadline_ms: Option<u64>) -> Instant {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn keyed_wait_deadline_stays_anchored_at_receipt() {
+        let received_at = tokio::time::Instant::now().into_std();
+        let receipt_unix_ms = 1_000_000;
+        let budget = Duration::from_secs(2);
+        let decoded = DecodedFrame {
+            parsed_body: Default::default(),
+            confinement: None,
+            launch_restore: None,
+            codemode_policies: None,
+            frame: Frame::build(
+                FrameType::Request,
+                control_flags(),
+                41,
+                1,
+                7,
+                serde_json::to_vec(&json!({"deadline_ms": receipt_unix_ms + 2_000})).unwrap(),
+            )
+            .unwrap(),
+            phase_trace: PhaseTrace::new_with_receipt_clock(received_at, receipt_unix_ms),
+        };
+        let deadline = received_at + budget;
+        assert_eq!(keyed_wait_deadline(&decoded), deadline);
+        tokio::time::advance(Duration::from_secs(3)).await;
+        assert_eq!(keyed_wait_deadline(&decoded), deadline);
+        assert!(tokio::time::Instant::from_std(deadline) < tokio::time::Instant::now());
+    }
 
     #[tokio::test]
     async fn module_drain_counts_and_answers_database_admission_waits() {
@@ -1027,11 +1312,15 @@ mod tests {
         };
         let mut waits = DatabaseWaits::default();
         let admission = AdmissionWait::from_decoded(&decoded, "bash");
-        let old = waits.tasks.spawn(async move { decoded });
+        let old = waits
+            .tasks
+            .spawn(async move { Ready::before_ledger(decoded, None) });
         tokio::task::yield_now().await;
         assert!(old.is_finished());
         let replacement = waits.tasks.spawn(std::future::pending());
-        waits.pending.insert((route, 1), (replacement, admission));
+        waits
+            .pending
+            .insert((route, 1), (replacement, Some(admission)));
         old.abort();
         assert!(
             tokio::time::timeout(Duration::from_millis(10), waits.next())
@@ -1221,7 +1510,7 @@ mod tests {
         let (dir, root) = test_support::test_root("head-catalog-database-wait");
         // Open the fixture database before starting the request's admission
         // clock. Install the handle only after the request is waiting.
-        let opened_db = Arc::new(std::sync::Mutex::new(
+        let opened_db = Arc::new(crate::db::DbMutex::new(
             crate::db::open(&dir.path().join("aft.db")).unwrap(),
         ));
         let ctx = test_support::test_ctx();
@@ -1280,7 +1569,7 @@ mod tests {
             // Open the fixture database before the request's admission clock
             // starts (the frame below records when it was received). Install
             // the handle only after the request is waiting.
-            let opened_db = Arc::new(std::sync::Mutex::new(
+            let opened_db = Arc::new(crate::db::DbMutex::new(
                 crate::db::open(&dir.path().join("aft.db")).unwrap(),
             ));
             let executor = Arc::new(Executor::new());
@@ -1466,7 +1755,7 @@ mod tests {
                 .is_err(),
             "a scoped call resumed before the database opened"
         );
-        ctx.set_db(Arc::new(std::sync::Mutex::new(
+        ctx.set_db(Arc::new(crate::db::DbMutex::new(
             crate::db::open(&dir.path().join("aft.db")).unwrap(),
         )));
         ctx.finish_database_runtime(Ok(()));
@@ -1489,7 +1778,7 @@ mod tests {
     async fn codemode_saved_policies_wait_off_the_frame_loop() {
         let (dir, root) = test_support::test_root("codemode-policy-held-lock");
         let ctx = test_support::test_ctx();
-        ctx.set_db(Arc::new(std::sync::Mutex::new(
+        ctx.set_db(Arc::new(crate::db::DbMutex::new(
             crate::db::open(&dir.path().join("aft.db")).unwrap(),
         )));
         let executor = Executor::new();
@@ -1543,7 +1832,7 @@ mod tests {
 
         let (dir, root) = test_support::test_root("confine-read-held-lock");
         let ctx = test_support::test_ctx();
-        ctx.set_db(Arc::new(std::sync::Mutex::new(
+        ctx.set_db(Arc::new(crate::db::DbMutex::new(
             crate::db::open(&dir.path().join("aft.db")).unwrap(),
         )));
         let executor = Executor::new();
@@ -1663,7 +1952,7 @@ mod tests {
             "read",
             "held-confinement",
             root.as_path(),
-            43,
+            (43, 1),
             2,
             phases,
             crate::logging::ToolCallCaller::Agent,
@@ -1705,7 +1994,7 @@ mod tests {
     async fn unconfined_worker_is_read_from_aft_db_once_then_answered_from_memory() {
         let (dir, root) = test_support::test_root("unconfined-memo");
         let ctx = test_support::test_ctx();
-        ctx.set_db(Arc::new(std::sync::Mutex::new(
+        ctx.set_db(Arc::new(crate::db::DbMutex::new(
             crate::db::open(&dir.path().join("aft.db")).unwrap(),
         )));
         let executor = Executor::new();
@@ -1802,7 +2091,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn confinement_reads_refuse_over_limit_without_spawning() {
+    async fn confinement_reads_wait_for_a_reader_permit_instead_of_refusing() {
         check_confinement_read_limit(false).await;
     }
 
@@ -1814,7 +2103,7 @@ mod tests {
     async fn check_confinement_read_limit(after_timeout: bool) {
         let (dir, root) = test_support::test_root("confinement-read-limit");
         let ctx = test_support::test_ctx();
-        ctx.set_db(Arc::new(std::sync::Mutex::new(
+        ctx.set_db(Arc::new(crate::db::DbMutex::new(
             crate::db::open(&dir.path().join("aft.db")).unwrap(),
         )));
         let executor = Executor::new();
@@ -1866,32 +2155,23 @@ mod tests {
             assert!(waits.pending.is_empty());
         }
         // All reads reached the busy slot. Even after their callers time out,
-        // another frame must not queue more blocking work behind that slot.
+        // the next call must wait asynchronously rather than add blocking work.
         let (spawned_tx, mut spawned_rx) = tokio::sync::oneshot::channel();
         ctx.after_next_policy_memory_miss_for_test(move || {
             let _ = spawned_tx.send(());
         });
         let started = Instant::now();
-        let refused = waits
-            .read_confinement(
-                policy_read_frame(MAX_CONFINEMENT_READS as u64, deadline + 5_000),
-                &routes,
-                &executor,
-            )
-            .err()
-            .expect("over-limit policy read was spawned");
-        assert!(started.elapsed() < Duration::from_secs(1));
-        assert_eq!(
-            remote_policy::admit_confined_on_frame_loop(
-                &ctx,
-                &worker,
-                "bash",
-                refused.confinement.as_ref()
-            )
-            .unwrap_err()
-            .code,
-            "confine_policy_unavailable"
+        assert!(
+            waits
+                .read_confinement(
+                    policy_read_frame(MAX_CONFINEMENT_READS as u64, deadline + 5_000),
+                    &routes,
+                    &executor,
+                )
+                .is_ok(),
+            "a full reader pool must not refuse an otherwise valid call"
         );
+        assert!(started.elapsed() < Duration::from_secs(1));
         assert!(
             tokio::time::timeout(Duration::from_millis(30), &mut spawned_rx)
                 .await
@@ -1900,6 +2180,21 @@ mod tests {
         assert_eq!(waits.confinement_reads.available_permits(), 0);
         release_tx.send(()).unwrap();
         holder.join().unwrap();
+        loop {
+            let resumed = tokio::time::timeout(Duration::from_secs(5), waits.next())
+                .await
+                .expect("queued read did not resume after permits were released");
+            if resumed.frame.header.corr == MAX_CONFINEMENT_READS as u64 {
+                assert!(!remote_policy::admit_confined_on_frame_loop(
+                    &ctx,
+                    &worker,
+                    "bash",
+                    resumed.confinement.as_ref(),
+                )
+                .unwrap());
+                break;
+            }
+        }
         let permits = tokio::time::timeout(
             Duration::from_secs(30),
             waits
@@ -1917,11 +2212,49 @@ mod tests {
         );
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn confinement_read_refuses_only_after_the_reader_permit_wait_expires() {
+        let (dir, root) = test_support::test_root("confinement-permit-deadline");
+        let ctx = test_support::test_ctx();
+        ctx.set_db(Arc::new(crate::db::DbMutex::new(
+            crate::db::open(&dir.path().join("aft.db")).unwrap(),
+        )));
+        let executor = Executor::new();
+        assert!(executor.register_actor(root.clone(), ctx.clone()));
+        let (worker, _) = scoped_worker_and_head(&root);
+        let routes = HashMap::from([(route_key(43, 1), worker.clone())]);
+        let mut waits = DatabaseWaits::default();
+        let _held = waits
+            .confinement_reads
+            .clone()
+            .try_acquire_many_owned(MAX_CONFINEMENT_READS as u32)
+            .unwrap();
+        let now = tokio::time::Instant::now();
+        let deadline = crate::bash_background::persistence::unix_millis() + 1_000;
+        assert!(waits
+            .read_confinement(policy_read_frame(1, deadline), &routes, &executor)
+            .is_ok());
+        let refused = waits.next().await;
+        assert!(now.elapsed() >= Duration::from_millis(900));
+        assert_eq!(ctx.policy_confinement_reads_for_test(), 0);
+        assert_eq!(
+            remote_policy::admit_confined_on_frame_loop(
+                &ctx,
+                &worker,
+                "bash",
+                refused.confinement.as_ref(),
+            )
+            .unwrap_err()
+            .code,
+            "confine_policy_unavailable"
+        );
+    }
+
     #[tokio::test]
     async fn expired_confinement_read_deadline_does_not_spawn() {
         let (dir, root) = test_support::test_root("expired-confinement-read");
         let ctx = test_support::test_ctx();
-        ctx.set_db(Arc::new(std::sync::Mutex::new(
+        ctx.set_db(Arc::new(crate::db::DbMutex::new(
             crate::db::open(&dir.path().join("aft.db")).unwrap(),
         )));
         let executor = Executor::new();

@@ -1,8 +1,19 @@
+//! Answers deferred tool calls and finished shell calls.
+//!
+//! The frame loop only accepts a reply: it claims the call and copies what it
+//! needs from its own maps. Finishing and sending the reply happens in a
+//! [`lane`], because both can wait for the disk or for the daemon to read.
+
 use super::*;
+
+mod lane;
 
 #[cfg_attr(test, derive(Default))]
 pub(super) enum Delivery {
-    Queued(mpsc::UnboundedSender<PreparedReply>),
+    Queued {
+        lane: lane::ReplyLane,
+        shell_replies: ShellReplies,
+    },
     #[cfg(test)]
     #[default]
     Inline,
@@ -10,29 +21,23 @@ pub(super) enum Delivery {
 
 impl Delivery {
     pub(super) fn spawn(
+        executor: &Arc<Executor>,
         writer: &WriterSender,
         metrics: &Arc<DispatchPathMetrics>,
         shutdown: &Arc<Notify>,
     ) -> (Self, tokio::task::JoinHandle<()>) {
-        let (sender, mut receiver) = mpsc::unbounded_channel::<PreparedReply>();
-        let (writer, metrics, shutdown) = (writer.clone(), metrics.clone(), shutdown.clone());
-        // A single sender preserves the order in which the frame loop resolves
-        // deferred terminals, including ones produced by route or module drain.
-        let task = tokio::spawn(async move {
-            while let Some(reply) = receiver.recv().await {
-                let _response_task = ResponseTaskGuard::new(&metrics);
-                if reply.send(&writer, &metrics, &shutdown).await.is_err() {
-                    // Dropping the receiver wakes the frame loop with WriterClosed.
-                    break;
-                }
-            }
-        });
-        (Self::Queued(sender), task)
+        let (lane, task) = lane::ReplyLane::spawn(executor, writer, metrics, shutdown);
+        let delivery = Self::Queued {
+            lane,
+            shell_replies: ShellReplies::default(),
+        };
+        (delivery, task)
     }
 
-    pub(super) async fn closed(&self) {
+    /// Resolves when a reply could not be finished or sent.
+    pub(super) async fn failed(&self) -> SubcError {
         match self {
-            Self::Queued(sender) => sender.closed().await,
+            Self::Queued { lane, .. } => lane.failed().await,
             #[cfg(test)]
             Self::Inline => std::future::pending().await,
         }
@@ -51,22 +56,121 @@ impl Delivery {
         _metrics: &DispatchPathMetrics,
         tool_response_body_limit: usize,
     ) -> Result<(), SubcError> {
-        let Some(reply) = prepare(
-            resolved,
-            routes,
-            live_roots,
-            executor,
-            active_tool_calls,
-            tool_response_body_limit,
-        )?
-        else {
+        let Some(reply) = accept(resolved, routes, live_roots, executor, active_tool_calls) else {
             return Ok(());
         };
         match self {
-            Self::Queued(sender) => sender.send(reply).map_err(|_| SubcError::WriterClosed),
+            Self::Queued { lane, .. } => lane.push(lane::AcceptedReply {
+                route: reply.entry.route,
+                root: reply.entry.root.clone(),
+                session: reply.entry.session_id.clone(),
+                may_block: true,
+                finish: Box::new(move |executor| finish(reply, executor, tool_response_body_limit)),
+            }),
             #[cfg(test)]
-            Self::Inline => reply.send(_tx, _metrics, _shutdown).await,
+            Self::Inline => {
+                finish(reply, executor, tool_response_body_limit)?
+                    .send(_tx, _metrics, _shutdown)
+                    .await
+            }
         }
+    }
+
+    /// Builds and sends a finished shell call's reply. `build` runs off the
+    /// frame loop: it saves output that is too long for the reply to a file.
+    pub(super) async fn deliver_shell(
+        &self,
+        reply: ShellReply,
+        _tx: &WriterSender,
+        _shutdown: &Arc<Notify>,
+        _metrics: &DispatchPathMetrics,
+    ) -> Result<(), SubcError> {
+        let ShellReply {
+            identity,
+            route,
+            may_block,
+            build,
+            fatal,
+        } = reply;
+        let prepare = move |held| -> Result<PreparedReply, SubcError> {
+            Ok(PreparedReply {
+                frame: build()?,
+                trace: None,
+                claim: None,
+                fatal,
+                _held: held,
+            })
+        };
+        match self {
+            Self::Queued {
+                lane,
+                shell_replies,
+            } => {
+                let held = shell_replies.hold();
+                lane.push(lane::AcceptedReply {
+                    route,
+                    root: identity.root.clone(),
+                    session: identity.session.clone(),
+                    may_block,
+                    finish: Box::new(move |_| prepare(Some(held))),
+                })
+            }
+            #[cfg(test)]
+            Self::Inline => prepare(None)?.send(_tx, _metrics, _shutdown).await,
+        }
+    }
+
+    /// When each shell reply that is not sent yet was accepted. A shell call
+    /// leaves the table of held calls when its reply is accepted, so a drain
+    /// would otherwise not see that the call is still unanswered.
+    pub(super) fn shell_replies_since(&self) -> Vec<Instant> {
+        match self {
+            Self::Queued { shell_replies, .. } => shell_replies.lock().values().copied().collect(),
+            #[cfg(test)]
+            Self::Inline => Vec::new(),
+        }
+    }
+}
+
+pub(super) struct ShellReply {
+    /// The route's identity, copied when the frame loop accepted the reply.
+    pub(super) identity: RouteIdentity,
+    pub(super) route: RouteChannel,
+    pub(super) may_block: bool,
+    pub(super) build: Box<dyn FnOnce() -> Result<WriterFrame, SubcError> + Send>,
+    /// The request to answer with a connection teardown after this reply.
+    pub(super) fatal: Option<(RouteChannel, u8, u64)>,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct ShellReplies(Arc<StdMutex<HashMap<u64, Instant>>>);
+
+impl ShellReplies {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<u64, Instant>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn hold(&self) -> HeldShellReply {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        self.lock().insert(id, Instant::now());
+        HeldShellReply {
+            replies: self.clone(),
+            id,
+        }
+    }
+}
+
+struct HeldShellReply {
+    replies: ShellReplies,
+    id: u64,
+}
+
+impl Drop for HeldShellReply {
+    fn drop(&mut self) {
+        self.replies.lock().remove(&self.id);
     }
 }
 
@@ -84,9 +188,11 @@ impl Drop for ClaimedCall {
 
 pub(super) struct PreparedReply {
     frame: WriterFrame,
-    trace: ToolResponseWriteTrace,
+    /// `None` for a shell reply, whose timing is recorded elsewhere.
+    trace: Option<ToolResponseWriteTrace>,
     claim: Option<ClaimedCall>,
     fatal: Option<(RouteChannel, u8, u64)>,
+    _held: Option<HeldShellReply>,
 }
 
 impl PreparedReply {
@@ -96,7 +202,13 @@ impl PreparedReply {
         metrics: &DispatchPathMetrics,
         shutdown: &Arc<Notify>,
     ) -> Result<(), SubcError> {
-        send_traced_tool_response_frame(tx, metrics, self.frame, self.trace).await?;
+        match self.trace {
+            Some(trace) => send_traced_tool_response_frame(tx, metrics, self.frame, trace).await?,
+            None => {
+                send_reliable_writer_frame(tx, metrics, self.frame, "deferred bash response")
+                    .await?
+            }
+        }
         drop(self.claim);
         if let Some((route, ver, corr)) = self.fatal {
             signal_fatal_teardown(tx, Some(route), ver, corr, shutdown, metrics).await;
@@ -105,14 +217,27 @@ impl PreparedReply {
     }
 }
 
-fn prepare(
+/// A deferred reply that belongs to this module alone: Cancel, Stop and route
+/// close see its call as claimed and leave the answer to it.
+struct DeferredReply {
+    entry: PendingSubcResponse,
+    response: Response,
+    identity: RouteIdentity,
+    /// A missing actor only prevents context-dependent finalization. The route
+    /// still needs its terminal, including the actor_not_registered poll result.
+    ctx: Option<Arc<AppContext>>,
+    claim: Option<ClaimedCall>,
+}
+
+/// Runs on the frame loop, so it must not touch the disk or wait for a lock
+/// that a thread can hold while it does.
+fn accept(
     resolved: ResolvedSubcResponse,
     routes: &HashMap<RouteChannel, RouteIdentity>,
     live_roots: &mut HashMap<ProjectRootId, RootMeta>,
     executor: &Executor,
     active_tool_calls: &ActiveToolCalls,
-    tool_response_body_limit: usize,
-) -> Result<Option<PreparedReply>, SubcError> {
+) -> Option<DeferredReply> {
     let ResolvedSubcResponse {
         mut entry,
         response,
@@ -121,7 +246,11 @@ fn prepare(
         meta.note_activity();
     }
 
-    let Some(identity) = routes.get(&entry.route).or(entry.custody_identity.as_ref()) else {
+    let Some(identity) = routes
+        .get(&entry.route)
+        .or(entry.custody_identity.as_ref())
+        .cloned()
+    else {
         finish_active_tool_call(active_tool_calls, entry.route, entry.corr);
         log::debug!(
             "subc attach: dropping deferred {} response {} for unbound route {}",
@@ -129,20 +258,44 @@ fn prepare(
             entry.pending.request_id,
             entry.route
         );
-        return Ok(None);
+        return None;
     };
-    // Claim before handing off to the writer, so Cancel and route close do not
-    // take over a reply that is waiting for capacity. Shutdown drains can also
-    // owe a terminal after the active-call entry has already been removed.
+    // Claim before leaving the frame loop, so Cancel and route close do not
+    // take over a reply that is still being finished or is waiting for writer
+    // capacity. Shutdown drains can also owe a terminal after the active-call
+    // entry has already been removed.
     let claim =
         claim_active_tool_call(active_tool_calls, entry.route, entry.corr).then(|| ClaimedCall {
             active: active_tool_calls.clone(),
             route: entry.route,
             corr: entry.corr,
         });
-    // A missing actor only prevents context-dependent finalization. The route
-    // still needs its terminal, including the actor_not_registered poll result.
     let ctx = executor.actor_context(&entry.root);
+    entry.phase_trace.mark_execute_done_after_await();
+    Some(DeferredReply {
+        entry,
+        response,
+        identity,
+        ctx,
+        claim,
+    })
+}
+
+/// Turns an accepted reply into the frame to send. Runs on a blocking thread:
+/// it can save text to a file, write to SQLite and wait for task-state locks.
+fn finish(
+    reply: DeferredReply,
+    executor: &Executor,
+    tool_response_body_limit: usize,
+) -> Result<PreparedReply, SubcError> {
+    let DeferredReply {
+        mut entry,
+        response,
+        identity,
+        ctx,
+        claim,
+    } = reply;
+    let identity = &identity;
     let response = crate::bounded_io::with_budget(entry.io_budget.clone(), || {
         crate::bounded_io::finish_response(response)
     });
@@ -160,7 +313,6 @@ fn prepare(
             });
         }
     }
-    entry.phase_trace.mark_execute_done_after_await();
     let finalizer = |response: &mut Response, text: &mut String| {
         // A rich-UI result is a copy, not delivery to the worker: finalization
         // must not acknowledge completions or consume cancellation notices.
@@ -177,7 +329,8 @@ fn prepare(
                 ctx,
                 &entry.session_id,
                 &entry.bare_name,
-                entry.bind_trust.allows_bash_observation(),
+                entry.bind_trust.allows_bash_observation()
+                    && identity.allows_inline_bg_completions(),
             );
         }
     };
@@ -189,30 +342,23 @@ fn prepare(
         Some(&finalizer),
         Some(&mut entry.phase_trace),
     );
-    if let (Some(_), Some(key)) = (&ctx, entry.ledger_key) {
-        let outcome = if result.response.success {
-            "ok".to_string()
-        } else {
-            result.response.data["code"]
-                .as_str()
-                .unwrap_or("unknown")
-                .to_string()
-        };
+    // A call is deferred only on its first run, so there is no earlier error
+    // for a success to replace, and settlement ignores a saved success.
+    if let (Some(_), Some(key), false) = (&ctx, entry.ledger_key, result.response.success) {
+        let outcome = result.response.data["code"]
+            .as_str()
+            .unwrap_or("unknown")
+            .to_string();
         // Queue before terminal settlement on the same actor: both run on the
         // call-ledger lane, one at a time in submission order, so the outcome
-        // lands while the row is still open. The frame loop never locks or
-        // writes SQLite, including for deferred responses.
+        // lands while the row is still open.
         drop(executor.submit_async(
             entry.root,
             Lane::CallLedger,
             "ledger-deferred-outcome".into(),
             Box::new(move |ctx| {
-                let response = if outcome == "ok" {
-                    Response::success("ledger-deferred-outcome", json!({}))
-                } else {
-                    Response::error("ledger-deferred-outcome", &outcome, "")
-                };
-                tool_provider::note_native_outcome(ctx, Some(&key), &response);
+                let response = Response::error("ledger-deferred-outcome", &outcome, "");
+                tool_provider::note_native_outcome(ctx, Some(&key), &response, false);
                 Response::success("ledger-deferred-outcome", json!({}))
             }),
         ));
@@ -237,12 +383,13 @@ fn prepare(
         entry.route.channel,
         entry.corr,
     );
-    Ok(Some(PreparedReply {
+    Ok(PreparedReply {
         frame,
-        trace,
+        trace: Some(trace),
         claim,
         fatal,
-    }))
+        _held: None,
+    })
 }
 
 #[cfg(test)]

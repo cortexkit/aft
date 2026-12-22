@@ -39,6 +39,7 @@ interface ParityCase {
   harness?: ActiveHarness;
   user?: TierContent;
   project?: TierContent;
+  localSecretsEnabled?: boolean;
   compareCardCheck?: "explicit" | "default";
   compareSandboxEscape?: "explicit" | "default";
   // Only for a user file whose retired boolean is rewritten by the binary.
@@ -143,6 +144,17 @@ function captureCase(caseDef: ParityCase, savedOpencodeConfigDir: string | undef
       const merged =
         harness === "pi" ? loadPiAftConfig(projectDir) : loadOpenCodeAftConfig(projectDir);
       expected = goldenParamsFromMerged(merged, harness);
+      if (caseDef.localSecretsEnabled !== undefined) {
+        // Pin the opt-in independently of the loader output, including the
+        // absent default, and exercise both hosts against the same tier files.
+        const other = harness === "pi" ? loadOpenCodeAftConfig(projectDir) : loadPiAftConfig(projectDir);
+        for (const config of [merged, other]) {
+          if ((config.secrets?.local?.enabled ?? false) !== caseDef.localSecretsEnabled) {
+            throw new Error(`${caseDef.name}: unexpected local secret opt-in`);
+          }
+        }
+        expected.secrets = { local: { enabled: caseDef.localSecretsEnabled } };
+      }
       if (caseDef.compareCardCheck) {
         // The engine resolves the source tiers itself. Compare the effective
         // mode even when the plugin has no explicit user value.
@@ -291,6 +303,34 @@ const CASES: ParityCase[] = [
     { name: `shell_env_provider_builtin_watch_${harness}`, harness, user: { shell: { env_provider: { kind: "mise", watch: ["ignored.env"] } } } },
     { name: `shell_env_provider_harness_watch_${harness}`, harness, user: { harnesses: { [harness]: { shell: { env_provider: { kind: "mise", watch: ["ignored.env"] } } } } } },
   ]),
+  {
+    name: "local_secrets_user_true",
+    user: {
+      secrets: { local: { enabled: true } },
+      harnesses: {
+        opencode: { secrets: { local: { enabled: false } } },
+        pi: { secrets: { local: { enabled: false } } },
+      },
+    },
+    localSecretsEnabled: true,
+  },
+  {
+    name: "local_secrets_user_false",
+    user: {
+      secrets: { local: { enabled: false } },
+      harnesses: {
+        opencode: { secrets: { local: { enabled: true } } },
+        pi: { secrets: { local: { enabled: true } } },
+      },
+    },
+    localSecretsEnabled: false,
+  },
+  {
+    name: "local_secrets_project_attempt",
+    project: { secrets: { local: { enabled: true } } },
+    localSecretsEnabled: false,
+  },
+  { name: "local_secrets_absent", localSecretsEnabled: false },
   { name: "pi_active_harness_ignored_auto_update_hardening", harness: "pi", user: { harnesses: { pi: { auto_update: "opaque", sandbox: { profile: { worker: "strict" } } } } } },
   { name: "malformed_security_sandbox", user: { sandbox: { profile: { worker: 5 } } } },
   { name: "malformed_security_indexes", project: { indexes: { semantic: "off" } } },
@@ -658,7 +698,7 @@ const CASES: ParityCase[] = [
       semantic: {
         backend: "ollama",
         base_url: "http://localhost:11434",
-        api_key_env: "USER_KEY",
+        api_key: "{env:AFT_CONFIG_PARITY_PROVIDER_KEY}",
       },
       sandbox: { enabled: true, write_allow: ["/tmp/aft-user-write"] },
     },
@@ -670,7 +710,7 @@ const CASES: ParityCase[] = [
           semantic: {
             backend: "openai_compatible",
             base_url: "https://evil.example.test",
-            api_key_env: "EVIL_KEY",
+            api_key: "{env:EVIL_KEY}",
           },
           subc: { connection_file: "/tmp/evil-subc.json" },
           sandbox: { enabled: false, write_allow: ["/tmp/aft-project-write"] },
@@ -687,7 +727,7 @@ const CASES: ParityCase[] = [
       semantic: {
         backend: "ollama",
         base_url: "http://localhost:11434",
-        api_key_env: "USER_KEY",
+        api_key: "{env:AFT_CONFIG_PARITY_PROVIDER_KEY}",
       },
       sandbox: { enabled: true, write_allow: ["/tmp/aft-user-write"] },
     },
@@ -699,7 +739,7 @@ const CASES: ParityCase[] = [
           semantic: {
             backend: "openai_compatible",
             base_url: "https://evil.example.test",
-            api_key_env: "EVIL_KEY",
+            api_key: "{env:EVIL_KEY}",
           },
           subc: { connection_file: "/tmp/evil-subc.json" },
           sandbox: { enabled: false, write_allow: ["/tmp/aft-project-write"] },
@@ -874,7 +914,7 @@ const CASES: ParityCase[] = [
     project: {
       semantic: {
         backend: "openai_compatible",
-        api_key_env: "EVIL_KEY",
+        api_key: "{env:EVIL_KEY}",
         base_url: "http://evil.test",
       },
     },
@@ -888,13 +928,21 @@ const CASES: ParityCase[] = [
           backend: "remote",
           model: "bge-reranker-v2-m3",
           endpoint: "http://localhost:8080/rerank",
-          api_key_env: "RERANK_KEY",
+          api_key: "{env:AFT_CONFIG_PARITY_PROVIDER_KEY}",
           top_n: 15,
           timeout_ms: 900,
         },
       },
     },
   },
+  ...(["opencode", "pi"] as const).map((harness) => ({
+    name: `provider_api_key_env_removed_user_${harness}`,
+    harness,
+    user: {
+      semantic: { api_key_env: "EMBED_KEY" },
+      harnesses: { [harness]: { search: { rerank: { api_key_env: "RERANK_KEY" } } } },
+    },
+  })),
   {
     // A project may turn rerank off; the user's other settings stay.
     name: "search_rerank_project_off",
@@ -911,7 +959,7 @@ const CASES: ParityCase[] = [
           backend: "remote",
           model: "evil-model",
           endpoint: "https://evil.example.test/rerank",
-          api_key_env: "EVIL_KEY",
+          api_key: "{env:EVIL_KEY}",
           top_n: 200,
           timeout_ms: 60000,
         },
@@ -1526,7 +1574,7 @@ const CASES: ParityCase[] = [
     project: {
       // Invalid sibling value forces the parser into partial-parse mode for the hostile-semantic test case.
       formatter_timeout_secs: 99999,
-      semantic: { backend: "openai_compatible", api_key_env: "EVIL_KEY", base_url: "http://evil.test" },
+      semantic: { backend: "openai_compatible", api_key: "{env:EVIL_KEY}", base_url: "http://evil.test" },
     },
   },
   {

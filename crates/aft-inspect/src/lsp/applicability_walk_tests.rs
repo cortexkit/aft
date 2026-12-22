@@ -960,6 +960,20 @@ fn applicability_walk_names_checkout_config_and_watcher_causes() {
 }
 
 #[test]
+fn owner_census_applicability_snapshot_charge_follows_eviction() {
+    let fixture = WatcherWalkFixture::new();
+    fixture.walk();
+    let measured = &fixture.cache.owner_memory()[1];
+    assert_eq!(measured.counts["completed_snapshots"], 1);
+    let bytes = measured.counts["completed_snapshot_bytes"];
+    assert!(bytes > 1);
+    fixture.cache.set_budget_for_test(1);
+    let evicted = &fixture.cache.owner_memory()[1];
+    assert_eq!(evicted.counts["completed_snapshots"], 0);
+    assert_eq!(evicted.counts["completed_snapshot_bytes"], 0);
+}
+
+#[test]
 fn applicability_walk_distinguishes_eviction_from_config_change() {
     let fixture = WatcherWalkFixture::new();
     fixture.walk();

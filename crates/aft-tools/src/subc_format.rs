@@ -6002,6 +6002,25 @@ mod bash_companion_format_tests {
     }
 
     #[test]
+    fn bash_status_preserves_unconfirmed_sent_remote_cancel_advice() {
+        let job_id = "0192a64a-1234-7000-8000-000000000001";
+        let reason = format!("remote outcome unknown (job {job_id}); the remote job could not affect this machine or the network, so rerunning is safe; AFT sent a cancellation request for job {job_id}, but Remote Builds did not confirm that the job stopped. Before you rerun in this workspace, check that the job ended or wait until its queue and run time limits pass. A rerun before then can be refused with queue_wait_exceeded.");
+        let text = status_text(
+            json!({
+                "task_id": "bash-remote",
+                "status": "fate_unknown",
+                "mode": "pipes",
+                "status_reason": reason.clone(),
+                "output_preview": reason,
+            }),
+            None,
+        );
+
+        assert_eq!(text, format!("Task bash-remote: fate_unknown\n{reason}"));
+        assert!(!text.contains("cancel it with bash_kill"));
+    }
+
+    #[test]
     fn failed_bash_status_renders_its_reason_without_incomplete_output() {
         let reason = "failed to spawn background bash command: No such file or directory";
         let text = status_text(

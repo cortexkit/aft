@@ -8,7 +8,8 @@ pub mod persisted_sandbox;
 
 #[path = "config_vault.rs"]
 mod vault;
-pub use vault::VaultApiKey;
+pub(crate) use vault::valid_env_name;
+pub use vault::{ApiKeyReference, VaultApiKey};
 
 impl Config {
     #[doc(hidden)]
@@ -287,9 +288,11 @@ pub struct SemanticBackendConfig {
     pub backend: SemanticBackend,
     pub model: String,
     pub base_url: Option<String>,
-    pub api_key_env: Option<String>,
+    /// Original template used in diagnostics instead of its expanded URL.
+    #[serde(skip)]
+    pub base_url_template: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub api_key: Option<VaultApiKey>,
+    pub api_key: Option<ApiKeyReference>,
     /// Per-request floor for background index builds. HTTP batches scale this
     /// deadline from a successful per-item latency EMA; interactive queries use
     /// `query_timeout_ms` instead.
@@ -339,6 +342,12 @@ fn default_semantic_query_instruction() -> String {
 }
 
 impl SemanticBackendConfig {
+    pub fn display_base_url(&self) -> Option<&str> {
+        self.base_url_template
+            .as_deref()
+            .or(self.base_url.as_deref())
+    }
+
     pub fn resolved_query_instruction(&self) -> Option<&str> {
         if self.backend == SemanticBackend::Fastembed {
             return None;
@@ -361,7 +370,7 @@ impl Default for SemanticBackendConfig {
             backend: SemanticBackend::Fastembed,
             model: DEFAULT_SEMANTIC_MODEL.to_string(),
             base_url: None,
-            api_key_env: None,
+            base_url_template: None,
             api_key: None,
             // Background HTTP batches treat this as a per-request floor and
             // scale it with measured per-item latency. Query requests have their
@@ -625,9 +634,7 @@ pub struct RerankConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub endpoint: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub api_key_env: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub api_key: Option<VaultApiKey>,
+    pub api_key: Option<ApiKeyReference>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub top_n: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -742,6 +749,8 @@ pub struct SandboxConfig {
     pub write_allow: Vec<PathBuf>,
     /// Extra paths that native backends should deny reading.
     pub read_deny: Vec<PathBuf>,
+    /// Restore the whole CortexKit data-folder floor for file tools.
+    pub close_cortexkit_data: bool,
     pub escape: SandboxEscape,
     /// User tier only: a project may choose `person` but never `head`.
     pub worker_escape_route: SandboxWorkerEscapeRoute,
@@ -1062,6 +1071,33 @@ impl UserFormatting {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SecretsConfig {
+    pub(crate) local: LocalSecretsConfig,
+}
+
+impl SecretsConfig {
+    /// Whether the user base enabled local secret delivery. Runtime code reads
+    /// it through `aft_net::local_secret::setting::enabled`.
+    #[doc(hidden)]
+    pub fn local_enabled(&self) -> bool {
+        self.local.enabled
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn enable_local_for_test(&mut self) {
+        self.local.enabled = true;
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LocalSecretsConfig {
+    pub(crate) enabled: bool,
+}
+
 /// Ordered from least to most restrictive for live configuration reloads.
 #[derive(
     Debug,
@@ -1206,6 +1242,8 @@ pub struct Config {
     pub approvals: ApprovalsConfig,
     /// Remote runs requested per bash call with `runon`. Off by default.
     pub remote_exec: RemoteExecConfig,
+    /// Local-secret opt-in from the top level of the user config file.
+    pub secrets: SecretsConfig,
     /// Maximum file size to fully index in bytes (default: 1MB).
     pub search_index_max_file_size: u64,
     pub semantic: SemanticBackendConfig,
@@ -1329,6 +1367,7 @@ impl Default for Config {
             sandbox: SandboxConfig::default(),
             approvals: ApprovalsConfig::default(),
             remote_exec: RemoteExecConfig::default(),
+            secrets: SecretsConfig::default(),
             search_index_max_file_size: 1_048_576,
             semantic: SemanticBackendConfig::default(),
             search: SearchConfig::default(),

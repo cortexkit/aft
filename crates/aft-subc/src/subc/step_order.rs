@@ -7,16 +7,22 @@ use super::{
 use crate::db::call_ledger::{Admission as LedgerAdmission, Key as LedgerKey, ScopeIdentity};
 use crate::protocol::Response;
 use cortexkit_role_tool_provider::call::{self, CallStep};
+use cortexkit_role_tool_provider::stop_session::SessionKey as StopKey;
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use subc_protocol::{ErrorBody, Frame};
+use subc_protocol::{ErrorBody, Frame, FrameType};
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
+mod census;
 #[cfg(test)]
 mod tests;
+mod wait_log;
+pub(super) use census::retained_memory;
+pub(super) use wait_log::BashPhase;
+use wait_log::{Reason, Tool, WaitLog};
 
 const MAX_WAIT: Duration = Duration::from_secs(2);
 const RECENT_IDLE: Duration = Duration::from_secs(60);
@@ -32,12 +38,13 @@ const WAITER_BYTES: usize = 32 * 1024 * 1024;
 const RECENT_STEPS_PER_SESSION: usize = 32;
 const RECENT_STEPS: usize = 512;
 const RECENT_POSITIONS: usize = 1024;
+// Calls that carry a step but reached dispatch without taking a position.
+const UNRECORDED: usize = ACTIVE_CALLS;
 
 fn changes_files(name: &str, args: &Value) -> Option<bool> {
     Some(match crate::tool_gate::canonical_tool_name(name)? {
-        "edit" | "write" | "apply_patch" | "aft_delete" | "aft_move" | "bash" | "powershell" => {
-            true
-        }
+        "edit" | "write" | "apply_patch" | "aft_delete" | "aft_move" | "powershell" => true,
+        "bash" => !bash_runs_only_remotely_without_returns(args),
         "ast_grep_replace" => args.get("dryRun").and_then(Value::as_bool) != Some(true),
         "aft_safety" => matches!(
             args.get("op").and_then(Value::as_str),
@@ -48,6 +55,37 @@ fn changes_files(name: &str, args: &Value) -> Option<bool> {
         | "bash_kill" | "bash_write" => false,
         _ => return None,
     })
+}
+
+fn bash_runs_only_remotely_without_returns(args: &Value) -> bool {
+    let Some(args) = args.as_object() else {
+        return false;
+    };
+    // Explicit runon is refused rather than falling back locally. Blank demands
+    // are dropped by shell translation, and implicit routing may run locally.
+    let mut explicit_runon = false;
+    for (key, value) in args {
+        // Shell translation trims argument keys and accepts return_paths as JSON text.
+        match key.trim() {
+            "runon" if !explicit_runon && value.as_str().is_some_and(|s| !s.trim().is_empty()) => {
+                explicit_runon = true;
+            }
+            "runon" => return false,
+            "return_paths" => {
+                let empty = match value {
+                    Value::Null => true,
+                    Value::Array(paths) => paths.is_empty(),
+                    Value::String(text) => serde_json::from_str::<[(); 0]>(text).is_ok(),
+                    _ => false,
+                };
+                if !empty {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    explicit_runon
 }
 
 pub(super) fn shell_starts_in_background(args: &Value) -> bool {
@@ -95,23 +133,51 @@ struct Position {
 
 struct Step {
     active: HashMap<u32, Position>,
-    finished: BTreeSet<u32>,
+    /// Positions where a request settled after the last request there arrived.
+    /// This alone does not make a position finished; see `Registry`.
+    settled: BTreeSet<u32>,
     touched: Instant,
 }
 
 struct Recent {
-    finished: BTreeSet<u32>,
+    /// As `Step::settled`, kept after the step's last tracked call ended.
+    settled: BTreeSet<u32>,
     touched: Instant,
 }
 
 struct Call {
     step: StepKey,
     index: u32,
+    tool: Tool,
     writes: bool,
     background_shell: bool,
+    handoff: Handoff,
+    gate_checked: bool,
+}
+
+/// Whether a dispatched call's reply was taken over by another path (a
+/// cancellation, a yield, a shell moved to the background) and whether its
+/// work has stopped. A call handed off this way may still be changing files
+/// after its reply is sent, so its position settles only once both are true.
+#[derive(Default)]
+struct Handoff {
     handed_off: bool,
     stopped: bool,
-    gate_checked: bool,
+}
+
+/// The position of a call that carries a step but went on without taking a
+/// position in the registry: a keyed call before its ledger check, a call
+/// refused before that check, a malformed step, or a call past the tracking
+/// limits. Its terminal reply still tells later calls of the step that this
+/// position is settled, so they do not wait out the bound for it. When its
+/// reply is handed off, the position settles when its work stops instead, as
+/// for a call that took a position.
+struct Unrecorded {
+    step: StepKey,
+    index: u32,
+    touched: Instant,
+    handoff: Handoff,
+    tool: Tool,
 }
 
 struct Waiter {
@@ -120,6 +186,7 @@ struct Waiter {
     until: Instant,
     owner: RouteIdentity,
     ledger: Option<LedgerCall>,
+    log: Option<WaitLog>,
 }
 
 #[derive(Clone)]
@@ -127,6 +194,16 @@ pub(super) struct LedgerCall {
     pub key: LedgerKey,
     pub digest: String,
     pub scope: Option<ScopeIdentity>,
+}
+
+/// A call a session stop took out of the gate before it could start.
+pub(super) struct StoppedCall {
+    pub frame: DecodedFrame,
+    pub owner: RouteIdentity,
+    pub ledger: Option<LedgerCall>,
+    /// The lookup of the call's key, when the gate had not read its result
+    /// yet. An earlier call may have run under the key.
+    pub check: Option<Arc<KeyCheckResult>>,
 }
 
 struct KeyCheck {
@@ -138,7 +215,33 @@ struct KeyCheck {
 }
 
 #[derive(Default)]
-pub(super) struct KeyCheckResult(Mutex<Option<CheckedKey>>);
+pub(super) struct KeyCheckResult(Arc<KeyCheckSlot>);
+
+/// Shared with the lookup's own job, which stores the result here, so the
+/// ledger job that runs next can read it. `abandoned` counts references to
+/// `KeyCheckResult`, so the lookup job holds only this slot.
+type KeyCheckSlot = Mutex<Option<CheckedKey>>;
+
+impl KeyCheckResult {
+    pub(super) fn slot(&self) -> Arc<KeyCheckSlot> {
+        self.0.clone()
+    }
+
+    pub(super) fn take(&self) -> Option<CheckedKey> {
+        self.0.lock().unwrap().take()
+    }
+
+    pub(super) fn is_unread(&self) -> bool {
+        self.0.lock().unwrap().is_some()
+    }
+
+    /// True once the gate has dropped its reference to this probe's outcome:
+    /// it stopped waiting at the deadline (or the request left the gate), so a
+    /// result stored now is never read, and neither are its timings.
+    pub(super) fn abandoned(outcome: &Arc<Self>) -> bool {
+        Arc::strong_count(outcome) == 1
+    }
+}
 
 type CheckedKey = (
     Result<Option<LedgerAdmission>, Response>,
@@ -188,28 +291,104 @@ impl Drop for CustodyCompletion {
     }
 }
 
+/// Step positions and the requests at them.
+///
+/// A position is finished exactly when a request at it has settled since the
+/// last request at it arrived, and no request at it that the registry holds is
+/// unfinished. A request settles at its terminal reply, or, when that reply
+/// was handed off, once its work stops (a background shell settles when it
+/// starts). Held requests are both the calls that took a position (`calls`)
+/// and the calls that went on without one (`unrecorded`), including
+/// handed-off ones that have not stopped.
+///
+/// The `settled` sets record only the first half of that rule; whether a
+/// position is finished is always derived from them together with the
+/// requests still held (`position_finished`, `ready`). Every arriving request
+/// at a position, held or not, removes the position from `settled`. So a
+/// request the registry could not hold (past every limit), or later forgot
+/// (expiry, a closed route), never leaves its position finished on an older
+/// reply: later calls of the step wait out the bound for it instead.
 #[derive(Default)]
 struct Registry {
     steps: HashMap<StepKey, Step>,
     recent: HashMap<StepKey, Recent>,
     calls: HashMap<Request, Call>,
+    unrecorded: HashMap<Request, Unrecorded>,
     waiters: HashMap<Request, Waiter>,
     checks: HashMap<Request, KeyCheck>,
     replays: VecDeque<Withdrawal>,
     withdrawing: HashMap<(super::ProjectRootId, LedgerKey), Vec<WaitCharge>>,
 }
 
-impl Step {
-    fn ready(&self, earlier: &[u32], writes: bool) -> bool {
-        earlier.iter().all(|index| match self.active.get(index) {
-            Some(position) => !writes && position.writers == 0,
-            // Until the earlier call arrives we cannot tell whether it writes.
-            None => self.finished.contains(index),
-        })
-    }
+fn insert_settled(settled: &mut BTreeSet<u32>, index: u32) -> Option<u32> {
+    settled.insert(index);
+    // Forgetting a settlement only makes a later call wait longer.
+    (settled.len() > RECENT_POSITIONS)
+        .then(|| settled.pop_first())
+        .flatten()
 }
 
 impl Registry {
+    /// Whether a position of the step is finished, by the rule on `Registry`.
+    fn position_finished(&self, key: &StepKey, index: u32) -> bool {
+        let settled = match self.steps.get(key) {
+            Some(step) => !step.active.contains_key(&index) && step.settled.contains(&index),
+            None => self
+                .recent
+                .get(key)
+                .is_some_and(|recent| recent.settled.contains(&index)),
+        };
+        settled && !self.unrecorded_at(key, index)
+    }
+
+    /// Whether a call of the step that comes after the `earlier` positions may
+    /// start. Each earlier position must be finished, except that a call that
+    /// does not change files may run beside earlier tracked calls that do not
+    /// change files either. A call that went on untracked may change files.
+    fn ready(&self, key: &StepKey, earlier: &[u32], writes: bool) -> bool {
+        earlier
+            .iter()
+            .all(|&index| self.position_ready(key, index, writes))
+    }
+
+    fn position_ready(&self, key: &StepKey, index: u32, writes: bool) -> bool {
+        match self.steps.get(key).and_then(|step| step.active.get(&index)) {
+            Some(position) => !writes && position.writers == 0 && !self.unrecorded_at(key, index),
+            // Until the earlier call arrives we cannot tell whether it writes.
+            None => self.position_finished(key, index),
+        }
+    }
+
+    /// Record that a request at this position settled. The position is
+    /// finished only once no other request held there is unfinished.
+    fn settle_position(&mut self, key: StepKey, index: u32, now: Instant) {
+        if let Some(step) = self.steps.get_mut(&key) {
+            step.touched = now;
+            if let Some(forgotten) = insert_settled(&mut step.settled, index) {
+                self.observe_position(&key, forgotten, now, Reason::Forgotten);
+            }
+            return;
+        }
+        let mut recent = self.recent.remove(&key).unwrap_or(Recent {
+            settled: BTreeSet::new(),
+            touched: now,
+        });
+        insert_settled(&mut recent.settled, index);
+        recent.touched = now;
+        self.remember(key, recent);
+    }
+
+    /// A request arrived at this position: an earlier settlement no longer
+    /// counts, so only a reply that comes after it can finish the position.
+    fn reopen_position(&mut self, key: &StepKey, index: u32) {
+        if let Some(step) = self.steps.get_mut(key) {
+            step.settled.remove(&index);
+        }
+        if let Some(recent) = self.recent.get_mut(key) {
+            recent.settled.remove(&index);
+        }
+    }
+
     fn can_track(&self, key: &StepKey) -> bool {
         (self.steps.contains_key(key)
             || (self.steps.len() < ACTIVE_STEPS
@@ -289,8 +468,24 @@ impl Registry {
     }
 
     fn expire(&mut self, now: Instant) {
+        // Forgetting a request never finishes its position on a settlement
+        // from before the request arrived: its arrival withdrew that one.
         self.recent
             .retain(|_, entry| now - entry.touched < RECENT_IDLE);
+        let forgotten: Vec<_> = if self.waiters.is_empty() {
+            Vec::new()
+        } else {
+            self.unrecorded
+                .values()
+                .filter(|entry| now - entry.touched >= RECENT_IDLE)
+                .map(|entry| (entry.step.clone(), entry.index))
+                .collect()
+        };
+        self.unrecorded
+            .retain(|_, entry| now - entry.touched < RECENT_IDLE);
+        for (step, index) in forgotten {
+            self.observe_position(&step, index, now, Reason::Forgotten);
+        }
         // Some long-lived calls hand their result back on a different route.
         // Forget stale observations, but leave a queued request to its own
         // dispatch deadline even if the frame loop was suspended.
@@ -310,6 +505,7 @@ impl Registry {
         shrink_sparse(&mut self.calls);
         shrink_sparse(&mut self.waiters);
         shrink_sparse(&mut self.recent);
+        shrink_sparse(&mut self.unrecorded);
         shrink_sparse(&mut self.checks);
         shrink_sparse(&mut self.withdrawing);
         if self.replays.capacity() > 64 && self.replays.capacity() / 4 > self.replays.len() {
@@ -317,11 +513,11 @@ impl Registry {
         }
     }
 
-    fn finish(&mut self, request: Request, now: Instant) -> bool {
+    fn finish(&mut self, request: Request, now: Instant, why: Reason) -> bool {
+        self.release_waiter(request, now, why);
         let Some(call) = self.calls.remove(&request) else {
             return false;
         };
-        self.waiters.remove(&request);
         let step = self.steps.get_mut(&call.step).expect("registered step");
         step.touched = now;
         let position = step
@@ -332,34 +528,107 @@ impl Registry {
         position.writers -= usize::from(call.writes);
         if position.calls == 0 {
             step.active.remove(&call.index);
-            step.finished.insert(call.index);
-            if step.finished.len() > RECENT_POSITIONS {
-                step.finished.pop_first();
-            }
         }
+        // Other requests still held at the position keep it unfinished.
+        let forgotten = insert_settled(&mut step.settled, call.index);
         if step.active.is_empty() {
             let step = self.steps.remove(&call.step).expect("registered step");
             // A follower already in transit may not have seen the reply yet.
             self.remember(
-                call.step,
+                call.step.clone(),
                 Recent {
-                    finished: step.finished,
+                    settled: step.settled,
                     touched: now,
                 },
             );
         }
+        if let Some(forgotten) = forgotten {
+            self.observe_position(&call.step, forgotten, now, Reason::Forgotten);
+        }
+        self.observe_position(&call.step, call.index, now, why);
         true
     }
 
-    fn remove_waiter(&mut self, request: Request) -> Option<Waiter> {
-        let waiter = self.waiters.remove(&request)?;
-        self.finish(request, Instant::now());
+    fn note_unrecorded(
+        &mut self,
+        request: Request,
+        step: StepKey,
+        index: u32,
+        now: Instant,
+        tool: Tool,
+    ) {
+        // The new request withdraws any earlier settlement of its position,
+        // even when it cannot be held below.
+        self.reopen_position(&step, index);
+        // Past the limit a reply settles nothing, and later calls of the step
+        // wait out the bound for this position as they would without a record.
+        let new_request = !self.unrecorded.contains_key(&request);
+        if self.unrecorded.len() < UNRECORDED || !new_request {
+            self.unrecorded.insert(
+                request,
+                Unrecorded {
+                    step: step.clone(),
+                    index,
+                    touched: now,
+                    handoff: Handoff::default(),
+                    tool,
+                },
+            );
+        }
+        self.observe_arrival(&step, index, now, request, new_request);
+    }
+
+    /// Record that a call that never took a position settled. Other requests
+    /// still held at its position, such as the original of a refused retry,
+    /// keep the position unfinished until they settle too.
+    fn finish_unrecorded(&mut self, request: Request, now: Instant, why: Reason) -> bool {
+        let Some(Unrecorded { step, index, .. }) = self.unrecorded.remove(&request) else {
+            return false;
+        };
+        self.settle_position(step.clone(), index, now);
+        self.observe_position(&step, index, now, why);
+        true
+    }
+
+    /// Whether a call that went on without taking a position, at this position
+    /// of the step, has not settled yet. Such a call may still be changing
+    /// files, so the position cannot count as finished while it runs.
+    fn unrecorded_at(&self, step: &StepKey, index: u32) -> bool {
+        self.unrecorded
+            .values()
+            .any(|entry| entry.index == index && &entry.step == step)
+    }
+
+    /// The handoff state of a call, whether or not it took a position.
+    fn handoff_state(&mut self, request: Request) -> Option<&mut Handoff> {
+        match self.calls.get_mut(&request) {
+            Some(call) => Some(&mut call.handoff),
+            None => self
+                .unrecorded
+                .get_mut(&request)
+                .map(|entry| &mut entry.handoff),
+        }
+    }
+
+    /// Settle the position of a call whose work is over, whether or not it
+    /// took a position.
+    fn settle(&mut self, request: Request, now: Instant, why: Reason) -> bool {
+        self.finish(request, now, why) || self.finish_unrecorded(request, now, why)
+    }
+
+    fn release_waiter(&mut self, request: Request, now: Instant, why: Reason) -> Option<Waiter> {
+        let mut waiter = self.waiters.remove(&request)?;
+        let call = &self.calls[&request];
+        if let Some(log) = waiter.log.take() {
+            log.release(request, &call.step, call.index, &call.tool, now, why);
+        }
         Some(waiter)
     }
 
     fn take_pending(
         &mut self,
         keep_position: bool,
+        why: Reason,
         mut matches: impl FnMut(&RouteIdentity, Request, Option<&LedgerCall>) -> bool,
     ) -> Vec<(DecodedFrame, Option<LedgerCall>)> {
         let waiting: Vec<_> = self
@@ -378,17 +647,17 @@ impl Registry {
             .collect();
         let mut removed = Vec::with_capacity(waiting.len() + checking.len());
         for request in waiting {
-            let waiter = if keep_position {
-                self.waiters.remove(&request)
-            } else {
-                self.remove_waiter(request)
-            }
-            .expect("claimed step waiter");
+            let now = Instant::now();
+            let waiter = self
+                .release_waiter(request, now, why)
+                .expect("claimed step waiter");
             if keep_position {
                 self.calls
                     .get_mut(&request)
                     .expect("claimed step position")
                     .gate_checked = false;
+            } else {
+                self.finish(request, now, why);
             }
             removed.push((waiter.frame, waiter.ledger));
         }
@@ -430,6 +699,12 @@ pub(super) enum Admission {
 }
 
 impl StepOrder {
+    pub(super) fn tracked() -> Arc<Self> {
+        let order = Arc::new(Self::default());
+        census::INSTANCES.register(&order);
+        order
+    }
+
     pub(super) fn admit(&self, frame: DecodedFrame, owner: Option<&RouteIdentity>) -> Admission {
         let Some(owner) = owner.filter(|owner| owner.role == RouteRole::ToolProviderV1) else {
             return Admission::Ready(frame);
@@ -449,15 +724,37 @@ impl StepOrder {
         let step = match call::step(body) {
             Ok(Some(step)) => step,
             Ok(None) => return Admission::Ready(frame),
-            Err(error) => return Admission::Invalid(frame, error),
+            Err(error) => {
+                // The refusal still settles the position the call claims, so
+                // its siblings do not wait out the bound for it.
+                if let Some((message_id, index)) = claimed_position(body) {
+                    self.registry.lock().unwrap().note_unrecorded(
+                        request(&frame.frame),
+                        StepKey(SessionKey::of(owner), message_id),
+                        index,
+                        Instant::now(),
+                        Tool::from_body(body),
+                    );
+                }
+                return Admission::Invalid(frame, error);
+            }
         };
         let args = body.get("arguments").unwrap_or(&Value::Null);
         let writes = changes_files(name, args).unwrap_or(false);
         let background_shell =
             matches!(name, "bash" | "powershell") && shell_starts_in_background(args);
         // Keyed calls are ordered only after normal admission validation and
-        // a durable check that there is no existing execution to replay.
+        // a durable check that there is no existing execution to replay. Until
+        // then a refusal can reply without the call taking a position, and
+        // that reply must still settle the position for later calls.
         if body.get("call_key").is_some() {
+            self.registry.lock().unwrap().note_unrecorded(
+                request(&frame.frame),
+                StepKey(SessionKey::of(owner), step.message_id),
+                step.index,
+                Instant::now(),
+                Tool::from_body(body),
+            );
             return Admission::Ready(frame);
         }
         let admission = Self::register(
@@ -495,58 +792,82 @@ impl StepOrder {
         let key = StepKey(SessionKey::of(owner), step.message_id);
         let earlier: Vec<_> = step
             .earlier
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|index| step.done.binary_search(index).is_err())
             .collect();
-        let ready = !gate
-            || now >= until
-            || registry.steps.get(&key).map_or_else(
-                || {
-                    earlier.iter().all(|index| {
-                        registry
-                            .recent
-                            .get(&key)
-                            .is_some_and(|recent| recent.finished.contains(index))
-                    })
-                },
-                |active| active.ready(&earlier, writes),
-            );
+        let ready = !gate || now >= until || registry.ready(&key, &earlier, writes);
         if (existing.is_none() && !registry.can_track(&key))
             || (!ready && !registry.can_wait(&key.0, frame.frame.body.len()))
         {
+            if existing.is_none() {
+                let tool = frame
+                    .body()
+                    .ok()
+                    .map_or_else(Tool::default, Tool::from_body);
+                registry.note_unrecorded(request, key, step.index, now, tool);
+            }
             return Admission::Ready(frame);
         }
         let recent = registry.recent.remove(&key);
         let active = registry.steps.entry(key.clone()).or_insert_with(|| Step {
-            finished: recent.map_or_else(BTreeSet::new, |recent| recent.finished),
+            settled: recent.map_or_else(BTreeSet::new, |recent| recent.settled),
             active: HashMap::new(),
             touched: now,
         });
         active.touched = now;
-        if let Some(call) = registry.calls.get_mut(&request) {
+        let new_request = if let Some(call) = registry.calls.get_mut(&request) {
             call.gate_checked = gate;
             call.background_shell = background_shell;
+            false
         } else {
+            let unrecorded = registry.unrecorded.remove(&request);
+            let new_request = unrecorded.is_none();
+            // A new request withdraws any earlier settlement of its position.
+            active.settled.remove(&step.index);
             let position = active.active.entry(step.index).or_default();
             position.calls += 1;
             position.writers += usize::from(writes);
+            let tool = unrecorded.map_or_else(
+                || {
+                    frame
+                        .body()
+                        .ok()
+                        .map_or_else(Tool::default, Tool::from_body)
+                },
+                |entry| entry.tool,
+            );
             registry.calls.insert(
                 request,
                 Call {
-                    step: key,
+                    step: key.clone(),
                     index: step.index,
+                    tool,
                     writes,
                     background_shell,
-                    handed_off: false,
-                    stopped: false,
+                    handoff: Handoff::default(),
                     gate_checked: gate,
                 },
             );
-        }
+            new_request
+        };
         let admission = if ready {
+            if gate {
+                registry.calls[&request].tool.phase(BashPhase::Starting);
+            }
             Admission::Ready(frame)
         } else {
+            registry.calls[&request].tool.phase(BashPhase::Queued);
             frame.phase_trace.begin_pre_dispatch_wait("step_order");
+            let log = WaitLog::begin(Instant::now(), &step.earlier, &step.done).map(|mut log| {
+                for (offset, &index) in earlier.iter().enumerate() {
+                    if !registry.position_ready(&key, index, writes) {
+                        let _ = log.add_blocker(&earlier, offset);
+                    }
+                }
+                log.observe_tools(registry, &key, writes);
+                log
+            });
             registry.waiters.insert(
                 request,
                 Waiter {
@@ -555,10 +876,12 @@ impl StepOrder {
                     until,
                     owner: owner.clone(),
                     ledger,
+                    log,
                 },
             );
             Admission::Wait
         };
+        registry.observe_arrival(&key, step.index, now, request, new_request);
         admission
     }
 
@@ -626,11 +949,12 @@ impl StepOrder {
         outcome: &KeyCheckResult,
         result: Result<Option<LedgerAdmission>, Response>,
     ) {
-        self.key_checked_with_timing(outcome, (result, Default::default()));
+        *outcome.0.lock().unwrap() = Some((result, Default::default()));
+        self.key_check_finished();
     }
 
-    pub(super) fn key_checked_with_timing(&self, outcome: &KeyCheckResult, result: CheckedKey) {
-        *outcome.0.lock().unwrap() = Some(result);
+    /// Wakes the gate to read a result already stored in a check's slot.
+    pub(super) fn key_check_finished(&self) {
         self.changed.notify_one();
     }
 
@@ -657,15 +981,21 @@ impl StepOrder {
                         resume: Resume::Retry,
                     };
                 }
-                if let Some((&request, _)) = registry.checks.iter().find(|(_, check)| {
-                    now >= check.until || check.outcome.0.lock().unwrap().is_some()
-                }) {
+                if let Some((&request, _)) = registry
+                    .checks
+                    .iter()
+                    .find(|(_, check)| now >= check.until || check.outcome.is_unread())
+                {
                     let mut check = registry
                         .checks
                         .remove(&request)
                         .expect("checked step request");
-                    let result = check.outcome.0.lock().unwrap().take();
+                    let result = check.outcome.take();
                     let result = result.map(|(result, timing)| {
+                        check
+                            .frame
+                            .phase_trace
+                            .note_pre_dispatch_stage("step_key_queue", timing.queue());
                         timing.record(
                             &mut check.frame.phase_trace,
                             "step_key_worker",
@@ -702,18 +1032,22 @@ impl StepOrder {
                 }
                 let ready = registry.waiters.iter().find_map(|(&request, waiter)| {
                     let call = &registry.calls[&request];
-                    (now >= waiter.until
-                        || registry.steps[&call.step].ready(&waiter.earlier, call.writes))
-                    .then_some(request)
+                    let settled = registry.ready(&call.step, &waiter.earlier, call.writes);
+                    (settled || now >= waiter.until).then_some((request, !settled))
                 });
-                if let Some(request) = ready {
+                if let Some((request, timed_out)) = ready {
+                    let why = if timed_out {
+                        Reason::Deadline
+                    } else {
+                        Reason::Ready
+                    };
                     // This is the dispatch boundary of the gate. A competing
                     // withdraw can claim only a waiter that is still in the map.
                     let frame = registry
-                        .waiters
-                        .remove(&request)
+                        .release_waiter(request, now, why)
                         .expect("ready step waiter")
                         .frame;
+                    registry.calls[&request].tool.phase(BashPhase::Starting);
                     return ReadyFrame {
                         frame,
                         resume: Resume::Allowed,
@@ -752,7 +1086,7 @@ impl StepOrder {
     #[cfg(test)]
     pub(super) fn finish(&self, route: RouteChannel, corr: u64) {
         let mut registry = self.registry.lock().unwrap();
-        if registry.finish((route, corr), Instant::now()) {
+        if registry.finish((route, corr), Instant::now(), Reason::Terminal) {
             self.changed.notify_one();
         }
     }
@@ -760,57 +1094,151 @@ impl StepOrder {
     pub(super) fn handoff(&self, route: RouteChannel, corr: u64) -> bool {
         let mut registry = self.registry.lock().unwrap();
         let request = (route, corr);
-        let Some(call) = registry.calls.get_mut(&request) else {
+        let Some(state) = registry.handoff_state(request) else {
             return false;
         };
-        call.handed_off = true;
-        if call.stopped && registry.finish(request, Instant::now()) {
+        state.handed_off = true;
+        let stopped = state.stopped;
+        if stopped && registry.settle(request, Instant::now(), Reason::Handoff) {
             self.changed.notify_one();
         }
         true
     }
 
     pub(super) fn terminal_reply(&self, route: RouteChannel, corr: u64) {
-        self.finish_if(route, corr, |call| !call.handed_off);
+        self.reply(route, corr, FrameType::Response);
+    }
+
+    pub(super) fn reply(&self, route: RouteChannel, corr: u64, ty: FrameType) {
+        let mut registry = self.registry.lock().unwrap();
+        let request = (route, corr);
+        let now = Instant::now();
+        // A handed-off call settles when its work stops, not at this reply.
+        let handed_off = registry
+            .handoff_state(request)
+            .is_some_and(|state| state.handed_off);
+        let why = if ty == FrameType::Error {
+            Reason::Refusal
+        } else {
+            Reason::Terminal
+        };
+        let settled = !handed_off && registry.settle(request, now, why);
+        if settled {
+            self.changed.notify_one();
+        }
     }
 
     pub(super) fn stopped_after_handoff(&self, route: RouteChannel, corr: u64) {
         let mut registry = self.registry.lock().unwrap();
         let request = (route, corr);
-        let Some(call) = registry.calls.get_mut(&request) else {
+        let Some(state) = registry.handoff_state(request) else {
             return;
         };
         // The completion task can observe the stop before the frame loop
         // records that it took over the reply.
-        call.stopped = true;
-        if call.handed_off && registry.finish(request, Instant::now()) {
+        state.stopped = true;
+        let handed_off = state.handed_off;
+        if handed_off && registry.settle(request, Instant::now(), Reason::Handoff) {
             self.changed.notify_one();
         }
     }
 
-    fn finish_if(&self, route: RouteChannel, corr: u64, matches: impl FnOnce(&Call) -> bool) {
+    pub(super) fn shell_started(
+        &self,
+        route: RouteChannel,
+        corr: u64,
+        background: bool,
+        task_id: &str,
+    ) {
+        if !background && !cfg!(test) && !log::log_enabled!(log::Level::Info) {
+            return;
+        }
         let mut registry = self.registry.lock().unwrap();
         let request = (route, corr);
-        if registry.calls.get(&request).is_some_and(matches)
-            && registry.finish(request, Instant::now())
+        registry.shell_phase(request, BashPhase::Running, Some(task_id));
+        if background
+            && registry
+                .calls
+                .get(&request)
+                .is_some_and(|call| call.background_shell)
+            && registry.finish(request, Instant::now(), Reason::ShellStart)
         {
             self.changed.notify_one();
         }
     }
 
-    pub(super) fn shell_started(&self, route: RouteChannel, corr: u64) {
-        self.finish_if(route, corr, |call| call.background_shell);
+    pub(super) fn shell_phase(&self, route: RouteChannel, corr: u64, phase: BashPhase) {
+        self.registry
+            .lock()
+            .unwrap()
+            .shell_phase((route, corr), phase, None);
     }
 
     pub(super) fn cancel(&self, route: RouteChannel, corr: u64) -> Option<RequestFrameMeta> {
         let request = (route, corr);
         let mut registry = self.registry.lock().unwrap();
-        let frame = registry
-            .remove_waiter(request)
-            .map(|w| w.frame)
-            .or_else(|| registry.checks.remove(&request).map(|c| c.frame))?;
+        let now = Instant::now();
+        let frame = if let Some(waiter) = registry.release_waiter(request, now, Reason::Cancelled) {
+            registry.finish(request, now, Reason::Cancelled);
+            waiter.frame
+        } else {
+            registry.checks.remove(&request)?.frame
+        };
         self.changed.notify_one();
         Some(meta(&frame))
+    }
+
+    /// Removes every call of the session that has not left the gate. Take them
+    /// before anything of the session is stopped: an ended call settles its
+    /// position, and that would start the calls waiting behind it.
+    pub(super) fn stop_session(&self, session: &StopKey) -> Vec<StoppedCall> {
+        let mut registry = self.registry.lock().unwrap();
+        let mut checks: HashMap<_, _> = registry
+            .checks
+            .iter()
+            .map(|(&request, check)| (request, check.outcome.clone()))
+            .collect();
+        let mut owners = HashMap::new();
+        let pending = registry.take_pending(false, Reason::SessionStopped, |owner, request, _| {
+            let matches = super::stop_session::key_for_route(owner).as_ref() == Some(session);
+            if matches {
+                owners.insert(request, owner.clone());
+            }
+            matches
+        });
+        drop(registry);
+        if !pending.is_empty() {
+            self.changed.notify_one();
+        }
+        pending
+            .into_iter()
+            .map(|(frame, ledger)| {
+                let request = request(&frame.frame);
+                StoppedCall {
+                    owner: owners.remove(&request).expect("matched step owner"),
+                    check: checks.remove(&request),
+                    frame,
+                    ledger,
+                }
+            })
+            .collect()
+    }
+
+    /// The arrival of the oldest waiting code-mode call. The gate knows only
+    /// the run's own route, so a stop of the session the run works for cannot
+    /// find the call here; it is refused once its owner is resolved.
+    pub(super) fn oldest_unresolved_owner(&self) -> Option<u64> {
+        self.registry
+            .lock()
+            .unwrap()
+            .waiters
+            .values()
+            .filter(|waiter| {
+                waiter.owner.call_mode == subc_protocol::call_mode::CallMode::Codemode
+                    && waiter.owner.run_owner.is_none()
+            })
+            .map(|waiter| waiter.frame.phase_trace.arrival_order())
+            .min()
     }
 
     pub(super) fn withdraw(
@@ -826,7 +1254,7 @@ impl StepOrder {
         }
         let mut sessions = HashMap::new();
         let mut claims: Vec<_> = registry
-            .take_pending(true, |owner, request, ledger| {
+            .take_pending(true, Reason::Withdrawn, |owner, request, ledger| {
                 let matches = &owner.root == root
                     && ledger
                         .is_some_and(|ledger| &ledger.key == key && ledger.scope.as_ref() == scope);
@@ -926,15 +1354,36 @@ impl StepOrder {
     }
 
     pub(super) fn clear(&self) {
-        *self.registry.lock().unwrap() = Registry::default();
+        let mut registry = self.registry.lock().unwrap();
+        let now = Instant::now();
+        for request in registry.waiters.keys().copied().collect::<Vec<_>>() {
+            registry.release_waiter(request, now, Reason::ConnectionClosed);
+        }
+        *registry = Registry::default();
     }
 
     pub(super) fn close_route(&self, route: RouteChannel) -> Result<Vec<Frame>, SubcError> {
-        let frames = self
-            .registry
-            .lock()
-            .unwrap()
-            .take_pending(false, |_, request, _| request.0 == route);
+        let mut registry = self.registry.lock().unwrap();
+        // A handed-off call keeps running after its route closes, so its
+        // position still waits for its work to stop. Dropping the others does
+        // not finish their positions on a settlement from before they arrived.
+        let forgotten: Vec<_> = registry
+            .unrecorded
+            .iter()
+            .filter(|(request, entry)| request.0 == route && !entry.handoff.handed_off)
+            .map(|(_, entry)| (entry.step.clone(), entry.index))
+            .collect();
+        registry
+            .unrecorded
+            .retain(|request, entry| request.0 != route || entry.handoff.handed_off);
+        let now = Instant::now();
+        for (step, index) in forgotten {
+            registry.observe_position(&step, index, now, Reason::Forgotten);
+        }
+        let frames = registry.take_pending(false, Reason::RouteClosed, |_, request, _| {
+            request.0 == route
+        });
+        drop(registry);
         self.changed.notify_one();
         frames
             .into_iter()
@@ -946,18 +1395,18 @@ impl StepOrder {
 
     pub(super) fn end_scope(&self, stamp: &subc_protocol::scope::ScopeStamp) -> Vec<Frame> {
         let stamp = super::scope_describe::stamp_key(stamp);
-        let frames = self
-            .registry
-            .lock()
-            .unwrap()
-            .take_pending(false, |owner, _, _| {
-                owner
-                    .scope
-                    .as_ref()
-                    .map(super::scope_describe::stamp_key)
-                    .as_ref()
-                    == Some(&stamp)
-            });
+        let frames =
+            self.registry
+                .lock()
+                .unwrap()
+                .take_pending(false, Reason::ScopeEnded, |owner, _, _| {
+                    owner
+                        .scope
+                        .as_ref()
+                        .map(super::scope_describe::stamp_key)
+                        .as_ref()
+                        == Some(&stamp)
+                });
         self.changed.notify_one();
         frames
             .into_iter()
@@ -973,11 +1422,11 @@ impl StepOrder {
     }
 
     pub(super) fn drain(&self) -> Result<Vec<Frame>, SubcError> {
-        let frames = self
-            .registry
-            .lock()
-            .unwrap()
-            .take_pending(false, |_, _, _| true);
+        let frames =
+            self.registry
+                .lock()
+                .unwrap()
+                .take_pending(false, Reason::Draining, |_, _, _| true);
         self.changed.notify_one();
         frames
             .into_iter()
@@ -992,6 +1441,16 @@ impl StepOrder {
             })
             .collect()
     }
+}
+
+/// The message and position a malformed step still names, when both are
+/// readable, so the refusal can settle that position for later calls.
+fn claimed_position(body: &Value) -> Option<(String, u32)> {
+    let step = body.get(call::STEP_FIELD)?;
+    let message_id = step.get("message_id")?.as_str()?;
+    call::validate_call_key(message_id).ok()?;
+    let index = u32::try_from(step.get("index")?.as_u64()?).ok()?;
+    Some((message_id.to_owned(), index))
 }
 
 fn meta(frame: &DecodedFrame) -> RequestFrameMeta {

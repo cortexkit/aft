@@ -1,4 +1,7 @@
+use std::cell::RefCell;
 use std::cmp::Reverse;
+
+pub(crate) mod capture;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::env;
 use std::path::{Path, PathBuf};
@@ -27,10 +30,109 @@ struct GlobDiscovery {
     walk_time_limit_reached: bool,
     source: &'static str,
     entries_visited: usize,
+    index_wait: Duration,
     walk_time: Duration,
     scope_has_files: bool,
     scope_probe: Duration,
     skipped_foreign_mounts: usize,
+}
+
+#[derive(Debug)]
+pub(crate) struct GlobPhaseSummary {
+    source: &'static str,
+    walk_time: Duration,
+    index_wait: Duration,
+    entries_examined: usize,
+    matched: usize,
+    deadline_hit: bool,
+}
+
+impl GlobPhaseSummary {
+    pub(crate) fn render(self, complete: bool) -> String {
+        let source = match self.source {
+            "index" => "index",
+            "fallback" => "walk",
+            "mixed/fallback" => "mixed",
+            other => other,
+        };
+        format!(
+            "source={source} walk_ms={:.3} index_wait_ms={:.3} entries_examined={} matched={} truncated={} deadline_hit={}",
+            self.walk_time.as_secs_f64() * 1000.0,
+            self.index_wait.as_secs_f64() * 1000.0,
+            self.entries_examined,
+            self.matched,
+            !complete,
+            self.deadline_hit,
+        )
+    }
+}
+
+#[derive(Default)]
+struct GlobPhaseCollector {
+    active: bool,
+    summary: Option<GlobPhaseSummary>,
+}
+
+thread_local! {
+    static GLOB_PHASES: RefCell<GlobPhaseCollector> = RefCell::new(GlobPhaseCollector {
+        active: false,
+        summary: None,
+    });
+}
+
+/// Collects fixed, content-free glob phase fields for the shared slow-call log.
+/// Collection stays on the dispatch thread; filesystem helpers only return their
+/// measurements and never inherit this scope.
+pub(crate) struct GlobPhaseScope {
+    owned: bool,
+}
+
+pub(crate) fn begin_phase_trace() -> GlobPhaseScope {
+    let owned = GLOB_PHASES.with(|phases| {
+        let mut phases = phases.borrow_mut();
+        if phases.active {
+            return false;
+        }
+        phases.active = true;
+        phases.summary = None;
+        true
+    });
+    GlobPhaseScope { owned }
+}
+
+impl GlobPhaseScope {
+    pub(crate) fn finish(mut self) -> Option<GlobPhaseSummary> {
+        if !self.owned {
+            return None;
+        }
+        self.owned = false;
+        GLOB_PHASES.with(|phases| {
+            let mut phases = phases.borrow_mut();
+            phases.active = false;
+            phases.summary.take()
+        })
+    }
+}
+
+impl Drop for GlobPhaseScope {
+    fn drop(&mut self) {
+        if self.owned {
+            GLOB_PHASES.with(|phases| {
+                let mut phases = phases.borrow_mut();
+                phases.active = false;
+                phases.summary = None;
+            });
+        }
+    }
+}
+
+fn record_phase_summary(summary: GlobPhaseSummary) {
+    GLOB_PHASES.with(|phases| {
+        let mut phases = phases.borrow_mut();
+        if phases.active {
+            phases.summary = Some(summary);
+        }
+    });
 }
 
 pub const DEFAULT_MAX_RESULTS: usize = 100;
@@ -41,16 +143,27 @@ const MAX_FLAT_FILES: usize = 20;
 pub fn handle_glob(req: &RawRequest, ctx: &AppContext) -> Response {
     let config = ctx.config();
     let _pin = false.then(|| ctx.pin_config_to(config));
-    ctx.with_read_policy_snapshot(&req.id, || {
+    let mut capture = capture::Capture::start();
+    let response = ctx.with_read_policy_snapshot(&req.id, || {
         crate::bounded_io::with_skip_disclosure(|| {
             crate::context::confinement::with_floor_disclosure(|| {
-                crate::bounded_io_command::command(req, ctx, handle_glob_inner)
+                crate::bounded_io_command::command(req, ctx, |req, ctx| {
+                    handle_glob_inner(req, ctx, capture.as_mut())
+                })
             })
         })
-    })
+    });
+    if let Some(capture) = capture {
+        capture.finish(&response);
+    }
+    response
 }
 
-fn handle_glob_inner(req: &RawRequest, ctx: &AppContext) -> Response {
+fn handle_glob_inner(
+    req: &RawRequest,
+    ctx: &AppContext,
+    capture: Option<&mut capture::Capture>,
+) -> Response {
     let pattern = match req.params.get("pattern").and_then(|value| value.as_str()) {
         Some(pattern) => pattern,
         None => {
@@ -168,31 +281,44 @@ fn handle_glob_inner(req: &RawRequest, ctx: &AppContext) -> Response {
     // A parent folder's ready children are answered from their indexes even
     // when another child is walked, so their skipped folders still count.
     let answered_by_parent = parent_answer.is_some();
+    // Keep the legacy source labels for the debug message and reply's fallback
+    // field. The slow-call log distinguishes walks from searches that also use an index.
     let (
         mut files,
         unretained_candidates,
         walk_failed,
         walk_truncated,
         walk_time_limit_reached,
-        source,
+        walk_store_cap,
+        legacy_source,
+        phase_source,
         entries_visited,
+        index_wait,
         walk_time,
         scope_has_files,
         scope_probe,
         skipped_foreign_mounts,
     ) = if let Some(answer) = parent_answer {
-        // A parent folder session answers from its child repositories' indexes.
         parent_gaps = answer.gaps;
         indexed_mtimes = answer.indexed_mtimes;
+        let source = if answer.walked { "fallback" } else { "index" };
+        let phase_source = if answer.indexed && answer.walked {
+            "mixed/fallback"
+        } else {
+            source
+        };
         (
             answer.files,
             0,
             false,
             answer.walk_truncated,
             answer.walk_time_limit_reached,
-            if answer.walked { "fallback" } else { "index" },
+            answer.walk_truncated && !answer.walk_time_limit_reached,
+            source,
+            phase_source,
             answer.entries_visited,
-            Duration::ZERO,
+            answer.index_wait,
+            answer.walk_time,
             answer.scope_has_files,
             Duration::ZERO,
             answer.skipped_foreign_mounts,
@@ -225,8 +351,11 @@ fn handle_glob_inner(req: &RawRequest, ctx: &AppContext) -> Response {
             discovery.walk_failed,
             discovery.walk_truncated,
             discovery.walk_time_limit_reached,
+            discovery.walk_truncated && !discovery.walk_time_limit_reached,
+            discovery.source,
             discovery.source,
             discovery.entries_visited,
+            discovery.index_wait,
             discovery.walk_time,
             discovery.scope_has_files,
             discovery.scope_probe,
@@ -262,7 +391,12 @@ fn handle_glob_inner(req: &RawRequest, ctx: &AppContext) -> Response {
         let walk_failed = discoveries.iter().any(|d| d.walk_failed);
         let walk_truncated = discoveries.iter().any(|d| d.walk_truncated);
         let walk_time_limit_reached = discoveries.iter().any(|d| d.walk_time_limit_reached);
+        let walk_store_cap = capture.is_some()
+            && discoveries
+                .iter()
+                .any(|d| d.walk_truncated && !d.walk_time_limit_reached);
         let entries_visited = discoveries.iter().map(|d| d.entries_visited).sum();
+        let index_wait = discoveries.iter().map(|d| d.index_wait).sum();
         let walk_time = discoveries.iter().map(|d| d.walk_time).sum();
         let scope_has_files = discoveries.iter().any(|d| d.scope_has_files);
         let scope_probe = discoveries.iter().map(|d| d.scope_probe).sum();
@@ -271,6 +405,11 @@ fn handle_glob_inner(req: &RawRequest, ctx: &AppContext) -> Response {
             "index"
         } else {
             "mixed/fallback"
+        };
+        let phase_source = if discoveries.iter().all(|d| d.source == "fallback") {
+            "fallback"
+        } else {
+            source
         };
         for discovery in &discoveries {
             indexed_mtimes.extend(
@@ -287,8 +426,11 @@ fn handle_glob_inner(req: &RawRequest, ctx: &AppContext) -> Response {
             walk_failed,
             walk_truncated,
             walk_time_limit_reached,
+            walk_store_cap,
             source,
+            phase_source,
             entries_visited,
+            index_wait,
             walk_time,
             scope_has_files,
             scope_probe,
@@ -297,7 +439,7 @@ fn handle_glob_inner(req: &RawRequest, ctx: &AppContext) -> Response {
     };
     crate::slog_debug!(
         "perf glob phases: source={} walk={:.3}ms entries_visited={} scope_probe={:.3}ms discovery_total={:.3}ms",
-        source,
+        legacy_source,
         walk_time.as_secs_f64() * 1000.0,
         entries_visited,
         scope_probe.as_secs_f64() * 1000.0,
@@ -346,7 +488,7 @@ fn handle_glob_inner(req: &RawRequest, ctx: &AppContext) -> Response {
         result_truncated,
         walk_failed || walk_truncated || skipped_foreign_mounts > 0,
     );
-    let (text, rendered_files) = format_glob_output(
+    let (text, rendered_files, grouped) = format_glob_output(
         &files,
         pattern,
         &project_root,
@@ -445,7 +587,7 @@ fn handle_glob_inner(req: &RawRequest, ctx: &AppContext) -> Response {
         crate::commands::grep::trigram_index_disclosure(ctx)
     };
     crate::commands::grep::append_git_index_disclosure(&mut body);
-    body["fallback"] = if source == "index" {
+    body["fallback"] = if legacy_source == "index" {
         serde_json::Value::Null
     } else {
         serde_json::Value::String("filesystem".to_string())
@@ -492,9 +634,33 @@ fn handle_glob_inner(req: &RawRequest, ctx: &AppContext) -> Response {
     }
 
     let mut response = Response::success(&req.id, body);
-    if source == "index" || answered_by_parent {
+    if legacy_source == "index" || answered_by_parent {
         crate::data_layer::surfaces::disclose_index_gaps(ctx, &search_roots, &mut response);
     }
+    if let Some(capture) = capture {
+        capture.collect(
+            &search_roots,
+            &project_root,
+            &files[..rendered_count],
+            grouped,
+            admitted_count,
+            [
+                (result_truncated && admitted_count == DEFAULT_MAX_RESULTS).then_some("rows"),
+                (rendered_count < admitted_count).then_some("bytes"),
+                (presence_budget_exhausted || walk_store_cap).then_some("store_cap"),
+                walk_time_limit_reached.then_some("time_limit"),
+            ],
+        );
+    }
+    record_phase_summary(GlobPhaseSummary {
+        source: phase_source,
+        walk_time,
+        index_wait,
+        entries_examined: entries_visited,
+        matched: candidate_count,
+        deadline_hit: walk_time_limit_reached,
+    });
+
     response
 }
 
@@ -595,6 +761,7 @@ fn discover_glob_root(
             walk_time_limit_reached: outcome.walk_time_limit_reached,
             source: "fallback",
             entries_visited: outcome.entries_visited,
+            index_wait: Duration::ZERO,
             walk_time: started.elapsed(),
             scope_probe: Duration::ZERO,
             skipped_foreign_mounts: outcome.skipped_foreign_mounts,
@@ -667,6 +834,7 @@ fn glob_root(
             walk_time_limit_reached: false,
             source: "task-output",
             entries_visited,
+            index_wait: Duration::ZERO,
             walk_time: Duration::ZERO,
             scope_probe: Duration::ZERO,
             skipped_foreign_mounts: 0,
@@ -674,15 +842,20 @@ fn glob_root(
     }
     let search_root_text = search_root.to_string_lossy();
     let search_scope = resolve_search_scope(project_root, Some(search_root_text.as_ref()));
+    let mut index_wait = Duration::ZERO;
     if search_scope.use_index && !ignored_target {
-        if let Some(view) = crate::data_layer::text_scope::ready_view(ctx) {
-            if let Some(discovery) = glob_from_view(
+        let index_started = Instant::now();
+        let view = crate::data_layer::text_scope::ready_view(ctx);
+        index_wait = index_started.elapsed();
+        if let Some(view) = view {
+            if let Some(mut discovery) = glob_from_view(
                 view,
                 project_root,
                 &search_scope.root,
                 pattern,
                 indexed_window,
             ) {
+                discovery.index_wait = index_wait;
                 return Ok(discovery);
             }
         }
@@ -702,6 +875,7 @@ fn glob_root(
                 walk_time_limit_reached: outcome.walk_time_limit_reached,
                 source: "fallback",
                 entries_visited: outcome.entries_visited,
+                index_wait,
                 walk_time,
                 scope_has_files,
                 scope_probe: scope_started.elapsed(),
@@ -709,12 +883,9 @@ fn glob_root(
             });
         }
     }
-    Ok(fallback_glob(
-        project_root,
-        &search_scope.root,
-        pattern,
-        ignored_target,
-    ))
+    let mut discovery = fallback_glob(project_root, &search_scope.root, pattern, ignored_target);
+    discovery.index_wait = index_wait;
+    Ok(discovery)
 }
 
 /// [`glob_root`] answered from the data layer's view of the checkout: the
@@ -763,6 +934,7 @@ fn glob_from_view(
         walk_truncated: false,
         walk_time_limit_reached: false,
         source: "index",
+        index_wait: Duration::ZERO,
         walk_time: Duration::ZERO,
         scope_has_files,
         scope_probe: Duration::ZERO,
@@ -823,6 +995,7 @@ fn bounded_indexed_glob(
         walk_truncated: false,
         walk_time_limit_reached: false,
         source: "index",
+        index_wait: Duration::ZERO,
         walk_time: Duration::ZERO,
         scope_has_files: matched > 0,
         scope_probe: Duration::ZERO,
@@ -912,6 +1085,7 @@ fn fallback_glob(
         walk_time_limit_reached: outcome.walk_time_limit_reached,
         source: "fallback",
         entries_visited: outcome.entries_visited,
+        index_wait: Duration::ZERO,
         walk_time,
         scope_has_files,
         scope_probe: scope_started.elapsed(),
@@ -936,7 +1110,7 @@ fn format_glob_output(
     project_root: &Path,
     truncated: bool,
     total: crate::list_envelope::Total,
-) -> (String, usize) {
+) -> (String, usize, bool) {
     // Grouping is only a layout choice. Prefer the flat layout to dropping
     // names if directory headings would put the grouped layout over budget.
     let mut end = files.len();
@@ -951,7 +1125,7 @@ fn format_glob_output(
             group,
         );
         if text.len() <= crate::tool_output::LIST_BODY_BYTES || end == 0 {
-            return (text, end);
+            return (text, end, group);
         }
         if group {
             let flat = format_glob_selected(
@@ -963,7 +1137,7 @@ fn format_glob_output(
                 false,
             );
             if flat.len() <= crate::tool_output::LIST_BODY_BYTES {
-                return (flat, end);
+                return (flat, end, false);
             }
         }
         end -= 1;
@@ -1049,6 +1223,39 @@ fn format_directory_label(directory: Option<&Path>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn multi_root_glob_reports_walk_when_every_root_is_walked() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().canonicalize().unwrap();
+        for folder in ["alpha", "beta"] {
+            let root = project.join(folder);
+            std::fs::create_dir(&root).unwrap();
+            std::fs::write(root.join("keep.txt"), "source").unwrap();
+        }
+        let mut config = crate::config::Config {
+            project_root: Some(project),
+            ..Default::default()
+        };
+        config.indexes.trigram = false;
+        let ctx = crate::test_context(crate::context::default_language_provider_factory(), config);
+        let req = serde_json::from_value(serde_json::json!({
+            "id": "multi-root-glob", "command": "glob", "pattern": "**/*.txt",
+            "path": "alpha beta",
+        }))
+        .unwrap();
+
+        let trace = begin_phase_trace();
+        let reply = handle_glob(&req, &ctx);
+        assert!(reply.success, "{reply:?}");
+        assert_eq!(reply.data["total"], 2, "{reply:?}");
+        assert_eq!(reply.data["fallback"], "filesystem", "{reply:?}");
+        let phases = trace
+            .finish()
+            .unwrap()
+            .render(reply.data["complete"].as_bool().unwrap_or(false));
+        assert!(phases.starts_with("source=walk "), "{phases}");
+    }
 
     #[test]
     fn glob_path_exclusions_apply_before_the_page_cap() {
@@ -1160,7 +1367,7 @@ mod tests {
         let files: Vec<_> = (0..21)
             .map(|i| root.join(format!("dir_{i:02}/{}.rs", "a".repeat(1930))))
             .collect();
-        let (text, shown) = format_glob_output(
+        let (text, shown, grouped) = format_glob_output(
             &files,
             "**/*.rs",
             root,
@@ -1168,6 +1375,7 @@ mod tests {
             crate::list_envelope::Total::Exact(files.len()),
         );
         assert_eq!(shown, files.len());
+        assert!(!grouped);
         assert_eq!(text.lines().skip(2).count(), files.len());
         assert!(text.len() <= crate::tool_output::LIST_BODY_BYTES);
     }
@@ -1178,7 +1386,7 @@ mod tests {
         let files: Vec<_> = (0..20)
             .map(|i| root.join("deep/".repeat(600)).join(format!("file_{i}.rs")))
             .collect();
-        let (text, shown) = format_glob_output(
+        let (text, shown, _) = format_glob_output(
             &files,
             "**/*.rs",
             root,
@@ -1228,16 +1436,12 @@ mod tests {
         assert_eq!(body["complete"], false, "{body}");
         assert_eq!(body["walk_entries_examined"], 3, "{body}");
 
-        let timed =
-            aft_engine::test_bridge::search_misc::grep_executor::with_fallback_walk_budget_for_test(
-                Duration::from_millis(100),
-                || {
-                    aft_engine::test_bridge::search_misc::grep_executor::with_fallback_walk_entry_delay_for_test(
-                    Duration::from_millis(250),
-                    || handle_glob(&request, &ctx),
-                )
-                },
-            );
+        // The walk's time budget runs out right after its first match, so the
+        // result does not depend on how fast this runner reaches that match.
+        let timed = aft_engine::test_bridge::search_misc::grep_executor::with_fallback_walk_deadline_after_matches_for_test(
+            1,
+            || handle_glob(&request, &ctx),
+        );
         let body = serde_json::to_value(&timed).unwrap();
         assert_eq!(body["success"], true, "{body}");
         assert_eq!(body["total"], 1, "{body}");
@@ -1269,16 +1473,13 @@ mod tests {
         }))
         .unwrap();
 
-        let response =
-            aft_engine::test_bridge::search_misc::grep_executor::with_fallback_walk_budget_for_test(
-                Duration::from_millis(100),
-                || {
-                    aft_engine::test_bridge::search_misc::grep_executor::with_fallback_walk_entry_delay_for_test(
-                    Duration::from_millis(250),
-                    || handle_glob(&request, &ctx),
-                )
-                },
-            );
+        // Two files match, and the walk's time budget runs out right after the
+        // first one. A wall-clock budget would also start before the walk
+        // itself, so a slow runner could spend it before reaching any match.
+        let response = aft_engine::test_bridge::search_misc::grep_executor::with_fallback_walk_deadline_after_matches_for_test(
+            1,
+            || handle_glob(&request, &ctx),
+        );
         let body = serde_json::to_value(&response).unwrap();
         assert_eq!(body["success"], true, "{body}");
         assert_eq!(body["complete"], false, "{body}");
@@ -1431,16 +1632,10 @@ mod tests {
         }))
         .unwrap();
 
-        let response =
-            aft_engine::test_bridge::search_misc::grep_executor::with_fallback_walk_budget_for_test(
-                Duration::from_millis(100),
-                || {
-                    aft_engine::test_bridge::search_misc::grep_executor::with_fallback_walk_entry_delay_for_test(
-                    Duration::from_millis(250),
-                    || handle_glob(&request, &ctx),
-                )
-                },
-            );
+        let response = aft_engine::test_bridge::search_misc::grep_executor::with_fallback_walk_deadline_after_matches_for_test(
+            1,
+            || handle_glob(&request, &ctx),
+        );
         let body = serde_json::to_value(&response).unwrap();
         assert_eq!(body["success"], true, "{body}");
         assert_eq!(body["complete"], false, "{body}");
@@ -1474,22 +1669,23 @@ mod tests {
         }))
         .unwrap();
 
-        let response =
-            aft_engine::test_bridge::search_misc::grep_executor::with_fallback_walk_budget_for_test(
-                Duration::from_millis(50),
-                || {
-                    aft_engine::test_bridge::search_misc::grep_executor::with_fallback_walk_entry_delay_for_test(
-                    Duration::from_millis(80),
-                    || {
-                        aft_engine::test_bridge::search_misc::grep_executor::with_fallback_walk_sort_metadata_delay_for_test(
-                            Duration::from_secs(6),
-                            || handle_glob(&request, &ctx),
-                        )
-                    },
-                )
-                },
-            );
+        // The walk's time budget runs out right after its first match, so the
+        // result does not depend on how fast this runner reaches that match.
+        // A walk stopped by its time limit must skip the post-walk sort, whose
+        // per-path metadata reads it has no time for. The reply alone cannot
+        // show a skipped sort (the caller returns the published paths at the
+        // request deadline either way), so count timed-out walks that sorted.
+        let sorts_before =
+            aft_engine::test_bridge::search_misc::grep_executor::timed_out_walk_sorts_for_test();
+        let response = aft_engine::test_bridge::search_misc::grep_executor::with_fallback_walk_deadline_after_matches_for_test(
+            1,
+            || handle_glob(&request, &ctx),
+        );
+        let sorts =
+            aft_engine::test_bridge::search_misc::grep_executor::timed_out_walk_sorts_for_test()
+                - sorts_before;
         let body = serde_json::to_value(&response).unwrap();
+        assert_eq!(sorts, 0, "a timed-out walk ran the post-walk sort: {body}");
         assert_eq!(body["success"], true, "{body}");
         assert_eq!(body["complete"], false, "{body}");
         assert_eq!(body["files"].as_array().unwrap().len(), 1, "{body}");

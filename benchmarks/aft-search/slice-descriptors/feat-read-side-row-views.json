@@ -1,0 +1,9 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "crates/aft/tests/integration/tool_call_parity_test.rs"
+  ],
+  "note": "Builds search display facts inside a panic guard so a failing builder drops the display record instead of the reply, and turns on read-side display records for served view pins. Search requests, candidates, ranking, routing, and agent-visible replies are unchanged."
+}

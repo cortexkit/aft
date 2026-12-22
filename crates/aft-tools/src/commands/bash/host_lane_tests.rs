@@ -1,13 +1,16 @@
 use super::*;
 use aft_engine::config_live::{finish_configure, stage_configure_sources, ConfigSources, TierSource};
 use crate::db::{access_grant_rows::{GrantHolder, Revoke}, access_grants::ScopeKey, program_grants::{self, NewGrant}};
-use std::{fs, sync::{Arc, Mutex}, time::Instant};
+use std::{fs, sync::{Arc}, time::Instant};
 
 mod arguments {
     include!("host_lane_tests/arguments.rs");
 }
 mod managed_path {
     include!("host_lane_tests/managed_path.rs");
+}
+mod unlocked_check {
+    include!("host_lane_tests/unlocked_check.rs");
 }
 
 const HEADER: &str = "sandbox escape: ran outside the sandbox (programs allowed for this project)";
@@ -31,7 +34,7 @@ fn context(root: &Path, storage: &Path) -> AppContext {
         approved_user: None,
     });
     finish_configure(&ctx, true);
-    ctx.set_db(Arc::new(Mutex::new(crate::db::open(&storage.join("aft.db")).unwrap())));
+    ctx.set_db(Arc::new(crate::db::DbMutex::new(crate::db::open(&storage.join("aft.db")).unwrap())));
     ctx
 }
 
@@ -94,6 +97,17 @@ fn card(response: &Response) -> String {
     assert!(!response.success, "{:?}", response.data);
     assert_eq!(response.data["code"], "sandbox_escape_required", "{:?}", response.data);
     response.data["sandbox_escape"]["grant_id"].as_str().unwrap().into()
+}
+
+/// The save offer a card for this grant would carry if it were filed now.
+fn make_program_offer(
+    ctx: &AppContext,
+    grant_id: &str,
+) -> Option<Arc<crate::sandbox_spawn::sandbox_escape::ProgramOffer>> {
+    let draft = crate::sandbox_spawn::sandbox_escape::draft_program_offer(ctx, grant_id)?;
+    let db = ctx.db().unwrap();
+    let conn = db.lock().unwrap();
+    draft.offer(ctx, &crate::db::saved_authority::SavedAuthority::read(&conn).unwrap())
 }
 
 fn output(ctx: &AppContext, req: &RawRequest, response: &Response) -> String {
@@ -523,7 +537,7 @@ fn sandbox_escape_list_project_strict_cannot_trust_a_program_other_projects_can_
     finish_configure(&ctx, true);
 
     let grant_id = card(&launch_and_settle(&ctx, &req));
-    assert!(crate::sandbox_spawn::sandbox_escape::make_program_offer(&ctx, &grant_id).is_none());
+    assert!(make_program_offer(&ctx, &grant_id).is_none());
 }
 
 #[test]
@@ -605,7 +619,7 @@ fn sandbox_escape_runtime_shebang_gets_a_normal_card_even_when_saved() {
 
     let req = request(&format!("'{}'", tool.display()));
     let grant_id = card(&launch(&req, &ctx));
-    assert!(crate::sandbox_spawn::sandbox_escape::make_program_offer(&ctx, &grant_id).is_none());
+    assert!(make_program_offer(&ctx, &grant_id).is_none());
     assert_eq!(ctx.bash_background().try_health_counts().unwrap().running, 0);
 }
 

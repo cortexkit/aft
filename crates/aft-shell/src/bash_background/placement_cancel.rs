@@ -1,7 +1,9 @@
 use super::*;
 use crate::bash_background::registry::{ShellStop, STOPPED_BY_PERSON_REASON};
 use crate::bash_background::HardKill;
-use crate::exec_remote::wire_fixture::{AdmissionCancel, Daemon, LATE_CANCEL_OUTPUT};
+use crate::exec_remote::wire_fixture::{
+    AdmissionCancel, Daemon, UploadCancel, LATE_CANCEL_OUTPUT, UPLOAD_CANCEL_JOB_ID,
+};
 
 const CANCEL_WAIT: Duration = Duration::from_secs(120);
 const UNCONFIRMED: &str = "cancelled before start; runner did not confirm cancellation";
@@ -10,6 +12,39 @@ const ADMISSION_EXPIRED: &str =
     "runner never admitted the job within its queue limit; it did not run";
 // `start` gets the 300-second queue floor and another five minutes of grace.
 const ADMISSION_WAIT: Duration = Duration::from_secs(300 + 300);
+
+#[test]
+fn remote_unknown_outcome_without_a_sent_cancel_keeps_existing_advice() {
+    for caller_cancel in [None, Some(remote_types::CallerCancel::Requested)] {
+        let dir = tempfile::tempdir().unwrap();
+        let (registry, task_id, paths) =
+            persist_accepted_with_snapshot(dir.path(), dir.path().join("unused"), "printf unused");
+        let task = registry.task(&task_id).unwrap();
+        task.state
+            .lock()
+            .unwrap()
+            .metadata
+            .remote
+            .as_mut()
+            .unwrap()
+            .caller_cancel = caller_cancel;
+
+        registry.remote_terminal(&task, Verdict::OutcomeUnknown, None);
+
+        let done = registry.observed_status(&task_id, "session", 8192).unwrap();
+        let expected = format!("remote outcome unknown (job {}); the remote job could not affect this machine or the network, so rerunning is safe; job {} may still be running on ck-motor and holding this workspace for up to its run timeout of 30s, and AFT can no longer fetch its result: a rerun in this workspace waits behind it and can be refused with queue_wait_exceeded, so wait for it to end or cancel it with bash_kill, then rerun", id(), id());
+        assert_eq!(done.info.status_reason.as_deref(), Some(expected.as_str()));
+        assert!(done.output_preview.contains(&expected), "{done:?}");
+        assert_eq!(
+            read_task(&paths.json)
+                .unwrap()
+                .remote
+                .unwrap()
+                .caller_cancel,
+            caller_cancel
+        );
+    }
+}
 
 #[tokio::test]
 async fn remote_admission_stall_ends_at_queue_limit_plus_grace() {
@@ -709,6 +744,155 @@ async fn exec_remote_cancel_before_start_is_killed_without_unknown_warning() {
         BgTaskStatus::Killed,
     )
     .await;
+}
+
+#[tokio::test]
+async fn remote_upload_cancel_live_terminal_is_replayed_after_kill() {
+    // AFT switches to attach after exec.cancel, even when the original stream
+    // also received the terminal. Remote Builds replays the same proof there.
+    assert_upload_cancel(UploadCancel::LiveAndReplay).await;
+}
+
+#[tokio::test]
+async fn remote_upload_cancel_recovers_terminal_after_stream_loss() {
+    assert_upload_cancel(UploadCancel::ReplayOnly).await;
+}
+
+#[tokio::test]
+async fn remote_upload_cancel_without_terminal_stays_outcome_unknown() {
+    assert_upload_cancel(UploadCancel::ReceiptOnly).await;
+}
+
+async fn assert_upload_cancel(delivery: UploadCancel) {
+    let daemon = crate::exec_remote::wire_fixture::daemon_with_capabilities(
+        Script::UploadCancel(delivery),
+        &["exec-remote/v1", exec::types::PROGRESS_CAPABILITY],
+        1,
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let clock = PausedReattachClock::new(dir.path());
+    shorten_reattach_budget(dir.path());
+    let registry = registry();
+    let mut launch = launch(daemon.connection.clone());
+    launch.explicit_runon = true;
+    let task_id = start_with_launch(&registry, dir.path(), launch, HardKill::Default);
+    let task = registry.task(&task_id).unwrap();
+    let job_id = UPLOAD_CANCEL_JOB_ID.parse().unwrap();
+    wait_for(
+        "upload progress must identify a job before Accepted",
+        || {
+            let state = task.state.lock().unwrap();
+            let remote = state.metadata.remote.as_ref()?;
+            let uploading = state
+                .remote_admission_progress
+                .as_ref()
+                .is_some_and(|progress| {
+                    progress
+                        .render(admission_now_ms(Some(dir.path())))
+                        .starts_with("The remote job is uploading its files")
+                });
+            (uploading && remote.job_id == Some(job_id) && !remote.accepted).then_some(())
+        },
+    )
+    .await;
+
+    let stopping = registry.clone();
+    let stopped_id = task_id.clone();
+    let kill = tokio::task::spawn_blocking(move || stopping.kill_for_reply(&stopped_id, "session"));
+    let confirmed = !matches!(delivery, UploadCancel::ReceiptOnly);
+    if !confirmed {
+        daemon.wait_for_requests("exec.attach", 1).await;
+        // The second budgeted wait is recovery after the empty attach stream.
+        clock.after_waits(2).await;
+        assert!(!task.is_terminal(), "a receipt alone is not terminal proof");
+        clock.advance(Duration::from_secs(2));
+    }
+    let killed = kill.await.unwrap().unwrap();
+    remote_worker_exited(&task_id).await;
+    let status = registry
+        .status_settled(&task_id, "session", None, None, 8192)
+        .unwrap();
+    let completions = registry.drain_completions_for_session(Some("session"));
+    assert_eq!(completions.len(), 1);
+    let completion = &completions[0];
+    assert_eq!(completion.task_id, task_id);
+    let expected = if confirmed {
+        BgTaskStatus::Killed
+    } else {
+        BgTaskStatus::FateUnknown
+    };
+    assert_eq!(killed.info.status, expected);
+    assert_eq!(status.info.status, expected);
+    assert_eq!(completion.status, expected);
+    assert_eq!(
+        (killed.exit_code, status.exit_code, completion.exit_code),
+        (None, None, None)
+    );
+    for (reason, text) in [
+        (
+            killed.info.status_reason.as_deref(),
+            killed.output_preview.as_str(),
+        ),
+        (
+            status.info.status_reason.as_deref(),
+            status.output_preview.as_str(),
+        ),
+        (
+            completion.status_reason.as_deref(),
+            completion.output_preview.as_str(),
+        ),
+    ] {
+        let reason = reason.unwrap();
+        if confirmed {
+            assert_eq!(reason, "remote cancel");
+            let heading = format!("command never started on ck-motor (job {job_id})");
+            assert!(text.lines().any(|line| line == heading), "{text:?}");
+            for warning in [
+                "remote outcome unknown",
+                "did not confirm that the job stopped",
+                "queue and run time limits",
+                "queue_wait_exceeded",
+            ] {
+                assert!(!text.contains(warning), "{text:?}");
+            }
+        } else {
+            assert!(reason.starts_with("remote outcome unknown"), "{reason}");
+            assert!(
+                reason.contains("did not confirm that the job stopped"),
+                "{reason}"
+            );
+            assert!(reason.contains("queue and run time limits"), "{reason}");
+            assert!(text.contains(reason), "{text:?}");
+            assert!(!text.contains("command never started"), "{text:?}");
+        }
+    }
+
+    let remote = read_task(&task.paths.json).unwrap().remote.unwrap();
+    assert!(!remote.accepted);
+    assert!(remote.started.is_none());
+    if confirmed {
+        let terminal = remote.terminal.unwrap();
+        assert_eq!(terminal.job_id, job_id);
+        assert_eq!(terminal.outcome, Outcome::Cancelled);
+        assert_eq!(terminal.ran, Some(Ran::None));
+        assert_eq!(
+            terminal.refusal_detail(),
+            Some("cancelled before the Run was sent")
+        );
+    } else {
+        assert!(remote.terminal.is_none());
+    }
+    assert_eq!(exec_runs(&daemon).len(), 1, "never resubmit the command");
+    let requests = cancel_requests(&daemon);
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["params"]["job_id"], UPLOAD_CANCEL_JOB_ID);
+    assert!(daemon
+        .log
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(_, body)| body["method"] == "exec.attach"));
 }
 
 #[tokio::test]
