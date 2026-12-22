@@ -226,12 +226,14 @@ impl RunScope {
         }
     }
 
+    fn ended_refusal(&self) -> Option<ErrorBody> {
+        self.revoked()
+            .then(|| ErrorBody::new("run_scope_revoked", "the codemode run's scope has ended"))
+    }
+
     pub fn cached_budget(&self) -> Result<RunBudget, ErrorBody> {
-        if self.revoked.load(Ordering::Acquire) {
-            return Err(ErrorBody::new(
-                "run_scope_revoked",
-                "the codemode run's scope has ended",
-            ));
+        if let Some(error) = self.ended_refusal() {
+            return Err(error);
         }
         self.budget
             .lock()
@@ -401,6 +403,11 @@ fn deadline_from_describe(stamp: &subc_protocol::scope::ScopeStamp) -> Option<u6
 }
 
 impl RunScopes {
+    /// The refusal for a call whose run ended after the call was admitted.
+    pub(super) fn ended_refusal(&self, identity: &RouteIdentity) -> Option<ErrorBody> {
+        self.bind(identity)?.ended_refusal()
+    }
+
     /// Defer only long operations. Admission and permissions still use the
     /// agent's existing catalog and policy; runs add lifetime controls only.
     pub fn defer(

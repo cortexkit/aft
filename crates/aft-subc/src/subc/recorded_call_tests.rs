@@ -231,6 +231,82 @@ async fn assert_no_further_answer(mut daemon: Daemon) {
     daemon.join();
 }
 
+fn code(frame: &Frame) -> Value {
+    serde_json::from_slice::<Value>(&frame.body).unwrap()["code"].clone()
+}
+
+async fn refuse_recorded_call_after_head_closes(cancelled: bool) {
+    let (_dir, root) = test_support::test_root("recorded-call-head-closes");
+    let ctx = test_support::test_ctx();
+    let (mut daemon, handoff) =
+        codemode_fixture(&root, &ctx, &[], (head_scope(), run_scope())).await;
+    daemon
+        .send(FrameType::Request, 9, 10, program_read("head"))
+        .await;
+    wait_admitted(&handoff).await;
+    if cancelled {
+        daemon.send(FrameType::Cancel, 9, 10, Value::Null).await;
+    }
+    close_route(&mut daemon, 1, 1000).await;
+    handoff.release.notify_one();
+    let answer = daemon.reply(9, 10).await;
+    let expected = if cancelled {
+        "cancelled"
+    } else {
+        "run_owner_not_bound"
+    };
+    assert_eq!(code(&answer), expected);
+    assert_no_further_answer(daemon).await;
+}
+
+#[tokio::test]
+async fn recorded_program_call_is_refused_once_when_its_head_closes() {
+    refuse_recorded_call_after_head_closes(false).await;
+}
+
+#[tokio::test]
+async fn recorded_program_call_cancelled_before_its_refusal_is_only_cancelled() {
+    refuse_recorded_call_after_head_closes(true).await;
+}
+
+#[tokio::test]
+async fn recorded_program_call_is_refused_once_when_its_run_ends() {
+    let (_dir, root) = test_support::test_root("recorded-call-run-ends");
+    let ctx = test_support::test_ctx();
+    let scopes = [head_scope(), run_scope()];
+    let (mut daemon, handoff) = codemode_fixture(
+        &root,
+        &ctx,
+        &["scope.describe"],
+        (head_scope(), run_scope()),
+    )
+    .await;
+    // Closing a second route of the run makes AFT ask whether the run ended.
+    bind_run(&mut daemon, root.as_path(), 11, run_scope()).await;
+    daemon
+        .send(FrameType::Request, 9, 10, program_read("head"))
+        .await;
+    wait_admitted(&handoff).await;
+    daemon.send(FrameType::Goodbye, 11, 0, Value::Null).await;
+    // A call without a key is refused as soon as the frame loop knows.
+    let mut corr = 100;
+    loop {
+        let probe = json!({"name":"read", "preset":"head", "arguments":{"path":"README.md"}});
+        daemon.send(FrameType::Request, 9, corr, probe).await;
+        let answer = reply_describing(&mut daemon, (9, corr), &scopes, "run-scope").await;
+        if code(&answer) == "run_scope_revoked" {
+            break;
+        }
+        assert!(corr < 500, "the run's end was never noticed");
+        corr += 1;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    handoff.release.notify_one();
+    let answer = reply_describing(&mut daemon, (9, 10), &scopes, "run-scope").await;
+    assert_eq!(code(&answer), "run_scope_revoked");
+    assert_no_further_answer(daemon).await;
+}
+
 async fn program_call_around_policy_save(change: PolicyWait) {
     let (_dir, root) = test_support::test_root("recorded-call-policy-saved");
     let ctx = test_support::test_ctx();
@@ -248,7 +324,7 @@ async fn program_call_around_policy_save(change: PolicyWait) {
             handoff.release.notify_one();
             "served"
         }
-        PolicyWait::Cancelled | PolicyWait::Drained => {
+        PolicyWait::Cancelled | PolicyWait::Stopped | PolicyWait::Drained => {
             // Hold the database so the call stays in its second policy read.
             let db = ctx.db().unwrap();
             let (locked, ready) = oneshot::channel();
@@ -264,6 +340,11 @@ async fn program_call_around_policy_save(change: PolicyWait) {
             let expected = match change {
                 PolicyWait::Cancelled => {
                     daemon.send(FrameType::Cancel, 9, 10, Value::Null).await;
+                    "\"cancelled\""
+                }
+                PolicyWait::Stopped => {
+                    let stop = stop_request("stop-program");
+                    daemon.send(FrameType::Request, 1, 22, stop).await;
                     "\"cancelled\""
                 }
                 _ => {
@@ -293,6 +374,7 @@ async fn program_call_around_policy_save(change: PolicyWait) {
 enum PolicyWait {
     Runs,
     Cancelled,
+    Stopped,
     Drained,
 }
 
@@ -304,6 +386,11 @@ async fn recorded_program_call_runs_when_a_policy_is_saved_meanwhile() {
 #[tokio::test]
 async fn cancel_reaches_a_recorded_program_call_waiting_for_its_policy() {
     program_call_around_policy_save(PolicyWait::Cancelled).await;
+}
+
+#[tokio::test]
+async fn stop_reaches_a_recorded_program_call_waiting_for_its_policy() {
+    program_call_around_policy_save(PolicyWait::Stopped).await;
 }
 
 #[tokio::test]

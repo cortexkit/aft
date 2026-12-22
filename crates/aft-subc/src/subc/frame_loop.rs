@@ -1147,6 +1147,13 @@ pub(super) async fn run_module_loop_with_task_scopes(
                             }
                             codemode_owners::FrameAdmission::Deferred => continue,
                             codemode_owners::FrameAdmission::Refused(decoded, error) => {
+                                if ledger_waited {
+                                    match ledger_edge.take_admitted(&decoded.frame, true, &writer_tx, &dispatch_path_metrics).await {
+                                        Ok(true) => {}
+                                        Ok(false) => continue,
+                                        Err(error) => break Err(error),
+                                    }
+                                }
                                 if let Some(run) = routes.get(&route) {
                                     note_route_tool_call(run, &dispatch_path_metrics);
                                 }
@@ -1162,7 +1169,20 @@ pub(super) async fn run_module_loop_with_task_scopes(
                         if let Some(run) = routes.get(&route).filter(|_| codemode_call) {
                             note_route_tool_call(run, &dispatch_path_metrics);
                         }
-                        let decoded = if let Some(identity) = routes_for_call.get(&route) {
+                        // A recorded call already passed this step; only the end of its
+                        // run while it was being recorded can still refuse it.
+                        if let Some(error) = routes_for_call.get(&route).filter(|_| ledger_waited).and_then(|identity| run_scopes.ended_refusal(identity)) {
+                            match ledger_edge.take_admitted(&decoded.frame, routes.contains_key(&route), &writer_tx, &dispatch_path_metrics).await {
+                                Ok(true) => {}
+                                Ok(false) => continue,
+                                Err(error) => break Err(error),
+                            }
+                            if let Err(error) = send_provider_error(&writer_tx, &dispatch_path_metrics, &decoded.frame, error).await {
+                                break Err(error);
+                            }
+                            continue;
+                        }
+                        let decoded = if let Some(identity) = routes_for_call.get(&route).filter(|_| !ledger_waited) {
                             match run_scopes.defer(decoded, identity, &run_ready_tx) {
                                 Ok(()) => continue,
                                 Err(decoded) => decoded,
@@ -1212,35 +1232,12 @@ pub(super) async fn run_module_loop_with_task_scopes(
                         let confinement = decoded.confinement;
                         let frame = decoded.frame;
                         let phase_trace = decoded.phase_trace;
-                        if ledger_waited && !ledger_edge.has_waiting(&frame) {
-                            continue;
-                        }
-                        if ledger_waited && ledger_edge.is_withdrawn(&frame) {
-                            // tool.withdraw settled this held call before its
-                            // question was filed: end it without asking.
-                            ledger_edge.finish_waiting(&frame);
-                            match ledger_edge.withdrawn_frame(route, frame.header.corr,
-                                frame.header.ver, frame.header.flags) {
-                                 Some(Ok(withdrawn)) if routes.contains_key(&route) => {
-                                    if let Err(error) = send_reliable_writer_frame(&writer_tx,
-                                        &dispatch_path_metrics, withdrawn, "withdrawn held call").await {
-                                        break Err(error);
-                                    }
-                                }
-                                Some(Err(error)) => break Err(SubcError::FrameBuild(error)),
-                                 Some(Ok(_)) | None => {}
-                            }
-                            continue;
-                        }
-                        if ledger_waited && ledger_edge.finish_waiting(&frame) {
-                            let cancelled = match build_error_frame(frame.header.ver,
-                                route.channel, route.epoch, frame.header.corr,
-                                frame.header.flags, "cancelled", "request cancelled") {
-                                Ok(frame) => frame,
+                        if ledger_waited {
+                            match ledger_edge.take_admitted(&frame, routes.contains_key(&route), &writer_tx, &dispatch_path_metrics).await {
+                                Ok(true) => {}
+                                Ok(false) => continue,
                                 Err(error) => break Err(error),
-                            };
-                            wire::spawn_reliable_writer_frame(&writer_tx, &dispatch_path_metrics, cancelled, "cancelled ledger admission");
-                            continue;
+                            }
                         }
                         let result = if management_routes.contains_key(&route)
                             && gh_relay_operation(&frame).is_some()

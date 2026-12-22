@@ -56,6 +56,57 @@ impl LedgerEdge {
         true
     }
 
+    /// End the ledger's wait for a recorded call that the frame loop is about
+    /// to dispatch or refuse. False when the call must get neither: it already
+    /// has its answer, or a withdrawal or cancellation arrived meanwhile and
+    /// its answer is sent here.
+    pub(in crate::subc) async fn take_admitted(
+        &self,
+        request: &subc_protocol::Frame,
+        route_open: bool,
+        writer: &WriterSender,
+        metrics: &std::sync::Arc<DispatchPathMetrics>,
+    ) -> Result<bool, SubcError> {
+        if !self.has_waiting(request) {
+            return Ok(false);
+        }
+        let route = crate::subc::route_key(request.header.channel, request.header.epoch);
+        if self.is_withdrawn(request) {
+            // tool.withdraw settled this call before the person was asked to
+            // approve it: end it without asking.
+            self.finish_waiting(request);
+            let withdrawn = self
+                .withdrawn_frame(
+                    route,
+                    request.header.corr,
+                    request.header.ver,
+                    request.header.flags,
+                )
+                .transpose()
+                .map_err(SubcError::FrameBuild)?;
+            if let Some(frame) = withdrawn.filter(|_| route_open) {
+                crate::subc::send_reliable_writer_frame(
+                    writer,
+                    metrics,
+                    frame,
+                    "withdrawn held call",
+                )
+                .await?;
+            }
+            return Ok(false);
+        }
+        if self.finish_waiting(request) {
+            crate::subc::wire::spawn_reliable_writer_frame(
+                writer,
+                metrics,
+                Self::cancelled_frame(request)?,
+                "cancelled ledger admission",
+            );
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
     pub(in crate::subc) async fn close_route(
         &self,
         route: RouteChannel,
