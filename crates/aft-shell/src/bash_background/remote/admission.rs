@@ -117,6 +117,11 @@ const QUEUE_WAIT_LIMIT_CAP_S: u64 = 21_600;
 /// a job that gives up early starts again at the end of it.
 const DEFAULT_QUEUE_WAIT_S: u64 = 14_400;
 
+/// The shortest wait for a job with an explicit timeout. That timeout limits
+/// how long the command runs; a caller who gives a short job a short limit
+/// doesn't mean that it should give up its place in the queue as quickly.
+const MIN_QUEUE_WAIT_S: u64 = 3_600;
+
 /// Bound the default queue wait without duplicating the runner's routing decisions.
 pub(super) fn recovery_queue_wait_allowance(run_timeout: Duration) -> Duration {
     RUNNER_QUEUE_WAIT_LIMIT.max(run_timeout)
@@ -146,10 +151,9 @@ pub(super) fn request_queue_wait_limit_s(
     }
 }
 
-/// A short runtime should still get the usual chance to find an available
-/// runner. Longer calls wait at most six hours.
+/// The queue wait for a job with this explicit timeout.
 pub(super) fn queue_wait_limit_s(timeout_seconds: u64) -> u64 {
-    timeout_seconds.clamp(RUNNER_QUEUE_WAIT_LIMIT.as_secs(), QUEUE_WAIT_LIMIT_CAP_S)
+    timeout_seconds.clamp(MIN_QUEUE_WAIT_S, QUEUE_WAIT_LIMIT_CAP_S)
 }
 
 impl BgTaskRegistry {
