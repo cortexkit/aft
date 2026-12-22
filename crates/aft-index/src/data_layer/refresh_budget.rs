@@ -18,7 +18,7 @@
 //!
 //! Both numbers come from `checkout::refresh_cost_measure::merges`, on AFT's
 //! own history (9,100-9,480 parsed files, two resolver threads, publishing
-//! included on both sides). A cold build took 97-125 s of CPU and 51-67 s of
+//! included on both sides). A cold build took 90-125 s of CPU and 51-67 s of
 //! wall time. An update of one file read by 3,800 others, every file with
 //! method calls there, took 60 s and 43 s; four merges reaching 1,095-2,324
 //! files took 28-56 s and 20-38 s. Files needing full work cost more,
