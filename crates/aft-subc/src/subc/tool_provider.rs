@@ -45,6 +45,7 @@ mod guidance;
 mod ledger_admission;
 pub(super) use ledger_admission::LedgerPrerequisites;
 mod ledger_stop;
+pub(super) use ledger_stop::{LedgerStop, LedgerStopOutcome};
 mod route_order;
 pub(super) use route_order::retained_memory as route_order_memory;
 mod shell_detaches;
@@ -2100,16 +2101,6 @@ struct LedgerWait {
     custody_identity: Option<super::RouteIdentity>,
 }
 
-pub(super) enum LedgerStopOutcome {
-    Stopped,
-    Settled,
-}
-
-pub(super) struct LedgerStop {
-    pub request: (super::RouteChannel, u64),
-    pub confirmation: Option<tokio::sync::oneshot::Receiver<LedgerStopOutcome>>,
-}
-
 struct LedgerCall {
     root: crate::path_identity::ProjectRootId,
     key: crate::db::call_ledger::Key,
@@ -3343,10 +3334,15 @@ impl LedgerEdge {
             _ => None,
         };
         // A retransmission of the withdrawal must queue behind the durable
-        // claim, on the same ledger lane as a retransmission of the tool.
+        // claim, on the same ledger lane as a retransmission of the tool. Any
+        // other withdrawal may kill a running task, which is no ledger work.
+        // Runners poll for late results all the time. On the mutating lane one
+        // poll behind a long read would stop every new read on the root. The
+        // ledger lane also keeps an acknowledgement ahead of a later call that
+        // uses the key it frees.
         let ledger_lane = match &custody {
             Custody::Withdraw { key, .. } => metrics.step_order.withdrawing(&identity.root, key),
-            _ => false,
+            Custody::Late(_) => true,
         };
         let request_id = format!("{op}-{}-{}", request.header.channel, request.header.corr);
         let held_updates = identity.held_update;
@@ -4019,9 +4015,11 @@ impl LedgerEdge {
             return Ok(());
         }
         let edge = self.clone();
+        // The approval changes only the call's ledger row. The shell it allows
+        // still takes the mutating lane when it launches.
         let rx = executor.submit_async(
             root,
-            Lane::Mutating,
+            Lane::CallLedger,
             "ledger-authorize".into(),
             Box::new(move |ctx| {
                 let authorization = (|| {
@@ -13678,6 +13676,94 @@ mod authorization_failure_tests {
         }
     }
 
+    fn held_shell(root: &ProjectRootId, key: crate::db::call_ledger::Key) -> LedgerCall {
+        LedgerCall {
+            root: root.clone(),
+            key,
+            shell: true,
+            detached: false,
+            detach_ready: None,
+            withdrawn: None,
+            yieldable: None,
+            yielded: false,
+            expires_at: Instant::now() + Duration::from_secs(60),
+            custody_identity: None,
+        }
+    }
+
+    fn allow() -> DecodedFrame {
+        DecodedFrame {
+            confinement: None,
+            launch_restore: None,
+            codemode_policies: None,
+            parsed_body: Default::default(),
+            frame: Frame::build(
+                FrameType::Response,
+                control_flags(),
+                42,
+                3,
+                100,
+                br#"{"decision":"allow"}"#.to_vec(),
+            )
+            .unwrap(),
+            phase_trace: PhaseTrace::new(Instant::now()),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_approval_is_recorded_while_a_long_read_runs() {
+        use crate::db::call_ledger::{self as ledger, State};
+
+        let (_dir, root) = test_support::test_root("authorization-beside-read");
+        let ctx = test_support::test_ctx();
+        let db = Arc::new(crate::db::DbMutex::new(
+            crate::db::open(&_dir.path().join("aft.db")).unwrap(),
+        ));
+        ctx.set_db(db.clone());
+        let key = ledger::Key {
+            carrier: "fixture".into(),
+            call_key: "authorization".into(),
+        };
+        ledger::admit(&db.lock().unwrap(), &key, "digest", None, State::Prepared).unwrap();
+        let executor = Arc::new(Executor::with_config(crate::executor::ExecutorConfig {
+            pool_size: 4,
+            read_cap: 2,
+            ..Default::default()
+        }));
+        executor.register_actor(root.clone(), ctx);
+        let (entered, reading) = oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        let read = executor.submit_async(
+            root.clone(),
+            Lane::PureRead,
+            "long-read".into(),
+            Box::new(move |_| {
+                let _ = entered.send(());
+                let _ = held.recv_timeout(Duration::from_secs(60));
+                Response::success("long-read", json!({}))
+            }),
+        );
+        reading.await.unwrap();
+
+        let route = route_key(42, 3);
+        let (edge, mut ready) = LedgerEdge::new();
+        edge.calls
+            .lock()
+            .unwrap()
+            .insert((route, 78), held_shell(&root, key.clone()));
+        let asks = HashMap::from([(ReverseCorrKey { route, corr: 100 }, pending_ask(&root))]);
+        assert!(edge.authorize(allow(), &asks, &executor).is_ok());
+        let recorded = tokio::time::timeout(Duration::from_secs(10), ready.recv())
+            .await
+            .expect("the approval does not wait for the read")
+            .unwrap();
+        assert_eq!(recorded.frame.header.ty, FrameType::Response);
+        let row = ledger::get(&db.lock().unwrap(), &key).unwrap().unwrap();
+        assert_eq!(row.state, State::DispatchStarted);
+        release.send(()).unwrap();
+        read.await.unwrap();
+    }
+
     async fn authorization_failure(case: &str) {
         let (_dir, root) = test_support::test_root("authorization-failure");
         let executor = Arc::new(Executor::new());
@@ -13712,39 +13798,12 @@ mod authorization_failure_tests {
         executor.register_actor(root.clone(), ctx);
         let route = route_key(42, 3);
         let (edge, mut ready) = LedgerEdge::new();
-        edge.calls.lock().unwrap().insert(
-            (route, 78),
-            LedgerCall {
-                root: root.clone(),
-                key,
-                shell: true,
-                detached: false,
-                detach_ready: None,
-                withdrawn: None,
-                yieldable: None,
-                yielded: false,
-                expires_at: Instant::now() + Duration::from_secs(60),
-                custody_identity: None,
-            },
-        );
+        edge.calls
+            .lock()
+            .unwrap()
+            .insert((route, 78), held_shell(&root, key));
         let reverse = ReverseCorrKey { route, corr: 100 };
         let mut asks = HashMap::from([(reverse, pending_ask(&root))]);
-        let allow = || DecodedFrame {
-            confinement: None,
-            launch_restore: None,
-            codemode_policies: None,
-            parsed_body: Default::default(),
-            frame: Frame::build(
-                FrameType::Response,
-                control_flags(),
-                42,
-                3,
-                100,
-                br#"{"decision":"allow"}"#.to_vec(),
-            )
-            .unwrap(),
-            phase_trace: PhaseTrace::new(Instant::now()),
-        };
         assert!(edge.authorize(allow(), &asks, &executor).is_ok());
         assert!(edge.authorize(allow(), &asks, &executor).is_ok());
         let failure = tokio::time::timeout(Duration::from_secs(30), ready.recv())

@@ -38,7 +38,14 @@ impl Daemon {
         gates: Option<EdgeGates>,
         hooks: Option<stall_watchdog::FrameLoopTestHooks>,
     ) -> Self {
-        let executor = Arc::new(Executor::new());
+        // A fixed size, so a held read leaves room for others on a small host.
+        let executor = Arc::new(Executor::with_config(crate::executor::ExecutorConfig {
+            pool_size: 6,
+            read_cap: 4,
+            actor_cap: 4,
+            heavy_permits: 2,
+            drr_quantum: 1,
+        }));
         assert!(executor.register_actor(ProjectRootId::from_path(root).unwrap(), ctx.clone()));
         let (socket, module) = tokio::io::duplex(128 * 1024);
         let root = root.to_owned();
@@ -1419,3 +1426,8 @@ async fn cancel_of_unrelated_corr_keeps_bg_events_stream_open() {
     }
     daemon.finish().await;
 }
+
+#[path = "edge_ledger_lane_tests.rs"]
+mod edge_ledger_lane_tests;
+#[path = "edge_stop_order_tests.rs"]
+mod edge_stop_order_tests;
