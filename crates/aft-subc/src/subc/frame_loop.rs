@@ -329,7 +329,7 @@ pub(super) async fn run_module_loop_with_task_scopes(
     let management_waits = management_wait::Requests::default();
     let pending_deferred_setups = Arc::new(PendingDeferredSetups::default());
     let (deferred_replies, deferred_reply_task) =
-        deferred_reply::Delivery::spawn(&writer_tx, &dispatch_path_metrics, &shutdown);
+        deferred_reply::Delivery::spawn(&executor, &writer_tx, &dispatch_path_metrics, &shutdown);
     let mut pending_responses = PendingSubcResponses::new(deferred_replies);
     let mut database_waits = persistence::DatabaseWaits::default();
     let health_rollup_cache = Arc::new(
@@ -729,7 +729,7 @@ pub(super) async fn run_module_loop_with_task_scopes(
                 log::warn!("subc attach: fatal executor response requested teardown");
                 break Ok(ModuleLoopExit::SkipSearchFlush);
             }
-            _ = pending_responses.replies.closed() => break Err(SubcError::WriterClosed),
+            error = pending_responses.replies.failed() => break Err(error),
             (maybe_frame, database_waited, ledger_waited, project_view, step_resume) = async {
                 if let Some(frame) = candidate_requests.next_ready() {
                     return (Some(Ok(frame)), false, false, None, None);
@@ -1693,7 +1693,8 @@ pub(super) async fn run_module_loop_with_task_scopes(
                 } else {
                     ledger_edge.custody_reply_identity(request)
                 };
-                if let Err(error) = bash::handle_bash_deferred_completion(
+                if let Err(error) = bash::deliver_bash_completion(
+                    &pending_responses.replies,
                     &writer_tx,
                     done,
                     (&routes, custody.as_ref()),

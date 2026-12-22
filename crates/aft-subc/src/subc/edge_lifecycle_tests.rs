@@ -1,6 +1,9 @@
 use super::pong_priority_tests::{Gate, GatedWriter, ReleaseOnDrop};
 use super::*;
 
+#[path = "edge_deferred_reply_tests.rs"]
+mod edge_deferred_reply_tests;
+
 struct EdgeGates {
     writer: Arc<Gate>,
     handoff: Arc<tool_provider::AdmissionHandoffGate>,
