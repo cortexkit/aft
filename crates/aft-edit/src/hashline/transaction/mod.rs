@@ -2199,6 +2199,7 @@ mod tests {
         assert_eq!(fs::read(&source).unwrap(), b"partial");
         assert_eq!(fs::read(&link).unwrap(), b"partial");
         let op_id = result.op_id.expect("undo must remain available");
+        backups.record_post_mutation_states();
         assert_eq!(
             backups.restore_last_operation(SESSION).unwrap().op_id,
             op_id
