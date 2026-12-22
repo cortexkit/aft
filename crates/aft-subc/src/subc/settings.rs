@@ -42,6 +42,12 @@ pub(super) use startup::{
 };
 
 const CONFIG_TIMEOUT: Duration = Duration::from_secs(5);
+/// Backoff bounds for asking again when a settings fetch got no answer.
+const FETCH_RETRY_MIN: Duration = Duration::from_secs(1);
+const FETCH_RETRY_MAX: Duration = Duration::from_secs(30);
+/// The fetch after an announced change got no answer. The daemon announces a
+/// change once, so AFT has to ask again.
+const FETCH_UNANSWERED: &str = "settings_fetch_unanswered";
 const WAITING_HEALTH: &str =
     "AFT is not ready because its settings are unavailable from Subconscious.";
 const REFUSED_HEALTH: &str = "AFT is not ready because Subconscious refused its settings request";
@@ -97,6 +103,16 @@ async fn request_reply<T: serde::Serialize, R: serde::de::DeserializeOwned>(
     tokio::time::timeout(CONFIG_TIMEOUT, control.config_request(body))
         .await
         .unwrap_or(Err(readiness::ControlError::Timeout))
+}
+
+/// True when the request timed out, its reply was lost, or the daemon was too
+/// busy to serve it. Any other refusal or an unreadable reply is an answer.
+fn unanswered(error: &readiness::ControlError) -> bool {
+    match error {
+        readiness::ControlError::Timeout | readiness::ControlError::ConnectionClosed => true,
+        readiness::ControlError::Refused { code, .. } => code == "config_busy",
+        _ => false,
+    }
 }
 
 fn view_from_reply(reply: ConfigGetReply) -> Result<ConfigView, &'static str> {
@@ -304,19 +320,41 @@ impl Session {
         control: Arc<readiness::DaemonControl>,
         executor: Arc<Executor>,
     ) {
+        let mut retry: Option<Duration> = None;
         loop {
-            self.hint.notified().await;
+            match retry {
+                None => self.hint.notified().await,
+                Some(delay) => {
+                    // A new announcement ends the wait and restarts the backoff.
+                    if tokio::time::timeout(delay, self.hint.notified())
+                        .await
+                        .is_ok()
+                    {
+                        retry = None;
+                    }
+                }
+            }
+            let mut unanswered = false;
             if self.user_changed.swap(false, Ordering::AcqRel) {
                 if let Err(reason) = self.refresh(&control, &executor).await {
                     log::warn!("settings refresh refused: {reason}");
+                    if reason == FETCH_UNANSWERED {
+                        self.user_changed.store(true, Ordering::Release);
+                        unanswered = true;
+                    }
                 }
             }
             let projects = std::mem::take(&mut *self.project_hints.lock());
             for id in projects {
                 if let Some(project) = self.projects.existing(&id) {
-                    projects::refresh_changed(project, &control, &executor).await;
+                    if !projects::refresh_changed(project, &control, &executor).await {
+                        self.project_hints.lock().insert(id);
+                        unanswered = true;
+                    }
                 }
             }
+            retry = unanswered
+                .then(|| retry.map_or(FETCH_RETRY_MIN, |delay| (delay * 2).min(FETCH_RETRY_MAX)));
         }
     }
 
@@ -325,7 +363,16 @@ impl Session {
         control: &readiness::DaemonControl,
         executor: &Arc<Executor>,
     ) -> Result<(), &'static str> {
-        let next = view_from_reply(request(control, &ConfigGetRequest::new()).await?)?;
+        let reply = request_reply(control, &ConfigGetRequest::new())
+            .await
+            .map_err(|error| {
+                if unanswered(&error) {
+                    FETCH_UNANSWERED
+                } else {
+                    request_failure(error)
+                }
+            })?;
+        let next = view_from_reply(reply)?;
         let mut current = self.view.lock().await;
         // On unstamped installs, effective values can change at generation zero.
         if next.generation < current.generation {
