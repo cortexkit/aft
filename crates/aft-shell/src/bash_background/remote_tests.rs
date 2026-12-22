@@ -1366,12 +1366,13 @@ async fn exec_remote_bash_route_outage_gives_up_after_the_jobs_own_limits() {
     let registry = registry();
     let task_id = start(&registry, dir.path(), daemon.connection.clone());
     daemon.after_refused_connects(3).await;
-    clock.advance(Duration::from_secs(12 * 60));
+    // The job already runs: its run timeout and the grace are all it has left.
+    clock.advance(Duration::from_secs(30 + 5 * 60));
     let done = terminal(&registry, &task_id).await;
     assert_eq!(done.info.status, BgTaskStatus::FateUnknown, "{done:?}");
     assert!(
         done.output_preview.contains(&format!(
-            "job {} could not be re-attached before its own time limit passed (a queue wait allowance of 5m and its run timeout of 30s have passed since AFT submitted it, plus 5m of grace); command not rerun",
+            "job {} could not be re-attached before its own time limit passed (a queue wait allowance of 0ms and its run timeout of 30s have passed since AFT submitted it, plus 5m of grace); command not rerun",
             id()
         )),
         "{}",
@@ -1425,13 +1426,12 @@ async fn large_queued_runon_recovers_after_the_small_queue_deadline() {
     let run = &daemon.methods("exec.run")[0];
     assert_eq!(run["params"]["weight_hint"], 16);
     assert_eq!(run["params"]["timeout"], 1800);
-    // An explicit timeout now carries the same queue wait limit.
     assert_eq!(
         run["params"]
             .get("queue_wait_limit_s")
             .and_then(serde_json::Value::as_u64),
-        Some(1800),
-        "an explicit timeout also bounds admission"
+        Some(3600),
+        "a job with a timeout waits at least an hour in the queue"
     );
 
     // Pass the old 5m queue + 30m run + 5m grace deadline without real waiting.
@@ -1471,7 +1471,13 @@ async fn large_queued_runon_recovers_after_the_small_queue_deadline() {
     };
     assert_eq!(
         submission.expires_at(&metadata),
-        metadata.started_at + 60 * 60 * 1000,
+        metadata
+            .remote
+            .as_ref()
+            .unwrap()
+            .admission_deadline_ms
+            .unwrap()
+            + 30 * 60 * 1000,
         "a lost Accepted must remain recoverable for the same queue and runtime allowance"
     );
     daemon.restore();
@@ -1487,69 +1493,6 @@ async fn large_queued_runon_recovers_after_the_small_queue_deadline() {
         "recovery must not submit another job"
     );
     assert!(!daemon.methods("exec.attach").is_empty());
-}
-
-#[tokio::test]
-async fn large_queued_runon_recovery_ends_after_queue_runtime_and_grace() {
-    let daemon = crate::exec_remote::wire_fixture::queued_outage_daemon().await;
-    let dir = tempfile::tempdir().unwrap();
-    let clock = PausedReattachClock::new(dir.path());
-    let registry = registry();
-    let mut remote = launch(daemon.connection.clone());
-    remote.explicit_runon = true;
-    remote.requested_vcpus = Some(16);
-    let task_id = start_with_launch(
-        &registry,
-        dir.path(),
-        remote,
-        crate::bash_background::HardKill::After(DEFAULT_BG_TIMEOUT),
-    );
-    daemon.after_refused_connects(3).await;
-    clock.advance(Duration::from_secs(66 * 60));
-    let done = terminal(&registry, &task_id).await;
-    assert_eq!(done.info.status, BgTaskStatus::FateUnknown, "{done:?}");
-    assert!(done.output_preview.contains(&format!(
-        "job {} could not be re-attached before its own time limit passed (a queue wait allowance of 30m and its run timeout of 30m have passed since AFT submitted it, plus 5m of grace); command not rerun", id()
-    )), "{}", done.output_preview);
-    assert_eq!(daemon.methods("exec.run").len(), 1);
-}
-
-#[tokio::test]
-async fn short_queued_runon_keeps_the_five_minute_queue_allowance() {
-    let daemon = crate::exec_remote::wire_fixture::queued_outage_daemon().await;
-    let dir = tempfile::tempdir().unwrap();
-    let clock = PausedReattachClock::new(dir.path());
-    let registry = registry();
-    let mut remote = launch(daemon.connection.clone());
-    remote.explicit_runon = true;
-    remote.requested_vcpus = Some(8);
-    let task_id = start_with_launch(
-        &registry,
-        dir.path(),
-        remote,
-        crate::bash_background::HardKill::After(Duration::from_secs(30)),
-    );
-    daemon.after_refused_connects(3).await;
-    let metadata = registry
-        .task(&task_id)
-        .unwrap()
-        .state
-        .lock()
-        .unwrap()
-        .metadata
-        .clone();
-    let (remaining, _, _) = ReattachBudget::until_job_end(&metadata);
-    assert!(
-        (Duration::from_secs(325)..=Duration::from_secs(330)).contains(&remaining),
-        "{remaining:?}"
-    );
-    clock.advance(Duration::from_secs(11 * 60));
-    let done = terminal(&registry, &task_id).await;
-    assert_eq!(done.info.status, BgTaskStatus::FateUnknown, "{done:?}");
-    assert!(done.output_preview.contains(&format!(
-        "job {} could not be re-attached before its own time limit passed (a queue wait allowance of 5m and its run timeout of 30s have passed since AFT submitted it, plus 5m of grace); command not rerun", id()
-    )), "{}", done.output_preview);
-    assert_eq!(daemon.methods("exec.run").len(), 1);
 }
 
 #[test]
@@ -7663,8 +7606,8 @@ async fn submission_key_closed_runner_time_budget_is_not_resubmitted() {
     let (old, task_id) = stopped_submission(dir.path(), &daemon).await;
     let task = old.task(&task_id).unwrap();
     let mut saved = read_task(&task.paths.json).unwrap();
-    saved.started_at =
-        unix_millis() - saved.timeout_ms.unwrap() - duration_ms(RUNNER_QUEUE_WAIT_LIMIT) - 1;
+    let timeout = saved.timeout_ms.unwrap();
+    saved.remote.as_mut().unwrap().admission_deadline_ms = Some(unix_millis() - timeout - 1);
     write_task(&task.paths.json, &saved).unwrap();
     drop(task);
     drop(old);

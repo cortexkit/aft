@@ -24,19 +24,17 @@ impl KeyedSubmission {
             .timeout_ms
             .map(Duration::from_millis)
             .unwrap_or(DEFAULT_BG_TIMEOUT);
-        let submitted_at = metadata
-            .remote
-            .as_ref()
-            .and_then(|r| r.retry.as_ref())
-            .and_then(|r| r.resubmitted_at_ms)
-            .unwrap_or(metadata.started_at);
-        // Admission can wait before execution starts; that wait does not
-        // consume the runner's execution timeout.
-        let job_end_ms = submitted_at
-            .saturating_add(duration_ms(admission::task_recovery_queue_wait_allowance(
-                metadata,
-                run_timeout,
-            )))
+        let limits = admission::JobLimits::of(metadata, run_timeout);
+        // The runner's queue clock starts after the upload, so a waiting job can
+        // start until its admission deadline, which includes the grace.
+        let start_grace = if limits.started {
+            Duration::ZERO
+        } else {
+            REMOTE_REATTACH_GRACE
+        };
+        let job_end_ms = limits
+            .latest_start_ms
+            .saturating_add(duration_ms(start_grace))
             .saturating_add(duration_ms(run_timeout));
         retention_end.min(job_end_ms)
     }

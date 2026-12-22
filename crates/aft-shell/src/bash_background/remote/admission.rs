@@ -149,23 +149,63 @@ const DEFAULT_QUEUE_WAIT_S: u64 = 14_400;
 /// doesn't mean that it should give up its place in the queue as quickly.
 const MIN_QUEUE_WAIT_S: u64 = 3_600;
 
-/// Bound the default queue wait without duplicating the runner's routing decisions.
-pub(super) fn recovery_queue_wait_allowance(run_timeout: Duration) -> Duration {
-    RUNNER_QUEUE_WAIT_LIMIT.max(run_timeout)
+/// When the runner's limits for a task's latest submission pass.
+pub(super) struct JobLimits {
+    pub(super) submitted_at_ms: u64,
+    /// The command started by now, or can start until then.
+    pub(super) latest_start_ms: u64,
+    /// AFT saw the command start, so no queue wait is left.
+    pub(super) started: bool,
 }
 
-/// Persisted tasks do not distinguish default from explicit timeouts, so allow
-/// the default wait even when an explicit timeout may have set a lower limit.
-pub(super) fn task_recovery_queue_wait_allowance(
-    metadata: &PersistedTask,
-    run_timeout: Duration,
-) -> Duration {
-    let allowance = recovery_queue_wait_allowance(run_timeout);
-    if metadata.remote.is_some() {
-        allowance.max(Duration::from_secs(DEFAULT_QUEUE_WAIT_S))
-    } else {
-        allowance
+impl JobLimits {
+    pub(super) fn of(metadata: &PersistedTask, run_timeout: Duration) -> Self {
+        let remote = metadata.remote.as_ref();
+        let submitted_at_ms = remote
+            .and_then(|remote| remote.retry.as_ref())
+            .and_then(|retry| retry.resubmitted_at_ms)
+            .unwrap_or(metadata.started_at);
+        // The saved deadline is the limit AFT sent, plus the grace that callers
+        // add themselves. Without one, the record comes from an AFT that saved
+        // none or from a submission still being sent. Nothing then says which
+        // limit applies, so allow the longest that this timeout can have.
+        let queue_end_ms = remote
+            .and_then(|remote| remote.admission_deadline_ms)
+            .map_or_else(
+                || {
+                    let explicit = run_timeout.as_secs().min(QUEUE_WAIT_LIMIT_CAP_S);
+                    submitted_at_ms.saturating_add(DEFAULT_QUEUE_WAIT_S.max(explicit) * 1000)
+                },
+                |deadline| deadline.saturating_sub(duration_ms(REMOTE_REATTACH_GRACE)),
+            );
+        // AFT can see the start late, after an outage. The queue limit still
+        // bounds the real one.
+        let started_at_ms = remote
+            .and_then(|remote| remote.execution_observed_at_ms)
+            .map(|at| at.min(queue_end_ms.saturating_add(duration_ms(REMOTE_REATTACH_GRACE))));
+        Self {
+            submitted_at_ms,
+            latest_start_ms: started_at_ms.unwrap_or(queue_end_ms),
+            started: started_at_ms.is_some(),
+        }
     }
+
+    /// The queue part of these limits as shown to a reader. For a waiting job
+    /// it is the limit AFT sent, without the moments spent sending it.
+    pub(super) fn queue_wait_ms(&self) -> u64 {
+        let wait_ms = self.latest_start_ms.saturating_sub(self.submitted_at_ms);
+        if self.started {
+            wait_ms
+        } else {
+            wait_ms.saturating_add(30_000) / 60_000 * 60_000
+        }
+    }
+}
+
+/// The queue wait limit of a request. A retry request saved by an older AFT can
+/// name none; the runner then applies its own, which is no longer than this.
+pub(super) fn queue_wait_limit(request: &RunRequest) -> Duration {
+    Duration::from_secs(request.queue_wait_limit_s.unwrap_or(DEFAULT_QUEUE_WAIT_S))
 }
 
 pub(super) fn request_queue_wait_limit_s(
@@ -192,13 +232,6 @@ impl BgTaskRegistry {
         if state.metadata.is_terminal() {
             return;
         }
-        let run_timeout = request
-            .timeout
-            .map_or(DEFAULT_BG_TIMEOUT, Duration::from_secs);
-        let queue_wait = request.queue_wait_limit_s.map_or_else(
-            || recovery_queue_wait_allowance(run_timeout),
-            Duration::from_secs,
-        );
         let now = runner_wall_now_ms(state.metadata.project_root.as_deref());
         let Some(remote) = state.metadata.remote.as_mut() else {
             return;
@@ -209,7 +242,7 @@ impl BgTaskRegistry {
         // Reconnecting to the same job keeps its original window. Fresh
         // dispatches clear the previous deadline with the previous job ID.
         remote.admission_deadline_ms = Some(now.saturating_add(duration_ms(
-            queue_wait.saturating_add(REMOTE_REATTACH_GRACE),
+            queue_wait_limit(request).saturating_add(REMOTE_REATTACH_GRACE),
         )));
         if let Err(error) = self.persist_task_locked(task, &state.metadata, &mut db) {
             crate::slog_warn!(

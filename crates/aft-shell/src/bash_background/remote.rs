@@ -202,14 +202,6 @@ pub(crate) use refusal_text::remote_refusal;
 #[cfg(unix)]
 const REMOTE_REATTACH_GRACE: Duration = Duration::from_secs(5 * 60);
 
-/// ck-motor's queue wait for jobs eligible for Boat (at most eight vCPUs,
-/// without outbound networking). Hosted-only jobs may wait longer. Without an
-/// explicit caller timeout, AFT generally leaves `queue_wait_limit_s` unset so
-/// the runner chooses its capacity-aware default.
-/// This baseline also caps retries after a proven terminal refusal.
-#[cfg(unix)]
-const RUNNER_QUEUE_WAIT_LIMIT: Duration = Duration::from_secs(300);
-
 /// The first pause before re-attaching after a lost stream; each failed attempt
 /// without progress doubles it, up to [`REATTACH_BACKOFF_MAX`].
 #[cfg(unix)]
@@ -290,18 +282,14 @@ fn hinted_retry_after_ms(terminal: &TerminalRecord) -> Option<u64> {
 }
 
 /// How long the runner gives a job to be admitted, counted from its first
-/// submission: the request's own queue wait limit, or ck-motor's default when
-/// it names none. Hinted resubmissions must fit inside it.
+/// submission. Hinted resubmissions must fit inside it.
 #[cfg(unix)]
 fn hinted_retry_budget_ms(_root: &Path, request: &RunRequest) -> u64 {
     #[cfg(any(test, feature = "test-support"))]
     if let Some(ms) = seams::hinted_retry_budget_ms(_root) {
         return ms;
     }
-    request.queue_wait_limit_s.map_or_else(
-        || duration_ms(RUNNER_QUEUE_WAIT_LIMIT),
-        |seconds| seconds.saturating_mul(1000),
-    )
+    duration_ms(admission::queue_wait_limit(request))
 }
 
 /// What the worker that submitted a job keeps for resubmitting it after a
@@ -522,31 +510,17 @@ struct ReattachBudget {
 #[cfg(unix)]
 impl ReattachBudget {
     fn new(_root: &Path, metadata: &PersistedTask) -> Self {
-        let (until_job_end, recorded_timeout, run_timeout) = Self::until_job_end(metadata);
-        let queue_wait = admission::task_recovery_queue_wait_allowance(metadata, run_timeout);
         let grace = REMOTE_REATTACH_GRACE;
         // A shortened test budget stands for the whole allowance: the job's
         // limits are treated as already passed.
         #[cfg(any(test, feature = "test-support"))]
         let budget_override = seams::take_reattach_budget(_root);
         #[cfg(any(test, feature = "test-support"))]
-        let (grace, until_job_end) = match budget_override {
-            Some(budget) => (budget, Duration::ZERO),
-            None => (grace, until_job_end),
-        };
-        let limit_note = format!(
-            "a queue wait allowance of {} and its {}run timeout of {} have passed since AFT submitted it, plus {} of grace",
-            retry_duration(duration_ms(queue_wait)),
-            if recorded_timeout.is_some() { "" } else { "assumed " },
-            retry_duration(duration_ms(run_timeout)),
-            retry_duration(duration_ms(grace)),
-        );
-        #[cfg(any(test, feature = "test-support"))]
-        let clock = seams::reattach_clock(_root);
-        Self {
+        let grace = budget_override.unwrap_or(grace);
+        let mut budget = Self {
             grace,
-            job_end: tokio::time::Instant::now() + until_job_end,
-            limit_note,
+            job_end: tokio::time::Instant::now(),
+            limit_note: String::new(),
             deadline: None,
             attempts: 0,
             attach_attempts: 0,
@@ -554,12 +528,45 @@ impl ReattachBudget {
             #[cfg(any(test, feature = "test-support"))]
             budget_override: budget_override.is_some(),
             #[cfg(any(test, feature = "test-support"))]
-            clock_job_end: clock.as_ref().map(|clock| clock.now() + until_job_end),
+            clock_job_end: None,
             #[cfg(any(test, feature = "test-support"))]
-            clock,
+            clock: seams::reattach_clock(_root),
             #[cfg(any(test, feature = "test-support"))]
             clock_deadline: None,
+        };
+        budget.update_limits(metadata);
+        budget
+    }
+
+    /// Take the job's limits from its current record: a job that started
+    /// since has no queue wait left. The deadline of a recovery that already
+    /// began stays as it was set.
+    fn update_limits(&mut self, metadata: &PersistedTask) {
+        let (until_job_end, recorded_timeout, run_timeout) = Self::until_job_end(metadata);
+        self.limit_note = format!(
+            "a queue wait allowance of {} and its {}run timeout of {} have passed since AFT submitted it, plus {} of grace",
+            retry_duration(admission::JobLimits::of(metadata, run_timeout).queue_wait_ms()),
+            if recorded_timeout.is_some() { "" } else { "assumed " },
+            retry_duration(duration_ms(run_timeout)),
+            retry_duration(duration_ms(self.grace)),
+        );
+        #[cfg(any(test, feature = "test-support"))]
+        let until_job_end = if self.budget_override {
+            Duration::ZERO
+        } else {
+            until_job_end
+        };
+        self.job_end = tokio::time::Instant::now() + until_job_end;
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            self.clock_job_end = self.clock.as_ref().map(|clock| clock.now() + until_job_end);
         }
+    }
+
+    fn follow_record(&mut self, task: &BgTask) -> Result<(), String> {
+        let state = task.lock_state().map_err(|_| "task lock poisoned")?;
+        self.update_limits(&state.metadata);
+        Ok(())
     }
 
     /// How long until the runner's own limits for the task's latest
@@ -572,8 +579,9 @@ impl ReattachBudget {
     /// resubmission time counts from the task's start.
     fn until_job_end(metadata: &PersistedTask) -> (Duration, Option<Duration>, Duration) {
         let (job_end_ms, recorded_timeout, run_timeout) = Self::job_end(metadata);
+        let now = admission_now_ms(metadata.project_root.as_deref());
         (
-            Duration::from_millis(job_end_ms.saturating_sub(unix_millis())),
+            Duration::from_millis(job_end_ms.saturating_sub(now)),
             recorded_timeout,
             run_timeout,
         )
@@ -586,17 +594,8 @@ impl ReattachBudget {
         // default, the most AFT has sent for an untimed call.
         let recorded_timeout = metadata.timeout_ms.map(Duration::from_millis);
         let run_timeout = recorded_timeout.unwrap_or(DEFAULT_BG_TIMEOUT);
-        let submitted_at = metadata
-            .remote
-            .as_ref()
-            .and_then(|remote| remote.retry.as_ref())
-            .and_then(|retry| retry.resubmitted_at_ms)
-            .unwrap_or(metadata.started_at);
-        let job_end_ms = submitted_at
-            .saturating_add(duration_ms(admission::task_recovery_queue_wait_allowance(
-                metadata,
-                run_timeout,
-            )))
+        let job_end_ms = admission::JobLimits::of(metadata, run_timeout)
+            .latest_start_ms
             .saturating_add(duration_ms(run_timeout));
         (job_end_ms, recorded_timeout, run_timeout)
     }
@@ -605,19 +604,11 @@ impl ReattachBudget {
     /// count from that submission, recorded in `metadata`, and a recovery
     /// deadline fixed for the earlier submission no longer applies.
     fn resubmitted(&mut self, metadata: &PersistedTask) {
-        let (until_job_end, _, _) = Self::until_job_end(metadata);
-        #[cfg(any(test, feature = "test-support"))]
-        let until_job_end = if self.budget_override {
-            Duration::ZERO
-        } else {
-            until_job_end
-        };
-        self.job_end = tokio::time::Instant::now() + until_job_end;
+        self.update_limits(metadata);
         self.deadline = None;
         self.cancel_acknowledged = None;
         #[cfg(any(test, feature = "test-support"))]
         {
-            self.clock_job_end = self.clock.as_ref().map(|clock| clock.now() + until_job_end);
             self.clock_deadline = None;
         }
     }
@@ -1686,9 +1677,10 @@ impl OutputSink for TaskSink {
         Ok(())
     }
     fn started(&mut self, started: &Started) -> io::Result<()> {
+        let now = admission_now_ms(Some(&self.task.project_root));
         self.commit(|r| {
             if r.started.is_none() && !r.output_received {
-                r.execution_observed_at_ms = Some(unix_millis());
+                r.execution_observed_at_ms = Some(now);
             }
             r.started = Some(started.clone());
             r.last_seq = Some(started.seq);
@@ -3046,6 +3038,8 @@ impl BgTaskRegistry {
                 Attached::Stopped => return Ok(()),
             }
         });
+        // The submission saved its admission deadline after `recovery` was made.
+        recovery.follow_record(&task)?;
         let mut cancelled = false;
         let mut pending_cancel_deadline = None;
         let mut keyed_recovery_error = None;
@@ -3396,6 +3390,7 @@ impl BgTaskRegistry {
                     if stream.is_attach() {
                         recovery.log_attach_failure(&task.task_id, point.job_id, &error);
                     }
+                    recovery.follow_record(&task)?;
                     // Use the same bounded attach path as an AFT restart.
                     recovery.pause(point.job_id).await?;
                     *stream = match self

@@ -242,7 +242,8 @@ fn json_bytes(value: &impl serde::Serialize) -> usize {
 }
 
 /// The time a progress frame gives for its job's finished input copy. Read from
-/// the frame because the pinned types crate drops the field when it decodes.
+/// the frame because the pinned types crate drops the field when it decodes. Its
+/// 0.2.26 release has `Progress::inputs_captured_at_ms`, which replaces this.
 fn inputs_captured_at_ms(frame: &serde_json::Value) -> Option<u64> {
     (frame.get("type")? == "progress")
         .then(|| frame.get("inputs_captured_at_ms")?.as_u64())
