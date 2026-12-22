@@ -798,6 +798,14 @@ pub(crate) fn validate_filed_card(
     cingulate_decode::ConsentRequest::decode(params.clone()).map(|_| ())
 }
 
+/// People read "Fonso" for the long-lived AI partner, so no card text may call
+/// it an agent. Hyphenated names such as `ssh-agent` are single words here.
+#[cfg(test)]
+pub(crate) fn says_agent(text: &str) -> bool {
+    text.split(|ch: char| !(ch.is_alphanumeric() || matches!(ch, '-' | '_')))
+        .any(|word| word.eq_ignore_ascii_case("agent") || word.eq_ignore_ascii_case("agents"))
+}
+
 #[derive(Clone, Copy)]
 enum Card<'a> {
     Sudo(&'a SudoRequest),
@@ -846,20 +854,20 @@ fn encode_card(context: &Context, card: Card<'_>, key: Option<&SealedText>) -> R
     let mut facts = vec![
         json!({"label":"Command","value":command}),
         json!({"label":"Folder","value":context.workdir}),
-        json!({"label":"Agent","value":context.agent}),
+        json!({"label":"Fonso","value":context.agent}),
     ];
     if matches!(card, Card::Sudo(_) | Card::Git(_)) && !context.purpose.is_empty() {
-        facts.push(json!({"label":"The agent says","value":context.purpose}));
+        facts.push(json!({"label":"The Fonso says","value":context.purpose}));
     }
     let (title, prompt, target, material_damage) = match card {
         Card::Sudo(request) => {
-            facts.push(json!({"label":"The agent expects","value":request.expects}));
+            facts.push(json!({"label":"The Fonso expects","value":request.expects}));
             let undoable = match request.undoable {
                 Undoable::Yes => "yes",
                 Undoable::No => "no",
                 Undoable::Unknown => "unknown",
             };
-            facts.push(json!({"label":"The agent says it can be undone","value":undoable}));
+            facts.push(json!({"label":"The Fonso says it can be undone","value":undoable}));
             (
                 format!("Type the password for sudo on {}?", request.computer),
                 "Runs as root, outside AFT's sandbox.".into(),
@@ -868,7 +876,7 @@ fn encode_card(context: &Context, card: Card<'_>, key: Option<&SealedText>) -> R
             )
         }
         Card::Ssh(target) => {
-            facts.insert(0, json!({"label":"What it allows","value":format!("A login gives the agent a shell on {} as {}.", target.host, target.user)}));
+            facts.insert(0, json!({"label":"What it allows","value":format!("A login gives the Fonso a shell on {} as {}.", target.host, target.user)}));
             (
                 "Allow ssh login".into(),
                 format!("Use your ssh key to log in to {}@{}?", target.user, target.host),
@@ -879,7 +887,7 @@ fn encode_card(context: &Context, card: Card<'_>, key: Option<&SealedText>) -> R
         Card::Passphrase(request) => {
             (
                 format!("Type the passphrase for {} to log in to {}@{}?", request.file, request.target.user, request.target.host),
-                format!("AFT unlocks the key itself; ssh never sees the passphrase. A login gives the agent a shell on {} as {}.", request.target.host, request.target.user),
+                format!("AFT unlocks the key itself; ssh never sees the passphrase. A login gives the Fonso a shell on {} as {}.", request.target.host, request.target.user),
                 json!({"kind":"ssh","label":format!("{}@{}", request.target.user, request.target.host)}),
                 false,
             )
@@ -1309,7 +1317,7 @@ mod tests {
     fn context() -> Context {
         Context {
             stamp: serde_json::from_value(json!({"owner":{"kind":"reserved","module_id":"prefrontal-core"},"kind":"worker","ref":"fake-agent","scope_epoch":7,"owner_authorized":true})).unwrap(),
-            project_root: PathBuf::from("/work/project"), session: "fake-session".into(), argv: vec!["ssh".into(), "alice@example.test".into()], workdir: "/work/project".into(), agent: "Fake agent".into(), purpose: "Inspect the fake deployment".into(),
+            project_root: PathBuf::from("/work/project"), session: "fake-session".into(), argv: vec!["ssh".into(), "alice@example.test".into()], workdir: "/work/project".into(), agent: "Fake Fonso".into(), purpose: "Inspect the fake deployment".into(),
         }
     }
     fn fixture() -> Fixture {
@@ -2143,18 +2151,18 @@ mod tests {
             assert!(encoded["facts"]
                 .as_array()
                 .unwrap()
-                .contains(&json!({"label":"Agent","value":"Fake agent"})));
+                .contains(&json!({"label":"Fonso","value":"Fake Fonso"})));
             assert!(encoded["facts"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .all(|fact| fact["label"] != "The agent says" && fact["value"] != context.purpose));
+                .all(|fact| fact["label"] != "The Fonso says" && fact["value"] != context.purpose));
         }
         let sudo = encode_card(&context, Card::Sudo(&sudo()), None).unwrap();
         assert!(sudo["facts"]
             .as_array()
             .unwrap()
-            .contains(&json!({"label":"The agent says","value":context.purpose})));
+            .contains(&json!({"label":"The Fonso says","value":context.purpose})));
     }
 
     #[tokio::test]
@@ -2674,6 +2682,52 @@ mod tests {
     }
 
     #[test]
+    fn local_secret_cards_never_call_the_fonso_an_agent() {
+        assert!(says_agent("The agent's login") && says_agent("Agents"));
+        assert!(!says_agent("ssh-agent agent_id fake-agent"));
+        let mut context = context();
+        let sudo = sudo();
+        let passphrase = SshPassphraseRequest {
+            file: "/key".into(),
+            target: target(),
+        };
+        let mut push = git();
+        push.operation = GitOperation::Push;
+        let mut fetch = git();
+        fetch.operation = GitOperation::Fetch;
+        let key = SealedText::new("password", "Password for alice", 1022).unwrap();
+        for kind in ["head", "worker"] {
+            context.stamp.kind = serde_json::from_value(json!(kind)).unwrap();
+            for card in [
+                Card::Sudo(&sudo),
+                Card::Ssh(&passphrase.target),
+                Card::Passphrase(&passphrase),
+                Card::Git(&push),
+                Card::Git(&fetch),
+            ] {
+                for key in [None, Some(&key)] {
+                    let encoded = encode_card(&context, card, key).unwrap();
+                    let mut texts = vec![&encoded["title"], &encoded["prompt"]];
+                    texts.push(&encoded["target"]["label"]);
+                    for fact in encoded["facts"].as_array().unwrap() {
+                        texts.extend([&fact["label"], &fact["value"]]);
+                    }
+                    for option in encoded["options"].as_array().unwrap() {
+                        texts.push(&option["label"]);
+                    }
+                    if key.is_some() {
+                        texts.push(&encoded["inputs"][0]["label"]);
+                    }
+                    for text in texts {
+                        let text = text.as_str().unwrap();
+                        assert!(!says_agent(text), "{kind} card says {text:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn card_samples_match_production_encoder() {
         use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
         use sha2::{Digest, Sha256};
@@ -2787,16 +2841,16 @@ mod tests {
             None
         }
         .unwrap_or_else(|| {
-            crate::test_support::manifest_dir().join("../../test-vectors/local-secret-cards-v1.2")
+            crate::test_support::manifest_dir().join("../../test-vectors/local-secret-cards-v1.3")
         });
         if update {
             std::fs::create_dir_all(&root).unwrap();
         }
         let mut sums = String::new();
-        let mut readme = String::from("# Local secret approval cards v1.2\n\nGenerated by the production card encoders in `local_secret::approval`.\nOrdinary card scopes, keys and credentials are invented.\nTyped input public keys use the sealed-text-v1.1 fake recipient key.\nVault cards carry unchanged statement bytes and request ids from the CKCRED\nvault owner repository (`cortexkit/claustrum`), using its\n`secret-local-use-vectors-v1.2` tag (`54535076690efbb116bedead5f3a8ac5970c15bc`),\nvendored at `crates/aft/tests/fixtures/secret_local_use_vectors_v1_2/vectors.json`.\nThe vector pack SHA-256 is `02b6c9a5cff3f67434e9d74a6d510ca9ee81c7118002b3767dfe6250359f1e18`.\n`sudo-vault.json` carries `sudo_password-local` (once);\n`ssh-vault.json` carries `ssh_sign-local` (with a key).\nThe vault statement bytes are unchanged from CKCRED's tagged vectors.\nThe ordinary cards use the current AFT encoder, including the sudo stdin argv\nand the ssh/git question headlines. All keys and material remain\ntest data, not live-vault credentials. The tagged statement expiry\n(1700000600000 milliseconds) is preserved, not refreshed.\n\nEach JSON file is the exact params of one `consent.request`, not an answer.\nOrdinary cards use Cingulate's closed ConsentRequest schema: prompt, facts,\noptions with effects, a decline default and deny-on-expiry. Grant option ids\nonce/hour/session select AFT's existing one-use, one-hour and session rules;\nCingulate has no per-option duration member. Typed Send is once only.\nVault secret_use cards retain their closed items-only envelope and carry\ncanonical JSON statements, as required by secret-local-use-vectors-v1.2.\nSSH cards have no purpose line or `The agent says` fact; SSH vault statements\ncarry no `purpose`. Sudo cards and statements keep their purpose unchanged.\nOnly sudo sets material_damage: it runs as root outside the sandbox; the\nother cards approve scoped credential use, not a direct privileged change.\nAll ordinary cards expire after 600000 ms and use notify_only late execution:\nanswers after the broker stops waiting cannot execute or create a rule.\nApproved ssh/git titles, questions and the initial `What it allows` (ssh)\nand `How it works` (git) facts are pinned in the ssh-agent, git-push and git-fetch\nsamples.\n\n| Case | Choices |\n|---|---|\n");
+        let mut readme = String::from("# Local secret approval cards v1.3\n\nGenerated by the production card encoders in `local_secret::approval`.\nOrdinary card scopes, keys and credentials are invented.\nTyped input public keys use the sealed-text-v1.1 fake recipient key.\nVault cards carry unchanged statement bytes and request ids from the CKCRED\nvault owner repository (`cortexkit/claustrum`), using its\n`secret-local-use-vectors-v1.2` tag (`54535076690efbb116bedead5f3a8ac5970c15bc`),\nvendored at `crates/aft/tests/fixtures/secret_local_use_vectors_v1_2/vectors.json`.\nThe vector pack SHA-256 is `02b6c9a5cff3f67434e9d74a6d510ca9ee81c7118002b3767dfe6250359f1e18`.\n`sudo-vault.json` carries `sudo_password-local` (once);\n`ssh-vault.json` carries `ssh_sign-local` (with a key).\nThe vault statement bytes are unchanged from CKCRED's tagged vectors.\nThe ordinary cards use the current AFT encoder, including the sudo stdin argv\nand the ssh/git question headlines. All keys and material remain\ntest data, not live-vault credentials. The tagged statement expiry\n(1700000600000 milliseconds) is preserved, not refreshed.\n\nEach JSON file is the exact params of one `consent.request`, not an answer.\nOrdinary cards use Cingulate's closed ConsentRequest schema: prompt, facts,\noptions with effects, a decline default and deny-on-expiry. Grant option ids\nonce/hour/session select AFT's existing one-use, one-hour and session rules;\nCingulate has no per-option duration member. Typed Send is once only.\nVault secret_use cards retain their closed items-only envelope and carry\ncanonical JSON statements, as required by secret-local-use-vectors-v1.2.\nSSH cards have no purpose line or `The Fonso says` fact; SSH vault statements\ncarry no `purpose`. Sudo cards and statements keep their purpose unchanged.\nOnly sudo sets material_damage: it runs as root outside the sandbox; the\nother cards approve scoped credential use, not a direct privileged change.\nAll ordinary cards expire after 600000 ms and use notify_only late execution:\nanswers after the broker stops waiting cannot execute or create a rule.\nApproved ssh/git titles, questions and the initial `What it allows` (ssh)\nand `How it works` (git) facts are pinned in the ssh-agent, git-push and git-fetch\nsamples.\n\nThe ordinary cards differ from v1.2 in wording only: text that a person reads\nsays `Fonso` where v1.2 says `agent` (fact labels, the ssh login sentence and\nthe invented name). Field names, ids, choices and the two vault cards are\nunchanged. A worker that a Fonso started can file the same cards with the same\ntext.\n\n| Case | Choices |\n|---|---|\n");
         for (name, params, choices) in cases {
             let headline = match name {
-                "ssh-agent" => Some(("Allow ssh login", "Use your ssh key to log in to alice@example.test?", "What it allows", "A login gives the agent a shell on example.test as alice.")),
+                "ssh-agent" => Some(("Allow ssh login", "Use your ssh key to log in to alice@example.test?", "What it allows", "A login gives the Fonso a shell on example.test as alice.")),
                 "git-push" => Some(("Allow git push", "Let git push to example.test/org/repo with your saved credentials?", "How it works", "Git never sees the token. AFT adds your saved sign-in only to requests to example.test.")),
                 "git-fetch" => Some(("Allow git fetch", "Let git fetch from example.test/org/repo with your saved credentials?", "How it works", "Git never sees the token. AFT adds your saved sign-in only to requests to example.test.")),
                 _ => None,
@@ -2814,15 +2868,18 @@ mod tests {
             let bytes = format!("{}\n", serde_json::to_string_pretty(&params).unwrap());
             let previous = std::fs::read_to_string(
                 crate::test_support::manifest_dir()
-                    .join("../../test-vectors/local-secret-cards-v1.1")
+                    .join("../../test-vectors/local-secret-cards-v1.2")
                     .join(format!("{name}.json")),
             )
             .unwrap();
-            if name.starts_with("ssh-") {
-                assert_ne!(bytes, previous, "{name} must omit the former purpose");
-            } else {
-                assert_eq!(bytes, previous, "{name} must remain unchanged from v1.1");
-            }
+            // The published v1.2 samples differ from these in wording only.
+            let renamed = previous
+                .replace(r#""label": "Agent""#, r#""label": "Fonso""#)
+                .replace("Fake agent", "Fake Fonso")
+                .replace("The agent ", "The Fonso ")
+                .replace(" the agent ", " the Fonso ");
+            assert_eq!(bytes, renamed, "{name} must match v1.2 except for wording");
+            assert_eq!(name.ends_with("-vault"), bytes == previous, "{name}");
             sums.push_str(&format!(
                 "{:x}  {name}.json\n",
                 Sha256::digest(bytes.as_bytes())
@@ -2830,7 +2887,7 @@ mod tests {
             readme.push_str(&format!("| `{name}.json` | {choices} |\n"));
             check_sample(&root.join(format!("{name}.json")), &bytes, update);
         }
-        readme.push_str("\nCheck (default, fails on drift):\n`cargo test -p agent-file-tools --lib -- local_secret::approval::tests::card_samples_match_production_encoder`\n\nRegenerate intentionally: prefix that command with `AFT_UPDATE_LOCAL_SECRET_CARDS=1`.\nTo generate outside the source tree, also set `AFT_LOCAL_SECRET_CARDS_OUTPUT_DIR=<directory>`.\nThe SHA256SUMS file covers the request JSON files, in the table order.\n");
+        readme.push_str("\nCheck (default, fails on drift):\n`cargo test -p aft-subc --lib -- local_secret::approval::tests::card_samples_match_production_encoder`\n\nRegenerate intentionally: prefix that command with `AFT_UPDATE_LOCAL_SECRET_CARDS=1`.\nTo generate outside the source tree, also set `AFT_LOCAL_SECRET_CARDS_OUTPUT_DIR=<directory>`.\nThe SHA256SUMS file covers the request JSON files, in the table order.\n");
         check_sample(&root.join("SHA256SUMS"), &sums, update);
         check_sample(&root.join("README.md"), &readme, update);
     }

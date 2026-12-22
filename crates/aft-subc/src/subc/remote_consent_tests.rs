@@ -674,3 +674,12 @@ async fn pairings_with_equal_scope_tuples_get_separate_cards_and_bounded_reasons
     assert_eq!(f.list(None).len(), 1);
     assert_eq!(display("a\nb\u{2028}c\t"), "a b c ");
 }
+
+#[test]
+fn remote_folder_cards_never_call_the_fonso_an_agent() {
+    for mode in [Mode::Read, Mode::ReadWrite] {
+        let text = reason("Ada", "Laptop", "site", mode);
+        assert!(text.starts_with("Ada on Laptop wants to "), "{text}");
+        assert!(!crate::local_secret::approval::says_agent(&text), "{text}");
+    }
+}

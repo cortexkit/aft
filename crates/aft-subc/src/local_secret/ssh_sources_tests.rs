@@ -364,14 +364,14 @@ async fn encrypted_file_cards_name_the_file_and_every_signature_needs_new_input(
         assert!(text.contains(passphrase_line));
         assert!(text.contains("sealed_text"));
         assert!(text.contains("AFT unlocks the key itself; ssh never sees the passphrase."));
-        assert!(text.contains("A login gives the agent a shell on host.test as alice."));
+        assert!(text.contains("A login gives the Fonso a shell on host.test as alice."));
         assert!(card["facts"]
             .as_array()
             .unwrap()
             .iter()
             .any(|fact| fact["label"] == "Command"
                 && fact["value"] == "/usr/bin/ssh -o BatchMode=yes alice@host.test 'a b'"));
-        assert!(!text.contains("The agent says"));
+        assert!(!text.contains("The Fonso says"));
     }
 }
 
@@ -437,8 +437,8 @@ async fn agent_hour_rule_covers_another_ssh_not_another_target_or_key() {
         .iter()
         .any(|fact| fact["label"] == "Command"
             && fact["value"] == "/usr/bin/ssh -o BatchMode=yes alice@host.test 'a b'"));
-    assert!(text.contains("A login gives the agent a shell on host.test as alice."));
-    assert!(!text.contains("The agent says"));
+    assert!(text.contains("A login gives the Fonso a shell on host.test as alice."));
+    assert!(!text.contains("The Fonso says"));
 }
 
 #[tokio::test]
