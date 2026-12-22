@@ -434,6 +434,7 @@ pub struct Checkout {
     /// Wakes readers at publication, including the text-only publication
     /// that precedes the rest of a checkout's first build.
     readiness: (Mutex<u64>, std::sync::Condvar),
+    pub(super) resolver_waiters: super::callgraph::resolver_pool::Waiters,
     todo_counts: Mutex<TodoCountMemo>,
 }
 
@@ -989,6 +990,7 @@ impl Checkout {
             memory_epoch,
             refresh_counts: refresh::RefreshCounters::default(),
             readiness: (Mutex::new(0), std::sync::Condvar::new()),
+            resolver_waiters: Default::default(),
             todo_counts: Mutex::new(TodoCountMemo::default()),
         };
         handle.adopt_at_bind()?;
@@ -1642,7 +1644,7 @@ impl Checkout {
         resume::kill_point("stage.resolve");
         let _census = super::callgraph::resolve_checkout_into(
             &mut inputs,
-            self.layer.resolver_threads(),
+            &self.cold_resolver_pool()?,
             measure.then_some(&mut report.memory),
             &scratch,
             super::callgraph::KeyOrderBudget::configured(),
@@ -3212,13 +3214,7 @@ impl Checkout {
             parses,
             configs,
         };
-        let live = LiveCheckout::from_resolved_timed(
-            inputs,
-            resolved,
-            Arc::clone(&published.graph),
-            timings,
-        )
-        .map_err(|error| DataError::Resolve(error.to_string()))?;
+        let live = LiveCheckout::from_resolved(inputs, resolved, Arc::clone(&published.graph));
         Ok(GraphEngine {
             measure_after_publication: false,
             published: Arc::clone(published),

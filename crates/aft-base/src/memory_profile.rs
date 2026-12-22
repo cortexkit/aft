@@ -14,7 +14,7 @@ pub enum MemoryMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MemoryProfile {
-    /// None lets the resolver use all available CPUs.
+    /// An optional upper bound on the resolver's worker count.
     pub resolver_threads: Option<usize>,
     /// None restores the allocator's startup defaults.
     pub decay_ms: Option<isize>,
