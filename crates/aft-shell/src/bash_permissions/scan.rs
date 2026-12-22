@@ -1736,6 +1736,39 @@ pub(super) fn walk_shell_commands(
     )
 }
 
+pub(super) mod write_cwd;
+
+#[cfg(unix)]
+pub(super) fn walk_write_commands(
+    command: &str,
+    cwd: &Path,
+    checkout: &Path,
+    known_directory: &dyn Fn(&Path) -> bool,
+    track_oldpwd: bool,
+    on_command: &mut dyn FnMut(Node<'_>, Option<&Path>, &[PathBuf]),
+) {
+    walk_shell_commands_with_tracking(
+        command,
+        cwd,
+        &[checkout.to_path_buf()],
+        known_directory,
+        ShellWalk {
+            write_checkout: Some(checkout),
+            track_oldpwd,
+            unknown_cwd_effect: &|_| false,
+            discard_guesses: &|_| false,
+        },
+        on_command,
+    );
+}
+
+struct ShellWalk<'a> {
+    write_checkout: Option<&'a Path>,
+    track_oldpwd: bool,
+    unknown_cwd_effect: &'a dyn Fn(Node<'_>) -> bool,
+    discard_guesses: &'a dyn Fn(Node<'_>) -> bool,
+}
+
 fn walk_shell_commands_with_effects(
     command: &str,
     cwd: &Path,
@@ -1745,13 +1778,35 @@ fn walk_shell_commands_with_effects(
     discard_guesses: &dyn Fn(Node<'_>) -> bool,
     on_command: &mut dyn FnMut(Node<'_>, Option<&Path>, &[PathBuf]),
 ) -> Vec<DirectoryTarget> {
+    walk_shell_commands_with_tracking(
+        command,
+        cwd,
+        fallbacks,
+        known_directory,
+        ShellWalk {
+            write_checkout: None,
+            track_oldpwd: false,
+            unknown_cwd_effect,
+            discard_guesses,
+        },
+        on_command,
+    )
+}
+
+fn walk_shell_commands_with_tracking(
+    command: &str,
+    cwd: &Path,
+    fallbacks: &[PathBuf],
+    known_directory: &dyn Fn(&Path) -> bool,
+    walk: ShellWalk<'_>,
+    on_command: &mut dyn FnMut(Node<'_>, Option<&Path>, &[PathBuf]),
+) -> Vec<DirectoryTarget> {
     const MAX_CWD_PATHS: usize = 8;
 
     struct Targets<'a> {
         directories: Vec<DirectoryTarget>,
         on_command: &'a mut dyn FnMut(Node<'_>, Option<&Path>, &[PathBuf]),
-        unknown_cwd_effect: &'a dyn Fn(Node<'_>) -> bool,
-        discard_guesses: &'a dyn Fn(Node<'_>) -> bool,
+        walk: ShellWalk<'a>,
         inherited_home: Option<PathBuf>,
         // Guessed folders for a `cd` the walk can't resolve, besides the one
         // it starts in.
@@ -1769,10 +1824,11 @@ fn walk_shell_commands_with_effects(
         }
     }
 
-    #[derive(Clone, Copy, Default, PartialEq, Eq)]
+    #[derive(Clone, Default, PartialEq, Eq)]
     struct ShellOptions {
         physical: Option<bool>,
         inherited_home: bool,
+        write_bindings: Option<write_cwd::Bindings>,
     }
     impl ShellOptions {
         fn join(self, other: Self) -> Self {
@@ -1783,6 +1839,10 @@ fn walk_shell_commands_with_effects(
                     None
                 },
                 inherited_home: self.inherited_home && other.inherited_home,
+                write_bindings: self
+                    .write_bindings
+                    .zip(other.write_bindings)
+                    .map(|(left, right)| left.join(right)),
             }
         }
     }
@@ -1845,12 +1905,13 @@ fn walk_shell_commands_with_effects(
         fn empty() -> Self {
             Self::Known(Vec::new())
         }
-        fn one(cwd: PathBuf, physical: bool) -> Self {
+        fn one(cwd: PathBuf, physical: bool, write_bindings: Option<write_cwd::Bindings>) -> Self {
             Self::Known(vec![ShellState {
                 cwd,
                 options: ShellOptions {
                     physical: Some(physical),
                     inherited_home: true,
+                    write_bindings,
                 },
                 snapshot_unchanged: true,
                 uncertain_cd_failure: false,
@@ -1862,10 +1923,10 @@ fn walk_shell_commands_with_effects(
         }
         fn options(&self) -> ShellOptions {
             match self {
-                Self::Unknown(options, _) => *options,
+                Self::Unknown(options, _) => options.clone(),
                 Self::Known(states) => states
                     .iter()
-                    .map(|state| state.options)
+                    .map(|state| state.options.clone())
                     .reduce(ShellOptions::join)
                     .unwrap_or_default(),
             }
@@ -1873,7 +1934,7 @@ fn walk_shell_commands_with_effects(
         fn insert(&mut self, state: ShellState) {
             match self {
                 Self::Unknown(options, guesses) => {
-                    *options = options.join(state.options);
+                    *options = options.clone().join(state.options);
                     *guesses = merge_guesses(guesses.take(), Some(vec![state.cwd]));
                 }
                 Self::Known(paths) => {
@@ -1884,9 +1945,9 @@ fn walk_shell_commands_with_effects(
                     // Too many possible shell states make the set unknown; never discard
                     // just the extra folder and keep pretending the set is complete.
                     if paths.len() >= MAX_CWD_PATHS {
-                        let options = paths
-                            .iter()
-                            .fold(state.options, |options, path| options.join(path.options));
+                        let options = paths.iter().fold(state.options, |options, path| {
+                            options.join(path.options.clone())
+                        });
                         let guesses = paths.iter().map(|path| path.cwd.clone()).collect();
                         *self = Self::Unknown(
                             options,
@@ -1936,6 +1997,13 @@ fn walk_shell_commands_with_effects(
         }
         fn with_physical(self, physical: Option<bool>) -> Self {
             self.map_options(|options| options.physical = physical)
+        }
+        fn update_bindings(self, mut update: impl FnMut(&mut write_cwd::Bindings)) -> Self {
+            self.map_options(|options| {
+                if let Some(bindings) = &mut options.write_bindings {
+                    update(bindings);
+                }
+            })
         }
         fn snapshot_unchanged(&self) -> bool {
             match self {
@@ -2055,7 +2123,7 @@ fn walk_shell_commands_with_effects(
         (parsed.args.len() == 1 && parsed.appends_to.is_none() && parsed.heredoc.is_none())
             .then(|| parsed.args.remove(0))
     }
-    fn followable_pushd(parts: &[Part]) -> bool {
+    fn followable_pushd(parts: &[Part], bindings: Option<&write_cwd::Bindings>) -> bool {
         let mut args = parts.iter().skip(1);
         let Some(first) = args.next() else {
             return false;
@@ -2073,7 +2141,7 @@ fn walk_shell_commands_with_effects(
         let word = if raw == "~" || raw.starts_with("~/") {
             literal_word(&format!("\\{raw}"))
         } else {
-            literal_word(raw)
+            literal_word(raw).or_else(|| bindings?.word(raw))
         };
         word.is_some_and(|word| pushd_directory_word(&word, options_ended))
     }
@@ -2149,6 +2217,10 @@ fn walk_shell_commands_with_effects(
     /// The folder `cd` or `pushd` names and the `$PWD` it leaves (`None`
     /// when the scan can't tell). `settled` tells that nothing run before
     /// it in the line can have changed the folders on disk.
+    enum CdTarget {
+        Folder(DirectoryTarget, Option<PathBuf>),
+        RunnerTemp,
+    }
     fn resolve_target(
         head: &str,
         parts: &[Part],
@@ -2156,7 +2228,8 @@ fn walk_shell_commands_with_effects(
         inherited_home: Option<&Path>,
         default_physical: bool,
         settled: bool,
-    ) -> Option<(DirectoryTarget, Option<PathBuf>)> {
+        expand: &impl Fn(&str) -> Option<String>,
+    ) -> Option<CdTarget> {
         let mut physical = default_physical;
         let mut options = true;
         let mut operand = None;
@@ -2208,7 +2281,17 @@ fn walk_shell_commands_with_effects(
             (path, false)
         } else {
             let text = literal_word(raw)
-                .filter(|text| text != "-" && !(head == "pushd" && text.starts_with('+')))?;
+                .filter(|text| text != "-")
+                .or_else(|| expand(raw))?;
+            if text == "-" || (head == "pushd" && text.starts_with('+')) {
+                return None;
+            }
+            if write_cwd::is_runner_temp(&text) {
+                return Some(CdTarget::RunnerTemp);
+            }
+            if text.contains('\0') {
+                return None;
+            }
             if Path::new(&text).is_absolute() {
                 (PathBuf::from(text), true)
             } else {
@@ -2228,7 +2311,7 @@ fn walk_shell_commands_with_effects(
         let follows_fold = physical
             || path == crate::system_temp::resolve_with_existing_ancestors(&joined)
             || (settled && next_cwd.is_dir());
-        Some((
+        Some(CdTarget::Folder(
             DirectoryTarget {
                 path,
                 alternate_path: None,
@@ -2267,7 +2350,7 @@ fn walk_shell_commands_with_effects(
         known_directory: &dyn Fn(&Path) -> bool,
     ) -> Flow {
         let fallbacks = targets.fallbacks.clone();
-        if head == "pushd" && !followable_pushd(parts) {
+        if head == "pushd" && !followable_pushd(parts, incoming.options().write_bindings.as_ref()) {
             // Stack rotation or an unmodeled stack edit cannot establish a
             // successful cwd. Failure still leaves the incoming folder intact.
             return Flow {
@@ -2285,7 +2368,15 @@ fn walk_shell_commands_with_effects(
             .inherited_home
             .as_deref()
             .filter(|_| incoming.options().inherited_home);
-        let mut resolve = |cwd: Option<&Path>, options: ShellOptions, snapshot_unchanged| {
+        let track_oldpwd = targets.walk.track_oldpwd;
+        let write_checkout = targets.walk.write_checkout;
+        let mut resolve = |cwd: Option<&Path>, mut options: ShellOptions, snapshot_unchanged| {
+            let expand = |raw: &str| {
+                options
+                    .write_bindings
+                    .as_ref()?
+                    .operand(raw, head == "cd" && track_oldpwd)
+            };
             let resolved = match options.physical {
                 Some(physical) => resolve_target(
                     head,
@@ -2294,33 +2385,73 @@ fn walk_shell_commands_with_effects(
                     inherited_home,
                     physical,
                     snapshot_unchanged,
+                    &expand,
                 ),
-                None => resolve_target(head, parts, cwd, inherited_home, false, snapshot_unchanged)
-                    .zip(resolve_target(
-                        head,
-                        parts,
-                        cwd,
-                        inherited_home,
-                        true,
-                        snapshot_unchanged,
-                    ))
-                    .map(|((mut logical, logical_cwd), (physical, physical_cwd))| {
+                None => resolve_target(
+                    head,
+                    parts,
+                    cwd,
+                    inherited_home,
+                    false,
+                    snapshot_unchanged,
+                    &expand,
+                )
+                .zip(resolve_target(
+                    head,
+                    parts,
+                    cwd,
+                    inherited_home,
+                    true,
+                    snapshot_unchanged,
+                    &expand,
+                ))
+                .and_then(|(logical, physical)| match (logical, physical) {
+                    (CdTarget::RunnerTemp, CdTarget::RunnerTemp) => Some(CdTarget::RunnerTemp),
+                    (
+                        CdTarget::Folder(mut logical, logical_cwd),
+                        CdTarget::Folder(physical, physical_cwd),
+                    ) => {
                         if logical.path != physical.path {
                             logical.alternate_path = Some(physical.path);
                         }
                         // A divergent logical/physical walk cannot establish the
                         // next folder, even if one candidate is allowed remotely.
                         let next_cwd = logical_cwd.filter(|cwd| Some(cwd) == physical_cwd.as_ref());
-                        (logical, next_cwd)
-                    }),
+                        Some(CdTarget::Folder(logical, next_cwd))
+                    }
+                    _ => None,
+                }),
             };
-            if let Some((target, next_cwd)) = resolved {
-                let known_success = snapshot_unchanged
-                    && known_directory(&target.path)
+            if track_oldpwd && resolved.is_some() {
+                if let Some(bindings) = &mut options.write_bindings {
+                    bindings.remember_previous(cwd);
+                }
+            }
+            if matches!(resolved, Some(CdTarget::RunnerTemp)) {
+                // There is no local path for the runner's temp directory, and
+                // the starting checkout is not a useful guess for a scratch cd.
+                success = success.clone().union(Paths::Unknown(options, None));
+                return true;
+            }
+            if let Some(CdTarget::Folder(target, next_cwd)) = resolved {
+                let literal_temp = |path: &Path| {
+                    write_checkout.is_some_and(|checkout| {
+                        !path.starts_with(checkout)
+                            && (path.starts_with("/tmp") || path.starts_with("/private/tmp"))
+                    })
+                };
+                // A scratch path may be created by an earlier command. An
+                // absolute checkout path can also re-anchor an unplaced script.
+                let known = |path: &Path| {
+                    literal_temp(path)
+                        || ((snapshot_unchanged || (track_oldpwd && cwd.is_none_or(literal_temp)))
+                            && known_directory(path))
+                };
+                let known_success = known(&target.path)
                     && target
                         .alternate_path
                         .as_ref()
-                        .is_none_or(|path| known_directory(path));
+                        .is_none_or(|path| known(path));
                 if let Some(next_cwd) = next_cwd {
                     success.insert(ShellState {
                         cwd: next_cwd,
@@ -2353,7 +2484,7 @@ fn walk_shell_commands_with_effects(
                 for state in paths {
                     if !resolve(
                         Some(state.cwd.as_path()),
-                        state.options,
+                        state.options.clone(),
                         state.snapshot_unchanged,
                     ) {
                         let mut unchanged = state.clone();
@@ -2364,13 +2495,16 @@ fn walk_shell_commands_with_effects(
                 }
             }
             Paths::Unknown(options, guesses) => {
-                if !resolve(None, *options, false) {
+                let known_success = resolve(None, options.clone(), false);
+                if !known_success {
                     failure = incoming.clone();
                 }
                 // A relative destination from an unknown folder is guessed
                 // from each guess of that folder. The guesses are never
                 // reported as directory targets.
-                if let Paths::Unknown(_, success_guesses @ None) = &mut success {
+                if let (false, Paths::Unknown(_, success_guesses @ None)) =
+                    (known_success, &mut success)
+                {
                     *success_guesses = guesses
                         .as_ref()
                         .and_then(|guesses| {
@@ -2384,8 +2518,16 @@ fn walk_shell_commands_with_effects(
                                         inherited_home,
                                         options.physical.unwrap_or(false),
                                         false,
+                                        &|_| None,
                                     )
-                                    .map(|(target, next_cwd)| next_cwd.unwrap_or(target.path))
+                                    .and_then(|target| {
+                                        match target {
+                                            CdTarget::Folder(target, next_cwd) => {
+                                                Some(next_cwd.unwrap_or(target.path))
+                                            }
+                                            CdTarget::RunnerTemp => None,
+                                        }
+                                    })
                                 })
                                 .collect::<Option<Vec<_>>>()
                         })
@@ -2623,21 +2765,34 @@ fn walk_shell_commands_with_effects(
                     for value in node.children_by_field_name("value", &mut cursor) {
                         inspect_substitutions(value, source, &incoming, targets, known_directory);
                     }
-                    let incoming = if node
-                        .child_by_field_name("variable")
-                        .is_some_and(|name| node_text(source, name) == "HOME")
+                    let variable = node.child_by_field_name("variable");
+                    let incoming = if variable.is_some_and(|name| node_text(source, name) == "HOME")
                     {
                         incoming.forget_home()
                     } else {
                         incoming
                     };
+                    let incoming = if let Some(name) = variable {
+                        incoming
+                            .update_bindings(|bindings| bindings.forget(node_text(source, name)))
+                    } else {
+                        incoming
+                    };
                     let iteration =
                         evaluate(body, source, incoming.clone(), targets, known_directory);
-                    return Flow::either(if iteration.all().options().inherited_home {
+                    let after_iteration = iteration.all().options();
+                    let incoming = if after_iteration.inherited_home {
                         incoming
                     } else {
                         incoming.forget_home()
-                    });
+                    };
+                    return Flow::either(incoming.map_options(|options| {
+                        options.write_bindings = options
+                            .write_bindings
+                            .take()
+                            .zip(after_iteration.write_bindings.clone())
+                            .map(|(before, after)| before.join(after));
+                    }));
                 }
                 inspect_independent_children(
                     node,
@@ -2708,6 +2863,9 @@ fn walk_shell_commands_with_effects(
                     found
                 };
                 let preserves_snapshot = head.as_deref() == Some("cd")
+                    || (targets.walk.track_oldpwd
+                        && head.as_deref() == Some("pushd")
+                        && !command_has_setup())
                     || (matches!(set, Some((SetModeChange::Unchanged, true)))
                         && !command_has_setup());
                 let incoming = if preserves_snapshot && !has_substitution {
@@ -2715,7 +2873,7 @@ fn walk_shell_commands_with_effects(
                 } else {
                     incoming.invalidate_snapshot()
                 };
-                if (targets.unknown_cwd_effect)(node) {
+                if (targets.walk.unknown_cwd_effect)(node) {
                     return Flow::either(Paths::Unknown(ShellOptions::default(), None));
                 }
                 let mut flow = match head.as_deref() {
@@ -2773,7 +2931,7 @@ fn walk_shell_commands_with_effects(
                 // A caller can require a resolved destination rather than a
                 // guess. Keep the destinations the walk actually resolved.
                 if let Paths::Unknown(_, guesses) = &mut flow.success {
-                    if (targets.discard_guesses)(node) {
+                    if (targets.walk.discard_guesses)(node) {
                         *guesses = None;
                     }
                 }
@@ -2781,7 +2939,27 @@ fn walk_shell_commands_with_effects(
             }
             _ => {}
         }
-        let flow = evaluate_sequence(node, source, incoming, targets, known_directory);
+        let mut flow = evaluate_sequence(node, source, incoming, targets, known_directory);
+        if targets.walk.write_checkout.is_some() {
+            let update = |bindings: &mut write_cwd::Bindings| match node.kind() {
+                "variable_assignment" => bindings.assign(node_text(source, node)),
+                "unset_command" => {
+                    let mut cursor = node.walk();
+                    for child in node.named_children(&mut cursor) {
+                        if let Some(name) = literal_word(node_text(source, child)) {
+                            bindings.forget(&name);
+                        } else {
+                            bindings.forget_all();
+                        }
+                    }
+                }
+                _ => {}
+            };
+            if matches!(node.kind(), "variable_assignment" | "unset_command") {
+                flow.success = flow.success.update_bindings(update);
+                flow.failure = flow.failure.update_bindings(update);
+            }
+        }
         if changes_home(node, source) {
             Flow {
                 success: flow.success.forget_home(),
@@ -2857,11 +3035,11 @@ fn walk_shell_commands_with_effects(
         flow.unwrap_or_else(|| Flow::either(incoming))
     }
 
+    let write_bindings = walk.write_checkout.map(|_| write_cwd::Bindings::new());
     let mut targets = Targets {
         directories: Vec::new(),
         on_command,
-        unknown_cwd_effect,
-        discard_guesses,
+        walk,
         // Match local shell path interpretation. A bash request cannot
         // override HOME through its env argument.
         inherited_home: std::env::home_dir().filter(|path| path.is_absolute()),
@@ -2873,7 +3051,7 @@ fn walk_shell_commands_with_effects(
         let _ = evaluate(
             tree.root_node(),
             command,
-            Paths::one(cwd.to_path_buf(), false),
+            Paths::one(cwd.to_path_buf(), false, write_bindings),
             &mut targets,
             known_directory,
         );
