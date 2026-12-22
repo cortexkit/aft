@@ -5,7 +5,7 @@ use super::*;
 use crate::subc::test_support::test_root;
 use aft_engine::test_bridge::{
     display_data::memory_profile::with_memory_walk_clock_for_test,
-    search_misc::{WatcherCountersTestExt as _, WatcherOverflowPrefix},
+    search_misc::watcher_backend::counters::WatcherOverflowPrefix,
 };
 
 fn context(root: &ProjectRootId, storage: &Path) -> Arc<AppContext> {
