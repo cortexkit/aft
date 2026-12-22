@@ -25,6 +25,8 @@ impl PausedReattachClock {
             pauses: Default::default(),
             #[cfg(test)]
             worker_exits: tokio::sync::watch::channel(0).0,
+            #[cfg(test)]
+            stream_waits: tokio::sync::watch::channel(0).0,
         });
         assert!(reattach_clocks()
             .lock()
@@ -45,6 +47,11 @@ impl PausedReattachClock {
     #[cfg(test)]
     pub(super) fn worker_exits(&self) -> tokio::sync::watch::Receiver<u64> {
         self.clock.worker_exits.subscribe()
+    }
+
+    #[cfg(test)]
+    pub(super) fn stream_waits(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.clock.stream_waits.subscribe()
     }
 
     #[cfg(test)]

@@ -5,7 +5,7 @@ use super::super::{
 use super::{admission, state, wire::*};
 use crate::bash_background::persistence::BgMode;
 use crate::bash_background::registry::{
-    ShellReader, ShellSnapshotCache, ShellStop, STOPPED_BY_PERSON_REASON,
+    ShellReader, ShellSnapshotCache, ShellStop, ShellViewer, ShellViewers, STOPPED_BY_PERSON_REASON,
 };
 use crate::bash_background::BgTaskStatus;
 use crate::db::access_grant_rows::GrantHolder;
@@ -44,6 +44,8 @@ impl SampleRows {
 struct Subscription {
     cancel: CancellationToken,
     done: watch::Receiver<bool>,
+    /// Keeps the watchdogs sampling output while this app is subscribed.
+    _viewer: ShellViewer,
 }
 
 struct OperationLog {
@@ -182,6 +184,9 @@ pub(in crate::subc) struct Service {
     changed: watch::Sender<u64>,
     refresh_gate: Mutex<()>,
     subscriptions: Mutex<HashMap<(RouteChannel, u64), Subscription>>,
+    /// Counts the subscriptions above for every project's watchdog pass. The
+    /// service's own metadata subscription is not a viewer.
+    viewers: Arc<ShellViewers>,
     draining: AtomicBool,
     stop: CancellationToken,
     #[cfg(test)]
@@ -227,6 +232,7 @@ impl Service {
             changed: watch::channel(0).0,
             refresh_gate: Mutex::new(()),
             subscriptions: Mutex::new(HashMap::new()),
+            viewers: Arc::default(),
             draining: AtomicBool::new(false),
             stop: CancellationToken::new(),
             #[cfg(test)]
@@ -287,6 +293,11 @@ impl Service {
     }
 
     async fn refresh(&self, include_rows: bool) {
+        if include_rows {
+            // A direct request reports output written up to now, not up to the
+            // last watchdog pass.
+            self.viewers.expire_samples();
+        }
         self.refresh_inner(SampleRows::requested(include_rows), false, None)
             .await;
     }
@@ -324,7 +335,13 @@ impl Service {
         #[cfg(test)]
         let fixed_revisions = self.fixed_revisions;
         mark("refresh_collect");
+        let viewers = Arc::clone(&self.viewers);
         let collected = tokio::task::spawn_blocking(move || {
+            // A project opened since the last refresh gets its first rows from
+            // this one, so its watchdog need not know the viewers any earlier.
+            for ctx in executor.actor_contexts() {
+                ctx.bash_background().share_shell_viewers(&viewers);
+            }
             #[cfg(test)]
             if let Some((revision, generation)) = fixed_revisions {
                 return collect_with_revisions(
@@ -524,6 +541,7 @@ impl Service {
                     Subscription {
                         cancel: cancel.clone(),
                         done: completion,
+                        _viewer: self.viewers.watch(),
                     },
                 );
                 drop(subscriptions);

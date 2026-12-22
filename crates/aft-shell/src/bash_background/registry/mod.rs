@@ -1050,6 +1050,8 @@ mod poll_artifacts;
 mod scratch_retention;
 #[path = "../shell_registry.rs"]
 mod shell_registry;
+#[path = "../shell_viewers.rs"]
+mod shell_viewers;
 mod task_row_mirror;
 #[cfg(test)]
 mod task_row_mirror_tests;
@@ -1058,6 +1060,7 @@ mod terminal_persist;
 mod terminal_watch_ack;
 
 pub use shell_registry::{ShellReader, ShellSnapshot, ShellSnapshotCache, SHELL_MASK_WITHHELD};
+pub use shell_viewers::{ShellViewer, ShellViewers};
 #[path = "../replay_liveness.rs"]
 mod replay_liveness;
 #[path = "../task_image_cleanup.rs"]
@@ -1374,6 +1377,9 @@ pub(crate) struct RegistryInner {
     live_delivery_sessions: Mutex<LiveDelivery>,
     retain_unrouted_completions: AtomicBool,
     completion_delivery_listener: Mutex<Option<completion_listener::Listener>>,
+    /// The apps watching the shells list, once its service has read this
+    /// registry (see `share_shell_viewers`).
+    shell_viewers: RwLock<Option<Arc<ShellViewers>>>,
     live_delivery_lock_diagnostics: Arc<crate::lock_diagnostics::LockDiagnostics>,
     wait_detach: Mutex<WaitDetachState>,
     wait_registered_tasks: Mutex<HashMap<String, HashSet<String>>>,
@@ -2243,6 +2249,7 @@ impl BgTaskRegistry {
                 live_delivery_sessions: Mutex::new(LiveDelivery::default()),
                 retain_unrouted_completions: AtomicBool::new(false),
                 completion_delivery_listener: Mutex::default(),
+                shell_viewers: RwLock::default(),
                 live_delivery_lock_diagnostics: crate::lock_diagnostics::LockDiagnostics::new(
                     file!(),
                 ),

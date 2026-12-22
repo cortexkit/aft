@@ -630,6 +630,8 @@ impl BgTaskRegistry {
             #[cfg(unix)]
             remote_cancel_notify: tokio::sync::Notify::new(),
             #[cfg(unix)]
+            remote_control: Default::default(),
+            #[cfg(unix)]
             local_capture_command: Default::default(),
             #[cfg(unix)]
             runon_copy_overlaps: Mutex::default(),
