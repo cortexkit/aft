@@ -144,6 +144,35 @@ fn local_secret_files_are_readable_but_not_writable_at_every_level() {
     assert_eq!(unsandboxed, SpawnPlan::Unsandboxed);
 }
 
+#[test]
+fn only_linux_shows_the_listed_files_as_the_users_own() {
+    use crate::sandbox_spawn::native_profile::{optional_rules, NativeBackend};
+    let root = tempfile::tempdir().unwrap();
+    let mut profile = SandboxProfile::build(
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+        root.path().to_owned(),
+    )
+    .unwrap();
+    let rules = |profile: &SandboxProfile, backend| optional_rules(profile, backend).unwrap();
+    profile.linux_mounts = Some(Default::default());
+    let plain = rules(&profile, NativeBackend::Linux);
+    assert!(plain.user_owned_files.is_empty());
+    let files = vec![PathBuf::from("/usr/lib/proxy.conf")];
+    profile.linux_mounts.as_mut().unwrap().user_owned_files = files.clone();
+    let mut expected = plain.clone();
+    expected.user_owned_files = files;
+    assert_eq!(rules(&profile, NativeBackend::Linux), expected);
+    assert!(rules(&profile, NativeBackend::Seatbelt)
+        .user_owned_files
+        .is_empty());
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn local_secret_proxy_cannot_reopen_a_protected_loopback_port() {

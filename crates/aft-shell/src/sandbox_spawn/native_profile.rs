@@ -197,12 +197,21 @@ fn local_secret_resources(
 /// shell may ask a system service to start a program, because that program
 /// would not inherit the sandbox. Seatbelt calls with a registered helper or
 /// proxy also get their exact paths, which the launcher validates before exec.
+/// Linux calls name the files that must show as the user's own: bubblewrap
+/// shows root's files as nobody's, and ssh refuses such configuration files.
 pub fn optional_rules(
     profile: &SandboxProfile,
     backend: NativeBackend,
 ) -> Result<native::SandboxOptionalRules, String> {
     let mut rules = native::SandboxOptionalRules::default();
     rules.deny_app_launch = true;
+    if let Some(mounts) = profile
+        .linux_mounts
+        .as_ref()
+        .filter(|_| backend == NativeBackend::Linux)
+    {
+        rules.user_owned_files = mounts.user_owned_files.clone();
+    }
     let Some(local) =
         local_secret_resources(profile).filter(|_| backend == NativeBackend::Seatbelt)
     else {
