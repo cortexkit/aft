@@ -74,3 +74,44 @@ fn linux_failures_with_another_cause_are_not_taken_for_a_refusal() {
         bus(&["/run/user/1000/bus"], false)
     ));
 }
+
+#[test]
+fn macos_refusals_are_recognized() {
+    for message in [
+        "_LSOpenURLsWithCompletionHandler() failed with error -54.",
+        "_LSOpenURLsWithCompletionHandler() failed for the application /tmp/Marker.app with error -54 for the file /tmp/file.txt.",
+        "_LSOpenURLsWithCompletionHandler() failed with error -54 for the URL https://example.invalid/.",
+        "The application /tmp/Marker.app cannot be opened for an unexpected reason, error=Error Domain=NSOSStatusErrorDomain Code=-54 \"permErr\"",
+        "105:111: execution error: File permission error. (-54)",
+        "/tmp/sample.scpt:0:40: execution error: File permission error. (-54)",
+        "33:37: execution error: Finder got an error: Application isn\u{2019}t running. (-600)",
+        "execution error: Error: Error: Application isn't running. (-600)",
+    ] {
+        assert!(shown_on_macos(&format!("working\n{message}\r\n")), "{message}");
+        if !message.contains(": execution error") {
+            assert!(!shown_on_macos(&format!("note: {message}")), "{message}");
+        }
+    }
+}
+
+#[test]
+fn macos_failures_with_another_cause_are_not_taken_for_a_refusal() {
+    for message in [
+        "",
+        "The file /tmp/missing.txt does not exist.",
+        "Unable to find application named 'NoSuchAppAtAll'",
+        "LSCopyApplicationURLsForBundleIdentifier() failed while trying to determine the application with bundle identifier no.such.bundle.",
+        "No application knows how to open URL x-none-scheme://abc (Error Domain=NSOSStatusErrorDomain Code=-10814 \"kLSApplicationNotFoundErr: E.g. no application claims the file\").",
+        "_LSOpenURLsWithCompletionHandler() failed with error -10810.",
+        "_LSOpenURLsWithCompletionHandler() failed with error -540.",
+        // The computer has no login session.
+        "The application cannot be opened for an unexpected reason, error=Error Domain=RBSRequestErrorDomain Code=5 \"Launch failed.\"",
+        "37:45: execution error: Can\u{2019}t get application \"NoSuchAppAtAll\". (-1728)",
+        "6:12: execution error: boom (-2700)",
+        "29:37: execution error: An error of type -10810 has occurred. (-10810)",
+        "sh: /usr/bin/at: Operation not permitted",
+        "my-tool: execution error: no permission (-54)",
+    ] {
+        assert!(!shown_on_macos(message), "{message}");
+    }
+}

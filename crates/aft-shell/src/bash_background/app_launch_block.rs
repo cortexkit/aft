@@ -149,14 +149,47 @@ fn shown_on_linux(output: &str, bus: impl FnOnce() -> SessionBus) -> bool {
     })
 }
 
+/// macOS answers a refused request to open something with error -54, and a
+/// refused Apple event with error -600, "the application isn't running". The
+/// second is safe to match because no sandboxed shell can send such an event,
+/// whether the application runs or not. `osascript` prints both messages in the
+/// person's language, so only the numbers count there.
 fn shown_on_macos(output: &str) -> bool {
-    let _ = lines(output);
-    false
+    lines(output).iter().any(|line| {
+        // open, up to macOS 26
+        if let Some(rest) = line.strip_prefix("_LSOpenURLsWithCompletionHandler() failed ") {
+            return rest
+                .split_once("with error -54")
+                .is_some_and(|(_, end)| end.starts_with(['.', ' ']));
+        }
+        // open, from macOS 27
+        if let Some(rest) = line.strip_prefix("The application ") {
+            return rest.contains(
+                "cannot be opened for an unexpected reason, error=Error Domain=NSOSStatusErrorDomain Code=-54 ",
+            );
+        }
+        // osascript, which puts the script's name and position in front
+        line.split_once("execution error: ")
+            .is_some_and(|(position, message)| {
+                (position.is_empty() || ends_with_position(position))
+                    && (message.ends_with(" (-54)") || message.ends_with(" (-600)"))
+            })
+    })
+}
+
+/// Whether text ends with `<start>:<end>: `, a place in an AppleScript.
+fn ends_with_position(text: &str) -> bool {
+    let number = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    let mut parts = text.strip_suffix(": ").unwrap_or_default().rsplit(':');
+    parts.next().is_some_and(number) && parts.next().is_some_and(number)
 }
 
 /// What a refused command printed, for tests that need one example.
 #[cfg(all(test, target_os = "linux"))]
 pub(super) const SAMPLE: &str = "sandbox-launch: profile=standard backend=bwrap unenforced=[]\nError connecting: Could not connect: Operation not permitted\n";
+
+#[cfg(all(test, target_os = "macos"))]
+pub(super) const SAMPLE: &str = "_LSOpenURLsWithCompletionHandler() failed with error -54.\n";
 
 #[cfg(test)]
 #[path = "app_launch_block_tests.rs"]
