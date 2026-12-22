@@ -112,14 +112,10 @@ pub(super) const ADMISSION_UNCONFIRMED_NOTE: &str =
 /// are no longer admitted that way.
 const QUEUE_WAIT_LIMIT_CAP_S: u64 = 21_600;
 
-/// Windows and macOS have one build machine each, which runs one job at a
-/// time, so their queues often take several hours. A job that gives up early
-/// starts again at the end of the queue.
-const SINGLE_MACHINE_DEFAULT_QUEUE_WAIT_S: u64 = 14_400;
-
-fn has_single_machine(platform: Option<&Platform>) -> bool {
-    matches!(platform, Some(Platform::Windows | Platform::Macos))
-}
+/// How long a job without an explicit timeout waits for a build machine. The
+/// machines are few on every platform, so a queue can take several hours, and
+/// a job that gives up early starts again at the end of it.
+const DEFAULT_QUEUE_WAIT_S: u64 = 14_400;
 
 /// Bound the default queue wait without duplicating the runner's routing decisions.
 pub(super) fn recovery_queue_wait_allowance(run_timeout: Duration) -> Duration {
@@ -127,18 +123,14 @@ pub(super) fn recovery_queue_wait_allowance(run_timeout: Duration) -> Duration {
 }
 
 /// Persisted tasks do not distinguish default from explicit timeouts, so allow
-/// the single-machine default even when an explicit timeout may have set a lower limit.
+/// the default wait even when an explicit timeout may have set a lower limit.
 pub(super) fn task_recovery_queue_wait_allowance(
     metadata: &PersistedTask,
     run_timeout: Duration,
 ) -> Duration {
     let allowance = recovery_queue_wait_allowance(run_timeout);
-    if metadata
-        .remote
-        .as_ref()
-        .is_some_and(|remote| has_single_machine(remote.requested_platform.as_ref()))
-    {
-        allowance.max(Duration::from_secs(SINGLE_MACHINE_DEFAULT_QUEUE_WAIT_S))
+    if metadata.remote.is_some() {
+        allowance.max(Duration::from_secs(DEFAULT_QUEUE_WAIT_S))
     } else {
         allowance
     }
@@ -146,13 +138,11 @@ pub(super) fn task_recovery_queue_wait_allowance(
 
 pub(super) fn request_queue_wait_limit_s(
     hard_kill: super::super::super::HardKill,
-    platform: Option<Platform>,
     timeout_seconds: u64,
-) -> Option<u64> {
+) -> u64 {
     match hard_kill {
-        super::super::super::HardKill::After(_) => Some(queue_wait_limit_s(timeout_seconds)),
-        _ if has_single_machine(platform.as_ref()) => Some(SINGLE_MACHINE_DEFAULT_QUEUE_WAIT_S),
-        _ => None,
+        super::super::super::HardKill::After(_) => queue_wait_limit_s(timeout_seconds),
+        _ => DEFAULT_QUEUE_WAIT_S,
     }
 }
 
