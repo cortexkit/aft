@@ -22,7 +22,7 @@ pub const RETENTION_MS: i64 = 7 * 24 * 60 * 60 * 1_000;
 const BATCH: i64 = 256;
 /// Tombstones written per transaction. Tool calls wait while one runs, so it
 /// must stay short even when each tombstone's pages come from the disk.
-const STEP: usize = 16;
+const STEP: usize = 4;
 /// End-time rows one maintenance pass examines for pruning. Most expired
 /// tombstones can never be pruned (see [`PRUNABLE`]), so a search that ran
 /// until it found a prunable one would read all of them on every pass. Instead
@@ -177,7 +177,8 @@ type Step<'a> = &'a mut dyn FnMut(&Connection) -> rusqlite::Result<usize>;
 /// continues.
 struct Window<C> {
     due: Vec<TombstoneKey>,
-    /// Rows read to find them.
+    /// Rows read to find them. Only the tests read it.
+    #[cfg_attr(not(test), allow(dead_code))]
     examined: usize,
     start: Option<C>,
     next: Option<C>,
