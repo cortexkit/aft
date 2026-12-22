@@ -30,7 +30,37 @@ fn check_remote_arguments(args: &Value) -> Result<(), ErrorBody> {
             return Err(unavailable(argument, TOOL_UNAVAILABLE_CODE));
         }
     }
+    // Ignoring an unreadable folder would run the command in the shared folder.
+    if !args["workdir"].is_null() && !args["workdir"].is_string() {
+        return Err(ErrorBody::new(
+            "invalid_request",
+            "bash: 'workdir' must be a string",
+        ));
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod argument_tests {
+    use super::*;
+
+    #[test]
+    fn remote_shell_refuses_a_workdir_that_is_not_a_string() {
+        for workdir in [json!(5), json!(["sub"]), json!({"path": "sub"})] {
+            let error =
+                check_remote_arguments(&json!({"command": "ls", "workdir": workdir})).unwrap_err();
+            assert_eq!(error.code, "invalid_request");
+            assert_eq!(error.message, "bash: 'workdir' must be a string");
+        }
+        for args in [
+            json!({"command": "ls"}),
+            json!({"command": "ls", "workdir": null}),
+            json!({"command": "ls", "workdir": ""}),
+            json!({"command": "ls", "workdir": "sub"}),
+        ] {
+            assert!(check_remote_arguments(&args).is_ok(), "{args}");
+        }
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]

@@ -1380,6 +1380,18 @@ describe("permission audit regressions", () => {
     expect(bridgeRoots[0]).toBe(project);
   });
 
+  test("aft_safety undo refuses files before it asks for anything", async () => {
+    const { project } = await makeProjectAndExternalDirs();
+    const askCalls: AskCall[] = [];
+    const sdkCtx = createSdkContext(project, recordingAsk(askCalls));
+    const { calls, tools } = createHarness(safetyTools);
+    await expect(tools.aft_safety.execute({ op: "undo", files: ["a.ts"] }, sdkCtx)).rejects.toThrow(
+      "aft_safety: 'files' isn't used by undo;",
+    );
+    expect(askCalls).toEqual([]);
+    expect(calls).toEqual([]);
+  });
+
   test("aft_safety checkpoint rejects an engine outside-access ask before mutation", async () => {
     const { project, external } = await makeProjectAndExternalDirs();
     const askCalls: AskCall[] = [];

@@ -440,6 +440,7 @@ struct PreparedWatcher {
     thread_id: thread::ThreadId,
     sees_config: Option<bool>,
     attached: Arc<AtomicBool>,
+    start: crate::context::ProjectWatcherStart,
 }
 
 #[cfg(test)]
@@ -493,6 +494,7 @@ impl PreparedWatcher {
         expected_gap_epoch: Option<u64>,
         reconcile_on_attach: bool,
     ) -> bool {
+        self.start.installing();
         if !ctx.install_watcher_runtime_with_thread_id(
             self.dispatch,
             self.runtime,
@@ -502,6 +504,7 @@ impl PreparedWatcher {
         ) {
             return false;
         }
+        self.start.installed();
         if let Some(sees_config) = self.sees_config {
             ctx.config_live()
                 .set_project_watcher_sees_config(sees_config);
@@ -605,11 +608,14 @@ where
     let thread_shutdown = Arc::clone(&shutdown);
     let attached = Arc::new(AtomicBool::new(false));
     let thread_attached = Arc::clone(&attached);
+    let start = ctx.project_watcher_start(root_path);
+    let thread_start = start.clone();
 
     let root_path = root_path.to_path_buf();
     let watcher_counters = crate::context::watcher_counters_for_root(&root_path);
     let db = ctx.database_for_background_observation();
     watcher_filter::load_watcher_observations(&root_path, &watcher_counters, db.as_ref());
+    let watched_root = root_path.clone();
     let check_config_on_attach = ctx.config_live().project_config_attach_check();
     let filter_config = WatcherFilterConfig::new(root_path.clone(), ctx.git_common_dir())
         .with_config_reload_signal(ctx.config_live().signal());
@@ -628,9 +634,20 @@ where
                     move |root: PathBuf,
                           extra_watch_paths: Vec<PathBuf>,
                           tx: crate::watcher_filter::RawEventSender| {
-                        let result = attach(root, extra_watch_paths, tx);
+                        // The watcher thread holds both until the watch ends.
+                        // The session hears of the attachment first, so a
+                        // watched folder never misses that walk.
+                        let result = attach(root, extra_watch_paths, tx).map(|watcher| {
+                            crate::parent_search::watcher_attached(&watched_root);
+                            let live =
+                                crate::watcher_backend::counters::LiveWatch::new(watcher_counters);
+                            (live, watcher)
+                        });
                         if result.is_ok() {
                             thread_attached.store(true, Ordering::Release);
+                            thread_start.attached();
+                        } else {
+                            thread_start.failed();
                         }
                         if let Some(start_tx) = start_tx {
                             let _ = start_tx.send(
@@ -671,12 +688,16 @@ where
         }
     };
 
+    let thread_id = join.thread().id();
+    let mut runtime = WatcherThreadHandle::new(shutdown, join);
+    runtime.set_attached_flag(Arc::clone(&attached));
     let prepared = PreparedWatcher {
         dispatch: dispatch_rx,
-        thread_id: join.thread().id(),
-        runtime: WatcherThreadHandle::new(shutdown, join),
+        thread_id,
+        runtime,
         sees_config: None,
         attached,
+        start,
     };
     if sync_start {
         let ready = match start_rx.recv_timeout(Duration::from_secs(5)) {
@@ -815,6 +836,82 @@ mod initial_watcher_tests {
         assert!(!ctx.watcher_runtime_active());
         crate::runtime_drain::standalone_root_configured(&ctx);
         ctx
+    }
+
+    /// The watch attaches after the session walked its folder, and again after
+    /// a restart. A repository added before either one has no event of its own.
+    #[test]
+    fn attaching_a_parent_folders_watcher_looks_for_repositories_added_before() {
+        use crate::parent_search as parent;
+        let project = tempfile::tempdir().unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("first/.git")).unwrap();
+        let ctx = crate::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            Config {
+                project_root: Some(root.clone()),
+                storage_dir: Some(storage.path().to_path_buf()),
+                ..Config::default()
+            },
+        );
+        ctx.set_canonical_cache_root(root.clone());
+        let planes = parent::RequestedPlanes {
+            trigram: true,
+            semantic: false,
+            callgraph: false,
+        };
+        assert!(parent::prepare_with_budget(
+            &root,
+            planes,
+            Duration::from_secs(30)
+        ));
+        assert!(parent::activate(
+            &ctx,
+            &root,
+            storage.path(),
+            &ctx.config().semantic
+        ));
+        let session = parent::session_for_root(&root).unwrap();
+        assert!(session.wait_rounds(1, Duration::from_secs(30)));
+        let wait_for = |what: &str, done: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !done() {
+                assert!(Instant::now() < deadline, "{what} never happened");
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        for (added, children) in [("second", 2), ("third", 3)] {
+            // Held here, a walk cannot find the new repository first, and
+            // what the attachment told the session stays visible.
+            let hold = parent::hold_discovery_for_test(&root);
+            fs::create_dir_all(root.join(added).join(".git")).unwrap();
+            assert!(session.coverage().unchecked.is_empty(), "before {added}");
+            let result = configure_project_watcher(&ctx, ctx.configure_generation(), |wait| {
+                prepare_project_watcher_runtime(
+                    &ctx,
+                    &root,
+                    Vec::new(),
+                    |_, _, tx| Ok::<_, &'static str>(tx),
+                    |builder, job| builder.spawn(job),
+                    wait,
+                )
+            });
+            assert_eq!(result, Some(true));
+            wait_for("the attachment's request to look again", &|| {
+                session.coverage().unchecked == [root.clone()]
+            });
+            drop(hold);
+            wait_for("the added repository", &|| {
+                session.children().len() == children
+            });
+            wait_for("the end of the gap", &|| {
+                session.coverage().unchecked.is_empty()
+            });
+        }
+        ctx.stop_watcher_runtime();
+        parent::deactivate(&root);
     }
 
     #[test]
@@ -2767,8 +2864,8 @@ fn handle_configure_prepared(
     register_runtime_hooks();
     let response = configure_prepared(req, ctx, prepared, None);
     if response.success {
-        // The rebind's rescan runs in the configure tail, after this reply;
-        // marking it now keeps a query sent at once from answering without it.
+        // Started before this reply, so a query sent at once waits for what the
+        // comparison with the disk finds. The configure tail then relies on it.
         crate::data_layer::runtime::rebind_configured(ctx);
     }
     response
@@ -5038,6 +5135,7 @@ fn run_configure_maintenance_unit_inner(
                     }
                 }
             }
+            ctx.project_watcher_start_decided();
             // The project watcher may or may not cover the project config file
             // now; start or stop the root's own config file watch to match.
             crate::config_live::sync_config_watches(ctx);
@@ -10786,6 +10884,10 @@ mod tests {
 #[cfg(test)]
 #[path = "configure_live_reload_tests.rs"]
 mod live_reload_tests;
+
+#[cfg(test)]
+#[path = "configure/rebind_comparison_tests.rs"]
+mod rebind_comparison_tests;
 
 #[cfg(any(test, feature = "test-support"))]
 use aft_engine::test_bridge::display_data::AppContextTestExt as _;

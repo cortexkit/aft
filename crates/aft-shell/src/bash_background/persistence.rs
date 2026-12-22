@@ -384,6 +384,10 @@ pub(super) struct RemoteCaptureNotes {
     pub(super) commands: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) worktree_include_report: Option<String>,
+    /// The `return_paths` files as they were at submission, in request order.
+    /// A file that differs when its copy arrives was changed in the meantime.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) return_files_submitted: Vec<Option<super::registry::local_edits::FileStamp>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -445,9 +449,12 @@ pub struct PersistedTask {
     /// caller's `timeout`. Only the default may be extended while a delegated
     /// worker waits on the task, and that must still hold after a restart
     /// reloads the task from this record. Absent (false) on records written
-    /// before AFT recorded it; such a task is never extended.
+    /// before AFT recorded it; waits do not renew those records.
     #[serde(default, skip_serializing_if = "is_false")]
     pub default_hard_kill: bool,
+    /// Distinguish an explicit extension from a delegated worker's wait renewal.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub timeout_explicitly_extended: bool,
     /// Windows remote exit codes can exceed i32::MAX. Using i64 preserves all
     /// their bits and also stores signed local process exit codes unchanged.
     pub exit_code: Option<i64>,
@@ -734,6 +741,7 @@ impl PersistedTask {
             duration_ms: None,
             timeout_ms,
             default_hard_kill: false,
+            timeout_explicitly_extended: false,
             exit_code: None,
             exit_marker_unavailable: None,
             child_pid: None,
@@ -937,6 +945,7 @@ impl From<BashTaskRow> for PersistedTask {
             duration_ms: finished_at.map(|finished_at| finished_at.saturating_sub(started_at)),
             timeout_ms: row.timeout_ms.and_then(|value| u64::try_from(value).ok()),
             default_hard_kill: false,
+            timeout_explicitly_extended: false,
             exit_code: row.exit_code,
             exit_marker_unavailable: None,
             child_pid: row.pid.and_then(|value| u32::try_from(value).ok()),

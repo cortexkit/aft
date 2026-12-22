@@ -6,6 +6,23 @@ use crate::data_layer::checkout::PlaneStatus;
 use crate::data_layer::host::{IndexHost, TextSource, TextView};
 use crate::read_policy::ReadPolicy;
 
+/// The root's configures, as the data layer follows them.
+#[derive(Default)]
+pub(super) struct DataLayerConfigures {
+    /// The configure generation the data layer followed last.
+    followed: AtomicU64,
+    /// Configures that succeeded, those that changed nothing included.
+    succeeded: AtomicU64,
+}
+
+impl DataLayerConfigures {
+    /// Notes that the data layer follows configure `generation`. Returns
+    /// whether it did not already.
+    pub(super) fn follow(&self, generation: u64) -> bool {
+        self.followed.swap(generation, Ordering::AcqRel) != generation
+    }
+}
+
 impl IndexHost for AppContext {
     fn external_grep_member_check<'a>(
         &'a self,
@@ -87,12 +104,30 @@ impl IndexHost for AppContext {
         let (status, view) = checkout.checkout().status_view();
         match (status.text, view) {
             (PlaneStatus::Ready, Some(view)) => TextView::Ready(TextSource { view, checkout }),
+            // Comparing the checkout with its files failed too often, so no
+            // retry is under way and "building" would be wrong. Reading the
+            // failure also asks for one more try.
+            (PlaneStatus::Building { .. }, _) if checkout.comparison_failure().is_some() => {
+                TextView::Unavailable
+            }
             (PlaneStatus::Building { .. }, _) => TextView::Building,
             _ => TextView::Unavailable,
         }
     }
     fn watcher_gap_pending(&self) -> bool {
         AppContext::watcher_gap_pending(self)
+    }
+    fn note_configured(&self) -> u64 {
+        self.data_layer_configures
+            .succeeded
+            .fetch_add(1, Ordering::AcqRel)
+            + 1
+    }
+    fn configures(&self) -> u64 {
+        self.data_layer_configures.succeeded.load(Ordering::Acquire)
+    }
+    fn watcher_coverage(&self) -> Option<crate::data_layer::host::WatcherCoverage> {
+        self.watcher_coverage()
     }
     fn data_meaning_config(&self) -> Option<crate::config::SemanticBackendConfig> {
         self.data_meaning_config()

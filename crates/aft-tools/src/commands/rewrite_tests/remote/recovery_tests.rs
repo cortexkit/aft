@@ -3158,7 +3158,7 @@ async fn runon_return_paths_side_worktree_uses_copied_checkout_for_submit_and_co
         );
         assert_eq!(
             report[0].outcome,
-            aft_engine::test_bridge::bash_remote::ReturnOutcome::Returned { bytes: 5 }
+            aft_engine::test_bridge::bash_remote::ReturnOutcome::returned(5)
         );
         let mut refused = return_call(&["../../outside.txt"]);
         refused["workdir"] = serde_json::json!(cwd);

@@ -1248,7 +1248,7 @@ pub enum HardKill {
     /// extended by a delegated worker's waits on the task.
     Default,
     /// Killed once it has run this long (the caller's explicit `timeout`).
-    /// Never extended: the caller chose the limit.
+    /// Waits do not renew this limit; the caller can explicitly extend it.
     After(Duration),
 }
 

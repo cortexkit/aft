@@ -339,7 +339,8 @@ fn observe_trigram(ctx: &dyn IndexHost) -> IndexObservation {
 fn observe_store_plane(
     plane: Option<crate::data_layer::surfaces::PlaneReport>,
 ) -> IndexObservation {
-    use crate::data_layer::surfaces::{reason::DISK_FULL, PlaneReport, BUILDING, READY};
+    use crate::data_layer::surfaces::reason::{COMPARE_FAILED, DISK_FULL};
+    use crate::data_layer::surfaces::{PlaneReport, BUILDING, READY};
     match plane {
         Some(PlaneReport {
             status: READY,
@@ -354,9 +355,9 @@ fn observe_store_plane(
             status: BUILDING, ..
         }) => IndexObservation::building(),
         Some(PlaneReport {
-            reason: Some(DISK_FULL),
+            reason: Some(reason @ (DISK_FULL | COMPARE_FAILED)),
             ..
-        }) => IndexObservation::unavailable(DISK_FULL),
+        }) => IndexObservation::unavailable(reason),
         _ => IndexObservation::unavailable(cause::RUNTIME_NOT_OBSERVED),
     }
 }

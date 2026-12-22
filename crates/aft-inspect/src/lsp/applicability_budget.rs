@@ -74,14 +74,45 @@ pub fn track_bound_applicability_route(root: &Path) -> BoundApplicabilityRoute {
     BoundApplicabilityRoute(root)
 }
 
+/// Give back the completed walks of a root whose project folder was evicted.
+pub fn release_applicability_walks(root: &Path) {
+    shared().release_root(&crate::path_identity::canonicalize_normalized(root));
+}
+
+/// Take those walks out of the shared cache without freeing them. `root` must
+/// come from [`crate::path_identity::canonicalize_normalized`], which reads the
+/// disk, so that a caller can take them under a lock.
+pub fn take_applicability_walks(root: &Path) -> ReleasedWalks {
+    shared().take_root(root)
+}
+
+/// Walks that left the shared cache. Dropping them frees many small
+/// allocations, so drop them outside any lock.
+#[must_use]
+pub struct ReleasedWalks(Vec<Arc<Flight>>);
+
+impl ReleasedWalks {
+    #[doc(hidden)]
+    pub fn count(&self) -> usize {
+        self.0.len()
+    }
+}
+
+/// The bytes the shared cache holds for walks of `root`.
+#[doc(hidden)]
+pub fn retained_applicability_bytes(root: &Path) -> usize {
+    shared().retained_root_bytes(&crate::path_identity::canonicalize_normalized(root))
+}
+
 impl Drop for BoundApplicabilityRoute {
     fn drop(&mut self) {
         shared().budget.remove_bound_route(&self.0);
     }
 }
 
-/// An active lookup or watcher check cannot be evicted. Retry trimming when
-/// it releases the entry, since all eligible entries may have been busy.
+/// An active lookup or watcher check cannot be evicted. When it lets go of
+/// the entry, carry out a release that was asked for meanwhile, and retry
+/// trimming, since all eligible entries may have been busy.
 pub(super) struct FlightLease<'a> {
     cache: &'a ApplicabilityCache,
     flight: Option<Arc<Flight>>,
@@ -111,7 +142,9 @@ impl Deref for FlightLease<'_> {
 
 impl Drop for FlightLease<'_> {
     fn drop(&mut self) {
-        drop(self.flight.take());
+        if let Some(flight) = self.flight.take() {
+            self.cache.end_lease(flight);
+        }
         self.cache.trim_to_budget();
     }
 }
@@ -197,6 +230,93 @@ impl ApplicabilityCache {
         let bytes = flight.retained_bytes.load(Ordering::SeqCst);
         self.budget.retained.fetch_sub(bytes, Ordering::SeqCst);
         bytes
+    }
+
+    /// Drop every configuration's walk of an evicted root. A root without a
+    /// watcher cannot reuse a walk: installing its next watcher invalidates
+    /// every earlier result. A route bound to the root keeps its walks. A walk
+    /// that a lookup or watcher check still holds is dropped when the last of
+    /// them ends.
+    pub(in crate::lsp) fn release_root(&self, root: &Path) {
+        // Freed after the map lock, which every root's lookups take.
+        drop(self.take_root(root));
+    }
+
+    /// [`Self::release_root`], leaving the caller to free what was dropped.
+    fn take_root(&self, root: &Path) -> ReleasedWalks {
+        let mut released = Vec::new();
+        let mut entries = self.entries.lock();
+        if self.budget.bound_roots.lock().contains_key(root) {
+            return ReleasedWalks(released);
+        }
+        entries.retain(|(cached_root, key), flight| {
+            if cached_root != root {
+                return true;
+            }
+            let Some(idle) = Arc::get_mut(flight) else {
+                flight.release_requested.store(true, Ordering::Relaxed);
+                return true;
+            };
+            self.forget_released(root, key, idle);
+            released.push(Arc::clone(flight));
+            false
+        });
+        ReleasedWalks(released)
+    }
+
+    /// Let go of a leased entry. The reference is given up under the map lock:
+    /// a concurrent `release_root` then either finds the entry idle, or has
+    /// left its request before this looks for one.
+    fn end_lease(&self, lease: Arc<Flight>) {
+        let mut entries = self.entries.lock();
+        let requested = lease.release_requested.load(Ordering::Relaxed);
+        let entry = Arc::as_ptr(&lease);
+        // The map holds a reference too, so this frees nothing under the lock.
+        drop(lease);
+        if !requested {
+            return;
+        }
+        let released = self.take_requested(&mut entries, entry);
+        drop(entries);
+        drop(released);
+    }
+
+    /// Remove `entry`, whose release was requested, once nothing holds it. A
+    /// root that is bound again by then keeps it, and the request lapses.
+    fn take_requested(
+        &self,
+        entries: &mut HashMap<Key, Arc<Flight>>,
+        entry: *const Flight,
+    ) -> Option<Arc<Flight>> {
+        let key = entries
+            .iter()
+            .find(|(_, flight)| Arc::as_ptr(flight) == entry)
+            .map(|(key, _)| key.clone())?;
+        let idle = Arc::get_mut(entries.get_mut(&key)?)?;
+        if self.budget.bound_roots.lock().contains_key(&key.0) {
+            *idle.release_requested.get_mut() = false;
+            return None;
+        }
+        self.forget_released(&key.0, &key.1, idle);
+        entries.remove(&key)
+    }
+
+    fn forget_released(&self, root: &Path, key: &DiscoveryKey, idle: &mut Flight) {
+        self.forget_flight_size(idle);
+        let state = idle.state.get_mut();
+        // The root's next walk logs why this one could not be reused.
+        if let Some(cause) = state.cause.filter(|_| state.result.is_none()) {
+            self.record_removal(root, key, RemovedFlight::Invalidated(cause));
+        }
+    }
+
+    pub(in crate::lsp) fn retained_root_bytes(&self, root: &Path) -> usize {
+        self.entries
+            .lock()
+            .iter()
+            .filter(|((cached_root, _), _)| cached_root == root)
+            .map(|(_, flight)| flight.retained_bytes.load(Ordering::SeqCst))
+            .sum()
     }
 
     fn trim_to_budget(&self) {

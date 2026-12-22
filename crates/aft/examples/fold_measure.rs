@@ -90,7 +90,8 @@ fn cpu_ms() -> f64 {
 fn measure<T>(name: &str, step: impl FnOnce() -> T) -> T {
     // Free pages the allocator still holds from earlier steps are handed
     // back first, so the footprint before is what the process holds.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    // Only Linux can.
+    #[cfg(target_os = "linux")]
     let _ = aft::memory::relieve_allocator_pressure();
     let before = footprint();
     let peak = Arc::new(AtomicU64::new(before));

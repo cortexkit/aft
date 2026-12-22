@@ -754,7 +754,7 @@ export function createBashStatusTool(ctx: PluginContext): ToolDefinition {
     ? " To wait, use bash_watch."
     : "";
   return {
-    description: `Read-only snapshot of a background or PTY bash task's current state and output; a remote job ID works too. Returns immediately. Never waits. One look to check on a task is fine — never loop it to wait for completion.${waitSteer}`,
+    description: `Snapshot of a background or PTY bash task's current state and output; a remote job ID works too. Returns immediately. Never waits. One look to check on a task is fine — never loop it to wait for completion.${waitSteer}`,
     args: {
       taskId: z
         .string()
@@ -766,6 +766,9 @@ export function createBashStatusTool(ctx: PluginContext): ToolDefinition {
       ),
       stderrOffset: optionalInt(0, Number.MAX_SAFE_INTEGER).describe(
         "Read a bounded stderr byte page from this offset; returns masked text and the next byte offset.",
+      ),
+      extend_timeout: optionalInt(1, Number.MAX_SAFE_INTEGER).describe(
+        "Add this many milliseconds to the running task's kill limit.",
       ),
       outputMode: z
         .enum(["screen", "raw", "both"])
@@ -781,24 +784,28 @@ export function createBashStatusTool(ctx: PluginContext): ToolDefinition {
       // timeoutMs moved to bash_watch — if the agent passes them here, they're
       // silently ignored at the Zod schema layer (extra keys stripped).
       const paging = args.outputOffset !== undefined || args.stderrOffset !== undefined;
-      const data = paging
-        ? await callBashBridge(ctx, context, "bash_status", {
-            task_id: taskId,
-            output_mode: outputMode,
-            output_offset: coerceOptionalInt(
-              args.outputOffset,
-              "outputOffset",
-              0,
-              Number.MAX_SAFE_INTEGER,
-            ),
-            stderr_offset: coerceOptionalInt(
-              args.stderrOffset,
-              "stderrOffset",
-              0,
-              Number.MAX_SAFE_INTEGER,
-            ),
-          })
-        : await bashStatusSnapshot(ctx, context, taskId, outputMode);
+      const data = await callBashBridge(ctx, context, "bash_status", {
+        task_id: taskId,
+        output_mode: outputMode,
+        output_offset: coerceOptionalInt(
+          args.outputOffset,
+          "outputOffset",
+          0,
+          Number.MAX_SAFE_INTEGER,
+        ),
+        stderr_offset: coerceOptionalInt(
+          args.stderrOffset,
+          "stderrOffset",
+          0,
+          Number.MAX_SAFE_INTEGER,
+        ),
+        extend_timeout: coerceOptionalInt(
+          args.extend_timeout,
+          "extend_timeout",
+          1,
+          Number.MAX_SAFE_INTEGER,
+        ),
+      });
       if (data.success === false) throw new Error(String(data.message ?? "bash_status failed"));
       let text: string;
       if (paging) {
@@ -817,8 +824,9 @@ export function createBashStatusTool(ctx: PluginContext): ToolDefinition {
           isSubagent ? "worker" : "primary",
         );
       }
-      const warning = data.timeout_cleanup_warning;
-      return typeof warning === "string" ? [text, warning].filter(Boolean).join("\n") : text;
+      return [text, data.timeout_cleanup_warning, data.timeout_extension]
+        .filter((line) => typeof line === "string" && line.length > 0)
+        .join("\n");
     },
   };
 }
@@ -863,26 +871,6 @@ export function createBashKillTool(ctx: PluginContext): ToolDefinition {
       return `Task ${args.taskId}: ${String(data.status ?? "killed")}${warning}`;
     },
   };
-}
-
-async function bashStatusSnapshot(
-  ctx: PluginContext,
-  runtime: ToolContext,
-  taskId: string,
-  outputMode: string | undefined,
-  options?: BridgeRequestOptions,
-): Promise<Record<string, unknown>> {
-  const data = await callBashBridge(
-    ctx,
-    runtime,
-    "bash_status",
-    { task_id: taskId, output_mode: outputMode },
-    options,
-  );
-  if (data.success === false) {
-    throw new Error((data.message as string | undefined) ?? "bash_status failed");
-  }
-  return data;
 }
 
 async function formatBashStatusText(

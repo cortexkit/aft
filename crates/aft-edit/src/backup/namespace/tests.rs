@@ -643,3 +643,94 @@ fn agent_history_adoption_repoints_only_the_alias() {
         assert_eq!(store.history(&former.native.session, &path).len(), 1);
     });
 }
+
+#[test]
+fn agent_history_opened_for_a_task_leaves_the_binding_alone() {
+    let fixture = tempfile::tempdir().unwrap();
+    let storage = fixture.path();
+    let db = db(storage);
+    let old = route();
+    let for_task = || AgentHistory::for_task(storage, &db, &old.native, old.agent);
+    // A chat that only ran shell commands has no binding, and gets none.
+    drop(for_task().unwrap());
+    assert!(bound_agent(&db.lock().unwrap(), &old.native)
+        .unwrap()
+        .is_none());
+    drop(AgentHistory::enter(storage, &db, &old, Access::Write).unwrap());
+    let moved = HeadRoute {
+        native: Namespace::native(&Harness::Opencode, "next"),
+        epoch: 2,
+        ..old.clone()
+    };
+    drop(AgentHistory::enter(storage, &db, &moved, Access::Write).unwrap());
+    drop(for_task().unwrap());
+    assert!(binding(&db.lock().unwrap(), old.agent)
+        .unwrap()
+        .unwrap()
+        .matches(&moved));
+    let adopter = HeadRoute {
+        agent: "adopter",
+        scope_ref: "adopter",
+        ..old.clone()
+    };
+    drop(AgentHistory::enter(storage, &db, &adopter, Access::Write).unwrap());
+    assert!(matches!(for_task(), Err(EnterError::Stale)));
+}
+
+#[test]
+fn agent_history_for_a_task_gives_up_on_a_busy_lease_or_database() {
+    let fixture = tempfile::tempdir().unwrap();
+    let storage = fixture.path();
+    let db = db(storage);
+    let route = route();
+    let for_task = || {
+        let budget = crate::bounded_io::Budget::after(Duration::from_millis(600));
+        crate::bounded_io::with_budget(Some(budget), || {
+            AgentHistory::for_task(storage, &db, &route.native, route.agent)
+        })
+    };
+    let purge = AgentHistory::enter(storage, &db, &route, Access::Purge).unwrap();
+    assert!(matches!(for_task(), Err(EnterError::Unavailable(_))));
+    drop(purge);
+    let conn = db.lock().unwrap();
+    assert!(matches!(for_task(), Err(EnterError::Unavailable(_))));
+    drop(conn);
+    assert!(for_task().is_ok());
+}
+
+/// A foreground command of a head's program is recorded under the program's
+/// run, yet it writes into the head's project and is undone from its chat.
+#[test]
+fn managed_head_of_task_covers_the_heads_own_programs_only() {
+    let stamp = |kind: &str, attributes: serde_json::Value| -> ScopeStamp {
+        serde_json::from_value(serde_json::json!({
+            "owner":{"kind":"reserved", "module_id":"prefrontal"}, "ref":"scope",
+            "scope_epoch":1, "kind":kind, "owner_authorized":true, "attributes":attributes,
+            "parent":{"owner":{"kind":"reserved", "module_id":"prefrontal"}, "ref":"parent", "scope_epoch":1},
+            "parent_state":"linked"
+        }))
+        .unwrap()
+    };
+    let agent = serde_json::json!({"agent_id":"head-id"});
+    let run = serde_json::json!({"agent_id":"head-id", "run_id":"run"});
+    let worker_run = serde_json::json!({"on_behalf_of_agent":"head-id", "run_id":"run"});
+    let of_task = |harness, stamp: &ScopeStamp| {
+        managed_head_of_task(harness, "chat", stamp).map(|(native, agent)| {
+            assert_eq!(native, Namespace::native(&Harness::Pi, "chat"));
+            agent.to_owned()
+        })
+    };
+    let head = Some("head-id".to_owned());
+    assert_eq!(of_task("pi", &stamp("head", agent.clone())), head);
+    assert_eq!(of_task("pi", &stamp("ephemeral", run.clone())), head);
+    assert_eq!(of_task("pi", &stamp("ephemeral", agent.clone())), None);
+    assert_eq!(of_task("pi", &stamp("ephemeral", worker_run)), None);
+    assert_eq!(of_task("pi", &stamp("worker", agent.clone())), None);
+    assert_eq!(of_task("mcp:client", &stamp("head", agent)), None);
+    let mut foreign = stamp("ephemeral", run.clone());
+    foreign.parent.as_mut().unwrap().owner = Principal::Direct;
+    assert_eq!(of_task("pi", &foreign), None);
+    let mut unauthorized = stamp("ephemeral", run);
+    unauthorized.owner_authorized = false;
+    assert_eq!(of_task("pi", &unauthorized), None);
+}

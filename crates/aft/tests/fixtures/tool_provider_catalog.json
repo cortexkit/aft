@@ -16,8 +16,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "9d6aa5af300cd15da38defd0a5b69547a032c878492e4b355a23fc7b7f3042da",
-      "catalog_digest": "9d6aa5af300cd15da38defd0a5b69547a032c878492e4b355a23fc7b7f3042da",
+      "generation": "afd9b61670ec10235a961ea7009cae42ea0b126415c2494bcde25684a237009f",
+      "catalog_digest": "afd9b61670ec10235a961ea7009cae42ea0b126415c2494bcde25684a237009f",
       "tools": [
         {
           "remote": true,
@@ -980,18 +980,18 @@
         },
         {
           "name": "bash_status",
-          "schema_digest": "d6a69ca626fb7e4e733a2e253e23deec542462ec598c417265f2846303c16f1c",
+          "schema_digest": "150df2765916dac5fe87b8e5e22306fbf4e9aadae1e45dce64ae8266eef9884e",
           "semantics": 1,
           "modes": [
             "classic",
             "codemode"
           ],
           "result_format": "tool-result/v1",
-          "execution_mode": "pure",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1"
           ],
-          "description": "Read-only snapshot of a background or PTY bash task's current state and output; a remote job ID works too. Returns immediately and never waits; the task keeps running, and a completion reminder arrives when it exits.",
+          "description": "Snapshot of a background or PTY bash task's current state and output; a remote job ID works too. Returns immediately and never waits; the task keeps running, and a completion reminder arrives when it exits.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -1010,6 +1010,12 @@
                 "description": "Read a bounded stderr byte page from this offset; returns masked text and the next byte offset.",
                 "type": "integer",
                 "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "extend_timeout": {
+                "description": "Add this many milliseconds to the running task's kill limit.",
+                "type": "integer",
+                "minimum": 1,
                 "maximum": 9007199254740991
               },
               "outputMode": {
@@ -1171,8 +1177,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "b002aa3ad2713f9ff3f7aa525a5d7bef2a9556eaa085778d8e20d27811bf4ca8",
-      "catalog_digest": "b002aa3ad2713f9ff3f7aa525a5d7bef2a9556eaa085778d8e20d27811bf4ca8",
+      "generation": "23f1e3907e988211a3085182f8ca881d2c83436b4fdf12fc41c1b3a3d07bf5e8",
+      "catalog_digest": "23f1e3907e988211a3085182f8ca881d2c83436b4fdf12fc41c1b3a3d07bf5e8",
       "tools": [
         {
           "remote": true,
@@ -2135,18 +2141,18 @@
         },
         {
           "name": "bash_status",
-          "schema_digest": "d6a69ca626fb7e4e733a2e253e23deec542462ec598c417265f2846303c16f1c",
+          "schema_digest": "150df2765916dac5fe87b8e5e22306fbf4e9aadae1e45dce64ae8266eef9884e",
           "semantics": 1,
           "modes": [
             "classic",
             "codemode"
           ],
           "result_format": "tool-result/v1",
-          "execution_mode": "pure",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1"
           ],
-          "description": "Read-only snapshot of a background or PTY bash task's current state and output; a remote job ID works too. Returns immediately and never waits; the task keeps running, and a completion reminder arrives when it exits.",
+          "description": "Snapshot of a background or PTY bash task's current state and output; a remote job ID works too. Returns immediately and never waits; the task keeps running, and a completion reminder arrives when it exits.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -2165,6 +2171,12 @@
                 "description": "Read a bounded stderr byte page from this offset; returns masked text and the next byte offset.",
                 "type": "integer",
                 "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "extend_timeout": {
+                "description": "Add this many milliseconds to the running task's kill limit.",
+                "type": "integer",
+                "minimum": 1,
                 "maximum": 9007199254740991
               },
               "outputMode": {
@@ -2328,8 +2340,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "968c8d231ec97bf7f7cbb992983889e86d2835bedc23f50e7adb25c00996633c",
-      "catalog_digest": "968c8d231ec97bf7f7cbb992983889e86d2835bedc23f50e7adb25c00996633c",
+      "generation": "443746e3f37cefd655c320d8bcccba85b6de218d46c28ffabfcadc455a579abf",
+      "catalog_digest": "443746e3f37cefd655c320d8bcccba85b6de218d46c28ffabfcadc455a579abf",
       "tools": [
         {
           "read_only": true,
@@ -3212,18 +3224,18 @@
         },
         {
           "name": "bash_status",
-          "schema_digest": "d6a69ca626fb7e4e733a2e253e23deec542462ec598c417265f2846303c16f1c",
+          "schema_digest": "150df2765916dac5fe87b8e5e22306fbf4e9aadae1e45dce64ae8266eef9884e",
           "semantics": 1,
           "modes": [
             "classic",
             "codemode"
           ],
           "result_format": "tool-result/v1",
-          "execution_mode": "pure",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1"
           ],
-          "description": "Read-only snapshot of a background or PTY bash task's current state and output; a remote job ID works too. Returns immediately and never waits; the task keeps running, and a completion reminder arrives when it exits.",
+          "description": "Snapshot of a background or PTY bash task's current state and output; a remote job ID works too. Returns immediately and never waits; the task keeps running, and a completion reminder arrives when it exits.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -3242,6 +3254,12 @@
                 "description": "Read a bounded stderr byte page from this offset; returns masked text and the next byte offset.",
                 "type": "integer",
                 "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "extend_timeout": {
+                "description": "Add this many milliseconds to the running task's kill limit.",
+                "type": "integer",
+                "minimum": 1,
                 "maximum": 9007199254740991
               },
               "outputMode": {
@@ -3404,8 +3422,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "f2ed1b853af981d962cc6a408e027de504dd7612a2ffca16c41ed428b9e80e24",
-      "catalog_digest": "f2ed1b853af981d962cc6a408e027de504dd7612a2ffca16c41ed428b9e80e24",
+      "generation": "2814caeb88a09d5872980d98ed4d74f90d72037ba205cce1d95b938ea8516810",
+      "catalog_digest": "2814caeb88a09d5872980d98ed4d74f90d72037ba205cce1d95b938ea8516810",
       "tools": [
         {
           "remote": true,
@@ -4319,18 +4337,18 @@
         },
         {
           "name": "bash_status",
-          "schema_digest": "d6a69ca626fb7e4e733a2e253e23deec542462ec598c417265f2846303c16f1c",
+          "schema_digest": "150df2765916dac5fe87b8e5e22306fbf4e9aadae1e45dce64ae8266eef9884e",
           "semantics": 1,
           "modes": [
             "classic",
             "codemode"
           ],
           "result_format": "tool-result/v1",
-          "execution_mode": "pure",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1"
           ],
-          "description": "Read-only snapshot of a background or PTY bash task's current state and output; a remote job ID works too. Returns immediately and never waits; the task keeps running, and a completion reminder arrives when it exits.",
+          "description": "Snapshot of a background or PTY bash task's current state and output; a remote job ID works too. Returns immediately and never waits; the task keeps running, and a completion reminder arrives when it exits.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -4349,6 +4367,12 @@
                 "description": "Read a bounded stderr byte page from this offset; returns masked text and the next byte offset.",
                 "type": "integer",
                 "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "extend_timeout": {
+                "description": "Add this many milliseconds to the running task's kill limit.",
+                "type": "integer",
+                "minimum": 1,
                 "maximum": 9007199254740991
               },
               "outputMode": {
@@ -4511,8 +4535,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "f240035610ece1b9c7d1e21aa06cff1e0878ca2ce22a257adde7bc9a3c04bf3a",
-      "catalog_digest": "f240035610ece1b9c7d1e21aa06cff1e0878ca2ce22a257adde7bc9a3c04bf3a",
+      "generation": "5a0ad91b0dde1b50d79343d2a97d9b5b1c7d4d90d6ea7b624c01579311afafe3",
+      "catalog_digest": "5a0ad91b0dde1b50d79343d2a97d9b5b1c7d4d90d6ea7b624c01579311afafe3",
       "tools": [
         {
           "remote": true,
@@ -5423,18 +5447,18 @@
         },
         {
           "name": "bash_status",
-          "schema_digest": "d6a69ca626fb7e4e733a2e253e23deec542462ec598c417265f2846303c16f1c",
+          "schema_digest": "150df2765916dac5fe87b8e5e22306fbf4e9aadae1e45dce64ae8266eef9884e",
           "semantics": 1,
           "modes": [
             "classic",
             "codemode"
           ],
           "result_format": "tool-result/v1",
-          "execution_mode": "pure",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1"
           ],
-          "description": "Read-only snapshot of a background or PTY bash task's current state and output; a remote job ID works too. Returns immediately and never waits; the task keeps running, and a completion reminder arrives when it exits.",
+          "description": "Snapshot of a background or PTY bash task's current state and output; a remote job ID works too. Returns immediately and never waits; the task keeps running, and a completion reminder arrives when it exits.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -5453,6 +5477,12 @@
                 "description": "Read a bounded stderr byte page from this offset; returns masked text and the next byte offset.",
                 "type": "integer",
                 "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "extend_timeout": {
+                "description": "Add this many milliseconds to the running task's kill limit.",
+                "type": "integer",
+                "minimum": 1,
                 "maximum": 9007199254740991
               },
               "outputMode": {
@@ -5616,8 +5646,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "71d427716fade7be05b12845de039452bd15d03c45d2d3b0ea6eae44f2b2d1e0",
-      "catalog_digest": "71d427716fade7be05b12845de039452bd15d03c45d2d3b0ea6eae44f2b2d1e0",
+      "generation": "c4599d00622f487fc2a5e131ddf93b64ede1b8393a01469e5e2ad2cefc9810bf",
+      "catalog_digest": "c4599d00622f487fc2a5e131ddf93b64ede1b8393a01469e5e2ad2cefc9810bf",
       "tools": [
         {
           "remote": true,
@@ -6470,18 +6500,18 @@
         },
         {
           "name": "bash_status",
-          "schema_digest": "d6a69ca626fb7e4e733a2e253e23deec542462ec598c417265f2846303c16f1c",
+          "schema_digest": "150df2765916dac5fe87b8e5e22306fbf4e9aadae1e45dce64ae8266eef9884e",
           "semantics": 1,
           "modes": [
             "classic",
             "codemode"
           ],
           "result_format": "tool-result/v1",
-          "execution_mode": "pure",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1"
           ],
-          "description": "Read-only snapshot of a background or PTY bash task's current state and output; a remote job ID works too. Returns immediately and never waits; the task keeps running, and a completion reminder arrives when it exits.",
+          "description": "Snapshot of a background or PTY bash task's current state and output; a remote job ID works too. Returns immediately and never waits; the task keeps running, and a completion reminder arrives when it exits.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -6500,6 +6530,12 @@
                 "description": "Read a bounded stderr byte page from this offset; returns masked text and the next byte offset.",
                 "type": "integer",
                 "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "extend_timeout": {
+                "description": "Add this many milliseconds to the running task's kill limit.",
+                "type": "integer",
+                "minimum": 1,
                 "maximum": 9007199254740991
               },
               "outputMode": {
@@ -6662,8 +6698,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "8f48b6a4e1cdb43769b93c468b21ef61d60a953a79610ecf6fc2fceada924d01",
-      "catalog_digest": "8f48b6a4e1cdb43769b93c468b21ef61d60a953a79610ecf6fc2fceada924d01",
+      "generation": "4cde4e4fb4df7b1af3f755ed31e339e07406b42b1d97a1e7fdbb22d5a3e8d9a8",
+      "catalog_digest": "4cde4e4fb4df7b1af3f755ed31e339e07406b42b1d97a1e7fdbb22d5a3e8d9a8",
       "tools": [
         {
           "remote": true,
@@ -7513,18 +7549,18 @@
         },
         {
           "name": "bash_status",
-          "schema_digest": "d6a69ca626fb7e4e733a2e253e23deec542462ec598c417265f2846303c16f1c",
+          "schema_digest": "150df2765916dac5fe87b8e5e22306fbf4e9aadae1e45dce64ae8266eef9884e",
           "semantics": 1,
           "modes": [
             "classic",
             "codemode"
           ],
           "result_format": "tool-result/v1",
-          "execution_mode": "pure",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1"
           ],
-          "description": "Read-only snapshot of a background or PTY bash task's current state and output; a remote job ID works too. Returns immediately and never waits; the task keeps running, and a completion reminder arrives when it exits.",
+          "description": "Snapshot of a background or PTY bash task's current state and output; a remote job ID works too. Returns immediately and never waits; the task keeps running, and a completion reminder arrives when it exits.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -7543,6 +7579,12 @@
                 "description": "Read a bounded stderr byte page from this offset; returns masked text and the next byte offset.",
                 "type": "integer",
                 "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "extend_timeout": {
+                "description": "Add this many milliseconds to the running task's kill limit.",
+                "type": "integer",
+                "minimum": 1,
                 "maximum": 9007199254740991
               },
               "outputMode": {
@@ -7705,8 +7747,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "c337b4f77317857a17906304bca04ace17fc6aec12dd9591c57b5f9728499336",
-      "catalog_digest": "c337b4f77317857a17906304bca04ace17fc6aec12dd9591c57b5f9728499336",
+      "generation": "8a429e806036eabe7d2d7318bfa313cfe400b483a984c12a11f080df145b2c1c",
+      "catalog_digest": "8a429e806036eabe7d2d7318bfa313cfe400b483a984c12a11f080df145b2c1c",
       "tools": [
         {
           "remote": true,
@@ -8551,18 +8593,18 @@
         },
         {
           "name": "bash_status",
-          "schema_digest": "d6a69ca626fb7e4e733a2e253e23deec542462ec598c417265f2846303c16f1c",
+          "schema_digest": "150df2765916dac5fe87b8e5e22306fbf4e9aadae1e45dce64ae8266eef9884e",
           "semantics": 1,
           "modes": [
             "classic",
             "codemode"
           ],
           "result_format": "tool-result/v1",
-          "execution_mode": "pure",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1"
           ],
-          "description": "Read-only snapshot of a background or PTY bash task's current state and output; a remote job ID works too. Returns immediately and never waits; the task keeps running, and a completion reminder arrives when it exits.",
+          "description": "Snapshot of a background or PTY bash task's current state and output; a remote job ID works too. Returns immediately and never waits; the task keeps running, and a completion reminder arrives when it exits.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -8581,6 +8623,12 @@
                 "description": "Read a bounded stderr byte page from this offset; returns masked text and the next byte offset.",
                 "type": "integer",
                 "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "extend_timeout": {
+                "description": "Add this many milliseconds to the running task's kill limit.",
+                "type": "integer",
+                "minimum": 1,
                 "maximum": 9007199254740991
               },
               "outputMode": {
@@ -8743,8 +8791,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "7e76f1d63efc49f8cc6212b9f343d6e0e37fd92ad15d09cc64a4f077f83529d7",
-      "catalog_digest": "7e76f1d63efc49f8cc6212b9f343d6e0e37fd92ad15d09cc64a4f077f83529d7",
+      "generation": "15c33e2f5c997be2f4d6b24ceb01556db73e8405e690944cd34743d8db0f8736",
+      "catalog_digest": "15c33e2f5c997be2f4d6b24ceb01556db73e8405e690944cd34743d8db0f8736",
       "tools": [
         {
           "remote": true,
@@ -9586,18 +9634,18 @@
         },
         {
           "name": "bash_status",
-          "schema_digest": "d6a69ca626fb7e4e733a2e253e23deec542462ec598c417265f2846303c16f1c",
+          "schema_digest": "150df2765916dac5fe87b8e5e22306fbf4e9aadae1e45dce64ae8266eef9884e",
           "semantics": 1,
           "modes": [
             "classic",
             "codemode"
           ],
           "result_format": "tool-result/v1",
-          "execution_mode": "pure",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1"
           ],
-          "description": "Read-only snapshot of a background or PTY bash task's current state and output; a remote job ID works too. Returns immediately and never waits; the task keeps running, and a completion reminder arrives when it exits.",
+          "description": "Snapshot of a background or PTY bash task's current state and output; a remote job ID works too. Returns immediately and never waits; the task keeps running, and a completion reminder arrives when it exits.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -9616,6 +9664,12 @@
                 "description": "Read a bounded stderr byte page from this offset; returns masked text and the next byte offset.",
                 "type": "integer",
                 "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "extend_timeout": {
+                "description": "Add this many milliseconds to the running task's kill limit.",
+                "type": "integer",
+                "minimum": 1,
                 "maximum": 9007199254740991
               },
               "outputMode": {
@@ -9775,8 +9829,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "2b1690e9baf6efb3a60b9a250d2ef8f0b3ecdb7a5b366953f83596c0bfd82f9e",
-      "catalog_digest": "2b1690e9baf6efb3a60b9a250d2ef8f0b3ecdb7a5b366953f83596c0bfd82f9e",
+      "generation": "79aa7029fab9193224412ab9178512793aeee004ecac7adeec73021f8232746f",
+      "catalog_digest": "79aa7029fab9193224412ab9178512793aeee004ecac7adeec73021f8232746f",
       "tools": [
         {
           "remote": true,
@@ -10809,18 +10863,18 @@
         },
         {
           "name": "bash_status",
-          "schema_digest": "d6a69ca626fb7e4e733a2e253e23deec542462ec598c417265f2846303c16f1c",
+          "schema_digest": "150df2765916dac5fe87b8e5e22306fbf4e9aadae1e45dce64ae8266eef9884e",
           "semantics": 1,
           "modes": [
             "classic",
             "codemode"
           ],
           "result_format": "tool-result/v1",
-          "execution_mode": "pure",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1"
           ],
-          "description": "Read-only snapshot of a background or PTY bash task's current state and output; a remote job ID works too. Returns immediately and never waits; the task keeps running, and a completion reminder arrives when it exits.",
+          "description": "Snapshot of a background or PTY bash task's current state and output; a remote job ID works too. Returns immediately and never waits; the task keeps running, and a completion reminder arrives when it exits.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -10839,6 +10893,12 @@
                 "description": "Read a bounded stderr byte page from this offset; returns masked text and the next byte offset.",
                 "type": "integer",
                 "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "extend_timeout": {
+                "description": "Add this many milliseconds to the running task's kill limit.",
+                "type": "integer",
+                "minimum": 1,
                 "maximum": 9007199254740991
               },
               "outputMode": {
@@ -11001,8 +11061,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "33d7f35bacb63d564437464fbf5c16b1d5854ff50e10ffe14ec21fc3f079057a",
-      "catalog_digest": "33d7f35bacb63d564437464fbf5c16b1d5854ff50e10ffe14ec21fc3f079057a",
+      "generation": "3698bc3c092baadfa603adc7e2ab5ddd92171c954716d196f6ffef42e94d6cc9",
+      "catalog_digest": "3698bc3c092baadfa603adc7e2ab5ddd92171c954716d196f6ffef42e94d6cc9",
       "tools": [
         {
           "remote": true,
@@ -12035,18 +12095,18 @@
         },
         {
           "name": "bash_status",
-          "schema_digest": "d6a69ca626fb7e4e733a2e253e23deec542462ec598c417265f2846303c16f1c",
+          "schema_digest": "150df2765916dac5fe87b8e5e22306fbf4e9aadae1e45dce64ae8266eef9884e",
           "semantics": 1,
           "modes": [
             "classic",
             "codemode"
           ],
           "result_format": "tool-result/v1",
-          "execution_mode": "pure",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1"
           ],
-          "description": "Read-only snapshot of a background or PTY bash task's current state and output; a remote job ID works too. Returns immediately and never waits; the task keeps running, and a completion reminder arrives when it exits.",
+          "description": "Snapshot of a background or PTY bash task's current state and output; a remote job ID works too. Returns immediately and never waits; the task keeps running, and a completion reminder arrives when it exits.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -12065,6 +12125,12 @@
                 "description": "Read a bounded stderr byte page from this offset; returns masked text and the next byte offset.",
                 "type": "integer",
                 "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "extend_timeout": {
+                "description": "Add this many milliseconds to the running task's kill limit.",
+                "type": "integer",
+                "minimum": 1,
                 "maximum": 9007199254740991
               },
               "outputMode": {
@@ -12229,8 +12295,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "56779cb6b13d5caa9aafd7ff9200d2e1dc86995fb2123d1606a00d5ec1f1be7e",
-      "catalog_digest": "56779cb6b13d5caa9aafd7ff9200d2e1dc86995fb2123d1606a00d5ec1f1be7e",
+      "generation": "9683c9a7944055eec01f2bdcca671896b16175c62459d9e9d6210c26d22af8bc",
+      "catalog_digest": "9683c9a7944055eec01f2bdcca671896b16175c62459d9e9d6210c26d22af8bc",
       "tools": [
         {
           "name": "powershell",
@@ -13183,18 +13249,18 @@
         },
         {
           "name": "bash_status",
-          "schema_digest": "d6a69ca626fb7e4e733a2e253e23deec542462ec598c417265f2846303c16f1c",
+          "schema_digest": "150df2765916dac5fe87b8e5e22306fbf4e9aadae1e45dce64ae8266eef9884e",
           "semantics": 1,
           "modes": [
             "classic",
             "codemode"
           ],
           "result_format": "tool-result/v1",
-          "execution_mode": "pure",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1"
           ],
-          "description": "Read-only snapshot of a background or PTY bash task's current state and output; a remote job ID works too. Returns immediately and never waits; the task keeps running, and a completion reminder arrives when it exits.",
+          "description": "Snapshot of a background or PTY bash task's current state and output; a remote job ID works too. Returns immediately and never waits; the task keeps running, and a completion reminder arrives when it exits.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -13213,6 +13279,12 @@
                 "description": "Read a bounded stderr byte page from this offset; returns masked text and the next byte offset.",
                 "type": "integer",
                 "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "extend_timeout": {
+                "description": "Add this many milliseconds to the running task's kill limit.",
+                "type": "integer",
+                "minimum": 1,
                 "maximum": 9007199254740991
               },
               "outputMode": {
@@ -13376,8 +13448,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "c8414c03fdd7f65d82b40bfed52e5c448381bd37e6aa49c0b38fabf0f812b8b6",
-      "catalog_digest": "c8414c03fdd7f65d82b40bfed52e5c448381bd37e6aa49c0b38fabf0f812b8b6",
+      "generation": "46ecd427c80864606c0eb5c68f9b295289d8d19b65f237d9a54eb548eea31c24",
+      "catalog_digest": "46ecd427c80864606c0eb5c68f9b295289d8d19b65f237d9a54eb548eea31c24",
       "tools": [
         {
           "remote": true,
@@ -14361,18 +14433,18 @@
         },
         {
           "name": "bash_status",
-          "schema_digest": "d6a69ca626fb7e4e733a2e253e23deec542462ec598c417265f2846303c16f1c",
+          "schema_digest": "150df2765916dac5fe87b8e5e22306fbf4e9aadae1e45dce64ae8266eef9884e",
           "semantics": 1,
           "modes": [
             "classic",
             "codemode"
           ],
           "result_format": "tool-result/v1",
-          "execution_mode": "pure",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1"
           ],
-          "description": "Read-only snapshot of a background or PTY bash task's current state and output; a remote job ID works too. Returns immediately and never waits; the task keeps running, and a completion reminder arrives when it exits.",
+          "description": "Snapshot of a background or PTY bash task's current state and output; a remote job ID works too. Returns immediately and never waits; the task keeps running, and a completion reminder arrives when it exits.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -14391,6 +14463,12 @@
                 "description": "Read a bounded stderr byte page from this offset; returns masked text and the next byte offset.",
                 "type": "integer",
                 "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "extend_timeout": {
+                "description": "Add this many milliseconds to the running task's kill limit.",
+                "type": "integer",
+                "minimum": 1,
                 "maximum": 9007199254740991
               },
               "outputMode": {
@@ -14554,8 +14632,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "679ac4ca3c0e89d0041458cd3b27217364cf37f100536796972cd6769e8bd180",
-      "catalog_digest": "679ac4ca3c0e89d0041458cd3b27217364cf37f100536796972cd6769e8bd180",
+      "generation": "76b16a3013e4e4f2c2f1ae0eac55018e5f9191621c9e718df7d07dd788be17f8",
+      "catalog_digest": "76b16a3013e4e4f2c2f1ae0eac55018e5f9191621c9e718df7d07dd788be17f8",
       "tools": [
         {
           "remote": true,
@@ -15536,18 +15614,18 @@
         },
         {
           "name": "bash_status",
-          "schema_digest": "d6a69ca626fb7e4e733a2e253e23deec542462ec598c417265f2846303c16f1c",
+          "schema_digest": "150df2765916dac5fe87b8e5e22306fbf4e9aadae1e45dce64ae8266eef9884e",
           "semantics": 1,
           "modes": [
             "classic",
             "codemode"
           ],
           "result_format": "tool-result/v1",
-          "execution_mode": "pure",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1"
           ],
-          "description": "Read-only snapshot of a background or PTY bash task's current state and output; a remote job ID works too. Returns immediately and never waits; the task keeps running, and a completion reminder arrives when it exits.",
+          "description": "Snapshot of a background or PTY bash task's current state and output; a remote job ID works too. Returns immediately and never waits; the task keeps running, and a completion reminder arrives when it exits.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -15566,6 +15644,12 @@
                 "description": "Read a bounded stderr byte page from this offset; returns masked text and the next byte offset.",
                 "type": "integer",
                 "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "extend_timeout": {
+                "description": "Add this many milliseconds to the running task's kill limit.",
+                "type": "integer",
+                "minimum": 1,
                 "maximum": 9007199254740991
               },
               "outputMode": {
@@ -15730,8 +15814,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "82c394ddd7620d9f3b612959d0c87f83a84edef8ac738bf073eb588b8fd3a9d4",
-      "catalog_digest": "82c394ddd7620d9f3b612959d0c87f83a84edef8ac738bf073eb588b8fd3a9d4",
+      "generation": "57f1f0a993aa96385f034fcf3467e37f198852ac9df74cff768ae92a324e3770",
+      "catalog_digest": "57f1f0a993aa96385f034fcf3467e37f198852ac9df74cff768ae92a324e3770",
       "tools": [
         {
           "remote": true,
@@ -16654,18 +16738,18 @@
         },
         {
           "name": "bash_status",
-          "schema_digest": "d6a69ca626fb7e4e733a2e253e23deec542462ec598c417265f2846303c16f1c",
+          "schema_digest": "150df2765916dac5fe87b8e5e22306fbf4e9aadae1e45dce64ae8266eef9884e",
           "semantics": 1,
           "modes": [
             "classic",
             "codemode"
           ],
           "result_format": "tool-result/v1",
-          "execution_mode": "pure",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1"
           ],
-          "description": "Read-only snapshot of a background or PTY bash task's current state and output; a remote job ID works too. Returns immediately and never waits; the task keeps running, and a completion reminder arrives when it exits.",
+          "description": "Snapshot of a background or PTY bash task's current state and output; a remote job ID works too. Returns immediately and never waits; the task keeps running, and a completion reminder arrives when it exits.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -16684,6 +16768,12 @@
                 "description": "Read a bounded stderr byte page from this offset; returns masked text and the next byte offset.",
                 "type": "integer",
                 "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "extend_timeout": {
+                "description": "Add this many milliseconds to the running task's kill limit.",
+                "type": "integer",
+                "minimum": 1,
                 "maximum": 9007199254740991
               },
               "outputMode": {
@@ -16847,8 +16937,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "8068fe5de8b9c9c937b2911a8793cb9fdb473a68fa289f94844d39aea8ef2da7",
-      "catalog_digest": "8068fe5de8b9c9c937b2911a8793cb9fdb473a68fa289f94844d39aea8ef2da7",
+      "generation": "4ddb9ccb5c649f5fa22313e980abc92e798e3c0305dc3f23399b7c09b2684f5f",
+      "catalog_digest": "4ddb9ccb5c649f5fa22313e980abc92e798e3c0305dc3f23399b7c09b2684f5f",
       "tools": [
         {
           "remote": true,
@@ -17768,18 +17858,18 @@
         },
         {
           "name": "bash_status",
-          "schema_digest": "d6a69ca626fb7e4e733a2e253e23deec542462ec598c417265f2846303c16f1c",
+          "schema_digest": "150df2765916dac5fe87b8e5e22306fbf4e9aadae1e45dce64ae8266eef9884e",
           "semantics": 1,
           "modes": [
             "classic",
             "codemode"
           ],
           "result_format": "tool-result/v1",
-          "execution_mode": "pure",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1"
           ],
-          "description": "Read-only snapshot of a background or PTY bash task's current state and output; a remote job ID works too. Returns immediately and never waits; the task keeps running, and a completion reminder arrives when it exits.",
+          "description": "Snapshot of a background or PTY bash task's current state and output; a remote job ID works too. Returns immediately and never waits; the task keeps running, and a completion reminder arrives when it exits.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -17798,6 +17888,12 @@
                 "description": "Read a bounded stderr byte page from this offset; returns masked text and the next byte offset.",
                 "type": "integer",
                 "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "extend_timeout": {
+                "description": "Add this many milliseconds to the running task's kill limit.",
+                "type": "integer",
+                "minimum": 1,
                 "maximum": 9007199254740991
               },
               "outputMode": {
@@ -17961,8 +18057,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "e6fde293f35ac0cd75ab6ee6fc636b55649b58f515e4337e552a3816ae194c26",
-      "catalog_digest": "e6fde293f35ac0cd75ab6ee6fc636b55649b58f515e4337e552a3816ae194c26",
+      "generation": "5c9ea7b41bc5edce51ff8c551acb487f5f896efe9281c513340aa309569a9c37",
+      "catalog_digest": "5c9ea7b41bc5edce51ff8c551acb487f5f896efe9281c513340aa309569a9c37",
       "tools": [
         {
           "remote": true,
@@ -18877,18 +18973,18 @@
         },
         {
           "name": "bash_status",
-          "schema_digest": "d6a69ca626fb7e4e733a2e253e23deec542462ec598c417265f2846303c16f1c",
+          "schema_digest": "150df2765916dac5fe87b8e5e22306fbf4e9aadae1e45dce64ae8266eef9884e",
           "semantics": 1,
           "modes": [
             "classic",
             "codemode"
           ],
           "result_format": "tool-result/v1",
-          "execution_mode": "pure",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1"
           ],
-          "description": "Read-only snapshot of a background or PTY bash task's current state and output; a remote job ID works too. Returns immediately and never waits; the task keeps running, and a completion reminder arrives when it exits.",
+          "description": "Snapshot of a background or PTY bash task's current state and output; a remote job ID works too. Returns immediately and never waits; the task keeps running, and a completion reminder arrives when it exits.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -18907,6 +19003,12 @@
                 "description": "Read a bounded stderr byte page from this offset; returns masked text and the next byte offset.",
                 "type": "integer",
                 "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "extend_timeout": {
+                "description": "Add this many milliseconds to the running task's kill limit.",
+                "type": "integer",
+                "minimum": 1,
                 "maximum": 9007199254740991
               },
               "outputMode": {
@@ -19070,8 +19172,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "15fdfca250175a6fcdf9d8a33aa4cce86446e424a68a4cf61fa53fa10d7224db",
-      "catalog_digest": "15fdfca250175a6fcdf9d8a33aa4cce86446e424a68a4cf61fa53fa10d7224db",
+      "generation": "7ae5dabc468bc49ee568ce801d77a5415a253b1eb98709862c6ab327350f1cd2",
+      "catalog_digest": "7ae5dabc468bc49ee568ce801d77a5415a253b1eb98709862c6ab327350f1cd2",
       "tools": [
         {
           "remote": true,
@@ -19983,18 +20085,18 @@
         },
         {
           "name": "bash_status",
-          "schema_digest": "d6a69ca626fb7e4e733a2e253e23deec542462ec598c417265f2846303c16f1c",
+          "schema_digest": "150df2765916dac5fe87b8e5e22306fbf4e9aadae1e45dce64ae8266eef9884e",
           "semantics": 1,
           "modes": [
             "classic",
             "codemode"
           ],
           "result_format": "tool-result/v1",
-          "execution_mode": "pure",
+          "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1"
           ],
-          "description": "Read-only snapshot of a background or PTY bash task's current state and output; a remote job ID works too. Returns immediately and never waits; the task keeps running, and a completion reminder arrives when it exits.",
+          "description": "Snapshot of a background or PTY bash task's current state and output; a remote job ID works too. Returns immediately and never waits; the task keeps running, and a completion reminder arrives when it exits.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -20013,6 +20115,12 @@
                 "description": "Read a bounded stderr byte page from this offset; returns masked text and the next byte offset.",
                 "type": "integer",
                 "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "extend_timeout": {
+                "description": "Add this many milliseconds to the running task's kill limit.",
+                "type": "integer",
+                "minimum": 1,
                 "maximum": 9007199254740991
               },
               "outputMode": {

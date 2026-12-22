@@ -170,6 +170,32 @@ pub static LIST_SURFACES: &[SurfaceEntry] = &[
     SurfaceEntry {
         requires: None,
         command: "callgraph",
+        mode: "trace_to",
+        list_id: "payload.unresolved_callers.sites",
+        unit: Unit::Sites,
+        narrow: &["includeTests"],
+        reasons: &[ReasonEntry {
+            reason: Reason::Cap,
+            kind: ReasonKind::Selecting,
+            predicate_name: "UNRESOLVED_CALLER_SITES_LIMIT, unresolved_call_sites_named: sites.len() < limit",
+        }],
+    },
+    SurfaceEntry {
+        requires: None,
+        command: "callgraph",
+        mode: "trace_to_symbol",
+        list_id: "payload.unresolved_callers.sites",
+        unit: Unit::Sites,
+        narrow: &["includeTests"],
+        reasons: &[ReasonEntry {
+            reason: Reason::Cap,
+            kind: ReasonKind::Selecting,
+            predicate_name: "UNRESOLVED_CALLER_SITES_LIMIT, unresolved_calls_reached",
+        }],
+    },
+    SurfaceEntry {
+        requires: None,
+        command: "callgraph",
         mode: "call_tree",
         list_id: "payload.tree",
         unit: Unit::Items,
@@ -447,7 +473,7 @@ pub static LIST_SURFACES: &[SurfaceEntry] = &[
         reasons: &[ReasonEntry {
             reason: Reason::Cap,
             kind: ReasonKind::Selecting,
-            predicate_name: "cap_lines, compress_json, finish, middle_truncate, append_hunk, cap_git_lines, compress_add, compress_blame, compress_diff, flush_status_entries, looks_like_golangci_json, finish_folded, first_error_lines, truncate_line, parse_tree, compress_tsc, frozen_compress_tsc, compressor_line_dropping, render_cut, cap_lines_head_tail, cap_text_head_tail, apply_plain_cap_streaming, test_verdict, cap_test_verdict, reserve_closings, cap_required_lines, select_successful_test_lines, select_failed_test_lines, bounded_failure_sections, cap_git_blob_prefix",
+            predicate_name: "cap_lines, compress_json, finish, middle_truncate, append_hunk, cap_git_lines, compress_add, compress_blame, compress_diff, flush_status_entries, looks_like_golangci_json, finish_folded, first_error_lines, truncate_line, parse_tree, compress_tsc, frozen_compress_tsc, compressor_line_dropping, render_cut, cap_selected_lines, repeat_details, cap_lines_head_tail, cap_text_head_tail, apply_plain_cap_streaming, test_verdict, cap_test_verdict, reserve_closings, cap_required_lines, select_successful_test_lines, select_failed_test_lines, bounded_failure_sections, cap_git_blob_prefix",
         }],
     },
     SurfaceEntry { requires: None, command: "bash", mode: "changed_files", list_id: "bash.changed_files", unit: Unit::Files, narrow: &[], reasons: &[ReasonEntry { reason: Reason::Cap, kind: ReasonKind::Selecting, predicate_name: "render" }, ReasonEntry { reason: Reason::TimeLimit, kind: ReasonKind::Bounding, predicate_name: "render" }] },
@@ -584,7 +610,7 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
         file: "parent_search/mod.rs",
         enclosing_item: "discover,walk,note_outside,DEFAULT_MAX_CHILD_REPOS,MAX_DISCOVERY_DEPTH,MAX_DISCOVERY_ENTRIES,MAX_OUTSIDE_PATHS",
         location_or_primitive: "bounded parent repository discovery and split_off(cap)",
-        reason: "Parent discovery bounds filesystem work and the served child set. Repositories past the child cap remain in Discovery.skipped and queries disclose them as parent_children_over_cap gaps; outside paths are bounded discovery diagnostics, not a paged result list.",
+        reason: "Parent discovery bounds filesystem work and the served child set. Repositories past the child cap remain in Discovery.skipped and queries disclose them as parent_children_over_cap gaps; outside paths are bounded discovery diagnostics, not a paged result list, and queries disclose when there are more than the bound names.",
     },
     ExclusionEntry {
         file: "commands/data_search.rs",
@@ -1867,6 +1893,12 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
         enclosing_item: "disclose_parse_gaps",
         location_or_primitive: "INDEX_GAP_PREVIEW",
         reason: "parse-coverage preview; skipped_parses and skipped_parses_omitted retain full counts; parse_gaps_list and its standard trailer disclose the preview cap",
+    },
+    ExclusionEntry {
+        file: "data_layer/callgraph_store_adapter/coverage.rs",
+        enclosing_item: "disclose_unread_files",
+        location_or_primitive: "INDEX_GAP_PREVIEW",
+        reason: "coverage-gap preview, not a findings page; skipped_files_count counts every unread source file, and the rendered text says how many are not named",
     },
     ExclusionEntry {
         file: "commands/semantic_search/checkout_gaps.rs",

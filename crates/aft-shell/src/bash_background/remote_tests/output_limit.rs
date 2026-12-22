@@ -116,3 +116,63 @@ fn output_limit_remote_replay_does_not_write_or_recount_dropped_records() {
     assert_eq!(fs::read(&task.paths.stdout).unwrap(), b"a");
     assert_eq!(fs::metadata(&task.paths.stderr).unwrap().len(), 0);
 }
+
+/// A remote pipeline that exits 0 says that an earlier part may have failed,
+/// unless the runner sent one status for each part. The runner reports only the
+/// last pipeline that ran, so another number of entries can't be matched to
+/// this one's parts, and a compound command shows none of them.
+#[tokio::test]
+async fn remote_pipeline_exit_zero_names_the_failed_part_or_says_it_is_unknown() {
+    const UNKNOWN: &str = "note: only the last command's exit code is known; an earlier part of the pipe may have failed.";
+    const NAMED: &str =
+        "note: `false` (segment 1 of 2) exited 1; the pipeline's exit code is `cat`'s.";
+    for (command, pipestatus, expected) in [
+        ("false | cat", None, &[UNKNOWN][..]),
+        ("false | cat", Some(vec![]), &[UNKNOWN]),
+        ("false | cat", Some(vec![1, 0]), &[NAMED]),
+        ("true | cat", Some(vec![0, 0]), &[]),
+        ("false | cat", Some(vec![0, 0, 0]), &[UNKNOWN]),
+        ("false | true | cat", Some(vec![0, 0]), &[UNKNOWN]),
+        ("false | cat; true | cat", Some(vec![0, 0]), &[]),
+        ("true | cat; false | cat", Some(vec![1, 0]), &[]),
+        ("false | cat; true | cat", None, &[]),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (original, task_id, paths) = persist_accepted_with_snapshot(
+            dir.path(),
+            dir.path().join("unavailable-connection"),
+            command,
+        );
+        let task = original.task(&task_id).unwrap();
+        let mut sink = TaskSink::new(&original, task.clone()).unwrap();
+        {
+            let mut state = task.state.lock().unwrap();
+            state.metadata.pipeline_segments = single_top_level_pipeline(command)
+                .map(|p| p.segments.into_iter().map(|s| s.label).collect())
+                .unwrap_or_default();
+            original.persist_task(&paths, &state.metadata).unwrap();
+        }
+        let mut record = TerminalRecord::new(id(), Outcome::Exit { code: 0 }, 0, 0, 0);
+        record.pipestatus = pipestatus.clone();
+        sink.terminal(&record, &exec::grade(&record)).unwrap();
+        drop(sink);
+        drop(task);
+        drop(original);
+
+        let restarted = registry();
+        restarted.replay_session(dir.path(), "session").unwrap();
+        let done = terminal(&restarted, &task_id).await;
+        assert_eq!(done.exit_code, Some(0));
+        assert_eq!(done.info.status, BgTaskStatus::Completed);
+        let notes: Vec<_> = done
+            .output_preview
+            .lines()
+            .filter(|line| line.starts_with("note:"))
+            .collect();
+        assert_eq!(
+            notes, expected,
+            "{command} {pipestatus:?}: {}",
+            done.output_preview
+        );
+    }
+}

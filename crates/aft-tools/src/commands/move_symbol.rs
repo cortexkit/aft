@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use super::edit_symbol::{defined_in_another_file, display_from_root};
 use crate::backup::CapturedRegularFile;
 use crate::context::AppContext;
 use crate::edit;
@@ -191,6 +192,19 @@ pub fn handle_move_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
             &req.id,
             "symbol_not_found",
             format!("symbol '{}' not found in {}", symbol_name, file),
+        );
+    }
+
+    if let Some((name, defined_in)) = defined_in_another_file(source_path, &filtered) {
+        let root = ctx.config().project_root.clone();
+        return Response::error(
+            &req.id,
+            "invalid_request",
+            format!(
+                "move_symbol: {} only re-exports '{symbol_name}'. Nothing was changed; move '{name}' from {} instead.",
+                display_from_root(root.as_deref(), source_path),
+                display_from_root(root.as_deref(), &defined_in),
+            ),
         );
     }
 
@@ -563,7 +577,7 @@ pub fn handle_move_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
         }
     }
 
-    let _mutation = crate::runtime_drain::record_file_mutation(
+    let mut mutation = crate::runtime_drain::record_file_mutation(
         ctx,
         [source_path, dest_path]
             .into_iter()
@@ -769,6 +783,7 @@ pub fn handle_move_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
         .chain(std::iter::once(dest_path.to_path_buf()))
         .chain(consumer_rewrites.iter().map(|(path, _, _)| path.clone()))
         .collect();
+    mutation.writes_finished();
     let validation = edit::validate_written_files(tool_policy, &paths, &ctx.config(), &req.params);
     if let Some(validation) = &validation {
         for (path, result) in paths.iter().zip(&mut results) {

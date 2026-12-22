@@ -796,7 +796,7 @@ impl BgTaskRegistry {
                 Ok(task) => task,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(error) => {
-                    if skip_refused_task(task_id, "relaxed lookup", &error) {
+                    if skip_unread_task(task_id, "relaxed lookup", &error) {
                         continue;
                     }
                     if self.db_has_live_process_for_task(task_id) {
@@ -815,7 +815,7 @@ impl BgTaskRegistry {
             let metadata = match read_task_at(&resolved) {
                 Ok(metadata) => metadata,
                 Err(error) => {
-                    if skip_refused_task(task_id, "relaxed lookup", &error) {
+                    if skip_unread_task(task_id, "relaxed lookup", &error) {
                         continue;
                     }
                     if self.db_has_live_process_for_task(task_id) {

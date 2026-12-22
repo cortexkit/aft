@@ -118,11 +118,11 @@ fn allocator_pressure_relief_after_idle_sweep(
         return None;
     }
 
-    #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
-        Some(crate::memory::relieve_allocator_pressure_after_idle_sweep())
+        Some(crate::memory::relieve_allocator_pressure())
     }
-    #[cfg(not(any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
     {
         None
     }
@@ -346,6 +346,11 @@ pub(super) fn reap_idle_roots_with_presence(
             }
             if has_bound_route || !meta.unbound_quiesced || meta.idle_artifacts_evicted {
                 continue;
+            }
+            if !has_pending_bind {
+                if let Some(Some(ctx)) = executor.try_actor_context(root_id) {
+                    ctx.release_superseded_overlay_in_background();
+                }
             }
             // A busy scheduler leaves the TTL unknown; the next sweep decides.
             let Some(ttl) = root_idle_ttl(executor, root_id) else {

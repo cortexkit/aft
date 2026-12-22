@@ -5,7 +5,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use aft_engine::context::external_checkouts::{
-    MemberIdentities, ReadCountCache, SideCallgraph, StaticDecisions, ViewAdmission,
+    MemberVerdicts, ReadCountCache, SideCallgraph, ViewAdmission,
 };
 use aft_store::checkout::{PathKind, PathRecord};
 
@@ -182,10 +182,16 @@ impl ResultPolicy<'_> {
         if self.registered().contains(path) {
             return self.live(path).admitted;
         }
-        match self.admission().statics.get(path.as_bytes()) {
-            Some(&admitted) => admitted,
-            None => self.live(path).admitted,
-        }
+        self.static_verdict(self.admission(), path)
+            .unwrap_or_else(|| self.live(path).admitted)
+    }
+
+    /// The verdict for `path` when its name alone settles it. The record is
+    /// part of the question: a verdict settled for another file that had this
+    /// path is not found.
+    fn static_verdict(&self, admission: &ViewAdmission, path: &str) -> Option<bool> {
+        let record = self.view.current_state().get(path.as_bytes())?;
+        admission.verdicts.get(record)
     }
 
     fn live(&self, path: &str) -> Decision {
@@ -266,114 +272,47 @@ impl ResultPolicy<'_> {
                 &self.req.id,
                 self.req.session(),
                 view_key(&self.view),
-                |identities, statics| self.examine(identities, statics),
+                |earlier| self.examine(earlier),
             )
         })
     }
 
-    /// Sorts the view's members into static and dynamic ones and settles
-    /// the static ones' verdicts, updating `identities` and `statics` from
-    /// the previous view in place: only members whose record appeared or
-    /// changed are examined again.
-    fn examine(
-        &self,
-        identities: &mut MemberIdentities,
-        statics: &mut StaticDecisions,
-    ) -> ViewAdmission {
+    /// Sorts the view's members into static and dynamic ones and settles the
+    /// static ones' verdicts, examining only members whose record appeared or
+    /// changed since `earlier`, the policy's verdicts for another view.
+    fn examine(&self, earlier: &MemberVerdicts) -> ViewAdmission {
         let policy = self.ctx.access_policy(&self.req.id).ok();
         let root = aft_base::policy_path::policy_path(&self.root);
         let state = self.view.current_state();
-        let records = state.paths();
-        // Members below a linked folder can resolve anywhere.
-        let links = records
-            .iter()
-            .filter(|record| record.kind == PathKind::Symlink)
-            .map(|record| record.path.as_slice())
-            .collect::<HashSet<_>>();
-        let prints = records.iter().map(fingerprint).collect::<Vec<_>>();
-        // A member is classified when its record first appears or changes.
-        // A regular file replaced by a link is seen as static until the
-        // watcher records the change; its symbols were readable when they
-        // were indexed, and the new record makes it dynamic.
-        let unclassified = records
-            .iter()
-            .zip(&prints)
-            .filter(|(record, print)| {
-                identities
-                    .get(record.path.as_slice())
-                    .is_none_or(|(earlier, _)| earlier != *print)
-            })
-            .map(|(record, _)| record)
-            .collect::<Vec<_>>();
-        let classified = regular_with_one_name(&self.root, &unclassified);
-        for record in &unclassified {
-            // The verdict of a member whose record changed is settled again.
-            statics.remove(record.path.as_slice());
-        }
-        let mut dynamic = Vec::new();
-        let mut static_denied = 0;
-        let mut uncheckable = 0;
-        let mut members = 0;
-        for (record, &print) in records.iter().zip(&prints) {
-            let Ok(path) = std::str::from_utf8(&record.path) else {
-                uncheckable += 1;
-                continue;
-            };
-            members += 1;
-            let single = match identities.get(record.path.as_slice()) {
-                Some(&(earlier, single)) if earlier == print => single,
-                _ => {
-                    let single = classified.contains(record.path.as_slice());
-                    identities.insert(record.path.clone(), (print, single));
-                    single
-                }
-            };
-            let known = statics.get(record.path.as_slice()).copied();
-            let verdict = policy
-                .as_ref()
-                .filter(|_| single && !under_link(&record.path, &links))
-                .and_then(|policy| {
-                    known.or_else(|| {
-                        self.ctx
-                            .static_read_decision(&self.req.id, policy, &root.join(path))
-                    })
-                });
-            match verdict {
-                Some(admitted) => {
-                    if known.is_none() {
-                        statics.insert(record.path.clone(), admitted);
-                    }
-                    static_denied += usize::from(!admitted);
-                }
-                None => {
-                    if known.is_some() {
-                        statics.remove(record.path.as_slice());
-                    }
-                    dynamic.push(record.path.clone());
-                }
+        let decide = policy.as_ref().map(|policy| {
+            let root = &root;
+            move |path: &str| {
+                self.ctx
+                    .static_read_decision(&self.req.id, policy, &root.join(path))
             }
-        }
-        // Drop members that left the checkout.
-        if identities.len() > members || statics.len() + dynamic.len() > members {
-            identities.retain(|path, _| state.get(path).is_some());
-            statics.retain(|path, _| state.get(path).is_some());
-        }
-        let static_denied_graph = if static_denied > 0 {
+        });
+        let settled = earlier.settle(
+            state.paths(),
+            |members| regular_with_one_name(&self.root, members),
+            decide,
+        );
+        let static_denied_graph = if settled.denied > 0 {
             self.view
                 .callgraph()
                 .member_files()
                 .iter()
-                .filter(|file| statics.get(file.as_bytes()) == Some(&false))
+                .filter_map(|file| state.get(file.as_bytes()))
+                .filter(|record| settled.verdicts.get(record) == Some(false))
                 .count()
         } else {
             0
         };
         ViewAdmission {
-            statics: Arc::default(),
-            dynamic,
-            static_denied,
+            verdicts: Arc::new(settled.verdicts),
+            dynamic: settled.dynamic,
+            static_denied: settled.denied,
             static_denied_graph,
-            uncheckable,
+            uncheckable: settled.uncheckable,
         }
     }
 
@@ -402,7 +341,7 @@ impl ResultPolicy<'_> {
                 if !decision.settled {
                     tally.unsettled = true;
                 }
-                let counted_static = admission.statics.get(path.as_bytes()) == Some(&false);
+                let counted_static = self.static_verdict(&admission, path) == Some(false);
                 if decision.admitted || counted_static {
                     continue;
                 }
@@ -702,27 +641,4 @@ fn regular_with_one_name<'r>(root: &Path, records: &[&'r PathRecord]) -> HashSet
         .zip(single)
         .filter_map(|((path, _, _), single)| single.then_some(*path))
         .collect()
-}
-
-/// Whether a folder above `path` is a linked member.
-fn under_link(path: &[u8], links: &HashSet<&[u8]>) -> bool {
-    !links.is_empty()
-        && path
-            .iter()
-            .enumerate()
-            .any(|(index, byte)| *byte == b'/' && links.contains(&path[..index]))
-}
-
-/// What a member's classification depends on besides its path: its kind, its
-/// link target, its content and its file evidence.
-fn fingerprint(record: &PathRecord) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    std::mem::discriminant(&record.kind).hash(&mut hasher);
-    record.link.hash(&mut hasher);
-    record.content.hash(&mut hasher);
-    record.stat.file_id.hash(&mut hasher);
-    record.stat.device.hash(&mut hasher);
-    record.stat.ctime_ns.hash(&mut hasher);
-    hasher.finish()
 }

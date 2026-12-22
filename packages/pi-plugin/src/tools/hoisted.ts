@@ -555,7 +555,7 @@ interface FileMutationDetails {
    * Reason the formatter was skipped, when `formatted=false`. One of the
    * documented values from `crates/aft-edit/src/format.rs::auto_format`:
    * `"unsupported_language"`, `"no_formatter_configured"`,
-   * `"formatter_not_installed"`, `"formatter_excluded_path"`, `"timeout"`,
+   * `"formatter_not_installed"`, `"formatter_excluded_path"`, `"file_changed"`, `"timeout"`,
    * `"error"`. Pi agents read this to decide whether to retry, fix config,
    * or accept the unformatted result.
    */
@@ -1144,7 +1144,7 @@ export function buildMutationResult(
     // Fallback only for unit tests and legacy cases where response.text is
     // missing. Normally the caller has already provided the summary text.
     text = formatEditSummary(response as Record<string, unknown>);
-    if (noOp && !rolledBack) {
+    if (noOp && !rolledBack && formatSkippedReason !== "file_changed") {
       text +=
         "\n\nNote: no net file change \u2014 the match was found and applied, but the file content is byte-identical to before. Likely causes: oldString and newString are identical, or a formatter normalized the change away.";
     }
@@ -1296,7 +1296,13 @@ function formatGlobSkipReasonsNote(reasons: unknown): string | undefined {
   const actionable = reasons
     .filter((reason): reason is string => typeof reason === "string")
     .filter((reason) =>
-      ["formatter_not_installed", "formatter_excluded_path", "timeout", "error"].includes(reason),
+      [
+        "formatter_not_installed",
+        "formatter_excluded_path",
+        "file_changed",
+        "timeout",
+        "error",
+      ].includes(reason),
     );
   if (actionable.length === 0) return undefined;
   return `Note: formatter skipped some glob edit result file(s): ${[...new Set(actionable)].sort().join(", ")}. See per-file format_skipped_reason values for details.`;
@@ -1315,6 +1321,8 @@ function formatSkipReasonNote(reason: string | undefined): string | undefined {
       return "The formatter timed out. The file was written without formatting. If this keeps happening, ask the person to check the formatter or give it more time.";
     case "formatter_excluded_path":
       return "Note: formatter is configured to ignore this path (e.g. biome.json files.includes, .prettierignore). File written unformatted.";
+    case "file_changed":
+      return "The file changed before it could be formatted, so the newer version was kept. Read it before editing it again.";
     case "error":
       return "Note: formatter exited with an unrecognized error; file written unformatted.";
     default:

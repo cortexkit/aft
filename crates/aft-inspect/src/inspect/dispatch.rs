@@ -6,6 +6,7 @@ use std::time::Instant;
 
 use crossbeam_channel::{unbounded, Receiver, Sender};
 
+use super::inventory::InspectInventory;
 use super::job::{InspectCategory, InspectJob, InspectResult};
 
 pub type InspectWorker = Arc<dyn Fn(InspectJob) -> InspectResult + Send + Sync + 'static>;
@@ -43,14 +44,21 @@ impl InspectDispatcher {
 
     /// Queue `job` on the shared pool. Its result arrives on `result_rx`.
     pub fn submit(&self, job: InspectJob) {
-        self.submit_with_deadline(job, None);
+        self.submit_with_deadline(job, None, None);
     }
 
-    pub(super) fn submit_with_deadline(&self, job: InspectJob, deadline: Option<Instant>) {
+    /// `census` is the opening census of the request that waits for the job.
+    pub(super) fn submit_with_deadline(
+        &self,
+        job: InspectJob,
+        deadline: Option<Instant>,
+        census: Option<Arc<InspectInventory>>,
+    ) {
         run_on_pool(
             &self.pool,
             job,
             deadline,
+            census,
             self.result_tx.clone(),
             Arc::clone(&self.worker),
         );
@@ -116,24 +124,27 @@ fn run_on_pool(
     pool: &rayon::ThreadPool,
     job: InspectJob,
     deadline: Option<Instant>,
+    census: Option<Arc<InspectInventory>>,
     tx: Sender<InspectResult>,
     worker: DeadlineWorker,
 ) {
     pool.spawn_fifo(move || {
         let started = Instant::now();
         let panic_job = job.clone();
-        let result =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| worker(job, deadline)))
-                .unwrap_or_else(|panic| {
-                    InspectResult::failed(
-                        &panic_job,
-                        format!(
-                            "inspect worker panicked before completion: {}",
-                            panic_message(panic.as_ref())
-                        ),
-                        started.elapsed(),
-                    )
-                });
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _census = census.as_ref().map(|census| census.install());
+            worker(job, deadline)
+        }))
+        .unwrap_or_else(|panic| {
+            InspectResult::failed(
+                &panic_job,
+                format!(
+                    "inspect worker panicked before completion: {}",
+                    panic_message(panic.as_ref())
+                ),
+                started.elapsed(),
+            )
+        });
         let scanner_ready = result.outcome.is_ok()
             && matches!(
                 result.category,

@@ -3,11 +3,15 @@
 
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use aft_base::prefrontal::is_principal;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
+use subc_protocol::scope::{ScopeKind, ScopeStamp};
+use subc_protocol::Principal;
 
 use crate::db::{state, DbMutex};
 use crate::harness::Harness;
@@ -33,6 +37,68 @@ pub struct HeadRoute<'a> {
     pub owner: String,
     pub scope_ref: &'a str,
     pub epoch: u64,
+}
+
+/// The agent of a managed head chat, whose undo history is that agent's, and
+/// the chat's own namespace. `None` for every other chat: it keeps its native
+/// history.
+pub fn managed_head<'a>(
+    harness: &str,
+    session: &str,
+    stamp: &'a ScopeStamp,
+) -> Option<(Namespace, &'a str)> {
+    if stamp.kind != ScopeKind::Head {
+        return None;
+    }
+    head_agent(harness, session, stamp, &stamp.owner)
+}
+
+/// [`managed_head`] for a background task, from the stamp in its record. A
+/// command that a head's program waited for is recorded under the program's run
+/// scope. Admission had matched the run's agent to that head, so the command's
+/// files belong to the head's history too.
+pub fn managed_head_of_task<'a>(
+    harness: &str,
+    session: &str,
+    stamp: &'a ScopeStamp,
+) -> Option<(Namespace, &'a str)> {
+    let agent_run = stamp.kind == ScopeKind::Ephemeral
+        && present(&stamp.attributes.run_id).is_some()
+        && present(&stamp.attributes.on_behalf_of_agent).is_none();
+    if !agent_run {
+        return managed_head(harness, session, stamp);
+    }
+    head_agent(harness, session, stamp, &stamp.parent.as_ref()?.owner)
+}
+
+fn head_agent<'a>(
+    harness: &str,
+    session: &str,
+    stamp: &'a ScopeStamp,
+    head_owner: &Principal,
+) -> Option<(Namespace, &'a str)> {
+    let harness = harness.parse::<Harness>().ok()?;
+    if !stamp.owner_authorized
+        || !is_principal(head_owner)
+        || matches!(harness, Harness::Mcp { .. })
+        || !Namespace::is_bound_session(session)
+    {
+        return None;
+    }
+    let agent = present(&stamp.attributes.agent_id)?;
+    Some((Namespace::native(&harness, session), agent))
+}
+
+fn present(value: &Option<String>) -> Option<&str> {
+    value.as_deref().filter(|value| !value.is_empty())
+}
+
+/// The history of a chat known to be `agent`'s. `None` when its native session
+/// is bound to another agent; a session not bound yet is no obstacle.
+pub(crate) fn attested(bound: Option<&str>, agent: &str) -> Option<Namespace> {
+    bound
+        .is_none_or(|bound| bound == agent)
+        .then(|| Namespace::agent(agent))
 }
 
 #[derive(Debug)]
@@ -219,6 +285,32 @@ impl AgentHistory {
         let guard = open_agent_lock(root, agent)?;
         wait_for_lock(&guard, exclusive, request_deadline())?;
         Ok(Self::from_guard(agent, guard))
+    }
+
+    /// Open the history of the head `agent` that started a background task in
+    /// `native`. The task may outlive its chat's stay there, so this neither
+    /// registers the route nor changes which session may write.
+    pub fn for_task(
+        root: &Path,
+        db: &DbMutex,
+        native: &Namespace,
+        agent: &str,
+    ) -> Result<Self, EnterError> {
+        let deadline = request_deadline();
+        let history = Self::for_alias(root, agent, false).map_err(EnterError::Unavailable)?;
+        let conn = loop {
+            match db.try_lock() {
+                Ok(conn) => break conn,
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    wait_to_retry(deadline).map_err(EnterError::Unavailable)?;
+                }
+                Err(error) => return Err(EnterError::Unavailable(string(error))),
+            }
+        };
+        let bound = bound_agent(&conn, native).map_err(EnterError::Unavailable)?;
+        drop(conn);
+        attested(bound.as_deref(), agent).ok_or(EnterError::Stale)?;
+        Ok(history)
     }
 
     fn from_guard(agent: &str, guard: std::fs::File) -> Self {
@@ -451,6 +543,34 @@ impl Namespace {
             segment: AGENT_SEGMENT.to_owned(),
             session: agent.to_owned(),
         }
+    }
+}
+
+impl super::BackupStore {
+    /// Give a store that no route has configured yet its place on disk. After a
+    /// restart, a recovered background job can save a file before any chat
+    /// binds; kept in memory only, the entry would be dropped by that bind.
+    pub fn select_storage_before_configure(
+        &mut self,
+        dir: PathBuf,
+        harness: crate::harness::Harness,
+        ttl_hours: u32,
+        db: Arc<DbMutex>,
+        project_key: String,
+    ) {
+        if self.storage_dir.is_some() {
+            return;
+        }
+        self.set_db_harness(harness.clone());
+        self.set_storage_dir_for_harness(dir, harness, ttl_hours);
+        self.set_db_project_key(project_key);
+        self.set_db_pool(db);
+    }
+
+    /// Where agent histories are kept and which database binds chats to them.
+    pub fn agent_history_storage(&self) -> Option<(PathBuf, Arc<DbMutex>)> {
+        let db = self.db_pool.read().ok()?.clone()?;
+        Some((self.storage_dir.clone()?, db))
     }
 }
 

@@ -290,8 +290,10 @@ fn inline_terminal_bash_task_id<'a>(response: &'a Response, command: &str) -> Op
     // reply has a terminal status but only launch guidance in `output`; only a
     // foreground result includes the command's `output_preview`. Acknowledging
     // launch guidance would discard a queued completion or suppress its later
-    // publication, even though the caller has not received the result.
+    // publication, even though the caller has not received the result. A
+    // refusal is the whole result, and its reply has no `output_preview`.
     if launches_shell
+        && !is_runon_refusal(response)
         && !response
             .data
             .get("output_preview")
@@ -302,8 +304,20 @@ fn inline_terminal_bash_task_id<'a>(response: &'a Response, command: &str) -> Op
     terminal_bash_task_id(response)
 }
 
-fn terminal_bash_task_id(response: &Response) -> Option<&str> {
-    if !response.success
+/// Whether this error reply is itself the refusal of a `runon` task. A task
+/// refused after its launch reply was sent does not match: that reply carries
+/// no refusal, so the caller still has to be told.
+fn is_runon_refusal(response: &Response) -> bool {
+    !response.success
+        && response.data["code"]
+            .as_str()
+            .is_some_and(crate::bash_background::registry::RemoteRefusal::is_code)
+}
+
+/// The finished task whose result this reply carries: a success with a final
+/// status, or the refusal of a `runon` task.
+pub fn terminal_bash_task_id(response: &Response) -> Option<&str> {
+    if !(response.success || is_runon_refusal(response))
         || !response
             .data
             .get("status")

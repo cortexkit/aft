@@ -16,6 +16,14 @@ use crate::config::Config;
 use crate::edit::tool_launcher::{ToolCommand, ToolStdin, ToolTimeout};
 use crate::parser::{detect_language, LangId};
 
+mod ignore_rules;
+mod stdin_run;
+#[cfg(all(test, unix))]
+mod stdin_run_tests;
+
+use stdin_run::{install, StdinFormatter, StdinResult};
+pub use stdin_run::{FormatOutcome, WrittenFile};
+
 /// Result of running an external tool subprocess.
 #[derive(Debug)]
 pub struct ExternalToolResult {
@@ -913,12 +921,9 @@ fn workspace_package_edition<'a>(directories: impl Iterator<Item = &'a Path>) ->
 /// Manifests are read for each format request rather than cached: rustfmt's
 /// process startup dominates one or two small local reads, and this makes
 /// Cargo.toml edits take effect immediately.
-fn rustfmt_args<'a>(
-    file: &Path,
-    directories: impl Iterator<Item = &'a Path> + Clone,
-) -> Vec<String> {
+fn rustfmt_args<'a>(directories: impl Iterator<Item = &'a Path> + Clone) -> Vec<String> {
     let manifest = nearest_package_manifest(directories.clone());
-    let mut args = match manifest.as_deref().and_then(cargo_package_edition) {
+    match manifest.as_deref().and_then(cargo_package_edition) {
         Some(CargoPackageEdition::Explicit(edition)) => vec!["--edition".to_string(), edition],
         Some(CargoPackageEdition::WorkspaceInherited) => manifest
             .as_deref()
@@ -930,9 +935,29 @@ fn rustfmt_args<'a>(
             .map(|edition| vec!["--edition".to_string(), edition])
             .unwrap_or_default(),
         None => Vec::new(),
-    };
-    args.push(file.to_string_lossy().into_owned());
-    args
+    }
+}
+
+/// Arguments that make `tool` read the text on stdin and print the result on
+/// stdout, so that it never opens the real file for writing.
+///
+/// `file` tells the tool which language, configuration and ignore rules apply.
+/// rustfmt, gofmt and nixfmt take no file name: they read stdin when no file
+/// is given, and rustfmt finds its configuration from the working directory.
+fn stdin_formatter_args(tool: &str, file: &Path) -> Vec<String> {
+    let name = file.to_string_lossy().into_owned();
+    match tool {
+        "biome" => vec!["format".into(), format!("--stdin-file-path={name}")],
+        "oxfmt" | "prettier" => vec!["--stdin-filepath".into(), name],
+        "deno" => {
+            let extension = file.extension().unwrap_or_default().to_string_lossy();
+            vec!["fmt".into(), "--ext".into(), extension.into(), "-".into()]
+        }
+        "ruff" => vec!["format".into(), "--stdin-filename".into(), name, "-".into()],
+        "black" => vec!["--stdin-filename".into(), name, "-".into()],
+        "goimports" => vec!["-srcdir".into(), name],
+        _ => Vec::new(),
+    }
 }
 
 enum FormatterConfigSearch<'a> {
@@ -966,13 +991,13 @@ fn formatter_candidates(
     path: &Path,
 ) -> Vec<ToolCandidate> {
     if let Some(preferred) = overrides.get(lang_key(lang)) {
-        return explicit_formatter_candidate(preferred, &path.to_string_lossy(), lang);
+        return explicit_formatter_candidate(preferred, path, lang);
     }
 
     match search {
         FormatterConfigSearch::Project(root) => {
             detected_formatter_candidates(lang, root, path, || {
-                rustfmt_args(path, path.parent().into_iter().flat_map(Path::ancestors))
+                rustfmt_args(path.parent().into_iter().flat_map(Path::ancestors))
             })
         }
         FormatterConfigSearch::OutsideAncestors => {
@@ -984,7 +1009,7 @@ fn formatter_candidates(
             let directories = outside_formatter_config_dirs(path, home.as_deref());
             for dir in &directories {
                 let candidates = detected_formatter_candidates(lang, Some(dir), path, || {
-                    rustfmt_args(path, directories.iter().copied())
+                    rustfmt_args(directories.iter().copied())
                 });
                 if !candidates.is_empty() {
                     return candidates;
@@ -1001,19 +1026,13 @@ fn detected_formatter_candidates(
     path: &Path,
     rust_args: impl FnOnce() -> Vec<String>,
 ) -> Vec<ToolCandidate> {
-    let file_str = path.to_string_lossy();
-
     match lang {
         LangId::TypeScript | LangId::JavaScript | LangId::Tsx => {
             if has_project_config(config_dir, &["biome.json", "biome.jsonc"]) {
                 vec![ToolCandidate {
                     tool: "biome".to_string(),
                     source: "biome.json".to_string(),
-                    args: vec![
-                        "format".to_string(),
-                        "--write".to_string(),
-                        file_str.to_string(),
-                    ],
+                    args: stdin_formatter_args("biome", path),
                     required: true,
                 }]
             } else if has_project_config(
@@ -1023,7 +1042,7 @@ fn detected_formatter_candidates(
                 vec![ToolCandidate {
                     tool: "oxfmt".to_string(),
                     source: "oxfmt config".to_string(),
-                    args: vec!["--write".to_string(), file_str.to_string()],
+                    args: stdin_formatter_args("oxfmt", path),
                     required: true,
                 }]
             } else if has_project_config(
@@ -1045,14 +1064,14 @@ fn detected_formatter_candidates(
                 vec![ToolCandidate {
                     tool: "prettier".to_string(),
                     source: "Prettier config".to_string(),
-                    args: vec!["--write".to_string(), file_str.to_string()],
+                    args: stdin_formatter_args("prettier", path),
                     required: true,
                 }]
             } else if has_project_config(config_dir, &["deno.json", "deno.jsonc"]) {
                 vec![ToolCandidate {
                     tool: "deno".to_string(),
                     source: "deno.json".to_string(),
-                    args: vec!["fmt".to_string(), file_str.to_string()],
+                    args: stdin_formatter_args("deno", path),
                     required: true,
                 }]
             } else {
@@ -1066,14 +1085,14 @@ fn detected_formatter_candidates(
                 vec![ToolCandidate {
                     tool: "ruff".to_string(),
                     source: "ruff config".to_string(),
-                    args: vec!["format".to_string(), file_str.to_string()],
+                    args: stdin_formatter_args("ruff", path),
                     required: true,
                 }]
             } else if has_pyproject_tool(config_dir, "black") {
                 vec![ToolCandidate {
                     tool: "black".to_string(),
                     source: "pyproject.toml".to_string(),
-                    args: vec![file_str.to_string()],
+                    args: stdin_formatter_args("black", path),
                     required: true,
                 }]
             } else {
@@ -1098,13 +1117,13 @@ fn detected_formatter_candidates(
                     ToolCandidate {
                         tool: "goimports".to_string(),
                         source: "go.mod".to_string(),
-                        args: vec!["-w".to_string(), file_str.to_string()],
+                        args: stdin_formatter_args("goimports", path),
                         required: false,
                     },
                     ToolCandidate {
                         tool: "gofmt".to_string(),
                         source: "go.mod".to_string(),
-                        args: vec!["-w".to_string(), file_str.to_string()],
+                        args: stdin_formatter_args("gofmt", path),
                         required: true,
                     },
                 ]
@@ -1273,66 +1292,25 @@ fn checker_candidates(lang: LangId, config: &Config, file_str: &str) -> Vec<Tool
     }
 }
 
-fn explicit_formatter_candidate(name: &str, file_str: &str, lang: LangId) -> Vec<ToolCandidate> {
-    match name {
-        "none" | "off" | "false" => Vec::new(),
-        "biome" => vec![ToolCandidate {
-            tool: name.to_string(),
-            source: "formatter config".to_string(),
-            args: vec![
-                "format".to_string(),
-                "--write".to_string(),
-                file_str.to_string(),
-            ],
-            required: true,
-        }],
-        "oxfmt" => vec![ToolCandidate {
-            tool: name.to_string(),
-            source: "formatter config".to_string(),
-            args: vec!["--write".to_string(), file_str.to_string()],
-            required: true,
-        }],
-        "prettier" => vec![ToolCandidate {
-            tool: name.to_string(),
-            source: "formatter config".to_string(),
-            args: vec!["--write".to_string(), file_str.to_string()],
-            required: true,
-        }],
-        "deno" => vec![ToolCandidate {
-            tool: name.to_string(),
-            source: "formatter config".to_string(),
-            args: vec!["fmt".to_string(), file_str.to_string()],
-            required: true,
-        }],
-        "ruff" => vec![ToolCandidate {
-            tool: name.to_string(),
-            source: "formatter config".to_string(),
-            args: vec!["format".to_string(), file_str.to_string()],
-            required: true,
-        }],
-        "black" | "rustfmt" => vec![ToolCandidate {
-            tool: name.to_string(),
-            source: "formatter config".to_string(),
-            args: vec![file_str.to_string()],
-            required: true,
-        }],
-        "goimports" | "gofmt" => vec![ToolCandidate {
-            tool: name.to_string(),
-            source: "formatter config".to_string(),
-            args: vec!["-w".to_string(), file_str.to_string()],
-            required: true,
-        }],
+fn explicit_formatter_candidate(name: &str, path: &Path, lang: LangId) -> Vec<ToolCandidate> {
+    let known = match name {
+        "biome" | "oxfmt" | "prettier" | "deno" | "ruff" | "black" | "rustfmt" | "goimports"
+        | "gofmt" => true,
         // nixfmt only formats Nix; accepting it under another language's key
-        // would run it over Rust or TypeScript sources, so the arm is gated
-        // on the key the value was configured under.
-        "nixfmt" if lang == LangId::Nix => vec![ToolCandidate {
-            tool: name.to_string(),
-            source: "formatter config".to_string(),
-            args: vec![file_str.to_string()],
-            required: true,
-        }],
-        _ => Vec::new(),
+        // would run it over Rust or TypeScript sources, so it is accepted only
+        // under the key the value was configured under.
+        "nixfmt" => lang == LangId::Nix,
+        _ => false,
+    };
+    if !known {
+        return Vec::new();
     }
+    vec![ToolCandidate {
+        tool: name.to_string(),
+        source: "formatter config".to_string(),
+        args: stdin_formatter_args(name, path),
+        required: true,
+    }]
 }
 
 fn explicit_checker_candidate(name: &str, file_str: &str) -> Vec<ToolCandidate> {
@@ -1680,11 +1658,12 @@ pub fn detect_missing_tools(project_root: &Path, config: &Config) -> Vec<Missing
 /// Detect the appropriate formatter command and arguments for a file.
 ///
 /// Priority per language:
-/// - TypeScript/JavaScript/TSX: `prettier --write <file>`
-/// - Python: `ruff format <file>` (fallback: `black <file>`)
-/// - Rust: `rustfmt <file>`
-/// - Go: `gofmt -w <file>`
+/// - TypeScript/JavaScript/TSX: biome, oxfmt, prettier or deno, by config file
+/// - Python: ruff (fallback: black)
+/// - Rust: rustfmt
+/// - Go: goimports (fallback: gofmt)
 ///
+/// The arguments make the formatter read stdin and write stdout.
 /// Returns `None` if no formatter is available for the language.
 pub fn detect_formatter(
     path: &Path,
@@ -1740,6 +1719,11 @@ fn has_pyproject_tool(project_root: Option<&Path>, tool_name: &str) -> bool {
 ///   `"No files found matching the given patterns"`
 /// - prettier: `"No files matching the pattern were found"`
 /// - ruff: `"No Python files found under the given path(s)"`
+/// - biome on stdin: `"The content was not formatted because ..."`
+/// - black: `"No Python files are present to be formatted"`
+///
+/// AFT runs formatters on stdin, where most of them exit 0 and print an
+/// excluded file back; `StdinFormatter::run` recognizes that case.
 ///
 /// rustfmt and gofmt/goimports rarely scope-restrict and have no known
 /// stable marker, so they're not detected here. They'll fall through to
@@ -1752,14 +1736,13 @@ fn formatter_excluded_path(stderr: &str) -> bool {
         || s.contains("expected at least one target file")
         || s.contains("no files found matching the given patterns")
         || s.contains("no files matching the pattern")
-        || s.contains("no python files found")
+        || s.contains("no python files")
+        || s.contains("the content was not formatted because")
 }
 
-/// Auto-format a file using the detected formatter for its language.
-///
-/// Returns `(formatted, skip_reason)`:
-/// - `(true, None)` — file was successfully formatted
-/// - `(false, Some(reason))` — formatting was skipped, reason explains why
+/// Format the text AFT has just saved to `path` with the detected formatter for
+/// its language, and replace the file with the result if it still holds that
+/// text. When formatting is skipped, the file is left alone.
 ///
 /// Skip reasons:
 /// - `"unsupported_language"` — language has no formatter support in AFT
@@ -1776,16 +1759,21 @@ fn formatter_excluded_path(stderr: &str) -> bool {
 ///   formatter — the user told the formatter not to touch this path. Agents
 ///   should treat this as informational.
 /// - `"timeout"` — formatter exceeded `formatter_timeout_secs`
+/// - `"file_changed"` — someone else changed the file while the formatter ran,
+///   so their version was kept
 /// - `"error"` — formatter exited non-zero with an unrecognized error
-///   (likely a real bug in the user's input or the formatter itself)
+///   (likely a real bug in the user's input or the formatter itself), or its
+///   result could not be written
 pub fn auto_format(
     tool_policy: &dyn crate::edit::tool_launcher::ToolLauncher,
     path: &Path,
     config: &Config,
-) -> (bool, Option<String>) {
+    written: WrittenFile<'_>,
+) -> FormatOutcome {
     auto_format_with(
         tool_policy,
         path,
+        written,
         FormatInputs {
             enabled: config.format_on_edit,
             overrides: &config.formatter,
@@ -1802,7 +1790,8 @@ pub fn auto_format_write_target(
     tool_policy: &dyn crate::edit::tool_launcher::ToolLauncher,
     path: &Path,
     config: &Config,
-) -> (bool, Option<String>) {
+    written: WrittenFile<'_>,
+) -> FormatOutcome {
     use crate::path_identity::normalize_path;
     use crate::system_temp::resolve_with_existing_ancestors;
 
@@ -1813,6 +1802,7 @@ pub fn auto_format_write_target(
             return auto_format_with(
                 tool_policy,
                 &target,
+                written,
                 FormatInputs {
                     enabled: config.user_formatting.format_on_edit,
                     overrides: &config.user_formatting.formatter,
@@ -1826,7 +1816,7 @@ pub fn auto_format_write_target(
             );
         }
     }
-    auto_format(tool_policy, path, config)
+    auto_format(tool_policy, path, config, written)
 }
 
 struct FormatInputs<'a> {
@@ -1842,26 +1832,27 @@ struct FormatInputs<'a> {
 fn auto_format_with(
     tool_policy: &dyn crate::edit::tool_launcher::ToolLauncher,
     path: &Path,
+    written: WrittenFile<'_>,
     inputs: FormatInputs<'_>,
-) -> (bool, Option<String>) {
+) -> FormatOutcome {
     if aft_db::read_fence::remote_mutation() {
-        return (false, Some("sandbox_unavailable".into()));
+        return FormatOutcome::skipped("sandbox_unavailable");
     }
     // Check if formatting is disabled via plugin config
     if !inputs.enabled {
-        return (false, Some("no_formatter_configured".to_string()));
+        return FormatOutcome::skipped("no_formatter_configured");
     }
 
     let lang = match detect_language(path) {
         Some(l) => l,
         None => {
             log::debug!("format: {} (skipped: unsupported_language)", path.display());
-            return (false, Some("unsupported_language".to_string()));
+            return FormatOutcome::skipped("unsupported_language");
         }
     };
     if !has_formatter_support(lang) {
         log::debug!("format: {} (skipped: unsupported_language)", path.display());
-        return (false, Some("unsupported_language".to_string()));
+        return FormatOutcome::skipped("unsupported_language");
     }
 
     let candidates = formatter_candidates(lang, inputs.overrides, inputs.search, path);
@@ -1877,7 +1868,7 @@ fn auto_format_with(
                     "format: {} (skipped: no_formatter_configured)",
                     path.display()
                 );
-                return (false, Some("no_formatter_configured".to_string()));
+                return FormatOutcome::skipped("no_formatter_configured");
             }
             ToolDetection::NotInstalled { tool } => {
                 crate::slog_warn!(
@@ -1885,7 +1876,7 @@ fn auto_format_with(
                     path.display(),
                     tool
                 );
-                return (false, Some("formatter_not_installed".to_string()));
+                return FormatOutcome::skipped("formatter_not_installed");
             }
         };
 
@@ -1901,48 +1892,70 @@ fn auto_format_with(
                     "format: {} (skipped: formatter_not_installed: ruff; version gate requires >= 0.1.2)",
                     path.display()
                 );
-                return (false, Some("formatter_not_installed".to_string()));
+                return FormatOutcome::skipped("formatter_not_installed");
             }
             RuffAvailability::Unknown => {
                 crate::slog_warn!(
                     "format: {} (skipped: formatter_version_check_timeout: ruff)",
                     path.display()
                 );
-                return (false, Some("formatter_version_check_timeout".to_string()));
+                return FormatOutcome::skipped("formatter_version_check_timeout");
             }
             RuffAvailability::Refused => {
                 crate::slog_warn!(
                     "format: {} (skipped: sandbox_unavailable: Ruff version launch refused)",
                     path.display()
                 );
-                return (false, Some("sandbox_unavailable".to_string()));
+                return FormatOutcome::skipped("sandbox_unavailable");
             }
         }
     }
 
-    let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-
-    match run_external_tool(
-        tool_policy,
-        &cmd,
-        &arg_refs,
-        inputs.working_dir,
-        inputs.timeout_secs,
-    ) {
-        Ok(_) => {
-            crate::slog_info!("format: {} ({})", path.display(), cmd);
-            (true, None)
+    let formatter = StdinFormatter {
+        tool: &formatter_tool,
+        command: &cmd,
+        args: &args,
+        path,
+        working_dir: inputs.working_dir,
+        timeout_secs: inputs.timeout_secs,
+    };
+    match formatter.run(tool_policy, written) {
+        Ok(StdinResult::Formatted(text)) => match install(path, written, &text) {
+            Ok(Some(warnings)) => {
+                crate::slog_info!("format: {} ({})", path.display(), cmd);
+                FormatOutcome {
+                    formatted: true,
+                    skipped_reason: None,
+                    text: Some(text),
+                    warnings,
+                }
+            }
+            Ok(None) => {
+                crate::slog_info!("format: {} (skipped: file_changed)", path.display());
+                FormatOutcome::skipped("file_changed")
+            }
+            Err(error) => {
+                crate::slog_warn!("format: {} (skipped: error: {error})", path.display());
+                FormatOutcome::skipped("error")
+            }
+        },
+        Ok(StdinResult::Excluded) => {
+            crate::slog_info!(
+                "format: {} (skipped: formatter_excluded_path)",
+                path.display()
+            );
+            FormatOutcome::skipped("formatter_excluded_path")
         }
         Err(FormatError::Timeout { .. }) => {
             crate::slog_warn!("format: {} (skipped: timeout)", path.display());
-            (false, Some("timeout".to_string()))
+            FormatOutcome::skipped("timeout")
         }
         Err(FormatError::NotFound { .. }) => {
             crate::slog_warn!(
                 "format: {} (skipped: formatter_not_installed)",
                 path.display()
             );
-            (false, Some("formatter_not_installed".to_string()))
+            FormatOutcome::skipped("formatter_not_installed")
         }
         Err(FormatError::Failed { stderr, .. }) => {
             // Distinguish "formatter intentionally ignored this path" from
@@ -1962,18 +1975,18 @@ fn auto_format_with(
                     path.display(),
                     stderr.lines().next().unwrap_or("").trim()
                 );
-                return (false, Some("formatter_excluded_path".to_string()));
+                return FormatOutcome::skipped("formatter_excluded_path");
             }
             crate::slog_warn!(
                 "format: {} (skipped: error: {})",
                 path.display(),
                 stderr.lines().next().unwrap_or("unknown").trim()
             );
-            (false, Some("error".to_string()))
+            FormatOutcome::skipped("error")
         }
         Err(FormatError::UnsupportedLanguage) => {
             log::debug!("format: {} (skipped: unsupported_language)", path.display());
-            (false, Some("unsupported_language".to_string()))
+            FormatOutcome::skipped("unsupported_language")
         }
     }
 }
@@ -3063,7 +3076,10 @@ mod tests {
             let candidates = formatter_candidates(LangId::Nix, &nix, search, &path);
             assert_eq!(candidates.len(), 1, "{candidates:?}");
             assert_eq!(candidates[0].tool, "nixfmt");
-            assert_eq!(candidates[0].args, [path.to_string_lossy().into_owned()]);
+            assert!(
+                candidates[0].args.is_empty(),
+                "nixfmt reads stdin when it is given no file"
+            );
         }
 
         // Cargo.toml makes rustfmt detectable so the test catches a fallback.
@@ -3267,10 +3283,11 @@ mod tests {
             ..Config::default()
         };
 
-        let (formatted, reason) =
-            auto_format(&crate::edit::test_launcher::Unconfined, &path, &config);
-        assert!(!formatted);
-        assert_eq!(reason.as_deref(), Some("formatter_version_check_timeout"));
+        let outcome = format_saved(&path, &config);
+        assert_eq!(
+            outcome,
+            FormatOutcome::skipped("formatter_version_check_timeout")
+        );
     }
 
     #[cfg(unix)]
@@ -3581,6 +3598,21 @@ mod tests {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         }
+    }
+
+    /// Format `path` as if AFT had just written its current content.
+    pub(super) fn format_saved(path: &Path, config: &Config) -> FormatOutcome {
+        let bytes = fs::read(path).unwrap();
+        let written = WrittenFile {
+            bytes: &bytes,
+            lock_held: false,
+        };
+        auto_format(
+            &crate::edit::test_launcher::Unconfined,
+            path,
+            config,
+            written,
+        )
     }
 
     /// A tool that exits at once must be noticed when it closes its pipes,
@@ -3912,10 +3944,10 @@ mod tests {
             format_on_edit: true,
             ..Config::default()
         };
-        let (formatted, reason) =
-            auto_format(&crate::edit::test_launcher::Unconfined, &path, &config);
-        assert!(!formatted);
-        assert_eq!(reason.as_deref(), Some("unsupported_language"));
+        assert_eq!(
+            format_saved(&path, &config),
+            FormatOutcome::skipped("unsupported_language")
+        );
     }
 
     #[test]
@@ -3952,15 +3984,11 @@ mod tests {
                 .remove(0)
                 .args
         };
-        let filename = file.to_string_lossy().into_owned();
 
-        assert_eq!(
-            args(FormatterConfigSearch::OutsideAncestors),
-            [filename.clone()]
-        );
+        assert!(args(FormatterConfigSearch::OutsideAncestors).is_empty());
         assert_eq!(
             args(FormatterConfigSearch::Project(Some(&repo))),
-            ["--edition".to_string(), "2024".to_string(), filename],
+            ["--edition".to_string(), "2024".to_string()],
         );
     }
 
@@ -3984,7 +4012,7 @@ mod tests {
                 .and_then(|s| s.to_str())
                 .unwrap_or("");
             assert_eq!(stem, "rustfmt", "expected rustfmt, got {cmd}");
-            assert!(args.iter().any(|a| a.ends_with("test.rs")));
+            assert!(args.is_empty(), "rustfmt reads stdin: {args:?}");
         } else {
             assert!(result.is_none());
         }
@@ -4010,7 +4038,7 @@ mod tests {
                 "goimports",
                 "expected goimports, got {cmd}"
             );
-            assert!(args.contains(&"-w".to_string()));
+            assert_eq!(args[0], "-srcdir");
         } else if resolve_tool("gofmt", config.project_root.as_deref()).is_some() {
             let (cmd, args) = result.unwrap();
             assert_eq!(
@@ -4021,7 +4049,7 @@ mod tests {
                 "gofmt",
                 "expected gofmt, got {cmd}"
             );
-            assert!(args.contains(&"-w".to_string()));
+            assert!(args.is_empty(), "gofmt reads stdin: {args:?}");
         } else {
             assert!(result.is_none());
         }
@@ -4083,7 +4111,7 @@ mod tests {
 
         let (cmd, args) = detect_formatter(&path, LangId::TypeScript, &config).unwrap();
         assert!(cmd.ends_with("oxfmt"), "expected oxfmt, got {cmd}");
-        assert_eq!(args[0], "--write");
+        assert_eq!(args[0], "--stdin-filepath");
         assert!(args.iter().any(|arg| arg.ends_with("src/app.ts")));
     }
 
@@ -4114,7 +4142,7 @@ mod tests {
         let (cmd, args) = result.unwrap();
         assert!(cmd.contains("biome"), "expected biome in cmd, got: {}", cmd);
         assert!(args.contains(&"format".to_string()));
-        assert!(args.contains(&"--write".to_string()));
+        assert!(args.contains(&"--stdin-file-path=test.ts".to_string()));
     }
 
     #[cfg(unix)]
@@ -4139,7 +4167,10 @@ mod tests {
 
         let (cmd, args) = detect_formatter(path, LangId::TypeScript, &config).unwrap();
         assert!(cmd.contains("oxfmt"), "expected oxfmt in cmd, got: {cmd}");
-        assert_eq!(args, vec!["--write".to_string(), "test.ts".to_string()]);
+        assert_eq!(
+            args,
+            vec!["--stdin-filepath".to_string(), "test.ts".to_string()]
+        );
     }
 
     #[test]
@@ -4208,8 +4239,11 @@ mod tests {
             formatter_timeout_secs: 120,
             ..Config::default()
         };
-        let (formatted, reason) =
-            auto_format(&crate::edit::test_launcher::Unconfined, &path, &config);
+        let FormatOutcome {
+            formatted,
+            skipped_reason: reason,
+            ..
+        } = format_saved(&path, &config);
         // Name the skip reason on failure: this has failed on loaded Windows
         // runners with no way to tell a rustfmt timeout from a resolve miss.
         assert!(
@@ -4223,6 +4257,36 @@ mod tests {
             !content.contains("fn    main"),
             "expected rustfmt to fix spacing"
         );
+    }
+
+    /// npm installs formatters on Windows as `.cmd` files, which must pass
+    /// their stdin on to the formatter.
+    #[cfg(windows)]
+    #[test]
+    fn a_batch_shim_formats_text_from_stdin() {
+        let _guard = tool_cache_test_lock();
+        clear_tool_cache();
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("node_modules").join(".bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(
+            bin.join("prettier.cmd"),
+            "@echo off\r\nfindstr \"const\"\r\n",
+        )
+        .unwrap();
+        let path = dir.path().join("a.ts");
+        fs::write(&path, "\n\nconst a = 1;\n").unwrap();
+        let config = Config {
+            project_root: Some(dir.path().to_path_buf()),
+            format_on_edit: true,
+            formatter_timeout_secs: 120,
+            formatter: [("typescript".to_string(), "prettier".to_string())].into(),
+            ..Config::default()
+        };
+        let outcome = format_saved(&path, &config);
+        assert!(outcome.formatted, "{outcome:?}");
+        let text = fs::read_to_string(&path).unwrap();
+        assert_eq!(text.lines().collect::<Vec<_>>(), ["const a = 1;"]);
     }
 
     #[test]
@@ -4253,6 +4317,21 @@ mod tests {
         ));
         assert!(formatter_excluded_path(
             "No files found matching the given patterns."
+        ));
+    }
+
+    #[test]
+    fn formatter_excluded_path_detects_stdin_messages() {
+        // Real biome output on stdin: 2.6 and 1.9.
+        assert!(formatter_excluded_path(
+            "The content was not formatted because the path `/p/src/a.ts` is ignored."
+        ));
+        assert!(formatter_excluded_path(
+            "The content was not formatted because the formatter is currently disabled."
+        ));
+        // Real black output for a path under `force-exclude`.
+        assert!(formatter_excluded_path(
+            "No Python files are present to be formatted. Nothing to do 😴"
         ));
     }
 

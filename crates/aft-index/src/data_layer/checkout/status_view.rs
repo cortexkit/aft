@@ -40,7 +40,7 @@ impl Checkout {
     /// Never wait for a live-state writer or start index work.
     pub fn try_ready_callgraph_view(&self) -> Option<CheckoutView> {
         let live = self.live.try_read().ok()?;
-        if live.building || live.failure.is_some() {
+        if live.building || live.reported_failure().is_some() {
             return None;
         }
         self.view_from_live(&live)
@@ -61,6 +61,7 @@ impl Checkout {
             text_members: Arc::clone(&live.text_members),
             callgraph_pending: Arc::clone(&live.callgraph_pending),
             rescanning: live.rescanning,
+            uncompared: live.comparison.uncompared,
             graph,
             refreshed: live.refreshed.clone(),
             sequence: live.sequence,
@@ -104,7 +105,7 @@ impl Checkout {
         let status = self.status_from_view(
             view.as_ref(),
             live.building,
-            self.effective_failure(live.failure.clone()).is_some(),
+            self.effective_failure(live.reported_failure()).is_some(),
         );
         (status, view)
     }
@@ -117,7 +118,7 @@ impl Checkout {
             return (self.status_from_view(None, true, false), None, None);
         };
         let view = self.view_from_live(&live);
-        let failure = self.effective_failure(live.failure.clone());
+        let failure = self.effective_failure(live.reported_failure());
         let status = self.status_from_view(view.as_ref(), live.building, failure.is_some());
         (status, view, failure)
     }
@@ -160,6 +161,7 @@ impl Checkout {
             callgraph_pending: 0,
             building,
             unparsed: 0,
+            uncompared: false,
             failed,
         }
     }
@@ -177,13 +179,12 @@ impl Checkout {
             .live
             .read()
             .expect("no panics while holding it")
-            .failure
-            .clone();
+            .reported_failure();
         self.effective_failure(local)
     }
 
     pub(crate) fn try_last_failure(&self) -> Option<Failure> {
-        self.effective_failure(self.live.try_read().ok()?.failure.clone())
+        self.effective_failure(self.live.try_read().ok()?.reported_failure())
     }
 }
 
@@ -192,7 +193,7 @@ impl Checkout {
 /// ready.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Failure {
-    /// `build` or `refresh`.
+    /// `build`, `refresh` or `compare`.
     pub stage: &'static str,
     pub error: String,
     /// The family-store file a newer build wrote, when that made it fail;
@@ -207,6 +208,23 @@ pub struct Failure {
     pub names_no_member: bool,
     /// When it failed, in milliseconds since the Unix epoch.
     pub at_ms: u64,
+}
+
+impl Failure {
+    pub(super) fn new(stage: &'static str, error: &DataError) -> Self {
+        Self {
+            stage,
+            error: error.to_string(),
+            refusal: error.refusal().cloned(),
+            busy: matches!(error, DataError::Busy(_)),
+            names_no_member: error.names_no_member(),
+            at_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| {
+                    u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+                }),
+        }
+    }
 }
 
 impl std::fmt::Display for Failure {

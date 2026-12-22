@@ -8337,7 +8337,7 @@ fn copied_back_files_leave_the_changed_list_on_linux_and_windows_runners() {
     remote.returned_files = Some(vec![ReturnedPath {
         path: "dist/hello.txt".into(),
         checkout_path: Some("dist/hello.txt".into()),
-        outcome: ReturnOutcome::Returned { bytes: 5 },
+        outcome: ReturnOutcome::returned(5),
     }]);
     let mut metadata = PersistedTask::starting(
         "task".into(),

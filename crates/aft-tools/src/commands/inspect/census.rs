@@ -5,7 +5,9 @@ use super::{
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
+
+use aft_engine::cache_freshness::{zero_hash, SourceStamp};
 
 pub(super) struct DeferredInspectRootPermit {
     root: PathBuf,
@@ -47,10 +49,10 @@ impl Drop for DeferredInspectRootPermit {
     }
 }
 
-/// File stats and manifest hashes. Only a project-wide census carries the
+/// File states (without content hashes) and manifest hashes. Only a project-wide census carries the
 /// inventory shared by its scanners and the checkout that supplied it.
 pub(super) struct InspectRootStatSnapshot(
-    pub(super) Vec<(PathBuf, u64, SystemTime)>,
+    pub(super) Vec<(PathBuf, SourceStamp)>,
     pub(super) Option<Arc<crate::inspect::inventory::InspectInventory>>,
     pub(super) Vec<(PathBuf, blake3::Hash)>,
     pub(super) Option<Arc<crate::data_layer::runtime::DataCheckout>>,
@@ -93,7 +95,16 @@ impl InspectStatScope<'_> {
     ) -> Result<InspectRootStatSnapshot, String> {
         match self {
             Self::Project(root) => {
-                capture_inspect_root_stats_from(root, Some(deadline), checkout, initial)
+                let mut captured =
+                    capture_inspect_root_stats_from(root, Some(deadline), checkout, initial)?;
+                if initial {
+                    // The checks compare their stored rows with these states
+                    // instead of reading every file's state again.
+                    if let Some(inventory) = captured.1.as_mut().and_then(Arc::get_mut) {
+                        inventory.record_census(&captured.0);
+                    }
+                }
+                Ok(captured)
             }
             Self::Diagnostics {
                 snapshot,
@@ -219,7 +230,7 @@ fn capture_file_stats(
     sources: &[PathBuf],
     has_work_budget: impl Fn() -> bool,
     timeout_detail: impl Fn() -> String,
-) -> Result<Vec<(PathBuf, u64, SystemTime)>, String> {
+) -> Result<Vec<(PathBuf, SourceStamp)>, String> {
     let mut files = Vec::new();
     for file in sources {
         if !has_work_budget() {
@@ -228,11 +239,7 @@ fn capture_file_stats(
         #[cfg(test)]
         INSPECT_STAT_CALLS.with(|count| count.set(count.get() + 1));
         match std::fs::metadata(file) {
-            Ok(metadata) => files.push((
-                file.clone(),
-                metadata.len(),
-                metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH),
-            )),
+            Ok(metadata) => files.push((file.clone(), SourceStamp::new(&metadata, zero_hash()))),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Err("a project file changed during inspect stat verification".to_string());
             }

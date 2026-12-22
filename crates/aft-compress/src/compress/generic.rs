@@ -1,3 +1,4 @@
+use crate::compress::line_cut::truncated_marker;
 use crate::compress::{CompressionResult, Compressor};
 use aft_base::text_boundary;
 
@@ -144,14 +145,17 @@ fn push_dedup_run(output: &mut String, line: &str, count: usize) {
     }
 }
 
+/// Keep the start and end of `input` when it is over `threshold_bytes`. A
+/// marker line stands where the middle was, and the result reports the cut so
+/// the reply also says where to read the rest.
 pub fn middle_truncate(
     input: &str,
     threshold_bytes: usize,
     keep_head: usize,
     keep_tail: usize,
-) -> String {
+) -> CompressionResult {
     if input.len() <= threshold_bytes {
-        return input.to_string();
+        return input.into();
     }
 
     let head_end = text_boundary::floor_char_boundary(input, keep_head.min(input.len()));
@@ -159,7 +163,7 @@ pub fn middle_truncate(
         text_boundary::ceil_char_boundary(input, input.len().saturating_sub(keep_tail));
 
     if head_end >= tail_start {
-        return input.to_string();
+        return input.into();
     }
 
     let truncated_bytes = tail_start - head_end;
@@ -168,11 +172,10 @@ pub fn middle_truncate(
     if !output.ends_with('\n') {
         output.push('\n');
     }
-    output.push_str("...<truncated ");
-    output.push_str(&truncated_bytes.to_string());
-    output.push_str(" bytes>...\n");
+    output.push_str(&truncated_marker(truncated_bytes));
+    output.push('\n');
     output.push_str(&input[tail_start..]);
-    output
+    CompressionResult::with_inner_drop(output, false)
 }
 
 pub struct GenericCompressor;

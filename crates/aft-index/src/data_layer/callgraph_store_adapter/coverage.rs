@@ -1,9 +1,9 @@
 //! Coverage of call edges, independent of symbol parsing.
 
-use super::super::{checkout::CheckoutView, grammar};
+use super::super::{checkout::CheckoutView, content, grammar, surfaces::INDEX_GAP_PREVIEW};
 use crate::callgraph_store::{facts::utf8_path_key, lang_from_label, relative_path};
 use crate::protocol::Response;
-use aft_store::checkout::PathKind;
+use aft_store::checkout::{CheckoutState, PathKind, PathRecord};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -11,6 +11,12 @@ use std::path::Path;
 pub const CODE: &str = "call_extraction_unsupported";
 const MESSAGE: &str =
     "AFT doesn't extract calls from {language} files, so their callers are unknown, not zero.";
+
+/// Why the call graph holds nothing of a source file. `aft_inspect` shows the
+/// same reasons for files it skips.
+const TOO_LARGE: &str = "over the 4 MiB size limit";
+const UNREADABLE: &str = "could not be read";
+const INVALID_UTF8: &str = "not valid UTF-8";
 
 pub(super) fn family(label: &str) -> &'static [&'static str] {
     match label {
@@ -69,7 +75,8 @@ pub fn refusal(id: &str, view: &CheckoutView, file: &Path) -> Option<Response> {
     grammar::gap_response(id, data)
 }
 
-/// Keep known edges, noting languages whose readable files could not supply edges.
+/// Keep known edges, noting what could hold more of them: languages whose
+/// calls aren't extracted, and source files the graph never got to parse.
 pub fn disclose(
     response: &mut Response,
     view: &CheckoutView,
@@ -80,10 +87,32 @@ pub fn disclose(
         return;
     }
     let state = view.callgraph_state();
-    let mut missing: BTreeSet<&str> = queried_paths
+    let queried: BTreeSet<&str> = queried_paths
         .iter()
         .filter_map(|path| state.get(checkout_key(view, path)?.as_bytes()))
-        .flat_map(|record| family(&record.language))
+        .map(|record| record.language.as_str())
+        .collect();
+    if queried.is_empty() {
+        return;
+    }
+    let fence = aft_db::read_fence::capture();
+    let readable = |path: &str| admitted(path) && fence.admits_walk_entry(&view.root().join(path));
+    disclose_languages(response, state, &queried, &readable);
+    // A path that was found is an answer; an unread file can't take it back.
+    if !response.data["path"].is_array() {
+        disclose_unread_files(response, state, &queried, &readable);
+    }
+}
+
+fn disclose_languages(
+    response: &mut Response,
+    state: &CheckoutState,
+    queried: &BTreeSet<&str>,
+    readable: &impl Fn(&str) -> bool,
+) {
+    let mut missing: BTreeSet<&str> = queried
+        .iter()
+        .flat_map(|label| family(label))
         .copied()
         .filter(|label| lacks_extraction(label))
         .collect();
@@ -91,7 +120,6 @@ pub fn disclose(
         return;
     }
 
-    let fence = aft_db::read_fence::capture();
     let mut gaps = Vec::new();
     for record in state.directory_records(b"") {
         let label = record.language.as_str();
@@ -101,7 +129,7 @@ pub fn disclose(
         let Ok(path) = std::str::from_utf8(&record.path) else {
             continue;
         };
-        if admitted(path) && fence.admits_walk_entry(&view.root().join(path)) {
+        if readable(path) {
             missing.remove(label);
             let mut item = gap(label);
             item["kind"] = CODE.into();
@@ -121,6 +149,58 @@ pub fn disclose(
         {
             existing.extend(gaps);
         }
+    }
+}
+
+/// Names source files in the queried languages that the graph has nothing of,
+/// so their calls are unknown, not absent.
+fn disclose_unread_files(
+    response: &mut Response,
+    state: &CheckoutState,
+    queried: &BTreeSet<&str>,
+    readable: &impl Fn(&str) -> bool,
+) {
+    let mut count = 0usize;
+    let mut files = Vec::new();
+    for record in state.directory_records(b"") {
+        let Some(reason) = unread_reason(state, record) else {
+            continue;
+        };
+        let Ok(path) = std::str::from_utf8(&record.path) else {
+            continue;
+        };
+        // An unread file has no recorded language; its name still tells one.
+        let language = match record.language.as_str() {
+            "" => content::language_for(path, b"").unwrap_or_default(),
+            recorded => recorded.to_string(),
+        };
+        let relevant = queried
+            .iter()
+            .any(|label| *label == language || family(label).contains(&language.as_str()));
+        // A language without call extraction has its own gap.
+        if !relevant || lacks_extraction(&language) || !readable(path) {
+            continue;
+        }
+        count += 1;
+        if files.len() < INDEX_GAP_PREVIEW {
+            files.push(json!({"file": path, "reason": reason}));
+        }
+    }
+    if count > 0 {
+        response.data["complete"] = false.into();
+        response.data["skipped_files"] = files.into();
+        response.data["skipped_files_count"] = count.into();
+    }
+}
+
+fn unread_reason(state: &CheckoutState, record: &PathRecord) -> Option<&'static str> {
+    match record.kind {
+        PathKind::Oversize => Some(TOO_LARGE),
+        PathKind::Unreadable => Some(UNREADABLE),
+        PathKind::Text | PathKind::Large => (state.skipped_parses().get(&record.path)?
+            == grammar::INVALID_UTF8_REASON)
+            .then_some(INVALID_UTF8),
+        PathKind::Binary | PathKind::Symlink => None,
     }
 }
 

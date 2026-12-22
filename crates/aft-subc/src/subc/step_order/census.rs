@@ -87,8 +87,18 @@ mod tests {
         let order = StepOrder::tracked();
         let mut registry = order.registry.lock().unwrap();
         assert_eq!(measure(&order).status, "busy");
-        let mut owners = serde_json::json!({"complete": false, "not_estimated": [], "skipped": []});
-        crate::subc::memory_owners::append_route_owners(&mut owners);
+        let mut census = serde_json::json!({
+            "process": {},
+            "owners": {"complete": false, "not_estimated": [], "skipped": []},
+        });
+        crate::subc::memory_owners::append_route_owners(&mut census);
+        let owners = &census["owners"];
+        let listed = ["step_order", "route_order", "tool_schemas"]
+            .map(|name| owners[name]["estimated_bytes"].as_u64().unwrap_or(0));
+        assert_eq!(
+            census["process"]["owners_attributed_bytes"],
+            listed.iter().sum::<u64>()
+        );
         assert!(owners["skipped"]
             .as_array()
             .unwrap()

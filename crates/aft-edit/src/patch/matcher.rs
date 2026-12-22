@@ -34,10 +34,11 @@ mod reflow_linear {
             new_lines: vec!["replaced();".to_owned()],
             change_context: None,
             is_end_of_file: false,
+            ..Default::default()
         };
         let patched =
             crate::patch::apply::apply_update_chunks(&original, "big.rs", &[chunk]).unwrap();
         assert_eq!(patched.lines().count(), 6_000 - 2_000 + 1);
-        assert!(patched.contains("    call_999(argument_999);\nreplaced();\n    call_3000("));
+        assert!(patched.contains("    call_999(argument_999);\n    replaced();\n    call_3000("));
     }
 }

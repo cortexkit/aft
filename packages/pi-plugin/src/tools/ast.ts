@@ -3,7 +3,7 @@
  * 12 languages: typescript, tsx, javascript, python, rust, go, CUDA, Metal, pascal, R, Objective-C, Nix.
  */
 
-import { coerceBoolean } from "@cortexkit/aft-bridge";
+import { coerceBoolean, requireStringArray } from "@cortexkit/aft-bridge";
 import { StringEnum } from "@earendil-works/pi-ai";
 import type {
   AgentToolResult,
@@ -13,7 +13,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { type Static, Type } from "typebox";
 import type { PluginContext } from "../types.js";
-import { bridgeFor, callToolCall, isEmptyParam, optionalInt, textResult } from "./_shared.js";
+import { bridgeFor, callToolCall, optionalInt, textResult } from "./_shared.js";
 import {
   assertExternalDirectoryPermission,
   assertExternalReadPermission,
@@ -126,24 +126,21 @@ function appendScopeSections(response: Record<string, unknown>, sections: string
 }
 async function resolveAstPaths(
   extCtx: ExtensionContext,
+  tool: string,
   paths: unknown,
-): Promise<string[] | undefined> {
-  if (isEmptyParam(paths) || !Array.isArray(paths)) return undefined;
+): Promise<string[]> {
   return Promise.all(
-    paths
-      .filter((path): path is string => typeof path === "string")
-      .map((path) => resolvePathArg(extCtx.cwd, path)),
+    requireStringArray(paths, tool, "paths").map((path) => resolvePathArg(extCtx.cwd, path)),
   );
 }
 
 async function assertAstPathsPermission(
   ctx: PluginContext,
   extCtx: ExtensionContext,
-  paths: string[] | undefined,
+  paths: string[],
   restrictToProjectRoot: boolean,
   read = false,
 ): Promise<void> {
-  if (paths === undefined || paths.length === 0) return;
   const checked = new Set<string>();
   for (const path of paths) {
     if (checked.has(path)) continue;
@@ -364,7 +361,8 @@ export function registerAstTools(pi: ExtensionAPI, ctx: PluginContext, surface: 
         _onUpdate,
         extCtx,
       ) {
-        const paths = await resolveAstPaths(extCtx, params.paths);
+        const paths = await resolveAstPaths(extCtx, "ast_search", params.paths);
+        const globs = requireStringArray(params.globs, "ast_search", "globs");
         await assertAstPathsPermission(
           ctx,
           extCtx,
@@ -378,11 +376,10 @@ export function registerAstTools(pi: ExtensionAPI, ctx: PluginContext, surface: 
           pattern: params.pattern,
           lang: params.lang,
         };
-        // Use isEmptyParam so empty arrays sent by GPT-family models don't
-        // get forwarded to Rust as "scope present" — let Rust default to whole
-        // project_root instead of round-tripping a useless empty scope.
-        if (!isEmptyParam(paths)) rawArgs.paths = paths;
-        if (!isEmptyParam(params.globs)) rawArgs.globs = params.globs;
+        // Blank lists sent by GPT-family models mean "no scope", so don't
+        // forward them: Rust then searches the whole project root.
+        if (paths.length > 0) rawArgs.paths = paths;
+        if (globs.length > 0) rawArgs.globs = globs;
         if (params.contextLines !== undefined) rawArgs.contextLines = params.contextLines;
         const response = await callToolCall(bridge, "ast_search", rawArgs, extCtx);
         if (response.success === false) {
@@ -413,7 +410,8 @@ export function registerAstTools(pi: ExtensionAPI, ctx: PluginContext, surface: 
         _onUpdate,
         extCtx,
       ) {
-        const paths = await resolveAstPaths(extCtx, params.paths);
+        const paths = await resolveAstPaths(extCtx, "ast_replace", params.paths);
+        const globs = requireStringArray(params.globs, "ast_replace", "globs");
         await assertAstPathsPermission(
           ctx,
           extCtx,
@@ -427,11 +425,12 @@ export function registerAstTools(pi: ExtensionAPI, ctx: PluginContext, surface: 
           rewrite: params.rewrite,
           lang: params.lang,
         };
-        // Use isEmptyParam — see ast_search above for rationale.
-        if (!isEmptyParam(paths)) rawArgs.paths = paths;
-        if (!isEmptyParam(params.globs)) rawArgs.globs = params.globs;
-        // Coerce at the boundary: dryRun "true" must stay preview-only (coerceBoolean).
-        rawArgs.dryRun = coerceBoolean(params.dryRun);
+        if (paths.length > 0) rawArgs.paths = paths;
+        if (globs.length > 0) rawArgs.globs = globs;
+        // Coerce at the boundary: dryRun "true" must stay preview-only. Any value
+        // that is not clearly true goes on as sent, so Rust can refuse one it
+        // cannot read instead of writing files.
+        rawArgs.dryRun = coerceBoolean(params.dryRun) || (params.dryRun ?? false);
         const response = await callToolCall(bridge, "ast_replace", rawArgs, extCtx);
         if (response.success === false) {
           throw new Error(response.text || response.message || "ast_replace failed");
