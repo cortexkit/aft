@@ -106,12 +106,13 @@ impl LspManager {
         let opened_before = |floor| document.sync_order.is_none_or(|order| order <= floor);
         let needs_reopen = index.synchronized_floor().is_some_and(opened_before)
             || index.legacy_refresh_floor().is_some_and(opened_before)
+            || index.legacy_edit_floor().is_some_and(opened_before)
             || (index.completed_index_floor().is_some_and(opened_before)
                 && !client.uses_document_pull(Some(file))
                 && !self.has_diagnostic_report_for_server_file(key, file));
         if needs_reopen {
-            // Index completion discards old reports, but a push-only server
-            // may not publish again until the document is reopened.
+            // Reopen to invalidate the old report and its document version.
+            // A push-only server may not publish again until it sees didOpen.
             let keys = std::slice::from_ref(key);
             self.close_inspect_documents(file, keys)?;
             self.diagnostics.clear_for_server_file(key, file);

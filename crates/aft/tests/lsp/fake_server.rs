@@ -1340,7 +1340,15 @@ pub(crate) fn main() -> io::Result<()> {
                         let (line, cycle) = request_position(&params);
                         if line == 7 {
                             // Update the module without sending another index cycle.
-                            swift_index_updated = swift_dependency_changed;
+                            swift_index_updated = cycle == 0 && swift_dependency_changed;
+                            write_response(&mut writer, id, Value::Null)?;
+                            continue;
+                        }
+                        if line == 8 {
+                            write_publish_diagnostics(&mut writer, document_uri(&params), json!([{
+                                "range": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 7}},
+                                "severity": 1, "message": "diagnostic from before the legacy wait"
+                            }]))?;
                             write_response(&mut writer, id, Value::Null)?;
                             continue;
                         }

@@ -154,6 +154,14 @@ impl IndexProgress {
         self.current_legacy_report()?.refresh_floor
     }
 
+    pub(in crate::lsp) fn legacy_edit_floor(&self) -> Option<u64> {
+        // A quiet server without synchronization may reuse the ordinary
+        // diagnostic path, but only for reports requested after the edit.
+        self.legacy_wait_stamp()
+            .filter(|wait| !wait.crossed_edit)
+            .map(|wait| wait.change)
+    }
+
     pub(in crate::lsp) fn certificate(&self) -> Option<u64> {
         if self.progress.tokens.running() {
             return None;

@@ -368,6 +368,35 @@ fn scoped_swift_diagnostics_unsupported_synchronize_falls_back_after_wait() {
     assert_eq!(reply["inspect_terminal"], "fresh", "{reply:#}");
 }
 
+#[test]
+fn scoped_swift_diagnostics_legacy_no_progress_rejects_pre_edit_report() {
+    for mode in ["unsupported", "unsupported_push"] {
+        for clear_report in [false, true] {
+            let (_temp, root) = fixture_project();
+            let test = swift_package(&root);
+            let ctx = configured_context_with_diagnostics_timeout(&root, 1_500);
+            open_indexed_sourcekit(&ctx, &test, mode);
+            cache_old_swift_report(&ctx);
+
+            edit_dependency(&ctx, &root);
+            signal_progress(&ctx, &test, 7, 0);
+            if clear_report {
+                ctx.lsp().mark_diagnostics_stale_for_file(&test);
+            }
+            assert_fresh_clean(&inspect_test(&ctx));
+
+            // Repeat after method-not-found has already been cached.
+            change_dependency(
+                &ctx,
+                &root,
+                "private func homeDirectory() -> String { \"/home\" }\n",
+            );
+            signal_progress(&ctx, &test, 7, 1);
+            cache_old_swift_report(&ctx);
+        }
+    }
+}
+
 fn end_index_that_crossed_edit(ctx: &AppContext, root: &Path, test: &Path) {
     signal_progress(ctx, test, 1, 1);
     edit_dependency(ctx, root);
@@ -394,18 +423,40 @@ fn cache_old_swift_report(ctx: &AppContext) {
 #[test]
 fn scoped_swift_diagnostics_legacy_crossing_requires_a_new_report_after_wait() {
     for mode in ["unsupported", "unsupported_push"] {
-        let (_temp, root) = fixture_project();
-        let test = swift_package(&root);
-        let ctx = configured_context_with_diagnostics_timeout(&root, 1_500);
-        open_indexed_sourcekit(&ctx, &test, mode);
-        cache_old_swift_report(&ctx);
-        end_index_that_crossed_edit(&ctx, &root, &test);
+        for report_present in [false, true] {
+            let (_temp, root) = fixture_project();
+            let test = swift_package(&root);
+            let ctx = configured_context_with_diagnostics_timeout(&root, 1_500);
+            open_indexed_sourcekit(&ctx, &test, mode);
+            cache_old_swift_report(&ctx);
+            end_index_that_crossed_edit(&ctx, &root, &test);
+            if report_present {
+                if mode == "unsupported" {
+                    let config = ctx.config().clone();
+                    let mut lsp = ctx.lsp();
+                    lsp.drain_events();
+                    let report = lsp
+                        .pull_file_diagnostics(&test, &config)
+                        .unwrap()
+                        .pop()
+                        .unwrap();
+                    assert!(matches!(
+                        report.outcome,
+                        PullFileOutcome::Full {
+                            diagnostic_count: 1
+                        }
+                    ));
+                } else {
+                    signal_progress(&ctx, &test, 8, 0);
+                }
+            }
 
-        // A report still using the old module must not pass the quiet wait.
-        assert_index_pending(&inspect_test(&ctx));
-        signal_progress(&ctx, &test, 7, 0);
-        assert_fresh_clean(&inspect_test(&ctx));
-        assert_fresh_clean(&inspect_test(&ctx));
+            // A report still using the old module must not pass the quiet wait.
+            assert_index_pending(&inspect_test(&ctx));
+            signal_progress(&ctx, &test, 7, 0);
+            assert_fresh_clean(&inspect_test(&ctx));
+            assert_fresh_clean(&inspect_test(&ctx));
+        }
     }
 }
 
