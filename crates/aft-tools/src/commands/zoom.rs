@@ -5720,6 +5720,39 @@ def local():
     }
 
     #[test]
+    fn zoom_local_markdown_heading_matches_visible_section_labels() {
+        let ctx = make_ctx();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sections.md");
+        std::fs::write(
+            &path,
+            "## 3\\. Client Identifier\n\nfirst body\n\n\
+             ## 4\\. Repeated\n\nsecond body\n\n\
+             ## 5. Repeated\n\nthird body\n\n\
+             ## 6\\. Path\\name\n\nlast body\n",
+        )
+        .unwrap();
+        let file = path.to_str().unwrap();
+        let ask = |name| handle_zoom(&make_zoom_request("local-heading", file, name, None), &ctx);
+
+        for (label, body) in [
+            ("Client Identifier", "first body"),
+            ("3. Client Identifier", "first body"),
+            ("4. Repeated", "second body"),
+            ("5. Repeated", "third body"),
+            (r"Path\name", "last body"),
+        ] {
+            let response = ask(label);
+            assert_eq!(response.data["kind"], "heading", "{label}: {response:?}");
+            assert!(response.data["content"].as_str().unwrap().contains(body));
+        }
+        let response = ask("Repeated");
+        assert_eq!(response.data["kind"], "ambiguous_symbol", "{response:?}");
+        assert_eq!(response.data["candidates"].as_array().unwrap().len(), 2);
+        assert_eq!(ask("Pathname").data["code"], "symbol_not_found");
+    }
+
+    #[test]
     fn zoom_heading_plain_text_matches_trailing_explicit_id() {
         let ctx = make_ctx();
         let dir = tempfile::tempdir().unwrap();
