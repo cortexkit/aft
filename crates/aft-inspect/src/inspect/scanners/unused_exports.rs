@@ -325,14 +325,23 @@ fn run_unused_exports_oxc_scan(
                 facts,
                 oxc_result.facts_stamp(facts),
                 parse_errors_by_file.get(&path),
-                &skipped_files_payload,
             )
         })
         .collect::<Vec<_>>();
+    // Only the skipped file's own entry may name it: the entry goes when the
+    // file goes, and with it the gap.
+    let outside_root = oxc_result.outside_root(&project_root, &job.scope_files);
+    contributions.extend(
+        outside_root
+            .iter()
+            .map(|(file, target)| outside_root_contribution(&project_root, file, target)),
+    );
     let non_js_scans = job
         .scope_files
         .iter()
-        .filter(|path| !oxc_paths.contains(&normalize_path(path)))
+        .filter(|path| {
+            !oxc_paths.contains(&normalize_path(path)) && !outside_root.contains_key(*path)
+        })
         .filter_map(|path| scan_non_js_empty_file(path, &project_root))
         .collect::<Vec<_>>();
     let languages_skipped = non_js_scans
@@ -587,7 +596,6 @@ fn oxc_unused_exports_contribution(
     facts: &FileFacts,
     freshness: SourceStamp,
     parse_errors: Option<&Vec<String>>,
-    skipped_files: &[Value],
 ) -> Option<FileContribution> {
     if super::source_text::graph_source_excluded(project_root, &facts.path) {
         let freshness = freshness.with_hash(zero_hash());
@@ -656,12 +664,6 @@ fn oxc_unused_exports_contribution(
                 ),
             );
         }
-        if !skipped_files.is_empty() {
-            object.insert(
-                "skipped_files".to_string(),
-                Value::Array(skipped_files.to_vec()),
-            );
-        }
     }
     Some(FileContribution::new(
         InspectCategory::UnusedExports,
@@ -707,6 +709,24 @@ fn oxc_read_error_contribution(
         freshness,
         contribution,
     ))
+}
+
+fn outside_root_contribution(project_root: &Path, file: &Path, target: &Path) -> FileContribution {
+    FileContribution::new(
+        InspectCategory::UnusedExports,
+        file,
+        SourceStamp::unproven(zero_hash()),
+        json!({
+            "file": relative_string(project_root, file),
+            "generated": false,
+            "exports": [],
+            "imports": [],
+            "skipped_files": [{
+                "file": relative_string(project_root, target),
+                "reason": "outside_project_root",
+            }],
+        }),
+    )
 }
 
 fn contribution_with_relative_file(

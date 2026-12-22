@@ -148,3 +148,120 @@ fn edit_that_keeps_size_and_modification_time_is_seen() {
     project.write("src/app.ts", APP);
     project.assert_cache_agrees(InspectCategory::UnusedExports, 1);
 }
+
+/// A hand-written importer over the 4 MiB limit: until it is gone, any export
+/// may be in use.
+fn oversized_app() -> String {
+    super::super::scanners::source_text::handwritten_graph_source_for_test(5 * 1024 * 1024, APP)
+}
+
+fn end_the_gap_with_the_oversized_file(category: InspectCategory) {
+    let ways: [(&str, fn(&Project)); 3] = [
+        ("deleted", |project| {
+            std::fs::remove_file(project.snapshot.project_root.join("src/app.ts")).unwrap();
+        }),
+        ("ignored", |project| {
+            project.write(".aftignore", "src/app.ts\n");
+        }),
+        ("replaced by a generated file", |project| {
+            project.write("src/app.ts", "// @generated\nexport {};\n");
+        }),
+    ];
+    for (way, remove) in ways {
+        eprintln!("{category}: {way}");
+        let project = Project::new(&[("src/util.ts", UTIL), ("src/app.ts", &oversized_app())]);
+        let before = project.run(category);
+        assert_eq!(before["complete"], false, "{before:#}");
+        remove(&project);
+        let unused = category == InspectCategory::UnusedExports;
+        project.assert_cache_agrees(category, if unused { 2 } else { 0 });
+    }
+}
+
+#[test]
+fn unused_exports_end_the_gap_with_the_oversized_file() {
+    end_the_gap_with_the_oversized_file(InspectCategory::UnusedExports);
+}
+
+#[test]
+fn cycles_end_the_gap_with_the_oversized_file() {
+    end_the_gap_with_the_oversized_file(InspectCategory::Cycles);
+}
+
+/// Version 44 wrote the skipped files of a whole scan into every entry.
+fn repair_a_cache_with_a_copied_gap(category: InspectCategory) {
+    let project = Project::new(&[("src/util.ts", UTIL), ("src/app.ts", &oversized_app())]);
+    project.run(category);
+    let snapshot = &project.snapshot;
+    let cache =
+        InspectCache::open(snapshot.inspect_dir.clone(), snapshot.project_root.clone()).unwrap();
+    let path = cache.sqlite_path().to_path_buf();
+    drop(cache);
+    let old = rusqlite::Connection::open(path).unwrap();
+    let copied = r#"[{"file":"src/app.ts","reason":"over the 4 MiB size limit"}]"#;
+    let changed = old
+        .execute(
+            "UPDATE tier2_contributions SET contribution = \
+             CAST(json_set(CAST(contribution AS TEXT), '$.skipped_files', json(?1)) AS BLOB) \
+             WHERE file_path = 'src/util.ts'",
+            [copied],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    let changed = old
+        .execute(
+            "UPDATE tier2_meta SET last_full_run = 44 WHERE category = '__cache_version__'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    drop(old);
+    std::fs::remove_file(snapshot.project_root.join("src/app.ts")).unwrap();
+    let unused = category == InspectCategory::UnusedExports;
+    project.assert_cache_agrees(category, if unused { 2 } else { 0 });
+}
+
+#[test]
+fn unused_exports_repair_a_cache_with_a_copied_gap() {
+    repair_a_cache_with_a_copied_gap(InspectCategory::UnusedExports);
+}
+
+#[test]
+fn cycles_repair_a_cache_with_a_copied_gap() {
+    repair_a_cache_with_a_copied_gap(InspectCategory::Cycles);
+}
+
+#[cfg(unix)]
+#[test]
+fn only_the_link_out_of_the_project_carries_its_gap() {
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("app.ts"), APP).unwrap();
+    for category in [InspectCategory::UnusedExports, InspectCategory::Cycles] {
+        let project = Project::new(&[("src/util.ts", UTIL)]);
+        let root = &project.snapshot.project_root;
+        let link = root.join("src/link.ts");
+        std::os::unix::fs::symlink(outside.path().join("app.ts"), &link).unwrap();
+        let manager = InspectManager::new();
+        let mut job = manager.tier2_reuse_job(project.snapshot.clone(), category, None);
+        job.scope_files = vec![root.join("src/util.ts"), link.clone()];
+        let oxc = manager
+            .oxc_result_for_scan(&job, &job.scope_files, &[])
+            .unwrap();
+        let scan = manager
+            .scan_with_file_progress(&job, oxc.as_ref())
+            .outcome
+            .unwrap();
+        assert_eq!(scan.aggregate["complete"], false, "{:#}", scan.aggregate);
+
+        let with_link = roll_up_tier2_contributions(&job, &scan.contributions);
+        assert_eq!(with_link["complete"], false, "{with_link:#}");
+        assert_eq!(with_link["skipped_files"], scan.aggregate["skipped_files"]);
+        let (gone, kept): (Vec<_>, Vec<_>) = scan
+            .contributions
+            .into_iter()
+            .partition(|contribution| contribution.file_path == link);
+        assert_eq!((gone.len(), kept.len()), (1, 1));
+        let without_link = roll_up_tier2_contributions(&job, &kept);
+        assert_eq!(without_link["complete"], true, "{without_link:#}");
+    }
+}

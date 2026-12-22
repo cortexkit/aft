@@ -209,7 +209,8 @@ impl From<serde_json::Error> for InspectCacheError {
 /// when a source file exceeds the limit.
 /// v45: a file edited during a scan could store the old text's facts as those
 /// of the new file. Rows now keep the file state from before the read, and its
-/// change time.
+/// change time. An unused-exports or cycles row also names no skipped file but
+/// its own, so a skip ends when its file goes.
 pub(crate) const TIER2_CONTRIBUTION_CACHE_VERSION: u32 = 45;
 // Reserved metadata category: its integer is an epoch, never a scan timestamp.
 const CACHE_VERSION_CATEGORY: &str = "__cache_version__";
@@ -2527,23 +2528,33 @@ fn contribution_set_hash_with_version(
     resolver_configs: Option<&ResolverConfigObservation>,
 ) -> Result<String, InspectCacheError> {
     let mut stmt = conn.prepare(
-        "SELECT file_path, file_hash FROM tier2_contributions \
+        "SELECT file_path, file_hash, file_size FROM tier2_contributions \
          WHERE category = ?1 AND project_key = ?2 ORDER BY file_path ASC",
     )?;
     let rows = stmt.query_map(params![category.as_str(), project_key], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, i64>(2)?,
+        ))
     })?;
 
+    let unread = hash_to_hex(crate::cache_freshness::zero_hash());
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"tier2-contributions\0");
     hasher.update(&cache_version.to_le_bytes());
     hasher.update(b"\0");
     for row in rows {
-        let (file_path, file_hash) = row?;
+        let (file_path, file_hash, file_size) = row?;
         hasher.update(file_path.as_bytes());
         hasher.update(b"\0");
         hasher.update(file_hash.as_bytes());
         hasher.update(b"\0");
+        if file_hash == unread {
+            // Neither an oversized file nor a generated one is hashed. Their
+            // sizes keep one from standing for the other.
+            hasher.update(&file_size.to_le_bytes());
+        }
     }
     update_manifest_fingerprint_hash(&mut hasher, project_root)?;
     if matches!(

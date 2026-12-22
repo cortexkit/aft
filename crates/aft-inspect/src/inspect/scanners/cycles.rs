@@ -5,7 +5,7 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::cache_freshness::SourceStamp;
+use crate::cache_freshness::{zero_hash, SourceStamp};
 use crate::inspect::job::{canonicalize_normalized, normalize_path};
 use crate::inspect::oxc_engine::{
     analyze_file_facts, AnalyzeOptions, DynamicImportFact, ExportFact, FileFacts, FileId,
@@ -99,7 +99,6 @@ pub(crate) fn run_cycles_scan_with_oxc(
     let mut contributions = Vec::new();
     let mut oxc_paths = BTreeSet::new();
     let parse_errors_by_file = parse_errors_by_file(oxc_result);
-    let skipped_files = skipped_files_payload(&project_root, oxc_result);
     let mut edges_by_file = cycle_edges_by_file(&project_root, oxc_result);
 
     for facts in &oxc_result.facts {
@@ -111,8 +110,11 @@ pub(crate) fn run_cycles_scan_with_oxc(
             oxc_result.facts_stamp(facts),
             edges_by_file.remove(&path).unwrap_or_default(),
             parse_errors_by_file.get(&path),
-            &skipped_files,
         ));
+    }
+
+    for (file, target) in oxc_result.outside_root(&project_root, &job.scope_files) {
+        contributions.push(outside_root_contribution(&project_root, &file, target));
     }
 
     for error in &oxc_result.errors {
@@ -301,7 +303,6 @@ fn cycle_file_contribution(
     freshness: SourceStamp,
     edges: Vec<CycleEdgeContribution>,
     parse_errors: Option<&Vec<String>>,
-    skipped_files: &[Value],
 ) -> FileContribution {
     let path = &facts.path;
     let relative = relative_string(project_root, path);
@@ -335,12 +336,6 @@ fn cycle_file_contribution(
                         .map(|message| json!({ "file": relative_string(project_root, path), "message": message }))
                         .collect(),
                 ),
-            );
-        }
-        if !skipped_files.is_empty() {
-            object.insert(
-                "skipped_files".to_string(),
-                Value::Array(skipped_files.to_vec()),
             );
         }
     }
@@ -787,17 +782,23 @@ fn honesty_fields<'a>(
     (scanned_files, parse_errors, skipped_files)
 }
 
-fn skipped_files_payload(project_root: &Path, oxc_result: &OxcEngineResult) -> Vec<Value> {
-    oxc_result
-        .skipped_outside_root
-        .iter()
-        .map(|file| {
-            json!({
-                "file": relative_string(project_root, file),
+/// The entry of a file that resolves outside the project. Only this entry may
+/// name the skip: it goes when the file goes, and with it the gap.
+fn outside_root_contribution(project_root: &Path, file: &Path, target: &Path) -> FileContribution {
+    FileContribution::new(
+        InspectCategory::Cycles,
+        file,
+        SourceStamp::unproven(zero_hash()),
+        json!({
+            "format_version": CYCLE_FACTS_FORMAT_VERSION,
+            "file": relative_string(project_root, file),
+            "edges": [],
+            "skipped_files": [{
+                "file": relative_string(project_root, target),
                 "message": "outside project root",
-            })
-        })
-        .collect()
+            }],
+        }),
+    )
 }
 
 fn absolute_path(project_root: &Path, path: &Path) -> PathBuf {
