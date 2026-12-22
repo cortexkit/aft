@@ -1,7 +1,132 @@
-use super::{LedgerEdge, LedgerStop, LedgerStopOutcome};
-use crate::subc::{route_key, SubcError};
+use super::{attach, ledger_admission, LedgerEdge};
+use crate::context::Executor;
+use crate::db::call_ledger::{Admission, State};
+use crate::executor::Lane;
+use crate::protocol::Response;
+use crate::subc::wire::WriterFrame;
+use crate::subc::{
+    await_executor_response, occipital_carrier_route, route_key, send_reliable_writer_frame,
+    step_order, DispatchPathMetrics, ResponseTaskGuard, RouteChannel, SubcError, WriterSender,
+};
+use std::sync::Arc;
+
+pub(in crate::subc) enum LedgerStopOutcome {
+    Stopped,
+    Settled,
+}
+
+pub(in crate::subc) struct LedgerStop {
+    pub request: (RouteChannel, u64),
+    pub confirmation: Option<tokio::sync::oneshot::Receiver<LedgerStopOutcome>>,
+}
 
 impl LedgerEdge {
+    /// Answers a keyed call that a session stop removed while it waited for its
+    /// step's order. The call has no ledger row, so without one a resend of its
+    /// key would run after the stop. The row is written on the ledger lane,
+    /// where a later resend queues behind it, and before the reply goes out.
+    pub(in crate::subc) fn stop_step_call(
+        self: &Arc<Self>,
+        call: step_order::StoppedCall,
+        executor: &Executor,
+        writer: &WriterSender,
+        metrics: &Arc<DispatchPathMetrics>,
+    ) -> LedgerStop {
+        let step_order::StoppedCall {
+            frame,
+            owner,
+            ledger,
+            unchecked_key,
+        } = call;
+        let ledger = ledger.expect("a keyed step call");
+        let header = &frame.frame.header;
+        let request = (route_key(header.channel, header.epoch), header.corr);
+        // A checked call is known not to have run. An unchecked key may name
+        // an earlier call that finished; then this stop ended nothing.
+        let (report, confirmation) = tokio::sync::oneshot::channel();
+        let confirmation = unchecked_key.then_some(confirmation);
+
+        let carrier = occipital_carrier_route(&owner);
+        let include_body = owner.tool_result_body && !carrier;
+        let key = ledger.key.clone();
+        let id = format!("ledger-stop-{}-{}", request.0.channel, request.1);
+        let job_id = id.clone();
+        let (result_tx, result) = tokio::sync::oneshot::channel();
+        let job = executor.submit_async(
+            owner.root.clone(),
+            Lane::CallLedger,
+            id.clone(),
+            Box::new(move |ctx| {
+                // A crash before the settlement leaves a prepared row, which
+                // recovery never dispatches.
+                let state = Some(State::Prepared);
+                let recorded =
+                    ledger_admission::run(ctx, &job_id, ledger, state, include_body, false);
+                if let Ok(Some((Admission::New, Some(new)))) = &recorded {
+                    if let Err(error) = new.settle_blocking() {
+                        log::warn!("stopped step call was not settled: {error}");
+                    }
+                }
+                let _ = result_tx.send(recorded.map(|row| row.map(|(admission, _)| admission)));
+                Response::success(job_id, serde_json::json!({}))
+            }),
+        );
+        let edge = self.clone();
+        let (writer, metrics) = (writer.clone(), metrics.clone());
+        tokio::spawn(async move {
+            let _response = ResponseTaskGuard::new(&metrics);
+            let _ = await_executor_response(job, id).await;
+            let (reply, outcome) = match result.await {
+                Ok(Ok(Some(Admission::New))) => (
+                    Ok(WriterFrame::from(step_order::not_started(
+                        &frame,
+                        &key,
+                        "cancelled",
+                    ))),
+                    LedgerStopOutcome::Stopped,
+                ),
+                Ok(Ok(Some(Admission::Repeat(row)))) if row.state == State::Settled => (
+                    edge.finish_recorded_result(&frame.frame, &key, row.frame.as_ref())
+                        .map(|replayed| {
+                            let image_alt = frame
+                                .body()
+                                .ok()
+                                .and_then(|body| body["arguments"]["path"].as_str());
+                            attach::replay_frame(
+                                replayed,
+                                (!carrier).then(|| owner.reply_policy()),
+                                image_alt,
+                                row.tool_result_source,
+                                row.outcome,
+                            )
+                        }),
+                    LedgerStopOutcome::Settled,
+                ),
+                // An earlier call still runs under this key, the key names
+                // another call, or the ledger could not be read. This request
+                // never started anything either way.
+                _ => (
+                    Self::cancelled_frame(&frame.frame).map(WriterFrame::from),
+                    LedgerStopOutcome::Stopped,
+                ),
+            };
+            let _ = report.send(outcome);
+            if let Ok(reply) = reply {
+                let _ = send_reliable_writer_frame(
+                    &writer,
+                    &metrics,
+                    reply,
+                    "session-stopped step call",
+                )
+                .await;
+            }
+        });
+        LedgerStop {
+            request,
+            confirmation,
+        }
+    }
+
     pub(in crate::subc) fn stop_waiting_for_owner(
         &self,
         owner: &cortexkit_role_tool_provider::stop_session::SessionKey,

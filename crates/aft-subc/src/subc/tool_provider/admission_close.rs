@@ -70,32 +70,32 @@ impl Undispatched {
         }
     }
 
+    /// Settles the row on the calling thread, which must not be the frame
+    /// loop's. False when the row already belongs to a later call.
+    pub(super) fn settle_blocking(&self) -> rusqlite::Result<bool> {
+        let conn = self.db.lock().map_err(|_| rusqlite::Error::InvalidQuery)?;
+        if !ledger::get(&conn, &self.key)?.is_some_and(|row| row.event_id == self.event_id) {
+            return Ok(false);
+        }
+        ledger::settle(
+            &conn,
+            &self.key,
+            &ledger::not_started(&self.key, "cancelled"),
+            "not_started",
+            Some("cancelled"),
+            ledger::now_ms(),
+        )
+    }
+
     pub(super) fn settle(self, receipt: Option<Receipt>) {
-        tokio::task::spawn_blocking(move || {
-            let result = (|| -> rusqlite::Result<bool> {
-                let conn = self.db.lock().map_err(|_| rusqlite::Error::InvalidQuery)?;
-                if !ledger::get(&conn, &self.key)?.is_some_and(|row| row.event_id == self.event_id)
-                {
-                    return Ok(false);
+        tokio::task::spawn_blocking(move || match self.settle_blocking() {
+            Ok(true) => {
+                if let Some(receipt) = receipt {
+                    receipt.answer("late", None).log();
                 }
-                ledger::settle(
-                    &conn,
-                    &self.key,
-                    &ledger::not_started(&self.key, "cancelled"),
-                    "not_started",
-                    Some("cancelled"),
-                    ledger::now_ms(),
-                )
-            })();
-            match result {
-                Ok(true) => {
-                    if let Some(receipt) = receipt {
-                        receipt.answer("late", None).log();
-                    }
-                }
-                Ok(false) => {}
-                Err(error) => log::warn!("call ledger pre-dispatch settlement failed: {error}"),
             }
+            Ok(false) => {}
+            Err(error) => log::warn!("call ledger pre-dispatch settlement failed: {error}"),
         });
     }
 }

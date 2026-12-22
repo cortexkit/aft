@@ -95,11 +95,18 @@ impl DatabaseWaits {
             .min()
     }
 
-    pub(super) fn prune_stop_fences(&mut self) {
+    /// Drops the fences that no call sent before their stop can still reach.
+    /// `step_waiting` is the arrival of the oldest call that waits for its
+    /// step's order with its owner unresolved; such a call also needs them.
+    pub(super) fn prune_stop_fences(&mut self, step_waiting: impl FnOnce() -> Option<u64>) {
         if self.stop_fences.is_empty() {
             return;
         }
-        let oldest = self.oldest_unresolved_owner();
+        let oldest = self
+            .oldest_unresolved_owner()
+            .into_iter()
+            .chain(step_waiting())
+            .min();
         self.stop_fences
             .retain(|_, stop| oldest.is_some_and(|arrival| arrival < *stop));
     }
@@ -116,10 +123,13 @@ impl DatabaseWaits {
         &mut self,
         owner: &cortexkit_role_tool_provider::stop_session::SessionKey,
         order: u64,
+        step_waiting: Option<u64>,
     ) {
         if self
             .oldest_unresolved_owner()
-            .is_some_and(|arrival| arrival < order)
+            .into_iter()
+            .chain(step_waiting)
+            .any(|arrival| arrival < order)
         {
             self.stop_fences.insert(owner.clone(), order);
         }

@@ -13,7 +13,8 @@ struct HeadState {
     calls: Vec<(HeadRoute, Value)>,
     replies: VecDeque<Option<Value>>,
     cancels: VecDeque<Option<Value>>,
-    admission_refusal: Option<String>,
+    /// Refusals for the next requests, one per request.
+    admission_refusals: VecDeque<String>,
     lose_admission_reply: Option<tokio::sync::oneshot::Receiver<()>>,
 }
 
@@ -48,7 +49,10 @@ impl HeadWire for FakeHead {
                 .unwrap_or_else(|| Some(json!({"cancelled": true})));
             return Box::pin(async move { reply.ok_or(WireFailure::Unavailable) });
         }
-        if let Some(code) = is_request.then(|| state.admission_refusal.take()).flatten() {
+        if let Some(code) = is_request
+            .then(|| state.admission_refusals.pop_front())
+            .flatten()
+        {
             return Box::pin(async move { Err(WireFailure::Refused(code)) });
         }
         if let Some(lose_reply) = is_request
@@ -176,6 +180,33 @@ impl Started {
 
     fn run(&self) -> Running {
         self.run_with(None).0
+    }
+
+    /// Prefrontal refuses the next `count` requests with `code`.
+    fn refuse_admission(&self, code: &str, count: usize) {
+        let mut head = self.fake.0.lock().unwrap();
+        head.admission_refusals
+            .extend(std::iter::repeat_n(code.to_owned(), count));
+    }
+
+    /// Hands a request to the head, then drops the connection while it waits.
+    async fn leave_with_the_head(&self) {
+        let signal = PersistentCancelSignal::new();
+        let (running, _) = self.run_with(Some(signal.clone()));
+        self.wait_for_method("worker.escape_wait", 1).await;
+        signal.cancel();
+        assert!(settle(running).await.is_none());
+        assert_eq!(saved_asks(self).len(), 1, "the head still has the request");
+    }
+
+    /// Runs the call to its reply; a person's card on the way fails the test.
+    async fn settle_without_a_card(&self) -> (Response, Option<String>) {
+        tokio::select! {
+            reply = settle(self.run()) => reply.unwrap(),
+            card = wait_for_request(&self.f.fake) => {
+                panic!("the head may still run this command; the person was asked too: {card}")
+            }
+        }
     }
 
     fn record(&self, call_key: &str) -> records::Record {
@@ -528,7 +559,7 @@ async fn head_route_retry_settles_a_tombstoned_key_as_withdrawn() {
     assert!(result.is_none());
     assert_eq!(saved_asks(&s).len(), 1);
 
-    s.fake.0.lock().unwrap().admission_refusal = Some("request_withdrawn".into());
+    s.refuse_admission("request_withdrawn", 1);
     let (response, _) = settle(s.run()).await.unwrap();
     assert_eq!(
         response.data["code"],
@@ -563,7 +594,7 @@ async fn head_route_retry_preserves_the_expiry_that_tombstoned_the_key() {
     assert!(settle(running).await.is_none());
     assert_eq!(s.record(&key).decision, "requested");
 
-    s.fake.0.lock().unwrap().admission_refusal = Some("request_withdrawn".into());
+    s.refuse_admission("request_withdrawn", 1);
     let (response, _) = settle(s.run()).await.unwrap();
     assert_expired(&s, &key, &response);
     let calls = s.fake.calls();
@@ -709,7 +740,7 @@ async fn head_route_refusal_or_lost_wait_falls_back_to_the_card() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
     // A module refusal confirms that Prefrontal did not take the request.
     let s = start(Case::default());
-    s.fake.0.lock().unwrap().admission_refusal = Some("not_permitted".into());
+    s.refuse_admission("not_permitted", 1);
     s.decline_card(s.run()).await;
     assert_eq!(s.fake.methods(), ["worker.escape_request"]);
     drop(s);
@@ -734,7 +765,7 @@ async fn head_route_refusal_or_lost_wait_falls_back_to_the_card() {
 async fn head_route_invalid_params_files_todays_card_without_retrying() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
     let s = start(Case::default());
-    s.fake.0.lock().unwrap().admission_refusal = Some("invalid_params".into());
+    s.refuse_admission("invalid_params", 1);
     let card = s.decline_card(s.run()).await;
     assert_eq!(s.fake.methods(), ["worker.escape_request"]);
     assert_eq!(
@@ -908,4 +939,109 @@ async fn head_route_project_tier_head_is_dropped_and_files_the_card() {
         .update_config(|config| config.sandbox = resolved.config.sandbox);
     s.decline_card(s.run()).await;
     assert!(s.fake.calls().is_empty());
+}
+
+#[tokio::test]
+async fn head_route_temporary_refusal_on_retry_keeps_the_request_with_the_head() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    for code in ["internal_error", "module_reloading"] {
+        let s = start(Case {
+            replies: vec![pending("wer_owned")],
+            ..Case::default()
+        });
+        s.leave_with_the_head().await;
+
+        // One refusal is retried and the head's request is found again.
+        s.refuse_admission(code, 1);
+        s.fake.0.lock().unwrap().replies = vec![
+            pending("wer_owned"),
+            Some(json!({"decision": "ran", "output": "found again"})),
+        ]
+        .into();
+        let (response, text) = s.settle_without_a_card().await;
+        assert!(response.success, "{code}: {response:?}");
+        assert!(text.unwrap().ends_with("\n\nfound again"));
+    }
+}
+
+#[tokio::test]
+async fn head_route_lasting_refusal_on_retry_never_moves_the_request_to_the_person() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let s = start(Case {
+        replies: vec![pending("wer_owned")],
+        ..Case::default()
+    });
+    s.leave_with_the_head().await;
+
+    s.refuse_admission("internal_error", 3);
+    let (response, _) = s.settle_without_a_card().await;
+    assert_eq!(response.data["code"], "sandbox_escape_head_pending");
+    assert!(
+        !s.fake
+            .methods()
+            .contains(&"worker.escape_cancel".to_owned()),
+        "the head may be working on it, so it keeps the request"
+    );
+    assert_eq!(saved_asks(&s).len(), 1);
+}
+
+#[tokio::test]
+async fn head_route_first_request_with_a_lasting_error_is_cancelled_then_carded() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let s = start(Case::default());
+    s.refuse_admission("quota_exhausted", 3);
+    let card = s.decline_card(s.run()).await;
+    let calls = s.fake.calls();
+    assert_eq!(
+        s.fake.methods(),
+        [
+            "worker.escape_request",
+            "worker.escape_request",
+            "worker.escape_request",
+            "worker.escape_cancel"
+        ]
+    );
+    let key = &calls[0].1["params"]["request_key"];
+    assert_eq!(calls[3].1["params"], json!({"request_key": key}));
+    assert_eq!(&card["sandbox_escape"]["call_key"], key);
+}
+
+#[tokio::test]
+async fn head_route_first_request_with_a_lasting_error_needs_a_confirmed_cancel() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    // The cancellation reply is lost, or the head had already run the command.
+    let s = start(Case::default());
+    s.refuse_admission("internal_error", 3);
+    s.fake.0.lock().unwrap().cancels.push_back(None);
+    let (response, _) = s.settle_without_a_card().await;
+    assert_eq!(response.data["code"], "sandbox_escape_head_pending");
+    drop(s);
+
+    let s = start(Case::default());
+    s.refuse_admission("internal_error", 3);
+    s.fake.0.lock().unwrap().cancels.push_back(Some(json!({
+        "cancelled": false, "decision": "ran", "output": "already ran"
+    })));
+    let (response, _) = s.settle_without_a_card().await;
+    assert_eq!(response.data["head_reply"], "already ran");
+}
+
+#[tokio::test]
+async fn head_route_refusal_of_a_resend_does_not_speak_for_the_first_send() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    // Prefrontal refuses this send before it looks the key up, so the refusal
+    // does not show whether an earlier send reached the head.
+    let s = start(Case {
+        replies: vec![pending("wer_owned")],
+        ..Case::default()
+    });
+    s.leave_with_the_head().await;
+    s.refuse_admission("not_permitted", 1);
+    s.fake.0.lock().unwrap().cancels.push_back(None);
+    let (response, _) = s.settle_without_a_card().await;
+    assert_eq!(response.data["code"], "sandbox_escape_head_pending");
+
+    // Once the cancellation is confirmed the person can be asked.
+    s.refuse_admission("not_permitted", 1);
+    s.decline_card(s.run()).await;
 }

@@ -6,8 +6,9 @@
 //! command itself and send back what it saw, decline, or forward the request.
 //! The head can never approve an escape: AFT does not run the worker's command
 //! for it. AFT can file the ordinary card without a handoff only if it never
-//! sent a head request. Once the head may own the request, an unreadable or
-//! lost reply is not a handoff.
+//! sent a head request, or if Prefrontal's refusal proves that it stored
+//! nothing. Once the head may own the request, an unreadable or lost reply is
+//! not a handoff, and neither is a refusal that can be temporary.
 //!
 //! The request key is the escape's call key, which survives an AFT restart in
 //! the saved ask row, so a retried call finds the same request at Prefrontal.
@@ -30,6 +31,16 @@ const HEAD_OWNER: &str = "aft_worker_escape_head_owned";
 const HEAD_CANCEL_CAUSE: &str = "aft_worker_escape_head_cancel_cause";
 const REQUEST_RETRY_DELAYS: [Duration; 2] =
     [Duration::from_millis(250), Duration::from_millis(500)];
+/// Prefrontal checks these before it stores a request, or doesn't serve the
+/// request at all, so a send refused with one of them never reached the head.
+/// Every other code can also mean a storage failure or a module that is
+/// reloading, and says nothing about who holds the request.
+const NOT_TAKEN: [&str; 4] = [
+    "not_permitted",
+    "invalid_params",
+    "unknown_method",
+    "unknown_operation",
+];
 /// Prefrontal holds one wait for at most this long.
 const WAIT_SLICE: Duration = Duration::from_secs(100);
 
@@ -244,8 +255,9 @@ fn decode_request(reply: Result<Value, WireFailure>) -> Option<Answer> {
     match reply {
         Ok(body) => decode(&body, None),
         Err(WireFailure::Refused(code)) if code == "request_withdrawn" => Some(Answer::Tombstoned),
-        // A module error with an explicit code means no head accepted the request.
-        Err(WireFailure::Refused(code)) if !code.trim().is_empty() => Some(Answer::Forward),
+        Err(WireFailure::Refused(code)) if NOT_TAKEN.contains(&code.as_str()) => {
+            Some(Answer::Forward)
+        }
         Err(_) => None,
     }
 }
@@ -319,11 +331,18 @@ async fn request_head(
 ) -> Result<Answer, Hold> {
     let request = envelope(REQUEST, request_params(call, prep));
     let mut delays = REQUEST_RETRY_DELAYS.into_iter();
+    let first_request = matches!(prep.head_request, Some(RequestOrigin::New));
     let mut sent = false;
+    let mut refused = false;
     loop {
         let stopping = stop(call, route_hold, deadline);
         let stopping = if stopping.is_none() && sent {
             let Some(delay) = delays.next() else {
+                if first_request && refused {
+                    // An error that outlasts the retries may be permanent, and
+                    // then no later call could ever move this request on.
+                    return take_back(wire, route, call, prep).await;
+                }
                 return Err(still_pending(call));
             };
             tokio::time::sleep(delay.min(deadline.saturating_duration_since(Instant::now()))).await;
@@ -332,7 +351,7 @@ async fn request_head(
             stopping
         };
         if let Some((cause, hold)) = stopping {
-            if !sent && matches!(prep.head_request, Some(RequestOrigin::New)) {
+            if !sent && first_request {
                 discard(call, prep).await;
             } else if let Some(cause) = cause {
                 // The head may own the request even though we have no id.
@@ -355,10 +374,33 @@ async fn request_head(
         let reply = wire
             .call(route.clone(), request.clone(), UNARY_TIMEOUT)
             .await;
-        if let Some(answer) = decode_request(reply) {
-            return Ok(answer);
+        refused = matches!(reply, Err(WireFailure::Refused(_)));
+        match decode_request(reply) {
+            // The refusal speaks only for this send. Prefrontal checks the
+            // route before it looks up the key, so the head can still hold the
+            // request from an earlier send.
+            Some(Answer::Forward) if refused && (sent || !first_request) => {
+                return take_back(wire, route, call, prep).await;
+            }
+            Some(answer) => return Ok(answer),
+            None => {}
         }
         sent = true;
+    }
+}
+
+/// Cancel the request by its key so the person can be asked instead. Without a
+/// confirmed cancellation the head may still act on it, so it stays there.
+async fn take_back(
+    wire: &dyn HeadWire,
+    route: &HeadRoute,
+    call: &HeldCall,
+    prep: &Prepared,
+) -> Result<Answer, Hold> {
+    match cancel(wire, route, CancelTarget::Key(&prep.call_key)).await {
+        Cancel::Cancelled => Ok(Answer::Forward),
+        Cancel::Answered(answer) => Ok(answer),
+        Cancel::Unconfirmed => Err(still_pending(call)),
     }
 }
 
@@ -688,8 +730,13 @@ mod tests {
     }
 
     #[test]
-    fn module_errors_forward_but_undecodable_replies_do_not() {
-        for code in ["not_permitted", "invalid_params", "unknown_operation"] {
+    fn only_refusals_that_stored_nothing_forward() {
+        for code in [
+            "not_permitted",
+            "invalid_params",
+            "unknown_method",
+            "unknown_operation",
+        ] {
             assert_eq!(
                 decode_request(Err(WireFailure::Refused(code.into()))),
                 Some(Answer::Forward)
@@ -698,6 +745,8 @@ mod tests {
         for reply in [
             Err(WireFailure::Unavailable),
             Err(WireFailure::Refused(String::new())),
+            Err(WireFailure::Refused("internal_error".into())),
+            Err(WireFailure::Refused("module_reloading".into())),
             Ok(json!({"code": "not_permitted"})),
             Ok(json!({"decision": "forward", "extra": true})),
         ] {
