@@ -32,7 +32,7 @@
     "reason": "Split parser support by language pending; AFT crate split lane."
   },
   "crates/aft-github/src/gh_shim.rs": {
-    "lines": 7584,
+    "lines": 7537,
     "reason": "Split GitHub shim policy and commands pending; AFT crate split lane."
   },
   "crates/aft/tests/integration/inspect_command_test.rs": {

@@ -34,6 +34,10 @@ pub(super) struct DaemonScript {
     /// If set, wait to release the held reply until the second call has finished.
     pub(super) held_reply_release: Option<Arc<tokio::sync::Notify>>,
     pub(super) first_reply_pause: Option<Arc<FirstReplyPause>>,
+    /// Serve `catalog.list` and `catalog.watch` from this `(generation,
+    /// modules)`. A change is pushed to the watch with the next frame the
+    /// client sends, because this loop writes only after it read one.
+    pub(super) catalog: Option<Arc<Mutex<(u64, Value)>>>,
 }
 
 #[derive(Default)]
@@ -206,6 +210,7 @@ pub(super) async fn fake_daemon(script: DaemonScript) -> FakeDaemon {
                 let mut route_scopes = std::collections::HashMap::new();
                 let mut scope_ended = false;
                 let mut held = None;
+                let mut watch: Option<(u64, u64)> = None;
                 let mut deferred = Vec::new();
                 while let Ok(Some(frame)) = aft_base::subc_fake::read_frame(&mut stream).await {
                     let header = frame.header;
@@ -374,6 +379,19 @@ pub(super) async fn fake_daemon(script: DaemonScript) -> FakeDaemon {
                                             }
                                         }
                                     }
+                                    Some("catalog.list") if script.catalog.is_some() => {
+                                        let catalog = script.catalog.as_ref().unwrap();
+                                        let (generation, modules) = catalog.lock().unwrap().clone();
+                                        replies.push(respond(json!({
+                                            "op": "catalog.list",
+                                            "generation": generation,
+                                            "modules": modules,
+                                            "subc_ops": [],
+                                        })));
+                                    }
+                                    Some("catalog.watch") if script.catalog.is_some() => {
+                                        watch = Some((header.corr, 0));
+                                    }
                                     _ => {}
                                 }
                             }
@@ -389,6 +407,27 @@ pub(super) async fn fake_daemon(script: DaemonScript) -> FakeDaemon {
                             route_closed.notify_one();
                         }
                         _ => {}
+                    }
+                    if let (Some((corr, pushed)), Some(catalog)) = (&mut watch, &script.catalog) {
+                        let generation = catalog.lock().unwrap().0;
+                        if *pushed != generation {
+                            *pushed = generation;
+                            replies.push(
+                                Frame::build(
+                                    FrameType::StreamData,
+                                    flags,
+                                    0,
+                                    0,
+                                    *corr,
+                                    serde_json::to_vec(&json!({
+                                        "op": "catalog.watch",
+                                        "generation": generation,
+                                    }))
+                                    .unwrap(),
+                                )
+                                .unwrap(),
+                            );
+                        }
                     }
                     if let Some(pause) = reply_pause {
                         pause.received.notify_one();

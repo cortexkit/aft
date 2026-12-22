@@ -5,6 +5,7 @@ use sha2::{Digest, Sha256};
 pub(super) struct DecisionBasis {
     manifest_digest: Option<[u8; 32]>,
     pin: Option<(u64, trust_root::Pin)>,
+    live_owners: Option<Option<BTreeMap<String, String>>>,
 }
 
 pub(super) fn load_verified_manifest(
@@ -73,7 +74,7 @@ pub(super) fn manifest_acceptance_lock(
 }
 
 pub(super) fn resolve_manifest(paths: &StatePaths, now: u64) -> ManifestResolution {
-    resolve(paths, load_manifest(paths, now))
+    resolve(paths, load_manifest(paths, now), &live_owners::view(paths))
 }
 
 pub(super) fn resolve_with_basis(
@@ -82,11 +83,19 @@ pub(super) fn resolve_with_basis(
 ) -> (ManifestResolution, DecisionBasis) {
     let mut basis = DecisionBasis::default();
     let result = accept(paths, now, Some(&mut basis)).map(|verified| verified.manifest);
-    (resolve(paths, result), basis)
+    let owners = live_owners::view(paths);
+    basis.live_owners = owners.decision_basis();
+    (resolve(paths, result, &owners), basis)
 }
 
-fn resolve(paths: &StatePaths, result: Result<Manifest, ManifestProblem>) -> ManifestResolution {
-    match result {
+/// The live owners are applied here, after every signature, version and
+/// rollback check and after everything that is stored as the signed list.
+fn resolve(
+    paths: &StatePaths,
+    result: Result<Manifest, ManifestProblem>,
+    owners: &live_owners::OwnerView,
+) -> ManifestResolution {
+    let mut resolution = match result {
         Ok(manifest) => ManifestResolution::Active(manifest),
         Err(ManifestProblem::Missing | ManifestProblem::NoTrustRoot) => ManifestResolution::Dormant,
         Err(problem) => match read_last_valid_manifest(paths) {
@@ -96,5 +105,11 @@ fn resolve(paths: &StatePaths, result: Result<Manifest, ManifestProblem>) -> Man
             },
             None => ManifestResolution::Invalid(problem),
         },
+    };
+    if let ManifestResolution::Active(manifest) | ManifestResolution::Regressed { manifest, .. } =
+        &mut resolution
+    {
+        owners.apply(manifest);
     }
+    resolution
 }
