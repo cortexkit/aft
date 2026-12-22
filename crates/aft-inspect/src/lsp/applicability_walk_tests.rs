@@ -598,45 +598,6 @@ fn applicability_walk_byte_budget_prefers_routes_but_still_evicts_bound_roots() 
 }
 
 #[test]
-fn applicability_walk_release_drops_only_the_unbound_roots_snapshots() {
-    let temp = tempfile::tempdir().unwrap();
-    let parent = crate::path_identity::canonicalize_normalized(temp.path());
-    let (idle, other) = (parent.join("idle"), parent.join("other"));
-    let cache = ApplicabilityCache::default();
-    let walk = |root: &Path| {
-        let config = config(root);
-        cache
-            .walk(
-                root,
-                &config,
-                Instant::now() + Duration::from_secs(10),
-                || Ok(scan(root, &config)),
-            )
-            .unwrap();
-    };
-    std::fs::create_dir(&other).unwrap();
-    std::fs::write(other.join("main.py"), "print(1)\n").unwrap();
-    walk(&other);
-    let other_bytes = cache.retained_bytes_for_test();
-    std::fs::create_dir(&idle).unwrap();
-    std::fs::write(idle.join("main.py"), "print(1)\n").unwrap();
-    walk(&idle);
-
-    cache.add_bound_route_for_test(idle.clone());
-    cache.release_unbound_root(&idle);
-    walk(&idle);
-    assert_eq!(cache.metrics(&idle).hits, 1, "a bound root was released");
-
-    cache.remove_bound_route_for_test(&idle);
-    cache.release_unbound_root(&idle);
-    assert_eq!(cache.retained_bytes_for_test(), other_bytes);
-    walk(&other);
-    assert_eq!(cache.metrics(&other).hits, 1);
-    walk(&idle);
-    assert_eq!(cache.metrics(&idle).full_walks, 2);
-}
-
-#[test]
 fn applicability_walk_config_change_keeps_active_content_cache() {
     let temp = tempfile::tempdir().unwrap();
     let root = crate::path_identity::canonicalize_normalized(temp.path());
@@ -2839,4 +2800,116 @@ fn applicability_walk_rechecks_missing_external_shim_sdk_inputs() {
     std::fs::write(sdk.join("lib").join("tsserver.js"), "").unwrap();
     walk();
     assert_eq!(cache.metrics(&root).full_walks, 3);
+}
+
+#[test]
+fn releasing_a_root_frees_its_walks_and_keeps_bound_busy_and_other_roots() {
+    const ROOTS: usize = 6;
+    let temp = tempfile::tempdir().unwrap();
+    let parent = crate::path_identity::canonicalize_normalized(temp.path());
+    let cache = ApplicabilityCache::default();
+    let deadline = || Instant::now() + Duration::from_secs(30);
+    let roots = (0..ROOTS)
+        .map(|index| {
+            let root = parent.join(format!("root-{index}"));
+            std::fs::create_dir(&root).unwrap();
+            std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+            std::fs::write(root.join("lib.rs"), "fn f() {}\n").unwrap();
+            root
+        })
+        .collect::<Vec<_>>();
+    // Two configurations of one root have an entry each.
+    let ty = |root: &Path| Config {
+        experimental_lsp_ty: true,
+        ..config(root)
+    };
+    let ask = |root: &Path, config: &Config| {
+        signature(
+            &cache
+                .walk(root, config, deadline(), || Ok(scan(root, config)))
+                .unwrap(),
+        )
+    };
+    let before = roots
+        .iter()
+        .map(|root| (ask(root, &config(root)), ask(root, &ty(root))))
+        .collect::<Vec<_>>();
+    let flights = || cache.owner_memory()[1].counts["flights"];
+    assert_eq!(flights(), 2 * ROOTS as u64);
+
+    let (bound, rest) = roots.split_first().unwrap();
+    let (busy, idle) = rest.split_first().unwrap();
+    cache.add_bound_route_for_test(bound.clone());
+    cache.release_root(bound);
+    assert_eq!(flights(), 2 * ROOTS as u64, "a bound root was released");
+
+    // A lookup in progress keeps its own entry until it ends, and only that one.
+    cache.invalidate(busy, InvalidationCause::WatcherRemoved);
+    cache
+        .walk(busy, &config(busy), deadline(), || {
+            cache.release_root(busy);
+            assert_eq!(flights(), 2 * ROOTS as u64 - 1);
+            Ok(scan(busy, &config(busy)))
+        })
+        .unwrap();
+    assert_eq!(cache.retained_root_bytes(busy), 0);
+    for root in idle {
+        cache.release_root(root);
+        assert_eq!(cache.retained_root_bytes(root), 0);
+    }
+    assert_eq!(flights(), 2);
+    assert_eq!(
+        cache.retained_bytes_for_test(),
+        cache.retained_root_bytes(bound)
+    );
+
+    for (root, before) in roots.iter().zip(before) {
+        assert_eq!((ask(root, &config(root)), ask(root, &ty(root))), before);
+    }
+    assert_eq!(flights(), 2 * ROOTS as u64);
+}
+
+/// A folder can be evicted while a lookup or a watcher check still uses its
+/// walk. Nothing asks for the release again after that.
+#[test]
+fn a_walk_held_during_its_release_goes_with_its_last_holder_unless_bound_again() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = crate::path_identity::canonicalize_normalized(temp.path());
+    std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+    std::fs::write(root.join("lib.rs"), "fn f() {}\n").unwrap();
+    let config = config(&root);
+    let cache = ApplicabilityCache::default();
+    let flights = || cache.owner_memory()[1].counts["flights"];
+    let lookup = |during: &dyn Fn()| {
+        let first = std::cell::Cell::new(true);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let walk = cache.walk(&root, &config, deadline, || {
+            if first.replace(false) {
+                during();
+            }
+            Ok(scan(&root, &config))
+        });
+        signature(&walk.unwrap())
+    };
+
+    let before = lookup(&|| {
+        cache.release_root(&root);
+        // A watcher check that starts and ends here is not the last holder.
+        cache.invalidate(&root, InvalidationCause::CreateRemoveRename);
+        assert_eq!(flights(), 1, "the lookup lost its entry");
+    });
+    assert_eq!(flights(), 0, "the released walk outlived its last holder");
+    assert_eq!(cache.retained_bytes_for_test(), 0);
+
+    let after = lookup(&|| {
+        cache.release_root(&root);
+        cache.add_bound_route_for_test(root.clone());
+    });
+    assert_eq!(after, before);
+    assert_eq!(flights(), 1, "a folder that is bound again lost its walk");
+
+    // The return voided the request, so a later lookup does not act on it.
+    cache.remove_bound_route_for_test(&root);
+    assert_eq!(lookup(&|| {}), before);
+    assert_eq!(flights(), 1);
 }

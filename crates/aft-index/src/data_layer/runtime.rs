@@ -2850,6 +2850,7 @@ impl WriteIntentListener for EditListener {
         let Some(checkout) = self.checkout.upgrade() else {
             return;
         };
+        // One scan covers every file and folder the mutation changed.
         let recorded = record(&checkout, &self.root, change.resolved_paths());
         // Every bound checkout hears every AFT edit. Only the checkout that
         // holds an edited path moves its deadlines; the others stay idle.

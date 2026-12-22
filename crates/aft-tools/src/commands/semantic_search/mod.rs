@@ -20,6 +20,7 @@ use folder_scope::{
 };
 pub mod lexical_lane;
 pub use crate::search_state::memo;
+pub(crate) mod matching_source_cache;
 mod nearest_names;
 pub mod paging;
 mod path_lookup;
@@ -3624,12 +3625,9 @@ fn matching_line_in_text(
     if compact_tokens.is_empty() {
         return line_at_offset(source, symbol_range?.start);
     }
-    static CACHE: std::sync::OnceLock<MatchingSourceCache> = std::sync::OnceLock::new();
     let prepare_cost = telemetry::CostPhase::start("matching_prepare");
     let prepare_wait = waits::time(waits::SearchWait::MatchingPrepare);
-    let prepared = CACHE
-        .get_or_init(|| MatchingSourceCache::new(32 * 1024 * 1024))
-        .prepare(source);
+    let prepared = matching_source_cache::shared().prepare(source);
     drop(prepare_cost);
     drop(prepare_wait);
     let best_cost = telemetry::CostPhase::start("matching_best_line");
@@ -3836,116 +3834,6 @@ impl MatchingSource {
             }
         }
         best
-    }
-}
-
-struct MatchingSourceEntry {
-    source: Arc<std::sync::OnceLock<Arc<MatchingSource>>>,
-    used: u64,
-    bytes: usize,
-}
-
-#[derive(Default)]
-struct MatchingSourceState {
-    entries: HashMap<blake3::Hash, MatchingSourceEntry>,
-    clock: u64,
-    bytes: usize,
-}
-
-impl MatchingSourceState {
-    fn evict_oldest(&mut self) {
-        let _evict = waits::time(waits::SearchWait::MatchingEvict);
-        if let Some(digest) = self
-            .entries
-            .iter()
-            .min_by_key(|(_, entry)| entry.used)
-            .map(|(digest, _)| *digest)
-        {
-            let entry = self.entries.remove(&digest).expect("selected cache entry");
-            self.bytes -= entry.bytes;
-        }
-    }
-}
-
-struct MatchingSourceCache {
-    state: parking_lot::Mutex<MatchingSourceState>,
-    max_bytes: usize,
-    #[cfg(test)]
-    preparations: std::sync::atomic::AtomicUsize,
-}
-
-impl MatchingSourceCache {
-    fn new(max_bytes: usize) -> Self {
-        Self {
-            state: parking_lot::Mutex::new(MatchingSourceState::default()),
-            max_bytes,
-            #[cfg(test)]
-            preparations: std::sync::atomic::AtomicUsize::new(0),
-        }
-    }
-
-    fn prepare(&self, source: &str) -> Arc<MatchingSource> {
-        let digest = waits::timed(waits::SearchWait::MatchingDigest, || {
-            blake3::hash(source.as_bytes())
-        });
-        // As the exact preparation cache: an unfilled placeholder found here
-        // means another request is preparing the same source.
-        let (cell, another_preparing) = {
-            let mut state = waits::timed(waits::SearchWait::MatchingCacheLock, || {
-                waits::timed(waits::SearchWait::PrepareCache, || self.state.lock())
-            });
-            state.clock = state.clock.wrapping_add(1);
-            let clock = state.clock;
-            if let Some(entry) = state.entries.get_mut(&digest) {
-                entry.used = clock;
-                if let Some(prepared) = entry.source.get() {
-                    return Arc::clone(prepared);
-                }
-                (Arc::clone(&entry.source), true)
-            } else {
-                // Bound in-flight placeholders as well as completed entries;
-                // normalization and trigram work never hold the map lock.
-                if state.entries.len() >= 1024 {
-                    state.evict_oldest();
-                }
-                let cell = Arc::new(std::sync::OnceLock::new());
-                state.entries.insert(
-                    digest,
-                    MatchingSourceEntry {
-                        source: Arc::clone(&cell),
-                        used: clock,
-                        bytes: 0,
-                    },
-                );
-                (cell, false)
-            }
-        };
-        let other_wait = another_preparing.then(|| waits::time(waits::SearchWait::PrepareCache));
-        let mut source_wait = Some(waits::time(waits::SearchWait::MatchingSourceWait));
-        let prepared = cell.get_or_init(|| {
-            source_wait = None;
-            let _normalize = waits::time(waits::SearchWait::MatchingNormalize);
-            #[cfg(test)]
-            self.preparations
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            Arc::new(MatchingSource::new(source))
-        });
-        drop(source_wait);
-        drop(other_wait);
-        let retained_bytes = prepared.retained_bytes();
-        let mut state = waits::timed(waits::SearchWait::MatchingCacheLock, || {
-            waits::timed(waits::SearchWait::PrepareCache, || self.state.lock())
-        });
-        if let Some(entry) = state.entries.get_mut(&digest) {
-            if Arc::ptr_eq(&entry.source, &cell) && entry.bytes == 0 {
-                entry.bytes = retained_bytes;
-                state.bytes += retained_bytes;
-            }
-        }
-        while state.bytes > self.max_bytes {
-            state.evict_oldest();
-        }
-        Arc::clone(prepared)
     }
 }
 
@@ -9866,6 +9754,7 @@ fn degraded_warning(ctx: &AppContext) -> String {
 #[cfg(test)]
 mod tests {
     use super::first_text_wait::test_signals::{Exit as FirstTextWaitExit, EXITED, STARTED};
+    use super::matching_source_cache::MatchingSourceCache;
     use super::*;
 
     use crate::config::{Config, SemanticBackend, SemanticBackendConfig};

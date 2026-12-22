@@ -439,6 +439,7 @@ struct PreparedWatcher {
     thread_id: thread::ThreadId,
     sees_config: Option<bool>,
     attached: Arc<AtomicBool>,
+    start: crate::context::ProjectWatcherStart,
 }
 
 #[cfg(test)]
@@ -492,6 +493,7 @@ impl PreparedWatcher {
         expected_gap_epoch: Option<u64>,
         reconcile_on_attach: bool,
     ) -> bool {
+        self.start.installing();
         if !ctx.install_watcher_runtime_with_thread_id(
             self.dispatch,
             self.runtime,
@@ -501,6 +503,7 @@ impl PreparedWatcher {
         ) {
             return false;
         }
+        self.start.installed();
         if let Some(sees_config) = self.sees_config {
             ctx.config_live()
                 .set_project_watcher_sees_config(sees_config);
@@ -604,6 +607,8 @@ where
     let thread_shutdown = Arc::clone(&shutdown);
     let attached = Arc::new(AtomicBool::new(false));
     let thread_attached = Arc::clone(&attached);
+    let start = ctx.project_watcher_start(root_path);
+    let thread_start = start.clone();
 
     let root_path = root_path.to_path_buf();
     let watcher_counters = crate::context::watcher_counters_for_root(&root_path);
@@ -630,6 +635,9 @@ where
                         let result = attach(root, extra_watch_paths, tx);
                         if result.is_ok() {
                             thread_attached.store(true, Ordering::Release);
+                            thread_start.attached();
+                        } else {
+                            thread_start.failed();
                         }
                         if let Some(start_tx) = start_tx {
                             let _ = start_tx.send(
@@ -676,6 +684,7 @@ where
         runtime: WatcherThreadHandle::new(shutdown, join),
         sees_config: None,
         attached,
+        start,
     };
     if sync_start {
         let ready = match start_rx.recv_timeout(Duration::from_secs(5)) {
@@ -5032,6 +5041,7 @@ fn run_configure_maintenance_unit_inner(
                     }
                 }
             }
+            ctx.project_watcher_start_decided();
             // The project watcher may or may not cover the project config file
             // now; start or stop the root's own config file watch to match.
             crate::config_live::sync_config_watches(ctx);

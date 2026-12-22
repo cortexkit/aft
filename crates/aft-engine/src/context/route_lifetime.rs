@@ -127,16 +127,6 @@ impl AppContext {
         true
     }
 
-    /// Drops the finished language-server applicability walks of this root,
-    /// which the process keeps outside the root's own context. The next bind
-    /// walks the checkout again. Canonicalizes the root, so never on the frame
-    /// loop.
-    pub(super) fn release_applicability_snapshots(&self) {
-        if let Some(root) = self.canonical_cache_root_opt() {
-            crate::lsp::release_applicability_snapshots(&root);
-        }
-    }
-
     #[doc(hidden)]
     pub fn track_meaning_opener(&self) -> MeaningOpenerGuard {
         self.meaning_openers.fetch_add(1, Ordering::AcqRel);

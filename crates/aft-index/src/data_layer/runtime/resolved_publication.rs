@@ -107,6 +107,14 @@ impl DataCheckout {
     pub fn publish_resolved(&self) {
         self.work.publish_resolved();
     }
+
+    /// A refresh or publication is queued or running. A query can answer
+    /// before its refresh has finished.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn refreshing_for_test(&self) -> bool {
+        self.work.refreshing.load(Ordering::Acquire)
+    }
 }
 
 #[cfg(test)]

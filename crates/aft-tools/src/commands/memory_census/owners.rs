@@ -50,6 +50,14 @@ pub(super) fn process_owners() -> (Value, u64) {
         ("shell_persisted_artifact_owners", artifact_owners),
         ("shell_task_read_records", task_reads),
         (
+            "search_exact_text",
+            aft_index::search_index::exact_lane::prepared_exact_text_memory(),
+        ),
+        (
+            "search_matching_lines",
+            crate::commands::semantic_search::matching_source_cache::owner_memory(),
+        ),
+        (
             "runner_status_sessions",
             aft_base::runner_status_state::retained_memory(),
         ),
@@ -64,6 +72,24 @@ pub(super) fn process_owners() -> (Value, u64) {
         insert_memory_owner(&mut owners, name, sample);
     }
     (owners, attributed)
+}
+
+/// Lists an owner that no root's planes count in a rendered `census`, and adds
+/// its bytes to the attributed totals.
+pub fn attribute_owner(census: &mut Value, name: &'static str, sample: MemoryEstimate) {
+    let bytes = sample.estimated_bytes.unwrap_or(0);
+    let process = &mut census["process"];
+    for total in ["owners_attributed_bytes", "total_attributed_bytes"] {
+        process[total] = json!(process[total].as_u64().unwrap_or(0).saturating_add(bytes));
+    }
+    for residual in ["unattributed_bytes", "unattributed_in_use_bytes"] {
+        // Null when the platform reports no figure to subtract from.
+        if let Some(left) = process[residual].as_i64() {
+            let bytes = i64::try_from(bytes).unwrap_or(i64::MAX);
+            process[residual] = json!(left.saturating_sub(bytes));
+        }
+    }
+    insert_memory_owner(&mut census["owners"], name, sample);
 }
 
 /// Add an estimate and surface its omissions without serializing owner keys.
@@ -123,6 +149,32 @@ mod tests {
             assert!(!COUNTED_ON_ROOTS.contains(&name));
             assert!(owners[name].is_object(), "no owner is named {name}");
         }
+    }
+
+    #[test]
+    fn an_owner_added_later_joins_every_total_once() {
+        let mut census = json!({
+            "process": {
+                "owners_attributed_bytes": 10,
+                "total_attributed_bytes": 100,
+                "unattributed_bytes": 5,
+                "unattributed_in_use_bytes": null,
+            },
+            "owners": {"not_estimated": [], "skipped": []},
+        });
+        attribute_owner(&mut census, "late", MemoryEstimate::estimated(7));
+        attribute_owner(&mut census, "contended", MemoryEstimate::busy());
+        assert_eq!(
+            census["process"],
+            json!({
+                "owners_attributed_bytes": 17,
+                "total_attributed_bytes": 107,
+                "unattributed_bytes": -2,
+                "unattributed_in_use_bytes": null,
+            })
+        );
+        assert_eq!(census["owners"]["late"]["estimated_bytes"], 7);
+        assert_eq!(census["owners"]["skipped"], json!(["contended"]));
     }
 
     #[test]

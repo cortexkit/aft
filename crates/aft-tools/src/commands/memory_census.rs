@@ -6,7 +6,7 @@ use crate::context::AppContext;
 use crate::protocol::{RawRequest, Response};
 
 mod owners;
-pub use owners::insert_memory_owner;
+pub use owners::{attribute_owner, insert_memory_owner};
 
 pub const MEMORY_CENSUS_OPERATION: &str = "memory.census";
 
@@ -178,6 +178,10 @@ pub fn allocator_census_fields(
     [malloc_default_zone, jemalloc]
 }
 
+fn plane_count(plane: &crate::memory::MemoryEstimate, name: &str) -> u64 {
+    plane.counts.get(name).copied().unwrap_or(0)
+}
+
 fn render_root_row(root: &str, detail: &crate::memory::RootMemorySnapshot) -> Value {
     #[cfg(test)]
     ROOT_ROW_RENDERS.with(|renders| renders.set(renders.get() + 1));
@@ -237,6 +241,10 @@ fn render_root_row(root: &str, detail: &crate::memory::RootMemorySnapshot) -> Va
         // Included in the semantic plane, not an additional plane to sum.
         "semantic_worker_bytes": detail.semantic.counts.get("worker_index_bytes").copied().unwrap_or(0),
         "semantic_overlay_bytes": detail.semantic.counts.get("checkout_overlay_bytes").copied().unwrap_or(0),
+        // Likewise parts of the callgraph and symbols planes: which files each
+        // recent read policy admits, and the symbol cache's own hash table.
+        "callgraph_admission_bytes": plane_count(&detail.callgraph, "admission_bytes"),
+        "symbol_table_bytes": plane_count(&detail.symbols, "table_bytes"),
         "evictable_bytes": detail.evictable_bytes(),
         "lsp_children": { "count": 0, "rss_bytes": 0 },
     });
@@ -270,6 +278,8 @@ struct RootRowInputs {
     inspect: crate::memory::MemoryEstimate,
     semantic_worker: u64,
     semantic_overlay: u64,
+    callgraph_admission: u64,
+    symbol_table: u64,
     evictable: u64,
     /// Rendered whole as the row's `data_layer` object.
     data_layer: Option<crate::memory::MemoryEstimate>,
@@ -310,6 +320,8 @@ impl From<&crate::memory::RootMemorySnapshot> for RootRowInputs {
                 .get("checkout_overlay_bytes")
                 .copied()
                 .unwrap_or(0),
+            callgraph_admission: plane_count(&detail.callgraph, "admission_bytes"),
+            symbol_table: plane_count(&detail.symbols, "table_bytes"),
             evictable: detail.evictable_bytes(),
             data_layer: detail.data_layer.clone(),
         }
@@ -409,7 +421,7 @@ mod tests {
                 at_ms: Some(50),
                 source: Some(source),
                 accounting_bytes: 4096,
-                accounting_source: Some(crate::memory::RELIEF_ACCOUNTING_SOURCE_MACOS),
+                accounting_source: Some(crate::memory::RELIEF_ACCOUNTING_SOURCE_JEMALLOC),
                 rss_drop_bytes: Some(0),
                 phys_footprint_drop_bytes: Some(2048),
                 phys_footprint_before_bytes: Some(8192),
@@ -511,6 +523,21 @@ mod tests {
         assert_eq!(updated["/repo-0"]["semantic_worker_bytes"], 7);
         assert_eq!(updated["/repo-0"]["semantic_overlay_bytes"], 9);
         assert_eq!(updated["/repo-0"]["attributed_bytes"], 42);
+    }
+
+    #[test]
+    fn census_rows_name_the_admission_state_and_the_symbol_table() {
+        let mut snapshot = row_cache_fixture();
+        let mut cache = CensusRootRows::default();
+        let empty = cache.render(&snapshot);
+        assert_eq!(empty["/repo"]["callgraph_admission_bytes"], 0);
+        assert_eq!(empty["/repo"]["symbol_table_bytes"], 0);
+        let detail = snapshot.roots.get_mut("/repo").unwrap();
+        detail.callgraph.counts.insert("admission_bytes".into(), 7);
+        detail.symbols.counts.insert("table_bytes".into(), 9);
+        let named = cache.render(&snapshot);
+        assert_eq!(named["/repo"]["callgraph_admission_bytes"], 7);
+        assert_eq!(named["/repo"]["symbol_table_bytes"], 9);
     }
 
     #[test]

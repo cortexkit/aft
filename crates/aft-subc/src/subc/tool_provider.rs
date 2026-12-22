@@ -21,7 +21,7 @@ use cortexkit_role_tool_provider::{
 use serde_json::{json, Value};
 use subc_protocol::ErrorBody;
 
-use super::manifest;
+use super::{manifest, memory_owners::schema_memory};
 use crate::hashline::integration::RegistrationRequest;
 
 mod admission_close;
@@ -449,9 +449,10 @@ static ADMISSION_READY: LazyLock<()> = LazyLock::new(|| {
                             let (catalogs, validators) = count.get();
                             count.set((catalogs, validators + 1));
                         });
-                        let validator =
+                        let validator = schema_memory::measured(|| {
                             jsonschema::validator_for(&versions::validator_schema(tool))
-                                .expect("embedded schemas are valid JSON schemas");
+                                .expect("embedded schemas are valid JSON schemas")
+                        });
                         #[cfg(test)]
                         VALIDATORS_COMPILED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         validator
@@ -485,7 +486,7 @@ fn served_tools(preset: CatalogPreset) -> &'static [ServedTool] {
         CatalogPreset::Worker => 1,
         CatalogPreset::Reader => 2,
     }]
-    .get_or_init(|| build_served_tools(preset))
+    .get_or_init(|| schema_memory::measured(|| build_served_tools(preset)))
 }
 
 type ServedVariants = (CatalogTool, Option<CatalogTool>, Option<CatalogTool>);

@@ -118,11 +118,11 @@ fn allocator_pressure_relief_after_idle_sweep(
         return None;
     }
 
-    #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
-        Some(crate::memory::relieve_allocator_pressure_after_idle_sweep())
+        Some(crate::memory::relieve_allocator_pressure())
     }
-    #[cfg(not(any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
     {
         None
     }
