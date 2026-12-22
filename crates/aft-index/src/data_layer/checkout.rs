@@ -88,6 +88,8 @@ use text_build::TextBuild;
 #[cfg(test)]
 mod grammar_parity_tests;
 #[cfg(test)]
+mod idle_lease_tests;
+#[cfg(test)]
 pub(super) mod publication_tests;
 // CPU time comes from `getrusage`, which Windows lacks.
 #[cfg(all(test, unix))]
@@ -2334,12 +2336,6 @@ impl Checkout {
         })
     }
 
-    /// The states of the family's other checkouts in `snapshot`, apart from
-    /// those whose folder is gone, which are listed by id.
-    fn other_states(&self, snapshot: &Snapshot) -> Result<OtherStates, DataError> {
-        self.states_besides(snapshot, self.checkout)
-    }
-
     /// The current state of every checkout of this family bound through
     /// this data layer, this one included: its publication's state with
     /// the changes recorded since, which its views read whether published
@@ -2365,44 +2361,6 @@ impl Checkout {
                 })
             })
             .collect()
-    }
-
-    /// [`Self::other_states`]: every checkout's state in `snapshot` but
-    /// that of `besides`.
-    fn states_besides(
-        &self,
-        snapshot: &Snapshot,
-        besides: CheckoutId,
-    ) -> Result<OtherStates, DataError> {
-        let mut states = Vec::new();
-        let mut ids = Vec::new();
-        let mut gone = Vec::new();
-        for state_ref in snapshot.manifest().checkouts() {
-            if state_ref.checkout == besides {
-                continue;
-            }
-            #[cfg(test)]
-            publication_tests::note_state_decode();
-            match snapshot.checkout_state(state_ref.checkout) {
-                Ok(Some(state)) if state.root().is_some_and(folder_is_gone) => {
-                    gone.push(state_ref.checkout);
-                }
-                Ok(Some(state)) => {
-                    states.push(state);
-                    ids.push(state_ref.checkout);
-                }
-                Ok(None) => {}
-                // A state this build cannot read: an older format version,
-                // or damaged. One a newer build wrote is not among them: it
-                // fails the build with its refusal, so nothing is written,
-                // retired or reclaimed over it.
-                Err(error) if error.is_unusable_file() => {
-                    return Ok(OtherStates::Unreadable { gone });
-                }
-                Err(error) => return Err(DataError::store(error)),
-            }
-        }
-        Ok(OtherStates::Read { states, ids, gone })
     }
 
     /// Leaves out of a build's new segment the text units, content records
@@ -2604,7 +2562,7 @@ impl Checkout {
         let bound = self.bound_states();
         let mut session = self.writer()?;
         let started_from = published
-            ._snapshot
+            .snapshot()
             .manifest()
             .checkout(self.checkout)
             .cloned();
@@ -3137,6 +3095,8 @@ impl Checkout {
             }
             Err(error) => return Err(DataError::store(error)),
         };
+        #[cfg(test)]
+        publication_tests::note_published_open();
         let (segments, unusable) = self.open_segments(&snapshot)?;
         let identity = format!(
             "{}:{}",
@@ -3204,6 +3164,8 @@ struct Published {
     /// The family generation it was read from and its state's digest.
     identity: String,
     state: CheckoutState,
+    /// The generation's segments that hold more than vectors, which the
+    /// meaning plane reads through a lease of its own.
     segments: Vec<Arc<Segment>>,
     /// Each segment's text sections that hold any, checked when the
     /// publication was opened, in `segments` order: a text query rebuilds
@@ -3224,9 +3186,10 @@ struct Published {
     /// by position, read from its segment on first use (see
     /// [`CheckoutView::published_path_text`]).
     path_texts: PathTextMemo,
-    /// Holds the lease that keeps this generation's files on disk while any
-    /// view reads them.
-    _snapshot: Snapshot,
+    /// Holds the lease that keeps `segments` on disk while any view reads
+    /// them. It can move to a later generation that names the same ones (see
+    /// [`Self::move_lease`]), so its generation can be newer than `identity`'s.
+    lease: RwLock<Arc<Snapshot>>,
 }
 
 /// How one plane of a checkout stands.
@@ -3305,6 +3268,12 @@ impl Published {
         snapshot: Snapshot,
         memory_epoch: Arc<std::sync::atomic::AtomicU64>,
     ) -> Result<Self, DataError> {
+        // Vectors come and go with every fill of the repository. Held open
+        // here, a merged-away vector segment would keep its disk space.
+        let segments = segments
+            .into_iter()
+            .filter(|segment| !super::vectors::vector_only(segment))
+            .collect::<Vec<_>>();
         let mut sections = Vec::new();
         let mut texts = Vec::new();
         for (index, segment) in segments.iter().enumerate() {
@@ -3383,7 +3352,7 @@ impl Published {
             unparsed,
             dead_code: DeadCodeMemo::new(memory_epoch),
             path_texts,
-            _snapshot: snapshot,
+            lease: RwLock::new(Arc::new(snapshot)),
         })
     }
 
@@ -3424,7 +3393,9 @@ impl CheckoutView {
     /// Names what text answers this view gives: it differs between two
     /// views whenever any text answer can, that is a new publication or any
     /// recorded change (a second edit of one path included). A call-graph
-    /// refresh alone keeps it. For keying caches of text answers.
+    /// refresh alone keeps it, and so does another checkout's publication
+    /// that leaves this one's state and segments as they are. For keying
+    /// caches of text answers.
     #[must_use]
     pub fn text_generation(&self) -> String {
         format!("{}:{}", self.published.identity, self.sequence)
@@ -4743,7 +4714,7 @@ impl MemoryParts {
             unparsed,
             dead_code,
             path_texts,
-            _snapshot,
+            lease,
             ..
         } = &**published;
         self.shared += aft_store::heap::COUNTS
@@ -4752,7 +4723,7 @@ impl MemoryParts {
             + identity.heap_bytes(seen)
             + state.heap_bytes(seen)
             + segments.heap_bytes(seen)
-            + _snapshot.heap_bytes(seen);
+            + lease.heap_bytes(seen);
         self.text +=
             texts.heap_bytes(seen) + membership.heap_bytes(seen) + path_texts.heap_bytes(seen);
         self.callgraph +=
@@ -8375,7 +8346,7 @@ pub fn other() { callee(); }
         let sibling = disk_retry_checkout(store.path(), sibling_root.path(), family());
         sibling.build().unwrap();
         let before = checkout.family.newest_generation().unwrap();
-        assert!(checkout.view().unwrap().published._snapshot.generation() < before);
+        assert!(checkout.view().unwrap().published.snapshot().generation() < before);
         assert!(!checkout.build().unwrap().superseded);
         assert_eq!(checkout.family.newest_generation().unwrap(), before.next());
     }
@@ -8410,7 +8381,7 @@ pub fn other() { callee(); }
             assert!(matches!(result, Err(DataError::DiskFull)), "{result:?}");
             assert_eq!(checkout.family.newest_generation().unwrap(), installed);
             assert_eq!(
-                checkout.view().unwrap().published._snapshot.generation(),
+                checkout.view().unwrap().published.snapshot().generation(),
                 before
             );
             assert!(
@@ -8425,7 +8396,7 @@ pub fn other() { callee(); }
             space.set(Some(100 + (1 << 30)));
             assert!(checkout.publish_changes().unwrap().is_none());
             assert_eq!(
-                checkout.view().unwrap().published._snapshot.generation(),
+                checkout.view().unwrap().published.snapshot().generation(),
                 installed
             );
             assert_eq!(checkout.family.newest_generation().unwrap(), installed);

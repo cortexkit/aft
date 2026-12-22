@@ -127,13 +127,16 @@ struct Plan {
 pub(super) struct GraphProjection {
     segments: Vec<Arc<Segment>>,
     plan: Plan,
+    /// Keeps the segments on disk: the publication's own lease may move to
+    /// a generation that no longer names one it does not read itself.
+    _snapshot: Arc<Snapshot>,
 }
 
 impl GraphProjection {
     pub(super) fn load(published: &Published) -> Result<Self, DataError> {
         let known = known_sections();
         let cache = Arc::new(BlockCache::new(COPY_CACHE));
-        let snapshot = &published._snapshot;
+        let snapshot = published.snapshot();
         let segments = snapshot
             .manifest()
             .segments()
@@ -154,7 +157,11 @@ impl GraphProjection {
             &segments,
         )?
         .map_err(DataError::Damaged)?;
-        Ok(Self { segments, plan })
+        Ok(Self {
+            segments,
+            plan,
+            _snapshot: snapshot,
+        })
     }
 
     /// The plan has already looked up each required key. Matching its
@@ -292,7 +299,7 @@ impl Checkout {
         // so this is the generation the fold changes.
         let snapshot = self.family.snapshot().map_err(DataError::store)?;
         if snapshot.manifest().checkout(self.checkout)
-            != published._snapshot.manifest().checkout(self.checkout)
+            != published.snapshot().manifest().checkout(self.checkout)
         {
             drop(session);
             self.adopt_newest()?;

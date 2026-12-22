@@ -70,6 +70,50 @@ pub(super) struct Unneeded {
 }
 
 impl Checkout {
+    /// The states of the family's other checkouts in `snapshot`, apart from
+    /// those whose folder is gone, which are listed by id.
+    pub(super) fn other_states(&self, snapshot: &Snapshot) -> Result<OtherStates, DataError> {
+        self.states_besides(snapshot, self.checkout)
+    }
+
+    /// [`Self::other_states`]: every checkout's state in `snapshot` but
+    /// that of `besides`.
+    fn states_besides(
+        &self,
+        snapshot: &Snapshot,
+        besides: CheckoutId,
+    ) -> Result<OtherStates, DataError> {
+        let mut states = Vec::new();
+        let mut ids = Vec::new();
+        let mut gone = Vec::new();
+        for state_ref in snapshot.manifest().checkouts() {
+            if state_ref.checkout == besides {
+                continue;
+            }
+            #[cfg(test)]
+            publication_tests::note_state_decode();
+            match snapshot.checkout_state(state_ref.checkout) {
+                Ok(Some(state)) if state.root().is_some_and(folder_is_gone) => {
+                    gone.push(state_ref.checkout);
+                }
+                Ok(Some(state)) => {
+                    states.push(state);
+                    ids.push(state_ref.checkout);
+                }
+                Ok(None) => {}
+                // A state this build cannot read: an older format version,
+                // or damaged. One a newer build wrote is not among them: it
+                // fails the build with its refusal, so nothing is written,
+                // retired or reclaimed over it.
+                Err(error) if error.is_unusable_file() => {
+                    return Ok(OtherStates::Unreadable { gone });
+                }
+                Err(error) => return Err(DataError::store(error)),
+            }
+        }
+        Ok(OtherStates::Read { states, ids, gone })
+    }
+
     /// Reads every other checkout's state in `snapshot` once, and looks up
     /// what each reads.
     pub(super) fn other_readers(&self, snapshot: &Snapshot) -> Result<OtherReaders, DataError> {

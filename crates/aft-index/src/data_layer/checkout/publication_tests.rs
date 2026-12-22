@@ -7,6 +7,7 @@ use std::time::Duration;
 
 thread_local! {
     static STATE_DECODES: Cell<usize> = const { Cell::new(0) };
+    static PUBLISHED_OPENS: Cell<usize> = const { Cell::new(0) };
     static REUSE: Cell<bool> = const { Cell::new(true) };
     static HOLDER_PROBES: Cell<usize> = const { Cell::new(0) };
     static TIMINGS: RefCell<Option<Vec<(&'static str, f64, f64)>>> = const { RefCell::new(None) };
@@ -32,6 +33,18 @@ fn counting_state_decodes<T>(run: impl FnOnce() -> T) -> (T, usize) {
     STATE_DECODES.with(|count| count.set(0));
     let result = run();
     (result, STATE_DECODES.with(Cell::get))
+}
+
+/// Counts each publication opened from the store.
+pub(super) fn note_published_open() {
+    PUBLISHED_OPENS.with(|count| count.set(count.get() + 1));
+}
+
+/// What `run` returned, and how many publications it opened.
+pub(in crate::data_layer) fn counting_published_opens<T>(run: impl FnOnce() -> T) -> (T, usize) {
+    PUBLISHED_OPENS.with(|count| count.set(0));
+    let result = run();
+    (result, PUBLISHED_OPENS.with(Cell::get))
 }
 
 struct DeltaCommitGate {
@@ -176,13 +189,13 @@ fn cpu() -> Duration {
     Duration::ZERO
 }
 
-fn write(root: &Path, path: &str, text: &str) {
+pub(super) fn write(root: &Path, path: &str, text: &str) {
     let file = root.join(path);
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
     std::fs::write(file, text).unwrap();
 }
 
-fn family() -> FamilyId {
+pub(super) fn family() -> FamilyId {
     FamilyId::from_digest(Digest128::of(b"publication-fixture"))
 }
 
@@ -364,7 +377,7 @@ fn publication_holder_memo_preserves_retirement_and_member_holders() {
 }
 
 /// `count` checkouts with one shared and one private file, all built.
-fn small_family(dir: &Path, count: usize) -> Vec<Checkout> {
+pub(super) fn small_family(dir: &Path, count: usize) -> Vec<Checkout> {
     let layer = Arc::new(DataLayer::new(8 << 20, 2));
     (0..count)
         .map(|index| {
@@ -383,11 +396,53 @@ fn small_family(dir: &Path, count: usize) -> Vec<Checkout> {
         .collect()
 }
 
-fn publish_edit(checkout: &Checkout, path: &str, text: &str) -> DeltaReport {
+pub(super) fn publish_edit(checkout: &Checkout, path: &str, text: &str) -> DeltaReport {
     write(checkout.root(), path, text);
     checkout.record_paths(&[path.as_bytes().to_vec()]).unwrap();
     checkout.refresh_callgraph().unwrap();
     checkout.publish_changes().unwrap().unwrap()
+}
+
+/// Publishes `state` as the state of checkout `id`, with no new segment.
+pub(super) fn publish_state(checkout: &Checkout, id: CheckoutId, state: &CheckoutState) {
+    let mut session = checkout.writer().unwrap();
+    let written = session.write_checkout_state(id, state).unwrap();
+    let outcome = session
+        .publish(&Publication {
+            states: vec![written],
+            ..Publication::default()
+        })
+        .unwrap();
+    assert_eq!(outcome.sync, aft_store::family::PublishSync::Synced);
+}
+
+/// Publishes a segment that holds one vector and nothing else, as a fill of
+/// another checkout does.
+pub(super) fn publish_vector(checkout: &Checkout, text: &[u8]) {
+    use aft_store::vector::{ModelIdentity, TextDigest, VectorSectionsBuilder};
+    let mut vectors = VectorSectionsBuilder::new(ModelIdentity {
+        name: "fixture".into(),
+        revision: "1".into(),
+        dimensions: 2,
+        normalized: false,
+        text_template: 1,
+        chunk_template: 1,
+    })
+    .unwrap();
+    vectors
+        .add_vector(TextDigest::of(text), &[1.0, 0.0])
+        .unwrap();
+    let mut session = checkout.writer().unwrap();
+    let mut pending = session.create_segment().unwrap();
+    vectors.write(pending.writer()).unwrap();
+    let segment = session.finish_segment(pending).unwrap();
+    let outcome = session
+        .publish(&Publication {
+            add_segments: vec![segment],
+            ..Publication::default()
+        })
+        .unwrap();
+    assert_eq!(outcome.sync, aft_store::family::PublishSync::Synced);
 }
 
 /// The report's segment counts, worked out again from every stored state.
@@ -471,17 +526,11 @@ fn a_unit_siblings_were_missing_counts_as_theirs_once_published() {
     let missing = CheckoutState::new(Vec::new(), Digest128::of(b"missing"), paths)
         .unwrap()
         .with_root(&sibling_root);
-    let mut session = checkout.writer().unwrap();
-    let written = session
-        .write_checkout_state(CheckoutId::from_digest(Digest128::of(b"missing")), &missing)
-        .unwrap();
-    session
-        .publish(&Publication {
-            states: vec![written],
-            ..Publication::default()
-        })
-        .unwrap();
-    drop(session);
+    publish_state(
+        checkout,
+        CheckoutId::from_digest(Digest128::of(b"missing")),
+        &missing,
+    );
 
     let (report, decodes) = counting_state_decodes(|| publish_edit(checkout, "src/own.rs", text));
     assert_eq!((report.segments, report.read_segments), recounted(checkout));
