@@ -7,6 +7,8 @@ pub mod known_hosts;
 pub mod scrub;
 pub mod ssh_agent;
 pub mod ssh_sources;
+#[cfg(unix)]
+pub mod ssh_starter;
 pub mod sudo;
 pub mod sudo_shape;
 pub mod trusted_binary;

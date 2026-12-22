@@ -2000,7 +2000,12 @@ mod tests {
         };
         let (result, ()) = tokio::join!(operation, restart);
         assert_eq!(result.err(), Some(Refusal::SecretCardLost));
-        assert!(withdrawals.load(Ordering::SeqCst) > 0);
+        // The new runtime's start and the request that lost its runtime both
+        // withdraw the card; the one that comes second finds nothing left.
+        assert!(
+            withdrawals.load(Ordering::SeqCst) > 0
+                || !f.cards.withdrawals.lock().unwrap().is_empty()
+        );
         assert!(cards::pending(&f.broker.db.lock().unwrap())
             .unwrap()
             .is_empty());

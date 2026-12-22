@@ -1,0 +1,9 @@
+[
+  {
+    "name": "OpenCode patch parser port",
+    "version": "2026-03",
+    "license": "MIT",
+    "source": "https://github.com/anomalyco/opencode",
+    "text_file": "opencode.txt"
+  }
+]

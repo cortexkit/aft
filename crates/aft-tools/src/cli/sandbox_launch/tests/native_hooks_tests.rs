@@ -363,3 +363,17 @@ fn bubblewrap_refuses_a_gh_fence_the_inner_launcher_would_misreport() {
         reports::check_gh_fence_carries(&aft).unwrap();
     }
 }
+
+#[test]
+fn hooks_print_nothing_for_files_that_stay_as_they_are() {
+    let root = tempfile::tempdir().unwrap();
+    let aft = profile(root.path(), SandboxMode::Strict, false);
+    let skipped = ["user_owned_file_masked:/etc/ssh/a.conf".to_string()];
+    let event = LaunchEvent::UserOwnedFilesSkipped { skipped: &skipped };
+    let mut outer = hooks(&aft, Vec::new());
+    outer.report(&event);
+    assert!(outer.captured.unwrap().is_empty());
+    let mut inner = InnerHooks::default();
+    inner.report(&event);
+    assert!(inner.staged.is_empty());
+}

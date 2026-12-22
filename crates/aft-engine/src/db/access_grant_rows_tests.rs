@@ -4,6 +4,9 @@ fn grant_sources_reader_floor_refusal_then_retry() {
     let supported = crate::db::CURRENT_SCHEMA_VERSION;
     let dir = tempfile::tempdir().unwrap();
     let floor = crate::reader_floor::floor_path(dir.path());
+    let path = dir.path().join("aft.db");
+    // An empty file has no schema number that could overrule the floor.
+    std::fs::write(&path, b"").unwrap();
     std::fs::write(
         &floor,
         format!(
@@ -13,7 +16,6 @@ fn grant_sources_reader_floor_refusal_then_retry() {
     )
     .unwrap();
     assert_eq!(crate::reader_floor::prepare(dir.path()).len(), 1);
-    let path = dir.path().join("aft.db");
     assert!(
         persisted_format::gate(PersistedStore::AftDb, &path, &path, Some(supported.into()))
             .is_err()
