@@ -1,8 +1,9 @@
+use std::collections::HashMap;
 use std::sync::{atomic::Ordering, Arc};
 
 use super::{call_log::Receipt, LedgerEdge, LedgerWait};
 use crate::db::{call_ledger as ledger, DbMutex};
-use crate::subc::{DispatchPathMetrics, RouteChannel, SubcError, WriterSender};
+use crate::subc::{AdmissionWait, DispatchPathMetrics, RouteChannel, SubcError, WriterSender};
 
 pub(super) struct Undispatched {
     pub(super) db: Arc<DbMutex>,
@@ -10,7 +11,65 @@ pub(super) struct Undispatched {
     pub(super) event_id: String,
 }
 
+/// An admission that a drain ended while its call was still being recorded.
+pub(super) struct Drained(AdmissionWait);
+
+/// Take over the answer of a call that a drain ended while it was being
+/// recorded. A cancelled call is not taken: the frame loop ends it as cancelled.
+pub(super) fn take_drained(
+    waiting: &mut HashMap<(RouteChannel, u64), LedgerWait>,
+    request: &subc_protocol::Frame,
+) -> Option<Drained> {
+    let route = crate::subc::route_key(request.header.channel, request.header.epoch);
+    let key = (route, request.header.corr);
+    waiting
+        .get(&key)
+        .filter(|wait| wait.drained && !wait.cancel.is_cancelled())?;
+    let wait = waiting.remove(&key)?;
+    wait.terminal_claim.store(true, Ordering::SeqCst);
+    Some(Drained(wait.admission))
+}
+
+impl Drained {
+    /// Ask the caller to retry. The call never started, so its row is removed
+    /// first: a retry that arrives at once must find its key free.
+    pub(super) async fn answer(
+        self,
+        row: Option<Undispatched>,
+        writer: WriterSender,
+        metrics: Arc<DispatchPathMetrics>,
+    ) {
+        let _response = crate::subc::ResponseTaskGuard::new(&metrics);
+        if let Some(row) = row {
+            row.forget().await;
+        }
+        if let Ok(frame) = self.0.draining_frame() {
+            let _ = crate::subc::send_reliable_writer_frame(
+                &writer,
+                &metrics,
+                frame,
+                "drained ledger admission",
+            )
+            .await;
+        }
+    }
+}
+
 impl Undispatched {
+    async fn forget(self) {
+        let forgotten = tokio::task::spawn_blocking(move || {
+            let conn = self.db.lock().map_err(|_| rusqlite::Error::InvalidQuery)?;
+            ledger::forget_undispatched(&conn, &self.key, &self.event_id)
+        })
+        .await;
+        match forgotten {
+            // False only when a withdrawal or another settlement came first.
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => log::warn!("drained call's ledger row was not removed: {error}"),
+            Err(error) => log::warn!("drained call's ledger row was not removed: {error}"),
+        }
+    }
+
     pub(super) fn settle(self, receipt: Option<Receipt>) {
         tokio::task::spawn_blocking(move || {
             let result = (|| -> rusqlite::Result<bool> {
@@ -56,6 +115,49 @@ impl LedgerEdge {
         true
     }
 
+    /// End every admission wait because AFT is restarting. None of these calls
+    /// started, so each is told to retry, except a call that was already
+    /// cancelled. A new call's answer follows the removal of its ledger row;
+    /// the returned frames can be sent at once.
+    pub(in crate::subc) fn drain_for_module_drain(
+        &self,
+        writer: &WriterSender,
+        metrics: &Arc<DispatchPathMetrics>,
+    ) -> Result<Vec<subc_protocol::Frame>, SubcError> {
+        let mut frames = Vec::new();
+        self.waiting.lock().unwrap().retain(|&key, wait| {
+            let recording = wait.undispatched.is_none() && !wait.attached_repeat;
+            if recording && !wait.terminal_claim.load(Ordering::SeqCst) {
+                wait.drained = true;
+                return true;
+            }
+            let row = if wait.cancel.is_cancelled() {
+                None
+            } else {
+                wait.undispatched.take()
+            };
+            let cancelled = wait.undispatched.is_some();
+            if !self.retire_wait(key, wait) {
+                return false;
+            }
+            if let Some(row) = row {
+                self.calls.lock().unwrap().remove(&key);
+                let drained = Drained(wait.admission.clone());
+                tokio::spawn(drained.answer(Some(row), writer.clone(), metrics.clone()));
+            } else if cancelled {
+                frames.push(crate::subc::queued_call::cancelled_frame(
+                    key.0,
+                    key.1,
+                    wait.admission.meta,
+                ));
+            } else {
+                frames.push(wait.admission.draining_frame());
+            }
+            false
+        });
+        frames.into_iter().collect()
+    }
+
     /// End the ledger's wait for a recorded call that the frame loop is about
     /// to dispatch or refuse. False when the call must get neither: it already
     /// has its answer, or a withdrawal or cancellation arrived meanwhile and
@@ -65,7 +167,7 @@ impl LedgerEdge {
         request: &subc_protocol::Frame,
         route_open: bool,
         writer: &WriterSender,
-        metrics: &std::sync::Arc<DispatchPathMetrics>,
+        metrics: &Arc<DispatchPathMetrics>,
     ) -> Result<bool, SubcError> {
         if !self.has_waiting(request) {
             return Ok(false);

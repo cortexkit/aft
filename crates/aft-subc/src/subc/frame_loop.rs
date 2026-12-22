@@ -1478,7 +1478,7 @@ pub(super) async fn run_module_loop_with_task_scopes(
                                 });
                                  let admission_frames = match database_waits.drain_for_module_drain()
                                      .and_then(|mut frames| {
-                                         frames.extend(ledger_edge.drain_for_module_drain()?);
+                                         frames.extend(ledger_edge.drain_for_module_drain(&writer_tx, &dispatch_path_metrics)?);
                                           frames.extend(run_scopes.drain()?);
                                           frames.extend(step_order.drain()?);
                                          Ok(frames)

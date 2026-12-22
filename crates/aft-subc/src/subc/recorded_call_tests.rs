@@ -307,6 +307,72 @@ async fn recorded_program_call_is_refused_once_when_its_run_ends() {
     assert_no_further_answer(daemon).await;
 }
 
+/// Drain AFT while a call is recorded but not started, restart it, and send
+/// the call again under the same key, as the session runner does. Returns the
+/// two answers.
+async fn drain_and_resend(cancelled: bool) -> (Frame, Frame) {
+    let (_dir, root) = test_support::test_root("recorded-call-drain");
+    let ctx = test_support::test_ctx();
+    let (mut daemon, handoff) = stop_ledger_fixture(&root, &ctx, false).await;
+    let call = json!({"name":"read", "arguments":{"path":"README.md"}, "call_key":"drained-read"});
+    daemon.send(FrameType::Request, 1, 10, call.clone()).await;
+    wait_admitted(&handoff).await;
+    if cancelled {
+        daemon.send(FrameType::Cancel, 1, 10, Value::Null).await;
+    }
+    let deadline_ms = crate::db::call_ledger::now_ms() + 30_000;
+    let draining = json!({"op":"module.draining", "reason":"restart", "deadline_ms":deadline_ms});
+    daemon.send(FrameType::Push, 0, 0, draining).await;
+    let drained = daemon.reply(1, 10).await;
+    if !cancelled {
+        // The runner may resend at once, so the key must be free by now.
+        let conn = crate::db::open(&ctx.storage_dir().join("aft.db")).unwrap();
+        let rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM call_ledger WHERE call_key='drained-read'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            rows, 0,
+            "the caller was told to retry before its key was free"
+        );
+    }
+    handoff.release.notify_one();
+    daemon.finish().await;
+
+    let mut restarted = Daemon::start(root.as_path(), &ctx, &[], served_dispatch).await;
+    restarted
+        .bind_session(root.as_path(), 1, true, "ledger-owner")
+        .await;
+    ctx.wait_for_database_settled(Instant::now() + Duration::from_secs(15))
+        .await;
+    restarted.send(FrameType::Request, 1, 30, call).await;
+    let resent = restarted.reply(1, 30).await;
+    restarted.finish().await;
+    (drained, resent)
+}
+
+#[tokio::test]
+async fn call_drained_before_it_started_runs_when_resent_under_its_key() {
+    let (drained, resent) = drain_and_resend(false).await;
+    let drained: Value = serde_json::from_slice(&drained.body).unwrap();
+    assert_eq!(drained["code"], "module_reloading");
+    assert_eq!(drained["detail"]["retryable"], true);
+    let resent = String::from_utf8_lossy(&resent.body).into_owned();
+    assert!(resent.contains("served"), "the retry was refused: {resent}");
+}
+
+#[tokio::test]
+async fn call_cancelled_before_a_drain_never_runs_when_resent() {
+    let (drained, resent) = drain_and_resend(true).await;
+    assert_eq!(code(&drained), "cancelled");
+    let resent: Value = serde_json::from_slice(&resent.body).unwrap();
+    assert_eq!(resent["code"], "not_started");
+    assert_eq!(resent["detail"]["reason"], "cancelled");
+}
+
 async fn program_call_around_policy_save(change: PolicyWait) {
     let (_dir, root) = test_support::test_root("recorded-call-policy-saved");
     let ctx = test_support::test_ctx();
