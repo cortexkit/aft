@@ -35,9 +35,13 @@ example `{"dev":{"text_overrides":{"short-bash":"/srv/bench/short-bash.json"}}}`
 Select one for a `tool.catalog` request with `params.text_override`, and check
 the reply's `text_override` for the name and SHA-256 digest of the loaded file.
 The file must have `"v": 1`; its optional `tools`, `system_text`, and `guides`
-objects replace catalog text. `system_text` accepts `code`, `commands`, and
+objects override the catalog. `system_text` accepts `code`, `commands`, and
 `scope`, and replaces only sections that would otherwise render. Tool parameter
 paths use dots for properties and `[]` for array items (e.g. `edits[].oldString`).
+In `tools.<tool>.parameters`, a string replaces the description and `null` hides
+an optional parameter from the catalog; hiding a required parameter is refused.
+The reply's `schema_digest` still hashes the original admission schema, not the
+narrowed catalog schema. Call pins stay unchanged and hidden arguments still work.
 Files reload when changed; `aft.status` shows loaded and invalid overrides.
 Hiding `read` does not change the edit schema. Turn off hashline when benchmarking
 an override that hides `read`, since the model can no longer get the line tags that edits need.
