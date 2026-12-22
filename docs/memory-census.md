@@ -293,35 +293,29 @@ only sampled instances. No owner counter waits for a contended lock.
 | `detached_drop_queue` | Outstanding detached idle-release jobs and old publications held by the kept-graph worker. `oldest_age_ms` is the age since that work was handed off, and bytes are the last known checkout estimate or shallow generation estimate at handoff. Other resources released by those jobs are not estimated. |
 
 The `last_relief_*` fields separate the relief request, allocator accounting and
-observed process memory. `last_relief_at_ms` is the monotonic timestamp
-of the latest completed request, in milliseconds since allocator telemetry began;
-`last_relief_source` identifies `refresh_fallback` and `checkout_teardown` on
-both macOS and Linux. Each of these sources requests allocator relief off the
-routing loop, at most once every 30 seconds. On macOS, the source can also be
-`cold_build_stage`, `build_pool_job`, or `all_roots_idle` (or
-`memory_comparison` / `explicit` in probes); on Linux it can also be `periodic`.
-The timestamp and source are null until a request has completed.
+observed process memory. Only Linux runs relief passes. macOS offers only
+`malloc_zone_pressure_relief`, which was measured to return nothing, so AFT does
+not call it: there every field is null, except
+`last_relief_allocator_accounting_bytes`, which is 0.
+
+`last_relief_at_ms` is the monotonic timestamp of the latest completed request,
+in milliseconds since allocator telemetry began, and `last_relief_source` is
+`refresh_fallback`, `checkout_teardown` or `periodic`. The first two request
+relief off the routing loop, each at most once every 30 seconds. The timestamp
+and source are null until a request has completed.
 
 - `last_relief_allocator_accounting_bytes` is what the allocator's own
   accounting says; `last_relief_allocator_accounting_source` names it. On Linux
   (`jemalloc_stats_resident_drop`) it is the drop in jemalloc `stats.resident`,
-  not kernel RSS. On macOS
-  (`malloc_zone_pressure_relief_return`) it is the byte count
-  `malloc_zone_pressure_relief` returns.
+  not kernel RSS.
 - `last_relief_rss_drop_bytes` is the observed RSS drop across the pass
   (floored at zero), or null when there are no before/after readings.
-- `last_relief_phys_footprint_drop_bytes` is the observed footprint drop
-  (macOS only). macOS relief lowers the footprint right away but can leave the
-  pages in RSS until the kernel reclaims them, so there it is the better
-  observable when measured. Cold-build and build-pool requests take no
-  allocator statistics or before/after memory readings: both drop fields are
-  null even if libmalloc reported returning bytes.
-- `last_relief_phys_footprint_before_bytes` and
-  `last_relief_phys_footprint_after_bytes` show the macOS footprint readings
-  when taken. The readings include memory other threads allocated or freed
-  during the pass and can show an increase even when relief returned pages.
+- `last_relief_phys_footprint_drop_bytes`,
+  `last_relief_phys_footprint_before_bytes` and
+  `last_relief_phys_footprint_after_bytes` are null: only macOS reports a
+  footprint, and it runs no passes.
 
-There is no periodic relief pass on macOS. On Linux the periodic pass triggers
+On Linux the periodic pass triggers
 on at least 1 GiB of allocator address-space slack, at most once every five
 minutes. Because slack does not fall when pages are returned by
 madvise, a daemon that once crossed the line keeps running a pass every five

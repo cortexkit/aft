@@ -390,7 +390,7 @@ mod tests {
                 at_ms: Some(50),
                 source: Some(source),
                 accounting_bytes: 4096,
-                accounting_source: Some(crate::memory::RELIEF_ACCOUNTING_SOURCE_MACOS),
+                accounting_source: Some(crate::memory::RELIEF_ACCOUNTING_SOURCE_JEMALLOC),
                 rss_drop_bytes: Some(0),
                 phys_footprint_drop_bytes: Some(2048),
                 phys_footprint_before_bytes: Some(8192),
