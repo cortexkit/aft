@@ -146,6 +146,69 @@ mod incident_tests {
         .unwrap()
     }
 
+    #[test]
+    fn deferred_delete_records_skip_in_the_issuing_history_namespace() {
+        use crate::backup::namespace::{
+            with_request_harness, Access, AgentHistory, HeadRoute, Namespace,
+        };
+        use crate::harness::Harness;
+        use crate::response_finalize::DispatchOutcome;
+        use std::{
+            sync::Arc,
+            time::{Duration, Instant},
+        };
+
+        for head in [false, true] {
+            let project = tempfile::tempdir().unwrap();
+            let external = tempfile::tempdir().unwrap();
+            let storage = project.path().join("storage");
+            std::fs::create_dir(&storage).unwrap();
+            let ctx = Arc::new(context(project.path()));
+            ctx.backup()
+                .lock()
+                .set_storage_dir_for_harness(storage.clone(), Harness::Opencode, 0);
+            let path = external.path().join("file");
+            std::fs::write(&path, "outside").unwrap();
+            let req = serde_json::from_value(serde_json::json!({"id":"deferred-skip", "command":"delete_file", "session_id":"native", "file":path})).unwrap();
+            let db = crate::db::DbMutex::new(crate::db::open(&storage.join("aft.db")).unwrap());
+            let route = HeadRoute {
+                native: Namespace::native(&Harness::Pi, "native"),
+                agent: "head",
+                owner: "owner".into(),
+                scope_ref: "s",
+                epoch: 1,
+            };
+            let run = || {
+                let DispatchOutcome::Deferred(mut pending) =
+                    handle_delete_deferred_with_restriction(&req, ctx.clone(), false)
+                else {
+                    panic!("expected a detached delete");
+                };
+                let deadline = Instant::now() + Duration::from_secs(10);
+                let response = loop {
+                    if let Some(response) = (pending.poll)(&ctx) {
+                        break response;
+                    }
+                    assert!(Instant::now() < deadline, "detached delete did not finish");
+                    std::thread::sleep(Duration::from_millis(5));
+                };
+                assert!(response.success, "{:?}", response.data);
+                let mut backup = ctx.backup().lock();
+                backup.history("native", &path);
+                assert_eq!(
+                    backup.latest_skipped_reason_for_undo("native", None),
+                    Some(crate::backup::BackupSkippedReason::Disabled)
+                );
+            };
+            if head {
+                let lease = AgentHistory::enter(&storage, &db, &route, Access::Write).unwrap();
+                lease.run(&route.native, false, run);
+            } else {
+                with_request_harness("pi", run);
+            }
+        }
+    }
+
     fn bind_beside_delete(inside: bool) {
         use crate::context::Executor;
         use crate::executor::Lane;
@@ -782,6 +845,7 @@ pub fn handle_delete_deferred_with_restriction(
     let worker_cancellation = cancellation.clone();
     let (tx, rx) = crate::response_finalize::pending_response_channel();
     let reply_names = crate::host_tool_names::ReplyToolNames::current();
+    let history = crate::backup::namespace::RequestNamespace::capture();
     std::thread::spawn(move || {
         let _names = reply_names.enter();
         let writer = crate::concurrent_change::WriteScope::enter(writer);
@@ -793,7 +857,9 @@ pub fn handle_delete_deferred_with_restriction(
         let _restrict = force_restrict.then(|| ctx.force_restrict_guard(&request.id));
         // Preserve the admitted no-backup decision even if a concurrent bind
         // changes the policy; this continuation must never acquire snapshots.
-        let response = handle_delete_file_with_skip(&request, &ctx, Some(reason));
+        let response = crate::backup::namespace::RequestNamespace::run(history, || {
+            handle_delete_file_with_skip(&request, &ctx, Some(reason))
+        });
         let response = crate::bounded_io::finish_response(response);
         drop(writer);
         let _ = tx.send(response);

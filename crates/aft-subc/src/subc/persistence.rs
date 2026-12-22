@@ -2,6 +2,7 @@
 
 use super::*;
 
+pub(super) mod history;
 pub(super) mod timing;
 
 /// How long a call may wait for its root's persistence before it is admitted

@@ -97,8 +97,10 @@ impl Fixture {
     }
 
     fn checkpoints(&self, harness: Harness) -> CheckpointStore {
-        let mut store =
-            CheckpointStore::for_portable_history(self.stores.storage_root.clone(), &harness);
+        let mut store = CheckpointStore::for_portable_history(
+            self.stores.storage_root.clone(),
+            &harness.storage_segment(),
+        );
         store.set_portable_registry(self.registry.clone());
         store
     }
@@ -367,6 +369,50 @@ fn copy_keyless_root_restores_history_after_same_key_was_refused() {
     f.assert_refused_without_writes(&f.root);
     f.registry.project.write().unwrap().gone = false;
     f.assert_copied(&f.root, &path);
+}
+
+#[test]
+fn agent_history_copy_only_noops_for_the_same_registered_agent() {
+    use crate::backup::namespace::{Access, AgentHistory, HeadRoute, Namespace};
+
+    for (source, target) in [
+        (Some("a"), None),
+        (None, Some("a")),
+        (Some("a"), Some("b")),
+        (Some("a"), Some("a")),
+    ] {
+        let mut f = Fixture::new();
+        let root = &f.stores.storage_root;
+        fs::create_dir(root).unwrap();
+        let db = Arc::new(crate::db::DbMutex::new(
+            crate::db::open(&root.join("aft.db")).unwrap(),
+        ));
+        f.stores.database = Some(db.clone());
+        for (agent, harness, session, epoch) in [
+            (source, Harness::Pi, "source", 1),
+            (target, Harness::Runner, "target", 2),
+        ] {
+            if let Some(agent) = agent {
+                let route = HeadRoute {
+                    native: Namespace::native(&harness, session),
+                    agent,
+                    owner: "owner".into(),
+                    scope_ref: "scope",
+                    epoch,
+                };
+                drop(AgentHistory::enter(root, &db, &route, Access::Write).unwrap());
+            }
+        }
+        let done = f.copy(&f.root);
+        if source == target {
+            assert!(done.unwrap().already_done);
+        } else {
+            assert!(
+                matches!(done, Err(Error::AgentBoundary)),
+                "{source:?} -> {target:?}: {done:?}"
+            );
+        }
+    }
 }
 
 #[test]

@@ -203,6 +203,9 @@ pub(super) async fn run_module_loop_with_task_scopes(
     // The sleep_until arm only wakes an otherwise-idle loop.
     let mut next_drain_at = tokio::time::Instant::now() + DRAIN_TICK_PERIOD;
     let mut next_maintenance_at = next_drain_at;
+    let checkpoint_sweep_interval = std::time::Duration::from_secs(60 * 60);
+    let mut next_checkpoint_sweep_at = tokio::time::Instant::now() + checkpoint_sweep_interval;
+    let mut checkpoint_sweep: Option<tokio::task::JoinHandle<()>> = None;
     let mut root_presence = RootPresenceProbe::new();
     let mut orphaned_children = maintenance_probes::OrphanedChildrenProbe::new();
     let standing_actor = Arc::new(
@@ -1938,6 +1941,15 @@ pub(super) async fn run_module_loop_with_task_scopes(
                     standing_worker.request();
                     next_standing_pass_at = tokio::time::Instant::now()
                         + standing::STANDING_MAINTENANCE_INTERVAL;
+                }
+                if tokio::time::Instant::now() >= next_checkpoint_sweep_at {
+                    next_checkpoint_sweep_at = tokio::time::Instant::now() + checkpoint_sweep_interval;
+                    if checkpoint_sweep.as_ref().is_none_or(|task| task.is_finished()) {
+                        let storage = storage_dir.to_path_buf();
+                        checkpoint_sweep = Some(tokio::task::spawn_blocking(move || {
+                            aft_engine::checkpoint::CheckpointStore::sweep_agent_storage(&storage);
+                        }));
+                    }
                 }
                 // Opportunistic allocator relief, independent of the idle
                 // sweep: the sweep's whole-process idle gate never opens while

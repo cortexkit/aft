@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::thread::ThreadId;
 
@@ -32,6 +32,7 @@ mod reply_tests {
 /// path is not recorded yet.
 #[derive(Debug)]
 pub(super) struct PendingPostState {
+    pub(super) namespace: Option<String>,
     pub(super) session: String,
     key: PathBuf,
     backup_id: String,
@@ -43,14 +44,25 @@ pub(super) struct PendingPostState {
 }
 
 impl PendingPostState {
-    pub(super) fn new(session: &str, key: &Path, backup_id: String, op_id: Option<String>) -> Self {
+    pub(super) fn new(
+        namespace: Option<String>,
+        session: &str,
+        key: &Path,
+        backup_id: String,
+        op_id: Option<String>,
+    ) -> Self {
         Self {
+            namespace,
             session: session.to_string(),
             key: key.to_path_buf(),
             backup_id,
             op_id,
             owner: std::thread::current().id(),
         }
+    }
+
+    pub(super) fn is_owned_by_current_thread(&self) -> bool {
+        self.owner == std::thread::current().id()
     }
 }
 
@@ -158,8 +170,12 @@ impl BackupStore {
         key: &Path,
         backup_id: &str,
     ) -> Option<usize> {
+        let namespace = self.effective_storage_harness();
         self.pending_post_states.iter().position(|pending| {
-            pending.session == session && pending.key == key && pending.backup_id == backup_id
+            pending.namespace == namespace
+                && pending.session == session
+                && pending.key == key
+                && pending.backup_id == backup_id
         })
     }
 
@@ -170,13 +186,32 @@ impl BackupStore {
     pub fn record_post_mutation_states(&mut self) {
         // A failed request already spent its cleanup time budget and reported
         // any leftovers. Retry before a later snapshot or undo, not here.
-        let owner = std::thread::current().id();
-        let (finished, unfinished) = std::mem::take(&mut self.pending_post_states)
-            .into_iter()
-            .partition(|pending| pending.owner == owner);
-        self.pending_post_states = unfinished;
-        self.operation_paths.clear();
-        let finished: Vec<PendingPostState> = finished;
+        self.select_resident_namespace();
+        let namespace = self.effective_storage_harness();
+        let session = super::namespace::active_session();
+        let matches = |segment: &Option<String>, candidate: &str| {
+            *segment == namespace
+                && session
+                    .as_deref()
+                    .is_none_or(|session| session == candidate)
+        };
+        let finished: Vec<_> = self
+            .pending_post_states
+            .extract_if(.., |pending| {
+                pending.is_owned_by_current_thread()
+                    && matches(&pending.namespace, &pending.session)
+            })
+            .collect();
+        let unfinished: HashSet<_> = self
+            .pending_post_states
+            .iter()
+            .filter(|pending| matches(&pending.namespace, &pending.session))
+            .filter_map(|pending| Some((pending.session.as_str(), pending.op_id.as_deref()?)))
+            .collect();
+        self.operation_paths.retain(|operation, _| {
+            !matches(&operation.namespace, &operation.session)
+                || unfinished.contains(&(operation.session.as_str(), operation.op_id.as_str()))
+        });
         for pending in finished {
             if let Err(error) = self.record_post_mutation_state(&pending, None) {
                 crate::slog_warn!(
@@ -244,8 +279,7 @@ impl BackupStore {
         if !self.memory_stack_matches_disk(session, key) {
             self.ensure_stack_hydrated_locked(session, key)?;
         }
-        // The step may be gone: its history was deleted, or it was saved for
-        // another namespace than the one this request finishes in.
+        // The step may be gone if its history was deleted before annotation.
         let missing = |what: &str| AftError::IoError {
             path: key.display().to_string(),
             message: format!("{what} is no longer in the undo history"),
