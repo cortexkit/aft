@@ -734,7 +734,7 @@ pub(super) async fn run_module_loop_with_task_scopes(
                 tokio::select! {
                     frame = reader_rx.recv() => (frame, false, false, None, None),
                     frame = run_scopes.next_ready(&mut run_ready_rx) => (frame.map(Ok), false, false, None, None),
-                    (frame, resume) = database_waits.next_with_step(), if !database_waits.is_empty() => (Some(Ok(frame)), true, false, None, resume),
+                    ready = database_waits.next_with_step(), if !database_waits.is_empty() => (Some(Ok(ready.frame)), true, ready.ledger_waited, None, ready.step_resume),
                     frame = ledger_ready_rx.recv() => (frame.map(Ok), true, true, None, None),
                     (frame, view) = settings_waits.next(), if settings_waits.waiting() => (Some(Ok(frame)), false, false, Some(view), None),
                     ready = step_order.next_dispatch() => (Some(Ok(ready.frame)), false, false, None, Some(ready.resume)),
@@ -757,9 +757,6 @@ pub(super) async fn run_module_loop_with_task_scopes(
                         Err(error) => break Err(error),
                     }
                 }
-                // A recorded call that waited for a codemode read comes back from
-                // the database waits, but it must not be recorded again.
-                let ledger_waited = ledger_waited || frame.recorded();
                 dispatch_path_metrics.mark_frame_loop_frame(&frame.frame);
                 #[cfg(test)]
                 if let Some(hooks) = watchdog_test.as_ref() {
@@ -1199,10 +1196,8 @@ pub(super) async fn run_module_loop_with_task_scopes(
                         // A scoped worker's saved confinement is read from aft.db on
                         // a blocking thread, never here; the call comes back carrying
                         // it, then passes the ledger and admission. Calls the ledger
-                        // hands back already went through this step, but a second
-                        // policy read discards that answer, so they repeat it.
-                        let reread = decoded.recorded() && decoded.confinement.is_none();
-                        let decoded = if (!ledger_waited || reread) && !management_routes.contains_key(&route) {
+                        // hands back already went through this step.
+                        let decoded = if !ledger_waited && !management_routes.contains_key(&route) {
                             match database_waits.read_confinement(decoded, routes_for_call, &executor) {
                                 Ok(()) => continue,
                                 Err(decoded) => decoded,
@@ -1228,6 +1223,17 @@ pub(super) async fn run_module_loop_with_task_scopes(
                                 Err(decoded) => decoded,
                             }
                         } else {decoded};
+                        // The recorded call may have outlived its confinement read.
+                        // A withdrawn call has its answer and needs no new read.
+                        let refresh = if ledger_waited && !ledger_edge.is_withdrawn(&decoded.frame) {
+                            routes_for_call.get(&route).zip(ledger_edge.waiting_cancel_signal(&decoded.frame))
+                        } else { None };
+                        let decoded = if let Some((identity, cancel)) = refresh {
+                            match database_waits.refresh_ledger_confinement(decoded, identity, &executor, cancel) {
+                                Ok(()) => continue,
+                                Err(decoded) => decoded,
+                            }
+                        } else { decoded };
                         let parsed_body = decoded.parsed_body.into_inner();
                         let confinement = decoded.confinement;
                         let frame = decoded.frame;

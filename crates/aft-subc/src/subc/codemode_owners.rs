@@ -289,7 +289,11 @@ pub(super) fn admit_frame(
             },
             |identity| {
                 let Some(ctx) = executor.actor_context(&identity.root) else {
-                    return Some(Err(remote_policy::policy_unavailable()));
+                    return Some(Err(remote_policy::policy_unavailable(
+                        &identity.session,
+                        "codemode_owners.admit_frame.context",
+                        "policy route has no executor context",
+                    )));
                 };
                 if ctx.database_runtime_unconfigured()
                     || (remote_policy::key(identity, Some("worker")).is_none()
@@ -344,12 +348,12 @@ pub(super) fn admit_frame(
             }
         }
         codemode::Admission::Refused(error) => FrameAdmission::Refused(decoded, error),
-        codemode::Admission::AwaitPolicies(owners) => match waits
-            .read_codemode_policies(decoded, owners, executor)
-        {
-            Ok(()) => FrameAdmission::Deferred,
-            Err(decoded) => FrameAdmission::Refused(decoded, remote_policy::policy_unavailable()),
-        },
+        codemode::Admission::AwaitPolicies(owners) => {
+            match waits.read_codemode_policies(decoded, owners, executor) {
+                Ok(()) => FrameAdmission::Deferred,
+                Err((decoded, error)) => FrameAdmission::Refused(decoded, error),
+            }
+        }
         codemode::Admission::AwaitOwner(_) => unreachable!("saved identity wait already resolved"),
     }
 }

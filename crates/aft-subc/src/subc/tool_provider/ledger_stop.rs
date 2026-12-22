@@ -6,7 +6,8 @@ use crate::protocol::Response;
 use crate::subc::wire::WriterFrame;
 use crate::subc::{
     await_executor_response, occipital_carrier_route, route_key, send_reliable_writer_frame,
-    step_order, DispatchPathMetrics, ResponseTaskGuard, RouteChannel, SubcError, WriterSender,
+    step_order, DispatchPathMetrics, PersistentCancelSignal, ResponseTaskGuard, RouteChannel,
+    SubcError, WriterSender,
 };
 use std::sync::Arc;
 
@@ -125,6 +126,18 @@ impl LedgerEdge {
             request,
             confirmation,
         }
+    }
+
+    pub(in crate::subc) fn waiting_cancel_signal(
+        &self,
+        request: &subc_protocol::Frame,
+    ) -> Option<PersistentCancelSignal> {
+        let route = route_key(request.header.channel, request.header.epoch);
+        self.waiting
+            .lock()
+            .unwrap()
+            .get(&(route, request.header.corr))
+            .map(|wait| wait.cancel.clone())
     }
 
     pub(in crate::subc) fn stop_waiting_for_owner(

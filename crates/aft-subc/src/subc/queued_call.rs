@@ -217,9 +217,6 @@ pub(super) struct AdmissionWait {
     pub(super) held_since: Instant,
     pub(super) stop_owner: Option<cortexkit_role_tool_provider::stop_session::SessionKey>,
     pub(super) unresolved_owner_at: Option<u64>,
-    /// The call ledger also tracks this call. Stop, drain and the held-request
-    /// census reach it there, so this wait must not answer or count it again.
-    pub(super) recorded: bool,
 }
 
 impl AdmissionWait {
@@ -236,7 +233,6 @@ impl AdmissionWait {
             held_since: decoded.phase_trace.received_at(),
             stop_owner: decoded.phase_trace.stop_owner().cloned(),
             unresolved_owner_at: None,
-            recorded: decoded.recorded(),
         }
     }
 
