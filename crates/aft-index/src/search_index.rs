@@ -32,8 +32,11 @@ use crate::root_identity::key::{artifact_cache_key_for_build, canonicalize_or_no
 use crate::search_state::request_files::{Fetched, FileStat, RequestFile, RequestFiles};
 
 pub mod exact_lane;
+mod file_scan;
 mod indexed_glob;
 pub use crate::search_state::memo;
+#[doc(hidden)]
+pub use file_scan::{collect_grep_matches_in_files, scan_files, FileScan};
 #[doc(hidden)]
 pub use indexed_glob::IndexedGlobMatcher;
 
@@ -2033,10 +2036,6 @@ impl SearchIndexSnapshot {
         examine_priority: &(dyn Fn(&Path) -> u8 + Sync),
         keep_past_limit: &(dyn Fn(&GrepMatch) -> bool + Sync),
     ) -> std::io::Result<GrepFileCollection> {
-        let matcher = match pattern {
-            CompiledPattern::Literal(literal) => SearchMatcher::Literal(literal.clone()),
-            CompiledPattern::Regex { compiled, .. } => SearchMatcher::Regex(compiled.clone()),
-        };
         let query = decompose_grep_pattern(pattern);
         let search_root = canonicalize_for_search_membership(search_root);
         let fully_degraded = query.and_trigrams.is_empty() && query.or_groups.is_empty();
@@ -2061,170 +2060,28 @@ impl SearchIndexSnapshot {
         let candidate_files = candidates.len();
         let examined_slice = &candidates[..candidate_files.min(limits.max_files)];
 
-        let job_cancellation = crate::executor::current_job_cancellation();
-        let started = Instant::now();
-        let stopped_early = AtomicBool::new(false);
-        let io_budget = crate::bounded_io::capture();
-        let alloc_label = crate::alloc_trace::carry();
-        let files_examined = AtomicUsize::new(0);
-        let files_verified = AtomicUsize::new(0);
-        let missing_on_disk = AtomicUsize::new(0);
-        // Rayon tasks run on other threads, where the request's file set is
-        // not current: take it here and hand it to them.
-        let request_files = crate::search_state::request_files::current();
-        let request_files = request_files.as_deref();
-        let files: Vec<GrepFileMatches> = examined_slice
-            .par_iter()
-            .map_init(
-                || {
-                    (
-                        crate::bounded_io::enter(io_budget.clone()),
-                        alloc_label.enter(),
-                    )
-                },
-                |_scope, (_, file)| {
-                    if started.elapsed() >= limits.budget
-                        || job_cancellation
-                            .as_ref()
-                            .is_some_and(|token| token.cancel_requested_before_commit())
-                    {
-                        stopped_early.store(true, Ordering::Relaxed);
-                        return None;
-                    }
-                    let deadline = started.checked_add(limits.budget);
-                    // A large file with a line-local pattern is scanned in
-                    // steps instead, and the request's file set never keeps
-                    // it. The set's budget is 32 MiB, so a file of 4 to 32
-                    // MiB that a whole read would have left there is now
-                    // read again by any later phase that wants it.
-                    let mut large = None;
-                    let fetched = crate::search_state::request_files::read_through(
-                        request_files,
-                        &file.path,
-                        |path| match open_grep_file(
-                            path,
-                            deadline,
-                            false,
-                            crate::large_read::Site::GrepCollect,
-                            || matcher.line_matcher().is_some(),
-                        )? {
-                            GrepFileRead::Whole(bytes) => Ok((bytes, None)),
-                            GrepFileRead::Large(opened) => {
-                                large = Some(opened);
-                                Err(std::io::Error::other("read in steps"))
-                            }
-                        },
-                    );
-                    if let Some(large) = large {
-                        let line_matcher = matcher
-                            .line_matcher()
-                            .expect("a large grep read is opened only for a line-local pattern");
-                        let (matches, matched_lines, end) = matching_lines_streamed(
-                            &file.path,
-                            large,
-                            &line_matcher,
-                            limits.max_lines_per_file,
-                            keep_past_limit,
-                            job_cancellation.as_ref(),
-                        );
-                        // I/O failures give no rows. A ceiling skip keeps the
-                        // earlier, complete lines and discloses the missing tail.
-                        files_examined.fetch_add(1, Ordering::Relaxed);
-                        match end {
-                            Ok(crate::large_read::ScanEnd::Finished) => {
-                                files_verified.fetch_add(1, Ordering::Relaxed);
-                            }
-                            Ok(crate::large_read::ScanEnd::Interrupted(_)) => {
-                                stopped_early.store(true, Ordering::Relaxed);
-                                return None;
-                            }
-                            Ok(_) => {}
-                            Err(error) if crate::large_read::is_ceiling_error(&error) => {}
-                            Err(error) => {
-                                if error.kind() == std::io::ErrorKind::TimedOut {
-                                    stopped_early.store(true, Ordering::Relaxed);
-                                }
-                                if io_error_means_missing_on_disk(&error) {
-                                    missing_on_disk.fetch_add(1, Ordering::Relaxed);
-                                }
-                                return None;
-                            }
-                        }
-                        return (matched_lines > 0).then(|| GrepFileMatches {
-                            path: file.path.clone(),
-                            modified: file.modified,
-                            matches,
-                            matched_lines,
-                        });
-                    }
-                    let fetched = match fetched {
-                        Ok(fetched) => fetched,
-                        Err(error) => {
-                            if error.kind() == std::io::ErrorKind::TimedOut {
-                                stopped_early.store(true, Ordering::Relaxed);
-                            }
-                            if io_error_means_missing_on_disk(&error) {
-                                missing_on_disk.fetch_add(1, Ordering::Relaxed);
-                            }
-                            files_examined.fetch_add(1, Ordering::Relaxed);
-                            return None;
-                        }
-                    };
-                    files_examined.fetch_add(1, Ordering::Relaxed);
-                    let content = fetched.file.bytes();
-                    if fetched.fresh {
-                        crate::large_read::record_whole(
-                            crate::large_read::Site::GrepCollect,
-                            content.len(),
-                        );
-                    }
-                    let release = || {
-                        // Read only for this check, and it found nothing:
-                        // later phases are not expected to want the file.
-                        if let (Some(files), true) = (request_files, fetched.fresh) {
-                            files.release(&file.path);
-                        }
-                    };
-                    if is_binary_bytes(content) {
-                        release();
-                        return None;
-                    }
-                    let (matches, matched_lines) = matching_lines_in_content(
-                        &file.path,
-                        content,
-                        &matcher,
-                        limits.max_lines_per_file,
-                        keep_past_limit,
-                    );
-                    files_verified.fetch_add(1, Ordering::Relaxed);
-                    if matched_lines == 0 {
-                        release();
-                    }
-                    (matched_lines > 0).then(|| GrepFileMatches {
-                        path: file.path.clone(),
-                        modified: file.modified,
-                        matches,
-                        matched_lines,
-                    })
-                },
-            )
-            .filter_map(|file| file)
-            .collect();
-
+        let scan = scan_files(
+            pattern,
+            &examined_slice
+                .iter()
+                .map(|(_, file)| (file.path.as_path(), file.modified))
+                .collect::<Vec<_>>(),
+            limits,
+            keep_past_limit,
+        );
         Ok(GrepFileCollection {
-            files,
+            files: scan.files,
             candidate_files,
-            files_examined: files_examined.load(Ordering::Relaxed),
-            files_verified: files_verified.load(Ordering::Relaxed),
-            examination_capped: candidate_files > examined_slice.len()
-                || stopped_early.load(Ordering::Relaxed),
+            files_examined: scan.files_examined,
+            files_verified: scan.files_searched,
+            examination_capped: candidate_files > examined_slice.len() || scan.stopped_early,
             fully_degraded,
             index_status: if self.ready {
                 IndexStatus::Ready
             } else {
                 IndexStatus::Building
             },
-            missing_on_disk: missing_on_disk.load(Ordering::Relaxed),
+            missing_on_disk: scan.missing_on_disk,
         })
     }
 

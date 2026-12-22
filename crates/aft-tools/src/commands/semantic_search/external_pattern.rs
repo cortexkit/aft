@@ -1,10 +1,18 @@
 //! Explicit patterns against another Git project with no checkout in the index
-//! store use the same collectors and ranking engines as the current project,
-//! over an in-memory index of the files a bounded walk of the requested scope read.
+//! store use the same ranking engines as the current project. The pattern is
+//! scanned over the files a bounded walk of the requested scope finds, and the
+//! query is ranked over an in-memory index of as many of them as time allows.
 
 use super::*;
+use crate::data_layer::host::IndexHost;
+
+/// The end of the coverage sentence when the query, if there is one, was
+/// ranked over every file the pattern was checked in.
+const SEARCHED_ADMITTED_FILES: &str =
+    "the pattern and query were searched over the text files admitted by that scan";
 
 pub(super) struct Corpus<'a> {
+    matches: crate::search_index::GrepFileCollection,
     pub index: Arc<SearchIndex>,
     pub generation: GenerationToken,
     check: external_disk_check::DiskCheck,
@@ -12,27 +20,9 @@ pub(super) struct Corpus<'a> {
 }
 
 impl Corpus<'_> {
-    pub(super) fn collect(
-        &self,
-        compiled: &pattern_compile::CompiledPattern,
-        include_tests: bool,
-    ) -> std::io::Result<crate::search_index::GrepFileCollection> {
-        let limits = regex_route::limits();
-        let mut collection = super::waits::timed(super::waits::SearchWait::Rayon, || {
-            self.index.snapshot().collect_grep_matches_by_file(
-                compiled,
-                &PathFilters::default(),
-                self.root,
-                grep_path_exclusion(include_tests),
-                limits,
-                &regex_route::examine_priority,
-                &regex_route::keep_past_line_limit,
-            )
-        })?;
-        // Even a completed examination of the postings cannot claim that the
-        // pattern matched nothing if the walk or re-read left files unchecked.
-        collection.examination_capped |= !self.check.verified();
-        Ok(collection)
+    /// Every file the pattern matched, and how far its scan got.
+    pub(super) fn matches(&self) -> crate::search_index::GrepFileCollection {
+        self.matches.clone()
     }
 
     /// Another project has no meaning index outside the index store.
@@ -116,31 +106,53 @@ impl Corpus<'_> {
             let Some(data) = response.data.as_object_mut() else {
                 return;
             };
-            let checked = self
-                .check
-                .files_examined
-                .saturating_sub(self.check.not_reread);
-            let coverage = if self.check.verified() {
-                format!("checked all {checked} files on disk")
+            let check = &self.check;
+            // Without this word the count would read as every file on disk.
+            let files = if check.tests_left_out > 0 {
+                format!("{} non-test files", check.files_examined)
             } else {
-                let time_limit = if self.check.time_limit_reached {
+                format!("{} files", check.files_examined)
+            };
+            let time_limit = |reached| {
+                if reached {
                     " before its time limit"
                 } else {
                     ""
-                };
+                }
+            };
+            let ranked = check.partly_ranked().map(|ranked| {
                 format!(
-                    "reached {} files on disk and resolved {checked}{time_limit} ({} not read; walk complete: {})",
-                    self.check.files_examined, self.check.not_reread, self.check.walk_complete,
+                    "the query was ranked over {ranked} of them{}",
+                    time_limit(check.ranking_time_limit_reached)
                 )
+            });
+            let scan = match (check.verified(), ranked) {
+                (true, None) => format!("checked all {files} on disk; {SEARCHED_ADMITTED_FILES}"),
+                (true, Some(ranked)) => {
+                    format!("checked the pattern in all {files} on disk; {ranked}")
+                }
+                (false, ranked) => format!(
+                    "reached {files} on disk and resolved {}{} ({} not read; walk complete: {}); {}",
+                    check.scanned,
+                    time_limit(check.time_limit_reached),
+                    check.not_scanned(),
+                    check.walk_complete,
+                    ranked.as_deref().unwrap_or(SEARCHED_ADMITTED_FILES),
+                ),
             };
             append_reply_paragraph(data, &format!(
-                "No AFT index is available for {searched}. The bounded lexical scan {coverage}; the pattern and query were searched over the text files admitted by that scan. Use grep with path {searched} for an exhaustive check.",
+                "No AFT index is available for {searched}. The bounded lexical scan {scan}. Use grep with path {searched} for an exhaustive check.",
             ));
             data.insert("unindexed_scan".to_string(), self.check.to_json());
             if !self.check.verified() {
                 data.insert("complete".to_string(), serde_json::json!(false));
                 data.remove("pattern_coverage_complete");
             }
+        }
+        // A ranking bound also sets `engine_capped`; it says nothing about a
+        // pattern that was checked in every file.
+        if self.check.verified() {
+            return;
         }
         if let Some(data) = response.data.as_object_mut() {
             if data
@@ -175,11 +187,22 @@ pub(super) fn handle(
     if readiness.cancelled() || search_cancellation_requested() {
         return cancelled_search_response(req);
     }
-    // A bounded, ignore-aware walk reads the project's files into an
-    // in-memory index; nothing is saved to the other project's storage.
-    let checked = external_disk_check::collect_bounded_corpus(root, |path| {
-        super::folder_scope::can_read_external_member(req, ctx, path)
-    });
+    let include_tests = req
+        .params
+        .get("include_tests")
+        .or_else(|| req.params.get("includeTests"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    // A bounded, ignore-aware walk finds the project's files; nothing is
+    // saved to the other project's storage.
+    let can_read = ctx.external_grep_member_check(&req.id, req.session(), Some(root));
+    let checked = external_disk_check::collect_bounded_corpus(
+        root,
+        compiled,
+        include_tests,
+        prose.is_some(),
+        can_read,
+    );
     let generation = GenerationToken::new_with_str(&format!(
         "external:walk:{}",
         checked.applied_digest.as_deref().unwrap_or("empty"),
@@ -188,18 +211,13 @@ pub(super) fn handle(
         return cancelled_search_response(req);
     }
     let corpus = Corpus {
+        matches: checked.matches,
         index: checked.index,
         generation,
         check: checked.check,
         root,
     };
     readiness.lexical_index = true;
-    let include_tests = req
-        .params
-        .get("include_tests")
-        .or_else(|| req.params.get("includeTests"))
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
     let _attribution = crate::search_b2::embed_counter::install(req.id.clone());
     let (plan, mut response) = if let Some(prose) = prose {
         let plan = split_query_plan(extensions, prose, &readiness);
