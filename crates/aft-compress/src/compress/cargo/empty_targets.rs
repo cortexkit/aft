@@ -207,6 +207,48 @@ test result: ok. 0 passed; 0 failed; unknown ignored; 0 measured; 2 filtered out
     }
 
     #[test]
+    fn cargo_test_fold_preserves_failed_show_output_boundaries() {
+        let before = "     Running tests/before.rs (target/debug/deps/before-123)\n\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 0.01s\n\n";
+        let after = "     Running tests/after.rs (target/debug/deps/after-123)\n\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 19 filtered out; finished in 0.02s\n\n";
+        let failed = "     Running tests/mixed.rs (target/debug/deps/mixed-123)\n\nrunning 2 tests\ntest passed ... ok\ntest broken ... FAILED\n\nsuccesses:\n\n---- passed stdout ----\npassed output\nrunning 0 tests\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 99 filtered out; finished in 0.04s\n\nsuccesses:\n    passed\n\nfailures:\n\n---- broken stdout ----\nthread 'broken' panicked at src/lib.rs:1:1:\nbroken output\n\nfailures:\n    broken\n\ntest result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s\n\n";
+        let raw = format!(
+            "{}{failed}{}error: test failed, to rerun pass `--test mixed`\n",
+            before.repeat(8),
+            after.repeat(9)
+        );
+        let result = crate::compress::compress_with_registry_exit_code(
+            "cargo test --no-fail-fast -- --show-output",
+            &raw,
+            Some(101),
+            &crate::compress::toml_filter::build_registry(
+                crate::compress::builtin_filters::ALL,
+                None,
+                None,
+            ),
+        );
+        let text = &result.text;
+        assert!(text.contains("(17 test targets ran no tests)"), "{text}");
+        assert!(
+            text.contains("thread 'broken' panicked at src/lib.rs:1:1:"),
+            "{text}"
+        );
+        assert!(
+            text.contains("test result: FAILED. 1 passed; 1 failed"),
+            "{text}"
+        );
+        assert!(text.contains("passed output"), "{text}");
+        assert!(text.contains("99 filtered out"), "{text}");
+        assert!(
+            !text.contains("7 filtered out") && !text.contains("19 filtered out"),
+            "{text}"
+        );
+        assert!(
+            super::super::failure_summary_preserved(&raw, text),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn cargo_test_fold_keeps_a_captured_child_run_in_successful_output() {
         let empty = "running 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s";
         let shown = |child: &str| {

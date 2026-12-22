@@ -545,6 +545,14 @@ fn compress_test(output: &str, exit_code: Option<i64>) -> CompressionResult {
         .map_text(empty_targets::fold);
     }
 
+    // Fold while the original failure headings still delimit captured output.
+    // The total above must use the original libtest result lines.
+    let folded_output = empty_targets::fold(output);
+    let output = folded_output.as_str();
+    let lines: Vec<&str> = output.lines().collect();
+    let noise = test_noise_mask(&lines);
+    let failure_headers = failure_list_headers(&lines);
+    let successes = success_output_mask(&lines, &failure_headers);
     let (failures, consumed) =
         read_failures(&lines, &failure_headers, &successes).select_excerpts();
     let names: Vec<_> = failures.iter().map(|failure| failure.name).collect();
@@ -655,7 +663,7 @@ fn compress_test(output: &str, exit_code: Option<i64>) -> CompressionResult {
     if dropped > 0 {
         drops.insert(DropClass::Failure, dropped);
     }
-    let mut result = CompressionResult::with_class_drops(empty_targets::fold(&text), drops);
+    let mut result = CompressionResult::with_class_drops(text, drops);
     result.bounded_cargo_test_details = true;
     result
 }
