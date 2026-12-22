@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use super::{failure_list_headers, success_output_mask, LibtestEvent};
+use super::{cargo_test_binary_header, LibtestEvent};
 
 /// Whether a passing result with nothing run had tests filtered out. Results
 /// with ignored tests or measured benchmarks return `None`: those targets did
@@ -34,44 +34,151 @@ fn summary(targets: usize) -> String {
     format!("test result: ok. 0 passed; 0 failed ({targets} test targets ran no tests)")
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CaptureKind {
+    Success,
+    Failure,
+}
+
+fn capture_header(line: &str) -> Option<&str> {
+    let line = line.strip_prefix("---- ")?;
+    line.strip_suffix(" stdout ----")
+        .or_else(|| line.strip_suffix(" stderr ----"))
+}
+
+fn result_count(counts: &[Option<usize>; 4]) -> Option<usize> {
+    counts
+        .iter()
+        .try_fold(0usize, |total, count| total.checked_add((*count)?))
+}
+
+// A captured block ends at libtest's own name list, not at a result or a
+// Cargo header printed by the test. Require the captured test's name and a
+// verdict consistent with the enclosing run before trusting the boundary.
+fn capture_list_end(lines: &[&str], kind: CaptureKind, name: &str, count: Option<usize>) -> bool {
+    let heading = match kind {
+        CaptureKind::Success => "successes:",
+        CaptureKind::Failure => "failures:",
+    };
+    if lines.first().copied() != Some(heading) {
+        return false;
+    }
+    let mut names = Vec::new();
+    let mut next = None;
+    for line in &lines[1..] {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if line.starts_with(char::is_whitespace) {
+            names.push(line.trim());
+        } else {
+            next = Some(*line);
+            break;
+        }
+    }
+    if !names.contains(&name) {
+        return false;
+    }
+    let Some(next) = next else { return false };
+    if kind == CaptureKind::Success && next == "failures:" {
+        return true;
+    }
+    let status = match kind {
+        CaptureKind::Success => "test result: ok.",
+        CaptureKind::Failure => "test result: FAILED.",
+    };
+    if !next.starts_with(status) {
+        return false;
+    }
+    matches!(LibtestEvent::parse(next), Some(LibtestEvent::Result(counts)) if count.is_some() && result_count(&counts) == count)
+}
+
+// Only an observed outer target may own a result. In an incomplete or nested
+// run, retain the original lines rather than guessing which run produced them.
+fn target_empty_results(lines: &[&str]) -> Vec<(usize, bool)> {
+    let mut result = Vec::new();
+    let mut target_open = false;
+    let mut started = None;
+    let mut section = CaptureKind::Failure;
+    let mut capture = None;
+    let mut ambiguous = false;
+    for (index, line) in lines.iter().enumerate() {
+        if let Some((kind, name)) = capture {
+            if capture_list_end(&lines[index..], kind, name, started) {
+                capture = None;
+            } else {
+                continue;
+            }
+        }
+        if ambiguous {
+            continue;
+        }
+        if cargo_test_binary_header(line).is_some() {
+            if target_open {
+                ambiguous = true;
+            } else {
+                target_open = true;
+                started = None;
+            }
+            continue;
+        }
+        if target_open {
+            if *line == "successes:" {
+                section = CaptureKind::Success;
+            } else if *line == "failures:" {
+                section = CaptureKind::Failure;
+            } else if let Some(name) = capture_header(line) {
+                capture = Some((section, name));
+                continue;
+            }
+        }
+        match LibtestEvent::parse(line) {
+            Some(LibtestEvent::Start(count)) => {
+                if started.is_some() {
+                    ambiguous = true;
+                } else {
+                    target_open = true;
+                    started = Some(count);
+                }
+            }
+            Some(LibtestEvent::Result(counts)) if target_open => {
+                if started.is_some() && result_count(&counts) != started {
+                    ambiguous = true;
+                    continue;
+                }
+                if let Some(filtered) = filtered_empty_result(line) {
+                    result.push((index, filtered));
+                }
+                target_open = false;
+                started = None;
+            }
+            _ => {}
+        }
+    }
+    result
+}
+
 /// The empty result lines of `raw` that `compressed` states as one folded
 /// line. Empty when that line is missing or its count is wrong.
-pub(super) fn folded_results<'a>(raw: &'a str, compressed: &str) -> HashSet<&'a str> {
+pub(super) fn folded_results(raw: &str, compressed: &str) -> HashSet<usize> {
     let lines: Vec<_> = raw.lines().collect();
-    let successes = success_output_mask(&lines, &failure_list_headers(&lines));
-    let empty: Vec<_> = lines
-        .iter()
-        .zip(&successes)
-        .filter(|(line, masked)| !**masked && filtered_empty_result(line).is_some())
-        .map(|(line, _)| line.trim())
-        .collect();
+    let empty = target_empty_results(&lines);
     let expected = summary(empty.len());
     if empty.is_empty() || !compressed.lines().any(|line| line.trim() == expected) {
         return HashSet::new();
     }
-    empty.into_iter().collect()
+    empty.into_iter().map(|(index, _)| index).collect()
 }
 
 pub(super) fn fold(output: &str) -> String {
     let lines: Vec<_> = output.lines().collect();
-    let headers = failure_list_headers(&lines);
-    let successes = success_output_mask(&lines, &headers);
-    let mut indices = Vec::new();
-    let mut has_filtered = false;
-    for (index, line) in lines.iter().enumerate() {
-        if !successes[index] {
-            if let Some(filtered) = filtered_empty_result(line) {
-                indices.push(index);
-                has_filtered |= filtered;
-            }
-        }
-    }
-    if !has_filtered {
+    let empty = target_empty_results(&lines);
+    if !empty.iter().any(|(_, filtered)| *filtered) {
         return output.to_string();
     }
-    let summary = summary(indices.len());
+    let summary = summary(empty.len());
     let mut skip = vec![false; lines.len()];
-    for &index in &indices {
+    for &(index, _) in &empty {
         skip[index] = true;
         if let Some(previous) = (0..index).rev().find(|&i| !lines[i].trim().is_empty()) {
             if matches!(
@@ -82,7 +189,7 @@ pub(super) fn fold(output: &str) -> String {
             }
         }
     }
-    let first = indices[0];
+    let first = empty[0].0;
     let mut result = Vec::new();
     for (index, line) in lines.iter().enumerate() {
         if index == first {
@@ -168,7 +275,7 @@ mod tests {
 
     #[test]
     fn cargo_test_fold_keeps_failed_and_unparseable_results() {
-        let output = "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s\n\
+        let output = "running 0 tests\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s\n\
 test result: FAILED. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s\n\
 test result: ok. 0 passed; 0 failed; unknown ignored; 0 measured; 2 filtered out; finished in 0.00s";
         let result = super::fold(output);
@@ -178,6 +285,66 @@ test result: ok. 0 passed; 0 failed; unknown ignored; 0 measured; 2 filtered out
             "{result}"
         );
         assert!(result.contains("unknown ignored"), "{result}");
+    }
+
+    #[test]
+    fn cargo_test_fold_keeps_results_without_a_target_start() {
+        let isolated = "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 11 filtered out; finished in 0.00s";
+        assert_eq!(super::fold(isolated), isolated);
+        let output = format!("{isolated}\nrunning 0 tests\n{isolated}");
+        let folded = super::fold(&output);
+        assert_eq!(
+            folded,
+            format!(
+                "{isolated}\ntest result: ok. 0 passed; 0 failed (1 test targets ran no tests)"
+            )
+        );
+        let indices = super::folded_results(&output, &folded);
+        assert_eq!(indices, [2].into_iter().collect());
+    }
+
+    #[test]
+    fn cargo_test_fold_uses_cargo_and_doc_test_headers_as_target_starts() {
+        let result = "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 11 filtered out; finished in 0.00s";
+        let output = format!("     Running tests/a.rs (target/debug/deps/a-123)\n{result}\n   Doc-tests example\n{result}");
+        let folded = super::fold(&output);
+        assert_eq!(folded, "     Running tests/a.rs (target/debug/deps/a-123)\ntest result: ok. 0 passed; 0 failed (2 test targets ran no tests)\n   Doc-tests example");
+    }
+
+    #[test]
+    fn cargo_test_fold_keeps_child_results_in_failed_output() {
+        let before = "running 0 tests\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 0.01s";
+        let after = "running 0 tests\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 19 filtered out; finished in 0.02s";
+        let child_result = "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 99 filtered out; finished in 0.04s";
+        for stream in ["stdout", "stderr"] {
+            for prefix in [
+                "",
+                "failures:\n    child\n",
+                "     Running tests/child.rs (target/debug/deps/child-123)\n",
+            ] {
+                let captured = format!("{prefix}running 0 tests\n{child_result}");
+                let failed = format!("     Running tests/parent.rs (target/debug/deps/parent-123)\n\nrunning 1 test\ntest broken ... FAILED\n\nfailures:\n\n---- broken {stream} ----\n{captured}\n\nfailures:\n    broken\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s");
+                let raw = format!("{before}\n{failed}\n{after}");
+                let expected = raw
+                    .replace(
+                        before,
+                        "test result: ok. 0 passed; 0 failed (2 test targets ran no tests)",
+                    )
+                    .replace(&format!("\n{after}"), "");
+                let folded = super::fold(&raw);
+                assert_eq!(folded, expected, "{stream}: {prefix:?}");
+                let indices = super::folded_results(&raw, &folded);
+                let lines: Vec<_> = raw.lines().collect();
+                assert_eq!(indices.len(), 2);
+                assert!(indices.iter().all(|&index| lines[index] != child_result));
+            }
+        }
+    }
+
+    #[test]
+    fn cargo_test_fold_keeps_incomplete_captured_output() {
+        let raw = "running 1 test\ntest broken ... FAILED\n\nfailures:\n\n---- broken stdout ----\n     Running tests/child.rs (target/debug/deps/child-123)\nrunning 0 tests\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.00s";
+        assert_eq!(super::fold(raw), raw);
     }
 
     #[test]

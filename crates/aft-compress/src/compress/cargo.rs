@@ -796,10 +796,10 @@ pub(super) fn failure_summary_preserved(raw: &str, compressed: &str) -> bool {
     let compressed_lines: std::collections::HashSet<_> =
         compressed.lines().map(str::trim).collect();
     let folded = empty_targets::folded_results(raw, compressed);
-    for line in raw.lines().map(str::trim) {
+    for (index, line) in raw.lines().map(str::trim).enumerate() {
         if line.starts_with("test result:") {
             saw_result = true;
-            if !compressed_lines.contains(line) && !folded.contains(line) {
+            if !compressed_lines.contains(line) && !folded.contains(&index) {
                 return false;
             }
         }
