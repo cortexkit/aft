@@ -2861,6 +2861,201 @@ pub(super) mod tests {
         }
     }
 
+    /// A watched root holding `hidden/nested/seed.rs`, with `hidden` at `mode`.
+    struct HiddenTree {
+        root: PathBuf,
+        hidden: PathBuf,
+        nested: PathBuf,
+        counters: Arc<crate::watcher_backend::counters::WatcherCounters>,
+        _temp: tempfile::TempDir,
+    }
+
+    impl HiddenTree {
+        /// `None` as root, which can open a directory of any mode.
+        fn new(mode: u32) -> Option<Self> {
+            // SAFETY: geteuid has no arguments and does not access caller memory.
+            if unsafe { libc::geteuid() } == 0 {
+                return None;
+            }
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let hidden = root.join("hidden");
+            let nested = hidden.join("nested");
+            std::fs::create_dir_all(&nested).unwrap();
+            std::fs::write(nested.join("seed.rs"), "").unwrap();
+            let counters = crate::watcher_backend::counters::watcher_counters_for_root(&root);
+            let tree = Self {
+                root,
+                hidden,
+                nested,
+                counters,
+                _temp: temp,
+            };
+            tree.set_mode(mode);
+            Some(tree)
+        }
+
+        fn set_mode(&self, mode: u32) {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(&self.hidden, mode).unwrap();
+        }
+
+        fn complete(&self) -> bool {
+            self.counters.reporting_breaks().is_some()
+        }
+
+        fn wait_until_complete(&self) {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !self.complete() {
+                assert!(Instant::now() < deadline, "the reports stayed incomplete");
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        /// Writes `path` and waits for the backend to report it, and with it
+        /// everything that happened before.
+        fn write_and_wait(&self, path: &Path, rx: &mpsc::Receiver<notify::Result<Event>>) {
+            std::fs::write(path, "later").unwrap();
+            wait_for_path(path, rx);
+        }
+    }
+
+    impl Drop for HiddenTree {
+        fn drop(&mut self) {
+            if self.hidden.exists() {
+                self.set_mode(0o700);
+            }
+        }
+    }
+
+    fn wait_for_path(path: &Path, rx: &mpsc::Receiver<notify::Result<Event>>) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let event = rx
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|error| panic!("{} was not reported: {error}", path.display()));
+            if event.is_ok_and(|event| event.paths.iter().any(|reported| reported == path)) {
+                return;
+            }
+        }
+    }
+
+    #[test]
+    fn a_refused_directory_that_is_also_an_extra_watch_path_recovers() {
+        for removed in [true, false] {
+            let Some(tree) = HiddenTree::new(0o000) else {
+                return;
+            };
+            if removed {
+                // Only an empty directory can be removed without permissions.
+                tree.set_mode(0o700);
+                std::fs::remove_dir_all(&tree.nested).unwrap();
+                tree.set_mode(0o000);
+            }
+            let (tx, _rx) = mpsc::channel();
+            let _watcher = ProjectWatcher::create(
+                tree.root.clone(),
+                vec![tree.hidden.clone()],
+                tx,
+                Arc::new(RwLock::new(None)),
+                Arc::new(AtomicU64::new(1)),
+            )
+            .unwrap();
+            assert!(!tree.complete());
+            if removed {
+                std::fs::remove_dir(&tree.hidden).unwrap();
+            } else {
+                tree.set_mode(0o700);
+            }
+            tree.wait_until_complete();
+        }
+    }
+
+    #[test]
+    fn a_directory_without_search_permission_is_not_covered() {
+        for mode_at_start in [0o000, 0o400] {
+            let Some(tree) = HiddenTree::new(mode_at_start) else {
+                return;
+            };
+            let (tx, rx) = mpsc::channel();
+            let watcher = ProjectWatcher::create(
+                tree.root.clone(),
+                Vec::new(),
+                tx,
+                Arc::new(RwLock::new(None)),
+                Arc::new(AtomicU64::new(1)),
+            )
+            .unwrap();
+            // The directory itself can be watched now, but not what is in it.
+            tree.set_mode(0o400);
+            tree.write_and_wait(&tree.root.join("marker"), &rx);
+            assert_eq!(watcher.watched_directory_count(), 2);
+            assert!(!tree.complete(), "start mode {mode_at_start:o}");
+
+            tree.set_mode(0o700);
+            wait_for_path(&tree.nested.join("seed.rs"), &rx);
+            tree.wait_until_complete();
+            tree.write_and_wait(&tree.nested.join("later.rs"), &rx);
+            assert_eq!(watcher.watched_directory_count(), 3);
+        }
+    }
+
+    #[test]
+    fn a_rebuild_that_can_watch_a_refused_directory_covers_its_tree() {
+        for ignored_at_start in [false, true] {
+            let Some(tree) = HiddenTree::new(0o000) else {
+                return;
+            };
+            let mut builder = GitignoreBuilder::new(&tree.root);
+            if ignored_at_start {
+                builder.add_line(None, "hidden/").unwrap();
+            }
+            let matcher = Arc::new(RwLock::new(Some(Arc::new(builder.build().unwrap().into()))));
+            let generation = Arc::new(AtomicU64::new(1));
+            let (tx, rx) = mpsc::channel();
+            let (entered_out, entered) = mpsc::channel();
+            let (release, release_in) = mpsc::channel::<()>();
+            let root = tree.root.clone();
+            let mut root_watches = 0;
+            let watcher = ProjectWatcher::create_with_watch(
+                tree.root.clone(),
+                Vec::new(),
+                tx,
+                matcher.clone(),
+                generation.clone(),
+                move |watcher, path| {
+                    if path == root {
+                        root_watches += 1;
+                        if root_watches == 2 {
+                            entered_out.send(()).unwrap();
+                            release_in.recv_timeout(Duration::from_secs(60)).unwrap();
+                        }
+                    }
+                    watcher.watch(path, RecursiveMode::NonRecursive)
+                },
+            )
+            .unwrap();
+            assert_eq!(tree.complete(), ignored_at_start);
+
+            *matcher.write().unwrap() = Some(Arc::new(
+                GitignoreBuilder::new(&tree.root).build().unwrap().into(),
+            ));
+            generation.fetch_add(1, Ordering::Release);
+            tree.counters.wake_for_matcher(&generation);
+            // The rebuild has walked the tree and applies its result, so it
+            // meets the new permissions before their event is read.
+            entered.recv_timeout(Duration::from_secs(30)).unwrap();
+            tree.set_mode(0o700);
+            release.send(()).unwrap();
+
+            wait_for_path(&tree.nested.join("seed.rs"), &rx);
+            tree.wait_until_complete();
+            tree.write_and_wait(&tree.nested.join("later.rs"), &rx);
+            assert_eq!(watcher.watched_directory_count(), 3);
+        }
+    }
+
     #[test]
     fn watch_limit_error_remains_fatal() {
         let root = tempfile::tempdir().unwrap();
