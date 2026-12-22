@@ -11802,43 +11802,49 @@ mod grant_path_tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn shell_append_rewrite_uses_the_issuing_history_namespace() {
+    async fn agent_history_routes_shell_rewrites_and_deletes_on_one_project() {
+        use crate::backup::namespace::{with_request_harness, AgentHistory, Namespace};
         use crate::harness::Harness;
 
         crate::commands::register_shell_handlers();
-        for head in [false, true] {
-            let (dir, root) = super::super::test_support::test_root("append-history");
-            let path = root.as_path().join("notes.txt");
-            std::fs::write(&path, "before\n").unwrap();
-            let storage = dir.path().join("storage");
-            std::fs::create_dir(&storage).unwrap();
-            let ctx = super::super::test_support::test_ctx();
-            ctx.update_config(|config| {
-                config.project_root = Some(root.as_path().into());
-                config.storage_dir = Some(storage.clone());
-                config.experimental_bash_rewrite = true;
-                config.sandbox.profile.head = crate::config::SandboxMode::Off;
-            });
-            ctx.backup()
-                .lock()
-                .set_storage_dir_for_harness(storage.clone(), Harness::Opencode, 0);
-            ctx.set_db(Arc::new(crate::db::DbMutex::new(
-                crate::db::open(&storage.join("aft.db")).unwrap(),
-            )));
+        let (dir, root) = super::super::test_support::test_root("routed-history");
+        let path = root.as_path().join("notes.txt");
+        std::fs::write(&path, "before\n").unwrap();
+        let storage = dir.path().join("storage");
+        std::fs::create_dir(&storage).unwrap();
+        let ctx = super::super::test_support::test_ctx();
+        ctx.update_config(|config| {
+            config.project_root = Some(root.as_path().into());
+            config.storage_dir = Some(storage.clone());
+            config.experimental_bash_rewrite = true;
+            config.sandbox.profile.head = crate::config::SandboxMode::Off;
+        });
+        ctx.backup()
+            .lock()
+            .set_storage_dir_for_harness(storage.clone(), Harness::Runner, 0);
+        ctx.set_db(Arc::new(crate::db::DbMutex::new(
+            crate::db::open(&storage.join("aft.db")).unwrap(),
+        )));
+        let executor = Arc::new(Executor::new());
+        executor.register_actor(root.clone(), ctx.clone());
+        let mut deletions = Vec::new();
+        for (harness, kind, expected) in [
+            ("pi", Some("worker"), "pi"),
+            ("opencode", None, "opencode"),
+            ("pi", Some("head"), "agent"),
+        ] {
             let mut identity = super::super::route_test_fixtures::route_identity_with_harness(
                 &root,
                 DEADLINE_SESSION,
                 BindTrust::FirstParty,
-                "pi",
+                harness,
             );
-            if head {
+            if let Some(kind) = kind {
                 Arc::get_mut(&mut identity.0).unwrap().scope = Some(serde_json::from_value(json!({
-                    "owner":{"kind":"reserved", "module_id":"prefrontal"}, "ref":"scope", "scope_epoch":1,
-                    "kind":"head", "owner_authorized":true, "attributes":{"agent_id":"head-agent"}
+                    "owner":{"kind":"reserved", "module_id":"prefrontal"}, "ref":kind, "scope_epoch":1,
+                    "kind":kind, "owner_authorized":true, "attributes":{"agent_id":"head-agent"}
                 })).unwrap());
             }
-            let executor = Arc::new(Executor::new());
-            executor.register_actor(root.clone(), ctx.clone());
             let mut rx = {
                 let _route =
                     super::super::secret_consent::SecretIdentityGuard::install(identity.clone());
@@ -11860,24 +11866,55 @@ mod grant_path_tests {
                 "{:?}",
                 done.response_for_test()
             );
-            let undo: RawRequest = serde_json::from_value(
-                json!({"id":"undo", "command":"undo", "session_id":DEADLINE_SESSION}),
+            let deleted = root.as_path().join(format!("delete-{expected}.txt"));
+            std::fs::write(&deleted, "deleted\n").unwrap();
+            let request: RawRequest = serde_json::from_value(
+                json!({"id":"delete", "command":"delete_file", "session_id":DEADLINE_SESSION, "file":deleted}),
             )
             .unwrap();
-            super::super::persistence::history::run(
-                &identity,
-                &ctx,
-                undo,
-                |request| {
-                    ctx.backup()
-                        .lock()
-                        .restore_latest(request.session(), &path)
-                        .unwrap();
-                },
-                |refusal| panic!("{refusal:?}"),
+            let outcome = super::super::tool_dispatch::dispatch_delete_with_history(
+                &identity, &ctx, &ctx, request, false,
             );
-            assert_eq!(std::fs::read(&path).unwrap(), b"before\n");
+            let crate::response_finalize::DispatchOutcome::Immediate(response) = outcome else {
+                panic!("a backed-up delete must not detach");
+            };
+            assert!(response.success, "{response:?}");
+            assert!(!deleted.exists());
+            deletions.push((expected, deleted));
         }
+
+        let assert_bucket = |bucket: &str| {
+            let mut store = ctx.backup().lock();
+            assert_eq!(
+                store.history(DEADLINE_SESSION, &path).len(),
+                usize::from(bucket != "runner"),
+                "append history in {bucket}"
+            );
+            for (expected, path) in &deletions {
+                assert_eq!(
+                    store.history(DEADLINE_SESSION, path).len(),
+                    usize::from(bucket == *expected),
+                    "delete history in {bucket} for {path:?}"
+                );
+            }
+        };
+        for harness in ["pi", "opencode", "runner"] {
+            with_request_harness(harness, || assert_bucket(harness));
+        }
+        let read = AgentHistory::for_alias(&storage, "head-agent", false).unwrap();
+        let native = Namespace::native(&Harness::Pi, DEADLINE_SESSION);
+        read.run(&native, true, || assert_bucket("agent"));
+
+        let undo_append = || {
+            ctx.backup()
+                .lock()
+                .restore_latest(DEADLINE_SESSION, &path)
+                .unwrap();
+        };
+        read.run(&native, false, undo_append);
+        with_request_harness("opencode", undo_append);
+        with_request_harness("pi", undo_append);
+        assert_eq!(std::fs::read(&path).unwrap(), b"before\n");
     }
 
     #[cfg(unix)]

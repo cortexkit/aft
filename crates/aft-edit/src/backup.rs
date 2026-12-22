@@ -9769,10 +9769,11 @@ mod tests {
     #[test]
     fn agent_snapshot_refuses_when_the_session_gate_times_out() {
         let fixture = tempfile::tempdir().unwrap();
-        let storage = fixture.path();
-        let path = storage.join("tracked.txt");
+        let storage = fixture.path().join("storage");
+        fs::create_dir(&storage).unwrap();
+        let path = fixture.path().join("tracked.txt");
         fs::write(&path, "original").unwrap();
-        let mut store = BackupStore::for_history_namespace(storage, namespace::AGENT_SEGMENT);
+        let mut store = BackupStore::for_history_namespace(&storage, namespace::AGENT_SEGMENT);
         store
             .snapshot_with_op("agent", &path, "first", Some("one"))
             .unwrap();

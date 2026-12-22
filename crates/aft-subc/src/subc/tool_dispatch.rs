@@ -564,6 +564,32 @@ pub async fn handle_tool_call(
     .await
 }
 
+pub(super) fn dispatch_delete_with_history(
+    identity: &RouteIdentity,
+    ctx: &AppContext,
+    deferred_ctx: &Arc<AppContext>,
+    request: RawRequest,
+    force_restrict: bool,
+) -> DispatchOutcome {
+    persistence::history::run(
+        identity,
+        ctx,
+        request,
+        |request| {
+            let outcome = crate::commands::delete_file::handle_delete_deferred_with_restriction(
+                &request,
+                Arc::clone(deferred_ctx),
+                force_restrict,
+            );
+            if matches!(&outcome, DispatchOutcome::Immediate(_)) {
+                deferred_ctx.backup().lock().record_post_mutation_states();
+            }
+            outcome
+        },
+        DispatchOutcome::Immediate,
+    )
+}
+
 /// Route-channel tool call: `{name, arguments}` → executor lane → dispatch to
 /// the sync command core → wrap the structured Response in a CallToolResult
 /// `{content, isError}`. Tool-result mapping: the whole `{success, ...}` Response
@@ -1737,22 +1763,12 @@ pub(super) async fn handle_tool_call_with_capabilities(
                                 Some(wait_fields),
                             )
                         } else if bare_name_for_run == "delete" {
-                            persistence::history::run(
+                            dispatch_delete_with_history(
                                 &identity_for_run,
                                 ctx,
+                                &deferred_ctx,
                                 request,
-                                |request| {
-                                    let outcome = crate::commands::delete_file::handle_delete_deferred_with_restriction(
-                                        &request,
-                                        Arc::clone(&deferred_ctx),
-                                        matches!(bind_trust, BindTrust::Untrusted),
-                                    );
-                                    if matches!(&outcome, DispatchOutcome::Immediate(_)) {
-                                        deferred_ctx.backup().lock().record_post_mutation_states();
-                                    }
-                                    outcome
-                                },
-                                DispatchOutcome::Immediate,
+                                matches!(bind_trust, BindTrust::Untrusted),
                             )
                         } else if bare_name_for_run == "bash_watch" {
                             let _display = rich_ui::display::enter(ledger_key_for_setup.as_ref());

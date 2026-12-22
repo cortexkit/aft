@@ -454,7 +454,9 @@ fn agent_history_path_purge_only_drains_agents_with_a_match() {
     use crate::backup::purge::{purge_backups, PurgeRequest};
 
     let fixture = tempfile::tempdir().unwrap();
-    let storage = fixture.path();
+    let storage_dir = fixture.path().join("storage");
+    fs::create_dir(&storage_dir).unwrap();
+    let storage = storage_dir.as_path();
     let db = std::sync::Arc::new(db(storage));
     let unrelated = route();
     let matching = HeadRoute {
@@ -463,8 +465,8 @@ fn agent_history_path_purge_only_drains_agents_with_a_match() {
         scope_ref: "matching-scope",
         ..unrelated.clone()
     };
-    let keep = storage.join("keep.txt");
-    let purge = storage.join("purge.txt");
+    let keep = fixture.path().join("keep.txt");
+    let purge = fixture.path().join("purge.txt");
     let mut store = store(storage);
     let write = |store: &mut BackupStore, route: &HeadRoute<'_>, path: &Path| {
         fs::write(path, "original").unwrap();
@@ -529,7 +531,9 @@ fn agent_history_epoch_fence_accepts_a_return_with_a_new_epoch() {
 #[test]
 fn agent_history_adoption_repoints_only_the_alias() {
     let fixture = tempfile::tempdir().unwrap();
-    let storage = fixture.path();
+    let storage_dir = fixture.path().join("storage");
+    fs::create_dir(&storage_dir).unwrap();
+    let storage = storage_dir.as_path();
     let db = db(storage);
     let former = HeadRoute {
         epoch: 100,
@@ -541,7 +545,7 @@ fn agent_history_adoption_repoints_only_the_alias() {
         epoch: 1,
         ..former.clone()
     };
-    let path = storage.join("adopted.txt");
+    let path = fixture.path().join("adopted.txt");
     fs::write(&path, "original").unwrap();
     let mut store = store(storage);
     let old = AgentHistory::enter(storage, &db, &former, Access::Write).unwrap();
