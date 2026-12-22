@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
+use std::io::{self, ErrorKind};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -67,9 +68,29 @@ impl ConflictRegion {
     }
 }
 
+fn path_error(path: &Path, error: io::Error) -> String {
+    if error.kind() == ErrorKind::NotFound {
+        format!("this folder doesn't exist: {}", path.display())
+    } else {
+        format!("couldn't resolve path {}: {error}", path.display())
+    }
+}
+
+fn git_run_error(command: &str, working_dir: &Path, error: io::Error) -> String {
+    if error.kind() == ErrorKind::NotFound {
+        // The folder can disappear after validation but before the child starts.
+        return match crate::bounded_io::metadata(working_dir) {
+            Ok(_) => "git wasn't found".to_string(),
+            Err(error) => path_error(working_dir, error),
+        };
+    }
+    format!("failed to run {command}: {error}")
+}
+
 /// Resolve the git toplevel containing `base_path`, which may be a file or directory.
 fn git_toplevel(base_path: &Path) -> Result<PathBuf, String> {
-    let working_dir = if base_path.is_file() {
+    let metadata = crate::bounded_io::metadata(base_path).map_err(|e| path_error(base_path, e))?;
+    let working_dir = if metadata.is_file() {
         base_path.parent().unwrap_or(base_path)
     } else {
         base_path
@@ -80,7 +101,7 @@ fn git_toplevel(base_path: &Path) -> Result<PathBuf, String> {
     let stdout = match crate::git_probe::toplevel_in_directory(working_dir) {
         Ok(stdout) => stdout,
         Err(crate::git_probe::ProbeError::Spawn(error)) => {
-            return Err(format!("failed to run git: {error}"));
+            return Err(git_run_error("git", working_dir, error));
         }
         Err(crate::git_probe::ProbeError::Failed { kind, output }) => {
             if kind == crate::git_probe::FailureKind::NotRepository {
@@ -121,11 +142,22 @@ fn path_from_git_bytes(bytes: &[u8]) -> PathBuf {
 /// select another repository, but approval for that path doesn't cover its siblings.
 fn sweep_scope(toplevel: &Path, base_path: &Path, project_root: &Path) -> Result<PathBuf, String> {
     let canonicalize = |path: &Path| {
-        crate::bounded_io::canonicalize(path).map_err(|error| format!("failed to run git: {error}"))
+        crate::bounded_io::canonicalize(path).map_err(|error| path_error(path, error))
     };
     let toplevel = canonicalize(toplevel)?;
-    let project_root = canonicalize(project_root)?;
     let base_path = canonicalize(base_path)?;
+    let project_root = crate::bounded_io::canonicalize(project_root)
+        .or_else(|error| {
+            if error.kind() != ErrorKind::NotFound {
+                return Err(error);
+            }
+            // An explicit target can still exist after project_root is deleted.
+            // Resolve the missing root for containment, not for I/O.
+            crate::bounded_io::run(project_root, None, move |root| {
+                crate::policy_path::canonicalize_lenient(&root).ok_or(error)
+            })
+        })
+        .map_err(|error| path_error(project_root, error))?;
     // An explicit path can narrow the sweep without lifting the project boundary.
     if let Ok(relative) = project_root.strip_prefix(&toplevel) {
         if !base_path.starts_with(&project_root) {
@@ -168,7 +200,7 @@ fn discover_conflicted_files(
         match crate::git_probe::probe_in_directory(&toplevel, &["ls-files", "--unmerged", "-z"]) {
             Ok(stdout) => stdout,
             Err(crate::git_probe::ProbeError::Spawn(error)) => {
-                return Err(format!("failed to run git: {error}"));
+                return Err(git_run_error("git", &toplevel, error));
             }
             Err(crate::git_probe::ProbeError::Failed { kind, output }) => {
                 if kind == crate::git_probe::FailureKind::NotRepository {
@@ -227,7 +259,7 @@ fn discover_conflicted_files(
             }
         }
         Err(error) => {
-            sweep_error = Some(format!("failed to run git grep marker sweep: {error}"));
+            sweep_error = Some(git_run_error("git grep marker sweep", &toplevel, error));
         }
     }
 

@@ -85,3 +85,60 @@ fn fresh_linked_worktree_uses_its_own_index_after_session_root_disappears() {
     assert_eq!(reply.data["files"][0]["regions"][0]["start_line"], 1);
     assert_eq!(reply.data["files"][0]["regions"][0]["end_line"], 5);
 }
+
+#[test]
+fn missing_discovery_folder_is_reported_by_path() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap().join("session");
+    let explicit = root.join("not-created");
+    std::fs::create_dir(&root).unwrap();
+    let ctx = context(&root);
+    std::fs::remove_dir_all(&root).unwrap();
+
+    for (params, path) in [(json!({}), &root), (json!({"path": explicit}), &explicit)] {
+        let reply = conflicts(&ctx, params);
+        assert!(!reply.success, "{}", reply.data);
+        assert_eq!(
+            reply.data["message"],
+            format!("this folder doesn't exist: {}", path.display())
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn missing_git_is_reported_when_the_discovery_folder_exists() {
+    let temp = tempfile::tempdir().unwrap();
+    let ctx = context(temp.path());
+    let empty_bin = temp.path().join("empty-bin");
+    std::fs::create_dir(&empty_bin).unwrap();
+
+    let reply = crate::developer_tools::with_git_usable_for_test(true, || {
+        crate::git_probe::with_child_env_for_test(&[("PATH", empty_bin.as_os_str())], || {
+            conflicts(&ctx, json!({}))
+        })
+    });
+    assert!(!reply.success, "{}", reply.data);
+    assert_eq!(reply.data["message"], "git wasn't found");
+}
+
+#[test]
+fn removed_subdirectory_does_not_widen_sweep_in_the_same_worktree() {
+    let repo = tempfile::tempdir().unwrap();
+    git(repo.path(), &["init", "--quiet"]);
+    std::fs::write(
+        repo.path().join("not-in-scope.txt"),
+        "<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> other\n",
+    )
+    .unwrap();
+    git(repo.path(), &["add", "not-in-scope.txt"]);
+    let subdir = repo.path().join("session-subdir");
+    std::fs::create_dir(&subdir).unwrap();
+    let ctx = context(&subdir);
+    std::fs::remove_dir_all(subdir).unwrap();
+
+    let reply = conflicts(&ctx, json!({"path": repo.path()}));
+    assert!(reply.success, "{}", reply.data);
+    assert_eq!(reply.data["files"], json!([]));
+    assert!(reply.data.get("sweep_error").is_none(), "{}", reply.data);
+}
