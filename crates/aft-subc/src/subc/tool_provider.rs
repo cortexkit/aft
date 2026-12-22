@@ -2926,7 +2926,9 @@ impl LedgerEdge {
         decoded.phase_trace.begin_pre_dispatch_wait("call_ledger");
         let rx = if let Some(replay) = replay {
             // A probe that found a row already selected the replay under the
-            // durable admission transaction. Do not retry it as a new call.
+            // durable admission transaction. Do not retry it as a new call:
+            // it skipped the step gate, and storage maintenance can have
+            // removed the row since, so a retry would run it out of order.
             let _ = result_tx.send((
                 replay.map(|admission| (admission, None)),
                 Default::default(),

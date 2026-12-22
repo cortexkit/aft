@@ -893,6 +893,91 @@ async fn keyed_read_rechecks_step_probe_that_found_initializing_database() {
     assert!(matches!(retried.resume, step_order::Resume::Allowed));
 }
 
+/// A stepped edit whose key names an expired call, taken out of the step gate
+/// with the answer its key check found. Storage maintenance has removed the
+/// row since that check, before the call reaches its admission.
+async fn swept_after_step_check(
+    name: &str,
+    same_call: bool,
+) -> (Attaching, step_order::ReadyFrame) {
+    use cortexkit_role_tool_provider::call::{step_body, CallStep};
+
+    let call = ledger_edge_fixture(name);
+    let args = json!({"path":"README.md","edits":[{"oldString":"a","newString":"b"}]});
+    let digest = if same_call {
+        composition_digest(&json!({"name":"edit","schema_pin":null,"arguments":args})).unwrap()
+    } else {
+        "another call".to_owned()
+    };
+    call.with_conn(|conn| {
+        ledger::admit(conn, &call.key, &digest, None, State::DispatchStarted).unwrap();
+        assert!(ledger::settle(conn, &call.key, &recorded("old"), "ok", None, 1).unwrap());
+    });
+    let edit = step_body(
+        json!({"name":"edit", "arguments":args, "call_key":call.key.call_key}),
+        &CallStep::new("msg", 1, vec![0], vec![]),
+    )
+    .unwrap();
+    call.admit_with_database_wait(
+        request(7, &edit),
+        &mut persistence::DatabaseWaits::default(),
+    );
+    let checked = tokio::time::timeout(
+        Duration::from_secs(30),
+        call.metrics.step_order.next_dispatch(),
+    )
+    .await
+    .expect("a key that names a call must not wait for its step");
+    assert!(matches!(checked.resume, step_order::Resume::Replay(_)));
+    call.with_conn(|conn| {
+        assert_eq!(ledger::sweep(conn, ledger::now_ms()).unwrap(), 1);
+        assert!(!ledger::contains_key(conn, &call.key).unwrap());
+    });
+    (call, checked)
+}
+
+#[tokio::test]
+async fn a_row_swept_between_step_check_and_admission_is_answered_never_run() {
+    for same_call in [true, false] {
+        let (mut call, checked) = swept_after_step_check("swept-before-admission", same_call).await;
+        call.admit_with_step_and_database_wait(
+            checked.frame,
+            Some(checked.resume),
+            &mut persistence::DatabaseWaits::default(),
+        );
+        let reply = tokio::select! {
+            reply = next_frame(&mut call.replies) => reply,
+            _ = call.ready.recv() => panic!("the edit ran without waiting for its step"),
+            _ = tokio::time::sleep(Duration::from_secs(30)) => panic!("no answer"),
+        };
+        assert_eq!(reply.header.ty, FrameType::Error);
+        let body: Value = serde_json::from_slice(&reply.body).unwrap();
+        if same_call {
+            assert_eq!(body["code"], "result_not_retained");
+        }
+        assert!(
+            row(&call.ctx, &call.key).is_none(),
+            "no new call was recorded"
+        );
+        assert!(call.ready.try_recv().is_err());
+    }
+}
+
+/// Between its key check and its admission a call can wait for something else,
+/// such as a policy read, and come back without the check's answer.
+#[tokio::test]
+async fn a_swept_row_whose_check_answer_was_lost_is_checked_again_and_waits_for_its_step() {
+    let (mut call, checked) = swept_after_step_check("swept-answer-lost", true).await;
+    call.admit_with_database_wait(checked.frame, &mut persistence::DatabaseWaits::default());
+    tokio::select! {
+        _ = call.metrics.step_order.wait_for_waiter(route_key(42, 1), 7) => {},
+        _ = call.metrics.step_order.next_dispatch() => panic!("the edit left the gate before its step"),
+        _ = tokio::time::sleep(Duration::from_secs(30)) => panic!("the edit never reached the gate"),
+    }
+    assert!(row(&call.ctx, &call.key).is_none());
+    assert!(call.ready.try_recv().is_err());
+}
+
 #[tokio::test]
 async fn keyed_read_waits_for_database_notification_before_durable_admission() {
     let mut call = ledger_edge_fixture("read-during-open");
