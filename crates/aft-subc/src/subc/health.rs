@@ -4184,6 +4184,9 @@ pub fn build_health_diagnostic_rollup_from_actors(
                     .then_with(|| left.root_label.cmp(&right.root_label))
             })
     });
+    // Timed on their own only in the offline profiles. The memory census
+    // reports the step list, so a production build keeps the steps it had.
+    #[cfg(test)]
     rollup_mark!(timer, "root classification and sort");
     // Only fields used by diagnosis are copied for all roots. Rich health and
     // memory rendering stays capped, without discarding evidence for diagnosis.
@@ -4197,6 +4200,7 @@ pub fn build_health_diagnostic_rollup_from_actors(
                 .map(|candidate| (&candidate.health, &candidate.diagnostics_evidence)),
             cache.now_ms(),
         );
+    #[cfg(test)]
     rollup_mark!(timer, "diagnosis evidence");
     let mut selected = 0;
     let roots: Vec<(String, Value)> = candidates
