@@ -52,9 +52,21 @@ fn is_unrelated(command: &str) -> bool {
         command,
         "bash"
             | "powershell"
+            | "bash_abort_inflight"
+            | "bash_ack_completions"
+            | "bash_artifact_owned"
+            | "bash_drain_completions"
             | "bash_kill"
-            | "bash_write"
+            | "bash_notify"
+            | "bash_owned_tasks"
+            | "bash_promote"
+            | "bash_regex_match"
             | "bash_status"
+            | "bash_unnotify"
+            | "bash_wait_detach"
+            | "bash_wake_sessions"
+            | "bash_write"
+            | "outside_grant_covers"
             | "bg_events"
             | "ping"
             | "version"
@@ -95,6 +107,10 @@ fn is_unrelated(command: &str) -> bool {
             | "db_set_state"
             | "db_get_host_state"
             | "db_set_host_state"
+            | crate::commands::health_digest::HEALTH_DIGEST_OPERATION
+            | crate::commands::memory_census::MEMORY_CENSUS_OPERATION
+            // The wrapper itself has no history; run_dispatch classifies its inner command.
+            | "tool_call"
     )
 }
 
@@ -181,6 +197,9 @@ pub(in crate::subc) fn run<R>(
 }
 
 #[cfg(test)]
+mod dispatch_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::path_identity::ProjectRootId;
@@ -212,6 +231,10 @@ mod tests {
 
     #[test]
     fn agent_history_refuses_stale_writes_and_undo_but_admits_reads() {
+        use aft_engine::test_bridge::bash_remote::registry_support::{
+            insert_terminal_piped_task, publish_fixture_terminal,
+        };
+
         let project = tempfile::tempdir().unwrap();
         let root = ProjectRootId::from_path(project.path()).unwrap();
         let storage = project.path().join("storage");
@@ -240,7 +263,7 @@ mod tests {
             );
             identity
         };
-        let old = route("pi", "old", 1u64);
+        let old = route("pi", "session", 1u64);
         let new = route("opencode", "new", 2u64);
         let invoke_route = |route: &RouteIdentity, command| {
             let request = serde_json::from_value(json!({
@@ -290,9 +313,10 @@ mod tests {
             .success
         );
         let invoke = |command| {
-            let request =
-                serde_json::from_value(json!({"id":"call","command":command,"session_id":"old"}))
-                    .unwrap();
+            let request = serde_json::from_value(
+                json!({"id":"call","command":command,"session_id":old.session}),
+            )
+            .unwrap();
             run(
                 &old,
                 &ctx,
@@ -323,7 +347,7 @@ mod tests {
             assert!(invoke(command).success);
         }
         let request = serde_json::from_value(json!({
-            "id":"generic", "command":"tool_call", "session_id":"old",
+            "id":"generic", "command":"tool_call", "session_id":old.session,
             "name":"write", "arguments":{"path":"file.txt","content":"new"}
         }))
         .unwrap();
@@ -331,7 +355,42 @@ mod tests {
             panic!("stale nested dispatch ran")
         });
         assert_eq!(refusal.data["code"], "undo_session_moved");
-        let returned = route("pi", "old", 3u64);
+
+        let registry = ctx.bash_background();
+        let (task_id, task) = insert_terminal_piped_task(registry, &project, "true", "", "", false);
+        publish_fixture_terminal(registry, &task);
+        let call = |command, params| {
+            let request = serde_json::from_value(json!({
+                "id":"completion", "command":command, "session_id":old.session, "params":params,
+            }))
+            .unwrap();
+            run_dispatch(
+                &old,
+                &ctx,
+                request,
+                &|request, ctx| match request.command.as_str() {
+                    "bash_drain_completions" => {
+                        crate::commands::bash_drain_completions::handle(&request, ctx)
+                    }
+                    "bash_ack_completions" => {
+                        crate::commands::bash_drain_completions::handle_ack(&request, ctx)
+                    }
+                    _ => panic!("unexpected dispatch: {}", request.command),
+                },
+            )
+        };
+        let drained = call("bash_drain_completions", json!({}));
+        assert!(drained.success, "{drained:?}");
+        assert_eq!(drained.data["bg_completions"][0]["task_id"], task_id);
+        let acked = call("bash_ack_completions", json!({"task_ids":[task_id]}));
+        assert!(acked.success, "{acked:?}");
+        assert_eq!(acked.data["acked_task_ids"], json!([task_id]));
+        assert_eq!(
+            call("bash_drain_completions", json!({})).data["bg_completions"],
+            json!([])
+        );
+
+        let returned = route("pi", "session", 3u64);
         assert!(invoke_route(&returned, "write").success);
         assert_eq!(
             invoke_route(&new, "undo").data["code"],
