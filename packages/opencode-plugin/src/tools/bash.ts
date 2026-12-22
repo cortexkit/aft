@@ -40,6 +40,7 @@ import { flushLog, sessionLog } from "../logger.js";
 import { normalizeToolArgSchemas } from "../normalize-schemas.js";
 import { v1BashRestrictions } from "../permissions/bash-policy.js";
 import { tagUnreadableCommand } from "../permissions/unreadable.js";
+import { unreadableShellPatterns } from "../permissions/unreadable-text.js";
 import { resolveIsSubagent, resolveSubagentStatus } from "../shared/subagent-detect.js";
 import type { PluginContext } from "../types.js";
 import { trackV2BackgroundTask, v2StopEpoch } from "../v2-session-lifecycle.js";
@@ -263,6 +264,11 @@ async function withPermissionLoop(
         const permission = ask.kind === "external_directory" ? "external_directory" : "bash";
         const unreadable = ask.kind === "bash" && ask.unreadable;
         const runon = params.runon !== undefined;
+        const matchText =
+          unreadable &&
+          !runon &&
+          runtime.hostVersion === 2 &&
+          resolveBashConfig(ctx.config).match_unreadable_text;
         if (
           unreadable &&
           !runon &&
@@ -278,10 +284,13 @@ async function withPermissionLoop(
           runtime.hostVersion === 2 && ask.kind === "bash" && !unreadable ? "aftReason" : "reason";
         const request = {
           permission,
-          patterns: ask.patterns ?? [],
-          always: ask.always ?? [],
+          patterns: matchText ? unreadableShellPatterns(params.command) : (ask.patterns ?? []),
+          always: matchText ? [] : (ask.always ?? []),
           metadata: {
             ...(ask.reason ? { [reasonKey]: ask.reason } : {}),
+            // The user's setting must not relax a managed policy of the host,
+            // which asks about each shell request that has a string here.
+            ...(matchText && !ask.reason ? { reason: "" } : {}),
             ...(unreadable && runtime.hostVersion === 2
               ? { input: { command: params.command } }
               : {}),
