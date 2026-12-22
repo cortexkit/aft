@@ -379,7 +379,10 @@ fn outline_single_file(
             false,
         )
     };
-    let FileStructure { entries, recovery } = match structure {
+    let FileStructure {
+        mut entries,
+        recovery,
+    } = match structure {
         Ok(structure) => structure,
         Err(error) => {
             return crate::data_layer::grammar::error_response_for_path(&req.id, &error, &path)
@@ -389,6 +392,7 @@ fn outline_single_file(
         return url_outline_deadline_response(&req.id);
     }
     let filename = if is_http_url(file) {
+        display_url_heading_labels(&mut entries);
         file.to_string()
     } else {
         path.file_name()
@@ -444,6 +448,18 @@ fn outline_single_file(
         })]);
     }
     Response::success(&req.id, body)
+}
+
+fn display_url_heading_labels(entries: &mut [OutlineEntry]) {
+    for entry in entries {
+        if entry.kind == "heading" {
+            entry.name = super::zoom::visible_heading_label(&entry.name);
+            if let Some(signature) = &mut entry.signature {
+                *signature = super::zoom::visible_heading_label(signature);
+            }
+        }
+        display_url_heading_labels(&mut entry.members);
+    }
 }
 
 fn format_url_outline(

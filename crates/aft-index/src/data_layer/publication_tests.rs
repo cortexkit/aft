@@ -4,7 +4,7 @@
 //!
 //! `LiveCheckout::cold` keeps every reverse input, binding and method-call
 //! input in memory. A running checkout starts its engine with
-//! `LiveCheckout::from_resolved_timed` over its published segments instead:
+//! `LiveCheckout::from_resolved` over its published segments instead:
 //! reverse inputs come from the stored terms, files are bound when first
 //! needed, method-call inputs are computed when first read, and parses and
 //! resolutions are decoded when first read. These tests apply edit
@@ -359,13 +359,8 @@ impl Engine {
             parses: Parses::stored(&stored),
             configs: fixture.inputs.configs.clone(),
         };
-        let live = LiveCheckout::from_resolved_timed(
-            inputs,
-            Resolutions::stored(&stored),
-            Arc::clone(&stored),
-            &mut Vec::new(),
-        )
-        .unwrap();
+        let live =
+            LiveCheckout::from_resolved(inputs, Resolutions::stored(&stored), Arc::clone(&stored));
         Self {
             label,
             live,
