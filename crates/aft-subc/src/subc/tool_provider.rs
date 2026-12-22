@@ -1986,9 +1986,6 @@ pub struct LedgerEdge {
     waiting: std::sync::Mutex<std::collections::HashMap<(super::RouteChannel, u64), LedgerWait>>,
     authorizing: std::sync::Mutex<std::collections::HashSet<super::ReverseCorrKey>>,
     ready: tokio::sync::mpsc::UnboundedSender<super::DecodedFrame>,
-    recent_sweeps: std::sync::Mutex<
-        std::collections::HashMap<crate::path_identity::ProjectRootId, std::time::Instant>,
-    >,
     // How long a yield waits for its call's admission before it is answered.
     yield_admission_wait: Duration,
     attachers: attach::Attachers,
@@ -2525,7 +2522,6 @@ impl LedgerEdge {
                 call_log: Default::default(),
                 received: Default::default(),
                 waiting: Default::default(),
-                recent_sweeps: Default::default(),
                 authorizing: Default::default(),
                 ready,
                 yield_admission_wait,
@@ -2549,21 +2545,6 @@ impl LedgerEdge {
         tokio::sync::mpsc::UnboundedReceiver<super::DecodedFrame>,
     ) {
         Self::with_yield_admission_wait(yield_admission_wait)
-    }
-
-    // Checking a stepped call's key and later admitting it share this per-root 250 ms throttle.
-    fn sweep_due(
-        &self,
-        root: &crate::path_identity::ProjectRootId,
-        now: std::time::Instant,
-    ) -> bool {
-        let mut recent = self.recent_sweeps.lock().unwrap();
-        recent.retain(|_, last| now.saturating_duration_since(*last) < super::DRAIN_TICK_PERIOD);
-        if recent.contains_key(root) {
-            return false;
-        }
-        recent.insert(root.clone(), now);
-        true
     }
 
     pub fn key(identity: &super::RouteIdentity, call_key: &str) -> crate::db::call_ledger::Key {
@@ -2905,7 +2886,6 @@ impl LedgerEdge {
             None
         } else {
             let submitted = Instant::now();
-            let sweep_due = self.sweep_due(&root, submitted);
             // The ledger lane cannot wait behind the tool's dependency wait.
             Some(executor.submit_async(
                 root.clone(),
@@ -2924,7 +2904,6 @@ impl LedgerEdge {
                             candidate,
                             Some(state),
                             include_tool_result_body,
-                            sweep_due,
                         )
                         .map(|result| result.expect("fresh admission permits creating a row"))
                     });
@@ -13170,16 +13149,6 @@ mod ledger_terminal_tests {
         assert!(ready.try_recv().is_err());
         assert!(receiver.try_recv().is_err());
         assert!(edge.calls.lock().unwrap().is_empty());
-    }
-
-    #[test]
-    fn keyed_admission_sweeps_are_coalesced_per_root() {
-        let (_dir, root) = crate::subc::test_support::test_root("sweep-rate");
-        let (edge, _) = LedgerEdge::new();
-        let now = std::time::Instant::now();
-        assert!(edge.sweep_due(&root, now));
-        assert!(!edge.sweep_due(&root, now));
-        assert!(edge.sweep_due(&root, now + crate::subc::DRAIN_TICK_PERIOD));
     }
 
     #[test]

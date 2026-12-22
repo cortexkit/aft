@@ -1341,6 +1341,29 @@ pub fn sweep(conn: &Connection, now: i64) -> rusqlite::Result<usize> {
     Ok(keys.len())
 }
 
+/// Remove every expired row, [`SWEEP_BATCH`] at a time, so the ledger stays
+/// bounded however long maintenance didn't run and however many calls were
+/// admitted meanwhile. The shared connection is free between two batches.
+/// Returns false if `budget` ran out before the last batch.
+pub(crate) fn sweep_backlog(
+    db: &super::DbMutex,
+    now: i64,
+    budget: std::time::Duration,
+    wait: std::time::Duration,
+) -> Result<bool, super::MaintenanceWriteError> {
+    let deadline = std::time::Instant::now() + budget;
+    loop {
+        let swept = super::patient_maintenance_write(db, wait, |conn| sweep(conn, now))?;
+        if swept < SWEEP_BATCH {
+            return Ok(true);
+        }
+        if std::time::Instant::now() >= deadline {
+            return Ok(false);
+        }
+        std::thread::sleep(super::MAINTENANCE_STEP_PAUSE);
+    }
+}
+
 /// Before schema 29, a scoped result went to the scope owner instead of its
 /// carrier. Remove those tombstones only after expiry has discarded their
 /// payload, and leave any parent whose deletion would cascade to an update.
@@ -3184,6 +3207,86 @@ pub mod tests {
             "expired"
         );
     }
+    #[cfg(test)]
+    #[test]
+    fn storage_maintenance_removes_the_whole_expired_backlog_in_short_holds() {
+        use crate::db::compression_events::{run_write_chores, LedgerBacklog};
+        use crate::db::connection_mutex::test_support::record_holds;
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::DbMutex::new(crate::db::open(&dir.path().join("aft.db")).unwrap());
+        let now = 10 * RETENTION_MS;
+        // Calls admitted while no maintenance ran for a long time.
+        let expired = 5 * SWEEP_BATCH + 1;
+        {
+            let conn = db.lock().unwrap();
+            let tx = conn.unchecked_transaction().unwrap();
+            for index in 0..=expired {
+                let key = key(&format!("call-{index}"));
+                insert_call(&tx, &key, "digest", None, State::DispatchStarted).unwrap();
+                let settled_at = if index < expired { 1 } else { now };
+                tx.execute(
+                    "UPDATE call_ledger SET state='Settled',settled_at=?2 WHERE call_key=?1",
+                    params![key.call_key, settled_at],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        let count = || -> i64 {
+            db.lock()
+                .unwrap()
+                .query_row("SELECT count(*) FROM call_ledger", [], |row| row.get(0))
+                .unwrap()
+        };
+        assert_eq!(count(), expired as i64 + 1);
+
+        // A request using the connection when maintenance starts delays it; it
+        // must not make this run give up.
+        let (backlog, holds) = std::thread::scope(|threads| {
+            let (held, is_held) = std::sync::mpsc::channel();
+            threads.spawn(|| {
+                let _conn = db.lock().unwrap();
+                held.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                drop(held);
+            });
+            is_held.recv().unwrap();
+            record_holds(|| run_write_chores(&db, now))
+        });
+        assert_eq!(backlog, LedgerBacklog::None);
+        assert_eq!(count(), 1, "only the call inside its retention stays");
+        let batches = holds
+            .iter()
+            .filter(|hold| hold.site.file().ends_with("db/mod.rs"))
+            .filter(|hold| hold.sql.statements > SWEEP_BATCH as u64)
+            .count();
+        assert_eq!(batches, 5, "each full batch is a hold of its own");
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn a_ledger_sweep_that_runs_out_of_time_reports_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::DbMutex::new(crate::db::open(&dir.path().join("aft.db")).unwrap());
+        for index in 0..=SWEEP_BATCH {
+            let conn = db.lock().unwrap();
+            let key = key(&format!("call-{index}"));
+            admit(&conn, &key, "digest", None, State::DispatchStarted).unwrap();
+            settle(&conn, &key, &success(), "ok", None, 1).unwrap();
+        }
+        let sweep = |budget| {
+            sweep_backlog(
+                &db,
+                RETENTION_MS + 1,
+                budget,
+                std::time::Duration::from_secs(10),
+            )
+            .unwrap()
+        };
+        assert!(!sweep(std::time::Duration::ZERO));
+        assert!(sweep(std::time::Duration::ZERO));
+    }
+
     #[cfg(test)]
     #[test]
     fn call_ledger_owner_identity_unscoped_ack_drop_and_bounded_sweep() {

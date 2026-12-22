@@ -2238,6 +2238,30 @@ fn stamped_host_heads_keep_role_tools_and_user_remote_runner() {
     .is_none());
 }
 
+#[cfg(unix)]
+#[test]
+fn policy_checks_only_read_and_uses_are_noted_without_the_database_lock() {
+    let root = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let ctx = context(root.path(), storage.path(), None);
+    let worker = identity(root.path(), "one", 7, true);
+    let policy_key = key(&worker, Some("worker")).unwrap();
+    catalog(fetch(&plan("broca-worker")), &worker, &ctx).unwrap();
+    let db = ctx.db().unwrap();
+    let fetched = db.policy_uses().noted(&policy_key).unwrap();
+    std::thread::sleep(Duration::from_millis(2));
+
+    let changes = db.lock().unwrap().total_changes();
+    assert!(lookup(&ctx, &source(&worker, Some("worker"))).is_some());
+    assert_eq!(db.lock().unwrap().total_changes(), changes);
+    assert_eq!(db.policy_uses().noted(&policy_key), Some(fetched));
+
+    let held = db.lock().unwrap();
+    note_use(&ctx, source(&worker, Some("worker")));
+    assert!(db.policy_uses().noted(&policy_key).unwrap() > fetched);
+    assert_eq!(held.total_changes(), changes);
+}
+
 // Remote routing runs only on Unix; the plan fixtures carry Unix sibling paths,
 // which a Windows decode rightly rejects as not absolute.
 #[cfg(unix)]
