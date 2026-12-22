@@ -678,6 +678,8 @@ fn apply_patch_move_case_only_rename_is_undoable() {
 
     let undo = aft.send(&json!({ "id": "undo-rename-case", "command": "undo" }).to_string());
     assert_eq!(undo["success"], true, "{undo:?}");
+    // The step was saved under the old spelling, yet it recorded the result.
+    assert!(undo["external_change_checkpoint"].is_null(), "{undo:?}");
     assert!(has_entry("source.txt"));
     assert!(!has_entry("SOURCE.txt"));
     assert_eq!(

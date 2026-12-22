@@ -1,7 +1,9 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::thread::ThreadId;
 
-use super::{latency, BackupEntry, BackupStore};
+use super::{latency, BackupEntry, BackupEntryKind, BackupStore, DbMirrorPlan, PathFingerprint};
 use crate::durability::{atomic_write, AtomicWriteDurability};
 use crate::error::AftError;
 
@@ -26,6 +28,58 @@ mod reply_tests {
     }
 }
 
+/// A stack entry whose mutation has not finished, so what it leaves at the
+/// path is not recorded yet.
+#[derive(Debug)]
+pub(super) struct PendingPostState {
+    pub(super) session: String,
+    key: PathBuf,
+    backup_id: String,
+    pub(super) op_id: Option<String>,
+    /// A request takes its snapshots, writes and finishes on one thread. This
+    /// keeps a request that finishes meanwhile on another thread from recording
+    /// the content from before the write as this mutation's result.
+    owner: ThreadId,
+}
+
+impl PendingPostState {
+    pub(super) fn new(session: &str, key: &Path, backup_id: String, op_id: Option<String>) -> Self {
+        Self {
+            session: session.to_string(),
+            key: key.to_path_buf(),
+            backup_id,
+            op_id,
+            owner: std::thread::current().id(),
+        }
+    }
+}
+
+thread_local! {
+    static EXPECTED: RefCell<Option<PathFingerprint>> = const { RefCell::new(None) };
+}
+
+/// Take the first undo snapshot inside `run` for a mutation that will write
+/// `content`. The entry is saved already naming that content, so if AFT stops
+/// before the mutation finishes, undo still recognises what AFT wrote. The
+/// finished mutation replaces it with what is really at the path, for example
+/// after a formatter ran.
+pub fn with_expected_content<R>(content: &[u8], run: impl FnOnce() -> R) -> R {
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            take_expected();
+        }
+    }
+    EXPECTED.with(|slot| *slot.borrow_mut() = Some(PathFingerprint::of_bytes(content)));
+    let _clear = Clear;
+    run()
+}
+
+/// The content announced for the snapshot being saved, if any.
+pub(super) fn take_expected() -> Option<PathFingerprint> {
+    EXPECTED.with(|slot| slot.borrow_mut().take())
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum PostStateDurability {
     BestEffort,
@@ -33,6 +87,209 @@ pub(super) enum PostStateDurability {
 }
 
 impl BackupStore {
+    /// True when undoing `top` would overwrite or delete content that is
+    /// neither what AFT left at the path nor what the undo puts back. An entry
+    /// with no recorded result (AFT stopped before the mutation finished, or an
+    /// older version wrote it) says nothing about whose content is there now,
+    /// so anything but the restored state itself counts as someone else's.
+    /// A missing path has nothing to lose. `restoring` lists the paths this
+    /// undo restores together with `path`.
+    pub(super) fn needs_capture_before_undo(
+        &self,
+        session: &str,
+        top: &BackupEntry,
+        path: &Path,
+        restoring: &[PathBuf],
+    ) -> bool {
+        // A directory entry holds no content that undo overwrites: a real
+        // directory at the path already satisfies it, and anything else there is
+        // refused rather than replaced.
+        if top.kind == BackupEntryKind::Directory {
+            return false;
+        }
+        // Copied history restores only over the exact content it was copied with,
+        // which its guard has already compared with the live path.
+        if top.imported_guard.is_some() {
+            return false;
+        }
+        let live = PathFingerprint::of_path(path);
+        if live == PathFingerprint::Absent {
+            return false;
+        }
+        // `Other` names no particular content, so it never proves a match.
+        let known = live != PathFingerprint::Other;
+        if known && top.post_state.as_ref() == Some(&live) {
+            return false;
+        }
+        if top.post_state.is_none() {
+            crate::slog_info!(
+                "undo: backup {} of {} never recorded what AFT left there",
+                top.backup_id,
+                path.display()
+            );
+        }
+        !known || live != self.restored_state(session, top, restoring)
+    }
+
+    /// The state undoing `entry` puts back. A hard link holds no content of its
+    /// own: it gets the backed-up content of its target when this undo restores
+    /// the target first, and otherwise whatever the target holds right now.
+    fn restored_state(
+        &self,
+        session: &str,
+        entry: &BackupEntry,
+        restoring: &[PathBuf],
+    ) -> PathFingerprint {
+        let Some(target) = &entry.link_to else {
+            return PathFingerprint::of_entry(entry);
+        };
+        if !restoring.contains(target) {
+            return PathFingerprint::of_path(target);
+        }
+        self.entries
+            .get(session)
+            .and_then(|files| files.get(target)?.last())
+            .map_or(PathFingerprint::Other, PathFingerprint::of_entry)
+    }
+
+    pub(super) fn pending_post_state_index(
+        &self,
+        session: &str,
+        key: &Path,
+        backup_id: &str,
+    ) -> Option<usize> {
+        self.pending_post_states.iter().position(|pending| {
+            pending.session == session && pending.key == key && pending.backup_id == backup_id
+        })
+    }
+
+    /// Stamp every entry this thread snapshotted since its last call with what
+    /// its mutation left at the path. Call once a request has finished writing,
+    /// on the thread that ran it; the next undo compares the live path against
+    /// this to notice changes made outside AFT.
+    pub fn record_post_mutation_states(&mut self) {
+        // A failed request already spent its cleanup time budget and reported
+        // any leftovers. Retry before a later snapshot or undo, not here.
+        let owner = std::thread::current().id();
+        let (finished, unfinished) = std::mem::take(&mut self.pending_post_states)
+            .into_iter()
+            .partition(|pending| pending.owner == owner);
+        self.pending_post_states = unfinished;
+        self.operation_paths.clear();
+        let finished: Vec<PendingPostState> = finished;
+        for pending in finished {
+            if let Err(error) = self.record_post_mutation_state(&pending, None) {
+                crate::slog_warn!(
+                    "backup post-mutation state not recorded for {} (session {}, backup {}): {}",
+                    pending.key.display(),
+                    pending.session,
+                    pending.backup_id,
+                    error
+                );
+            }
+        }
+        // A started request may snapshot after its route's close cleanup ran.
+        // Durable stacks are only needed until annotation finishes; releasing
+        // them here also covers those late snapshots without retaining a set
+        // of every session ID the daemon has ever closed.
+        // Keep the verified SQLite mirror baseline: dropping resident metadata
+        // does not change the persisted stack or require a full mirror rebuild.
+        if self.storage_dir.is_some() {
+            self.entries = HashMap::new();
+            self.disk_index = HashMap::new();
+            self.session_meta = HashMap::new();
+        }
+    }
+
+    /// Announce that the unfinished step `op_id` saved for `path` is about to
+    /// write `content`. Use it before every write to the path after the one the
+    /// step was saved for, whose content [`with_expected_content`] announced:
+    /// otherwise the step keeps naming the earlier content if AFT stops.
+    pub fn expect_content_in_step(
+        &mut self,
+        session: &str,
+        op_id: &str,
+        path: &Path,
+        content: &[u8],
+    ) {
+        let key = super::canonicalize_key(path);
+        let Some(index) = self.pending_post_states.iter().position(|pending| {
+            pending.session == session
+                && pending.key == key
+                && pending.op_id.as_deref() == Some(op_id)
+        }) else {
+            return; // Policy skipped the snapshot, so there is no step.
+        };
+        let pending = self.pending_post_states.remove(index);
+        let expected = PathFingerprint::of_bytes(content);
+        if let Err(error) = self.record_post_mutation_state(&pending, Some(expected)) {
+            crate::slog_warn!(
+                "backup expected content not recorded for {} (session {session}, backup {}): {error}",
+                key.display(),
+                pending.backup_id
+            );
+        }
+        self.pending_post_states.push(pending);
+    }
+
+    /// Record what `pending` leaves at its path: `announced` before a write, or
+    /// what is really there once the mutation has finished.
+    fn record_post_mutation_state(
+        &mut self,
+        pending: &PendingPostState,
+        announced: Option<PathFingerprint>,
+    ) -> Result<(), AftError> {
+        let (session, key) = (pending.session.as_str(), pending.key.as_path());
+        let _disk_lock = self.acquire_stack_disk_lock(session, key)?;
+        if !self.memory_stack_matches_disk(session, key) {
+            self.ensure_stack_hydrated_locked(session, key)?;
+        }
+        // The step may be gone: its history was deleted, or it was saved for
+        // another namespace than the one this request finishes in.
+        let missing = |what: &str| AftError::IoError {
+            path: key.display().to_string(),
+            message: format!("{what} is no longer in the undo history"),
+        };
+        let Some(mut stack) = self
+            .entries
+            .get_mut(session)
+            .and_then(|files| files.remove(key))
+        else {
+            return Err(missing("the file"));
+        };
+        let Some(index) = stack
+            .iter()
+            .position(|entry| entry.backup_id == pending.backup_id)
+        else {
+            self.restore_in_memory_stack(session, key, Some(stack));
+            return Err(missing("the step"));
+        };
+        // Only the newest entry's mutation can have produced what is on disk
+        // now; an older one ended where the snapshot above it began.
+        let state = announced.unwrap_or_else(|| match stack.get(index + 1) {
+            Some(next) => PathFingerprint::of_entry(next),
+            None => PathFingerprint::of_path(key),
+        });
+        let before = stack[index].post_state.replace(state);
+        let result = self.write_post_states(session, key, &stack, PostStateDurability::BestEffort);
+        if result.is_ok() {
+            self.mirror_stack_to_db(
+                session,
+                key,
+                &stack,
+                DbMirrorPlan::Append {
+                    evicted_orders: &[],
+                    new_entry: None,
+                    restamped: Some(&stack[index]),
+                },
+            );
+        } else {
+            stack[index].post_state = before;
+        }
+        self.restore_in_memory_stack(session, key, Some(stack));
+        result
+    }
+
     pub(super) fn post_state_file_is_missing(&self, session: &str, key: &Path) -> bool {
         self.session_dir(session).is_some_and(|dir| {
             let path = dir.join(Self::path_hash(key)).join(FILE_NAME);
