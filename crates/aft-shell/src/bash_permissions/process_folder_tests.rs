@@ -233,6 +233,27 @@ fn a_pattern_that_matches_a_process_folder_asks_for_the_folder_around_it() {
     );
 }
 
+/// A pattern for process numbers stands for a process only in `/proc`. In
+/// another folder the files it matches count, also next to a link named `self`.
+#[test]
+fn a_number_pattern_outside_proc_asks_for_the_files_it_matches() {
+    let (_temp, project) = linked_project();
+    std::os::unix::fs::symlink("/proc/self", project.join("self")).unwrap();
+    std::os::unix::fs::symlink("/etc/hostname", project.join("1file")).unwrap();
+    std::os::unix::fs::symlink("/proc", project.join("procs")).unwrap();
+    let scan = |line: &str| super::scan::scan_with_project_root(line, &project, &project);
+    let asks = scan("cat 1*");
+    assert!(!unknown_cwd(&asks), "{asks:?}");
+    let found: Vec<_> = asks
+        .iter()
+        .filter(|ask| ask.kind == PermissionKind::ExternalDirectory)
+        .flat_map(|ask| &ask.targets)
+        .map(|target| target.path.as_path())
+        .collect();
+    assert_eq!(found, [Path::new("/etc/hostname")], "{asks:?}");
+    assert_asks(&[("cat procs/1*/environ", "/proc", Subtree, Read)], scan);
+}
+
 /// Going into a process folder keeps both asks, and the folder is written
 /// only when the line can write there.
 #[test]
