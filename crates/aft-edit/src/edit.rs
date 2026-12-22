@@ -58,6 +58,7 @@ use crate::parser::{
 use ports::{BackupSnapshots, SnapshotRequest};
 
 mod c_preprocessor;
+mod checker_rewrites;
 
 #[doc(hidden)]
 pub mod ports;
@@ -2504,7 +2505,9 @@ pub fn validate_written_files(
     }
     notify_full_validation_start();
     let _phase = crate::logging::time_edit_phase(crate::logging::EditPhase::Validate);
-    Some(format::validate_full_batch(tool_policy, paths, config))
+    Some(checker_rewrites::reporting(paths, || {
+        format::validate_full_batch(tool_policy, paths, config)
+    }))
 }
 
 /// Keep validation on the session config even when formatting depends on the target.

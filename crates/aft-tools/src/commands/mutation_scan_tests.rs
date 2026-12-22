@@ -236,3 +236,73 @@ fn finished_writes_are_indexed_while_the_command_still_waits() {
     });
     assert_eq!(scans, 2, "one per report, and none when the guard drops");
 }
+
+/// A checker runs after the command reported its files, and can itself write
+/// to one of them.
+#[cfg(unix)]
+#[test]
+fn a_file_the_checker_rewrites_is_scanned_again_and_no_other_check_costs_a_scan() {
+    use crate::sandbox_spawn::ToolLaunchPolicy;
+    use aft_engine::test_bridge::bash_remote::ToolLaunchPolicyTestExt as _;
+
+    let patch = "*** Begin Patch\n*** Update File: src/one.ts\n@@\n-export function stays() {}\n+export function patched() {}\n*** Update File: src/two.ts\n@@\n-export const two = 2;\n+export const two = 3;\n*** End Patch";
+    let commands: [(&str, fn(&RawRequest, &AppContext) -> Response, Value); 2] = [
+        (
+            "apply_patch",
+            crate::commands::apply_patch::handle_apply_patch,
+            json!({"patch_text": patch, "validate": "full"}),
+        ),
+        (
+            "move_symbol",
+            crate::commands::move_symbol::handle_move_symbol,
+            json!({
+                "file": "src/one.ts",
+                "symbol": "moves",
+                "destination": "src/two.ts",
+                "validate": "full",
+            }),
+        ),
+    ];
+    for (command, handler, params) in commands {
+        for rewrites in [false, true] {
+            let fixture = fixture(&[
+                (
+                    "src/one.ts",
+                    "export function stays() {}\nexport function moves() {}\n",
+                ),
+                ("src/two.ts", "export const two = 2;\n"),
+            ]);
+            fixture.ctx.update_config(|config| {
+                config.checker.insert("typescript".into(), "tsc".into());
+            });
+            let ran = fixture._storage.path().join("checker-ran");
+            let mut script = format!("#!/bin/sh\nprintf ran > '{}'\n", ran.display());
+            if rewrites {
+                script.push_str(&format!(
+                    "printf 'export const byChecker = 1;\\n' > '{}'\n",
+                    fixture.file("src/two.ts").display()
+                ));
+            }
+            let bin = fixture.file("node_modules/.bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            crate::executable_cache::write_executable(&bin.join("tsc"), script.as_bytes()).unwrap();
+
+            let scans = fixture.scans(|| {
+                let policy = ToolLaunchPolicy::unconfined_for_test().shared();
+                ToolLaunchPolicy::with_current(Some(policy), || {
+                    fixture.call(handler, command, params.clone())
+                });
+            });
+            assert!(ran.exists(), "{command}: the checker did not run");
+            for path in ["src/one.ts", "src/two.ts"] {
+                assert!(fixture.indexed(path), "{command}: {path} is stale");
+            }
+            assert_eq!(
+                fixture.grep("byChecker").contains("byChecker = 1"),
+                rewrites,
+                "{command}"
+            );
+            assert_eq!(scans, 1 + usize::from(rewrites), "{command}");
+        }
+    }
+}
