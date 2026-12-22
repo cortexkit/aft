@@ -210,6 +210,82 @@ fn replacement_hiding_and_response_isolation() {
 }
 
 #[test]
+fn hidden_parameters_change_catalog_identity_but_not_admission_pins() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = json!({"v": 1, "tools": {
+        "bash": {"parameters": {"ptyCols": null}},
+        "edit": {"parameters": {"edits[].replaceAll": null, "edits[].oldString": "Find this text"}}
+    }})
+    .to_string();
+    let items = r#"{"v":1,"tools":{"edit":{"parameters":{"edits[]":null}}}}"#;
+    let overrides = configured(dir.path(), &[("bench", &file), ("hide-items", items)]);
+    let mut request = json!({"preset":"worker", "params":{"tools":["bash", "edit"]}});
+    let baseline = fetch(request.clone(), &Registry::default()).unwrap();
+    request["params"][PARAM] = json!("bench");
+    let hidden = fetch(request.clone(), &overrides).unwrap();
+    let bash = &tool(&hidden, "bash")["input_schema"];
+    let normal_bash = &tool(&baseline, "bash")["input_schema"];
+    assert!(normal_bash["properties"].get("ptyCols").is_some());
+    assert!(bash["properties"].get("ptyCols").is_none());
+    assert_eq!(bash["required"], normal_bash["required"]);
+    let edit_properties = "/input_schema/properties/edits/items/properties";
+    let edited = tool(&hidden, "edit").pointer(edit_properties).unwrap();
+    let normal_edit = tool(&baseline, "edit").pointer(edit_properties).unwrap();
+    assert!(normal_edit.get("replaceAll").is_some());
+    assert!(edited.get("replaceAll").is_none());
+    assert_eq!(edited["oldString"]["description"], "Find this text");
+    for name in ["bash", "edit"] {
+        let decode = |reply: &Value| {
+            serde_json::from_value::<CatalogTool>(tool(reply, name).clone()).unwrap()
+        };
+        let normal = decode(&baseline);
+        let narrowed = decode(&hidden);
+        assert_eq!(narrowed.schema_pin(), normal.schema_pin());
+        assert_ne!(
+            schema_digest(&narrowed.input_schema).unwrap(),
+            narrowed.schema_digest
+        );
+    }
+    assert_eq!(
+        hidden["text_override"],
+        json!({"name":"bench", "digest":format!("{:x}", sha2::Sha256::digest(&file))})
+    );
+    assert_ne!(hidden["catalog_digest"], baseline["catalog_digest"]);
+    assert_ne!(hidden["generation"], baseline["generation"]);
+    let mut digest_only = request.clone();
+    digest_only["digest_only"] = json!(true);
+    assert_eq!(
+        fetch(digest_only, &overrides).unwrap(),
+        json!({"generation":hidden["generation"], "catalog_digest":hidden["catalog_digest"]})
+    );
+    request["params"][PARAM] = json!("hide-items");
+    let items_hidden = fetch(request.clone(), &overrides).unwrap();
+    let edits = &tool(&items_hidden, "edit")["input_schema"]["properties"]["edits"];
+    assert_eq!(edits["type"], "array");
+    assert!(edits.get("items").is_none());
+    request["params"].as_object_mut().unwrap().remove(PARAM);
+    assert_eq!(
+        serde_json::to_vec(&fetch(request, &overrides).unwrap()).unwrap(),
+        serde_json::to_vec(&baseline).unwrap()
+    );
+}
+
+#[test]
+fn hiding_required_parameters_refuses_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, path) in [("read", "path"), ("zoom", "batch[].target")] {
+        let file = json!({"v": 1, "tools": {(name): {"parameters": {(path): null}}}}).to_string();
+        let overrides = configured(dir.path(), &[("bench", &file)]);
+        let request = json!({"preset":"worker", "params":{"tools":["read"], (PARAM):"bench"}});
+        let result = fetch(request, &overrides);
+        let reason = format!("cannot hide required parameter {path:?} for tool {name:?}");
+        assert!(result.as_ref().unwrap_err().message.contains(&reason));
+        assert_invalid_override(result);
+        assert_eq!(overrides.status().unwrap()[0]["reason"], reason);
+    }
+}
+
+#[test]
 fn overridden_selection_uses_the_full_visible_entries() {
     let dir = tempfile::tempdir().unwrap();
     let overrides = configured(
@@ -277,6 +353,10 @@ fn strict_files_and_named_refusals() {
             "unknown-parameter",
             r#"{"v":1,"tools":{"edit":{"parameters":{"edits[].typo":"no"}}}}"#,
         ),
+        (
+            "unknown-hidden-parameter",
+            r#"{"v":1,"tools":{"edit":{"parameters":{"edits[].typo":null}}}}"#,
+        ),
         ("unknown-fact", r#"{"v":1,"system_text":{"typo":"no"}}"#),
         ("unknown-guide", r#"{"v":1,"guides":{"typo":"no"}}"#),
         (
@@ -284,6 +364,10 @@ fn strict_files_and_named_refusals() {
             r#"{"v":1,"tools":{"read":{"description":null}}}"#,
         ),
         ("duplicate-tool", r#"{"v":1,"tools":{"read":{},"read":{}}}"#),
+        (
+            "duplicate-parameter",
+            r#"{"v":1,"tools":{"read":{"parameters":{"offset":null,"offset":"duplicate"}}}}"#,
+        ),
         ("malformed", r#"{"v":1,"#),
     ];
     let overrides = configured(dir.path(), &files);

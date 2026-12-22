@@ -2,7 +2,6 @@
 #[tokio::test]
 async fn consent_scope_outline_settlement_precedes_cleanup_and_zoom_via_symlink() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
-    let _probe_budget = DirectoryScopeProbeBudgetOverride::generous();
     let f = fixture(FakeCingulate::up());
     set_hold_budget_for_test(None);
     let target = f.head_root.join("live.rs");
@@ -264,7 +263,6 @@ async fn consent_scope_card_matches_stored_directory() {
 #[tokio::test]
 async fn worker_read_repository_scope_covers_manifest_tests_and_open_asks() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
-    let _probe = DirectoryScopeProbeBudgetOverride::generous();
     let f = fixture(FakeCingulate::up());
     std::fs::create_dir(f.head_root.join(".git")).unwrap();
     std::fs::create_dir(f.head_root.join("src")).unwrap();
@@ -350,7 +348,6 @@ async fn worker_read_repository_scope_covers_manifest_tests_and_open_asks() {
 #[tokio::test]
 async fn worker_read_repository_scope_leaves_write_asks_at_the_folder() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
-    let _probe = DirectoryScopeProbeBudgetOverride::generous();
     let f = fixture(FakeCingulate::up());
     std::fs::create_dir(f.head_root.join(".git")).unwrap();
     let parent = f.head_root.join("src");
@@ -487,7 +484,6 @@ fn worker_read_repository_scope_still_denies_protected_and_configured_paths() {
 #[tokio::test]
 async fn worker_read_repository_scope_does_not_widen_existing_folder_cards_or_grants() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
-    let _probe = DirectoryScopeProbeBudgetOverride::generous();
     let f = fixture(FakeCingulate::up());
     let parent = f.head_root.join("src");
     std::fs::create_dir(&parent).unwrap();
@@ -838,7 +834,7 @@ async fn wait_for_scope_probe_idle() {
 #[tokio::test]
 async fn consent_scope_stalled_prepare_probe_is_bounded_and_releases_database() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
-    let f = fixture(FakeCingulate::up());
+    let f = fixture(FakeCingulate::up()).with_production_directory_scope_probe_budget();
     let target = f.head_root.join("shared.txt");
     let grant = AccessGrant {
         path: target.clone(),
@@ -889,7 +885,6 @@ async fn consent_scope_stalled_prepare_probe_is_bounded_and_releases_database() 
 #[tokio::test]
 async fn consent_stalled_home_scope_probe_is_single_flight_and_file_only() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
-    let _probe_budget = DirectoryScopeProbeBudgetOverride::generous();
     const HANG_GUARD: Duration = Duration::from_secs(60);
     let f = fixture(FakeCingulate::up());
     let home = aft_base::environment::non_empty_os_var("HOME")
@@ -1351,7 +1346,6 @@ fn consent_scope_four_concurrent_cards_share_directory_probe() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let _lock = CONSENT_TEST_LOCK.blocking_lock();
-    let _probe_budget = DirectoryScopeProbeBudgetOverride::generous();
     let f = fixture(FakeCingulate::up());
     let barrier = Arc::new(std::sync::Barrier::new(4));
     let probes = Arc::new(AtomicUsize::new(0));
