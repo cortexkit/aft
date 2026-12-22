@@ -19,9 +19,11 @@ use crate::symbols::{Range, Symbol, SymbolKind, SymbolMatch};
 
 use self::nix::extract_nix_symbols;
 
+mod cached_symbols;
 mod data_langs;
 mod file_language;
 mod freshness;
+pub use cached_symbols::{cached_symbol_count_shared, fresh_cached_symbols};
 pub use file_language::dynamic_language_for_extension;
 mod grammar_selection;
 pub(crate) mod hlsl;
@@ -1480,27 +1482,6 @@ impl SymbolCache {
             .fold(0usize, usize::saturating_add);
         self.memory_of(entry_bytes + project_root_bytes, symbol_count)
     }
-}
-
-pub fn cached_symbol_count_shared(
-    cache: &SharedSymbolCache,
-    path: &Path,
-    _mtime: SystemTime,
-    size: u64,
-) -> Option<usize> {
-    let cached = cache.read().ok()?.entries.get(path)?.clone();
-    if cached.size != size {
-        return None;
-    }
-    fresh_file_stamp(path, cached.stamp, cached.size, cached.content_hash)?;
-    // Hashing runs without a guard. A replacement during that I/O must not
-    // turn the old table into a fresh count for the newly installed entry.
-    let current = cache.read().ok()?;
-    current
-        .entries
-        .get(path)
-        .filter(|entry| Arc::ptr_eq(&entry.symbols, &cached.symbols))
-        .map(|_| cached.symbols.len())
 }
 
 /// Core parsing engine. Handles language detection, parse tree caching,

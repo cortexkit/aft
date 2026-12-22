@@ -415,6 +415,9 @@ struct Surveyed {
     /// Its chunk map, and the position of the segment holding it in the
     /// plane's index; `None` when no segment has one.
     map: Option<(u32, Vec<Chunk>)>,
+    /// Its position in the earlier survey's files, when that survey found
+    /// the same content with every chunk embedded. `map` is not read then.
+    kept: Option<usize>,
 }
 
 fn semantic_paths(
@@ -463,9 +466,16 @@ fn survey(
     loaded: &Loaded,
     index: Option<&VectorIndex<'_>>,
     max_files: usize,
+    earlier: Option<&Members>,
 ) -> Result<Vec<Surveyed>, DataError> {
     let state = view.current_state();
     let mut files = Vec::new();
+    // Both lists are in path order, so one pass over each pairs them.
+    let mut earlier = earlier
+        .map_or(&[][..], |members| &members.files)
+        .iter()
+        .enumerate()
+        .peekable();
     let mut applicable = 0;
     for (record, downloaded) in semantic_paths(state) {
         let gap = meaning_gap(state, view.planes().callgraph, record, downloaded);
@@ -473,7 +483,21 @@ fn survey(
         if gap.is_none() {
             applicable += 1;
         }
-        let map = match index.filter(|_| gap.is_none()) {
+        while earlier
+            .next_if(|(_, file)| file.path < record.path)
+            .is_some()
+        {}
+        let kept = earlier
+            .peek()
+            .filter(|(_, file)| {
+                file.embedded
+                    && gap.is_none()
+                    && record.kind.has_content()
+                    && file.path == record.path
+                    && file.content == record.content
+            })
+            .map(|(position, _)| *position);
+        let map = match index.filter(|_| gap.is_none() && kept.is_none()) {
             Some(index) if record.kind.has_content() => {
                 loaded.chunk_map(index, record.content, &record.path)?
             }
@@ -486,6 +510,7 @@ fn survey(
             content: record.content,
             admitted,
             map,
+            kept,
         });
     }
     Ok(files)
@@ -649,11 +674,14 @@ impl Loaded {
 }
 
 /// One file whose chunks a search may return.
+#[derive(Clone)]
 struct SearchFile {
     path: Vec<u8>,
     content: ContentKey,
     /// The position of the segment holding its chunk map.
     holder: u32,
+    /// Every chunk of the file has a vector.
+    embedded: bool,
 }
 
 /// A view's members under one loaded generation.
@@ -693,6 +721,15 @@ struct Subset {
 impl Members {
     fn matches(&self, view: &str, parse_gaps: Digest128, vectors_from: Generation) -> bool {
         self.view == view && self.parse_gaps == parse_gaps && self.vectors_from == vectors_from
+    }
+
+    /// Where the members of the file at `position` in `files` are.
+    fn member_range(&self, position: usize) -> std::ops::Range<usize> {
+        self.file_of
+            .partition_point(|&file| (file as usize) < position)
+            ..self
+                .file_of
+                .partition_point(|&file| file as usize <= position)
     }
 
     /// The members of the files `included` names, by file, prepared for
@@ -742,11 +779,22 @@ impl Members {
         }
     }
 
-    fn build(view: &CheckoutView, loaded: &Loaded, max_files: usize) -> Result<Self, DataError> {
+    /// `view`'s members under `loaded`. An edit changes few of a view's files,
+    /// and reading every other file's chunk map again costs milliseconds per
+    /// edit, so files `earlier` found fully embedded with the same content are
+    /// copied from it. An `earlier` survey of other vectors is not used: its
+    /// members name vectors by their position in that index.
+    fn build(
+        view: &CheckoutView,
+        loaded: &Loaded,
+        max_files: usize,
+        earlier: Option<&Self>,
+    ) -> Result<Self, DataError> {
+        let earlier = earlier.filter(|earlier| earlier.vectors_from == loaded.vectors_from);
         #[cfg(any(test, feature = "test-support"))]
         STATUS_MEMBER_BUILDS.with(|count| count.set(count.get() + 1));
         let index = loaded.shared.as_deref().map(SharedVectorIndex::index);
-        let surveyed = survey(view, loaded, index.as_ref(), max_files)?;
+        let surveyed = survey(view, loaded, index.as_ref(), max_files, earlier)?;
         let absolute = |path: &[u8]| {
             view.root()
                 .join(native_path(path).expect("surveyed paths have a native form"))
@@ -792,6 +840,22 @@ impl Members {
                     continue;
                 }
                 _ => {}
+            }
+            if let (Some(earlier), Some(kept)) = (earlier, file.kept) {
+                let range = earlier.member_range(kept);
+                coverage.chunks += range.len();
+                coverage.chunks_embedded += range.len();
+                coverage.files_embedded += 1;
+                let file_index = u32::try_from(members.files.len()).map_err(store_error)?;
+                members
+                    .file_of
+                    .extend(std::iter::repeat_n(file_index, range.len()));
+                members
+                    .chunk_of
+                    .extend_from_slice(&earlier.chunk_of[range.clone()]);
+                members.members.extend_from_slice(&earlier.members[range]);
+                members.files.push(earlier.files[kept].clone());
+                continue;
             }
             let (Some(index), Some((holder, chunks))) = (index.as_ref(), &file.map) else {
                 record_unembedded(&mut members, file);
@@ -849,6 +913,7 @@ impl Members {
                     path: file.path.clone(),
                     content: file.content,
                     holder: *holder,
+                    embedded: !missing && !refused,
                 });
             }
         }
@@ -965,12 +1030,11 @@ impl MeaningSnapshot {
         let Ok(file) = members.files.binary_search_by(|file| file.path.cmp(&key)) else {
             return Ok(None);
         };
-        let file_index = file as u32;
-        let start = members.file_of.partition_point(|&id| id < file_index);
-        let end = members.file_of.partition_point(|&id| id <= file_index);
+        let range = members.member_range(file);
+        let start = range.start;
         let index = shared.index();
         let set = index
-            .member_set(members.members[start..end].to_vec())
+            .member_set(members.members[range].to_vec())
             .map_err(store_error)?;
         let found = index
             .search(
@@ -1555,8 +1619,8 @@ impl VectorPlane {
     /// The members of the pinned `view` and `loaded` pair. Only the current
     /// pair can populate the shared cache.
     fn members(&self, view: &CheckoutView, loaded: &Loaded) -> Result<Arc<Members>, DataError> {
-        self.members_with(view, loaded, || {
-            Members::build(view, loaded, self.max_files)
+        self.members_with(view, loaded, |earlier| {
+            Members::build(view, loaded, self.max_files, earlier)
         })
     }
 
@@ -1564,7 +1628,7 @@ impl VectorPlane {
         &self,
         view: &CheckoutView,
         loaded: &Loaded,
-        build: impl FnOnce() -> Result<Members, DataError>,
+        build: impl FnOnce(Option<&Members>) -> Result<Members, DataError>,
     ) -> Result<Arc<Members>, DataError> {
         let key = view.text_generation();
         let parse_gaps = view.parse_gaps_identity();
@@ -1574,8 +1638,9 @@ impl VectorPlane {
         if let Some(members) = cached.as_ref().filter(|members| matches(members)) {
             return Ok(Arc::clone(members));
         }
+        let earlier = cached.as_ref().map(Arc::clone);
         drop(cached);
-        let members = Arc::new(build()?);
+        let members = Arc::new(build(earlier.as_deref())?);
         let Some((selected, retired)) = self.checkout.with_current_meaning_view(view, || {
             // Keep both identities stable through installation. Searches
             // that pinned older inputs still get their own coherent survey.
@@ -3134,6 +3199,7 @@ aft_store::heap_bytes_of_fields!(SearchFile {
     path,
     content,
     holder,
+    embedded,
 });
 aft_store::heap_bytes_of_fields!(Subset { set, positions });
 aft_store::heap_bytes_of_fields!(Members {
@@ -3186,6 +3252,7 @@ impl VectorPlane {
 #[cfg(test)]
 mod tests {
     mod compaction;
+    mod survey_reuse;
 
     use std::collections::BTreeSet;
 
@@ -3480,7 +3547,7 @@ mod tests {
         let old = plane.load().unwrap();
         let mut latest = None;
         let survey = plane
-            .members_with(&view, &old, || {
+            .members_with(&view, &old, |_| {
                 assert!(
                     plane.members.try_lock().is_ok(),
                     "members locked during build"
@@ -3489,7 +3556,7 @@ mod tests {
                     plane.loaded.try_lock().is_ok(),
                     "loaded locked during build"
                 );
-                let survey = Members::build(&view, &old, 100)?;
+                let survey = Members::build(&view, &old, 100, None)?;
                 let mut vectors = VectorSectionsBuilder::new(producer().model).unwrap();
                 vectors
                     .add_vector(TextDigest::of(b"new"), &vector_of("new"))
@@ -3627,8 +3694,8 @@ mod tests {
         let loaded = plane.load().unwrap();
         let mut latest = None;
         plane
-            .members_with(&view, &loaded, || {
-                let survey = Members::build(&view, &loaded, 100)?;
+            .members_with(&view, &loaded, |_| {
+                let survey = Members::build(&view, &loaded, 100, None)?;
                 write(dir.path(), "src/lib.rs", "pub fn edited() {}\n");
                 checkout.record_paths(&[b"src/lib.rs".to_vec()])?;
                 latest = Some(plane.snapshot(&checkout.view().unwrap())?);

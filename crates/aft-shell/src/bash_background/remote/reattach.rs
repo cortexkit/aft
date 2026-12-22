@@ -57,25 +57,24 @@ impl BgTaskRegistry {
             };
             let mut cancel_acknowledged = false;
             let mut attach_sent = false;
-            let attempt = recovery
-                .wait(point.job_id, async {
-                    if cancel {
-                        let result = source_cancel::cancel_job(client, task, point.job_id).await;
-                        cancel_acknowledged = result.is_ok();
-                        if self.finish_owner_pause_cancel(task, result) {
-                            return Ok(Attached::Stopped);
-                        }
-                    }
-                    if self.inner.detached.load(Ordering::Acquire) || task.is_terminal() {
+            let send = on_heap(|| async {
+                if cancel {
+                    let result = source_cancel::cancel_job(client, task, point.job_id).await;
+                    cancel_acknowledged = result.is_ok();
+                    if self.finish_owner_pause_cancel(task, result) {
                         return Ok(Attached::Stopped);
                     }
-                    attach_sent = true;
-                    client
-                        .attach_once(point.clone())
-                        .await
-                        .map(Attached::Stream)
-                })
-                .await;
+                }
+                if self.inner.detached.load(Ordering::Acquire) || task.is_terminal() {
+                    return Ok(Attached::Stopped);
+                }
+                attach_sent = true;
+                client
+                    .attach_once(point.clone())
+                    .await
+                    .map(Attached::Stream)
+            });
+            let attempt = recovery.wait(point.job_id, send).await;
             if cancel_acknowledged {
                 recovery.cancel_acknowledged = Some(point.job_id);
             }
@@ -97,17 +96,16 @@ impl BgTaskRegistry {
                     remote.harness.clone(),
                     remote.session.clone(),
                 );
-                let _ = recovery
-                    .wait(point.job_id, async {
-                        // The SDK reconnects its transport, but the old provider
-                        // route stays closed. Reuse that connection when possible;
-                        // reread the connection file if the daemon itself changed.
-                        if client.reopen_route().await.is_err() {
-                            *client = ExecRemoteClient::connect(path, identity).await?;
-                        }
-                        Ok::<_, exec::Error>(())
-                    })
-                    .await?;
+                let reopen = on_heap(|| async {
+                    // The SDK reconnects its transport, but the old provider
+                    // route stays closed. Reuse that connection when possible;
+                    // reread the connection file if the daemon itself changed.
+                    if client.reopen_route().await.is_err() {
+                        *client = ExecRemoteClient::connect(path, identity).await?;
+                    }
+                    Ok::<_, exec::Error>(())
+                });
+                let _ = recovery.wait(point.job_id, reopen).await?;
             }
         }
     }

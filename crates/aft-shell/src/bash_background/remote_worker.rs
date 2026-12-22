@@ -424,13 +424,47 @@ pub(super) struct ActiveRemote {
     pub(super) platform_cancel: Option<tokio::task::JoinHandle<Option<Uuid>>>,
 }
 
+/// Build a large future in its own stack frame and keep its state on the heap.
+/// Otherwise an unoptimised build holds several copies of the state in every
+/// frame that awaits it, and the worker's nested futures together outgrow the
+/// thread's stack.
+#[inline(never)]
+pub(super) fn on_heap<F: std::future::Future>(build: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
+    Box::pin(build())
+}
+
 enum WorkerEnd {
     Runner(Result<(), String>),
     KillDeadline(source_cancel::KillDeadline),
     AdmissionExpired(Uuid),
 }
 
-pub(super) fn run(
+/// Stack of a remote worker's thread. One worker runs for each remote job, and
+/// an overflow in any of them ends the whole process.
+const STACK_BYTES: usize = 2 * 1024 * 1024;
+
+/// Unit tests give the worker half the product's stack. Their unoptimised build
+/// needs several times the stack of a release build, so frames that grow too
+/// large abort the tests long before they could overflow in the product.
+const THREAD_STACK_BYTES: usize = if cfg!(test) {
+    STACK_BYTES / 2
+} else {
+    STACK_BYTES
+};
+
+pub(super) fn spawn(
+    registry: BgTaskRegistry,
+    task: Arc<BgTask>,
+    initial: Option<(preflight::Request, LocalFallback)>,
+    timings: Option<exec::LaunchTimings>,
+) -> io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name(format!("aft-remote-{}", task.task_id))
+        .stack_size(THREAD_STACK_BYTES)
+        .spawn(move || run(registry, task, initial, timings))
+}
+
+fn run(
     registry: BgTaskRegistry,
     task: Arc<BgTask>,
     initial: Option<(preflight::Request, LocalFallback)>,
@@ -450,18 +484,18 @@ pub(super) fn run(
             .lock()
             .is_ok_and(|state| terminal_proof::record_cancel_job(&state.metadata).is_some());
         let result = runtime.as_ref().map_err(|e| e.to_string()).and_then(|rt| {
-            rt.block_on(async {
-                let follow_job = async {
+            rt.block_on(on_heap(|| async {
+                let follow_job = on_heap(|| async {
                     if replaying_cancel {
                         return Ok(());
                     }
                     if task.state.lock().is_ok_and(|state| terminal_proof::awaiting_proof(&state.metadata)) {
-                        terminal_proof::follow(&registry, &task, &mut active).await;
+                        on_heap(|| terminal_proof::follow(&registry, &task, &mut active)).await;
                         return Ok(());
                     }
                     let result = tokio::select! {
                         biased;
-                        result = registry.run_remote_task(task.clone(), initial, timings, &mut active) => WorkerEnd::Runner(result),
+                        result = on_heap(|| registry.run_remote_task(task.clone(), initial, timings, &mut active)) => WorkerEnd::Runner(result),
                         deadline = source_cancel::wait_kill_deadline(&task) => WorkerEnd::KillDeadline(deadline),
                         job_id = admission::wait_admission(&task) => WorkerEnd::AdmissionExpired(job_id),
                     };
@@ -472,20 +506,20 @@ pub(super) fn run(
                                 let _ = sink.checkpoint_progress();
                             }
                             registry.remote_terminal_with_note(&task, RemoteFinish::KillUnconfirmed(deadline), None, None);
-                            terminal_proof::follow(&registry, &task, &mut active).await;
+                            on_heap(|| terminal_proof::follow(&registry, &task, &mut active)).await;
                         }
                         WorkerEnd::AdmissionExpired(job_id) => {
-                            admission::expire(&registry, &task, &mut active, job_id).await;
+                            on_heap(|| admission::expire(&registry, &task, &mut active, job_id)).await;
                         }
                     }
                     Ok(())
-                };
+                });
                 tokio::select! {
                     biased;
                     () = registry.inner.remote_detached.cancelled() => Ok(()),
                     result = follow_job => result,
                 }
-            })
+            }))
         });
         let cancel = active.platform_cancel.take();
         drop(active);

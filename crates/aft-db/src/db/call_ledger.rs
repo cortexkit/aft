@@ -3260,7 +3260,6 @@ pub mod tests {
         assert_eq!(count(), 1, "only the call inside its retention stays");
         let batches = holds
             .iter()
-            .filter(|hold| hold.site.file().ends_with("db/mod.rs"))
             .filter(|hold| hold.sql.statements > SWEEP_BATCH as u64)
             .count();
         assert_eq!(batches, 5, "each full batch is a hold of its own");

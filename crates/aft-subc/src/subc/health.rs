@@ -22,6 +22,8 @@ use crate::executor::BindBlockerSnapshot;
 #[path = "health/allocator.rs"]
 mod allocator;
 use allocator::CachedAllocatorObservation;
+#[path = "health/census_reuse.rs"]
+mod census_reuse;
 #[path = "health/contention.rs"]
 pub(super) mod contention;
 #[cfg(feature = "test-hooks")]
@@ -1679,16 +1681,6 @@ pub const HEALTH_ROLLUP_TTL: Duration = Duration::from_secs(3);
 pub const FINDINGS_SNAPSHOT_MAX_AGE_MS: u64 =
     demand::BACKGROUND_INTERVAL.as_millis() as u64 + 5_000;
 const HEALTH_RETENTION_COUNT_MAX_AGE_MS: u64 = 30_000;
-/// How long the health rollup carries the full memory census forward while
-/// no `memory.census` read asked for a new one. Measuring it renders an
-/// uncapped row for every actor root, and only `memory.census` reads it; the
-/// compact memory figures in the health reply are measured on every rollup.
-/// A read can ask the next rollup for a fresh census, and a read that finds the
-/// census older than one rollup interval (`HEALTH_ROLLUP_TTL`) wakes the
-/// rollup and waits for a census measured after it (see
-/// [`fresh_memory_census`]). Only if none is published before the request's
-/// deadline does the read get the older census, with its age.
-const HEALTH_MEMORY_CENSUS_INTERVAL_MS: u64 = 30_000;
 /// How long a `memory.census` request may take when its body names no
 /// `deadline_ms`: the default call timeout of the subc client the census
 /// clients use.
@@ -2714,10 +2706,10 @@ pub struct HealthDiagnosticRollup {
     pub findings_metrics: Value,
     index_plane_outages: Vec<index_planes::IndexPlaneOutage>,
     pub storage_disk: Arc<[storage_disk::Observation]>,
-    /// The full memory census `memory.census` serves. It is measured at its
-    /// own cadence (see [`HEALTH_MEMORY_CENSUS_INTERVAL_MS`]), so a rollup may
-    /// carry forward the census an earlier rollup measured; sharing it by
-    /// `Arc` keeps that carry free.
+    /// The full memory census `memory.census` serves. It is measured only
+    /// when a read asks for it (see [`census_reuse`]), so a rollup may carry
+    /// forward the census an earlier rollup measured; sharing it by `Arc`
+    /// keeps that carry free.
     pub memory_census: Arc<Value>,
     /// When `memory_census` was measured, on the cache clock. `None` until
     /// the rollup that measured it is published, which stamps it with the
@@ -3196,49 +3188,6 @@ impl HealthRollupCache {
         census
     }
 
-    /// Whether the next rollup may carry the published census forward instead
-    /// of measuring a new one: it covers exactly the roots in `actor_entries`,
-    /// every census request made so far was made before the rollup that
-    /// measured it, and it is younger than
-    /// [`HEALTH_MEMORY_CENSUS_INTERVAL_MS`]. Returns the request count read
-    /// now, which a census measured by this rollup answers, and the census to
-    /// carry with its measurement time and answered count.
-    fn reusable_memory_census(
-        &self,
-        actor_entries: &[(ProjectRootId, Arc<AppContext>)],
-    ) -> (u64, Option<CarriedCensus>) {
-        let requests = self.census_requests.load(Ordering::Acquire);
-        let published = self.published_snapshot();
-        let Some(measured_at_ms) = published.memory_census_at_ms else {
-            return (requests, None);
-        };
-        if requests > published.memory_census_answers
-            || published.generation == 0
-            || self.now_ms().saturating_sub(measured_at_ms) >= HEALTH_MEMORY_CENSUS_INTERVAL_MS
-        {
-            return (requests, None);
-        }
-        // A root that was bound or dropped since must show in the census at
-        // once, not after the interval.
-        let Some(rows) = published
-            .memory_census
-            .get("roots")
-            .and_then(Value::as_object)
-        else {
-            return (requests, None);
-        };
-        let same_roots = rows.len() == actor_entries.len()
-            && actor_entries
-                .iter()
-                .all(|(root_id, _)| rows.contains_key(&root_id.as_path().display().to_string()));
-        let carried = same_roots.then(|| CarriedCensus {
-            census: Arc::clone(&published.memory_census),
-            measured_at_ms,
-            answers: published.memory_census_answers,
-        });
-        (requests, carried)
-    }
-
     /// Start a rollup now for a census read that is waiting, if the rollup
     /// thread runs. A full wake channel already holds a wake, and the thread
     /// ends its quiet period on any wake while a census read waits.
@@ -3267,13 +3216,6 @@ impl HealthRollupCache {
     pub fn census_builds_for_test(&self) -> u64 {
         self.census_builds.load(Ordering::Relaxed)
     }
-}
-
-/// A published census a rollup carries forward instead of measuring.
-struct CarriedCensus {
-    census: Arc<Value>,
-    measured_at_ms: u64,
-    answers: u64,
 }
 
 /// Counts a census read as waiting for as long as it is alive.
@@ -3869,6 +3811,10 @@ mod rollup_stage_profile;
 #[path = "health/memory_engine_profile.rs"]
 mod memory_engine_profile;
 
+#[cfg(all(test, target_os = "linux"))]
+#[path = "health/rollup_bound_profile.rs"]
+mod rollup_bound_profile;
+
 // This offline probe needs the private thread handle to sample its CPU clock.
 #[cfg(all(test, target_os = "linux"))]
 #[path = "health/rollup_cpu_probe.rs"]
@@ -3949,9 +3895,11 @@ pub fn build_health_diagnostic_rollup_from_actors(
         backend_failure: Option<crate::semantic_index::EmbeddingBackendBuildHealth>,
         busy: bool,
         fully_ready: bool,
+        /// Set once every candidate is known; see `healthy_candidate`.
+        healthy: bool,
         attributed_bytes: u64,
         repair_entries_60s: Option<u64>,
-        watcher: Option<crate::context::WatcherCountersSnapshot>,
+        watcher: Option<Value>,
         disclaim_privacy: Option<bool>,
         standing: Option<StandingHealthEntry>,
         diagnostics_evidence: Value,
@@ -4109,9 +4057,10 @@ pub fn build_health_diagnostic_rollup_from_actors(
             backend_failure,
             busy,
             fully_ready,
+            healthy: false,
             attributed_bytes,
             repair_entries_60s,
-            watcher: Some(ctx.watcher_counters().snapshot()),
+            watcher: Some(json!(ctx.watcher_counters().snapshot())),
             disclaim_privacy: Some(ctx.config().bash.disclaim_privacy),
             standing,
             diagnostics_evidence: json!({
@@ -4138,6 +4087,7 @@ pub fn build_health_diagnostic_rollup_from_actors(
             backend_failure: None,
             busy: false,
             fully_ready: false,
+            healthy: false,
             attributed_bytes: 0,
             repair_entries_60s: None,
             watcher: None,
@@ -4208,13 +4158,18 @@ pub fn build_health_diagnostic_rollup_from_actors(
             && candidate
                 .watcher
                 .as_ref()
-                .is_none_or(|watcher| !health_failure_evidence(&json!(watcher)))
+                .is_none_or(|watcher| !health_failure_evidence(watcher))
     };
+    // Judged once per root: the sort below compares roots many times, and
+    // judging one reads all of its evidence.
+    for candidate in &mut candidates {
+        candidate.healthy = healthy_candidate(candidate);
+    }
     let ordinary_candidate =
-        |candidate: &RootCandidate| healthy_candidate(candidate) && candidate.standing.is_none();
+        |candidate: &RootCandidate| candidate.healthy && candidate.standing.is_none();
     let healthy_roots = candidates
         .iter()
-        .filter(|candidate| healthy_candidate(candidate))
+        .filter(|candidate| candidate.healthy)
         .count();
     let root_count = candidates.len();
     let index_plane_outages = cache
@@ -4230,6 +4185,10 @@ pub fn build_health_diagnostic_rollup_from_actors(
                     .then_with(|| left.root_label.cmp(&right.root_label))
             })
     });
+    // Timed on their own only in the offline profiles. The memory census
+    // reports the step list, so a production build keeps the steps it had.
+    #[cfg(test)]
+    rollup_mark!(timer, "root classification and sort");
     // Only fields used by diagnosis are copied for all roots. Rich health and
     // memory rendering stays capped, without discarding evidence for diagnosis.
     let diagnostics_roots = cache
@@ -4242,6 +4201,8 @@ pub fn build_health_diagnostic_rollup_from_actors(
                 .map(|candidate| (&candidate.health, &candidate.diagnostics_evidence)),
             cache.now_ms(),
         );
+    #[cfg(test)]
+    rollup_mark!(timer, "diagnosis evidence");
     let mut selected = 0;
     let roots: Vec<(String, Value)> = candidates
         .into_iter()
@@ -4303,7 +4264,7 @@ pub fn build_health_diagnostic_rollup_from_actors(
                     }
                 }
                 if let Some(watcher) = candidate.watcher {
-                    object.insert("watcher".to_string(), json!(watcher));
+                    object.insert("watcher".to_string(), watcher);
                 }
             }
             (root_label, value)

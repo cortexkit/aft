@@ -180,6 +180,7 @@ describe("OpenCode V2 tool surface", () => {
       aft_inspect: "df2669d92c1bbf5374f93f883c32503ab2c523a031a0fa6b2de6928aeb7e3eb9",
       aft_search: "1c16d12600c7f01d53d239f56b0793504ff09db3a987a723d77444a4f4a2491d",
       aft_conflicts: "3ece160b5ff9deb3348ba49db83947d783422ebd45af048acf06aa977439ae99",
+      bash_status: "bc43da34ca27e32752428c861c265ea904509c8dd72b3dab8630fb7c2212c6a1",
       aft_safety: "fb216b0b379bdc10a59160ecc19c8e4c20877a5941d81619f8754dc80766acdc",
       ast_grep_replace: "5d955a3c9141e89a731506f92df3b871af5e41ccfc3fb1b99b58bcb13f690aa6",
       ast_grep_search: "a42377def7ba5db5c47528aeed0c19f313d88b5f64472460c4cacc683220e67a",

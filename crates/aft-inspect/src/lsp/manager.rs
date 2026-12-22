@@ -8267,7 +8267,7 @@ pub fn walk_applicable_area(
     )
 }
 
-pub use super::applicability_cache::ApplicabilityMetrics;
+pub use super::applicability_cache::{metrics_for_canonical_root, ApplicabilityMetrics};
 
 #[doc(hidden)]
 pub use super::applicability_cache::InvalidationCause;

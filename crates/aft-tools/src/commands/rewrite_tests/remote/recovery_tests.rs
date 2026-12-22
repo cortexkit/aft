@@ -2218,6 +2218,36 @@ async fn runon_write_python_heredoc_refusal_never_submits_or_spawns() {
 }
 
 #[tokio::test]
+async fn runon_write_python_heredoc_in_a_temporary_copy_submits() {
+    let daemon = daemon(Script::Plain, "exec-remote/v1").await;
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = remote_test_context(dir.path());
+    let command = concat!(
+        "S=$TMPDIR/src; mkdir -p $S; tar -cf - . | tar -xf - -C $S; cd $S\n",
+        "python3 - <<'PY'\n",
+        "p='tracked.txt'; s=open(p).read(); open(p,'w').write(s.replace('fixture','changed'))\n",
+        "PY",
+    );
+    let response = handle_with_policy(
+        &ctx,
+        Some(launch(daemon.connection().clone())),
+        serde_json::json!({"command": command, "runon": "linux", "compressed": false}),
+    );
+    assert!(response.success, "{response:?}");
+    let done = terminal(
+        ctx.bash_background(),
+        response.data["task_id"].as_str().unwrap(),
+    )
+    .await;
+    assert_eq!(done.info.status, BgTaskStatus::Completed, "{done:?}");
+    assert_eq!(done.child_pid, None);
+    let runs = exec_runs(&daemon);
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0]["command"], command);
+    assert_eq!(fs::read_to_string(dir.path().join("tracked.txt")).unwrap(), "fixture\n");
+}
+
+#[tokio::test]
 async fn runon_write_check_never_refuses_without_runon() {
     let daemon = daemon(Script::Plain, "exec-remote/v1").await;
     let dir = tempfile::tempdir().unwrap();

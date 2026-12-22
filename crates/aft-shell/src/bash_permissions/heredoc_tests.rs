@@ -231,7 +231,12 @@ fn body_line_starting_with_the_delimiter_does_not_end_the_heredoc() {
     let command = "cat <<'END'\nENDING\nEND\ngit stash show; echo after";
     assert_eq!(
         patterns(command),
-        ["cat <<'END'\nENDING\nEND", "git stash show", "echo after"]
+        [
+            "cat <<'END'\nENDING\nEND",
+            "cat",
+            "git stash show",
+            "echo after"
+        ]
     );
 }
 
@@ -242,6 +247,7 @@ fn short_delimiter_prefix_of_a_code_line_does_not_end_the_heredoc() {
         patterns(command),
         [
             "cat <<'E'\nEffect.forkScoped(x)\nE",
+            "cat",
             "git stash show",
             "echo after"
         ]
@@ -739,7 +745,7 @@ fn literal_unquoted_body_can_be_masked() {
 fn unquoted_python_heredoc_with_plain_variable_can_be_masked() {
     let heredoc = "python3 - <<E\nE_PATH = open('$B/x.json')\nE";
     let command = format!("{heredoc}\ngit stash show");
-    assert_eq!(patterns(&command), [heredoc, "git stash show"]);
+    assert_eq!(patterns(&command), [heredoc, "python3 -", "git stash show"]);
 }
 
 #[test]
@@ -751,7 +757,11 @@ fn quoted_heredoc_then_fd_redirect_and_pipe_reads_both_commands() {
     assert!(!asks(combined).iter().any(|ask| ask.unreadable));
     assert_eq!(
         patterns(combined),
-        ["cat <<'EOF' 2>&1 | grep text\nbody\nEOF", "grep text"]
+        [
+            "cat <<'EOF' 2>&1 | grep text\nbody\nEOF",
+            "cat",
+            "grep text"
+        ]
     );
     for suffix in [" 2>&1", " | grep text"] {
         let control = asks(&format!("cat <<'EOF'{suffix}\nbody\nEOF\n"));
@@ -775,7 +785,7 @@ fn unquoted_body_with_plain_parameter_forms_can_be_masked() {
         let command = format!("{heredoc}\ngit stash show");
         assert_eq!(
             patterns(&command),
-            [heredoc.as_str(), "git stash show"],
+            [heredoc.as_str(), "cat", "git stash show"],
             "{body:?}"
         );
     }
