@@ -115,7 +115,9 @@ impl NativeStores {
         let (source_undo, source_checkpoints) = self.stores(from, &source);
         let (target_undo, target_checkpoints) = self.stores(to, &target);
         // Checkpoint commands can consult undo, so take their lock first.
-        let Some(checkpoint_fence) = source_checkpoints.try_copy_checkpoint_fence()? else {
+        let Some(checkpoint_fence) =
+            source_checkpoints.try_copy_checkpoint_fence(&source.session)?
+        else {
             return Ok(None);
         };
         let Some(undo_fence) =
@@ -367,7 +369,7 @@ impl SessionStores for NativeStores {
         let (ns, _agent, _native) = self.pinned(session, true)?;
         let (mut backups, mut checkpoints) = self.stores(session, &ns);
         let _checkpoint_fence = checkpoints
-            .try_copy_checkpoint_fence()?
+            .try_copy_checkpoint_fence(&ns.session)?
             .ok_or("checkpoint namespace is busy")?;
         let undo_fence = backups
             .try_copy_backup_fence(&ns.session, &backups, &ns.session)?
@@ -403,7 +405,10 @@ mod tests {
         };
         let ns = stores.resolve(&session).unwrap();
         let (_, checkpoints) = stores.stores(&session, &ns);
-        let fence = checkpoints.try_copy_checkpoint_fence().unwrap().unwrap();
+        let fence = checkpoints
+            .try_copy_checkpoint_fence(&ns.session)
+            .unwrap()
+            .unwrap();
         assert!(
             fence.path().starts_with(root.path()),
             "{}",

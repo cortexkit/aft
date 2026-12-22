@@ -18,15 +18,11 @@ impl CheckpointStore {
         store
     }
 
-    pub(crate) fn try_copy_checkpoint_fence(&self) -> Result<Option<fs_lock::LockGuard>, String> {
-        let lock_path = self.mutation_lock_path();
-        let parent = lock_path.parent().ok_or("invalid checkpoint lock path")?;
-        crate::backup::create_private_dir_all(parent).map_err(|error| error.to_string())?;
-        match fs_lock::try_acquire_until(&lock_path, Instant::now()) {
-            Ok(guard) => Ok(Some(guard)),
-            Err(fs_lock::AcquireError::Timeout) => Ok(None),
-            Err(error) => Err(error.to_string()),
-        }
+    pub(crate) fn try_copy_checkpoint_fence(
+        &self,
+        session: &str,
+    ) -> Result<Option<fs_lock::LockGuard>, String> {
+        try_checkpoint_fence(&self.mutation_lock_path(Some(session)))
     }
 
     pub fn set_portable_registry(&mut self, registry: Arc<dyn ProjectRegistry>) {
@@ -111,7 +107,7 @@ impl CheckpointStore {
     /// snapshot may carry.
     fn hydrate_bounded(&mut self, session: &str) -> Result<(), String> {
         let _lock = self
-            .acquire_mutation_lock()
+            .acquire_mutation_lock(Some(session))
             .map_err(|error| error.to_string())?;
         self.hydrate_portable_checkpoints_locked(session, true, false)
     }
@@ -288,7 +284,7 @@ impl CheckpointStore {
         groups: &[(SnapshotGroup, Vec<PathBuf>)],
     ) -> Result<(), String> {
         let _lock = self
-            .acquire_mutation_lock()
+            .acquire_mutation_lock(Some(session))
             .map_err(|error| error.to_string())?;
         self.install_portable_checkpoints_locked(session, groups, false)
     }
