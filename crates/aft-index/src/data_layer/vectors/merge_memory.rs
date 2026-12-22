@@ -9,7 +9,9 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+#[cfg(not(test))]
+use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use aft_store::ids::SegmentId;
 use aft_store::vector::ModelId;
@@ -31,9 +33,27 @@ struct Measured {
 /// share one entry for each of the repository's models.
 type Key = (PathBuf, ModelId);
 
-fn measured() -> &'static Mutex<HashMap<Key, Measured>> {
-    static MEASURED: OnceLock<Mutex<HashMap<Key, Measured>>> = OnceLock::new();
-    MEASURED.get_or_init(Mutex::default)
+/// The entries still current at `now_ms`; older ones are dropped here, also
+/// those of repositories nobody asks about any more.
+fn measured(now_ms: u64) -> MutexGuard<'static, HashMap<Key, Measured>> {
+    #[cfg(not(test))]
+    let measured = {
+        static MEASURED: OnceLock<Mutex<HashMap<Key, Measured>>> = OnceLock::new();
+        MEASURED.get_or_init(Mutex::default)
+    };
+    // Each test sets its own clock, which must not expire another test's entries.
+    #[cfg(test)]
+    let measured = {
+        thread_local! {
+            static MEASURED: &'static Mutex<HashMap<Key, Measured>> = Box::leak(Box::default());
+        }
+        MEASURED.with(|measured| *measured)
+    };
+    let mut measured = measured
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    measured.retain(|_, entry| current(entry.at_ms, now_ms));
+    measured
 }
 
 fn current(at_ms: u64, now_ms: u64) -> bool {
@@ -43,11 +63,7 @@ fn current(at_ms: u64, now_ms: u64) -> bool {
 
 /// Keeps what an attempt that merged nothing measured.
 pub(super) fn remember(family: &Path, model: ModelId, now_ms: u64, live: LiveBytes) {
-    let mut measured = measured()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    measured.retain(|_, entry| current(entry.at_ms, now_ms));
-    measured.insert(
+    measured(now_ms).insert(
         (family.to_path_buf(), model),
         Measured {
             at_ms: now_ms,
@@ -58,10 +74,34 @@ pub(super) fn remember(family: &Path, model: ModelId, now_ms: u64, live: LiveByt
 
 /// What the last rejected attempt measured, unless that is too long ago.
 pub(super) fn recall(family: &Path, model: ModelId, now_ms: u64) -> Option<Arc<LiveBytes>> {
-    measured()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    measured(now_ms)
         .get(&(family.to_path_buf(), model))
-        .filter(|entry| current(entry.at_ms, now_ms))
         .map(|entry| Arc::clone(&entry.live))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lookup_drops_every_expired_entry_and_keeps_the_others() {
+        let model = aft_store::vector::ModelIdentity {
+            name: "test".into(),
+            revision: "1".into(),
+            dimensions: 2,
+            normalized: false,
+            text_template: 1,
+            chunk_template: 1,
+        }
+        .id();
+        let [old, newer, other] = ["old", "newer", "other"].map(Path::new);
+        remember(old, model, 0, LiveBytes::new());
+        remember(newer, model, 1, LiveBytes::new());
+        assert!(recall(other, model, KEEP_MS).is_none());
+        // A clock before the expiry shows what the map holds without dropping
+        // anything itself.
+        let held = measured(1);
+        assert!(!held.contains_key(&(old.to_path_buf(), model)));
+        assert!(held.contains_key(&(newer.to_path_buf(), model)));
+    }
 }
