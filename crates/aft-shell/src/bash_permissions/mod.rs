@@ -9,6 +9,8 @@ pub mod host_lane_analyzer;
 pub mod scan;
 #[doc(hidden)]
 pub mod synthetic_load;
+#[doc(hidden)]
+pub mod unsafe_kill;
 #[cfg(unix)]
 pub(crate) mod writes;
 

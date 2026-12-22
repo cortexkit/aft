@@ -63,7 +63,7 @@ fn is_load_device(word: &str) -> bool {
     matches!(word, "/dev/zero" | "/dev/urandom")
 }
 
-fn text<'a>(source: &'a str, node: Node<'_>) -> &'a str {
+pub(super) fn text<'a>(source: &'a str, node: Node<'_>) -> &'a str {
     node.utf8_text(source.as_bytes()).unwrap_or("")
 }
 
@@ -80,16 +80,32 @@ fn literal_word(source: &str, node: Node<'_>) -> Option<String> {
 }
 
 fn command_words(source: &str, node: Node<'_>) -> Vec<Option<String>> {
+    command_word_nodes(source, node)
+        .into_iter()
+        .map(|word| {
+            if bare_comparison_word(word, source) {
+                // Bash treats `=~` as literal here, but `literal_word` rejects unquoted `~`.
+                Some(text(source, word).to_owned())
+            } else {
+                // Keep unknown words in place so a dynamic command name or option
+                // value cannot make a later argument look like the executable.
+                literal_word(source, word)
+            }
+        })
+        .collect()
+}
+
+/// The words of a simple command in order, without assignments and redirects.
+pub(super) fn command_word_nodes<'tree>(source: &str, node: Node<'tree>) -> Vec<Node<'tree>> {
     let mut words = Vec::new();
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         if bare_comparison_word(child, source) {
-            // Bash treats `=~` as literal here, but `literal_word` rejects unquoted `~`.
-            words.push(Some(text(source, child).to_owned()));
+            words.push(child);
         } else if !child.is_named() {
             continue;
         } else if child.kind() == "command_elements" {
-            words.extend(command_words(source, child));
+            words.extend(command_word_nodes(source, child));
         } else if !matches!(
             child.kind(),
             "variable_assignment"
@@ -98,22 +114,20 @@ fn command_words(source: &str, node: Node<'_>) -> Vec<Option<String>> {
                 | "herestring_redirect"
                 | "redirection"
         ) {
-            // Keep unknown words in place so a dynamic command name or option
-            // value cannot make a later argument look like the executable.
-            words.push(literal_word(source, child));
+            words.push(child);
         }
     }
     words
 }
 
-fn command_name(words: &Words, fold_executable_case: bool) -> Option<Cow<'_, str>> {
+pub(super) fn command_name(words: &Words, fold_executable_case: bool) -> Option<Cow<'_, str>> {
     let name = basename(words.first()?.as_deref()?);
     Some(fold_basename(name, fold_executable_case))
 }
 
 /// Peel only known execution wrappers and launcher options. In particular,
 /// `command -v yes` is a lookup, and `xargs -Iyes echo yes` executes echo.
-fn executable_words(
+pub(super) fn executable_words(
     words: &Words,
     fold_executable_case: bool,
 ) -> Option<(Vec<Option<String>>, bool)> {

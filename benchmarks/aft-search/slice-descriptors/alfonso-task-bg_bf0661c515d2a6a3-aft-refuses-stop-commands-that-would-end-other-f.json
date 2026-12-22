@@ -1,0 +1,9 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "note": "Bash refuses pkill, killall and kill forms that would end unrelated programs of the same user; no ranking or routing change."
+}
