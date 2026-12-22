@@ -266,7 +266,9 @@ impl Agent {
         if current.identity() != ssh.identity() {
             return Err(unverified());
         }
-        caller.verify_image(ssh, Program::Ssh)?;
+        other_program(caller.verify_image(ssh, Program::Ssh), || {
+            caller.recheck(&self.policy.session, Program::Ssh)
+        })?;
         Ok(current)
     }
 
@@ -349,6 +351,17 @@ impl Agent {
 const SANDBOXED_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 const MAX_PACKET: usize = 1024 * 1024;
+
+/// Tell another program of this call apart from a caller that isn't part of it.
+fn other_program(image: Result<()>, session: impl FnOnce() -> Result<()>) -> Result<()> {
+    image.or_else(|_| {
+        session()?;
+        Err(Refusal::SecretProgramNotServed {
+            program: Program::Ssh,
+        })
+    })
+}
+
 fn unverified() -> Refusal<'static> {
     Refusal::SecretCallerUnverified {
         program: Program::Ssh,
@@ -1071,6 +1084,19 @@ mod tests {
         }
         assert_eq!(image_checks.load(Ordering::SeqCst), 0);
         assert!(admit_request(&[11], || Ok(()), || Err::<(), _>(unverified())).is_err());
+    }
+
+    #[test]
+    fn another_program_of_the_call_is_told_apart_from_an_outside_caller() {
+        assert!(other_program(Ok(()), || unreachable!()).is_ok());
+        assert!(matches!(
+            other_program(Err(unverified()), || Ok(())),
+            Err(Refusal::SecretProgramNotServed { .. })
+        ));
+        assert!(matches!(
+            other_program(Err(unverified()), || Err(unverified())),
+            Err(Refusal::SecretCallerUnverified { .. })
+        ));
     }
 
     #[test]

@@ -132,6 +132,11 @@ pub enum Refusal<'a> {
     SecretCallerUnverified {
         program: Program,
     },
+    /// A program of this command asked, but only `program` itself is served. For
+    /// ssh, this is what `ssh-add` and an ssh from another installation get.
+    SecretProgramNotServed {
+        program: Program,
+    },
     SecretCommandTooLong,
     SecretRequestInvalid {
         reason: SecretRequestInvalidReason,
@@ -276,6 +281,7 @@ impl Refusal<'_> {
             Self::SecretNotMaskable => ("secret_not_maskable", "AFT could not hide this secret in the command's output, so nothing was sent."),
             Self::SecretCardLost => ("secret_card_lost", "The approval card closed before an answer (AFT stopped or lost its connection); run the command again."),
             Self::SecretCallerUnverified { .. } => ("secret_caller_unverified", "{program} asked for a secret from outside this command's process session, so nothing was sent."),
+            Self::SecretProgramNotServed { .. } => ("secret_caller_unverified", "{program} asked for a secret from outside this command's process session, so nothing was sent."),
             Self::SecretCommandTooLong => ("secret_command_too_long", "The command is too long to show on an approval card (over 2,048 bytes); the command did not run."),
             Self::SecretRequestInvalid { .. } => ("secret_request_invalid", "AFT could not build a valid approval request ({reason}); nothing was sent."),
             Self::SshTooOld => ("ssh_too_old", "This ssh is older than OpenSSH 8.9 and can't report the server it logs in to, so AFT sent no signature."),
@@ -308,6 +314,7 @@ impl Refusal<'_> {
         match self {
             Self::SecretNotApproved { program }
             | Self::SecretCallerUnverified { program }
+            | Self::SecretProgramNotServed { program }
             | Self::SecretVaultFeatureOff { program } => {
                 template.replace("{program}", program.as_str())
             }
@@ -495,6 +502,14 @@ mod tests {
         },
         "secret_caller_unverified",
         "git asked for a secret from outside this command's process session, so nothing was sent."
+    );
+    golden!(
+        secret_program_not_served,
+        Refusal::SecretProgramNotServed {
+            program: Program::Ssh
+        },
+        "secret_caller_unverified",
+        "ssh asked for a secret from outside this command's process session, so nothing was sent."
     );
     golden!(
         secret_command_too_long,
