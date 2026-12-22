@@ -124,7 +124,7 @@ $since = Get-Date
 $PSNativeCommandUseErrorActionPreference = $false
 try {
     # The end-to-end secret tests need a standard user; they run further down.
-    rustup run $toolchain cargo test @testArgs windows_mxc --skip windows_mxc_secrets_end_to_end --test-threads=1
+    rustup run $toolchain cargo test @testArgs windows_mxc --skip windows_mxc_secrets_end_to_end --test-threads=1 --show-output
     $suiteExit = $LASTEXITCODE
     $failures = 0
     # Keep every sample even if the integration suite or an earlier sample failed.

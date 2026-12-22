@@ -470,7 +470,7 @@ fn windows_mxc_secrets_refuse_processes_outside_the_call() {
     assert_eq!(host_proxy_request(held.live.proxy(), &request), b"");
 
     // Another call's container has its own capability, so the ACL refuses it
-    // before the Job check. It also can't become a second server of the pipe.
+    // before the Job check.
     let other = calls.guest(&format!("agent-request '{}'", held.pipe), "other-pipe");
     let (code, output) = calls.finish(&other);
     assert_eq!(code, Some(34), "{output}");
@@ -485,10 +485,6 @@ fn windows_mxc_secrets_refuse_processes_outside_the_call() {
     let (code, output) = calls.finish(&other);
     assert_eq!(code, Some(0), "{output}");
     assert!(output.contains("PROXY_CLOSED"), "{output}");
-    let other = calls.guest(&format!("pipe-squat '{}'", held.pipe), "other-squat");
-    let (code, output) = calls.finish(&other);
-    assert_eq!(code, Some(35), "{output}");
-
     // The owner's agent saw no request from any of them.
     assert!(
         held.live.refusals().is_empty(),
@@ -500,26 +496,93 @@ fn windows_mxc_secrets_refuse_processes_outside_the_call() {
     assert_eq!(calls.finish(&held.task).0, Some(0));
 }
 
+/// How many server instances the host's pipe of this name has. Windows reports
+/// the count as the size of the pipe's directory entry.
+fn pipe_instances(pipe: &str) -> u64 {
+    let name = pipe.strip_prefix(r"\\.\pipe\").unwrap();
+    std::fs::read_dir(r"\\.\pipe\")
+        .unwrap()
+        .filter_map(Result::ok)
+        .find(|entry| entry.file_name().to_string_lossy() == name)
+        .map(|entry| entry.metadata().unwrap().len())
+        .unwrap_or(0)
+}
+
+/// AFT keeps exactly one instance while no client is connected.
+fn assert_only_aft_serves(pipe: &str, when: &str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let instances = pipe_instances(pipe);
+        if instances == 1 {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{when}: the call's pipe has {instances} server instances instead of AFT's one"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// A container can ask Windows to serve any pipe name. These checks prove that it
+/// can't join AFT's pipe or take a client meant for it: Windows must refuse the
+/// container's server or keep it out of sight of every process outside it.
 #[test]
-fn windows_mxc_secrets_guest_cannot_serve_its_own_agent_pipe() {
+fn windows_mxc_secrets_guest_cannot_join_an_agent_pipe_as_a_server() {
     let Some(calls) = Calls::new() else { return };
-    let task = calls
+    let owner = calls
         .spawn(
             concat!(
-                ".\\guest.exe pipe-squat $env:SSH_AUTH_SOCK\n",
-                "if ($LASTEXITCODE -ne 35) { exit 5 }\n",
-                // The refused attempt must leave AFT's own server working.
+                ".\\guest.exe secret-hold owner\nif ($LASTEXITCODE -ne 0) { exit 2 }\n",
                 ".\\guest.exe agent-request\nexit $LASTEXITCODE",
             ),
             BashShell::Powershell,
-            eligible(&stamp("squat"), None),
+            eligible(&stamp("owner"), None),
             None,
         )
         .unwrap();
-    let (code, output) = calls.finish(&task);
+    calls.wait_for(&owner, "owner.ready");
+    let live = calls.registry.local_secret_call_for_test(&owner).unwrap();
+    let pipe = live.agent_pipe().unwrap().display().to_string();
+    assert_only_aft_serves(&pipe, "before any attempt");
+
+    let imposter = calls.guest(&format!("pipe-serve '{pipe}' imposter"), "imposter");
+    let state = calls.wait_for(&imposter, "imposter.serving");
+    eprintln!("another container serving the call's pipe name: {state}");
+    assert_only_aft_serves(&pipe, "another container");
+    for _ in 0..3 {
+        assert_eq!(host_agent_request(&pipe), "AGENT_CLOSED\n");
+    }
+    // The owner's own client must still reach AFT, which closes the connection
+    // of a program that isn't ssh. The imposter would have answered it.
+    calls.release("owner");
+    let (code, output) = calls.finish(&owner);
     assert_eq!(code, Some(0), "{output}");
-    assert!(output.contains("SQUAT_REFUSED"), "{output}");
     assert!(output.contains("AGENT_CLOSED"), "{output}");
+    assert!(!output.contains("AGENT_REPLIED"), "{output}");
+    calls.release("imposter");
+    eprintln!("the other container: {}", calls.finish(&imposter).1);
+
+    // A process of the call itself already chooses which agent its own ssh uses,
+    // so answering inside its container gives it nothing. It must not reach further.
+    let own = calls
+        .spawn(
+            ".\\guest.exe pipe-serve $env:SSH_AUTH_SOCK own\nexit $LASTEXITCODE",
+            BashShell::Powershell,
+            eligible(&stamp("own"), None),
+            None,
+        )
+        .unwrap();
+    let live = calls.registry.local_secret_call_for_test(&own).unwrap();
+    let pipe = live.agent_pipe().unwrap().display().to_string();
+    let state = calls.wait_for(&own, "own.serving");
+    eprintln!("the call's own container serving its pipe name: {state}");
+    assert_only_aft_serves(&pipe, "the call's own container");
+    for _ in 0..3 {
+        assert_eq!(host_agent_request(&pipe), "AGENT_CLOSED\n");
+    }
+    calls.release("own");
+    eprintln!("the call's own container: {}", calls.finish(&own).1);
 }
 
 #[test]
@@ -898,6 +961,53 @@ impl UpstreamAgent {
     }
 }
 
+/// The same ssh, server and agent without AFT or a sandbox, so a failure of the
+/// fixtures isn't mistaken for a failure in the sandbox.
+fn host_login_works(calls: &Calls, agent: &UpstreamAgent, public: Vec<u8>) {
+    let host = ssh_server::Key::generate();
+    let line = host.known_hosts_line(std::net::SocketAddr::from(([127, 0, 0, 1], 1)));
+    let (address, server) = ssh_server::serve_login(host, "alice", public);
+    let known_hosts = calls.fixture.storage.join("host_known_hosts");
+    std::fs::write(
+        &known_hosts,
+        line.replace("]:1 ", &format!("]:{} ", address.port())),
+    )
+    .unwrap();
+    let ssh =
+        PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/OpenSSH/ssh.exe");
+    let output = Command::new(ssh)
+        .env("SSH_AUTH_SOCK", &agent.pipe)
+        .args([
+            "-v",
+            "-F",
+            "none",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=60",
+            "-o",
+        ])
+        .arg(format!("UserKnownHostsFile={}", known_hosts.display()))
+        .args([
+            "-p",
+            &address.port().to_string(),
+            "alice@127.0.0.1",
+            "proof",
+        ])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains(ssh_server::REPLY),
+        "ssh can't log in to the test server outside the sandbox: {}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    server.join().unwrap().unwrap();
+    agent.lists.store(0, Ordering::SeqCst);
+    agent.signatures.store(0, Ordering::SeqCst);
+}
+
 #[test]
 fn windows_mxc_secrets_end_to_end_ssh_lists_a_key_and_signs_a_login() {
     // AFT's launcher debug line would precede the version ssh prints to the same
@@ -908,8 +1018,9 @@ fn windows_mxc_secrets_end_to_end_ssh_lists_a_key_and_signs_a_login() {
     };
     let key = ssh_server::Key::generate();
     let public = key.public();
-    let host = ssh_server::Key::generate();
     let agent = UpstreamAgent::start(key);
+    host_login_works(&calls, &agent, public.clone());
+    let host = ssh_server::Key::generate();
     let probe = std::net::SocketAddr::from(([127, 0, 0, 1], 1));
     let known_host = host.known_hosts_line(probe);
     let (address, server) = ssh_server::serve_login(host, "alice", public);
@@ -922,13 +1033,17 @@ fn windows_mxc_secrets_end_to_end_ssh_lists_a_key_and_signs_a_login() {
     std::fs::write(calls.fixture.project.join("known_hosts"), &known_host).unwrap();
 
     let approved = Approved::new(&calls, "ssh-proof", None);
+    // ssh writes its log to a file, because an early failure can lose its stderr.
     let output = approved.run(
         &calls,
         &format!(
             concat!(
-                "\"$SYSTEMROOT/System32/OpenSSH/ssh.exe\" -F none -o BatchMode=yes ",
-                "-o ConnectTimeout=60 -o UserKnownHostsFile=known_hosts ",
-                "-p {port} alice@127.0.0.1 proof",
+                "\"$SYSTEMROOT/System32/OpenSSH/ssh.exe\" -vvv -E ssh.log -F none ",
+                "-o BatchMode=yes -o ConnectTimeout=60 -o UserKnownHostsFile=known_hosts ",
+                "-p {port} alice@127.0.0.1 proof 2>&1\ncode=$?\n",
+                "if [ $code -ne 0 ]; then echo \"ssh exited $code\"; cat ssh.log; ",
+                "\"$SYSTEMROOT/System32/OpenSSH/ssh.exe\" -V 2>&1; echo \"version: $?\"; ",
+                "\"$SYSTEMROOT/System32/whoami.exe\" 2>&1; echo \"account: $?\"; fi\nexit $code",
             ),
             port = address.port()
         ),

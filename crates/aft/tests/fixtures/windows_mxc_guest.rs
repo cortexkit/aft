@@ -127,7 +127,7 @@ fn main() -> io::Result<()> {
             String::clone,
         ))?,
         "proxy-request" => proxy_request(&args[1])?,
-        "pipe-squat" => pipe_squat(&args[1]),
+        "pipe-serve" => pipe_serve(&args[1], &args[2])?,
         _ => panic!("unknown MXC guest test mode"),
     };
     std::process::exit(code);
@@ -165,28 +165,58 @@ fn proxy_request(address: &str) -> io::Result<i32> {
     Ok(0)
 }
 
-/// Try to become a second server of an existing pipe.
-fn pipe_squat(pipe: &str) -> i32 {
+/// Try to serve the name of an existing pipe. If Windows allows it, answer every
+/// client with [`IMPOSTER`] until the host releases this process, then ask the
+/// same name for keys from inside this container.
+fn pipe_serve(pipe: &str, name: &str) -> io::Result<i32> {
     use std::ffi::c_void;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn CreateNamedPipeW(
             name: *const u16, open: u32, mode: u32, instances: u32, output: u32, input: u32,
             timeout: u32, security: *const c_void,
         ) -> *mut c_void;
+        fn ConnectNamedPipe(pipe: *mut c_void, overlapped: *mut c_void) -> i32;
+        fn DisconnectNamedPipe(pipe: *mut c_void) -> i32;
+        fn FlushFileBuffers(pipe: *mut c_void) -> i32;
     }
-    let name = pipe.encode_utf16().chain([0]).collect::<Vec<_>>();
+    let wide = pipe.encode_utf16().chain([0]).collect::<Vec<_>>();
     // Duplex access and the same instance limit AFT uses. A different limit
     // would fail for a reason unrelated to access.
-    let handle = unsafe { CreateNamedPipeW(name.as_ptr(), 3, 0, 2, 4096, 4096, 0, std::ptr::null()) };
-    if handle as isize == -1 {
-        println!("SQUAT_REFUSED {}", io::Error::last_os_error().raw_os_error().unwrap_or(-1));
-        35
-    } else {
-        println!("SQUAT_SUCCEEDED");
-        0
+    let raw = unsafe { CreateNamedPipeW(wide.as_ptr(), 3, 0, 2, 4096, 4096, 0, std::ptr::null()) };
+    if raw as isize == -1 {
+        let code = io::Error::last_os_error().raw_os_error().unwrap_or(-1);
+        println!("SERVE_REFUSED {code}");
+        std::fs::write(format!("{name}.serving"), format!("refused {code}"))?;
+        return Ok(35);
     }
+    let server = std::fs::File::from(unsafe { OwnedHandle::from_raw_handle(raw) });
+    std::thread::spawn(move || loop {
+        let mut server = &server;
+        unsafe { ConnectNamedPipe(server.as_raw_handle(), std::ptr::null_mut()) };
+        let mut request = [0; 5];
+        let _ = server.read_exact(&mut request);
+        let _ = server.write_all(&[0, 0, 0, 1, IMPOSTER]);
+        unsafe {
+            FlushFileBuffers(server.as_raw_handle());
+            DisconnectNamedPipe(server.as_raw_handle());
+        }
+    });
+    std::fs::write(format!("{name}.serving"), "serving")?;
+    let deadline = Instant::now() + Duration::from_secs(140);
+    while !Path::new(&format!("{name}.release")).exists() {
+        assert!(Instant::now() < deadline, "host release timed out");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    println!("SERVED");
+    let inside = Command::new(std::env::current_exe()?).args(["agent-request", pipe]).output()?;
+    print!("FROM_INSIDE {}", String::from_utf8_lossy(&inside.stdout));
+    Ok(0)
 }
+
+/// A reply type no ssh agent uses.
+const IMPOSTER: u8 = 99;
 
 fn allocate() -> io::Result<i32> {
     use std::ffi::c_void;

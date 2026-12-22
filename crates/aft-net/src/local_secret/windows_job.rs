@@ -314,8 +314,8 @@ fn sid_text(sid: PSID) -> io::Result<String> {
 /// The user gets full access. A sandboxed call's capability gets read and write,
 /// which is what ssh asks for when it opens an agent pipe. On pipes, write also
 /// includes the right to create another server instance. The sandbox test
-/// `windows_mxc_secrets_guest_cannot_serve_its_own_agent_pipe` checks that a
-/// container still can't do that.
+/// `windows_mxc_secrets_guest_cannot_join_an_agent_pipe_as_a_server` checks that
+/// a container still can't add one to AFT's pipe.
 #[cfg(windows)]
 fn helper_pipe_access(user: &str, capability: Option<&CallCapability>) -> String {
     let mut access = format!("D:P(A;;GA;;;{user})");
