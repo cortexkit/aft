@@ -247,7 +247,8 @@ pub fn handle_batch(req: &RawRequest, ctx: &AppContext) -> Response {
 
     write_result.append_lsp_diagnostics_to(&mut result);
     write_result.append_reformatted_excerpt_to(&mut result);
-    let final_content = write_result.final_content(&path).unwrap_or(&content);
+    let unreadable = write_result.text_if_unreadable(&content);
+    let final_content = write_result.final_content(&path).unwrap_or(unreadable);
     edit::attach_edit_diff(&mut result, &req.params, file, &source, final_content);
     Response::success(&req.id, result)
 }

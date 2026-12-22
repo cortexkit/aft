@@ -101,9 +101,9 @@ struct AppliedHunkResult {
     after: String,
     delete_lines: Option<usize>,
     rollback_skipped_reason: Option<&'static str>,
-    /// Someone else changed the file before it could be formatted, so `after`
-    /// is their version.
-    newer_version_kept: bool,
+    /// Why the file was not formatted. After "file_changed" or "file_deleted",
+    /// `after` is what someone else left: their version, or nothing.
+    format_skipped_reason: Option<String>,
 }
 
 struct DiffEntry {
@@ -565,30 +565,36 @@ fn write_patched_file(
         return Err("produced invalid syntax (rolled back)".to_string());
     }
 
+    let on_disk = edit::mutation::read_regular_text(path).ok();
+    let deleted = on_disk.is_none() && write_result.deleted_before_format();
     let final_content =
-        edit::mutation::read_regular_text(path).unwrap_or_else(|_| content.to_string());
+        on_disk.unwrap_or_else(|| write_result.text_if_unreadable(content).to_string());
     let change_type = if existed {
         FileChangeType::CHANGED
     } else {
         FileChangeType::CREATED
     };
-    ctx.lsp_notify_watched_config_file(path, change_type);
-    if !patch_wants_diagnostics(params) {
-        let _ = ctx.lsp_post_write(path, &final_content, params);
-    } else if admission.may_remove_later(path) {
-        // A later hunk could delete or move this path. Send its write while
-        // the file is still present, just as a patch without diagnostics does.
-        let mut notify_params = params.clone();
-        notify_params["diagnostics"] = Value::Bool(false);
-        let _ = ctx.lsp_post_write(path, &final_content, &notify_params);
-    } else {
-        ctx.add_pending_tier2_paths([path.to_path_buf()]);
+    // Opening a deleted file in the language server would bring its text back
+    // there, so leave that file out.
+    if !deleted {
+        ctx.lsp_notify_watched_config_file(path, change_type);
+        if !patch_wants_diagnostics(params) {
+            let _ = ctx.lsp_post_write(path, &final_content, params);
+        } else if admission.may_remove_later(path) {
+            // A later hunk could delete or move this path. Send its write while
+            // the file is still present, just as a patch without diagnostics does.
+            let mut notify_params = params.clone();
+            notify_params["diagnostics"] = Value::Bool(false);
+            let _ = ctx.lsp_post_write(path, &final_content, &notify_params);
+        } else {
+            ctx.add_pending_tier2_paths([path.to_path_buf()]);
+        }
     }
     Ok(PatchedFile {
         final_content,
         snapshot_taken,
         rollback_skipped_reason: write_result.rollback_skipped_reason(),
-        newer_version_kept: write_result.format_skipped_reason.as_deref() == Some("file_changed"),
+        format_skipped_reason: write_result.format_skipped_reason,
     })
 }
 
@@ -596,7 +602,7 @@ struct PatchedFile {
     final_content: String,
     snapshot_taken: bool,
     rollback_skipped_reason: Option<&'static str>,
-    newer_version_kept: bool,
+    format_skipped_reason: Option<String>,
 }
 
 struct UpdateFailure {
@@ -819,13 +825,13 @@ fn created_file_syntax_checks(
 ///
 /// The created-file syntax notice does not name its file, and a patch can create
 /// several. `created` maps each created file to the index of the reply line
-/// that created it ("Created" or "Updated and moved"). `newer_versions` maps
-/// each file someone else changed to its reply line and its notice.
+/// that created it ("Created" or "Updated and moved"). `overtaken` maps each
+/// file someone else changed or deleted to its reply line and its notice.
 fn insert_file_notices(
     output_lines: &mut Vec<String>,
     created: &HashMap<PathBuf, usize>,
     checks: &HashMap<PathBuf, edit::CreatedFileSyntax>,
-    newer_versions: HashMap<PathBuf, (usize, String)>,
+    overtaken: HashMap<PathBuf, (usize, String)>,
 ) {
     let mut notices: Vec<(usize, String)> = checks
         .iter()
@@ -837,7 +843,7 @@ fn insert_file_notices(
             };
             Some((*created.get(path)?, notice))
         })
-        .chain(newer_versions.into_values())
+        .chain(overtaken.into_values())
         .collect();
     // Insert from the bottom up so earlier reply-line indices stay valid.
     notices.sort_by(|a, b| b.0.cmp(&a.0));
@@ -901,7 +907,7 @@ fn apply_add(
         after: written.final_content,
         delete_lines: None,
         rollback_skipped_reason: None,
-        newer_version_kept: written.newer_version_kept,
+        format_skipped_reason: written.format_skipped_reason,
     })
 }
 
@@ -936,7 +942,7 @@ fn apply_delete(
         after: String::new(),
         delete_lines: Some(deletions),
         rollback_skipped_reason: None,
-        newer_version_kept: false,
+        format_skipped_reason: None,
     })
 }
 
@@ -1012,7 +1018,7 @@ fn apply_update(
             after: written.final_content,
             delete_lines: None,
             rollback_skipped_reason: written.rollback_skipped_reason,
-            newer_version_kept: written.newer_version_kept,
+            format_skipped_reason: written.format_skipped_reason,
         })
     }
 }
@@ -1170,7 +1176,7 @@ fn apply_move_update(
         after: written.final_content,
         delete_lines: None,
         rollback_skipped_reason: None,
-        newer_version_kept: written.newer_version_kept,
+        format_skipped_reason: written.format_skipped_reason,
     })
 }
 
@@ -1420,7 +1426,7 @@ fn patch_diagnostics(
         if hunk.move_path.is_some() {
             final_writes.remove(hunk.file_path.as_path());
         }
-        if hunk.kind == "delete" {
+        if hunk.kind == "delete" || hunk.format_skipped_reason.as_deref() == Some("file_deleted") {
             final_writes.remove(hunk.display_path.as_path());
         } else {
             final_writes.insert(hunk.display_path.as_path(), hunk.after.as_str());
@@ -1487,17 +1493,21 @@ fn apply_patch(
     // file away removes it; the syntax check reads the final content after
     // the loop.
     let mut created: HashMap<PathBuf, usize> = HashMap::new();
-    // Files someone else changed before they could be formatted, each with the
-    // reply line of the last hunk that wrote it and the notice to put there.
-    let mut newer_versions: HashMap<PathBuf, (usize, String)> = HashMap::new();
+    // Files someone else changed or deleted before they could be formatted, each
+    // with the reply line of the last hunk that wrote it and the notice to put there.
+    let mut overtaken: HashMap<PathBuf, (usize, String)> = HashMap::new();
     let several_files = resolved
         .iter()
         .map(|hunk| &hunk.source.abs)
         .collect::<HashSet<_>>()
         .len()
         > 1;
-    let newer_version_notice =
-        |path: &str| edit::newer_version_kept_notice(several_files.then_some(path));
+    let overtaken_notice = |result: &AppliedHunkResult, path: &str| {
+        edit::overtaken_edit_notice(
+            result.format_skipped_reason.as_deref(),
+            several_files.then_some(path),
+        )
+    };
     let mut deleted = HashSet::new();
     // On a case-insensitive disk, the delete and move may spell the same file
     // differently. Remember the original name before deleting it so undo keeps
@@ -1530,10 +1540,10 @@ fn apply_patch(
                     Ok(mut result) => {
                         result.index = index;
                         created.insert(resolved_hunk.source.abs.clone(), output_lines.len());
-                        if result.newer_version_kept {
-                            newer_versions.insert(
+                        if let Some(notice) = overtaken_notice(&result, path) {
+                            overtaken.insert(
                                 resolved_hunk.source.abs.clone(),
-                                (output_lines.len(), newer_version_notice(path)),
+                                (output_lines.len(), notice),
                             );
                         }
                         output_lines.push(format!("Created {path}"));
@@ -1558,7 +1568,7 @@ fn apply_patch(
                     Ok(mut result) => {
                         result.index = index;
                         created.remove(&resolved_hunk.source.abs);
-                        newer_versions.remove(&resolved_hunk.source.abs);
+                        overtaken.remove(&resolved_hunk.source.abs);
                         deleted.insert(&initial_paths[&resolved_hunk.source.abs]);
                         output_lines.push(format!("Deleted {path}"));
                         applied.push(result);
@@ -1598,14 +1608,11 @@ fn apply_patch(
                 ) {
                     Ok(mut result) => {
                         result.index = index;
-                        if result.newer_version_kept {
-                            newer_versions.insert(
-                                result.display_path.clone(),
-                                (
-                                    output_lines.len(),
-                                    newer_version_notice(move_path.as_deref().unwrap_or(path)),
-                                ),
-                            );
+                        if let Some(notice) =
+                            overtaken_notice(&result, move_path.as_deref().unwrap_or(path))
+                        {
+                            overtaken
+                                .insert(result.display_path.clone(), (output_lines.len(), notice));
                         }
                         if let (Some(dest), Some(move_path)) = (&resolved_hunk.move_dest, move_path)
                         {
@@ -1646,7 +1653,7 @@ fn apply_patch(
         None
     };
     let created_checks = created_file_syntax_checks(tool_policy, &created);
-    insert_file_notices(&mut output_lines, &created, &created_checks, newer_versions);
+    insert_file_notices(&mut output_lines, &created, &created_checks, overtaken);
 
     if !failures.is_empty() {
         let partial = failures.len() < resolved.len();
@@ -2030,7 +2037,7 @@ mod tests {
                 after: String::new(),
                 delete_lines: Some(1),
                 rollback_skipped_reason: None,
-                newer_version_kept: false,
+                format_skipped_reason: None,
             }];
             let (_, files, _) = metadata_files(&applied, Some(&root), &HashMap::new());
             assert_eq!(files.len(), 1);
@@ -2062,7 +2069,7 @@ mod tests {
                 after: after.into(),
                 delete_lines: None,
                 rollback_skipped_reason: None,
-                newer_version_kept: false,
+                format_skipped_reason: None,
             })
             .collect();
         aft_engine::test_bridge::search_misc::edit::A03_DIFF_CONSTRUCTIONS

@@ -274,9 +274,15 @@ pub fn handle_write(req: &RawRequest, ctx: &AppContext) -> Response {
     // GitHub #45.
     let rolled_back = write_result.rolled_back;
     let rollback_skipped = write_result.rollback_skipped_reason().is_some();
+    let deleted = write_result.deleted_before_format();
+    let unreadable = write_result.text_if_unreadable(content);
     let observed_content = write_result.final_content(path.as_path());
-    let final_content = observed_content.unwrap_or(content);
-    if existed && !rollback_skipped && original_bytes.as_ref() == final_content.as_bytes() {
+    let final_content = observed_content.unwrap_or(unreadable);
+    if existed
+        && !rollback_skipped
+        && !deleted
+        && original_bytes.as_ref() == final_content.as_bytes()
+    {
         result["no_op"] = serde_json::json!(true);
     }
 

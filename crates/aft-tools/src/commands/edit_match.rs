@@ -422,8 +422,11 @@ fn handle_append_with_open(
     // → notify LSP) and the diff in the response reflects what's actually
     // on disk. Reading once and reusing for LSP + diff also avoids a TOCTOU
     // window where the formatter could rewrite the file between reads.
+    let deleted = format_skipped_reason.as_deref() == Some("file_deleted");
     let final_content = match std::fs::read_to_string(path.as_path()) {
         Ok(content) => Some(content),
+        // The reply says that the file was deleted, so it needs no warning.
+        Err(_) if deleted => None,
         Err(error) => {
             warnings.push(format!(
                 "Append wrote {} bytes to {}, but reading the file after formatting failed: {}. Final contents could not be verified; inspect the file before retrying.",
@@ -536,7 +539,7 @@ fn handle_append_with_open(
         write_result.append_reformatted_excerpt_to(&mut result);
     }
 
-    if let Some(content) = final_content.as_deref() {
+    if let Some(content) = final_content.as_deref().or(deleted.then_some("")) {
         if let Some(advisory) = edit::markdown_table_advisory(path.as_path(), content) {
             result["markdown_table_advisory"] = serde_json::json!(advisory);
         }
@@ -2314,7 +2317,8 @@ fn handle_single_file_edit_match(
     // Pi/OpenCode UIs use this to render "matched but no change" instead of
     // a bare `+0/-0` that looks like a tool failure (see GitHub #45).
     let rollback_skipped = write_result.rollback_skipped_reason().is_some();
-    let final_content = write_result.final_content(&path).unwrap_or(&new_source);
+    let unreadable = write_result.text_if_unreadable(&new_source);
+    let final_content = write_result.final_content(&path).unwrap_or(unreadable);
     if !rollback_skipped && source == final_content {
         result["no_op"] = serde_json::json!(true);
     }

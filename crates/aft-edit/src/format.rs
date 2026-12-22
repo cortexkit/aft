@@ -20,7 +20,7 @@ mod stdin_run;
 #[cfg(all(test, unix))]
 mod stdin_run_tests;
 
-use stdin_run::{install, StdinFormatter, StdinResult};
+use stdin_run::{install, InstallOutcome, StdinFormatter, StdinResult};
 pub use stdin_run::{FormatOutcome, WrittenFile};
 
 /// Result of running an external tool subprocess.
@@ -1758,6 +1758,7 @@ fn formatter_excluded_path(stderr: &str) -> bool {
 /// - `"timeout"` — formatter exceeded `formatter_timeout_secs`
 /// - `"file_changed"` — someone else changed the file while the formatter ran,
 ///   so their version was kept
+/// - `"file_deleted"` — someone else deleted the file while the formatter ran
 /// - `"error"` — formatter exited non-zero with an unrecognized error
 ///   (likely a real bug in the user's input or the formatter itself), or its
 ///   result could not be written
@@ -1918,7 +1919,7 @@ fn auto_format_with(
     };
     match formatter.run(tool_policy, written) {
         Ok(StdinResult::Formatted(text)) => match install(path, written, &text) {
-            Ok(Some(warnings)) => {
+            Ok(InstallOutcome::Installed(warnings)) => {
                 crate::slog_info!("format: {} ({})", path.display(), cmd);
                 FormatOutcome {
                     formatted: true,
@@ -1927,9 +1928,13 @@ fn auto_format_with(
                     warnings,
                 }
             }
-            Ok(None) => {
+            Ok(InstallOutcome::Changed) => {
                 crate::slog_info!("format: {} (skipped: file_changed)", path.display());
                 FormatOutcome::skipped("file_changed")
+            }
+            Ok(InstallOutcome::Deleted) => {
+                crate::slog_info!("format: {} (skipped: file_deleted)", path.display());
+                FormatOutcome::skipped("file_deleted")
             }
             Err(error) => {
                 crate::slog_warn!("format: {} (skipped: error: {error})", path.display());

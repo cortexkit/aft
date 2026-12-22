@@ -1501,16 +1501,16 @@ fn format_write_response(data: &Value) -> String {
     if is_truthy_formatted(data) {
         output.push_str(" Auto-formatted.");
     }
-    let newer_version_kept = newer_version_kept(data);
+    let overtaken = overtaken_edit_notice(data);
     // With a newer version on disk, equal content says nothing about this write.
-    if data.get("no_op").and_then(Value::as_bool) == Some(true) && !newer_version_kept {
+    if data.get("no_op").and_then(Value::as_bool) == Some(true) && overtaken.is_none() {
         output.push_str(
             " No net change — the written content is byte-identical to what was already on disk.",
         );
     }
-    if newer_version_kept {
+    if let Some(notice) = overtaken {
         output.push_str("\n\n");
-        output.push_str(&crate::edit::newer_version_kept_notice(None));
+        output.push_str(&notice);
     }
     append_lsp_error_lines(&mut output, data, true);
     append_lsp_server_notes(&mut output, data);
@@ -1543,9 +1543,9 @@ fn format_edit_response(data: &Value) -> String {
         result.push_str("\n\n");
         result.push_str(&note);
     }
-    if newer_version_kept(data) {
+    if let Some(notice) = overtaken_edit_notice(data) {
         result.push_str("\n\n");
-        result.push_str(&crate::edit::newer_version_kept_notice(None));
+        result.push_str(&notice);
     } else if data.get("no_op").and_then(Value::as_bool) == Some(true)
         && data.get("rolled_back").and_then(Value::as_bool) != Some(true)
     {
@@ -1573,10 +1573,10 @@ fn github_comment_text(data: &Value) -> Option<String> {
     data.get("text").and_then(Value::as_str).map(str::to_string)
 }
 
-/// Someone else changed the file before it could be formatted, so this edit may
-/// no longer be in it.
-fn newer_version_kept(data: &Value) -> bool {
-    data.get("format_skipped_reason").and_then(Value::as_str) == Some("file_changed")
+/// The line for a single-file edit that someone else's change may have removed.
+fn overtaken_edit_notice(data: &Value) -> Option<String> {
+    let reason = data.get("format_skipped_reason").and_then(Value::as_str);
+    crate::edit::overtaken_edit_notice(reason, None)
 }
 
 fn format_glob_skip_reasons_note(reasons: Option<&Value>) -> Option<String> {

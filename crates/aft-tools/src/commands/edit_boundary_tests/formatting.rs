@@ -172,6 +172,93 @@ fn a_kept_newer_version_is_reported_with_only_its_own_text() {
     }
 }
 
+/// The diff must not show text as present in a file that is gone.
+fn assert_diff_ends_empty(diff: &str, context: &str) {
+    assert!(diff.contains("\n-export const a = 1;"), "{context}: {diff}");
+    for line in diff.lines().filter(|line| !line.starts_with("+++")) {
+        assert!(!line.starts_with(['+', ' ']), "{context}: {diff}");
+    }
+}
+
+#[test]
+fn a_file_deleted_before_formatting_is_reported_as_gone() {
+    for (route, tool, edit) in ROUTES {
+        let (_dir, root) = project();
+        let file = put(&root, "a.ts", "export const a = 1;\n");
+        prettier(
+            &root,
+            &format!(
+                "cat >/dev/null; rm '{}'; echo 'export const formatted = 1;'",
+                file.display()
+            ),
+        );
+        let response = edit(&context(&root, Some(30)), &root);
+        assert!(response.success, "{route}: {}", response.data);
+        assert!(!file.exists(), "{route}");
+        let text = reply_text(tool, &response);
+        assert_eq!(
+            text.matches("The file was deleted before it could be formatted, so the edit is gone.")
+                .count(),
+            1,
+            "{route}: {text}"
+        );
+        assert!(!text.contains("newer version"), "{route}: {text}");
+        assert!(!text.contains("Warning"), "{route}: {text}");
+        assert_diff_ends_empty(
+            response.data["metadata"]["diff"].as_str().unwrap_or(""),
+            route,
+        );
+        if route != "patch" {
+            assert_eq!(response.data["format_skipped_reason"], "file_deleted");
+            assert_eq!(response.data["diff"]["after"], "", "{route}");
+        }
+    }
+}
+
+#[test]
+fn a_deleted_file_that_was_empty_before_a_write_is_not_called_unchanged() {
+    let (_dir, root) = project();
+    let file = put(&root, "a.ts", "");
+    prettier(
+        &root,
+        &format!("cat >/dev/null; rm '{}'; echo x", file.display()),
+    );
+    let response = call(
+        crate::commands::write::handle_write,
+        &context(&root, Some(30)),
+        json!({ "file": file, "content": "export const a = 2;\n" }),
+    );
+    assert_eq!(response.data["format_skipped_reason"], "file_deleted");
+    assert!(response.data.get("no_op").is_none(), "{}", response.data);
+}
+
+#[test]
+fn a_patch_of_several_files_names_the_one_that_was_deleted() {
+    let (_dir, root) = project();
+    put(&root, "a.ts", "export const a = 1;\n");
+    put(&root, "b.ts", "export const b = 1;\n");
+    prettier(
+        &root,
+        "case \"$2\" in *a.ts) cat >/dev/null; rm \"$2\"; echo 'export const formatted = 1;';; *) sed '/^$/d';; esac",
+    );
+    let response = call(
+        crate::commands::apply_patch::handle_apply_patch,
+        &context(&root, Some(30)),
+        json!({ "patch_text": "*** Begin Patch\n*** Update File: a.ts\n@@\n-export const a = 1;\n+export const a = 2;\n*** Update File: b.ts\n@@\n-export const b = 1;\n+export const b = 2;\n*** End Patch" }),
+    );
+    assert!(response.success, "{}", response.data);
+    assert_eq!(
+        reply_text("apply_patch", &response),
+        "Updated a.ts\na.ts was deleted before it could be formatted, so its edit is gone.\nUpdated b.ts"
+    );
+    let files = &response.data["metadata"]["files"];
+    assert_diff_ends_empty(files[0]["patch"].as_str().unwrap(), "a.ts");
+    assert_eq!(
+        fs::read_to_string(root.join("b.ts")).unwrap(),
+        "export const b = 2;\n"
+    );
+}
+
 #[test]
 fn a_file_that_was_formatted_or_skipped_for_another_reason_gets_no_notice() {
     for formatter in ["cat >/dev/null; echo 'export const a = 2;'", "exit 1"] {
