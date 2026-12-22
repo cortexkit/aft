@@ -1812,3 +1812,99 @@ fn route_close_tells_attached_repeats_the_call_keeps_running() {
 
 #[path = "ledger_call_cost_tests.rs"]
 mod call_cost;
+
+/// A held watch's result goes straight to its ledger row, so nothing would
+/// remove its call from the tables once its route has ended.
+#[test]
+fn route_end_stops_tracking_a_held_watch_and_keeps_an_unheld_one() {
+    use crate::commands::bash_watch::{restart, YieldSignal};
+    let (dir, root) = test_support::test_root("call-yield-route-end");
+    let ctx = ledger_ctx(&dir);
+    let (edge, _) = LedgerEdge::new();
+    let (route, active) = (route_key(42, 1), ActiveToolCalls::default());
+    let metrics = DispatchPathMetrics::new();
+    let mut pending = PendingSubcResponses::default();
+    let watch = |corr: u64| {
+        let signal = Arc::new(YieldSignal::default());
+        crate::tools_test_support::install_watch_wait_fixture(
+            &signal,
+            crate::subc::call_yield::WatchWait::new(
+                ctx.clone(),
+                serde_json::from_value(json!({"id":"watch", "command":"bash_watch"})).unwrap(),
+                crate::blocking_wait::ReplyBudget::new(Instant::now(), None),
+                10_000,
+            ),
+        );
+        let key = fixture_key(&format!("watch-{corr}"));
+        let mut calls = edge.calls.lock().unwrap();
+        calls.insert((route, corr), ledger_call(&root, &key, false, true));
+        signal
+    };
+    let (held, unheld) = (watch(1), watch(2));
+    assert!(restart::reserve_watch_hold(&held));
+    let mut cancellations = Vec::new();
+    for (corr, signal) in [(1, &held), (2, &unheld)] {
+        let cancellation = crate::executor::JobCancellation::new();
+        pending.register(PendingSubcResponse {
+            io_budget: None,
+            route,
+            corr,
+            flags: control_flags(),
+            ver: PROTOCOL_VERSION,
+            root: root.clone(),
+            session_id: "session".into(),
+            bare_name: "bash_watch".into(),
+            format_context: crate::subc_format::FormatContext::default(),
+            bind_trust: BindTrust::FirstParty,
+            pending: PendingResponse::polling(
+                "watch".into(),
+                "session".into(),
+                "bash_watch".into(),
+                Box::new(|_| None),
+            )
+            .with_cancellation(cancellation.clone()),
+            ledger_key: None,
+            custody_identity: None,
+            watch: Some(DeferredWatch {
+                signal: signal.clone(),
+                identity: test_support::route_identity(&root, "session"),
+            }),
+            surface_downgraded: false,
+            phase_trace: PhaseTrace::new(Instant::now()),
+            held_since: Instant::now(),
+        });
+        active.lock().unwrap().insert(
+            (route, corr),
+            ActiveToolCall {
+                root_id: root.clone(),
+                stop_key: None,
+                cancellation: cancellation.clone(),
+                detach_policy: RouteDetachPolicy::ReplyCustody,
+                tool: "bash_watch".into(),
+                started_at: Instant::now(),
+                request: test_support::test_request_meta(),
+                answering: false,
+            },
+        );
+        cancellations.push(cancellation);
+    }
+
+    pending.end_route_watches(route, &active, &metrics, Some(&edge));
+
+    let left: Vec<_> = pending.entries.iter().map(|entry| entry.corr).collect();
+    assert_eq!(left, [2]);
+    assert!(pending.entries[0].custody_identity.is_some());
+    let requested = crate::tools_test_support::watch_yield_requested;
+    assert!(!requested(&held) && requested(&unheld));
+    assert!(!cancellations
+        .iter()
+        .any(|cancellation| cancellation.cancel_already_requested()));
+    assert!(!active_tool_call_is_registered(&active, route, 1));
+    assert!(active_tool_call_is_registered(&active, route, 2));
+    assert!(!edge.mark_withdrawn(route, 1), "the held call is forgotten");
+    assert!(edge.mark_withdrawn(route, 2));
+    assert!(
+        !restart::reserve_watch_hold(&unheld),
+        "a watch asked to answer can't be held"
+    );
+}

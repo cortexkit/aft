@@ -280,7 +280,11 @@ impl WatchYields {
         let mut state = self.lock();
         let request = WatchId::Request(route, corr);
         let Some(watch) = state.watches.get(&request) else {
-            return false;
+            // An earlier attempt to save this hold moved the watch, then failed.
+            return state
+                .watches
+                .get(&WatchId::Recovered(key.clone()))
+                .is_some_and(|watch| Weak::ptr_eq(&watch.signal, &Arc::downgrade(signal)));
         };
         if !Weak::ptr_eq(&watch.signal, &Arc::downgrade(signal))
             || watch.stop_selected
@@ -361,6 +365,8 @@ impl WatchYields {
             .watches
             .get(&WatchId::Request(route, corr))
             .and_then(|watch| watch.signal.upgrade())
+            // The call's unsent reply can keep the signal after its watch ended.
+            .filter(|signal| !signal.is_finished())
     }
 
     pub(super) fn held(
@@ -395,6 +401,10 @@ pub(super) fn watch_can_hold(signal: &crate::commands::bash_watch::YieldSignal) 
     crate::commands::bash_watch::restart::reserve_watch_hold(signal)
 }
 
+/// Saves the hold of a reserved watch. When that fails while the route is open,
+/// the reservation is released and the call's own reply still answers it. When
+/// the route has ended, only the ledger row can carry the result, so the hold
+/// is tried again until it is saved, and for a while after the watch has ended.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn hold_watch(
     metrics: Arc<super::DispatchPathMetrics>,
@@ -407,27 +417,111 @@ pub(super) async fn hold_watch(
     flags: subc_protocol::Flags,
 ) -> Result<Option<super::WriterFrame>, super::SubcError> {
     let frame = restart_held_frame(ver, route, corr, flags, None)?;
-    let retained = frame.body.clone();
+    let retained: Arc<[u8]> = frame.body.clone().into();
     let structured = !matches!(identity.trust, super::BindTrust::Untrusted);
-    let reset_signal = signal.clone();
-    let owns_reply = tokio::task::spawn_blocking(move || {
-        crate::commands::bash_watch::restart::persist_watch_hold(
-            &signal,
-            key,
-            structured,
-            &retained,
-            |key| metrics.watch_yields.move_to_held(route, corr, key, &signal),
-            settle_watch,
-        )
-    })
-    .await
-    .map_err(|_| super::SubcError::WriterClosed)?
-    .map_err(|error| {
-        crate::commands::bash_watch::restart::clear_watch_hold(&reset_signal);
-        log::warn!("watch hold persistence failed: {error}");
-        super::SubcError::WriterClosed
-    })?;
-    Ok(owns_reply.then_some(frame))
+    let mut delay = HOLD_RETRY_FIRST;
+    let mut expected_row = None;
+    let mut give_up = None;
+    loop {
+        let (watch, row, body) = (signal.clone(), key.clone(), retained.clone());
+        let metrics = metrics.clone();
+        let expected = expected_row.take();
+        let saved = tokio::task::spawn_blocking(move || {
+            save_hold(&watch, row, structured, &body, expected, |key| {
+                metrics.watch_yields.move_to_held(route, corr, key, &watch)
+            })
+        })
+        .await
+        .map_err(|_| super::SubcError::WriterClosed)?;
+        let error = match saved {
+            SavedHold::Done { owns_reply } => return Ok(owns_reply.then_some(frame)),
+            SavedHold::Released(error) => {
+                log::warn!("watch hold persistence failed: {error}");
+                return Err(super::SubcError::WriterClosed);
+            }
+            SavedHold::Retry { error, row } => {
+                expected_row = row;
+                error
+            }
+        };
+        if signal.is_finished()
+            && Instant::now()
+                >= *give_up.get_or_insert_with(|| {
+                    Instant::now() + super::tool_provider::admission_close::SETTLE_BOUND
+                })
+        {
+            log::warn!("watch hold persistence failed after its route ended: {error}");
+            return Err(super::SubcError::WriterClosed);
+        }
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(HOLD_RETRY_MAX);
+    }
+}
+
+/// How long to wait before the next attempt to save the hold of a watch without
+/// a route. The wait starts at the first value and doubles up to the second.
+const HOLD_RETRY_FIRST: Duration = Duration::from_millis(100);
+const HOLD_RETRY_MAX: Duration = Duration::from_secs(5);
+
+enum SavedHold {
+    /// Saved, or the call already has its final answer. `owns_reply` is false
+    /// when something else answers the request.
+    Done { owns_reply: bool },
+    /// Not saved. The watch's own reply still answers the call.
+    Released(String),
+    /// Not saved, and the watch has no other way to answer. `row` is the call's
+    /// row, once it could be read.
+    Retry {
+        error: String,
+        row: Option<WatchRow>,
+    },
+}
+
+/// One attempt to save a hold. `expected` is the call's row as an earlier
+/// attempt found it: the key may name a later call by now, which must not be
+/// put on hold.
+fn save_hold(
+    signal: &crate::commands::bash_watch::YieldSignal,
+    key: ledger::Key,
+    structured: bool,
+    retained: &[u8],
+    expected: Option<WatchRow>,
+    claim_reply: impl FnOnce(&ledger::Key) -> bool,
+) -> SavedHold {
+    use crate::commands::bash_watch::restart;
+    if let Some(expected) = &expected {
+        match restart::running_watch_row(signal, &key) {
+            Ok(Some(row)) if row.event_id == expected.event_id => {}
+            Ok(_) => return SavedHold::Done { owns_reply: false },
+            Err(error) => {
+                let row = Some(expected.clone());
+                return SavedHold::Retry { error, row };
+            }
+        }
+    }
+    let saved = restart::persist_watch_hold(
+        signal,
+        key.clone(),
+        structured,
+        retained,
+        claim_reply,
+        settle_watch,
+    );
+    let error = match saved {
+        Ok(owns_reply) => return SavedHold::Done { owns_reply },
+        Err(error) => error,
+    };
+    if restart::clear_watch_hold(signal) {
+        return SavedHold::Released(error);
+    }
+    match expected.map_or_else(
+        || restart::running_watch_row(signal, &key),
+        |row| Ok(Some(row)),
+    ) {
+        Ok(None) => SavedHold::Done { owns_reply: false },
+        Ok(row) => SavedHold::Retry { error, row },
+        Err(_) => SavedHold::Retry { error, row: None },
+    }
 }
 
 pub(super) fn restart_held_frame(
@@ -464,9 +558,12 @@ pub(crate) fn settle_watch(
         let (frame, source) = recorded_watch(wait, structured, response)?;
         let ctx = wait.ctx();
         let db = ctx.db().ok_or("Call ledger is unavailable")?;
-        let conn = db.lock().map_err(|e| e.to_string())?;
-        row.settle(&conn, &frame, &ledger::outcome(&frame), source.as_deref())
-            .map_err(|e| e.to_string())?;
+        let outcome = ledger::outcome(&frame);
+        settle_or_warn(|| {
+            let conn = db.lock().map_err(|_| rusqlite::Error::InvalidQuery)?;
+            row.settle(&conn, &frame, &outcome, source.as_deref())
+                .map(|_| ())
+        });
         Ok(())
     })();
     if let Err(error) = stored {
@@ -655,8 +752,8 @@ fn settle_stopped_watch(db: &crate::db::DbMutex, row: &WatchRow) {
     });
 }
 
-/// Settle a watch that this process claimed or stopped. No later scan would
-/// find it again, so the write itself has to outlast a busy database.
+/// Settle a watch that this process held, claimed or stopped. Nothing would
+/// settle it later, so the write itself has to outlast a busy database.
 fn settle_or_warn(settle: impl FnMut() -> rusqlite::Result<()>) {
     use super::tool_provider::admission_close::{retry_busy, SETTLE_BOUND};
     if let Err(error) = retry_busy(SETTLE_BOUND, settle) {
@@ -1789,6 +1886,54 @@ mod tests {
         drop(signal);
         let _other = yields.register(route, 9, None);
         assert!(!yields.request(route, 7), "an ended watch is not waiting");
+        // Its reply, which is not sent yet, still keeps this one's signal.
+        let ended = yields.register(route, 11, None);
+        ended.mark_finished();
+        assert!(!yields.request(route, 11), "an ended watch is not waiting");
+    }
+
+    /// An attempt to save a hold can fail after it moved the watch.
+    #[test]
+    fn retried_hold_finds_the_watch_it_already_moved() {
+        let fixture = LiveHeldWatch::new();
+        let take = |signal| {
+            let (route, key) = (fixture.route, &fixture.key);
+            fixture.watches.move_to_held(route, 9, key, signal)
+        };
+        assert!(take(&fixture.signal));
+        assert!(take(&fixture.signal));
+        assert!(!take(&Arc::default()), "another watch of the same call");
+    }
+
+    /// The hold of a watch without a route is saved again after a failure. By
+    /// then the call can have its final answer and its key name a later call.
+    #[test]
+    fn retried_hold_spares_a_later_call_that_reused_the_key() {
+        let fixture = LiveHeldWatch::new();
+        let hold = |expected| {
+            save_hold(
+                &fixture.signal,
+                fixture.key.clone(),
+                true,
+                br#"{"held":{"reason":"running","yielded":true}}"#,
+                expected,
+                |_| true,
+            )
+        };
+        crate::commands::bash_watch::restart::watch_route_ended(&fixture.signal);
+        let writer = block_ledger_writes(&fixture.ctx, &fixture._dir.path().join("storage"));
+        let SavedHold::Retry { row: Some(row), .. } = hold(None) else {
+            panic!("the write is blocked and the row can be read");
+        };
+        drop(writer);
+        reuse_key(&fixture.ctx, &fixture.key);
+        assert!(matches!(
+            hold(Some(row)),
+            SavedHold::Done { owns_reply: false }
+        ));
+        let db = fixture.ctx.db().unwrap();
+        let row = ledger::get(&db.lock().unwrap(), &fixture.key).unwrap();
+        assert!(row.unwrap().frame.is_none(), "the later call is not held");
     }
 
     /// Two projects sharing one ledger, and a watch the first one held before a restart.
