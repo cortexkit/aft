@@ -1696,6 +1696,9 @@ fn stop_failed_project_watcher(
 fn begin_watcher_loss_rescan(ctx: &AppContext, source: &crate::context::WatcherDrainSource) {
     if source.repair.pending_native_loss().is_none() {
         ctx.data_rescan();
+    } else {
+        // The checkouts compare again once the watch is repaired.
+        ctx.note_lost_parent_events();
     }
     // Lost paths may include changes to the installed TypeScript or to
     // artifacts whose freshness was previously verified.

@@ -10,13 +10,34 @@ use std::time::{Duration, Instant};
 use aft_base::provider_vault::ReadError;
 
 use super::{
-    read, write, Child, Discovery, ParentSemantic, ParentSession, Plane, DEFAULT_MAX_CHILD_REPOS,
+    read, write, Child, ParentSemantic, ParentSession, Plane, DEFAULT_MAX_CHILD_REPOS,
+    MAX_DISCOVERY_ENTRIES,
 };
 
 /// Longest the worker sleeps between two checks of its stop flag and
 /// holders when no watcher event wakes it.
 const TICK: Duration = Duration::from_millis(250);
 const MAX_SEMANTIC_RETRY: Duration = Duration::from_secs(5);
+
+/// The shortest pause between two walks for repositories, however often files
+/// outside every known repository change.
+const MIN_WALK_PAUSE: Duration = Duration::from_secs(1);
+/// The pause is also this many times as long as the last walk took, so walking
+/// a large folder again and again costs at most 2% of one core.
+const WALK_PAUSE_FACTOR: u32 = 50;
+
+/// When the last walk for repositories ended and how long it took.
+struct LastWalk {
+    ended: Instant,
+    took: Duration,
+}
+
+impl LastWalk {
+    /// Whether at least `pause` has passed, and more after a slow walk.
+    fn paused(&self, pause: Duration) -> bool {
+        self.ended.elapsed() >= pause.max(self.took.saturating_mul(WALK_PAUSE_FACTOR))
+    }
+}
 
 pub(super) struct SemanticLoad {
     pub(super) plane: Plane<ParentSemantic>,
@@ -48,9 +69,9 @@ pub(super) fn run(weak: Weak<ParentSession>) {
     let Some(first) = weak.upgrade() else {
         return;
     };
-    if !discover(&first) {
+    let Some((mut last_walk, _)) = discover(&first) else {
         return;
-    }
+    };
     initial_load(&first);
     first.rounds.fetch_add(1, Ordering::SeqCst);
     crate::slog_info!(
@@ -79,8 +100,21 @@ pub(super) fn run(weak: Weak<ParentSession>) {
         let paused = session.paused.load(Ordering::SeqCst);
         if !paused {
             start_semantic(&session);
-            let now = Instant::now();
-            if now >= next_pointer_check {
+            let check = Instant::now() >= next_pointer_check;
+            // A change outside every known repository starts a walk soon. The
+            // regular check walks too, for repositories no event told of.
+            let walk = check && last_walk.paused(session.pointer_interval)
+                || session.wants_walk() && last_walk.paused(MIN_WALK_PAUSE);
+            if walk {
+                let Some((walked, added)) = discover(&session) else {
+                    return;
+                };
+                last_walk = walked;
+                for child in added {
+                    refresh_inspect(&session, &child);
+                }
+            }
+            if check {
                 refresh_publications(&session);
                 session.rounds.fetch_add(1, Ordering::SeqCst);
                 next_pointer_check = Instant::now() + session.pointer_interval;
@@ -99,34 +133,58 @@ pub(super) fn run(weak: Weak<ParentSession>) {
     }
 }
 
-/// The full discovery walk. False when the session ended meanwhile.
-fn discover(session: &Arc<ParentSession>) -> bool {
+/// One full walk for the folder's repositories, and the children it added.
+/// `None` when the session ended meanwhile. A child already served stays the
+/// same `Child`, with the search engine and results it holds.
+fn discover(session: &Arc<ParentSession>) -> Option<(LastWalk, Vec<Arc<Child>>)> {
     super::wait_for_discovery_hold(session.root());
+    let mark = read(&session.known).unchecked.mark();
     let started = Instant::now();
-    let discovery = super::discover(session.root(), DEFAULT_MAX_CHILD_REPOS).unwrap_or(Discovery {
-        root: session.root().to_path_buf(),
-        children: Vec::new(),
-        skipped: Vec::new(),
-        outside: Vec::new(),
-        entry_limit_reached: false,
-    });
-    if session.stopped() {
-        return false;
-    }
-    let children = discovery
-        .children
+    let served = session.children();
+    let known = served
         .iter()
-        .map(|child| Arc::new(Child::new(session.root(), child.clone())))
+        .map(|child| child.root.clone())
         .collect::<Vec<_>>();
-    *write(&session.children) = children;
-    *write(&session.discovery) = Some(Arc::new(discovery));
-    crate::slog_info!(
-        "parent folder discovered root={} children={} elapsed_ms={}",
-        session.root().display(),
-        session.children().len(),
-        started.elapsed().as_millis()
+    let found = super::find_repositories(
+        session.root(),
+        DEFAULT_MAX_CHILD_REPOS,
+        MAX_DISCOVERY_ENTRIES,
+        &known,
     );
-    true
+    if session.stopped() {
+        return None;
+    }
+    let took = started.elapsed();
+    let mut added = Vec::new();
+    // A walk that could not read the folder changes nothing: what was not
+    // looked at stays a gap, and the next walk tries again.
+    if let Some(discovery) = found {
+        let children = discovery
+            .children
+            .iter()
+            .map(|root| {
+                let same = served.iter().find(|child| child.root == *root);
+                same.cloned().unwrap_or_else(|| {
+                    let child = Arc::new(Child::new(session.root(), root.clone()));
+                    added.push(Arc::clone(&child));
+                    child
+                })
+            })
+            .collect::<Vec<_>>();
+        let first = session.discovery().is_none();
+        let changed = !added.is_empty() || children.len() != served.len();
+        let count = children.len();
+        session.install(children, discovery, mark);
+        if first || changed {
+            crate::slog_info!(
+                "parent folder discovered root={} children={count} elapsed_ms={}",
+                session.root().display(),
+                took.as_millis()
+            );
+        }
+    }
+    let ended = Instant::now();
+    Some((LastWalk { ended, took }, added))
 }
 
 /// The first round after discovery: the query model, then each child's

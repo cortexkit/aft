@@ -395,3 +395,218 @@ fn configure_probe_is_bounded_by_wall_clock_time() {
         Duration::from_millis(200)
     ));
 }
+
+fn gaps_in(coverage: &Coverage, scope: &Path) -> Vec<(String, String)> {
+    let mut gaps = query::Gaps::default();
+    gaps.scope(coverage, scope);
+    let text = |gap: &serde_json::Value, key: &str| gap[key].as_str().unwrap().to_string();
+    gaps.into_values()
+        .iter()
+        .map(|gap| (text(gap, "path"), text(gap, "reason")))
+        .collect()
+}
+
+fn gap(path: &str, reason: &str) -> (String, String) {
+    (path.into(), reason.into())
+}
+
+const OUTSIDE: &str =
+    "holds files outside every child repository; a parent folder searches only its repositories";
+const MORE_OUTSIDE: &str = "holds more files outside every child repository than AFT lists; a parent folder searches only its repositories";
+const CHECKING: &str =
+    "AFT is still checking this path for new repositories, so any in it were not searched yet.";
+
+/// A session on `root` whose first round ended, held by the returned context.
+fn started_session(
+    root: &Path,
+    storage: &Path,
+) -> (crate::context::AppContext, Arc<ParentSession>) {
+    let ctx = context();
+    let semantic = crate::config::SemanticBackendConfig::default();
+    assert!(prepare_for_test(root, PLANES));
+    assert!(activate(&ctx, root, storage, &semantic));
+    let session = session_for_root(root).unwrap();
+    assert!(session.wait_rounds(1, Duration::from_secs(30)));
+    (ctx, session)
+}
+
+fn wait_for(what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !done() {
+        assert!(Instant::now() < deadline, "{what} never happened");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn a_repository_added_later_is_a_gap_until_it_is_served() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(temp.path()).unwrap();
+    let first = root.join("first");
+    git_init(&first);
+    let storage = tempfile::tempdir().unwrap();
+    let (_ctx, session) = started_session(&root, storage.path());
+    let served = session.child_for(&first).unwrap();
+    assert!(gaps_in(&session.coverage(), &root).is_empty());
+
+    let hold = hold_discovery_for_test(&root);
+    let second = root.join("second");
+    git_init(&second);
+    let file = second.join("lib.ts");
+    session.note_paths(&[second.clone(), file.clone(), first.join("edited.ts")]);
+    assert!(hold.wait_until_started(Duration::from_secs(30)));
+    let coverage = session.coverage();
+    assert!(session.child_for(&file).is_none());
+    assert_eq!(gaps_in(&coverage, &root), [gap("second", CHECKING)]);
+    assert_eq!(
+        gaps_in(&coverage, &second.join("src")),
+        [gap("second", CHECKING)]
+    );
+    assert!(gaps_in(&coverage, &first.join("src")).is_empty());
+
+    drop(hold);
+    wait_for("the new child", || session.child_for(&file).is_some());
+    wait_for("the end of the gap", || {
+        gaps_in(&session.coverage(), &root).is_empty()
+    });
+    assert_eq!(session.children().len(), 2);
+    assert!(
+        Arc::ptr_eq(&served, &session.child_for(&first).unwrap()),
+        "a child already served was replaced, which reloads its indexes"
+    );
+}
+
+#[test]
+fn lost_watcher_events_leave_the_whole_folder_unchecked() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(temp.path()).unwrap();
+    git_init(&root.join("first"));
+    let storage = tempfile::tempdir().unwrap();
+    let (_ctx, session) = started_session(&root, storage.path());
+    let hold = hold_discovery_for_test(&root);
+    session.note_lost_events();
+    assert!(hold.wait_until_started(Duration::from_secs(30)));
+    let coverage = session.coverage();
+    assert_eq!(gaps_in(&coverage, &root), [gap(".", CHECKING)]);
+    assert_eq!(gaps_in(&coverage, &root.join("new")), [gap(".", CHECKING)]);
+    assert!(gaps_in(&coverage, &root.join("first")).is_empty());
+    drop(hold);
+    wait_for("the end of the gap", || {
+        gaps_in(&session.coverage(), &root).is_empty()
+    });
+}
+
+#[test]
+fn a_repository_no_event_told_of_is_found_by_the_regular_check() {
+    set_default_refresh_interval(Duration::from_millis(100));
+    let temp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(temp.path()).unwrap();
+    git_init(&root.join("first"));
+    let storage = tempfile::tempdir().unwrap();
+    let (_ctx, session) = started_session(&root, storage.path());
+    git_init(&root.join("second"));
+    wait_for("the new child", || session.children().len() == 2);
+    std::fs::remove_dir_all(root.join("second")).unwrap();
+    wait_for("the removal", || session.children().len() == 1);
+}
+
+#[test]
+fn a_later_walk_keeps_the_children_it_already_serves() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(temp.path()).unwrap();
+    let (new, served) = (root.join("a-new"), root.join("b-served"));
+    git_init(&new);
+    git_init(&served);
+    let known = std::slice::from_ref(&served);
+
+    // The new repository sorts first but doesn't push the served one out.
+    let found = find_repositories(&root, 1, MAX_DISCOVERY_ENTRIES, known).unwrap();
+    assert_eq!(found.children, [served.clone()]);
+    assert_eq!(found.skipped, [new.clone()]);
+    // A walk that stops early keeps it too.
+    let found = find_repositories(&root, 4, 1, known).unwrap();
+    assert!(found.entry_limit_reached);
+    assert!(found.children.contains(&served));
+    // A folder that is no repository any more does not stay.
+    std::fs::remove_dir_all(served.join(".git")).unwrap();
+    let found = find_repositories(&root, 4, MAX_DISCOVERY_ENTRIES, known).unwrap();
+    assert_eq!(found.children, [new]);
+    // A folder that cannot be read says nothing about its repositories.
+    let gone = root.join("gone");
+    assert!(find_repositories(&gone, 4, MAX_DISCOVERY_ENTRIES, known).is_none());
+}
+
+#[test]
+fn entries_past_the_outside_limit_are_disclosed() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(temp.path()).unwrap();
+    git_init(&root.join("child"));
+    git_init(&root.join("zz-group").join("nested"));
+    for index in 0..MAX_OUTSIDE_PATHS {
+        std::fs::write(root.join(format!("notes-{index}.md")), "notes").unwrap();
+    }
+    let settled = |found| Coverage {
+        discovery: Some(Arc::new(found)),
+        unchecked: Vec::new(),
+    };
+    let coverage = settled(discover(&root, DEFAULT_MAX_CHILD_REPOS).unwrap());
+    // At the limit exactly, every entry is named.
+    let named = gaps_in(&coverage, &root);
+    assert_eq!(named.len(), MAX_OUTSIDE_PATHS);
+    assert!(named.iter().all(|(_, reason)| reason == OUTSIDE));
+
+    std::fs::create_dir(root.join("scripts")).unwrap();
+    std::fs::write(root.join("scripts/run.sh"), "echo hello\n").unwrap();
+    std::fs::write(root.join("zz-group/notes.md"), "notes").unwrap();
+    let coverage = settled(discover(&root, DEFAULT_MAX_CHILD_REPOS).unwrap());
+    let whole = gaps_in(&coverage, &root);
+    assert_eq!(whole.len(), MAX_OUTSIDE_PATHS + 1);
+    assert!(whole.contains(&gap(".", MORE_OUTSIDE)));
+    assert_eq!(
+        gaps_in(&coverage, &root.join("scripts")),
+        [gap("scripts", OUTSIDE)]
+    );
+    assert_eq!(
+        gaps_in(&coverage, &root.join("zz-group")),
+        [gap(".", MORE_OUTSIDE)]
+    );
+    assert!(gaps_in(&coverage, &root.join("child")).is_empty());
+}
+
+#[test]
+fn a_named_folder_no_child_covers_is_a_gap() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(temp.path()).unwrap();
+    git_init(&root.join("child"));
+    std::fs::create_dir(root.join(".hidden")).unwrap();
+    let coverage = Coverage {
+        discovery: discover(&root, DEFAULT_MAX_CHILD_REPOS).map(Arc::new),
+        unchecked: Vec::new(),
+    };
+    assert_eq!(
+        gaps_in(&coverage, &root.join(".hidden")),
+        [gap(".hidden", OUTSIDE)]
+    );
+    assert!(gaps_in(&coverage, &root).is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_folder_discovery_cannot_read_is_a_gap() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(temp.path()).unwrap();
+    git_init(&root.join("child"));
+    let closed = root.join("closed");
+    std::fs::create_dir(&closed).unwrap();
+    let allow = |mode| {
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    allow(0o000);
+    // The superuser reads it anyway, and then there is no gap to name.
+    let readable = std::fs::read_dir(&closed).is_ok();
+    let found = discover(&root, DEFAULT_MAX_CHILD_REPOS).unwrap();
+    allow(0o700);
+    let expected = if readable { vec![] } else { vec![closed] };
+    assert_eq!(found.outside, expected);
+}

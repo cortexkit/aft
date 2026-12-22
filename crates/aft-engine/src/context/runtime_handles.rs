@@ -331,6 +331,44 @@ impl AppContext {
         }
     }
 
+    /// Passes the watcher's changed paths to the data layer, if this root
+    /// has a bound checkout there, and to its parent folder session, which
+    /// finds the repositories added since.
+    pub(crate) fn data_note_paths(&self, paths: &[PathBuf]) {
+        let checkout = self.data_checkout.lock().clone();
+        if let Some(checkout) = checkout {
+            checkout.note_paths(paths);
+        }
+        self.data_children.note_paths(paths);
+        if let Some(session) = self.parent_session_at_root() {
+            session.note_paths(paths);
+        }
+    }
+
+    /// Tells the data layer the watcher lost events: each bound checkout,
+    /// this root's and its child repositories', compares its files with its
+    /// state again, and a parent folder looks for new repositories.
+    pub fn data_rescan(&self) {
+        let checkout = self.data_checkout.lock().clone();
+        if let Some(checkout) = checkout {
+            checkout.rescan();
+        }
+        self.data_children.rescan();
+        self.note_lost_parent_events();
+    }
+
+    /// Has this root's parent folder session, if it has one, look for new
+    /// repositories after the watcher lost events.
+    pub(crate) fn note_lost_parent_events(&self) {
+        if let Some(session) = self.parent_session_at_root() {
+            session.note_lost_events();
+        }
+    }
+
+    fn parent_session_at_root(&self) -> Option<Arc<crate::parent_search::ParentSession>> {
+        crate::parent_search::session_at(&self.canonical_cache_root_opt()?)
+    }
+
     fn watcher_gap_checkouts(&self) -> Vec<Arc<crate::data_layer::runtime::DataCheckout>> {
         let mut checkouts = self.data_children.bound();
         checkouts.extend(self.data_checkout.lock().as_ref().cloned());
