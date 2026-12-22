@@ -5258,7 +5258,7 @@ pub(crate) fn sandboxed_child_environment(
     environment
 }
 
-fn sandbox_base_environment_key(key: &OsStr) -> bool {
+pub(crate) fn sandbox_base_environment_key(key: &OsStr) -> bool {
     key.to_str().is_some_and(|key| {
         #[cfg(windows)]
         let key = &*key.to_ascii_uppercase();

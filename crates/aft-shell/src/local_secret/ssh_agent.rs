@@ -714,7 +714,15 @@ fn probe_command(
         .get_envs()
         .filter_map(|(key, value)| value.map(|value| (key.to_owned(), value.to_owned())))
         .collect::<Vec<_>>();
-    command.env_clear().envs(&environment).envs(required);
+    command.env_clear();
+    // Without ProgramData, the ssh.exe in Windows exits before it reads its
+    // options. A sandboxed probe gets the same variables from its sandbox.
+    #[cfg(windows)]
+    command.envs(
+        std::env::vars_os()
+            .filter(|(name, _)| crate::sandbox_spawn::sandbox_base_environment_key(name)),
+    );
+    command.envs(&environment).envs(required);
     command
         .env_remove("SSH_AUTH_SOCK")
         .env_remove("SSH_ASKPASS")
