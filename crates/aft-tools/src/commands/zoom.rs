@@ -3670,19 +3670,29 @@ fn is_backslash_escaped(input: &str, index: usize) -> bool {
 }
 
 fn find_matching_delimiter(input: &str, start: usize, open: u8, close: u8) -> Option<usize> {
+    let bytes = input.as_bytes();
     let mut depth = 0;
-    for (index, byte) in input.as_bytes().iter().enumerate().skip(start) {
-        if (*byte == open || *byte == close) && is_backslash_escaped(input, index) {
+    let mut index = start;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        // A bracket in a code span doesn't close a link label. A link target
+        // has no code spans, so a backtick there is an ordinary character.
+        if byte == b'`' && open == b'[' && !is_backslash_escaped(input, index) {
+            let run = bytes[index..].iter().take_while(|byte| **byte == b'`');
+            index += code_span_length(&input[index..]).unwrap_or(run.count());
             continue;
         }
-        if *byte == open {
-            depth += 1;
-        } else if *byte == close {
-            depth -= 1;
-            if depth == 0 {
-                return Some(index);
+        if (byte == open || byte == close) && !is_backslash_escaped(input, index) {
+            if byte == open {
+                depth += 1;
+            } else {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(index);
+                }
             }
         }
+        index += 1;
     }
     None
 }
@@ -5785,6 +5795,9 @@ def local():
             (r"Matching `\(` and \(x\)", r"Matching `\(` and (x)"),
             (r"`[a](b)` in [the docs](u)", r"`[a](b)` in the docs"),
             (r"[`f\(x\)`](u) returns", r"`f\(x\)` returns"),
+            (r"[use `]` here](u)", r"use `]` here"),
+            // A span that starts in the label and ends after it wins over the link.
+            (r"[a ` b](u` c)", r"[a ` b](u` c)"),
             (r"``a ` \* b`` \*", r"``a ` \* b`` *"),
             // An escaped or unclosed backtick opens no span.
             (r"\`\(\` [x](u)", "`(` x"),
