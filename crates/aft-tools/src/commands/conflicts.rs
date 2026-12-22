@@ -15,6 +15,9 @@ use crate::protocol::{RawRequest, Response};
 mod render;
 use render::{render_conflicts, FileSection};
 
+#[cfg(test)]
+mod git_tests;
+
 /// Number of context lines to show before and after each conflict block.
 const CONTEXT_LINES: usize = 3;
 const MIN_MARKER_WIDTH: usize = 7;
