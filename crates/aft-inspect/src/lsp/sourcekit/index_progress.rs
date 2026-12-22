@@ -12,7 +12,20 @@ pub(in crate::lsp) struct IndexProgress {
     synchronization: Synchronization,
     synchronizing: Option<u64>,
     synchronized: Option<(u64, u64)>,
-    legacy_report_generation: u64,
+    legacy_report: Option<LegacyReport>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::lsp) struct LegacyWait {
+    change: u64,
+    progress: u64,
+    crossed_edit: bool,
+}
+
+#[derive(Clone, Copy)]
+struct LegacyReport {
+    wait: LegacyWait,
+    refresh_floor: Option<u64>,
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -92,20 +105,53 @@ impl IndexProgress {
             .then_some(self.progress.last_completion)
     }
 
-    pub(in crate::lsp) fn legacy_wait_generation(&self) -> Option<u64> {
+    fn legacy_wait_stamp(&self) -> Option<LegacyWait> {
+        let change = self.latest_change;
+        let progress = self.progress.last_transition;
+        // An older cycle may end after the edit without starting a second
+        // cycle. Treat its end as settled, not as proof that it saw the edit.
+        let crossed_edit =
+            self.progress.last_completion > change && self.progress.completed_cycle_start <= change;
         (self.synchronization == Synchronization::Unsupported
-            && self.certificate().is_none()
+            && change != 0
             && !self.progress.tokens.running()
-            && self.progress.last_transition < self.latest_change)
-            .then_some(self.latest_change)
+            && (progress < change || crossed_edit))
+            .then_some(LegacyWait {
+                change,
+                progress,
+                crossed_edit,
+            })
     }
 
-    pub(in crate::lsp) fn allow_legacy_report(&mut self, change: u64) -> bool {
-        if self.legacy_wait_generation() != Some(change) {
-            return false;
+    pub(in crate::lsp) fn legacy_wait(&self) -> Option<LegacyWait> {
+        if self.certificate().is_some() {
+            return None;
         }
-        self.legacy_report_generation = change;
-        true
+        self.legacy_wait_stamp()
+    }
+
+    pub(in crate::lsp) fn finish_legacy_wait(
+        &mut self,
+        wait: LegacyWait,
+        order: u64,
+    ) -> Option<bool> {
+        if self.legacy_wait() != Some(wait) {
+            return None;
+        }
+        self.legacy_report = Some(LegacyReport {
+            wait,
+            refresh_floor: wait.crossed_edit.then_some(order),
+        });
+        Some(wait.crossed_edit)
+    }
+
+    fn current_legacy_report(&self) -> Option<LegacyReport> {
+        self.legacy_report
+            .filter(|report| self.legacy_wait_stamp() == Some(report.wait))
+    }
+
+    pub(in crate::lsp) fn legacy_refresh_floor(&self) -> Option<u64> {
+        self.current_legacy_report()?.refresh_floor
     }
 
     pub(in crate::lsp) fn certificate(&self) -> Option<u64> {
@@ -115,13 +161,8 @@ impl IndexProgress {
         if let Some(order) = self.synchronized_floor() {
             return Some(order.max(self.progress.last_completion));
         }
-        // A server without the synchronization request may also produce no
-        // incremental progress. Preserve legacy diagnostics after the wait.
-        if self.legacy_report_generation != 0
-            && self.legacy_report_generation == self.latest_change
-            && self.progress.last_transition < self.latest_change
-        {
-            return Some(self.legacy_report_generation);
+        if let Some(report) = self.current_legacy_report() {
+            return Some(report.refresh_floor.unwrap_or(report.wait.change));
         }
         if self.progress.last_start == 0 {
             // Method-not-found does not waive the initial wait for progress
@@ -203,13 +244,14 @@ mod tests {
         assert_eq!(index.begin_synchronization(), Some(1));
         index.end_synchronization(1);
         index.synchronization_unsupported();
-        assert_eq!(index.legacy_wait_generation(), Some(1));
+        let wait = index.legacy_wait().unwrap();
+        assert_eq!(wait.change, 1);
         assert_eq!(index.certificate(), None);
 
-        assert!(index.allow_legacy_report(1));
+        assert_eq!(index.finish_legacy_wait(wait, 2), Some(false));
         assert_eq!(index.certificate(), Some(1));
         index.note_change(2);
-        assert_eq!(index.legacy_wait_generation(), Some(2));
+        assert_eq!(index.legacy_wait().map(|wait| wait.change), Some(2));
         assert_eq!(index.begin_synchronization(), None);
     }
 
@@ -224,15 +266,39 @@ mod tests {
         assert_eq!(index.begin_synchronization(), Some(3));
         index.end_synchronization(3);
         index.synchronization_unsupported();
-        assert_eq!(index.legacy_wait_generation(), Some(3));
-        assert!(index.allow_legacy_report(3));
+        let wait = index.legacy_wait().unwrap();
+        assert_eq!(wait.change, 3);
+        assert_eq!(index.finish_legacy_wait(wait, 4), Some(false));
         assert_eq!(index.certificate(), Some(3));
         assert_eq!(index.begin_synchronization(), None);
 
         index.record(&token, Begin, 4);
         assert_eq!(index.certificate(), None);
-        assert!(!index.allow_legacy_report(3));
+        assert_eq!(index.finish_legacy_wait(wait, 4), None);
         index.record(&token, End, 5);
         assert_eq!(index.certificate(), Some(5));
+    }
+
+    #[test]
+    fn sourcekit_legacy_crossing_grace_requires_the_same_edit_and_progress() {
+        use Transition::*;
+        let token = Value::String("indexing.fixture".into());
+        let mut index = IndexProgress::default();
+        index.synchronization_unsupported();
+        index.record(&token, Begin, 1);
+        index.note_change(2);
+        assert!(index.legacy_wait().is_none());
+        index.record(&token, End, 3);
+        let crossing = index.legacy_wait().unwrap();
+        assert_eq!(index.certificate(), None);
+
+        index.note_change(4);
+        assert_eq!(index.finish_legacy_wait(crossing, 5), None);
+        let quiet = index.legacy_wait().unwrap();
+        index.record(&token, Begin, 6);
+        index.record(&token, End, 7);
+        assert_eq!(index.finish_legacy_wait(quiet, 8), None);
+        assert_eq!(index.certificate(), Some(7));
+        assert_eq!(index.legacy_refresh_floor(), None);
     }
 }

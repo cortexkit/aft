@@ -231,12 +231,16 @@ fn scoped_swift_diagnostics_without_index_progress_wait_then_use_legacy_report()
 }
 
 fn open_indexed_sourcekit(ctx: &AppContext, test: &Path, mode: &str) {
+    open_indexed_sourcekit_with_transport(ctx, test, mode, mode == "unsupported");
+}
+
+fn open_indexed_sourcekit_with_transport(ctx: &AppContext, test: &Path, mode: &str, pulls: bool) {
     {
         let mut lsp = ctx.lsp();
         lsp.override_binary(ServerKind::SourceKit, fake_server_path());
         lsp.set_extra_env("AFT_FAKE_LSP_SWIFT_INDEX", "1");
         lsp.set_extra_env("AFT_FAKE_LSP_SWIFT_SYNCHRONIZE", mode);
-        if mode == "unsupported" {
+        if pulls {
             lsp.set_extra_env("AFT_FAKE_LSP_PULL", "1");
         }
     }
@@ -287,15 +291,54 @@ fn scoped_swift_diagnostics_reopen_push_document_after_index_completion() {
 }
 
 #[test]
+fn scoped_swift_diagnostics_completed_cycle_covers_edit_without_synchronize() {
+    for (mode, pulls) in [
+        ("ready", false),
+        ("ready", true),
+        ("unsupported_push", false),
+        ("unsupported", true),
+    ] {
+        let (_temp, root) = fixture_project();
+        let test = swift_package(&root);
+        let ctx = configured_context_with_diagnostics_timeout(&root, 1_500);
+        open_indexed_sourcekit_with_transport(&ctx, &test, mode, pulls);
+        if mode.starts_with("unsupported") {
+            // Observe method-not-found for workspace/synchronize before testing the next edit.
+            change_dependency(
+                &ctx,
+                &root,
+                "private func homeDirectory() -> String { \"/old\" }\n",
+            );
+            inspect_test(&ctx);
+        }
+        cache_old_swift_report(&ctx);
+
+        edit_dependency(&ctx, &root);
+        signal_progress(&ctx, &test, 1, 1);
+        signal_progress(&ctx, &test, 2, 1);
+        assert_fresh_clean(&inspect_test(&ctx));
+        assert_fresh_clean(&inspect_test(&ctx));
+    }
+}
+
+#[test]
 fn scoped_swift_diagnostics_synchronize_after_silent_index_update() {
-    let (_temp, root) = fixture_project();
-    let test = swift_package(&root);
-    let ctx = configured_context_with_diagnostics_timeout(&root, 10_000);
-    open_indexed_sourcekit(&ctx, &test, "ready");
-    edit_dependency(&ctx, &root);
-    let reply = inspect_test(&ctx);
-    assert_eq!(reply["inspect_terminal"], "fresh", "{reply:#}");
-    assert_eq!(reply["summary"]["diagnostics"]["errors"], 0, "{reply:#}");
+    for pulls in [false, true] {
+        for crosses_edit in [false, true] {
+            let (_temp, root) = fixture_project();
+            let test = swift_package(&root);
+            let ctx = configured_context_with_diagnostics_timeout(&root, 10_000);
+            open_indexed_sourcekit_with_transport(&ctx, &test, "ready", pulls);
+            cache_old_swift_report(&ctx);
+            if crosses_edit {
+                end_index_that_crossed_edit(&ctx, &root, &test);
+            } else {
+                edit_dependency(&ctx, &root);
+            }
+            assert_fresh_clean(&inspect_test(&ctx));
+            assert_fresh_clean(&inspect_test(&ctx));
+        }
+    }
 }
 
 #[test]
@@ -323,6 +366,76 @@ fn scoped_swift_diagnostics_unsupported_synchronize_falls_back_after_wait() {
     );
     let reply = inspect_test(&ctx);
     assert_eq!(reply["inspect_terminal"], "fresh", "{reply:#}");
+}
+
+fn end_index_that_crossed_edit(ctx: &AppContext, root: &Path, test: &Path) {
+    signal_progress(ctx, test, 1, 1);
+    edit_dependency(ctx, root);
+    // The old cycle ends without updating the module for the edit.
+    signal_progress(ctx, test, 6, 1);
+}
+
+fn assert_fresh_clean(reply: &Value) {
+    assert_eq!(reply["inspect_terminal"], "fresh", "{reply:#}");
+    assert_eq!(reply["summary"]["diagnostics"]["errors"], 0, "{reply:#}");
+}
+
+fn cache_old_swift_report(ctx: &AppContext) {
+    let reply = inspect_test(ctx);
+    assert_eq!(reply["inspect_terminal"], "fresh", "{reply:#}");
+    assert!(
+        diagnostic_messages_for(&reply, TEST_SOURCE)
+            .iter()
+            .any(|message| message == PRIVATE_ERROR),
+        "{reply:#}"
+    );
+}
+
+#[test]
+fn scoped_swift_diagnostics_legacy_crossing_requires_a_new_report_after_wait() {
+    for mode in ["unsupported", "unsupported_push"] {
+        let (_temp, root) = fixture_project();
+        let test = swift_package(&root);
+        let ctx = configured_context_with_diagnostics_timeout(&root, 1_500);
+        open_indexed_sourcekit(&ctx, &test, mode);
+        cache_old_swift_report(&ctx);
+        end_index_that_crossed_edit(&ctx, &root, &test);
+
+        // A report still using the old module must not pass the quiet wait.
+        assert_index_pending(&inspect_test(&ctx));
+        signal_progress(&ctx, &test, 7, 0);
+        assert_fresh_clean(&inspect_test(&ctx));
+        assert_fresh_clean(&inspect_test(&ctx));
+    }
+}
+
+#[test]
+fn scoped_swift_diagnostics_new_cycle_supersedes_legacy_crossing_wait() {
+    let (_temp, root) = fixture_project();
+    let test = swift_package(&root);
+    let ctx = configured_context_with_diagnostics_timeout(&root, 3_000);
+    let pulls = root.join("diagnostic-pulls");
+    ctx.lsp()
+        .set_extra_env("AFT_FAKE_LSP_DYNAMIC_PULL_LOG", pulls.to_str().unwrap());
+    open_indexed_sourcekit(&ctx, &test, "unsupported");
+    end_index_that_crossed_edit(&ctx, &root, &test);
+    std::fs::remove_file(&pulls).unwrap();
+
+    let waiting = std::thread::scope(|scope| {
+        let inspect = scope.spawn(|| inspect_test(&ctx));
+        wait_for_path_event(
+            &pulls,
+            "SourceKit to answer the pull made during the legacy wait",
+        );
+        signal_progress(&ctx, &test, 1, 2);
+        inspect.join().unwrap()
+    });
+    assert_index_pending(&waiting);
+    assert_index_pending(&inspect_test(&ctx));
+
+    signal_progress(&ctx, &test, 2, 2);
+    assert_fresh_clean(&inspect_test(&ctx));
+    assert_fresh_clean(&inspect_test(&ctx));
 }
 
 #[test]

@@ -830,9 +830,9 @@ pub(crate) fn main() -> io::Result<()> {
     let mut client_dynamic_pull = false;
     let swift_index_fixture = std::env::var_os("AFT_FAKE_LSP_SWIFT_INDEX").is_some();
     let swift_synchronize = std::env::var("AFT_FAKE_LSP_SWIFT_SYNCHRONIZE").ok();
-    let swift_push_fixture = matches!(
+    let swift_push_fixture = std::env::var_os("AFT_FAKE_LSP_PULL").is_none() && matches!(
         swift_synchronize.as_deref(),
-        Some("ready" | "silent_once" | "progress_only")
+        Some("ready" | "silent_once" | "progress_only" | "unsupported_push")
     );
     let mut swift_synchronize_requests = 0;
     let mut client_work_done_progress = false;
@@ -1338,13 +1338,21 @@ pub(crate) fn main() -> io::Result<()> {
                 "textDocument/hover" => {
                     if swift_index_fixture {
                         let (line, cycle) = request_position(&params);
+                        if line == 7 {
+                            // Update the module without sending another index cycle.
+                            swift_index_updated = swift_dependency_changed;
+                            write_response(&mut writer, id, Value::Null)?;
+                            continue;
+                        }
                         if client_work_done_progress {
                             let token = if line == 3 { "unrelated.fixture".into() } else { format!("indexing.fixture-{cycle}") };
                             if matches!(line, 4 | 5) {
                                 swift_index_end_on_pull = Some((token.clone(), line == 5));
                             }
-                            let value = if line == 2 {
-                                swift_index_updated = swift_dependency_changed;
+                            let value = if matches!(line, 2 | 6) {
+                                if line == 2 {
+                                    swift_index_updated = swift_dependency_changed;
+                                }
                                 json!({"kind": "end"})
                             } else {
                                 json!({"kind": "begin", "title": "Indexing"})
@@ -1479,7 +1487,7 @@ pub(crate) fn main() -> io::Result<()> {
                     swift_synchronize_requests += 1;
                     match swift_synchronize.as_deref() {
                         Some("progress_only") => panic!("a completed index cycle should not require workspace/synchronize"),
-                        Some("unsupported") => {
+                        Some("unsupported" | "unsupported_push") => {
                             assert_eq!(swift_synchronize_requests, 1, "cache method-not-found for this process");
                             write_json_message(&mut writer, &json!({"jsonrpc": "2.0", "id": id,
                                 "error": {"code": -32601, "message": "method not found"}}))?;
@@ -1520,6 +1528,7 @@ pub(crate) fn main() -> io::Result<()> {
                             write_notification(&mut writer, &Notification::new("$/progress", Some(json!({"token": token, "value": {"kind": "end"}}))))?;
                         }
                         write_response(&mut writer, id, report)?;
+                        record_pull_event("swift diagnostic pull")?;
                         continue;
                     }
                     if std::env::var_os("AFT_FAKE_LSP_MULTIPLE_PULL").is_some() {

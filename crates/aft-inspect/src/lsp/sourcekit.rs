@@ -12,7 +12,9 @@ use super::registry::{ServerDef, ServerKind};
 mod index_progress;
 use crate::config::Config;
 use crate::lsp::LspError;
-pub(super) use index_progress::{contains_swift_input, watched_swift_input, IndexProgress};
+pub(super) use index_progress::{
+    contains_swift_input, watched_swift_input, IndexProgress, LegacyWait,
+};
 
 const SCRATCH_DIR: &str = "sourcekit-lsp";
 const APPLE_LAUNCHER: &str = "/usr/bin/sourcekit-lsp";

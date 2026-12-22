@@ -1,10 +1,10 @@
 use super::*;
 use crate::lsp::client::ServerInstanceId;
-use crate::lsp::manager::LspManager;
+use crate::lsp::manager::{watched_freshness::SourceKitLegacyWait, LspManager};
 
 pub(super) struct IndexCertificates {
     before: HashMap<ServerKey, Option<(ServerInstanceId, Option<u64>)>>,
-    legacy_waits: HashMap<ServerKey, (ServerInstanceId, u64)>,
+    legacy_waits: HashMap<ServerKey, SourceKitLegacyWait>,
 }
 
 impl IndexCertificates {
@@ -82,7 +82,7 @@ impl IndexCertificates {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 for (key, stamp) in self.legacy_waits {
-                    if lsp.allow_sourcekit_legacy_report(&key, stamp) {
+                    if lsp.finish_sourcekit_legacy_wait(&key, stamp) {
                         self.before
                             .insert(key.clone(), lsp.sourcekit_index_certificate(&key));
                     }
@@ -96,8 +96,8 @@ impl IndexCertificates {
             {
                 break lsp;
             }
-            // A legacy server can still give us a real index completion. Only
-            // continue with its ordinary diagnostics if no cycle followed the edit.
+            // A new cycle can certify the edit. Use the legacy fallback only
+            // if the edit and the observed progress stay unchanged for the wait.
             drop(lsp);
             std::thread::sleep(POLL_INTERVAL.min(remaining));
         };

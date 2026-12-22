@@ -1,5 +1,6 @@
 use super::*;
 use crate::lsp::client::PendingLspRequest;
+use crate::lsp::sourcekit::LegacyWait;
 
 enum SynchronizeIndex {}
 
@@ -21,6 +22,9 @@ pub(crate) struct SourceKitSyncReply {
     change: u64,
     result: Result<serde_json::Value, LspError>,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SourceKitLegacyWait(ServerInstanceId, LegacyWait);
 
 impl SourceKitSync {
     pub(crate) fn wait(self, deadline: Instant) -> SourceKitSyncReply {
@@ -101,6 +105,7 @@ impl LspManager {
         let index = &client.sourcekit_index;
         let opened_before = |floor| document.sync_order.is_none_or(|order| order <= floor);
         let needs_reopen = index.synchronized_floor().is_some_and(opened_before)
+            || index.legacy_refresh_floor().is_some_and(opened_before)
             || (index.completed_index_floor().is_some_and(opened_before)
                 && !client.uses_document_pull(Some(file))
                 && !self.has_diagnostic_report_for_server_file(key, file));
@@ -115,21 +120,36 @@ impl LspManager {
         Ok(())
     }
 
-    pub(crate) fn sourcekit_legacy_wait(&self, key: &ServerKey) -> Option<(ServerInstanceId, u64)> {
+    pub(crate) fn sourcekit_legacy_wait(&self, key: &ServerKey) -> Option<SourceKitLegacyWait> {
         let client = self.clients.get(key)?;
-        Some((
+        Some(SourceKitLegacyWait(
             client.instance,
-            client.sourcekit_index.legacy_wait_generation()?,
+            client.sourcekit_index.legacy_wait()?,
         ))
     }
 
-    pub(crate) fn allow_sourcekit_legacy_report(
+    /// Return true only if reports already collected may be used.
+    pub(crate) fn finish_sourcekit_legacy_wait(
         &mut self,
         key: &ServerKey,
-        stamp: (ServerInstanceId, u64),
+        stamp: SourceKitLegacyWait,
     ) -> bool {
-        self.clients.get_mut(key).is_some_and(|client| {
-            client.instance == stamp.0 && client.sourcekit_index.allow_legacy_report(stamp.1)
-        })
+        let Some(client) = self
+            .clients
+            .get_mut(key)
+            .filter(|client| client.instance == stamp.0)
+        else {
+            return false;
+        };
+        let order = client.observed_wire_order();
+        match client.sourcekit_index.finish_legacy_wait(stamp.1, order) {
+            Some(false) => true,
+            Some(true) => {
+                client.watched_epoch = client.watched_epoch.wrapping_add(1);
+                self.invalidate_server_diagnostics(key);
+                false
+            }
+            None => false,
+        }
     }
 }
