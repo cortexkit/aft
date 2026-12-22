@@ -22,7 +22,9 @@ pub(super) fn draft(
         return Ok(Vec::new());
     }
     let conn = db.lock().map_err(|error| error.to_string())?;
-    // A request its head still holds can keep the token saved with it.
+    // A worker's escape request can wait for its head's answer before a card is
+    // filed. A retry of such a request may keep the token saved with the first
+    // try, so draft an offer for that one too.
     let saved = asks::get(&conn, key)
         .map_err(|error| error.to_string())?
         .filter(|record| {
