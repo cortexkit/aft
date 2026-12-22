@@ -45,6 +45,7 @@ mod guidance;
 mod ledger_admission;
 pub(super) use ledger_admission::LedgerPrerequisites;
 mod ledger_stop;
+pub(super) use ledger_stop::{LedgerStop, LedgerStopOutcome};
 mod route_order;
 pub(super) use route_order::retained_memory as route_order_memory;
 mod shell_detaches;
@@ -2098,16 +2099,6 @@ struct LedgerWait {
     attached_repeat: bool,
     stop_report: Option<tokio::sync::oneshot::Sender<LedgerStopOutcome>>,
     custody_identity: Option<super::RouteIdentity>,
-}
-
-pub(super) enum LedgerStopOutcome {
-    Stopped,
-    Settled,
-}
-
-pub(super) struct LedgerStop {
-    pub request: (super::RouteChannel, u64),
-    pub confirmation: Option<tokio::sync::oneshot::Receiver<LedgerStopOutcome>>,
 }
 
 struct LedgerCall {
