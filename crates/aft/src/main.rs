@@ -3,6 +3,7 @@ mod conformance_custody_gate;
 #[cfg(feature = "test-hooks")]
 mod conformance_read_gate;
 mod doctor;
+mod offline_manifest;
 mod standalone_database_retry;
 mod standalone_input;
 
@@ -367,7 +368,10 @@ fn run_entry() -> std::process::ExitCode {
             return std::process::ExitCode::SUCCESS;
         }
         if invocation.path() == "--manifest" {
-            let manifest = aft::subc::manifest::build_manifest();
+            let manifest = offline_manifest::build(
+                option_env!("AFT_BUILD_GIT_SHA"),
+                option_env!("AFT_BUILD_GIT_SHA_ABSENCE_REASON"),
+            );
             println!(
                 "{}",
                 serde_json::to_string(&manifest).expect("serialize AFT manifest")
@@ -463,7 +467,7 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
     // Record ORT_DYLIB_PATH as the spawner passed it, before anything in this
     // process can export its own value: only a spawn-time value is an operator
     // override of the ONNX Runtime library pin.
-    aft::ort_pin::capture_spawn_ort_dylib_path();
+    aft_index::ort_pin::capture_spawn_ort_dylib_path();
 
     let Some(invocation) = invocation else {
         std::process::exit(aft::gh_shim::run_from_env());
@@ -715,7 +719,7 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
         // daemon with, so it loads only an ONNX Runtime it could hash first
         // (see ort_pin), never one found by bare name on the loader search path.
         startup_phase("ort_pin_start");
-        aft::ort_pin::require_pinned_onnx_runtime();
+        aft_index::ort_pin::require_pinned_onnx_runtime();
         startup_phase("ort_pin_done");
         // A single AppContext serves the attached routes (N=1); subc tool calls
         // are routed through the per-actor executor once the first route binds.
@@ -846,7 +850,7 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
     let app = App::default_shared();
     let ctx = Arc::new(AppContext::from_app(Arc::clone(&app), Config::default()));
     // Same catalog as in subc mode, written before the first request.
-    aft::engram_catalog::refresh_catalog(&ctx.storage_dir());
+    aft_engine::engram_catalog::refresh_catalog(&ctx.storage_dir());
     ctx.set_daemonless_query_mode(true);
     ctx.defer_database_retry_at_transport();
     let registry = RuntimeRegistry::standalone(app, ctx);
@@ -1534,13 +1538,13 @@ fn install_bash_compressor(runtime: &AppContext) {
     runtime.bash_background().set_compressor_with_exit_code(
         move |command: &str, output: String, exit_code: Option<i64>| {
             if !compress_flag.load(std::sync::atomic::Ordering::Relaxed) {
-                return aft::compress::CompressionResult::new(output);
+                return aft_compress::compress::CompressionResult::new(output);
             }
             let registry_guard = match filter_registry_handle.read() {
                 Ok(g) => g,
                 Err(poisoned) => poisoned.into_inner(),
             };
-            aft::compress::compress_with_registry_exit_code(
+            aft_compress::compress::compress_with_registry_exit_code(
                 command,
                 &output,
                 exit_code,
@@ -1791,8 +1795,30 @@ fn dispatch_on_route(req: RawRequest, ctx: &AppContext) -> Response {
     let (watcher_pending, callgraph_pending) =
         aft::response_finalize::query_pending(ctx, &req.command);
     let requester = (req.id.clone(), req.session().to_owned());
-    let backup_bookkeeping = !aft::run_tool_call::is_read_only_request(&req);
-    let mut response = dispatch_command(req, ctx);
+    let _finish_undo_steps = (!aft::run_tool_call::is_read_only_request(&req))
+        .then(|| aft::run_tool_call::FinishUndoSteps(ctx));
+    let close_data_walks = matches!(
+        req.command.as_str(),
+        "grep" | "glob" | "semantic_search" | "outline" | "zoom"
+    ) && ctx.config().sandbox.close_cortexkit_data;
+    let mut response =
+        aft::context::confinement::with_closed_cortexkit_data(close_data_walks, || {
+            // An implicit search root needs the same check as an explicit path.
+            if close_data_walks
+                && req.command == "semantic_search"
+                && req.params["path"]
+                    .as_str()
+                    .is_none_or(|path| path.trim().is_empty())
+            {
+                if let Some(root) = ctx.config().project_root.as_deref() {
+                    if let Err(refusal) = aft::context::confinement::check_walk_root(&req.id, root)
+                    {
+                        return refusal;
+                    }
+                }
+            }
+            dispatch_command(req, ctx)
+        });
     aft::response_finalize::attach_watcher_query_gap(&mut response, watcher_pending);
     aft::response_finalize::attach_request_callgraph_pending_gaps(
         &mut response,
@@ -1801,11 +1827,6 @@ fn dispatch_on_route(req: RawRequest, ctx: &AppContext) -> Response {
         &requester.0,
         &requester.1,
     );
-    // Every mutation this request made is on disk now; record what it left so
-    // a later undo can tell AFT's own result from a change made outside AFT.
-    if backup_bookkeeping {
-        ctx.backup().lock().record_post_mutation_states();
-    }
     response
 }
 
@@ -1845,6 +1866,7 @@ fn dispatch_command(req: RawRequest, ctx: &AppContext) -> Response {
         "bash_artifact_owned" => aft::commands::bash_artifact_owned::handle(&req, ctx),
         "outside_grant_covers" => aft::commands::outside_grant_covers::handle(&req, ctx),
         "bash_owned_tasks" => aft::commands::bash_owned_tasks::handle(&req, ctx),
+        "bash_wake_sessions" => aft::commands::bash_wake_sessions::handle(&req, ctx),
         "bash_drain_completions" => aft::commands::bash_drain_completions::handle(&req, ctx),
         "bash_ack_completions" => aft::commands::bash_drain_completions::handle_ack(&req, ctx),
         "bash_status" => aft::commands::bash_status::handle(&req, ctx),
@@ -1909,6 +1931,9 @@ fn dispatch_command(req: RawRequest, ctx: &AppContext) -> Response {
         "configure" => {
             let response = aft::commands::configure::handle_configure(&req, ctx);
             if response.success {
+                if let Some(retain) = req.params["retain_unrouted_completions"].as_bool() {
+                    ctx.bash_background().set_retain_unrouted_completions(retain);
+                }
                 aft::runtime_drain::standalone_root_configured(ctx);
             }
             response
@@ -2192,7 +2217,11 @@ fn dispatch_outcome_on_route(req: RawRequest, ctx: &Arc<AppContext>) -> Dispatch
         // `dispatch` and observe their own calls, so only this entry observes.
         let repeat = aft::commands::bash_orchestrate::raw_bash_repeat(&req);
         let outcome = if aft::commands::bash_orchestrate::foreground_orchestrate_enabled(&req) {
-            let spawn_response = aft::commands::bash::handle(&req, ctx);
+            // This path skips `dispatch`, but a rewritten command can edit files.
+            let spawn_response = {
+                let _finish_undo_steps = aft::run_tool_call::FinishUndoSteps(ctx);
+                aft::commands::bash::handle(&req, ctx)
+            };
             aft::commands::bash_orchestrate::build_bash_outcome_with_wake(
                 &req,
                 ctx,
@@ -3547,7 +3576,7 @@ mod deferred_semantic_search_tests {
                         backend: SemanticBackend::OpenAiCompatible,
                         model: "test-embedding".to_string(),
                         base_url: Some(base_url),
-                        api_key_env: None,
+                        base_url_template: None,
                         api_key: None,
                         query_timeout_ms: 3_000,
                         ..SemanticBackendConfig::default()

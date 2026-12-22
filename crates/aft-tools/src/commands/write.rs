@@ -118,19 +118,21 @@ pub fn handle_write(req: &RawRequest, ctx: &AppContext) -> Response {
         return edit::no_change_response(&req.id);
     }
 
-    let _mutation = crate::runtime_drain::record_leaf_file_mutation(ctx, [path.as_path()]);
+    let mut mutation = crate::runtime_drain::record_leaf_file_mutation(ctx, [path.as_path()]);
 
     // Auto-backup existing files before overwriting. For create-only writes,
     // record a tombstone so operation undo removes the created file.
     let backup_id = if existed {
-        let backup = edit::auto_backup_observed(
-            ctx,
-            req.session(),
-            path.as_path(),
-            "write: pre-write backup",
-            Some(&op_id),
-            &observation,
-        );
+        let backup = crate::backup::with_expected_content(content.as_bytes(), || {
+            edit::auto_backup_observed(
+                ctx,
+                req.session(),
+                path.as_path(),
+                "write: pre-write backup",
+                Some(&op_id),
+                &observation,
+            )
+        });
         match backup {
             Ok(id) => id,
             Err(e) => {
@@ -138,12 +140,15 @@ pub fn handle_write(req: &RawRequest, ctx: &AppContext) -> Response {
             }
         }
     } else {
-        match ctx.backup().lock().snapshot_op_tombstone(
-            req.session(),
-            &op_id,
-            path.as_path(),
-            "write: file created by write",
-        ) {
+        let backup = crate::backup::with_expected_content(content.as_bytes(), || {
+            ctx.backup().lock().snapshot_op_tombstone(
+                req.session(),
+                &op_id,
+                path.as_path(),
+                "write: file created by write",
+            )
+        });
+        match backup {
             Ok(id) => id,
             Err(e) => return Response::error(&req.id, e.code(), e.to_string()),
         }
@@ -190,6 +195,7 @@ pub fn handle_write(req: &RawRequest, ctx: &AppContext) -> Response {
         }
     };
 
+    mutation.writes_finished();
     if write_result.rolled_back {
         // A write takes one snapshot of this path. Do not spend rollback's
         // cleanup allowance discovering unrelated stacks in the session.

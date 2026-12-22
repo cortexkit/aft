@@ -40,7 +40,6 @@ impl RepeatObservation {
 struct RepeatKey {
     tool: String,
     input_hash: u64,
-    codemode_run_id: Option<String>,
 }
 
 #[derive(Debug)]
@@ -96,7 +95,6 @@ impl SessionRepeatState {
                     .cmp(right_seen)
                     .then_with(|| left_key.tool.cmp(&right_key.tool))
                     .then_with(|| left_key.input_hash.cmp(&right_key.input_hash))
-                    .then_with(|| left_key.codemode_run_id.cmp(&right_key.codemode_run_id))
             })
             .map(|(key, _)| key);
         if let Some(oldest) = oldest {
@@ -142,7 +140,6 @@ impl RepeatBreaker {
                 text_hash: output_hash,
                 attachment_hash: None,
             },
-            None,
             now,
         )
     }
@@ -153,13 +150,11 @@ impl RepeatBreaker {
         session_id: &str,
         call: &RepeatObservation,
         output: RepeatOutput,
-        codemode_run_id: Option<&str>,
         now: Instant,
     ) -> Option<RepeatIntervention> {
         let key = (!call.is_reset_only()).then(|| RepeatKey {
             tool: call.tool.clone(),
             input_hash: hash_value(&call.semantic_key),
-            codemode_run_id: codemode_run_id.map(str::to_owned),
         });
         let mut sessions = self.sessions.lock();
         sessions.retain(|existing_id, state| {
@@ -265,7 +260,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn clearing_the_owner_session_clears_run_scoped_repeat_keys() {
+    fn clearing_one_session_preserves_other_sessions_repeat_keys() {
         let breaker = RepeatBreaker::default();
         let call = RepeatObservation {
             tool: "bash_status".into(),
@@ -273,16 +268,19 @@ mod tests {
             mutating: false,
         };
         let now = Instant::now();
-        for run in [None, Some("run-1"), Some("run-2")] {
+        for session in ["owner", "other"] {
             assert!(breaker
-                .observe_output_at("owner", &call, RepeatOutput::default(), run, now)
+                .observe_output_at(session, &call, RepeatOutput::default(), now)
                 .is_none());
         }
         assert_eq!(
             breaker.session_call_counts(),
-            HashMap::from([("owner".into(), 3)])
+            HashMap::from([("owner".into(), 1), ("other".into(), 1)])
         );
         breaker.clear_session("owner");
-        assert!(breaker.session_call_counts().is_empty());
+        assert_eq!(
+            breaker.session_call_counts(),
+            HashMap::from([("other".into(), 1)])
+        );
     }
 }

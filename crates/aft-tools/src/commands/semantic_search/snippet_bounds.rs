@@ -47,6 +47,29 @@ const LEADING_ELLIPSIS: &str = "…";
 /// match is shown with some of the text that leads into it.
 const WINDOW_LEAD_CHARS: usize = 80;
 
+#[derive(Clone)]
+pub(crate) struct RenderedWindow {
+    pub(crate) text: String,
+    /// Zero-based character offset of the kept content in the original line.
+    pub(crate) origin: usize,
+    /// Byte range of the original content within `text`, excluding cut markers.
+    pub(crate) content: std::ops::Range<usize>,
+}
+
+impl RenderedWindow {
+    fn new(body: String, origin: usize, leading: &str, trailing: &str) -> Self {
+        Self {
+            content: leading.len()..leading.len() + body.len(),
+            text: if leading.is_empty() && trailing.is_empty() {
+                body
+            } else {
+                format!("{leading}{body}{trailing}")
+            },
+            origin,
+        }
+    }
+}
+
 /// Incremental equivalent of `window_snippet_line`, indexed by character
 /// column. It keeps only the prefix, the match window and a bounded tail.
 pub(crate) struct LineWindow {
@@ -106,24 +129,31 @@ impl LineWindow {
             }
     }
 
-    pub(crate) fn finish(mut self) -> String {
+    pub(crate) fn finish(mut self) -> RenderedWindow {
         if let Some(last) = self.pending.take().filter(|&character| character != '\r') {
             self.character(last);
         }
         if self.count <= SNIPPET_LINE_MAX_CHARS {
-            return self.prefix;
+            return RenderedWindow::new(self.prefix, 0, "", "");
         }
         if self.anchor <= WINDOW_LEAD_CHARS {
-            return format!("{}{SNIPPET_LINE_TRUNCATED_MARKER}", self.prefix);
+            return RenderedWindow::new(self.prefix, 0, "", SNIPPET_LINE_TRUNCATED_MARKER);
         }
         let start = self.anchor.saturating_sub(WINDOW_LEAD_CHARS);
         let body = SNIPPET_LINE_MAX_CHARS - 1;
         if start >= self.count.saturating_sub(body) {
-            format!("{LEADING_ELLIPSIS}{}", self.tail.iter().collect::<String>())
+            RenderedWindow::new(
+                self.tail.into_iter().collect(),
+                self.count - body,
+                LEADING_ELLIPSIS,
+                "",
+            )
         } else {
-            format!(
-                "{LEADING_ELLIPSIS}{}{SNIPPET_LINE_TRUNCATED_MARKER}",
-                self.window
+            RenderedWindow::new(
+                self.window,
+                start,
+                LEADING_ELLIPSIS,
+                SNIPPET_LINE_TRUNCATED_MARKER,
             )
         }
     }
@@ -144,6 +174,25 @@ pub(crate) fn cap_snippet_line(line: &str) -> Cow<'_, str> {
         (text, true) => Cow::Owned(text),
         (_, false) => Cow::Borrowed(line),
     }
+}
+
+/// Append each capped snippet line, recording only content admitted to the page.
+pub(super) fn push_snippet_lines(out: &mut BudgetedText, rank: usize, snippet: &str) -> bool {
+    super::entry::capture::render_snippet(rank, |mut captured| {
+        snippet.lines().all(|line| {
+            let line = cap_snippet_line(line);
+            let accepted = out.push(&format!("\n      {line}"));
+            if let Some(captured) = captured.as_deref_mut() {
+                if accepted {
+                    captured.push_line(&line);
+                }
+                if !accepted || matches!(line, Cow::Owned(_)) {
+                    captured.mark_clipped();
+                }
+            }
+            accepted
+        })
+    })
 }
 
 /// Owned variant of [`cap_snippet_line`] that reuses the line's allocation

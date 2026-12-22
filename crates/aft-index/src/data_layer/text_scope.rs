@@ -51,6 +51,7 @@ pub(crate) fn text_view(ctx: &(impl IndexHost + ?Sized)) -> TextView {
 #[doc(hidden)]
 pub struct ViewScope {
     view: CheckoutView,
+    close_cortexkit_data: bool,
     repair: Option<MissingSourceRepair>,
     /// The root as a checkout path, `/`-separated; empty for the whole
     /// checkout.
@@ -81,10 +82,12 @@ impl ViewScope {
     pub fn of(view: CheckoutView, search_root: &Path) -> Option<Self> {
         let relative = checkout_path(view.root(), search_root)?;
         let root = view.root().to_path_buf();
+        let close_cortexkit_data = crate::project_content::closes_cortexkit_data();
         let changed = view
             .changed_paths()
             .into_iter()
             .filter(|path| in_scope(&relative, path))
+            .filter(|path| admits_data_path(close_cortexkit_data, &root, path))
             .map(|path| {
                 // The scan that supplies grep's candidates also records membership.
                 // A newly ignored file is no longer a member even if it still exists.
@@ -106,6 +109,7 @@ impl ViewScope {
         test_hooks::note_answer();
         Some(Self {
             view,
+            close_cortexkit_data,
             repair: None,
             relative,
             changed,
@@ -179,6 +183,7 @@ impl ViewScope {
             .text_candidates(&query, scope)?
             .into_iter()
             .filter(|path| in_scope(&self.relative, path))
+            .filter(|path| admits_data_path(self.close_cortexkit_data, self.view.root(), path))
             .filter_map(|path| {
                 let (size, modified) = match self.changed.get(&path) {
                     Some(OnDisk::File(size, modified)) => (*size, *modified),
@@ -248,6 +253,9 @@ impl ViewScope {
             .iter()
             .filter(|record| record.kind != PathKind::Symlink)
             .filter(|record| !self.changed.contains_key(&record.path))
+            .filter(|record| {
+                admits_data_path(self.close_cortexkit_data, self.view.root(), &record.path)
+            })
             .map(|record: &PathRecord| {
                 (
                     record.path.as_slice(),
@@ -262,6 +270,12 @@ impl ViewScope {
         });
         published.chain(changed)
     }
+}
+
+fn admits_data_path(close: bool, root: &Path, path: &[u8]) -> bool {
+    !close
+        || absolute(root, path)
+            .is_some_and(|path| !crate::project_content::is_cortexkit_data_outside_carveouts(&path))
 }
 
 /// Whether checkout path `path` is `scope` itself or inside it.

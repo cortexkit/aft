@@ -28,6 +28,13 @@ pub(super) const ALWAYS_CAPABILITY: &str = "sandbox-escape-always/v1";
 #[cfg(unix)]
 #[path = "sandbox_escape/program_offer.rs"]
 mod program_offer;
+#[cfg(unix)]
+type OfferDrafts = Vec<aft_engine::sandbox_spawn::sandbox_escape::ProgramOfferDraft>;
+#[cfg(not(unix))]
+type OfferDrafts = ();
+
+#[path = "sandbox_escape/head_route.rs"]
+pub(in crate::subc) mod head_route;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -549,7 +556,7 @@ pub fn decode_answer(
         if flag.is_some() {
             return false;
         }
-        answered_by_person(&record)
+        answered_by_person(&record.metadata)
     };
     let declined =
         || Settlement::Refused(aft_engine::sandbox_spawn::sandbox_escape::DECLINED_CODE.into());
@@ -562,7 +569,7 @@ pub fn decode_answer(
         "answered" => match record.answered_choice_id.as_deref() {
             Some(RUN_ONCE) if run_once_valid() => Ok(allow()),
             #[cfg(unix)]
-            Some(ALWAYS_PROGRAMS) if answered_by_person(&record) => {
+            Some(ALWAYS_PROGRAMS) if answered_by_person(&record.metadata) => {
                 save_worktrees = match (offered_worktrees, flag) {
                     (Some(true), Some(flag)) => flag.as_bool(),
                     (Some(false), None) => Some(false),
@@ -654,24 +661,31 @@ pub(in crate::subc) async fn resume_live_escape(call: &HeldCall) -> Option<(Resp
     ))
 }
 
-fn answered_by_person(record: &RequesterRecord) -> bool {
-    match record.metadata.get("answered_by") {
+fn answered_by_person(metadata: &serde_json::Map<String, Value>) -> bool {
+    match metadata.get("answered_by") {
         Some(answerer) => answerer.as_str() == Some("user"),
-        // The requester record for a device answer can omit `answered_by`.
-        // A device ID only proves provenance when no explicit answerer contradicts it.
-        None => record
-            .metadata
-            .get("answered_device")
-            .and_then(Value::as_str)
-            .is_some_and(|device| !device.trim().is_empty()),
+        // Ordinary cards can omit `answered_by`. For a local Desktop approval,
+        // the daemon checks the operator app and device confirmation before
+        // recording `operator_app`; there may be no paired device ID.
+        None => {
+            metadata.get("answered_surface").and_then(Value::as_str) == Some("operator_app")
+                || metadata
+                    .get("answered_device")
+                    .and_then(Value::as_str)
+                    .is_some_and(|device| !device.trim().is_empty())
+        }
     }
 }
 
 /// Prepare a sandbox card in the same access_asks row machinery as a shell
 /// permission. The row's added variant remains readable as Shell by old builds.
+///
+/// `offer_context` carries whether the card service accepts save offers.
+/// Working an offer out reads the project's files, so this takes the database
+/// unlocked and locks it only to read and write the ask's records.
 #[allow(clippy::too_many_arguments)]
 pub fn prepare(
-    conn: &rusqlite::Connection,
+    db: &crate::db::DbMutex,
     identity: &RouteIdentity,
     tool: &str,
     arguments: &Value,
@@ -679,17 +693,70 @@ pub fn prepare(
     own_holder: Option<&str>,
     card_check: CardCheck,
     offer_context: Option<(&AppContext, bool)>,
-) -> rusqlite::Result<Prep> {
-    let stamp =
-        consent_stamp(identity).expect("sandbox escape preflight requires an approval scope");
+) -> Result<Prep, String> {
     // Key the ask to the caller so a codemode retry keeps approvals for paths
     // flagged by the shell scanner, even though its session owns the card.
     let key = AskKey {
         scope: access_grants::scope_key(identity),
         args_hash: args_hash(identity, tool, arguments),
     };
+    #[cfg(unix)]
+    let drafts = match offer_context {
+        Some((ctx, true)) => program_offer::draft(db, ctx, &key, permission)?,
+        _ => OfferDrafts::default(),
+    };
+    #[cfg(not(unix))]
+    let drafts = ();
+    let conn = db.lock().map_err(|error| error.to_string())?;
+    prepare_locked(
+        &conn,
+        identity,
+        key,
+        permission,
+        own_holder,
+        card_check,
+        offer_context.map(|(ctx, _)| ctx),
+        drafts,
+    )
+    .map_err(|error| error.to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_locked(
+    conn: &rusqlite::Connection,
+    identity: &RouteIdentity,
+    key: AskKey,
+    permission: &Permission,
+    own_holder: Option<&str>,
+    card_check: CardCheck,
+    ctx: Option<&AppContext>,
+    drafts: OfferDrafts,
+) -> rusqlite::Result<Prep> {
+    let stamp =
+        consent_stamp(identity).expect("sandbox escape preflight requires an approval scope");
     let selector = selector(stamp);
+    let mut existing_person_ask = false;
     if let Some(record) = asks::get(conn, &key)? {
+        existing_person_ask = record.call_key.is_some();
+        // A pending head request takes precedence over current routing and
+        // card settings. No card has been displayed for it yet.
+        if let (Some(call_key), Some(grant)) = (&record.call_key, &record.pending) {
+            if let Some(origin) = record.request.as_ref().and_then(head_route::retry_origin) {
+                let request = request_params(call_key, grant, card_check);
+                let grant =
+                    refreshed_grant(conn, &key, call_key, &request, grant.clone(), permission)?;
+                let request = offered_request(conn, request, &grant, ctx, drafts);
+                return Ok(Prep::Ask(Prepared {
+                    key,
+                    call_key: call_key.clone(),
+                    reused_file_card: false,
+                    request,
+                    selector,
+                    grant,
+                    head_request: Some(origin),
+                }));
+            }
+        }
         #[cfg_attr(not(unix), allow(unused_mut))]
         if let (Some(call_key), Some(mut request), Some(grant)) = (
             record.call_key.clone(),
@@ -701,7 +768,7 @@ pub fn prepare(
         ) {
             #[cfg(unix)]
             let grant = if recovery_is_live_only(&request) {
-                if let Some((ctx, _)) = offer_context {
+                if let Some(ctx) = ctx {
                     if let Some(offer) = program_offer::existing(ctx, &grant) {
                         request
                             .as_object_mut()
@@ -732,6 +799,7 @@ pub fn prepare(
                 request,
                 selector,
                 grant,
+                head_request: None,
             }));
         }
         if record.holder_is_live() && record.holder.as_deref() != own_holder {
@@ -742,26 +810,26 @@ pub fn prepare(
         }
     }
     let call_key = new_call_key();
-    #[cfg_attr(not(unix), allow(unused_mut))]
-    let mut request = request_params(&call_key, permission, card_check);
-    #[cfg(unix)]
-    if let Some((ctx, true)) = offer_context {
-        if ctx.grant_revoke_gate().programs_ready()
-            && crate::db::program_grants::writable_store(conn).unwrap_or(false)
-        {
-            if let Some(offer) = program_offer::freeze(ctx, permission) {
-                request["sandbox_escape"][ALWAYS_PROGRAMS] = json!(&offer.member);
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = offer_context;
+    let request = offered_request(
+        conn,
+        request_params(&call_key, permission, card_check),
+        permission,
+        ctx,
+        drafts,
+    );
+    let mut stored = stored_request(&request);
+    let head_request = (!existing_person_ask
+        && ctx.is_some_and(|ctx| head_route::eligible(identity, ctx, permission)))
+    .then(|| {
+        head_route::mark_owned(&mut stored);
+        head_route::RequestOrigin::New
+    });
     asks::open_permission(
         conn,
         &key,
         &call_key,
         &serde_json::to_value(&selector).expect("scope selector is JSON"),
-        &stored_request(&request),
+        &stored,
         permission,
         crate::db::call_ledger::now_ms(),
     )?;
@@ -795,7 +863,24 @@ pub fn prepare(
         request,
         selector,
         grant: permission.clone(),
+        head_request,
     }))
+}
+
+fn offered_request(
+    conn: &rusqlite::Connection,
+    #[cfg_attr(not(unix), allow(unused_mut))] mut request: Value,
+    permission: &Permission,
+    ctx: Option<&AppContext>,
+    drafts: OfferDrafts,
+) -> Value {
+    #[cfg(unix)]
+    if let Some(offer) = ctx.and_then(|ctx| program_offer::freeze(conn, ctx, permission, drafts)) {
+        request["sandbox_escape"][ALWAYS_PROGRAMS] = json!(&offer.member);
+    }
+    #[cfg(not(unix))]
+    let _ = (conn, permission, ctx, drafts);
+    request
 }
 
 pub(super) fn stored_request(request: &Value) -> Value {
@@ -817,7 +902,7 @@ pub(super) fn stored_request(request: &Value) -> Value {
 
 #[cfg(unix)]
 pub(super) fn recovery_is_live_only(request: &Value) -> bool {
-    request.get(LIVE_ESCAPE_ONLY).is_some()
+    !head_route::owns(request) && request.get(LIVE_ESCAPE_ONLY).is_some()
 }
 
 pub(super) fn refuse_token(call: &HeldCall, grant: &Permission) {
@@ -1010,6 +1095,29 @@ pub(super) async fn note_settlement(
     }
 }
 
+pub(super) fn warn_declined_approval(prep: &Prepared, record: &Value, id: &str) {
+    if !is_escape(&prep.grant) {
+        return;
+    }
+    let Some(metadata) = record.as_object() else {
+        return;
+    };
+    let choice = match metadata.get("answered_choice_id").and_then(Value::as_str) {
+        Some(RUN_ONCE) => RUN_ONCE,
+        #[cfg(unix)]
+        Some(ALWAYS_PROGRAMS) => ALWAYS_PROGRAMS,
+        _ => return,
+    };
+    let reason = if answered_by_person(metadata) {
+        "answer validation or program grant setup failed despite a valid person marker"
+    } else if metadata.contains_key("answered_by") {
+        "explicit answered_by was not user"
+    } else {
+        "no answered_by, nonblank answered_device, or operator_app answered_surface"
+    };
+    log::warn!("sandbox escape declined: card={id} choice={choice}: {reason}");
+}
+
 fn refusal_for_code(code: &str) -> (&'static str, &'static str) {
     match code {
         aft_engine::sandbox_spawn::sandbox_escape::DECLINED_CODE | "access_declined" => (
@@ -1078,6 +1186,9 @@ pub async fn complete(call: &HeldCall, result: Option<&(Response, Option<String>
     let Some(call_key) = take_call_key(call) else {
         return;
     };
+    if result.is_some_and(|result| result.0.data["code"] == head_route::HEAD_PENDING) {
+        return;
+    }
     let response = result.map(|result| ObservedResponse {
         success: result.0.success,
         code: result
@@ -1110,6 +1221,11 @@ pub async fn complete(call: &HeldCall, result: Option<&(Response, Option<String>
         let Some(row) = records::get(conn, &call_key)? else {
             return Ok(None);
         };
+        if head_route::is_head_decision(&row.decision) {
+            // The head answered without the command running here; its
+            // decision is final and there is no card to report to.
+            return Ok(None);
+        }
         let approved = row.decision == RUN_ONCE;
         let response_code = response.as_ref().and_then(|response| {
             (!response.success)

@@ -1,0 +1,12 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "slices": [
+    "runon-windows-default-queue-wait"
+  ],
+  "note": "Untimed Windows remote jobs wait up to four hours for admission, with recovery allowances matching the queue limit. No search or indexing code changes."
+}

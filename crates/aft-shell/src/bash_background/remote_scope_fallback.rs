@@ -142,7 +142,14 @@ impl BgTaskRegistry {
         let start_capture = || {
             (!task.holds_background_slot.load(Ordering::Acquire)
                 && task.local_capture_command.get().is_none())
-            .then(|| runon_capture::LocalCommand::start(task, &metadata.workdir, &metadata.command))
+            .then(|| {
+                runon_capture::LocalCommand::start(
+                    task,
+                    &metadata.workdir,
+                    &metadata.command,
+                    super::super::super::BashShell::Bash,
+                )
+            })
         };
         // An ungated child can edit the checkout as soon as it spawns. Keep
         // the guard here until launch succeeds so setup errors unregister it.
@@ -307,6 +314,9 @@ impl BgTaskRegistry {
         })();
         drop(state);
         drop(db);
+        // Remote tasks skip this timer at registration. The fallback already
+        // has a watchdog entry and a fresh local start, so arm that budget now.
+        crate::bash_background::hard_kill_timer::arm(self, task);
         if let Err(error) = persisted {
             // Spawn succeeded. This is not a no-start refusal, even when the
             // PID publication fails; both live and restarted callers end here.

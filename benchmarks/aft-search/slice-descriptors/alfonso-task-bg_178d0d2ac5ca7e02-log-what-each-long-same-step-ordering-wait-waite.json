@@ -1,0 +1,8 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "slices": ["step-order-wait-diagnostics"],
+  "note": "Log long same-step waits and shell blocker states without changing ordering, search routing, or ranking."
+}

@@ -36,7 +36,7 @@ COVERED = {
 }
 PLATFORMS = ("darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64", "win32-arm64", "win32-x64")
 TAG_PUBLISH_GUARD = "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')"
-RELEASE_CRATES = ("aft-tokenizer", "aft-secret-rules", "aft-store", "aft-base", "aft-db", "aft-parse", "aft-edit", "aft-index", "aft-inspect", "aft-github", "aft-shell", "aft-lsp-install", "aft-engine", "aft-tools", "aft-subc", "agent-file-tools")
+RELEASE_CRATES = ("aft-tokenizer", "aft-secret-rules", "aft-store", "aft-base", "aft-compress", "aft-net", "aft-db", "aft-parse", "aft-edit", "aft-index", "aft-inspect", "aft-github", "aft-shell", "aft-lsp-install", "aft-engine", "aft-tools", "aft-subc", "agent-file-tools")
 REHEARSAL_VERSION = "0.63.5-rehearsal.1.1"
 
 
@@ -140,6 +140,92 @@ class GlibcFloorTests(unittest.TestCase):
             with redirect_stderr(io.StringIO()) as stderr:
                 self.assertFalse(self.script.check(Path("aft"), native_ci=False))
         self.assertIn("cannot inspect dynamic symbols", stderr.getvalue())
+
+
+class WindowsCrtTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location("check_windows_crt", ROOT / "scripts/check-windows-crt.py")
+        assert spec is not None and spec.loader is not None
+        cls.script = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.script)
+
+    def check_binary(self, **mock_options):
+        binary, tool = Path("aft.exe"), Path("llvm-readobj")
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch("subprocess.check_output", **mock_options) as readobj:
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                result = self.script.check(binary, tool)
+        readobj.assert_called_once_with([tool, "--coff-imports", binary], text=True)
+        return result, stdout.getvalue(), stderr.getvalue()
+
+    def test_allows_windows_system_and_ucrt_imports(self):
+        imports = "Import {\n  Name: KERNEL32.dll\n}\nImport {\n  Name: api-ms-win-crt-runtime-l1-1-0.dll\n}"
+        passed, output, error = self.check_binary(return_value=imports)
+        self.assertTrue(passed)
+        self.assertIn("api-ms-win-crt-runtime-l1-1-0.dll", output)
+        self.assertEqual(error, "")
+
+    def test_rejects_regular_and_delay_loaded_redistributable_imports(self):
+        imports = "Import {\n  Name: VCRUNTIME140_1.dll\n}\nDelayImport {\n  Name: mSvCp140_ATOMIC_WAIT.DLL\n}"
+        passed, _, error = self.check_binary(return_value=imports)
+        self.assertFalse(passed)
+        self.assertIn("VCRUNTIME140_1.dll", error)
+        self.assertIn("mSvCp140_ATOMIC_WAIT.DLL", error)
+
+    def test_missing_imports_or_inspector_failure_cannot_pass(self):
+        passed, _, error = self.check_binary(return_value="File: aft.exe\nFormat: COFF-x86-64\n")
+        self.assertFalse(passed)
+        self.assertIn("no DLL imports found", error)
+        passed, _, error = self.check_binary(side_effect=subprocess.CalledProcessError(1, "llvm-readobj"))
+        self.assertFalse(passed)
+        self.assertIn("cannot inspect DLL imports", error)
+
+    @unittest.skipIf(os.name == "nt", "the inspector fixtures use executable shebang scripts")
+    def test_cli_enforces_imports_reported_by_readobj(self):
+        scratch = ROOT / "target"
+        scratch.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=scratch) as temporary:
+            root = Path(temporary)
+            toolchain = root / "sysroot" / "lib" / "rustlib" / "test-host"
+            readobj = toolchain / "bin" / "llvm-readobj"
+            readobj.parent.mkdir(parents=True)
+            rustc = root / "rustc"
+            rustc.write_text(
+                "#!/usr/bin/env python3\nimport sys\n"
+                'assert sys.argv[1:] == ["--print", "target-libdir"]\n'
+                f"print({str(toolchain / 'lib')!r})\n",
+                encoding="utf-8",
+            )
+            readobj.write_text(
+                "#!/usr/bin/env python3\nimport os, sys\n"
+                'assert sys.argv[1:] == ["--coff-imports", "aft.exe"]\n'
+                'sys.stdout.write(os.environ["AFT_TEST_COFF_IMPORTS"])\n',
+                encoding="utf-8",
+            )
+            for stub in (rustc, readobj):
+                stub.chmod(0o755)
+
+            for imports, exit_code, message in (
+                ("Import {\n  Name: VCRUNTIME140.dll\n}\n", 1, "VCRUNTIME140.dll"),
+                ("DelayImport {\n  Name: MSVCP140.dll\n}\n", 1, "MSVCP140.dll"),
+                ("Import {\n  Name: vcomp140.dll\n}\n", 1, "vcomp140.dll"),
+                ("Import {\n  Name: VCRUNTIME140_1D.dll\n}\n", 1, "VCRUNTIME140_1D.dll"),
+                ("DelayImport {\n  Name: MSVCP140D.dll\n}\n", 1, "MSVCP140D.dll"),
+                ("DelayImport {\n  Name: ucrtbased.dll\n}\n", 1, "ucrtbased.dll"),
+                ("Import {\n  Name: ucrtbase.dll\n}\n", 0, "DLL imports:"),
+                ("Import {\n  Name: api-ms-win-crt-runtime-l1-1-0.dll\n}\n", 0, "DLL imports:"),
+                ("", 1, "no DLL imports found"),
+            ):
+                with self.subTest(imports=imports):
+                    result = subprocess.run(
+                        [sys.executable, ROOT / "scripts/check-windows-crt.py", "aft.exe"],
+                        env=dict(os.environ, PATH=f"{root}{os.pathsep}{os.environ['PATH']}",
+                                 AFT_TEST_COFF_IMPORTS=imports),
+                        capture_output=True, text=True, check=False,
+                    )
+                    self.assertEqual(result.returncode, exit_code, result.stderr)
+                    self.assertIn(message, result.stderr if exit_code else result.stdout)
 
 
 class NarliHoldScriptTests(unittest.TestCase):
@@ -469,6 +555,80 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
         run = next(step for step in e2e["steps"] if step.get("name") == "Run shipped E2E suite")
         self.assertIn("Remove-Item Env:CARGO_TARGET_DIR, Env:CARGO_BUILD_TARGET_DIR", run["run"])
 
+    def test_windows_release_enables_static_crt_for_both_msvc_targets(self):
+        with (ROOT / ".cargo/config.toml").open("rb") as handle:
+            config = tomllib.load(handle)
+        for target in ("aarch64-pc-windows-msvc", "x86_64-pc-windows-msvc"):
+            with self.subTest(target=target):
+                flags = config["target"][target]["rustflags"]
+                self.assertIn(("-C", "target-feature=+crt-static"), zip(flags, flags[1:]))
+
+    def test_windows_release_jobs_do_not_override_cargo_rustflags(self):
+        workflow = self.workflow("release.yml")
+        flags = re.compile(r"\b(?:RUSTFLAGS|CARGO_ENCODED_RUSTFLAGS)\b", re.IGNORECASE)
+        # Follow literal script paths and local actions without running the workflow.
+        script_refs = re.compile(
+            r"(?<![\w/.-])(?:\./)?((?:scripts|tests|packages|\.github/actions)/"
+            r"[\w/.-]+\.(?:sh|ps1|cmd|bat|py|[cm]?js|ts))\b"
+        )
+        visited = set()
+
+        def check_source(source, text):
+            if source == "scripts/native-release-artifact.py":
+                # The artifact manifest records these variables but does not set them.
+                text = re.sub(r'^ENV_KEYS = \((?:"[A-Z_]+"(?:, )?)+\)$', "", text, flags=re.MULTILINE)
+            self.assertNotRegex(text, flags, f"{source} must not override the MSVC Cargo config")
+            for name in script_refs.findall(text.replace("\\", "/")):
+                path = ROOT / name
+                if path.is_file() and path not in visited:
+                    visited.add(path)
+                    check_source(name, path.read_text(encoding="utf-8"))
+
+        def check_scope(source, scope):
+            for key in ("env", "run", "with"):
+                check_source(f"{source} {key}", str(scope.get(key, "")))
+            action = scope.get("uses", "")
+            if action.startswith("./"):
+                path = ROOT / action
+                if path.is_dir():
+                    path = path / ("action.yml" if (path / "action.yml").exists() else "action.yaml")
+                if path not in visited:
+                    visited.add(path)
+                    check_scope(str(path.relative_to(ROOT)), parser.parse_workflow(str(path)))
+            for job_id, job in scope.get("jobs", {}).items():
+                check_scope(f"{source} job {job_id}", job)
+            for step in scope.get("steps", []):
+                check_scope(f"{source} step {step.get('name', step.get('uses', 'run'))}", step)
+            if "runs" in scope:
+                check_scope(f"{source} runs", scope["runs"])
+
+        check_source("release.yml env", str(workflow.get("env", {})))
+        for job_id in ("build-win32-arm64", "build-win32-x64", "e2e-win32-x64"):
+            with self.subTest(job=job_id):
+                check_scope(f"release.yml job {job_id}", workflow["jobs"][job_id])
+
+    def test_windows_release_checks_both_executables_before_shipping(self):
+        workflow = self.workflow("release.yml")
+        for arch, target in (("arm64", "aarch64-pc-windows-msvc"), ("x64", "x86_64-pc-windows-msvc")):
+            with self.subTest(arch=arch):
+                job = workflow["jobs"][f"build-win32-{arch}"]
+                steps = job["steps"]
+                toolchain = next(step for step in steps if step.get("uses") == "dtolnay/rust-toolchain@stable")
+                self.assertIn("llvm-tools", toolchain["with"]["components"])
+                stage = next(i for i, step in enumerate(steps) if step.get("name") == "Stage the built binary for the existing artifact contract")
+                launcher = next(i for i, step in enumerate(steps) if "-p aft-mxc-launch" in step.get("run", ""))
+                check = next(i for i, step in enumerate(steps) if "scripts/check-windows-crt.py" in step.get("run", ""))
+                artifact = next(i for i, step in enumerate(steps) if (
+                    step.get("id") == "bundle" or step.get("with", {}).get("name") == f"win32-{arch}"
+                ))
+                self.assertLess(max(stage, launcher), check)
+                self.assertLess(check, artifact)
+                self.assertNotIn("if", steps[check])
+                self.assertNotIn("continue-on-error", steps[check])
+                self.assertEqual(steps[check]["run"],
+                                 f"python scripts/check-windows-crt.py target/{target}/release/aft.exe "
+                                 f"target/{target}/release/aft-mxc-launch.exe")
+
     def test_windows_arm64_release_validates_clang_and_actual_coff_target_before_building(self):
         steps = self.workflow("release.yml")["jobs"]["build-win32-arm64"]["steps"]
         probe = next(i for i, step in enumerate(steps)
@@ -663,7 +823,6 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
         publish = self.workflow("release.yml")["jobs"]["publish-crates"]
         self.assertIn('bash scripts/publish-crates.sh "$GITHUB_REF_NAME"', commands(publish))
         run = (ROOT / "scripts/publish-crates.sh").read_text()
-        sync = (ROOT / "scripts/version-sync.mjs").read_text()
 
         def path_dependencies(manifest_dir):
             manifest = tomllib.loads((manifest_dir / "Cargo.toml").read_text())
@@ -707,11 +866,6 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
                         self.assertIn(name, order, f"{label} must include {name}")
                         self.assertIn(parent, order, f"{label} must include {parent}")
                         self.assertLess(order.index(name), order.index(parent), f"{label}: {name} must precede {parent}")
-                    relative = dep_dir.relative_to(ROOT).parts
-                    self.assertIn(
-                        ", ".join(f'"{part}"' for part in relative), sync,
-                        f"version-sync.mjs must keep {name}'s version in lockstep",
-                    )
         self.assertTrue(seen, "agent-file-tools has no path dependencies; the check found nothing")
 
     def test_version_sync_updates_layer_versions_and_all_path_pins(self):
@@ -728,42 +882,33 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
                 manifest = fixture / "packages" / package / "package.json"
                 manifest.parent.mkdir(parents=True)
                 manifest.write_text(json.dumps({"version": "0.65.0"}))
-            crates = ("aft", "aft-base", "aft-db", "aft-edit", "aft-engine", "aft-github", "aft-index", "aft-inspect", "aft-lsp-install", "aft-parse", "aft-shell", "aft-store", "aft-subc", "aft-tokenizer", "aft-tools", "secret-rules")
-            for crate in crates:
-                manifest = fixture / "crates" / crate / "Cargo.toml"
-                manifest.parent.mkdir(parents=True)
-                shutil.copy2(ROOT / "crates" / crate / "Cargo.toml", manifest)
+            workspace = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]
+            manifests = [fixture / "Cargo.toml", *(fixture / member / "Cargo.toml" for member in workspace["members"])]
+            for manifest in manifests:
+                manifest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(ROOT / manifest.relative_to(fixture), manifest)
+
+            tools = fixture / "crates/aft-tools/Cargo.toml"
+            with tools.open("a") as out:
+                out.write(textwrap.dedent('''
+
+                    [target.'cfg(any())'.dev-dependencies]
+                    github-alias = { version = "0.74.0", package = "aft-github", path = "../aft-github" }
+                    external = { path = "../../external", version = "0.65.0" }
+
+                    [build-dependencies]
+                    inspect-alias = { path = "../aft-inspect", package = "aft-inspect", version = "=0.74.0" }
+                    aft-github = { version = "0.74.0" }
+                    '''))
             sync = ["node", str(fixture / "scripts/version-sync.mjs"), version]
-            manifests = [fixture / "crates" / crate / "Cargo.toml" for crate in crates]
             before = [path.read_bytes() for path in manifests]
             engine = tomllib.loads((fixture / "crates/aft-engine/Cargo.toml").read_text())
             current = engine["package"]["version"]
             dry_run = subprocess.run([*sync, "--dry-run"], check=True, capture_output=True, text=True).stdout
             for change in (
-                f"crates/aft-edit/Cargo.toml:\n  version: {current} → {version}",
-                f"crates/aft-engine/Cargo.toml:\n  aft-edit dep version: {current} → {version}",
-                f"crates/aft-index/Cargo.toml:\n  version: {current} → {version}",
-                f"crates/aft-engine/Cargo.toml:\n  aft-index dep version: {current} → {version}",
-                f"crates/aft-inspect/Cargo.toml:\n  version: {current} → {version}",
-                f"crates/aft-inspect/Cargo.toml:\n  aft-index dep version: {current} → {version}",
-                f"crates/aft-engine/Cargo.toml:\n  aft-inspect dep version: {current} → {version}",
-                f"crates/aft-github/Cargo.toml:\n  version: {current} → {version}",
-                f"crates/aft-github/Cargo.toml:\n  aft-edit dep version: {current} → {version}",
-                f"crates/aft-engine/Cargo.toml:\n  aft-github dep version: {current} → {version}",
-                f"crates/aft-shell/Cargo.toml:\n  version: {current} → {version}",
-                f"crates/aft-shell/Cargo.toml:\n  aft-github dep version: {current} → {version}",
-                f"crates/aft-engine/Cargo.toml:\n  aft-shell dep version: {current} → {version}",
-                f"crates/aft-lsp-install/Cargo.toml:\n  version: {current} → {version}",
-                f"crates/aft-lsp-install/Cargo.toml:\n  aft-base dep version: {current} → {version}",
-                f"crates/aft-engine/Cargo.toml:\n  aft-lsp-install dep version: {current} → {version}",
-                f"crates/aft-engine/Cargo.toml:\n  version: {current} → {version}",
-                f"crates/aft-engine/Cargo.toml:\n  aft-base dep version: {current} → {version}",
-                f"crates/aft-tools/Cargo.toml:\n  version: {current} → {version}",
-                f"crates/aft-tools/Cargo.toml:\n  aft-engine dep version: ={current} → ={version}",
-                f"crates/aft-subc/Cargo.toml:\n  version: {current} → {version}",
-                f"crates/aft-subc/Cargo.toml:\n  aft-tools dep version: ={current} → ={version}",
-                f"crates/aft/Cargo.toml:\n  aft-engine dep version: ={current} → ={version}",
-                f"crates/aft/Cargo.toml:\n  aft-subc dep version: ={current} → ={version}",
+                f"{Path('crates/aft-tools/Cargo.toml')}:\n  version: {current} → {version}",
+                f"  aft-engine dep version: ={current} → ={version}",
+                f"  github-alias dep version: 0.74.0 → {version}",
             ):
                 self.assertIn(change, dry_run)
             self.assertNotIn("WARNING:", dry_run)
@@ -773,15 +918,21 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
                        if path.read_bytes() != original}
             rejected = {path for path in changed if Path(path).name not in VERSION_FILE_NAMES}
             self.assertEqual(rejected, set(), "retry guard rejects version-sync changes")
-            for crate in crates:
-                manifest = tomllib.loads((fixture / "crates" / crate / "Cargo.toml").read_text())
-                self.assertEqual(manifest["package"]["version"], version, crate)
-                for table in ("dependencies", "dev-dependencies", "build-dependencies"):
-                    for name, spec in manifest.get(table, {}).items():
-                        if isinstance(spec, dict) and "path" in spec:
-                            exact = name in {"aft-engine", "aft-tools", "aft-subc"}
-                            expected = f"={version}" if exact else version
-                            self.assertEqual(spec["version"], expected, f"{crate}: {table}.{name}")
+            previous = {path: tomllib.loads(original.decode()) for path, original in zip(manifests, before)}
+            releasable = {path.parent.resolve() for path, manifest in previous.items()
+                          if "package" in manifest and manifest["package"].get("publish") is not False}
+            for path, expected in previous.items():
+                if path.parent.resolve() in releasable:
+                    expected["package"]["version"] = version
+                for section in (expected, expected.get("workspace", {}), *expected.get("target", {}).values()):
+                    for kind in ("dependencies", "dev-dependencies", "build-dependencies"):
+                        for name, spec in section.get(kind, {}).items():
+                            if isinstance(spec, dict) and "path" in spec and "version" in spec:
+                                if (path.parent / spec["path"]).resolve() in releasable:
+                                    exact = name in {"aft-engine", "aft-tools", "aft-subc", "inspect-alias"}
+                                    spec["version"] = f"={version}" if exact else version
+                with self.subTest(manifest=path.relative_to(fixture)):
+                    self.assertEqual(tomllib.loads(path.read_text()), expected)
 
 
 class ReleaseRehearsalWorkflowTests(unittest.TestCase):
@@ -827,6 +978,20 @@ class ReleaseRehearsalWorkflowTests(unittest.TestCase):
         self.assertEqual(self.jobs["build-macos"]["permissions"], self.workflow["permissions"] | {"actions": "read"})
         self.assertEqual(self.macos["jobs"]["build-darwin-arm64"]["permissions"], {"contents": "read", "actions": "read"})
         self.assertNotIn("permissions", self.macos["jobs"]["build-darwin-x64"])
+
+    def test_build_provenance_is_recorded_before_version_sync(self):
+        steps_by_build = {
+            name: self.jobs[name]["steps"]
+            for name in ("build-linux-arm64", "build-linux-x64", "build-win32-arm64", "build-win32-x64")
+        }
+        for arch in ("arm64", "x64"):
+            action = parser.parse_workflow(str(ROOT / f".github/actions/release-darwin-{arch}/action.yml"))
+            steps_by_build[f"build-darwin-{arch}"] = action["runs"]["steps"]
+        for name, steps in steps_by_build.items():
+            with self.subTest(build=name):
+                names = [step.get("name") for step in steps]
+                self.assertEqual(names.count("Record build provenance"), 1)
+                self.assertLess(names.index("Record build provenance"), names.index("Sync versions from tag"))
 
     def test_reusable_macos_builds_forward_the_toolchain_and_both_holds(self):
         outputs = self.macos["on"]["workflow_call"]["outputs"]

@@ -179,6 +179,8 @@ pub(crate) struct Meaning {
     config: Mutex<Option<ConfiguredMeaning>>,
     /// The plane for `config`, made by the first fill round under it.
     plane: Mutex<Option<Configured>>,
+    /// Whether a text view needs a plane at all, cached by text generation.
+    empty_view: Mutex<Option<(String, bool)>>,
     /// The embedding model a fill uses, with the configuration it was made
     /// for, kept between the fill's rounds and dropped once the fill
     /// finishes, so an idle checkout holds no model. Only background fills
@@ -354,6 +356,24 @@ impl Meaning {
         self.set_read_only_failure(failure);
     }
 
+    /// Reads `newest` when the plane's generation is at least `far` older,
+    /// so an idle checkout's meaning search does not keep every vector
+    /// segment merged away since on disk. A plane being made, or a read that
+    /// fails, is left as it is.
+    pub(super) fn catch_up(&self, newest: aft_store::ids::Generation, far: u64) {
+        let Some(plane) = self
+            .plane
+            .try_lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|current| Arc::clone(&current.plane)))
+        else {
+            return;
+        };
+        if plane.generations_behind(newest) >= far {
+            let _ = plane.refresh();
+        }
+    }
+
     fn set_read_only_failure(&self, failure: Option<FillFailure>) {
         let mut current = lock(&self.failure);
         if *current != failure {
@@ -438,6 +458,33 @@ impl Meaning {
             .and_then(|slot| slot.as_ref().map(|current| Arc::clone(&current.plane)))
             .and_then(|plane| plane.cached_snapshot(view))
             .is_some_and(|snapshot| snapshot.coverage().pending.is_empty())
+            || (!self.reads_only() && self.view_is_empty(view, false))
+    }
+
+    fn view_is_empty(&self, view: &CheckoutView, survey: bool) -> bool {
+        let generation = view.text_generation();
+        if let Ok(cached) = self.empty_view.try_lock() {
+            if let Some((_, empty)) = cached.as_ref().filter(|(key, _)| key == &generation) {
+                return *empty;
+            }
+        }
+        if !survey {
+            return false;
+        }
+        let empty = !super::vectors::has_semantic_paths(view);
+        *lock(&self.empty_view) = Some((generation, empty));
+        self.memory_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        empty
+    }
+
+    /// An automatic fill need not initialize a model or open a vector store
+    /// when the checkout has no file that could be a member of its plane.
+    pub(super) fn empty_before_fill(&self, checkout: &Checkout) -> bool {
+        let cold = lock(&self.plane).is_none();
+        cold && checkout
+            .view()
+            .is_some_and(|view| self.view_is_empty(&view, true))
     }
 
     pub(super) fn is_current_plane(&self, plane: &Arc<VectorPlane>) -> bool {
@@ -500,6 +547,12 @@ impl Meaning {
         };
         let failure = lock(&self.failure).clone();
         let Some(plane) = plane else {
+            if !self.reads_only() && self.view_is_empty(view, on_cache_miss.is_none()) {
+                return MeaningState::Serving {
+                    snapshot: MeaningSnapshot::empty(view),
+                    failure: None,
+                };
+            }
             return match failure {
                 Some(failure) => MeaningState::Blocked(failure),
                 None => MeaningState::Starting,
@@ -601,7 +654,7 @@ impl Meaning {
                 0
             }
         });
-        Some(plane + self.failure.heap_bytes(seen))
+        Some(plane + self.failure.heap_bytes(seen) + self.empty_view.heap_bytes(seen))
     }
 
     pub(crate) fn memory_epoch(&self) -> u64 {

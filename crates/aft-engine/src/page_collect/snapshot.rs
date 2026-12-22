@@ -367,8 +367,10 @@ impl SnapshotSink for Builder {
             .write(true)
             .create_new(true)
             .open(self.dir.join(&disk_name))?;
+        // These private copies expire after 60 seconds. A crash loses the
+        // in-memory registry and startup removes the old folders, so no reader
+        // needs these bytes to survive a restart.
         file.write_all(bytes)?;
-        aft_store::sync::sync_all(&file, &self.dir.join(&disk_name))?;
         let record = FileRecord {
             path: path.to_string(),
             size: bytes.len() as u64,

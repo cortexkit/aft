@@ -21,7 +21,7 @@ fn fixture() -> (tempfile::TempDir, Arc<Executor>, Arc<App>, Vec<TaskPaths>) {
     let dir = tempfile::tempdir().unwrap();
     let app = crate::test_app();
     let executor = Arc::new(Executor::new());
-    let db = Arc::new(std::sync::Mutex::new(
+    let db = Arc::new(crate::db::DbMutex::new(
         crate::db::open(&dir.path().join("aft.db")).unwrap(),
     ));
     let mut active = Vec::new();
@@ -137,7 +137,7 @@ fn shells_watch_collection_fixture() {
         service.refresh(true).await;
         service.subscriptions.lock().await.insert(
             (route_key(41, 1), 1),
-            Subscription { cancel: CancellationToken::new(), done: watch::channel(false).1 },
+            Subscription { cancel: CancellationToken::new(), done: watch::channel(false).1, _viewer: service.viewers.watch() },
         );
         let before = COLLECT_CALLS.load(Ordering::Relaxed);
         let start = std::time::Instant::now();

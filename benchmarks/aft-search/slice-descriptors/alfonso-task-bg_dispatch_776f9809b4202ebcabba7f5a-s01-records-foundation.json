@@ -1,0 +1,12 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens", "crates/aft/tests/integration/tool_call_parity_test.rs"],
+  "fenced_files": [
+    "crates/aft-tools/src/commands/semantic_search/entry.rs",
+    "crates/aft-tools/src/commands/semantic_search/entry/capture.rs"
+  ],
+  "slices": ["s01-records-foundation"],
+  "note": "The fenced search entry only declares the handler's display-facts module. The handler does not collect facts yet, and rank, routing, and agent replies are unchanged. Display tests cover resolver admission, per-call capture, field budgets, and consent denials."
+}

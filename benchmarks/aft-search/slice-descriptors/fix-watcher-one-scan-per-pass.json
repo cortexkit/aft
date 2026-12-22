@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "Watcher drain records each pass's changed paths in the index store with one scan instead of one scan per queued event; ranking and routing are unchanged."
+}

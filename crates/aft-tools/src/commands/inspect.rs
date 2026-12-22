@@ -10,6 +10,7 @@ use serde_json::{Map, Value};
 use crate::alert_state::AcceptedDiagnosticSnapshot;
 use crate::config::Config;
 use crate::context::AppContext;
+use crate::inspect::cache::ResolverConfigObservation;
 use crate::inspect::diagnostics_category::{
     indexing_wait_reason, inspect_request_timeout, run_diagnostics_category, scope_walk_gap,
     scoped_coverage_candidates, start_inspect_rust_checks, InspectProducerWaitGap,
@@ -31,6 +32,12 @@ use crate::response_finalize::{DispatchOutcome, PendingResponse};
 #[cfg(test)]
 mod test_counters {
     pub(super) use aft_engine::test_bridge::search_misc::lsp::document::CONTENT_HASH_READS;
+
+    thread_local! {
+        pub(super) static TIER2_CACHE_READS: std::cell::RefCell<Vec<super::InspectCategory>> = const {
+            std::cell::RefCell::new(Vec::new())
+        };
+    }
 }
 const DEFAULT_TOP_K: usize = 20;
 const MAX_TOP_K: usize = 100;
@@ -723,9 +730,10 @@ fn handle_inspect_payload(
         )
     });
     let mut outcomes = BTreeMap::new();
+    let resolver_configs = ResolverConfigObservation::new(snapshot.project_root.clone());
     let mut rust_checks = Some(rust_checks);
     let mut retained_diagnostics = retained_diagnostics;
-    for category in InspectCategory::active().iter().copied() {
+    for category in sections.reported_categories(scope_was_provided).copied() {
         if !snapshot.config.inspect.category_enabled(category) {
             outcomes.insert(category, JobOutcome::off());
         } else if let Some(outcome) = git_withheld_dead_code(ctx, category, &snapshot.config) {
@@ -735,9 +743,7 @@ fn handle_inspect_payload(
             && !sections.includes(category)
             && !category.is_tier2()
         {
-            // Explicit scoped sections must not start unrequested producers.
-            // Legacy Tier-2 cache reads can still disclose existing results
-            // without starting a scan; checkout views would run real producers.
+            // Keep the Tier-1 not_requested status without starting a producer.
             outcomes.insert(
                 category,
                 JobOutcome::Fresh {
@@ -855,12 +861,12 @@ fn handle_inspect_payload(
     // budget asking language servers to analyze the scoped files, and the
     // other categories' scans must not find their shared deadline already
     // used up by that wait. Once they finish, diagnostics can use what remains.
-    let ordered_categories = InspectCategory::active()
-        .iter()
+    let ordered_categories = sections
+        .reported_categories(scope_was_provided)
         .filter(|category| **category != InspectCategory::Diagnostics)
         .chain(
-            InspectCategory::active()
-                .iter()
+            sections
+                .reported_categories(scope_was_provided)
                 .filter(|category| **category == InspectCategory::Diagnostics),
         );
     for category in ordered_categories {
@@ -933,7 +939,14 @@ fn handle_inspect_payload(
             } else {
                 // A read-only daemon may serve a cached aggregate only when the
                 // stat-verification path proves that artifact is still current.
-                manager.tier2_read_cached_readonly(snapshot.clone(), *category, scope.clone())
+                #[cfg(test)]
+                test_counters::TIER2_CACHE_READS.with_borrow_mut(|reads| reads.push(*category));
+                manager.tier2_read_cached_readonly_with_resolver_configs(
+                    snapshot.clone(),
+                    *category,
+                    scope.clone(),
+                    &resolver_configs,
+                )
             }
         } else if let Some(deadline) = blocking_tier1_deadline {
             manager.submit_category_until(snapshot.clone(), *category, scope.clone(), deadline)
@@ -1019,14 +1032,15 @@ fn handle_inspect_payload(
                 } else {
                     serde_json::json!({
                         "unavailable": true, "complete": false,
-                        "gaps": [{"kind": "analysis_incomplete", "producer": producer, "reason": format!("{reason}; retry aft_inspect") }]
+                         "gaps": [{"kind": "analysis_incomplete", "producer": producer, "reason": format!("{reason}; retry {}", aft_base::host_tool_names::reply_tool_name("aft_inspect")) }]
                     })
                 };
                 *outcome = JobOutcome::Fresh { payload };
             }
         }
     }
-    let payloads = match fresh_payloads(&outcomes) {
+    let payloads = match fresh_payloads(&outcomes, sections.reported_categories(scope_was_provided))
+    {
         Ok(payloads) => payloads,
         Err(message) => return Response::error(&req.id, "inspect_not_fresh", message),
     };
@@ -1349,9 +1363,11 @@ pub(crate) fn handle_inspect_deferred_with_clock(
             .unwrap_or_else(|| crate::bounded_io::Budget::after(deadline.budget))
             .capped(deadline.terminal_at),
     );
+    let reply_names = crate::host_tool_names::ReplyToolNames::current();
     std::thread::Builder::new()
         .name("aft-inspect-request".into())
         .spawn(move || {
+            let _names = reply_names.enter();
             #[cfg(test)]
             let (deadline, io_budget) =
                 deferred_terminal_tests::checkpoint_worker_budget(&request.id, deadline, io_budget);
@@ -1462,6 +1478,7 @@ pub(crate) fn handle_inspect_deferred_with_clock(
                     _ => {
                         settled = true;
                         timeout_cancellation.request_cancel();
+                        let _names = reply_names.enter();
                         Some(build_inspect_terminal(&timeout_id, &timeout_log,
                             InspectTerminal::Fresh(timeout_payload.get(), sections.clone())))
                     }
@@ -1669,6 +1686,11 @@ fn run_blocking_inspect_body(
 ) -> Response {
     let sections = parse_sections(req.params.get("sections"))
         .expect("inspect sections were validated during preflight");
+    let reported_categories = || {
+        sections
+            .reported_categories(!scope.roots.is_empty())
+            .copied()
+    };
     let interrupted =
         |reason| build_inspect_terminal(&req.id, &phase_log, InspectTerminal::Interrupted(reason));
     if inspect_cancellation_requested() {
@@ -1743,11 +1765,16 @@ fn run_blocking_inspect_body(
         );
     }
     if short_circuit_to_stat {
-        let terminal =
-            match verify_final_root_stats(&stat_scope, &initial_stats, &phase_log, deadline) {
-                Ok(()) => InspectTerminal::Fresh(serde_json::json!({}), sections),
-                Err(terminal) => terminal,
-            };
+        let terminal = match verify_final_root_stats(
+            &stat_scope,
+            &initial_stats,
+            &phase_log,
+            deadline,
+            reported_categories(),
+        ) {
+            Ok(()) => InspectTerminal::Fresh(serde_json::json!({}), sections),
+            Err(terminal) => terminal,
+        };
         return build_inspect_terminal(&req.id, &phase_log, terminal);
     }
 
@@ -1824,6 +1851,7 @@ fn run_blocking_inspect_body(
         &initial_stats,
         &phase_log,
         deadline,
+        reported_categories(),
     ) {
         Ok(true) => {}
         Ok(false) => {
@@ -1871,8 +1899,11 @@ fn verify_response_stats(
     initial_stats: &InspectRootStatSnapshot,
     phase_log: &InspectPhaseLog,
     deadline: InspectRequestDeadline,
+    categories: impl Iterator<Item = InspectCategory>,
 ) -> Result<bool, InspectTerminal> {
-    if let Err(terminal) = verify_final_root_stats(stat_scope, initial_stats, phase_log, deadline) {
+    if let Err(terminal) =
+        verify_final_root_stats(stat_scope, initial_stats, phase_log, deadline, categories)
+    {
         if response.success
             && matches!(
                 &terminal,
@@ -1884,7 +1915,7 @@ fn verify_response_stats(
         {
             response.data["complete"] = Value::Bool(false);
             let gap = serde_json::json!({"kind": "stat_verification_incomplete",
-                "reason": "file freshness verification exceeded the request budget; retry aft_inspect"});
+                 "reason": format!("file freshness verification exceeded the request budget; retry {}", aft_base::host_tool_names::reply_tool_name("aft_inspect"))});
             if !response.data["gaps"].is_array() {
                 response.data["gaps"] = serde_json::json!([]);
             }
@@ -2253,6 +2284,8 @@ fn compact_inspect_reason(reason: &str) -> String {
     reason
         .trim_end_matches("; retry aft_inspect.")
         .trim_end_matches("; retry aft_inspect")
+        .trim_end_matches("; retry inspect.")
+        .trim_end_matches("; retry inspect")
         .trim_end_matches("; retry")
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -2411,10 +2444,35 @@ fn partial_reason_from_parts(parts: &[InspectIncompleteReason]) -> Option<String
         shown.push(format!("+{} more", parts.len() - shown.len()));
     }
     Some(if parts.iter().any(|part| part.retryable) {
-        format!("{}; retry aft_inspect.", shown.join("; "))
+        format!(
+            "{}; retry {}.",
+            shown.join("; "),
+            aft_base::host_tool_names::reply_tool_name("aft_inspect")
+        )
     } else {
         shown.join("; ")
     })
+}
+
+#[cfg(test)]
+mod reply_tests {
+    #[test]
+    fn reply_catalog_partial_inspect_reason() {
+        let part = super::InspectIncompleteReason {
+            requested: true,
+            diagnostic: false,
+            text: "still checking aft_inspect.rs".into(),
+            retryable: true,
+        };
+        aft_base::host_tool_names::for_each_reply_catalog(|catalog, bare| {
+            let inspect = if bare { "inspect" } else { "aft_inspect" };
+            assert_eq!(
+                super::partial_reason_from_parts(std::slice::from_ref(&part)).unwrap(),
+                format!("still checking aft_inspect.rs; retry {inspect}."),
+                "{catalog}"
+            );
+        });
+    }
 }
 
 fn diagnostics_unknown_causes(diagnostics: &Value) -> Option<Vec<InspectIncompleteReason>> {
@@ -2660,6 +2718,20 @@ impl Sections {
         self.detail_categories.contains(&category)
     }
 
+    // Explicit scoped selection filters Tier-2 at both collection and reporting.
+    // Tier-1 retains its existing off and not_requested summary entries.
+    fn reported_categories(
+        &self,
+        scoped: bool,
+    ) -> impl Iterator<Item = &'static InspectCategory> + '_ {
+        InspectCategory::active().iter().filter(move |category| {
+            !scoped
+                || !category.is_tier2()
+                || self.detail_categories.is_empty()
+                || self.includes(**category)
+        })
+    }
+
     fn diagnostics_only(&self) -> bool {
         self.detail_categories.len() == 1 && self.includes(InspectCategory::Diagnostics)
     }
@@ -2688,7 +2760,10 @@ fn build_snapshot(ctx: &AppContext) -> Result<InspectSnapshot, Response> {
         return Err(Response::error(
             "inspect",
             "not_configured",
-            "inspect: configure must run before aft_inspect so the harness-scoped cache path is known",
+            format!(
+                "inspect: configure must run before {} so the harness-scoped cache path is known",
+                aft_base::host_tool_names::reply_tool_name("aft_inspect")
+            ),
         ));
     }
 
@@ -2737,7 +2812,10 @@ fn finish_tier2_phases(
             if let Some(tier2_phase) = tier2_phase {
                 if payload["status"] == "pending" {
                     let reason = payload["reason"].as_str().unwrap_or("callgraph_building");
-                    tier2_phase.fail(format!("{reason}; retry aft_inspect"));
+                    tier2_phase.fail(format!(
+                        "{reason}; retry {}",
+                        aft_base::host_tool_names::reply_tool_name("aft_inspect")
+                    ));
                 } else {
                     tier2_phase.complete();
                 }
@@ -2851,9 +2929,10 @@ fn inspect_interrupted_response(
 
 fn fresh_payloads(
     outcomes: &BTreeMap<InspectCategory, JobOutcome>,
+    categories: impl IntoIterator<Item = &'static InspectCategory>,
 ) -> Result<BTreeMap<InspectCategory, Value>, String> {
     let mut payloads = BTreeMap::new();
-    for category in InspectCategory::active() {
+    for category in categories {
         match outcomes.get(category) {
             Some(JobOutcome::Fresh { payload }) => {
                 payloads.insert(*category, payload.clone());
@@ -3135,7 +3214,7 @@ fn build_inspect_payload_with_offset(
     let mut details = Map::new();
     let mut gaps = Vec::new();
 
-    for category in InspectCategory::active() {
+    for category in sections.reported_categories(scope.is_some()) {
         if !snapshot.config.inspect.category_enabled(*category) {
             summary.insert(
                 category.as_str().to_string(),
@@ -3164,7 +3243,7 @@ fn build_inspect_payload_with_offset(
             let requested = sections.includes(*category);
             let mut category_summary = serde_json::json!({
                 "not_computed": true, "complete": !requested,
-                "reason": "not computed for scoped inspects; run aft_inspect without scope"
+                "reason": format!("not computed for scoped inspects; run {} without scope", aft_base::host_tool_names::reply_tool_name("aft_inspect"))
             });
             if requested {
                 let gap = serde_json::json!({
@@ -3358,15 +3437,19 @@ fn build_inspect_payload_with_offset(
         offset,
     );
     let scanner_state = saved_scanner_state.cloned().unwrap_or_else(|| {
-        serde_json::json!({
-            "tier2_last_run": tier2_last_run(snapshot),
+        let mut state = serde_json::json!({
+            "tier2_last_run": tier2_last_run(snapshot, sections.reported_categories(scope.is_some()).copied()),
             "tier2_trigger_reason": ctx.tier2_trigger_reason(),
             "disabled_categories": InspectCategory::disabled()
                 .iter()
                 .chain(InspectCategory::active().iter().filter(|category| !snapshot.config.inspect.category_enabled(**category)))
                 .map(|category| category.as_str())
                 .collect::<Vec<_>>(),
-        })
+        });
+        if scope.is_some() && sections.diagnostics_only() {
+            state.as_object_mut().unwrap().remove("tier2_last_run");
+        }
+        state
     });
     let mut payload = serde_json::json!({
         "summary": Value::Object(summary),
@@ -4643,15 +4726,17 @@ fn generated_top_from_payload(payload: Option<&Value>) -> Value {
         .unwrap_or_else(|| serde_json::json!([]))
 }
 
-fn tier2_last_run(snapshot: &InspectSnapshot) -> Option<i64> {
+fn tier2_last_run(
+    snapshot: &InspectSnapshot,
+    categories: impl Iterator<Item = InspectCategory>,
+) -> Option<i64> {
+    let mut tier2 = categories.filter(|category| category.is_tier2()).peekable();
+    tier2.peek()?;
     let cache =
         InspectCache::open_readonly(snapshot.inspect_dir.clone(), snapshot.project_root.clone())
             .ok()
             .flatten()?;
-    InspectCategory::active()
-        .iter()
-        .copied()
-        .filter(|category| category.is_tier2())
+    tier2
         .filter_map(|category| cache.last_full_run(category).ok().flatten())
         .max()
 }
@@ -6504,6 +6589,58 @@ mod fresh_payload_tests {
     }
 
     #[test]
+    fn scoped_named_inspect_sections_do_not_report_an_unrequested_partial_check() {
+        let ctx = crate::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            Default::default(),
+        );
+        let mut payloads = fresh_payloads_for_all_categories();
+        payloads.insert(
+            InspectCategory::Complexity,
+            serde_json::json!({"complete": false, "count": 0, "gaps": [
+                {"kind": "analysis_incomplete", "reason": "complexity scan did not finish"}
+            ]}),
+        );
+        let roots = [PathBuf::from("/repo/src")];
+        let scope = Some((roots.as_slice(), 1, true));
+        let named =
+            parse_sections(Some(&serde_json::json!(["dead_code", "unused_exports"]))).unwrap();
+        let payload = build_inspect_payload(&snapshot(), &payloads, &named, 20, &ctx, scope);
+        assert_eq!(payload["complete"], true, "{payload:#}");
+        assert!(payload.get("gaps").is_none(), "{payload:#}");
+        assert!(
+            payload["summary"].get("complexity").is_none(),
+            "{payload:#}"
+        );
+        let text = payload["text"].as_str().unwrap();
+        assert!(
+            text.starts_with("FRESH\n") && !text.contains("Complexity"),
+            "{text}"
+        );
+
+        for (sections, scope) in [
+            (&Sections::summary_only(), scope),
+            (&Sections::all(), scope),
+            (&named, None),
+        ] {
+            let payload = build_inspect_payload(&snapshot(), &payloads, sections, 20, &ctx, scope);
+            assert_eq!(payload["complete"], false, "{payload:#}");
+            assert_eq!(
+                payload["summary"]["complexity"]["complete"], false,
+                "{payload:#}"
+            );
+            assert_eq!(
+                payload["gaps"][0]["categories"],
+                serde_json::json!(["complexity"])
+            );
+            assert!(
+                payload["text"].as_str().unwrap().starts_with("PARTIAL:"),
+                "{payload:#}"
+            );
+        }
+    }
+
+    #[test]
     fn nonfresh_outcomes_cannot_reach_the_payload_emitter() {
         let outcomes = InspectCategory::active()
             .iter()
@@ -6520,7 +6657,7 @@ mod fresh_payload_tests {
             })
             .collect();
 
-        assert!(fresh_payloads(&outcomes).is_err());
+        assert!(fresh_payloads(&outcomes, InspectCategory::active()).is_err());
     }
 
     #[test]
@@ -6564,7 +6701,8 @@ mod fresh_payload_tests {
                 .collect();
 
             assert_eq!(
-                fresh_payloads(&outcomes).expect_err("pending metrics must fail freshness"),
+                fresh_payloads(&outcomes, InspectCategory::active())
+                    .expect_err("pending metrics must fail freshness"),
                 expected
             );
         }
@@ -7287,6 +7425,7 @@ mod inspect_freshness_progress_tests {
                 &initial,
                 &phases,
                 deadline,
+                InspectCategory::active().iter().copied(),
             )
             .unwrap_or_else(|_| panic!("verification must preserve the collected payload"));
             let response = build_inspect_terminal(
@@ -7771,6 +7910,8 @@ mod deferred_terminal_tests {
             ) else {
                 panic!("inspect must be deferred")
             };
+            // The transport can poll on a thread without the request's scope.
+            let _poll_names = aft_base::host_tool_names::ReplyToolNames::Plugin.enter();
             let cancellation = pending.cancellation.clone().unwrap();
             assert_eq!(pending.poll_interval(), Some(Duration::from_millis(50)));
             assert!((pending.poll)(&ctx).is_none());
@@ -7787,6 +7928,22 @@ mod deferred_terminal_tests {
             assert!(cancellation.cancel_requested_before_commit());
             assert!((pending.poll)(&ctx).is_none(), "only one terminal reply");
             response
+        }
+
+        #[test]
+        fn reply_catalog_inspect_deadline_poll_keeps_its_callers_names() {
+            let (_root, ctx, mut request) = fixture();
+            request.params["sections"] = serde_json::json!("diagnostics");
+            let _held = ctx.lsp();
+            aft_base::host_tool_names::for_each_reply_catalog(|catalog, bare| {
+                let inspect = if bare { "inspect" } else { "aft_inspect" };
+                let response = assert_capped(ctx.clone(), &request);
+                let reason = response.data["partial_reason"].as_str().unwrap();
+                assert!(
+                    reason.ends_with(&format!("; retry {inspect}.")),
+                    "{catalog}: {reason}"
+                );
+            });
         }
 
         #[test]
@@ -7851,7 +8008,7 @@ mod deferred_terminal_tests {
                 for file in ["one.rs", "two.rs"] {
                     assert!(gaps.iter().any(|gap| {
                         gap["file"] == file && gap["reason"] ==
-                        crate::inspect::diagnostics_category::CURRENT_CONTENT_UNVERIFIED_REASON
+                         crate::inspect::diagnostics_category::current_content_unverified_reason()
                     }));
                 }
             }
@@ -7868,6 +8025,7 @@ mod deferred_terminal_tests {
                 let response = assert_capped(ctx.clone(), &request);
                 assert_eq!(response.data["summary"]["dead_code"]["complete"], false);
                 assert!(response.data["summary"]["dead_code"].get("count").is_none());
+                assert!(response.data["summary"].get("duplicates").is_none());
                 assert_eq!(
                     response.data["summary"]["diagnostics"]["status"],
                     "not_requested"
@@ -8031,6 +8189,153 @@ mod deferred_terminal_tests {
     }
 
     #[test]
+    fn scoped_inspect_observes_resolver_configs_once_per_request() {
+        use crate::inspect::cache::resolver_config_walk_count_for_test;
+
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        std::fs::write(root.join("index.ts"), "export const value = 1;\n").unwrap();
+        std::fs::write(root.join("tsconfig.json"), r#"{"extends":"./settings"}"#).unwrap();
+        // An extensionless config is not an inspect source. Editing it must
+        // invalidate the resolver fingerprint rather than source freshness.
+        let dependency = root.join("settings");
+        std::fs::write(&dependency, "{}").unwrap();
+        let ctx = deferred_test_context(root);
+        ctx.update_config(|config| config.indexes.callgraph = false);
+        let manager = ctx.inspect_manager();
+        manager.set_automatic_tier2_refresh_allowed(false);
+        let snapshot = build_snapshot(&ctx).unwrap();
+        let seeded = [InspectCategory::UnusedExports, InspectCategory::Cycles];
+        for category in seeded {
+            let outcome = manager.tier2_run_with_reuse_blocking_fresh(
+                snapshot.clone(),
+                category,
+                JobScope::for_project(snapshot.project_root.clone()),
+            );
+            assert!(matches!(outcome, JobOutcome::Fresh { .. }), "{outcome:?}");
+        }
+
+        let run = |id: &str| {
+            let mut req = inspect_request(id);
+            req.params =
+                serde_json::json!({"scope": "index.ts", "sections": ["unused_exports", "cycles"]});
+            let scope = parse_scope(&req, &ctx, &snapshot.project_root).unwrap();
+            let before = resolver_config_walk_count_for_test();
+            let response = run_blocking_inspect_body(
+                &req,
+                &ctx,
+                &snapshot,
+                &scope,
+                ApplicableServerSnapshot::default(),
+                false,
+                false,
+                InspectPhaseLog::for_request(id.to_owned()),
+                InspectRequestDeadline::new(Duration::from_secs(60), Duration::from_secs(1)),
+                None,
+            );
+            assert!(response.success, "{response:?}");
+            assert_eq!(resolver_config_walk_count_for_test() - before, 1, "{id}");
+            response.data
+        };
+
+        let first = run("inspect-before-resolver-edit");
+        for category in seeded {
+            assert!(
+                first["summary"][category.as_str()]["count"].is_u64(),
+                "{first:#}"
+            );
+        }
+        std::fs::write(&dependency, r#"{"compilerOptions":{"target":"ES2022"}}"#).unwrap();
+        let second = run("inspect-after-resolver-edit");
+        for category in seeded {
+            assert_eq!(
+                second["summary"][category.as_str()]["not_computed"],
+                true,
+                "{second:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn scoped_named_inspect_sections_only_read_requested_tier2_categories() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        std::fs::write(root.join("index.ts"), "export const value = 1;\n").unwrap();
+        let ctx = deferred_test_context(root);
+        ctx.update_config(|config| config.indexes.callgraph = false);
+        let manager = ctx.inspect_manager();
+        manager.set_automatic_tier2_refresh_allowed(false);
+        let snapshot = build_snapshot(&ctx).unwrap();
+        for category in [
+            InspectCategory::UnusedExports,
+            InspectCategory::Duplicates,
+            InspectCategory::Cycles,
+            InspectCategory::Complexity,
+        ] {
+            let outcome = manager.tier2_run_with_reuse_blocking_fresh(
+                snapshot.clone(),
+                category,
+                JobScope::for_project(snapshot.project_root.clone()),
+            );
+            assert!(matches!(outcome, JobOutcome::Fresh { .. }), "{outcome:?}");
+        }
+
+        let mut req = inspect_request("scoped-named-tier2");
+        req.params =
+            serde_json::json!({"scope": "index.ts", "sections": ["unused_exports", "cycles"]});
+        let scope = parse_scope(&req, &ctx, &snapshot.project_root).unwrap();
+        test_counters::TIER2_CACHE_READS.with_borrow_mut(Vec::clear);
+        let response = run_blocking_inspect_body(
+            &req,
+            &ctx,
+            &snapshot,
+            &scope,
+            ApplicableServerSnapshot::default(),
+            false,
+            false,
+            InspectPhaseLog::for_request(req.id.clone()),
+            InspectRequestDeadline::new(Duration::from_secs(60), Duration::from_secs(1)),
+            None,
+        );
+        assert!(response.success, "{response:?}");
+        assert_eq!(
+            test_counters::TIER2_CACHE_READS.with_borrow_mut(std::mem::take),
+            [InspectCategory::UnusedExports, InspectCategory::Cycles],
+        );
+        let payload = response.data;
+        for section in ["unused_exports", "cycles"] {
+            assert!(payload["summary"][section]["count"].is_u64(), "{payload:#}");
+        }
+        for section in ["dead_code", "duplicates", "complexity"] {
+            for shape in ["summary", "details"] {
+                assert!(payload[shape].get(section).is_none(), "{payload:#}");
+            }
+        }
+        let text = payload["text"].as_str().unwrap();
+        for label in ["Dead code", "Duplicates", "Complexity"] {
+            assert!(!text.contains(label), "{text}");
+        }
+        assert_eq!(payload["summary"]["metrics"]["status"], "not_requested");
+        let stat_phase = payload["wait_stamp"]["phases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|phase| phase["id"] == "stat_verification")
+            .unwrap();
+        assert_eq!(stat_phase["category"], "metrics");
+        assert_eq!(
+            stat_phase["also_satisfied"],
+            serde_json::json!([
+                "diagnostics",
+                "metrics",
+                "todos",
+                "unused_exports",
+                "cycles"
+            ]),
+        );
+    }
+
+    #[test]
     #[ignore = "real-checkout inspect walk and output measurement; requires AFT_INSPECT_WALK_PROFILE_ROOT"]
     fn inspect_checkout_walk_profile() {
         use crate::walk_profile;
@@ -8041,6 +8346,11 @@ mod deferred_terminal_tests {
             std::path::PathBuf::from(std::env::var_os("AFT_INSPECT_WALK_PROFILE_OUTPUT").unwrap());
         let requested_scope = std::env::var("AFT_INSPECT_WALK_PROFILE_SCOPE")
             .unwrap_or_else(|_| "crates/aft-engine/src/inspect".to_string());
+        let requested_sections: Value = std::env::var("AFT_INSPECT_WALK_PROFILE_SECTIONS")
+            .map(|sections| serde_json::from_str(&sections).unwrap())
+            .unwrap_or_else(|_| {
+                serde_json::json!(["dead_code", "unused_exports", "duplicates", "cycles"])
+            });
         let storage = tempfile::tempdir().unwrap();
         let mut config = crate::config::Config::default();
         config.project_root = Some(root.clone());
@@ -8065,6 +8375,15 @@ mod deferred_terminal_tests {
         };
         let configured = crate::commands::configure::handle_configure(&configure, &ctx);
         assert!(configured.success, "{}", configured.data);
+        let repeat_scoped = std::env::var_os("AFT_INSPECT_WALK_PROFILE_REPEAT_SCOPED").is_some();
+        if repeat_scoped {
+            crate::commands::configure::drain_deferred_configure_maintenance(&ctx);
+            crate::commands::configure::ensure_project_watcher(&ctx);
+            assert!(
+                ctx.watcher_runtime_active(),
+                "profile requires a live watcher"
+            );
+        }
         ctx.inspect_manager()
             .set_automatic_tier2_refresh_allowed(false);
         // Seed heavy analyzers outside the command's per-phase deadline, so a
@@ -8101,21 +8420,47 @@ mod deferred_terminal_tests {
             eprintln!("inspect profile seed completed: {category}");
         }
         let mut measurements = Vec::new();
-        for (name, scope) in [
-            ("unscoped", None),
-            ("scoped", Some(requested_scope.as_str())),
-        ] {
+        let cases = if repeat_scoped {
+            [
+                "scoped-first",
+                "scoped-repeat-1",
+                "scoped-repeat-2",
+                "scoped-repeat-3",
+            ]
+            .into_iter()
+            .map(|name| {
+                (
+                    name,
+                    (!requested_scope.is_empty()).then_some(requested_scope.as_str()),
+                )
+            })
+            .collect::<Vec<_>>()
+        } else {
+            vec![
+                ("unscoped", None),
+                ("scoped", Some(requested_scope.as_str())),
+            ]
+        };
+        let unix_micros = || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_micros() as u64
+        };
+        for (name, scope) in cases {
             walk_profile::take();
+            let mut params = serde_json::json!({"scope": scope, "top_k": 100});
+            if !requested_sections.is_null() {
+                params["sections"] = requested_sections.clone();
+            }
             let req = RawRequest {
                 id: name.to_string(),
                 command: "inspect".to_string(),
                 lsp_hints: None,
                 session_id: None,
-                params: serde_json::json!({
-                    "sections": ["dead_code", "unused_exports", "duplicates", "cycles"],
-                    "scope": scope, "top_k": 100,
-                }),
+                params,
             };
+            let started_unix_us = unix_micros();
             let started = Instant::now();
             let cpu = walk_profile::cpu_ms();
             let snapshot = build_snapshot(&ctx).unwrap();
@@ -8132,15 +8477,21 @@ mod deferred_terminal_tests {
                 InspectRequestDeadline::new(Duration::from_secs(900), Duration::from_secs(1)),
                 None,
             );
+            let finished_unix_us = unix_micros();
             let measurement = serde_json::json!({
                 "case": name, "ms": started.elapsed().as_secs_f64() * 1000.0,
                 "cpu_ms": walk_profile::cpu_ms() - cpu, "walks": walk_profile::take(),
+                "started_unix_us": started_unix_us, "finished_unix_us": finished_unix_us,
                 "response": response.data,
             });
             eprintln!("inspect checkout profile {}", serde_json::to_string(&serde_json::json!({
                 "case": name, "ms": measurement["ms"], "cpu_ms": measurement["cpu_ms"], "walks": measurement["walks"],
             })).unwrap());
             assert!(response.success, "{measurement:#}");
+            if repeat_scoped {
+                measurements.push(measurement);
+                continue;
+            }
             let snapshot = build_snapshot(&ctx).unwrap();
             let cache = ctx.inspect_manager().cache_for_snapshot(&snapshot).unwrap();
             let mut measurement = measurement;
@@ -8700,7 +9051,12 @@ mod deferred_terminal_tests {
         let sibling = crate::path_identity::canonicalize_normalized(&sibling);
         ctx.set_canonical_cache_root(root.clone());
         let mut folders = ProjectFolderReaders::default();
-        folders.record_approved(&root, "approved", &sibling);
+        folders.record_approved(
+            &root,
+            "approved",
+            &sibling,
+            aft_base::dir_identity::dir_identity(&sibling).unwrap(),
+        );
         ctx.app().publish_project_folder_readers(folders);
         assert_eq!(ctx.approved_project_folders("approved"), vec![sibling]);
         for (session, scope, label, file_to_edit) in [

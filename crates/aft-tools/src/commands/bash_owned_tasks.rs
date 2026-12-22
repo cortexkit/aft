@@ -63,16 +63,16 @@ mod tests {
     use super::*;
     use crate::bash_background::persistence::{task_paths, write_task, PersistedTask};
     use crate::config::Config;
-    use crate::db::{bash_tasks, TrackedConnection};
+    use crate::db::{bash_tasks, DbMutex};
     use crate::harness::Harness;
     use crate::protocol::BgTaskStatus;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     struct Fixture {
         root: tempfile::TempDir,
         storage: tempfile::TempDir,
         ctx: AppContext,
-        pool: Arc<Mutex<TrackedConnection>>,
+        pool: Arc<DbMutex>,
     }
     impl Fixture {
         fn new() -> Self {
@@ -86,7 +86,7 @@ mod tests {
                     ..Config::default()
                 },
             );
-            let pool = Arc::new(Mutex::new(
+            let pool = Arc::new(crate::db::DbMutex::new(
                 crate::db::open(&storage.path().join("aft.db")).unwrap(),
             ));
             ctx.bash_background().set_harness(Harness::Opencode);

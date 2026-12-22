@@ -235,6 +235,7 @@ impl PlainToolRun {
                         &identity_for_run.session,
                         &bare_name,
                         bind_trust.allows_bash_observation()
+                            && identity_for_run.allows_inline_bg_completions()
                             && !crate::context::confinement::active(),
                         agent_visible,
                     );
@@ -270,7 +271,12 @@ impl PlainToolRun {
                                         {
                                             dispatch_bash_status(&identity_for_run, &request, ctx)
                                         } else {
-                                            dispatch(request, ctx)
+                                            persistence::history::run_dispatch(
+                                                &identity_for_run,
+                                                ctx,
+                                                request,
+                                                &dispatch,
+                                            )
                                         }
                                     };
                                     crate::run_tool_call::run_tool_call_with_reply_visibility(
@@ -282,7 +288,7 @@ impl PlainToolRun {
                                         &dispatch,
                                         Some(&finalizer),
                                         trace.as_mut(),
-                                        run_id,
+                                        run_id.is_some(),
                                     )
                                 },
                             )
@@ -341,6 +347,8 @@ impl PlainToolRun {
                                 ctx,
                                 ledger_key.as_ref(),
                                 &result.response,
+                                // Only an approved run follows one that asked.
+                                approved_io_window.is_some(),
                             );
                             let response = result.response;
                             rich_ui::display::handler_ready(ledger_key.as_ref(), &response);
@@ -589,6 +597,32 @@ pub async fn handle_tool_call(
         rich_ui::session::ProofCapabilities::from_manifest(&manifest::build_manifest()),
     )
     .await
+}
+
+pub(super) fn dispatch_delete_with_history(
+    identity: &RouteIdentity,
+    ctx: &AppContext,
+    deferred_ctx: &Arc<AppContext>,
+    request: RawRequest,
+    force_restrict: bool,
+) -> DispatchOutcome {
+    persistence::history::run(
+        identity,
+        ctx,
+        request,
+        |request| {
+            let outcome = crate::commands::delete_file::handle_delete_deferred_with_restriction(
+                &request,
+                Arc::clone(deferred_ctx),
+                force_restrict,
+            );
+            if matches!(&outcome, DispatchOutcome::Immediate(_)) {
+                deferred_ctx.backup().lock().record_post_mutation_states();
+            }
+            outcome
+        },
+        DispatchOutcome::Immediate,
+    )
 }
 
 /// Route-channel tool call: `{name, arguments}` → executor lane → dispatch to
@@ -1154,7 +1188,11 @@ pub(super) async fn handle_tool_call_with_capabilities(
         &arguments,
         identity.project_root.as_path(),
     );
+    format_context.reply_tool_names =
+        tool_provider::reply_tool_names(identity.role, call.preset.as_deref());
     format_context.worker_session = role.is_worker();
+    format_context.bash_hint_names =
+        crate::bash_background::BashHintNames::for_harness_label(&identity.harness);
     format_context.host_tool_names = call.host_tool_names.as_ref().and_then(|field| {
         crate::host_tool_names::HostToolNames::from_request_field(Some(field))
             .map_err(|error| log::warn!("subc tool call: {error}; using the default tool names"))
@@ -1200,27 +1238,32 @@ pub(super) async fn handle_tool_call_with_capabilities(
     // a database open can hold the maintenance lane, so checking only inside
     // the executor would leave a tool queued behind that unbounded open.
     // `run_tool_call` checks again when the admitted call runs.
-    if let Some(response) = crate::tool_gate::refusal(
-        &request_id,
-        &bare_name,
-        &arguments,
-        &identity.disabled_tools,
-    )
-    .or_else(|| {
-        executor
-            .actor_context(&identity.root)
-            .and_then(|ctx| ctx.database_runtime_refusal(&request_id, &bare_name))
-    })
-    .or_else(|| {
-        shell_key_error.map(|error| Response::error(&request_id, error.code, error.message))
-    })
-    .or_else(|| {
-        use consent::sandbox_escape::preflight_response;
-        if !matches!(bare_name.as_str(), "bash" | "powershell") {
-            return None;
-        }
-        preflight_response(executor, &identity, &request_id, &arguments)
-    }) {
+    let disabled_refusal = {
+        let _names = format_context.reply_tool_names.enter();
+        crate::tool_gate::refusal(
+            &request_id,
+            &bare_name,
+            &arguments,
+            &identity.disabled_tools,
+        )
+    };
+    if let Some(response) = disabled_refusal
+        .or_else(|| {
+            executor
+                .actor_context(&identity.root)
+                .and_then(|ctx| ctx.database_runtime_refusal(&request_id, &bare_name))
+        })
+        .or_else(|| {
+            shell_key_error.map(|error| Response::error(&request_id, error.code, error.message))
+        })
+        .or_else(|| {
+            use consent::sandbox_escape::preflight_response;
+            if !matches!(bare_name.as_str(), "bash" | "powershell") {
+                return None;
+            }
+            preflight_response(executor, &identity, &request_id, &arguments)
+        })
+    {
         let text = crate::subc_format::format_response_with_context(
             &bare_name,
             &response,
@@ -1311,17 +1354,22 @@ pub(super) async fn handle_tool_call_with_capabilities(
 
     if matches!(bare_name.as_str(), "bash" | "powershell") {
         // Subc answers bash on its own deferred path, not the shared tool-call
-        // runner, so it captures the call for the repeat breaker here.
-        let repeat = crate::run_tool_call::RepeatObservation::for_agent_call(
-            &identity.session,
-            &bare_name,
-            &arguments,
-            call.preview,
-            role.is_worker(),
-            format_context
-                .bash_watch_available
-                .unwrap_or(role.is_worker()),
-        );
+        // runner, so capture direct calls here. A program's shell commands
+        // are internal calls, just like its other tools.
+        let repeat = if identity.run_owner.is_none() {
+            crate::run_tool_call::RepeatObservation::for_agent_call(
+                &identity.session,
+                &bare_name,
+                &arguments,
+                call.preview,
+                role.is_worker(),
+                format_context
+                    .bash_watch_available
+                    .unwrap_or(role.is_worker()),
+            )
+        } else {
+            None
+        };
         if matches!(bind_trust, BindTrust::Untrusted) && module_draining {
             // A permission ask sent now would hold this call open across the
             // drain; the command has not run, so answer with the retryable
@@ -1466,6 +1514,11 @@ pub(super) async fn handle_tool_call_with_capabilities(
                     asked_at: Instant::now(),
                     expires_at: reply_budget.cap(Instant::now() + bash_elicitation_timeout()),
                 },
+            );
+            metrics.step_order.shell_phase(
+                route_id,
+                frame.header.corr,
+                super::step_order::BashPhase::PermissionAsk,
             );
             return send_reliable_writer_frame(tx, metrics, ask_frame, "bash elicitation request")
                 .await;
@@ -1659,6 +1712,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
             None
         };
         let job: crate::context::ExecutorJob = Box::new(move |ctx| {
+            let _names = format_context_for_run.reply_tool_names.enter();
             let _io = crate::bounded_io::enter(Some(io_budget.clone()));
             let _fetch_deadline = secret_consent::FetchReplyDeadline::enter(fetch_reply_deadline);
             let _deferred_wake_scope = completion_wake.install();
@@ -1712,6 +1766,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
                             ctx,
                             ledger_key_for_setup.as_ref(),
                             &result.response,
+                            false,
                         );
                         let response = result.response;
                         let _ = setup_tx.send(DeferredSetupOutcome::Immediate {
@@ -1735,6 +1790,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
                                 &request,
                             ));
                             let wait_fields = phase_trace.deferred_search_wait_fields();
+                            let _display = rich_ui::display::enter(ledger_key_for_setup.as_ref());
                             crate::commands::semantic_search::handle_first_index_search_deferred(
                                 &request,
                                 Arc::clone(&deferred_ctx),
@@ -1743,12 +1799,15 @@ pub(super) async fn handle_tool_call_with_capabilities(
                                 Some(wait_fields),
                             )
                         } else if bare_name_for_run == "delete" {
-                            crate::commands::delete_file::handle_delete_deferred_with_restriction(
-                                &request,
-                                Arc::clone(&deferred_ctx),
+                            dispatch_delete_with_history(
+                                &identity_for_run,
+                                ctx,
+                                &deferred_ctx,
+                                request,
                                 matches!(bind_trust, BindTrust::Untrusted),
                             )
                         } else if bare_name_for_run == "bash_watch" {
+                            let _display = rich_ui::display::enter(ledger_key_for_setup.as_ref());
                             crate::commands::bash_watch::handle_deferred_yieldable(
                                 &request,
                                 Arc::clone(&deferred_ctx),
@@ -1807,7 +1866,8 @@ pub(super) async fn handle_tool_call_with_capabilities(
                                         ctx,
                                         &identity_for_run.session,
                                         &bare_name_for_run,
-                                        bind_trust.allows_bash_observation(),
+                                        bind_trust.allows_bash_observation()
+                                            && identity_for_run.allows_inline_bg_completions(),
                                     );
                                 };
                                 let result = finish_tool_call_response(
@@ -1822,6 +1882,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
                                     ctx,
                                     ledger_key_for_setup.as_ref(),
                                     &result.response,
+                                    false,
                                 );
                                 let response = result.response;
                                 let _ = setup_tx.send(DeferredSetupOutcome::Immediate {
@@ -2242,11 +2303,9 @@ pub(super) async fn handle_tool_call_with_capabilities(
 /// capability refusals run first and never need a database lookup.
 ///
 /// A call cannot escape a saved worker fence by claiming another preset or by
-/// sending a tool that was absent from its catalog. A confined catalog offers
-/// outline under the public name `aft_outline` (see
-/// `tool_provider::render_catalog`), so a confined call by that name is
-/// renamed to the internal `outline` command here; call-mode admission, the
-/// manifest check and dispatch only know `outline`. `confinement` is the saved
+/// sending a tool that was absent from its catalog. A confined call using
+/// `aft_outline` from an older catalog is still accepted as `outline`, the
+/// name used for call-mode admission and dispatch. `confinement` is the saved
 /// policy read off the frame loop for this call, if memory could not answer
 /// (see `DecodedFrame::confinement`).
 pub(super) fn admit_confined_call_name(
@@ -2256,6 +2315,11 @@ pub(super) fn admit_confined_call_name(
     confinement: Option<&remote_policy::CarriedConfinement>,
 ) -> Result<(), subc_protocol::ErrorBody> {
     let ctx = executor.actor_context(&identity.root).ok_or_else(|| {
+        remote_policy::warn_policy_unavailable(
+            &identity.session,
+            "admit_confined_call_name.context",
+            "session context unavailable",
+        );
         subc_protocol::ErrorBody::new("confine_policy_unavailable", "session context unavailable")
     })?;
     if remote_policy::admit_confined_on_frame_loop(&ctx, identity, name, confinement)?

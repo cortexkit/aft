@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 
+use super::escape_arguments::{option_key, remote_url, resolve_bash_path as resolve};
 use super::{basename, AccessGrant, AccessOperation, GrantKind, Path, PathBuf, PermissionAsk};
 use crate::bash_parse::decode_literal_word;
 use crate::bash_permissions::host_lane_analyzer::scan_children;
@@ -224,7 +225,16 @@ impl Capture {
                 may_be_missing: true
             }
         );
-        if text.is_empty() || (!response_file && remote_url(text)) {
+        if text.is_empty() {
+            return;
+        }
+        // A program that does not parse URLs opens a network URL as an
+        // ordinary relative filename: when `https:` is a folder or a link to
+        // one, `head https://key` opens `key` inside it. The network reading
+        // names no local file, so the path reading below is the one to check.
+        // Windows cannot name such a folder, because a colon after a file
+        // name selects one of that file's data streams.
+        if cfg!(windows) && !response_file && remote_url(text) {
             return;
         }
         if super::is_device_file(text) {
@@ -290,39 +300,9 @@ fn home_path(text: &str) -> bool {
     })
 }
 
-fn resolve(text: &str, cwd: Option<&Path>) -> Option<PathBuf> {
-    let path = super::joined_path(text, cwd)?;
-    super::resolve_physical_using(&path, |path| {
-        // Do not guess when a filesystem error prevents resolving the path.
-        super::super::path_resolution::resolve(path, false)
-    })
-}
-
-fn option_key(key: &str) -> bool {
-    let name = key
-        .strip_prefix("--")
-        .or_else(|| key.strip_prefix('-'))
-        .unwrap_or(key);
-    !name.is_empty()
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-}
-
 fn numeric(text: &str) -> bool {
     let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
     !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
-}
-
-fn remote_url(text: &str) -> bool {
-    // URL schemes known not to name local files. Other colon-containing
-    // strings can be local paths, including ordinary filenames with a colon.
-    text.split_once("://").is_some_and(|(scheme, authority)| {
-        !authority.is_empty()
-            && ["http", "https", "ftp", "ssh", "git", "sftp"]
-                .iter()
-                .any(|known| scheme.eq_ignore_ascii_case(known))
-    })
 }
 
 #[cfg(test)]
@@ -357,6 +337,10 @@ mod tests {
 
     mod saved_option_regressions {
         include!("list_arguments/saved_option_regressions.rs");
+    }
+
+    mod network_url_words {
+        include!("list_arguments/network_url_words.rs");
     }
 
     #[test]
@@ -479,8 +463,8 @@ mod tests {
         assert!(!unresolved_words("cp -cR fixtures dest", &root));
 
         // The link-following check still distinguishes these options. The
-        // shared wrapper grammar cannot prove any of these find invocations,
-        // so the saved-program scan requires approval regardless of links.
+        // scanner cannot verify the arguments of these find invocations, so
+        // saved programs require one-time approval whether they follow links or not.
         for (args, follows_links) in [
             ("-D tree -L .", true),
             ("-sL .", true),

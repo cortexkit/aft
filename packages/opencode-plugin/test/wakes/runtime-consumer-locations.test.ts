@@ -152,14 +152,17 @@ describe("V2 wake routing across Locations", () => {
       },
     ]);
 
+    const reminder = {
+      type: "bash_long_running" as const,
+      session_id: "session-second",
+      task_id: "bash-second",
+      command: "sleep 60",
+      elapsed_ms: 45_000,
+    };
+    await firstConsumer.bridgeOptions.onBashLongRunning?.(reminder, bridge as never);
+    expect(secondHost.synthetic).toHaveLength(1);
     await firstConsumer.bridgeOptions.onBashLongRunning?.(
-      {
-        type: "bash_long_running",
-        session_id: "session-second",
-        task_id: "bash-second",
-        command: "sleep 60",
-        elapsed_ms: 45_000,
-      },
+      { ...reminder, task_id: "bash-still-running" },
       bridge as never,
     );
     expect(firstHost.synthetic).toEqual([]);

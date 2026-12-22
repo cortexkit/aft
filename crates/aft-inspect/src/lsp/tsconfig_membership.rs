@@ -5,12 +5,12 @@ use std::path::{Path, PathBuf};
 use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
 use serde_json::Value;
 
-use crate::jsonc::strip_jsonc;
+use crate::jsonc::strip_jsonc_with_whitespace;
 use crate::lsp::roots::{find_workspace_root_with_mode, RootPathMode, ServerKey};
 
 const TSCONFIG_JSON: &str = "tsconfig.json";
 const CONFIG_MARKERS: [&str; 2] = [TSCONFIG_JSON, "jsconfig.json"];
-const MAX_EXTENDS_DEPTH: usize = 16;
+pub(crate) const MAX_EXTENDS_DEPTH: usize = 16;
 const TS_JS_EXTENSIONS: &[&str] = &[
     "ts", "tsx", "d.ts", "js", "jsx", "mjs", "cjs", "mts", "cts", "d.mts", "d.cts",
 ];
@@ -61,6 +61,15 @@ impl TsconfigMembershipCache {
     #[doc(hidden)]
     pub fn excludes_producer(&mut self, file: &Path, producer: &ServerKey) -> bool {
         producer.kind.is_typescript() && self.should_skip_diagnostics(file, &producer.root)
+    }
+
+    /// Return the config directory already resolved while selecting this file.
+    pub(crate) fn checked_project_directory(&self, file: &Path, root: &Path) -> Option<&Path> {
+        self.file_projects
+            .get(self.canonical_paths.get(root)?)?
+            .get(self.canonical_paths.get(file)?)?
+            .as_deref()?
+            .parent()
     }
 
     #[doc(hidden)]
@@ -166,10 +175,11 @@ struct Field<T> {
 }
 
 #[derive(Debug, Clone, Default)]
-struct RawTsConfig {
-    extends: Vec<String>,
-    files: Option<Vec<String>>,
-    include: Option<Vec<String>>,
+pub(crate) struct RawTsConfig {
+    pub(crate) extends: Vec<String>,
+    pub(crate) files: Option<Vec<String>>,
+    pub(crate) include: Option<Vec<String>>,
+    pub(crate) types: Option<Vec<String>>,
     exclude: Option<Vec<String>>,
     out_dir: Option<String>,
 }
@@ -277,10 +287,13 @@ fn resolve_tsconfig_fields(
 fn parse_tsconfig(tsconfig_path: &Path) -> Result<RawTsConfig, String> {
     let source = fs::read_to_string(tsconfig_path)
         .map_err(|err| format!("read {}: {err}", tsconfig_path.display()))?;
-    let stripped = strip_jsonc(&source);
-    let value = serde_json::from_str::<Value>(&stripped)
-        .map_err(|err| format!("parse {}: {err}", tsconfig_path.display()))?;
+    parse_tsconfig_source(&source)
+        .map_err(|err| format!("parse {}: {err}", tsconfig_path.display()))
+}
 
+pub(crate) fn parse_tsconfig_source(source: &str) -> serde_json::Result<RawTsConfig> {
+    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
+    let value = serde_json::from_str::<Value>(&strip_jsonc_with_whitespace(source, ts_whitespace))?;
     Ok(RawTsConfig {
         extends: match value.get("extends") {
             Some(Value::String(single)) => vec![single.clone()],
@@ -293,11 +306,32 @@ fn parse_tsconfig(tsconfig_path: &Path) -> Result<RawTsConfig, String> {
         },
         files: string_array_field(&value, "files"),
         include: string_array_field(&value, "include"),
+        types: value
+            .get("compilerOptions")
+            .and_then(|options| string_array_field(options, "types")),
         exclude: string_array_field(&value, "exclude"),
         out_dir: value
             .get("compilerOptions")
             .and_then(|compiler_options| string_field(compiler_options, "outDir")),
     })
+}
+
+// Match tsserver's scanner outside strings, including its line-comment endings.
+fn ts_whitespace(ch: char) -> char {
+    match ch {
+        '\r' | '\u{2028}' | '\u{2029}' => '\n',
+        '\u{b}'
+        | '\u{c}'
+        | '\u{85}'
+        | '\u{a0}'
+        | '\u{1680}'
+        | '\u{2000}'..='\u{200b}'
+        | '\u{202f}'
+        | '\u{205f}'
+        | '\u{3000}'
+        | '\u{feff}' => ' ',
+        _ => ch,
+    }
 }
 
 fn build_resolved_config(tsconfig_dir: &Path, fields: ResolvedFields) -> Option<ResolvedTsConfig> {
@@ -518,7 +552,7 @@ fn find_package_extends_candidate(
         .filter(|found| found.starts_with(canonical_or_normalized(node_modules)))
 }
 
-fn extends_candidates(base: &Path) -> Vec<PathBuf> {
+pub(crate) fn extends_candidates(base: &Path) -> Vec<PathBuf> {
     let mut candidates = Vec::new();
     candidates.push(base.to_path_buf());
 
@@ -557,7 +591,7 @@ fn string_array_field(value: &Value, key: &str) -> Option<Vec<String>> {
     )
 }
 
-fn has_wildcard(pattern: &str) -> bool {
+pub(crate) fn has_wildcard(pattern: &str) -> bool {
     pattern.contains('*') || pattern.contains('?')
 }
 
@@ -603,6 +637,18 @@ mod tests {
             fs::create_dir_all(parent).unwrap();
         }
         fs::write(path, contents).unwrap();
+    }
+
+    #[test]
+    fn tsconfig_whitespace_is_normalized_only_outside_strings() {
+        let config = super::parse_tsconfig_source(concat!(
+            "{ // line comment\u{2028}",
+            "\u{a0}\"files\":[\"with\u{a0}space.ts\",\u{200b}],",
+            "// line comment\u{2029}\"compilerOptions\":{\"types\":[\"./runtime.d.ts\"]},}",
+        ))
+        .unwrap();
+        assert_eq!(config.files.unwrap(), ["with\u{a0}space.ts"]);
+        assert_eq!(config.types.unwrap(), ["./runtime.d.ts"]);
     }
 
     #[test]

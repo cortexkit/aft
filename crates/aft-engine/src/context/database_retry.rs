@@ -1,24 +1,101 @@
+use std::panic::Location;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use super::{database_path_key, lock_database_slot, App, AppContext};
-use crate::database_open::DatabaseOpenSlot;
-use crate::db::{OpenError, OpenMode, TrackedConnection};
+use super::{database_connection_busy, database_path_key, lock_database_slot, App, AppContext};
+use crate::database_open::{DatabaseFloorPhases, DatabaseOpenSlot};
+use crate::db::{DbMutex, OpenError, OpenMode};
 
-type SharedConnection = Arc<Mutex<TrackedConnection>>;
+type SharedConnection = Arc<DbMutex>;
 pub(super) type AppDbSlot = Option<(PathBuf, SharedConnection)>;
 
+struct OpenSlotHold<'a> {
+    path: &'a Path,
+    site: &'static Location<'static>,
+    started: Instant,
+    sqlite_open: Duration,
+}
+
+impl Drop for OpenSlotHold<'_> {
+    fn drop(&mut self) {
+        let held = self.started.elapsed();
+        if held > crate::db::connection_mutex::LONG_HOLD {
+            crate::slog_warn!(
+                "long database App-slot hold: site={} path={} held_ms={} sqlite_open_ms={}",
+                self.site,
+                self.path.display(),
+                held.as_millis(),
+                self.sqlite_open.as_millis(),
+            );
+        }
+    }
+}
+
 impl App {
+    pub fn database_schema_version(
+        &self,
+        path: &Path,
+        mode: OpenMode,
+    ) -> Result<(Option<u32>, bool), OpenError> {
+        self.database_schema_version_timed(path, mode, &mut DatabaseFloorPhases::default())
+    }
+
+    /// Peek through the resident handle if this process already owns the file.
+    /// Opening and closing another descriptor can release SQLite's process-wide
+    /// locks. Hold the App slot through a cold peek so a different thread cannot
+    /// install a writable handle before the read-only descriptor closes.
+    #[doc(hidden)]
+    pub fn database_schema_version_timed(
+        &self,
+        path: &Path,
+        mode: OpenMode,
+        phases: &mut DatabaseFloorPhases,
+    ) -> Result<(Option<u32>, bool), OpenError> {
+        let key = database_path_key(path);
+        let started = Instant::now();
+        let slot = lock_database_slot(&self.db, mode);
+        phases.app_slot = started.elapsed();
+        let slot = slot?;
+        if let Some((existing_path, shared)) = slot.as_ref() {
+            if existing_path == &key {
+                let shared = Arc::clone(shared);
+                drop(slot);
+                let started = Instant::now();
+                let conn = if mode == OpenMode::SingleAttempt {
+                    shared.try_lock().map_err(|_| database_connection_busy())
+                } else {
+                    Ok(shared
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner))
+                };
+                phases.connection_mutex = started.elapsed();
+                let mut conn = conn?;
+                let started = Instant::now();
+                let version = crate::db::schema_version_without_wait(&mut conn);
+                phases.schema_peek = started.elapsed();
+                return version
+                    .map(|version| (Some(version), true))
+                    .map_err(Into::into);
+            }
+        }
+        let started = Instant::now();
+        let version = crate::db::peek_schema_version(path);
+        phases.schema_peek = started.elapsed();
+        Ok((version, false))
+    }
+
     /// Return the process-shared database handle, opening it only when the
     /// requested path is not already resident. The connection mutex serializes
     /// transactions from all roots; callers never hold the App lock while using
     /// the returned connection.
+    #[track_caller]
     pub fn open_db(&self, path: &Path) -> Result<SharedConnection, OpenError> {
         self.open_db_with_mode(path, OpenMode::Deferred)
     }
 
+    #[track_caller]
     pub fn open_db_with_mode(
         &self,
         path: &Path,
@@ -28,6 +105,7 @@ impl App {
             .map(|connection| connection.expect("opening without an epoch cannot be superseded"))
     }
 
+    #[track_caller]
     fn open_db_with_epoch_check(
         &self,
         path: &Path,
@@ -35,6 +113,9 @@ impl App {
         expected_epoch: Option<(&parking_lot::Mutex<DatabaseOpenSlot>, u64)>,
     ) -> Result<Option<SharedConnection>, OpenError> {
         let key = database_path_key(path);
+        // Declare the timing guard first so failures release the App slot
+        // before logging, just as on success.
+        let mut hold;
         let mut slot = lock_database_slot(&self.db, mode)?;
         if let Some((existing_path, conn)) = slot.as_ref() {
             if existing_path == &key {
@@ -42,8 +123,17 @@ impl App {
             }
         }
 
+        hold = OpenSlotHold {
+            path,
+            site: Location::caller(),
+            started: Instant::now(),
+            sqlite_open: Duration::ZERO,
+        };
         let created = !path.exists();
-        let conn = Arc::new(Mutex::new(crate::db::open_with_mode(path, mode)?));
+        let started = Instant::now();
+        let opened = crate::db::open_with_mode(path, mode);
+        hold.sqlite_open = started.elapsed();
+        let conn = Arc::new(DbMutex::new(opened?));
         crate::db::deferred_checkpoint::register_shared(&conn);
         // Take the App slot before the configure-epoch mutex. The epoch mutex
         // orders the swap against a newer configure, but never covers SQLite
@@ -61,6 +151,7 @@ impl App {
         drop(previous);
         aft_base::scope_watch_events::context_changed();
         drop(slot);
+        drop(hold);
         if created {
             // The startup catalog cannot declare a database that does not
             // exist yet, so on a fresh machine it would stay undeclared until
@@ -80,6 +171,7 @@ impl AppContext {
     /// Install a newly opened handle only if the configure epoch still owns
     /// publication. Otherwise discard the candidate and return `Ok(None)`.
     #[doc(hidden)]
+    #[track_caller]
     pub fn open_db_for_configure_epoch(
         &self,
         path: &Path,
@@ -91,18 +183,14 @@ impl AppContext {
     }
 
     /// Outer `None` means a busy slot; `Some(None)` means no handle is installed.
-    pub(crate) fn try_database_handle(
-        &self,
-    ) -> Option<Option<Arc<Mutex<crate::db::TrackedConnection>>>> {
+    pub(crate) fn try_database_handle(&self) -> Option<Option<Arc<crate::db::DbMutex>>> {
         let slot = self.app.db.try_lock()?;
         Some(slot.as_ref().map(|(_, db)| Arc::clone(db)))
     }
 
     /// Skip optional maintenance rather than queue on an in-progress stdin
     /// reopen. Daemon and library callers keep the blocking handle lookup.
-    pub fn database_for_background_observation(
-        &self,
-    ) -> Option<Arc<Mutex<crate::db::TrackedConnection>>> {
+    pub fn database_for_background_observation(&self) -> Option<Arc<crate::db::DbMutex>> {
         if self.transport_defers_database_retry.load(Ordering::Acquire) {
             self.try_database_handle().flatten()
         } else {
@@ -192,5 +280,43 @@ impl AppContext {
             crate::db::OpenMode::SingleAttempt,
             epoch,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn schema_peek_timings_distinguish_the_app_slot_and_connection_mutex() {
+        let storage = tempfile::tempdir().unwrap();
+        let path = storage.path().join("aft.db");
+        let app = App::default_shared();
+        let resident = app.open_db(&path).unwrap();
+
+        let held = app.db.lock();
+        let mut phases = DatabaseFloorPhases::default();
+        assert!(app
+            .database_schema_version_timed(&path, OpenMode::SingleAttempt, &mut phases)
+            .unwrap_err()
+            .is_busy());
+        drop(held);
+        assert!(phases.app_slot >= crate::db::TOOL_RETRY_BUSY_WAIT);
+        assert_eq!(phases.connection_mutex, Duration::ZERO);
+        assert_eq!(phases.schema_peek, Duration::ZERO);
+        eprintln!(
+            "busy app slot: {}ms before a schema peek",
+            phases.app_slot.as_millis()
+        );
+
+        let held = resident.lock().unwrap();
+        let mut phases = DatabaseFloorPhases::default();
+        assert!(app
+            .database_schema_version_timed(&path, OpenMode::SingleAttempt, &mut phases)
+            .unwrap_err()
+            .is_busy());
+        drop(held);
+        assert!(phases.connection_mutex > Duration::ZERO);
+        assert_eq!(phases.schema_peek, Duration::ZERO);
     }
 }

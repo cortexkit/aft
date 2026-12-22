@@ -710,7 +710,7 @@ const SWEEP_END_BUSY_WAIT: std::time::Duration = std::time::Duration::from_milli
 /// `Ok(None)` when the mutex was held or another process kept the write lock:
 /// the scope stays unended, so the sweep reaches it again on a later pass.
 pub fn try_end_saved_scope(
-    db: &std::sync::Mutex<crate::db::TrackedConnection>,
+    db: &crate::db::DbMutex,
     key: &ScopeKey,
 ) -> Result<Option<usize>, String> {
     let budget = crate::db::maintenance_busy_budget(SWEEP_END_BUSY_WAIT);

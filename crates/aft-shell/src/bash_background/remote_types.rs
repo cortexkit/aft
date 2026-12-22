@@ -4,6 +4,12 @@ pub(super) fn is_zero_u64(value: &u64) -> bool {
     *value == 0
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) enum CallerCancel {
+    Requested,
+    Sent(Uuid),
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct KeyedSubmission {
     pub(super) key: String,
@@ -79,6 +85,7 @@ pub struct TaskSink {
     // metadata until the files are synced. Cancellation also saves that metadata.
     pub(super) output_progress: OutputProgress,
     pub(super) last_progress_persist: Instant,
+    pub(super) last_queue_wait_write: Option<Instant>,
     pub(super) sent_at: Option<Instant>,
     #[cfg(any(test, feature = "test-support"))]
     pub(super) progress_clock: Option<Arc<dyn Fn() -> Instant + Send + Sync>>,

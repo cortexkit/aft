@@ -162,6 +162,7 @@ export class BridgePool implements AftTransportPool {
       timeoutMs: options.timeoutMs,
       maxRestarts: options.maxRestarts,
       minVersion: options.minVersion,
+      pluginPackageName: options.pluginPackageName,
       onVersionMismatch: options.onVersionMismatch,
       onConfigureWarnings: options.onConfigureWarnings,
       onBashCompletion: options.onBashCompletion,

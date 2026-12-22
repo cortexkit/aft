@@ -1,9 +1,94 @@
 use super::{
-    command_head, ApiRule, MERGE_ASYNC_PATH_GLOB, PRIVATE_REPORTING_PATH_GLOB, PULL_EDIT_METHOD,
+    ApiRule, MERGE_ASYNC_PATH_GLOB, PRIVATE_REPORTING_PATH_GLOB, PULL_EDIT_METHOD,
     PULL_EDIT_PATH_GLOB, REVIEW_REPLY_PATH_GLOB, STACK_ADD_PATH_GLOB, STACK_CREATE_PATH_GLOB,
     STACK_UNSTACK_PATH_GLOB,
 };
 use std::ffi::OsString;
+
+pub(super) fn with_path_segments<T>(
+    endpoint: &str,
+    inspect: impl FnOnce(&[&str]) -> T,
+) -> Option<T> {
+    let path = endpoint.split(['?', '#']).next().unwrap_or(endpoint);
+    let decoded = aft_base::percent_decode::percent_decode(path)?;
+    let mut segments = Vec::new();
+    for part in decoded.split(['/', '\\']) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            _ => segments.push(part),
+        }
+    }
+    Some(inspect(&segments))
+}
+
+pub(super) fn starts_with_ignore_ascii_case(value: &str, prefix: &str) -> bool {
+    value
+        .get(..prefix.len())
+        .is_some_and(|part| part.eq_ignore_ascii_case(prefix))
+}
+
+pub(super) fn is_graphql_endpoint(endpoint: &str) -> bool {
+    with_path_segments(endpoint, |segments| {
+        segments
+            .last()
+            .is_some_and(|last| starts_with_ignore_ascii_case(last, "graphql"))
+    })
+    .unwrap_or(false)
+}
+
+/// Whether a `gh api` call (arguments from `api` on) writes.
+pub(super) fn api_invocation_writes(args: &[OsString]) -> bool {
+    let Some(shape) = api_request_shape(args) else {
+        return true;
+    };
+    if is_graphql_endpoint(&shape.path) {
+        return !super::graphql_query_is_read_only(args);
+    }
+    !matches!(shape.effective_method().as_str(), "GET" | "HEAD")
+}
+
+pub(super) fn contains_placeholder(value: &str) -> bool {
+    ["owner", "repo", "branch"].into_iter().any(|name| {
+        value.contains(&format!("{{{name}}}"))
+            || value
+                .match_indices(&format!(":{name}"))
+                .any(|(start, token)| {
+                    !value
+                        .as_bytes()
+                        .get(start + token.len())
+                        .is_some_and(|next| next.is_ascii_alphanumeric() || *next == b'_')
+                })
+    })
+}
+
+pub(super) fn command_head(args: &[OsString]) -> Option<(String, Option<String>, usize)> {
+    let mut positionals = Vec::new();
+    let mut skip_next = false;
+    for (index, raw) in args.iter().enumerate() {
+        let value = raw.to_str()?;
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if matches!(value, "--repo" | "-R" | "--hostname" | "--config-dir") {
+            skip_next = true;
+            continue;
+        }
+        if value.starts_with('-') {
+            continue;
+        }
+        positionals.push((value.to_ascii_lowercase(), index));
+        if positionals.len() == 2 || positionals[0].0 == "api" {
+            break;
+        }
+    }
+    let (verb, index) = positionals.first()?.clone();
+    let subcommand = positionals.get(1).map(|(value, _)| value.clone());
+    Some((verb, subcommand, index))
+}
 
 pub(super) fn api_rule_matches_path(rule: &ApiRule, path: &str) -> bool {
     if matches!(
@@ -96,7 +181,9 @@ impl ApiRequestShape {
 
 pub(super) fn api_request_shape(args: &[OsString]) -> Option<ApiRequestShape> {
     let shape = parse_api_request_shape(args, |_| false);
-    if shape.as_ref().is_some_and(|shape| shape.path == "/graphql")
+    if shape
+        .as_ref()
+        .is_some_and(|shape| is_graphql_endpoint(&shape.path))
         || !args
             .iter()
             .any(|arg| arg.to_str().is_some_and(is_separate_api_output_filter))
@@ -107,8 +194,98 @@ pub(super) fn api_request_shape(args: &[OsString]) -> Option<ApiRequestShape> {
     // endpoint. Only GraphQL uses this fallback; its readers check the full
     // argument list and decide whether the filter is allowed.
     parse_api_request_shape(args, is_separate_api_output_filter)
-        .filter(|shape| shape.path == "/graphql")
+        .filter(|shape| is_graphql_endpoint(&shape.path))
         .or(shape)
+}
+
+/// Extract only GraphQL documents whose bytes are visible in argv and cannot
+/// be replaced by an input file or by gh's field expansion.
+pub(super) fn inline_graphql_queries(args: &[OsString]) -> Option<Vec<&str>> {
+    let mut queries = Vec::new();
+    let mut endpoint_seen = false;
+    let mut index = 1;
+    while index < args.len() {
+        let value = args[index].to_str()?;
+        index += 1;
+        if value == "--input" || value.starts_with("--input=") {
+            return None;
+        }
+        let field = if matches!(value, "-f" | "-F" | "--field" | "--raw-field") {
+            let field = args.get(index)?.to_str()?;
+            index += 1;
+            Some(field)
+        } else if let Some(field) = value
+            .strip_prefix("--field=")
+            .or_else(|| value.strip_prefix("--raw-field="))
+        {
+            Some(field)
+        } else if let Some(field) = value
+            .strip_prefix("-f")
+            .or_else(|| value.strip_prefix("-F"))
+        {
+            Some(field.strip_prefix('=').unwrap_or(field))
+        } else {
+            None
+        };
+        if let Some(field) = field {
+            let (key, text) = field.split_once('=')?;
+            if key == "query" {
+                // Typed fields can load a file or expand repository and branch
+                // placeholders, replacing the document we would inspect.
+                let magic =
+                    value == "--field" || value.starts_with("--field=") || value.starts_with("-F");
+                if magic && (text.starts_with('@') || contains_placeholder(text)) {
+                    return None;
+                }
+                queries.push(text);
+            } else if key.starts_with("query[") {
+                // Bracket syntax can replace the scalar with an array or object.
+                return None;
+            }
+        } else if matches!(value, "graphql" | "/graphql") && !endpoint_seen {
+            endpoint_seen = true;
+        } else if matches!(
+            value,
+            "--method"
+                | "-X"
+                | "--header"
+                | "-H"
+                | "--hostname"
+                | "--cache"
+                | "--jq"
+                | "-q"
+                | "--template"
+                | "-t"
+        ) {
+            args.get(index)?.to_str()?;
+            index += 1;
+        } else if matches!(
+            value,
+            "--paginate" | "--slurp" | "--silent" | "--include" | "-i" | "--verbose"
+        ) || [
+            "--method=",
+            "-X",
+            "--header=",
+            "-H",
+            "--hostname=",
+            "--cache=",
+            "--jq=",
+            "-q",
+            "--template=",
+            "-t",
+        ]
+        .iter()
+        .any(|prefix| {
+            value
+                .strip_prefix(prefix)
+                .is_some_and(|rest| !rest.is_empty())
+        }) {
+            // These flags do not supply or replace the request document.
+        } else {
+            return None;
+        }
+    }
+    (endpoint_seen && !queries.is_empty()).then_some(queries)
 }
 
 pub(super) fn is_separate_api_output_filter(value: &str) -> bool {
@@ -183,7 +360,7 @@ fn parse_api_request_shape(
     // the leading slash, so normalize here; otherwise the everyday form of a
     // declared admin endpoint reads as undeclared and refuses with the wrong
     // reason.
-    let path = if path.starts_with('/') || path.starts_with("http") {
+    let path = if path.starts_with('/') || has_http_scheme(&path) {
         path
     } else {
         format!("/{path}")
@@ -192,6 +369,12 @@ fn parse_api_request_shape(
         method,
         path,
         has_fields,
+    })
+}
+
+pub(super) fn has_http_scheme(value: &str) -> bool {
+    value.split_once(':').is_some_and(|(scheme, _)| {
+        scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
     })
 }
 

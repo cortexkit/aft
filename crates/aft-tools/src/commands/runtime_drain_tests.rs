@@ -39,8 +39,10 @@ fn inspect_failure_drain_does_not_delay_unrelated_read() {
         drain_inspect_events(&ctx);
         let response = crate::commands::read::handle_read(&request, &ctx);
         assert!(response.success, "{response:?}");
+        // A read that waits for the foreign writer takes at least the inspect
+        // writer lease's 2 s. A slow runner's own time stays under this.
         assert!(
-            start.elapsed() < Duration::from_millis(500),
+            start.elapsed() < Duration::from_millis(1_900),
             "inspect status blocked an unrelated read for {:?}",
             start.elapsed()
         );

@@ -117,24 +117,28 @@ fn callgraph_request(command: &str, file: &str) -> RawRequest {
 }
 
 fn grep(ctx: &AppContext, pattern: &str) -> Value {
-    crate::commands::grep::handle_grep(
-        &request(json!({
-            "id": "parent-grep",
-            "command": "grep",
-            "pattern": pattern,
-            "max_results": 5_000,
-        })),
-        ctx,
-    )
-    .data
+    crate::tools_test_support::with_generous_scan_budgets(|| {
+        crate::commands::grep::handle_grep(
+            &request(json!({
+                "id": "parent-grep",
+                "command": "grep",
+                "pattern": pattern,
+                "max_results": 5_000,
+            })),
+            ctx,
+        )
+        .data
+    })
 }
 
 fn glob(ctx: &AppContext, pattern: &str) -> Value {
-    crate::commands::glob::handle_glob(
-        &request(json!({"id": "parent-glob", "command": "glob", "pattern": pattern})),
-        ctx,
-    )
-    .data
+    crate::tools_test_support::with_generous_scan_budgets(|| {
+        crate::commands::glob::handle_glob(
+            &request(json!({"id": "parent-glob", "command": "glob", "pattern": pattern})),
+            ctx,
+        )
+        .data
+    })
 }
 
 /// A command as the parent session answers it.
@@ -480,7 +484,13 @@ fn parent_loading_child_walks_until_ready_then_returns_to_indexed_grep_and_glob(
             "{loading:#}"
         );
 
+        let trace = crate::commands::glob::begin_phase_trace();
         let loading_glob = glob(parent, "**/*.rs");
+        let phases = trace
+            .finish()
+            .unwrap()
+            .render(loading_glob["complete"].as_bool().unwrap_or(false));
+        assert!(phases.starts_with("source=mixed "), "{phases}");
         let files = |reply: &Value| {
             relative_files(
                 root,
@@ -522,7 +532,13 @@ fn parent_loading_child_walks_until_ready_then_returns_to_indexed_grep_and_glob(
         assert!(gaps(&indexed).is_empty());
         assert!(!indexed["text"].as_str().unwrap().contains("[index:"));
         aft_engine::test_bridge::search_misc::search_index::audit_work_reset();
+        let trace = crate::commands::glob::begin_phase_trace();
         let indexed_glob = glob(parent, "**/*.rs");
+        let phases = trace
+            .finish()
+            .unwrap()
+            .render(indexed_glob["complete"].as_bool().unwrap_or(false));
+        assert!(phases.starts_with("source=index "), "{phases}");
         assert_eq!(files(&indexed_glob), expected, "{indexed_glob:#}");
         assert_eq!(indexed_glob["complete"], true);
         assert!(indexed_glob["fallback"].is_null());

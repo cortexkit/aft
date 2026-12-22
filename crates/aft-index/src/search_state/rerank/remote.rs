@@ -250,6 +250,19 @@ pub(crate) mod tests {
     use super::remote_fixture::*;
     use super::*;
 
+    #[test]
+    fn config_provider_env_builds_a_sensitive_rerank_bearer() {
+        let _lock = aft_base::test_env::process_env_lock();
+        std::env::set_var("AFT_RERANK_CONFIG_TEST_KEY", "rerank-fixture-key");
+        let reference: aft_base::config::ApiKeyReference =
+            serde_json::from_str(r#""{env:AFT_RERANK_CONFIG_TEST_KEY}""#).unwrap();
+        let header = environment_bearer(reference.environment_variable().unwrap());
+        std::env::remove_var("AFT_RERANK_CONFIG_TEST_KEY");
+        let header = header.unwrap();
+        assert!(header.is_sensitive());
+        assert_eq!(header.as_bytes(), b"Bearer rerank-fixture-key");
+    }
+
     pub(crate) fn paid_rerank_fixture(
         fixture_url: String,
         model: &str,
@@ -301,6 +314,7 @@ pub(crate) mod tests {
             assert_eq!(params["owner"], json!({"agent_id":"fixture-agent"}));
             assert_eq!(params["measurements"][0]["quantity_units"], 42);
             assert!(params.get("account_ref").is_none());
+            assert!(params.get("auth_selection").is_none());
             remote_http_reorders_indices_and_sends_full_batch();
             remote_tei_http_adapter();
             assert!(recorder.pop_body().is_none());
@@ -359,6 +373,7 @@ pub(crate) mod tests {
             .unwrap()
             .api_key
             .as_ref()
+            .and_then(aft_base::config::ApiKeyReference::vault)
             .unwrap();
         let key = reference.held().unwrap();
         let deadline = Instant::now() + Duration::from_secs(15);
@@ -392,6 +407,7 @@ pub(crate) mod tests {
             );
             let body: Value = serde_json::from_slice(&recorder.pop_body().unwrap()).unwrap();
             assert_eq!(body["params"]["account_ref"], "apikey:example");
+            assert_eq!(body["params"]["auth_selection"], "apikey:example");
             assert!(!body.to_string().contains(KEY));
         });
         server.join().unwrap();

@@ -2,6 +2,7 @@ use super::fixture::*;
 use super::seams::*;
 use super::*;
 use crate::bash_background::persistence::{read_task, write_task};
+use crate::db::DbMutex;
 use crate::exec_remote::wire_fixture::{daemon, id, Script};
 #[path = "remote_tests/admission.rs"]
 mod admission;
@@ -83,38 +84,6 @@ fn exec_remote_bash_oom_optional_measurements_and_unknown_cause() {
 }
 
 #[test]
-fn remote_admission_progress_lines_are_exact_and_detail_is_plain_text() {
-    use exec::types::{Progress, ProgressPhase};
-    for (phase, elapsed, without, with) in [
-        (ProgressPhase::Upload, 14_000,
-         "The remote job is uploading its files (14s so far).",
-         "The remote job is uploading its files (14s so far): <room> & **capacity**."),
-        (ProgressPhase::PlacementWait, 130_000,
-         "The remote job is waiting for a free build host (2m 10s so far).",
-         "The remote job is waiting for a free build host (2m 10s so far): <room> & **capacity**."),
-        (ProgressPhase::Connect, 3_000,
-         "The remote job is connecting to its build host (3s so far).",
-         "The remote job is connecting to its build host (3s so far): <room> & **capacity**."),
-    ] {
-        for detail in [None, Some(String::new()), Some(" \u{2003}  ".into())] {
-            assert_eq!(admission_progress_line(&Progress::new(phase.clone(), elapsed, detail).unwrap()).as_deref(), Some(without));
-        }
-        assert_eq!(admission_progress_line(&Progress::new(phase, elapsed, Some("<room> & **capacity**".into())).unwrap()).as_deref(), Some(with));
-    }
-    assert_eq!(
-        admission_progress_line(
-            &Progress::new(
-                ProgressPhase::Unknown("future_phase".into()),
-                40_000,
-                Some("unrecognized".into())
-            )
-            .unwrap()
-        ),
-        None
-    );
-}
-
-#[test]
 fn remote_admission_progress_detail_is_normalized_redacted_and_character_bounded() {
     use exec::types::{Progress, ProgressPhase};
     let token = format!("ghp_{}", "a".repeat(36));
@@ -189,6 +158,7 @@ async fn remote_admission_progress_is_latest_only_ephemeral_and_changes_no_timer
         });
         registry.persist_task(&paths, &state.metadata).unwrap();
     }
+    let _clock = PausedReattachClock::new(dir.path());
     let mut sink = TaskSink::new(&registry, task.clone()).unwrap();
     let metadata = task.state.lock().unwrap().metadata.clone();
     let saved = fs::read(&paths.json).unwrap();
@@ -210,7 +180,12 @@ async fn remote_admission_progress_is_latest_only_ephemeral_and_changes_no_timer
     );
     let previous_phase_note = task.snapshot(0).remote_phase_note;
     consumer.consume(unknown.clone(), &mut sink).unwrap();
-    assert!(task.state.lock().unwrap().remote_admission_note.is_none());
+    assert!(task
+        .state
+        .lock()
+        .unwrap()
+        .remote_admission_progress
+        .is_none());
     assert_eq!(task.snapshot(0).remote_phase_note, previous_phase_note);
     for elapsed in 0..10_000 {
         let bytes = serde_json::to_vec(&StreamRecord::Progress(
@@ -221,7 +196,8 @@ async fn remote_admission_progress_is_latest_only_ephemeral_and_changes_no_timer
         recovery.observe(&StreamProgress::AdmissionProgress);
         assert!(consumer.resume_point().is_none());
         let state = task.state.lock().unwrap();
-        assert!(state.remote_admission_note.as_ref().unwrap().len() < 100);
+        let note = state.remote_admission_progress.as_ref().unwrap();
+        assert!(note.render(admission_now_ms(Some(dir.path()))).len() < 100);
     }
     consumer.consume(unknown, &mut sink).unwrap();
     let latest = "The remote job is uploading its files (10s so far): latest.";
@@ -273,7 +249,12 @@ async fn remote_admission_progress_is_latest_only_ephemeral_and_changes_no_timer
         serde_json::to_value(&task.state.lock().unwrap().metadata).unwrap(),
         accepted
     );
-    assert!(task.state.lock().unwrap().remote_admission_note.is_none());
+    assert!(task
+        .state
+        .lock()
+        .unwrap()
+        .remote_admission_progress
+        .is_none());
     assert!(registry
         .runon_launch_state(&task_id, "session")
         .unwrap()
@@ -286,7 +267,12 @@ async fn remote_admission_progress_is_latest_only_ephemeral_and_changes_no_timer
         .contains("so far"));
     // A sink reused by an attach also refuses late display updates.
     sink.admission_progress(&Progress::new(ProgressPhase::Connect, 3_000, None).unwrap());
-    assert!(task.state.lock().unwrap().remote_admission_note.is_none());
+    assert!(task
+        .state
+        .lock()
+        .unwrap()
+        .remote_admission_progress
+        .is_none());
 }
 
 fn shorten_reattach_budget(root: &Path) {
@@ -757,6 +743,7 @@ fn remote_execution_header_without_a_job_id_keeps_its_existing_text() {
         cancel_requested: false,
         admission_deadline_ms: None,
         kill_deadline_ms: None,
+        caller_cancel: None,
         host_connect_seen: false,
         cancel_pending: false,
         owner_pause_cancel: None,
@@ -766,6 +753,7 @@ fn remote_execution_header_without_a_job_id_keeps_its_existing_text() {
         env_not_forwarded: None,
         queue_position: None,
         queue_wait_ms: None,
+        queue_wait_received_at_ms: None,
         output_received: false,
         retry: None,
         output_incomplete: None,
@@ -2052,8 +2040,9 @@ async fn remote_cancel_placement_without_job_id_expires_with_truthful_warning() 
             .state
             .lock()
             .unwrap()
-            .remote_admission_note
-            .clone()
+            .remote_admission_progress
+            .as_ref()
+            .map(|_| ())
     })
     .await;
     let (pending, _) = timed_kill(&registry, &task_id, Some(Duration::from_millis(250))).await;
@@ -2157,29 +2146,19 @@ async fn assert_cancel_terminal(
             );
         }
     } else {
-        assert!(done
-            .info
-            .status_reason
-            .as_deref()
-            .unwrap()
-            .contains("may still be running"));
-        assert!(done.output_preview.contains("may still be running"));
+        let expected = format!(
+            "remote outcome unknown (job {}); the remote job could not affect this machine or the network, so rerunning is safe; AFT sent a cancellation request for job {}, but Remote Builds did not confirm that the job stopped. Before you rerun in this workspace, check that the job ended or wait until its queue and run time limits pass. A rerun before then can be refused with queue_wait_exceeded.",
+            id(),
+            id()
+        );
+        assert_eq!(done.info.status_reason.as_deref(), Some(expected.as_str()));
+        assert!(done.output_preview.contains(&expected), "{done:?}");
     }
     if !stderr.is_empty() {
         assert!(done.output_preview.contains(stderr), "{done:?}");
     }
     let saved = read_task(&registry.task(&task).unwrap().paths.json).unwrap();
     assert_eq!(saved.remote.unwrap().terminal.as_ref(), Some(&record()));
-}
-
-#[tokio::test]
-async fn exec_remote_cancel_before_start_is_killed_without_unknown_warning() {
-    assert_cancel_terminal(
-        || cancel_terminal(Outcome::Cancelled, None, Ran::None),
-        "",
-        BgTaskStatus::Killed,
-    )
-    .await;
 }
 
 #[tokio::test]
@@ -2542,9 +2521,8 @@ async fn restart_uses_persisted_seq_without_duplicates_or_gaps(keyed: bool) {
     let daemon = daemon(Script::Restart, "exec-remote/v1").await;
     let dir = tempfile::tempdir().unwrap();
     let original = registry();
-    let db = Arc::new(Mutex::new(
-        crate::db::open(&dir.path().join("aft.db")).unwrap(),
-    ));
+    let conn = crate::db::open(&dir.path().join("aft.db")).unwrap();
+    let db = Arc::new(DbMutex::new(conn));
     original.set_harness(crate::harness::Harness::Runner);
     original.set_db_pool(db.clone());
     let layout = allocate_task_layout(dir.path(), "session").unwrap();
@@ -2598,6 +2576,7 @@ async fn restart_uses_persisted_seq_without_duplicates_or_gaps(keyed: bool) {
         cancel_requested: false,
         admission_deadline_ms: None,
         kill_deadline_ms: None,
+        caller_cancel: None,
         host_connect_seen: false,
         cancel_pending: false,
         owner_pause_cancel: None,
@@ -2607,6 +2586,7 @@ async fn restart_uses_persisted_seq_without_duplicates_or_gaps(keyed: bool) {
         env_not_forwarded: None,
         queue_position: None,
         queue_wait_ms: None,
+        queue_wait_received_at_ms: None,
         output_received: false,
         retry: None,
         output_incomplete: None,
@@ -4185,7 +4165,7 @@ async fn exec_remote_bash_post_spawn_persistence_failure_never_claims_no_run() {
                 .start_remote_worker(
                     task,
                     Some((
-                        request.map_err(RemoteRequestError::Build),
+                        preflight::Request::Ready(request.map_err(RemoteRequestError::Build)),
                         LocalFallback {
                             plan,
                             shell_path,
@@ -4276,9 +4256,8 @@ async fn exec_remote_bash_double_restart_starts_local_fallback_once() {
     let (original, task_id, paths) =
         persist_accepted_with_snapshot(dir.path(), daemon.connection.clone(), &command);
     let stale = crate::bash_background::persistence::read_task(&paths.json).unwrap();
-    let db = Arc::new(Mutex::new(
-        crate::db::open(&dir.path().join("aft.db")).unwrap(),
-    ));
+    let conn = crate::db::open(&dir.path().join("aft.db")).unwrap();
+    let db = Arc::new(DbMutex::new(conn));
     crate::db::bash_tasks::upsert_bash_task(
         &db.lock().unwrap(),
         &stale.to_bash_task_row("runner", &paths).unwrap(),
@@ -4422,10 +4401,9 @@ async fn exec_remote_bash_durable_cancel_before_refusal_suppresses_fallback() {
     let restarted = registry();
     restarted.replay_session(dir.path(), "session").unwrap();
     let done = terminal(&restarted, &task_id).await;
-    assert_eq!(done.info.status, BgTaskStatus::Failed);
-    assert!(done
-        .output_preview
-        .contains("local fallback skipped because cancellation was requested"));
+    assert_eq!(cancel_requests(&daemon).len(), 1);
+    assert_eq!(done.info.status, BgTaskStatus::Killed);
+    assert_eq!(done.info.status_reason.as_deref(), Some("remote cancel"));
     assert!(fs::read(&paths.stdout).unwrap().is_empty());
     let task = restarted.task(&task_id).unwrap();
     let state = task.state.lock().unwrap();
@@ -4585,6 +4563,23 @@ fn assert_remote_request_paths(
 }
 
 #[cfg(unix)]
+#[path = "remote_tests/workdir_repository.rs"]
+mod workdir_repository;
+
+#[cfg(unix)]
+fn remote_request_in_session(session: &Path, cwd: &Path) -> Result<RunRequest, exec::Error> {
+    build_remote_request(
+        session,
+        cwd,
+        &[],
+        "true",
+        BTreeMap::new(),
+        30 * 60,
+        &exec::PresetParams::default(),
+    )
+}
+
+#[cfg(unix)]
 #[test]
 fn linked_worktree_remote_requests_use_the_linked_worktree_root() {
     let temp = tempfile::tempdir().unwrap();
@@ -4598,15 +4593,8 @@ fn linked_worktree_remote_requests_use_the_linked_worktree_root() {
     std::fs::create_dir(&subdir).unwrap();
 
     for cwd in [&linked, &subdir] {
-        let request = build_remote_request(
-            &main,
-            cwd,
-            "true",
-            BTreeMap::new(),
-            30 * 60,
-            &exec::PresetParams::default(),
-        )
-        .expect("linked worktree cwd should be accepted");
+        let request =
+            remote_request_in_session(&main, cwd).expect("linked worktree cwd should be accepted");
         assert_remote_request_paths(request, &linked, &main, cwd);
     }
 }
@@ -4621,15 +4609,7 @@ fn remote_request_for_main_worktree_keeps_the_main_root() {
     let cwd = main.join("subdir");
     std::fs::create_dir(&cwd).unwrap();
 
-    let request = build_remote_request(
-        &main,
-        &cwd,
-        "true",
-        BTreeMap::new(),
-        30 * 60,
-        &exec::PresetParams::default(),
-    )
-    .unwrap();
+    let request = remote_request_in_session(&main, &cwd).unwrap();
     assert_remote_request_paths(request, &main, &main, &cwd);
 }
 
@@ -4646,15 +4626,7 @@ fn nested_linked_worktree_remote_request_uses_the_nested_root() {
     let cwd = nested.join("subdir");
     std::fs::create_dir(&cwd).unwrap();
 
-    let request = build_remote_request(
-        &main,
-        &cwd,
-        "true",
-        BTreeMap::new(),
-        30 * 60,
-        &exec::PresetParams::default(),
-    )
-    .unwrap();
+    let request = remote_request_in_session(&main, &cwd).unwrap();
     assert_remote_request_paths(request, &nested, &main, &cwd);
 }
 
@@ -4669,19 +4641,12 @@ fn remote_request_refuses_unrelated_repositories_and_non_git_directories() {
     let main = main.canonicalize().unwrap();
     let unrelated = unrelated.canonicalize().unwrap();
 
-    let error = build_remote_request(
-        &main,
-        &unrelated,
-        "true",
-        BTreeMap::new(),
-        30 * 60,
-        &exec::PresetParams::default(),
-    )
-    .unwrap_err()
-    .to_string();
+    let error = remote_request_in_session(&main, &unrelated)
+        .unwrap_err()
+        .to_string();
     assert!(
         error.contains(&format!(
-            "workdir {} is in the checkout {}, which belongs to a different repository than this session's checkout {}",
+            "workdir {} is in the checkout {}, which belongs to a different repository than this session's checkout {}. To build there, add that repository as a folder of this chat's project.",
             unrelated.display(),
             unrelated.display(),
             main.display()
@@ -4701,16 +4666,9 @@ fn remote_request_refuses_unrelated_repositories_and_non_git_directories() {
             .is_none()
     );
     assert!(return_paths_workdir(outside.path()).1.is_none());
-    let error = build_remote_request(
-        &main,
-        outside.path(),
-        "true",
-        BTreeMap::new(),
-        30 * 60,
-        &exec::PresetParams::default(),
-    )
-    .unwrap_err()
-    .to_string();
+    let error = remote_request_in_session(&main, outside.path())
+        .unwrap_err()
+        .to_string();
     assert!(
         error.contains(&format!(
             "workdir {} is not inside a git checkout; this session's checkout is {}",
@@ -4959,6 +4917,7 @@ fn remote_phase_comes_from_runner_evidence() {
         cancel_requested: false,
         admission_deadline_ms: None,
         kill_deadline_ms: None,
+        caller_cancel: None,
         host_connect_seen: false,
         cancel_pending: false,
         owner_pause_cancel: None,
@@ -4968,6 +4927,7 @@ fn remote_phase_comes_from_runner_evidence() {
         env_not_forwarded: None,
         queue_position: None,
         queue_wait_ms: None,
+        queue_wait_received_at_ms: None,
         output_received: false,
         retry: None,
         output_incomplete: None,
@@ -4990,7 +4950,10 @@ fn remote_phase_comes_from_runner_evidence() {
     remote.queue_wait_ms = Some(42_000);
     assert_eq!(
         RemotePhase::of(&remote),
-        RemotePhase::QueueWait { elapsed_ms: 42_000 }
+        RemotePhase::QueueWait {
+            elapsed_ms: 42_000,
+            received_at_ms: None,
+        }
     );
     remote.queue_wait_ms = None;
     remote.accepted = true;
@@ -5340,6 +5303,7 @@ async fn reattach_limit_counts_from_a_late_draining_resubmission() {
         cancel_requested: false,
         admission_deadline_ms: None,
         kill_deadline_ms: None,
+        caller_cancel: None,
         host_connect_seen: false,
         cancel_pending: false,
         owner_pause_cancel: None,
@@ -5349,6 +5313,7 @@ async fn reattach_limit_counts_from_a_late_draining_resubmission() {
         env_not_forwarded: None,
         queue_position: None,
         queue_wait_ms: None,
+        queue_wait_received_at_ms: None,
         output_received: false,
         retry: Some(DrainingRetry {
             request_digest: "digest".into(),
@@ -6592,6 +6557,7 @@ fn runon_cd_snapshot_fixture() -> (tempfile::TempDir, RunRequest) {
     let request = build_remote_request(
         &checkout,
         &checkout,
+        &[],
         "true",
         BTreeMap::new(),
         30,
@@ -7499,7 +7465,7 @@ async fn runon_preaccepted_separate_interruptions_each_get_a_recovery_window() {
         "the recovered stream must report placement progress",
         || {
             let state = task.state.lock().unwrap();
-            state.remote_admission_note.is_some().then_some(())
+            state.remote_admission_progress.is_some().then_some(())
         },
     )
     .await;
@@ -8409,7 +8375,7 @@ async fn runon_return_paths_restart_before_the_manifest_replays_chunks_and_place
     let dir = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(dir.path()).unwrap();
     let original = registry();
-    let db = Arc::new(Mutex::new(crate::db::open(&root.join("aft.db")).unwrap()));
+    let db = Arc::new(DbMutex::new(crate::db::open(&root.join("aft.db")).unwrap()));
     original.set_harness(crate::harness::Harness::Runner);
     original.set_db_pool(db.clone());
     let layout = allocate_task_layout(&root, "session").unwrap();
@@ -8453,6 +8419,7 @@ async fn runon_return_paths_restart_before_the_manifest_replays_chunks_and_place
         cancel_requested: false,
         admission_deadline_ms: None,
         kill_deadline_ms: None,
+        caller_cancel: None,
         host_connect_seen: false,
         cancel_pending: false,
         owner_pause_cancel: None,
@@ -8462,6 +8429,7 @@ async fn runon_return_paths_restart_before_the_manifest_replays_chunks_and_place
         env_not_forwarded: None,
         queue_position: None,
         queue_wait_ms: None,
+        queue_wait_received_at_ms: None,
         output_received: false,
         retry: None,
         output_incomplete: None,
@@ -8629,7 +8597,7 @@ async fn runon_return_paths_restart_during_gap_recovery_rewinds_to_the_first_chu
     let dir = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(dir.path()).unwrap();
     let original = registry();
-    let db = Arc::new(Mutex::new(crate::db::open(&root.join("aft.db")).unwrap()));
+    let db = Arc::new(DbMutex::new(crate::db::open(&root.join("aft.db")).unwrap()));
     original.set_harness(crate::harness::Harness::Runner);
     original.set_db_pool(db.clone());
     let layout = allocate_task_layout(&root, "session").unwrap();

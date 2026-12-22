@@ -4,7 +4,19 @@
 //! Windows. Only DOS-drive and UNC names have a safe non-verbatim spelling;
 //! other namespaces (for example `\\?\Volume{GUID}\`) must retain their prefix.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
+
+/// Render a path without a Windows verbatim prefix when it has a safe plain spelling.
+/// Use only for display; file operations and path comparisons need the original path.
+pub fn display_path_text(path: &Path) -> Cow<'_, str> {
+    let text = path.to_string_lossy();
+    #[cfg(windows)]
+    if let Some(plain) = non_verbatim_path_text(&text) {
+        return Cow::Owned(plain);
+    }
+    text
+}
 
 /// Normalize a Windows path for comparisons and Win32 APIs.
 ///

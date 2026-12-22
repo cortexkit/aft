@@ -20,7 +20,7 @@ async fn negotiate(projects: bool) -> bool {
     let (mut read, mut write) = tokio::io::split(module);
     let revokes = Default::default();
     let (hello, ()) = tokio::join!(
-        startup::negotiate(&mut read, &mut write, None, true, true, &revokes),
+        startup::negotiate(&mut read, &mut write, true, true, &revokes),
         async {
             let hello = subc_transport::read_frame(&mut daemon)
                 .await
@@ -199,7 +199,7 @@ impl Fixture {
         tokio::time::timeout(CONFIG_TIMEOUT + Duration::from_millis(50), async {
             loop {
                 tokio::select! {
-                    result = &mut fetch => break (result, attempts),
+                    result = &mut fetch => break (result.map(|_| ()), attempts),
                     corr = self.get() => {
                         attempts += 1;
                         self.refuse(corr, code);

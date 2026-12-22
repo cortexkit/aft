@@ -353,7 +353,7 @@ fn shells_v1_production_task_store_writers_are_generation_tracked() {
 /// file and directory opens, and wall time that one collection cost.
 fn measured(
     executor: &Executor,
-    db: &std::sync::Mutex<crate::db::TrackedConnection>,
+    db: &crate::db::DbMutex,
     facts: DbFacts,
 ) -> (Collected, u64, usize, Duration) {
     use aft_engine::test_bridge::bash_remote::work_counts;
@@ -491,6 +491,10 @@ fn shells_v1_watched_task_is_resampled_only_after_the_watchdog_sees_output() {
         .unwrap();
     // No watchdog thread may race the passes this test runs by hand.
     assert!(!registry.watchdog_started_for_test());
+    // The watchdog's samples count only while an app watches the list.
+    let viewers = Arc::<ShellViewers>::default();
+    registry.share_shell_viewers(&viewers);
+    let _viewer = viewers.watch();
     let live = registry.task_for_test(&task.paths.task_id).unwrap();
     assert!(registry
         .running_tasks()

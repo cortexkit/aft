@@ -1,0 +1,1 @@
+{"arguments":{"body":{"commentCount":12,"durationMs":38,"number":1919,"outcome":"success","readKind":"github_issue","repository":"cortexkit/aft"},"call_key":"read-issue","kind":"record","runner":{"kind":"reserved","module_id":"broca"},"schema_pin":"tp2:read:0da9a959f3b60fb7c692d98564ebf8b4733370abdf713150f07b46afecca2cfe:1"},"name":"display.write"}

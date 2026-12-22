@@ -596,14 +596,19 @@ pub struct PersistedTask {
     /// so retry backoff survives daemon restarts; it is not a delivery limit.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub runner_completion_offers: usize,
-    /// The first notice fixes optional wire members and reminder timing for
-    /// this task. Discovery or config changes must not change a send's identity.
+    /// Frozen reminder timing and the most recent reminder's wire policy. A
+    /// later notice may discover more capabilities without changing an old send.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runner_notice_policy: Option<RunnerNoticePolicy>,
     /// Scheduled elapsed time of the latest reminder, also embedded in its
     /// send_id. Replay must reuse it rather than measure elapsed time again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runner_reminder_elapsed_ms: Option<u64>,
+    /// Send IDs of every reminder this task may have handed to the runner.
+    /// The runner can stage a reminder without delivering it; after a restart
+    /// these IDs are what the completion retracts before it is sent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runner_reminder_sends: Vec<String>,
     /// Freeze the exact runner send before its first attempt. A restart must
     /// reuse the same text and delivery list even if task observations change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -771,6 +776,7 @@ impl PersistedTask {
             runner_completion_offers: 0,
             runner_notice_policy: None,
             runner_reminder_elapsed_ms: None,
+            runner_reminder_sends: Vec::new(),
             runner_completion_notice: None,
             runner_completion_delivery: None,
             folder_grants: super::registry::folder_grants::for_spawn(),
@@ -990,6 +996,7 @@ impl From<BashTaskRow> for PersistedTask {
             runner_completion_delivery: None,
             runner_notice_policy: None,
             runner_reminder_elapsed_ms: None,
+            runner_reminder_sends: Vec::new(),
             folder_grants: None,
         }
     }
@@ -1249,7 +1256,7 @@ pub(crate) fn remove_empty_session_directory_locked(session_dir: &Path) -> io::R
 
 fn create_private_task_store(session_dir: &Path) -> io::Result<()> {
     crate::production_storage::refuse_write(session_dir)?;
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(any(feature = "test-support", all(test, unix)))]
     task_io_fault_for_test(false)?;
     let root = session_dir.parent().and_then(Path::parent).ok_or_else(|| {
         io::Error::new(
@@ -1778,7 +1785,7 @@ fn write_task_in_dir(
     crate::production_storage::refuse_write(&dir.path().join(name))?;
     #[cfg(test)]
     record_writes::record(&task.task_id);
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     TASK_IO_FAULT.with(|slot| {
         if matches!(slot.get(), Some(TaskIoFault::RecordWriteNotFound)) {
             // Fail one record write without moving live output directories.
@@ -1793,7 +1800,7 @@ fn write_task_in_dir(
             Ok(())
         }
     })?;
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(any(feature = "test-support", all(test, unix)))]
     if task.status == BgTaskStatus::Running {
         task_io_fault_for_test(true)?;
     }
@@ -1809,7 +1816,7 @@ fn write_task_in_dir(
     {
         return Err(task_storage_full_for_test());
     }
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     if task.status == BgTaskStatus::Starting {
         starting_write_delay_for_test();
     }
@@ -1914,14 +1921,21 @@ pub(crate) use test_faults::with_task_io_fault;
 pub(crate) use test_faults::TaskIoFault;
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) mod test_faults {
-    use super::*;
+    #[cfg(feature = "test-support")]
+    use std::io;
+
     #[derive(Clone, Copy)]
     pub enum TaskIoFault {
+        #[cfg(feature = "test-support")]
         LayoutEnospc,
+        #[cfg(feature = "test-support")]
         RecordWriteNotFound,
+        #[cfg(any(unix, feature = "test-support"))]
         OutputHandlesEnospc,
+        #[cfg(feature = "test-support")]
         OutputHandlesMisleadingText,
         SyncFailureAfter(usize),
+        #[cfg(any(unix, feature = "test-support"))]
         RunningEnospc,
         #[cfg(all(test, unix))]
         KillingEnospc,
@@ -1929,13 +1943,13 @@ pub(crate) mod test_faults {
         TerminalEnospc,
         #[cfg(unix)]
         RunningDelay(std::time::Duration),
+        #[cfg(feature = "test-support")]
         RunningHook(fn() -> io::Result<()>),
-        #[cfg(unix)]
+        #[cfg(all(unix, feature = "test-support"))]
         StartingHook(fn()),
         /// Delays the starting-record write, which happens before the spawn
         /// receipt commits, so a test can push that commit past the reply deadline.
-        /// Only the Unix startup tests construct it.
-        #[cfg_attr(not(unix), allow(dead_code))]
+        #[cfg(feature = "test-support")]
         StartingDelay(std::time::Duration),
     }
 
@@ -1960,9 +1974,10 @@ pub(crate) mod test_faults {
 #[cfg(any(test, feature = "test-support"))]
 use test_faults::TASK_IO_FAULT;
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(feature = "test-support", all(test, unix)))]
 fn task_io_fault_for_test(running: bool) -> io::Result<()> {
     TASK_IO_FAULT.with(|slot| match slot.get() {
+        #[cfg(feature = "test-support")]
         Some(TaskIoFault::LayoutEnospc) if !running => Err(task_storage_full_for_test()),
         Some(TaskIoFault::RunningEnospc) if running => Err(task_storage_full_for_test()),
         #[cfg(unix)]
@@ -1970,12 +1985,13 @@ fn task_io_fault_for_test(running: bool) -> io::Result<()> {
             std::thread::sleep(delay);
             Ok(())
         }
+        #[cfg(feature = "test-support")]
         Some(TaskIoFault::RunningHook(hook)) if running => hook(),
         _ => Ok(()),
     })
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(feature = "test-support")]
 fn starting_write_delay_for_test() {
     #[cfg(unix)]
     if let Some(TaskIoFault::StartingHook(hook)) = TASK_IO_FAULT.with(std::cell::Cell::get) {
@@ -3138,9 +3154,10 @@ impl TaskIoHandles {
         mode: BgMode,
         capture_pipeline_status: bool,
     ) -> io::Result<Self> {
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(any(feature = "test-support", all(test, unix)))]
         match TASK_IO_FAULT.with(std::cell::Cell::get) {
             Some(TaskIoFault::OutputHandlesEnospc) => return Err(task_storage_full_for_test()),
+            #[cfg(feature = "test-support")]
             Some(TaskIoFault::OutputHandlesMisleadingText) => {
                 return Err(io::Error::other(
                     "storage limit exceeded; startup deadline expired",

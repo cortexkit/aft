@@ -1,7 +1,7 @@
 use std::sync::OnceLock;
 
 use super::*;
-use crate::inspect::diagnostics_category::CURRENT_CONTENT_UNVERIFIED_REASON;
+use crate::inspect::diagnostics_category::current_content_unverified_reason;
 use crate::lsp::registry::project_bounded_server_extensions;
 
 const WAIT_BUDGET_REASON: &str = "analysis did not finish within its wait budget";
@@ -121,7 +121,7 @@ fn deadline_payload(
     let scoped = inventory.is_some();
     let mut payloads = BTreeMap::new();
     let mut has_enabled_request = false;
-    for category in InspectCategory::active().iter().copied() {
+    for category in sections.reported_categories(scoped).copied() {
         let requested = !scoped
             || if category == InspectCategory::Diagnostics {
                 sections.requests_scoped_diagnostics()
@@ -159,7 +159,7 @@ fn deadline_payload(
                 }
                 serde_json::json!({
                     "kind": "uncovered_file", "file": path,
-                    "reason": CURRENT_CONTENT_UNVERIFIED_REASON,
+                    "reason": current_content_unverified_reason(),
                 })
             }).collect::<Vec<_>>();
             // Until the inventory is complete, in-project files may still be uncounted.

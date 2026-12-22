@@ -1,0 +1,8 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "slices": ["readme-only-meaning-fill"],
+  "note": "An automatic meaning fill no longer opens a model or vector store for a checkout with no semantic paths. The view still serves zero semantic rows, and normal fills resume when a semantic path appears. No changed path matches RANKING_FENCE_PREFIXES."
+}

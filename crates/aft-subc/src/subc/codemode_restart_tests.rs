@@ -23,7 +23,7 @@ struct Restart {
 
 fn context(storage: &Path) -> Arc<AppContext> {
     let ctx = test_support::test_ctx();
-    ctx.set_db(Arc::new(StdMutex::new(
+    ctx.set_db(Arc::new(crate::db::DbMutex::new(
         crate::db::open(&storage.join("aft.db")).unwrap(),
     )));
     ctx.finish_database_runtime(Ok(()));
@@ -137,6 +137,7 @@ impl Restart {
             &self.routes,
             channel(9),
             decoded,
+            false,
             &mut self.waits,
             &self.executor,
         )
@@ -288,7 +289,7 @@ async fn stop_session_fences_an_unresolved_program_only_when_its_owner_matches()
     assert!(matches!(pending, FrameAdmission::Deferred));
     let lookup = matching.request().await;
     let stop_order = matching.corr;
-    matching.waits.fence_owner(&owner, stop_order);
+    matching.waits.fence_owner(&owner, stop_order, None);
     matching.corr += 1;
     matching.answer(
         lookup,
@@ -305,7 +306,7 @@ async fn stop_session_fences_an_unresolved_program_only_when_its_owner_matches()
         crate::subc::stop_session::key_for_route(&admitted).unwrap(),
         owner
     );
-    matching.waits.prune_stop_fences();
+    matching.waits.prune_stop_fences(|| None);
     assert!(!matching.waits.owner_was_stopped(&owner, stop_order - 1));
 
     let mut foreign = Restart::new(false, true, |_, _| {});
@@ -317,7 +318,7 @@ async fn stop_session_fences_an_unresolved_program_only_when_its_owner_matches()
         &owner.harness,
         "different-session",
     );
-    foreign.waits.fence_owner(&other, foreign.corr);
+    foreign.waits.fence_owner(&other, foreign.corr, None);
     foreign.answer(
         lookup,
         ScopeStatus::Live,

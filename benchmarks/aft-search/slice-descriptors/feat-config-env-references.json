@@ -1,0 +1,7 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["crates/aft/tests/integration/tool_call_parity_test.rs", "harness-goldens"],
+  "note": "The fenced provider code handles credential references and endpoint diagnostics. The standalone search benchmark uses no remote provider, and ranking and routing policy stay unchanged."
+}

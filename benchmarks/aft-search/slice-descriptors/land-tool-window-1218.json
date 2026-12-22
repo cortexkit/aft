@@ -1,0 +1,11 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "crates/aft/tests/integration/tool_call_parity_test.rs",
+    "harness-goldens",
+    "packages/opencode-plugin/src/__tests__/subc-tool-schemas-fresh.test.ts"
+  ],
+  "note": "The catalog rename changes caller-facing spellings, and the search description clarifies local scope. Neither changes search inputs, routing, candidate scope, or ranking. Bash help and SystemVerilog structural tools do not change meaning search. Ranked rows must remain identical to the committed reference."
+}

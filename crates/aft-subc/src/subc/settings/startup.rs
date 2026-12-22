@@ -2,10 +2,6 @@ use super::*;
 use subc_protocol::session::{HealthReport, HealthStatus, MODULE_CONTROL_OP_HEALTH_CHECK};
 use subc_transport::read_frame;
 
-/// Backoff bounds for retrying the first settings fetch after a transient
-/// control failure.
-const FIRST_VIEW_RETRY_MIN: Duration = Duration::from_secs(1);
-const FIRST_VIEW_RETRY_MAX: Duration = Duration::from_secs(30);
 pub const PROJECT_SETTINGS_CAPABILITY: &str = "config.settings.projects/v1";
 
 pub(super) enum FirstViewError {
@@ -133,7 +129,6 @@ impl Hello {
 pub(in crate::subc) async fn negotiate<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     read: &mut R,
     write: &mut W,
-    user_path: Option<&Path>,
     manage_settings: bool,
     using_registration: bool,
     revokes: &crate::late_result_bus::grant_revokes::Gate,
@@ -148,16 +143,13 @@ pub(in crate::subc) async fn negotiate<R: AsyncRead + Unpin, W: AsyncWrite + Unp
         })
         .await;
     }
-    let disabled = if manage_settings {
-        Vec::new()
-    } else {
-        crate::subc_config::catalog_disabled_tools(user_path)
-    };
+    // The module-wide catalog lists every tool: runner sessions never apply
+    // `disabled_tools`, and plugin routes refuse a disabled tool when called.
     let launch_nonce = (!using_registration)
         .then(crate::launch_nonce::current)
         .flatten();
     tool_provider::prepare_admission();
-    let mut manifest = build_manifest_without(&disabled);
+    let mut manifest = build_manifest_without(&[]);
     manifest::declare_provenance(&mut manifest, crate::launch_nonce::provenance());
     manifest::declare_grant_revokes(&mut manifest, revokes);
     let rich_ui = rich_ui::session::ProofCapabilities::from_manifest(&manifest);
@@ -259,7 +251,7 @@ pub(super) async fn drive_first_view(
     // next attempt.
     let declared = std::sync::atomic::AtomicBool::new(false);
     let mut retry_delay: Option<Duration> = None;
-    let mut backoff = FIRST_VIEW_RETRY_MIN;
+    let mut backoff = FETCH_RETRY_MIN;
     loop {
         let attempt_fetch = should_fetch;
         let attempt_declare = !declared.load(std::sync::atomic::Ordering::Acquire);
@@ -296,7 +288,7 @@ pub(super) async fn drive_first_view(
             })
             .await
             .unwrap_or(Err("settings_apply_failed"));
-            let (tier, disabled) = match applied {
+            let tier = match applied {
                 Ok(applied) => applied,
                 Err(reason) => {
                     report(control, &view, Err(reason)).await?;
@@ -313,7 +305,7 @@ pub(super) async fn drive_first_view(
             };
             tokio::time::timeout(
                 CONFIG_TIMEOUT,
-                control.install_settings_catalog(build_manifest_without(&disabled).provides),
+                control.install_settings_catalog(build_manifest_without(&[]).provides),
             )
             .await
             .map_err(|_| "settings_catalog_unavailable")?
@@ -369,10 +361,10 @@ pub(super) async fn drive_first_view(
             FirstViewError::Waiting("settings_request_failed" | "settings_catalog_unavailable")
         );
         if changed {
-            backoff = FIRST_VIEW_RETRY_MIN;
+            backoff = FETCH_RETRY_MIN;
         } else if transient && declaration.is_some() {
             retry_delay = Some(backoff);
-            backoff = (backoff * 2).min(FIRST_VIEW_RETRY_MAX);
+            backoff = (backoff * 2).min(FETCH_RETRY_MAX);
         }
         should_fetch = changed || retry_delay.is_some();
         if declaration.is_none() {
@@ -385,7 +377,7 @@ fn apply_initial(
     ctx: &AppContext,
     view: &ConfigView,
     overrides: &Arc<tool_provider::text_overrides::Registry>,
-) -> Result<(ConfigTier, Vec<String>), &'static str> {
+) -> Result<ConfigTier, &'static str> {
     let (tier, mut config) = resolve_user(view)?;
     config.storage_dir = ctx.config_unpinned().storage_dir.clone();
     crate::root_cache::prepare_process_cache_root(&mut config);
@@ -394,10 +386,9 @@ fn apply_initial(
     }
     aft_store::sync::set_macos_full_sync(config.durability.macos_full_sync);
     crate::memory::profile::publish(config.memory);
-    let disabled = config.disabled_tools.clone();
     overrides.configure(&config);
     ctx.set_config(config);
-    Ok((tier, disabled))
+    Ok(tier)
 }
 
 pub(super) async fn pre_ready_reply(
@@ -465,10 +456,8 @@ pub(in crate::subc) fn initialize_task_cleanup(ctx: &AppContext, storage_dir: &P
     ctx.bash_background().start_task_scope_cleanup(storage_dir);
 }
 
-pub(in crate::subc) fn legacy_catalog(control: &readiness::DaemonControl, path: Option<&Path>) {
-    // The ready flip publishes these filtered roles in the same update.
-    // Daemons without catalog.update ignore HELLO's not-ready flag and
-    // keep its unfiltered catalog; dispatch still checks disabled_tools.
-    let disabled = crate::subc_config::catalog_disabled_tools(path);
-    control.set_catalog(build_manifest_without(&disabled).provides);
+pub(in crate::subc) fn legacy_catalog(control: &readiness::DaemonControl) {
+    // The ready flip publishes these roles in the same update. The catalog
+    // lists every tool; dispatch refuses a tool a plugin route disabled.
+    control.set_catalog(build_manifest_without(&[]).provides);
 }

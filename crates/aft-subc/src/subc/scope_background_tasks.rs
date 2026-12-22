@@ -329,7 +329,14 @@ fn registry_snapshot(
 
 // Use the existing status index before inspecting scope JSON.
 // Only matching rows consume the management observation's iterator budget.
-const SCOPED_TASKS_SQL: &str = "SELECT task_id, metadata FROM bash_tasks
+//
+// The index is pinned. Without ANALYZE statistics SQLite rates every equality
+// lookup on an index alike, so `completed_at IS NULL` (one lookup on
+// idx_bash_tasks_completed_at, which the operator Shells inventory needs)
+// looks cheaper than the three lookups of `status IN (...)`, and SQLite plans
+// the query on that index, walking every unfinished row by completion time
+// instead of the status index this query was written for.
+const SCOPED_TASKS_SQL: &str = "SELECT task_id, metadata FROM bash_tasks INDEXED BY idx_bash_tasks_status
     WHERE status IN ('starting', 'running', 'killing')
       AND completed_at IS NULL
       AND CASE WHEN json_valid(metadata) THEN
@@ -1235,7 +1242,7 @@ mod tests {
         let database = dir.path().join("aft.db");
         let registry = fixture::registry();
         registry.set_harness(crate::harness::Harness::Opencode);
-        registry.set_db_pool(Arc::new(std::sync::Mutex::new(
+        registry.set_db_pool(Arc::new(crate::db::DbMutex::new(
             crate::db::open(&database).unwrap(),
         )));
         let selected = selector();
@@ -1312,7 +1319,7 @@ mod tests {
         use std::sync::Mutex;
 
         let dir = tempfile::tempdir().unwrap();
-        let db = Arc::new(Mutex::new(
+        let db = Arc::new(crate::db::DbMutex::new(
             crate::db::open(&dir.path().join("aft.db")).unwrap(),
         ));
         let registry = crate::bash_background::BgTaskRegistry::new(Arc::new(Mutex::new(None)));

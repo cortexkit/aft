@@ -255,6 +255,26 @@ pub fn refresh_pending(
     )? == 1)
 }
 
+/// Replace the stored request only if the open ask still has this call key.
+pub fn replace_request(
+    conn: &Connection,
+    key: &AskKey,
+    call_key: &str,
+    request: &serde_json::Value,
+) -> rusqlite::Result<bool> {
+    Ok(conn.execute(
+        "UPDATE access_asks SET request=?6 WHERE owner=?1 AND scope_ref=?2 AND epoch=?3 AND args_hash=?4 AND call_key=?5",
+        params![
+            key.scope.owner,
+            key.scope.scope_ref,
+            key.scope.epoch.to_string(),
+            key.args_hash,
+            call_key,
+            encode(request),
+        ],
+    )? == 1)
+}
+
 /// Remember the id Cingulate gave the open ask sent under `call_key`.
 pub fn set_elicitation(
     conn: &Connection,

@@ -1,0 +1,19 @@
+{
+  "frame": "response",
+  "reply": {
+    "cancelled": false,
+    "decision": "declined",
+    "note": "Publish from the release checklist instead."
+  },
+  "request": {
+    "method": "worker.escape_cancel",
+    "params": {
+      "request_key": "declined"
+    }
+  },
+  "route": {
+    "principal": "reserved:aft",
+    "scope_kind": "worker",
+    "surface": "management"
+  }
+}

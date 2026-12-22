@@ -492,6 +492,12 @@
             "type": "string"
           }
         },
+        "close_cortexkit_data": {
+          "description": "When on, file tools refuse every path in the CortexKit data folder, as in AFT 0.68.0. A session can still read its own command output, worker checkouts and the staging folder.",
+          "type": "boolean",
+          "default": false,
+          "title": "Keep file tools out of the CortexKit data folder"
+        },
         "escape": {
           "description": "Choose whether a sandboxed main agent needs your approval to run a command outside its sandbox. This setting does not apply to workers. Default: `ask`.",
           "type": "string",
@@ -501,6 +507,16 @@
           ],
           "default": "ask",
           "title": "Sandbox escape"
+        },
+        "worker_escape_route": {
+          "description": "Who first sees a worker's request to run one command outside its sandbox. \"Ask the worker's Fonso\" sends it to the Fonso that started the worker when that Fonso's sandbox is looser than the worker's. The Fonso can run the command itself, decline, or pass the request to you, but it can never approve it. Otherwise the request comes to you. A project can choose \"Ask you\" but not \"Ask the worker's Fonso\".",
+          "type": "string",
+          "enum": [
+            "person",
+            "head"
+          ],
+          "default": "person",
+          "title": "Worker requests to run outside the sandbox"
         }
       },
       "title": "Command sandbox"
@@ -510,14 +526,14 @@
       "type": "object",
       "properties": {
         "card_check": {
-          "description": "Choose whether to require an identity check when you approve file access, a Bash command, a folder request from another computer, or a request to leave the sandbox. This setting does not change prompts from your coding app or approvals for secrets. Default: `tap`.",
+          "description": "Choose whether you verify it's you when you approve file access, a Bash command, a folder request from another computer, or a request to leave the sandbox. This setting does not change prompts from your coding app or approvals for secrets. Default: `tap`.",
           "type": "string",
           "enum": [
             "tap",
             "tap_and_check"
           ],
           "default": "tap",
-          "title": "Approval card check"
+          "title": "Verify it's you for approvals"
         }
       },
       "additionalProperties": false,
@@ -849,13 +865,9 @@
           "type": "string"
         },
         "api_key": {
-          "description": "Name the CortexKit vault credential for the embedding provider using a {vault:<credential id>} reference.",
+          "description": "Name the CortexKit vault credential for the embedding provider using a {vault:<credential id>} reference. In standalone mode, use an {env:NAME} reference instead.",
           "type": "string",
-          "pattern": "^\\{vault:[\\x21-\\x7A\\x7C\\x7E]+\\}$"
-        },
-        "api_key_env": {
-          "description": "Name the environment variable that holds the API key for the embedding provider.",
-          "type": "string"
+          "pattern": "^\\{(vault:[\\x21-\\x7A\\x7C\\x7E]+|env:[A-Za-z_][A-Za-z0-9_]*)\\}$"
         },
         "timeout_ms": {
           "description": "Set the starting time limit, in milliseconds, for each embedding request; AFT raises it for large or slow batches.",
@@ -920,13 +932,9 @@
               "type": "string"
             },
             "api_key": {
-              "description": "Name the CortexKit vault credential for the remote reranking server using a {vault:<credential id>} reference.",
+              "description": "Name the CortexKit vault credential for the remote reranking server using a {vault:<credential id>} reference. In standalone mode, use an {env:NAME} reference instead.",
               "type": "string",
-              "pattern": "^\\{vault:[\\x21-\\x7A\\x7C\\x7E]+\\}$"
-            },
-            "api_key_env": {
-              "description": "Name the environment variable that holds the API key for the remote reranking server.",
-              "type": "string"
+              "pattern": "^\\{(vault:[\\x21-\\x7A\\x7C\\x7E]+|env:[A-Za-z_][A-Za-z0-9_]*)\\}$"
             },
             "top_n": {
               "description": "Set how many of the top search results get reordered.",
@@ -1800,13 +1808,9 @@
                 "type": "string"
               },
               "api_key": {
-                "description": "Name the CortexKit vault credential for the embedding provider using a {vault:<credential id>} reference.",
+                "description": "Name the CortexKit vault credential for the embedding provider using a {vault:<credential id>} reference. In standalone mode, use an {env:NAME} reference instead.",
                 "type": "string",
-                "pattern": "^\\{vault:[\\x21-\\x7A\\x7C\\x7E]+\\}$"
-              },
-              "api_key_env": {
-                "description": "Name the environment variable that holds the API key for the embedding provider.",
-                "type": "string"
+                "pattern": "^\\{(vault:[\\x21-\\x7A\\x7C\\x7E]+|env:[A-Za-z_][A-Za-z0-9_]*)\\}$"
               },
               "timeout_ms": {
                 "description": "Set the starting time limit, in milliseconds, for each embedding request; AFT raises it for large or slow batches.",
@@ -1871,13 +1875,9 @@
                     "type": "string"
                   },
                   "api_key": {
-                    "description": "Name the CortexKit vault credential for the remote reranking server using a {vault:<credential id>} reference.",
+                    "description": "Name the CortexKit vault credential for the remote reranking server using a {vault:<credential id>} reference. In standalone mode, use an {env:NAME} reference instead.",
                     "type": "string",
-                    "pattern": "^\\{vault:[\\x21-\\x7A\\x7C\\x7E]+\\}$"
-                  },
-                  "api_key_env": {
-                    "description": "Name the environment variable that holds the API key for the remote reranking server.",
-                    "type": "string"
+                    "pattern": "^\\{(vault:[\\x21-\\x7A\\x7C\\x7E]+|env:[A-Za-z_][A-Za-z0-9_]*)\\}$"
                   },
                   "top_n": {
                     "description": "Set how many of the top search results get reordered.",

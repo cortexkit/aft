@@ -1,4 +1,3 @@
-use super::PLUGIN_ONLY_KEYS;
 use serde_json::{json, Value};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -36,7 +35,8 @@ fn annotate_children(node: &mut Value, path: &str) -> Option<Level> {
             } else {
                 format!("{path}.{name}")
             };
-            if PLUGIN_ONLY_KEYS.contains(&path.as_str()) || child["x-ck-hidden"] == true {
+            // Hidden settings never show, so they and their children carry no level.
+            if child["x-ck-hidden"] == true {
                 return None;
             }
             let approved = approved_level(&path);
@@ -77,7 +77,6 @@ fn approved_level(path: &str) -> Level {
         | "bash.rewrite"
         | "bash.runon_env"
         | "checker"
-        | "disabled_tools"
         | "edit_mode"
         | "experimental.lsp_ty"
         | "formatter"
@@ -87,7 +86,6 @@ fn approved_level(path: &str) -> Level {
         | "github"
         | "github.shim"
         | "github.write"
-        | "harnesses"
         | "index"
         | "index.roots"
         | "indexes"
@@ -114,14 +112,15 @@ fn approved_level(path: &str) -> Level {
         | "remote_exec"
         | "remote_exec.enabled"
         | "sandbox"
+        | "sandbox.close_cortexkit_data"
         | "sandbox.escape"
         | "sandbox.profile.head"
         | "sandbox.profile.worker"
         | "sandbox.read_deny"
         | "sandbox.write_allow"
+        | "sandbox.worker_escape_route"
         | "search"
         | "search.rerank"
-        | "search.rerank.api_key_env"
         | "search.rerank.api_key"
         | "search.rerank.backend"
         | "search.rerank.endpoint"
@@ -129,7 +128,6 @@ fn approved_level(path: &str) -> Level {
         | "search.rerank.timeout_ms"
         | "search.rerank.top_n"
         | "semantic"
-        | "semantic.api_key_env"
         | "semantic.api_key"
         | "semantic.backend"
         | "semantic.base_url"
@@ -175,8 +173,6 @@ fn approved_level(path: &str) -> Level {
         | "semantic.timeout_ms"
         | "shell.env_provider"
         | "storage.cache_dir"
-        | "subc"
-        | "subc.connection_file"
         | "url_fetch_allow_private" => Level::Expert,
         _ => panic!("missing approved Settings level: {path}"),
     }

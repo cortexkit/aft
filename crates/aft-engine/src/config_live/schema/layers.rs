@@ -35,12 +35,10 @@ pub(crate) fn user_only(path: &str) -> bool {
         path,
         "semantic.backend"
             | "semantic.base_url"
-            | "semantic.api_key_env"
             | "semantic.api_key"
             | "semantic.query_timeout_ms"
             | "search.rerank.model"
             | "search.rerank.endpoint"
-            | "search.rerank.api_key_env"
             | "search.rerank.api_key"
             | "search.rerank.top_n"
             | "search.rerank.timeout_ms"
@@ -80,10 +78,13 @@ pub(super) fn set(node: &mut Map<String, Value>, path: &str) {
         | "lsp.worker_rust_analyzers"
         | "lsp.idle_minutes"
         | "bash.memory_limit_mib" => ("lower_only", None),
-        "lsp.idle_shutdown" | "bash.disclaim_privacy" | "pi.external_access_ask" => {
-            ("raise_only", Some(json!([false, true])))
-        }
+        "lsp.idle_shutdown"
+        | "bash.disclaim_privacy"
+        | "pi.external_access_ask"
+        | "sandbox.close_cortexkit_data" => ("raise_only", Some(json!([false, true]))),
         "inspect.diagnostics_timeout_ms" => ("raise_only", None),
+        // `person` is the stricter choice: a project may move to it, never away.
+        "sandbox.worker_escape_route" => ("raise_only", Some(json!(["head", "person"]))),
         path if path.starts_with("inspect.categories.") => {
             ("lower_only", Some(json!([false, true])))
         }

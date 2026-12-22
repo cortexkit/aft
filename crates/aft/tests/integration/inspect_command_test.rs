@@ -847,18 +847,17 @@ fn scoped_inspect_does_not_wait_for_blocked_tier2() {
                 response["summary"]["diagnostics"].is_object(),
                 "{response:#}"
             );
-            assert_eq!(
-                response["summary"]["duplicates"]["complete"], true,
-                "{response:#}"
-            );
-            assert_eq!(
-                response["summary"]["duplicates"]["not_computed"], true,
-                "{response:#}"
-            );
-            assert!(
-                response["summary"]["duplicates"].get("count").is_none(),
-                "{response:#}"
-            );
+            if diagnostics_only {
+                let summary = &response["summary"];
+                let state = &response["scanner_state"];
+                assert!(summary.get("duplicates").is_none(), "{response:#}");
+                assert!(state.get("tier2_last_run").is_none(), "{response:#}");
+            } else {
+                let duplicates = &response["summary"]["duplicates"];
+                assert_eq!(duplicates["complete"], true, "{response:#}");
+                assert_eq!(duplicates["not_computed"], true, "{response:#}");
+                assert!(duplicates.get("count").is_none(), "{response:#}");
+            }
             let phases = response["wait_stamp"]["phases"]
                 .as_array()
                 .expect("completed phase log");
@@ -2580,13 +2579,11 @@ fn rust_inspect_explicit_cargo_deadline_is_partial_and_kills_the_check() {
     // process a moment later; a loaded runner can take longer than one check.
     // A check that was never signalled stays alive for its full 30 s sleep.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while aft::bash_background::process::is_process_alive(pid)
-        && std::time::Instant::now() < deadline
-    {
+    while aft_inspect::process::is_process_alive(pid) && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     assert!(
-        !aft::bash_background::process::is_process_alive(pid),
+        !aft_inspect::process::is_process_alive(pid),
         "timed-out check must be terminated"
     );
     ctx.lsp().shutdown_all();
@@ -6612,6 +6609,9 @@ fn rust_inspect_restores_completed_check_after_module_restart_with_real_rust_ana
         "Cargo.lock",
         "version = 4\n[[package]]\nname = \"saved-check\"\nversion = \"0.1.0\"\n",
     );
+    let release = temp.path().join("release-live-check");
+    let _release_on_drop = crate::helpers::ReleaseOnDrop::new(&release);
+    fs::write(&release, []).unwrap();
     let trace = aft::lsp::CompletedRustCheckTrace::start(&root);
     let new_context = || {
         crate::helpers::disable_in_process_file_watcher();
@@ -6639,8 +6639,14 @@ fn rust_inspect_restores_completed_check_after_module_restart_with_real_rust_ana
             .override_binary(ServerKind::Rust, fake_server_path());
         ctx.lsp()
             .set_extra_env("AFT_FAKE_LSP_PROXY", "rust-analyzer");
+        // Keep launch inputs identical on restart; only the gate file changes.
+        ctx.lsp().set_extra_env(
+            "AFT_FAKE_LSP_PROXY_CHECK_RELEASE_FILE",
+            release.to_str().unwrap(),
+        );
+        // The on-disk fingerprint allows for coarse timestamps at check BEGIN.
         ctx.lsp()
-            .set_extra_env("AFT_FAKE_LSP_PROXY_CHECK_DELAY_MS", "45000");
+            .set_extra_env("AFT_FAKE_LSP_PROXY_CHECK_DELAY_MS", "3000");
         enable_automatic_rust_checks(&ctx);
         ctx
     };
@@ -6659,44 +6665,27 @@ fn rust_inspect_restores_completed_check_after_module_restart_with_real_rust_ana
         .unwrap_or_else(|error| panic!("{error}\nRust check timeline:\n{trace}"));
     let file = root.join("src/lib.rs");
     drop(ctx);
+    fs::remove_file(&release).unwrap();
     let ctx = new_context();
-    rust_readiness::wait_for_rust_server_startup(&ctx, &file);
-    let started = std::time::Instant::now();
+    // Let indexing settle, but hold the live check so only saved evidence can answer.
+    rust_readiness::wait_for_rust_server_quiescence(&ctx, &file);
     let cold = scoped_diagnostics_inspect(&ctx, "saved-cold", "src");
     assert!(
         rust_readiness::has_saved_compiler_check(&cold["summary"]["diagnostics"]),
-        "{cold:#}"
+        "{cold:#}\nRust check timeline:\n{trace}"
     );
-    // A clean saved check adds no rows; rust-analyzer may still be indexing.
+    // A clean saved check adds no compiler rows.
     assert!(
         cold["details"]["diagnostics"]
             .as_array()
             .is_some_and(Vec::is_empty),
         "{cold:#}"
     );
-    assert!(started.elapsed() < Duration::from_secs(30));
     // A cold request after an edit cannot reuse the previous clean check.
     drop(ctx);
     write_file(&root, "src/lib.rs", "pub fn answer() -> u8 { unknown }\n");
     let ctx = new_context();
-    let config = ctx.config();
-    rust_readiness::wait_for_rust_server_startup(&ctx, &file);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
-    loop {
-        ctx.lsp().drain_events();
-        if ctx
-            .lsp()
-            .client_for_file(&file, &config)
-            .is_some_and(|client| !client.diagnostics_are_provisional())
-        {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "real analyzer did not finish indexing"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
+    rust_readiness::wait_for_rust_server_quiescence(&ctx, &file);
     let changed = scoped_diagnostics_inspect(&ctx, "saved-changed", "src");
     assert!(
         !changed["summary"]["diagnostics"]["notes"]
@@ -6705,9 +6694,11 @@ fn rust_inspect_restores_completed_check_after_module_restart_with_real_rust_ana
         "{changed:#}"
     );
     assert!(reported_check_still_running(&changed), "{changed:#}");
+    fs::write(&release, []).unwrap();
     // The unresolved name produces one compiler error, independent of native analysis.
     let expected_errors = 1;
     // This context has no daemon maintenance loop to drain the remaining Rust check events.
+    let deadline = Instant::now() + Duration::from_secs(180);
     while completed_rust_check_record(&storage, expected_errors).is_none() {
         assert!(
             Instant::now() < deadline,
@@ -6718,14 +6709,13 @@ fn rust_inspect_restores_completed_check_after_module_restart_with_real_rust_ana
         thread::sleep(Duration::from_millis(50));
     }
     drop(ctx);
+    fs::remove_file(&release).unwrap();
     let ctx = new_context();
-    rust_readiness::wait_for_rust_server_startup(&ctx, &file);
-    let started = std::time::Instant::now();
+    rust_readiness::wait_for_rust_server_quiescence(&ctx, &file);
     let restored_errors = scoped_diagnostics_inspect(&ctx, "saved-errors-cold", "src");
-    let restored_elapsed = started.elapsed();
     assert!(
         rust_readiness::has_saved_compiler_check(&restored_errors["summary"]["diagnostics"]),
-        "{restored_errors:#}"
+        "{restored_errors:#}\nRust check timeline:\n{trace}"
     );
     assert_eq!(
         restored_errors["details"]["diagnostics"]
@@ -6737,7 +6727,6 @@ fn rust_inspect_restores_completed_check_after_module_restart_with_real_rust_ana
         expected_errors,
         "{restored_errors:#}"
     );
-    assert!(restored_elapsed < std::time::Duration::from_secs(30)); // not the 45 s live check
 }
 
 #[path = "inspect_command_test/rust_readiness.rs"]

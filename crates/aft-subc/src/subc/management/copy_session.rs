@@ -18,19 +18,26 @@ fn handle(
     stores: impl FnOnce() -> Result<NativeStores, Error>,
 ) -> Result<Value, ErrorBody> {
     if !matches!(principal, Some(Principal::Reserved { module_id }) if module_id == "prefrontal") {
-        return Err(ErrorBody::new(
+        return Err(log_refusal(ErrorBody::new(
             "not_allowed",
             "Only prefrontal may copy session history.",
-        ));
+        )));
     }
     let request = body
         .and_then(|mut body| body.get_mut("params").map(Value::take))
         .unwrap_or(Value::Null);
-    let request = serde_json::from_value(request).map_err(|_| {
-        ErrorBody::new(
+    let request = serde_json::from_value(request).map_err(|error| {
+        let body = ErrorBody::new(
             "invalid_params",
             "Expected request_key, from, to, and folder.",
-        )
+        );
+        crate::slog_warn!(
+            "agent_data.copy_session: {}: {} (decode: {})",
+            body.code,
+            body.message,
+            decode_category(&error)
+        );
+        body
     })?;
     let done = stores()
         .and_then(|stores| copy(&stores, request))
@@ -39,22 +46,74 @@ fn handle(
 }
 
 fn refusal(error: Error) -> ErrorBody {
-    match error {
+    let body = match error {
         Error::Invalid(message) => ErrorBody::new("invalid_params", message),
         Error::Conflict => ErrorBody::new(
             "request_key_conflict",
             "This request key was used for a different copy.",
         ),
         Error::Busy => ErrorBody::new("busy", "Session history is busy; retry the copy."),
+        Error::AgentBoundary => ErrorBody::new(
+            "agent_boundary",
+            "Cannot copy history across agent namespaces.",
+        ),
         Error::TargetNotEmpty => ErrorBody::new(
             "target_not_empty",
             "The target session already has history.",
         ),
         Error::Unavailable(detail) => {
-            log::warn!("agent_data.copy_session: {detail}");
-            ErrorBody::new("unavailable", "Session history could not be copied.")
+            let body = ErrorBody::new("unavailable", "Session history could not be copied.");
+            crate::slog_warn!(
+                "agent_data.copy_session: {}: {}: {detail}",
+                body.code,
+                body.message
+            );
+            return body;
+        }
+    };
+    log_refusal(body)
+}
+
+fn log_refusal(body: ErrorBody) -> ErrorBody {
+    crate::slog_warn!("agent_data.copy_session: {}: {}", body.code, body.message);
+    body
+}
+
+fn decode_category(error: &serde_json::Error) -> String {
+    let message = error.to_string();
+    for (prefix, category) in [
+        ("unknown field `", "unknown field"),
+        ("missing field `", "missing field"),
+        ("duplicate field `", "duplicate field"),
+        ("unknown variant `", "unknown variant"),
+    ] {
+        if let Some(name) = message
+            .strip_prefix(prefix)
+            .and_then(|s| s.split('`').next())
+        {
+            return format!("{category} `{}`", name.escape_default());
         }
     }
+    for (prefix, category) in [
+        ("unknown field ", "unknown field"),
+        ("missing field ", "missing field"),
+        ("duplicate field ", "duplicate field"),
+        ("unknown variant ", "unknown variant"),
+        ("invalid type:", "invalid type"),
+        ("invalid value:", "invalid value"),
+        ("invalid length ", "invalid length"),
+    ] {
+        if message.starts_with(prefix) {
+            return category.to_owned();
+        }
+    }
+    match error.classify() {
+        serde_json::error::Category::Io => "I/O",
+        serde_json::error::Category::Syntax => "syntax",
+        serde_json::error::Category::Data => "data",
+        serde_json::error::Category::Eof => "EOF",
+    }
+    .to_owned()
 }
 
 pub(in crate::subc) fn spawn(

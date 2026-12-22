@@ -1,4 +1,5 @@
 use super::*;
+use crate::data_layer::callgraph::resolver_pool;
 #[cfg(feature = "test-hooks")]
 use crate::data_layer::refresh_probe;
 use std::fmt;
@@ -47,6 +48,19 @@ impl fmt::Display for RefreshWork<'_> {
     }
 }
 
+fn superseded(live: &Live) -> bool {
+    !live.building && live.refreshed.is_some() && !live.callgraph_pending.is_empty()
+}
+
+/// What [`Checkout::take_superseded_overlay`] took out of a checkout.
+/// Dropping it frees many small allocations, so drop it outside any lock.
+#[must_use]
+pub struct SupersededOverlay {
+    _graph: Option<Arc<OverlaySlices<Arc<StoredSlices>>>>,
+    _refreshed: Option<Arc<Refreshed>>,
+    _pending: Arc<BTreeSet<Vec<u8>>>,
+}
+
 impl Checkout {
     #[doc(hidden)]
     pub fn refresh_counts(&self) -> RefreshCounts {
@@ -55,6 +69,41 @@ impl Checkout {
             guard_fallbacks: self.refresh_counts.guard_fallbacks.load(Relaxed),
             precheck_fallbacks: self.refresh_counts.precheck_fallbacks.load(Relaxed),
         }
+    }
+
+    /// Whether the files resolved since the publication save the next refresh
+    /// nothing: an edit still waits to be resolved, so nothing can publish
+    /// them, and the engine that resolved them is gone, so the refresh that
+    /// resolves the edit starts from the publication and resolves every
+    /// change again. Waits for no lock; a held one answers `false`.
+    #[must_use]
+    pub fn overlay_superseded(&self) -> bool {
+        self.engine.try_lock().is_ok_and(|engine| engine.is_none())
+            && self.live.try_read().is_ok_and(|live| superseded(&live))
+    }
+
+    /// Takes those files out when [`Self::overlay_superseded`]; every change
+    /// is then pending in the call graph again. Until the next refresh,
+    /// readers that do not wait for one see the published graph for all of
+    /// them. Waits for no lock and frees nothing: the caller drops the result.
+    pub fn take_superseded_overlay(&self) -> Option<SupersededOverlay> {
+        // Held throughout, so no refresh starts from what is taken here.
+        let engine = self.engine.try_lock().ok()?;
+        if engine.is_some() {
+            return None;
+        }
+        let mut live = self.live.try_write().ok()?;
+        if !superseded(&live) {
+            return None;
+        }
+        let pending = Arc::new(live.changes.keys().cloned().collect());
+        let taken = SupersededOverlay {
+            _pending: std::mem::replace(&mut live.callgraph_pending, pending),
+            _graph: live.graph.take(),
+            _refreshed: live.refreshed.take(),
+        };
+        self.touch_memory();
+        Some(taken)
     }
 
     /// Resolves the call graph again for the paths changed since the
@@ -73,6 +122,11 @@ impl Checkout {
         &self,
         building: Option<&mut DiskWrite<'_>>,
     ) -> Result<Option<UpdateStats>, DataError> {
+        #[cfg(test)]
+        if super::cold_build_probe::force_fallback() {
+            let guard = RefreshMemory::simulated(1, |_, _| Some(2));
+            return self.refresh_callgraph_with(building, &guard);
+        }
         self.refresh_callgraph_with(building, &RefreshMemory::start(self.family.dir()))
     }
 
@@ -100,6 +154,9 @@ impl Checkout {
         guard: &RefreshMemory,
         open_records: impl FnOnce() -> StoredRecords,
     ) -> Result<Option<UpdateStats>, DataError> {
+        // Enter here so callers that supply their own record reader still
+        // count the refresh's allocations against its ceiling.
+        let _metered = guard.enter();
         let by_build = building.is_some();
         let (published, state, changes, covered, invalidated) = {
             let live = self.live.read().expect("no panics while holding it");
@@ -157,7 +214,7 @@ impl Checkout {
                 drop(changes);
                 drop(state);
                 drop(published);
-                return self.cold_after_refresh(fallback, &work, reservation, building);
+                return self.cold_after_refresh(fallback, work, reservation, building);
             }
         }
         // Opening the family's reader needs I/O. Do it before locking the
@@ -232,7 +289,7 @@ impl Checkout {
                 if !by_build && reservation.is_none() {
                     return Ok(None);
                 }
-                return self.cold_after_refresh(fallback, &work, reservation, building);
+                return self.cold_after_refresh(fallback, work, reservation, building);
             }
             Ok(Err(error)) => {
                 self.clear_engine_slot(&mut slot);
@@ -338,7 +395,7 @@ impl Checkout {
     fn cold_after_refresh(
         &self,
         fallback: EngineUpdate,
-        work: &RefreshWork<'_>,
+        work: RefreshWork<'_>,
         reservation: Option<BuildReservation>,
         building: Option<&mut DiskWrite<'_>>,
     ) -> Result<Option<UpdateStats>, DataError> {
@@ -359,17 +416,22 @@ impl Checkout {
             }
             EngineUpdate::Applied(..) => unreachable!("only cold fallbacks reach this branch"),
         }
+        drop(work);
         let started = Instant::now();
         let rebuilt = if let Some(reservation) = reservation {
             self.build_reserved_as(false, reservation, BuildCause::RefreshFallback)?
         } else {
             // The outer build is reusing another checkout's publication
             // and already holds the reservation.
-            self.build_inner(
+            let rebuilt = self.build_inner(
                 false,
                 BuildCause::RefreshFallback,
                 building.expect("the refresh is inside its own build"),
-            )?
+            );
+            crate::memory::request_checkout_allocator_relief(
+                crate::memory::CheckoutReliefSource::RefreshFallback,
+            );
+            rebuilt?
         };
         Ok(Some(UpdateStats {
             cold_build: true,
@@ -436,6 +498,11 @@ impl Checkout {
             .collect::<BTreeSet<_>>();
         if !changed.is_empty() {
             guard.boundary()?;
+            let pool = resolver_pool::engine_pool(
+                self.layer.resolver_threads(),
+                self.resolver_waiters.pool_priority(),
+            )
+            .map_err(UpdateError::Resolve)?;
             note_source_work(&self.root, |work| work.resolutions += 1);
             #[cfg(feature = "test-hooks")]
             refresh_probe::stage("extraction");
@@ -445,7 +512,7 @@ impl Checkout {
                 .iter()
                 .filter_map(|path| changes.get(path))
                 .collect::<Vec<_>>();
-            engine.live.install(|| {
+            crate::alloc_trace::install(&pool, || {
                 use rayon::prelude::*;
                 let carry = crate::alloc_trace::carry();
                 extracting.par_iter().try_for_each(|change| {
@@ -473,6 +540,7 @@ impl Checkout {
                 Some(budget),
                 guard,
                 &mut work.stats,
+                &pool,
             );
             // The engine reads stored parses and resolutions as it goes; a
             // read that failed made it work from an empty one.
@@ -500,7 +568,7 @@ impl Checkout {
             let files = work.stats.touched.iter().collect::<Vec<_>>();
             let (resolved, parses) = (&engine.live.resolved, &engine.live.inputs.parses);
             let graph = &published.graph;
-            let made = engine.live.install(|| {
+            let made = crate::alloc_trace::install(&pool, || {
                 use rayon::prelude::*;
                 let carry = crate::alloc_trace::carry();
                 files

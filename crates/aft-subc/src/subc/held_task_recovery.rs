@@ -32,7 +32,7 @@ thread_local! {
 }
 
 struct RecoveryReader<'a> {
-    db: &'a Arc<StdMutex<crate::db::TrackedConnection>>,
+    db: &'a Arc<crate::db::DbMutex>,
     #[cfg(test)]
     on_chunk: &'a mut dyn FnMut(usize, Duration),
 }
@@ -62,7 +62,7 @@ impl RecoveryReader<'_> {
 }
 
 fn sessions(
-    db: &Arc<StdMutex<crate::db::TrackedConnection>>,
+    db: &Arc<crate::db::DbMutex>,
     #[cfg(test)] on_chunk: &mut dyn FnMut(usize, Duration),
 ) -> rusqlite::Result<Vec<Session>> {
     use rusqlite::params;
@@ -360,7 +360,7 @@ fn recover(
 }
 
 fn settle_missing_root(
-    db: &Arc<StdMutex<crate::db::TrackedConnection>>,
+    db: &Arc<crate::db::DbMutex>,
     task_ids: &[String],
 ) -> rusqlite::Result<usize> {
     use crate::db::call_ledger as ledger;
@@ -402,7 +402,7 @@ fn replay(
     executor: &Arc<Executor>,
     push_senders: &PushSenders,
     storage: &Path,
-    db: &Arc<StdMutex<crate::db::TrackedConnection>>,
+    db: &Arc<crate::db::DbMutex>,
     session: &Session,
 ) -> Result<Vec<String>, String> {
     let root =
@@ -492,7 +492,7 @@ pub(crate) mod tests {
             },
         ));
         ctx.update_config(|config| config.sandbox.profile.head = crate::config::SandboxMode::Off);
-        let db = Arc::new(StdMutex::new(
+        let db = Arc::new(crate::db::DbMutex::new(
             crate::db::open(&storage.join("aft.db")).unwrap(),
         ));
         ctx.set_db(db.clone());

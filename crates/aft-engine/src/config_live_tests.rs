@@ -103,10 +103,10 @@ fn outside_project_reload_holds_all_concurrent_project_loosenings() {
 
 #[test]
 fn project_filters_change_the_next_compression_after_reload_or_configure() {
-    use crate::compress::{
+    use crate::harness::Harness;
+    use aft_compress::compress::{
         compress, compress_with_registry_exit_code, project_filter_dir, user_filter_dir,
     };
-    use crate::harness::Harness;
 
     const PROJECT_COMMAND: &str = "project-filter-fixture";
     const USER_COMMAND: &str = "user-filter-fixture";
@@ -198,7 +198,7 @@ fn project_filters_change_the_next_compression_after_reload_or_configure() {
             let published = ctx.config();
             assert_eq!(published.bash.project_filters, policy);
             assert_eq!(published.project_root.as_deref(), Some(root.as_path()));
-            assert!(!crate::compress::trust::is_project_trusted(
+            assert!(!aft_compress::compress::trust::is_project_trusted(
                 published.storage_dir.as_deref(),
                 &root
             ));
@@ -594,6 +594,28 @@ fn assert_worker_sandbox(ctx: &AppContext, explicit: bool, mode: crate::config::
 }
 
 #[test]
+fn sandbox_close_cortexkit_data_reloads_live_without_project_loosening() {
+    const KEY: &str = "sandbox.close_cortexkit_data";
+    const CLOSE: &str = r#"{"sandbox":{"close_cortexkit_data":true}}"#;
+    const OPEN: &str = r#"{"sandbox":{"close_cortexkit_data":false}}"#;
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, _, project) = sandbox_profile_context(dir.path(), "{}", "{}");
+    assert!(!ctx.config().sandbox.close_cortexkit_data);
+    std::fs::write(&project, CLOSE).unwrap();
+    reload_worker_sandbox(&ctx, &[KEY], &[]);
+    assert!(ctx.config().sandbox.close_cortexkit_data);
+    std::fs::write(&project, OPEN).unwrap();
+    reload_worker_sandbox(&ctx, &[], &[KEY]);
+    assert!(ctx.config().sandbox.close_cortexkit_data);
+
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, user, _) = sandbox_profile_context(dir.path(), CLOSE, "{}");
+    std::fs::write(&user, OPEN).unwrap();
+    reload_worker_sandbox(&ctx, &[KEY], &[]);
+    assert!(!ctx.config().sandbox.close_cortexkit_data);
+}
+
+#[test]
 fn project_cannot_remove_explicit_worker_default_when_sandbox_is_unavailable() {
     use crate::config::SandboxMode;
     use crate::sandbox_spawn::with_implicit_profile_availability_for_test;
@@ -642,6 +664,38 @@ fn user_can_remove_their_explicit_worker_default_when_sandbox_is_unavailable() {
         reload_worker_sandbox(&ctx, &[WORKER_SANDBOX_KEY], &[]);
         assert_worker_sandbox(&ctx, false, SandboxMode::Off);
     });
+}
+
+#[test]
+fn project_cannot_remove_person_worker_escape_route_until_reconnect() {
+    use crate::config::SandboxWorkerEscapeRoute::{Head, Person};
+
+    const KEY: &str = "sandbox.worker_escape_route";
+    const USER: &str = r#"{"sandbox":{"worker_escape_route":"head"}}"#;
+    const PROJECT: &str = r#"{"sandbox":{"worker_escape_route":"person"}}"#;
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, _, project_path) = sandbox_profile_context(dir.path(), USER, "{}");
+    assert_eq!(ctx.config().sandbox.worker_escape_route, Head);
+
+    std::fs::write(&project_path, PROJECT).unwrap();
+    reload_worker_sandbox(&ctx, &[KEY], &[]);
+    assert_eq!(ctx.config().sandbox.worker_escape_route, Person);
+
+    for edit in [None, Some("{}"), Some(r#"{"format_on_edit":true}"#)] {
+        match edit {
+            None => std::fs::remove_file(&project_path).unwrap(),
+            Some(doc) => std::fs::write(&project_path, doc).unwrap(),
+        }
+        let outcome = reload_config_now(&ctx);
+        assert!(
+            matches!(&outcome, ReloadOutcome::Reloaded { held, .. } if held == &[KEY]),
+            "{outcome:?}"
+        );
+        assert_eq!(ctx.config().sandbox.worker_escape_route, Person);
+    }
+
+    let (reconnected, _, _) = sandbox_profile_context(dir.path(), USER, "{}");
+    assert_eq!(reconnected.config().sandbox.worker_escape_route, Head);
 }
 
 #[test]

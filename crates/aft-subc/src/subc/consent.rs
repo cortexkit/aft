@@ -1580,7 +1580,7 @@ impl SettlementGroup {
 /// Cancellation consumes an unused claim; hold expiry can return a one-time
 /// answer to its original ask so an identical retry does not need approval again.
 pub struct ClaimedAsk {
-    db: Arc<StdMutex<crate::db::TrackedConnection>>,
+    db: Arc<crate::db::DbMutex>,
     key: AskKey,
     holder: String,
     armed: AtomicBool,
@@ -1879,9 +1879,7 @@ const POISONED: &str = "aft.db mutex is poisoned";
 /// that takes the lock itself, possibly more than once.
 pub async fn with_db_handle<T: Send + 'static>(
     call: &HeldCall,
-    work: impl FnOnce(&std::sync::Mutex<crate::db::TrackedConnection>, &AppContext) -> Result<T, String>
-        + Send
-        + 'static,
+    work: impl FnOnce(&crate::db::DbMutex, &AppContext) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
     let Some(ctx) = call.executor.actor_context(&call.identity.root) else {
         return Err("executor actor is not registered".into());
@@ -1905,6 +1903,7 @@ pub struct Prepared {
     pub request: Value,
     pub selector: ScopeSelector,
     pub grant: Permission,
+    head_request: Option<sandbox_escape::head_route::RequestOrigin>,
 }
 
 pub enum Prep {
@@ -1963,7 +1962,7 @@ fn head_policy(head: Option<&AccessPolicy>, grant: &AccessGrant) -> HeadPolicy {
 /// Resolve the worker's head policy, when `needed`, and run `check` with the
 /// database unlocked. Commit only if the stored head policy is unchanged.
 fn with_head_policy<T, R>(
-    db: &std::sync::Mutex<crate::db::TrackedConnection>,
+    db: &crate::db::DbMutex,
     ctx: &AppContext,
     identity: &RouteIdentity,
     requested: Option<&AccessGrant>,
@@ -2022,7 +2021,7 @@ pub(super) fn new_call_key() -> String {
 /// written under the lock.
 #[allow(clippy::too_many_arguments)]
 pub fn prepare(
-    db: &std::sync::Mutex<crate::db::TrackedConnection>,
+    db: &crate::db::DbMutex,
     ctx: &AppContext,
     identity: &RouteIdentity,
     tool: &str,
@@ -2102,6 +2101,7 @@ fn prepare_locked(
                 request,
                 selector,
                 grant: pending,
+                head_request: None,
             }));
         }
         if record.holder_is_live() && record.holder.as_deref() != own_holder {
@@ -2161,6 +2161,7 @@ fn prepare_locked(
         request,
         selector,
         grant: Permission::File(grant.clone()),
+        head_request: None,
     }))
 }
 
@@ -2198,6 +2199,7 @@ fn prepare_shell(
                 request,
                 selector,
                 grant,
+                head_request: None,
             }));
         }
         if record.holder_is_live() && record.holder.as_deref() != own_holder {
@@ -2239,6 +2241,7 @@ fn prepare_shell(
         request,
         selector,
         grant: permission.clone(),
+        head_request: None,
     }))
 }
 
@@ -2806,6 +2809,8 @@ pub async fn hold(
     } else {
         false
     };
+    #[cfg(not(unix))]
+    let advertised_always = false;
     let prepared = with_db_handle(call, move |db, ctx| match &asked {
         Permission::File(grant) => prepare(
             db,
@@ -2817,23 +2822,16 @@ pub async fn hold(
             directory_scope.as_ref().expect("file scope was probed"),
             own_holder.as_deref(),
         ),
-        Permission::SandboxEscape { .. } => {
-            let conn = db.lock().map_err(|error| error.to_string())?;
-            sandbox_escape::prepare(
-                &conn,
-                &identity,
-                &tool,
-                &arguments,
-                &asked,
-                own_holder.as_deref(),
-                ctx.config_unpinned().approvals.card_check,
-                #[cfg(unix)]
-                Some((ctx, advertised_always)),
-                #[cfg(not(unix))]
-                None,
-            )
-            .map_err(|error| error.to_string())
-        }
+        Permission::SandboxEscape { .. } => sandbox_escape::prepare(
+            db,
+            &identity,
+            &tool,
+            &arguments,
+            &asked,
+            own_holder.as_deref(),
+            ctx.config_unpinned().approvals.card_check,
+            Some((ctx, advertised_always)),
+        ),
         Permission::Shell { .. } => {
             let conn = db.lock().map_err(|error| error.to_string())?;
             prepare_shell(
@@ -2875,6 +2873,11 @@ pub async fn hold(
         waiting.remember(call, &prep);
     }
     sandbox_escape::track(call, &prep);
+    // A worker's escape may go to its head before the person's card.
+    if let Some(answered) = sandbox_escape::head_route::ask(call, &prep, deadline, route_hold).await
+    {
+        return answered;
+    }
     let transport = if sandbox_escape::is_escape(&prep.grant) {
         sandbox_escape::card_transport()
     } else {
@@ -3208,6 +3211,9 @@ async fn finish(
         Settlement::Pending => unreachable!("finish runs on settled answers"),
         Settlement::Deny { note } => {
             discard(call, prep).await;
+            if let Some(key) = &call.ledger_key {
+                super::rich_ui::display::consent_denied(key);
+            }
             Hold::Answer(refused_answer(
                 call,
                 &prep.grant,
@@ -3229,6 +3235,9 @@ async fn finish(
                 }
             }
             discard(call, prep).await;
+            if code == aft_engine::sandbox_spawn::sandbox_escape::DECLINED_CODE {
+                sandbox_escape::warn_declined_approval(prep, record, elicitation);
+            }
             Hold::Answer(refused_answer(call, &prep.grant, &code, None))
         }
         Settlement::Allow { scope, by_user } => {
@@ -3358,7 +3367,7 @@ fn presence_answer(call: &HeldCall, grant: &Permission) -> Hold {
 /// current policy, resolved on disk with the aft.db lock released.
 #[allow(clippy::too_many_arguments)]
 pub fn apply_allow(
-    db: &std::sync::Mutex<crate::db::TrackedConnection>,
+    db: &crate::db::DbMutex,
     ctx: &AppContext,
     identity: &RouteIdentity,
     key: &AskKey,
@@ -3548,7 +3557,7 @@ pub struct ParkedAsk {
     pub call: ConsentCall,
     pub key: AskKey,
     pub file_call_key: Option<String>,
-    pub db: Arc<std::sync::Mutex<crate::db::TrackedConnection>>,
+    pub db: Arc<crate::db::DbMutex>,
 }
 
 /// Withdraw the asks a codemode run left open, once its scope has ended.
@@ -3586,12 +3595,14 @@ pub static REATTACHED: LazyLock<StdMutex<HashSet<(String, String, u64)>>> =
     LazyLock::new(|| StdMutex::new(HashSet::new()));
 
 pub fn open_prepared(record: asks::AskRecord) -> Option<(Prepared, Option<String>)> {
+    let request = record.request?;
+    // Reattaching a scope does not restore the tool call that can receive the
+    // head's reply. Leave the ask for that call's retry instead of filing a card.
+    if sandbox_escape::head_route::owns(&request) {
+        return None;
+    }
     #[cfg(unix)]
-    if record
-        .request
-        .as_ref()
-        .is_some_and(sandbox_escape::recovery_is_live_only)
-    {
+    if sandbox_escape::recovery_is_live_only(&request) {
         return None;
     }
     Some((
@@ -3599,9 +3610,10 @@ pub fn open_prepared(record: asks::AskRecord) -> Option<(Prepared, Option<String
             key: record.key,
             call_key: record.call_key?,
             reused_file_card: false,
-            request: record.request?,
+            request,
             selector: serde_json::from_value(record.selector).ok()?,
             grant: record.pending?,
+            head_request: None,
         },
         record.elicitation_id,
     ))
@@ -3850,7 +3862,7 @@ pub(super) fn start_macos_permission_cleanup(app: Arc<crate::context::App>, path
 
 #[cfg(any(target_os = "macos", test, feature = "test-hooks"))]
 pub async fn withdraw_macos_permission_cards(
-    db: Arc<StdMutex<crate::db::TrackedConnection>>,
+    db: Arc<crate::db::DbMutex>,
 ) -> Result<usize, ConsentError> {
     use rusqlite::params;
     let transport =
@@ -3948,7 +3960,7 @@ pub async fn withdraw_macos_permission_cards(
 }
 
 pub async fn macos_permissions(
-    db: Arc<StdMutex<crate::db::TrackedConnection>>,
+    db: Arc<crate::db::DbMutex>,
     identity: RouteIdentity,
     observations: Vec<crate::bounded_io::PermissionObservation>,
 ) -> Result<(), ConsentError> {

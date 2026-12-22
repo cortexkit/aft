@@ -19,7 +19,7 @@ use crate::sandbox_spawn::SpawnPlan;
 use crate::sandbox_spawn::{RequestedSandboxTier, SandboxRequirement, SandboxTaskKind};
 use crate::secret::{SecretVault, UnavailableVault};
 #[cfg(unix)]
-use crate::secret_proxy::{ProxyConfig, SecretProxy};
+use aft_net::secret_proxy::{ProxyConfig, SecretProxy};
 
 #[doc(hidden)]
 pub const REMOTE_REFUSED: &str = "Secret placeholders stay local; remote commands cannot use them.";
@@ -319,7 +319,7 @@ pub fn authorize(
 }
 
 #[cfg(all(unix, not(any(test, feature = "test-support"))))]
-fn start_proxy(config: ProxyConfig) -> Result<SecretProxy, crate::secret_proxy::ProxyError> {
+fn start_proxy(config: ProxyConfig) -> Result<SecretProxy, aft_net::secret_proxy::ProxyError> {
     SecretProxy::start(config)
 }
 
@@ -327,7 +327,7 @@ fn start_proxy(config: ProxyConfig) -> Result<SecretProxy, crate::secret_proxy::
 // call SecretProxy::start; neither a tool argument nor a test-only switch can
 // select this override.
 #[cfg(all(unix, any(test, feature = "test-support")))]
-fn start_proxy(config: ProxyConfig) -> Result<SecretProxy, crate::secret_proxy::ProxyError> {
+fn start_proxy(config: ProxyConfig) -> Result<SecretProxy, aft_net::secret_proxy::ProxyError> {
     match TEST_UPSTREAM.with(|slot| slot.borrow().clone()) {
         Some(upstream) => SecretProxy::start_for_test(config, upstream),
         None => SecretProxy::start(config),
@@ -445,6 +445,9 @@ thread_local! {
 
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) mod test_support {
+    // The vault-swapping helper below is the only user on some platforms;
+    // the rest of this module is Unix-only.
+    #[cfg(any(unix, feature = "test-support"))]
     use super::*;
 
     #[cfg(unix)]
@@ -452,6 +455,9 @@ pub(crate) mod test_support {
         TEST_HTTPS_PORT.with(|slot| slot.set(port));
     }
 
+    // Only the test-support bridge swaps the vault; the production vault
+    // reader above keeps the state alive in test builds.
+    #[cfg(feature = "test-support")]
     pub fn replace_vault(vault: Option<Arc<dyn SecretVault>>) -> Option<Arc<dyn SecretVault>> {
         TEST_VAULT.with(|slot| slot.replace(vault))
     }

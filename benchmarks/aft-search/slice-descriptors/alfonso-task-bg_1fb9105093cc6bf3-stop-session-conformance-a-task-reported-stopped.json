@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "Background shell kill and restart recovery only: a saved command killed by one registry is no longer recorded as fate_unknown by another registry adopting it. No aft_search routing, candidates, scoring or rendering change."
+}

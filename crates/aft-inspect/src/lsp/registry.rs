@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -1032,6 +1033,10 @@ pub(crate) fn language_id_for_extension(ext: &str) -> &'static str {
         "kt" | "kts" => "kotlin",
         "sv" | "svh" => "systemverilog",
         "v" | "vh" => "verilog",
+        "hlsl" | "hlsli" | "fx" | "fxh" | "ush" | "usf" => "hlsl",
+        "glsl" | "vert" | "frag" | "geom" | "comp" | "tesc" | "tese" | "mesh" | "task" | "rgen"
+        | "rchit" | "rmiss" | "rahit" | "rint" | "rcall" => "glsl",
+        "wgsl" => "wgsl",
         "tex" => "latex",
         "bib" => "bibtex",
         "tf" => "terraform",
@@ -1068,52 +1073,76 @@ pub(crate) fn servers_for_file_with_mode(
     config: &Config,
     mode: RootPathMode,
 ) -> Vec<ServerDef> {
-    servers_for_file_selecting(path, config, mode, None)
+    let extension = file_extension(path);
+    if config.lsp_servers.is_empty() {
+        // Use the shared definitions and clone only those matching the file.
+        let candidates = builtin_servers_shared()
+            .iter()
+            .filter(|server| server.matches_extension(extension))
+            .cloned();
+        select_file_servers(path, config, mode, candidates, None)
+    } else {
+        let candidates = resolved_servers(config)
+            .into_iter()
+            .filter(|server| server.matches_extension(extension));
+        select_file_servers(path, config, mode, candidates, None)
+    }
 }
 
-/// [`servers_for_file`] for a caller that looks up many files in one pass,
-/// such as the configure warnings. `memo` reuses the Biome workspace root and
-/// configuration lookups of files that share folders, so each folder is
-/// probed once per pass. Start a new memo for each pass: it never notices a
-/// configuration created, moved or deleted after it answered.
+/// [`servers_for_file`] for callers that inspect many files under the same
+/// settings. Merge overrides once and reuse Biome's directory lookups. Start
+/// a new selection pass to observe changes to files on disk.
 #[doc(hidden)]
-pub fn servers_for_file_in_pass(
-    path: &Path,
-    config: &Config,
-    memo: &mut BiomeSelectionMemo,
-) -> Vec<ServerDef> {
-    servers_for_file_selecting(path, config, RootPathMode::Resolve, Some(memo))
+pub struct FileServerSelection<'a> {
+    config: &'a Config,
+    servers: Cow<'static, [ServerDef]>,
+    biome: BiomeSelectionMemo,
 }
 
-fn servers_for_file_selecting(
+impl<'a> FileServerSelection<'a> {
+    pub fn new(config: &'a Config) -> Self {
+        Self {
+            config,
+            servers: if config.lsp_servers.is_empty() {
+                Cow::Borrowed(builtin_servers_shared())
+            } else {
+                Cow::Owned(resolved_servers(config))
+            },
+            biome: BiomeSelectionMemo::default(),
+        }
+    }
+
+    pub fn for_file(&mut self, path: &Path) -> Vec<ServerDef> {
+        let extension = file_extension(path);
+        let candidates = self
+            .servers
+            .iter()
+            .filter(|server| server.matches_extension(extension))
+            .cloned();
+        select_file_servers(
+            path,
+            self.config,
+            RootPathMode::Resolve,
+            candidates,
+            Some(&mut self.biome),
+        )
+    }
+}
+
+fn file_extension(path: &Path) -> &str {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or_default()
+}
+
+fn select_file_servers(
     path: &Path,
     config: &Config,
     mode: RootPathMode,
+    candidates: impl Iterator<Item = ServerDef>,
     mut memo: Option<&mut BiomeSelectionMemo>,
 ) -> Vec<ServerDef> {
-    let extension = path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .unwrap_or_default();
-
-    // Without user server entries the definitions are the built-in ones,
-    // built once per process; only those handling this extension are cloned.
-    // Building all of them per call cost dozens of allocations for every
-    // file an LSP path looked at.
-    let candidates: Vec<ServerDef> = if config.lsp_servers.is_empty() {
-        builtin_servers_shared()
-            .iter()
-            .filter(|server| server.matches_extension(extension))
-            .cloned()
-            .collect()
-    } else {
-        resolved_servers(config)
-            .into_iter()
-            .filter(|server| server.matches_extension(extension))
-            .collect()
-    };
     candidates
-        .into_iter()
         .filter(|server| !is_disabled(server, config))
         .filter(|server| config.experimental_lsp_ty || server.kind != ServerKind::Ty)
         // The swap runs after the disabled filter, so `lsp.disabled:
@@ -1815,6 +1844,11 @@ pub(super) fn applicability_marker_names(config: &Config) -> std::collections::H
         .collect()
 }
 
+#[cfg(test)]
+thread_local! {
+    static RESOLVED_REGISTRY_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Resolve the full server set after applying user overrides.
 ///
 /// When a user-defined server's `id` matches a built-in server's `id_str()`
@@ -1829,6 +1863,8 @@ pub(super) fn applicability_marker_names(config: &Config) -> std::collections::H
 /// User-defined servers whose `id` does not match any built-in are appended
 /// as `ServerKind::Custom(id)` with no merging — they're standalone.
 fn resolved_servers(config: &Config) -> Vec<ServerDef> {
+    #[cfg(test)]
+    RESOLVED_REGISTRY_BUILDS.with(|builds| builds.set(builds.get() + 1));
     let mut servers = builtin_servers();
     for user in &config.lsp_servers {
         if user.disabled {
@@ -2497,7 +2533,7 @@ mod tests {
 
         // The default definitions agree file by file too.
         let config = Config::default();
-        let mut memo = super::BiomeSelectionMemo::default();
+        let mut selection = super::FileServerSelection::new(&config);
         for file in files.iter().chain(&files) {
             let kinds = |servers: Vec<ServerDef>| {
                 servers
@@ -2506,7 +2542,7 @@ mod tests {
                     .collect::<Vec<_>>()
             };
             assert_eq!(
-                kinds(super::servers_for_file_in_pass(file, &config, &mut memo)),
+                kinds(selection.for_file(file)),
                 kinds(servers_for_file(file, &config)),
                 "{}",
                 file.display()
@@ -2555,25 +2591,56 @@ mod tests {
         #[cfg(windows)]
         files.push(("SRC/ONE.JSON", true));
         let config = Config::default();
-        let mut memo = super::BiomeSelectionMemo::default();
+        let mut selection = super::FileServerSelection::new(&config);
         for (name, included) in files.iter().chain(&files) {
             let file = root.join(name);
             let kinds =
                 |servers: Vec<ServerDef>| servers.into_iter().map(|s| s.kind).collect::<Vec<_>>();
             let before = kinds(servers_for_file(&file, &config));
-            let after = kinds(super::servers_for_file_in_pass(&file, &config, &mut memo));
+            let after = kinds(selection.for_file(&file));
             assert_eq!(after, before, "{name}");
             assert_eq!(after.contains(&ServerKind::Biome), *included, "{name}");
             assert_eq!(
-                memo.resolve_file(&file, super::RootPathMode::Resolve),
+                selection
+                    .biome
+                    .resolve_file(&file, super::RootPathMode::Resolve),
                 crate::inspect::job::canonicalize_normalized(&file),
                 "{name} retains normalized path identity"
             );
         }
         assert_eq!(
-            memo.resolve_file(&root.join("src"), super::RootPathMode::Resolve),
+            selection
+                .biome
+                .resolve_file(&root.join("src"), super::RootPathMode::Resolve),
             crate::inspect::job::canonicalize_normalized(&root.join("src"))
         );
+    }
+
+    #[test]
+    fn file_server_selection_builds_overridden_registry_once_per_pass() {
+        let config = Config {
+            lsp_servers: vec![UserServerDef {
+                id: "rust".into(),
+                binary: "custom-rust-analyzer".into(),
+                extensions: vec![],
+                args: vec![],
+                root_markers: vec![],
+                env: Default::default(),
+                initialization_options: None,
+                disabled: false,
+            }],
+            ..Config::default()
+        };
+        let before = super::RESOLVED_REGISTRY_BUILDS.with(std::cell::Cell::get);
+        let mut selection = super::FileServerSelection::new(&config);
+        for file in ["src/lib.rs", "src/main.RS", "src/other.rs"] {
+            let selected = selection.for_file(Path::new(file));
+            assert!(selected.iter().any(|server| {
+                server.kind == ServerKind::Rust && server.binary == "custom-rust-analyzer"
+            }));
+        }
+        let after = super::RESOLVED_REGISTRY_BUILDS.with(std::cell::Cell::get);
+        assert_eq!(after - before, 1, "one registry build per configured pass");
     }
 
     /// A pass over many files in one folder resolves that folder's workspace
@@ -3001,6 +3068,38 @@ mod tests {
         assert!(
             kinds.contains(&ServerKind::TypeScript(None)),
             "expected TypeScript in {kinds:?}",
+        );
+    }
+
+    #[test]
+    fn shader_extensions_have_language_ids() {
+        for (extensions, expected) in [
+            (&["hlsl", "hlsli", "fx", "fxh", "ush", "usf"][..], "hlsl"),
+            (
+                &[
+                    "glsl", "vert", "frag", "geom", "comp", "tesc", "tese", "mesh", "task", "rgen",
+                    "rchit", "rmiss", "rahit", "rint", "rcall",
+                ][..],
+                "glsl",
+            ),
+            (&["wgsl"][..], "wgsl"),
+        ] {
+            for extension in extensions {
+                assert_eq!(
+                    super::language_id_for_extension(extension),
+                    expected,
+                    "{extension}"
+                );
+                assert_eq!(
+                    super::language_id_for_extension(&extension.to_ascii_uppercase()),
+                    expected,
+                    "{extension}"
+                );
+            }
+        }
+        assert_eq!(
+            super::language_id_for_extension("unknown_shader"),
+            "plaintext"
         );
     }
 

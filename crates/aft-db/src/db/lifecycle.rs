@@ -368,6 +368,54 @@ impl CheckpointStats {
     }
 }
 
+/// What a connection had observed of its WAL when another connection started
+/// a checkpoint of it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CheckpointTicket {
+    wal_generation: u64,
+    observed_commits: u64,
+}
+
+/// Reports checkpoints run on another connection back to a connection's WAL
+/// hook state. Holds the state weakly so queued checkpoint work never keeps a
+/// closed connection's state alive.
+pub(crate) struct CheckpointFeedback {
+    state: std::sync::Weak<WalHookState>,
+}
+
+impl CheckpointFeedback {
+    /// Take before the checkpoint's I/O starts.
+    pub(crate) fn begin(&self) -> Option<CheckpointTicket> {
+        self.state.upgrade().map(|state| state.checkpoint_ticket())
+    }
+
+    /// Report whether the checkpoint finished and the result SQLite returned,
+    /// if it ran. Takes no connection mutex and does no I/O.
+    pub(crate) fn finish(
+        &self,
+        ticket: Option<CheckpointTicket>,
+        finished: bool,
+        result: Option<WalCheckpointResult>,
+    ) {
+        let Some(state) = self.state.upgrade() else {
+            return;
+        };
+        if let (Some(ticket), Some(result)) = (ticket, result) {
+            state.record_shared_checkpoint(
+                ticket,
+                i32::try_from(result.log_frames).unwrap_or(-1),
+                i32::try_from(result.checkpointed_frames).unwrap_or(-1),
+            );
+        }
+        if finished {
+            state.lag_reported.store(false, Ordering::Relaxed);
+            state.lag_warned.store(false, Ordering::Relaxed);
+        } else {
+            state.note_checkpoint_lag();
+        }
+    }
+}
+
 #[derive(Debug)]
 struct WalHookState {
     threshold_pages: AtomicI32,
@@ -375,6 +423,16 @@ struct WalHookState {
     last_checkpointed_frames: AtomicI32,
     restart_possible: AtomicBool,
     generation_credit_ambiguous: AtomicBool,
+    /// Serializes every update of the frame counts above, so a checkpoint
+    /// result reported by another connection is checked and applied as one
+    /// step against this connection's commits. Held only for a few loads and
+    /// stores, never across SQLite I/O.
+    frames_lock: Mutex<()>,
+    /// Bumped whenever the WAL was, or may have been, restarted or truncated
+    /// since the last observation.
+    wal_generation: AtomicU64,
+    /// Bumped on every commit this connection observes.
+    observed_commits: AtomicU64,
     page_size: u64,
     checkpoint_counter: WriteCounter,
     residual_counter: WriteCounter,
@@ -419,19 +477,101 @@ impl WalHookState {
     /// case so attribution is conservative, and expose the omitted bytes as a
     /// named residual instead of opening the WAL-index to inspect its salt.
     fn observe_commit(&self, log_frames: i32) {
+        let _frames = self.lock_frames();
+        self.observed_commits.fetch_add(1, Ordering::Relaxed);
         let log_frames = log_frames.max(0);
         let previous = self.last_log_frames.swap(log_frames, Ordering::Relaxed);
         let restart_possible = self.restart_possible.swap(false, Ordering::Relaxed);
         if log_frames < previous || (restart_possible && log_frames <= previous) {
             self.last_checkpointed_frames.store(0, Ordering::Relaxed);
+            self.wal_generation.fetch_add(1, Ordering::Relaxed);
         } else if restart_possible && log_frames > previous {
             self.generation_credit_ambiguous
                 .store(true, Ordering::Relaxed);
+            self.wal_generation.fetch_add(1, Ordering::Relaxed);
+        } else if log_frames == previous {
+            // A commit appends at least one frame, so an unchanged count means
+            // the WAL restarted. The baseline is kept as before; the new
+            // generation only stops older checkpoint results from applying.
+            self.wal_generation.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    fn lock_frames(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.frames_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Note what this connection has observed of the WAL before another
+    /// connection starts a checkpoint, so its result can later be matched to
+    /// the WAL it measured.
+    fn checkpoint_ticket(&self) -> CheckpointTicket {
+        let _frames = self.lock_frames();
+        CheckpointTicket {
+            wal_generation: self.wal_generation.load(Ordering::Relaxed),
+            observed_commits: self.observed_commits.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Record a checkpoint result measured on another connection. The result
+    /// arrives after SQLite produced it, and this connection may have committed
+    /// in between, so apply it only where it cannot make lag look smaller than
+    /// it is. Returns whether the result was applied.
+    ///
+    /// - The WAL restarted, or may have, since the checkpoint started: the
+    ///   result describes an older WAL, so drop it. Every commit observed
+    ///   since then therefore grew the WAL.
+    /// - Fewer frames than observed here: the frames observed beyond the
+    ///   result were committed after it. If the result was fully backfilled,
+    ///   one of those commits may have restarted the WAL (SQLite restarts a
+    ///   fully backfilled WAL at the next commit when no reader pins it), so
+    ///   drop it. If it was partly backfilled, SQLite cannot have restarted
+    ///   the WAL, so those frames were appended and stay outstanding while the
+    ///   checkpointed prefix is taken.
+    /// - More frames than observed here, fully backfilled, and a commit
+    ///   observed since: another connection wrote frames, so a commit here may
+    ///   have followed the result and restarted the WAL; drop it.
+    /// - Otherwise the result covers every frame observed here, so take it.
+    fn record_shared_checkpoint(
+        &self,
+        ticket: CheckpointTicket,
+        log_frames: i32,
+        checkpointed_frames: i32,
+    ) -> bool {
+        if log_frames < 0 || checkpointed_frames < 0 {
+            return false;
+        }
+        let _frames = self.lock_frames();
+        if self.wal_generation.load(Ordering::Relaxed) != ticket.wal_generation {
+            return false;
+        }
+        let fully_backfilled = checkpointed_frames >= log_frames;
+        let observed_frames = self.last_log_frames.load(Ordering::Relaxed);
+        if log_frames < observed_frames {
+            if fully_backfilled {
+                return false;
+            }
+            self.last_checkpointed_frames
+                .fetch_max(checkpointed_frames, Ordering::Relaxed);
+            return true;
+        }
+        let committed_since =
+            self.observed_commits.load(Ordering::Relaxed) != ticket.observed_commits;
+        if log_frames > observed_frames && fully_backfilled && committed_since {
+            return false;
+        }
+        self.record_checkpoint_locked(log_frames, checkpointed_frames);
+        true
     }
 
     /// Credit the movement reported by SQLite's checkpoint result triple.
     fn record_checkpoint(&self, log_frames: i32, checkpointed_frames: i32) -> u64 {
+        let _frames = self.lock_frames();
+        self.record_checkpoint_locked(log_frames, checkpointed_frames)
+    }
+
+    fn record_checkpoint_locked(&self, log_frames: i32, checkpointed_frames: i32) -> u64 {
         if log_frames < 0 || checkpointed_frames < 0 {
             return 0;
         }
@@ -439,6 +579,7 @@ impl WalHookState {
         let baseline = if checkpointed_frames < previous {
             // nBackfill cannot decrease within one WAL generation, so this is
             // direct evidence that SQLite restarted the WAL.
+            self.wal_generation.fetch_add(1, Ordering::Relaxed);
             0
         } else {
             previous
@@ -463,6 +604,8 @@ impl WalHookState {
     }
 
     fn reset_after_truncate(&self) {
+        let _frames = self.lock_frames();
+        self.wal_generation.fetch_add(1, Ordering::Relaxed);
         self.last_log_frames.store(0, Ordering::Relaxed);
         self.last_checkpointed_frames.store(0, Ordering::Relaxed);
         self.restart_possible.store(false, Ordering::Relaxed);
@@ -656,6 +799,11 @@ pub(crate) fn sqlite_open_path(path: &Path) -> std::borrow::Cow<'_, Path> {
 }
 
 impl TrackedConnection {
+    /// The store this connection was opened for.
+    pub fn store(&self) -> SqliteStore {
+        self.store
+    }
+
     pub(super) fn compression_fold_revision(&self) -> u64 {
         self.compression_fold_revision
     }
@@ -733,7 +881,7 @@ impl TrackedConnection {
     }
 
     pub fn from_connection_attributed(
-        connection: Connection,
+        mut connection: Connection,
         store: SqliteStore,
         root_id: impl Into<String>,
     ) -> rusqlite::Result<Self> {
@@ -780,6 +928,9 @@ impl TrackedConnection {
             last_checkpointed_frames: AtomicI32::new(0),
             restart_possible: AtomicBool::new(false),
             generation_credit_ambiguous: AtomicBool::new(false),
+            frames_lock: Mutex::new(()),
+            wal_generation: AtomicU64::new(0),
+            observed_commits: AtomicU64::new(0),
             page_size,
             checkpoint_counter,
             residual_counter,
@@ -798,6 +949,20 @@ impl TrackedConnection {
             .cast::<c_void>();
         unsafe {
             rusqlite::ffi::sqlite3_wal_hook(connection.handle(), Some(tracked_wal_hook), context);
+        }
+        if store == SqliteStore::AftDb {
+            // A guard on the shared connection that is held too long reports
+            // how much of the hold was SQL; this hook feeds it the statements.
+            connection.trace_v2(
+                rusqlite::trace::TraceEventCodes::SQLITE_TRACE_PROFILE,
+                Some(|event: rusqlite::trace::TraceEvent<'_>| {
+                    if let rusqlite::trace::TraceEvent::Profile(statement, elapsed) = event {
+                        super::connection_mutex::note_statement(elapsed, || {
+                            super::connection_mutex::sql_excerpt(&statement.sql())
+                        });
+                    }
+                }),
+            )?;
         }
         register_open(store);
         let tracked = Self {
@@ -919,17 +1084,22 @@ pub(crate) fn checkpoint_stats(&self) -> Arc<CheckpointStats> {
     }
 }
 
-    pub(crate) fn checkpoint_feedback(&self) -> impl Fn(bool) + Send + Sync + 'static {
-        let weak = Arc::downgrade(&self.wal_hook);
-        move |finished| {
-            if let Some(state) = weak.upgrade() {
-                if finished {
-                    state.lag_reported.store(false, Ordering::Relaxed);
-                    state.lag_warned.store(false, Ordering::Relaxed);
-                } else {
-                    state.note_checkpoint_lag();
-                }
-            }
+    /// Report a checkpoint that ran on another connection to the same WAL back
+    /// to this connection's hook state. Shared aft.db checkpoints run on a
+    /// short-lived connection, so without this the resident connection never
+    /// learns how far the WAL was backfilled: its lag warning would print
+    /// `checkpointed_frames=0` and treat every frame in the WAL as outstanding,
+    /// even right after a checkpoint that copied all of them. The bytes were
+    /// already credited by the connection that ran the checkpoint, so this only
+    /// moves the frame baseline and credits nothing.
+    ///
+    /// Call [`CheckpointFeedback::begin`] before the checkpoint's I/O and
+    /// [`CheckpointFeedback::finish`] with its result. This connection keeps
+    /// committing meanwhile, so `finish` applies the result only to the WAL it
+    /// measured; see `WalHookState::record_shared_checkpoint`.
+    pub(crate) fn checkpoint_feedback(&self) -> CheckpointFeedback {
+        CheckpointFeedback {
+            state: Arc::downgrade(&self.wal_hook),
         }
     }
 
@@ -1355,7 +1525,7 @@ mod tests {
             conn.checkpoint_wal_as(WalCheckpointMode::Truncate, WriteDomain::AftDb)
                 .unwrap();
             let main_size = std::fs::metadata(&path).unwrap().len();
-            let pool = Arc::new(Mutex::new(conn));
+            let pool = Arc::new(crate::db::DbMutex::new(conn));
             deferred_checkpoint::register(&pool);
             let finished = test_hooks::finished(&path);
             let inline = inline_checkpoints_on_this_thread();
@@ -1423,7 +1593,7 @@ mod tests {
             .unwrap();
         let main_size = std::fs::metadata(&path).unwrap().len();
         let stats = conn.checkpoint_stats();
-        let pool = Arc::new(Mutex::new(conn));
+        let pool = Arc::new(crate::db::DbMutex::new(conn));
         deferred_checkpoint::register_shared(&pool);
         let finished = test_hooks::finished(&path);
         let gate = test_hooks::close_gate(&path);
@@ -1477,6 +1647,216 @@ mod tests {
         }
         drop(pool);
         assert!(test_hooks::wait_closed(&path, Duration::from_secs(30)));
+    }
+
+    /// The shared aft.db checkpoint runs on a short-lived connection. Its result
+    /// must still reach the resident connection's hook state; otherwise the
+    /// resident keeps `checkpointed_frames` at zero forever, and its lag warning
+    /// reports a fully backfilled WAL as entirely outstanding.
+    #[test]
+    fn shared_checkpoint_result_reaches_the_resident_lag_state() {
+        use super::super::deferred_checkpoint::{self, test_hooks};
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("aft.db");
+        let conn = crate::db::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE checkpoint_payloads(payload BLOB)")
+            .unwrap();
+        conn.checkpoint_wal_as(WalCheckpointMode::Truncate, WriteDomain::AftDb)
+            .unwrap();
+        let pool = Arc::new(crate::db::DbMutex::new(conn));
+        deferred_checkpoint::register_shared(&pool);
+        let finished = test_hooks::finished(&path);
+        let gate = test_hooks::close_gate(&path);
+        {
+            let conn = pool.lock().unwrap();
+            // Hold the worker so the WAL passes the 32 MiB warning watermark
+            // before any checkpoint runs.
+            for _ in 0..72 {
+                conn.execute(
+                    "INSERT INTO checkpoint_payloads VALUES(zeroblob(524288))",
+                    [],
+                )
+                .unwrap();
+            }
+            assert!(
+                conn.wal_hook.last_log_frames.load(Ordering::Relaxed) > WAL_LAG_THRESHOLD_PAGES
+            );
+            assert!(conn.wal_hook.lag_warned.load(Ordering::Relaxed));
+        }
+        drop(gate);
+        assert!(test_hooks::wait_finished_after(
+            &path,
+            finished,
+            Duration::from_secs(30)
+        ));
+        {
+            let conn = pool.lock().unwrap();
+            let log_frames = conn.wal_hook.last_log_frames.load(Ordering::Relaxed);
+            assert!(log_frames > WAL_LAG_THRESHOLD_PAGES);
+            assert_eq!(
+                conn.wal_hook
+                    .last_checkpointed_frames
+                    .load(Ordering::Relaxed),
+                log_frames,
+                "the resident connection never learned that the shared checkpoint backfilled the WAL"
+            );
+            assert_eq!(conn.wal_hook.outstanding_frames(), 0);
+            assert!(!conn.wal_hook.lag_warned.load(Ordering::Relaxed));
+        }
+        drop(pool);
+        assert!(test_hooks::wait_closed(&path, Duration::from_secs(30)));
+    }
+
+    /// A shared checkpoint result is measured on another connection and only
+    /// reported to the resident connection afterwards. A resident commit in
+    /// between can restart the WAL; the late result then describes the
+    /// previous WAL and must not erase the frames written after the restart.
+    #[test]
+    fn shared_checkpoint_result_cannot_hide_frames_committed_before_its_feedback() {
+        use super::super::deferred_checkpoint::{self, test_hooks};
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("aft.db");
+        let conn = crate::db::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE checkpoint_payloads(payload BLOB)")
+            .unwrap();
+        conn.checkpoint_wal_as(WalCheckpointMode::Truncate, WriteDomain::AftDb)
+            .unwrap();
+        let pool = Arc::new(crate::db::DbMutex::new(conn));
+        deferred_checkpoint::register_shared(&pool);
+        let finished = test_hooks::finished(&path);
+        let gate = test_hooks::close_feedback_gate(&path);
+        let checkpointed_log_frames = {
+            let conn = pool.lock().unwrap();
+            // One commit past the threshold schedules exactly one checkpoint.
+            conn.execute(
+                "INSERT INTO checkpoint_payloads VALUES(zeroblob(8388608))",
+                [],
+            )
+            .unwrap();
+            conn.wal_hook.last_log_frames.load(Ordering::Relaxed)
+        };
+        assert!(checkpointed_log_frames > DEFAULT_WAL_AUTOCHECKPOINT_PAGES as i32);
+        assert!(
+            test_hooks::wait_until_held(Duration::from_secs(30)),
+            "the shared checkpoint never returned its result"
+        );
+        let restarted_frames = {
+            let conn = pool.lock().unwrap();
+            conn.execute("INSERT INTO checkpoint_payloads VALUES(zeroblob(4096))", [])
+                .unwrap();
+            let frames = conn.wal_hook.last_log_frames.load(Ordering::Relaxed);
+            assert!(
+                frames > 0 && frames < checkpointed_log_frames,
+                "the commit after a full checkpoint did not restart the WAL: {frames} frames"
+            );
+            assert_eq!(conn.wal_hook.outstanding_frames(), frames as u64);
+            frames
+        };
+        drop(gate);
+        assert!(test_hooks::wait_finished_after(
+            &path,
+            finished,
+            Duration::from_secs(30)
+        ));
+        {
+            let conn = pool.lock().unwrap();
+            assert_eq!(
+                conn.wal_hook.last_log_frames.load(Ordering::Relaxed),
+                restarted_frames
+            );
+            assert_eq!(
+                conn.wal_hook.outstanding_frames(),
+                restarted_frames as u64,
+                "a stale checkpoint result hid frames written after the WAL restarted"
+            );
+        }
+        drop(pool);
+        assert!(test_hooks::wait_closed(&path, Duration::from_secs(30)));
+    }
+
+    /// Each way this connection can commit between a shared checkpoint's
+    /// result and its report. The result is applied only where it cannot make
+    /// outstanding frames look fewer than they are.
+    #[test]
+    fn shared_checkpoint_feedback_applies_only_to_the_wal_it_measured() {
+        let conn = TrackedConnection::open_in_memory(SqliteStore::CallgraphGeneration).unwrap();
+        let state = &conn.wal_hook;
+        let frames = |state: &WalHookState| {
+            (
+                state.last_log_frames.load(Ordering::Relaxed),
+                state.last_checkpointed_frames.load(Ordering::Relaxed),
+            )
+        };
+
+        // Nothing committed since the checkpoint started: taken as is.
+        state.observe_commit(100);
+        let ticket = state.checkpoint_ticket();
+        assert!(state.record_shared_checkpoint(ticket, 100, 100));
+        assert_eq!(frames(state), (100, 100));
+
+        // A commit restarted the WAL before the report: dropped.
+        let ticket = state.checkpoint_ticket();
+        state.observe_commit(3);
+        assert!(!state.record_shared_checkpoint(ticket, 100, 100));
+        assert_eq!(frames(state), (3, 0));
+
+        // A fully backfilled result, then a commit with the same frame count,
+        // which only a restart can produce: dropped.
+        state.observe_commit(50);
+        let ticket = state.checkpoint_ticket();
+        state.observe_commit(50);
+        assert!(!state.record_shared_checkpoint(ticket, 50, 50));
+        assert_eq!(frames(state), (50, 0));
+
+        // A partly backfilled result, then appended frames: the checkpointed
+        // prefix is taken and the appended frames stay outstanding.
+        let ticket = state.checkpoint_ticket();
+        state.observe_commit(80);
+        assert!(state.record_shared_checkpoint(ticket, 50, 40));
+        assert_eq!(frames(state), (80, 40));
+        assert_eq!(state.outstanding_frames(), 40);
+
+        // A partly backfilled result that already includes the commit
+        // observed since the checkpoint started: taken as is.
+        let ticket = state.checkpoint_ticket();
+        state.observe_commit(90);
+        assert!(state.record_shared_checkpoint(ticket, 95, 60));
+        assert_eq!(frames(state), (95, 60));
+
+        // This connection truncated the WAL before the report: dropped.
+        let ticket = state.checkpoint_ticket();
+        state.reset_after_truncate();
+        assert!(!state.record_shared_checkpoint(ticket, 95, 95));
+        assert_eq!(frames(state), (0, 0));
+
+        // A fully backfilled result with fewer frames than observed here: a
+        // later commit may have restarted the WAL, so dropped.
+        let ticket = state.checkpoint_ticket();
+        state.observe_commit(10);
+        state.observe_commit(30);
+        assert!(!state.record_shared_checkpoint(ticket, 10, 10));
+        assert_eq!(frames(state), (30, 0));
+
+        // A fully backfilled result with frames another connection wrote, and
+        // a commit here that may have followed it: dropped.
+        state.reset_after_truncate();
+        let ticket = state.checkpoint_ticket();
+        state.observe_commit(5);
+        assert!(!state.record_shared_checkpoint(ticket, 9, 9));
+        assert_eq!(frames(state), (5, 0));
+
+        // A fully backfilled result that includes every commit observed since
+        // the checkpoint started: taken.
+        let ticket = state.checkpoint_ticket();
+        state.observe_commit(20);
+        state.observe_commit(40);
+        assert!(state.record_shared_checkpoint(ticket, 40, 40));
+        assert_eq!(frames(state), (40, 40));
+        assert_eq!(state.outstanding_frames(), 0);
     }
 
     #[test]

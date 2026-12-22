@@ -50,20 +50,36 @@ fn layer() -> Arc<DataLayer> {
     }))
 }
 
+/// How many generations a reader that publications do not otherwise move may
+/// fall behind. Reclaiming keeps every segment named since the oldest
+/// generation in use, so an idle reader keeps everything retired after it on
+/// disk. Reading a newer generation costs tens of milliseconds, so a reader
+/// moves once in this many publications instead of after each.
+const FAR_BEHIND: u64 = 16;
+
+/// Moves the readers of `publisher`'s family that this process holds forward
+/// to `generation`, just published, so the files of older ones can be
+/// deleted. An idle checkout that a route other than a worker's binds moves
+/// each time. Checkouts only workers bind, checkouts that are filling, the
+/// publisher's own index (a fill leaves it where it was) and every checkout's
+/// meaning search move once they are [`FAR_BEHIND`].
 pub(super) fn family_published(publisher: &Checkout, generation: Generation) {
     // The daemon owns the storage directory. A checkout in another process
     // keeps serving and protecting its old generation until it refreshes.
-    for sibling in super::bound_checkouts::newest_bound_checkouts() {
-        let work = &sibling.work;
-        if !std::ptr::eq(publisher, sibling.checkout())
-            && publisher.family_dir() == sibling.checkout().family_dir()
-            && work.maintains_folds()
-            && !work.running()
-            && !work.filling.load(Ordering::Acquire)
-        {
-            // This is opportunistic. A busy sibling or failed read keeps its
-            // original lease and can advance on the next publication.
-            let _ = sibling.checkout().advance_idle_publication(generation);
+    for bound in super::bound_checkouts::newest_bound_checkouts() {
+        let (work, checkout) = (&bound.work, bound.checkout());
+        if publisher.family_dir() != checkout.family_dir() {
+            continue;
+        }
+        // All of this is opportunistic. A busy reader or failed read keeps
+        // its original lease and can advance on the next publication.
+        let filling = work.filling.load(Ordering::Acquire);
+        if !filling {
+            work.meaning.catch_up(generation, FAR_BEHIND);
+        }
+        let follows = !std::ptr::eq(publisher, checkout) && work.maintains_folds() && !filling;
+        if !work.running() && (follows || checkout.generations_behind(generation) >= FAR_BEHIND) {
+            let _ = checkout.advance_idle_publication(generation);
         }
     }
 }
@@ -313,7 +329,8 @@ enum Pool {
 impl Pool {
     fn cap(self) -> usize {
         match self {
-            Pool::Build | Pool::Fill => 2,
+            Pool::Build => super::checkout::COLD_BUILD_CAP,
+            Pool::Fill => 2,
             Pool::Refresh => 4,
         }
     }
@@ -653,6 +670,11 @@ struct Work {
     publish_requested: parking_lot::Mutex<Publish>,
     publish_waiting_for_space: AtomicBool,
     settle: Option<Arc<QuietTimer>>,
+    /// The quiet period this checkout was opened with; `None` for a side copy.
+    quiet_period: Option<Duration>,
+    /// When a checkout only workers use publishes what its queries resolved
+    /// (see [`resolved_publication`]).
+    resolved_publication: parking_lot::Mutex<BuildRetry>,
     many_since: parking_lot::Mutex<Option<Instant>>,
     #[cfg(test)]
     publication_delay: parking_lot::Mutex<Duration>,
@@ -990,6 +1012,7 @@ impl Work {
                             continue;
                         }
                         if !work.maybe_publish(publish, requested) {
+                            work.retry_resolved_publication();
                             return;
                         }
                     }
@@ -1021,8 +1044,10 @@ impl Work {
 
     /// Publishes the changes a refresh resolved, when `publish` asks for it,
     /// and folds the checkout's segments once publications of changes have
-    /// piled up. Returns false when a failed publication is deferred to the
-    /// settle timer, so the refresh worker yields rather than retrying at once.
+    /// piled up. Returns false when a failed publication is deferred, so the
+    /// refresh worker yields rather than retrying at once. The settle timer
+    /// tries again; it is off on a checkout only workers use, where the
+    /// caller arms [`Work::retry_resolved_publication`] instead.
     fn maybe_publish(self: &Arc<Self>, publish: Publish, requested: bool) -> bool {
         let changed = self.checkout.changed_paths();
         let refreshed = self.checkout.refreshed_files();
@@ -1037,7 +1062,13 @@ impl Work {
                 false
             }
         };
-        if changed == 0 || (publish != Publish::Always && !many) {
+        if changed == 0 {
+            return true;
+        }
+        if publish != Publish::Always && !many {
+            if !self.background_refresh.load(Ordering::Acquire) {
+                self.arm_resolved_publication(false);
+            }
             return true;
         }
         if let Some(settle) = &self.settle {
@@ -1047,6 +1078,8 @@ impl Work {
             {
                 if self.background_refresh.load(Ordering::Acquire) {
                     settle.arm();
+                } else {
+                    self.arm_resolved_publication(true);
                 }
                 return true;
             }
@@ -1082,6 +1115,7 @@ impl Work {
             Ok(Some(report)) => {
                 self.publish_waiting_for_space
                     .store(false, Ordering::Release);
+                self.resolved_publication.lock().in_a_row = 0;
                 *self.many_since.lock() = None;
                 crate::slog_info!(
                     "data layer published changes for {}: {} paths, {} fragments, {} text units, {} segments ({} read in all, {} retired), {:.0} ms",
@@ -1099,6 +1133,7 @@ impl Work {
             Ok(None) => {
                 self.publish_waiting_for_space
                     .store(false, Ordering::Release);
+                self.resolved_publication.lock().in_a_row = 0;
                 // Adoption can send edits back through graph resolution.
                 // Keep this attempt's publish policy for when they are ready.
                 if pending(&self.checkout) {
@@ -1628,7 +1663,11 @@ impl Work {
                 work.start_fill();
                 return;
             }
-            let round = work.meaning.round(&work.checkout);
+            let round = if work.meaning.empty_before_fill(&work.checkout) {
+                Round::Idle
+            } else {
+                work.meaning.round(&work.checkout)
+            };
             let more = matches!(round, Round::More);
             drop(flag);
             if !matches!(round, Round::DiskFullWaiting) {
@@ -1870,6 +1909,7 @@ pub struct DataCheckout {
     disk_measurement: Arc<super::surfaces::DiskMeasurement>,
     /// Kept so the edit-intent listener lives as long as the checkout.
     _listener: Option<Arc<dyn WriteIntentListener>>,
+    owner: super::owner_memory::LiveOwner,
 }
 
 enum OpenMode {
@@ -1887,6 +1927,7 @@ impl Drop for DataCheckout {
         self.work.stopped.store(true, Ordering::Release);
         self.work.complete_stopped_gap();
         self.work.fold_retry.lock().timer.take();
+        self.work.resolved_publication.lock().timer.take();
         if let Some(quiet) = &self.quiet {
             quiet.stop();
         }
@@ -2083,6 +2124,8 @@ impl DataCheckout {
                     }
                 }))
             }),
+            quiet_period: timers.map(|(quiet_period, _)| quiet_period),
+            resolved_publication: parking_lot::Mutex::default(),
             many_since: parking_lot::Mutex::new(None),
             #[cfg(test)]
             publication_delay: parking_lot::Mutex::new(Duration::ZERO),
@@ -2140,6 +2183,7 @@ impl DataCheckout {
             bound_once: AtomicBool::new(false),
             todos_readable: AtomicBool::new(false),
             memory_figure: std::sync::Mutex::new(None),
+            owner: super::owner_memory::CHECKOUTS.track(size_of::<Self>() as u64),
             _listener: listener,
         });
         super::bound_checkouts::note_bound(&checkout);
@@ -2340,6 +2384,9 @@ impl DataCheckout {
         now: impl Fn() -> Instant,
         mut wait_for_change: impl FnMut(&mut u64, Duration),
     ) -> Fresh {
+        // A bind can request the same work without waiting for it. Keep the
+        // resolver demand tied to this read, including while work is queued.
+        let _waiting = self.work.checkout.resolver_waiters.enter();
         self.request_refresh();
         let deadline = now() + wait;
         let checkout = &self.work.checkout;
@@ -2498,6 +2545,11 @@ impl QuietTimer {
     /// only need a settle timer once enough unpublished work has accumulated.
     fn note_change(&self) {
         self.last_change_ms.store(self.now_ms(), Ordering::Release);
+    }
+
+    /// When the last change was recorded, or the timer was made.
+    fn last_change(&self) -> Instant {
+        self.epoch + Duration::from_millis(self.last_change_ms.load(Ordering::Acquire))
     }
 
     fn due(&self) -> bool {
@@ -2814,6 +2866,7 @@ impl WriteIntentListener for EditListener {
         let Some(checkout) = self.checkout.upgrade() else {
             return;
         };
+        // One scan covers every file and folder the mutation changed.
         let recorded = record(&checkout, &self.root, change.resolved_paths());
         // Every bound checkout hears every AFT edit. Only the checkout that
         // holds an edited path moves its deadlines; the others stay idle.
@@ -2869,6 +2922,11 @@ pub fn has_family_store(root: &Path, storage: &Path) -> bool {
 pub(crate) type DataFailure = super::checkout::Failure;
 
 impl DataCheckout {
+    /// Last retained-byte estimate, without a new index walk or lock acquisition.
+    pub fn cached_owner_bytes(&self) -> u64 {
+        self.owner.bytes()
+    }
+
     /// This checkout's last failed build or refresh, until one succeeds.
     #[must_use]
     #[doc(hidden)]
@@ -3130,6 +3188,10 @@ impl DataCheckout {
         #[cfg(any(test, feature = "test-support"))]
         MEMORY_FIGURE_WALKS.with(|walks| walks.set(walks.get() + 1));
         let figure = walk();
+        if figure.shared.status != "busy" {
+            self.owner
+                .set_bytes((size_of::<Self>() as u64).saturating_add(figure.retained_bytes()));
+        }
         if figure.shared.status == "busy" || !figure.shared.not_estimated.is_empty() {
             // Preserve the last good figure for health and rate-limit its next
             // attempt. An explicit census reports what this walk could read,
@@ -3210,6 +3272,10 @@ pub fn memory_figure_walks_for_test() -> usize {
 pub mod publication_fixture;
 
 mod gap_retry;
+mod resolved_publication;
+
+#[cfg(test)]
+mod idle_readers;
 
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
@@ -3217,10 +3283,67 @@ pub mod composed_checks;
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use super::super::callgraph::resolver_pool::Priority;
     use super::publication_fixture::{wait_until, PublicationFixture};
     use std::sync::atomic::AtomicUsize;
 
     use super::*;
+
+    #[test]
+    fn readme_only_checkouts_skip_automatic_meaning_fills_on_reopen() {
+        let project = tempfile::tempdir().unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(project.path()).unwrap();
+        std::fs::write(root.join("README.md"), "# Canary\n").unwrap();
+        let config = crate::config::SemanticBackendConfig::default();
+        let fail_model = super::super::meaning::fail_model_loads_for_test(
+            &root,
+            "README-only checkout must not load a model",
+        );
+        let open = || {
+            let checkout = DataCheckout::open(&root, storage.path(), None).unwrap();
+            assert!(matches!(
+                checkout.fresh_view(Duration::from_secs(60)),
+                Fresh::Ready(_)
+            ));
+            wait_until(|| !checkout.work.running());
+            checkout
+        };
+
+        // A build can request a fill directly before a status read checks membership.
+        let checkout = open();
+        checkout.configure_meaning_without_fill_for_test(Some(&config));
+        checkout.work.start_fill();
+        wait_until(|| !checkout.work.filling.load(Ordering::Acquire));
+        assert_eq!(checkout.work.meaning.times().started_at_ms, None);
+        drop(checkout);
+
+        for _ in 0..3 {
+            let checkout = open();
+            checkout.configure_meaning(Some(&config));
+            assert_eq!(checkout.work.fill_requested.load(Ordering::Acquire), 0);
+            let MeaningState::Serving { snapshot, failure } = checkout.meaning_status() else {
+                panic!("a README-only checkout must be ready without a model");
+            };
+            assert!(failure.is_none());
+            assert_eq!(snapshot.coverage().files, 0);
+            assert_eq!(snapshot.chunks(), 0);
+            assert!(checkout.search_views_are_warm(true));
+        }
+
+        let checkout = open();
+        checkout.configure_meaning(Some(&config));
+        drop(fail_model);
+        let _model = super::super::meaning::fill_with_constant_vectors_for_test(&root, 2);
+        let source = root.join("canary.rs");
+        std::fs::write(&source, "pub fn answer() -> u32 { 42 }\n").unwrap();
+        checkout.note_paths(&[source]);
+        checkout.meaning_and_request_fill();
+        wait_until(|| {
+            matches!(checkout.meaning_status(), MeaningState::Serving { snapshot, .. }
+                if snapshot.coverage().files_embedded == 1 && snapshot.chunks() > 0)
+        });
+    }
 
     fn while_meaning_probe_is_blocked<T: Send>(
         checkout: &DataCheckout,
@@ -4174,6 +4297,76 @@ pub(crate) mod tests {
         drop(guard);
         assert!(fixture.quiet_armed());
         assert!(fixture.pending());
+    }
+
+    fn held_cold_checkout() -> (
+        tempfile::TempDir,
+        tempfile::TempDir,
+        Arc<DataCheckout>,
+        BuildHold,
+    ) {
+        let project = tempfile::tempdir().unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(project.path()).unwrap();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname = 'fixture'\n").unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub fn original() {}\n").unwrap();
+        let hold = hold_builds_for_test(&root);
+        let checkout = DataCheckout::open(&root, storage.path(), None).unwrap();
+        (project, storage, checkout, hold)
+    }
+
+    #[test]
+    fn background_cold_build_uses_background_resolver_pool() {
+        let (_project, _storage, checkout, hold) = held_cold_checkout();
+        assert!(
+            checkout
+                .work
+                .checkout
+                .resolver_waiters
+                .take_pool_priorities()
+                .is_empty(),
+            "the build passed its hold before the test released it"
+        );
+        drop(hold);
+        wait_until(|| {
+            checkout.view().is_some_and(|view| {
+                view.status().callgraph == super::super::checkout::PlaneStatus::Ready
+            })
+        });
+        assert_eq!(
+            checkout
+                .work
+                .checkout
+                .resolver_waiters
+                .take_pool_priorities(),
+            [Priority::Background]
+        );
+    }
+
+    #[test]
+    fn fresh_view_cold_build_uses_awaited_resolver_pool() {
+        let (_project, _storage, checkout, hold) = held_cold_checkout();
+        let mut hold = Some(hold);
+        let result =
+            checkout.fresh_view_with(Duration::from_secs(60), Instant::now, |generation, wait| {
+                // The first wait proves fresh_view_with has registered its demand.
+                // Only then may the held build choose its resolver pool.
+                drop(hold.take());
+                checkout
+                    .work
+                    .checkout
+                    .wait_for_readiness_change(generation, wait);
+            });
+        assert!(matches!(result, Fresh::Ready(_)));
+        assert_eq!(
+            checkout
+                .work
+                .checkout
+                .resolver_waiters
+                .take_pool_priorities(),
+            [Priority::Awaited]
+        );
     }
 
     /// A reader waiting for a fresh view sleeps on the checkout's readiness

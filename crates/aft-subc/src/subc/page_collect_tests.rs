@@ -612,7 +612,7 @@ fn parity_fixture(route: ParityRoute) -> ParityFixture {
     // Saved grant scopes and approval modes live in the context's database.
     let storage = ctx.storage_dir();
     std::fs::create_dir_all(&storage).unwrap();
-    ctx.set_db(Arc::new(std::sync::Mutex::new(
+    ctx.set_db(Arc::new(crate::db::DbMutex::new(
         crate::db::open(&storage.join("aft.db")).unwrap(),
     )));
     std::fs::write(root.join("ok.txt"), "ok").unwrap();
@@ -951,12 +951,17 @@ fn call_with_deadline(
     }
 }
 
-/// A referenced file whose read stalls is listed as past the deadline while
-/// the read is still blocked.
+/// A stalled read and the files still waiting to be read are all listed as
+/// past the deadline, even while the stalled read is still blocked.
 #[test]
 fn page_collect_stalled_read_is_a_deadline_omission() {
     let f = fixture(BindTrust::FirstParty);
-    std::fs::write(f.root.join("stall.html"), r#"<img src="ok.png">"#).unwrap();
+    std::fs::write(
+        f.root.join("stall.html"),
+        r#"<img src="ok.png"><img src="later.png">"#,
+    )
+    .unwrap();
+    std::fs::write(f.root.join("later.png"), "LATER").unwrap();
     let store = Arc::new(SnapshotStore::open(&f.ctx.storage_dir()));
     let (before_read, stall) = stall_reads_of("ok.png", Some(STALL_MAX));
     let hooks = ReadHooks {
@@ -969,7 +974,10 @@ fn page_collect_stalled_read_is_a_deadline_omission() {
     assert!(response.success, "{:?}", response.data);
     assert_eq!(
         omitted(&response),
-        vec![("ok.png".to_string(), "deadline".to_string())]
+        vec![
+            ("ok.png".to_string(), "deadline".to_string()),
+            ("later.png".to_string(), "deadline".to_string()),
+        ]
     );
     assert_eq!(
         stall.waiting(),

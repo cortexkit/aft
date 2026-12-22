@@ -1,0 +1,36 @@
+000000000 Synthetic release check commit
+script/release/test-entitlements.sh: passed
+script/release/test-macos-sign-notarize.sh: passed
+script/release/test-package-archives.sh: skipped: needs Linux for the ELF/glibc fixtures
+script/release/test-version.sh: passed
+Release checks: 3 passed, 1 skipped (4 s)
+fast checks passed (33 s)
+linux: tests: 11426 passed, 0 failed
+linux: renderer tests: 3 passed, 0 failed
+windows: tests: 11407 passed, 0 failed
+windows: renderer tests: 3 passed, 0 failed
+macos: tests: 11327 passed, 1 failed
+=== macos failed; the end of its output:
+warning: linker stderr: ld: __eh_frame section too large (max 16MB) to encode dwarf unwind offsets in compact unwind table, performance of exception handling might be affected
+warning: `example-desktop` (bin "example-desktop" test) generated 1 warning
+test queue::dropping_the_service_stops_every_renderer ... FAILED
+---- queue::dropping_the_service_stops_every_renderer stdout ----
+thread 'queue::dropping_the_service_stops_every_renderer' (50732) panicked at crates/pdf-client/tests/client/queue.rs:324:5:
+test result: FAILED. 29 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; finished in 9.65s
+error: test failed, to rerun pass `-p example-pdf-client --test client`
+
+---- queue::dropping_the_service_stops_every_renderer stdout ----
+
+thread 'queue::dropping_the_service_stops_every_renderer' (50732) panicked at crates/pdf-client/tests/client/queue.rs:324:5:
+timeout: []; expected 2 running renderers after 5.027282375s; log: ["live 1"], running: 1, pending: [Pending { page: 0, width: 50, rows: 101 }, Pending { page: 1, width: 50, rows: 101 }], trace: ["start 4802", "start 4803"]
+
+
+failures:
+    queue::dropping_the_service_stops_every_renderer
+
+test result: FAILED. 29 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; finished in 9.65s
+
+error: test failed, to rerun pass `-p example-pdf-client --test client`
+tests: 11327 passed, 1 failed
+ck motor run: job_id=01a00000-0000-0000-0000-000000000000 billed: 0.000 vCPU-s
+FAILED: macos after 8104 s; logs in /tmp/cargo-test-fixture.log

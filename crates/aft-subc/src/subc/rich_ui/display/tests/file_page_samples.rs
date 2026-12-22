@@ -327,6 +327,291 @@ fn patch_failure_page_labels_a_failure_without_a_match_diagnostic() {
     assert_eq!(label["props"]["text"], "src");
 }
 
+const TWO_MISSES: &str = "*** Begin Patch\n\
+    *** Update File: one.txt\n@@\n-old\n+new\n@@\n-absent\n+new\n\
+    *** Update File: two.txt\n@@ a missing anchor with enough text to exceed the remaining hunk budget\n-other\n+new\n\
+    *** End Patch";
+const AMBIGUOUS: &str =
+    "*** Begin Patch\n*** Update File: ambiguous.txt\n@@\n-target\n+new\n*** End Patch";
+
+fn capture_file_failure(
+    tool: &str,
+    name: &str,
+    input: Value,
+    prior_miss_bytes: usize,
+) -> (Value, [String; 2]) {
+    use crate::subc::{control_flags, route_key, wire, BindTrust, PROTOCOL_VERSION};
+    use cortexkit_role_tool_display::{
+        schema::{validate_detail, validate_record},
+        validate_write, DisplayWrite,
+    };
+
+    let f = fixture_with_call(tool, name, None, input.clone());
+    let root = f._dir.path();
+    let ctx = crate::subc::test_support::test_ctx();
+    ctx.update_config(|config| {
+        config.project_root = Some(root.into());
+        config.storage_dir = Some(root.join("storage"));
+        config.format_on_edit = false;
+    });
+    std::fs::write(root.join("one.txt"), "old\n").unwrap();
+    std::fs::write(root.join("two.txt"), "other\n").unwrap();
+    std::fs::write(root.join("ambiguous.txt"), "  target\nother\n\ttarget\n").unwrap();
+    {
+        let mut capture = f.capture.lock().unwrap();
+        assert!(!capture.uses_read_side());
+        capture.patch_miss_bytes = prior_miss_bytes;
+    }
+    let request: RawRequest = serde_json::from_value(if tool == "edit" {
+        json!({"id":name,"command":"batch","file":root.join("one.txt"),"edits":input["edits"]})
+    } else {
+        json!({"id":name,"command":"apply_patch","patch_text":input["patchText"]})
+    })
+    .unwrap();
+    let _active = enter(Some(&f.key));
+    let response = if tool == "edit" {
+        crate::commands::batch::handle_batch(&request, &ctx)
+    } else {
+        crate::commands::apply_patch::handle_apply_patch(&request, &ctx)
+    };
+    assert!(!response.success, "{response:?}");
+    handler_ready(Some(&f.key), &response);
+    f.capture.lock().unwrap().processing_ms = 0;
+    reply(&f.key, false, true, response.data["code"].as_str());
+
+    let writes = publications();
+    let [record, detail] = writes.as_slice() else {
+        panic!(
+            "expected one record and one detail, got {} publications",
+            writes.len()
+        );
+    };
+    assert_eq!(record.kind, DisplayKind::Record);
+    assert_eq!(detail.kind, DisplayKind::Detail);
+    validate_record(record.body.as_object().unwrap(), &records::files_schema()).unwrap();
+    validate_detail(detail.body.as_object().unwrap()).unwrap();
+    for publication in &writes {
+        let pin = &publication.identity.schema_pin;
+        assert!(SHIPPED.contains_key(pin));
+        let write = DisplayWrite::new(
+            Principal::Direct,
+            name,
+            publication.kind.clone(),
+            pin,
+            records::object(publication.body.clone()),
+        );
+        let bytes = validate_write(&write, &crate::subc::rich_ui::outbox::ceilings()).unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains(root.to_str().unwrap()));
+    }
+
+    let format = crate::subc_format::FormatContext::from_tool_call(tool, &input, root);
+    let result = crate::run_tool_call::finish_tool_call_response(
+        tool,
+        &format,
+        response,
+        false,
+        Some(&|response, text| {
+            crate::response_finalize::finalize_tool_response(
+                response, text, &ctx, name, tool, false,
+            );
+        }),
+        None,
+    );
+    let replies = [false, true].map(|tool_result_body| {
+        let mut frame = wire::build_tool_response_frame(
+            PROTOCOL_VERSION,
+            route_key(1, 1),
+            1,
+            control_flags(),
+            &result,
+            wire::ToolResponsePolicy {
+                output_scope: None,
+                trust: BindTrust::FirstParty,
+                tool_result_body,
+                model_only: false,
+                codemode: false,
+            },
+        )
+        .unwrap();
+        frame.project_tool_result().unwrap();
+        let mut bytes = String::from_utf8(frame.frame.body).unwrap();
+        // The reply can name the fixture root in native paths or in
+        // forward-slash display paths. Keep every other wire byte intact.
+        let canonical = std::fs::canonicalize(root).unwrap();
+        for path in [
+            crate::path_identity::normalize_path(&canonical),
+            canonical,
+            root.to_path_buf(),
+        ] {
+            let prefix = format!("{}{}", path.display(), std::path::MAIN_SEPARATOR);
+            let replace_prefix = |wire: &str, prefix: &str| {
+                let escaped = serde_json::to_string(prefix).unwrap();
+                wire.replace(&escaped[1..escaped.len() - 1], "<project>/")
+            };
+            bytes = replace_prefix(&bytes, &prefix);
+            #[cfg(windows)]
+            {
+                bytes = replace_prefix(&bytes, &prefix.replace('\\', "/"));
+            }
+        }
+        assert!(!bytes.contains("hunkIndex"));
+        bytes
+    });
+    (detail.body.clone(), replies)
+}
+
+fn legacy_patch_failures(detail: &Value, budget_exhausted: bool) -> Value {
+    let entries = detail["patchFailures"].as_array().unwrap();
+    let [first, second] = entries.as_slice() else {
+        panic!("expected two failures, got {entries:?}");
+    };
+    assert_eq!(first["hunkIndex"], 1, "the second chunk of the first block");
+    assert_eq!(second["hunkIndex"], 0, "the first chunk of the next block");
+    assert_eq!(first["kind"], "expected_lines");
+    assert_eq!(second["kind"], "context");
+    assert!(first["hunks"].is_array());
+    if budget_exhausted {
+        assert!(second.get("hunks").is_none());
+        assert_eq!(second["truncated"], true);
+    } else {
+        assert!(second["hunks"].is_array());
+    }
+    let mut legacy = detail.clone();
+    for entry in legacy["patchFailures"].as_array_mut().unwrap() {
+        entry.as_object_mut().unwrap().remove("hunkIndex");
+    }
+    legacy
+}
+
+fn assert_indexed_boundary_cut(indexed: &Value, legacy: &Value) {
+    use cortexkit_role_tool_display::{
+        canonical_body, schema::validate_detail, validate_write, DisplayWrite,
+    };
+
+    let size = |body: &Value| canonical_body(body.as_object().unwrap()).unwrap().len();
+    let limit = size(legacy);
+    assert!(size(indexed) > limit);
+    with_detail_byte_limit_for_test(limit as u64, || {
+        let limit = detail_byte_limit() as usize;
+        assert_eq!(
+            records::cut_detail(legacy.clone(), limit).as_ref(),
+            Some(legacy)
+        );
+        let cut = records::cut_detail(indexed.clone(), limit).expect("keep the cut detail");
+        assert!(size(&cut) <= limit);
+        assert_eq!(cut["truncated"], true);
+        assert_eq!(cut["omittedItems"], 1);
+        assert_eq!(cut["patchFailureCount"], 2);
+        assert_eq!(cut["patchFileCount"], 2);
+        assert_eq!(cut["patchFailures"], json!([indexed["patchFailures"][0]]));
+        validate_detail(cut.as_object().unwrap()).unwrap();
+        let pin = SHIPPED
+            .keys()
+            .find(|pin| pin.starts_with("tp1:apply_patch:"))
+            .unwrap();
+        let write = DisplayWrite::new(
+            Principal::Direct,
+            "cut-indexed-misses",
+            DisplayKind::Detail,
+            pin,
+            records::object(cut),
+        );
+        validate_write(&write, &crate::subc::rich_ui::outbox::ceilings()).unwrap();
+    });
+}
+
+#[test]
+fn patch_failure_wire_and_detail_goldens() {
+    let edit = json!({"path":"one.txt","edits":[
+        {"oldString":"old","newString":"new"},
+        {"oldString":"absent","newString":"new"},
+    ]});
+    // The legacy detail bytes and the BLAKE3 digests of the legacy and negotiated
+    // daemon replies were captured before patchFailures entries gained hunkIndex.
+    for (tool, name, input, prior_miss_bytes, expected_detail, expected_wire) in [
+        (
+            "apply_patch",
+            "indexed-misses",
+            json!({"patchText":TWO_MISSES}),
+            0,
+            r#"{"schema":"aft/files-detail/1","revision":1,"files":[],"patchFailureCount":2,"patchFileCount":2,"patchFailures":[{"kind":"expected_lines","hunks":[{"title":"Looked for","lines":[{"kind":"plain","text":"absent"}]}],"path":"one.txt"},{"kind":"context","hunks":[{"title":"Looked for","lines":[{"kind":"plain","text":"a missing anchor with enough text to exceed the remaining hunk budget"}]}],"path":"two.txt"}]}"#,
+            [
+                "2eab5caae51b01b7ce8a4f2fed50cdddb689c36d30fc13e6d982b1aee094c277",
+                "7cec137acd97521de2ab37a55de2487cc87fb0b2286c48a6229cdbbee24b8af0",
+            ],
+        ),
+        (
+            "apply_patch",
+            "budgeted-misses",
+            json!({"patchText":TWO_MISSES}),
+            // Leave space for the first preview, but not the second.
+            crate::edit::DIFF_RESPONSE_BUDGET - 100,
+            r#"{"schema":"aft/files-detail/1","revision":1,"files":[],"patchFailureCount":2,"patchFileCount":2,"patchFailures":[{"kind":"expected_lines","hunks":[{"title":"Looked for","lines":[{"kind":"plain","text":"absent"}]}],"path":"one.txt"},{"kind":"context","truncated":true,"path":"two.txt"}]}"#,
+            [
+                "94c7421f8419cda1a8fd6c503bdd42c04e440f31c7c2b7b3015aa745e5407401",
+                "7db013323edc84ba6b5d0c7061ac4b751d59c666e5ae3ad2ef82e6797d674053",
+            ],
+        ),
+        (
+            "apply_patch",
+            "ambiguous-miss",
+            json!({"patchText":AMBIGUOUS}),
+            0,
+            r#"{"schema":"aft/files-detail/1","revision":1,"files":[],"patchFailureCount":1,"patchFileCount":1,"patchFailures":[{"path":"ambiguous.txt"}]}"#,
+            [
+                "4b48a7d6db5e0c06316fab780d46fe044f5c1f7696f96b0313b487c147b6ff53",
+                "5ae4858ed7157736793285113be968412ce24e34fc061bae2bb8dee35bcd0374",
+            ],
+        ),
+        (
+            "apply_patch",
+            "parse-error",
+            json!({"patchText":"not a patch"}),
+            0,
+            r#"{"schema":"aft/files-detail/1","revision":1,"files":[],"failureKind":"patch_parse"}"#,
+            [
+                "b311801600f3e4ef2365fbfa22c88551d84b8c28997afef862fe3db1868b52e6",
+                "7827063469be25c446012fc0ee07b11d2b0dddfbad76d4f4b253f2f76f14d40e",
+            ],
+        ),
+        (
+            "edit",
+            "second-change-no-match",
+            edit,
+            0,
+            r#"{"schema":"aft/files-detail/1","revision":1,"noMatchChange":2,"path":"one.txt","hunks":[{"title":"Looked for","lines":[{"kind":"plain","text":"absent"}]}]}"#,
+            [
+                "503bb05d2b4cc17e9639a07b2c3fa341faafa25b8a2b4301697db8a5d5396b82",
+                "604c694946fb7816c200e54c4a16a02c5d5a0f5c8d8459cdad587d51113d8cf3",
+            ],
+        ),
+    ] {
+        let (detail, wire) = capture_file_failure(tool, name, input, prior_miss_bytes);
+        for (bytes, expected) in wire.iter().zip(expected_wire) {
+            assert_eq!(
+                blake3::hash(bytes.as_bytes()).to_hex().as_str(),
+                expected,
+                "{name}: wire bytes changed: {bytes}"
+            );
+        }
+        let legacy = match name {
+            "indexed-misses" | "budgeted-misses" => {
+                let legacy = legacy_patch_failures(&detail, prior_miss_bytes != 0);
+                if prior_miss_bytes == 0 {
+                    assert_indexed_boundary_cut(&detail, &legacy);
+                }
+                legacy
+            }
+            _ => detail,
+        };
+        assert_eq!(
+            legacy.to_string(),
+            expected_detail,
+            "{name}: legacy detail changed"
+        );
+    }
+}
+
 fn samples() -> Vec<Value> {
     let edit =
         |path, old| json!({"path":path,"edits":[{"oldString":old,"newString":"a new example"}]});

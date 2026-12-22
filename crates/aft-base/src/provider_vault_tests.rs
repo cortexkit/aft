@@ -37,7 +37,15 @@ fn config_for(id: &str) -> Config {
 }
 
 fn held(config: &Config) -> Weak<HeldKey> {
-    config.semantic.api_key.as_ref().unwrap().held().unwrap()
+    config
+        .semantic
+        .api_key
+        .as_ref()
+        .unwrap()
+        .vault()
+        .unwrap()
+        .held()
+        .unwrap()
 }
 
 #[tokio::test(start_paused = true)]
@@ -65,6 +73,8 @@ async fn reads_ahead_shares_across_roots_and_retires_the_old_key_on_config_chang
             .unwrap()
             .api_key
             .as_ref()
+            .unwrap()
+            .vault()
             .unwrap()
             .held()
             .unwrap()

@@ -3,6 +3,38 @@ use crate::exec_remote::wire_fixture::daemon_with_capabilities;
 use futures_util::FutureExt;
 
 #[test]
+fn remote_admission_progress_lines_are_exact_and_detail_is_plain_text() {
+    use exec::types::{Progress, ProgressPhase};
+    for (phase, elapsed, without, with) in [
+        (ProgressPhase::Upload, 14_000,
+         "The remote job is uploading its files (14s so far).",
+         "The remote job is uploading its files (14s so far): <room> & **capacity**."),
+        (ProgressPhase::PlacementWait, 130_000,
+         "The remote job is waiting for a free build host (2m 10s so far).",
+         "The remote job is waiting for a free build host (2m 10s so far): <room> & **capacity**."),
+        (ProgressPhase::Connect, 3_000,
+         "The remote job is connecting to its build host (3s so far).",
+         "The remote job is connecting to its build host (3s so far): <room> & **capacity**."),
+    ] {
+        for detail in [None, Some(String::new()), Some(" \u{2003}  ".into())] {
+            assert_eq!(admission_progress_line(&Progress::new(phase.clone(), elapsed, detail).unwrap()).as_deref(), Some(without));
+        }
+        assert_eq!(admission_progress_line(&Progress::new(phase, elapsed, Some("<room> & **capacity**".into())).unwrap()).as_deref(), Some(with));
+    }
+    assert_eq!(
+        admission_progress_line(
+            &Progress::new(
+                ProgressPhase::Unknown("future_phase".into()),
+                40_000,
+                Some("unrecognized".into())
+            )
+            .unwrap()
+        ),
+        None
+    );
+}
+
+#[test]
 fn remote_connection_refusal_log_includes_masked_agent_reason() {
     let dir = tempfile::tempdir().unwrap();
     let (registry, task_id, _) =
@@ -156,17 +188,34 @@ async fn runon_draining_retry_does_not_reuse_its_original_key_when_capability_re
 
 #[tokio::test]
 async fn runon_queue_wait_has_a_floor_and_a_cap_independent_of_runtime() {
-    for (timeout_ms, runtime_s, queue_wait_s) in [
-        (None, 1800, None),
-        (Some(30_001), 31, Some(300)),
-        (Some(300_001), 301, Some(301)),
-        (Some(4_000_001), 4001, Some(3600)),
+    for (platform, timeout_ms, runtime_s, queue_wait_s) in [
+        (None, None, 1800, None),
+        (Some(Platform::Linux), None, 1800, None),
+        (Some(Platform::Macos), None, 1800, Some(14_400)),
+        (Some(Platform::Macos), Some(30_001), 31, Some(300)),
+        (Some(Platform::Windows), None, 1800, Some(14_400)),
+        (Some(Platform::Windows), Some(30_001), 31, Some(300)),
+        (None, Some(30_001), 31, Some(300)),
+        (None, Some(300_001), 301, Some(301)),
+        (None, Some(4_000_001), 4001, Some(4001)),
+        (None, Some(21_600_001), 21601, Some(21_600)),
     ] {
-        let daemon = daemon(Script::Plain, "exec-remote/v1").await;
+        let script = if platform == Some(Platform::Windows) {
+            Script::Windows {
+                code: Some(0),
+                acknowledge: true,
+            }
+        } else {
+            Script::Plain
+        };
+        let daemon =
+            daemon_with_capabilities(script, &["exec-remote/v1", "exec-remote-windows/v1"], 1)
+                .await;
         let dir = tempfile::tempdir().unwrap();
         let registry = registry();
         let mut launch = launch(daemon.connection.clone());
         launch.explicit_runon = true;
+        launch.requested_platform = platform.clone();
         let task = start_with_launch(
             &registry,
             dir.path(),
@@ -181,8 +230,36 @@ async fn runon_queue_wait_has_a_floor_and_a_cap_independent_of_runtime() {
         assert_eq!(
             runs[0].get("queue_wait_limit_s"),
             queue_wait_s.map(serde_json::Value::from).as_ref(),
-            "timeout_ms={timeout_ms:?}"
+            "platform={platform:?}, timeout_ms={timeout_ms:?}"
         );
+    }
+}
+
+#[test]
+fn remote_admission_recovery_allows_queue_and_runtime_on_a_single_machine() {
+    let dir = tempfile::tempdir().unwrap();
+    let (registry, task_id, _) =
+        persist_accepted_with_snapshot(dir.path(), dir.path().join("unused"), "true");
+    let task = registry.task(&task_id).unwrap();
+    let mut metadata = task.state.lock().unwrap().metadata.clone();
+    metadata.started_at = 1_000;
+    metadata.timeout_ms = Some(1_800_000);
+    let submission = KeyedSubmission {
+        key: "queued-submission".into(),
+        created_at_ms: metadata.started_at,
+        request_digest: "digest".into(),
+        attempts: 1,
+        recovery_started_at_ms: None,
+        fresh_key_used: false,
+        resuming: false,
+        reattached: false,
+        refusal: None,
+    };
+    let expected_end = metadata.started_at + (14_400 + 1_800) * 1_000;
+    for platform in [Platform::Windows, Platform::Macos] {
+        metadata.remote.as_mut().unwrap().requested_platform = Some(platform);
+        assert_eq!(ReattachBudget::job_end(&metadata).0, expected_end);
+        assert_eq!(submission.expires_at(&metadata), expected_end);
     }
 }
 

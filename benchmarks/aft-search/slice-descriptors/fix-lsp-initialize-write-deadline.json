@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "readiness",
+  "fixtures": ["harness-goldens"],
+  "note": "Changes LSP handshake write deadlines and retry timing without changing search routing, scoring, or result order."
+}

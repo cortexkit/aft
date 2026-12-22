@@ -87,6 +87,8 @@ pub mod bound_checkouts;
 #[doc(hidden)]
 pub mod meaning_query;
 #[doc(hidden)]
+pub mod owner_memory;
+#[doc(hidden)]
 pub mod text_scope;
 
 #[doc(hidden)]

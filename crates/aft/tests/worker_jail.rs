@@ -2643,7 +2643,7 @@ fn native_available() -> bool {
         if !linux_launcher_has_landlock() {
             return false;
         }
-        let home = aft::worker_jail_canary::account_home()
+        let home = aft_github::worker_jail_canary::account_home()
             .expect("resolve account home for worker canary probe");
         if let Err(error) = account_home_canary_writable(&home) {
             let reason = format!(
@@ -2667,7 +2667,7 @@ fn account_home_canary_writable(home: &Path) -> std::io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;
 
-    let canary = aft::worker_jail_canary::dir_for_home(home);
+    let canary = aft_github::worker_jail_canary::dir_for_home(home);
     // Canary preparation creates missing parents; probe the nearest existing
     // directory without creating anything in the account's real home.
     for ancestor in canary.ancestors() {
@@ -2709,7 +2709,7 @@ fn worker_canary_preflight_accepts_missing_and_existing_directories_without_writ
     account_home_canary_writable(&home).unwrap();
     assert!(!home.exists());
 
-    let canary = aft::worker_jail_canary::dir_for_home(&home);
+    let canary = aft_github::worker_jail_canary::dir_for_home(&home);
     std::fs::create_dir_all(&canary).unwrap();
     account_home_canary_writable(&home).unwrap();
     assert!(std::fs::read_dir(&canary).unwrap().next().is_none());
@@ -2722,7 +2722,7 @@ fn worker_canary_preflight_accepts_owned_readonly_canary_without_chmod() {
 
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("home");
-    let canary = aft::worker_jail_canary::dir_for_home(&home);
+    let canary = aft_github::worker_jail_canary::dir_for_home(&home);
     std::fs::create_dir_all(&canary).unwrap();
     // SAFETY: geteuid takes no arguments and has no preconditions.
     assert_eq!(std::fs::metadata(&canary).unwrap().uid(), unsafe {
@@ -2749,7 +2749,7 @@ fn worker_canary_preflight_does_not_repair_readonly_ancestor() {
     }
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("home");
-    let canary = aft::worker_jail_canary::dir_for_home(&home);
+    let canary = aft_github::worker_jail_canary::dir_for_home(&home);
     let parent = canary.parent().unwrap();
     std::fs::create_dir_all(parent).unwrap();
     std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o500)).unwrap();
@@ -3689,15 +3689,14 @@ async fn gh_read_jail() -> Jail {
 }
 
 async fn gh_read_jail_with_profile(profile: &str) -> Jail {
-    Jail::start_with_layout_and_env(
-        None,
-        None,
-        true,
-        profile,
-        false,
-        false,
-        worker_gh_read::configure,
-    )
+    gh_read_jail_with_env(profile, |_| {}).await
+}
+
+async fn gh_read_jail_with_env(profile: &str, configure: impl FnOnce(&mut Command)) -> Jail {
+    Jail::start_with_layout_and_env(None, None, true, profile, false, false, |base, command| {
+        worker_gh_read::configure(base, command);
+        configure(command);
+    })
     .await
 }
 
@@ -4361,7 +4360,18 @@ async fn worker_gh_read_t10_retained_descendants_fail_after_end_cancel_timeout_a
         return;
     }
     for mode in ["end", "cancel", "timeout", "restart"] {
-        let mut jail = gh_read_jail().await;
+        let mut jail = gh_read_jail_with_env("strict", |command| {
+            // This test checks revocation after launch, not how long startup takes.
+            // Freeze only the startup clock; the shell timeout and fixture watchdogs still run.
+            if cfg!(feature = "test-timing-hooks") {
+                command.env("AFT_TEST_SUBC_BASH_STARTUP_CLOCK", "frozen");
+            }
+        })
+        .await;
+        let _trace = worker_gh_read::DaemonLogOnPanic {
+            mode,
+            path: jail.base.join("daemon.log"),
+        };
         let ready = jail.worktree.join("descendant-ready");
         let go = jail.worktree.join("descendant-go");
         let outcome = jail.worktree.join("descendant-outcome");

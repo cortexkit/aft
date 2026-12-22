@@ -80,6 +80,48 @@ impl MemoryEstimate {
     }
 }
 
+/// Sum independent instances of one owner without substituting zero for a
+/// skipped instance. A partial sum includes only the instances sampled.
+pub fn sum_owner_memory(samples: impl IntoIterator<Item = MemoryEstimate>) -> MemoryEstimate {
+    let mut total = MemoryEstimate::estimated(0);
+    let mut sampled = 0;
+    let mut skipped = 0;
+    for sample in samples {
+        if sample.estimated_bytes.is_some() {
+            sampled += 1;
+        } else {
+            skipped += 1;
+        }
+        if sample.bytes_status != "estimated" {
+            total.bytes_status = "partial";
+        }
+        total.estimated_bytes = total
+            .estimated_bytes
+            .zip(Some(sample.estimated_bytes.unwrap_or(0)))
+            .map(|(a, b)| a.saturating_add(b));
+        for (key, value) in sample.counts {
+            let count = total.counts.entry(key).or_default();
+            *count = count.saturating_add(value);
+        }
+        for gap in sample.not_estimated {
+            if !total.not_estimated.contains(&gap) {
+                total.not_estimated.push(gap);
+            }
+        }
+    }
+    if skipped > 0 {
+        total.not_estimated.push("skipped_instances".into());
+        if sampled == 0 {
+            total.status = "busy";
+            total.bytes_status = "not_estimated";
+            total.estimated_bytes = None;
+        }
+    }
+    total
+        .count("instances_sampled", sampled)
+        .count("instances_skipped", skipped)
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct RootMemorySnapshot {
     pub status: &'static str,
@@ -351,6 +393,9 @@ pub struct JemallocMemorySnapshot {
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct AllocatorMemorySnapshot {
     pub status: &'static str,
+    #[cfg(target_os = "macos")]
+    #[serde(skip)]
+    pub blocks_in_use: Option<u64>,
     pub bytes_in_use: Option<u64>,
     pub size_allocated: Option<u64>,
     /// Address-space slack: `size_allocated - bytes_in_use`. This is NOT
@@ -372,6 +417,8 @@ impl AllocatorMemorySnapshot {
     fn measured(bytes_in_use: u64, size_allocated: u64) -> Self {
         Self {
             status: "measured",
+            #[cfg(target_os = "macos")]
+            blocks_in_use: None,
             bytes_in_use: Some(bytes_in_use),
             size_allocated: Some(size_allocated),
             retained_slack_bytes: Some(size_allocated.saturating_sub(bytes_in_use)),
@@ -387,6 +434,8 @@ impl AllocatorMemorySnapshot {
     fn not_estimated(reason: &'static str) -> Self {
         Self {
             status: "not_estimated_on_this_platform",
+            #[cfg(target_os = "macos")]
+            blocks_in_use: None,
             bytes_in_use: None,
             size_allocated: None,
             retained_slack_bytes: None,
@@ -478,11 +527,6 @@ pub struct ProcessMemorySnapshot {
 /// Source label for `AllocatorPressureRelief::allocator_accounting_bytes` on
 /// Linux: the drop in jemalloc's `stats.resident`, not the kernel's RSS.
 pub const RELIEF_ACCOUNTING_SOURCE_JEMALLOC: &str = "jemalloc_stats_resident_drop";
-/// Source label for `AllocatorPressureRelief::allocator_accounting_bytes` on
-/// macOS: the byte count `malloc_zone_pressure_relief` returns, i.e. what
-/// libmalloc says it handed back. It is the allocator's own claim, not a
-/// measurement of resident memory.
-pub const RELIEF_ACCOUNTING_SOURCE_MACOS: &str = "malloc_zone_pressure_relief_return";
 
 /// Resident-memory readings taken on each side of a relief pass.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -493,7 +537,7 @@ pub struct ResidentReading {
 }
 
 impl ResidentReading {
-    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+    #[cfg(target_os = "linux")]
     fn read() -> Self {
         Self {
             rss_bytes: process_rss_bytes(),
@@ -517,10 +561,8 @@ pub struct AllocatorPressureRelief {
     /// allocate or free during the pass, so this is an observation of the
     /// process, not an exact attribution to the allocator.
     pub rss_drop_bytes: Option<u64>,
-    /// Observed physical-footprint drop across the pass (macOS only). macOS
-    /// relief marks pages reusable, which lowers the footprint right away but
-    /// can leave them counted in RSS until the kernel reclaims them, so on
-    /// macOS this is the better observable than `rss_drop_bytes`.
+    /// Observed physical-footprint drop across the pass, on a platform that
+    /// reports a footprint. Linux does not, and only Linux runs passes.
     pub phys_footprint_drop_bytes: Option<u64>,
     pub rss_before_bytes: Option<u64>,
     pub rss_after_bytes: Option<u64>,
@@ -534,7 +576,7 @@ impl AllocatorPressureRelief {
     /// Assemble a relief record from the readings around the pass. The
     /// resident drops come only from the resident readings; the allocator
     /// figure comes only from the allocator. Keeping them apart is the point.
-    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+    #[cfg(target_os = "linux")]
     fn from_observations(
         allocator_accounting_bytes: u64,
         allocator_accounting_source: &'static str,
@@ -769,15 +811,21 @@ fn nonnegative_i64_to_u64(value: i64) -> u64 {
 
 #[cfg(target_os = "macos")]
 fn allocator_memory_snapshot_impl() -> AllocatorMemorySnapshot {
+    let zone = unsafe { libc::malloc_default_zone() };
+    if zone.is_null() {
+        return AllocatorMemorySnapshot::unavailable("malloc_default_zone_unavailable");
+    }
     let mut statistics = std::mem::MaybeUninit::<libc::malloc_statistics_t>::zeroed();
     unsafe {
-        libc::malloc_zone_statistics(libc::malloc_default_zone(), statistics.as_mut_ptr());
+        libc::malloc_zone_statistics(zone, statistics.as_mut_ptr());
     }
     let statistics = unsafe { statistics.assume_init() };
-    AllocatorMemorySnapshot::measured(
+    let mut snapshot = AllocatorMemorySnapshot::measured(
         usize_to_u64(statistics.size_in_use),
         usize_to_u64(statistics.size_allocated),
-    )
+    );
+    snapshot.blocks_in_use = Some(u64::from(statistics.blocks_in_use));
+    snapshot
 }
 
 #[cfg(target_os = "linux")]
@@ -901,11 +949,6 @@ fn measure_allocator_observation() -> (AllocatorMemorySnapshot, Option<u64>) {
     }
 }
 
-#[cfg(target_os = "macos")]
-unsafe extern "C" {
-    fn malloc_zone_pressure_relief(zone: *mut libc::malloc_zone_t, goal: usize) -> usize;
-}
-
 /// Address-space allocator slack above which opportunistic pressure relief is
 /// worth the zone-lock contention it briefly causes. Slack includes free pages
 /// the allocator already returned to the OS (it cannot tell which free pages
@@ -973,6 +1016,9 @@ static LAST_OBSERVED_ALLOCATOR_BYTES_IN_USE: std::sync::atomic::AtomicU64 =
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 static LAST_OBSERVED_ALLOCATOR_SIZE_ALLOCATED: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(UNKNOWN_ALLOCATOR_SLACK);
+#[cfg(target_os = "macos")]
+static LAST_OBSERVED_ALLOCATOR_BLOCKS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(UNKNOWN_ALLOCATOR_SLACK);
 #[cfg(target_os = "linux")]
 static LAST_OBSERVED_JEMALLOC: [std::sync::atomic::AtomicU64; 3] =
     [const { std::sync::atomic::AtomicU64::new(UNKNOWN_ALLOCATOR_SLACK) }; 3];
@@ -993,22 +1039,18 @@ static LAST_ALLOCATOR_SLACK_SAMPLE_AT_MS: std::sync::atomic::AtomicU64 =
 #[cfg(target_os = "linux")]
 static LAST_ALLOCATOR_SLACK_RELIEF_AT_MS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(UNSAMPLED_AT_MS);
-#[cfg(target_os = "linux")]
-static LAST_ALLOCATOR_SLACK_RELIEF_ACCOUNTING_BYTES: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-#[cfg(target_os = "linux")]
-static LAST_ALLOCATOR_SLACK_RELIEF_RSS_DROP_BYTES: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(UNKNOWN_ALLOCATOR_SLACK);
 
-#[cfg(target_os = "macos")]
-static LAST_MAC_RELIEF: std::sync::Mutex<LastAllocatorRelief> =
+#[cfg(target_os = "linux")]
+static LAST_ALLOCATOR_RELIEF: std::sync::Mutex<LastAllocatorRelief> =
     std::sync::Mutex::new(LastAllocatorRelief {
         at_ms: None,
         source: None,
         accounting_bytes: 0,
-        accounting_source: Some(RELIEF_ACCOUNTING_SOURCE_MACOS),
+        accounting_source: Some(RELIEF_ACCOUNTING_SOURCE_JEMALLOC),
         rss_drop_bytes: None,
         phys_footprint_drop_bytes: None,
+        phys_footprint_before_bytes: None,
+        phys_footprint_after_bytes: None,
     });
 
 #[cfg(any(test, feature = "test-support"))]
@@ -1094,7 +1136,7 @@ fn cached_allocator_not_estimated_reason() -> &'static str {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        "platform_allocator_statistics_unavailable"
+        "malloc_default_zone_unavailable"
     }
 }
 
@@ -1124,6 +1166,8 @@ pub fn cached_allocator_observation() -> Option<(AllocatorMemorySnapshot, u64)> 
                 LAST_OBSERVED_ALLOCATOR_SIZE_ALLOCATED.load(std::sync::atomic::Ordering::Acquire);
             let retained_slack =
                 LAST_OBSERVED_ALLOCATOR_SLACK_BYTES.load(std::sync::atomic::Ordering::Acquire);
+            #[cfg(target_os = "macos")]
+            let blocks = LAST_OBSERVED_ALLOCATOR_BLOCKS.load(std::sync::atomic::Ordering::Acquire);
             #[cfg(target_os = "linux")]
             let jemalloc_counters = LAST_OBSERVED_JEMALLOC
                 .each_ref()
@@ -1141,6 +1185,8 @@ pub fn cached_allocator_observation() -> Option<(AllocatorMemorySnapshot, u64)> 
                 {
                     AllocatorMemorySnapshot {
                         status: "measured",
+                        #[cfg(target_os = "macos")]
+                        blocks_in_use: (blocks != UNKNOWN_ALLOCATOR_SLACK).then_some(blocks),
                         bytes_in_use: Some(bytes_in_use),
                         size_allocated: Some(size_allocated),
                         retained_slack_bytes: Some(retained_slack),
@@ -1193,6 +1239,11 @@ fn publish_allocator_slack(snapshot: &AllocatorMemorySnapshot, sampled_at_ms: u6
     );
     LAST_OBSERVED_ALLOCATOR_SIZE_ALLOCATED.store(
         snapshot.size_allocated.unwrap_or(UNKNOWN_ALLOCATOR_SLACK),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    #[cfg(target_os = "macos")]
+    LAST_OBSERVED_ALLOCATOR_BLOCKS.store(
+        snapshot.blocks_in_use.unwrap_or(UNKNOWN_ALLOCATOR_SLACK),
         std::sync::atomic::Ordering::Relaxed,
     );
     LAST_OBSERVED_ALLOCATOR_SLACK_BYTES.store(
@@ -1290,17 +1341,6 @@ fn log_allocator_relief(relief: AllocatorPressureRelief) {
     );
 }
 
-/// Record the latest periodic relief pass for the memory census.
-#[cfg(target_os = "linux")]
-fn record_last_allocator_relief(relief: &AllocatorPressureRelief) {
-    let ordering = std::sync::atomic::Ordering::Release;
-    LAST_ALLOCATOR_SLACK_RELIEF_ACCOUNTING_BYTES.store(relief.allocator_accounting_bytes, ordering);
-    LAST_ALLOCATOR_SLACK_RELIEF_RSS_DROP_BYTES.store(
-        relief.rss_drop_bytes.unwrap_or(UNKNOWN_ALLOCATOR_SLACK),
-        ordering,
-    );
-}
-
 #[derive(Clone, Copy, Default)]
 pub struct LastAllocatorRelief {
     pub at_ms: Option<u64>,
@@ -1309,86 +1349,74 @@ pub struct LastAllocatorRelief {
     pub accounting_source: Option<&'static str>,
     pub rss_drop_bytes: Option<u64>,
     pub phys_footprint_drop_bytes: Option<u64>,
-}
-
-#[cfg(target_os = "macos")]
-pub fn last_allocator_relief() -> LastAllocatorRelief {
-    *LAST_MAC_RELIEF
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    pub phys_footprint_before_bytes: Option<u64>,
+    pub phys_footprint_after_bytes: Option<u64>,
 }
 
 #[cfg(target_os = "linux")]
 pub fn last_allocator_relief() -> LastAllocatorRelief {
-    use std::sync::atomic::Ordering::Acquire;
-    let timestamp = LAST_ALLOCATOR_SLACK_RELIEF_AT_MS.load(Acquire);
-    let at_ms = (timestamp != UNSAMPLED_AT_MS).then_some(timestamp);
-    let rss_drop = LAST_ALLOCATOR_SLACK_RELIEF_RSS_DROP_BYTES.load(Acquire);
-    LastAllocatorRelief {
-        at_ms,
-        source: at_ms.map(|_| "periodic"),
-        accounting_bytes: LAST_ALLOCATOR_SLACK_RELIEF_ACCOUNTING_BYTES.load(Acquire),
-        accounting_source: Some(RELIEF_ACCOUNTING_SOURCE_JEMALLOC),
-        rss_drop_bytes: (rss_drop != UNKNOWN_ALLOCATOR_SLACK).then_some(rss_drop),
-        phys_footprint_drop_bytes: None,
-    }
+    *LAST_ALLOCATOR_RELIEF
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(target_os = "linux"))]
 pub fn last_allocator_relief() -> LastAllocatorRelief {
     LastAllocatorRelief::default()
 }
 
+#[cfg(target_os = "linux")]
+fn record_allocator_relief(source: &'static str, mut relief: LastAllocatorRelief) {
+    // Publish a completed pass as one record so the census can never pair
+    // a source or timestamp with readings from a different pass.
+    let mut last = LAST_ALLOCATOR_RELIEF
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    relief.at_ms = Some(allocator_slack_elapsed_ms(std::time::Instant::now()));
+    relief.source = Some(source);
+    *last = relief;
+}
+
+#[cfg(target_os = "linux")]
+fn record_measured_relief(source: &'static str, relief: &AllocatorPressureRelief) {
+    record_allocator_relief(
+        source,
+        LastAllocatorRelief {
+            accounting_bytes: relief.allocator_accounting_bytes,
+            accounting_source: Some(relief.allocator_accounting_source),
+            rss_drop_bytes: relief.rss_drop_bytes,
+            phys_footprint_drop_bytes: relief.phys_footprint_drop_bytes,
+            phys_footprint_before_bytes: relief.phys_footprint_before_bytes,
+            phys_footprint_after_bytes: relief.phys_footprint_after_bytes,
+            ..LastAllocatorRelief::default()
+        },
+    );
+}
+
+/// What just let go of memory when a caller asks for its pages back.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[derive(Clone, Copy)]
 pub enum AllocatorReliefSource {
     ColdBuildStage,
     BuildPoolJob,
     MemoryComparison,
-    AllRootsIdle,
-    Explicit,
 }
 
-#[cfg(target_os = "macos")]
-fn record_mac_relief(
-    source: AllocatorReliefSource,
-    accounting_bytes: u64,
-    rss_drop_bytes: Option<u64>,
-    phys_footprint_drop_bytes: Option<u64>,
-) {
-    let source = match source {
-        AllocatorReliefSource::ColdBuildStage => "cold_build_stage",
-        AllocatorReliefSource::BuildPoolJob => "build_pool_job",
-        AllocatorReliefSource::MemoryComparison => "memory_comparison",
-        AllocatorReliefSource::AllRootsIdle => "all_roots_idle",
-        AllocatorReliefSource::Explicit => "explicit",
-    };
-    // Serialize publication, not the relief itself: a census must not pair
-    // one request's byte count or drops with a different request's source.
-    let mut last = LAST_MAC_RELIEF
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    *last = LastAllocatorRelief {
-        at_ms: Some(allocator_slack_elapsed_ms(std::time::Instant::now())),
-        source: Some(source),
-        accounting_bytes,
-        accounting_source: Some(RELIEF_ACCOUNTING_SOURCE_MACOS),
-        rss_drop_bytes,
-        phys_footprint_drop_bytes,
-    };
+/// A point where checkout work has already dropped its transient artifacts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckoutReliefSource {
+    RefreshFallback,
+    CheckoutTeardown,
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-pub fn relieve_allocator_pressure_after_idle_sweep() -> AllocatorPressureRelief {
-    #[cfg(target_os = "macos")]
-    {
-        relieve_mac_allocator_pressure(AllocatorReliefSource::AllRootsIdle)
-    }
-    #[cfg(target_os = "linux")]
-    {
-        relieve_allocator_pressure()
-    }
-}
+#[cfg(target_os = "linux")]
+mod checkout_relief;
+#[cfg(target_os = "linux")]
+pub use checkout_relief::request_checkout_allocator_relief;
+
+/// Only Linux has a relief pass worth running; see [`return_free_pages`].
+#[cfg(not(target_os = "linux"))]
+pub fn request_checkout_allocator_relief(_source: CheckoutReliefSource) {}
 
 /// Decide whether an opportunistic allocator relief pass is due.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -1436,7 +1464,7 @@ pub fn spawn_allocator_slack_relief_if_due(now: std::time::Instant) -> bool {
                         &relief.allocator_after,
                         allocator_slack_elapsed_ms(std::time::Instant::now()),
                     );
-                    record_last_allocator_relief(&relief);
+                    record_measured_relief("periodic", &relief);
                     log_allocator_relief(relief);
                 }
             })
@@ -1463,7 +1491,7 @@ pub fn spawn_allocator_slack_relief_if_due(now: std::time::Instant) -> bool {
                 &relief.allocator_after,
                 allocator_slack_elapsed_ms(std::time::Instant::now()),
             );
-            record_last_allocator_relief(&relief);
+            record_measured_relief("periodic", &relief);
             log_allocator_relief(relief);
         })
         .is_ok();
@@ -1478,59 +1506,23 @@ pub fn spawn_allocator_slack_relief_if_due(now: std::time::Instant) -> bool {
     spawned
 }
 
-/// macOS statistics take every allocator-zone lock; sampling and relief there
-/// are explicit-only. Other non-Linux targets have no automatic sampler.
+/// macOS statistics take every allocator-zone lock, so nothing samples them
+/// automatically, and there is no relief to run; see [`return_free_pages`].
+/// Other non-Linux targets have no sampler either.
 #[cfg(not(target_os = "linux"))]
 pub fn spawn_allocator_slack_relief_if_due(_now: std::time::Instant) -> bool {
     false
 }
 
-/// Ask the platform allocator to return unused pages after a process-wide idle
-/// gate. Callers own that gate because allocator pressure relief can add
-/// latency. Linux purges all jemalloc arenas; macOS asks libmalloc for relief.
+/// Does nothing. macOS offers only `malloc_zone_pressure_relief`, which gives
+/// nothing back: it returned 0 bytes in each of 316 passes of a running daemon
+/// without lowering its footprint, and 0 bytes in a program that had just freed
+/// 427 MiB and still held 190 MiB of it.
 #[cfg(target_os = "macos")]
-fn relieve_mac_allocator_pressure(source: AllocatorReliefSource) -> AllocatorPressureRelief {
-    let allocator_before = allocator_memory_snapshot();
-    let resident_before = ResidentReading::read();
-    // The return value is libmalloc's own count of bytes it handed back. It is
-    // reported as the allocator's claim; the footprint and RSS drops recorded
-    // alongside it are what the process was actually seen to give up.
-    let reported = unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0) };
-    let allocator_after = allocator_memory_snapshot();
-    let resident_after = ResidentReading::read();
-    let relief = AllocatorPressureRelief::from_observations(
-        usize_to_u64(reported),
-        RELIEF_ACCOUNTING_SOURCE_MACOS,
-        resident_before,
-        resident_after,
-        allocator_before,
-        allocator_after,
-    );
-    record_mac_relief(
-        source,
-        relief.allocator_accounting_bytes,
-        relief.rss_drop_bytes,
-        relief.phys_footprint_drop_bytes,
-    );
-    relief
-}
+pub fn return_free_pages(_source: AllocatorReliefSource) {}
 
-#[cfg(target_os = "macos")]
-pub fn relieve_allocator_pressure() -> AllocatorPressureRelief {
-    relieve_mac_allocator_pressure(AllocatorReliefSource::Explicit)
-}
-
-/// Hands the allocator's free pages back without taking before/after readings.
-/// Records only the byte count returned by libmalloc. On macOS the
-/// measured `relieve_allocator_pressure` reads zone statistics before and after
-/// the relief, which takes every allocator-zone lock and stalls every thread
-/// that allocates meanwhile; a call-graph build calls this between stages.
-#[cfg(target_os = "macos")]
-pub fn return_free_pages(source: AllocatorReliefSource) {
-    let reported = unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0) };
-    record_mac_relief(source, usize_to_u64(reported), None, None);
-}
-
+/// Hands the allocator's free pages back without taking before and after
+/// readings, for a call-graph build to call between its stages.
 #[cfg(target_os = "linux")]
 pub fn return_free_pages(_source: AllocatorReliefSource) {
     let _ = purge_allocator();
@@ -1552,6 +1544,8 @@ fn relieve_allocator_pressure_from_snapshot(
     )
 }
 
+/// Purges all jemalloc arenas and measures what that gave back. Callers wait
+/// for a process-wide idle moment, because a pass can add latency.
 #[cfg(target_os = "linux")]
 pub fn relieve_allocator_pressure() -> AllocatorPressureRelief {
     relieve_allocator_pressure_from_snapshot(allocator_memory_snapshot())
@@ -1847,6 +1841,8 @@ mod tests {
     fn measured_allocator(bytes_in_use: u64, size_allocated: u64) -> AllocatorMemorySnapshot {
         AllocatorMemorySnapshot {
             status: "measured",
+            #[cfg(target_os = "macos")]
+            blocks_in_use: None,
             bytes_in_use: Some(bytes_in_use),
             size_allocated: Some(size_allocated),
             retained_slack_bytes: Some(size_allocated.saturating_sub(bytes_in_use)),
@@ -1865,6 +1861,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     const GIB: u64 = 1024 * 1024 * 1024;
+    #[cfg(target_os = "linux")]
     const MIB: u64 = 1024 * 1024;
 
     /// Kernel RSS can fall independently of the allocator's resident estimate.
@@ -1943,31 +1940,6 @@ mod tests {
     }
 
     #[test]
-    fn macos_style_relief_reports_allocator_return_and_footprint_drop() {
-        let relief = AllocatorPressureRelief::from_observations(
-            40 * MIB,
-            RELIEF_ACCOUNTING_SOURCE_MACOS,
-            ResidentReading {
-                rss_bytes: Some(900 * MIB),
-                phys_footprint_bytes: Some(600 * MIB),
-            },
-            ResidentReading {
-                rss_bytes: Some(900 * MIB),
-                phys_footprint_bytes: Some(520 * MIB),
-            },
-            measured_allocator(100 * MIB, 500 * MIB),
-            measured_allocator(100 * MIB, 500 * MIB),
-        );
-        assert_eq!(relief.allocator_accounting_bytes, 40 * MIB);
-        assert_eq!(
-            relief.allocator_accounting_source,
-            RELIEF_ACCOUNTING_SOURCE_MACOS
-        );
-        assert_eq!(relief.rss_drop_bytes, Some(0));
-        assert_eq!(relief.phys_footprint_drop_bytes, Some(80 * MIB));
-    }
-
-    #[test]
     fn allocator_snapshot_labels_slack_as_address_space() {
         let value = serde_json::to_value(measured_allocator(1, 3)).unwrap();
         assert_eq!(value["retained_slack_bytes"], 2);
@@ -2009,75 +1981,19 @@ mod tests {
         );
     }
 
+    /// Neither a build stage, a finished build job nor a released checkout
+    /// starts a pass, so none is reported and none reads allocator statistics.
     #[cfg(target_os = "macos")]
     #[test]
-    fn memory_census_records_mac_allocator_relief_without_extra_walks() {
-        let observed = relieve_allocator_pressure_after_idle_sweep();
-        let measured = last_allocator_relief();
-        assert_eq!(measured.source, Some("all_roots_idle"));
-        assert_eq!(
-            measured.accounting_bytes,
-            observed.allocator_accounting_bytes
-        );
-        assert_eq!(measured.rss_drop_bytes, observed.rss_drop_bytes);
-        assert_eq!(
-            measured.phys_footprint_drop_bytes,
-            observed.phys_footprint_drop_bytes
-        );
-
+    fn macos_runs_and_records_no_allocator_relief() {
         let walks = allocator_snapshot_calls_for_test();
-        let before = allocator_slack_elapsed_ms(std::time::Instant::now());
         return_free_pages(AllocatorReliefSource::ColdBuildStage);
-        let stats_free = last_allocator_relief();
-        let after = allocator_slack_elapsed_ms(std::time::Instant::now());
-        assert!((before..=after).contains(&stats_free.at_ms.unwrap()));
-        assert_eq!(stats_free.source, Some("cold_build_stage"));
-        assert_eq!(
-            stats_free.accounting_source,
-            Some("malloc_zone_pressure_relief_return")
-        );
-        assert_eq!(stats_free.rss_drop_bytes, None);
-        assert_eq!(stats_free.phys_footprint_drop_bytes, None);
-        assert_eq!(allocator_snapshot_calls_for_test(), walks);
-
         return_free_pages(AllocatorReliefSource::BuildPoolJob);
-        assert_eq!(last_allocator_relief().source, Some("build_pool_job"));
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    #[ignore = "bounded live RSS experiment; run explicitly after allocator changes"]
-    fn allocator_pressure_relief_warm_then_idle_measurement() {
-        let warm_pages = (0..16 * 1024)
-            .map(|seed| {
-                let mut page = Box::new([0u8; 4096]);
-                page[0] = seed as u8;
-                page
-            })
-            .collect::<Vec<_>>();
-        std::hint::black_box(&warm_pages);
-        drop(warm_pages);
-
-        let relief = relieve_allocator_pressure();
-        let sqlite = SqliteMemorySnapshot::measure();
-        eprintln!(
-            "warm-then-idle pressure relief: rss_before={:?} rss_after={:?} footprint_before={:?} footprint_after={:?} allocator_in_use_before={:?} allocator_in_use_after={:?} allocator_allocated_before={:?} allocator_allocated_after={:?} address_space_slack_before={:?} address_space_slack_after={:?} allocator_accounting={} ({}) sqlite_used={} sqlite_highwater={}",
-            relief.rss_before_bytes,
-            relief.rss_after_bytes,
-            relief.phys_footprint_before_bytes,
-            relief.phys_footprint_after_bytes,
-            relief.allocator_before.bytes_in_use,
-            relief.allocator_after.bytes_in_use,
-            relief.allocator_before.size_allocated,
-            relief.allocator_after.size_allocated,
-            relief.allocator_before.retained_slack_bytes,
-            relief.allocator_after.retained_slack_bytes,
-            relief.allocator_accounting_bytes,
-            relief.allocator_accounting_source,
-            sqlite.memory_used_bytes,
-            sqlite.memory_highwater_bytes,
-        );
-        assert_eq!(relief.allocator_before.status, "measured");
-        assert_eq!(relief.allocator_after.status, "measured");
+        request_checkout_allocator_relief(CheckoutReliefSource::RefreshFallback);
+        request_checkout_allocator_relief(CheckoutReliefSource::CheckoutTeardown);
+        assert_eq!(allocator_snapshot_calls_for_test(), walks);
+        let last = last_allocator_relief();
+        assert_eq!((last.at_ms, last.source), (None, None));
+        assert_eq!(last.accounting_source, None);
     }
 }

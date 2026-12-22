@@ -91,6 +91,11 @@ pub fn queue_owner_detail(holder: Uuid) -> String {
 #[cfg_attr(not(unix), allow(dead_code))]
 pub const SIGNER_REFUSAL_VECTOR: &str = r#"{"bundle_bytes":0,"job_id":"01a16152-22ae-71e6-9735-1905454c9804","outcome":{"reason":"runner_authentication_failed","type":"refused_before_start"},"queue_wait_ms":0,"ran":"none","refusal_detail":"runner_sign_unavailable","retry_after_ms":2000,"tree_hash":null,"type":"terminal","wall_ms":0,"workspace_changes":null}"#;
 
+pub const UPLOAD_CANCEL_JOB_ID: &str = "01a29138-0ede-762a-b763-75a4c630ee72";
+
+/// The terminal emitted by Remote Builds when cancellation beats its Run request.
+const UPLOAD_CANCEL_TERMINAL: &[u8] = br#"{"type":"terminal","job_id":"01a29138-0ede-762a-b763-75a4c630ee72","outcome":{"type":"cancelled"},"refusal_detail":"cancelled before the Run was sent","wall_ms":0,"queue_wait_ms":0,"bundle_bytes":0,"ran":"none","tree_hash":null,"workspace_changes":null}"#;
+
 /// [`SIGNER_REFUSAL_VECTOR`] with another refusal detail and retry hint. The
 /// runner omits the hint field (it never sends null) when it gives none.
 #[cfg_attr(not(unix), allow(dead_code))]
@@ -118,6 +123,17 @@ pub enum AdmissionCancel {
     Refuse,
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
+#[derive(Clone, Copy)]
+pub enum UploadCancel {
+    LiveAndReplay,
+    ReplayOnly,
+    ReceiptOnly,
+}
+
+// Several scenarios are constructed only by Unix remote-bash tests, but
+// the same fixture interpreter also serves portable wire tests on Windows.
+#[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Clone, Copy)]
 pub enum Script {
     ReturnCapRefusal {
@@ -153,6 +169,8 @@ pub enum Script {
         terminal: fn() -> TerminalRecord,
         stderr: &'static str,
     },
+    UploadCancel(UploadCancel),
+    CancelTerminalGap,
     CancelRefused,
     MissingTerminal,
     KnownRefused,
@@ -164,7 +182,6 @@ pub enum Script {
     },
     /// Accept a job into the queue, then refuse it when the runner drains.
     /// Attaching or replaying its submission key reads the stored refusal.
-    #[cfg_attr(not(unix), allow(dead_code))]
     QueuedThenDraining {
         /// Hide submission keys on the second connection and refuse its run too.
         unkeyed_retry: bool,
@@ -306,6 +323,10 @@ pub enum Script {
     /// past seq 0, so empty output stands in for the seqs before it. An
     /// attach replays the vector's records from the requested seq.
     ReturnVector(&'static str),
+    ReturnVectorAttach {
+        vector: &'static str,
+        terminal: fn(&mut TerminalRecord),
+    },
     /// Like `ReturnVector`, but the manifest echoes different workdir-relative
     /// paths and the terminal record lists changes relative to the checkout.
     ReturnVectorReporting {
@@ -505,6 +526,7 @@ async fn daemon_with_options(
             let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let mut producers = Vec::new();
             let mut cancelled = false;
+            let mut upload_stream = None;
             let mut competing_start = None;
             let placement_cancelled = Arc::new(tokio::sync::Notify::new());
             let mut route_epoch = 0;
@@ -524,7 +546,7 @@ async fn daemon_with_options(
                 let body: Value = serde_json::from_slice(&frame.body).unwrap_or(Value::Null);
                 server_log.lock().unwrap().push((header, body.clone()));
                 server_requests.notify_one();
-                let reply = |ty, value: Value| {
+                let raw_reply = |ty, bytes| {
                     Frame::build_with_version(
                         header.ver,
                         ty,
@@ -532,10 +554,11 @@ async fn daemon_with_options(
                         header.channel,
                         header.epoch,
                         header.corr,
-                        serde_json::to_vec(&value).unwrap(),
+                        bytes,
                     )
                     .unwrap()
                 };
+                let reply = |ty, value: Value| raw_reply(ty, serde_json::to_vec(&value).unwrap());
                 let mut replies = Vec::new();
                 match header.ty {
                 FrameType::Hello => replies.push(reply(FrameType::HelloAck, serde_json::to_value(ModuleHelloAckBody {
@@ -637,12 +660,18 @@ async fn daemon_with_options(
                             replies.push(reply(FrameType::StreamData, terminal));
                             replies.push(Frame::build_with_version(header.ver, FrameType::StreamEnd, header.flags, header.channel, header.epoch, header.corr, vec![]).unwrap());
                         }
-                        "exec.attach" if matches!(script, Script::ReturnVector(_)) => {
+                        "exec.attach" if matches!(script, Script::ReturnVector(_) | Script::ReturnVectorAttach { .. }) => {
                             // Replay the vector from the requested seq, as a
                             // runner that still keeps the job's files does.
-                            let Script::ReturnVector(name) = script else { unreachable!() };
+                            let name = match script {
+                                Script::ReturnVector(name) | Script::ReturnVectorAttach { vector: name, .. } => name,
+                                _ => unreachable!(),
+                            };
                             let from = body["params"]["from_seq"].as_u64().unwrap();
-                            for record in super::return_vector_fixture::return_vector_records(name) {
+                            for mut record in super::return_vector_fixture::return_vector_records(name) {
+                                if let (Script::ReturnVectorAttach { terminal, .. }, StreamRecord::Terminal(record)) = (script, &mut record) {
+                                    terminal(record);
+                                }
                                 let seq = match &record {
                                     StreamRecord::Accepted(_) => continue,
                                     StreamRecord::Started(started) => Some(started.seq),
@@ -714,6 +743,44 @@ async fn daemon_with_options(
                                         let _ = subc_transport::write_frame(&mut *writer.lock().await, &frame).await;
                                     }
                                 }));
+                            }
+                        }
+                        "exec.run" if matches!(script, Script::UploadCancel(_)) => {
+                            let Script::UploadCancel(delivery) = script else { unreachable!() };
+                            assert_eq!(body["params"]["progress"], true);
+                            let progress = Progress::new(ProgressPhase::Upload, 0, None)
+                                .unwrap().with_job_id(UPLOAD_CANCEL_JOB_ID.parse().unwrap());
+                            replies.push(reply(FrameType::StreamData, serde_json::to_value(StreamRecord::Progress(progress)).unwrap()));
+                            // Hold the upload open without Accepted until exec.cancel.
+                            let terminal = matches!(delivery, UploadCancel::LiveAndReplay)
+                                .then(|| raw_reply(FrameType::StreamData, UPLOAD_CANCEL_TERMINAL.to_vec()));
+                            upload_stream = Some((terminal, raw_reply(FrameType::StreamEnd, vec![])));
+                        }
+                        "exec.attach" if matches!(script, Script::UploadCancel(_)) => {
+                            let Script::UploadCancel(delivery) = script else { unreachable!() };
+                            assert!(cancelled, "proof is available only after exec.cancel");
+                            assert_eq!(body["params"]["job_id"], UPLOAD_CANCEL_JOB_ID);
+                            if !matches!(delivery, UploadCancel::ReceiptOnly) {
+                                replies.push(raw_reply(FrameType::StreamData, UPLOAD_CANCEL_TERMINAL.to_vec()));
+                            }
+                            replies.push(raw_reply(FrameType::StreamEnd, vec![]));
+                        }
+                        "exec.run" | "exec.attach" if matches!(script, Script::CancelTerminalGap) => {
+                            if body["method"] == "exec.run" {
+                                let accepted = StreamRecord::Accepted(Accepted::new(id(), 1));
+                                replies.push(reply(FrameType::StreamData, serde_json::to_value(accepted).unwrap()));
+                            } else {
+                                assert!(cancelled);
+                                attaches += 1;
+                                if attaches == 1 {
+                                    let output = StreamRecord::Output(Output::new(1, OutputStream::Stdout, BytePayload(b"B".to_vec())));
+                                    let terminal = StreamRecord::Terminal(TerminalRecord::new(id(), Outcome::OutcomeUnknown, 1, 0, 0).with_execution_ended());
+                                    replies.push(reply(FrameType::StreamData, serde_json::to_value(output).unwrap()));
+                                    replies.push(reply(FrameType::StreamData, serde_json::to_value(terminal).unwrap()));
+                                    replies.push(reply(FrameType::StreamEnd, Value::Null));
+                                } else {
+                                    replies.push(reply(FrameType::Error, json!({"code":"auth", "message":"host refused caller attach"})));
+                                }
                             }
                         }
                         "exec.attach" if matches!(script, Script::RestartRunning { .. }) => {
@@ -1142,7 +1209,17 @@ async fn daemon_with_options(
                             }
                         },
                         "exec.cancel" if matches!(script, Script::CancelRefused | Script::GatedAdmissionBackstop { cancel: AdmissionCancel::Refuse, .. }) => replies.push(reply(FrameType::Error, json!({"code":"cancel_refused","message":"runner unavailable"}))),
-                        "exec.cancel" => {
+                         "exec.cancel" if matches!(script, Script::UploadCancel(_)) => {
+                             assert_eq!(body["params"]["job_id"], UPLOAD_CANCEL_JOB_ID);
+                             cancelled = true;
+                             if let Some((terminal, end)) = upload_stream.take() {
+                                 replies.extend(terminal);
+                                 replies.push(end);
+                             }
+                             let receipt = CancelReply::new(UPLOAD_CANCEL_JOB_ID.parse().unwrap());
+                             replies.push(reply(FrameType::Response, serde_json::to_value(receipt).unwrap()));
+                         },
+                         "exec.cancel" => {
                              if matches!(script, Script::GatedAdmissionBackstop { cancel: AdmissionCancel::Confirm, .. } | Script::WindowsCancelOriginal { .. }) {
                                  placement_cancelled.notify_one();
                             }
@@ -2063,6 +2140,9 @@ async fn outage_daemon_with(
     }
 }
 
+// Unix remote-bash tests and the test-support bridge use these accessors.
+// Portable wire tests read the fields directly.
+#[cfg(any(unix, feature = "test-support"))]
 impl Daemon {
     pub fn connection(&self) -> &std::path::PathBuf {
         &self.connection
@@ -2084,6 +2164,9 @@ impl Daemon {
     }
 }
 
+// Test-only accessors for the outage fixture daemon. Only the test-support
+// bridge uses them; no test in this crate calls them directly.
+#[cfg(feature = "test-support")]
 impl OutageDaemon {
     pub fn connection(&self) -> &std::path::PathBuf {
         &self.connection

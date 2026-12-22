@@ -34,7 +34,7 @@ pub use crate::watcher_filter::config_events::{
     is_project_config_event_path, ConfigReloadSignal, CONFIG_RELOAD_DEBOUNCE,
 };
 
-use crate::config::Config;
+use crate::config::{Config, SandboxWorkerEscapeRoute};
 use crate::config_resolve::{
     resolve_config_onto_with_diagnostics_for_mode, ConfigMode, ConfigTier,
 };
@@ -228,7 +228,7 @@ impl ConfigLiveState {
             .collect()
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     pub(crate) fn project_fallback_file_for_test(&self) -> Option<PathBuf> {
         self.watches
             .lock()
@@ -237,7 +237,7 @@ impl ConfigLiveState {
             .map(|watch| watch.file().to_path_buf())
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     pub(crate) fn project_watcher_sees_config_for_test(&self) -> bool {
         self.project_watcher_sees_config.load(Ordering::Acquire)
     }
@@ -867,6 +867,16 @@ fn hold_project_loosening(candidate: &mut Config, floor: &Config) -> Vec<&'stati
     }
     hold_sandbox_profile!(worker, true);
     hold_sandbox_profile!(head, false);
+    if floor.sandbox.close_cortexkit_data && !candidate.sandbox.close_cortexkit_data {
+        candidate.sandbox.close_cortexkit_data = true;
+        held.push("sandbox.close_cortexkit_data");
+    }
+    if floor.sandbox.worker_escape_route == SandboxWorkerEscapeRoute::Person
+        && candidate.sandbox.worker_escape_route == SandboxWorkerEscapeRoute::Head
+    {
+        candidate.sandbox.worker_escape_route = SandboxWorkerEscapeRoute::Person;
+        held.push("sandbox.worker_escape_route");
+    }
     if floor.bash.disclaim_privacy && !candidate.bash.disclaim_privacy {
         candidate.bash.disclaim_privacy = true;
         held.push("bash.disclaim_privacy");
@@ -1051,7 +1061,6 @@ macro_rules! restart_settings {
         $field!("semantic.backend", semantic.backend);
         $field!("semantic.model", semantic.model);
         $field!("semantic.base_url", semantic.base_url);
-        $field!("semantic.api_key_env", semantic.api_key_env);
         $field!("semantic.timeout_ms", semantic.timeout_ms);
         $field!("semantic.max_batch_size", semantic.max_batch_size);
         $field!("semantic.max_input_tokens", semantic.max_input_tokens);
@@ -1160,7 +1169,9 @@ pub fn apply_live_config(published: &Config, candidate: &Config, connected: &Con
     sandbox_role!(head);
     live!("sandbox.write_allow", sandbox.write_allow);
     live!("sandbox.read_deny", sandbox.read_deny);
+    live!("sandbox.close_cortexkit_data", sandbox.close_cortexkit_data);
     live!("sandbox.escape", sandbox.escape);
+    live!("sandbox.worker_escape_route", sandbox.worker_escape_route);
     live!("approvals.card_check", approvals.card_check);
     // Bash runtime.
     live!("bash.enabled", bash.enabled);
@@ -1352,14 +1363,16 @@ fn classification_is_exhaustive(config: &Config) {
         profile_explicit: _,
         write_allow: _,
         read_deny: _,
+        close_cortexkit_data: _,
         escape: _,
+        worker_escape_route: _,
     } = sandbox;
     let crate::config::ApprovalsConfig { card_check: _ } = approvals;
     let crate::config::SemanticBackendConfig {
         backend: _,
         model: _,
         base_url: _,
-        api_key_env: _,
+        base_url_template: _,
         api_key: _,
         timeout_ms: _,
         query_timeout_ms: _,
@@ -2036,7 +2049,7 @@ pub fn request_reload_for_roots(roots: &[Arc<AppContext>]) {
     }
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(feature = "test-support")]
 pub(crate) fn staged_sources_empty_for_test() -> bool {
     STAGED_SOURCES.with(|slot| slot.borrow().is_none())
 }

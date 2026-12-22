@@ -10,8 +10,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::cache::{
-    InspectCache, InspectCacheError, InspectCacheRead, InspectDbTimings, Tier2ContributionUpdates,
-    WRITER_RETRY_BACKOFF,
+    InspectCache, InspectCacheError, InspectCacheRead, InspectDbTimings, ResolverConfigObservation,
+    Tier2ContributionUpdates, WRITER_RETRY_BACKOFF,
 };
 use super::dispatch::{default_worker, DeadlineWorker, InspectDispatcher, InspectWorker};
 use super::freshness::{verify_contribution_file, ContributionFreshness};
@@ -26,7 +26,7 @@ use super::oxc_engine::{
     AnalyzeOptions, DynamicImportFact, ExportFact, FileFacts, FileId, ImportFact, OxcEngineResult,
     OxcFactsCache, ReExportFact, FACTS_FORMAT_VERSION, OXC_PROVENANCE,
 };
-use crate::cache_freshness::{self, FileFreshness, FreshnessVerdict};
+use crate::cache_freshness::{self, FreshnessVerdict, SourceStamp};
 use crate::callgraph_store::{
     CallGraphStoreError, ProjectionCostEstimates, ProjectionKind, ProjectionVerdict,
     MAX_DELTA_BYTES,
@@ -37,6 +37,8 @@ use shared_flight::{builder_attempt_terminal, BuilderAttemptTerminal, DeferredRe
 
 mod reuse;
 mod shared_flight;
+#[cfg(test)]
+mod source_change_tests;
 mod stale_rollups;
 use stale_rollups::{StaleRollups, UnusedExportsInputs};
 
@@ -108,7 +110,7 @@ impl InFlightRegistration {
 
 struct CachedContributionFreshness {
     file_path: PathBuf,
-    freshness: FileFreshness,
+    freshness: SourceStamp,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -2292,7 +2294,13 @@ impl InspectManager {
             Ok(cache) => cache,
             Err(message) => return JobOutcome::Failed { message },
         };
-        self.tier2_read_cached_from_cache(&snapshot, category, &caller_scope, cache.as_ref())
+        self.tier2_read_cached_from_cache(
+            &snapshot,
+            category,
+            &caller_scope,
+            cache.as_ref(),
+            |key| cache.get_aggregated_for_config(key, snapshot.config.as_ref()),
+        )
     }
 
     pub fn tier2_read_cached_readonly(
@@ -2300,6 +2308,22 @@ impl InspectManager {
         snapshot: InspectSnapshot,
         category: InspectCategory,
         caller_scope: JobScope,
+    ) -> JobOutcome {
+        let resolver_configs = ResolverConfigObservation::new(snapshot.project_root.clone());
+        self.tier2_read_cached_readonly_with_resolver_configs(
+            snapshot,
+            category,
+            caller_scope,
+            &resolver_configs,
+        )
+    }
+
+    pub fn tier2_read_cached_readonly_with_resolver_configs(
+        &self,
+        snapshot: InspectSnapshot,
+        category: InspectCategory,
+        caller_scope: JobScope,
+        resolver_configs: &ResolverConfigObservation,
     ) -> JobOutcome {
         if inspect_category_is_off(&snapshot.config.inspect, category) {
             return JobOutcome::off();
@@ -2330,7 +2354,13 @@ impl InspectManager {
                 }
             }
         };
-        self.tier2_read_cached_from_cache(&snapshot, category, &caller_scope, &cache)
+        self.tier2_read_cached_from_cache(&snapshot, category, &caller_scope, &cache, |key| {
+            cache.get_aggregated_with_resolver_configs(
+                key,
+                snapshot.config.as_ref(),
+                resolver_configs,
+            )
+        })
     }
 
     fn tier2_read_cached_from_cache(
@@ -2339,6 +2369,7 @@ impl InspectManager {
         category: InspectCategory,
         caller_scope: &JobScope,
         cache: &(impl InspectCacheRead + ?Sized),
+        get_aggregate: impl FnOnce(&JobKey) -> Result<Option<Value>, InspectCacheError>,
     ) -> JobOutcome {
         let key = JobKey::for_project_category(category);
         let in_flight = self
@@ -2346,7 +2377,7 @@ impl InspectManager {
             .lock()
             .map(|guard| guard.contains_key(&key))
             .unwrap_or(false);
-        match cache.get_aggregated_for_config(&key, snapshot.config.as_ref()) {
+        match get_aggregate(&key) {
             Ok(Some(payload)) => {
                 match self.tier2_cached_aggregate_is_fresh(snapshot, category, cache) {
                     Ok(true) => filter_outcome_for_scope_with_contributions(
@@ -8254,25 +8285,13 @@ mod dead_code_projection_tests {
             )
             .unwrap()
         };
-        let ready_payload = scoped_tier2_payload_from_contributions(
-            Some(&manager),
-            &snapshot,
-            InspectCategory::DeadCode,
-            &cache,
-            success.aggregate.clone(),
-            &scope,
-        )
-        .expect("ready scoped payload");
-        assert_eq!(
-            ready_payload
-                .get("callgraph_available")
-                .and_then(Value::as_bool),
-            Some(true),
-            "ready store should produce a callgraph-backed scoped rollup: {ready_payload:#}"
-        );
-        assert_live_item(&ready_payload, "src/live.ts", "knownLive");
-
         let read = || {
+            let view = checkout.view().expect("published view");
+            let census = Arc::new(
+                super::super::inventory::InspectInventory::from_checkout(&root, &view)
+                    .expect("checkout inventory"),
+            );
+            let _guard = census.install();
             scoped_tier2_payload_from_contributions(
                 Some(&manager),
                 &snapshot,
@@ -8283,7 +8302,25 @@ mod dead_code_projection_tests {
             )
             .expect("scoped payload")
         };
+        let ready_payload = read();
+        assert_eq!(
+            ready_payload
+                .get("callgraph_available")
+                .and_then(Value::as_bool),
+            Some(true),
+            "ready store should produce a callgraph-backed scoped rollup: {ready_payload:#}"
+        );
+        assert_live_item(&ready_payload, "src/live.ts", "knownLive");
+
+        assert_eq!(uncached(&cache), ready_payload);
+        use super::super::entry_points::ENTRY_POINT_WALKS;
+        let walks_before_repeat = ENTRY_POINT_WALKS.with(std::cell::Cell::get);
         assert_eq!(read(), ready_payload);
+        assert_eq!(
+            ENTRY_POINT_WALKS.with(std::cell::Cell::get),
+            walks_before_repeat,
+            "repeated scoped rollup must not walk for conventional entry points"
+        );
 
         // Refreshed cached contributions with the same source hash leave the
         // answer alone: scoped dead code is built from the index store's
@@ -8688,16 +8725,14 @@ pub fn false_helper() -> String { "dead".to_string() }
         let oversized = root.join("oversized.ts");
         std::fs::write(&unchanged, "export const value = 1;\n").expect("write unchanged");
         std::fs::write(&changed, "export const before = 1;\n").expect("write changed baseline");
-        let unchanged_freshness =
-            cache_freshness::collect(&unchanged).expect("unchanged freshness");
-        let changed_freshness = cache_freshness::collect(&changed).expect("changed freshness");
+        let unchanged_freshness = SourceStamp::collect(&unchanged).expect("unchanged freshness");
+        let changed_freshness = SourceStamp::collect(&changed).expect("changed freshness");
         std::fs::write(&changed, "export const after_ = 2;\n").expect("change same-size content");
         let oversized_file = std::fs::File::create(&oversized).expect("create oversized");
         oversized_file
             .set_len(cache_freshness::CONTENT_HASH_SIZE_CAP + 1)
             .expect("size oversized");
-        let oversized_freshness =
-            cache_freshness::collect(&oversized).expect("oversized freshness");
+        let oversized_freshness = SourceStamp::collect(&oversized).expect("oversized freshness");
         let cached = vec![
             CachedContributionFreshness {
                 file_path: PathBuf::from("unchanged.ts"),

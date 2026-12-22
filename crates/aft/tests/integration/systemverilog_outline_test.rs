@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 
 use super::helpers::{wait_for_published_call_graph, AftProcess};
 
+mod ast_grep;
 mod syntax;
 
 fn offline_aft(root: &Path, storage: &Path) -> AftProcess {

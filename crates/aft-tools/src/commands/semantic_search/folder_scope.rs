@@ -202,8 +202,9 @@ fn resolve(
             &req.id,
             "path_outside_root",
             format!(
-                "aft_search path is outside the configured project root while path restriction is enabled: {}",
-                root.display()
+                "{search} path is outside the configured project root while path restriction is enabled: {}",
+                root.display(),
+                search = aft_base::host_tool_names::reply_tool_name("aft_search")
             ),
         )
     };
@@ -253,11 +254,11 @@ fn resolve(
                 }
                 GitRootResolutionError::NotAGitRoot => (
                     "not_a_git_root",
-                    format!("aft_search cannot run a bounded lexical scan at this root: {raw}. Choose a narrower folder, or use grep or glob with path."),
+                    format!("{search} cannot run a bounded lexical scan at this root: {raw}. Choose a narrower folder, or use grep or glob with path.", search = aft_base::host_tool_names::reply_tool_name("aft_search")),
                 ),
                 GitRootResolutionError::ProtectedScanRoot => (
                     "not_a_git_root",
-                    format!("aft_search path must be the root of (or inside) another Git project to search: {raw}."),
+                    format!("{search} path must be the root of (or inside) another Git project to search: {raw}.", search = aft_base::host_tool_names::reply_tool_name("aft_search")),
                 ),
                 GitRootResolutionError::Other(error) => ("path_resolution_failed", error),
             };
@@ -455,4 +456,26 @@ fn outside_project_folder_scope_matches_ask() {
     ctx.update_config(|config| config.file_access.outside_project = OutsideProject::Refuse);
     let refusal = resolve(&req, &ctx, &f.main, path).err().unwrap();
     assert_eq!(refusal.data["code"], "path_outside_root");
+}
+
+#[cfg(test)]
+mod reply_tests {
+    #[test]
+    fn reply_catalog_search_scope_refusal() {
+        use super::*;
+        use crate::commands::callgraph_side_copies_tests::{request, Fixture};
+        let fixture = Fixture::new();
+        let ctx = fixture.context();
+        ctx.update_config(|config| {
+            config.file_access.outside_project = crate::config::OutsideProject::Refuse
+        });
+        let path = fixture.side.to_str().unwrap();
+        let req = request("semantic_search", serde_json::json!({"path": path}));
+        aft_base::host_tool_names::for_each_reply_catalog(|catalog, bare| {
+            let search = if bare { "search" } else { "aft_search" };
+            let reply = resolve(&req, &ctx, &fixture.main, path).err().unwrap();
+            let message = reply.data["message"].as_str().unwrap();
+            assert!(message.starts_with(&format!("{search} path is outside the configured project root while path restriction is enabled: ")), "{catalog}: {message}");
+        });
+    }
 }

@@ -3,14 +3,14 @@
 use super::*;
 
 impl BgTaskRegistry {
-    pub(crate) fn uses_db_pool(&self, conn: &Arc<Mutex<TrackedConnection>>) -> bool {
+    pub(crate) fn uses_db_pool(&self, conn: &Arc<crate::db::DbMutex>) -> bool {
         self.inner
             .db_pool
             .read()
             .is_ok_and(|slot| slot.as_ref().is_some_and(|pool| Arc::ptr_eq(pool, conn)))
     }
 
-    pub fn set_db_pool(&self, conn: Arc<Mutex<TrackedConnection>>) {
+    pub fn set_db_pool(&self, conn: Arc<crate::db::DbMutex>) {
         crate::db::deferred_checkpoint::register_shared(&conn);
         let path = conn
             .lock()
@@ -369,7 +369,7 @@ impl BgTaskRegistry {
     /// root-wide scans that must cover rows of all of them.
     pub(super) fn db_seen_harnesses_and_pool(
         &self,
-    ) -> Option<(Vec<String>, Arc<Mutex<TrackedConnection>>)> {
+    ) -> Option<(Vec<String>, Arc<crate::db::DbMutex>)> {
         let pool = self
             .inner
             .db_pool
@@ -412,7 +412,7 @@ impl BgTaskRegistry {
     pub(super) fn db_harness_and_pool_for_session(
         &self,
         session_id: &str,
-    ) -> Option<(String, Arc<Mutex<TrackedConnection>>)> {
+    ) -> Option<(String, Arc<crate::db::DbMutex>)> {
         let pool = self
             .inner
             .db_pool
@@ -425,7 +425,7 @@ impl BgTaskRegistry {
     pub(super) fn db_harness_and_pool_for_task(
         &self,
         task: &BgTask,
-    ) -> Option<(String, Arc<Mutex<TrackedConnection>>)> {
+    ) -> Option<(String, Arc<crate::db::DbMutex>)> {
         let pool = self
             .inner
             .db_pool
@@ -439,7 +439,7 @@ impl BgTaskRegistry {
         &self,
         session_id: &str,
         task_id: &str,
-    ) -> Option<(String, Arc<Mutex<TrackedConnection>>)> {
+    ) -> Option<(String, Arc<crate::db::DbMutex>)> {
         if let Some(task) = self.task(task_id) {
             return self.db_harness_and_pool_for_task(&task);
         }

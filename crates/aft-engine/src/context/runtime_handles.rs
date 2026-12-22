@@ -122,6 +122,14 @@ impl AppContext {
         let Some(data_children) = self.data_children.try_lock_for_idle_release() else {
             return false;
         };
+        // Held while a request settles which files it may read, so a refusal
+        // here leaves that request's state whole.
+        let Some(mut admission) = self.side_callgraphs.try_lock_session_admission() else {
+            return false;
+        };
+        let Some(mut symbol_cache) = try_write_unpoisoned(&self.symbol_cache) else {
+            return false;
+        };
         if !self.search_exact_memo.try_clear_idle() {
             return false;
         }
@@ -135,6 +143,14 @@ impl AppContext {
         }
         semantic_index.take();
         backup.release_memory();
+        let has_batch = embedding_model.is_some()
+            || refresh_events.is_some()
+            || refresh_requests.is_some()
+            || refresh_worker.is_some()
+            || data_checkout.is_some()
+            || !data_external.is_empty()
+            || !side_callgraphs.is_empty()
+            || data_children.has_slots();
         let released = (
             embedding_model.take(),
             refresh_events.take(),
@@ -145,6 +161,9 @@ impl AppContext {
             // Release the engine without removing the saved side-copy state.
             std::mem::take(&mut *side_callgraphs),
             data_children.take(),
+            // Both are rebuilt by the next query that needs them.
+            std::mem::take(&mut *admission),
+            symbol_cache.take_for_reset(),
         );
         self.semantic_refresh_epoch.fetch_add(1, Ordering::SeqCst);
         self.semantic_refresh_build_epoch.store(0, Ordering::SeqCst);
@@ -157,16 +176,39 @@ impl AppContext {
             data_checkout,
             data_external,
             side_callgraphs,
+            admission,
+            symbol_cache,
         ));
         // Checkout, native session and worker teardown may block the frame loop.
+        let queued = aft_index::data_layer::owner_memory::track_detached_drop(
+            released
+                .4
+                .as_ref()
+                .map(|checkout| checkout.cached_owner_bytes()),
+        );
         let _ = std::thread::Builder::new()
             .name("aft-embedding-release".into())
-            .spawn(move || drop(released));
+            .spawn(move || {
+                drop(released);
+                drop(queued);
+                if has_batch {
+                    crate::memory::request_checkout_allocator_relief(
+                        crate::memory::CheckoutReliefSource::CheckoutTeardown,
+                    );
+                }
+            });
         drop((semantic_index, backup));
         self.inspect_manager.evict_idle_caches();
-        self.reset_symbol_cache();
         self.clear_tsconfig_membership_cache();
         true
+    }
+
+    /// Clear the shared symbol cache and return the new active generation.
+    pub fn reset_symbol_cache(&self) -> u64 {
+        self.symbol_cache
+            .write()
+            .map(|mut cache| cache.reset())
+            .unwrap_or(0)
     }
 
     #[doc(hidden)]
@@ -209,7 +251,7 @@ impl AppContext {
         }
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     pub(crate) async fn await_watcher_gap_rescan_for_test(&self) {
         while self.watcher_gap_pending() {
             let cleared = self.watcher_gap.cleared.notified();
@@ -345,6 +387,43 @@ impl AppContext {
         self.inspect_manager.evict_idle_caches();
         self.reset_symbol_cache();
         self.clear_tsconfig_membership_cache();
+    }
+
+    /// Final cleanup for an actor whose project directory no longer exists.
+    /// The executor invokes this only after proving the actor has no queued or
+    /// running jobs, and always from a detached teardown thread.
+    pub(crate) fn teardown_deleted_root(&self) {
+        self.inspect_manager.cancel_root_work();
+        self.bash_background.detach();
+        self.bash_background.clear_db_pool();
+        self.backup.lock().clear_db_pool();
+        self.shutdown_deleted_root_lsp();
+        if let Some(root) = self.applicability_walk_root() {
+            drop(self.project_applicability.take_walks(&root));
+        }
+    }
+
+    /// Takes the language-server applicability walks of an evicted root while a
+    /// rebind waits, so a bound root never loses them. Its watcher has stopped,
+    /// so they could not be reused anyway. The caller frees them, after the
+    /// rebind can go on. `before_taking` runs between the check and the change;
+    /// tests use it to rebind there.
+    pub(super) fn take_idle_applicability_walks(
+        &self,
+        before_taking: impl FnOnce(),
+    ) -> Option<crate::lsp::ReleasedWalks> {
+        let root = self.applicability_walk_root()?;
+        self.subc_lifecycle.run_if_unbound(|| {
+            before_taking();
+            self.project_applicability.take_walks(&root)
+        })
+    }
+
+    /// The root as the shared walk cache names it. Reads the disk.
+    fn applicability_walk_root(&self) -> Option<PathBuf> {
+        self.canonical_cache_root_opt()
+            .or_else(|| self.config().project_root.clone())
+            .map(|root| crate::path_identity::canonicalize_normalized(&root))
     }
 
     /// Shut down a deleted root's analyzers before reclaiming their on-disk state.

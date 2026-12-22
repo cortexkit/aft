@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "Test-only: the embedding pin hash test downloads from an address that refuses connections instead of relying on the network being off. No search code changes."
+}

@@ -1,5 +1,6 @@
 use super::*;
 use crate::bash_background::buffer::{running_disk_limit_bytes, OUTPUT_LIMIT_REASON};
+use remote_types::CallerCancel;
 use std::cell::Cell;
 
 const PLATFORM_MISMATCH_NOTE: &str = "remote outcome unknown: Windows platform was not acknowledged; cancel requested; result not trusted";
@@ -134,7 +135,7 @@ fn observed_execution(remote: &RemoteTask) -> bool {
             .is_some_and(exec::GapRecovery::observed_execution)
 }
 
-fn proves_no_start(record: &TerminalRecord) -> bool {
+pub(super) fn proves_no_start(record: &TerminalRecord) -> bool {
     // Unknown or expired history does not prove a command never ran. A kill
     // reason or a sequence cursor would contradict a pre-dispatch result.
     record.ran == Some(Ran::None)
@@ -422,6 +423,7 @@ impl BgTaskRegistry {
                 };
                 first = !remote.cancel_requested;
                 request_cancel(remote, &task.paths, owed);
+                remote.caller_cancel.get_or_insert(CallerCancel::Requested);
                 if let Some(deadline) = deadline {
                     remote.kill_deadline_ms.get_or_insert(deadline);
                 }
@@ -440,6 +442,7 @@ impl BgTaskRegistry {
         }
         task.remote_cancel_notify.notify_waiters();
         task.remote_cancel_notify.notify_one();
+        task.remote_control.signal();
         Ok(Some((reply_reserved, first)))
     }
 
@@ -752,23 +755,41 @@ pub(super) async fn cancel_job(
     task: &BgTask,
     job_id: Uuid,
 ) -> Result<(), String> {
-    let placement = task.state.lock().is_ok_and(|state| {
+    let (placement, caller_cancel) = task.state.lock().map_or((false, false), |state| {
         state
             .metadata
             .remote
             .as_ref()
-            .is_some_and(|remote| remote.kill_deadline_ms.is_some() && unstarted_job(remote))
+            .map_or((false, false), |remote| {
+                (
+                    remote.kill_deadline_ms.is_some() && unstarted_job(remote),
+                    remote.caller_cancel.is_some(),
+                )
+            })
     });
     let cancel = client.cancel_job(job_id);
     // Leave time to attach for terminal proof even when the cancel RPC stalls.
     let result = if placement {
-        tokio::time::timeout(REMOTE_PLACEMENT_CANCEL_ACK_WAIT, cancel)
-            .await
-            .map_err(|_| "runner confirmation timed out".to_string())?
+        tokio::time::timeout(REMOTE_PLACEMENT_CANCEL_ACK_WAIT, cancel).await
     } else {
-        cancel.await
+        Ok(cancel.await)
     };
-    result.map(|_| ()).map_err(|error| error.to_string())
+    if caller_cancel
+        && !matches!(&result, Ok(Err(exec::Error::Transport(error))) if
+            worker::call_not_sent(error) || error.never_forwarded() == Some(true))
+    {
+        // A missing receipt is not a failed send. Keep the job ID with the
+        // metadata so the next progress or terminal write preserves it.
+        if let Ok(mut state) = task.lock_state() {
+            if let Some(remote) = state.metadata.remote.as_mut() {
+                remote.caller_cancel = Some(CallerCancel::Sent(job_id));
+            }
+        }
+    }
+    result
+        .map_err(|_| "runner confirmation timed out".to_string())?
+        .map(|_| ())
+        .map_err(|error| error.to_string())
 }
 
 pub(super) fn runner_wall_now_ms(_root: Option<&Path>) -> u64 {

@@ -381,15 +381,22 @@ fn configure_delivers_only_held_missing_lsp_warning_after_install_fails() {
         .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
         .unwrap();
     drop(connection);
+    // Positive wait: a loaded Windows runner can take well over 5 s to report
+    // the failed install. Once the warning arrives, keep reading briefly to
+    // catch a duplicate.
     let mut warnings = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut deadline = Instant::now() + Duration::from_secs(60);
     while let Some(frame) =
         aft.try_read_next_timeout(deadline.saturating_duration_since(Instant::now()))
     {
         match frame["type"].as_str() {
             Some("status_changed") => {}
             Some("configure_warnings") => {
-                warnings.extend(frame["warnings"].as_array().unwrap().iter().cloned())
+                let before = warnings.len();
+                warnings.extend(frame["warnings"].as_array().unwrap().iter().cloned());
+                if before == 0 && !warnings.is_empty() {
+                    deadline = Instant::now() + Duration::from_secs(2);
+                }
             }
             _ => panic!("unexpected push after install failure: {frame:#}"),
         }

@@ -1,10 +1,12 @@
 use crate::bash_background::output::cap_completion_output;
-use crate::compress::caps::{DropClass, COMPLETION_FAILURE_TAIL_BYTES as FAILURE_DETAIL_BYTES};
-use crate::compress::cargo::{
+use aft_compress::compress::caps::{
+    DropClass, COMPLETION_FAILURE_TAIL_BYTES as FAILURE_DETAIL_BYTES,
+};
+use aft_compress::compress::cargo::{
     failure_summary_preserved, FAILURE_DETAIL_LINES, FAILURE_SECTION_LINES,
 };
-use crate::compress::generic::GenericCompressor;
-use crate::compress::{
+use aft_compress::compress::generic::GenericCompressor;
+use aft_compress::compress::{
     builtin_filters, compress_with_registry_exit_code, toml_filter::build_registry, Compressor,
 };
 
@@ -104,7 +106,11 @@ fn cargo_test_preserves_same_failure_name_from_two_binaries() {
 fn cargo_test_many_failures_keep_first_message_after_preview_cap() {
     let mut output = String::from("running 30 tests\nfailures:\n");
     for index in 0..30 {
-        output.push_str(&format!("---- case_{index} stdout ----\nnoise before panic\nthread 'case_{index}' panicked at src/lib.rs:{index}:1:\nmessage for failure {index}\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n{}", "extra message context\n".repeat(50)));
+        // Numeric substitutions do not make a new cause. Use distinct words
+        // to exercise the preview cap for unrelated failures.
+        let component = char::from(b'a' + (index % 26) as u8);
+        let shard = char::from(b'a' + (index / 26) as u8);
+        output.push_str(&format!("---- case_{index} stdout ----\nnoise before panic\nthread 'case_{index}' panicked at src/lib.rs:{index}:1:\nmessage for failure {index} in component {component}{shard}\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n{}", "extra message context\n".repeat(50)));
     }
     output.push_str("failures:\n");
     for index in 0..30 {

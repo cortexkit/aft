@@ -2032,13 +2032,21 @@ mod tests {
         };
         let mut texts = Vec::new();
         // Both roles' wording: a catalog consumer may be a delegated worker.
+        let hints = crate::bash_background::BashHintNames::CATALOG;
         for worker_session in [false, true] {
             texts.extend([
-                orchestrate::format_background_launch(task, false, worker_session, false),
-                orchestrate::format_background_launch(task, true, worker_session, false),
-                orchestrate::format_promotion_message(task, None, 30_000, worker_session, false),
-                orchestrate::format_wait_detach_message(task, worker_session, false),
-                orchestrate::format_module_drain_detach_message(task, worker_session, false),
+                orchestrate::format_background_launch(task, false, worker_session, false, hints),
+                orchestrate::format_background_launch(task, true, worker_session, false, hints),
+                orchestrate::format_promotion_message(
+                    task,
+                    None,
+                    30_000,
+                    worker_session,
+                    false,
+                    hints,
+                ),
+                orchestrate::format_wait_detach_message(task, worker_session, false, hints),
+                orchestrate::format_module_drain_detach_message(task, worker_session, false, hints),
             ]);
         }
         texts.extend([running_status("pty"), running_status("pipes")]);

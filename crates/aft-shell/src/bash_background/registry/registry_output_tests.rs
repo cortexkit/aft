@@ -385,13 +385,17 @@ fn recovery_marker_pages_stdout_when_artifacts_are_unreadable() {
 
 #[test]
 fn recovery_marker_pages_both_streams_as_retained_when_prefix_is_lost() {
-    let recovery = unreadable_recovery(true, 4096);
-    let marker = recovery_marker(&recovery).expect("disk truncation must emit marker");
-    assert_eq!(
-        marker,
-        r#"[truncated output, truncated 4096 bytes from saved output prefix; retained output: use bash_status({taskId: "bash-test", outputOffset: 0, stderrOffset: 0})]"#
-    );
-    assert!(is_recovery_marker(&marker));
+    for (harness, expected) in [
+        ("opencode", r#"bash_status({taskId: "bash-test", outputOffset: 0, stderrOffset: 0})"#),
+        ("pi", r#"bash_status({task_id: "bash-test", output_offset: 0, stderr_offset: 0})"#),
+        ("runner", r#"bash_status({taskId: "bash-test", outputOffset: 0, stderrOffset: 0})"#),
+    ] {
+        let mut recovery = unreadable_recovery(true, 4096);
+        recovery.artifact_access.hint_names = BashHintNames::for_harness_label(harness);
+        let marker = recovery_marker(&recovery).expect("disk truncation must emit marker");
+        assert_eq!(marker, format!("[truncated output, truncated 4096 bytes from saved output prefix; retained output: use {expected}]"));
+        assert!(is_recovery_marker(&marker));
+    }
 }
 
 fn unreadable_recovery(include_stderr_path: bool, prefix_bytes: u64) -> RecoveryContext {
@@ -409,6 +413,7 @@ fn unreadable_recovery(include_stderr_path: bool, prefix_bytes: u64) -> Recovery
         artifact_access: ArtifactRecoveryAccess {
             task_id: "bash-test".to_string(),
             readable: false,
+            hint_names: BashHintNames::CATALOG,
         },
         failed_exit: false,
     }
@@ -430,6 +435,7 @@ fn recovery_marker_reports_disk_prefix_truncation_as_retained_output() {
         artifact_access: ArtifactRecoveryAccess {
             task_id: "bash-test".to_string(),
             readable: true,
+            hint_names: BashHintNames::CATALOG,
         },
         failed_exit: false,
     };
@@ -784,6 +790,17 @@ fn cargo_verdict_agent_text(
     stderr: &str,
     exit: i32,
 ) -> (String, String) {
+    let dir = tempfile::tempdir().unwrap();
+    cargo_verdict_agent_text_in(&dir, command, stdout, stderr, exit)
+}
+
+fn cargo_verdict_agent_text_in(
+    dir: &tempfile::TempDir,
+    command: &str,
+    stdout: &str,
+    stderr: &str,
+    exit: i32,
+) -> (String, String) {
     let frames = Arc::new(Mutex::new(Vec::new()));
     let captured = Arc::clone(&frames);
     let sender: aft_base::progress_sender::ProgressSender = Arc::new(Box::new(move |frame| {
@@ -791,7 +808,6 @@ fn cargo_verdict_agent_text(
     }));
     let registry = BgTaskRegistry::new(Arc::new(Mutex::new(Some(sender))));
     registry.record_live_delivery_session("session");
-    let dir = tempfile::tempdir().unwrap();
     let filters = crate::compress::toml_filter::FilterRegistry::default();
     registry.set_compressor_with_exit_code(move |command, output, exit_code| {
         let result = crate::compress::compress_with_registry_exit_code(
@@ -804,7 +820,7 @@ fn cargo_verdict_agent_text(
         result
     });
     let (task_id, task) =
-        insert_terminal_piped_task(&registry, &dir, command, stdout, stderr, true);
+        insert_terminal_piped_task(&registry, dir, command, stdout, stderr, true);
     {
         let mut state = task.lock_state().unwrap();
         state.metadata.exit_code = Some(i64::from(exit));
@@ -835,15 +851,17 @@ fn cargo_verdict_agent_text(
         .expect("actual bash completion frame");
     assert!(snapshot.output_truncated);
     assert!(completion.output_truncated);
-    for (text, cap) in [
-        (&snapshot.output_preview, FINAL_OUTPUT_CAP_BYTES),
+    for (text, cap, hint_is_overhead) in [
+        (&snapshot.output_preview, FINAL_OUTPUT_CAP_BYTES, false),
         (
             &completion.output_preview,
             completion_preview_threshold(exit == 0),
+            true,
         ),
     ] {
+        let body = text.rsplit_once("\nshown ").unwrap().0;
         assert!(
-            text.rsplit_once("\nshown ").unwrap().0.len() <= cap,
+            preview_body_bytes(body, hint_is_overhead) <= cap,
             "ordinary verdict fits its real byte cap"
         );
     }
@@ -857,6 +875,18 @@ fn cargo_verdict_agent_text(
     )
 }
 
+fn preview_body_bytes(body: &str, hint_is_overhead: bool) -> usize {
+    if hint_is_overhead {
+        body.lines()
+            .filter(|line| !is_recovery_marker(line))
+            .map(|line| line.len() + 1)
+            .sum::<usize>()
+            .saturating_sub(1)
+    } else {
+        body.len()
+    }
+}
+
 fn gate_tail_agent_text(command: &str, stdout: &str, stderr: &str) -> (String, String) {
     gate_tail_agent_text_with_secrets(command, stdout, stderr, Default::default())
 }
@@ -864,6 +894,17 @@ fn gate_tail_agent_text(command: &str, stdout: &str, stderr: &str) -> (String, S
 /// Returns the bash_status preview and the pushed completion preview for a
 /// terminal task whose live child environment carried `secrets`.
 fn gate_tail_agent_text_with_secrets(
+    command: &str,
+    stdout: &str,
+    stderr: &str,
+    secrets: crate::log_redact::SecretValues,
+) -> (String, String) {
+    let dir = tempfile::tempdir().unwrap();
+    gate_tail_agent_text_in(&dir, command, stdout, stderr, secrets)
+}
+
+fn gate_tail_agent_text_in(
+    dir: &tempfile::TempDir,
     command: &str,
     stdout: &str,
     stderr: &str,
@@ -884,9 +925,7 @@ fn gate_tail_agent_text_with_secrets(
     registry.set_compressor_with_exit_code(move |command, output, exit_code| {
         crate::compress::compress_with_registry_exit_code(command, &output, exit_code, &filters)
     });
-    let dir = tempfile::tempdir().unwrap();
-    let (task_id, task) =
-        insert_terminal_piped_task(&registry, &dir, command, stdout, stderr, true);
+    let (task_id, task) = insert_terminal_piped_task(&registry, dir, command, stdout, stderr, true);
     *task.completion_secrets.lock().unwrap() = Some(secrets);
     let snapshot = registry
         .status(
@@ -974,6 +1013,65 @@ fn gate_tail_fixture_keeps_verdict_through_extractors_and_caps() {
 }
 
 #[test]
+fn gate_tail_success_keeps_whole_closing_verdicts_after_many_test_results() {
+    // Nextest's success-output pass repeats libtest's result for every test.
+    let successes: String = (0..219)
+        .map(|case| {
+            format!(
+                "        PASS [   0.001s] fixture::tests smoke_{case}\n  stdout ───\n\n    running 1 test\n\n    thread 'smoke_{case}' panicked at src/lib.rs:{case}:1:\n    expected panic caught by test\n    test smoke_{case} ... ok\n\n    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 17 filtered out; finished in 0.01s\n\n"
+            )
+        })
+        .collect();
+    let stdout = format!(
+        "running 1 test\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n\
+        {summary}\n{successes}\
+         integration executed=220; clock proof passed\n\
+         linux-preflight: all fixture-independent lanes passed; full fixtures/doctests/scripts/Postgres remain in CI/Mac gates\n",
+        summary = "     Summary [ 164.065s] 219 tests run: 219 passed, 0 skipped",
+    );
+    // Both artifact paths appear in the recovery hint. Exercise a long root
+    // even on runners whose default temporary directory has a short name.
+    for dir in [
+        tempfile::tempdir().unwrap(),
+        tempfile::Builder::new()
+            .prefix(&"completion-artifacts-".repeat(6))
+            .tempdir()
+            .unwrap(),
+    ] {
+        let (status, completion) = gate_tail_agent_text_in(
+            &dir,
+            "bash scripts/linux-preflight.sh",
+            &stdout,
+            "    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.29s\n",
+            Default::default(),
+        );
+        for (name, preview) in [("status", &status), ("completion", &completion)] {
+            for line in [
+                "     Summary [ 164.065s] 219 tests run: 219 passed, 0 skipped",
+                "integration executed=220; clock proof passed",
+                "linux-preflight: all fixture-independent lanes passed; full fixtures/doctests/scripts/Postgres remain in CI/Mac gates",
+                "cargo test total: 220 passed, 0 failed, 0 ignored across 220 binaries",
+                "    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.29s",
+            ] {
+                assert!(
+                    preview.lines().any(|actual| actual == line),
+                    "missing whole line {line:?} from {name}:\n{preview}"
+                );
+            }
+        }
+        let hint = status.lines().find(|line| is_recovery_marker(line)).unwrap();
+        assert!(hint.starts_with("[truncated output; full output: read "));
+        assert_eq!(
+            completion.lines().filter(|line| is_recovery_marker(line)).collect::<Vec<_>>(),
+            [hint],
+            "the exact recovery hint belongs in the completion once"
+        );
+        let body = completion.rsplit_once("\nshown ").unwrap().0;
+        assert!(preview_body_bytes(body, true) <= completion_preview_threshold(true), "{body}");
+    }
+}
+
+#[test]
 fn gate_tail_masked_completion_keeps_verdict() {
     // A credential in the output sends the completion through the masked
     // re-render, which must repair stdout's verdict like bash_status does.
@@ -1036,12 +1134,12 @@ fn gate_tail_repeated_endings_do_not_expand_soft_cap() {
         .collect::<String>();
     let stderr = cargo_verdict_noise("stderr context", 2000) + "ok\n";
     let (foreground, completion) = gate_tail_agent_text("custom-command", &stdout, &stderr);
-    for (text, cap) in [
-        (foreground, FINAL_OUTPUT_CAP_BYTES),
-        (completion, completion_preview_threshold(true)),
+    for (text, cap, hint_is_overhead) in [
+        (foreground, FINAL_OUTPUT_CAP_BYTES, false),
+        (completion, completion_preview_threshold(true), true),
     ] {
         let body = text.rsplit_once("\nshown ").unwrap().0;
-        assert!(body.len() <= cap, "repeated endings exhausted the cap");
+        assert!(preview_body_bytes(body, hint_is_overhead) <= cap, "repeated endings exhausted the cap");
         assert!(body.ends_with("ok"));
     }
 }
@@ -1304,6 +1402,43 @@ fn cargo_verdict_nextest_keeps_panic_location() {
     for text in [foreground, completion] {
         assert!(text.contains("thread 'fails' panicked at src/lib.rs:42:9:"));
     }
+}
+
+#[test]
+fn cargo_verdict_failed_nextest_keeps_whole_lines_under_pressure() {
+    let summary = "     Summary [1709.225s] 5940 tests run: 5837 passed, 103 failed, 10 skipped";
+    let error = "error: test run failed";
+    let mut stderr = String::new();
+    for case in 0..103 {
+        let name = format!("worker::checkout::tests::background_job_{case:03}_keeps_external_files");
+        let location = if case == 102 { 271 } else { 173 };
+        stderr.push_str(&format!(
+            "        FAIL [   0.004s] prefrontal-base {name}\n  stdout ───\n\n    running 1 test\n    test {name} ... FAILED\n\n    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 5939 filtered out; finished in 0.01s\n\n  stderr ───\n    thread '{name}' panicked at crates\\worker\\src\\checkout.rs:{location}:9:\n    checkout did not finish\n\n"
+        ));
+    }
+    stderr.push_str(&format!("────────────\n{summary}\n{error}\nrunner finished\n"));
+    let dir = tempfile::Builder::new()
+        .prefix(&"completion-artifacts-".repeat(6))
+        .tempdir()
+        .unwrap();
+    let (_, completion) = cargo_verdict_agent_text_in(
+        &dir,
+        "cargo nextest run -p prefrontal-base --lib --test-threads 1 --no-fail-fast",
+        "wrapper finished\r\n",
+        &stderr.replace('\n', "\r\n"),
+        100,
+    );
+    for line in [summary, error, "wrapper finished", "runner finished"] {
+        assert!(completion.lines().any(|shown| shown == line), "{completion}");
+    }
+    assert!(!completion.contains("...<truncated "), "{completion}");
+    assert!(completion.contains("checkout.rs:173:9:"), "{completion}");
+    assert!(completion.contains("checkout.rs:271:9:"), "{completion}");
+    assert!(completion.lines().any(|line| {
+        stderr.lines().any(|source| source == line)
+            && (line.contains(" FAIL [") || line.ends_with(" ... FAILED"))
+    }), "{completion}");
+    assert!(completion.lines().last().unwrap().ends_with(" lines (cap)"));
 }
 
 #[test]

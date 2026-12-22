@@ -63,6 +63,8 @@ crates/aft/tests/fixtures/rich_ui/** -text
 # exact bytes; Windows checkout conversion must not rewrite their line endings.
 crates/aft/tests/fixtures/agent_data/** -text
 crates/aft-edit/tests/fixtures/agent_data/** -text
+# Header edit tests compare the fixture to LF-joined patch output byte-for-byte.
+crates/aft-edit/tests/fixtures/split-extern.h text eol=lf
 # Preserve checksum-pinned runner send samples byte-for-byte on Windows too.
 crates/aft/tests/fixtures/llm-runner/** -text
 # Secret-approval and Cingulate secret_use vectors are pinned by the owners'
@@ -99,8 +101,10 @@ test-vectors/** -text
 # platform (Windows autocrlf would otherwise serve and hash CRLF bytes).
 crates/aft-subc/src/subc/tool_views/*.ui text eol=lf
 crates/aft-subc/src/subc/tool_views/*.json text eol=lf
+crates/aft-subc/src/subc/tool_views/read_side/*.ui text eol=lf
 crates/aft-subc/src/subc/rich_ui/notices/*.ui text eol=lf
 crates/aft/tests/fixtures/tool_views/phone-reader-*/** -text
+crates/aft/tests/fixtures/tool_views/aft-provider-views-*/** -text
 crates/aft/tests/fixtures/notice-records/phone-reader-*/** -text
 # The settings schema is compared byte-for-byte with the generated editor
 # schema, so it must stay LF on every platform.

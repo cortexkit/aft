@@ -42,9 +42,13 @@ pub fn handle_first_index_search_deferred(
             .capped(reply_deadline),
     );
     let owner = aft_base::spend_usage::current_owner();
+    let reply_names = crate::host_tool_names::ReplyToolNames::current();
+    let display = crate::capture::current();
     #[cfg(test)]
     let before_wait = test_signals::BEFORE_WAIT.take();
     std::thread::spawn(move || {
+        let _names = reply_names.enter();
+        let _display = crate::capture::enter(display);
         #[cfg(test)]
         test_signals::BEFORE_WAIT.set(before_wait);
         let _owner = aft_base::spend_usage::enter_owner(owner);

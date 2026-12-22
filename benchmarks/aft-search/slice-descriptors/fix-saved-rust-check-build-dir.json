@@ -1,0 +1,8 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "slices": ["saved-rust-check-build-dir"],
+  "note": "Language-server diagnostics only: a saved Rust check stays valid when rust-analyzer's build directory setting differs between two starts (lsp/completed_rust_check.rs), plus its regression test. Search ranking is unchanged."
+}

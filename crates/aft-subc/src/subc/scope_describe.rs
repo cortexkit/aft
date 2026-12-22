@@ -139,7 +139,9 @@ pub fn start_for_speech(
         control,
         executor.clone(),
         poll_interval(),
-        erase_scope_source(move || work_scopes(executor.clone(), watched_runs.clone())),
+        erase_scope_source(move |census| {
+            work_scopes(executor.clone(), watched_runs.clone(), census)
+        }),
         Some(speech),
         Some(run_scopes),
         #[cfg(test)]
@@ -188,6 +190,23 @@ fn trigger_describe(
 type ScopeReference = (String, String);
 type ProbeGroup = Vec<(scope_watch::Key, ScopeStamp, bool)>;
 
+/// Change hints for one test's worker. The real hints are process-wide, so
+/// other tests' shells and calls would decide what this worker reads.
+#[cfg(test)]
+#[derive(Default)]
+struct TestHints {
+    notify: Notify,
+    revisions: [std::sync::atomic::AtomicU64; 4],
+}
+
+#[cfg(test)]
+impl TestHints {
+    fn changed(&self, source: scope_watch::Source) {
+        self.revisions[source.index()].fetch_add(1, std::sync::atomic::Ordering::Release);
+        self.notify.notify_waiters();
+    }
+}
+
 #[cfg(test)]
 struct TestGrantSweep {
     control: Arc<readiness::DaemonControl>,
@@ -209,7 +228,9 @@ pub fn start(
         control,
         executor.clone(),
         poll_interval(),
-        erase_scope_source(move || work_scopes(executor.clone(), watched_runs.clone())),
+        erase_scope_source(move |census| {
+            work_scopes(executor.clone(), watched_runs.clone(), census)
+        }),
         None,
         Some(run_scopes),
         #[cfg(test)]
@@ -243,7 +264,7 @@ fn start_with_scope_source_and_notifier<F, Fut>(
     executor: Arc<Executor>,
     interval: Duration,
     scope_source: F,
-    unnotified_source: Option<Notify>,
+    test_hints: Option<Arc<TestHints>>,
 ) -> (
     ScopeDescribes,
     mpsc::UnboundedReceiver<EndedScope>,
@@ -257,7 +278,7 @@ where
         control,
         executor,
         interval,
-        erase_scope_source(move || {
+        erase_scope_source(move |_| {
             let source = scope_source();
             async move {
                 let mut inventory = scope_watch::Inventory::default();
@@ -268,20 +289,20 @@ where
         None,
         None,
         None,
-        unnotified_source,
+        test_hints,
     )
 }
 
 type InventoryFuture =
     std::pin::Pin<Box<dyn std::future::Future<Output = scope_watch::Inventory> + Send + 'static>>;
-type ScopeSource = Arc<dyn Fn() -> InventoryFuture + Send + Sync>;
+type ScopeSource = Arc<dyn Fn(scope_watch::Census) -> InventoryFuture + Send + Sync>;
 
 fn erase_scope_source<F, Fut>(source: F) -> ScopeSource
 where
-    F: Fn() -> Fut + Send + Sync + 'static,
+    F: Fn(scope_watch::Census) -> Fut + Send + Sync + 'static,
     Fut: std::future::Future<Output = scope_watch::Inventory> + Send + 'static,
 {
-    Arc::new(move || Box::pin(source()))
+    Arc::new(move |census| Box::pin(source(census)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -293,7 +314,7 @@ fn start_with_scope_source_impl(
     speech: Option<super::speech_startup::Readiness>,
     run_scopes: Option<Arc<super::run_scope::RunScopes>>,
     #[cfg(test)] test_grant_sweep: Option<TestGrantSweep>,
-    #[cfg(test)] unnotified_source: Option<Notify>,
+    #[cfg(test)] test_hints: Option<Arc<TestHints>>,
 ) -> (
     ScopeDescribes,
     mpsc::UnboundedReceiver<EndedScope>,
@@ -377,13 +398,13 @@ fn start_with_scope_source_impl(
         let mut indexed = IndexedScopes::default();
         let notifier = scope_watch::notifier();
         #[cfg(test)]
-        let notifier = unnotified_source.as_ref().unwrap_or(notifier);
+        let notifier = test_hints.as_ref().map_or(notifier, |hints| &hints.notify);
         let revisions = || {
-            // An isolated fake inventory never publishes a revision. Other
-            // tests' process-wide changes must not hide its missing hint.
             #[cfg(test)]
-            if unnotified_source.is_some() {
-                return [0; 4];
+            if let Some(hints) = &test_hints {
+                return std::array::from_fn(|i| {
+                    hints.revisions[i].load(std::sync::atomic::Ordering::Acquire)
+                });
             }
             scope_watch::revisions()
         };
@@ -403,8 +424,10 @@ fn start_with_scope_source_impl(
                 refresh.changed();
             }
             if refresh.due() {
-                inventory_revision = revisions();
-                let mut refreshed = scope_source().await;
+                let now = revisions();
+                let read = refresh.census(&inventory, inventory_revision, now);
+                inventory_revision = now;
+                let mut refreshed = scope_source(read).await;
                 refreshed.retain_unread(&inventory);
                 indexed.refresh(&inventory, &refreshed);
                 inventory = refreshed;
@@ -413,7 +436,7 @@ fn start_with_scope_source_impl(
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) =
                     Some(Arc::new(indexed.all().keys().cloned().collect()));
-                refresh.at = None;
+                refresh.done();
             }
             let all_scopes = indexed.all();
             speech_pending.retain(|key| all_scopes.contains_key(key) || cleanup_keys.contains(key));
@@ -617,6 +640,7 @@ fn start_with_scope_source_impl(
                     if let Some(service)=&ready_speech { if speech_pending.remove(&stamp_key(&stamp)) || confirmed.insert(stamp_key(&stamp)) {
                         indexed.mark_dirty();
                         let key = stamp_key(&stamp);
+                        watches.distrust(&key);
                         cleanup_keys.insert(key.clone());
                         accept_confirmed_end(&executor, run_scopes.as_deref(), &control.metrics, &stamp);
                         let service=service.clone();
@@ -637,11 +661,11 @@ fn start_with_scope_source_impl(
                     // An idle route needs no RPC; parked consent asks still
                     // need a scope-end determination even without a process.
                     inventory_revision = revisions();
-                    let mut current = scope_source().await;
+                    let mut current = scope_source(scope_watch::Census::Full).await;
                     current.retain_unread(&inventory);
                     indexed.refresh(&inventory, &current);
                     inventory = current;
-                    refresh.at = None;
+                    refresh.done();
                     let scopes = indexed.all();
                     let key = stamp_key(&stamp);
                     // Let the test daemon observe the exact Goodbye snapshot,
@@ -662,7 +686,7 @@ fn start_with_scope_source_impl(
                     if verifications.deadline().is_some_and(|due| due <= tokio::time::Instant::now()) { continue; }
                     if tokio::time::Instant::now() >= next_backstop {
                         let now = revisions();
-                        let mut refreshed = scope_source().await;
+                        let mut refreshed = scope_source(scope_watch::Census::Full).await;
                         refreshed.retain_unread(&inventory);
                         watches.health.drift_repairs += refreshed.warn_drift(&inventory, inventory_revision, now);
                         indexed.refresh(&inventory, &refreshed);
@@ -674,7 +698,7 @@ fn start_with_scope_source_impl(
                     let scan_due = tokio::time::Instant::now() >= next_scan;
                     if scan_due {
                         inventory_revision = revisions();
-                        let mut refreshed = scope_source().await;
+                        let mut refreshed = scope_source(scope_watch::Census::Full).await;
                         refreshed.retain_unread(&inventory);
                         indexed.refresh(&inventory, &refreshed);
                         inventory = refreshed;
@@ -753,6 +777,7 @@ fn start_with_scope_source_impl(
                             crate::slog_info!("scope diagnostic phase=describe_ended scope_epoch={}", stamp.scope_epoch);
                             if confirmed.insert(key.clone()) {
                                 indexed.mark_dirty();
+                                watches.distrust(&key);
                                 accept_confirmed_end(&executor, run_scopes.as_deref(), &control.metrics, &stamp);
                                 if strict_end.is_some() {
                                     speech_pending.insert(key.clone());
@@ -845,17 +870,21 @@ mod watch_tests;
 async fn work_scopes(
     executor: Arc<Executor>,
     run_scopes: Arc<super::run_scope::RunScopes>,
+    census: scope_watch::Census,
 ) -> scope_watch::Inventory {
     tokio::task::spawn_blocking(move || {
         let mut scopes = scope_watch::Inventory::default();
-        scopes.add(
-            scope_watch::Source::Shell,
-            executor
-                .actor_contexts()
-                .into_iter()
-                .flat_map(|ctx| ctx.bash_background().live_scope_stamps())
-                .collect::<Vec<_>>(),
-        );
+        match census {
+            scope_watch::Census::Full => scopes.add(
+                scope_watch::Source::Shell,
+                executor
+                    .actor_contexts()
+                    .into_iter()
+                    .flat_map(|ctx| ctx.bash_background().live_scope_stamps())
+                    .collect::<Vec<_>>(),
+            ),
+            scope_watch::Census::KeepShell => scopes.keep_shell = true,
+        }
         scopes.add(
             scope_watch::Source::Parked,
             run_scopes
@@ -941,7 +970,8 @@ async fn work_scopes(
         scopes
     })
     .await
-    .unwrap_or_default()
+    // A census that panicked says nothing about which scopes AFT holds.
+    .unwrap_or_else(|_| scope_watch::Inventory::unread())
 }
 
 #[cfg(all(test, unix))]
@@ -1275,7 +1305,7 @@ mod tests {
         use tool_provider::{LedgerEdge, RouteRole};
         let (dir, root) = test_support::test_root("scope-end-after-admission");
         let ctx = test_support::test_ctx();
-        let db = Arc::new(StdMutex::new(
+        let db = Arc::new(crate::db::DbMutex::new(
             crate::db::open(&dir.path().join("aft.db")).unwrap(),
         ));
         ctx.set_db(db.clone());
@@ -1466,7 +1496,7 @@ mod tests {
             config.project_root = Some(root.as_path().into());
             config.storage_dir = Some(dir.path().join("store"));
         });
-        let db = Arc::new(StdMutex::new(
+        let db = Arc::new(crate::db::DbMutex::new(
             crate::db::open(&dir.path().join("aft.db")).unwrap(),
         ));
         ctx.set_db(db.clone());
@@ -1552,7 +1582,7 @@ mod tests {
             Box::new(crate::parser::TreeSitterProvider::new()),
             config.clone(),
         ));
-        ctx.set_db(Arc::new(StdMutex::new(
+        ctx.set_db(Arc::new(crate::db::DbMutex::new(
             crate::db::open(&ctx.storage_dir().join("aft.db")).unwrap(),
         )));
         let stamp: ScopeStamp = serde_json::from_value(json!({

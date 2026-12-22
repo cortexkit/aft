@@ -105,6 +105,7 @@ export {
   withBashPermissionLoop,
 } from "./bash-permissions.js";
 export { formatBashRemoteTiming } from "./bash-reminder.js";
+export { BashReminderFreshness } from "./bash-reminder-freshness.js";
 export {
   formatBashOutputPages,
   formatWatchLineBatch,

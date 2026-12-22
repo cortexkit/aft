@@ -461,7 +461,7 @@ impl BgTaskRegistry {
                 state.metadata.status.is_terminal()
                     && !state.metadata.completion_delivered
                     && state.metadata.launching_identity.is_none()
-                    && (self.should_retire_foreign_delivery(&task.session_id, binding_session_id)
+                    && (self.should_retire_foreign_completion(&task.session_id, binding_session_id)
                         || !task.paths.dir.exists())
             })?;
         if !should_retire {
@@ -1238,6 +1238,10 @@ impl BgTaskRegistry {
             .folder_grants
             .is_some()
             .then(|| (metadata.task_id.clone(), metadata.session_id.clone()));
+        self.await_foreign_kill(&metadata);
+        // Lets a test start another registry's kill after the check above.
+        #[cfg(test)]
+        wait_on_kill_signal_gate_for_test(&format!("{}:before-exit-probe", metadata.task_id));
         let (marker, process_alive, memory_reason) =
             self.replay_exit_observation(&mut metadata, &paths, process_is_alive);
         match metadata.status {
@@ -1357,6 +1361,35 @@ impl BgTaskRegistry {
             self.stop_if_folder_grant_revoked(&task_id, &session, self.grant_db());
         }
         Ok(())
+    }
+
+    /// Another registry in this process may be killing this saved command:
+    /// after a restart, a session stop recovers it into a private registry
+    /// while startup recovery or a project bind replays it here. The command
+    /// dies at that kill's signal, before the kill writes its exit marker, so
+    /// observing it now would record a stopped command's outcome as unknown.
+    /// Wait, bounded like any reader of a kill in flight, for the kill to
+    /// write its outcome first. Replay checks before observing the command and
+    /// again once it finds the command gone without a marker, since a kill can
+    /// start between the two.
+    pub(super) fn await_foreign_kill(&self, metadata: &PersistedTask) {
+        if metadata.remote.is_some()
+            || !matches!(
+                metadata.status,
+                BgTaskStatus::Starting | BgTaskStatus::Running | BgTaskStatus::Killing
+            )
+        {
+            return;
+        }
+        let Some(order) = DbWriteOrder::lookup(&metadata.session_id, &metadata.task_id) else {
+            return;
+        };
+        if !order.kill_in_flight() {
+            return;
+        }
+        #[cfg(test)]
+        wait_on_kill_signal_gate_for_test(&format!("{}:awaiting-foreign-kill", metadata.task_id));
+        order.wait_for_kills(KILL_IN_FLIGHT_WAIT);
     }
 
     pub(super) fn replay_session_from_db(

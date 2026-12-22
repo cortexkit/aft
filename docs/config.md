@@ -35,9 +35,13 @@ example `{"dev":{"text_overrides":{"short-bash":"/srv/bench/short-bash.json"}}}`
 Select one for a `tool.catalog` request with `params.text_override`, and check
 the reply's `text_override` for the name and SHA-256 digest of the loaded file.
 The file must have `"v": 1`; its optional `tools`, `system_text`, and `guides`
-objects replace catalog text. `system_text` accepts `code`, `commands`, and
+objects override the catalog. `system_text` accepts `code`, `commands`, and
 `scope`, and replaces only sections that would otherwise render. Tool parameter
 paths use dots for properties and `[]` for array items (e.g. `edits[].oldString`).
+In `tools.<tool>.parameters`, a string replaces the description and `null` hides
+an optional parameter from the catalog; hiding a required parameter is refused.
+The reply's `schema_digest` still hashes the original admission schema, not the
+narrowed catalog schema. Call pins stay unchanged and hidden arguments still work.
 Files reload when changed; `aft.status` shows loaded and invalid overrides.
 Hiding `read` does not change the edit schema. Turn off hashline when benchmarking
 an override that hides `read`, since the model can no longer get the line tags that edits need.
@@ -370,6 +374,9 @@ Omit an optional setting instead of using `null`.
   // Harness blocks and project config can only add names; a project cannot
   // disable aft_safety or a host tool slot. Unknown names are kept and
   // reported once per load. Pi/OMP have no apply_patch or glob tools.
+  // In the CortexKit stack (runner sessions) AFT applies none of this list,
+  // the built-in default included: the persona picks each session's tools.
+  // The OpenCode and Pi plugins keep it.
   "disabled_tools": ["aft_move", "aft_delete"],
 
   // Background indexes. Each defaults on and builds independently of which
@@ -395,7 +402,7 @@ Omit an optional setting instead of using `null`.
   // in standalone mode. Other providers are "openai_compatible" (any /v1/embeddings
   // endpoint) and "ollama" (self-hosted at /api/embeddings).
   //
-  // USER-only fields: "backend", "base_url", "api_key", "api_key_env" (project config cannot
+  // USER-only fields: "backend", "base_url", and "api_key" (project config cannot
   // inject these — strict-allowlist trust boundary). Project config can tune
   // "model", "query_instruction", "timeout_ms", "max_batch_size", "max_files",
   // and "max_input_tokens".
@@ -411,8 +418,9 @@ Omit an optional setting instead of using `null`.
                                          // fastembed and other model families remain bare. This does not
                                          // change document vectors or trigger an index rebuild.
     // "base_url": "https://api.openai.com/v1",   // required for openai_compatible / ollama
+    // "base_url": "{env:EMBEDDING_BASE_URL}/v1", // environment variable in a URL
     // "api_key": "{vault:apikey:openai}",         // CortexKit: vault reference (not the key)
-    // "api_key_env": "OPENAI_API_KEY",            // standalone only: environment variable name
+    // "api_key": "{env:OPENAI_API_KEY}",         // standalone only: environment variable reference
     "timeout_ms": 25000,                // INDEX BUILD request floor. HTTP batch deadlines scale with
                                          // batch size and a successful wall-time-per-item EMA (25% new,
                                          // 75% prior) with 2x safety. Before the first success, the
@@ -711,8 +719,9 @@ Hashline mode needs both the `read` and `edit` tools. If `disabled_tools` remove
                                   //   jina-reranker-v1-turbo or gte-reranker-modernbert-base.
                                   // remote: required; synapse: omit for its default reranking model.
       // "endpoint": "https://host/v1",   // remote only: base URL; AFT appends /rerank
+      // "endpoint": "{env:RERANK_BASE_URL}/v1", // environment variable in a URL
       // "api_key": "{vault:apikey:voyage}", // remote on CortexKit: vault reference (not the key)
-      // "api_key_env": "RERANK_API_KEY",  // remote in standalone: environment variable name
+      // "api_key": "{env:RERANK_API_KEY}",  // remote in standalone: environment variable reference
       "top_n": 20,                // results reranked per search (default 20, at most 200; the
                                   //   backend caps it too: 64 for onnx, 20 for remote and synapse)
       "timeout_ms": 1500          // budget per search (default 1500, clamped to 50..15000)
@@ -728,9 +737,11 @@ What gets reranked:
 - Each candidate is scored as `path:line`, a name line (the symbol's name, or for a whole-file result the query's identifier found in the file, else the file name), and up to about 1 KB of its text.
 - Scoring never blocks a search. While a backend is still being built, or when it times out, is busy or fails, the search keeps the fused order and appends `(rerank skipped: <reason>)` to the response. The first outcome for a result list (an order or a skip) is reused for every later page of that list, so pages never repeat or lose results.
 
-**Trust boundary:** `search.rerank` is user config. A project config may only set `"backend": "off"`; any other project-tier rerank key, including `backend` set to something else, `model`, `endpoint`, `api_key`, `api_key_env`, `top_n` and `timeout_ms`, is dropped with a configuration warning. The same applies to a project `harnesses.<name>.search` block. A repository can turn reranking off for itself, but it cannot turn it on or point it at a server.
+**Trust boundary:** `search.rerank` is user config. A project config may only set `"backend": "off"`; any other project-tier rerank key, including `backend` set to something else, `model`, `endpoint`, `api_key`, `top_n` and `timeout_ms`, is dropped with a configuration warning. The same applies to a project `harnesses.<name>.search` block. A repository can turn reranking off for itself, but it cannot turn it on or point it at a server.
 
-For `semantic.api_key` and `search.rerank.api_key`, use a `{vault:<credential id>}` reference in user config. AFT declares read access to the vault's embedding-provider group; keys in that group work with no extra grant. AFT refuses literal keys in both settings. It reads vault keys ahead of use and refreshes them every five minutes. If the embedding key is unavailable, meaning search falls back to word matches. If the reranking key is unavailable, search keeps the original result order. Standalone OpenCode and Pi have no vault; use `api_key_env` there instead.
+Under CortexKit, use a `{vault:<credential id>}` reference in user config for `semantic.api_key` and `search.rerank.api_key`. AFT declares read access to the vault's embedding-provider group; keys in that group work with no extra grant. AFT refuses literal keys in both settings. It reads vault keys ahead of use and refreshes them every five minutes. If the embedding key is unavailable, meaning search falls back to word matches. If the reranking key is unavailable, search keeps the original result order.
+
+In standalone mode, including standalone OpenCode and Pi, use `{env:NAME}` in these API key settings instead. In either mode, `semantic.base_url` and `search.rerank.endpoint` accept `{env:NAME}` as the whole value or as part of the URL. `NAME` must match `[A-Za-z_][A-Za-z0-9_]*`; file references, nested references and defaults are not supported. If a variable is missing or empty, AFT warns and treats the setting as unset. Run `aft doctor --fix` to migrate an existing `api_key_env` setting.
 
 Backends:
 
@@ -881,6 +892,8 @@ Head agents can use AFT's read-only tools in the main checkout and linked worktr
 ```
 
 These are the defaults. Sessions authenticated as Alfonso workers use `worker`; heads, standalone invocations and other trusted sessions without that worker identity use `head`. Untrusted binds, including `mcp:*` and unverified principals, always use `strict`, even when both configured roles are `off`. A project may only harden a role (`off` < `credentials` < `standard` < `strict`), never loosen the user's choice. If a project sets only one role, the other stays unchanged. Project `read_deny` entries accumulate. The user-only `write_allow` adds grants to `strict` only; it does not carve out exceptions to fixed denies. Live changes apply to new commands; running tasks keep their original profile.
+
+`sandbox.close_cortexkit_data` defaults to `false`. Turn it on to restore the AFT 0.68.0 file-tool refusal for the whole CortexKit data folder, including files directly in it (`~/.local/share/cortexkit` or `$XDG_DATA_HOME/cortexkit`). A session can still read its own command output and saved tool output. Worker checkouts under `alfonso/worktrees` and the `staging` folder keep their usual access rules. A project can turn the setting on but cannot override a user's `true`. Live changes apply to new file-tool calls; this setting does not change the shell sandbox.
 
 - **`off`** installs no OS sandbox. AFT's file-tool permission asks still apply. Governed `gh`, Git co-author hooks and credential stripping are independent of the OS policy; Unix worker launches retain the short private task temporary directory even with this profile.
 - **`credentials`** is allow-by-default on macOS. It blocks the credential sources and `sandbox.read_deny` paths below, and limits worker signals. Other paths remain open: for example, a head can read CortexKit data and write to other checkouts. See the Linux and Windows limits below.

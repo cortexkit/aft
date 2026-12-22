@@ -98,7 +98,7 @@ pub(super) fn task_history_fixture(
     }
 
     let app = crate::test_app();
-    app.set_db(Arc::new(std::sync::Mutex::new(db)));
+    app.set_db(Arc::new(crate::db::DbMutex::new(db)));
     let executor = Executor::new();
     for root in roots {
         let ctx = AppContext::from_app(

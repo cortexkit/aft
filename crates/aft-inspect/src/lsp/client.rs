@@ -13,7 +13,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 
 use super::initialize_cancellation::InitializeCancellation;
-use super::writer::LspWriter;
+use super::writer::{InitializeWrite, LspWriter};
 use crate::lsp::child_registry::LspChildRegistry;
 use crate::lsp::jsonrpc::{
     Notification, Request, RequestId, Response as JsonRpcResponse, ServerMessage,
@@ -1179,6 +1179,7 @@ pub struct LspClient {
     pub(super) teardown: TeardownMode,
     pub(crate) instance: ServerInstanceId,
     analysis_progress: WorkDoneAnalysis,
+    pub(super) sourcekit_index: super::sourcekit::IndexProgress,
     pub(crate) runtime_note: Option<String>,
     pub(crate) rust_cargo_disabled_for_worker: bool,
     kind: ServerKind,
@@ -1214,6 +1215,7 @@ pub struct LspClient {
     diagnostic_caps: Option<ServerDiagnosticCapabilities>,
     pub(super) supports_pyright_restart: bool,
     pub(super) pyright_scoped_inputs: Option<blake3::Hash>,
+    pub(super) typescript_scoped_inputs: super::manager::watched_freshness::TypescriptProjectCache,
     diagnostic_registrations: Arc<Mutex<super::diagnostic_registration::DiagnosticRegistrations>>,
     allow_diagnostic_registration: Arc<AtomicBool>,
     pull_diagnostics_disabled: bool,
@@ -1795,12 +1797,14 @@ impl LspClient {
             diagnostic_caps: None,
             supports_pyright_restart: is_pyright_launcher,
             pyright_scoped_inputs: None,
+            typescript_scoped_inputs: Default::default(),
             diagnostic_registrations,
             allow_diagnostic_registration,
             pull_diagnostics_disabled: false,
             rust_analyzer_quiescent,
             rust_analyzer_failure: None,
             analysis_progress: WorkDoneAnalysis::default(),
+            sourcekit_index: super::sourcekit::IndexProgress::default(),
             rust_analyzer_warning: None,
             rust_workspace_check_owed_since: None,
             rust_flycheck_running: HashMap::new(),
@@ -1879,6 +1883,13 @@ impl LspClient {
     ) -> Result<lsp_types::InitializeResult, LspError> {
         self.ensure_can_send()?;
         self.state = ServerState::Initializing;
+        // The request write, reply and initialized notification share one
+        // handshake budget, even if the server is slow to start reading stdin.
+        let deadline = Instant::now() + timeout.min(HANDSHAKE_REQUEST_TIMEOUT);
+        let write_budget = InitializeWrite {
+            deadline,
+            cancellation: startup.cloned(),
+        };
 
         let root_url = path_to_uri(workspace_root)?;
         let root_uri = lsp_types::Uri::from_str(root_url.as_str()).map_err(|_| {
@@ -1963,24 +1974,25 @@ impl LspClient {
         if let Some(initialization_options) = initialization_options {
             params_value["initializationOptions"] = initialization_options;
         }
-        if matches!(&self.kind, ServerKind::Rust | ServerKind::Python)
-            || matches!(&self.kind, ServerKind::Custom(id) if id.as_ref() == "basedpyright")
+        if self.kind == ServerKind::Rust
+            || super::analysis_progress::tracks_work_done_progress(&self.kind)
         {
-            // rust-analyzer's compiler checks and Pyright's background analysis
-            // need server-initiated progress so inspect can wait for completion.
+            // Inspect uses server-initiated progress to tell when compiler
+            // checks, background analysis or SourceKit indexing have finished.
             params_value["capabilities"]["window"] = json!({ "workDoneProgress": true });
         }
 
         let params = serde_json::from_value::<lsp_types::InitializeParams>(params_value)?;
 
-        let request = self.start_request_value_with_cancellation(
+        let request = self.start_request_value_with_budget(
             <lsp_types::request::Initialize as lsp_types::request::Request>::METHOD,
             params,
-            startup.cloned(),
+            Some(write_budget.clone()),
         )?;
-        let result_value = request.wait_with_cancellation(
-            timeout.min(HANDSHAKE_REQUEST_TIMEOUT),
+        let result_value = request.wait_until(
+            deadline,
             startup.map(Arc::as_ref),
+            TimeoutLiveness::CheckSilence,
         )?;
         let result: lsp_types::InitializeResult = serde_json::from_value(result_value.clone())?;
 
@@ -2016,7 +2028,7 @@ impl LspClient {
             Some(json!({})),
         );
         self.writer
-            .send_startup(serde_json::to_string(&notification)?, startup.cloned())?;
+            .send_with_budget(serde_json::to_string(&notification)?, Some(write_budget))?;
         self.last_used_at = Instant::now();
         self.state = ServerState::Ready;
         Ok(result)
@@ -2929,6 +2941,10 @@ impl LspClient {
         self.start_request_value(R::METHOD, params)
     }
 
+    pub(super) fn observed_wire_order(&self) -> u64 {
+        self.writer.observed_order()
+    }
+
     fn start_request_value<P>(
         &mut self,
         method: &'static str,
@@ -2937,14 +2953,14 @@ impl LspClient {
     where
         P: serde::Serialize,
     {
-        self.start_request_value_with_cancellation(method, params, None)
+        self.start_request_value_with_budget(method, params, None)
     }
 
-    fn start_request_value_with_cancellation<P>(
+    fn start_request_value_with_budget<P>(
         &mut self,
         method: &'static str,
         params: P,
-        startup: Option<Arc<InitializeCancellation>>,
+        startup: Option<InitializeWrite>,
     ) -> Result<PendingLspRequest, LspError>
     where
         P: serde::Serialize,
@@ -2967,7 +2983,7 @@ impl LspClient {
         let request = Request::new(id.clone(), method, (!params.is_null()).then_some(params));
         if let Err(err) = self
             .writer
-            .send_startup(serde_json::to_string(&request)?, startup)
+            .send_with_budget(serde_json::to_string(&request)?, startup)
         {
             self.remove_pending(&id);
             return Err(err);
@@ -3070,6 +3086,17 @@ impl LspClient {
         if rust_check_inputs::is_rust_check_input(N::METHOD) {
             self.note_rust_check_input(order.as_ref().ok().copied());
         }
+        if self.kind == ServerKind::SourceKit
+            && N::METHOD == "workspace/didChangeWatchedFiles"
+            && super::sourcekit::watched_swift_input(&self.root, notification.params.as_ref())
+        {
+            self.sourcekit_index.note_change(
+                order
+                    .as_ref()
+                    .copied()
+                    .unwrap_or_else(|_| self.writer.observed_order()),
+            );
+        }
         let order = order?;
         if matches!(
             N::METHOD,
@@ -3148,6 +3175,7 @@ impl LspClient {
         self.note_diagnostic_input();
         let order = self.writer.send_ordered(json);
         self.note_rust_check_input(order.as_ref().ok().copied());
+        self.note_sourcekit_document_change(uri, &order);
         let order = order?;
         crate::slog_info!(
             "lsp_protocol server={} root={} instance={:?} method=textDocument/didChange event=sent uri={} document_version={version}",
@@ -3178,9 +3206,27 @@ impl LspClient {
         self.note_diagnostic_input();
         let sent = self.writer.send_ordered(json);
         self.note_rust_check_input(sent.as_ref().ok().copied());
+        self.note_sourcekit_document_change(uri, &sent);
         sent?;
         self.last_used_at = Instant::now();
         Ok(())
+    }
+
+    fn note_sourcekit_document_change(
+        &mut self,
+        uri: &lsp_types::Uri,
+        order: &Result<u64, LspError>,
+    ) {
+        if self.kind == ServerKind::SourceKit
+            && super::sourcekit::contains_swift_input(&self.root, uri)
+        {
+            self.sourcekit_index.note_change(
+                order
+                    .as_ref()
+                    .copied()
+                    .unwrap_or_else(|_| self.writer.observed_order()),
+            );
+        }
     }
 
     /// Stop the client, using the LSP shutdown handshake unless the server is shared.
@@ -3315,6 +3361,39 @@ impl LspClient {
 
     fn stop_child(&mut self) {
         stop_tracked_child(&self.child_registry, &self.child_process, &mut self.child);
+    }
+
+    /// Stop the timed-out child before publishing a failure that can be retried.
+    pub(super) fn stop_after_initialize_timeout(&mut self) -> bool {
+        crate::slog_info!(
+            "lsp initialize cancelled server={} root={} reason=initialize handshake timeout",
+            self.kind.id_str(),
+            self.root.display()
+        );
+        // A shared daemon may be a descendant of the proxy. Use the same
+        // stdin disconnect and proxy-only fallback as shutdown, not a tree kill.
+        if self.teardown == TeardownMode::DisconnectOnly {
+            if let Err(err) = self.disconnect_proxy() {
+                crate::slog_warn!(
+                    "lsp initialize timeout teardown for {} pid={}: {err}; using crash retry backoff",
+                    self.kind.id_str(),
+                    self.child_pid,
+                );
+                return false;
+            }
+            return true;
+        }
+        self.stop_child();
+        if self.child_exited() {
+            return true;
+        }
+        crate::slog_warn!(
+            "lsp initialize timeout teardown could not confirm reap of pid={} server={} root={}; using crash retry backoff",
+            self.child_pid,
+            self.kind.id_str(),
+            self.root.display()
+        );
+        false
     }
 
     pub(super) fn wait_for_biome_startup_registration(&self, timeout: Duration) -> bool {
@@ -3623,20 +3702,35 @@ pub(crate) struct PendingLspRequest {
     received_before_request: u64,
 }
 
+enum TimeoutLiveness {
+    CheckSilence,
+    AllowSilence,
+}
+
 impl PendingLspRequest {
     /// Wait up to `timeout` for the response. If the local deadline expires,
     /// remove the pending response handler and notify the server with
     /// `$/cancelRequest` so it can stop work.
     pub(crate) fn wait(self, timeout: Duration) -> Result<Value, LspError> {
-        self.wait_with_cancellation(timeout, None)
+        self.wait_until(
+            Instant::now() + timeout,
+            None,
+            TimeoutLiveness::CheckSilence,
+        )
     }
 
-    fn wait_with_cancellation(
+    /// Cancel at the deadline without treating a silent background task as a
+    /// failed connection. Later requests can still be sent to the server.
+    pub(crate) fn wait_for_background_work(self, deadline: Instant) -> Result<Value, LspError> {
+        self.wait_until(deadline, None, TimeoutLiveness::AllowSilence)
+    }
+
+    fn wait_until(
         self,
-        timeout: Duration,
+        deadline: Instant,
         startup: Option<&InitializeCancellation>,
+        liveness: TimeoutLiveness,
     ) -> Result<Value, LspError> {
-        let deadline = Instant::now() + timeout;
         let response = loop {
             // Transport cancellation and caller abandonment both signal
             // JobCancellation. Poll it so a slow server cannot leave an abandoned
@@ -3672,7 +3766,9 @@ impl PendingLspRequest {
                 self.remove_pending();
                 let notification =
                     Notification::new("$/cancelRequest", Some(json!({ "id": self.id })));
-                if !crate::executor::current_job_cancelled() {
+                if matches!(liveness, TimeoutLiveness::CheckSilence)
+                    && !crate::executor::current_job_cancelled()
+                {
                     self.writer
                         .mark_unresponsive_if_silent(self.received_before_request);
                 }
@@ -3817,7 +3913,7 @@ fn stop_tracked_child(
     #[cfg(unix)]
     {
         registry.signal_client(process, false);
-        let grace = Instant::now() + aft_base::process::TERMINATE_GRACE;
+        let grace = Instant::now() + crate::process::TERMINATE_GRACE;
         for (deadline, force) in [(grace, false), (grace + SHUTDOWN_TIMEOUT, true)] {
             if force {
                 registry.signal_client(process, true);
@@ -3849,7 +3945,7 @@ fn stop_tracked_child(
             }
             return;
         }
-        aft_base::process::terminate_process(child);
+        crate::process::terminate_process(child);
         let _ = child.wait();
     }
 }
@@ -4084,6 +4180,30 @@ mod tests {
         );
         report.stderr_tail = "node:fs:1410\n  excerpt without an exception".into();
         assert_eq!(report.first_stderr_line().as_deref(), Some("node:fs:1410"));
+    }
+
+    #[test]
+    fn initialize_succeeds_when_fake_server_is_slow_to_read_stdin() {
+        let temp = tempfile::tempdir().unwrap();
+        let (event_tx, _event_rx) = crossbeam_channel::unbounded();
+        let env = HashMap::from([("AFT_FAKE_LSP_START_DELAY_MS".into(), "1500".into())]);
+        let mut client = LspClient::spawn(
+            ServerKind::Python,
+            temp.path().to_path_buf(),
+            &crate::fake_lsp_test_helper::fake_server_binary(),
+            &[],
+            &env,
+            event_tx,
+            LspChildRegistry::new(),
+        )
+        .expect("spawn fake server");
+        // A small initialize frame fits in the pipe even when the server is
+        // not reading. Use a frame that has to wait for the server to drain it.
+        let options = json!({ "padding": "x".repeat(2 * 1024 * 1024) });
+        client
+            .initialize_with_timeout(temp.path(), Some(options), Duration::from_secs(10))
+            .expect("the initialize handshake can wait for stdin to drain");
+        assert_eq!(client.state, ServerState::Ready);
     }
 
     #[test]

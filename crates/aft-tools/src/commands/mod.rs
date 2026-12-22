@@ -33,6 +33,7 @@ pub mod bash_regex_match;
 pub(crate) mod bash_remote_env;
 pub mod bash_status;
 pub mod bash_wait_detach;
+pub mod bash_wake_sessions;
 pub mod bash_watch;
 pub mod bash_write;
 pub mod batch;
@@ -101,6 +102,8 @@ mod meaning_query_tests;
 pub mod memory_census;
 pub mod move_file;
 pub mod move_symbol;
+#[cfg(test)]
+mod mutation_scan_tests;
 pub mod policy_environment;
 pub use crate::grep_executor::multi_path;
 #[cfg(test)]
@@ -145,6 +148,7 @@ pub enum FilePageFailure<'a> {
     PatchMiss {
         path: &'a std::path::Path,
         failure_index: usize,
+        hunk_index: usize,
         miss: crate::patch::apply::PatchMiss<'a>,
     },
 }
@@ -189,6 +193,8 @@ mod callgraph_session_latency_bench;
 mod callgraph_side_copies_tests;
 pub(crate) mod data_callgraph;
 pub(crate) mod data_search;
+#[cfg(test)]
+mod idle_eviction_tests;
 pub mod parent_query;
 #[cfg(test)]
 mod parent_query_tests;

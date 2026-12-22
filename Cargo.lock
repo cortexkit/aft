@@ -21,10 +21,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 name = "aft-base"
 version = "0.74.0"
 dependencies = [
- "aft-secret-rules",
  "aft-store",
- "async-compression",
- "base64 0.22.1",
  "blake3",
  "bytes",
  "cortexkit-paths",
@@ -34,26 +31,18 @@ dependencies = [
  "crossbeam-channel",
  "env_logger",
  "filetime",
- "flate2",
- "futures-util",
  "getrandom 0.3.4",
  "glob",
- "htmd",
- "http-body-util",
- "hyper",
- "hyper-util",
  "ignore",
  "jsonc-parser",
  "libc",
- "libproc",
  "log",
- "markup5ever_rcdom",
  "memchr",
  "parking_lot",
  "portable-pty",
  "rayon",
- "rcgen",
  "regex",
+ "regex-automata",
  "reqwest",
  "rusqlite",
  "rustc-demangle",
@@ -73,16 +62,24 @@ dependencies = [
  "tikv-jemalloc-sys",
  "tikv-jemallocator",
  "tokio",
- "tokio-rustls",
  "tokio-util",
- "toml",
- "tower-layer",
- "tower-service",
  "url",
  "vt100",
  "which",
  "windows-sys 0.61.2",
  "zeroize",
+]
+
+[[package]]
+name = "aft-compress"
+version = "0.74.0"
+dependencies = [
+ "aft-base",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml",
 ]
 
 [[package]]
@@ -151,12 +148,14 @@ name = "aft-engine"
 version = "0.74.0"
 dependencies = [
  "aft-base",
+ "aft-compress",
  "aft-db",
  "aft-edit",
  "aft-github",
  "aft-index",
  "aft-inspect",
  "aft-lsp-install",
+ "aft-net",
  "aft-parse",
  "aft-secret-rules",
  "aft-shell",
@@ -307,6 +306,7 @@ dependencies = [
  "aft-base",
  "aft-db",
  "aft-edit",
+ "aft-net",
  "aft-store",
  "apollo-parser",
  "base64 0.22.1",
@@ -327,6 +327,7 @@ dependencies = [
  "serde_jcs",
  "serde_json",
  "sha2 0.10.9",
+ "signal-hook",
  "subc-client-rs",
  "subc-protocol",
  "subc-transport",
@@ -344,8 +345,10 @@ name = "aft-index"
 version = "0.74.0"
 dependencies = [
  "aft-base",
+ "aft-compress",
  "aft-db",
  "aft-edit",
+ "aft-net",
  "aft-parse",
  "aft-secret-rules",
  "aft-store",
@@ -482,6 +485,46 @@ dependencies = [
 ]
 
 [[package]]
+name = "aft-net"
+version = "0.74.0"
+dependencies = [
+ "aft-base",
+ "aft-secret-rules",
+ "async-compression",
+ "base64 0.22.1",
+ "bytes",
+ "flate2",
+ "futures-util",
+ "getrandom 0.3.4",
+ "htmd",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "libproc",
+ "log",
+ "markup5ever_rcdom",
+ "parking_lot",
+ "rcgen",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "subc-client-rs",
+ "subc-protocol",
+ "subc-transport",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
+ "tower-layer",
+ "tower-service",
+ "url",
+ "zeroize",
+]
+
+[[package]]
 name = "aft-parse"
 version = "0.74.0"
 dependencies = [
@@ -562,11 +605,13 @@ name = "aft-shell"
 version = "0.74.0"
 dependencies = [
  "aft-base",
+ "aft-compress",
  "aft-db",
  "aft-edit",
  "aft-github",
  "aft-index",
  "aft-inspect",
+ "aft-net",
  "aft-parse",
  "aft-secret-rules",
  "aft-store",
@@ -582,6 +627,7 @@ dependencies = [
  "cortexkit-role-llm-runner",
  "cortexkit-role-tool-display",
  "cortexkit-role-tool-provider",
+ "cortexkit-sandbox",
  "cortexkit-test-support",
  "cortexkit-worktree-include",
  "crossbeam-channel",
@@ -649,8 +695,12 @@ name = "aft-subc"
 version = "0.74.0"
 dependencies = [
  "aft-base",
+ "aft-compress",
  "aft-db",
  "aft-engine",
+ "aft-github",
+ "aft-inspect",
+ "aft-net",
  "aft-secret-rules",
  "aft-store",
  "aft-tokenizer",
@@ -738,8 +788,13 @@ name = "aft-tools"
 version = "0.74.0"
 dependencies = [
  "aft-base",
+ "aft-compress",
  "aft-db",
  "aft-engine",
+ "aft-github",
+ "aft-index",
+ "aft-inspect",
+ "aft-net",
  "aft-parse",
  "aft-secret-rules",
  "aft-store",
@@ -751,6 +806,7 @@ dependencies = [
  "content_inspector",
  "cortexkit-paths",
  "cortexkit-role-tool-provider",
+ "cortexkit-sandbox",
  "crossbeam-channel",
  "dekobon-tree-sitter-groovy",
  "filetime",
@@ -794,8 +850,13 @@ name = "agent-file-tools"
 version = "0.74.0"
 dependencies = [
  "aft-base",
+ "aft-compress",
  "aft-db",
  "aft-engine",
+ "aft-github",
+ "aft-index",
+ "aft-inspect",
+ "aft-net",
  "aft-parse",
  "aft-store",
  "aft-subc",
@@ -1832,10 +1893,11 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-doctor"
-version = "0.4.2"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e01de9851913275c2b4a90120b4cc781f073096f6f076fa29f5ac48ba9c1ea4c"
+checksum = "5266d1700d977d4e36b61cbd0ec2d8a1c3c34d59ed9130532b16899319b543b9"
 dependencies = [
+ "chrono",
  "cortexkit-log",
  "cortexkit-store-types",
  "hmac",
@@ -1851,9 +1913,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-doctor-conformance"
-version = "0.4.2"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8ae74e9275f67868e6869057fa2b9e97a71e98e3dec1f209fdeafedaa067ebcf"
+checksum = "d7960efc4c2b74f97beab8f2876c1c1366161805c0f0293ea8f2f702a2b92a0c"
 dependencies = [
  "cortexkit-doctor",
  "rustix",
@@ -2026,9 +2088,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-tool-display"
-version = "0.1.17"
+version = "0.1.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "49bc7ed881bea53f1ee0c2cd78ab902423a6ad8b1e8d7862c5051326f9b0083b"
+checksum = "4b70e42d794fe88a5b277cbc954c34dc04c53de49ef9964edb82253f8768bb0e"
 dependencies = [
  "serde",
  "serde_jcs",
@@ -2039,9 +2101,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-tool-provider"
-version = "0.15.33"
+version = "0.15.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "73b8861115f854ed4c6f6dafc9e031a21db0d4f501a51f8c6508536d4dc59bd9"
+checksum = "4cb8977a19bb5c3a57478eee59a8665cf79f4bce30c8056323b83ccaad369e8b"
 dependencies = [
  "cortexkit-bus-naming",
  "cortexkit-role-tool-display",
@@ -2054,9 +2116,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-tool-provider-conformance"
-version = "0.15.37"
+version = "0.15.39"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "64c5d4a1d9a3f9eb48dede7c00f70000f844b52ef4c7029ac5bd901168c2b247"
+checksum = "9c657ef4ffd2dfe2ef5b03d42f7e1d7c5022ef41f2500fd6a40753f395d1f87f"
 dependencies = [
  "async-trait",
  "cortexkit-role-harness",
@@ -2065,6 +2127,20 @@ dependencies = [
  "serde_json",
  "subc-protocol",
  "tokio",
+]
+
+[[package]]
+name = "cortexkit-sandbox"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6495f68c6ba0ddf1a699e7917091c6587a96dbec06a873a616d7f6296e897d09"
+dependencies = [
+ "landlock",
+ "libc",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

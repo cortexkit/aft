@@ -54,7 +54,7 @@ fn bash_background_bookkeeping_day_probe() {
         .unwrap();
     let registry = registry();
     registry.set_harness(crate::harness::Harness::Runner);
-    let db = Arc::new(Mutex::new(
+    let db = Arc::new(crate::db::DbMutex::new(
         crate::db::open(&dir.path().join("aft.db")).unwrap(),
     ));
     registry.set_db_pool(db.clone());

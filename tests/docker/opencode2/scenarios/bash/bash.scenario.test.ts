@@ -6,6 +6,7 @@ import { join, resolve } from "node:path";
 import type { HostEvent } from "../../harness/event-stream.js";
 import {
   assertBashAftExecutionIdentity,
+  assertBashDeadTransportReadRequest,
   assertBashDeadTransportRefusal,
   assertBashExecutionPathIdentity,
   assertConfigDenyHidesTool,
@@ -299,6 +300,33 @@ describe("the break-glass ask belongs to the path that can prove the command was
     expect(() =>
       assertBashExecutionPathIdentity(unrecorded, { resultText: refusal, events: [] }),
     ).toThrow("n/a:<reason>");
+  });
+});
+
+describe("a refusing row refused because the bash request was sent", () => {
+  test("passes once the transport-dead stand-in has read the bash request", () => {
+    for (const id of ["bash/T3/fallback_ask_allow", "bash/T3/fallback_ask_deny"]) {
+      expect(() =>
+        assertBashDeadTransportReadRequest(scenario(id), ["configure", "version", "bash"]),
+      ).not.toThrow();
+    }
+  });
+
+  test("a refusal that followed only the bridge's own traffic proves nothing about bash", () => {
+    for (const id of ["bash/T3/fallback_ask_allow", "bash/T3/fallback_ask_deny"]) {
+      expect(() =>
+        assertBashDeadTransportReadRequest(scenario(id), ["configure", "bash_drain_completions"]),
+      ).toThrow("never read a bash request");
+      expect(() => assertBashDeadTransportReadRequest(scenario(id), [])).toThrow(
+        "never read a bash request",
+      );
+    }
+  });
+
+  test("says nothing about rows that do not declare a refusal", () => {
+    for (const id of ["bash/T3/fallback_config_deny", "bash/T3/loop_ask_allow"]) {
+      expect(() => assertBashDeadTransportReadRequest(scenario(id), [])).not.toThrow();
+    }
   });
 });
 

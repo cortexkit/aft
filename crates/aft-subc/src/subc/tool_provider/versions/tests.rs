@@ -57,7 +57,7 @@ fn outline_minor_bump_keeps_major_one_pins_live() {
         .find(|tool| tool.catalog.name == "outline")
         .unwrap()
         .catalog;
-    assert_eq!(tool.version, Some(ToolVersion::new(1, 1, 0)));
+    assert_eq!(tool.version, Some(ToolVersion::new(1, 2, 0)));
     let current = tool.schema_pin().encode().unwrap();
     assert!(current.ends_with(":1"), "{current}");
 
@@ -138,7 +138,7 @@ fn bash_admission_maps_legacy_pins_to_their_old_major_and_refuses_them() {
 fn bash_admission_only_relaxes_the_advertised_description_requirement() {
     let served = head_tool("bash");
     for tool in [&served.catalog, served.with_runon.as_ref().unwrap()] {
-        assert_eq!(tool.version, Some(ToolVersion::new(3, 0, 0)));
+        assert_eq!(tool.version, Some(ToolVersion::new(3, 1, 0)));
         assert_eq!(
             tool.input_schema["required"],
             json!(["command", "description"])
@@ -201,13 +201,33 @@ fn search_minor_bump_keeps_major_one_pins_live() {
         .find(|tool| tool.catalog.name == "search")
         .unwrap()
         .catalog;
-    assert_eq!(tool.version, Some(ToolVersion::new(1, 2, 0)));
+    assert_eq!(tool.version, Some(ToolVersion::new(1, 4, 0)));
     let previous = ToolMajorPin::new("search", "0".repeat(64), 1)
         .encode()
         .unwrap();
     let mut call = ToolCallRequest::new("search", json!({"query":"load_config","path":"src"}));
     call.schema_pin = Some(previous);
     assert_eq!(admit(&call).unwrap(), CallerRole::Head);
+}
+
+#[test]
+fn bash_status_minor_bump_keeps_the_previous_schema_pins_live() {
+    let tool = &head_tool("bash_status").catalog;
+    let old_digest = "d6a69ca626fb7e4e733a2e253e23deec542462ec598c417265f2846303c16f1c";
+    assert_ne!(tool.schema_digest, old_digest);
+    assert_eq!(tool.version, Some(ToolVersion::new(1, 1, 0)));
+    for previous in [
+        ToolMajorPin::new("bash_status", old_digest, 1)
+            .encode()
+            .unwrap(),
+        SchemaPin::new("bash_status", old_digest, 1)
+            .encode()
+            .unwrap(),
+    ] {
+        let mut call = ToolCallRequest::new("bash_status", json!({"taskId":"bash-running"}));
+        call.schema_pin = Some(previous);
+        assert_eq!(admit(&call).unwrap(), CallerRole::Head);
+    }
 }
 
 #[test]

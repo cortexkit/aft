@@ -117,7 +117,7 @@ mod secret_proxy {
         // The proxy client starts the current harness with this exact test name.
         #[test]
         fn client_child() {
-            aft_base::secret_proxy::tests::client_child();
+            aft_net::secret_proxy::tests::client_child();
         }
     }
 }

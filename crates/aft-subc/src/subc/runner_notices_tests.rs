@@ -78,10 +78,12 @@ fn handed_down_code_search_notice_preserves_equality_and_debug() {
     assert_eq!(
         format!("{baseline:?}"),
         format!(concat!(
-            "FormatContext {{ agent_specified_range: false, outline_mode: Text, callgraph_op: None, ",
+            "FormatContext {{ reply_tool_names: Plugin, agent_specified_range: false, outline_mode: Text, callgraph_op: None, ",
             "callgraph_include_unresolved: false, zoom_target_label: None, ast_dry_run: false, ",
             "move_file_arg: None, move_dest_arg: None, safety_op: None, safety_file_arg: None, ",
             "safety_name_arg: None, bash_output_mode: None, worker_session: false, bash_watch_available: None, ",
+            "bash_hint_names: BashHintNames {{ task_id: \"taskId\", output_mode: \"outputMode\", ",
+            "output_offset: \"outputOffset\", stderr_offset: \"stderrOffset\", timeout_ms: \"timeoutMs\" }}, ",
             "host_tool_names: None, bash_code_search_hint: Some(BashCodeSearchHint {{ command: \"rg needle\", ",
             "workdir: None, search_tool: Some(\"search\"), grep_tool: None, shell_tool: \"bash\", ",
             "runner_notice: Some({0}) }}), runner_notice: Some({0}) }}",
@@ -194,6 +196,11 @@ fn runner_notices_shared_send_samples_have_pinned_bytes() {
             "send-not-delivered-v2",
             "e770d026b020b1c0ae5eb935f00af7969c7fe135499e75e0467ee62b650c5815",
             8,
+        ),
+        (
+            "immediate-turn-receipt-v1",
+            "976cce7bc0516fac7573891d5765eacde32541a6707828382e081a9912a1b009",
+            21,
         ),
     ] {
         let root = root.join(folder);
@@ -1124,6 +1131,101 @@ fn runner_notices_shared_send_samples_follow_until_receipt_or_not_delivered() {
             "{name}: reminders must not follow or resend"
         );
         assert_eq!(capture.receiver.try_iter().count(), 1, "{name}");
+        assert!(scheduler.entries.lock().unwrap().is_empty(), "{name}");
+    }
+}
+
+#[test]
+fn runner_notices_immediate_turn_receipts_settle_without_resend() {
+    let _guard = DELIVERY_COUNTER_TEST.lock().unwrap();
+    let pending = read_reply::<SendReply>(&shared_send_sample(
+        "send-answers-early-v1/01-opencode2-send-reply.json",
+    ))
+    .unwrap();
+    let root = Path::new(crate::test_support::manifest_dir())
+        .join("../aft/tests/fixtures/llm-runner/immediate-turn-receipt-v1");
+    let manifest = std::fs::read_to_string(root.join("SHA256SUMS")).unwrap();
+    for (index, line) in manifest.lines().enumerate() {
+        let (_, name) = line.split_once("  ").unwrap();
+        let bytes = std::fs::read(root.join(name)).unwrap();
+        let raw: Value = serde_json::from_slice(&bytes).unwrap();
+        let reply: SendReply = read_reply(&bytes).unwrap();
+        let decoded = serde_json::to_value(&reply).unwrap();
+        let run_id = raw["result"]["run_id"].as_str().unwrap();
+        assert_eq!(decoded["run_id"], run_id, "{name}");
+        assert_eq!(decoded["delivered"]["as"], "turn", "{name}");
+        assert_eq!(decoded["delivered"]["ref"], run_id, "{name}");
+        assert!(
+            matches!(
+                decode_send_reply_with_ack(&bytes, true),
+                (Outcome::Accepted, Some(SendAck::Delivered))
+            ),
+            "{name}: expected delivery receipt"
+        );
+        for (mode, (following, typed)) in [(false, true), (true, true), (true, false)]
+            .into_iter()
+            .enumerate()
+        {
+            let task = Completion::new_runner(
+                &format!("bash-00000000004{index:03x}{mode:02x}"),
+                0,
+                "reserved:thalamus-harness",
+                "thalamus-harness",
+            );
+            let capture = test_endpoint::capture(&task.task, false);
+            capture.delivery_order(Some(true));
+            capture.send_status(typed);
+            if following {
+                capture.reply(pending.clone());
+            }
+            capture.reply_envelope(&bytes);
+            let scheduler = Scheduler::default();
+            let clock = Arc::new(AtomicU64::new(task.finished));
+            task.offer(&scheduler, clock.clone());
+            let mut due = std::time::Instant::now();
+            let mut next = step(&scheduler, due);
+            let first = capture.receiver.try_recv().unwrap();
+            assert_eq!(first.request["method"], "session.send", "{name}");
+            if following {
+                assert!(
+                    matches!(next, Next::Retry(delay) if delay == Duration::from_secs(5)),
+                    "{name}"
+                );
+                assert!(!task.delivered(), "{name}");
+                next = advance_notice(&scheduler, &clock, &mut due, Duration::from_secs(5));
+                assert_sample_followup(&capture.receiver.try_recv().unwrap(), &first, typed, name);
+            }
+            assert!(matches!(next, Next::Done), "{name}");
+            assert!(task.delivered(), "{name}");
+            assert!(scheduler.entries.lock().unwrap().is_empty(), "{name}");
+            assert!(capture.receiver.try_recv().is_err(), "{name}: no resend");
+        }
+        let task = Completion::running_runner(
+            &format!("bash-00000000004{index:03x}03"),
+            "reserved:thalamus-harness",
+            "thalamus-harness",
+        );
+        let capture = test_endpoint::capture(&task.task, false);
+        capture.delivery_order(Some(true));
+        capture.reply_envelope(&bytes);
+        let scheduler = Scheduler::default();
+        assert!(offer(
+            &scheduler,
+            task.registry.clone(),
+            task.reminder(600_000),
+            PathBuf::new(),
+            false,
+            || 0
+        ));
+        assert!(
+            matches!(step(&scheduler, std::time::Instant::now()), Next::Done),
+            "{name}"
+        );
+        assert_eq!(
+            capture.receiver.try_iter().count(),
+            1,
+            "{name}: reminder must not resend"
+        );
         assert!(scheduler.entries.lock().unwrap().is_empty(), "{name}");
     }
 }
@@ -2612,7 +2714,7 @@ fn runner_notices_consumed_terminal_result_suppresses_stale_completion_frame() {
 
 struct HeldCompletion {
     task: Completion,
-    db: Arc<std::sync::Mutex<crate::db::TrackedConnection>>,
+    db: Arc<crate::db::DbMutex>,
     key: crate::db::call_ledger::Key,
 }
 
@@ -2621,7 +2723,7 @@ impl HeldCompletion {
         crate::subc::lower_hooks::register();
         use crate::db::call_ledger as ledger;
         let task = Completion::new_runner(id, 0, "reserved:thalamus-harness", "opencode2");
-        let db = Arc::new(std::sync::Mutex::new(
+        let db = Arc::new(crate::db::DbMutex::new(
             crate::db::open(&task.storage.path().join("aft.db")).unwrap(),
         ));
         task.registry.set_harness(crate::harness::Harness::Runner);
@@ -3736,7 +3838,7 @@ fn runner_notices_capability_probe_failure_is_unknown_and_not_cached() {
 }
 
 #[test]
-fn runner_notices_delivery_order_capability_cache_is_incarnation_scoped() {
+fn runner_notices_capability_cache_is_harness_and_incarnation_scoped() {
     let mut cache = RunnerCapabilities::default();
     let first = RunnerIncarnation {
         daemon: "daemon-1".into(),
@@ -3751,31 +3853,36 @@ fn runner_notices_delivery_order_capability_cache_is_incarnation_scoped() {
         generation: 1,
     };
     let path = Path::new("connection.json");
-    assert_eq!(cache.get(path, "broca", &first, "delivery_order"), None);
-    cache.insert(path, "broca", first.clone(), true, "delivery_order");
+    let runner = ("thalamus-harness", "opencode");
+    assert_eq!(cache.get(path, runner, &first, "delivery_order"), None);
+    cache.insert(path, runner, first.clone(), true, "delivery_order");
     assert_eq!(
-        cache.get(path, "broca", &first, "delivery_order"),
+        cache.get(path, runner, &first, "delivery_order"),
         Some(true)
     );
     assert_eq!(
-        cache.get(path, "thalamus-harness", &first, "delivery_order"),
+        cache.get(path, (runner.0, "pi"), &first, "delivery_order"),
         None
     );
     assert_eq!(
-        cache.get(Path::new("other.json"), "broca", &first, "delivery_order"),
+        cache.get(path, ("broca", runner.1), &first, "delivery_order"),
         None
     );
-    assert_eq!(cache.get(path, "broca", &restarted, "delivery_order"), None);
     assert_eq!(
-        cache.get(path, "broca", &daemon_restarted, "delivery_order"),
+        cache.get(Path::new("other.json"), runner, &first, "delivery_order"),
         None
     );
-    cache.insert(path, "broca", restarted.clone(), false, "delivery_order");
+    assert_eq!(cache.get(path, runner, &restarted, "delivery_order"), None);
     assert_eq!(
-        cache.get(path, "broca", &restarted, "delivery_order"),
+        cache.get(path, runner, &daemon_restarted, "delivery_order"),
+        None
+    );
+    cache.insert(path, runner, restarted.clone(), false, "delivery_order");
+    assert_eq!(
+        cache.get(path, runner, &restarted, "delivery_order"),
         Some(false)
     );
-    assert_eq!(cache.get(path, "broca", &first, "delivery_order"), None);
+    assert_eq!(cache.get(path, runner, &first, "delivery_order"), None);
     for (reply, expected) in [
         (
             json!({"capabilities":["steer","delivery_order"]}),
@@ -3861,21 +3968,12 @@ fn runner_notices_optional_members_are_gated_and_task_choice_is_frozen() {
         let completion = capture.receiver.try_recv().unwrap();
         let mut expected = json!({"prompt":completion_text,"send_id":format!("aft:bash:{}", task.task),
             "notice":true,"delivery":["tool_result","steer"]});
-        if capability == Some(true) {
-            expected["dedupe_key"] = json!(format!("aft:bash-task:{}", task.task));
-            expected["expires_at_ms"] = json!(task.finished + MAX_AGE_MS);
-        }
+        // A new send can use a capability that the first reminder could not confirm.
+        expected["dedupe_key"] = json!(format!("aft:bash-task:{}", task.task));
+        expected["expires_at_ms"] = json!(task.finished + MAX_AGE_MS);
         assert_eq!(
             completion.request,
             json!({"method":"session.send","params":expected})
-        );
-        assert_eq!(
-            completion.request["params"].get("expires_at_ms").is_some(),
-            capability == Some(true)
-        );
-        assert_eq!(
-            completion.request["params"].get("dedupe_key"),
-            reminder.request["params"].get("dedupe_key")
         );
         assert_eq!(
             task.registry
@@ -3887,6 +3985,176 @@ fn runner_notices_optional_members_are_gated_and_task_choice_is_frozen() {
             600_000
         );
     }
+}
+
+#[test]
+fn runner_notices_reprobes_new_reminder_ids_but_not_retries_after_inconclusive_describe() {
+    let mut task = Completion::running("bash-00000000000e0025");
+    let capture = test_endpoint::capture(&task.task, false);
+    capture.retry(1);
+    let scheduler = Scheduler::default();
+    let now = Instant::now();
+    assert!(offer(
+        &scheduler,
+        task.registry.clone(),
+        task.reminder(600_000),
+        PathBuf::new(),
+        false,
+        || 0,
+    ));
+    let Next::Retry(delay) = step(&scheduler, Instant::now()) else {
+        panic!("the first reminder should retry");
+    };
+    let first = capture.receiver.try_recv().unwrap();
+    assert!(first.request["params"].get("dedupe_key").is_none());
+
+    capture.delivery_order(Some(true));
+    assert!(matches!(
+        step(&scheduler, now + delay + Duration::from_secs(1)),
+        Next::Done
+    ));
+    assert_eq!(capture.receiver.try_recv().unwrap().bytes, first.bytes);
+    assert!(offer(
+        &scheduler,
+        task.registry.clone(),
+        task.reminder(1_200_000),
+        PathBuf::new(),
+        false,
+        || 0,
+    ));
+    assert!(matches!(step(&scheduler, Instant::now()), Next::Done));
+    let key = json!(format!("aft:bash-task:{}", task.task));
+    let second = capture.receiver.try_recv().unwrap();
+    assert_eq!(second.request["params"]["dedupe_key"], key);
+
+    task.kill();
+    task.offer(&scheduler, Arc::new(AtomicU64::new(task.finished)));
+    assert!(matches!(step(&scheduler, Instant::now()), Next::Done));
+    assert_eq!(
+        capture.receiver.try_recv().unwrap().request["params"]["dedupe_key"],
+        key
+    );
+    assert!(task.delivered());
+}
+
+#[test]
+fn runner_notices_retract_only_unresolved_reminder_sends_before_completion() {
+    for (index, supported) in [false, true].into_iter().enumerate() {
+        let mut task = Completion::running(&format!("bash-00000000000e002{}", index + 6));
+        let capture = test_endpoint::capture(&task.task, false);
+        capture.retract(supported);
+        capture.retract_reply(Some("already_started"));
+        capture.retract_reply(None);
+        capture.retract_reply(Some("not_pending"));
+        let scheduler = Scheduler::default();
+        let reminders = [
+            SendReply::new("pending").with_submission_id("runner-submission"),
+            SendReply::new("active"),
+            SendReply::new("pending"),
+            SendReply::new("pending"),
+            SendReply::new("finished"),
+        ];
+        for (index, reply) in reminders.into_iter().enumerate() {
+            capture.reply(reply);
+            assert!(offer(
+                &scheduler,
+                task.registry.clone(),
+                task.reminder((index as u64 + 1) * 600_000),
+                PathBuf::new(),
+                false,
+                || 0,
+            ));
+            assert!(matches!(step(&scheduler, Instant::now()), Next::Done));
+            assert_eq!(
+                capture.receiver.try_recv().unwrap().request["method"],
+                "session.send"
+            );
+        }
+
+        task.kill();
+        task.offer(&scheduler, Arc::new(AtomicU64::new(task.finished)));
+        assert!(matches!(step(&scheduler, Instant::now()), Next::Done));
+        let mut calls: Vec<_> = capture.receiver.try_iter().collect();
+        let completion = calls.pop().expect("completion still sent");
+        assert_eq!(completion.request["method"], "session.send");
+        assert_eq!(
+            completion.request["params"]["send_id"],
+            format!("aft:bash:{}", task.task)
+        );
+        assert!(task.delivered());
+        let retracted: std::collections::BTreeSet<_> = calls
+            .into_iter()
+            .map(|call| {
+                assert_eq!(call.request["method"], "session.retract");
+                assert_eq!(call.session, completion.session);
+                assert_eq!(call.scope, completion.scope);
+                call.request["params"]["submission_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(
+            retracted,
+            if supported {
+                [
+                    "runner-submission".to_owned(),
+                    format!("aft:bash-reminder:{}:1200000", task.task),
+                    format!("aft:bash-reminder:{}:1800000", task.task),
+                    format!("aft:bash-reminder:{}:2400000", task.task),
+                ]
+                .into_iter()
+                .collect()
+            } else {
+                Default::default()
+            }
+        );
+    }
+}
+
+#[test]
+fn runner_notices_retract_reminder_staged_before_restart() {
+    let mut task = Completion::running("bash-00000000000e0031");
+    let capture = test_endpoint::capture(&task.task, false);
+    capture.retract(true);
+    let scheduler = Scheduler::default();
+    // Accepted but still staged: only the in-memory map knew it was pending.
+    capture.reply(SendReply::new("pending"));
+    assert!(offer(
+        &scheduler,
+        task.registry.clone(),
+        task.reminder(600_000),
+        PathBuf::new(),
+        false,
+        || 0,
+    ));
+    assert!(matches!(step(&scheduler, Instant::now()), Next::Done));
+    assert_eq!(
+        capture.receiver.try_recv().unwrap().request["method"],
+        "session.send"
+    );
+
+    task.kill();
+    task.restart();
+    task.offer(&scheduler, Arc::new(AtomicU64::new(task.finished)));
+    assert!(matches!(step(&scheduler, Instant::now()), Next::Done));
+    let calls: Vec<_> = capture
+        .receiver
+        .try_iter()
+        .map(|call| call.request)
+        .collect();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_eq!(calls[0]["method"], "session.retract");
+    assert_eq!(
+        calls[0]["params"]["submission_id"],
+        format!("aft:bash-reminder:{}:600000", task.task)
+    );
+    assert_eq!(calls[1]["method"], "session.send");
+    assert_eq!(
+        calls[1]["params"]["send_id"],
+        format!("aft:bash:{}", task.task)
+    );
+    assert!(task.delivered());
 }
 
 #[test]

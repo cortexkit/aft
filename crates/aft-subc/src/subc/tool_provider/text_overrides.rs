@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use subc_protocol::ErrorBody;
 
 use super::catalog_guides::{self, MAX_GUIDE_BYTES};
-use super::{guidance, runner_tool_name, versions, CatalogPreset, CatalogTool};
+use super::{guidance, legacy_head_tool_alias, versions, CatalogPreset, CatalogTool};
 use crate::config_live::ConfigFileWatch;
 
 #[cfg(test)]
@@ -38,7 +38,7 @@ struct ToolText {
     #[serde(default, deserialize_with = "string_if_present")]
     description: Option<String>,
     #[serde(default, deserialize_with = "unique_map")]
-    parameters: BTreeMap<String, String>,
+    parameters: BTreeMap<String, Option<String>>,
     #[serde(default)]
     hidden: bool,
 }
@@ -77,11 +77,17 @@ where
     de.deserialize_map(UniqueMap(std::marker::PhantomData))
 }
 
-/// Union of every served spelling and schema variant, independent of the current selection.
-static PARAMETER_PATHS: LazyLock<BTreeMap<String, BTreeSet<String>>> = LazyLock::new(|| {
+#[derive(Default)]
+struct ParameterPaths {
+    known: BTreeSet<String>,
+    required: BTreeSet<String>,
+}
+
+/// Union of current and legacy override keys and their schema variants.
+static PARAMETER_PATHS: LazyLock<BTreeMap<String, ParameterPaths>> = LazyLock::new(|| {
     let mut paths = BTreeMap::new();
     for tool in versions::current_pin_tools() {
-        for name in [&*tool.name, runner_tool_name(&tool.name)] {
+        for name in std::iter::once(tool.name.as_str()).chain(legacy_head_tool_alias(&tool.name)) {
             collect_paths(
                 &tool.input_schema,
                 "",
@@ -92,21 +98,33 @@ static PARAMETER_PATHS: LazyLock<BTreeMap<String, BTreeSet<String>>> = LazyLock:
     paths
 });
 
-fn collect_paths(schema: &Value, parent: &str, paths: &mut BTreeSet<String>) {
+fn property_path(parent: &str, name: &str) -> String {
+    if parent.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{parent}.{name}")
+    }
+}
+
+fn collect_paths(schema: &Value, parent: &str, paths: &mut ParameterPaths) {
+    if let Some(required) = schema.get("required").and_then(Value::as_array) {
+        paths.required.extend(
+            required
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|name| property_path(parent, name)),
+        );
+    }
     if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
         for (name, child) in properties {
-            let path = if parent.is_empty() {
-                name.clone()
-            } else {
-                format!("{parent}.{name}")
-            };
-            paths.insert(path.clone());
+            let path = property_path(parent, name);
+            paths.known.insert(path.clone());
             collect_paths(child, &path, paths);
         }
     }
     if let Some(child) = schema.get("items").filter(|child| child.is_object()) {
         let path = format!("{parent}[]");
-        paths.insert(path.clone());
+        paths.known.insert(path.clone());
         collect_paths(child, &path, paths);
     }
     for keyword in ["anyOf", "oneOf", "allOf"] {
@@ -130,9 +148,14 @@ impl Text {
             let paths = PARAMETER_PATHS
                 .get(name)
                 .ok_or_else(|| format!("unknown tool {name:?}"))?;
-            for path in tool.parameters.keys() {
-                if !paths.contains(path) {
+            for (path, replacement) in &tool.parameters {
+                if !paths.known.contains(path) {
                     return Err(format!("unknown parameter {path:?} for tool {name:?}"));
+                }
+                if replacement.is_none() && paths.required.contains(path) {
+                    return Err(format!(
+                        "cannot hide required parameter {path:?} for tool {name:?}"
+                    ));
                 }
             }
         }
@@ -150,25 +173,45 @@ impl Text {
         Ok(())
     }
 
-    fn hidden(&self, name: &str) -> bool {
-        self.tools.get(name).is_some_and(|tool| tool.hidden)
+    fn tool(&self, name: &str, alias: Option<&str>) -> Option<&ToolText> {
+        self.tools
+            .get(name)
+            .or_else(|| alias.and_then(|alias| self.tools.get(alias)))
     }
 
-    pub(super) fn hide_tools(&self, tools: &mut Vec<CatalogTool>) -> bool {
+    pub(super) fn hide_tools(
+        &self,
+        tools: &mut Vec<CatalogTool>,
+        legacy_name: impl Fn(&str) -> Option<&'static str>,
+    ) -> bool {
+        let hidden = |name: &str| {
+            self.tool(name, legacy_name(name))
+                .is_some_and(|tool| tool.hidden)
+        };
         let before = tools.len();
-        tools.retain(|tool| {
-            !self.hidden(&tool.name) && (tool.name != "bash_watch" || !self.hidden("bash"))
-        });
+        tools.retain(|tool| !hidden(&tool.name) && (tool.name != "bash_watch" || !hidden("bash")));
         tools.len() != before
     }
 
-    pub(super) fn replace_tool_text(&self, tools: &mut [CatalogTool], served: &[String]) {
+    pub(super) fn replace_tool_text(
+        &self,
+        tools: &mut [CatalogTool],
+        served: &[String],
+        legacy_name: impl Fn(&str) -> Option<&'static str>,
+    ) {
         for tool in tools {
-            if let Some(replacement) = self.tools.get(&tool.name) {
+            if let Some(replacement) = self.tool(&tool.name, legacy_name(&tool.name)) {
                 if let Some(description) = &replacement.description {
                     tool.description = Some(super::resolve_tool_references(description, served));
                 }
-                replace_parameters(&mut tool.input_schema, "", &replacement.parameters, served);
+                // Edit only the served schema. Keep schema_digest and the call
+                // pins based on it tied to the original admission schema.
+                apply_parameter_overrides(
+                    &mut tool.input_schema,
+                    "",
+                    &replacement.parameters,
+                    served,
+                );
             }
         }
     }
@@ -184,37 +227,54 @@ fn validate_guide_length(id: &str, guide: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn replace_parameters(
+fn apply_parameter_overrides(
     schema: &mut Value,
     path: &str,
-    replacements: &BTreeMap<String, String>,
+    replacements: &BTreeMap<String, Option<String>>,
     served: &[String],
 ) {
-    if let Some(replacement) = replacements.get(path) {
-        if let Some(node) = schema.as_object_mut() {
-            node.insert(
-                "description".into(),
-                json!(super::resolve_tool_references(replacement, served)),
-            );
-        }
+    let Some(node) = schema.as_object_mut() else {
+        return;
+    };
+    if let Some(Some(replacement)) = replacements.get(path) {
+        node.insert(
+            "description".into(),
+            json!(super::resolve_tool_references(replacement, served)),
+        );
     }
-    if let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) {
-        for (name, child) in properties {
-            let child_path = if path.is_empty() {
-                name.clone()
+    let hides = |path: &str| replacements.get(path).is_some_and(Option::is_none);
+    let mut removed = Vec::new();
+    if let Some(properties) = node.get_mut("properties").and_then(Value::as_object_mut) {
+        properties.retain(|name, child| {
+            let child_path = property_path(path, name);
+            if hides(child_path.as_str()) {
+                removed.push(name.clone());
+                false
             } else {
-                format!("{path}.{name}")
-            };
-            replace_parameters(child, &child_path, replacements, served);
-        }
+                apply_parameter_overrides(child, &child_path, replacements, served);
+                true
+            }
+        });
     }
-    if let Some(child) = schema.get_mut("items").filter(|child| child.is_object()) {
-        replace_parameters(child, &format!("{path}[]"), replacements, served);
+    if let Some(required) = node.get_mut("required").and_then(Value::as_array_mut) {
+        required.retain(|name| {
+            !name
+                .as_str()
+                .is_some_and(|name| removed.iter().any(|key| key == name))
+        });
+    }
+    if let Some(child) = node.get_mut("items").filter(|child| child.is_object()) {
+        let child_path = format!("{path}[]");
+        if hides(child_path.as_str()) {
+            node.remove("items");
+        } else {
+            apply_parameter_overrides(child, &child_path, replacements, served);
+        }
     }
     for keyword in ["anyOf", "oneOf", "allOf"] {
-        if let Some(branches) = schema.get_mut(keyword).and_then(Value::as_array_mut) {
+        if let Some(branches) = node.get_mut(keyword).and_then(Value::as_array_mut) {
             for branch in branches {
-                replace_parameters(branch, path, replacements, served);
+                apply_parameter_overrides(branch, path, replacements, served);
             }
         }
     }
@@ -233,7 +293,6 @@ pub(in crate::subc) struct Registry {
 #[derive(Default)]
 struct Snapshot {
     entries: BTreeMap<String, Entry>,
-    disabled_tools: Vec<String>,
     advertised: bool,
 }
 
@@ -355,7 +414,7 @@ impl Registry {
                 )
             });
         }
-        self.publish(paths, config.disabled_tools.clone());
+        self.publish(paths);
     }
 
     fn reload(&self, changed: &Path) {
@@ -369,10 +428,10 @@ impl Registry {
             .iter()
             .map(|(name, entry)| (name.clone(), entry.path.clone()))
             .collect();
-        self.publish(&paths, previous.disabled_tools.clone());
+        self.publish(&paths);
     }
 
-    fn publish(&self, paths: &Paths, disabled_tools: Vec<String>) {
+    fn publish(&self, paths: &Paths) {
         let entries: BTreeMap<_, _> = paths
             .iter()
             .map(|(name, path)| (name.clone(), load(name, path)))
@@ -381,7 +440,6 @@ impl Registry {
         let advertised = entries.keys().any(|name| valid_name(name));
         *self.snapshot.write() = Arc::new(Snapshot {
             entries,
-            disabled_tools,
             advertised,
         });
     }
@@ -434,9 +492,10 @@ impl Registry {
             match &entry.text {
                 Ok(text) => {
                     let hidden = text.tools.iter().filter_map(|(name, tool)| tool.hidden.then_some(name)).collect::<Vec<_>>();
+                    // Overrides serve runner sessions, which never apply `disabled_tools`.
                     let effective = |preset| {
-                        let mut tools = super::tools_for_session(preset, &snapshot.disabled_tools, powershell, false, false);
-                        text.hide_tools(&mut tools);
+                        let mut tools = super::tools_for_session(preset, &[], powershell, false, false);
+                        text.hide_tools(&mut tools, |_| None);
                         tools.into_iter().map(|tool| tool.name).collect::<Vec<_>>()
                     };
                     item["valid"] = json!(true);

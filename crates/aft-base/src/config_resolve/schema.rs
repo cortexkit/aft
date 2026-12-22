@@ -72,13 +72,19 @@ pub fn editor_schema() -> Value {
     let approvals = fields.get_mut("approvals").expect("approvals schema");
     approvals["title"] = json!("Approvals");
     let card_check = &mut approvals["properties"]["card_check"];
-    card_check["title"] = json!("Approval card check");
+    card_check["title"] = json!("Verify it's you for approvals");
     card_check["default"] = json!(crate::config::CardCheck::default());
     let sandbox = fields.get_mut("sandbox").expect("sandbox schema");
     sandbox["title"] = json!("Command sandbox");
+    let close_data = &mut sandbox["properties"]["close_cortexkit_data"];
+    close_data["title"] = json!("Keep file tools out of the CortexKit data folder");
+    close_data["default"] = json!(crate::config::SandboxConfig::default().close_cortexkit_data);
     let escape = &mut sandbox["properties"]["escape"];
     escape["title"] = json!("Sandbox escape");
     escape["default"] = json!(crate::config::SandboxEscape::default());
+    let route = &mut sandbox["properties"]["worker_escape_route"];
+    route["title"] = json!("Worker requests to run outside the sandbox");
+    route["default"] = json!(crate::config::SandboxWorkerEscapeRoute::default());
     // Only the active harness is interpreted as settings. Keep the other
     // blocks opaque and omit top-level-only keys from harness suggestions.
     let mut harness_fields = fields.clone();
@@ -91,7 +97,12 @@ pub fn editor_schema() -> Value {
     harness_fields["sandbox"]["properties"]
         .as_object_mut()
         .expect("sandbox override fields")
-        .remove("escape");
+        .retain(|key, _| {
+            !matches!(
+                key.as_str(),
+                "escape" | "close_cortexkit_data" | "worker_escape_route"
+            )
+        });
     fields.get_mut("harnesses").expect("harness schema")["additionalProperties"] = json!({
         "properties": harness_fields,
     });
@@ -211,6 +222,11 @@ mod tests {
             .expect("harness sandbox properties");
         assert!(harness.contains_key("profile"));
         assert!(!harness.contains_key("escape"));
+        assert!(!harness.contains_key("worker_escape_route"));
+        let route = &sandbox["properties"]["worker_escape_route"];
+        assert_eq!(route["title"], "Worker requests to run outside the sandbox");
+        assert_eq!(route["enum"], json!(["person", "head"]));
+        assert_eq!(route["default"], "person");
     }
 
     fn annotations<'a>(
@@ -275,7 +291,14 @@ mod tests {
                 || key.0.ends_with(".sandbox")
                 || key.0.ends_with(".sandbox.profile")
                 || key.0.ends_with(".sandbox.write_allow")
+                || key.0.ends_with(".api_key_env")
             {
+                continue;
+            }
+            if key.1 == "description" && key.0.ends_with(".api_key") {
+                assert!(actual
+                    .get(&key)
+                    .is_some_and(|description| description.contains("{env:NAME}")));
                 continue;
             }
             // The search defaults changed; the shipped schema pins their new descriptions.

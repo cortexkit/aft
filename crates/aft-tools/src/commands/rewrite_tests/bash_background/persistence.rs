@@ -15,11 +15,13 @@ mod tests {
         let registry_sources = registry_sources!(
             "artifact_access.rs",
             "cancelled_notices.rs",
+            "census.rs",
             "child_exit.rs",
             "completion.rs",
             "completion_listener.rs",
             "composition.rs",
             "database.rs",
+            "display_finish.rs",
             "foreground_wait.rs",
             "garbage_collection.rs",
             "git_blob.rs",
@@ -48,6 +50,7 @@ mod tests {
             "terminal_output.rs",
             "terminal_preview.rs",
             "terminal_watch_ack.rs",
+            "wake_sessions.rs",
             "watch_delivery.rs",
         );
         let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR").expect("Cargo package directory");

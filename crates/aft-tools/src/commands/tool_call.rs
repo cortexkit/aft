@@ -39,7 +39,9 @@ pub fn handle_with_dispatch(
     })
 }
 
-fn handle_on_route(req: &RawRequest, ctx: &AppContext, dispatch: &DispatchFn<'_>) -> Response {
+/// Dispatch a tool for an already pinned SubC route without resolving a
+/// second (standalone) actor from the envelope.
+pub fn handle_on_route(req: &RawRequest, ctx: &AppContext, dispatch: &DispatchFn<'_>) -> Response {
     let Some(name) = req
         .params
         .get("name")
@@ -120,11 +122,13 @@ fn handle_on_route(req: &RawRequest, ctx: &AppContext, dispatch: &DispatchFn<'_>
     };
 
     let sanitized_arguments = strip_agent_preview_arg_owned(arguments);
-    let format_context = crate::subc_format::FormatContext::from_tool_call(
+    let mut format_context = crate::subc_format::FormatContext::from_tool_call(
         name,
         &sanitized_arguments,
         tool_ctx.project_root.as_path(),
     );
+    format_context.bash_hint_names =
+        crate::bash_background::BashHintNames::for_call(|| ctx.harness_opt());
     let finalizer = |response: &mut Response, text: &mut String, agent_visible| {
         if agent_visible {
             crate::response_finalize::append_cancelled_call_notices(
@@ -145,7 +149,7 @@ fn handle_on_route(req: &RawRequest, ctx: &AppContext, dispatch: &DispatchFn<'_>
         dispatch,
         Some(&finalizer),
         None,
-        None,
+        false,
     ) {
         ToolCallOutcome::Unary(result) => response_with_text(result.response, result.text),
     }

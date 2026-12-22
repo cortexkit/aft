@@ -98,7 +98,7 @@ impl Refreshes {
             for key in keys.iter().filter(|key| self.failed(key)) {
                 sweep
                     .requested_reports
-                    .insert((file.clone(), key.clone()), Err(NO_PUBLISH_REASON.into()));
+                    .insert((file.clone(), key.clone()), Err(no_publish_reason().into()));
             }
         }
         if self.ready.is_empty() {
@@ -116,7 +116,7 @@ impl Refreshes {
                 if !current {
                     sweep
                         .requested_reports
-                        .insert(report_key, Err(NO_PUBLISH_REASON.into()));
+                        .insert(report_key, Err(no_publish_reason().into()));
                 } else if let Some(report) = sweep.requested_reports.get(&report_key) {
                     answered |= report.is_ok();
                 } else if !sweep.unanswered.contains_key(file) {

@@ -97,9 +97,16 @@ pub struct RouteIdentity(
     Option<aft_engine::context::MeaningOpenerGuard>,
     Option<aft_base::spend_usage::ProjectStamp>,
     Option<Arc<AtomicBool>>,
+    Option<crate::lsp::BoundApplicabilityRoute>,
 );
 
 impl RouteIdentityData {
+    /// Code-mode results go to the program. Leave completion notices for the
+    /// owning session's top-level reply or runner notice.
+    pub(super) fn allows_inline_bg_completions(&self) -> bool {
+        self.call_mode != subc_protocol::call_mode::CallMode::Codemode
+    }
+
     pub(super) fn task_identity(&self) -> crate::bash_background::TaskIdentity {
         if let Some(identity) = self
             .run_owner
@@ -134,7 +141,7 @@ impl RouteIdentity {
     }
 
     pub fn new(data: Arc<RouteIdentityData>) -> Self {
-        Self(data, None, None, None)
+        Self(data, None, None, None, None)
     }
 
     pub(super) fn with_reply_custody(mut self, enabled: bool) -> Self {
@@ -166,7 +173,8 @@ impl RouteIdentity {
     fn into_snapshot(self) -> Self {
         drop(self.1);
         drop(self.2);
-        Self(self.0, None, None, self.3)
+        drop(self.4);
+        Self(self.0, None, None, self.3, None)
     }
 }
 
@@ -385,6 +393,9 @@ pub(super) fn insert_route_channel_with_actor(
     mut identity: RouteIdentity,
     ctx: Option<&AppContext>,
 ) {
+    identity.4 = Some(crate::lsp::track_bound_applicability_route(
+        identity.root.as_path(),
+    ));
     identity.2 = identity.scope.as_ref().and_then(|stamp| {
         stamp
             .project_id

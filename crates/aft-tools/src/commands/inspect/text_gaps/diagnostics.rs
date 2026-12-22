@@ -1,6 +1,7 @@
 use super::*;
 use crate::inspect::diagnostics_category::{
     EXCLUDED_BY_TSCONFIG_REASON_CODE, UNSUPPORTED_DIAGNOSTICS_REASON_CODE,
+    XCODE_PROJECT_ONLY_REASON, XCODE_PROJECT_ONLY_REASON_CODE,
 };
 
 /// What to do about a file the checker crashed on, shown after the cause.
@@ -73,6 +74,7 @@ enum Cause<'a> {
     ScopeCap,
     Off,
     NoWorkspace(&'a str),
+    XcodeProjectOnly,
     DidNotFinish,
     OutsideProject,
     ExcludedByTsconfig,
@@ -88,6 +90,7 @@ fn classify<'a>(kind: &str, code: &str, producer: &str, reason: &'a str) -> Caus
         ("applicability_pending", _) => return Cause::FindingLanguages,
         ("uncovered_file", OUTSIDE_PROJECT_REASON_CODE) => return Cause::OutsideProject,
         ("uncovered_file", EXCLUDED_BY_TSCONFIG_REASON_CODE) => return Cause::ExcludedByTsconfig,
+        ("uncovered_file", XCODE_PROJECT_ONLY_REASON_CODE) => return Cause::XcodeProjectOnly,
         _ => {}
     }
     if code == "rust_analyzer_capacity_exhausted" || has("rust_analyzer_capacity_exhausted:") {
@@ -307,6 +310,7 @@ pub(super) fn collect(value: &Value, out: &mut Vec<Gap>) {
                 format!("no project file (such as {marker}) was found for them"),
                 String::new(),
             ),
+            Cause::XcodeProjectOnly => (XCODE_PROJECT_ONLY_REASON.into(), String::new()),
             Cause::OutsideProject => (OUTSIDE_PROJECT_REASON.into(), String::new()),
             Cause::ExcludedByTsconfig => ("their tsconfig excludes them".into(), String::new()),
             other => {

@@ -3,7 +3,7 @@
 //! wrapper's own staging files must never block it or write anywhere else.
 
 use super::{start_new_session, PAYLOAD_WRAPPER};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
@@ -58,6 +58,41 @@ fn output_within_limit(mut command: Command) -> Option<Output> {
     }
 }
 
+/// How far past the highest descriptor listed before a spawn the reference
+/// child still checks. A descriptor another test thread opens between the
+/// listing and the fork takes the lowest free number, so it lands among or
+/// just above the listed ones.
+const LATE_DESCRIPTOR_MARGIN: RawFd = 256;
+
+/// Starts `command`'s child with only stdin, stdout and stderr, the way the
+/// background spawn path starts the wrapper (`apply_marker_fd_allowlist`
+/// marks every other descriptor close-on-exec). The test process can hold an
+/// inheritable descriptor it never opened, for example one handed down by the
+/// test runner. A bare reference shell would inherit it while the wrapper run
+/// does not, and bash 3.2 restores an inherited descriptor 10 right after
+/// `exec 10>file`, so the reference command would write to that stray
+/// descriptor instead of its file.
+fn inherit_only_stdio(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    let highest = std::fs::read_dir("/dev/fd")
+        .expect("list open descriptors")
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<RawFd>().ok())
+        .max()
+        .unwrap_or(2);
+    let last = highest.saturating_add(LATE_DESCRIPTOR_MARGIN);
+    unsafe {
+        command.pre_exec(move || {
+            for fd in 3..=last {
+                let flags = libc::fcntl(fd, libc::F_GETFD);
+                if flags >= 0 && flags & libc::FD_CLOEXEC == 0 {
+                    libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+                }
+            }
+            Ok(())
+        });
+    }
+}
+
 /// Runs `wrapper` the way the background spawn path does, with the exit and
 /// failure markers in `io`. The caller sets the working directory on `command`.
 fn run_wrapper(
@@ -72,9 +107,12 @@ fn run_wrapper(
     let exit_file = std::fs::File::create(io.join("exit")).unwrap();
     let failure_file = std::fs::File::create(io.join("failure")).unwrap();
     command
-        .args(["-c", wrapper, "aft-payload-wrapper", shell, payload, "3"])
+        .args(super::payload_wrapper_args(
+            [shell, payload, "3"].map(std::ffi::OsString::from),
+        ))
         .arg(status_path)
-        .arg(kind);
+        .arg(kind)
+        .env(super::PAYLOAD_WRAPPER_ENV, wrapper);
     crate::sandbox_spawn::apply_marker_fd_allowlist(
         &mut command,
         exit_file.as_raw_fd(),
@@ -135,6 +173,7 @@ impl Comparison {
         reference
             .args(["-c", payload])
             .current_dir(reference_dir.path());
+        inherit_only_stdio(&mut reference);
         let mut wrapper = Command::new("/bin/sh");
         wrapper.current_dir(captured_dir.path());
         if let Some((name, value)) = startup_env {
@@ -230,6 +269,42 @@ fn payload_runs_open_ended_commands_exactly_as_written() {
             run.assert_same_run(&format!("{kind}: {payload:?}"), true);
         }
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn reference_run_ignores_a_descriptor_10_the_test_process_inherited() {
+    // The test process can start with an inheritable descriptor 10 it never
+    // opened. Bash 3.2 saves an open descriptor 10 before `exec 10>f10` and
+    // restores it right after, so a bare reference shell that inherited it
+    // writes `ten` to that descriptor instead of f10. A read-only descriptor
+    // makes the write fail, as an unwritable one did on a hosted macOS runner
+    // ("echo: write error"), and the wrapper run, which closes it, no longer
+    // matches. The comparison must hold anyway.
+    if !crate::sandbox_spawn::tests::isolated_descriptor_test(
+        "bash_background::process::payload_wrapper_tests::reference_run_ignores_a_descriptor_10_the_test_process_inherited",
+    ) {
+        return;
+    }
+    let read_only = std::fs::File::open("/dev/null").unwrap();
+    // dup2 leaves the copy inheritable. It stays open until this one-test
+    // process exits, so every child spawned below starts with it.
+    assert_eq!(unsafe { libc::dup2(read_only.as_raw_fd(), 10) }, 10);
+    let payload = "exec 10>f10; echo ten >&10; cat f10 | cat";
+    // Only bash: zsh reads `10>f10` as the word `10` followed by `>f10`.
+    let run = Comparison::run("/bin/bash", "bash", payload, &[]);
+    let label = format!("bash: {payload:?} with descriptor 10 inherited");
+    run.assert_same_run(&label, true);
+    assert_eq!(
+        String::from_utf8_lossy(&run.reference.stdout),
+        "ten\n",
+        "{label}"
+    );
+    assert_eq!(
+        std::fs::read(run.reference_dir.path().join("f10")).unwrap(),
+        b"ten\n",
+        "{label}: the reference command must write its own file"
+    );
 }
 
 #[test]

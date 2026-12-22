@@ -59,6 +59,47 @@ pub(super) fn same_member(a: &PathRecord, b: &PathRecord) -> bool {
     a.kind == b.kind && a.content == b.content && a.mode == b.mode && a.link == b.link
 }
 
+impl Published {
+    /// The generation that keeps this publication's segments on disk.
+    pub(super) fn snapshot(&self) -> Arc<Snapshot> {
+        Arc::clone(&self.lease.read().expect("no panics while holding it"))
+    }
+
+    /// Holds `next`, a later generation with the same state for this
+    /// checkout, in place of the current lease, when every answer stays the
+    /// same and no file read for one can be reclaimed. Gives `next` back
+    /// when the publication has to be opened again instead.
+    ///
+    /// Segments never change and units are keyed by their content, so the
+    /// same state read from the same segments gives the same answers. All of
+    /// `segments` must still be named, not only those the state reads from:
+    /// trigram frequencies count every text segment, and call-graph lookups
+    /// probe every graph segment. A unit no segment held (`text` says whether
+    /// texts count), or a failed read, may be found in the new generation, so
+    /// neither is kept.
+    fn move_lease(&self, next: Snapshot, text: bool) -> Option<Snapshot> {
+        let named = self
+            .segments
+            .iter()
+            .all(|segment| next.manifest().segment(segment.id()).is_some());
+        if !named || (text && self.membership.missing() != 0) || !self.graph.failures().is_empty() {
+            return Some(next);
+        }
+        // The new lease is on disk already, so the files stay protected while
+        // the old one is released.
+        let released = {
+            let mut lease = self.lease.write().expect("no panics while holding it");
+            if lease.generation() < next.generation() {
+                std::mem::replace(&mut *lease, Arc::new(next))
+            } else {
+                Arc::new(next)
+            }
+        };
+        drop(released);
+        None
+    }
+}
+
 impl Checkout {
     /// Gets the state to scan against, or queues the paths for the first publication.
     pub(super) fn recording_base(&self, paths: &[Vec<u8>]) -> Option<(Arc<CheckoutState>, u64)> {
@@ -110,8 +151,29 @@ impl Checkout {
         self.adopt_publication(true)
     }
 
+    /// How many generations older than `newest` the one this checkout's
+    /// publication keeps on disk is; 0 when it has none, or its live state
+    /// is being changed.
+    pub(crate) fn generations_behind(&self, newest: aft_store::ids::Generation) -> u64 {
+        self.live
+            .try_read()
+            .ok()
+            .and_then(|live| {
+                live.published
+                    .as_ref()
+                    .map(|published| published.snapshot())
+            })
+            .map_or(0, |held| {
+                newest.get().saturating_sub(held.generation().get())
+            })
+    }
+
     /// Advances the served snapshot when a sibling publishes a newer copy
     /// of the same checkout state, without scanning or changing readiness.
+    /// When the new generation still names every segment the publication
+    /// reads, only its lease moves: the publication, its identity, every
+    /// cache keyed by it and the call-graph engine stay. Otherwise it is
+    /// opened again from the new generation.
     pub(crate) fn advance_idle_publication(
         &self,
         generation: aft_store::ids::Generation,
@@ -123,7 +185,7 @@ impl Checkout {
             let Some(current) = &live.published else {
                 return Ok(());
             };
-            if live.building || live.rescanning || current._snapshot.generation() >= generation {
+            if live.building || live.rescanning || current.snapshot().generation() >= generation {
                 return Ok(());
             }
             Arc::clone(current)
@@ -132,6 +194,10 @@ impl Checkout {
         if !self.same_state_in(&current, &snapshot) {
             return Ok(());
         }
+        let Some(snapshot) = current.move_lease(snapshot, self.planes.text) else {
+            self.touch_memory();
+            return Ok(());
+        };
         let Some(next) = self.open_published(snapshot)? else {
             return Ok(());
         };
@@ -174,7 +240,8 @@ impl Checkout {
     }
 
     fn same_state_in(&self, current: &Published, next: &Snapshot) -> bool {
-        let before = current._snapshot.manifest();
+        let before = current.snapshot();
+        let before = before.manifest();
         before.generation() < next.generation()
             && before.checkout(self.checkout) == next.manifest().checkout(self.checkout)
     }
@@ -190,7 +257,7 @@ impl Checkout {
                 .published
                 .as_ref()
                 .map_or(aft_store::ids::Generation::EMPTY, |published| {
-                    published._snapshot.generation()
+                    published.snapshot().generation()
                 });
             if !self
                 .family
@@ -241,13 +308,13 @@ impl Checkout {
         );
         let replaced_state = {
             let mut live = self.write_live();
-            if only_newer && !self.needs_adoption(&live, &published._snapshot) {
+            if only_newer && !self.needs_adoption(&live, &published.snapshot()) {
                 // A concurrent publication may have finished during the scan.
                 return Ok(false);
             }
             let replaced_state = live.published.as_ref().is_none_or(|current| {
-                current._snapshot.manifest().checkout(self.checkout)
-                    != published._snapshot.manifest().checkout(self.checkout)
+                current.snapshot().manifest().checkout(self.checkout)
+                    != published.snapshot().manifest().checkout(self.checkout)
             });
             // The scan finds filesystem edits again, but equal bytes do not
             // mean a pending parse was published. Keep that work if the new
@@ -298,7 +365,8 @@ impl Checkout {
 
     fn needs_adoption(&self, live: &Live, snapshot: &Snapshot) -> bool {
         live.published.as_ref().is_none_or(|current| {
-            let before = current._snapshot.manifest();
+            let before = current.snapshot();
+            let before = before.manifest();
             let after = snapshot.manifest();
             // A publication for another checkout can leave this view's
             // state and segments unchanged. Keep pending resolutions then.

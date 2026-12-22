@@ -37,12 +37,21 @@ fn fan_out_children<T: Sync, U: Sync, R: Send>(
     // Child searches hold their engine mutex while using Rayon for file work.
     // Keep the child jobs off the pool so a Rayon worker waiting for a file
     // job cannot steal a child search that blocks on the same engine mutex.
+    let close_data = crate::project_content::closes_cortexkit_data();
+    let reply_names = aft_base::host_tool_names::ReplyToolNames::current();
     std::thread::scope(|scope| {
         let run = &run;
         let searches = children
             .iter()
             .zip(checkouts)
-            .map(|(child, checkout)| scope.spawn(move || run(child, checkout)))
+            .map(|(child, checkout)| {
+                scope.spawn(move || {
+                    let _names = reply_names.enter();
+                    crate::context::confinement::with_closed_cortexkit_data(close_data, || {
+                        run(child, checkout)
+                    })
+                })
+            })
             .collect::<Vec<_>>();
         searches
             .into_iter()
@@ -53,6 +62,34 @@ fn fan_out_children<T: Sync, U: Sync, R: Send>(
             })
             .collect()
     })
+}
+
+fn child_search_failure(response: &Response) -> String {
+    format!(
+        "{} failed in this repository: {}",
+        aft_base::host_tool_names::reply_tool_name("aft_search"),
+        response.data["message"].as_str().unwrap_or("unknown error")
+    )
+}
+
+#[cfg(test)]
+mod reply_tests {
+    use super::*;
+
+    #[test]
+    fn reply_catalog_parent_search_propagates_names_to_child_threads() {
+        aft_base::host_tool_names::for_each_reply_catalog(|catalog, bare| {
+            let search = if bare { "search" } else { "aft_search" };
+            let messages = fan_out_children(&[(), ()], &[(), ()], |_, _| {
+                child_search_failure(&Response::error("1", "fixture", "missing aft_search.rs"))
+            });
+            assert_eq!(
+                messages,
+                vec![format!("{search} failed in this repository: missing aft_search.rs"); 2],
+                "{catalog}"
+            );
+        });
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -434,6 +471,7 @@ fn search_with_disclosure(req: &RawRequest, ctx: &AppContext, session: &ParentSe
         .children()
         .into_iter()
         .filter(|child| child.root.starts_with(&scope) || scope.starts_with(&child.root))
+        .filter(|child| !crate::project_content::is_in_closed_cortexkit_data(&child.root))
         .collect::<Vec<_>>();
     // With the data layer, each child's engine answers from the checkout the
     // session holds for that child, as grep does: its text plane, and its
@@ -521,13 +559,7 @@ fn search_with_disclosure(req: &RawRequest, ctx: &AppContext, session: &ParentSe
             None
         };
         if !response.success {
-            return (
-                Err(format!(
-                    "aft_search failed in this repository: {}",
-                    response.data["message"].as_str().unwrap_or("unknown error")
-                )),
-                returned,
-            );
+            return (Err(child_search_failure(&response)), returned);
         }
         (Ok((response.data, pattern_page)), returned)
     };
@@ -598,7 +630,8 @@ fn search_with_disclosure(req: &RawRequest, ctx: &AppContext, session: &ParentSe
                 gaps.child(
                     child,
                     format!(
-                        "aft_search: this repository's answer is incomplete (semantic status: {})",
+                        "{}: this repository's answer is incomplete (semantic status: {})",
+                        aft_base::host_tool_names::reply_tool_name("aft_search"),
                         data["semantic_status"].as_str().unwrap_or("unknown")
                     ),
                 );

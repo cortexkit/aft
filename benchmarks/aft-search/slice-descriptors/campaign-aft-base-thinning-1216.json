@@ -1,0 +1,7 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens", "crates/aft/tests/integration/tool_call_parity_test.rs"],
+  "note": "The aft-base module moves touch the search fence, including the former and current query-shape paths. The implementation is relocated without changing search routing, ranking, or response text."
+}

@@ -1,0 +1,18 @@
+{
+  "frame": "response",
+  "reply": {
+    "cancelled": false,
+    "decision": "forward"
+  },
+  "request": {
+    "method": "worker.escape_cancel",
+    "params": {
+      "request_id": "esc_0000000000000004"
+    }
+  },
+  "route": {
+    "principal": "reserved:aft",
+    "scope_kind": "worker",
+    "surface": "management"
+  }
+}

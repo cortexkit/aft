@@ -8,6 +8,9 @@ use std::future::Future;
 use subc_protocol::scope::{ScopeKind, ScopeStamp};
 use tokio::task::JoinSet;
 
+#[cfg(unix)]
+pub(super) mod runon;
+
 const CHECK_INTERVAL: Duration = Duration::from_secs(60);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -36,7 +39,7 @@ enum Change {
     Prune(Vec<(ProjectRootId, DirIdentity)>),
 }
 
-fn project_id(stamp: &ScopeStamp) -> Option<&str> {
+pub(super) fn project_id(stamp: &ScopeStamp) -> Option<&str> {
     (stamp.kind == ScopeKind::Head)
         .then_some(stamp.project_id.as_deref())
         .flatten()
@@ -89,6 +92,22 @@ fn approved_paths(
     (roots, missing_file_ids)
 }
 
+fn verify_paths(
+    reply: &EnumerateReply,
+    project: &str,
+) -> (HashMap<ProjectRootId, DirIdentity>, HashSet<PathBuf>) {
+    let home = aft_base::environment::non_empty_os_var("HOME")
+        .or_else(|| aft_base::environment::non_empty_os_var("USERPROFILE"))
+        .and_then(|path| ProjectRootId::from_path(Path::new(&path)).ok());
+    let account_home = aft_base::production_storage::resolve_account_home_dir();
+    approved_paths(
+        reply,
+        project,
+        home.as_ref().map(ProjectRootId::as_path),
+        account_home.as_deref(),
+    )
+}
+
 impl Snapshot {
     fn recheck(self) -> Change {
         // A checkout can be replaced without a write to the registry.
@@ -130,19 +149,7 @@ async fn refresh(
         return Change::Replace(None);
     }
     let project = project.to_owned();
-    let result = tokio::task::spawn_blocking(move || {
-        let home = aft_base::environment::non_empty_os_var("HOME")
-            .or_else(|| aft_base::environment::non_empty_os_var("USERPROFILE"))
-            .and_then(|path| ProjectRootId::from_path(Path::new(&path)).ok());
-        let account_home = aft_base::production_storage::resolve_account_home_dir();
-        approved_paths(
-            &reply,
-            &project,
-            home.as_ref().map(ProjectRootId::as_path),
-            account_home.as_deref(),
-        )
-    })
-    .await;
+    let result = tokio::task::spawn_blocking(move || verify_paths(&reply, &project)).await;
     Change::Replace(result.ok().map(|(mut roots, mut missing_file_ids)| {
         for root in roots.keys() {
             missing_file_ids.remove(root.as_path());
@@ -371,9 +378,10 @@ impl Projects {
             };
             // Index holds coalesce overlapping folders, but workspace discovery
             // needs each verified boundary, including folders without a separate index.
-            for root in snapshot.roots.keys().map(ProjectRootId::as_path) {
+            for (root, &identity) in &snapshot.roots {
+                let root = root.as_path();
                 if !snapshot.missing_file_ids.contains(root) {
-                    readers.record_approved(route.root.as_path(), &route.session, root);
+                    readers.record_approved(route.root.as_path(), &route.session, root, identity);
                 }
             }
         }

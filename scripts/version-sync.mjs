@@ -16,7 +16,7 @@
  */
 
 import { readFileSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -119,76 +119,63 @@ function updateJsonFile(filePath, version, updates, dryRun) {
   return { path: filePath, changes };
 }
 
-function updateCargoToml(filePath, version, dryRun) {
-  const content = readFileSync(filePath, "utf-8");
-  const changes = [];
-
-  // Match the version line under [package] — first version = line in [package] section
-  const versionRe = /^(version\s*=\s*)"([^"]+)"/m;
-  const match = content.match(versionRe);
-
-  if (!match) {
-    return { path: filePath, changes: ["  WARNING: could not find version field"] };
-  }
-
-  if (match[2] === version) {
-    return { path: filePath, changes: ["  (already at target version)"] };
-  }
-
-  changes.push(`  version: ${match[2]} → ${version}`);
-
-  if (!dryRun) {
-    const updated = content.replace(versionRe, `$1"${version}"`);
-    writeFileSync(filePath, updated, "utf-8");
-  }
-
-  return { path: filePath, changes };
+function readCargoManifest(path) {
+  const content = readFileSync(path, "utf-8");
+  const tables = content.split(/^(?=[ \t]*\[[^\r\n]+\][ \t]*(?:#.*)?\r?$)/m);
+  const pkg = tables.find((table) => /^\[package\]/.test(table));
+  return { path, tables, publishable: pkg && !/^publish\s*=\s*false\b/m.test(pkg) };
 }
 
-/**
- * Update an inline path-dep version pin in a Cargo.toml.
- *
- * Matches a line of the form:
- *   <depName> = { path = "...", version = "<old>" [, ...] }
- *
- * and rewrites just the `version = "..."` segment. The path remains
- * load-bearing for workspace builds; the version is required so cargo
- * accepts the manifest for publication and so consumers resolving from
- * crates.io get the matching version.
- */
-function updateCargoPathDep(filePath, depName, version, dryRun) {
-  const content = readFileSync(filePath, "utf-8");
-  // depName can contain hyphens — escape for safe regex insertion.
-  const depEscaped = depName.replace(/[-/\\^$*+?.()|[\]{}]/g, "\\$&");
-  // Match every inline path dependency, including its dev-dependency entry.
-  // Capture the prefix up to (and including) `version = "` so we can rewrite
-  // just the version literal without touching path or other fields.
-  const re = new RegExp(
-    `^(${depEscaped}\\s*=\\s*\\{(?=[^}\\n]*\\bpath\\s*=)[^}\\n]*\\bversion\\s*=\\s*)"([^"]+)"`,
-    "gm",
+function syncCargoWorkspace(version, dryRun) {
+  const workspace = readCargoManifest(join(root, "Cargo.toml"));
+  const membersTable = workspace.tables.find((table) => /^\[workspace\]/.test(table));
+  const members = membersTable?.match(/^members\s*=\s*\[([^\]]+)\]/m)?.[1];
+  if (!members) throw new Error("Could not find Cargo workspace members");
+  const manifests = [...members.replace(/#.*$/gm, "").matchAll(/"([^"]+)"/g)].map(([, dir]) =>
+    readCargoManifest(resolve(root, dir, "Cargo.toml")),
   );
-  const matches = [...content.matchAll(re)];
-  const match = matches[0];
+  const releasedDirs = new Set(
+    manifests.filter(({ publishable }) => publishable).map(({ path }) => dirname(path)),
+  );
 
-  if (!match) {
-    return {
-      path: filePath,
-      changes: [`  WARNING: could not find ${depName} path-dep with version pin`],
-    };
-  }
+  return [workspace, ...manifests].flatMap(({ path, tables, publishable }) => {
+    const changes = [];
+    const updated = tables.map((table) => {
+      if (publishable && /^\[package\]/.test(table)) {
+        return table.replace(/^(version[ \t]*=[ \t]*)"([^"]+)"/m, (line, prefix, old) => {
+          if (old === version) return line;
+          changes.push(`  version: ${old} → ${version}`);
+          return `${prefix}"${version}"`;
+        });
+      }
+      if (!/^\[(?:(?:target\..+|workspace)\.)?(?:(?:build|dev)-)?dependencies\]/.test(table))
+        return table;
 
-  if (matches.every((entry) => entry[2] === version)) {
-    return { path: filePath, changes: [`  (${depName} dep already at target version)`] };
-  }
-
-  const changes = [`  ${depName} dep version: ${match[2]} → ${version}`];
-
-  if (!dryRun) {
-    const updated = content.replace(re, `$1"${version}"`);
-    writeFileSync(filePath, updated, "utf-8");
-  }
-
-  return { path: filePath, changes };
+      // These manifests use single-line inline tables for path dependencies.
+      // Match the resolved path, not the key: a dependency can rename a crate.
+      return table.replace(
+        /^([ \t]*([\w-]+)[ \t]*=[ \t]*\{)([^}\r\n]+)\}/gm,
+        (line, prefix, name, fields) => {
+          const depPath = fields.match(/(?:^|,)[ \t]*path[ \t]*=[ \t]*(["'])(.*?)\1/)?.[2];
+          if (!depPath || !releasedDirs.has(resolve(dirname(path), depPath))) return line;
+          const updatedFields = fields.replace(
+            /((?:^|,)[ \t]*version[ \t]*=[ \t]*)(["'])(.*?)\2/,
+            (pin, label, quote, old) => {
+              const next = `${old.startsWith("=") ? "=" : ""}${version}`;
+              if (old === next) return pin;
+              changes.push(`  ${name} dep version: ${old} → ${next}`);
+              return `${label}${quote}${next}${quote}`;
+            },
+          );
+          return `${prefix}${updatedFields}}`;
+        },
+      );
+    });
+    if (changes.length === 0)
+      return publishable ? [{ path, changes: ["  (already at target version)"] }] : [];
+    if (!dryRun) writeFileSync(path, updated.join(""), "utf-8");
+    return [{ path, changes }];
+  });
 }
 
 // --- Main ---
@@ -233,127 +220,12 @@ results.push(
 const cliPath = join(root, "packages", "aft-cli", "package.json");
 results.push(updateJsonFile(cliPath, version, { internalDeps: true }, dryRun));
 
-// 10: Cargo.toml — agent-file-tools (main crate)
-const cargoPath = join(root, "crates", "aft", "Cargo.toml");
-results.push(updateCargoToml(cargoPath, version, dryRun));
-
-// 11: Cargo.toml — aft-tokenizer (leaf crate, published first so the main
-// crate can resolve its `version =` constraint from crates.io). Also keep
-// the inline path-dep version pin (`aft-tokenizer = { path = "...",
-// version = "<version>" }`) in `crates/aft/Cargo.toml` in lockstep — cargo
-// refuses to publish a crate whose path-dep has no `version =`.
-const tokenizerPath = join(root, "crates", "aft-tokenizer", "Cargo.toml");
-results.push(updateCargoToml(tokenizerPath, version, dryRun));
-results.push(updateCargoPathDep(cargoPath, "aft-tokenizer", version, dryRun));
-
-// 12: Cargo.toml — aft-secret-rules. The workspace refers to this published
-// package as `secret-rules` via `package =`.
-const secretRulesPath = join(root, "crates", "secret-rules", "Cargo.toml");
-results.push(updateCargoToml(secretRulesPath, version, dryRun));
-
-// 13: Cargo.toml — aft-store (leaf crate holding the on-disk index formats,
-// published before the main crate for the same reason as aft-tokenizer).
-const storePath = join(root, "crates", "aft-store", "Cargo.toml");
-results.push(updateCargoToml(storePath, version, dryRun));
-results.push(updateCargoPathDep(cargoPath, "aft-store", version, dryRun));
-
-// Layered libraries publish after their local dependencies and before AFT.
-const basePath = join(root, "crates", "aft-base", "Cargo.toml");
-const dbPath = join(root, "crates", "aft-db", "Cargo.toml");
-const parsePath = join(root, "crates", "aft-parse", "Cargo.toml");
-const editPath = join(root, "crates", "aft-edit", "Cargo.toml");
-const indexPath = join(root, "crates", "aft-index", "Cargo.toml");
-const inspectPath = join(root, "crates", "aft-inspect", "Cargo.toml");
-const githubPath = join(root, "crates", "aft-github", "Cargo.toml");
-const shellPath = join(root, "crates", "aft-shell", "Cargo.toml");
-const lspInstallPath = join(root, "crates", "aft-lsp-install", "Cargo.toml");
-const enginePath = join(root, "crates", "aft-engine", "Cargo.toml");
-const toolsPath = join(root, "crates", "aft-tools", "Cargo.toml");
-const subcPath = join(root, "crates", "aft-subc", "Cargo.toml");
-results.push(updateCargoToml(basePath, version, dryRun));
-results.push(updateCargoToml(dbPath, version, dryRun));
-results.push(updateCargoToml(parsePath, version, dryRun));
-results.push(updateCargoToml(editPath, version, dryRun));
-results.push(updateCargoToml(indexPath, version, dryRun));
-results.push(updateCargoToml(inspectPath, version, dryRun));
-results.push(updateCargoToml(githubPath, version, dryRun));
-results.push(updateCargoToml(shellPath, version, dryRun));
-results.push(updateCargoToml(lspInstallPath, version, dryRun));
-results.push(updateCargoToml(enginePath, version, dryRun));
-results.push(updateCargoToml(toolsPath, version, dryRun));
-results.push(updateCargoToml(subcPath, version, dryRun));
-results.push(updateCargoPathDep(basePath, "aft-store", version, dryRun));
-results.push(updateCargoPathDep(basePath, "secret-rules", version, dryRun));
-results.push(updateCargoPathDep(dbPath, "aft-base", version, dryRun));
-results.push(updateCargoPathDep(parsePath, "aft-base", version, dryRun));
-results.push(updateCargoPathDep(parsePath, "aft-store", version, dryRun));
-for (const dep of ["aft-base", "aft-db", "aft-parse", "aft-store"]) {
-  results.push(updateCargoPathDep(editPath, dep, version, dryRun));
-}
-for (const dep of ["aft-base", "aft-db", "aft-edit", "aft-parse", "aft-store", "secret-rules"]) {
-  results.push(updateCargoPathDep(indexPath, dep, version, dryRun));
-}
-for (const dep of ["aft-base", "aft-db", "aft-edit", "aft-index", "aft-parse", "aft-store"]) {
-  results.push(updateCargoPathDep(inspectPath, dep, version, dryRun));
-}
-for (const dep of ["aft-base", "aft-db", "aft-edit", "aft-store"]) {
-  results.push(updateCargoPathDep(githubPath, dep, version, dryRun));
-}
-for (const dep of [
-  "aft-base",
-  "aft-db",
-  "aft-edit",
-  "aft-github",
-  "aft-index",
-  "aft-inspect",
-  "aft-parse",
-  "aft-store",
-  "aft-tokenizer",
-  "secret-rules",
-]) {
-  results.push(updateCargoPathDep(shellPath, dep, version, dryRun));
-}
-results.push(updateCargoPathDep(lspInstallPath, "aft-base", version, dryRun));
-for (const dep of [
-  "aft-base",
-  "aft-db",
-  "aft-edit",
-  "aft-github",
-  "aft-index",
-  "aft-inspect",
-  "aft-lsp-install",
-  "aft-parse",
-  "aft-shell",
-  "aft-store",
-  "aft-tokenizer",
-  "secret-rules",
-]) {
-  results.push(updateCargoPathDep(enginePath, dep, version, dryRun));
-}
-for (const dep of ["aft-base", "aft-db", "aft-parse", "aft-store", "secret-rules"]) {
-  results.push(updateCargoPathDep(toolsPath, dep, version, dryRun));
-}
-for (const dep of ["aft-base", "aft-db", "aft-store", "aft-tokenizer", "secret-rules"]) {
-  results.push(updateCargoPathDep(subcPath, dep, version, dryRun));
-}
-results.push(updateCargoPathDep(cargoPath, "aft-base", version, dryRun));
-results.push(updateCargoPathDep(cargoPath, "aft-db", version, dryRun));
-results.push(updateCargoPathDep(cargoPath, "aft-parse", version, dryRun));
-// Keep the engine, tools, daemon, and facade in lockstep on their internal edges.
-for (const [manifest, deps] of [
-  [toolsPath, ["aft-engine"]],
-  [subcPath, ["aft-engine", "aft-tools"]],
-  [cargoPath, ["aft-engine", "aft-tools", "aft-subc"]],
-]) {
-  for (const dep of deps) {
-    results.push(updateCargoPathDep(manifest, dep, `=${version}`, dryRun));
-  }
-}
+results.push(...syncCargoWorkspace(version, dryRun));
 
 // Report
 let updateCount = 0;
 for (const { path, changes } of results) {
-  const relativePath = path.replace(`${root}/`, "");
+  const relativePath = relative(root, path);
   console.log(`${relativePath}:`);
   for (const change of changes) {
     console.log(change);

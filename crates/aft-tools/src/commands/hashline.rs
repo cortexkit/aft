@@ -1112,6 +1112,15 @@ mod tests {
 
         let undo = crate::commands::undo::handle_undo(&request("undo", json!({})), &ctx);
         assert!(undo.success, "{}", undo.data);
+        if !case_insensitive {
+            // Nothing finished the step, as after a crash, but the content the
+            // move wrote where REM had removed the file is still recognised.
+            assert!(
+                undo.data["external_change_checkpoint"].is_null(),
+                "{}",
+                undo.data
+            );
+        }
         assert_eq!(fs::read(&source).unwrap(), b"source\n");
         assert!(has_entry("dest.txt"));
         assert!(!has_entry("DEST.txt"));

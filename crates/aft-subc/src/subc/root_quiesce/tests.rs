@@ -297,6 +297,63 @@ fn rebind_queues_ack_while_watcher_observation_database_is_locked() {
     });
 }
 
+/// Nothing else publishes for two minutes: that is how long a checkout only
+/// workers use stays quiet before its own timer does.
+#[tokio::test]
+async fn closing_a_workers_last_route_publishes_what_its_queries_resolved() {
+    let _env = crate::test_env::hermetic_git_env_guard();
+    let (_dir, root) = test_root("goodbye-publishes-resolved");
+    let storage = tempfile::tempdir().unwrap();
+    let ctx = test_ctx();
+    let route = route_key(1, 1);
+    let mut attach = Attach::new();
+    ctx.mark_subc_bound();
+    assert!(attach.executor.register_actor(root.clone(), ctx.clone()));
+    attach.add_route(&root, route);
+    let response = configure(&ctx, &root, storage.path(), session(route));
+    assert!(response.success, "{response:?}");
+    ctx.stop_watcher_runtime();
+    ctx.update_config(|config| {
+        config.indexes.trigram = true;
+        config.indexes.callgraph = true;
+    });
+    ctx.set_worker_only_routes(true);
+    std::fs::write(root.as_path().join("seed.rs"), "fn seed() {}\n").unwrap();
+    let checkout = ctx
+        .data_checkout()
+        .expect("test root binds to the index store");
+    let wait_until = |what: &str, ready: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !ready() {
+            assert!(Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let query = || {
+        assert!(matches!(
+            checkout.fresh_view(Duration::from_secs(60)),
+            aft_engine::data_layer::runtime::Fresh::Ready(_)
+        ));
+        wait_until("the refresh did not end", &|| {
+            !checkout.refreshing_for_test()
+        });
+    };
+    query();
+    let edited = root.as_path().join("edited.rs");
+    std::fs::write(&edited, "fn edited() {}\n").unwrap();
+    checkout.note_paths(&[edited]);
+    query();
+    assert!(checkout.checkout().refreshed_files() > 0);
+
+    attach.goodbye(route, true).await;
+    assert!(attach.routes.is_empty());
+    wait_until("the resolved files were not published", &|| {
+        checkout.checkout().changed_paths() == 0
+    });
+    assert_eq!(checkout.checkout().refreshed_files(), 0);
+    attach.close();
+}
+
 #[tokio::test(start_paused = true)]
 async fn attach_goodbye_rebind_preserves_configure_and_watcher() {
     let _env = crate::test_env::hermetic_git_env_guard();

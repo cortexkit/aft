@@ -109,7 +109,9 @@ impl<'a> Publication<'a> {
         self.notice_views.invalidate();
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    // Only the test-support bridge drives a sync without hooks; no test in
+    // this crate calls it directly, so plain test builds leave it unused.
+    #[cfg(feature = "test-support")]
     pub async fn sync_for_test(
         &mut self,
         writer: &mut impl Writer,

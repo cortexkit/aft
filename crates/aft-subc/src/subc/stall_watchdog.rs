@@ -1522,7 +1522,7 @@ mod tests {
             },
         ));
         ctx.set_harness(crate::harness::Harness::Opencode);
-        let db = Arc::new(Mutex::new(
+        let db = Arc::new(crate::db::DbMutex::new(
             crate::db::open(&storage.path().join("aft.db")).unwrap(),
         ));
         ctx.bash_background().set_db_pool(Arc::clone(&db));
@@ -2109,8 +2109,7 @@ mod tests {
         let recent = write(2, "stderr", now);
         let unknown = write(3, "profiler", old);
         let active = write(4, "stderr", old);
-        let child =
-            crate::bash_background::process::ProcessIdentity::of(std::process::id()).unwrap();
+        let child = aft_base::process_identity::ProcessIdentity::of(std::process::id()).unwrap();
         let active_marker = mark(
             4,
             ArtifactOwner {

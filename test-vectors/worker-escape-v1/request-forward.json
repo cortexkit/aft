@@ -1,0 +1,22 @@
+{
+  "frame": "response",
+  "reply": {
+    "decision": "forward"
+  },
+  "request": {
+    "method": "worker.escape_request",
+    "params": {
+      "command": "cargo publish -p prefrontal-core",
+      "folder": "/work/prefrontal",
+      "reason": "Publishing needs the registry token outside the sandbox.",
+      "request_key": "after-head-gone",
+      "shell": "bash",
+      "tool_call_id": "call-after-head-gone"
+    }
+  },
+  "route": {
+    "principal": "reserved:aft",
+    "scope_kind": "worker",
+    "surface": "management"
+  }
+}

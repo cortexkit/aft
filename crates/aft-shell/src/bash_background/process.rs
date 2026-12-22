@@ -1,7 +1,7 @@
 #[cfg(unix)]
 use std::path::Path;
 
-pub use aft_base::process::*;
+pub use aft_inspect::process::*;
 
 #[cfg(all(test, unix))]
 use std::{
@@ -296,6 +296,57 @@ exit "$code"
 .as_bytes();
 
 #[cfg(unix)]
+macro_rules! payload_wrapper_env {
+    () => {
+        "AFT_PAYLOAD_WRAPPER"
+    };
+}
+
+/// Environment variable that carries the `PAYLOAD_WRAPPER` text into the
+/// wrapper shell. The text used to be the shell's `-c` argument, which put the
+/// whole script into the process's command line, so every `ps` or `pgrep -f`
+/// listing that matched a task printed it in full. The environment is not part
+/// of those listings, and it reaches the wrapper unchanged through every
+/// launcher in between (posix_spawn or fork, the sandbox launcher, systemd-run).
+#[cfg(unix)]
+pub(crate) const PAYLOAD_WRAPPER_ENV: &str = payload_wrapper_env!();
+
+/// The wrapper shell's whole `-c` script: it takes the wrapper text out of the
+/// environment, removes the variable so the user's command never inherits it,
+/// and runs the text with the shell's own positional parameters. An empty or
+/// missing variable stops the shell with an error instead of silently running
+/// nothing.
+#[cfg(unix)]
+const PAYLOAD_WRAPPER_LOADER: &str = concat!(
+    "__aft_wrapper=$",
+    payload_wrapper_env!(),
+    "; unset ",
+    payload_wrapper_env!(),
+    "; eval \"${__aft_wrapper:?payload wrapper missing}\""
+);
+
+/// `$0` of the wrapper shell. It appears in process listings right after the
+/// short loader, which tells the wrapper apart from the payload shell it starts.
+#[cfg(unix)]
+pub(crate) const PAYLOAD_WRAPPER_NAME: &str = "aft-bash-wrapper";
+
+/// Arguments for `/bin/sh` that run `PAYLOAD_WRAPPER` with `positional` as its
+/// `$1`, `$2`, ... The caller must also set [`PAYLOAD_WRAPPER_ENV`] to the
+/// wrapper text in the same process's environment.
+#[cfg(unix)]
+pub(crate) fn payload_wrapper_args(
+    positional: impl IntoIterator<Item = std::ffi::OsString>,
+) -> Vec<std::ffi::OsString> {
+    let mut args = vec![
+        "-c".into(),
+        PAYLOAD_WRAPPER_LOADER.into(),
+        PAYLOAD_WRAPPER_NAME.into(),
+    ];
+    args.extend(positional);
+    args
+}
+
+#[cfg(unix)]
 pub(crate) fn pipeline_shell_kind(shell: &Path) -> Option<&'static str> {
     match shell.file_name().and_then(|name| name.to_str()) {
         Some("bash") => Some("bash"),
@@ -499,16 +550,15 @@ mod tests {
         let failure_file = std::fs::File::create(workdir.join("failure")).unwrap();
         let mut command = Command::new("/bin/sh");
         command
-            .args([
-                "-c",
-                std::str::from_utf8(PAYLOAD_WRAPPER).expect("wrapper is UTF-8"),
-                "aft-payload-wrapper",
-                shell,
-                payload,
-                "3",
-            ])
+            .args(payload_wrapper_args(
+                [shell, payload, "3"].map(std::ffi::OsString::from),
+            ))
             .arg(status_path)
             .arg(kind)
+            .env(
+                PAYLOAD_WRAPPER_ENV,
+                std::str::from_utf8(PAYLOAD_WRAPPER).expect("wrapper is UTF-8"),
+            )
             .current_dir(workdir);
         crate::sandbox_spawn::apply_marker_fd_allowlist(
             &mut command,

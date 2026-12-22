@@ -132,8 +132,7 @@ fn sandbox_escape_list_launch_binds_pins_in_both_wrappers_and_ptys() {
         .unwrap();
         assert_eq!(analysis.programs, [selected.clone()].into());
         let grant_id = payload
-            .mint_list_match(
-                &ctx,
+            .prepare_list_match(
                 &principal,
                 command.as_bytes(),
                 &root,
@@ -141,6 +140,8 @@ fn sandbox_escape_list_launch_binds_pins_in_both_wrappers_and_ptys() {
                 &shell,
                 analysis,
             )
+            .unwrap()
+            .bind(&ctx)
             .unwrap();
         let task_id = ctx.escalation_grants().inner_lock().grants[&grant_id]
             .task_id

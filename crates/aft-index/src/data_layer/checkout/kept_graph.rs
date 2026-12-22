@@ -78,11 +78,11 @@ impl Slot {
             let graph = self.pending.join(GRAPH);
             let projection = GraphProjection::load(published)?;
             let linked = projection.exact_source().and_then(|source| {
-                let entry = published._snapshot.manifest().segment(source.id())?;
+                let len = published.snapshot().manifest().segment(source.id())?.len;
                 // The snapshot pins the immutable source until this link
                 // exists. Reclamation can then unlink either name alone.
                 link(source.path(), &graph).ok()?;
-                Some(entry.len)
+                Some(len)
             });
             let len = if let Some(len) = linked {
                 len
@@ -92,7 +92,9 @@ impl Slot {
                     SegmentMeta {
                         family: family.id(),
                         segment: SegmentId::new(0),
-                        incarnation: WriterIncarnation::new(published._snapshot.generation().get()),
+                        incarnation: WriterIncarnation::new(
+                            published.snapshot().generation().get(),
+                        ),
                         created_unix_ms: 0,
                     },
                 )
@@ -232,7 +234,7 @@ impl Checkout {
             .as_ref()
             .filter(|published| {
                 published.graph_built
-                    && published._snapshot.manifest().checkout(self.checkout) == before
+                    && published.snapshot().manifest().checkout(self.checkout) == before
             })
             .cloned()
     }
@@ -244,6 +246,7 @@ impl Checkout {
         let dir = self.family.dir().to_path_buf();
         let id = self.family.id();
         let root = self.root.clone();
+        let queued = super::super::owner_memory::track_detached_drop(Some(previous.owner.bytes()));
         let task = move || {
             let result = (|| {
                 let family = Family::open(&dir, id).map_err(DataError::store)?;
@@ -271,6 +274,7 @@ impl Checkout {
             // The kept file is independent now. Reclaim the old mixed
             // segments after dropping the previous published snapshot.
             drop(previous);
+            drop(queued);
             if let Ok(family) = Family::open(&dir, id) {
                 if let Ok(Some(mut writer)) = family.try_write() {
                     let _ = writer.reclaim();
@@ -405,7 +409,7 @@ impl Checkout {
                 return Ok(KeptCommit::Skipped);
             };
             if writer.base().checkout(self.checkout)
-                != served._snapshot.manifest().checkout(self.checkout)
+                != served.snapshot().manifest().checkout(self.checkout)
             {
                 return Ok(KeptCommit::Skipped);
             }

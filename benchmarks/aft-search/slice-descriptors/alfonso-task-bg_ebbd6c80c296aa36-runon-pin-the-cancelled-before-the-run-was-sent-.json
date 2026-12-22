@@ -1,0 +1,8 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "slices": ["runon-upload-cancel-proof"],
+  "note": "Tests only: replay the Remote Builds terminal for cancellation during upload and pin the shell replies with and without proof. No changed path matches RANKING_FENCE_PREFIXES."
+}

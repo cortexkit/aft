@@ -1,60 +1,60 @@
 {
   "all_tools_worker_false_no_pwsh": {
-    "digest": "d3ea468008764cecd09db79fc840ead109a748edc8d1b415b5ebf0c0cc30087b"
+    "digest": "740b60407785af23f62387728eba4af6b05dbf0297b91d35ae88f28aabc0439c"
   },
   "all_tools_worker_true_no_pwsh": {
-    "digest": "7b10bfd5c7761aed211b12596ea0a754aebb83293bb9b4904da2fe8ad1c6a965"
+    "digest": "fe075d00f34b7a07e69cabc22b0c7e97d9120ce8d01592e80cb499243792335c"
   },
   "bash_disabled_worker_false_no_pwsh": {
-    "digest": "cfabefa845239dbfd41d09f9be2bc814b7bd2643aa32cf8b7e1c89908bd9007f"
+    "digest": "968c8d231ec97bf7f7cbb992983889e86d2835bedc23f50e7adb25c00996633c"
   },
   "p1_runner_no_pwsh": {
-    "digest": "a89323c48dda7bef9c36c8fd0035149c14b6df5a975fd8cdda7c11f1a5f307f7"
+    "digest": "647dc12cff68611ec50405f3f13ca4140c1d4a0bdcfca7bdfc55066ba91eb820"
   },
   "p1_opencode_no_pwsh": {
-    "digest": "4f3b0c6c5bc028783d5e110cd3dad047c6fef74e02a01c0404159f4ac251083e"
+    "digest": "532720687d0817a6ed19c9cc6624d8993f55bee5229d88638d4b9b671942a75c"
   },
   "p2_runner_no_pwsh": {
-    "digest": "74686179833bb24af881f935034172e0e603c41034bd823255065107013e67eb"
+    "digest": "19e2c61d84f8eade1bb88a309f74a5c772122c9f5e04c4cf70fa03bf34e13975"
   },
   "p2_opencode_no_pwsh": {
-    "digest": "7900cf0be9cd1bdd5186e0d3ba6d2e406cfbabac060d9ae8020d12fbec1bbe14"
+    "digest": "66f353ce51ce4f9ee585f748e7baa304435f985aae4bcd4bef4676dbad882ace"
   },
   "p1_runner_rebound_no_pwsh": {
-    "digest": "3131538228de5238fb216a4365783bbb75aff4fae93efffe7406ef292ef874f6"
+    "digest": "63c465276eab5430e447adbb6007209852149cc4cdc221b0fb88209ce8017965"
   },
   "p1_opencode_rebound_no_pwsh": {
-    "digest": "243d27cc3dffe6b1ebc8e1b5f6f6406e1cf279625cc1bad41ae23020a9a0761e"
+    "digest": "60eee9a5aae77edeefa21402ef266b2b28342be4e27e276837b9c3a3e0496600"
   },
   "all_tools_worker_false_pwsh": {
-    "digest": "048d327e9d4ce665f03f3b5a69d78992c51a69d5356d76b1a86eb63518614c87"
+    "digest": "65decc0caa7271e81ad8bb31fd75f42052fcb2f08984a2fd1e49ebe13d31629a"
   },
   "all_tools_worker_true_pwsh": {
-    "digest": "f144b0cd192780c4bc4a6ac70684f57a17af4e1782e2496f29a2745bddde5042"
+    "digest": "1009a5f52d19cdedd04e6ee0cea9a752614851f06a1b9d604b9deede523dc73e"
   },
   "bash_disabled_worker_false_pwsh": {
-    "digest": "06135866df427df6b244337455daf6762321369512c7661e2cc439e014cb7176"
+    "digest": "56779cb6b13d5caa9aafd7ff9200d2e1dc86995fb2123d1606a00d5ec1f1be7e"
   },
   "p1_runner_pwsh": {
-    "digest": "e6e1cee6cc28d01fccbe9637fd44361ca6f02330909c6f8b08528b7229724dbc"
+    "digest": "4dd09618caf7043678ad75b7feee24f15646de1619a966386ab520d163f2345a"
   },
   "p1_opencode_pwsh": {
-    "digest": "792ba5bc1119d641cf3a09b18f2ea465ebf020f25172dd8ce0cdb9188dcd8ec1"
+    "digest": "5b686fd0261b17238682974c8ee991e3ee78900e8200cc38737e936b0a292d8b"
   },
   "p2_runner_pwsh": {
-    "digest": "05c531739d62f59c147bbf6626735440a287ee83d6e6981bb3a0d70d53cb2a9d"
+    "digest": "22a89d69513c41b74ad5fb45ca6345bbfba4b25f28fde419f49f1f1d6289b6ae"
   },
   "p2_opencode_pwsh": {
-    "digest": "cc360571107530c70e7649c307afab5f3a3202785ae5abb60313aeb4301a2ae7"
+    "digest": "e723bc998f23ef9d12dc0fb3162c9d2fb71fcdcc9da2db96a719d24edbdd0690"
   },
   "p1_runner_rebound_pwsh": {
-    "digest": "2907a403f59a8c0f4d2e35bec52b17aef18ce2200c41a4782bfdd83cf0e5329c"
+    "digest": "3e031d2502a1e829a0bab5b6b101cdbc09700b75e69508422cd430f01ae87714"
   },
   "p1_opencode_rebound_pwsh": {
-    "digest": "a486b019ba16ecdb59fe9471fff19127c4c80f8f763204d568fd9f2380b8c821"
+    "digest": "56eb0e9a22fd345f19a5cb02f87bc081a3d6c4bd711a0c0410ac812f84f7311b"
   },
   "worker_preset_no_pwsh": {
-    "digest": "5d07ef55a904ae5c2ca840ff08157b590286040c508123e3b0f6a76b7be1b513",
+    "digest": "756d84c4f2f5fc7fe57ab41104ae96d1e78df113b5cc7ea6bec04d573a14b443",
     "system_text": {
       "text": "# Agent Foundational Toolkit\n\n**Code exploration**: `search` is the primary code-search tool: one call auto-routes concepts, identifiers, regex, error strings, and literals. Then `outline` for structure → `zoom` for symbol(s). DO NOT run `grep`/`rg`/`find`/`sed`/`cat` through `bash` to locate or read code — the bash path is unindexed, unranked, serial, and routinely surfaces the wrong hit. Keep `bash` for shell facts (git state, file metadata, processes). If you are about to run grep, rg, sed, awk, find, or cat through bash to locate or read code: STOP — use search (concepts, identifiers, regex, literals), read, outline, or zoom instead. Reflex translations:\n- `grep -rn \"handleAuth\" src/` in bash → `search({ query: \"handleAuth\" })`\n- `find . -name \"*.ts\" | xargs grep watcher` in bash → `search({ query: \"watcher invalidation\" })` (concepts work too)\n- `sed -n '100,160p' app.ts` / `cat app.ts` in bash → `read({ path: \"app.ts\", startLine: 100, endLine: 160 })`\n**Relationships**: callgraph for callers, impact, and execution or data-flow traces.\n**Web pages**: outline with a URL as target, then zoom on a heading.\n**Parallel calls**: send independent read-only calls in one response.\n**After edits**: run inspect for diagnostics; the project's typecheck and tests are the final check.\n**Status bar**: `[AFT E.. W.. | T..]` appears when a count changes. E above 0 usually means your last edit broke something; `?` means unknown, not zero.\n**Commands**: don't pipe test or build output into tail, grep or head; AFT already shortens it. Pass wait: true when you need a long command's result before going on. A command that runs past that wait continues in the background, and its result reaches you when it ends, even after you end your turn. Never loop bash_status to wait. On macOS the sandbox can't run setuid tools such as `ps` and `top` (they fail with EPERM); use `pgrep`/`pkill`, or run tests that need `ps` with `runon`.\nAs a worker, keep changes within your assigned scope, verify them, and report the result to your parent.\n",
       "item_digest": "f8abf602969baba5ad2d7b09baf9d911001fa14d0c7c38359a9e9efb0101a188",
@@ -86,7 +86,7 @@
     }
   },
   "worker_preset_pwsh": {
-    "digest": "0ccff6bb7352b29c876e2be3720b18d22346bcf1544b481cde2f1b2329ecea0d",
+    "digest": "2dad62c7d61d90123508a61f05c09b77c305b5c492897087daf8ae746a913160",
     "system_text": {
       "text": "# Agent Foundational Toolkit\n\n**Code exploration**: `search` is the primary code-search tool: one call auto-routes concepts, identifiers, regex, error strings, and literals. Then `outline` for structure → `zoom` for symbol(s). DO NOT run `grep`/`rg`/`find`/`sed`/`cat` through `bash` to locate or read code — the bash path is unindexed, unranked, serial, and routinely surfaces the wrong hit. Keep `bash` for shell facts (git state, file metadata, processes). If you are about to run grep, rg, sed, awk, find, or cat through bash to locate or read code: STOP — use search (concepts, identifiers, regex, literals), read, outline, or zoom instead. Reflex translations:\n- `grep -rn \"handleAuth\" src/` in bash → `search({ query: \"handleAuth\" })`\n- `find . -name \"*.ts\" | xargs grep watcher` in bash → `search({ query: \"watcher invalidation\" })` (concepts work too)\n- `sed -n '100,160p' app.ts` / `cat app.ts` in bash → `read({ path: \"app.ts\", startLine: 100, endLine: 160 })`\n**Relationships**: callgraph for callers, impact, and execution or data-flow traces.\n**Web pages**: outline with a URL as target, then zoom on a heading.\n**Parallel calls**: send independent read-only calls in one response.\n**After edits**: run inspect for diagnostics; the project's typecheck and tests are the final check.\n**Status bar**: `[AFT E.. W.. | T..]` appears when a count changes. E above 0 usually means your last edit broke something; `?` means unknown, not zero.\n**Commands**: don't pipe test or build output into tail, grep or head; AFT already shortens it. Pass wait: true when you need a long command's result before going on. A command that runs past that wait continues in the background, and its result reaches you when it ends, even after you end your turn. Never loop bash_status to wait. On macOS the sandbox can't run setuid tools such as `ps` and `top` (they fail with EPERM); use `pgrep`/`pkill`, or run tests that need `ps` with `runon`.\nAs a worker, keep changes within your assigned scope, verify them, and report the result to your parent.\n",
       "item_digest": "f8abf602969baba5ad2d7b09baf9d911001fa14d0c7c38359a9e9efb0101a188",
@@ -119,13 +119,13 @@
     }
   },
   "reader_preset_no_pwsh": {
-    "digest": "13c48d60dfc8129decf885a7267d8b899c21585974efb18f27f37efa9bead089"
+    "digest": "48d82e8a8bf0b91933944fb019aa544d6b5c2135d6762a463656060bb48984a0"
   },
   "reader_preset_pwsh": {
-    "digest": "13c48d60dfc8129decf885a7267d8b899c21585974efb18f27f37efa9bead089"
+    "digest": "48d82e8a8bf0b91933944fb019aa544d6b5c2135d6762a463656060bb48984a0"
   },
   "worker_preset_remote_runs_no_pwsh": {
-    "digest": "76a0543ec085f9a835725f37bdc49ba0f9e9f90120f3d1087547aa5c3330292c",
+    "digest": "e66f5eb7d006453ed1553bd5243d9b4b33bb57db77966ff184230f774bf285dc",
     "system_text": {
       "text": "# Agent Foundational Toolkit\n\n**Code exploration**: `search` is the primary code-search tool: one call auto-routes concepts, identifiers, regex, error strings, and literals. Then `outline` for structure → `zoom` for symbol(s). DO NOT run `grep`/`rg`/`find`/`sed`/`cat` through `bash` to locate or read code — the bash path is unindexed, unranked, serial, and routinely surfaces the wrong hit. Keep `bash` for shell facts (git state, file metadata, processes). If you are about to run grep, rg, sed, awk, find, or cat through bash to locate or read code: STOP — use search (concepts, identifiers, regex, literals), read, outline, or zoom instead. Reflex translations:\n- `grep -rn \"handleAuth\" src/` in bash → `search({ query: \"handleAuth\" })`\n- `find . -name \"*.ts\" | xargs grep watcher` in bash → `search({ query: \"watcher invalidation\" })` (concepts work too)\n- `sed -n '100,160p' app.ts` / `cat app.ts` in bash → `read({ path: \"app.ts\", startLine: 100, endLine: 160 })`\n**Relationships**: callgraph for callers, impact, and execution or data-flow traces.\n**Web pages**: outline with a URL as target, then zoom on a heading.\n**Parallel calls**: send independent read-only calls in one response.\n**After edits**: run inspect for diagnostics; the project's typecheck and tests are the final check.\n**Status bar**: `[AFT E.. W.. | T..]` appears when a count changes. E above 0 usually means your last edit broke something; `?` means unknown, not zero.\n**Commands**: don't pipe test or build output into tail, grep or head; AFT already shortens it. Pass wait: true when you need a long command's result before going on. A command that runs past that wait continues in the background, and its result reaches you when it ends, even after you end your turn. Never loop bash_status to wait. On macOS the sandbox can't run setuid tools such as `ps` and `top` (they fail with EPERM); use `pgrep`/`pkill`, or run tests that need `ps` with `runon`.\nAs a worker, keep changes within your assigned scope, verify them, and report the result to your parent.\n",
       "item_digest": "f8abf602969baba5ad2d7b09baf9d911001fa14d0c7c38359a9e9efb0101a188",
@@ -157,7 +157,7 @@
     }
   },
   "worker_preset_remote_runs_pwsh": {
-    "digest": "c78c553edf54222602aa7a4dbe4a1ed403ef7651ef2b0db9ac2774d070b296b3",
+    "digest": "c1c85fd278fc6b7b2cbcf67313420105ed89210d92923a7e4045362e50e8c5a5",
     "system_text": {
       "text": "# Agent Foundational Toolkit\n\n**Code exploration**: `search` is the primary code-search tool: one call auto-routes concepts, identifiers, regex, error strings, and literals. Then `outline` for structure → `zoom` for symbol(s). DO NOT run `grep`/`rg`/`find`/`sed`/`cat` through `bash` to locate or read code — the bash path is unindexed, unranked, serial, and routinely surfaces the wrong hit. Keep `bash` for shell facts (git state, file metadata, processes). If you are about to run grep, rg, sed, awk, find, or cat through bash to locate or read code: STOP — use search (concepts, identifiers, regex, literals), read, outline, or zoom instead. Reflex translations:\n- `grep -rn \"handleAuth\" src/` in bash → `search({ query: \"handleAuth\" })`\n- `find . -name \"*.ts\" | xargs grep watcher` in bash → `search({ query: \"watcher invalidation\" })` (concepts work too)\n- `sed -n '100,160p' app.ts` / `cat app.ts` in bash → `read({ path: \"app.ts\", startLine: 100, endLine: 160 })`\n**Relationships**: callgraph for callers, impact, and execution or data-flow traces.\n**Web pages**: outline with a URL as target, then zoom on a heading.\n**Parallel calls**: send independent read-only calls in one response.\n**After edits**: run inspect for diagnostics; the project's typecheck and tests are the final check.\n**Status bar**: `[AFT E.. W.. | T..]` appears when a count changes. E above 0 usually means your last edit broke something; `?` means unknown, not zero.\n**Commands**: don't pipe test or build output into tail, grep or head; AFT already shortens it. Pass wait: true when you need a long command's result before going on. A command that runs past that wait continues in the background, and its result reaches you when it ends, even after you end your turn. Never loop bash_status to wait. On macOS the sandbox can't run setuid tools such as `ps` and `top` (they fail with EPERM); use `pgrep`/`pkill`, or run tests that need `ps` with `runon`.\nAs a worker, keep changes within your assigned scope, verify them, and report the result to your parent.\n",
       "item_digest": "f8abf602969baba5ad2d7b09baf9d911001fa14d0c7c38359a9e9efb0101a188",
@@ -190,21 +190,21 @@
     }
   },
   "head_preset_without_model_no_pwsh": {
-    "digest": "855c8f587add5cb8a4e516ccb2750527c7ebecbdd3a0d09f24cf765c45c6a905"
+    "digest": "d56203d4be3f74ffc9a4e6515dc4d5cdbba84b9791d8a6e15059ea1e8a683ac3"
   },
   "head_preset_without_model_pwsh": {
-    "digest": "2b3d66719bccb547a98254dcde69b29d73290f2726a5688c5e37d7844d2eb879"
+    "digest": "a3255f712dad69ee01a3abb4c8091313970379aa3e828ee90c6ca0e5fccdc7bb"
   },
   "head_preset_gpt_model_no_pwsh": {
-    "digest": "e3f67a75fed90395546017ee2c7b856a230ae4eb7df2f4591c5fedd57a827f02"
+    "digest": "d40e58bb5e911f2ebadf2073eabade61d2e1a95854e610568baed1a953d78717"
   },
   "head_preset_other_model_no_pwsh": {
-    "digest": "3b9e3a2169659caa5db9745946fe1d520852c203af29ae8c00ec61b2476f9354"
+    "digest": "1babb466ae0a655ed617c4862b2899074d1fbcad36e13e69b8f3e919546d21e4"
   },
   "head_preset_hashline_model_no_pwsh": {
-    "digest": "138f040e9f1b22c9822c49f73f597052476ebd28a39a40293ae4dc2511431bb4"
+    "digest": "690f75b2c6fa982cc05c3c7661e4e2e0a3087a5ac3d9fa49a1780b191f60cc77"
   },
   "legacy_bash_false": {
-    "digest": "82943c36f2ea1c8164e97b960befaed4ca1b16f379fef8c7ca014d6fd9bc1be2"
+    "digest": "611b8ee05713fcb3a9581799149d5bfaa14f1acb410b02d756f213dd56bcbb58"
   }
 }

@@ -60,7 +60,7 @@ impl AppContext {
         )
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     pub(crate) fn try_build_status_snapshot(&self) -> Option<StatusPayload> {
         let counts = self.try_status_bar_count_values()?;
         Some(self.build_status_snapshot_with_counts(
@@ -129,7 +129,7 @@ impl AppContext {
                 "next_retry_ms": embedding_backend.next_retry_ms,
                 "paused_until_ms": embedding_backend.paused_until_ms,
                 "backend": config.semantic_backend_label(),
-                "backend_url": config.semantic.base_url.as_deref(),
+                "backend_url": config.semantic.display_base_url(),
                 "model": config.semantic.model.as_str(),
             })
         } else {
@@ -678,20 +678,25 @@ impl AppContext {
             Err(std::sync::TryLockError::Poisoned(_)) => return compression,
         };
 
-        let totals = if kind == StatusSnapshotKind::Push {
-            cache
-                .validated_for_status(&conn, &harness, &project_key, session_id)
-                .ok()
-                .flatten()
-        } else {
-            cache
-                .aggregates_for_session(&conn, &harness, &project_key, session_id)
-                .ok()
-        };
-        if let Some((project, session)) = totals {
+        if kind != StatusSnapshotKind::Push {
+            match cache.aggregates_for_status(&db, conn, &harness, &project_key, session_id) {
+                Ok(Some((project, session))) => {
+                    compression.project = project.into();
+                    compression.session = session.into();
+                }
+                Ok(None) => compression = stale_snapshot(),
+                Err(_) => {}
+            }
+            return compression;
+        }
+        if let Some((project, session)) = cache
+            .validated_for_status(&conn, &harness, &project_key, session_id)
+            .ok()
+            .flatten()
+        {
             compression.project = project.into();
             compression.session = session.into();
-        } else if kind == StatusSnapshotKind::Push {
+        } else {
             compression = stale_snapshot();
             drop(conn);
             self.refresh_compression_for_status(harness, project_key, session_id.to_string());

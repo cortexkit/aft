@@ -121,6 +121,20 @@ fn shell_policy_path(path: &Path) -> Cow<'_, Path> {
     Cow::Borrowed(path)
 }
 
+fn shell_escape_floor_refusal(
+    req_id: &str,
+    policy: &AccessPolicy,
+    operation: AccessOperation,
+    identity: &Path,
+    path: &Path,
+) -> Response {
+    Response::error(
+        req_id,
+        "path_access_denied",
+        policy.floor_denial_message(operation, identity, path, false),
+    )
+}
+
 impl super::AppContext {
     /// A preview for plugin prechecks, not a grant or an authorization to run
     /// the tool. The tool still resolves and checks the path at dispatch.
@@ -296,10 +310,8 @@ impl super::AppContext {
                 | AccessDecision::Ask
                 | AccessDecision::Deny(AccessDenial::OutsideRoots) => {}
                 AccessDecision::Deny(AccessDenial::Floor) => {
-                    return Err(Response::error(
-                        req_id,
-                        "path_access_denied",
-                        policy.floor_denial_message(operation, &identity, path, false),
+                    return Err(shell_escape_floor_refusal(
+                        req_id, &policy, operation, &identity, path,
                     ));
                 }
                 AccessDecision::Deny(reason) => {
@@ -332,6 +344,36 @@ impl super::AppContext {
         Ok(())
     }
 
+    /// Generic arguments only check protected paths. They are not file-access
+    /// requests and do not participate in the outside-project policy.
+    pub fn check_shell_escape_argument_targets(
+        &self,
+        req_id: &str,
+        targets: &[access_policy::AccessGrant],
+    ) -> Result<(), Response> {
+        if targets.is_empty() {
+            return Ok(());
+        }
+        let policy = self.access_policy(req_id)?;
+        for target in targets {
+            let path = target.path.as_path();
+            let identity = shell_policy_path(path);
+            if policy
+                .capability_floor(target.operation, target.kind, &identity)
+                .is_some()
+            {
+                return Err(shell_escape_floor_refusal(
+                    req_id,
+                    &policy,
+                    target.operation,
+                    &identity,
+                    path,
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn build_access_policy(
         &self,
         req_id: &str,
@@ -345,7 +387,7 @@ impl super::AppContext {
         req_id: &str,
         requested: Option<&access_policy::AccessGrant>,
     ) -> Result<(AccessPolicy, bool), Response> {
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(feature = "test-support")]
         super::policy_load_probe::policy(req_id);
         let config = self.config();
         let standalone = matches!(

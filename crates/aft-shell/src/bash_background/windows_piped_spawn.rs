@@ -445,7 +445,7 @@ impl BgTaskRegistry {
             runon_launch_state: Mutex::new(None),
             terminal_render: Mutex::new(()),
             state: Mutex::new(BgTaskState {
-                remote_admission_note: None,
+                remote_admission_progress: None,
                 temp_cleanup: None,
                 temp_cleanup_retry: Default::default(),
                 removed_temp_dir: None,
@@ -461,6 +461,7 @@ impl BgTaskRegistry {
                 root_reclaim_group_unowned: false,
                 kill_in_flight: false,
                 buffer: BgBuffer::registered(&paths, BgMode::Pipes),
+                display_text_cache: Default::default(),
                 terminal_output_cache: None,
                 terminal_output_revision: 0,
                 terminal_output_cache_bytes: 0,
@@ -481,11 +482,8 @@ impl BgTaskRegistry {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push_back(task_id.clone());
-        self.inner
-            .watchdog_tasks
-            .lock()
-            .map_err(|_| "background watchdog lock poisoned")?
-            .insert(task_id.clone(), task);
+        self.enter_watchdog(&task)?;
+        super::super::hard_kill_timer::arm(self, &task);
 
         Ok(task_id)
     }

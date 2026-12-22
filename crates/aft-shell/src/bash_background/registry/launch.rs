@@ -79,8 +79,12 @@ pub(super) fn log_bash_spawn(task_id: &str, pid: u32, session: &str, root: &Path
             other => other,
         })
         .collect();
+    let route = super::super::spawn_log_route()
+        .map_or_else(String::new, |(channel, epoch, corr)| {
+            format!(" channel={channel} epoch={epoch} corr={corr}")
+        });
     let line = format!(
-        "bash spawned task={task_id} pid={pid} session={session} root={} cmd={command}",
+        "bash spawned task={task_id} pid={pid} session={session}{route} root={} cmd={command}",
         root.display()
     );
     crate::slog_info!("{line}");
@@ -739,6 +743,8 @@ impl BgTaskRegistry {
             #[cfg(unix)]
             remote_cancel_notify: tokio::sync::Notify::new(),
             #[cfg(unix)]
+            remote_control: Default::default(),
+            #[cfg(unix)]
             local_capture_command: Default::default(),
             #[cfg(unix)]
             runon_copy_overlaps: Mutex::default(),
@@ -748,7 +754,7 @@ impl BgTaskRegistry {
             remote_worker_running: AtomicBool::new(false),
             terminal_render: Mutex::new(()),
             state: Mutex::new(BgTaskState {
-                remote_admission_note: None,
+                remote_admission_progress: None,
                 temp_cleanup: None,
                 temp_cleanup_retry: Default::default(),
                 removed_temp_dir: None,
@@ -764,6 +770,7 @@ impl BgTaskRegistry {
                 root_reclaim_group_unowned: false,
                 kill_in_flight: false,
                 buffer: BgBuffer::registered(&paths, BgMode::Pipes),
+                display_text_cache: Default::default(),
                 terminal_output_cache: None,
                 terminal_output_revision: 0,
                 terminal_output_cache_bytes: 0,
@@ -815,11 +822,8 @@ impl BgTaskRegistry {
             .push_back(task_id.clone());
         // Register watchdog monitoring before releasing the wrapper so timeout
         // and exit observation do not lag behind command execution.
-        self.inner
-            .watchdog_tasks
-            .lock()
-            .map_err(|_| "background watchdog lock poisoned")?
-            .insert(task_id.clone(), Arc::clone(&task));
+        self.enter_watchdog(&task)?;
+        super::super::hard_kill_timer::arm(self, &task);
         // Admission is now represented by the registered task, not this lock.
         // A kill while startup is paused must let another background call start.
         drop(_admission);
@@ -834,7 +838,7 @@ impl BgTaskRegistry {
             } else if let TaskRuntime::Piped(Some(child)) = &mut state.runtime {
                 if let Some(mut release) = child.stdin.take() {
                     if !task.holds_background_slot.load(Ordering::Acquire) {
-                        runon_capture::track_local(&task, &workdir, command);
+                        runon_capture::track_local(&task, &workdir, command, shell);
                     }
                     if let Err(error) = release.write_all(b"run\n") {
                         crate::slog_warn!(
@@ -1294,6 +1298,8 @@ impl BgTaskRegistry {
             #[cfg(unix)]
             remote_cancel_notify: tokio::sync::Notify::new(),
             #[cfg(unix)]
+            remote_control: Default::default(),
+            #[cfg(unix)]
             local_capture_command: Default::default(),
             #[cfg(unix)]
             runon_copy_overlaps: Mutex::default(),
@@ -1303,7 +1309,7 @@ impl BgTaskRegistry {
             remote_worker_running: AtomicBool::new(false),
             terminal_render: Mutex::new(()),
             state: Mutex::new(BgTaskState {
-                remote_admission_note: None,
+                remote_admission_progress: None,
                 temp_cleanup: None,
                 temp_cleanup_retry: Default::default(),
                 removed_temp_dir: None,
@@ -1319,6 +1325,7 @@ impl BgTaskRegistry {
                 root_reclaim_group_unowned: false,
                 kill_in_flight: false,
                 buffer: BgBuffer::registered(&paths, BgMode::Pty),
+                display_text_cache: Default::default(),
                 terminal_output_cache: None,
                 terminal_output_revision: 0,
                 terminal_output_cache_bytes: 0,
@@ -1358,11 +1365,8 @@ impl BgTaskRegistry {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push_back(task_id.clone());
-        self.inner
-            .watchdog_tasks
-            .lock()
-            .map_err(|_| "background watchdog lock poisoned")?
-            .insert(task_id.clone(), Arc::clone(&task));
+        self.enter_watchdog(&task)?;
+        super::super::hard_kill_timer::arm(self, &task);
 
         drop(_admission);
         if defer_bootstrap {

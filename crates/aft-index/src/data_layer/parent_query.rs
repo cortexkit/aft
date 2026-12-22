@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{json, Value};
 
@@ -66,7 +66,10 @@ impl Gaps {
                 DISCOVERY_ENTRY_LIMIT_REASON.to_string(),
             );
         }
-        let in_scope = |path: &Path| path.starts_with(scope) || scope.starts_with(path);
+        let in_scope = |path: &Path| {
+            !crate::project_content::is_in_closed_cortexkit_data(path)
+                && (path.starts_with(scope) || scope.starts_with(path))
+        };
         let skipped = discovery
             .skipped
             .iter()
@@ -77,12 +80,19 @@ impl Gaps {
             self.push(
                 "parent_children_over_cap",
                 display_relative(&discovery.root, scope),
-                format!(
-                    "{} child repositories beyond the {}-repository cap were not searched: {}",
-                    skipped.len(),
-                    discovery.children.len(),
-                    skipped.join(", ")
-                ),
+                if crate::project_content::intersects_closed_cortexkit_data(scope) {
+                    format!(
+                        "Child repositories beyond the discovery cap were not searched: {}",
+                        skipped.join(", ")
+                    )
+                } else {
+                    format!(
+                        "{} child repositories beyond the {}-repository cap were not searched: {}",
+                        skipped.len(),
+                        discovery.children.len(),
+                        skipped.join(", ")
+                    )
+                },
             );
         }
         for outside in discovery.outside.iter().filter(|path| in_scope(path)) {
@@ -180,6 +190,7 @@ fn overlapping(session: &dyn ParentView, scope: &Path) -> Vec<Arc<Child>> {
         .children()
         .into_iter()
         .filter(|child| child.root.starts_with(scope) || scope.starts_with(&child.root))
+        .filter(|child| !crate::project_content::is_in_closed_cortexkit_data(&child.root))
         .collect()
 }
 
@@ -465,6 +476,9 @@ pub struct GlobFanOut {
     pub indexed_mtimes: HashMap<PathBuf, SystemTime>,
     pub scope_has_files: bool,
     pub entries_visited: usize,
+    pub index_wait: Duration,
+    pub walk_time: Duration,
+    pub indexed: bool,
     pub walked: bool,
     pub walk_truncated: bool,
     pub walk_time_limit_reached: bool,
@@ -488,6 +502,9 @@ pub fn glob_fan_out(
         indexed_mtimes: HashMap::new(),
         scope_has_files: false,
         entries_visited: 0,
+        index_wait: Duration::ZERO,
+        walk_time: Duration::ZERO,
+        indexed: false,
         walked: false,
         walk_truncated: false,
         walk_time_limit_reached: false,
@@ -506,7 +523,10 @@ pub fn glob_fan_out(
             );
             continue;
         }
-        for (child, text) in child_texts(ctx, session, &search_root) {
+        let index_started = Instant::now();
+        let children = child_texts(ctx, session, &search_root);
+        answer.index_wait += index_started.elapsed();
+        for (child, text) in children {
             let text = match text {
                 Ok(text) => text,
                 Err(reason) => {
@@ -520,6 +540,7 @@ pub fn glob_fan_out(
                 } else {
                     &child.root
                 };
+                let walk_started = Instant::now();
                 let outcome = crate::grep_executor::bounded_fallback_walk_files_for_target(
                     &search_root,
                     child_root,
@@ -527,6 +548,7 @@ pub fn glob_fan_out(
                     false,
                     "glob",
                 );
+                answer.walk_time += walk_started.elapsed();
                 if let Some(reason) = outcome.error {
                     gaps.child(&child, reason);
                 } else if outcome.walk_truncated {
@@ -549,6 +571,7 @@ pub fn glob_fan_out(
             let snapshot = text.listing();
             let (files, scope_has_files, visited) =
                 snapshot.glob_profiled(pattern, &search_root, false);
+            answer.indexed = true;
             answer
                 .indexed_mtimes
                 .extend(files.iter().filter_map(|path| {

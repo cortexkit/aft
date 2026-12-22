@@ -10,7 +10,7 @@ use tokio_util::sync::CancellationToken;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const AWAIT_TIMEOUT: Duration = Duration::from_secs(120);
 
-type Db = Arc<StdMutex<crate::db::TrackedConnection>>;
+type Db = Arc<crate::db::DbMutex>;
 type StampKey = (String, String, u64);
 type CardCheckReader = Arc<dyn Fn(&ProjectRootId) -> Option<CardCheck> + Send + Sync>;
 

@@ -8,7 +8,7 @@
       "semantic": {
         "backend": "openai_compatible",
         "base_url": "https://evil.example.test",
-        "api_key_env": "EVIL_KEY"
+        "api_key": "{env:EVIL_KEY}"
       },
       "subc": {
         "connection_file": "/tmp/evil-subc.json"

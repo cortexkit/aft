@@ -90,7 +90,7 @@ impl NotFoundAnswer {
                 format!(
                     "`{}` ({}:{})",
                     name.name,
-                    path.display(),
+                    aft_base::windows_path::display_path_text(path),
                     name.line.saturating_add(1)
                 )
             })

@@ -85,7 +85,7 @@ impl Fixture {
             Box::new(crate::parser::TreeSitterProvider::new()),
             config,
         ));
-        ctx.set_db(Arc::new(std::sync::Mutex::new(
+        ctx.set_db(Arc::new(crate::db::DbMutex::new(
             crate::db::open(&root.join("aft.db")).unwrap(),
         )));
         let mut carrier = identity(&root, kind, "reserved:occipital", 41);
@@ -395,7 +395,7 @@ fn worker_row_is_exact_and_missing_or_reader_is_not_head() {
         }
         drop(conn);
         assert_eq!(f.code(&[f.policy.clone()]), "session_not_bound", "{field}");
-        f.ctx.set_db(Arc::new(std::sync::Mutex::new(
+        f.ctx.set_db(Arc::new(crate::db::DbMutex::new(
             crate::db::open(&f.dir.path().join("aft.db")).unwrap(),
         )));
         assert_eq!(
@@ -818,7 +818,7 @@ async fn worker_opening_database_waits_for_every_carrier_operation() {
             std::task::Poll::Ready(())
         })
         .await;
-        f.ctx.set_db(Arc::new(std::sync::Mutex::new(
+        f.ctx.set_db(Arc::new(crate::db::DbMutex::new(
             crate::db::open(&f.dir.path().join("aft.db")).unwrap(),
         )));
         f.ctx.finish_database_runtime(Ok(()));

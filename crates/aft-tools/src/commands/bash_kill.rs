@@ -1,4 +1,6 @@
 use crate::commands::bash_status::format_unknown_polled_task_message;
+
+pub(crate) mod capture;
 use crate::context::AppContext;
 use crate::protocol::{RawRequest, Response};
 use serde::Deserialize;
@@ -70,6 +72,7 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
             ctx.bash_background()
                 .kill_for_reply(&task_id, req.session())
         })
+        .map(|snapshot| (snapshot, true))
         .or_else(|message| {
             if !message.is_missing_task() {
                 return Err(message);
@@ -80,6 +83,7 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
             };
             ctx.bash_background()
                 .kill_relaxed_typed(&task_id, project_root, &storage_dir)
+                .map(|snapshot| (snapshot, false))
         });
 
     let warning = crate::gh_shim_speech::service::revocation_pending(req.session(), &task_id);
@@ -97,8 +101,9 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
     }
     let warning_text = (!warnings.is_empty()).then(|| warnings.join("\n"));
     match result {
-        Ok(snapshot) => {
+        Ok((snapshot, same_session)) => {
             let mut data = json!(snapshot);
+            capture::store(snapshot, same_session);
             if let Some(warning) = &warning_text {
                 data["bot_write_revocation_warning"] = json!(warning);
             }

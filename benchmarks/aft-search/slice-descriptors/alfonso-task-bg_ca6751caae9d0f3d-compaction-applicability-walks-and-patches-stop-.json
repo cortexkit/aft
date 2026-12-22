@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "Vector segment merges skip attempts already known to be rejected and leave large segments alone, one file mutation makes one index scan, and language-server applicability walks wait for the watcher and for changes to settle. Searches read the same vectors and return the same rows and scores; ranking and routing are unchanged."
+}

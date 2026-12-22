@@ -1,11 +1,13 @@
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 
 pub use aft_base::live_db_files as file_identity;
+pub mod connection_mutex;
 pub mod lifecycle;
 pub(crate) mod sealed_database;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod shm_diagnostics;
 pub mod write_ledger;
+pub use connection_mutex::{DbGuard, DbMutex};
 pub use lifecycle::{
     connection_snapshot, SqliteConnectionSnapshot, SqliteStore, SqliteStoreCount, TrackedConnection,
 };
@@ -43,6 +45,7 @@ pub mod removal;
 pub mod rich_ui;
 pub mod runner_harness_keys;
 pub mod sandbox_escape_records;
+pub mod saved_authority;
 pub mod standing_roots;
 pub mod state;
 
@@ -90,6 +93,9 @@ const MIGRATION_VERSIONS: &[u32] = &[
 // Install them on writable opens, including databases already at schema 18.
 const ADDITIVE_INDEXES: &str = r#"
 CREATE INDEX IF NOT EXISTS idx_bash_tasks_task_owner ON bash_tasks(task_id, harness, session_id);
+-- The operator Shells inventory selects unfinished and recently finished
+-- tasks by completion time; without this index that is a whole-table scan.
+CREATE INDEX IF NOT EXISTS idx_bash_tasks_completed_at ON bash_tasks(completed_at);
 CREATE INDEX IF NOT EXISTS idx_bash_tasks_project_replay
   ON bash_tasks(harness, project_key, started_at, task_id)
   WHERE status NOT IN ('completed', 'failed', 'killed', 'timed_out', 'fate_unknown')
@@ -546,7 +552,7 @@ pub(crate) enum MaintenanceWriteError {
 /// `work` must be safe to repeat: a busy attempt has rolled back its
 /// transaction, and the steady busy wait is restored before every release.
 pub(crate) fn maintenance_write<T>(
-    db: &std::sync::Mutex<TrackedConnection>,
+    db: &DbMutex,
     budget: Duration,
     mut work: impl FnMut(&mut TrackedConnection) -> rusqlite::Result<T>,
 ) -> Result<T, MaintenanceWriteError> {
@@ -909,6 +915,7 @@ fn run_migrations_supported(conn: &mut Connection, supported: u32) -> Result<u32
 test_support_visibility! {
 fn ensure_additive_indexes(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(ADDITIVE_INDEXES)?;
+    compression_events::totals_index::install_if_small(conn)?;
     // The watch ACK table first exists at v24, but older databases can
     // receive the bash-task indexes without changing their schema version.
     if conn
@@ -1383,6 +1390,7 @@ pub mod tests {
         "idx_bash_tasks_session_status",
         "idx_bash_tasks_project_lookup",
         "idx_bash_tasks_task_owner",
+        "idx_bash_tasks_completed_at",
         "idx_bash_tasks_project_replay",
         "idx_bash_pattern_watches_session",
         "idx_bash_pattern_watches_task",
@@ -1393,6 +1401,7 @@ pub mod tests {
         "idx_compression_session",
         "idx_compression_session_created",
         "idx_compression_project_key",
+        "idx_compression_totals",
         "idx_compression_event_identity",
         "idx_backups_session_path",
         "idx_backups_session_op",
@@ -1408,16 +1417,14 @@ pub mod tests {
 
     /// Opens `aft.db` twice: the first connection plays this process's shared
     /// one, the second plays another process that takes the write lock.
-    fn shared_and_foreign(
-        dir: &Path,
-    ) -> (
-        std::sync::Arc<std::sync::Mutex<TrackedConnection>>,
-        TrackedConnection,
-    ) {
+    fn shared_and_foreign(dir: &Path) -> (std::sync::Arc<DbMutex>, TrackedConnection) {
         let path = dir.join("aft.db");
         let shared = open(&path).expect("open shared connection");
         let foreign = open(&path).expect("open foreign connection");
-        (std::sync::Arc::new(std::sync::Mutex::new(shared)), foreign)
+        (
+            std::sync::Arc::new(crate::db::DbMutex::new(shared)),
+            foreign,
+        )
     }
 
     fn write_state(conn: &mut TrackedConnection, value: &str) -> rusqlite::Result<()> {

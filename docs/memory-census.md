@@ -21,7 +21,7 @@ worker's published snapshot; it does not enumerate processes or walk allocator
 statistics. AFT's consumer-verified wire reply is:
 
 ```json
-{"op":"memory.census","status":"ok","data":{"roots":{},"process":{}}}
+{"op":"memory.census","status":"ok","data":{"roots":{},"process":{},"owners":{"complete":false,"not_estimated":[]}}}
 ```
 
 `subc-protocol` 0.10 defines the provider at
@@ -50,16 +50,27 @@ The `data` payload is:
       "inspect": {"status": "ready", "bytes_status": "partial", "estimated_bytes": 0, "oxc_fact_entries": 0, "oxc_fact_payload_bytes": 0},
       "semantic_worker_bytes": 0,
       "semantic_overlay_bytes": 0,
+      "callgraph_admission_bytes": 0,
+      "symbol_table_bytes": 0,
       "attributed_bytes": 0,
       "evictable_bytes": 0,
       "lsp_children": {"count": 0, "rss_bytes": 0}
     }
+  },
+  "owners": {
+    "complete": false,
+    "not_estimated": ["allocator_bookkeeping_and_uninstrumented_owners", "route_order.body_spare_capacity_shared_bodies_and_frames_outside_route_queue"],
+    "skipped": [],
+    "route_order": {"status": "ready", "bytes_status": "partial", "estimated_bytes": 4096, "routes": 1, "queued_frames": 2, "queued_frame_bytes": 1024, "pending_terminals": 1}
   },
   "process": {
     "phys_footprint_bytes": null,
     "rss_bytes": 0,
     "allocator_slack_bytes": 0,
     "allocator_slack_label": "address-space slack: allocator-mapped bytes minus in-use bytes; includes free pages already returned to the OS, so it is not resident memory",
+    "allocator_observation_age_ms": 12,
+    "malloc_default_zone": {"status": "unavailable", "reason": "requires_macos_default_zone", "age_ms": null},
+    "jemalloc": {"status": "measured", "accounting_source": "jemalloc", "allocated": 1024, "active": 2048, "resident": 4096, "retained": 0, "age_ms": 12},
     "sqlite_bytes": 0,
     "reusable_parser_pools": {"status": "ready", "bytes_status": "partial", "estimated_bytes": 0, "threads_with_parsers": 0, "parsers": 0},
     "shared_semantic_base_bytes": 0,
@@ -68,14 +79,18 @@ The `data` payload is:
     "semantic_arenas": [
       {"storage": "/storage", "family": "<family>", "runs": 0, "chunks": 0, "bytes": 0}
     ],
+    "owners_attributed_bytes": 0,
     "total_attributed_bytes": 0,
     "unattributed_bytes": 0,
+    "unattributed_in_use_bytes": 1024,
     "last_relief_at_ms": null,
     "last_relief_source": null,
     "last_relief_allocator_accounting_bytes": 0,
     "last_relief_allocator_accounting_source": "jemalloc_stats_resident_drop",
     "last_relief_rss_drop_bytes": null,
-    "last_relief_phys_footprint_drop_bytes": null
+    "last_relief_phys_footprint_drop_bytes": null,
+    "last_relief_phys_footprint_before_bytes": null,
+    "last_relief_phys_footprint_after_bytes": null
   }
 }
 ```
@@ -98,6 +113,23 @@ after each refresh (including failed refreshes); transient in-flight buffers,
 allocator capacity/size-class overhead and embedding models are not included.
 The richer status semantic estimate separates `serving_index_bytes` and
 `worker_index_bytes`.
+
+`process.owners_attributed_bytes` is the sum of the process-wide `owners` rows
+that no root's planes count, and is included in `total_attributed_bytes` and in
+both unattributed residuals. `live_checkouts`, `live_checkout_engines` and
+`live_generations` are left out of it: they restate bytes the root rows
+already hold. The `total_attributed_bytes` in `health.check` metrics does not
+include `owners_attributed_bytes`.
+
+`callgraph_admission_bytes` is what the root keeps of its recent read policies:
+which files each may read through the call graph, for the root's own checkout
+and for the side copies it opened. It is **already included** in
+`planes.callgraph`. The rules that identify each policy are not counted, so
+while the root keeps any policy the plane is `partial` and names
+`admission_policy_rules`.
+`symbol_table_bytes` is the hash table of the root's symbol cache, by its
+capacity, and is **already included** in `planes.symbols`. Idle eviction
+releases both, so an evicted root reports zero for each.
 
 `exact_memo` attributes the root's retained exact-search candidates, duplicate
 evidence descriptors, file digests, and key/presence metadata. It estimates
@@ -238,34 +270,74 @@ inside the heap; macOS libmalloc marks pages reusable), and neither says which
 free pages are still resident, so slack can exceed RSS. The same figure appears
 as `retained_slack_bytes` in status and as `allocator_slack_bytes` (tagged
 `allocator_slack_kind: "address_space_not_resident"`) in the health rollup.
-`unattributed_bytes` is footprint minus attributed bytes, or on platforms
-without a footprint (Linux) RSS minus attributed bytes minus allocator slack;
-because slack includes pages already returned, that RSS fallback can read low.
+`unattributed_bytes` is the signed difference between the kernel footprint
+(RSS if the footprint is unavailable) and `total_attributed_bytes`. It does
+not subtract address-space slack, which is not a resident measure.
+`unattributed_in_use_bytes` is the signed difference between the allocator's
+in-use bytes and `total_attributed_bytes`. Compare it with the footprint/RSS
+residual to distinguish growing live allocations from retained pages or other
+mappings. Either residual may be negative: the estimates are not synchronized,
+and the attributed total can include memory outside the allocator being read.
+An unavailable basis yields null, not zero.
+
+On macOS, `process.malloc_default_zone` reports `blocks_in_use`, `size_in_use`
+and `size_allocated` from one `malloc_zone_statistics` call on the default zone,
+not a census of every malloc zone. On Linux, `process.jemalloc.allocated` and
+`.resident` report jemalloc `stats.allocated` and `stats.resident` from the same
+sample as `active` and `retained`. Jemalloc resident is allocator accounting,
+not kernel RSS. The in-use residual uses `size_in_use` or `allocated`, respectively.
+Each allocator row reports `status: "measured"` with `age_ms`, or
+`status: "unavailable"` with a `reason`; age is null if no sample was taken.
+The management reply reuses the health worker's observations without taking
+another allocator sample.
+
+### Diagnostic owner counters
+
+`owners` compares selected long-lived structures without identifying their
+roots, tasks, sessions, frame bodies, or call arguments. These estimates can
+overlap the attributed planes or each other: **do not sum them or add them to
+`total_attributed_bytes`**. `complete` is false and `not_estimated` names
+the omissions. A busy owner appears in `skipped`; if none of its instances
+could be sampled, its `estimated_bytes` is null. A partial estimate covers
+only sampled instances. No owner counter waits for a contended lock.
+
+| Owner | What the counters cover |
+|---|---|
+| `root_commit_cache`, `artifact_cache_key_memo` | Root histories, backing slots where exposed, and retained path, configuration and identity metadata. |
+| `bound_checkout_roots`, `project_content_storage_roots` | The root histories and retained path storage, including roots that were never bound or are no longer active. |
+| `applicability_root_metrics`, `applicability_completed_snapshots` | One metrics row per observed root; separately, bytes of completed discovery snapshots. The budget charge also includes lookup keys, cached answers, copied config and per-root scan coordination. Evicting an idle root drops its snapshots; one still in use goes when its last use ends. |
+| `shell_task_records`, `shell_persisted_artifact_owners`, `shell_task_read_records` | Task records and scope memberships, active/terminal counts, and the two ownership/read caches. A record includes its row write order and every copy of its artifact paths. The estimates include lengths of owned metadata buffers but not their contents, disk data, or nested runtime state. |
+| `step_order`, `route_order` | Active and recent step maps and custody queues; the route `queued_frame_bytes` is the sum of body lengths still held in the route queue, not frames already passed to the writer or held by settlement tasks. |
+| `search_exact_text`, `search_matching_lines` | The two process-wide caches of normalized file text that `aft_search` keeps between requests, by the bytes charged against their 64 MiB and 32 MiB budgets. |
+| `tool_schemas` | Tool catalogs and compiled argument validators, built once at start. Each is measured as the bytes its construction left allocated; `unmeasured` counts those built without an allocation meter. |
+| `runner_status_sessions` | Live sessions, routes, and retained status segments including rendered bytes. |
+| `live_checkouts`, `live_checkout_engines`, `live_generations` | Live objects, including generations retained by a reader after replacement. Checkout and engine bytes reuse existing index-walk estimates; unopened or unwalked payloads are not guessed. Generation bytes count shallow storage, not shared index payloads. |
+| `detached_drop_queue` | Outstanding detached idle-release jobs and old publications held by the kept-graph worker. `oldest_age_ms` is the age since that work was handed off, and bytes are the last known checkout estimate or shallow generation estimate at handoff. Other resources released by those jobs are not estimated. |
 
 The `last_relief_*` fields separate the relief request, allocator accounting and
-observed process memory. On macOS, `last_relief_at_ms` is the monotonic timestamp
-of the latest completed request, in milliseconds since allocator telemetry began;
-`last_relief_source` identifies `cold_build_stage`, `build_pool_job`, or
-`all_roots_idle` (or `memory_comparison` / `explicit` in probes). Both are null
-until a request has been recorded. On Linux, `last_relief_source` is `periodic`
-once a pass has been scheduled; the timestamp can refer to a pass still running.
+observed process memory. Only Linux runs relief passes. macOS offers only
+`malloc_zone_pressure_relief`, which was measured to return nothing, so AFT does
+not call it: there every field is null, except
+`last_relief_allocator_accounting_bytes`, which is 0.
+
+`last_relief_at_ms` is the monotonic timestamp of the latest completed request,
+in milliseconds since allocator telemetry began, and `last_relief_source` is
+`refresh_fallback`, `checkout_teardown` or `periodic`. The first two request
+relief off the routing loop, each at most once every 30 seconds. The timestamp
+and source are null until a request has completed.
 
 - `last_relief_allocator_accounting_bytes` is what the allocator's own
   accounting says; `last_relief_allocator_accounting_source` names it. On Linux
   (`jemalloc_stats_resident_drop`) it is the drop in jemalloc `stats.resident`,
-  not kernel RSS. On macOS
-  (`malloc_zone_pressure_relief_return`) it is the byte count
-  `malloc_zone_pressure_relief` returns.
+  not kernel RSS.
 - `last_relief_rss_drop_bytes` is the observed RSS drop across the pass
   (floored at zero), or null when there are no before/after readings.
-- `last_relief_phys_footprint_drop_bytes` is the observed footprint drop
-  (macOS only). macOS relief lowers the footprint right away but can leave the
-  pages in RSS until the kernel reclaims them, so there it is the better
-  observable when measured. Cold-build and build-pool requests take no
-  allocator statistics or before/after memory readings: both drop fields are
-  null even if libmalloc reported returning bytes.
+- `last_relief_phys_footprint_drop_bytes`,
+  `last_relief_phys_footprint_before_bytes` and
+  `last_relief_phys_footprint_after_bytes` are null: only macOS reports a
+  footprint, and it runs no passes.
 
-There is no periodic relief pass on macOS. On Linux the periodic pass triggers
+On Linux the periodic pass triggers
 on at least 1 GiB of allocator address-space slack, at most once every five
 minutes. Because slack does not fall when pages are returned by
 madvise, a daemon that once crossed the line keeps running a pass every five

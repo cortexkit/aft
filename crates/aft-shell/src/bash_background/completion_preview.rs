@@ -1,5 +1,6 @@
 use super::*;
 use crate::log_redact::aft_redactor;
+use aft_base::text_boundary::{ceil_char_boundary, floor_char_boundary};
 use std::borrow::Cow;
 
 #[cfg(unix)]
@@ -598,28 +599,92 @@ impl BgTaskRegistry {
         starts_capture: bool,
         ends_capture: bool,
     ) -> Result<(String, String), UnavailablePreview> {
-        let task = self.task(task_id);
-        let ticket_digest = task.as_ref().and_then(|task| {
-            task.lock_state()
-                .ok()
-                .and_then(|state| state.metadata.completion_ticket_digest.clone())
-        });
-        let guard = task.as_ref().map(|task| {
-            task.completion_secrets
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-        });
-        let Some(secrets) = guard.as_deref().and_then(Option::as_ref) else {
-            return Err(UnavailablePreview::restart());
-        };
+        self.render_watch_preview_window_with_source(
+            task_id,
+            bytes,
+            range,
+            starts_capture,
+            ends_capture,
+        )
+        .map(|(text, _)| text)
+    }
+
+    /// Mask a match from the watch's existing scan window without reopening the
+    /// artifact. If redaction cannot be established, there is no display text.
+    #[doc(hidden)]
+    pub fn masked_watch_match(
+        &self,
+        task_id: &str,
+        session_id: &str,
+        bytes: &[u8],
+        range: std::ops::Range<usize>,
+        capture_boundaries: (bool, bool),
+    ) -> Option<String> {
+        if range.len() > WATCH_PREVIEW_LINE_CAP_BYTES {
+            return None;
+        }
+        // A byte regex can match inside a character. The preview masker would
+        // expand that span for display, but only the match itself is eligible.
+        std::str::from_utf8(bytes.get(range.clone())?).ok()?;
+        if range.is_empty()
+            && bytes
+                .get(range.start)
+                .is_some_and(|byte| byte & 0xC0 == 0x80)
+        {
+            return None;
+        }
+        let task = self.task_for_session(task_id, session_id)?;
+        let ticket_digest = task
+            .lock_state()
+            .ok()?
+            .metadata
+            .completion_ticket_digest
+            .clone();
+        let (starts_capture, ends_capture) = capture_boundaries;
+        let guard = task.completion_secrets.lock().ok()?;
         Self::mask_window_with_values(
             bytes,
             range,
             starts_capture,
             ends_capture,
-            secrets,
+            guard.as_ref()?,
             ticket_digest.as_deref(),
         )
+        .ok()
+        .map(|(matched, _)| matched)
+    }
+
+    pub(super) fn render_watch_preview_window_with_source(
+        &self,
+        task_id: &str,
+        bytes: &[u8],
+        range: std::ops::Range<usize>,
+        starts_capture: bool,
+        ends_capture: bool,
+    ) -> Result<((String, String), Arc<BgTask>), UnavailablePreview> {
+        let task = self.task(task_id).ok_or_else(UnavailablePreview::restart)?;
+        let ticket_digest = task
+            .lock_state()
+            .ok()
+            .and_then(|state| state.metadata.completion_ticket_digest.clone());
+        let rendered = {
+            task.completion_secrets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                .ok_or_else(UnavailablePreview::restart)
+                .and_then(|secrets| {
+                    Self::mask_window_with_values(
+                        bytes,
+                        range,
+                        starts_capture,
+                        ends_capture,
+                        secrets,
+                        ticket_digest.as_deref(),
+                    )
+                })?
+        };
+        Ok((rendered, task))
     }
 
     pub(super) fn mask_window_with_values(
@@ -665,13 +730,13 @@ impl BgTaskRegistry {
         // Hash the displayed context plus 31 bytes on either side, enough to
         // include any 32-hex ticket crossing a display boundary.
         let context = super::super::watches::context_range(&text, range.start, range.end);
-        let start = crate::compress::generic::floor_char_boundary(
+        let start = floor_char_boundary(
             &text,
             context
                 .start
                 .saturating_sub(crate::log_redact::TICKET_HALO_BYTES),
         );
-        let end = crate::compress::generic::ceil_char_boundary(
+        let end = ceil_char_boundary(
             &text,
             context
                 .end
@@ -1321,9 +1386,8 @@ struct RawSlices<'a> {
 impl<'a> RawSlices<'a> {
     /// The first and last `width` bytes of `raw`, widened to char boundaries.
     fn of(raw: &'a str, width: usize) -> Self {
-        let head_end = crate::compress::generic::ceil_char_boundary(raw, width.min(raw.len()));
-        let tail_start =
-            crate::compress::generic::floor_char_boundary(raw, raw.len().saturating_sub(width));
+        let head_end = ceil_char_boundary(raw, width.min(raw.len()));
+        let tail_start = floor_char_boundary(raw, raw.len().saturating_sub(width));
         Self {
             head: &raw[..head_end],
             more_after_head: head_end < raw.len(),
@@ -1448,11 +1512,8 @@ fn mask_rendered_ticket_preview(
                     None if intact_cache || !edge_hex => (cache, line_start),
                     None => return Err(RenderedTicketPreviewError::UnmappedEdge(remaining)),
                 };
-                let from = crate::compress::generic::floor_char_boundary(
-                    source,
-                    start.saturating_sub(TICKET_HALO_BYTES),
-                );
-                let to = crate::compress::generic::ceil_char_boundary(
+                let from = floor_char_boundary(source, start.saturating_sub(TICKET_HALO_BYTES));
+                let to = ceil_char_boundary(
                     source,
                     (start + line.len() + TICKET_HALO_BYTES).min(source.len()),
                 );

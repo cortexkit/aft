@@ -1,0 +1,1 @@
+{"arguments":{"body":{"coverage":"complete","durationMs":9,"folder":"src","outcome":"success","shownFiles":1,"shownHits":3,"totalFiles":1,"totalHits":3},"call_key":"grep-matches","kind":"record","runner":{"kind":"reserved","module_id":"broca"},"schema_pin":"tp2:grep:0f7a077fe3aee4e28d4cdebb8093776db34692c342ef3b67c3b9e49fe7c31f19:1"},"name":"display.write"}

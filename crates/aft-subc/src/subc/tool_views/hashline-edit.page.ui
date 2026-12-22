@@ -12,6 +12,10 @@ export const removed = view.completion.removedLines ?? view.record.removedLines
 
 export const changes = count == 1 ? "1 change" : Text(count) + " changes"
 
+export const hunks = view.detail.hunks ?? []
+
+export const byFile = Count(Filter(view.detail.files ?? [], "hunkCount", ">=", 0)) > 0
+
 <CardHeader title={path != "" ? FileName(path) : "Edit"} subtitle={outcome == "success" ? "Applied · " + changes + (moved > 0 ? " · rename " + Text(moved) : "") + (added != null && removed != null ? " · +" + Text(added) + " −" + Text(removed) : "") : null} />
 
 {outcome == "error" ? <ToolText text="Failed" tone="danger" />
@@ -23,7 +27,9 @@ export const changes = count == 1 ? "1 change" : Text(count) + " changes"
 {Each(view.detail.files ?? [], "file", [
   file.change == "moved" && file.oldPath != null ? <ToolText font="mono" text={"rename from " + (file.oldPath ?? "")} /> : null,
   file.change == "moved" && file.path != null ? <ToolText font="mono" text={"rename to " + (file.path ?? "")} /> : null,
-  file.change != "moved" && count > 1 && file.path != null ? <ToolText text={file.path ?? ""} /> : null
+  Count(Slice(hunks, file.firstHunk ?? 0, (file.firstHunk ?? 0) + (file.hunkCount ?? 0))) > 0
+    ? <Diff path={count > 1 ? file.path : null} hunks={Slice(hunks, file.firstHunk ?? 0, (file.firstHunk ?? 0) + (file.hunkCount ?? 0))} />
+    : file.change != "moved" && count > 1 && file.path != null ? <ToolText text={file.path ?? ""} /> : null
 ])}
 
-{Count(view.detail.hunks ?? []) > 0 ? <Diff path={path != "" ? path : null} hunks={view.detail.hunks} /> : null}
+{!byFile && Count(hunks) > 0 ? <Diff path={path != "" ? path : null} hunks={hunks} /> : null}

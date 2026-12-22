@@ -1,0 +1,8 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "slices": ["keyed-persistence-readiness"],
+  "note": "Wait for persistence readiness before keyed call admission without changing search routing or ranking."
+}

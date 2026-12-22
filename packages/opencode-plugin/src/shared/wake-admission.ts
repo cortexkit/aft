@@ -34,6 +34,7 @@ export class WakeAdmissionRejected extends Error {
 }
 
 interface AdmissionOptions {
+  refreshRecoveryBody?: () => Promise<Record<string, unknown> | undefined>;
   deliveryID: string;
   sessionID: string;
   requestBody: Record<string, unknown> & { messageID: string };
@@ -157,6 +158,7 @@ async function readHostMessage(
  * submission for this ambiguous delivery.
  */
 export async function awaitWakeAdmission(options: AdmissionOptions): Promise<AdmissionResult> {
+  let recoveryBody: Record<string, unknown> | undefined;
   let requestController = new AbortController();
   let requestTimer: ReturnType<typeof setTimeout> | undefined;
   let recoveryTimer: ReturnType<typeof setTimeout> | undefined;
@@ -227,8 +229,10 @@ export async function awaitWakeAdmission(options: AdmissionOptions): Promise<Adm
           const data = record(response)?.data ?? response;
           const messages = Array.isArray(data) ? data : [data];
           if (
-            messages.some((message) =>
-              containsSubmittedText(message, options.sessionID, options.requestBody),
+            messages.some(
+              (message) =>
+                containsSubmittedText(message, options.sessionID, options.requestBody) ||
+                (recoveryBody && containsSubmittedText(message, options.sessionID, recoveryBody)),
             )
           )
             accept();
@@ -289,20 +293,32 @@ export async function awaitWakeAdmission(options: AdmissionOptions): Promise<Adm
       unknown(new Error(`session promptAsync injection timed out after ${options.timeoutMs}ms`));
     }, options.timeoutMs);
     requestTimer.unref?.();
+    const skipped = Symbol();
     void Promise.resolve()
       .then(() => {
-        if (!current() || controller.signal.aborted) return undefined;
-        return options.sessionApi.promptAsync({
-          path: { id: options.sessionID },
-          body: options.requestBody,
-          signal: controller.signal,
-          throwOnError: false,
-          responseStyle: "fields",
+        if (!current() || controller.signal.aborted) return skipped;
+        const send = (body: Record<string, unknown>) =>
+          options.sessionApi.promptAsync({
+            path: { id: options.sessionID },
+            body,
+            signal: controller.signal,
+            throwOnError: false,
+            responseStyle: "fields",
+          });
+        if (!recovered || !options.refreshRecoveryBody) return send(options.requestBody);
+        return options.refreshRecoveryBody().then((body) => {
+          if (!current() || controller.signal.aborted) return skipped;
+          if (!body) {
+            leavePending();
+            return skipped;
+          }
+          recoveryBody = body;
+          return send(body);
         });
       })
       .then(
         (response) => {
-          if (!current()) return;
+          if (!current() || response === skipped) return;
           const failure = responseFailure(response);
           const status = record(record(response)?.response)?.status;
           const error = record(record(response)?.error);

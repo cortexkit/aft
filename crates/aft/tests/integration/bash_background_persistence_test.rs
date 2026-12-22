@@ -995,7 +995,7 @@ fn cross_session_project_restart_sweep_retires_fate_unknown_without_delivery() {
 
     let registry = registry();
     registry.set_harness(aft::harness::Harness::Opencode);
-    let conn = Arc::new(Mutex::new(
+    let conn = Arc::new(aft::db::DbMutex::new(
         aft::db::open(&storage.path().join("aft.db")).unwrap(),
     ));
     {
@@ -1050,7 +1050,7 @@ fn replay_retires_old_id_once_without_touching_valid_id() {
     fs::write(&old_bundle, b"legacy bundle").unwrap();
     let registry = registry();
     registry.set_harness(aft::harness::Harness::Opencode);
-    let conn = Arc::new(Mutex::new(
+    let conn = Arc::new(aft::db::DbMutex::new(
         aft::db::open(&storage.path().join("aft.db")).unwrap(),
     ));
     for id in [old_id, valid_id] {
@@ -1131,7 +1131,7 @@ fn foreign_replay_retires_orphan_when_gc_already_removed_its_layout() {
 
     let registry = registry();
     registry.set_harness(aft::harness::Harness::Opencode);
-    let conn = Arc::new(Mutex::new(
+    let conn = Arc::new(aft::db::DbMutex::new(
         aft::db::open(&storage.path().join("aft.db")).unwrap(),
     ));
     {
@@ -1184,7 +1184,7 @@ fn foreign_harness_replay_preserves_missing_layout_until_owner_retires_once() {
         true,
     );
     metadata.mark_terminal(BgTaskStatus::Completed, Some(0), None);
-    let conn = Arc::new(Mutex::new(
+    let conn = Arc::new(aft::db::DbMutex::new(
         aft::db::open(&storage.path().join("aft.db")).unwrap(),
     ));
     let stored_row = metadata.to_bash_task_row("pi", &paths).unwrap();
@@ -1271,7 +1271,7 @@ fn replay_delete_failure_keeps_later_live_tasks_and_retries_orphan() {
         );
         orphan.started_at = 1;
         orphan.mark_terminal(BgTaskStatus::Completed, Some(0), None);
-        let conn = Arc::new(Mutex::new(
+        let conn = Arc::new(aft::db::DbMutex::new(
             aft::db::open(&storage.path().join("aft.db")).unwrap(),
         ));
         aft::db::bash_tasks::upsert_bash_task(
@@ -2399,6 +2399,63 @@ fn spawn_detached_survives_parent_restart() {
     let completed = wait_for_status(&mut aft, SESSION, &task_id, "completed");
     assert_eq!(completed["exit_code"], 0);
     assert!(aft.shutdown().success());
+}
+
+#[test]
+fn wake_sessions_inventory_recovers_only_the_bound_roots_unsettled_sessions() {
+    let project = tempfile::tempdir().unwrap();
+    let foreign = tempfile::tempdir().unwrap();
+    let storage = spawn_storage_dir("storage");
+    let stop_file = project.path().join("release-wake-task");
+    let stop_guard = ReleaseOnDrop::new(stop_file.clone());
+    let wait = format!(
+        "polls=0; while [ ! -e {} ] && [ \"$polls\" -lt 600 ]; do sleep 0.1; polls=$((polls + 1)); done",
+        shell_quote_path(&stop_file),
+    );
+    let mut other = AftProcess::spawn();
+    configure_background(&mut other, foreign.path(), storage.path(), "foreign");
+    let foreign_pending = spawn_bg(&mut other, "foreign", "printf foreign", None);
+    wait_for_completion_frame(&mut other, &foreign_pending);
+    assert!(other.shutdown().success());
+
+    let mut original = AftProcess::spawn();
+    configure_background(&mut original, project.path(), storage.path(), "pending");
+    let pending = spawn_bg(&mut original, "pending", "printf pending", None);
+    wait_for_completion_frame(&mut original, &pending);
+    let running = spawn_bg(&mut original, "running", &wait, None);
+    assert!(original.shutdown().success());
+
+    let mut replacement = AftProcess::spawn();
+    let configured = replacement.send(&json!({
+        "id": "configure-wake-inventory",
+        "command": "configure",
+        "harness": "opencode",
+        "project_root": project.path(),
+        "storage_dir": storage.path(),
+        "retain_unrouted_completions": true,
+        "config": user_config(json!({ "bash": { "rewrite": false, "compress": false, "background": true } })),
+    }).to_string());
+    assert_eq!(configured["success"], true, "configure: {configured}");
+    let inventory = |aft: &mut AftProcess| {
+        let response = aft
+            .send(&json!({ "id": "wake-inventory", "command": "bash_wake_sessions" }).to_string());
+        assert_eq!(response["success"], true, "inventory: {response}");
+        assert_eq!(response["complete"], true, "inventory: {response}");
+        response["session_ids"].clone()
+    };
+    assert_eq!(inventory(&mut replacement), json!(["pending", "running"]));
+    assert_eq!(
+        drain(&mut replacement, "pending")["bg_completions"][0]["task_id"],
+        pending
+    );
+    assert_eq!(
+        ack(&mut replacement, "pending", &pending)["acked_task_ids"],
+        json!([pending])
+    );
+    assert_eq!(inventory(&mut replacement), json!(["running"]));
+    drop(stop_guard);
+    wait_for_completion_frame(&mut replacement, &running);
+    assert!(replacement.shutdown().success());
 }
 
 #[test]

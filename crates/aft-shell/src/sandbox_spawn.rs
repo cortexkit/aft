@@ -96,6 +96,7 @@ pub use host::*;
 mod build_slots;
 #[cfg(unix)]
 mod native_launch;
+pub mod native_profile;
 #[cfg(unix)]
 use crate::bash_background::profile_steps::{enter_profile_step, ProfileStep};
 
@@ -796,7 +797,7 @@ impl SpawnPlan {
         }
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(any(feature = "test-support", all(test, unix)))]
     pub(crate) fn refused_for_test(code: &'static str) -> Self {
         Self::Refused {
             code,
@@ -4740,7 +4741,6 @@ pub(crate) fn create_task_temp_dir(task_bundle_dir: &Path) -> Result<PathBuf, St
 }
 
 /// Host-owned namespace for command-private scratch and broker endpoints.
-
 #[cfg(unix)]
 pub fn managed_task_temp_root() -> &'static Path {
     task_temp::root()
@@ -4930,7 +4930,7 @@ pub(crate) mod launcher_fixture;
 #[cfg(all(unix, any(test, feature = "test-hooks")))]
 pub use launcher_fixture::install_sandbox_launcher_for_test;
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(feature = "test-support", all(test, unix)))]
 pub(crate) fn with_spawn_plan_for_test<R>(plan: SpawnPlan, run: impl FnOnce() -> R) -> R {
     struct PlanScope(Option<SpawnPlan>);
 
@@ -6056,7 +6056,7 @@ pub(crate) mod environment_tests {
 }
 
 #[cfg(all(test, unix))]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -6078,7 +6078,7 @@ mod tests {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub(super) fn isolated_descriptor_test(name: &str) -> bool {
+    pub(crate) fn isolated_descriptor_test(name: &str) -> bool {
         const KEY: &str = "AFT_TEST_DESCRIPTOR_ISOLATION";
         if std::env::var(KEY).as_deref() == Ok(name) {
             return true;
@@ -8468,14 +8468,16 @@ mod policy_tests {
         let raw_exit_fd = exit.as_raw_fd();
         let exit_fd = CHILD_EXIT_FD.to_string();
         let mut command = Command::new("/bin/sh");
-        command.args([
-            OsStr::new("-c"),
-            payload.wrapper_text.as_os_str(),
-            OsStr::new("aft-payload-wrapper"),
-            OsStr::new("/bin/sh"),
-            payload.command_text.as_os_str(),
-            OsStr::new(&exit_fd),
-        ]);
+        command
+            .args(crate::bash_background::process::payload_wrapper_args([
+                OsString::from("/bin/sh"),
+                payload.command_text.clone(),
+                OsString::from(&exit_fd),
+            ]))
+            .env(
+                crate::bash_background::process::PAYLOAD_WRAPPER_ENV,
+                &payload.wrapper_text,
+            );
         {
             use std::os::unix::process::CommandExt;
             unsafe {

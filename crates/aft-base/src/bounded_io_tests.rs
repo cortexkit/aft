@@ -69,6 +69,11 @@ fn stage2_skip_disclosure_is_sorted_bounded_deduplicated_and_non_failing() {
 }
 use std::sync::mpsc::{channel, Receiver, Sender};
 
+/// How long a test waits for something that must happen, such as a helper
+/// reaching its gate or finishing after release. It only matters when the
+/// test fails; a loaded Windows or macOS runner can take several seconds.
+/// Waits that check something does NOT happen keep their short limits.
+const POSITIVE_WAIT: Duration = Duration::from_secs(30);
 #[cfg(all(test, unix))]
 thread_local! {
     pub(super) static NEXT_CALL_LIMITER: std::cell::Cell<Option<Arc<Limiter>>> = const { std::cell::Cell::new(None) };
@@ -614,13 +619,13 @@ fn timed_out_traversal_does_not_publish_late_success() {
         (budget, error)
     });
     started_rx
-        .recv_timeout(IO_BUDGET)
+        .recv_timeout(POSITIVE_WAIT)
         .expect("the stat must finish before holding its result past the deadline");
     let (budget, error) = caller.join().unwrap();
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     assert_eq!(timeout_code(&error), "read_blocked");
     release_tx.send(()).unwrap();
-    finished_rx.recv_timeout(IO_BUDGET).unwrap();
+    finished_rx.recv_timeout(POSITIVE_WAIT).unwrap();
     with_budget(Some(budget), || assert!(!cached_traversal(&root)));
 }
 
@@ -691,11 +696,11 @@ fn unscheduled_helper_is_queue_timeout_and_never_runs_late() {
             },
         )
     });
-    let reached = reached_rx.recv_timeout(IO_BUDGET);
+    let reached = reached_rx.recv_timeout(POSITIVE_WAIT);
     let error = caller.join().unwrap().unwrap_err();
     release_tx.send(()).unwrap();
-    finished_rx.recv_timeout(IO_BUDGET).unwrap();
-    dropped_rx.recv_timeout(IO_BUDGET).unwrap();
+    finished_rx.recv_timeout(POSITIVE_WAIT).unwrap();
+    dropped_rx.recv_timeout(POSITIVE_WAIT).unwrap();
     reached.expect("the helper must reach the scheduling gate");
     assert!(
         error.to_string().contains("read_io_queue_timeout"),
@@ -769,16 +774,16 @@ fn queued_time_does_not_consume_running_access_budget() {
             ))
             .unwrap();
     });
-    gate.reached.recv_timeout(IO_BUDGET).unwrap();
+    gate.reached.recv_timeout(POSITIVE_WAIT).unwrap();
     // A three-second queue leaves ample scheduling margin. Four seconds of
     // running work fit the six-second access cap, but not a cap begun at enqueue.
     assert!(result_rx.recv_timeout(Duration::from_secs(3)).is_err());
     drop(gate);
-    let started = started_rx.recv_timeout(IO_BUDGET);
+    let started = started_rx.recv_timeout(POSITIVE_WAIT);
     let early = result_rx.recv_timeout(Duration::from_secs(4));
     let _ = release_tx.send(());
     caller.join().unwrap();
-    let result = early.unwrap_or_else(|_| result_rx.recv_timeout(IO_BUDGET).unwrap());
+    let result = early.unwrap_or_else(|_| result_rx.recv_timeout(POSITIVE_WAIT).unwrap());
     assert!(
         started.is_ok(),
         "the filesystem operation must actually start: {started:?}; run_with_timeout returned {result:?}"
@@ -863,8 +868,8 @@ fn queued_time_without_request_budget_does_not_consume_running_access_budget() {
             ))
             .unwrap();
     });
-    gate.reached.recv_timeout(IO_BUDGET).unwrap();
-    let (queue_deadline, check_queue) = waits.recv_timeout(IO_BUDGET).unwrap();
+    gate.reached.recv_timeout(POSITIVE_WAIT).unwrap();
+    let (queue_deadline, check_queue) = waits.recv_timeout(POSITIVE_WAIT).unwrap();
     assert_eq!(queue_deadline, queued_at + access_budget);
 
     // Drive both deadlines ourselves so scheduling delays cannot use up the
@@ -873,19 +878,19 @@ fn queued_time_without_request_budget_does_not_consume_running_access_budget() {
     *clock.time.lock().unwrap() = started_at;
     drop(gate);
     started_rx
-        .recv_timeout(IO_BUDGET)
+        .recv_timeout(POSITIVE_WAIT)
         .expect("the filesystem operation must actually start");
 
     // Keep work blocked as the caller observes the expired queue deadline.
     *clock.time.lock().unwrap() = queued_at + Duration::from_secs(75);
     check_queue.send(()).unwrap();
     let (running_deadline, check_running) = waits
-        .recv_timeout(IO_BUDGET)
+        .recv_timeout(POSITIVE_WAIT)
         .expect("the caller must wait past the queue deadline");
     assert_eq!(running_deadline, started_at + access_budget);
     release_tx.send(()).unwrap();
     check_running.send(()).unwrap();
-    let result = result_rx.recv_timeout(IO_BUDGET).unwrap();
+    let result = result_rx.recv_timeout(POSITIVE_WAIT).unwrap();
     caller.join().unwrap();
     assert_eq!(result.unwrap(), 42, "queueing is not a request deadline");
 }
@@ -903,7 +908,7 @@ fn shared_probe_waiter_follows_queued_then_running_owner() {
     let owner = std::thread::spawn(move || {
         with_budget(Some(owner_budget), || probe_directory(&owner_path, None))
     });
-    queued.reached.recv_timeout(IO_BUDGET).unwrap();
+    queued.reached.recv_timeout(POSITIVE_WAIT).unwrap();
     let (waiting_tx, waiting_rx) = channel();
     let (result_tx, result_rx) = channel();
     let waiter_budget = budget.clone();
@@ -913,17 +918,17 @@ fn shared_probe_waiter_follows_queued_then_running_owner() {
             result_tx.send(probe_directory(&path, None)).unwrap();
         });
     });
-    waiting_rx.recv_timeout(IO_BUDGET).unwrap();
+    waiting_rx.recv_timeout(POSITIVE_WAIT).unwrap();
     // Neither phase exceeds the access cap, but their sum exceeds the old
     // waiter's fixed five-second allowance.
     assert!(result_rx.recv_timeout(Duration::from_millis(3750)).is_err());
     drop(queued);
-    running.reached.recv_timeout(IO_BUDGET).unwrap();
+    running.reached.recv_timeout(POSITIVE_WAIT).unwrap();
     let early = result_rx.recv_timeout(Duration::from_millis(2500));
     drop(running);
     let owner_result = owner.join().unwrap();
     waiter.join().unwrap();
-    let result = early.unwrap_or_else(|_| result_rx.recv_timeout(IO_BUDGET).unwrap());
+    let result = early.unwrap_or_else(|_| result_rx.recv_timeout(POSITIVE_WAIT).unwrap());
     result.expect("a shared waiter must receive the healthy owner's result");
     owner_result.unwrap();
     assert_eq!(budget.measurements(), (1, 1), "the probe must be shared");
@@ -943,7 +948,7 @@ fn shared_probe_waiter_keeps_shorter_request_deadline_after_owner_starts() {
     let owner = std::thread::spawn(move || {
         with_budget(Some(owner_budget), || probe_directory(&owner_path, None))
     });
-    queued.reached.recv_timeout(IO_BUDGET).unwrap();
+    queued.reached.recv_timeout(POSITIVE_WAIT).unwrap();
     let (waiting_tx, waiting_rx) = channel();
     let (result_tx, result_rx) = channel();
     let waiter = std::thread::spawn(move || {
@@ -953,10 +958,10 @@ fn shared_probe_waiter_keeps_shorter_request_deadline_after_owner_starts() {
             result_tx.send(probe_directory(&path, Some(at))).unwrap();
         });
     });
-    let at = waiting_rx.recv_timeout(IO_BUDGET).unwrap();
+    let at = waiting_rx.recv_timeout(POSITIVE_WAIT).unwrap();
     assert!(result_rx.recv_timeout(Duration::from_millis(100)).is_err());
     drop(queued);
-    running.reached.recv_timeout(IO_BUDGET).unwrap();
+    running.reached.recv_timeout(POSITIVE_WAIT).unwrap();
     let result = result_rx.recv_timeout(Duration::from_secs(2));
     let finished = Instant::now();
     drop(running);
@@ -1059,10 +1064,10 @@ fn running_helper_timeout_has_only_native_platform_hint() {
             Ok(())
         })
     });
-    let started = started_rx.recv_timeout(IO_BUDGET);
+    let started = started_rx.recv_timeout(POSITIVE_WAIT);
     let error = caller.join().unwrap().unwrap_err();
     release_tx.send(()).unwrap();
-    finished_rx.recv_timeout(IO_BUDGET).unwrap();
+    finished_rx.recv_timeout(POSITIVE_WAIT).unwrap();
     started.expect("the helper must start its operation");
     assert!(error.to_string().contains("read_blocked"), "{error}");
     let message = error.to_string();

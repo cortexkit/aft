@@ -38,6 +38,9 @@ pub(super) struct ReattachClock {
     pub(super) pauses: std::sync::OnceLock<tokio::sync::watch::Sender<Duration>>,
     #[cfg(test)]
     pub(super) worker_exits: tokio::sync::watch::Sender<u64>,
+    /// How often an output loop under this clock went to sleep.
+    #[cfg(test)]
+    pub(super) stream_waits: tokio::sync::watch::Sender<u64>,
 }
 
 impl ReattachClock {
@@ -301,6 +304,12 @@ pub enum DrainingGate {
     PlatformCancelBeforeWrite,
     #[cfg(test)]
     PlatformCancelBeforeDrain,
+    /// In the output loop, before it reads the task's cancel and stop state.
+    #[cfg(test)]
+    StreamBeforeCheck,
+    /// After the output loop read that state, before it waits for a change.
+    #[cfg(test)]
+    StreamBeforeWait,
 }
 
 pub(super) fn refused_resubmission_roots() -> &'static Mutex<HashSet<PathBuf>> {

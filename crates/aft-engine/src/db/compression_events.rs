@@ -30,7 +30,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let conn = crate::db::open(&dir.path().join("aft.db")).unwrap();
         insert_eligible_retention_task(&conn, "bash-0000000000000100");
-        let db = std::sync::Arc::new(std::sync::Mutex::new(conn));
+        let db = std::sync::Arc::new(crate::db::DbMutex::new(conn));
         let mut held = Some(db.lock().unwrap());
         let mut opening_attempts = 0usize;
 
@@ -73,7 +73,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let conn = crate::db::open(&dir.path().join("aft.db")).unwrap();
         insert_eligible_retention_task(&conn, "bash-0000000000000100");
-        let db = std::sync::Arc::new(std::sync::Mutex::new(conn));
+        let db = std::sync::Arc::new(crate::db::DbMutex::new(conn));
         let (locked_tx, locked_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
         let holder_db = db.clone();
@@ -121,7 +121,7 @@ mod tests {
     fn retention_sweep_reports_opening_lock_retry_exhaustion() {
         let dir = tempdir().unwrap();
         let conn = crate::db::open(&dir.path().join("aft.db")).unwrap();
-        let db = std::sync::Arc::new(std::sync::Mutex::new(conn));
+        let db = std::sync::Arc::new(crate::db::DbMutex::new(conn));
         let _held = db.lock().unwrap();
 
         let outcome = prune_retention_sweep(&db, RETENTION_AGE_MS + 100, Some(&[])).unwrap();
@@ -150,7 +150,7 @@ mod tests {
     fn retention_sweep_reports_closing_lock_retry_exhaustion() {
         let dir = tempdir().unwrap();
         let conn = crate::db::open(&dir.path().join("aft.db")).unwrap();
-        let db = std::sync::Arc::new(std::sync::Mutex::new(conn));
+        let db = std::sync::Arc::new(crate::db::DbMutex::new(conn));
         let mut held = None;
 
         let outcome = prune_retention_sweep_observed(
@@ -197,7 +197,7 @@ mod tests {
             [],
         )
         .unwrap();
-        let db = std::sync::Arc::new(std::sync::Mutex::new(conn));
+        let db = std::sync::Arc::new(crate::db::DbMutex::new(conn));
         let observed = std::sync::atomic::AtomicBool::new(false);
 
         let pass = prune_retention_once_observed(

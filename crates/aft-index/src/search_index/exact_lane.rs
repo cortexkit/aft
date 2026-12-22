@@ -416,6 +416,18 @@ impl PreparedExactCache {
         }
     }
 
+    fn owner_memory(&self) -> crate::memory::MemoryEstimate {
+        let Some(state) = self.state.try_lock() else {
+            return crate::memory::MemoryEstimate::busy();
+        };
+        // The budget charges each text as if every symbol were normalized.
+        crate::memory::MemoryEstimate::partial(state.bytes as u64)
+            .count("entries", state.entries.len())
+            .count("budget_charge_bytes", state.bytes)
+            .count("budget_bytes", self.max_bytes)
+            .gap("container_bookkeeping")
+    }
+
     fn prepare(&self, digest: blake3::Hash, text: &str) -> Arc<PreparedExactText> {
         // A placeholder found unfilled means another request is preparing the
         // same content: waiting for it is a wait, preparing it ourselves is not.
@@ -510,13 +522,22 @@ pub fn verify_cached_exact_matches_in_text_with_member(
 /// gets a new digest and prepares them afresh.
 #[doc(hidden)]
 pub fn prepare_exact_text(text: &str, digest: blake3::Hash) -> Arc<PreparedExactText> {
+    shared_prepared_text().prepare(digest, text)
+}
+
+fn shared_prepared_text() -> &'static PreparedExactCache {
     static CACHE: OnceLock<PreparedExactCache> = OnceLock::new();
     // The process-wide budget includes text, lazy symbol normalization, and
     // per-entry metadata. Only bytes drive eviction: a count cap discarded
     // reusable small files while the byte budget still had room.
-    CACHE
-        .get_or_init(|| PreparedExactCache::new(64 * 1024 * 1024))
-        .prepare(digest, text)
+    CACHE.get_or_init(|| PreparedExactCache::new(64 * 1024 * 1024))
+}
+
+/// What the process's cache of normalized file texts holds, for the memory
+/// census.
+#[doc(hidden)]
+pub fn prepared_exact_text_memory() -> crate::memory::MemoryEstimate {
+    shared_prepared_text().owner_memory()
 }
 
 /// A whole, unquoted chain of ASCII identifiers separated by `::` or `.`.

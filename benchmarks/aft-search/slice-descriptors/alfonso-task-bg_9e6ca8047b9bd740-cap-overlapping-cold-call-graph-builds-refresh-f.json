@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "readiness",
+  "fixtures": ["harness-goldens"],
+  "note": "Cold call-graph builds share admission with refresh fallbacks, and checkout workers request allocator relief after releasing transient artifacts. Search ranking and results are unchanged."
+}

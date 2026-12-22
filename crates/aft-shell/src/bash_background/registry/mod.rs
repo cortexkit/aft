@@ -17,6 +17,7 @@ mod structured_output;
 mod task_index;
 mod task_poll;
 mod terminal_output;
+mod wake_sessions;
 mod watch_delivery;
 use artifact_access::canonical_artifact_root;
 use child_exit::reap_piped_child;
@@ -105,7 +106,7 @@ pub(crate) mod root_reclaim_fixture;
 #[path = "../root_reclaim_tests.rs"]
 pub(crate) mod root_reclaim_tests;
 
-use crate::db::TrackedConnection;
+use crate::db::DbMutex;
 use serde::Serialize;
 
 use crate::bash_permissions::PermissionAsk;
@@ -152,7 +153,7 @@ use super::watches::{
     PatternMatch, WatchPattern, WatchRegistry, WATCH_TARGET_ERASED_CONTEXT,
     WATCH_TARGET_ERASED_TEXT, WATCH_TASK_EXIT_TEXT,
 };
-use super::{counted_mutex::CountedMutex, BgTaskInfo, BgTaskStatus};
+use super::{counted_mutex::CountedMutex, BashHintNames, BgTaskInfo, BgTaskStatus};
 use crate::db::bash_tasks::BashTaskRow;
 use crate::db::bash_watches::BashPatternWatchRow;
 mod composition;
@@ -167,14 +168,17 @@ mod terminal_preview;
 mod terminal_transition;
 use saved_delivery::list_delivery_gaps;
 use terminal_preview::append_bash_output_envelope;
+mod census;
 mod live_delivery;
 mod live_process_count;
 mod task_records;
+pub use census::registry_owner_memory;
 use live_delivery::LiveDelivery;
 pub use live_delivery::RouteDeliverySessions;
 
 #[path = "../display_bodies.rs"]
 mod display_bodies;
+mod display_finish;
 #[path = "../recovery_hints.rs"]
 mod recovery_hints;
 use recovery_hints::{is_recovery_marker, recovery_marker, structured_output_pointer};
@@ -236,7 +240,9 @@ impl From<&str> for RegistryError {
 pub const DEFAULT_BG_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 /// The call-ledger key a task created on this thread now would be linked to.
-#[cfg(any(test, feature = "test-support"))]
+// Only the test-support bridge reads this; no test in this crate calls it
+// directly, so plain test builds leave it unused.
+#[cfg(feature = "test-support")]
 pub(crate) fn ledger_spawn_for_test() -> Option<crate::db::call_ledger::Key> {
     LEDGER_SPAWN.with(|slot| slot.borrow().clone())
 }
@@ -646,6 +652,14 @@ pub struct RunonLaunchState {
     pub terminal: Option<BgTaskSnapshot>,
 }
 
+#[derive(Clone)]
+struct CachedRunonLaunchState {
+    accepted: bool,
+    progress: remote::RemoteProgress,
+    admission_progress: Option<remote::RemoteAdmissionProgress>,
+    terminal: Option<BgTaskSnapshot>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct BgTaskSnapshot {
     #[serde(
@@ -655,6 +669,14 @@ pub struct BgTaskSnapshot {
     pub changed_files: Option<crate::protocol::Report>,
     #[serde(flatten)]
     pub info: BgTaskInfo,
+    /// Command and launch description after task-aware masking. Neither is
+    /// available for display if the snapshot cannot establish safe masking.
+    #[serde(skip)]
+    pub display_command: Option<String>,
+    #[serde(skip)]
+    pub description: Option<String>,
+    #[serde(skip)]
+    pub finished_at: Option<u64>,
     pub exit_code: Option<i64>,
     #[serde(skip)]
     pub timeout_cleanup: Option<super::process::TimeoutCleanup>,
@@ -809,6 +831,7 @@ struct TerminalOutputCache {
 struct ArtifactRecoveryAccess {
     task_id: String,
     readable: bool,
+    hint_names: BashHintNames,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1036,6 +1059,8 @@ mod poll_artifacts;
 mod scratch_retention;
 #[path = "../shell_registry.rs"]
 mod shell_registry;
+#[path = "../shell_viewers.rs"]
+mod shell_viewers;
 mod task_row_mirror;
 #[cfg(test)]
 mod task_row_mirror_tests;
@@ -1044,6 +1069,7 @@ mod terminal_persist;
 mod terminal_watch_ack;
 
 pub use shell_registry::{ShellReader, ShellSnapshot, ShellSnapshotCache, SHELL_MASK_WITHHELD};
+pub use shell_viewers::{ShellViewer, ShellViewers};
 #[path = "../replay_liveness.rs"]
 mod replay_liveness;
 #[path = "../task_image_cleanup.rs"]
@@ -1317,7 +1343,7 @@ pub(crate) struct RegistryInner {
     /// uncompressed.
     pub(crate) compressor:
         Mutex<Option<Arc<dyn Fn(&str, String, Option<i64>) -> CompressionResult + Send + Sync>>>,
-    pub(crate) db_pool: RwLock<Option<Arc<Mutex<TrackedConnection>>>>,
+    pub(crate) db_pool: RwLock<Option<Arc<DbMutex>>>,
     runner_completion_delivery_cutover: std::sync::OnceLock<u64>,
     speech_db_path: RwLock<Option<PathBuf>>,
     /// Ids of tasks whose aft.db row write found no handle attached. A
@@ -1358,7 +1384,11 @@ pub(crate) struct RegistryInner {
     pub(crate) watch_registry: CountedMutex<WatchRegistry>,
     persisted_watch_cursors: Mutex<HashMap<String, (u64, u64, u64)>>,
     live_delivery_sessions: Mutex<LiveDelivery>,
+    retain_unrouted_completions: AtomicBool,
     completion_delivery_listener: Mutex<Option<completion_listener::Listener>>,
+    /// The apps watching the shells list, once its service has read this
+    /// registry (see `share_shell_viewers`).
+    shell_viewers: RwLock<Option<Arc<ShellViewers>>>,
     live_delivery_lock_diagnostics: Arc<crate::lock_diagnostics::LockDiagnostics>,
     wait_detach: Mutex<WaitDetachState>,
     wait_registered_tasks: Mutex<HashMap<String, HashSet<String>>>,
@@ -1519,6 +1549,9 @@ pub(crate) struct DbWriteOrder {
     /// A failed settlement chooses the notice lane instead of losing the result.
     recovered_delivery: Mutex<Option<RecoveredDelivery>>,
     recovered_reply_delivered: AtomicBool,
+    /// Runner reminder sends that may still be staged, keyed by send ID.
+    /// `None` until this process first loads the IDs the task record lists.
+    runner_reminders: Mutex<Option<HashMap<String, Option<String>>>>,
     captured: AtomicU64,
     /// The newest captured row not yet written.
     pending: Mutex<Option<PendingDbWrite>>,
@@ -1534,6 +1567,15 @@ pub(crate) struct DbWriteOrder {
     /// Durability already completed for the current metadata bytes. Shared by
     /// all registries holding this task, including direct acknowledgement writes.
     pub(super) metadata_sync: Mutex<Option<super::persistence::MetadataSync>>,
+    /// Kills of this task in flight in any registry of this process. After a
+    /// restart two registries can hold the same saved command at once: a
+    /// session stop recovers it into a private registry while startup
+    /// recovery adopts it for its project. The command dies at the kill's
+    /// signal, some time before that kill writes its exit marker, and the
+    /// other holder must not take that gap for a command that vanished with
+    /// an unknown outcome.
+    kills_in_flight: Mutex<usize>,
+    kills_settled: std::sync::Condvar,
     #[cfg(test)]
     before_fenced_change: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
@@ -1581,6 +1623,48 @@ impl DbWriteOrder {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&(session_id.to_string(), task_id.to_string()))
             .and_then(std::sync::Weak::upgrade)
+    }
+
+    /// Records a kill of this task as in flight until [`Self::end_kill`].
+    pub(super) fn begin_kill(&self) {
+        *self
+            .kills_in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
+    }
+
+    /// Ends a kill recorded by [`Self::begin_kill`], once it has written its
+    /// outcome, and wakes readers waiting for it.
+    pub(super) fn end_kill(&self) {
+        let mut kills = self
+            .kills_in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *kills = kills.saturating_sub(1);
+        if *kills == 0 {
+            self.kills_settled.notify_all();
+        }
+    }
+
+    /// Whether some registry in this process is killing this task.
+    pub(super) fn kill_in_flight(&self) -> bool {
+        *self
+            .kills_in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            > 0
+    }
+
+    /// Waits, at most `bound`, until no registry in this process is killing
+    /// this task.
+    pub(super) fn wait_for_kills(&self, bound: Duration) {
+        let kills = self
+            .kills_in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = self
+            .kills_settled
+            .wait_timeout_while(kills, bound, |kills| *kills > 0);
     }
 
     /// Takes the JSON write lock; the guard holds the count of writes so far.
@@ -2079,7 +2163,7 @@ impl BgTaskRegistry {
         #[cfg(unix)]
         crate::posix_spawn::initialize();
         let (wake_tx, wake_rx) = crossbeam_channel::bounded(1);
-        Self {
+        let registry = Self {
             inner: Arc::new(RegistryInner {
                 memory_monitors: Mutex::new(HashMap::new()),
                 task_scopes: super::task_scope::TaskScopes::default(),
@@ -2172,7 +2256,9 @@ impl BgTaskRegistry {
                 watch_registry: CountedMutex::new(WatchRegistry::default()),
                 persisted_watch_cursors: Mutex::new(HashMap::new()),
                 live_delivery_sessions: Mutex::new(LiveDelivery::default()),
+                retain_unrouted_completions: AtomicBool::new(false),
                 completion_delivery_listener: Mutex::default(),
+                shell_viewers: RwLock::default(),
                 live_delivery_lock_diagnostics: crate::lock_diagnostics::LockDiagnostics::new(
                     file!(),
                 ),
@@ -2181,7 +2267,9 @@ impl BgTaskRegistry {
                 cancelled_call_tasks: Mutex::new(HashMap::new()),
                 bash_env_disclosed_sessions: Mutex::new(HashSet::new()),
             }),
-        }
+        };
+        census::track(&registry.inner);
+        registry
     }
 
     pub fn set_harness(&self, harness: Harness) {
@@ -2298,6 +2386,9 @@ mod cleanup_phase_timing;
 #[cfg(test)]
 #[path = "registry_terminal_cache_tests.rs"]
 mod a02_tests;
+
+#[cfg(all(test, unix))]
+mod adopted_kill_race_tests;
 
 #[cfg(test)]
 mod tests {

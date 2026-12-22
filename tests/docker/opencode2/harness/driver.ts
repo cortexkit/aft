@@ -34,6 +34,7 @@ import {
 } from "./mock-server.js";
 import {
   assertBashAftExecutionIdentity,
+  assertBashDeadTransportReadRequest,
   assertBashDeadTransportRefusal,
   assertBashExecutionPathIdentity,
   assertConfigDenyHidesTool,
@@ -63,7 +64,9 @@ import {
   writeHostSchemaRejectionObservation,
 } from "./schema-observation.js";
 import { assertTurnLog, readTurnLog } from "./turn-log.js";
+import { retireTransportForDeadWindow } from "./transport-exit.js";
 import {
+  deadTransportRequestCommands,
   makeTransportDeadStub,
   pointTransportDeadStub,
   type TransportDeadStub,
@@ -85,7 +88,7 @@ import {
   validateHarnessInputs,
   verdictExclusionFor,
 } from "./validation.js";
-import { asRecord, createRunId, runCommand } from "./util.js";
+import { asRecord, createRunId } from "./util.js";
 
 const harnessRoot = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(harnessRoot, "../../../..");
@@ -401,51 +404,6 @@ function errorRecord(error: unknown): ScenarioResult["failure"] {
   };
 }
 
-async function killAftBridgeDescendants(
-  serverPid: number | undefined,
-  configuredExecutables: readonly string[],
-): Promise<void> {
-  if (!serverPid) return;
-  const processList = await runCommand("ps", ["-eo", "pid=,ppid=,command="], {
-    cwd: repoRoot,
-    timeoutMs: 5_000,
-  });
-  if (processList.exit_code !== 0) {
-    fail("host_failed", "could not inspect the shared-server process tree", {
-      output: processList,
-    });
-  }
-  const rows = processList.stdout
-    .split("\n")
-    .map((line) => line.match(/^\s*(\d+)\s+(\d+)\s+(.+)$/))
-    .filter((match): match is RegExpMatchArray => match !== null)
-    .map((match) => ({ pid: Number(match[1]), parent: Number(match[2]), command: match[3] }));
-  const descendants = new Set([serverPid]);
-  let added = true;
-  while (added) {
-    added = false;
-    for (const row of rows) {
-      if (!descendants.has(row.parent) || descendants.has(row.pid)) continue;
-      descendants.add(row.pid);
-      added = true;
-    }
-  }
-  for (const row of rows) {
-    if (
-      !descendants.has(row.pid) ||
-      !configuredExecutables.some((candidate) => row.command.includes(candidate))
-    ) {
-      continue;
-    }
-    try {
-      process.kill(row.pid, "SIGKILL");
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
-    }
-  }
-  await Bun.sleep(50);
-}
-
 async function readPackageVersion(): Promise<string> {
   const manifest = JSON.parse(
     await readFile(join(repoRoot, "packages", "opencode-plugin", "package.json"), "utf8"),
@@ -538,6 +496,7 @@ async function runOneScenario(options: {
   const transportDeadWindow = resolveTransportDeadWindow(scenario);
   let transportDeadStub: TransportDeadStub | undefined;
   let transportDeadActive = false;
+  const transportExitWait = new AbortController();
   let excludedHostExit: Record<string, unknown> | undefined;
   // Kept apart from other recorded failures because it is the cause of
   // whatever the withheld call then reports, and must be what the row fails on.
@@ -653,15 +612,23 @@ async function runOneScenario(options: {
             recordFailure(error);
           }
         }
-        if (transportDeadWindow && transportDeadStub) {
+        if (transportDeadWindow && transportDeadStub && isolation) {
           const shouldBeDead = transportDeadAtTurn(scenario, transportDeadWindow, turn.label);
           if (shouldBeDead !== transportDeadActive) {
             await pointTransportDeadStub(transportDeadStub, shouldBeDead);
             if (shouldBeDead) {
-              await killAftBridgeDescendants(server?.child.pid, [
-                transportDeadStub.executable,
-                config.nativeExecutable,
-              ]);
+              try {
+                await retireTransportForDeadWindow({
+                  serverPid: server?.child.pid,
+                  configuredExecutables: [transportDeadStub.executable, config.nativeExecutable],
+                  cwd: repoRoot,
+                  pluginLog: isolation.plugin_log,
+                  signal: transportExitWait.signal,
+                });
+              } catch (error) {
+                recordFailure(error);
+                throw error;
+              }
             }
             transportDeadActive = shouldBeDead;
           }
@@ -886,6 +853,9 @@ async function runOneScenario(options: {
       ? scenarioServed.then(() => Bun.sleep(SERVED_HOST_SETTLE_MS))
       : undefined;
     const host = await client.wait(hostTimeoutMs, stopWaiting);
+    // A turn waiting on the bridge cannot outlive the client that's waiting
+    // for that turn. Use the existing host budget, not a second timeout.
+    transportExitWait.abort();
     hostCompletedAt = Date.now();
     await emit({ kind: "host_exit", at: hostCompletedAt, output: host });
     hostStream = host.stdout;
@@ -982,6 +952,15 @@ async function runOneScenario(options: {
     };
     assertBashExecutionPathIdentity(scenario, bashExecutionPath);
     assertBashDeadTransportRefusal(scenario, bashExecutionPath);
+    if (transportDeadStub) {
+      const requestLog = await readFile(transportDeadStub.requestLog, "utf8").catch(
+        (error: NodeJS.ErrnoException) => {
+          if (error.code === "ENOENT") return "";
+          throw error;
+        },
+      );
+      assertBashDeadTransportReadRequest(scenario, deadTransportRequestCommands(requestLog));
+    }
     if (hostEvents) assertPermissionPromptObserved(scenario, hostEvents.events);
     await Promise.all(controlPromises);
     if (
@@ -1045,6 +1024,7 @@ async function runOneScenario(options: {
   } catch (error) {
     recordFailure(error);
   } finally {
+    transportExitWait.abort();
     if (transportDeadStub) await pointTransportDeadStub(transportDeadStub, false);
     await Promise.allSettled(controlPromises);
     // The host's client exits as soon as the interrupt is answered, while the

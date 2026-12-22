@@ -55,7 +55,9 @@ impl BgTaskRegistry {
         }
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    // Only the test-support bridge probes the fence; no test in this crate
+    // calls it directly, so plain test builds leave it unused.
+    #[cfg(feature = "test-support")]
     pub(crate) fn scope_fence_unlocked_for_test(&self) -> bool {
         self.inner.revoked_scopes.try_lock().is_ok()
     }
@@ -545,13 +547,17 @@ impl BgTaskRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push_back(task.task_id.clone());
         if task.is_running() {
-            self.inner
-                .watchdog_tasks
-                .lock()
-                .map_err(|_| "background watchdog lock poisoned")?
-                .insert(task.task_id.clone(), Arc::clone(task));
+            self.enter_watchdog(task)?;
+            super::super::hard_kill_timer::arm(self, task);
         }
         Ok(self.claim_task_notices(task))
+    }
+
+    /// Register a task another registry restored, as a project's replay
+    /// adopts a saved remote task (see `restore_claimed_remote_task`).
+    #[cfg(all(unix, test))]
+    pub(crate) fn adopt_claimed_task_for_test(&self, task: &Arc<BgTask>) -> Result<bool, String> {
+        self.register_claimed_task(task)
     }
 
     #[cfg(unix)]

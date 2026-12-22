@@ -137,6 +137,6 @@ fn retention_and_hot_query_plans_on_unanalyzed_history() {
     let (session_plan, session_steps) =
         session_aggregate.expect("production session aggregate must be observed");
     assert!(plan.contains("task_id=?") && steps > 0 && steps < 500
-        && session_plan.contains("(harness=? AND session_id=?)") && session_steps > 0 && session_steps < 10000,
+        && session_plan.contains("(harness=? AND project_key=? AND session_id=?)") && session_steps > 0 && session_steps < 10000,
         "hot queries must seek task/session keys: process VM_STEP={steps} plan={plan}; session VM_STEP={session_steps} plan={session_plan}");
 }

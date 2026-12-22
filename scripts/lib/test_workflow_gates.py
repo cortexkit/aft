@@ -1495,6 +1495,7 @@ class LinuxUnitWorkflowTests(unittest.TestCase):
             "unit-linux-nextest", "unit-linux-nextest-2", "unit-linux-nextest-3",
             "unit-linux-native-inputs", "unit-linux-default-guards",
             "unit-linux-archive-probes", "unit-linux-inventory-proof",
+            "unit-linux-windows-gnu-check",
         })
         check = next(step for step in summary["steps"] if "needs" in step.get("env", {}).get("NEEDS", ""))
         self.assertIn("result", check["run"])
@@ -1803,7 +1804,7 @@ class WindowsArm64WorkflowTests(unittest.TestCase):
 
     def test_watcher_has_extra_time_only_on_arm64(self) -> None:
         self.assertEqual(self.suite["jobs"]["unit-windows-watcher"]["timeout-minutes"],
-                         "${{ inputs.windows_arm64_only && 30 || 25 }}")
+                         "${{ inputs.windows_arm64_only && 40 || 25 }}")
 
     def test_tests_calls_arm64_without_masking_failures_or_duplicating_main_runs(self) -> None:
         self.assertFalse((REPO_ROOT / ".github/workflows/windows-arm64.yml").exists())

@@ -33,7 +33,7 @@ async fn runon_capture_ignores_commands_started_after_first_progress() {
     let task = registry.task(&job).unwrap();
     wait_for("AFT must consume progress before acceptance", || {
         let state = task.state.lock().unwrap();
-        state.remote_admission_note.as_ref().map(|_| ())
+        state.remote_admission_progress.as_ref().map(|_| ())
     })
     .await;
 
@@ -81,7 +81,7 @@ async fn run_late_local_command(registry: &BgTaskRegistry, root: &Path) {
     let local = registry
         .spawn_with_shell_in_slot(
             SpawnPlan::Unsandboxed,
-            "printf late-local-command",
+            "eval 'printf late-local-command'",
             BashShell::Bash,
             resolve_posix_shell(),
             "session".into(),

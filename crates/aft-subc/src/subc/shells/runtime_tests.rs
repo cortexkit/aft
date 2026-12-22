@@ -350,7 +350,7 @@ fn status_context() -> (
             ..Default::default()
         },
     ));
-    ctx.set_db(Arc::new(std::sync::Mutex::new(
+    ctx.set_db(Arc::new(crate::db::DbMutex::new(
         crate::db::open(&dir.path().join("aft.db")).unwrap(),
     )));
     ctx.set_harness(crate::harness::Harness::Opencode);
@@ -503,10 +503,12 @@ fn shells_v1_database_facts_scale_with_shells_not_thirty_thousand_scope_rows() {
         ["agent-live-0", "agent-live-1", "agent-live-2"]
     );
     assert!(
-        sql.len() <= 6,
+        sql.len() <= 7,
         "statement count grew with scope history: {sql:?}"
     );
-    assert_eq!(durations.len(), 2);
+    // One section reads the saved-row ids, one reads those rows (a batch of
+    // at most OPERATOR_SHELL_ROW_BATCH), one reads holders and root agents.
+    assert_eq!(durations.len(), 3);
     let held: Duration = durations.iter().sum();
     // Wall time includes scheduler pauses on shared runners; the statement and
     // lock-section counts above enforce the history-independent work bound.
@@ -864,7 +866,7 @@ fn shells_v1_holder_resolution_uses_registered_head_and_worker_parent() {
     assert_eq!(resolved.kind, "unattributed");
     assert_eq!(resolved.harness.as_deref(), Some("opencode"));
     assert!(resolved.agent_id.is_none());
-    let db = std::sync::Mutex::new(conn);
+    let db = crate::db::DbMutex::new(conn);
     let (facts, available) = read_db_facts(
         Some(&db),
         &[head_key.clone(), worker_key.clone()].into(),
@@ -2089,4 +2091,56 @@ async fn shells_v1_real_routes_cover_stop_refusals_unknown_agent_watch_cancel_an
     );
     drop(daemon);
     thread.join().unwrap().unwrap();
+}
+
+/// The pane's saved rows are read in batches with the shared connection
+/// released between them, so no caller waits behind the whole read however
+/// many unfinished or recent tasks the table holds.
+#[test]
+fn shells_v1_saved_rows_are_read_in_batches_that_release_the_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = crate::db::DbMutex::new(crate::db::open(&dir.path().join("aft.db")).unwrap());
+    let total = crate::db::bash_tasks::OPERATOR_SHELL_ROW_BATCH * 2 + 22;
+    {
+        let conn = db.lock().unwrap();
+        let tx = conn.unchecked_transaction().unwrap();
+        for index in 0..total {
+            tx.execute(
+                "INSERT INTO bash_tasks(harness,session_id,task_id,project_key,command,cwd,status,started_at,metadata)
+                 VALUES ('test','session',?1,'project','true','.','running',1,'{}')",
+                [format!("bash-{index:016x}")],
+            )
+            .unwrap();
+        }
+        // Long finished: kept by the table, never shown.
+        tx.execute(
+            "INSERT INTO bash_tasks(harness,session_id,task_id,project_key,command,cwd,status,started_at,completed_at,metadata)
+             VALUES ('test','session','bash-old','project','true','.','completed',1,1,'{}')",
+            [],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+    let (read, holds) =
+        crate::db::connection_mutex::test_support::record_holds(|| read_saved_rows(&db, None, 1));
+    let (key, Some(saved)) = read.expect("the connection was free") else {
+        panic!("a first read must load the rows");
+    };
+    assert_eq!(saved.len(), total);
+    assert!(saved.iter().all(|row| row.task_id != "bash-old"));
+    // One hold for the ids, then one per batch of rows.
+    assert_eq!(
+        holds.len(),
+        1 + total.div_ceil(crate::db::bash_tasks::OPERATOR_SHELL_ROW_BATCH)
+    );
+    assert!(
+        holds.iter().all(|hold| hold.sql.statements <= 2),
+        "{holds:?}"
+    );
+    // An unchanged database reads no rows again.
+    let (unchanged, holds) = crate::db::connection_mutex::test_support::record_holds(|| {
+        read_saved_rows(&db, Some(key), 1)
+    });
+    assert!(matches!(unchanged, Some((_, None))));
+    assert_eq!(holds.len(), 1);
 }

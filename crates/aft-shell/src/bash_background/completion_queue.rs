@@ -685,6 +685,13 @@ impl<N> DerefMut for NoticeQueue<N> {
 }
 
 impl<N: QueuedNotice> NoticeQueue<N> {
+    pub(crate) fn pending_session_ids(&self) -> impl Iterator<Item = &str> {
+        self.queued
+            .iter()
+            .map(QueuedNotice::session_id)
+            .chain(self.overflowed.iter().map(|(session, _)| session.as_str()))
+    }
+
     fn queued_for(&self, session: &str) -> usize {
         self.queued
             .iter()
@@ -1206,6 +1213,14 @@ mod tests {
             )),
             "running jobs get reminders with the remote timing split"
         );
+        // Opting out of completion notices sets the delivery bit at launch.
+        // That bit alone does not mean a running command has finished.
+        let delivery_bit = std::mem::replace(
+            &mut task.lock_state().unwrap().metadata.completion_delivered,
+            true,
+        );
+        assert!(!registry.reminder_task_is_terminal("session", &id));
+        task.lock_state().unwrap().metadata.completion_delivered = delivery_bit;
         frames.lock().unwrap().clear();
 
         make_due();
@@ -1231,6 +1246,8 @@ mod tests {
         fixture::remote_worker_exited(&id).await;
         let result = registry.status(&id, "session", None, None, 8192).unwrap();
         assert_eq!(result.info.status, BgTaskStatus::Completed);
+        assert!(registry.reminder_task_is_terminal("session", &id));
+        assert!(!registry.reminder_task_is_terminal("other-session", &id));
         assert!(result.output_preview.contains("started"));
         resume.send(()).unwrap();
         pass.await.unwrap();

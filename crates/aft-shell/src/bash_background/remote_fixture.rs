@@ -25,6 +25,8 @@ impl PausedReattachClock {
             pauses: Default::default(),
             #[cfg(test)]
             worker_exits: tokio::sync::watch::channel(0).0,
+            #[cfg(test)]
+            stream_waits: tokio::sync::watch::channel(0).0,
         });
         assert!(reattach_clocks()
             .lock()
@@ -45,6 +47,11 @@ impl PausedReattachClock {
     #[cfg(test)]
     pub(super) fn worker_exits(&self) -> tokio::sync::watch::Receiver<u64> {
         self.clock.worker_exits.subscribe()
+    }
+
+    #[cfg(test)]
+    pub(super) fn stream_waits(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.clock.stream_waits.subscribe()
     }
 
     #[cfg(test)]
@@ -125,6 +132,9 @@ pub fn launch(connection: PathBuf) -> crate::bash_background::RemoteLaunch {
         requested_network: false,
         configured_env_names: Vec::new(),
         return_paths: Vec::new(),
+        approved_workdir_folders: Vec::new(),
+        #[cfg(unix)]
+        refresh_workdir_folders: None,
         params: exec::FrozenParams {
             remote_exec: Some(exec::policy::RemoteExecPolicy {
                 enabled: true,
@@ -1306,6 +1316,7 @@ pub(super) fn persist_accepted_with_snapshot_scope(
         cancel_requested: false,
         admission_deadline_ms: None,
         kill_deadline_ms: None,
+        caller_cancel: None,
         host_connect_seen: false,
         cancel_pending: false,
         owner_pause_cancel: None,
@@ -1315,6 +1326,7 @@ pub(super) fn persist_accepted_with_snapshot_scope(
         env_not_forwarded: None,
         queue_position: None,
         queue_wait_ms: None,
+        queue_wait_received_at_ms: None,
         output_received: false,
         retry: None,
         output_incomplete: None,

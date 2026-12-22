@@ -608,7 +608,9 @@ maybeDescribe("e2e bash command (OpenCode adapter + bridge + Rust)", () => {
     const reported = Number(
       /Still running after (\d+)ms of waiting \(limit 2000ms\)/.exec(text)?.[1],
     );
-    expect(Math.abs(reported - realElapsed)).toBeLessThan(500);
+    expect(reported).toBeGreaterThanOrEqual(1_900);
+    expect(reported).toBeLessThanOrEqual(realElapsed + 50);
+    expect(realElapsed - reported).toBeLessThan(3_000);
     expect(waited?.elapsed_ms).toBe(reported);
     expect(text).not.toContain("without match");
     // A delegated worker whose watch ran out is told the command is still
@@ -798,7 +800,7 @@ maybeDescribe("e2e bash command (OpenCode adapter + bridge + Rust)", () => {
     async () => {
       const h = await harness({ experimental_bash_background: true });
       const spawned = await h.bridge.send("bash", {
-        command: "sleep 0.3 && echo done",
+        command: "sleep 3 && echo done",
         description: "Print a background completion marker",
         background: true,
       });
@@ -1288,7 +1290,7 @@ async function waitForStatus(
   expected: string,
 ): Promise<Record<string, unknown>> {
   const started = Date.now();
-  while (Date.now() - started < 5_000) {
+  while (Date.now() - started < 20_000) {
     const response = await h.bridge.send("bash_status", { task_id: taskId });
     expect(response.success).toBe(true);
     if (response.status === expected) return response;

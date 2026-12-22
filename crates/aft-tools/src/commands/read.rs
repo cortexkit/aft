@@ -5,6 +5,8 @@
 //! For symbol-based reading and call-graph annotations, use `zoom` instead.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+pub(crate) mod capture;
 use std::fs;
 use std::io::{BufRead, Cursor, ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -236,6 +238,7 @@ fn prepare_media_read(
     capture_source: bool,
     captured_source: &mut Option<CapturedRead>,
 ) -> PreparedPathRead {
+    capture::media(media, byte_size);
     if byte_size > MAX_FILE_READ_BYTES {
         return PreparedPathRead::Response(media_file_too_large_response(&req.id, byte_size));
     }
@@ -278,6 +281,9 @@ fn handle_pdf_media(id: &str, raw_bytes: Vec<u8>) -> Response {
         )
     }) {
         Ok(data) => data,
+        Err(_) if byte_size >= crate::response_finalize::MAX_RESULT_BYTES => {
+            return crate::response_finalize::pdf_too_large(id, byte_size);
+        }
         Err(reason) => return media_omitted_response(id, byte_size, reason),
     };
     let base64_bytes = data.len();
@@ -303,7 +309,7 @@ fn image_attachment_response(id: &str, image: ProcessedImage) -> Response {
     image_attachment_response_with_budget(
         id,
         image,
-        crate::context::call_context::active().then_some(image_base64_budget()),
+        aft_net::secret::call_context::active().then_some(image_base64_budget()),
     )
 }
 
@@ -511,7 +517,7 @@ fn process_image_with_timeout(
     process_image_with_budget_timeout(
         raw_bytes,
         kind,
-        crate::context::call_context::active().then_some(image_base64_budget()),
+        aft_net::secret::call_context::active().then_some(image_base64_budget()),
         None,
     )
 }
@@ -1043,6 +1049,7 @@ fn handle_registered_artifact_read(req: &RawRequest, bytes: Vec<u8>) -> Response
     let byte_size = bytes.len();
     crate::run_tool_call::read_trace::note_file(byte_size as u64);
     if let Some(media) = sniff_media(&bytes[..bytes.len().min(MEDIA_MAGIC_BYTES)]) {
+        capture::media(media, byte_size as u64);
         if byte_size as u64 > MAX_FILE_READ_BYTES {
             return media_file_too_large_response(&req.id, byte_size as u64);
         }
@@ -1167,6 +1174,7 @@ fn handle_registered_artifact_read(req: &RawRequest, bytes: Vec<u8>) -> Response
         lines_read = lines_read.saturating_add(1);
     }
     let actual_end = start_line + lines_read - u32::from(lines_read > 0);
+    capture::text(&clipped_lines, truncated_by_size);
     let missing_lines = truncated_by_size || (!has_requested_range(req) && end < lines.len());
     append_clipped_line_notice(
         &mut output,
@@ -1214,6 +1222,38 @@ pub(crate) fn github_read_engine(ctx: &AppContext) -> Arc<GithubReadEngine> {
     // The cache works through the context's own connection when it has one.
     engine.attach_resident_connection(ctx.app().db_for_path(&database_path).as_ref());
     engine
+}
+
+/// Serves `document` for every GitHub read made through `ctx`'s storage, in
+/// place of the `gh` CLI. For daemon tests that record GitHub reads.
+#[cfg(feature = "test-support")]
+pub fn serve_github_document_for_test(
+    ctx: &AppContext,
+    document: crate::github_read::GithubDocument,
+) {
+    struct Fixed(crate::github_read::GithubDocument);
+    impl crate::github_read::GithubFetcher for Fixed {
+        fn fetch(
+            &self,
+            _: &crate::github_read::GithubFetchRequest,
+        ) -> Result<crate::github_read::GithubDocument, crate::github_read::GithubReadError>
+        {
+            Ok(self.0.clone())
+        }
+    }
+    let database_path = ctx.storage_dir().join("aft.db");
+    GITHUB_READ_ENGINES
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .insert(
+            database_path.clone(),
+            Arc::new(GithubReadEngine::new(
+                sqlite_cache_store(database_path),
+                Arc::new(Fixed(document)),
+                Arc::new(ReqwestGithubImageDownloader),
+                Arc::new(SystemGithubReadClock),
+            )),
+        );
 }
 
 fn github_read_selector(req: &RawRequest) -> (GithubReadSelector, usize) {
@@ -1416,6 +1456,7 @@ fn github_read_response(
     start_line: usize,
     comment_read: Option<&GithubCommentRead>,
 ) -> Response {
+    capture::github(&completion);
     let mut tagged = match comment_read
         .and_then(|read| read.publish(req, &completion))
         .transpose()
@@ -1475,7 +1516,7 @@ fn github_read_response(
                 || lines_read > 0 && (start_line > 1 || actual_end < completion.total_lines),
         )
     };
-    let attachments = if crate::context::call_context::active() {
+    let attachments = if aft_net::secret::call_context::active() {
         match fit_github_images(req, &mut completion) {
             Ok(attachments) => attachments,
             Err(response) => return response,
@@ -1672,7 +1713,10 @@ pub(crate) fn handle_github_zoom(
             return Response::error(
                 &req.id,
                 "invalid_resource",
-                "Use read for diffs; aft_zoom does not support diff links",
+                format!(
+                    "Use read for diffs; {} does not support diff links",
+                    aft_base::host_tool_names::reply_tool_name("aft_zoom")
+                ),
             )
         }
         Ok(resource) if resource.comment_selector.is_none() => resource,
@@ -1710,6 +1754,28 @@ pub(crate) fn handle_github_zoom(
             )
         }
         Err(error) => Response::error(&req.id, error.code(), error.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod reply_tests {
+    #[test]
+    fn reply_catalog_github_zoom_diff_refusal() {
+        let ctx = crate::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            Default::default(),
+        );
+        let req = serde_json::from_value(serde_json::json!({"id":"1", "command":"zoom"})).unwrap();
+        aft_base::host_tool_names::for_each_reply_catalog(|catalog, bare| {
+            let zoom = if bare { "zoom" } else { "aft_zoom" };
+            let response =
+                super::handle_github_zoom(&req, &ctx, "pr://owner/repo/42/diff/a.rs", "1");
+            assert_eq!(
+                response.data["message"],
+                format!("Use read for diffs; {zoom} does not support diff links"),
+                "{catalog}"
+            );
+        });
     }
 }
 
@@ -1825,8 +1891,8 @@ pub fn build_read_outcome(req: RawRequest, ctx: &AppContext) -> DispatchOutcome 
 /// Returns for binary files:
 ///   `{ binary: true, byte_size }`
 pub fn handle_read(req: &RawRequest, ctx: &AppContext) -> Response {
-    let mut response = crate::bounded_io_command::command(req, ctx, handle_read_inner);
-    if crate::context::call_context::active() {
+    let mut response = capture::read(req, ctx, handle_read_inner);
+    if aft_net::secret::call_context::active() {
         if let Some(attachments) = response
             .data
             .get_mut("attachments")
@@ -1989,6 +2055,7 @@ fn handle_read_inner(req: &RawRequest, ctx: &AppContext) -> Response {
                 snapshot,
                 rendering,
             } => {
+                capture::tagged(&rendering);
                 let (first_line, last_line) =
                     rendered_line_bounds(&rendering.rendered_lines, rendering.elided_range);
                 if reused_source.is_some() && raw_text::wants_hashline_text(req) {
@@ -2017,6 +2084,7 @@ fn handle_read_inner(req: &RawRequest, ctx: &AppContext) -> Response {
             }
             crate::hashline::snapshot::ReadPublication::Tagless { rendering, reason } => {
                 if !rendering.text.is_empty() {
+                    capture::tagless(&rendering);
                     let (first_line, last_line) =
                         rendered_line_bounds(&rendering.rendered_lines, rendering.elided_range);
                     data.insert(
@@ -2099,8 +2167,9 @@ fn handle_revision_read(req: &RawRequest, ctx: &AppContext, reference: &str) -> 
             "read: 'ref' reads repository files; a GitHub issue or pull request has no git revision",
         );
     }
-    if let Err(refusal) = ctx.validate_read_path(&req.id, req.session(), Path::new(file)) {
-        return refusal;
+    match ctx.validate_read_path(&req.id, req.session(), Path::new(file)) {
+        Ok(path) => capture::admit_path(&path),
+        Err(refusal) => return refusal,
     }
     let session = match crate::revision_read::RevisionSession::open(
         req,
@@ -2283,6 +2352,7 @@ fn handle_read_local(
         }
         Err(resp) => return resp,
     };
+    capture::admit_path(path.as_path());
     #[cfg(test)]
     opened_checks::authorized();
 
@@ -2323,7 +2393,7 @@ fn handle_read_local(
     let legacy = LEGACY_HASHLINE_READ.with(|legacy| legacy.get());
     #[cfg(test)]
     let image_delay = IMAGE_PROCESSING_DELAY.with(|delay| delay.get());
-    let result = crate::bounded_io::run(path.as_path(), None, move |path| {
+    let result = capture::io(path.as_path(), move |path| {
         #[cfg(test)]
         LEGACY_HASHLINE_READ.with(|value| value.set(legacy));
         #[cfg(test)]
@@ -2692,6 +2762,7 @@ fn render_text_read(
     }
 
     let actual_end = start_line + lines_read - if lines_read > 0 { 1 } else { 0 };
+    capture::text(&clipped_lines, truncated_by_size);
     let missing_lines = (end_idx as u32) < total_lines || truncated_by_size;
     if !skip_render {
         append_clipped_line_notice(
@@ -2930,6 +3001,7 @@ fn handle_streaming_range_read(
     }
 
     if selected_lines.is_empty() {
+        capture::text(&[], scan_gap);
         let mut data = serde_json::json!({
             "content": if scan_gap { format!("shown 0 of at least {observed_lines} examined lines (scan budget before requested range; {scanned_bytes} bytes scanned) · narrow: earlier startLine or smaller file") } else { String::new() },
             "complete": !scan_gap,
@@ -2991,6 +3063,11 @@ fn handle_streaming_range_read(
     }
 
     let actual_end = start_line - 1 + lines_read;
+    capture::streamed_text(
+        &clipped_lines,
+        missing_lines || truncated_by_size,
+        !has_requested_range(req) && has_more_after_range,
+    );
     let missing_lines =
         missing_lines || truncated_by_size || (!has_requested_range(req) && has_more_after_range);
     let truncated = missing_lines || !clipped_lines.is_empty() || scan_gap;
@@ -3179,6 +3256,7 @@ fn handle_directory_entries<F: FnOnce() -> std::io::Result<bool>>(
     let skip = start.saturating_sub(1).min(total as u64) as usize;
     entries = entries.into_iter().skip(skip).take(count).collect();
     let shown = entries.len();
+    capture::directory(req, start, end, count, total - skip, enumeration_cut);
     let enumeration_incomplete = enumeration_cut || enumeration_errors > 0;
     let truncated = enumeration_incomplete || type_errors > 0 || shown < total;
     let envelope =
@@ -3484,7 +3562,7 @@ mod tests {
         assert!(legacy.success);
         assert_eq!(legacy.data["attachments"].as_array().unwrap().len(), 8);
         assert_eq!(legacy.data["content"], "canonical text\n");
-        let _budget = crate::context::call_context::enter(true);
+        let _budget = aft_net::secret::call_context::enter(true);
         let bounded = github_read_response(&request, completion(), 1, None);
         assert!(bounded.success, "{:?}", bounded.data);
         let attached = bounded.data["attachments"].as_array().unwrap();
@@ -3539,7 +3617,7 @@ mod tests {
             document_gap: false,
         };
         assert!(github_read_response(&request, completion(), 1, None).success);
-        let _budget = crate::context::call_context::enter(true);
+        let _budget = aft_net::secret::call_context::enter(true);
         let response = github_read_response(&request, completion(), 1, None);
         assert!(!response.success);
         assert_eq!(response.data["code"], "response_too_large");
@@ -3572,7 +3650,7 @@ mod tests {
             page_cut_by_size: false,
             document_gap: false,
         };
-        let _budget = crate::context::call_context::enter(true);
+        let _budget = aft_net::secret::call_context::enter(true);
         let _io = crate::bounded_io::enter(Some(crate::bounded_io::Budget::after(
             Duration::from_millis(1),
         )));
@@ -3758,7 +3836,7 @@ mod tests {
                 let (entered, hold, done) = (entered.clone(), hold.clone(), done.clone());
                 scope.spawn(move || {
                     HOLD_IMAGE_DECODER.set(Some((entered, hold)));
-                    let _body = crate::context::call_context::enter(true);
+                    let _body = aft_net::secret::call_context::enter(true);
                     let _ = done.send(read_response(root, path, json!({})));
                 });
             }
@@ -3768,7 +3846,7 @@ mod tests {
             for path in &paths[MAX_IMAGE_DECODERS..] {
                 let done = done.clone();
                 scope.spawn(move || {
-                    let _body = crate::context::call_context::enter(true);
+                    let _body = aft_net::secret::call_context::enter(true);
                     let _ = done.send(read_response(root, path, json!({})));
                 });
             }
@@ -3932,7 +4010,7 @@ mod tests {
         assert_eq!(legacy.bytes, bytes);
         assert_eq!(legacy.width, 1024);
         assert!(!legacy.resized);
-        let _budget = crate::context::call_context::enter(true);
+        let _budget = aft_net::secret::call_context::enter(true);
         let image = process_image_with_timeout(bytes, ImageKind::Png).unwrap();
         assert!(image.width < 1024 && image.width >= MIN_FITTED_IMAGE_DIMENSION);
         assert_eq!(image.height, image.width);
@@ -5372,10 +5450,13 @@ mod github_deferred_deadline_tests {
         let wake = pending
             .poll_interval()
             .expect("the deferred read has a timer for its deadline");
-        // The deadline is one reply margin before the end of the budget.
+        // The deadline is one reply margin before the end of the budget, 500 ms
+        // after `started`. A slow runner can spend most of that before the
+        // timer is armed, so check where the wake lands, not how long it is.
+        let armed_after = started.elapsed();
         assert!(
-            wake <= Duration::from_millis(500) && wake > Duration::from_millis(300),
-            "the timer wakes at the deadline: {wake:?}"
+            wake <= Duration::from_millis(500) && wake + armed_after >= Duration::from_millis(490),
+            "the timer wakes at the deadline: {wake:?} after {armed_after:?}"
         );
         assert!((pending.poll)(&ctx).is_none(), "nothing to answer yet");
 

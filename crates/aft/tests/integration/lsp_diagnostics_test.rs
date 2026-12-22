@@ -3542,7 +3542,19 @@ fn rust_check_barrier_retries_the_last_saved_package_without_workspace_checks() 
     }
     ctx.lsp().notify_file_closed(&file).unwrap();
 
-    let retried = lsp_diagnostics_for(&ctx, "retried-package-check", &file);
+    // On a slow machine the check can outlast one call's wait. The reply then
+    // asks for a retry, which must join the running check, not start another.
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let retried = loop {
+        let reply = lsp_diagnostics_for(&ctx, "retried-package-check", &file);
+        if reply["complete"] == true || Instant::now() >= deadline {
+            break reply;
+        }
+        assert_eq!(
+            reply["note"], "rust-analyzer: cargo check still running; retry",
+            "{reply:#}"
+        );
+    };
     assert_eq!(
         fs::read_to_string(&check_log).unwrap(),
         "load dropped\nsave\nrun\n",

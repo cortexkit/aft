@@ -88,7 +88,7 @@ impl consent::ConsentTransport for NoCingulate {
 // Only the synchronous SELECT/DELETE sections are modelled for the old cleanup.
 // The fixed case below calls the production async cleanup with an unpublished
 // card, which exercises both database sections without making a transport call.
-fn baseline_cleanup(db: &Arc<StdMutex<crate::db::TrackedConnection>>) {
+fn baseline_cleanup(db: &Arc<crate::db::DbMutex>) {
     let rows = {
         let conn = db.lock().unwrap();
         let mut stmt = conn.prepare("SELECT folder,program,selector,project_root,session,elicitation_id FROM macos_permission_cards").unwrap();
@@ -120,10 +120,7 @@ fn baseline_cleanup(db: &Arc<StdMutex<crate::db::TrackedConnection>>) {
     }
 }
 
-fn measure(
-    db: &Arc<StdMutex<crate::db::TrackedConnection>>,
-    fixed: bool,
-) -> (Vec<Session>, Measurement) {
+fn measure(db: &Arc<crate::db::DbMutex>, fixed: bool) -> (Vec<Session>, Measurement) {
     let mut max_hold = Duration::ZERO;
     let mut holds = 0;
     let mut observe = |_: usize, held: Duration| {
@@ -228,7 +225,7 @@ fn startup_recovery_snapshot_benchmark() {
         "only scratch snapshot copies are allowed"
     );
     assert!(std::env::var_os("AFT_STORAGE_DIR").is_none());
-    let db = Arc::new(StdMutex::new(crate::db::open(&path).unwrap()));
+    let db = Arc::new(crate::db::DbMutex::new(crate::db::open(&path).unwrap()));
     assert_eq!(
         db.lock()
             .unwrap()

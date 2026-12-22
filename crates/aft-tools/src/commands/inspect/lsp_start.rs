@@ -177,7 +177,7 @@ pub(super) fn prepare_inspect_lsp_batch(
                 server_key: server.clone(),
                 result: ServerAttemptResult::SpawnFailed {
                     binary: String::new(),
-                    reason: "startup wait budget exhausted; retry aft_inspect".into(),
+                    reason: startup_timeout_reason(),
                 },
             });
         }
@@ -260,6 +260,28 @@ pub(super) fn prepare_inspect_lsp_batch(
             .map(|(key, reason)| (key, InspectProducerWaitGap::Quiescence(reason))),
     );
     Ok(prepared)
+}
+
+fn startup_timeout_reason() -> String {
+    format!(
+        "startup wait budget exhausted; retry {}",
+        aft_base::host_tool_names::reply_tool_name("aft_inspect")
+    )
+}
+
+#[cfg(test)]
+mod reply_tests {
+    #[test]
+    fn reply_catalog_lsp_startup_retry() {
+        aft_base::host_tool_names::for_each_reply_catalog(|catalog, bare| {
+            let inspect = if bare { "inspect" } else { "aft_inspect" };
+            assert_eq!(
+                super::startup_timeout_reason(),
+                format!("startup wait budget exhausted; retry {inspect}"),
+                "{catalog}"
+            );
+        });
+    }
 }
 
 /// Reserve producers in the plan's order, but overlap their initialize

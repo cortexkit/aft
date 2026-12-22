@@ -39,9 +39,11 @@ use tokio::sync::mpsc;
 
 use crate::test_helpers::{hold_bash_until_release_command, shell_path, ReleaseOnDrop};
 
+mod disabled_tools;
 #[cfg(feature = "test-hooks")]
 mod management_surface;
 mod readiness;
+mod repeat_breaker;
 use readiness::{ack_catalog_update, empty_hello_ack, read_ready_catalog_update};
 
 static BRIDGE_STATE: OnceLock<Mutex<Option<Arc<BridgeState>>>> = OnceLock::new();
@@ -950,22 +952,6 @@ fn inspect_dead_code_dispatch(req: RawRequest, ctx: &AppContext) -> Response {
     }
 }
 
-fn tool_disabled_bridge_dispatch(req: RawRequest, ctx: &AppContext) -> Response {
-    match req.command.as_str() {
-        "configure" => aft::commands::configure::handle_configure(&req, ctx),
-        "delete_file" => aft::commands::delete_file::handle_delete_file(&req, ctx),
-        "bash" => aft::commands::bash::handle(&req, ctx),
-        "bash_status" => aft::commands::bash_status::handle(&req, ctx),
-        "bash_drain_completions" => aft::commands::bash_drain_completions::handle(&req, ctx),
-        "bash_ack_completions" => aft::commands::bash_drain_completions::handle_ack(&req, ctx),
-        other => Response::error(
-            req.id,
-            "unexpected_command",
-            format!("unexpected tool-disabled bridge command: {other}"),
-        ),
-    }
-}
-
 /// The real configure, so a rebind of an unchanged root takes configure's own
 /// equivalent-rebind path; every other command, including the held `echo`
 /// read, goes to [`bridge_dispatch`].
@@ -1612,8 +1598,7 @@ fn run_subc_bridge_test_inner<E, F, Fut, A>(
     );
     let conn_path = roots.conn_dir.path().join("subc-connection.json");
     let user_config_path = roots.storage.path().join("user-aft.jsonc");
-    // Written before the module connects, because the catalog it sends at
-    // hello is filtered by the user config's `disabled_tools`.
+    // Written before the module connects, so the module reads it at startup.
     if let Some(doc) = user_config_doc {
         std::fs::write(&user_config_path, doc).expect("write user config");
     }
@@ -3035,18 +3020,6 @@ fn subc_bridge_hashline_preflight_and_edit_round_route_in_production() {
     );
 }
 
-#[test]
-fn subc_bridge_disabled_tools_are_refused_at_dispatch() {
-    run_subc_bridge_production_test_with_user_config(
-        "subc_bridge_disabled_tools_are_refused_at_dispatch",
-        Duration::from_secs(30),
-        r#"{ "disabled_tools": ["aft_delete", "bash"] }"#,
-        drive_disabled_tools_daemon,
-        |_, _, _| {},
-        tool_disabled_bridge_dispatch,
-    );
-}
-
 /// Two sessions bound to one root, one from an OpenCode 2 head that sends its
 /// tool names (`shell`, `patch`) on each call and one that sends none: each
 /// reply names the caller's own tools however the calls interleave.
@@ -3077,13 +3050,12 @@ fn subc_bridge_registered_hashline_bash_cat_starts_with_tag_header() {
 
 #[test]
 fn subc_bridge_module_hello_advertises_health_and_tool_descriptions() {
-    // The default config hides `aft_delete` and `aft_move` from the catalog;
-    // this test compares the whole catalog against the embedded schemas, so
-    // the user config enables every tool.
+    // The catalog lists every tool under the default config too, including
+    // `delete` and `move`, which plugin routes disable by default.
     run_subc_bridge_production_test_with_user_config(
         "subc_bridge_module_hello_advertises_health_and_tool_descriptions",
         Duration::from_secs(30),
-        r#"{ "disabled_tools": [] }"#,
+        r#"{}"#,
         drive_module_hello_health_manifest_daemon,
         |_, _, _| {},
         bridge_dispatch,
@@ -3341,36 +3313,7 @@ fn subc_bridge_repeat_breaker_uses_shared_transport_fixture() {
 
 #[test]
 fn subc_bridge_repeat_breaker_steers_bash_on_every_answer_path() {
-    // Production mode applies the route bind's config document, which is what
-    // turns the bash rewrite on.
-    run_subc_bridge_test_inner(
-        "subc_bridge_repeat_breaker_steers_bash_on_every_answer_path",
-        Duration::from_secs(180),
-        Vec::new,
-        drive_bash_repeat_breaker_daemon,
-        |_, _, _| {},
-        false,
-        None,
-        bash_repeat_dispatch,
-        bridge_executor_config(),
-        None,
-        None,
-        None,
-    );
-}
-
-fn bash_repeat_dispatch(req: RawRequest, ctx: &AppContext) -> Response {
-    match req.command.as_str() {
-        "configure" => aft::commands::configure::handle_configure(&req, ctx),
-        "bash" => aft::commands::bash::handle(&req, ctx),
-        "bash_status" => aft::commands::bash_status::handle(&req, ctx),
-        "bash_drain_completions" => aft::commands::bash_drain_completions::handle(&req, ctx),
-        other => Response::error(
-            req.id,
-            "unexpected_command",
-            format!("unexpected bash repeat command: {other}"),
-        ),
-    }
+    repeat_breaker::run_bash_answer_paths();
 }
 
 #[test]
@@ -4124,14 +4067,9 @@ async fn drive_readiness_daemon(
     )
     .await;
 
-    // With no user file, the ready catalog omits the default-disabled tools
-    // and otherwise preserves the HELLO roles and their metadata.
-    let mut expected_roles = hello_body.manifest.provides;
-    for role in &mut expected_roles {
-        if let ProviderRole::ToolProvider { tools, .. } = role {
-            tools.retain(|tool| !matches!(tool.name.as_str(), "delete" | "move"));
-        }
-    }
+    // The ready catalog keeps every HELLO role, tool and metadata field,
+    // including `delete` and `move`, which plugin routes disable by default.
+    let expected_roles = hello_body.manifest.provides;
 
     // There are no live-root artifacts to warm in this test, so the first
     // request must be the ready flip. Refuse it once to exercise the retry.
@@ -4140,7 +4078,7 @@ async fn drive_readiness_daemon(
         let (corr, provides) = read_ready_catalog_update(&mut stream).await;
         assert_eq!(
             provides, expected_roles,
-            "the flip must keep the registered roles except for default-disabled tools"
+            "the flip must keep every registered role and tool"
         );
         flip_corrs.push(corr);
         if attempt == 0 {
@@ -4913,114 +4851,6 @@ async fn drive_repeat_breaker_daemon(input: FakeDaemonInput) {
             }
         }
     });
-    send_connection_goodbye(&mut stream).await;
-}
-
-/// Subc answers bash on its own deferred path rather than through the shared
-/// tool-call runner. A model repeating one bash command must be steered on the
-/// third call whichever way the path answers it: at once by the rewrite, by the
-/// foreground wait when the command finishes, or by promoting a command that
-/// outlives the wait.
-async fn drive_bash_repeat_breaker_daemon(input: FakeDaemonInput) {
-    use super::repeat_breaker_test as fixture;
-    let FakeDaemonSession {
-        mut stream, root1, ..
-    } = open_fake_daemon_session(input).await;
-    let gate = tempfile::tempdir().expect("repeat promotion gate");
-    let release = gate.path().join("release");
-    fixture::write_rewritten_grep_fixture(&root1);
-    send_route_bind_with_session_and_doc(
-        &mut stream,
-        1,
-        10,
-        &root1,
-        "repeat-breaker-bash-session",
-        json!({
-            "bash": { "rewrite": true },
-            "indexes": { "trigram": false, "semantic": false, "callgraph": false },
-        }),
-    )
-    .await;
-    expect_route_bind_ack(&mut stream, 10).await;
-    let mut rewritten = Vec::new();
-    let mut finished = Vec::new();
-    let mut promoted = Vec::new();
-
-    for (index, description) in fixture::DESCRIPTIONS.into_iter().enumerate() {
-        for (offset, kind, arguments) in [
-            (
-                0,
-                "rewritten",
-                fixture::rewritten_bash_grep_arguments(description),
-            ),
-            (
-                10,
-                "finished",
-                fixture::finished_bash_arguments(description),
-            ),
-            (
-                20,
-                "promoted",
-                fixture::promoted_bash_arguments(description, &release),
-            ),
-        ] {
-            let corr = 900 + offset + index as u64;
-            let release_guard = (kind == "promoted").then(|| ReleaseOnDrop::new(&release));
-            let response =
-                call_tool_response(&mut stream, 1, corr, "bash", arguments, "repeated bash").await;
-            drop(release_guard);
-            let text = response["text"].as_str().unwrap_or_default().to_string();
-            if text.contains("promoted to background") {
-                let task_id = extract_bash_task_id(&text);
-                let status = wait_for_bash_completion(
-                    &mut stream,
-                    1,
-                    corr * 1_000,
-                    "repeat-breaker-bash-session",
-                    &task_id,
-                )
-                .await;
-                assert_eq!(status["status"], "completed", "{status:?}");
-            }
-            if kind == "promoted" {
-                std::fs::remove_file(&release).expect("reset promotion gate for the same command");
-            }
-            assert_tool_success(&response, kind);
-            match kind {
-                "rewritten" => {
-                    fixture::assert_answered_by_rewrite(&text);
-                    rewritten.push(text);
-                }
-                "finished" => {
-                    fixture::assert_finished_in_foreground(&text);
-                    finished.push(text);
-                }
-                _ => {
-                    fixture::assert_promoted(&text);
-                    promoted.push(text);
-                }
-            }
-            // The plugin drains completions after every agent tool call on the
-            // same route; the breaker must not count that plumbing as a call.
-            let _drain = call_tool_response(
-                &mut stream,
-                1,
-                corr + 50,
-                "bash_drain_completions",
-                json!({}),
-                "repeat breaker drain between bash calls",
-            )
-            .await;
-        }
-        if index < 2 {
-            tokio::time::sleep(Duration::from_secs(16)).await;
-        }
-    }
-
-    fixture::assert_transport_repeat_sequence(&rewritten);
-    fixture::assert_third_call_steers("foreground-finished bash", &finished, true);
-    // Each promotion names a new task, so the output drifts.
-    fixture::assert_third_call_steers("promoted bash", &promoted, false);
     send_connection_goodbye(&mut stream).await;
 }
 
@@ -8616,7 +8446,7 @@ async fn drive_dropped_pattern_nudge_daemon(input: FakeDaemonInput) {
         .expect("bound root actor context");
     ctx.update_config(|config| config.storage_dir = Some(root1.join("task-storage")));
     ctx.bash_background().set_harness(Harness::Opencode);
-    let watch_db = Arc::new(Mutex::new(
+    let watch_db = Arc::new(aft::db::DbMutex::new(
         aft::db::open(&root1.join("dropped-pattern-watch.db")).expect("open watch DB"),
     ));
     ctx.bash_background().set_db_pool(watch_db);
@@ -12607,172 +12437,6 @@ async fn drive_hashline_edit_round_daemon(input: FakeDaemonInput) {
         std::fs::read(&target).expect("read edited hashline target"),
         b"omega\nbeta\n"
     );
-
-    send_connection_goodbye(&mut stream).await;
-}
-
-async fn drive_disabled_tools_daemon(input: FakeDaemonInput) {
-    let user_config = input.user_config_path.clone();
-    let (
-        FakeDaemonSession {
-            mut stream, root1, ..
-        },
-        hello,
-    ) = open_fake_daemon_session_with_ops(input, &[MODULE_TO_SUBC_OP_CATALOG_UPDATE]).await;
-
-    let disabled = ["delete", "bash"];
-    assert_eq!(hello.manifest.ready, Some(false));
-    let hello_tools = catalog_tool_names(&hello.manifest.provides);
-    for hidden in disabled {
-        assert!(hello_tools.contains(&hidden), "HELLO omits {hidden}");
-    }
-
-    // The first update must remove the disabled tools in the same frame that
-    // makes the module ready. Only then may the daemon open a route.
-    let (corr, provides) = read_ready_catalog_update(&mut stream).await;
-    let advertised = catalog_tool_names(&provides);
-    for hidden in disabled {
-        assert!(
-            !advertised.contains(&hidden),
-            "disabled {hidden} must not be advertised at readiness: {advertised:?}"
-        );
-    }
-    for kept in ["move", "read", "bash_status"] {
-        assert!(
-            advertised.contains(&kept),
-            "{kept} stays advertised: {advertised:?}"
-        );
-    }
-    ack_catalog_update(&mut stream, corr).await;
-
-    let victim = root1.join("victim.txt");
-    std::fs::write(&victim, "keep me\n").expect("write delete target");
-    let doc = json!({
-        "indexes": { "trigram": false, "semantic": false, "callgraph": false },
-    });
-    send_route_bind_with_session_and_doc(
-        &mut stream,
-        1,
-        10,
-        &root1,
-        "tool-disabled-session",
-        doc.clone(),
-    )
-    .await;
-    expect_route_bind_ack(&mut stream, 10).await;
-
-    let assert_disabled = |response: &Value, tool: &str, label: &str| {
-        assert_tool_error_code(response, "tool_disabled", label);
-        let message = response["message"].as_str().unwrap_or_default();
-        assert_eq!(
-            message,
-            format!("`{tool}` is disabled for this session. Use an available tool or ask the person to enable it and reconnect the session."),
-            "{label}: refusal must name the tool and the fix: {response:?}"
-        );
-    };
-
-    // Dispatch refuses a disabled tool even though the catalog hid it, under
-    // its bare and prefixed names, and the file is untouched.
-    for (corr, name) in [(100, "delete"), (101, "aft_delete")] {
-        let delete = call_tool_response(
-            &mut stream,
-            1,
-            corr,
-            name,
-            json!({ "files": ["victim.txt"] }),
-            name,
-        )
-        .await;
-        assert_disabled(&delete, "aft_delete", name);
-    }
-    assert!(victim.exists(), "a refused delete must not touch the file");
-
-    // A disabled bash is refused before the command runs...
-    let marker = root1.join("ran.txt");
-    let bash = call_tool_response(
-        &mut stream,
-        1,
-        102,
-        "bash",
-        json!({ "command": format!("touch {}", marker.display()) }),
-        "disabled bash",
-    )
-    .await;
-    assert_disabled(&bash, "bash", "disabled bash");
-    assert!(!marker.exists(), "a refused bash must not run");
-    // ...powershell is a separate tool and is not refused as disabled...
-    let powershell = call_tool_response(
-        &mut stream,
-        1,
-        103,
-        "powershell",
-        json!({ "command": "Write-Output hi" }),
-        "powershell with bash disabled",
-    )
-    .await;
-    assert_ne!(
-        powershell["code"].as_str(),
-        Some("tool_disabled"),
-        "disabling bash must not disable powershell: {powershell:?}"
-    );
-    // ...and the plugin's own completion plumbing keeps working.
-    let drain = call_tool_response(
-        &mut stream,
-        1,
-        104,
-        "bash_drain_completions",
-        json!({}),
-        "plumbing drain",
-    )
-    .await;
-    assert_tool_success(&drain, "plumbing drain");
-    let ack = call_tool_response(
-        &mut stream,
-        1,
-        105,
-        "bash_ack_completions",
-        json!({ "task_ids": [] }),
-        "plumbing ack",
-    )
-    .await;
-    assert_tool_success(&ack, "plumbing ack");
-
-    // A config edit mid-session does not change this session's answer.
-    std::fs::write(&user_config, r#"{ "disabled_tools": [] }"#).expect("rewrite user config");
-    let delete = call_tool_response(
-        &mut stream,
-        1,
-        106,
-        "delete",
-        json!({ "files": ["victim.txt"] }),
-        "delete after mid-session edit",
-    )
-    .await;
-    assert_disabled(&delete, "aft_delete", "delete after mid-session edit");
-    assert!(victim.exists());
-
-    // A new connect picks up the edited config.
-    send_route_bind_with_session_and_doc(
-        &mut stream,
-        2,
-        20,
-        &root1,
-        "tool-disabled-session-2",
-        doc,
-    )
-    .await;
-    expect_route_bind_ack(&mut stream, 20).await;
-    let delete = call_tool_response(
-        &mut stream,
-        2,
-        200,
-        "delete",
-        json!({ "files": ["victim.txt"] }),
-        "delete after reconnect",
-    )
-    .await;
-    assert_tool_success(&delete, "delete after reconnect");
-    assert!(!victim.exists(), "the allowed delete must run");
 
     send_connection_goodbye(&mut stream).await;
 }

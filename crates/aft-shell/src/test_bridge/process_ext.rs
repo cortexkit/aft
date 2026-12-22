@@ -27,10 +27,7 @@ use std::{
 };
 
 pub trait BgTaskRegistryTestExt: Sized {
-    fn uses_db_pool(
-        &self,
-        conn: &std::sync::Arc<std::sync::Mutex<crate::db::TrackedConnection>>,
-    ) -> bool;
+    fn uses_db_pool(&self, conn: &std::sync::Arc<crate::db::DbMutex>) -> bool;
     fn running_tasks(&self) -> Vec<std::sync::Arc<BgTask>>;
     fn compress_output(
         &self,
@@ -181,10 +178,7 @@ pub trait BgTaskRegistryTestExt: Sized {
 }
 
 impl BgTaskRegistryTestExt for BgTaskRegistry {
-    fn uses_db_pool(
-        &self,
-        conn: &std::sync::Arc<std::sync::Mutex<crate::db::TrackedConnection>>,
-    ) -> bool {
+    fn uses_db_pool(&self, conn: &std::sync::Arc<crate::db::DbMutex>) -> bool {
         self.uses_db_pool(conn)
     }
     fn running_tasks(&self) -> Vec<std::sync::Arc<BgTask>> {
@@ -669,16 +663,16 @@ impl PersistedTaskTestExt for PersistedTask {
 }
 
 pub trait BgTaskStateTestExt {
-    fn remote_admission_note(&self) -> &Option<String>;
-    fn remote_admission_note_mut(&mut self) -> &mut Option<String>;
+    fn has_remote_admission_progress(&self) -> bool;
+    fn clear_remote_admission_progress(&mut self);
 }
 
 impl BgTaskStateTestExt for super::BgTaskState {
-    fn remote_admission_note(&self) -> &Option<String> {
-        &self.remote_admission_note
+    fn has_remote_admission_progress(&self) -> bool {
+        self.remote_admission_progress.is_some()
     }
-    fn remote_admission_note_mut(&mut self) -> &mut Option<String> {
-        &mut self.remote_admission_note
+    fn clear_remote_admission_progress(&mut self) {
+        self.remote_admission_progress = None;
     }
 }
 

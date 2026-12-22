@@ -130,6 +130,25 @@ describe("AST renderers", () => {
     expect(render(match)).toContain("$A = 1, ,, 2");
   });
 
+  test("renderAstResult distinguishes a zero-hit HDL search from incomplete coverage", () => {
+    const rendered = renderToString(
+      renderAstResult(
+        "ast_grep_search",
+        makeResult("", {
+          matches: [],
+          total_matches: 0,
+          files_searched: 1,
+          complete: false,
+          skipped_files: [{ file: "large.sv", code: "file_too_large", reason: "file_too_large" }],
+        }),
+        mockTheme,
+        makeContext({ pattern: "assign $LHS = $RHS;", lang: "systemverilog" }),
+      ),
+    );
+    expect(rendered).toContain("Incomplete: skipped 1 file(s)");
+    expect(rendered).toContain("large.sv: file_too_large");
+  });
+
   test("renderAstResult honors collapsed and expanded result views", () => {
     const payload = {
       matches: Array.from({ length: 6 }, (_, index) => ({

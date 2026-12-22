@@ -350,7 +350,7 @@ fn timeout_kills() -> Option<crossbeam_channel::Sender<TimeoutKill>> {
     started
 }
 
-pub(super) fn schedule_timeout_kill(
+pub(super) fn check_and_schedule_timeout_kill(
     registry: &BgTaskRegistry,
     task: &std::sync::Arc<BgTask>,
     elapsed: impl FnOnce(&BgTask, &super::persistence::PersistedTask) -> Duration,
@@ -363,10 +363,81 @@ pub(super) fn schedule_timeout_kill(
             elapsed(task, &state.metadata) >= Duration::from_millis(timeout_ms)
         });
     if due {
-        // Claim the kill under the same lock that protects timeout extensions.
-        schedule_limit_kill(registry, task, LimitKill::Timeout);
+        schedule_timeout_kill(registry, task, &state);
     }
     due
+}
+
+/// A timeout must be queued under the same state lock used to check the
+/// deadline, so an extension cannot land between the check and the kill.
+pub(super) fn schedule_timeout_kill(
+    registry: &BgTaskRegistry,
+    task: &std::sync::Arc<BgTask>,
+    _state: &std::sync::MutexGuard<'_, super::registry::BgTaskState>,
+) -> bool {
+    schedule_limit_kill(registry, task, LimitKill::Timeout)
+}
+
+/// A one-shot full-queue result for one task, without occupying the real
+/// process-wide workers or affecting kills for other tasks running in tests.
+#[cfg(all(test, unix))]
+pub(super) struct FullTimeoutKillQueueForTest {
+    task_id: String,
+    used: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(all(test, unix))]
+impl FullTimeoutKillQueueForTest {
+    pub(super) fn was_used(&self) -> bool {
+        self.used.load(Ordering::SeqCst)
+    }
+}
+
+#[cfg(all(test, unix))]
+impl Drop for FullTimeoutKillQueueForTest {
+    fn drop(&mut self) {
+        FULL_TIMEOUT_KILL_QUEUES_FOR_TEST
+            .lock()
+            .unwrap()
+            .remove(&self.task_id);
+    }
+}
+
+#[cfg(test)]
+static FULL_TIMEOUT_KILL_QUEUES_FOR_TEST: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<String, std::sync::Arc<std::sync::atomic::AtomicBool>>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+#[cfg(all(test, unix))]
+pub(super) fn fill_timeout_kill_queue_once_for_test(task_id: &str) -> FullTimeoutKillQueueForTest {
+    let used = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    FULL_TIMEOUT_KILL_QUEUES_FOR_TEST
+        .lock()
+        .unwrap()
+        .insert(task_id.into(), std::sync::Arc::clone(&used));
+    FullTimeoutKillQueueForTest {
+        task_id: task_id.into(),
+        used,
+    }
+}
+
+#[cfg(test)]
+fn timeout_kill_queue_full_for_test(task_id: &str) -> bool {
+    let used = FULL_TIMEOUT_KILL_QUEUES_FOR_TEST
+        .lock()
+        .unwrap()
+        .remove(task_id);
+    if let Some(used) = used {
+        used.store(true, Ordering::SeqCst);
+        true
+    } else {
+        false
+    }
+}
+
+#[cfg(not(test))]
+fn timeout_kill_queue_full_for_test(_task_id: &str) -> bool {
+    false
 }
 
 pub(super) fn schedule_memory_kill(
@@ -377,17 +448,24 @@ pub(super) fn schedule_memory_kill(
     schedule_limit_kill(registry, task, LimitKill::Memory(reason));
 }
 
-fn schedule_limit_kill(registry: &BgTaskRegistry, task: &std::sync::Arc<BgTask>, limit: LimitKill) {
+fn schedule_limit_kill(
+    registry: &BgTaskRegistry,
+    task: &std::sync::Arc<BgTask>,
+    limit: LimitKill,
+) -> bool {
     if task.timeout_kill_queued.swap(true, Ordering::SeqCst) {
-        return;
+        return true;
     }
-    if !timeout_kills().is_some_and(|queue| {
-        queue
-            .try_send((registry.clone(), task.clone(), limit))
-            .is_ok()
-    }) {
+    let queued = !timeout_kill_queue_full_for_test(&task.task_id)
+        && timeout_kills().is_some_and(|queue| {
+            queue
+                .try_send((registry.clone(), task.clone(), limit))
+                .is_ok()
+        });
+    if !queued {
         task.timeout_kill_queued.store(false, Ordering::SeqCst);
     }
+    queued
 }
 
 fn scheduler() -> &'static crossbeam_channel::Sender<std::sync::Weak<super::registry::RegistryInner>>
@@ -544,6 +622,7 @@ pub(super) fn run_pass(
     awaiting_reader: &mut HashMap<String, Instant>,
 ) {
     let _marker_reads = MarkerReadPass::begin(pass_cause);
+    registry.retry_watchdog_display_worker();
     registry.flush_deferred_watch_acks();
     registry.flush_released_watch_notices();
     // With no task to poll and no watch to check there is nothing to do, and
@@ -556,10 +635,14 @@ pub(super) fn run_pass(
     registry.evaluate_erased_watch_targets();
     let tasks = registry.running_tasks();
     awaiting_reader.retain(|task_id, _| tasks.iter().any(|task| &task.task_id == task_id));
+    let shells_watched = registry.shells_watched();
     for task in tasks {
         // Stamp output before any branch below can skip this task, so the
         // shell feed hears about new output from every task in the index.
-        registry.note_shell_output(&task);
+        // Without an app watching the feed, nobody reads the stamps.
+        if shells_watched {
+            registry.note_shell_output(&task);
+        }
         if let Some(reason) = registry.memory_limit_exceeded(&task) {
             schedule_memory_kill(registry, &task, reason);
             continue;
@@ -588,7 +671,9 @@ pub(super) fn run_pass(
             }
             continue;
         }
-        if schedule_timeout_kill(registry, &task, BgTask::elapsed_for_metadata) {
+        if !timeout_check_stalled_for_test(registry)
+            && check_and_schedule_timeout_kill(registry, &task, BgTask::elapsed_for_metadata)
+        {
             continue;
         }
         registry.maybe_emit_long_running_reminder(&task);
@@ -695,6 +780,48 @@ fn retire_terminal_task(
     registry.record_completion_pass_cause(&task.task_id, pass_cause);
     awaiting_reader.remove(&task.task_id);
     registry.retire_watchdog_task(&task.task_id);
+}
+
+/// Registries whose watchdog passes skip the hard-kill check, standing in for
+/// a pass too slow to reach it before the command ends. Tests use it to show
+/// that a kill does not depend on the pass. Keyed by registry address.
+#[cfg(test)]
+static TIMEOUT_CHECK_STALLED: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn registry_address(registry: &BgTaskRegistry) -> usize {
+    std::sync::Arc::as_ptr(&registry.inner) as usize
+}
+
+#[cfg(test)]
+fn timeout_check_stalled_for_test(registry: &BgTaskRegistry) -> bool {
+    TIMEOUT_CHECK_STALLED
+        .lock()
+        .unwrap()
+        .contains(&registry_address(registry))
+}
+
+#[cfg(not(test))]
+fn timeout_check_stalled_for_test(_registry: &BgTaskRegistry) -> bool {
+    false
+}
+
+/// Makes the watchdog's passes over `registry` skip the hard-kill check until
+/// the returned guard is dropped.
+#[cfg(all(test, unix))]
+pub(super) fn stall_timeout_checks_for_test(registry: &BgTaskRegistry) -> impl Drop {
+    struct Unstall(usize);
+    impl Drop for Unstall {
+        fn drop(&mut self) {
+            TIMEOUT_CHECK_STALLED
+                .lock()
+                .unwrap()
+                .retain(|address| *address != self.0);
+        }
+    }
+    let address = registry_address(registry);
+    TIMEOUT_CHECK_STALLED.lock().unwrap().push(address);
+    Unstall(address)
 }
 
 /// Whether a periodic pass should skip `task` this time: its PTY child has

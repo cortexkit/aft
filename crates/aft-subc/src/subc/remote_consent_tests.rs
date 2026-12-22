@@ -82,7 +82,7 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let (dir, root) = test_root("remote-consent-folder");
-        let db = Arc::new(StdMutex::new(
+        let db = Arc::new(crate::db::DbMutex::new(
             crate::db::open(&dir.path().join("aft.db")).unwrap(),
         ));
         let mut auth = Authorizer::new(

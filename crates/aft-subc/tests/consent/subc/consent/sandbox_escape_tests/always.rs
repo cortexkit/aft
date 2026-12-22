@@ -94,6 +94,26 @@ fn sandbox_escape_always_choice_and_checkbox_are_validated_against_the_local_off
     );
 }
 
+#[test]
+fn sandbox_escape_always_accepts_local_desktop_provenance() {
+    let vectors = samples();
+    let mut record = vectors["requester-get"]["reply"]["result"].clone();
+    // The test vectors use a paired device. A confirmed local Desktop
+    // answer instead records its surface without a device ID.
+    record.as_object_mut().unwrap().remove("answered_device");
+    record["answered_surface"] = json!("operator_app");
+    assert_eq!(
+        escape::decode_answer(&record, Some(true)).unwrap(),
+        (
+            Settlement::Allow {
+                scope: false,
+                by_user: true,
+            },
+            Some(true),
+        )
+    );
+}
+
 #[cfg(unix)]
 fn analyzed_plan(f: &Fixture, identity: &RouteIdentity) -> (Response, Value, String) {
     use aft_engine::bash_background::BashShell;
@@ -115,7 +135,12 @@ fn analyzed_plan(f: &Fixture, identity: &RouteIdentity) -> (Response, Value, Str
         &env,
         &root.join("store"),
         "always-test",
-        |env| analyze(command, BashShell::Bash, &shell, &root, env, |_, _| Ok(())).ok(),
+        |env| {
+            let analysis = analyze(command, BashShell::Bash, &shell, &root, env, |_, _| Ok(()));
+            let db = f.ctx.db().unwrap();
+            let saved = crate::db::saved_authority::SavedAuthority::read(&db.lock().unwrap());
+            Some((analysis.ok()?, Arc::new(saved.unwrap())))
+        },
     )
     .unwrap();
     host::retain_host_escalation_for_escape(f.ctx.as_ref(), &grant).unwrap();
@@ -157,9 +182,8 @@ async fn sandbox_escape_always_requires_advertisement_analysis_and_a_usable_stor
     let make_card = |advertised| {
         let (first, args, _) = analyzed_plan(&f, &identity);
         let permission = escape::requested_permission(&first).unwrap();
-        let conn = db.lock().unwrap();
         let Prep::Ask(prep) = escape::prepare(
-            &conn,
+            &db,
             &identity,
             "bash",
             &args,
@@ -171,7 +195,7 @@ async fn sandbox_escape_always_requires_advertisement_analysis_and_a_usable_stor
         .unwrap() else {
             panic!("the two-choice card must still file")
         };
-        crate::db::access_asks::discard(&conn, &prep.key).unwrap();
+        crate::db::access_asks::discard(&db.lock().unwrap(), &prep.key).unwrap();
         prep.request["sandbox_escape"]
             .get("always_programs")
             .is_some()
@@ -187,9 +211,8 @@ async fn sandbox_escape_always_requires_advertisement_analysis_and_a_usable_stor
     {
         let (first, args) = request_plan("unanalysed", "echo harmless", &identity.project_root);
         let grant = escape::requested_permission(&first).unwrap();
-        let conn = db.lock().unwrap();
         let Prep::Ask(prep) = escape::prepare(
-            &conn,
+            &db,
             &identity,
             "bash",
             &args,
@@ -228,10 +251,9 @@ async fn sandbox_escape_always_resend_uses_live_member_and_never_rebuilds_after_
     let (first, args, token) = analyzed_plan(&f, &identity);
     let permission = escape::requested_permission(&first).unwrap();
     let db = f.ctx.db().unwrap();
-    let conn = db.lock().unwrap();
     let prepare = |permission, advertised| {
         escape::prepare(
-            &conn,
+            &db,
             &identity,
             "bash",
             &args,
@@ -249,7 +271,7 @@ async fn sandbox_escape_always_resend_uses_live_member_and_never_rebuilds_after_
         filed.request["sandbox_escape"]["always_programs"]["worktrees"],
         json!([worktree])
     );
-    let row = crate::db::access_asks::get(&conn, &filed.key)
+    let row = crate::db::access_asks::get(&db.lock().unwrap(), &filed.key)
         .unwrap()
         .unwrap();
     assert!(row.request.unwrap()["sandbox_escape"]
@@ -269,9 +291,160 @@ async fn sandbox_escape_always_resend_uses_live_member_and_never_rebuilds_after_
     let (third, _, _) = analyzed_plan(&f, &identity);
     let third = escape::requested_permission(&third).unwrap();
     assert!(matches!(prepare(&third, true), Prep::LostEscape));
-    assert!(crate::db::program_grants::list(&conn, None)
+    assert!(crate::db::program_grants::list(&db.lock().unwrap(), None)
         .unwrap()
         .is_empty());
+}
+
+/// The project's registrations are read once while the card is prepared. Run
+/// `change` at that point and return the card's save offer.
+#[cfg(unix)]
+fn offer_with_change(
+    f: &Fixture,
+    identity: &RouteIdentity,
+    change: impl Fn() + 'static,
+) -> Option<Value> {
+    use aft_engine::sandbox_spawn::sandbox_escape::registration_reads;
+    let (first, args, _) = analyzed_plan(f, identity);
+    let permission = escape::requested_permission(&first).unwrap();
+    let db = f.ctx.db().unwrap();
+    let reads = std::rc::Rc::new(std::cell::Cell::new(0));
+    let prep = registration_reads::with_observer(
+        {
+            let reads = reads.clone();
+            move |_| {
+                reads.set(reads.get() + 1);
+                change();
+            }
+        },
+        || {
+            escape::prepare(
+                &db,
+                identity,
+                "bash",
+                &args,
+                &permission,
+                None,
+                CardCheck::Tap,
+                Some((&f.ctx, true)),
+            )
+            .unwrap()
+        },
+    );
+    let Prep::Ask(prep) = prep else {
+        panic!("the two-choice card must still file")
+    };
+    assert_eq!(reads.get(), 1);
+    crate::db::access_asks::discard(&db.lock().unwrap(), &prep.key).unwrap();
+    prep.request["sandbox_escape"]
+        .get("always_programs")
+        .cloned()
+}
+
+/// Run `work` on the shared connection from another thread and report whether
+/// it got the connection before the timeout.
+#[cfg(unix)]
+fn as_other_user(
+    db: &Arc<crate::db::DbMutex>,
+    work: impl FnOnce(&rusqlite::Connection) + Send + 'static,
+) -> bool {
+    let db = db.clone();
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        work(&db.lock().unwrap());
+        let _ = done.send(());
+    });
+    finished.recv_timeout(Duration::from_secs(5)).is_ok()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sandbox_escape_always_reads_worktrees_with_the_database_released() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = fixture(FakeCingulate::up());
+    let identity = head(&f);
+    let gate = f.ctx.app().grant_revoke_gate().clone();
+    let _running = gate.start_for_test();
+    gate.drain_for_test();
+    let worktree = add_worktree(&identity.project_root.canonicalize().unwrap());
+    let db = f.ctx.db().unwrap();
+    let served = std::rc::Rc::new(std::cell::Cell::new(false));
+    let offer = offer_with_change(&f, &identity, {
+        let served = served.clone();
+        move || {
+            served.set(as_other_user(&db, |conn| {
+                conn.query_row("SELECT count(*) FROM standing_roots", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap();
+            }));
+        }
+    });
+    assert!(served.get(), "another caller had to wait for the card");
+    assert_eq!(offer.unwrap()["worktrees"], json!([worktree]));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sandbox_escape_always_offers_nothing_once_its_proof_is_stale() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = fixture(FakeCingulate::up());
+    let identity = head(&f);
+    let gate = f.ctx.app().grant_revoke_gate().clone();
+    let _running = gate.start_for_test();
+    gate.drain_for_test();
+    add_worktree(&identity.project_root.canonicalize().unwrap());
+    let db = f.ctx.db().unwrap();
+    let record_root = |conn: &rusqlite::Connection, root: &str| {
+        conn.execute(
+            "INSERT INTO standing_roots(literal_path,resolved_target) VALUES (?1,?1)",
+            [root],
+        )
+        .unwrap();
+    };
+
+    assert!(offer_with_change(&f, &identity, || {}).is_some());
+    let recorded = offer_with_change(&f, &identity, {
+        let db = db.clone();
+        move || {
+            assert!(as_other_user(&db, move |conn| record_root(
+                conn,
+                "/other/during"
+            )))
+        }
+    });
+    assert_eq!(
+        recorded, None,
+        "a root recorded while the card was prepared"
+    );
+
+    let ended = offer_with_change(&f, &identity, {
+        let gate = gate.clone();
+        move || gate.end_session_for_test()
+    });
+    assert_eq!(ended, None, "the revoke reader lost its connection");
+    gate.drain_for_test();
+
+    // The authority changed after the analysis but before the card was filed.
+    let (first, args, _) = analyzed_plan(&f, &identity);
+    let permission = escape::requested_permission(&first).unwrap();
+    record_root(&db.lock().unwrap(), "/other/before");
+    let Prep::Ask(prep) = escape::prepare(
+        &db,
+        &identity,
+        "bash",
+        &args,
+        &permission,
+        None,
+        CardCheck::Tap,
+        Some((&f.ctx, true)),
+    )
+    .unwrap() else {
+        panic!("the two-choice card must still file")
+    };
+    assert!(prep.request["sandbox_escape"]
+        .get("always_programs")
+        .is_none());
 }
 
 #[cfg(unix)]

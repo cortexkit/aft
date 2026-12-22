@@ -177,12 +177,23 @@ pub enum DatabaseOpenOutcome {
 pub struct DatabaseOpenReport {
     /// Reader-floor check plus the read-only schema peek.
     pub floor_check: Duration,
+    pub floor_phases: DatabaseFloorPhases,
     /// Taking the process-shared database slot and opening SQLite (PRAGMAs,
     /// lock-contention retries and migrations included).
     pub open: Duration,
     /// The process already held a handle for this database file.
     pub reused_handle: bool,
     pub outcome: DatabaseOpenOutcome,
+}
+
+#[derive(Clone, Debug, Default)]
+#[doc(hidden)]
+pub struct DatabaseFloorPhases {
+    pub app_slot: Duration,
+    pub connection_mutex: Duration,
+    /// With no resident handle, includes opening the read-only descriptor.
+    pub schema_peek: Duration,
+    pub registry_gate: Duration,
 }
 
 /// Hand the root's staged open to the dedicated thread. Called once the bind
@@ -237,7 +248,7 @@ pub fn run_staged_open(ctx: &AppContext, runner: DatabaseOpenRunner, wait_for_in
         // configure tail waiting for this root's database is never stranded.
         let running = RunningGuard { ctx };
         let started_at = Instant::now();
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(feature = "test-support")]
         let recorded = record_open_started_for_test(&request, runner, started_at);
         crate::log_ctx::with_session(Some(request.session_id.clone()), || {
             let open = crate::runtime_drain::configure::command_hooks()
@@ -260,6 +271,7 @@ pub fn run_staged_open(ctx: &AppContext, runner: DatabaseOpenRunner, wait_for_in
                     });
                     DatabaseOpenReport {
                         floor_check: Duration::ZERO,
+                        floor_phases: DatabaseFloorPhases::default(),
                         open: Duration::ZERO,
                         reused_handle: false,
                         outcome: if published {
@@ -272,7 +284,7 @@ pub fn run_staged_open(ctx: &AppContext, runner: DatabaseOpenRunner, wait_for_in
             };
             let finished_at = Instant::now();
             log_database_ready(&request, runner, started_at, finished_at, &report);
-            #[cfg(any(test, feature = "test-support"))]
+            #[cfg(feature = "test-support")]
             record_open_finished_for_test(recorded, finished_at, &report);
         });
         drop(running);
@@ -330,9 +342,9 @@ fn lane_sender() -> Option<&'static crossbeam_channel::Sender<Weak<AppContext>>>
     .as_ref()
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(feature = "test-support")]
 pub(crate) mod recorded_open;
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(feature = "test-support")]
 use recorded_open::{record_open_finished_for_test, record_open_started_for_test};
 
 fn millis(duration: Duration) -> u128 {
@@ -355,8 +367,20 @@ fn log_database_ready(
     } else {
         "opened"
     };
+    let floor_detail = if total >= SLOW_DATABASE_READY {
+        let floor = &report.floor_phases;
+        format!(
+            " [app slot {}ms, connection mutex {}ms, schema peek {}ms, registry gate {}ms]",
+            millis(floor.app_slot),
+            millis(floor.connection_mutex),
+            millis(floor.schema_peek),
+            millis(floor.registry_gate),
+        )
+    } else {
+        String::new()
+    };
     let detail = format!(
-        "{}ms after route bind (bind reply {}ms, queued {}ms, floor check {}ms, open {}ms; \
+        "{}ms after route bind (bind reply {}ms, queued {}ms, floor check {}ms{floor_detail}, open {}ms; \
          handle {handle}; via {})",
         millis(total),
         millis(phases.bind_reply),

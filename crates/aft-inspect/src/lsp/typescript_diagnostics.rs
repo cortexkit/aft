@@ -22,6 +22,32 @@ const COMMANDS: [&str; 3] = [
     "suggestionDiagnosticsSync",
 ];
 
+pub(super) fn start_semantic_request(
+    client: &mut LspClient,
+    command: &str,
+    arguments: serde_json::Value,
+) -> Result<PendingLspRequest, LspError> {
+    start_semantic_command(client, command, arguments, true)
+}
+
+pub(super) fn start_semantic_command(
+    client: &mut LspClient,
+    command: &str,
+    arguments: serde_json::Value,
+    expects_result: bool,
+) -> Result<PendingLspRequest, LspError> {
+    // Route the command to the semantic tsserver, not the syntax server.
+    let mut options = serde_json::json!({ "executionTarget": 0 });
+    if !expects_result {
+        options["expectsResult"] = serde_json::Value::Bool(false);
+    }
+    client.start_request::<ExecuteCommand>(ExecuteCommandParams {
+        command: "typescript.tsserverRequest".into(),
+        arguments: vec![serde_json::json!(command), arguments, options],
+        work_done_progress_params: Default::default(),
+    })
+}
+
 #[derive(Debug)]
 pub(crate) enum CertificationFailure {
     Unsupported(String),
@@ -40,7 +66,22 @@ impl std::fmt::Display for CertificationFailure {
             Self::InvalidResponse(detail) => ("invalid_response", detail.as_str()),
             Self::DocumentChanged => ("document_changed", "the file changed during analysis"),
         };
-        write!(f, "typescript_sync_{code}: {detail}; retry aft_inspect")
+        write!(
+            f,
+            "typescript_sync_{code}: {detail}; retry {}",
+            aft_base::host_tool_names::reply_tool_name("aft_inspect")
+        )
+    }
+}
+
+#[cfg(test)]
+mod reply_tests {
+    #[test]
+    fn reply_catalog_typescript_diagnostics_retry() {
+        aft_base::host_tool_names::for_each_reply_catalog(|catalog, bare| {
+            let inspect = if bare { "inspect" } else { "aft_inspect" };
+            assert_eq!(super::CertificationFailure::DocumentChanged.to_string(), format!("typescript_sync_document_changed: the file changed during analysis; retry {inspect}"), "{catalog}");
+        });
     }
 }
 
@@ -86,22 +127,13 @@ impl TypescriptDiagnosticsRequest {
         let requests = COMMANDS
             .into_iter()
             .map(|command| {
-                let params = ExecuteCommandParams {
-                    command: "typescript.tsserverRequest".into(),
-                    arguments: vec![
-                        serde_json::json!(command),
-                        serde_json::json!({ "file": uri.as_str(), "includeLinePosition": true }),
-                    // The TypeScript language server routes this enum value to
-                    // its semantic server, not its separate, faster syntax server.
-                        serde_json::json!({ "executionTarget": 0 }),
-                    ],
-                    work_done_progress_params: Default::default(),
-                };
                 crate::slog_info!(
                     "lsp_protocol server=typescript root={} method=workspace/executeCommand event=sent command={} file={} document_version={:?}",
                     key.root.display(), command, file.display(), version
                 );
-                (command, client.start_request::<ExecuteCommand>(params))
+                (command, start_semantic_request(client, command, serde_json::json!({
+                    "file": uri.as_str(), "includeLinePosition": true
+                })))
             })
             .collect();
         Self {

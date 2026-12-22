@@ -529,7 +529,7 @@ fn mask_tool_passwords(command: &str) -> Cow<'_, str> {
         return Cow::Borrowed(command);
     }
     let mut masks = Vec::new();
-    let scanned = crate::compress::generic::floor_char_boundary(
+    let scanned = crate::text_boundary::floor_char_boundary(
         command,
         command.len().min(MAX_SCANNED_COMMAND_BYTES),
     );
@@ -899,15 +899,13 @@ pub fn shells_ticket_range(
     let mut output = String::new();
     let mut from = range.start;
     while from < range.end {
-        let to = crate::compress::generic::floor_char_boundary(
+        let to = crate::text_boundary::floor_char_boundary(
             text,
             (from + SHELL_TICKET_RANGE_BYTES).min(range.end),
         );
-        let start = crate::compress::generic::floor_char_boundary(
-            text,
-            from.saturating_sub(TICKET_HALO_BYTES),
-        );
-        let end = crate::compress::generic::ceil_char_boundary(
+        let start =
+            crate::text_boundary::floor_char_boundary(text, from.saturating_sub(TICKET_HALO_BYTES));
+        let end = crate::text_boundary::ceil_char_boundary(
             text,
             (to + TICKET_HALO_BYTES).min(text.len()),
         );
@@ -1217,7 +1215,10 @@ fn is_short_password_name(key: &str) -> bool {
 /// A command's credential values, retained only with its live in-memory task.
 /// Deliberately has no Debug or serialization implementation.
 #[derive(Default)]
-pub struct SecretValues(Vec<String>);
+pub struct SecretValues {
+    values: Vec<String>,
+    generation: u64,
+}
 
 /// Whether an environment variable name marks its value as a completion secret.
 pub fn is_secret_environment_key(key: &str) -> bool {
@@ -1267,22 +1268,28 @@ fn names_auth(key: &str) -> bool {
 }
 
 impl SecretValues {
+    /// An in-process version for redaction caches. Values are immutable; a
+    /// replacement gets a new version, and all empty sets share version zero.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
     pub fn longest_value_len(&self) -> usize {
-        self.0.iter().map(String::len).max().unwrap_or(0)
+        self.values.iter().map(String::len).max().unwrap_or(0)
     }
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.values.is_empty()
     }
     /// Whether a value contains a newline, so it can cross a cut made at one.
     pub fn has_multiline_value(&self) -> bool {
-        self.0.iter().any(|value| value.contains('\n'))
+        self.values.iter().any(|value| value.contains('\n'))
     }
 
     /// Byte ranges in `text` of every occurrence of a value that contains a
     /// newline. Only these occurrences can cross a cut made at a newline.
     pub fn cross_line_spans(&self, text: &str) -> Vec<std::ops::Range<usize>> {
         let mut spans = Vec::new();
-        for value in self.0.iter().filter(|value| value.contains('\n')) {
+        for value in self.values.iter().filter(|value| value.contains('\n')) {
             let mut start = 0;
             while let Some(offset) = text[start..].find(value.as_str()) {
                 let from = start + offset;
@@ -1307,7 +1314,19 @@ impl SecretValues {
         }
         values.sort_unstable_by_key(|value| std::cmp::Reverse(value.len()));
         values.dedup();
-        Self(values)
+        if values.is_empty() {
+            return Self::default();
+        }
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+        #[allow(deprecated)]
+        // fetch_update became try_update in Rust 1.99; the MSRV (1.92) lacks try_update
+        let generation = NEXT_GENERATION
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+                next.checked_add(1)
+            })
+            .expect("secret values generation exhausted");
+        Self { values, generation }
     }
 
     pub fn redact<'a>(&self, text: &'a str) -> Cow<'a, str> {
@@ -1339,7 +1358,7 @@ impl SecretValues {
         // Exact matches run first: a format-based replacement inside an opaque
         // value must not leave the rest of that value visible.
         let mut spans = Vec::new();
-        for value in &self.0 {
+        for value in &self.values {
             let mut start = 0;
             while let Some(offset) = text[start..].find(value) {
                 let from = start + offset;

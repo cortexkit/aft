@@ -186,7 +186,8 @@ jobs:
           python3 crates/aft-engine/checks/shell-fixture-copies.py
       - name: Audit packaged library test inputs
         run: |
-          cargo check --locked -p aft-base -p aft-db -p aft-edit -p aft-engine -p aft-github -p aft-index -p aft-inspect -p aft-shell -p aft-tools -p aft-subc --lib \
+          cargo check --locked -p aft-base -p aft-compress -p aft-db -p aft-edit -p aft-engine -p aft-github -p aft-index -p aft-inspect -p aft-net -p aft-shell -p aft-tools -p aft-subc --lib \
+            --features aft-compress/test-support,aft-net/test-hooks,aft-net/test-support \
             --features aft-base/test-hooks,aft-base/test-support,aft-db/test-hooks,aft-db/test-support \
             --features aft-edit/test-hooks,aft-edit/test-support,aft-index/test-hooks,aft-index/test-support \
             --features aft-github/test-hooks,aft-github/test-support \
@@ -310,6 +311,7 @@ jobs:
       - unit-linux-nextest
       - unit-linux-nextest-2
       - unit-linux-nextest-3
+      - unit-linux-windows-gnu-check
     runs-on: ubuntu-22.04
     timeout-minutes: 5
     steps:
@@ -387,10 +389,10 @@ jobs:
     if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
     # ck-subc release binaries need glibc 2.39 (Ubuntu 24.04).
     runs-on: ubuntu-24.04
-    # Green runs take 17-24 minutes (library tests, conformance, then the Bun
-    # unit suites), so 25 left no margin: a loaded merge-queue run was
-    # cancelled while its Bun tests were still passing.
-    timeout-minutes: 35
+    # Green runs take 28-30 minutes (library tests, conformance, then the Bun
+    # unit suites). 35 left about five minutes of margin, and a slow runner on
+    # 18 Dec was cancelled at 35 while its conformance tests were still passing.
+    timeout-minutes: 45
     env:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: sccache
@@ -733,7 +735,9 @@ jobs:
     if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
     # The Ubuntu 24.04 runner kernel meets the required Landlock ABI v3 floor.
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    # Green runs take 14-25 minutes, most of it building the aft binary; on
+    # 19 Dec a slow build ran 33 minutes and the job was cancelled at 35.
+    timeout-minutes: 45
     env:
       AFT_REQUIRE_LANDLOCK: "1"
     steps:
@@ -771,7 +775,8 @@ jobs:
           set -euo pipefail
           unset AFT_TEST_AFT_BINARY NEXTEST_BIN_EXE_aft CARGO_BIN_EXE_aft
           cargo --version
-          listing="$(cargo test --features wasm-grammars --features test-hooks -p agent-file-tools --test worker_jail -- --list)"
+          worker_jail=(--features wasm-grammars,test-hooks,test-timing-hooks -p agent-file-tools --test worker_jail)
+          listing="$(cargo test "${worker_jail[@]}" -- --list)"
           printf '%s\n' "$listing"
           for test in \
             gh_shim_router_host_read_uses_served_catalog_arguments \
@@ -791,9 +796,9 @@ jobs:
             worker_jail_temp_denies_other_task_directory; do
             [[ "$listing" == *"$test: test"* ]] || { printf 'missing native test: %s\n' "$test" >&2; exit 1; }
           done
-          cargo test --features wasm-grammars --features test-hooks -p agent-file-tools --test worker_jail -- gh_shim_router_host --test-threads=1 --nocapture
-          cargo test --features wasm-grammars --features test-hooks -p agent-file-tools --test worker_jail -- worker_gh_read --test-threads=1 --nocapture
-          cargo test --features wasm-grammars --features test-hooks -p agent-file-tools --test worker_jail -- worker_jail_temp_denies_other_task_directory --exact --test-threads=1 --nocapture
+          cargo test "${worker_jail[@]}" -- gh_shim_router_host --test-threads=1 --nocapture
+          cargo test "${worker_jail[@]}" -- worker_gh_read --test-threads=1 --nocapture
+          cargo test "${worker_jail[@]}" -- worker_jail_temp_denies_other_task_directory --exact --test-threads=1 --nocapture
           probe_listing="$(cargo test --features wasm-grammars --features test-hooks -p agent-file-tools --test sandbox_launch_probe -- --list)"
           [[ "$probe_listing" == *"launcher_closes_late_inherited_listener_above_marker_slots: test"* ]]
           [[ "$probe_listing" == *"launcher_fd_probe_required_mode_cannot_silently_skip: test"* ]]
@@ -966,6 +971,55 @@ jobs:
         run: |
           cargo check --features wasm-grammars --workspace --lib --bins --locked
           cargo check --features wasm-grammars --workspace --all-targets --features test-hooks --locked
+
+  # Compile Windows GNU test targets without linking or running test binaries.
+  unit-linux-windows-gnu-check:
+    name: Cargo check deny-warnings (Windows GNU on Linux)
+    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      SCCACHE_GHA_ENABLED: "true"
+      RUSTC_WRAPPER: sccache
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+
+      - name: Install MinGW-w64
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends g++-mingw-w64-x86-64-posix
+
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        continue-on-error: true
+      - name: Start compiler cache (fall back to uncached)
+        shell: bash
+        run: bash scripts/ci-sccache-start.sh
+
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          prefix-key: aft-rust-v1
+          shared-key: linux-windows-gnu-test-check
+          env-vars: ImageOS
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' && inputs.cache_write }}
+
+      - name: Check Windows GNU workspace test targets
+        run: cargo check --locked --target x86_64-pc-windows-gnu --tests --workspace --features test-hooks
+        env:
+          RUSTFLAGS: "-D warnings"
+
+      # The workspace test build enables test-support on these crates through
+      # downstream dependencies. Check their unit tests without those features.
+      - name: Check Windows GNU standalone test targets
+        run: |
+          for crate in aft-edit aft-engine; do
+            cargo check --locked --target x86_64-pc-windows-gnu --tests -p "$crate"
+          done
+        env:
+          RUSTFLAGS: "-D warnings"
 
   # ---------------------------------------------------------------------------
   # Rust + plugin tests on macOS
@@ -2316,7 +2370,9 @@ jobs:
     # A cold arm64 build and the serial watcher tests can take over 20 minutes.
     # On x64 the gate itself takes about 18 minutes, and a main run then saves
     # the Rust cache in a post step, which ran past a 20-minute limit.
-    timeout-minutes: ${{ inputs.windows_arm64_only && 30 || 25 }}
+    # On arm64, main runs took 26 to 29 minutes with that save, and one passed
+    # its tests and was then cancelled at 30 minutes while finishing.
+    timeout-minutes: ${{ inputs.windows_arm64_only && 40 || 25 }}
     env:
       SCCACHE_GHA_ENABLED: "true"
       SCCACHE_GHA_VERSION: ${{ inputs.windows_arm64_only && 'aarch64-pc-windows-msvc' || '' }}

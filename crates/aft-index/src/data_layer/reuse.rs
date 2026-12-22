@@ -63,8 +63,9 @@ pub(crate) fn resolve_reusing(
     pool: &ReusePool<'_>,
     threads: usize,
 ) -> Result<(BTreeMap<String, FileResolution>, ReuseStats), ManifestJoinError> {
+    use super::callgraph::resolver_pool::{self, Priority};
     let started = Instant::now();
-    crate::alloc_trace::install(&super::callgraph::pool(threads)?, || {
+    crate::alloc_trace::install(&resolver_pool::pool(threads, Priority::Awaited)?, || {
         let mut stats = ReuseStats {
             files: inputs.parses.len(),
             ..ReuseStats::default()
@@ -99,7 +100,7 @@ pub(crate) fn resolve_reusing(
                         return ((*path).clone(), None, Vec::new());
                     };
                     let own = bound.get(path).expect("every parsed file was bound");
-                    let bound = &own.binding;
+                    let bound = own.binding();
                     let checkout = CheckoutFacts { inputs };
                     let mut rejections = Vec::new();
                     for variant in variants {

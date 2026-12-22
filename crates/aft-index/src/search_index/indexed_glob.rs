@@ -63,9 +63,15 @@ pub fn checked_project_walk_builder(
     let boundary = crate::walk_boundary::DeviceBoundary::for_root(root)
         .inspect_err(|error| coverage.record_error(root, error))
         .ok();
+    let bounded_ignores = (!crate::data_layer::read_fence::active())
+        .then(|| crate::project_walk::BoundedIgnoreRules::for_root(root))
+        .flatten();
     project_walk_builder_pruned(root, checked_project_content_excludes, move |entry| {
         let is_dir = entry.file_type().is_some_and(|kind| kind.is_dir());
         filters.admits_walk_entry(entry.path(), is_dir)
+            && !bounded_ignores
+                .as_ref()
+                .is_some_and(|rules| rules.is_ignored(entry.path(), is_dir))
             && (!is_dir || coverage.allows_device(entry.path(), boundary.as_ref()))
     })
 }

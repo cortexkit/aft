@@ -508,14 +508,21 @@ fn write_patched_file(
         None
     };
 
-    let snapshot_taken =
-        snapshot_for_write_once(req, ctx, path, op_id, existed, description, backed_paths)?;
+    let snapshot_taken = crate::backup::with_expected_content(content.as_bytes(), || {
+        snapshot_for_write_once(req, ctx, path, op_id, existed, description, backed_paths)
+    })?;
     if let Err(error) = ensure_parent_dirs(path) {
         if snapshot_taken {
             discard_latest_backup(ctx, req, op_id, path);
             backed_paths.remove(path);
         }
         return Err(error);
+    }
+    if !snapshot_taken {
+        // An earlier hunk saved this path's undo step for its own content.
+        ctx.backup()
+            .lock()
+            .expect_content_in_step(req.session(), op_id, path, content.as_bytes());
     }
 
     let params = command_params(req);
@@ -951,10 +958,11 @@ fn apply_update(
         &original,
         &path_string(&resolved.source.abs),
         chunks,
-        |miss| {
+        |hunk_index, miss| {
             super::report_file_page_failure(super::FilePageFailure::PatchMiss {
                 path: &resolved.source.abs,
                 failure_index,
+                hunk_index,
                 miss,
             });
         },
@@ -1594,6 +1602,9 @@ fn apply_patch(
     }
 
     drop(admission);
+    if let Some(mutation) = mutation {
+        mutation.writes_finished();
+    }
     let params = command_params(req);
     let lsp = if patch_wants_diagnostics(params) {
         // A surviving importer's diagnostics must see files added or removed
@@ -1611,10 +1622,10 @@ fn apply_patch(
         let partial = failures.len() < resolved.len();
         let failed_list = failure_paths(&failures);
         let summary = if partial {
-            format!(
-                "Patch partially applied — {} of {} hunk(s) succeeded. Failed: {failed_list}. Successful changes are kept; use `aft_safety` to revert if you want to abort.",
+            partial_patch_summary(
                 resolved.len() - failures.len(),
-                resolved.len()
+                resolved.len(),
+                &failed_list,
             )
         } else {
             format!(
@@ -1731,8 +1742,23 @@ fn apply_patch(
     Response::success(&req.id, result)
 }
 
+fn partial_patch_summary(applied: usize, total: usize, failed_list: &str) -> String {
+    format!(
+        "Patch partially applied — {applied} of {total} hunk(s) succeeded. Failed: {failed_list}. Successful changes are kept; use `{safety}` to revert if you want to abort.",
+        safety = aft_base::host_tool_names::reply_tool_name("aft_safety")
+    )
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reply_catalog_partial_patch_safety_advice() {
+        aft_base::host_tool_names::for_each_reply_catalog(|catalog, bare| {
+            let safety = if bare { "safety" } else { "aft_safety" };
+            assert_eq!(super::partial_patch_summary(1, 2, "aft_safety.rs"), format!("Patch partially applied — 1 of 2 hunk(s) succeeded. Failed: aft_safety.rs. Successful changes are kept; use `{safety}` to revert if you want to abort."), "{catalog}");
+        });
+    }
+
     use super::*;
 
     #[test]

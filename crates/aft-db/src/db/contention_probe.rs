@@ -2,11 +2,13 @@
 //! refer to objects in the child, not to addresses in the test process.
 
 use std::path::{Path, PathBuf};
-use std::sync::{LockResult, Mutex, MutexGuard, TryLockError};
+use std::sync::{LockResult, TryLockError};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
+use super::DbGuard;
+use super::DbMutex;
 use super::TrackedConnection;
 
 fn directory() -> Option<PathBuf> {
@@ -68,7 +70,7 @@ fn wait_for_retry_gate(address: &str) -> std::net::TcpStream {
 /// assuming the caller dropped its guard. The ceiling only bounds abandoned
 /// fixtures; a test must finish its reads before releasing the retry.
 pub(super) fn maintenance_retry_checkpoint(
-    db: &Mutex<TrackedConnection>,
+    db: &DbMutex,
     connection_id: usize,
     attempt_elapsed: Duration,
 ) {
@@ -120,9 +122,7 @@ pub(super) fn maintenance_retry_checkpoint(
 
 /// Record the connection actually acquired by db_get_state and whether its
 /// acquisition queued on the shared mutex. No gate means the normal lock path.
-pub fn lock_state_read(
-    db: &Mutex<TrackedConnection>,
-) -> LockResult<MutexGuard<'_, TrackedConnection>> {
+pub fn lock_state_read(db: &DbMutex) -> LockResult<DbGuard<'_>> {
     let Some(directory) = directory() else {
         return db.lock();
     };

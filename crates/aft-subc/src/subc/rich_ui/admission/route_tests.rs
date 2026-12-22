@@ -331,7 +331,7 @@ async fn operation_ledger_isolates_custodian_sessions_and_replays_exact_body() {
     let _manifest = authorization::set_test_manifest_for_test(Some(MANIFEST.to_vec()));
     let (dir, root) = test_support::test_root("operation-ledger");
     let ctx = test_support::test_ctx();
-    let db = Arc::new(StdMutex::new(
+    let db = Arc::new(crate::db::DbMutex::new(
         crate::db::open(&dir.path().join("aft.db")).unwrap(),
     ));
     ctx.set_db(db.clone());

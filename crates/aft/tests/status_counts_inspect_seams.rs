@@ -74,7 +74,7 @@ fn inspect_outcomes_refresh_status_counts_before_the_freshness_gate() {
         .find("refresh_status_bar_counts(ctx, &outcomes);")
         .expect("counts refresh call site");
     let gate_at = inspect
-        .find("let payloads = match fresh_payloads(&outcomes)")
+        .find("let payloads = match fresh_payloads(&outcomes")
         .expect("freshness gate call site");
     assert!(
         refresh_at < gate_at,

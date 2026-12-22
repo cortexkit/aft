@@ -1708,55 +1708,82 @@ fn codemode_edit_lands_in_head_undo_history_and_undoes() {
             let mut daemon = open_scope_daemon_session(input).await;
             let file = daemon.root1.join("edited.txt");
             std::fs::write(&file, "before\n").unwrap();
-            bind_head(&mut daemon.stream, &daemon.root1, 1, "head-session").await;
-            bind_run(&mut daemon.stream, &daemon.root2, 2, stamp()).await;
-            named_call(
-                &mut daemon.stream,
-                2,
-                100,
-                "write",
-                json!({"path": &file, "content": "after\n"}),
-            )
-            .await;
-            let reply = read_frame_timeout(&mut daemon.stream, "program write").await;
-            assert_eq!(reply.header.ty, FrameType::Response);
-            assert_eq!(
-                std::fs::read_to_string(&file).unwrap(),
-                "after\n",
-                "{}",
-                reply_text(&reply)
-            );
-            // The head agent sees the program's edit in its own history.
-            named_call(
-                &mut daemon.stream,
-                1,
-                101,
-                "safety",
-                json!({"op":"history", "path": &file}),
-            )
-            .await;
-            let history = read_frame_timeout(&mut daemon.stream, "head history").await;
-            assert!(
-                reply_text(&history).contains("[codemode run run-a]"),
-                "{}",
-                String::from_utf8_lossy(&history.body)
-            );
-            named_call(
-                &mut daemon.stream,
-                1,
-                102,
-                "safety",
-                json!({"op":"undo", "path": &file}),
-            )
-            .await;
-            let undo = read_frame_timeout(&mut daemon.stream, "head undo").await;
-            assert_eq!(undo.header.ty, FrameType::Response);
-            assert_eq!(
-                std::fs::read_to_string(&file).unwrap(),
-                "before\n",
-                "{}",
-                reply_text(&undo)
-            );
+            let mut correlation = 100;
+            for (head, program, session, epoch) in
+                [(1, 2, "head-session", 1), (3, 4, "switched-session", 2)]
+            {
+                let mut scope = head_stamp("agent-a");
+                scope.scope_epoch = epoch;
+                bind_mode_as(
+                    &mut daemon.stream,
+                    &daemon.root1,
+                    head,
+                    Some(subc_protocol::call_mode::CallMode::Classic),
+                    Some(scope),
+                    session,
+                )
+                .await;
+                let mut run = stamp();
+                run.scope_ref = format!("run-scope-{epoch}");
+                run.parent.as_mut().unwrap().scope_epoch = epoch;
+                bind_run(&mut daemon.stream, &daemon.root2, program, run).await;
+
+                for (route, content) in [(head, "head edit\n"), (program, "program edit\n")] {
+                    named_call(
+                        &mut daemon.stream,
+                        route,
+                        correlation,
+                        "write",
+                        json!({"path": &file, "content": content}),
+                    )
+                    .await;
+                    correlation += 1;
+                    let reply = read_frame_timeout(&mut daemon.stream, "write").await;
+                    assert_eq!(
+                        reply.header.ty,
+                        FrameType::Response,
+                        "{}",
+                        reply_text(&reply)
+                    );
+                    assert_eq!(std::fs::read_to_string(&file).unwrap(), content);
+                }
+
+                named_call(
+                    &mut daemon.stream,
+                    head,
+                    correlation,
+                    "safety",
+                    json!({"op":"history", "path": &file}),
+                )
+                .await;
+                correlation += 1;
+                let history = read_frame_timeout(&mut daemon.stream, "head history").await;
+                assert!(
+                    reply_text(&history).contains("[codemode run run-a]"),
+                    "{}",
+                    reply_text(&history)
+                );
+
+                for expected in ["head edit\n", "before\n"] {
+                    named_call(
+                        &mut daemon.stream,
+                        head,
+                        correlation,
+                        "safety",
+                        json!({"op":"undo", "path": &file}),
+                    )
+                    .await;
+                    correlation += 1;
+                    let undo = read_frame_timeout(&mut daemon.stream, "head undo").await;
+                    assert_eq!(undo.header.ty, FrameType::Response, "{}", reply_text(&undo));
+                    assert_eq!(
+                        std::fs::read_to_string(&file).unwrap(),
+                        expected,
+                        "{}",
+                        reply_text(&undo)
+                    );
+                }
+            }
             send_connection_goodbye(&mut daemon.stream).await;
         },
         |_, _, _| {},

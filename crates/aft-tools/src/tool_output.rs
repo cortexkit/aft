@@ -97,14 +97,23 @@ pub fn cap(ctx: &AppContext, session: &str, tool: &str, response: &Response, tex
 
 /// Cap rendered text using the caller's existing output-retention scope.
 pub fn cap_with_scope(scope: &OutputScope, tool: &str, response: &Response, text: &mut String) {
+    // Byte pages can contain literal lines that look like recovery trailers.
+    // Treat those as captured output, not as list or URL metadata.
+    let byte_page = response.data["output_page_text"].is_string()
+        || response.data["stderr_page_text"].is_string();
     if text.len() <= TEXT_LIMIT {
-        if let Some((start, envelope)) = native_envelope_line(&response.data, text) {
-            if start + envelope.len() < text.trim_end_matches('\n').len() {
-                text.replace_range(start..start + envelope.len(), "");
-                text.truncate(text.trim_end_matches('\n').len());
-                text.push('\n');
-                text.push_str(&envelope);
-            }
+        let trailing_envelope = if byte_page {
+            None
+        } else {
+            native_envelope_line(&response.data, text)
+        };
+        if let Some((start, envelope)) = trailing_envelope
+            .filter(|(start, envelope)| start + envelope.len() < text.trim_end_matches('\n').len())
+        {
+            text.replace_range(start..start + envelope.len(), "");
+            text.truncate(text.trim_end_matches('\n').len());
+            text.push('\n');
+            text.push_str(&envelope);
         }
         // Moving the envelope leaves an empty line where it was, so check
         // both limits on the moved text.
@@ -167,19 +176,23 @@ pub fn cap_with_scope(scope: &OutputScope, tool: &str, response: &Response, text
         .chain(response.data.get("details"))
         .filter_map(serde_json::Value::as_object)
         .any(|object| object.keys().any(|key| key.ends_with("_list_envelope")));
-    let envelope = native_envelope_line(&response.data, text)
-        .or_else(|| url_recovery_line(text))
-        .map(|(_, line)| line)
-        .unwrap_or_else(|| {
-            if text_only || list_metadata {
-                text.lines()
-                    .rfind(|line| envelope_parts(line).is_some())
-                    .unwrap_or("")
-                    .to_owned()
-            } else {
-                String::new()
-            }
-        });
+    let envelope = if byte_page {
+        String::new()
+    } else {
+        native_envelope_line(&response.data, text)
+            .or_else(|| url_recovery_line(text))
+            .map(|(_, line)| line)
+            .unwrap_or_else(|| {
+                if text_only || list_metadata {
+                    text.lines()
+                        .rfind(|line| envelope_parts(line).is_some())
+                        .unwrap_or("")
+                        .to_owned()
+                } else {
+                    String::new()
+                }
+            })
+    };
     let envelope_bytes = if envelope.is_empty() {
         0
     } else {
@@ -854,6 +867,34 @@ mod tests {
                 0o700
             );
         }
+    }
+
+    #[test]
+    fn status_byte_page_keeps_envelope_like_stdout_in_place() {
+        let temp = tempfile::tempdir().unwrap();
+        let ctx = context(temp.path(), &temp.path().join("store"));
+        let original = "Task bash-0000000000000001: completed (exit 0)\n\
+                        output page (next outputOffset: 55, has_more: false):\n\
+                        shown 3 of 10 lines (cap)\n\
+                        last line\n";
+        let response = Response::success(
+            "page",
+            json!({
+                "bash_output_list_envelope": crate::list_surfaces::bash::build_bash_output_envelope(3, 10).unwrap(),
+                "output_page_text": "shown 3 of 10 lines (cap)\nlast line\n",
+                "output_next_offset": 55,
+                "output_has_more": false,
+            }),
+        );
+        let mut text = original.to_owned();
+        cap(&ctx, "owner", "bash_status", &response, &mut text);
+        assert_eq!(text, original, "stdout is not a list trailer");
+
+        let mut text = format!("{original}{}", "appended status row\n".repeat(LINE_LIMIT));
+        cap(&ctx, "owner", "bash_status", &response, &mut text);
+        assert!(text.starts_with(original));
+        assert!(text.contains("[output cut"));
+        assert_eq!(text.matches("shown 3 of 10 lines (cap)").count(), 1);
     }
 
     #[test]

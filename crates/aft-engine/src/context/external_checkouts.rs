@@ -5,11 +5,16 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
+use aft_base::dir_identity::DirIdentity;
+
 use crate::data_layer::surfaces;
 use crate::memory::MemoryEstimate;
 use crate::parent_search::external::ExternalSearch;
 
 use super::{App, AppContext};
+
+mod member_verdicts;
+pub use member_verdicts::MemberVerdicts;
 
 /// A snapshot of route-held index readers and their status associations.
 /// The loop owns the holds; merely looking one up cannot keep it bound.
@@ -17,12 +22,18 @@ use super::{App, AppContext};
 pub struct ProjectFolderReaders {
     readers: HashMap<(PathBuf, String), Vec<(PathBuf, Weak<AppContext>)>>,
     agents: HashMap<PathBuf, BTreeSet<String>>,
-    approved: HashMap<(PathBuf, String), Vec<PathBuf>>,
+    approved: HashMap<(PathBuf, String), Vec<(PathBuf, DirIdentity)>>,
 }
 
 impl ProjectFolderReaders {
     #[doc(hidden)]
-    pub fn record_approved(&mut self, origin: &Path, session: &str, root: &Path) {
+    pub fn record_approved(
+        &mut self,
+        origin: &Path,
+        session: &str,
+        root: &Path,
+        identity: DirIdentity,
+    ) {
         // Configure can supply a verbatim Windows cache root. Key the
         // publication the same way the session looks up its approved folders.
         self.approved
@@ -31,7 +42,7 @@ impl ProjectFolderReaders {
                 session.to_owned(),
             ))
             .or_default()
-            .push(root.to_path_buf());
+            .push((root.to_path_buf(), identity));
     }
 
     #[doc(hidden)]
@@ -68,6 +79,16 @@ impl AppContext {
     /// separate index is held. This does not grant read access to any path.
     #[doc(hidden)]
     pub fn approved_project_folders(&self, session: &str) -> Vec<PathBuf> {
+        self.approved_project_folder_identities(session)
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect()
+    }
+
+    /// The published folders and the directory identities verified for them
+    /// by the project folder registry, not a fresh filesystem lookup.
+    #[doc(hidden)]
+    pub fn approved_project_folder_identities(&self, session: &str) -> Vec<(PathBuf, DirIdentity)> {
         let Some(origin) = self.canonical_cache_root_opt() else {
             return Vec::new();
         };
@@ -198,6 +219,10 @@ pub(super) struct ExternalCheckouts {
 type ExternalEntry = (PathBuf, bool, Arc<ExternalSearch>);
 
 impl ExternalCheckouts {
+    pub(super) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     fn advance(&mut self, generation: u64) -> VecDeque<ExternalEntry> {
         if self.generation == generation {
             return VecDeque::new();
@@ -381,6 +406,67 @@ pub(super) struct Callgraphs {
     session_counts: Arc<ReadCountCache>,
 }
 
+impl Callgraphs {
+    /// What the cached admission states hold: the session checkout's and
+    /// those of the side copies it opened. A state in use by a request is
+    /// left out and named, never waited for, and so is whatever a state's own
+    /// estimate leaves out.
+    pub(super) fn admission_memory(&self) -> MemoryEstimate {
+        let mut busy = false;
+        let mut states = vec![Arc::clone(&self.session_counts)];
+        match self.sides.try_lock() {
+            None => busy = true,
+            Some(sides) => {
+                for slot in sides.values() {
+                    match slot.try_lock().as_deref() {
+                        None => busy = true,
+                        Some(Some((_, side))) => states.push(Arc::clone(&side.read_counts)),
+                        // The side copy has not been opened.
+                        Some(None) => {}
+                    }
+                }
+            }
+        }
+        let mut bytes = 0;
+        let mut policies = 0;
+        let mut partial = false;
+        let mut gaps = Vec::new();
+        for state in states {
+            let memory = state.estimated_memory();
+            let Some(held) = memory.estimated_bytes else {
+                busy = true;
+                continue;
+            };
+            bytes += held;
+            policies += memory.counts["policies"];
+            partial |= memory.bytes_status != "estimated";
+            for gap in memory.not_estimated {
+                if !gaps.contains(&gap) {
+                    gaps.push(gap);
+                }
+            }
+        }
+        let mut memory = MemoryEstimate::estimated(bytes)
+            .count("open_generation_handles", 0)
+            .count_u64("admission_bytes", bytes)
+            .count_u64("admission_policies", policies);
+        memory.not_estimated = gaps;
+        if busy {
+            memory = memory.gap("callgraph_admission_busy");
+        }
+        if busy || partial {
+            memory.bytes_status = "partial";
+        }
+        memory
+    }
+
+    /// The session checkout's cached admission state, for idle eviction to
+    /// take. `None` while a request is computing it.
+    pub(super) fn try_lock_session_admission(&self) -> Option<MutexGuard<'_, AdmissionSlots>> {
+        self.session_counts.slots.try_lock()
+    }
+}
+
 pub struct SideCallgraph {
     pub checkout: Arc<DataCheckout>,
     pub read_counts: Arc<ReadCountCache>,
@@ -392,9 +478,8 @@ pub struct SideCallgraph {
 /// computed once and reused. Every other member is dynamic and is checked
 /// live on every request.
 pub struct ViewAdmission {
-    /// Each static member's verdict, by path: whether the request may read
-    /// it. Kept as the policy's known verdicts for the next view.
-    pub statics: Arc<StaticDecisions>,
+    /// Each member's verdict, and what the next view reuses of it.
+    pub verdicts: Arc<MemberVerdicts>,
     /// Members to check live on every request.
     pub dynamic: Vec<Vec<u8>>,
     /// How many static members the policy refuses.
@@ -405,26 +490,22 @@ pub struct ViewAdmission {
     pub uncheckable: usize,
 }
 
-/// Per member path: a fingerprint of its record, and whether it was a
-/// regular file with one name when that record was seen.
-pub type MemberIdentities = HashMap<Vec<u8>, (u64, bool)>;
-
-/// Static members' verdicts by path, valid for one read policy.
-pub type StaticDecisions = HashMap<Vec<u8>, bool>;
-
 /// One checkout's admission state, kept across requests. Each recent policy
-/// retains the member identities behind its static verdicts, so changes seen
-/// under one policy do not accidentally validate another policy's verdicts.
+/// retains the members its verdicts were settled for, so changes seen under
+/// one policy do not accidentally validate another policy's verdicts.
 /// The session checkout, each held checkout and each side copy have their own.
 #[derive(Default)]
 pub struct ReadCountCache {
-    slots: Mutex<VecDeque<PolicySlot>>,
+    slots: Mutex<AdmissionSlots>,
 }
+
+/// Recently used policies' admission state, least recent first.
+#[derive(Default)]
+pub(super) struct AdmissionSlots(VecDeque<PolicySlot>);
 
 struct PolicySlot {
     policy: PolicyKey,
-    identities: MemberIdentities,
-    statics: Arc<StaticDecisions>,
+    /// The view the policy last settled, by name.
     view: Option<(String, Arc<ViewAdmission>)>,
 }
 
@@ -443,27 +524,51 @@ struct PolicyKey {
 }
 
 impl ReadCountCache {
+    /// What the cached policies hold: per-file verdicts and identities, and
+    /// the members that are checked live. Busy while a request computes them.
+    #[doc(hidden)]
+    pub fn estimated_memory(&self) -> MemoryEstimate {
+        use aft_store::heap::{HeapBytes, Seen, COUNTS};
+        let Some(slots) = self.slots.try_lock() else {
+            return MemoryEstimate::busy();
+        };
+        let mut seen = Seen::new();
+        let mut bytes = slots.0.capacity() * size_of::<PolicySlot>();
+        for slot in &slots.0 {
+            if let Some((view, admission)) = &slot.view {
+                bytes += view.capacity()
+                    + COUNTS
+                    + size_of::<ViewAdmission>()
+                    + admission.verdicts.heap_bytes(&mut seen)
+                    + admission.dynamic.heap_bytes(&mut seen);
+            }
+        }
+        let memory = MemoryEstimate::estimated(bytes as u64).count("policies", slots.0.len());
+        if slots.0.is_empty() {
+            return memory;
+        }
+        let mut memory = memory.gap("admission_policy_rules");
+        memory.bytes_status = "partial";
+        memory
+    }
+
     /// The admission summary of the view named `view` under the request's
-    /// read policy, cached until either changes. `compute` updates, in
-    /// place, the member identities and the policy's static verdicts (fresh
-    /// when the policy changed) for this view, and returns the summary; its
-    /// `statics` is filled in here from the verdicts.
+    /// read policy, cached until either changes. `compute` settles this view
+    /// from the policy's verdicts for an earlier one, which are empty when
+    /// the policy is new or changed.
     pub fn view_admission(
         &self,
         ctx: &AppContext,
         req_id: &str,
         session: &str,
         view: String,
-        compute: impl FnOnce(&mut MemberIdentities, &mut StaticDecisions) -> ViewAdmission,
+        compute: impl FnOnce(&MemberVerdicts) -> ViewAdmission,
     ) -> Arc<ViewAdmission> {
         let (Ok(policy), Ok(unrestored)) = (
             ctx.access_policy(req_id),
             ctx.unrestored_launch_grants(req_id),
         ) else {
-            let mut statics = StaticDecisions::new();
-            let mut admission = compute(&mut MemberIdentities::new(), &mut statics);
-            admission.statics = Arc::new(statics);
-            return Arc::new(admission);
+            return Arc::new(compute(&MemberVerdicts::default()));
         };
         let policy = PolicyKey {
             policy,
@@ -477,26 +582,29 @@ impl ReadCountCache {
             results: crate::bash_background::task_storage_dir(ctx),
         };
         const POLICY_SLOTS: usize = 4;
-        let mut slots = self.slots.lock();
+        let mut guard = self.slots.lock();
+        let slots = &mut guard.0;
         let mut slot = if let Some(index) = slots.iter().position(|slot| slot.policy == policy) {
             slots.remove(index).expect("located policy slot")
         } else {
             if slots.len() == POLICY_SLOTS {
                 slots.pop_front();
             }
-            PolicySlot {
-                policy,
-                identities: MemberIdentities::new(),
-                statics: Arc::default(),
-                view: None,
-            }
+            PolicySlot { policy, view: None }
         };
         let admission = match slot.view.take() {
             Some((cached, admission)) if cached == view => admission,
-            _ => {
-                // Drop the previous summary before updating its verdicts.
-                let mut admission = compute(&mut slot.identities, Arc::make_mut(&mut slot.statics));
-                admission.statics = Arc::clone(&slot.statics);
+            earlier => {
+                let mut admission = match &earlier {
+                    Some((_, earlier)) => compute(&earlier.verdicts),
+                    None => compute(&MemberVerdicts::default()),
+                };
+                // Policies that settled the same view keep one member list.
+                if let Some(verdicts) = Arc::get_mut(&mut admission.verdicts) {
+                    for (_, other) in slots.iter().filter_map(|slot| slot.view.as_ref()) {
+                        verdicts.share_members(&other.verdicts);
+                    }
+                }
                 Arc::new(admission)
             }
         };
@@ -608,6 +716,12 @@ impl AppContext {
     #[doc(hidden)]
     pub fn session_callgraph_read_counts(&self) -> Arc<ReadCountCache> {
         Arc::clone(&self.side_callgraphs.session_counts)
+    }
+
+    /// Forget which files each recent policy may read through the call graph.
+    /// The next query settles them again from the checkout and its policy.
+    pub(super) fn clear_callgraph_admission(&self) {
+        *self.side_callgraphs.session_counts.slots.lock() = AdmissionSlots::default();
     }
 
     pub(super) fn try_idle_side_callgraphs(&self) -> Option<MutexGuard<'_, SideCallgraphs>> {

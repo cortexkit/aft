@@ -1,7 +1,7 @@
 use super::helpers::AftProcess;
 use aft::context::AppContext;
 use aft::protocol::Response;
-use aft::url_fetch::{
+use aft_net::url_fetch::{
     cache_content_path_for_url, cache_meta_path_for_url, fetch_url_to_cache,
     is_private_ip_for_test, UrlFetchOptions,
 };
@@ -1367,6 +1367,67 @@ fn url_markdown_rendering_and_heading_misses_are_bounded() {
         }
     }
     assert!(aft.shutdown().success());
+}
+
+#[test]
+fn changelog_url_zoom_respects_final_byte_and_line_limits() {
+    const MARKDOWN: &str = include_str!("../fixtures/url_markdown/changelog.md");
+    let project = TempDir::new().unwrap();
+    let storage = TempDir::new().unwrap();
+    let ctx = large_url_context(project.path(), storage.path());
+    let server = spawn_mock_server(2, |path, stream| {
+        let notes = match path.as_str() {
+            "/many-bytes" => "界".repeat(400_000),
+            "/many-lines" => "* Note\n".repeat(2_400),
+            _ => panic!("unexpected URL: {path}"),
+        };
+        let body = MARKDOWN.replace("<!-- release notes -->", &notes);
+        write_response(stream, "200 OK", "text/markdown", body.as_bytes());
+    });
+    for (path, continuation) in [
+        (
+            "/many-bytes",
+            "narrow with one symbol, a smaller section, or a filtered URL",
+        ),
+        ("/many-lines", "read it with read and a line range"),
+    ] {
+        let url = server.url(path);
+        let outline = send_large_url(
+            &ctx,
+            json!({"id":"outline", "command":"outline", "url":url, "allow_private":true}),
+        );
+        assert!(outline.success, "{}", outline.data);
+        let outline_text = outline.data["text"].as_str().unwrap();
+        assert!(outline_text.contains("# Changelog"), "{outline_text}");
+        assert!(
+            outline_text.len() < 1_024,
+            "outline expanded the large section"
+        );
+        assert!(!outline_text.contains("Fixed the sample command."));
+
+        let mut response = send_large_url(
+            &ctx,
+            json!({"id":path, "command":"zoom", "url":url,
+                "symbols":"Changelog", "allow_private":true}),
+        );
+        assert!(response.success, "{}", response.data);
+        let mut text = aft::subc_format::format_response("zoom", &response, false);
+        aft::response_finalize::finalize_tool_response(
+            &mut response,
+            &mut text,
+            &ctx,
+            "changelog",
+            "zoom",
+            false,
+        );
+        assert!(text.len() <= 51_200, "{path}: {} bytes", text.len());
+        assert!(text.lines().count() <= 2_000, "{path}: too many lines");
+        assert!(text.contains("Changelog"), "{path}: missing section");
+        assert!(text.contains(continuation), "{path}: missing continuation");
+        if path == "/many-lines" {
+            assert!(text.contains("[output cut at 2,000 lines of "));
+        }
+    }
 }
 
 #[test]

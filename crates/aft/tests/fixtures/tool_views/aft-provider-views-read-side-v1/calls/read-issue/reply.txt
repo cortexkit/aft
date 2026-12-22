@@ -1,0 +1,16 @@
+# Issue #1919: Synthetic discussion for the read-side samples
+
+Repository: cortexkit/aft
+State: open
+
+## Body
+
+Synthetic body text.
+
+
+## Comments
+
+12 earlier comments omitted
+
+Discussion drill-down: issue://cortexkit/aft/1919/comments/<sel> (for example 3, 3-5, 3,7, or -1).
+

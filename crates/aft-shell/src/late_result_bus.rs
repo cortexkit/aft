@@ -45,7 +45,9 @@ pub use database::{try_ledger, LedgerDatabase};
 #[doc(hidden)]
 pub mod display;
 
-#[cfg(any(test, feature = "test-support"))]
+// Only the test-support bridge re-exports this; no test in this crate
+// calls it directly, so plain test builds leave it unused.
+#[cfg(feature = "test-support")]
 pub(crate) use display::with_test_reader;
 
 #[doc(hidden)]
@@ -93,6 +95,10 @@ const OVERLAP_MS: i64 = 10_000;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 const LIVE_SCAN_SQL: &str = "SELECT rowid,settled_at,seq,CASE WHEN first_reply_held=1 AND acked=0 AND late_entry IS NOT NULL AND seq>COALESCE((SELECT through_seq FROM call_ledger_ack WHERE custodian=call_ledger.custodian),0) THEN custodian END,carrier,call_key,event_id,outcome FROM call_ledger WHERE state='Settled' AND (settled_at,rowid)>(?1,?2) ORDER BY settled_at,rowid LIMIT ?3";
+
+/// [`LIVE_SCAN_SQL`] over only the rows that can wake a reader. Replies that
+/// were never held are nearly all of the ledger, and none of them can.
+const HELD_SCAN_SQL: &str = "SELECT rowid,settled_at,seq,CASE WHEN acked=0 AND late_entry IS NOT NULL AND seq>COALESCE((SELECT through_seq FROM call_ledger_ack WHERE custodian=call_ledger.custodian),0) THEN custodian END,carrier,call_key,event_id,outcome FROM call_ledger INDEXED BY idx_call_ledger_held_settled WHERE state='Settled' AND first_reply_held=1 AND (settled_at,rowid)>(?1,?2) ORDER BY settled_at,rowid LIMIT ?3";
 
 use crate::db::call_ledger::SETTLED;
 
@@ -525,7 +531,7 @@ fn read_batch(conn: &Connection, position: &Position, capacity: usize) -> rusqli
         Position::Start => {
             // The retention index yields the startup boundary without walking
             // the ledger. Older entries are replayed through each reader's feed.
-            let boundary = conn.query_row("SELECT settled_at,rowid FROM call_ledger WHERE state='Settled' ORDER BY settled_at DESC,rowid DESC LIMIT 1", [], |row| Ok(Cursor { settled_at: row.get(0)?, rowid: row.get(1)? })).optional()?.unwrap_or_default();
+            let boundary = latest_settlement(conn)?;
             Ok(Batch {
                 position: Position::Replay {
                     boundary,
@@ -547,11 +553,22 @@ fn read_batch(conn: &Connection, position: &Position, capacity: usize) -> rusqli
     }
 }
 
+fn latest_settlement(conn: &Connection) -> rusqlite::Result<Cursor> {
+    Ok(conn.query_row("SELECT settled_at,rowid FROM call_ledger WHERE state='Settled' ORDER BY settled_at DESC,rowid DESC LIMIT 1", [], |row| Ok(Cursor { settled_at: row.get(0)?, rowid: row.get(1)? })).optional()?.unwrap_or_default())
+}
+
 fn scan(conn: &Connection, after: Cursor, capacity: usize) -> rusqlite::Result<Batch> {
     let limit = SCAN_BATCH.min(capacity);
-    // The existing (state, settled_at) index also orders equal timestamps by
-    // rowid. LIMIT bounds rows before collecting, not after a whole-ledger walk.
-    let mut stmt = conn.prepare(LIVE_SCAN_SQL)?;
+    // Both indexes order equal timestamps by rowid. LIMIT bounds rows before
+    // collecting, not after a whole-ledger walk.
+    let (mut stmt, latest) = match conn.prepare(HELD_SCAN_SQL) {
+        // Read before the page: a held row that commits after this read is
+        // either on the page or sends its own hint, whose scan starts far
+        // enough back to find it.
+        Ok(stmt) => (stmt, latest_settlement(conn)?),
+        // A store this process may only read can lack the index.
+        Err(_) => (conn.prepare(LIVE_SCAN_SQL)?, Cursor::default()),
+    };
     let mut rows = stmt.query(params![after.settled_at, after.rowid, bind_usize(limit)?])?;
     let mut batch = Batch {
         position: Position::Live(after),
@@ -573,6 +590,11 @@ fn scan(conn: &Connection, after: Cursor, capacity: usize) -> rusqlite::Result<B
         }
     }
     batch.more = batch.visited == limit;
+    if !batch.more {
+        // No held row is left before the newest settlement, so the next scan
+        // need not repeat the held rows behind it.
+        batch.high_water = batch.high_water.max(latest);
+    }
     Ok(batch)
 }
 

@@ -29,12 +29,12 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
 use super::{canonicalize_key, hash_session, is_loadable_backup_path, BackupStore};
-use crate::db::TrackedConnection;
+use crate::db::DbMutex;
 
 /// Management operation name for the purge request.
 pub const BACKUPS_PURGE_OPERATION: &str = "backups.purge";
@@ -341,8 +341,18 @@ type LiveStore<'a> = &'a parking_lot::Mutex<BackupStore>;
 /// second connection to the same file.
 pub fn purge_backups(
     request: &PurgeRequest,
-    db: Option<Arc<Mutex<TrackedConnection>>>,
+    db: Option<Arc<DbMutex>>,
     live_stores: &[LiveStore<'_>],
+) -> PurgeReport {
+    purge_backups_inner(request, db, live_stores, true, true)
+}
+
+fn purge_backups_inner(
+    request: &PurgeRequest,
+    db: Option<Arc<DbMutex>>,
+    live_stores: &[LiveStore<'_>],
+    include_agent: bool,
+    operator: bool,
 ) -> PurgeReport {
     let storage_dir = request.storage_dir.as_path();
     let path_filter = request.path.as_deref().map(PurgeTarget::new);
@@ -362,7 +372,54 @@ pub fn purge_backups(
     let mut removed = TotalsBuilder::default();
     let mut live_store_count = BTreeSet::new();
 
-    for namespace in namespaces(storage_dir, db.as_ref(), request.harness.as_deref()) {
+    use super::namespace::{agents_matching, AgentHistory, AGENT_SEGMENT};
+    let mut domains: BTreeSet<_> = namespaces(storage_dir, db.as_ref(), request.harness.as_deref())
+        .into_iter()
+        .map(|namespace| (namespace, request.session.clone()))
+        .collect();
+    if operator {
+        let segment = Some(AGENT_SEGMENT.to_owned());
+        let physical = domains.remove(&(segment.clone(), request.session.clone()));
+        let agents = (|| {
+            let mut agents = if let Some(db) = &db {
+                let conn = db.lock().map_err(|error| error.to_string())?;
+                agents_matching(
+                    &conn,
+                    request.harness.as_deref(),
+                    request.session.as_deref(),
+                )
+                .map_err(|error| error.to_string())?
+            } else {
+                BTreeSet::new()
+            };
+            if physical {
+                match &request.session {
+                    Some(agent) => {
+                        agents.insert(agent.clone());
+                    }
+                    None => agents.extend(disk_agents(storage_dir)?),
+                }
+            }
+            Ok::<_, String>(agents)
+        })();
+        match agents {
+            Ok(agents) => domains.extend(
+                agents
+                    .into_iter()
+                    .map(|agent| (segment.clone(), Some(agent))),
+            ),
+            Err(error) => {
+                agent_purge_failure(&mut report, request, request.session.as_deref(), error);
+                return report;
+            }
+        }
+    }
+    for (namespace, session) in domains {
+        let session = session.as_deref();
+        let is_agent = namespace.as_deref() == Some(AGENT_SEGMENT);
+        if is_agent && !include_agent {
+            continue;
+        }
         let label = namespace
             .clone()
             .unwrap_or_else(|| UNSCOPED_NAMESPACE.to_string());
@@ -383,13 +440,47 @@ pub fn purge_backups(
             live_store_count.insert(*store as *const parking_lot::Mutex<BackupStore> as usize);
         }
 
-        let candidates = collect_candidates(
-            &working,
-            &namespace_stores,
-            request.session.as_deref(),
-            path_filter.as_ref(),
-            &mut report.examined,
-        );
+        let gated_agent = session.filter(|_| operator && is_agent && !request.dry_run);
+        let collect = |examined: &mut PurgeExamined| {
+            collect_candidates(
+                &working,
+                &namespace_stores,
+                session,
+                path_filter.as_ref(),
+                examined,
+            )
+        };
+        let skipped = report.examined.skipped;
+        let discover_first = gated_agent.is_some() && path_filter.is_some();
+        let preliminary = discover_first.then(|| collect(&mut report.examined));
+        let lease =
+            gated_agent.filter(|_| preliminary.as_ref().is_none_or(|stacks| !stacks.is_empty()));
+        let _lease = match lease {
+            Some(agent) => match AgentHistory::for_alias(storage_dir, agent, true) {
+                Ok(lease) => Some(lease),
+                Err(error) => {
+                    agent_purge_failure(&mut report, request, Some(agent), error);
+                    continue;
+                }
+            },
+            None => None,
+        };
+        // The preliminary scan avoids acquiring a lease when no stacks match. Recheck the
+        // matching ones now that new snapshots cannot change their stacks.
+        let mut rechecked = PurgeExamined::default();
+        let candidates = match preliminary {
+            Some(stacks) if stacks.is_empty() => stacks,
+            Some(_) => collect(&mut rechecked),
+            None => collect(&mut report.examined),
+        };
+        if operator && is_agent && (report.examined.skipped > skipped || rechecked.skipped != 0) {
+            agent_purge_failure(
+                &mut report,
+                request,
+                session,
+                "could not inspect all agent backup stacks".into(),
+            );
+        }
 
         for (session, key) in candidates {
             // Store mutexes first, then the disk lock: the order every store
@@ -486,6 +577,62 @@ pub fn purge_backups(
     report
 }
 
+// An authenticated import can create history before the first route write
+// creates its alias. Path-only purge must include that session as well.
+fn disk_agents(storage: &Path) -> Result<BTreeSet<String>, String> {
+    let dir = storage
+        .join(super::namespace::AGENT_SEGMENT)
+        .join("backups");
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
+        Err(error) => return Err(error.to_string()),
+    };
+    let mut agents = BTreeSet::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| error.to_string())?;
+        if entry
+            .file_type()
+            .map_err(|error| error.to_string())?
+            .is_dir()
+        {
+            if let Some(agent) = session_id_from_marker(&entry.path()) {
+                agents.insert(agent);
+            } else if entry
+                .path()
+                .read_dir()
+                .map_err(|error| error.to_string())?
+                .next()
+                .is_some()
+            {
+                return Err(format!(
+                    "missing session marker at {}",
+                    entry.path().display()
+                ));
+            }
+        }
+    }
+    Ok(agents)
+}
+
+fn agent_purge_failure(
+    report: &mut PurgeReport,
+    request: &PurgeRequest,
+    agent: Option<&str>,
+    error: String,
+) {
+    report.failures.push(PurgeFailure {
+        harness: super::namespace::AGENT_SEGMENT.to_owned(),
+        session: agent.unwrap_or_default().to_owned(),
+        path: request
+            .path
+            .as_deref()
+            .map_or_else(String::new, |path| path.display().to_string()),
+        hidden: false,
+        error,
+    });
+}
+
 /// Run a purge in a process that owns no store for this storage. Opens the
 /// database itself, which is safe only because this process holds no other
 /// handle to it.
@@ -511,7 +658,7 @@ pub struct OwnerRefusal {
 pub fn purge_as_owner(
     params: &serde_json::Value,
     live_stores: &[LiveStore<'_>],
-    resident_db: impl FnOnce(&Path) -> Option<Arc<Mutex<TrackedConnection>>>,
+    resident_db: impl FnOnce(&Path) -> Option<Arc<DbMutex>>,
 ) -> Result<PurgeReport, OwnerRefusal> {
     let request = PurgeRequest::from_params(params).map_err(|message| OwnerRefusal {
         code: "invalid_request",
@@ -561,8 +708,11 @@ pub fn purge_session_path(
     store: &parking_lot::Mutex<BackupStore>,
     session: &str,
     path: &Path,
-    resident_db: impl FnOnce(&Path) -> Option<Arc<Mutex<TrackedConnection>>>,
+    resident_db: impl FnOnce(&Path) -> Option<Arc<DbMutex>>,
 ) -> Result<PurgeReport, String> {
+    let resolved =
+        super::namespace::selected_request_namespace(session).map_err(|error| error.to_string())?;
+    let session = resolved.as_ref().map_or(session, |ns| ns.session.as_str());
     let (storage_dir, own_db) = {
         let guard = store.lock();
         (
@@ -576,13 +726,21 @@ pub fn purge_session_path(
     let request = PurgeRequest {
         path: Some(path.to_path_buf()),
         session: Some(session.to_string()),
-        harness: None,
+        harness: resolved.as_ref().map(|ns| ns.segment.clone()),
         dry_run: false,
         storage_dir,
     };
     request.validate()?;
     let db = own_db.or_else(|| resident_db(&request.storage_dir.join("aft.db")));
-    Ok(purge_backups(&request, db, &[store]))
+    Ok(purge_backups_inner(
+        &request,
+        db,
+        &[store],
+        resolved
+            .as_ref()
+            .is_some_and(|ns| ns.segment == super::namespace::AGENT_SEGMENT),
+        false,
+    ))
 }
 
 /// A store with no storage directory keeps its stacks only in memory, so
@@ -629,8 +787,12 @@ pub fn session_path_keys(
     store: &parking_lot::Mutex<BackupStore>,
     session: &str,
     path: &Path,
-    resident_db: impl FnOnce(&Path) -> Option<Arc<Mutex<TrackedConnection>>>,
+    resident_db: impl FnOnce(&Path) -> Option<Arc<DbMutex>>,
 ) -> Vec<PathBuf> {
+    let Ok(resolved) = super::namespace::selected_request_namespace(session) else {
+        return Vec::new();
+    };
+    let session = resolved.as_ref().map_or(session, |ns| ns.session.as_str());
     let (storage_dir, own_db) = {
         let guard = store.lock();
         (
@@ -651,7 +813,14 @@ pub fn session_path_keys(
     let db = own_db.or_else(|| resident_db(&storage_dir.join("aft.db")));
     let mut keys = BTreeSet::new();
     let mut examined = PurgeExamined::default();
-    for namespace in namespaces(&storage_dir, db.as_ref(), None) {
+    let segment = resolved.as_ref().map(|ns| ns.segment.as_str());
+    let domains = namespaces(&storage_dir, db.as_ref(), segment)
+        .into_iter()
+        .map(|namespace| (namespace, session));
+    for (namespace, session) in domains {
+        if resolved.is_none() && namespace.as_deref() == Some(super::namespace::AGENT_SEGMENT) {
+            continue;
+        }
         let working = namespace_working_store(&storage_dir, namespace.as_ref(), db.as_ref());
         let live_stores = [store]
             .into_iter()
@@ -677,7 +846,7 @@ pub fn session_path_keys(
 fn namespace_working_store(
     storage_dir: &Path,
     namespace: Option<&String>,
-    db: Option<&Arc<Mutex<TrackedConnection>>>,
+    db: Option<&Arc<DbMutex>>,
 ) -> BackupStore {
     let mut working = BackupStore::new();
     // The working store addresses this namespace explicitly; a route
@@ -691,10 +860,16 @@ fn namespace_working_store(
     working
 }
 
-fn open_purge_db(
-    storage_dir: &Path,
-    dry_run: bool,
-) -> Result<Option<Arc<Mutex<TrackedConnection>>>, String> {
+impl BackupStore {
+    pub(crate) fn for_history_namespace(root: &Path, segment: &str) -> Self {
+        let segment = segment.to_owned();
+        let store = namespace_working_store(root, Some(&segment), None);
+        store.set_db_harness_segment(segment);
+        store
+    }
+}
+
+fn open_purge_db(storage_dir: &Path, dry_run: bool) -> Result<Option<Arc<DbMutex>>, String> {
     let db_path = storage_dir.join("aft.db");
     if !db_path.is_file() {
         return Ok(None);
@@ -706,7 +881,7 @@ fn open_purge_db(
         crate::db::open(&db_path)
     }
     .map_err(|error| format!("could not open {}: {error}", db_path.display()))?;
-    let conn = Arc::new(Mutex::new(conn));
+    let conn = Arc::new(crate::db::DbMutex::new(conn));
     crate::db::deferred_checkpoint::register(&conn);
     Ok(Some(conn))
 }
@@ -739,7 +914,7 @@ fn note_skipped(examined: &mut PurgeExamined, what: String) {
 /// `harness` when given.
 fn namespaces(
     storage_dir: &Path,
-    db: Option<&Arc<Mutex<TrackedConnection>>>,
+    db: Option<&Arc<DbMutex>>,
     harness: Option<&str>,
 ) -> Vec<Option<String>> {
     let mut found = BTreeSet::new();
@@ -927,18 +1102,9 @@ impl BackupStore {
         self.clear_db_mirror_sync();
     }
 
-    /// True when this store persists into `storage_dir` under `namespace`,
-    /// either as its configured namespace or as one a request's route used.
+    /// Only evict resident stacks for the namespace being purged.
     fn uses_namespace(&self, storage_dir: &Path, namespace: Option<&str>) -> bool {
-        let serves_namespace = self.storage_harness.as_deref() == namespace
-            || namespace.is_some_and(|namespace| {
-                self.storage_harness.is_some()
-                    && self
-                        .request_namespaces
-                        .read()
-                        .is_ok_and(|namespaces| namespaces.contains(namespace))
-            });
-        serves_namespace
+        self.resident_namespace.as_deref() == namespace
             && self
                 .storage_dir
                 .as_deref()

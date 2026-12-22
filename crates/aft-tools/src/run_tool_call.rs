@@ -43,6 +43,19 @@ pub fn is_read_only_request(request: &RawRequest) -> bool {
     )
 }
 
+/// Records, when dropped, what the mutations of the request on this thread left
+/// on disk, so a later undo can tell AFT's own result from a change made outside
+/// AFT. Hold it around every handler that can write files. A handler that panics
+/// records its result too: recording it at some later request would take
+/// content written by someone else in between for AFT's own.
+pub struct FinishUndoSteps<'a>(pub &'a AppContext);
+
+impl Drop for FinishUndoSteps<'_> {
+    fn drop(&mut self) {
+        self.0.backup().lock().record_post_mutation_states();
+    }
+}
+
 /// Finalizes a formatted tool result. It receives the agent-visible text so the finalizer can
 /// append trailing lines (the AFT status bar) that every transport then delivers unchanged.
 pub type FinalizeFn<'a> = dyn Fn(&mut Response, &mut String) + 'a;
@@ -77,6 +90,7 @@ pub(crate) fn take_edit_target_probes_for_test() -> Vec<String> {
 #[derive(Debug)]
 pub struct PhaseTrace {
     frame_decoded: Instant,
+    frame_decoded_unix_ms: u64,
     caller: Option<ToolCallCaller>,
     arrival_order: u64,
     stop_owner: Option<cortexkit_role_tool_provider::stop_session::SessionKey>,
@@ -162,6 +176,11 @@ impl PhaseTrace {
         self.frame_decoded
     }
 
+    /// The Unix clock sample paired with the monotonic receipt time.
+    pub fn received_at_unix_ms(&self) -> u64 {
+        self.frame_decoded_unix_ms
+    }
+
     /// Return the time spent waiting for a launch restore.
     pub fn launch_restore_wait(&self) -> std::time::Duration {
         self.launch_restore_wait
@@ -173,8 +192,17 @@ impl PhaseTrace {
     }
 
     pub fn new(frame_decoded: Instant) -> Self {
+        Self::new_with_receipt_clock(
+            frame_decoded,
+            crate::bash_background::persistence::unix_millis(),
+        )
+    }
+
+    /// Construct a trace from an explicit pair of receipt clock samples.
+    pub fn new_with_receipt_clock(frame_decoded: Instant, frame_decoded_unix_ms: u64) -> Self {
         Self {
             frame_decoded,
+            frame_decoded_unix_ms,
             caller: None,
             arrival_order: 0,
             stop_owner: None,
@@ -635,6 +663,7 @@ fn prepare_tool_call_inner(
     mut phase_trace: Option<&mut PhaseTrace>,
     mut repeat: Option<&mut Option<RepeatObservation>>,
 ) -> Result<PreparedToolCall, ToolCallResult> {
+    let _names = format_context.reply_tool_names.enter();
     app_ctx.note_request();
     if let Some(trace) = phase_trace.as_mut() {
         trace.mark_setup_done();
@@ -920,7 +949,7 @@ pub fn finish_tool_call_response(
 /// One agent tool call as the repeat breaker sees it, captured from the call's
 /// arguments before execution consumes them.
 ///
-/// Every path that answers an agent tool call must observe it exactly once,
+/// Every path that answers a direct agent tool call must observe it exactly once,
 /// through this type. The shared runner does so for most tools; subc answers
 /// `bash` and `powershell` on its own deferred path and observes there, and the
 /// standalone request loop observes the top-level `bash`/`powershell` requests
@@ -993,32 +1022,20 @@ impl RepeatObservation {
         text: &mut String,
         now: Instant,
     ) {
-        self.observe_with_run_at(app_ctx, response, text, None, now);
-    }
-
-    fn observe_with_run_at(
-        self,
-        app_ctx: &AppContext,
-        response: &mut Response,
-        text: &mut String,
-        codemode_run_id: Option<&str>,
-        now: Instant,
-    ) {
+        if self.call.reports_file_changes(&response.data) {
+            app_ctx.repeat_breaker().clear_session(&self.session_id);
+            return;
+        }
         let output = if self.call.is_reset_only() {
             Default::default()
         } else {
             crate::response_finalize::repeat_breaker::output_fingerprint(text, &response.data)
         };
-        // Finished snapshots can be read once by many programs; only reads
-        // within one program should accumulate. Live polls still share history.
-        let run_scope = codemode_run_id.filter(|_| self.call.is_terminal_status(response));
-        if let Some(intervention) = app_ctx.repeat_breaker().observe_output_at(
-            &self.session_id,
-            &self.call,
-            output,
-            run_scope,
-            now,
-        ) {
+        if let Some(intervention) =
+            app_ctx
+                .repeat_breaker()
+                .observe_output_at(&self.session_id, &self.call, output, now)
+        {
             let mut standalone = String::new();
             crate::response_finalize::append_repeat_breaker_reminder(
                 &mut standalone,
@@ -1078,11 +1095,11 @@ pub fn run_tool_call(
         dispatch,
         finalizer.map(|_| &finalize as &AgentFinalizeFn<'_>),
         phase_trace,
-        None,
+        false,
     )
 }
 
-/// `codemode_run_id` comes from the authenticated run owner, not the tool arguments.
+/// `from_program` comes from the authenticated run owner, not the tool arguments.
 pub fn run_tool_call_with_reply_visibility(
     bare_name: &str,
     args: Value,
@@ -1092,7 +1109,7 @@ pub fn run_tool_call_with_reply_visibility(
     dispatch: &DispatchFn<'_>,
     finalizer: Option<&AgentFinalizeFn<'_>>,
     phase_trace: Option<&mut PhaseTrace>,
-    codemode_run_id: Option<&str>,
+    from_program: bool,
 ) -> ToolCallOutcome {
     run_tool_call_with_origin(
         bare_name,
@@ -1103,7 +1120,11 @@ pub fn run_tool_call_with_reply_visibility(
         dispatch,
         finalizer,
         phase_trace,
-        CallOrigin::Agent { codemode_run_id },
+        if from_program {
+            CallOrigin::Program
+        } else {
+            CallOrigin::Agent
+        },
     )
 }
 
@@ -1129,8 +1150,11 @@ pub fn run_carrier_tool_call(
     )
 }
 
-enum CallOrigin<'a> {
-    Agent { codemode_run_id: Option<&'a str> },
+enum CallOrigin {
+    Agent,
+    // The host sees the model call the program. Its internal calls are not
+    // model decisions and must not affect the calling agent's repeat history.
+    Program,
     Carrier,
 }
 
@@ -1143,8 +1167,9 @@ fn run_tool_call_with_origin(
     dispatch: &DispatchFn<'_>,
     finalizer: Option<&AgentFinalizeFn<'_>>,
     mut phase_trace: Option<&mut PhaseTrace>,
-    origin: CallOrigin<'_>,
+    origin: CallOrigin,
 ) -> ToolCallOutcome {
+    let _names = format_context.reply_tool_names.enter();
     // The allocation tracer attributes what the call allocates, including
     // pool work that carries the label, to the tool.
     let _alloc_label = crate::alloc_trace::scope(
@@ -1159,6 +1184,7 @@ fn run_tool_call_with_origin(
     let mut repeat = None;
     // Only a dispatched call is finalized; a translation or request-shape refusal never was.
     let mut finalize_after_breaker = None;
+    let mut glob_summary = None;
     let mut result = match prepare_tool_call_inner(
         bare_name,
         args,
@@ -1166,7 +1192,7 @@ fn run_tool_call_with_origin(
         ctx,
         app_ctx,
         phase_trace.as_deref_mut(),
-        matches!(origin, CallOrigin::Agent { .. }).then_some(&mut repeat),
+        matches!(origin, CallOrigin::Agent).then_some(&mut repeat),
     ) {
         Err(result) => result,
         Ok(prepared) => {
@@ -1189,6 +1215,10 @@ fn run_tool_call_with_origin(
             // summary, so they are collected only when that line can exist.
             let search_waits = (reports_search_plan && phase_trace.is_some())
                 .then(crate::commands::semantic_search::waits::begin);
+            // Glob's filesystem walk runs on a bounded-I/O helper. Its discovery
+            // summary comes back to this thread for the same content-free fields.
+            let glob_phases = (prepared.request.command == "glob" && phase_trace.is_some())
+                .then(crate::commands::glob::begin_phase_trace);
             // Read-only outline can wait on bookkeeping outside its handler.
             // Keep these clocks on the diagnostic path, not in response text.
             let outline_started =
@@ -1230,6 +1260,7 @@ fn run_tool_call_with_origin(
             let outline_handler = outline_handler_started.map(|at| at.elapsed());
             let outline_after_started = outline_started.map(|_| Instant::now());
             let search_waits = search_waits.and_then(|scope| scope.finish());
+            glob_summary = glob_phases.and_then(|scope| scope.finish());
             response = crate::bounded_io::finish_response(response);
             if !is_inspect {
                 crate::response_finalize::attach_watcher_query_gap(&mut response, watcher_pending);
@@ -1293,14 +1324,8 @@ fn run_tool_call_with_origin(
         }
     };
 
-    if let (Some(repeat), CallOrigin::Agent { codemode_run_id }) = (repeat, origin) {
-        repeat.observe_with_run_at(
-            app_ctx,
-            &mut result.response,
-            &mut result.text,
-            codemode_run_id,
-            Instant::now(),
-        );
+    if let Some(repeat) = repeat {
+        repeat.observe(app_ctx, &mut result.response, &mut result.text);
     }
     // Finalize after hashing: the status bar the finalizer may append carries moving counts.
     if let Some(agent_visible) = finalize_after_breaker {
@@ -1310,6 +1335,13 @@ fn run_tool_call_with_origin(
                 trace.mark_finalize_done();
             }
         }
+    }
+
+    if let (Some(trace), Some(summary)) = (phase_trace.as_mut(), glob_summary) {
+        let complete = result.response.data["complete"].as_bool().unwrap_or(false);
+        let shape = trace.arg_shape.get_or_insert_with(String::new);
+        shape.push(' ');
+        shape.push_str(&summary.render(complete));
     }
 
     drop(write_scope);
@@ -1746,7 +1778,7 @@ mod tests {
             "read",
             "windows-cpu",
             std::path::Path::new("/repo"),
-            1,
+            (1, 1),
             1,
             phases,
             crate::logging::ToolCallCaller::Agent,
@@ -1799,6 +1831,16 @@ mod tests {
         args: Value,
         dispatch: &DispatchFn<'_>,
     ) -> String {
+        slow_tool_line_and_response(ctx, root, name, args, dispatch).0
+    }
+
+    fn slow_tool_line_and_response(
+        ctx: &AppContext,
+        root: &std::path::Path,
+        name: &str,
+        args: Value,
+        dispatch: &DispatchFn<'_>,
+    ) -> (String, Response) {
         let format = crate::subc_format::FormatContext::from_tool_call(name, &args, root);
         let tool_ctx = ToolCallContext {
             project_root: root.to_path_buf(),
@@ -1817,7 +1859,7 @@ mod tests {
         let mut trace = PhaseTrace::new(Instant::now());
         trace.mark_executor_submitted();
         trace.mark_job_admitted();
-        let ToolCallOutcome::Unary(_) = run_tool_call(
+        let ToolCallOutcome::Unary(result) = run_tool_call(
             name,
             args,
             &format,
@@ -1848,14 +1890,14 @@ mod tests {
             name,
             "slow-shape",
             std::path::Path::new("/repo"),
-            1,
+            (1, 1),
             1,
             phases,
             crate::logging::ToolCallCaller::Agent,
         );
         let mut lines = crate::logging::take_slow_tool_call_logs_for_test();
         assert_eq!(lines.len(), 1, "{lines:?}");
-        lines.remove(0)
+        (lines.remove(0), result.response)
     }
 
     #[test]
@@ -2081,6 +2123,99 @@ mod tests {
         assert!(line.ends_with(" root=/repo"), "{line}");
     }
 
+    /// A slow glob's line attributes helper-thread filesystem time without
+    /// retaining the requested pattern or any searched path.
+    #[test]
+    fn slow_glob_line_carries_walk_phases_and_deadline() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = crate::path_identity::canonicalize_normalized(temp.path());
+        std::fs::write(root.join("SECRET_GLOB_PATTERN.rs"), "match").unwrap();
+        std::fs::write(root.join("other.rs"), "other").unwrap();
+        let ctx = crate::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            crate::config::Config {
+                project_root: Some(root.clone()),
+                ..Default::default()
+            },
+        );
+        // The match takes 250 ms to examine, and the walk's time budget runs
+        // out right after it. A short wall-clock budget would also start before
+        // the walk itself, so a slow runner could spend it before the match.
+        let line = aft_engine::test_bridge::search_misc::grep_executor::with_fallback_walk_deadline_after_matches_for_test(
+            1,
+            || {
+                aft_engine::test_bridge::search_misc::grep_executor::with_fallback_walk_entry_delay_for_test(
+                    Duration::from_millis(250),
+                    || {
+                        slow_tool_line(
+                            &ctx,
+                            &root,
+                            "glob",
+                            json!({"pattern": "SECRET_GLOB_PATTERN.rs"}),
+                            &|request, ctx| crate::commands::glob::handle_glob(&request, ctx),
+                        )
+                    },
+                )
+            },
+        );
+        let field = |name: &str| {
+            line.split_whitespace()
+                .find_map(|field| field.strip_prefix(name))
+                .unwrap_or_else(|| panic!("missing {name} in {line}"))
+        };
+        assert_eq!(field("source="), "walk", "{line}");
+        assert!(field("walk_ms=").parse::<f64>().unwrap() >= 100.0, "{line}");
+        assert!(
+            field("index_wait_ms=").parse::<f64>().unwrap() >= 0.0,
+            "{line}"
+        );
+        assert!(
+            field("entries_examined=").parse::<usize>().unwrap() > 0,
+            "{line}"
+        );
+        assert_eq!(field("matched="), "1", "{line}");
+        assert_eq!(field("truncated="), "true", "{line}");
+        assert_eq!(field("deadline_hit="), "true", "{line}");
+        assert!(!line.contains("SECRET_GLOB_PATTERN"), "{line}");
+        assert!(line.ends_with(" root=/repo"), "{line}");
+    }
+
+    #[test]
+    fn slow_glob_line_reports_watcher_gap_as_truncated() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = crate::path_identity::canonicalize_normalized(temp.path());
+        let file = root.join("example.rs");
+        std::fs::write(&file, "content").unwrap();
+        let ctx = crate::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            crate::config::Config {
+                project_root: Some(root.clone()),
+                ..Default::default()
+            },
+        );
+        let (tx, rx) = crate::watcher_filter::watcher_dispatch_channel();
+        *ctx.watcher_rx().lock() = Some(rx);
+        tx.send(crate::watcher_filter::WatcherDispatchEvent::Paths(vec![
+            file,
+        ]))
+        .unwrap();
+        assert!(ctx.watcher_query_has_pending_changes());
+        let (line, response) = slow_tool_line_and_response(
+            &ctx,
+            &root,
+            "glob",
+            json!({"pattern": "*.rs"}),
+            &|request, ctx| {
+                let response = crate::commands::glob::handle_glob(&request, ctx);
+                assert_eq!(response.data["complete"], true, "{:?}", response.data);
+                response
+            },
+        );
+        assert_eq!(response.data["complete"], false, "{:?}", response.data);
+        assert_eq!(response.data["gaps"][0]["kind"], "watcher_pending");
+        assert!(line.contains(" truncated=true "), "{line}");
+    }
+
     /// A slow URL outline's line says where the fetch's time went (here the
     /// server's wait before its headers), beside the target kind, and never
     /// names the URL's path.
@@ -2241,7 +2376,7 @@ mod tests {
             serde_json::json!({"path": file, "oldString": missing, "newString": replacement}),
         );
         let expected = format!(
-            " wait_ms=0 cmd=batch target=file edits=1 match_bytes={} replacement_bytes={} outcome=batch_edit_failed pre_dispatch_ms=",
+            " wait_ms=0 cmd=batch target=file edits=1 match_bytes={} replacement_bytes={} outcome=batch_edit_failed epoch=1 pre_dispatch_ms=",
             missing.len(),
             replacement.len()
         );

@@ -128,18 +128,19 @@
 /restrict_to_project_root: user
 /revision_reads: all
 /sandbox: all
+/sandbox/close_cortexkit_data: raise_only [false,true]
 /sandbox/escape: user raise_only ["allow","ask"]
 /sandbox/profile: all
 /sandbox/profile/head: raise_only ["off","credentials","standard","strict"]
 /sandbox/profile/worker: raise_only ["off","credentials","standard","strict"]
 /sandbox/read_deny: user
 /sandbox/read_deny/*: user
+/sandbox/worker_escape_route: raise_only ["head","person"]
 /sandbox/write_allow: user
 /sandbox/write_allow/*: user
 /search: all
 /search/rerank: all
 /search/rerank/api_key: user
-/search/rerank/api_key_env: user
 /search/rerank/backend: all
 /search/rerank/endpoint: user
 /search/rerank/model: user
@@ -147,7 +148,6 @@
 /search/rerank/top_n: user
 /semantic: all
 /semantic/api_key: user
-/semantic/api_key_env: user
 /semantic/backend: user
 /semantic/base_url: user
 /semantic/max_batch_size: all

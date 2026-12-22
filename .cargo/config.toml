@@ -26,6 +26,14 @@
 # An unset variable can select the SDK's bundled telemetry routing component.
 MXC_TELEMETRY_COMPONENT_PATH = { value = "", force = true }
 
+# Shipped Windows binaries must start without the Visual C++ Redistributable.
+# Leave RUSTFLAGS and CARGO_ENCODED_RUSTFLAGS unset in release jobs so Cargo uses these flags.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
 [profile.dev]
 debug = "line-tables-only"
 

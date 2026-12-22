@@ -7,6 +7,9 @@ use tree_sitter::{Node, Parser};
 
 use super::{readability::bare_comparison_word, scan::walk_shell_commands};
 
+mod coverage;
+pub(crate) use coverage::complete_write_paths;
+
 #[derive(Clone, Copy)]
 enum Shape {
     Tee,
@@ -55,6 +58,13 @@ const SHAPES: &[(&str, Shape)] = &[
     ("python3", Shape::Interpreter),
     ("node", Shape::Interpreter),
 ];
+
+fn shape(program: &str) -> Option<Shape> {
+    SHAPES
+        .iter()
+        .find(|(name, _)| *name == program)
+        .map(|(_, shape)| *shape)
+}
 
 fn literal(raw: &str) -> Option<String> {
     shell_word(raw, &HashMap::new())
@@ -250,31 +260,13 @@ fn redirected(
     out: &mut Vec<String>,
 ) {
     if node.kind() == "file_redirect" {
-        let mut cursor = node.walk();
-        let operator = node
-            .children(&mut cursor)
-            .find(|child| !child.is_named())
-            .map(|child| child.kind());
-        let words = shell_words(
-            source,
-            node.children_by_field_name("destination", &mut cursor),
-        );
-        // Only the first word is the target; later words are arguments.
-        let target = words
-            .first()
-            .and_then(|word| shell_word(&escapes_as_quotes(word)?, bindings));
-        // `>& file` sends both output streams to a file, but `>& 2`, `>&2-`
-        // and `>&-` copy, move or close a descriptor.
-        let writes = match operator {
-            Some(">" | ">>" | "&>" | "&>>" | ">|") => true,
-            Some(">&") => target.as_deref().is_some_and(|word| {
-                let digits = word.strip_suffix('-').unwrap_or(word);
-                word != "-" && (digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()))
-            }),
-            _ => false,
-        };
-        if let Some(path) = target.filter(|_| writes) {
-            out.push(path);
+        if let Some((operator, Some(word))) = file_redirect_parts(source, node) {
+            let target = escapes_as_quotes(word).and_then(|word| shell_word(&word, bindings));
+            if let Some(path) =
+                target.filter(|path| redirect_writes(operator, Some(path)) == Some(true))
+            {
+                out.push(path);
+            }
         }
         return;
     }
@@ -292,6 +284,34 @@ fn redirected(
         if child.kind() != "command" {
             redirected(source, child, bindings, out);
         }
+    }
+}
+
+fn file_redirect_parts<'a>(
+    source: &'a str,
+    node: Node<'_>,
+) -> Option<(&'static str, Option<&'a str>)> {
+    let mut cursor = node.walk();
+    let operator = node.children(&mut cursor).find(|child| !child.is_named())?;
+    // Only the first word is the target; later words are arguments.
+    let words = shell_words(
+        source,
+        node.children_by_field_name("destination", &mut cursor),
+    );
+    Some((operator.kind(), words.first().copied()))
+}
+
+fn redirect_writes(operator: &str, target: Option<&str>) -> Option<bool> {
+    match operator {
+        ">" | ">>" | "&>" | "&>>" | ">|" => Some(true),
+        "<" | "<&" | ">&-" | "<&-" => Some(false),
+        // `>& file` sends both output streams to a file, but `>& 2`, `>&2-`
+        // and `>&-` copy, move or close a descriptor.
+        ">&" => target.map(|word| {
+            let digits = word.strip_suffix('-').unwrap_or(word);
+            word != "-" && (digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()))
+        }),
+        _ => None,
     }
 }
 
@@ -619,10 +639,7 @@ fn command_writes(
             .collect();
     };
     let args = &words[1..];
-    let shape = SHAPES
-        .iter()
-        .find(|(name, _)| *name == head)
-        .map(|(_, shape)| *shape);
+    let shape = shape(head);
     let mut copy_or_move_directory = false;
     let targets: Vec<String> = match shape {
         Some(Shape::Tee) => operands(args, &[]).into_iter().map(str::to_owned).collect(),
@@ -822,9 +839,27 @@ fn command_writes(
         .collect()
 }
 
+#[cfg(test)]
 pub(crate) fn literal_write_targets(
     command: &str,
     cwd: &Path,
+    known_directory: &dyn Fn(&Path) -> bool,
+) -> Vec<LiteralWriteTarget> {
+    runon_targets(command, cwd, cwd, known_directory)
+}
+
+/// The literal write targets of a command that starts in `cwd` within the
+/// checkout `root`. This also checks commands whose folder the scan can't
+/// settle, such as those after `cd "$X"`, or after a `cd` that a command
+/// before it may have made fail. Their relative paths resolve against each
+/// folder the scan guesses: the folder before an unresolved `cd`, the
+/// starting folder and the checkout root. A guess can be wrong, so a guessed
+/// path counts only when it exists now; a guess never makes a new file a
+/// target.
+pub(crate) fn runon_targets(
+    command: &str,
+    cwd: &Path,
+    root: &Path,
     known_directory: &dyn Fn(&Path) -> bool,
 ) -> Vec<LiteralWriteTarget> {
     let mut paths: Vec<LiteralWriteTarget> = Vec::new();
@@ -838,27 +873,46 @@ pub(crate) fn literal_write_targets(
             }
         }
     };
-    walk_shell_commands(command, cwd, known_directory, &mut |node, cwd| {
-        // A compound command's redirects open once, before it runs, in the
-        // directory it starts in.
-        add(compound_writes(command, node, cwd));
-        if !matches!(node.kind(), "command" | "redirected_statement") {
-            return;
-        }
-        add(command_writes(command, node, cwd, &[]));
-        // The grammar nests what follows a heredoc opener on its line, as in
-        // `cat <<E | tee out`, under the opener, where the walk doesn't go.
-        // Those commands all run in this command's directory, and so do the
-        // compound commands among them.
-        let heredocs: Vec<_> = super::redirect_args::owned(node)
-            .into_iter()
-            .filter(|redirect| redirect.kind() == "heredoc_redirect")
-            .map(|redirect| redirect.byte_range())
-            .collect();
-        for nested in heredoc_line_commands(command, node) {
-            add(command_writes(command, nested, cwd, &heredocs));
-        }
-    });
+    walk_shell_commands(
+        command,
+        cwd,
+        &[root.to_path_buf()],
+        known_directory,
+        &mut |node, cwd, guesses| {
+            let writes = |cwd: Option<&Path>| {
+                // A compound command's redirects open once, before it runs, in the
+                // directory it starts in.
+                let mut targets = compound_writes(command, node, cwd);
+                if !matches!(node.kind(), "command" | "redirected_statement") {
+                    return targets;
+                }
+                targets.extend(command_writes(command, node, cwd, &[]));
+                // The grammar nests what follows a heredoc opener on its line, as in
+                // `cat <<E | tee out`, under the opener, where the walk doesn't go.
+                // Those commands all run in this command's directory, and so do the
+                // compound commands among them.
+                let heredocs: Vec<_> = super::redirect_args::owned(node)
+                    .into_iter()
+                    .filter(|redirect| redirect.kind() == "heredoc_redirect")
+                    .map(|redirect| redirect.byte_range())
+                    .collect();
+                for nested in heredoc_line_commands(command, node) {
+                    targets.extend(command_writes(command, nested, cwd, &heredocs));
+                }
+                targets
+            };
+            let known = writes(cwd);
+            let mut guessed = Vec::new();
+            for guess in guesses {
+                guessed.extend(writes(Some(guess)).into_iter().filter(|target| {
+                    !known.iter().any(|known| known.path == target.path)
+                        && std::fs::symlink_metadata(&target.path).is_ok()
+                }));
+            }
+            add(known);
+            add(guessed);
+        },
+    );
     if let Some(tree) = super::scan::parse_tree_best_effort(command) {
         // A function's redirects open in the directory it is called from,
         // which is the starting one only if nothing changes directory.

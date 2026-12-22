@@ -1893,7 +1893,7 @@ fn extend_timeout_moves_the_live_watchdog_kill() {
         Ok(121_000)
     );
     let tick = |elapsed| {
-        crate::bash_background::watchdog::schedule_timeout_kill(&registry, &task, |_, _| {
+        crate::bash_background::watchdog::check_and_schedule_timeout_kill(&registry, &task, |_, _| {
             Duration::from_millis(elapsed)
         })
     };
@@ -1972,6 +1972,9 @@ fn extend_timeout_persists_the_default_background_limit_across_reload() {
             source: HardKillSource::Default,
         }
     );
+    let task = restarted.task_for_session(&task_id, session).unwrap();
+    let remaining = crate::bash_background::hard_kill_timer::armed_remaining_for_test(&task);
+    assert!(matches!(remaining, Some(left) if left > Duration::from_secs(60)));
     restarted.kill(&task_id, session).unwrap();
 }
 
@@ -2291,7 +2294,7 @@ fn cancel_commits_before_process_is_signalled() {
     let registry = BgTaskRegistry::new(Arc::new(Mutex::new(None)));
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("aft.db");
-    let pool = Arc::new(Mutex::new(crate::db::open(&path).unwrap()));
+    let pool = Arc::new(crate::db::DbMutex::new(crate::db::open(&path).unwrap()));
     registry.set_db_pool(pool);
     let task_id = spawn_unsandboxed_for_kill_test(&registry, dir.path(), LONG_RUNNING_COMMAND);
     let scope = subc_protocol::scope::ScopeStamp::new(

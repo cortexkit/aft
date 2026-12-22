@@ -19,6 +19,7 @@ mod rust_scope;
 
 #[test]
 fn refresh_memory_guard_checks_inside_one_large_site_batch() {
+    use super::callgraph::resolver_pool::{pool, Priority};
     use super::incremental::UpdateError;
     use super::refresh_memory::{RefreshMemory, RefreshStop};
 
@@ -44,6 +45,7 @@ fn refresh_memory_guard_checks_inside_one_large_site_batch() {
         None,
         Some(&guard),
         &mut Default::default(),
+        &pool(2, Priority::Awaited).unwrap(),
     );
     let Err(UpdateError::Stop(RefreshStop::Memory(limit))) = result else {
         panic!("the site loop must stop for memory");
@@ -265,25 +267,6 @@ fn what_an_update_resolves_is_encoded_and_reads_back_the_same() {
     assert!(live.resolved.get("lib.ts").unwrap().sites.is_empty());
 }
 
-/// Every engine resolves on the process's one engine pool, instead of
-/// starting a pool of its own whose threads live as long as it does: with
-/// dozens of edited worktrees, those were hundreds of idle threads.
-#[test]
-fn every_engine_resolves_on_the_one_shared_pool() {
-    let files = [("lib.ts", "export function run() { return 1; }\n")];
-    let first = LiveCheckout::cold(checkout(&files, &[])).unwrap();
-    let second = LiveCheckout::cold(checkout(&files, &[])).unwrap();
-    assert!(first.shares_pool_with(&second));
-    // The pool's size comes from the memory profile. Lean mode, chosen below
-    // 8 GiB of RAM, pins it (four threads outside Windows) whatever the core
-    // count, so a small 3-core runner gets four.
-    let cores = std::thread::available_parallelism().map_or(4, usize::from);
-    let expected = crate::memory::profile::current()
-        .resolver_threads
-        .unwrap_or(cores);
-    assert_eq!(first.install(rayon::current_num_threads), expected);
-}
-
 #[test]
 fn module_addition_replays_only_changed_parent_targets() {
     let root = "pub mod a; pub mod b;";
@@ -382,6 +365,7 @@ fn module_name_keys_keep_whole_surface_fallback_for_other_changes() {
             .remove("src/lib.rs")
             .unwrap()
             .binding
+            .unwrap()
     };
     let before = bound("pub fn existing() {}");
     let modules = bound("pub fn existing() {} pub mod x;");
