@@ -166,3 +166,109 @@ fn symbol_move_through_a_reexport_is_refused_and_names_the_defining_file() {
     assert_eq!(text(&helper), "export type helper = 'x' | 'y';\n");
     assert!(!root.join("new.ts").exists());
 }
+
+// ── Globs that cannot be used ───────────────────────────────────────────────
+
+fn ast_replace(ctx: &AppContext, globs: Value) -> Response {
+    super::ast_replace::handle_ast_replace(
+        &request(
+            "ast_replace",
+            json!({
+                "pattern": "console.log($MSG)", "rewrite": "logger.info($MSG)",
+                "lang": "typescript", "globs": globs, "dry_run": false,
+            }),
+        ),
+        ctx,
+    )
+}
+
+fn ast_search(ctx: &AppContext, globs: Value) -> Response {
+    super::ast_search::handle_ast_search(
+        &request(
+            "ast_search",
+            json!({ "pattern": "console.log($MSG)", "lang": "typescript", "globs": globs }),
+        ),
+        ctx,
+    )
+}
+
+/// Dropping the include glob rewrote the whole project; dropping the exclude
+/// glob rewrote the excluded folder. A glob starting with `#` was dropped as a
+/// comment.
+#[test]
+fn ast_tools_refuse_a_glob_they_cannot_use_and_name_it() {
+    let (_dir, root) = project();
+    let page = put(&root, "app/[user-id]/page.ts", "console.log(1);\n");
+    let charge = put(&root, "billing/charge.ts", "console.log(2);\n");
+    let ctx = context(&root);
+    for (globs, named, reason) in [
+        (
+            json!(["app/[user-id]/**"]),
+            "app/[user-id]/**",
+            "invalid range; 'r' > 'i'",
+        ),
+        (
+            json!(["!app/[user-id]/**"]),
+            "!app/[user-id]/**",
+            "invalid range; 'r' > 'i'",
+        ),
+        (
+            json!(["billing/**", "app/[user-id]/**"]),
+            "app/[user-id]/**",
+            "invalid range; 'r' > 'i'",
+        ),
+        (
+            json!(["#app/**"]),
+            "#app/**",
+            "a leading # starts a comment",
+        ),
+    ] {
+        for (tool, response) in [
+            ("ast_replace", ast_replace(&ctx, globs.clone())),
+            ("ast_search", ast_search(&ctx, globs.clone())),
+        ] {
+            assert!(!response.success, "{tool} {globs}: {}", response.data);
+            assert_eq!(response.data["code"], "invalid_request");
+            assert_eq!(
+                response.data["message"],
+                format!("{tool}: invalid glob '{named}': {reason}. No files were searched. To match [, ] or # literally, escape it with a backslash, or put the folder in paths.")
+            );
+        }
+    }
+    assert_eq!(text(&page), "console.log(1);\n");
+    assert_eq!(text(&charge), "console.log(2);\n");
+}
+
+/// The two ways the refusal suggests must work, and a blank entry still means
+/// no glob.
+#[test]
+fn ast_tools_reach_a_bracketed_folder_by_escaped_glob_or_path() {
+    let (_dir, root) = project();
+    let page = put(&root, "app/[user-id]/page.ts", "console.log(1);\n");
+    let charge = put(&root, "billing/charge.ts", "console.log(2);\n");
+    let ctx = context(&root);
+
+    let response = ast_replace(&ctx, json!([r"app/\[user-id\]/**"]));
+    assert!(response.success, "{}", response.data);
+    assert_eq!(text(&page), "logger.info(1);\n");
+    assert_eq!(text(&charge), "console.log(2);\n");
+
+    fs::write(&page, "console.log(1);\n").unwrap();
+    let response = super::ast_replace::handle_ast_replace(
+        &request(
+            "ast_replace",
+            json!({
+                "pattern": "console.log($MSG)", "rewrite": "logger.info($MSG)",
+                "lang": "typescript", "paths": [root.join("app/[user-id]")], "dry_run": false,
+            }),
+        ),
+        &ctx,
+    );
+    assert!(response.success, "{}", response.data);
+    assert_eq!(text(&page), "logger.info(1);\n");
+    assert_eq!(text(&charge), "console.log(2);\n");
+
+    let response = ast_search(&ctx, json!([""]));
+    assert!(response.success, "{}", response.data);
+    assert_eq!(response.data["total_matches"], 1, "{}", response.data);
+}

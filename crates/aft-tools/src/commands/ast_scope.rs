@@ -31,6 +31,7 @@ pub(crate) fn collect_ast_files(
     paths: &[String],
     globs: &[String],
 ) -> Result<AstScope, Response> {
+    refuse_unusable_globs(req_id, command, globs)?;
     let search_tool = read_session.map(|_| WorkerSearchTool::AstGrepSearch);
     let roots = resolve_roots(req_id, read_session, ctx, project_root, paths, search_tool)?;
 
@@ -261,7 +262,7 @@ fn walk_root(
     } else {
         root.path.as_path()
     };
-    let overrides = build_overrides(filter_root, globs);
+    let overrides = build_overrides(filter_root, globs)?;
 
     let mut builder = WalkBuilder::new(&root.path);
     // Prevent a disappearing child mount from making ReadDir::drop abort on ENXIO.
@@ -320,21 +321,45 @@ fn walk_root(
     Ok(files)
 }
 
-fn build_overrides(root: &Path, globs: &[String]) -> Option<ignore::overrides::Override> {
+/// Refuses the call when a glob would not take part in the filter.
+///
+/// A dropped include glob widens the call to the whole project, and a dropped
+/// exclude glob lets it into files it was told to leave alone, so neither may
+/// be skipped quietly. Blank entries ask for nothing and stay allowed.
+fn refuse_unusable_globs(req_id: &str, command: &str, globs: &[String]) -> Result<(), Response> {
+    for glob in globs.iter().filter(|glob| !glob.trim().is_empty()) {
+        let reason = match build_overrides(Path::new(""), std::slice::from_ref(glob)) {
+            Ok(Some(filter)) if !filter.is_empty() => continue,
+            // Globs follow gitignore syntax, where such a line is a comment.
+            Ok(_) if glob.starts_with('#') => "a leading # starts a comment".to_string(),
+            Ok(_) => "it has no pattern".to_string(),
+            Err(ignore::Error::Glob { err, .. }) => err,
+            Err(error) => error.to_string(),
+        };
+        return Err(Response::error(
+            req_id,
+            "invalid_request",
+            format!(
+                "{command}: invalid glob '{glob}': {reason}. No files were searched. To match [, ] or # literally, escape it with a backslash, or put the folder in paths."
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn build_overrides(
+    root: &Path,
+    globs: &[String],
+) -> Result<Option<ignore::overrides::Override>, ignore::Error> {
     if globs.is_empty() {
-        return None;
+        return Ok(None);
     }
 
     let mut override_builder = ignore::overrides::OverrideBuilder::new(root);
     for glob in globs {
-        if let Some(exclude) = glob.strip_prefix('!') {
-            let _ = override_builder.add(&format!("!{}", exclude));
-        } else {
-            let _ = override_builder.add(glob);
-        }
+        override_builder.add(glob)?;
     }
-
-    override_builder.build().ok()
+    override_builder.build().map(Some)
 }
 
 #[cfg(test)]
