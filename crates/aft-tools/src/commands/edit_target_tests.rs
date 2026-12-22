@@ -167,6 +167,41 @@ fn symbol_move_through_a_reexport_is_refused_and_names_the_defining_file() {
     assert!(!root.join("new.ts").exists());
 }
 
+/// `other` starts where `helper` starts in its own file, so its body used to be
+/// inlined at the call to `helper`.
+#[test]
+fn inlining_a_reexported_function_is_refused_and_names_the_defining_file() {
+    let (_dir, root) = project();
+    let source = "export function other(n: number) {\n  return n * 100;\n}\nimport { helper } from './helper';\nexport { helper } from './helper';\nconst x = helper(2);\nconst y = other(3);\n";
+    let index = put(&root, "index.ts", source);
+    put(
+        &root,
+        "helper.ts",
+        "export function helper(n: number) {\n  return n + 1;\n}\n",
+    );
+    let ctx = context(&root);
+    let inline = |symbol: &str, line: u32| {
+        super::inline_symbol::handle_inline_symbol(
+            &request(
+                "inline_symbol",
+                json!({ "file": index, "symbol": symbol, "call_site_line": line }),
+            ),
+            &ctx,
+        )
+    };
+    let response = inline("helper", 6);
+    assert_eq!(text(&index), source, "{}", response.data);
+    assert!(!response.success, "{}", response.data);
+    assert_eq!(
+        response.data["message"],
+        "inline_symbol: index.ts only re-exports 'helper' from helper.ts. Nothing was changed; only a function defined in the same file can be inlined."
+    );
+
+    let response = inline("other", 7);
+    assert!(response.success, "{}", response.data);
+    assert!(text(&index).contains("3 * 100"), "{}", text(&index));
+}
+
 // ── Globs that cannot be used ───────────────────────────────────────────────
 
 fn ast_replace(ctx: &AppContext, globs: Value) -> Response {
