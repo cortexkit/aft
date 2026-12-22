@@ -354,6 +354,12 @@ fn the_copy_names_no_server_and_the_call_cannot_change_it() {
         "the_copy_names_no_server_and_the_call_cannot_change_it",
         |root| {
             let fixture = Fixture::new(root);
+            let other = key().public_key().to_openssh().unwrap();
+            std::fs::write(
+                fixture.home.join(".ssh/known_hosts2"),
+                format!("other.example {other} comment-of-the-person\n"),
+            )
+            .unwrap();
             for mode in LEVELS {
                 let output = fixture.admitted(
                     mode,
@@ -370,9 +376,24 @@ fn the_copy_names_no_server_and_the_call_cannot_change_it() {
                 );
                 let copy = output.split_once("<<\n").unwrap().1;
                 let copy = copy.split_once(">>").unwrap().0;
-                assert_eq!(copy.lines().count(), 1, "{mode}: {output}");
-                assert!(copy.starts_with("|1|"), "{mode}: {output}");
-                for name in ["127.0.0.1", "comment-of-the-person"] {
+                // The computer's own list in /etc/ssh adds lines on some systems. Each
+                // line must have a host field that names nothing, and no comment.
+                for line in copy.lines() {
+                    let entry = line
+                        .strip_prefix("@revoked ")
+                        .or_else(|| line.strip_prefix("@cert-authority "))
+                        .unwrap_or(line);
+                    assert!(
+                        entry.starts_with("|1|") || entry.starts_with("* "),
+                        "{mode}: {output}"
+                    );
+                    assert_eq!(entry.split(' ').count(), 3, "{mode}: {output}");
+                }
+                for server in [&fixture.server.host_key, &other] {
+                    let key = server.split(' ').nth(1).unwrap();
+                    assert_eq!(copy.matches(key).count(), 1, "{mode}: {output}");
+                }
+                for name in ["127.0.0.1", "other.example", "comment-of-the-person"] {
                     assert!(!copy.contains(name), "{mode}: {output}");
                 }
                 // Without bubblewrap, only Strict limits writes on Linux.
