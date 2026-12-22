@@ -449,6 +449,55 @@ fn agent_history_operator_purge_resolves_session_and_harness_filters() {
 }
 
 #[test]
+fn agent_history_path_purge_only_drains_agents_with_a_match() {
+    use crate::backup::purge::{purge_backups, PurgeRequest};
+
+    let fixture = tempfile::tempdir().unwrap();
+    let storage = fixture.path();
+    let db = std::sync::Arc::new(db(storage));
+    let unrelated = route();
+    let matching = HeadRoute {
+        agent: "matching-agent",
+        native: Namespace::native(&Harness::Pi, "matching-session"),
+        scope_ref: "matching-scope",
+        ..unrelated.clone()
+    };
+    let keep = storage.join("keep.txt");
+    let purge = storage.join("purge.txt");
+    let mut store = store(storage);
+    let write = |store: &mut BackupStore, route: &HeadRoute<'_>, path: &Path| {
+        fs::write(path, "original").unwrap();
+        let lease = AgentHistory::enter(storage, &db, route, Access::Write).unwrap();
+        lease.run(&route.native, false, || {
+            edit(store, &route.native.session, path, "edit", "new");
+        });
+        lease
+    };
+    let _unrelated_lease = write(&mut store, &unrelated, &keep);
+    let matching_lease = write(&mut store, &matching, &purge);
+    let request = PurgeRequest {
+        storage_dir: storage.to_owned(),
+        path: Some(purge.clone()),
+        harness: None,
+        session: None,
+        dry_run: false,
+    };
+    let run = || {
+        let budget = crate::bounded_io::Budget::after(Duration::from_millis(500));
+        crate::bounded_io::with_budget(Some(budget), || {
+            purge_backups(&request, Some(db.clone()), &[])
+        })
+    };
+    let busy_match = run();
+    assert_eq!(busy_match.failures.len(), 1, "{busy_match:?}");
+    assert_eq!(busy_match.failures[0].session, matching.agent);
+    drop(matching_lease);
+    let removed = run();
+    assert!(removed.is_complete(), "{removed:?}");
+    assert_eq!(removed.removed.sessions, [matching.agent]);
+}
+
+#[test]
 fn agent_history_epoch_fence_accepts_a_return_with_a_new_epoch() {
     let fixture = tempfile::tempdir().unwrap();
     let storage = fixture.path();

@@ -416,19 +416,10 @@ fn purge_backups_inner(
     }
     for (namespace, session) in domains {
         let session = session.as_deref();
-        let _lease = match (namespace.as_deref(), session) {
-            (Some(AGENT_SEGMENT), _) if !include_agent => continue,
-            (Some(AGENT_SEGMENT), Some(agent)) if operator && !request.dry_run => {
-                match AgentHistory::for_alias(storage_dir, agent, true) {
-                    Ok(lease) => Some(lease),
-                    Err(error) => {
-                        agent_purge_failure(&mut report, request, Some(agent), error);
-                        continue;
-                    }
-                }
-            }
-            _ => None,
-        };
+        let is_agent = namespace.as_deref() == Some(AGENT_SEGMENT);
+        if is_agent && !include_agent {
+            continue;
+        }
         let label = namespace
             .clone()
             .unwrap_or_else(|| UNSCOPED_NAMESPACE.to_string());
@@ -449,18 +440,40 @@ fn purge_backups_inner(
             live_store_count.insert(*store as *const parking_lot::Mutex<BackupStore> as usize);
         }
 
+        let gated_agent = session.filter(|_| operator && is_agent && !request.dry_run);
+        let collect = |examined: &mut PurgeExamined| {
+            collect_candidates(
+                &working,
+                &namespace_stores,
+                session,
+                path_filter.as_ref(),
+                examined,
+            )
+        };
         let skipped = report.examined.skipped;
-        let candidates = collect_candidates(
-            &working,
-            &namespace_stores,
-            session,
-            path_filter.as_ref(),
-            &mut report.examined,
-        );
-        if operator
-            && namespace.as_deref() == Some(AGENT_SEGMENT)
-            && report.examined.skipped > skipped
-        {
+        let discover_first = gated_agent.is_some() && path_filter.is_some();
+        let preliminary = discover_first.then(|| collect(&mut report.examined));
+        let lease =
+            gated_agent.filter(|_| preliminary.as_ref().is_none_or(|stacks| !stacks.is_empty()));
+        let _lease = match lease {
+            Some(agent) => match AgentHistory::for_alias(storage_dir, agent, true) {
+                Ok(lease) => Some(lease),
+                Err(error) => {
+                    agent_purge_failure(&mut report, request, Some(agent), error);
+                    continue;
+                }
+            },
+            None => None,
+        };
+        // The preliminary scan avoids acquiring a lease when no stacks match. Recheck the
+        // matching ones now that new snapshots cannot change their stacks.
+        let mut rechecked = PurgeExamined::default();
+        let candidates = match preliminary {
+            Some(stacks) if stacks.is_empty() => stacks,
+            Some(_) => collect(&mut rechecked),
+            None => collect(&mut report.examined),
+        };
+        if operator && is_agent && (report.examined.skipped > skipped || rechecked.skipped != 0) {
             agent_purge_failure(
                 &mut report,
                 request,
