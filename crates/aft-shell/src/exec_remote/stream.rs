@@ -98,6 +98,9 @@ pub trait OutputSink {
     fn inputs_captured(&mut self, _at_ms: u64) {}
     /// Display-only pre-acceptance status, with no durable cursor or timer effect.
     fn admission_progress(&mut self, _progress: &types::Progress) {}
+    /// Display-only status of an accepted job, before or after its command
+    /// starts. It advances no cursor and proves nothing about execution.
+    fn accepted_progress(&mut self, _progress: &types::Progress) {}
     fn accepted(&mut self, accepted: &Accepted) -> io::Result<()>;
     /// A start or nonempty output was seen, even if a gap delays its delivery.
     fn observed_execution(&mut self) {}
@@ -468,8 +471,18 @@ impl StreamConsumer {
                     self.submission_job_id = Some(job_id);
                 }
                 sink.admission_progress(&progress);
-            } else if let Some(at_ms) = captured_at_ms {
-                sink.inputs_captured(at_ms);
+            } else {
+                if let Some(at_ms) = captured_at_ms {
+                    sink.inputs_captured(at_ms);
+                }
+                // A record that names another job is dropped, not an error: a
+                // display-only record must not end an accepted job's stream.
+                let this_job = progress
+                    .job_id()
+                    .is_none_or(|job_id| self.known_job_id() == Some(job_id));
+                if self.terminal.is_none() && this_job {
+                    sink.accepted_progress(&progress);
+                }
             }
             return Ok(());
         }

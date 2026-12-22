@@ -123,7 +123,7 @@ impl BgTask {
             accepted: remote.accepted,
             inputs_copied: remote.inputs_copied(),
             progress: remote::RemoteProgress::of(remote),
-            admission_progress: (!remote.accepted && !state.metadata.is_terminal())
+            admission_progress: remote::awaits_start(&state.metadata)
                 .then(|| state.remote_admission_progress.clone())
                 .flatten(),
             // Before Accepted there is no command output; an accepted refusal
@@ -238,17 +238,12 @@ impl BgTask {
             elapsed_ms: (!metadata.status.is_terminal())
                 .then(|| self.elapsed_for_metadata(metadata).as_millis() as u64),
             remote_job_id: remote_job_id(metadata),
-            remote_phase_note: metadata.remote.as_ref().and_then(|remote| {
+            remote_phase_note: metadata.remote.as_ref().and_then(|_| {
                 let now_ms = remote::admission_now_ms(Some(&self.project_root));
                 state
                     .remote_admission_progress
                     .as_ref()
-                    .filter(|_| {
-                        !metadata.is_terminal()
-                            && metadata.child_pid.is_none()
-                            && !remote.accepted
-                            && remote::RemotePhase::of(remote) != remote::RemotePhase::Running
-                    })
+                    .filter(|_| remote::awaits_start(metadata))
                     .map(|progress| progress.render(now_ms))
                     .or_else(|| remote::remote_phase_note(metadata, now_ms))
             }),

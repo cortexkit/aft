@@ -99,6 +99,17 @@ pub(crate) fn admission_now_ms(_root: Option<&Path>) -> u64 {
     unix_millis()
 }
 
+/// The runner's name for "accepted, and the job's machine is still being set
+/// up". The pinned types crate decodes it as an unknown phase. Compare the wire
+/// name, so a later crate version that names the phase keeps the same text.
+const PREPARE_PHASE: &str = "prepare";
+
+fn is_prepare(phase: &ProgressPhase) -> bool {
+    String::from(phase.clone()) == PREPARE_PHASE
+}
+
+/// What a job that has not started its command is waiting for, as the runner
+/// last reported it. It is shown to the reader and decides nothing else.
 #[derive(Clone, Debug)]
 pub(crate) struct RemoteAdmissionProgress {
     phase: ProgressPhase,
@@ -111,20 +122,23 @@ impl RemoteAdmissionProgress {
     #[cfg(unix)]
     pub(super) fn from_frame(progress: &Progress, received_at_ms: u64) -> Option<Self> {
         let phase = progress.phase();
-        if !matches!(
-            phase,
-            ProgressPhase::QueueWait
-                | ProgressPhase::Upload
-                | ProgressPhase::PlacementWait
-                | ProgressPhase::Connect
-        ) {
-            return None;
-        }
         let detail = progress
             .detail()
             .filter(|_| !matches!(phase, ProgressPhase::QueueWait))
             .map(super::admission::admission_progress_detail)
             .unwrap_or_default();
+        let known = matches!(
+            phase,
+            ProgressPhase::QueueWait
+                | ProgressPhase::Upload
+                | ProgressPhase::PlacementWait
+                | ProgressPhase::Connect
+        ) || is_prepare(phase);
+        // A phase this version doesn't know says nothing without its detail,
+        // so the last line stays.
+        if !known && detail.is_empty() {
+            return None;
+        }
         Some(Self {
             phase: phase.clone(),
             elapsed_ms: progress.phase_elapsed_ms(),
@@ -133,8 +147,27 @@ impl RemoteAdmissionProgress {
         })
     }
 
+    /// Whether this line may replace what replies show for the job now.
+    #[cfg(unix)]
+    pub(super) fn is_current(&self, metadata: &PersistedTask, line_shown: bool) -> bool {
+        if !awaits_start(metadata) {
+            return false;
+        }
+        let accepted = metadata.remote.as_ref().is_some_and(|r| r.accepted);
+        // Acceptance ends uploading and connecting, so such a report can be
+        // late, and an accepted job in the queue already has its own text. Once
+        // a line is shown after acceptance, the runner moved the job on or put
+        // it back, and keeping that older line would be wrong.
+        !accepted
+            || line_shown
+            || !matches!(
+                self.phase,
+                ProgressPhase::Upload | ProgressPhase::Connect | ProgressPhase::QueueWait
+            )
+    }
+
     pub(crate) fn render(&self, now_ms: u64) -> String {
-        let step = match self.phase {
+        let state = match &self.phase {
             ProgressPhase::QueueWait => {
                 return RemotePhase::QueueWait {
                     elapsed_ms: self.elapsed_ms,
@@ -142,18 +175,19 @@ impl RemoteAdmissionProgress {
                 }
                 .describe_at(now_ms);
             }
-            ProgressPhase::Upload => "uploading its files",
-            ProgressPhase::PlacementWait => "waiting for a free build host",
-            ProgressPhase::Connect => "connecting to its build host",
-            _ => unreachable!("only admission phases have a progress note"),
+            ProgressPhase::Upload => "is uploading its files",
+            ProgressPhase::PlacementWait => "is waiting for a free build host",
+            ProgressPhase::Connect => "is connecting to its build host",
+            phase if is_prepare(phase) => "is preparing its build host",
+            _ => "isn't running yet",
         };
         let elapsed_ms = elapsed_at(self.elapsed_ms, self.received_at_ms, now_ms);
         let elapsed = format_retry_delay(Duration::from_millis(elapsed_ms));
         if self.detail.is_empty() {
-            format!("The remote job is {step} ({elapsed} so far).")
+            format!("The remote job {state} ({elapsed} so far).")
         } else {
             format!(
-                "The remote job is {step} ({elapsed} so far): {}.",
+                "The remote job {state} ({elapsed} so far): {}.",
                 self.detail
             )
         }
@@ -161,13 +195,32 @@ impl RemoteAdmissionProgress {
 }
 
 fn live_remote(metadata: &PersistedTask) -> Option<&RemoteTask> {
-    if metadata.is_terminal() || metadata.child_pid.is_some() {
+    if metadata.is_terminal() || metadata.child_pid.is_some() || metadata.local_fallback_started {
         return None;
     }
     metadata
         .remote
         .as_ref()
         .filter(|remote| remote.terminal.is_none() || !remote.accepted && remote.retry.is_some())
+}
+
+/// Whether the task's remote command can still be waiting to start, so a line
+/// about what it waits for applies.
+pub(crate) fn awaits_start(metadata: &PersistedTask) -> bool {
+    live_remote(metadata).is_some_and(|remote| RemotePhase::of(remote) != RemotePhase::Running)
+}
+
+/// Whether the record shows that the command has not started: the runner never
+/// accepted the job, and neither a start nor output was seen. A record saved
+/// before AFT stored queue positions and starts can be accepted without either,
+/// so it proves nothing.
+fn not_started(remote: &RemoteTask) -> bool {
+    !remote.accepted
+        && remote.execution_observed_at_ms.is_none()
+        && remote.stdout_len == 0
+        && remote.stderr_len == 0
+        && remote.unknown_len == 0
+        && remote.gap_recovery.is_none()
 }
 
 fn running_times(metadata: &PersistedTask, remote: &RemoteTask, now_ms: u64) -> Option<(u64, u64)> {
@@ -196,7 +249,12 @@ pub(crate) fn remote_reminder_timing(
                 running_ms,
             })
         }
-        RemotePhase::Submitting | RemotePhase::WaitingOnRunner => None,
+        // Uploading, waiting for a machine and connecting come before a queue
+        // position. Without this the reminder would say only that the command
+        // is still running.
+        RemotePhase::Submitting | RemotePhase::WaitingOnRunner => {
+            not_started(remote).then_some(BashRemoteTiming::Queued { position: None })
+        }
     }
 }
 
@@ -237,6 +295,10 @@ pub(crate) fn remote_phase_note(metadata: &PersistedTask, now_ms: u64) -> Option
     let queued_s = now_ms.saturating_sub(metadata.started_at) / 1000;
     Some(format!("queued on the runner ({queued_s} s)"))
 }
+
+#[cfg(all(test, unix))]
+#[path = "waiting_line_tests.rs"]
+mod waiting_line_tests;
 
 #[cfg(all(test, unix))]
 mod tests {

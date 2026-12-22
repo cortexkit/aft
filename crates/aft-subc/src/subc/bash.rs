@@ -1738,7 +1738,13 @@ fn settled_runon_launch_reply(
             };
         }
         return background_runon.then(|| {
-            accepted_runon_launch_reply(registry.remote_progress(task_id, session), response)
+            let line = registry
+                .runon_launch_state(task_id, session)
+                .and_then(|launch| launch.admission_note);
+            crate::commands::bash_orchestrate::with_waiting_line(
+                accepted_runon_launch_reply(registry.remote_progress(task_id, session), response),
+                line,
+            )
         });
     }
     // Without Accepted, a task that already ended (refused, failed, outcome
@@ -1823,8 +1829,12 @@ fn cached_runon_launch_reply(
             }
         }
         if launch.accepted {
-            return background_runon
-                .then(|| accepted_runon_launch_reply(Some(launch.progress), response));
+            return background_runon.then(|| {
+                crate::commands::bash_orchestrate::with_waiting_line(
+                    accepted_runon_launch_reply(Some(launch.progress), response),
+                    launch.admission_note,
+                )
+            });
         }
         if let Some(note) = launch.admission_note {
             let mut reply = copy_response(response);
@@ -7628,6 +7638,15 @@ mod grant_path_tests {
             assert!(!output.contains(note), "{output}");
             assert!(!output.contains(REMOTE_INPUT_CAPTURE_WARNING), "{output}");
             assert!(accepted.data.get("remote_admission_note").is_none());
+            // The line of an accepted job replaces the one it had before.
+            let preparing = "The remote job is preparing its build host (3m so far).";
+            let accepted = crate::commands::bash_orchestrate::with_waiting_line(
+                accepted,
+                Some(preparing.into()),
+            );
+            let output = accepted.data["output"].as_str().unwrap();
+            assert_eq!(output.lines().last(), Some(preparing));
+            assert!(!output.contains(note), "{output}");
         }
     }
 

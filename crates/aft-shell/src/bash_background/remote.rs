@@ -14,7 +14,8 @@ mod output_progress;
 mod phase_timing;
 pub use phase_timing::RemotePhase;
 pub(crate) use phase_timing::{
-    admission_now_ms, remote_phase_note, remote_reminder_timing, RemoteAdmissionProgress,
+    admission_now_ms, awaits_start, remote_phase_note, remote_reminder_timing,
+    RemoteAdmissionProgress,
 };
 #[cfg(unix)]
 #[path = "remote/reattach.rs"]
@@ -1377,6 +1378,11 @@ impl TaskSink {
         } else {
             self.output_progress = OutputProgress::of(state.metadata.remote.as_ref().unwrap());
             self.last_progress_persist = self.progress_now();
+            if !awaits_start(&state.metadata) {
+                // A later resubmission clears the start. The line of the job
+                // before it must not come back then.
+                state.remote_admission_progress = None;
+            }
             self.task.publish_runon_launch_state(&state);
         }
         result
@@ -1583,6 +1589,9 @@ impl OutputSink for TaskSink {
     fn admission_progress(&mut self, progress: &exec::types::Progress) {
         self.note_stream_report();
         self.update_admission_progress(progress);
+    }
+    fn accepted_progress(&mut self, progress: &exec::types::Progress) {
+        self.update_accepted_progress(progress);
     }
     fn accepted(&mut self, accepted: &Accepted) -> io::Result<()> {
         // Measure receipt before local persistence adds its own latency. An

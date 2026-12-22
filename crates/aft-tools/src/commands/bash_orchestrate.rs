@@ -1148,6 +1148,15 @@ fn ending_input_advice(response: &Response) -> Option<&'static str> {
         .find(|advice| output.ends_with(advice))
 }
 
+/// The field of a live task's reply that holds the text shown to the caller.
+fn live_output_field(response: &Response) -> &'static str {
+    if response.data.get("output").is_none() && response.data.get("output_preview").is_some() {
+        "output_preview"
+    } else {
+        "output"
+    }
+}
+
 /// Give rendered text the advice its reply ends with, replacing older advice
 /// that the text was rendered with.
 pub fn sync_input_advice(text: &mut String, response: &Response) {
@@ -1208,12 +1217,7 @@ pub fn with_input_advice(response: &Response, copied: bool) -> Response {
         response.data["phase"] = json!("submitting");
         response.data["remote_phase"] = json!("submitting");
     }
-    let field =
-        if response.data.get("output").is_none() && response.data.get("output_preview").is_some() {
-            "output_preview"
-        } else {
-            "output"
-        };
+    let field = live_output_field(&response);
     let mut output = response.data[field].as_str().unwrap_or("").to_owned();
     if let Some(prefix) = output
         .strip_suffix(REMOTE_INPUT_CAPTURE_WARNING)
@@ -1283,7 +1287,28 @@ pub fn reply_announces_live_task(response: &Response) -> bool {
     )
 }
 
-/// Annotate a live remote task reply with its input-capture state.
+/// Add the line that says what an accepted job waits for before its command
+/// starts. A finished task's reply and an error stay as they are.
+pub fn with_waiting_line(mut response: Response, line: Option<String>) -> Response {
+    let Some(line) = line.filter(|_| response.success && reply_announces_live_task(&response))
+    else {
+        return response;
+    };
+    let field = live_output_field(&response);
+    let mut output = response.data[field].as_str().unwrap_or("").to_owned();
+    if !output.contains(&line) {
+        if !output.is_empty() {
+            output.push('\n');
+        }
+        output.push_str(&line);
+        response.data[field] = json!(output);
+    }
+    response.data["remote_admission_note"] = json!(line);
+    response
+}
+
+/// Annotate a live remote task reply with its input-capture state, or with what
+/// the job waits for once the runner has accepted it.
 pub fn with_runon_capture_state(
     registry: &crate::bash_background::BgTaskRegistry,
     task_id: &str,
@@ -1293,7 +1318,10 @@ pub fn with_runon_capture_state(
     if registry.runon_inputs_captured(task_id, session) == Some(false) {
         runon_uncaptured_reply(registry, task_id, session, &response)
     } else {
-        response
+        let line = registry
+            .runon_launch_state(task_id, session)
+            .and_then(|launch| launch.admission_note);
+        with_waiting_line(response, line)
     }
 }
 

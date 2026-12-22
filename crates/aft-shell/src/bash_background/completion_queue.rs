@@ -535,7 +535,7 @@ impl BgTaskRegistry {
         let (command, remote_timing, elapsed_ms) = task
             .lock_state()
             .map(|state| {
-                let now_ms = unix_millis();
+                let now_ms = super::remote::admission_now_ms(Some(&task.project_root));
                 let timing = super::remote::remote_reminder_timing(&state.metadata, now_ms);
                 let elapsed_ms = if timing.is_some() {
                     now_ms.saturating_sub(state.metadata.started_at)
