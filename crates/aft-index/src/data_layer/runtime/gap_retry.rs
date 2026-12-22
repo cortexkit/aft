@@ -293,6 +293,10 @@ impl Work {
             return;
         }
         let mut finished = Vec::new();
+        // While a comparison is open the checkout reports its call graph
+        // building and its TODO markers unreadable. A build that ends
+        // meanwhile announces its result in that state, so whatever closes
+        // the comparison announces the status again.
         let mut report = false;
         match outcome {
             GapOutcome::Compared { covers, by_watcher } => {
@@ -321,8 +325,9 @@ impl Work {
                 } else {
                     gap.unfinished = 0;
                     gap.requested = false;
-                    report = self.checkout.note_compared();
+                    self.checkout.note_compared();
                     self.end_comparing();
+                    report = true;
                 }
             }
             GapOutcome::Refused => {
@@ -330,6 +335,7 @@ impl Work {
                 gap.refused = true;
                 gap.retry.at = Some(Instant::now() + gap.wait(gap.unfinished));
                 self.end_comparing();
+                report = true;
             }
             GapOutcome::WaitingForBuild => {}
             GapOutcome::Failed(error) => {

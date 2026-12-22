@@ -65,14 +65,12 @@ impl Checkout {
         self.notify_readiness_change();
     }
 
-    /// Notes that a comparison covered every change. Returns whether one was
-    /// missing before.
-    pub(crate) fn note_compared(&self) -> bool {
+    /// Notes that a comparison covered every change.
+    pub(crate) fn note_compared(&self) {
         let before = std::mem::take(&mut self.write_live().comparison);
         if before.failure.is_some() {
             self.touch_memory();
         }
-        before.uncompared
     }
 
     /// Compares the checkout's files with its current state and records

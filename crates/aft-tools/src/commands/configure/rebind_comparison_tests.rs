@@ -14,8 +14,8 @@ struct Project {
 }
 
 impl Project {
-    /// A bound root whose first build has finished.
-    fn bound() -> Self {
+    /// A repository that nothing has bound yet.
+    fn unbound() -> Self {
         let temp = tempfile::tempdir().unwrap();
         let base = fs::canonicalize(temp.path()).unwrap();
         let (root, storage) = (base.join("repo"), base.join("storage"));
@@ -48,13 +48,18 @@ impl Project {
                 ..Config::default()
             },
         ));
-        let project = Self {
+        Self {
             ctx,
             root,
             storage,
             drain: None,
             _temp: temp,
-        };
+        }
+    }
+
+    /// A bound root whose first build has finished.
+    fn bound() -> Self {
+        let project = Self::unbound();
         project.configure("first");
         project.tail();
         project.settle();
@@ -193,6 +198,42 @@ impl Drain {
 impl Drop for Drain {
     fn drop(&mut self) {
         self.halt();
+    }
+}
+
+#[test]
+fn the_first_bind_of_a_project_takes_its_todo_count_when_its_build_ends() {
+    use crate::inspect::Tier2TriggerReason;
+    let _git_env = crate::test_env::hermetic_git_env_guard();
+    let project = Project::unbound();
+    project.write("src/later.rs", "// TODO: later\npub fn later() {}\n");
+    let executor = crate::context::Executor::new();
+    let root = crate::path_identity::ProjectRootId::from_path(&project.root).unwrap();
+    assert!(executor.register_actor(root, Arc::clone(&project.ctx)));
+    project.ctx.mark_subc_bound();
+    // The configure tail runs before a build of any size ends.
+    let held = aft_engine::test_bridge::display_data::data_layer::runtime::hold_builds_for_test(
+        &project.root,
+    );
+    project.bind("first");
+    drop(held);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    // Without the end of the build to start it, it waits 90 seconds.
+    let started = loop {
+        if let Some(reason) = project
+            .ctx
+            .tick_tier2_refresh_scheduler_at(Instant::now(), 0)
+        {
+            break reason;
+        }
+        assert!(Instant::now() < deadline, "no TODO count was started");
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(started, Tier2TriggerReason::Pull);
+    while project.ctx.status_bar_count_values().todos != Some(1) {
+        assert!(Instant::now() < deadline, "the TODO count did not arrive");
+        crate::runtime_drain::drain_inspect_events(&project.ctx);
+        thread::sleep(Duration::from_millis(10));
     }
 }
 
