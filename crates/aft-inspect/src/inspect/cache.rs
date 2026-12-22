@@ -43,7 +43,8 @@ use crate::config::Config;
 use crate::db::{DbMutex, SqliteStore, TrackedConnection};
 use crate::jsonc::strip_jsonc;
 
-use super::freshness::{verify_contribution_file, ContributionFreshness};
+use super::freshness::{verify_contribution_in_census, ContributionFreshness};
+use super::inventory::InspectInventory;
 use super::job::{
     contribution_with_type_ref_names, type_ref_names_from_contribution, FileContribution,
     InspectCategory, JobKey,
@@ -534,11 +535,26 @@ impl<T> Tier1FileMemo<T> {
 }
 
 impl<T: Clone> Tier1FileMemo<T> {
+    #[cfg(test)]
     pub(crate) fn get_or_insert_with<F>(&self, path: &Path, scan: F) -> T
     where
         F: FnOnce(&Path) -> (Option<SourceStamp>, T),
     {
-        if let Some(cached) = self.cached_value(path) {
+        self.get_or_insert_in_census(path, None, scan)
+    }
+
+    /// The value kept for `path`, or `scan`'s when the file changed since. The
+    /// file's state comes from the request's opening census where it has it.
+    pub(crate) fn get_or_insert_in_census<F>(
+        &self,
+        path: &Path,
+        census: Option<&InspectInventory>,
+        scan: F,
+    ) -> T
+    where
+        F: FnOnce(&Path) -> (Option<SourceStamp>, T),
+    {
+        if let Some(cached) = self.cached_value(path, census) {
             return cached;
         }
 
@@ -560,14 +576,14 @@ impl<T: Clone> Tier1FileMemo<T> {
         value
     }
 
-    fn cached_value(&self, path: &Path) -> Option<T> {
+    fn cached_value(&self, path: &Path, census: Option<&InspectInventory>) -> Option<T> {
         let cached = self
             .state
             .lock()
             .ok()
             .and_then(|state| state.entries.get(path).cloned())?;
 
-        let verdict = verify_contribution_file(path, &cached.freshness);
+        let verdict = verify_contribution_in_census(census, path, &cached.freshness);
         self.finish_cached_read(path, cached, verdict)
     }
 

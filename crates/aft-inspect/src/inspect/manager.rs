@@ -14,7 +14,7 @@ use super::cache::{
     Tier2ContributionUpdates, WRITER_RETRY_BACKOFF,
 };
 use super::dispatch::{default_worker, DeadlineWorker, InspectDispatcher, InspectWorker};
-use super::freshness::{verify_contribution_file, ContributionFreshness};
+use super::freshness::{verify_contribution_in_census, ContributionFreshness};
 use super::job::{
     is_test_tree_file, CallgraphSnapshot, ExcludedTestTally, FileContribution, InspectCategory,
     InspectJob, InspectResult, InspectScanSuccess, InspectSnapshot, JobKey, JobOutcome, JobScope,
@@ -35,6 +35,8 @@ use crate::cold_build_limiter;
 use reuse::{quick_reuse_success, SharedTier2Success};
 use shared_flight::{builder_attempt_terminal, BuilderAttemptTerminal, DeferredReuseWaiter};
 
+#[cfg(test)]
+mod census_tests;
 mod reuse;
 mod shared_flight;
 #[cfg(test)]
@@ -81,6 +83,8 @@ type Tier2PermitSlot = Arc<Mutex<Option<cold_build_limiter::ColdBuildPermit>>>;
 struct Waiter {
     tx: WaiterTx,
     cancellation: Option<crate::executor::JobCancellation>,
+    /// The caller's opening census, when it is a request that has one.
+    census: Option<Arc<super::inventory::InspectInventory>>,
 }
 
 #[derive(Default)]
@@ -89,6 +93,9 @@ struct InFlightRegistration {
     // a replacement registered under the same key.
     identity: Arc<()>,
     waiters: Vec<Waiter>,
+    /// The census the flight compares files with, from the caller that started
+    /// it. `None` when the flight reads the files' states itself.
+    census: Option<Arc<super::inventory::InspectInventory>>,
     cancelling: bool,
     deferred_reuse_waiters: Vec<DeferredReuseWaiter>,
     // Keep the latest background request: a running scan may already have read
@@ -100,6 +107,7 @@ impl InFlightRegistration {
     fn new(waiters: Vec<Waiter>) -> Self {
         Self {
             identity: Arc::new(()),
+            census: waiters.first().and_then(|starter| starter.census.clone()),
             waiters,
             cancelling: false,
             deferred_reuse_waiters: Vec::new(),
@@ -2465,6 +2473,7 @@ impl InspectManager {
         let project_files = scope_files(&snapshot.project_root, &project_scope);
         let current_by_relative = current_project_files(&snapshot.project_root, &project_files);
 
+        let census = super::inventory::current(&snapshot.project_root);
         for record in &cached_records {
             #[cfg(test)]
             FRESHNESS_RECORD_VISITS.with(|visits| visits.set(visits.get() + 1));
@@ -2473,7 +2482,7 @@ impl InspectManager {
             } else {
                 snapshot.project_root.join(&record.file_path)
             };
-            match verify_contribution_file(&absolute, &record.freshness) {
+            match verify_contribution_in_census(census.as_deref(), &absolute, &record.freshness) {
                 ContributionFreshness::Fresh { .. } => {}
                 ContributionFreshness::Stale | ContributionFreshness::Deleted => {
                     return Ok(false);

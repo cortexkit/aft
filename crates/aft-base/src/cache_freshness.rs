@@ -147,9 +147,15 @@ impl SourceStamp {
     }
 
     pub fn matches_metadata(&self, metadata: &fs::Metadata) -> bool {
-        self.size == metadata.len()
-            && self.mtime == metadata.modified().unwrap_or(UNIX_EPOCH)
-            && (self.changed_ns.is_none() || self.changed_ns == change_time_ns(metadata))
+        self.matches_state(&Self::new(metadata, zero_hash()))
+    }
+
+    /// Whether the file was in the state `current` records when this entry's
+    /// text was read. The hashes are not compared.
+    pub fn matches_state(&self, current: &Self) -> bool {
+        self.size == current.size
+            && self.mtime == current.mtime
+            && (self.changed_ns.is_none() || self.changed_ns == current.changed_ns)
     }
 }
 

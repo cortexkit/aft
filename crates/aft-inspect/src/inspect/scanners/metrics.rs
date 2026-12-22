@@ -110,12 +110,14 @@ fn run_metrics_scan_with_memo(
     memo.reserve_for_scan(job.scope_files.len());
     let progress = crate::tool_progress::FileProgress::current();
     let generation = job.symbol_cache.read().ok().map(|cache| cache.generation());
+    let census = crate::inspect::inventory::current(&job.project_root);
+    let census = census.as_deref();
     let cached_files = job
         .scope_files
         .par_iter()
         .map(|path| {
             let mut hdl_symbols = None;
-            let cached = memo.get_or_insert_with(path, |path| {
+            let cached = memo.get_or_insert_in_census(path, census, |path| {
                 scan_file(path, deadline, |source, metadata, tree| {
                     hdl_symbols = Some(within_deadline(deadline, || {
                         FileParser::with_symbol_cache_generation(
@@ -132,7 +134,9 @@ fn run_metrics_scan_with_memo(
             } else if cached.language == "unknown" && downloaded::ambiguous_hdl_path(path) {
                 Some(0)
             } else {
-                hdl_symbols.unwrap_or_else(|| symbol_count(&cached.path, job, generation, deadline))
+                hdl_symbols.unwrap_or_else(|| {
+                    symbol_count(&cached.path, job, census, generation, deadline)
+                })
             };
             (cached, symbols)
         })
@@ -287,16 +291,22 @@ fn read_file_bytes(path: &Path) -> MetricRead {
 fn symbol_count(
     path: &Path,
     job: &crate::inspect::InspectJob,
+    census: Option<&crate::inspect::inventory::InspectInventory>,
     generation: Option<u64>,
     deadline: Option<Instant>,
 ) -> Option<usize> {
-    let metadata = fs::metadata(path).ok()?;
-    let mtime = metadata.modified().unwrap_or(UNIX_EPOCH);
+    let (mtime, size) = match census.and_then(|census| census.stamp(path)) {
+        Some(stamp) => (stamp.mtime, stamp.size),
+        None => {
+            let metadata = fs::metadata(path).ok()?;
+            (metadata.modified().unwrap_or(UNIX_EPOCH), metadata.len())
+        }
+    };
     let count = job
         .symbol_cache
         .read()
         .ok()?
-        .symbol_count_if_metadata_matches(path, mtime, metadata.len());
+        .symbol_count_if_metadata_matches(path, mtime, size);
     if let Some(count) = count {
         return Some(count);
     }
@@ -308,7 +318,7 @@ fn symbol_count(
         return Some(0);
     }
     let parse = || {
-        let _permit = super::source_text::source_scan_permit(metadata.len());
+        let _permit = super::source_text::source_scan_permit(size);
         if aft_base::work_deadline::expired() {
             return None;
         }
@@ -770,6 +780,34 @@ mod tests {
         assert!(retry.get("skipped_files").is_none());
         // Even a scan without time to parse can now use both tables.
         assert_eq!(scan(&job, Instant::now()), retry);
+    }
+
+    #[test]
+    fn a_counted_file_in_the_census_is_not_read_or_statted_again() {
+        use crate::inspect::inventory::InspectInventory;
+
+        let project = tempfile::tempdir().unwrap();
+        let root = crate::path_identity::canonicalize_normalized(project.path());
+        let file = root.join("lib.rs");
+        fs::write(&file, "fn alpha() {}\n").unwrap();
+        let job = metrics_job(&root, vec![file.clone()]);
+        let memo = Tier1FileMemo::default();
+        let scan = || {
+            run_metrics_scan_with_memo(&job, &memo, None)
+                .outcome
+                .unwrap()
+                .aggregate
+        };
+        let first = scan();
+        assert_eq!(first["files"], 1);
+
+        let mut census = InspectInventory::collect(&root, || true);
+        census.record_census(&[(file.clone(), SourceStamp::collect(&file).unwrap())]);
+        let census = std::sync::Arc::new(census).install();
+        fs::remove_file(&file).unwrap();
+        assert_eq!(scan(), first);
+        drop(census);
+        assert_eq!(scan()["files"], 0);
     }
 
     #[cfg(unix)]

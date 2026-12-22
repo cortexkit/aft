@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use super::entry_points;
 use super::job::canonicalize_normalized;
+use crate::cache_freshness::SourceStamp;
 
 #[derive(Debug)]
 #[doc(hidden)]
@@ -20,6 +21,9 @@ pub struct InspectInventory {
     // The source-only inventory used for background job admission cannot
     // answer entry-point discovery, even when it lists every source file.
     pub(super) implicit_entry_points: Option<Vec<PathBuf>>,
+    /// Each source's state as the request's opening census read it, without a
+    /// content hash. Empty for an inventory that was never part of a census.
+    stamps: HashMap<PathBuf, SourceStamp>,
 }
 
 #[cfg(test)]
@@ -373,6 +377,7 @@ pub fn for_background_job(root: &Path) -> Arc<InspectInventory> {
         sources: super::manager::scope_files(root, &scope),
         manifests: Vec::new(),
         implicit_entry_points: None,
+        stamps: HashMap::new(),
     })
 }
 
@@ -464,6 +469,26 @@ impl InspectInventory {
     #[doc(hidden)]
     pub fn install(self: &Arc<Self>) -> InventoryGuard {
         InventoryGuard(CURRENT.with(|slot| slot.replace(Some(Arc::clone(self)))))
+    }
+
+    /// Keeps the file states an opening census read, for the checks of that
+    /// request. Its closing census must cover the same files.
+    #[doc(hidden)]
+    pub fn record_census(&mut self, files: &[(PathBuf, SourceStamp)]) {
+        self.stamps = files.iter().cloned().collect();
+    }
+
+    pub(super) fn has_census(&self) -> bool {
+        !self.stamps.is_empty()
+    }
+
+    pub(super) fn stamp(&self, path: &Path) -> Option<&SourceStamp> {
+        self.stamps.get(path)
+    }
+
+    /// Whether both censuses found the same files in the same states.
+    pub(super) fn same_census(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other) || self.stamps == other.stamps
     }
 
     pub(super) fn matches(&self, root: &Path) -> bool {
@@ -562,6 +587,7 @@ impl InspectInventory {
             sources,
             manifests,
             implicit_entry_points: Some(implicit_entry_points),
+            stamps: HashMap::new(),
         })
     }
 
@@ -706,6 +732,7 @@ impl InspectInventory {
             sources,
             manifests,
             implicit_entry_points: Some(implicit_entry_points),
+            stamps: HashMap::new(),
         }
     }
 }
