@@ -238,6 +238,41 @@ fn name_keys_unattributed_fact_change_falls_back_to_whole_file_keys() {
     assert_eq!(keys, coarse);
 }
 
+/// No lookup can return an import that binds no name, so a Rust `use` leaf,
+/// recorded as its path alone, invalidates nothing in any form.
+#[test]
+fn name_keys_rust_use_lines_that_bind_no_name_invalidate_nothing() {
+    let old = blob("struct A; impl A { fn run(&self) {} }", "rust");
+    for line in [
+        "use a::B;",
+        "use a::B as C;",
+        "use a::B as _;",
+        "use a::*;",
+        "use a::{b::{C, D as E}, self};",
+        "use a::make;",
+        "fn body() { use a::B; }",
+    ] {
+        let new = blob(
+            &format!("{line} struct A; impl A {{ fn run(&self) {{}} }}"),
+            "rust",
+        );
+        assert_ne!(FileFacts::new(&old), FileFacts::new(&new), "{line}");
+        assert_eq!(diff("a.rs", &old, &new), BTreeSet::new(), "{line}");
+        assert_eq!(diff("a.rs", &new, &old), BTreeSet::new(), "{line}");
+    }
+    // A name the resolver can look up is still emitted, and so is a method
+    // that changed beside a `use` line.
+    let visible = blob(
+        "pub use a::B; struct A; impl A { fn run(&self) {} }",
+        "rust",
+    );
+    assert!(!diff("a.rs", &old, &visible).is_empty());
+    let method = blob("use a::B; struct A; impl A { fn stop(&self) {} }", "rust");
+    let keys = diff("a.rs", &old, &method);
+    assert!(keys.contains(&dependency::method("stop")), "{keys:?}");
+    assert!(keys.contains(&dependency::method("run")), "{keys:?}");
+}
+
 #[test]
 fn name_keys_rust_type_targets_record_absence_and_emit_target_changes() {
     let caller = blob("fn caller() {}", "rust");
