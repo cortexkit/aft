@@ -231,7 +231,9 @@ impl ProjectWatcher {
             })
             .map(|gap| gap.path.clone())
             .collect::<BTreeSet<_>>();
-        let unwatched = gaps.len() > refused.len();
+        // One path can have two gaps: `.cortexkit` is in the tree and is also
+        // watched directly.
+        let unwatched = gaps.iter().any(|gap| !refused.contains(&gap.path));
         if let Some(first) = gaps.first() {
             crate::slog_warn!(
                 "watcher could not watch {} path(s) under {}; first: {} ({:?})",
