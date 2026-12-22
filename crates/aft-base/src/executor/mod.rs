@@ -90,8 +90,10 @@ pub enum Lane {
     /// Call-ledger bookkeeping for keyed tool calls: the row a call writes
     /// before it dispatches, the settlement its terminal reply waits for
     /// before the transport writer may send it, the row reads a repeated call
-    /// makes while it waits for that settlement, and the ledger and grant
-    /// writes that end a scope. Each job is one short SQLite transaction
+    /// makes while it waits for that settlement, the pages and
+    /// acknowledgements of `late_results` that runners poll for, a person's
+    /// approval of a held shell call, and the ledger and grant writes that end
+    /// a scope. Each job is one short SQLite transaction
     /// behind the database's own mutex and touches no index state, so it takes
     /// no epoch gate and does not wait for readers, LSP or maintenance jobs,
     /// or a running writer. On the Mutating lane it would wait until every
