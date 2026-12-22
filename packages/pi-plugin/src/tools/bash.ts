@@ -588,6 +588,8 @@ interface BashStatusDetails {
   live_descendants_summary?: string;
   /** Text note saying which phase a still-running remote task has reached on the build server. */
   remote_phase_note?: string;
+  /** Set while AFT has seen no sign that a remote task's command started. */
+  remote_not_started?: boolean;
   /** Whether the files of a remote task that is not accepted yet may change. */
   remote_input_advice?: string;
   /** The build server's assigned job ID, present after it accepts a remote task. */
@@ -2126,6 +2128,7 @@ function formatWaitSummary(
     waited.limit_ms,
     watchRole.role === "primary" ? watchRole.capMs : undefined,
     completionOnlyTimeout,
+    details.remote_not_started,
   );
   if (waited.reason === "matched") {
     const stream = waited.match_stream ? ` in ${waited.match_stream}` : "";
@@ -2153,6 +2156,7 @@ function formatWaitSummary(
       taskIdArg: "task_id",
       timeoutParam: "timeout_ms",
       completionOnly: completionOnlyTimeout,
+      notStarted: details.remote_not_started,
     })}`;
   }
   if (waited.reason === "timeout") {

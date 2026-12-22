@@ -126,6 +126,7 @@ impl BgTask {
             admission_progress: remote::awaits_start(&state.metadata)
                 .then(|| state.remote_admission_progress.clone())
                 .flatten(),
+            not_started: remote::command_not_started(&state.metadata),
             // Before Accepted there is no command output; an accepted refusal
             // also never started. Accepted results keep the launch task handle.
             terminal: (state.metadata.is_terminal()
@@ -247,6 +248,7 @@ impl BgTask {
                     .map(|progress| progress.render(now_ms))
                     .or_else(|| remote::remote_phase_note(metadata, now_ms))
             }),
+            remote_not_started: remote::command_not_started(metadata),
         }
     }
 

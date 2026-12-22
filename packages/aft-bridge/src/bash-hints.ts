@@ -226,13 +226,15 @@ export function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> 
  * longer knows what bounded it. `limitMs` is undefined for a wait with no
  * deadline, and `capMs` is undefined when the caller is not bounded by the
  * configured cap (a delegated worker). `elapsedMs` must come from a monotonic
- * clock (see monotonicNowMs).
+ * clock (see monotonicNowMs). `notStarted` is for a build-server job that has
+ * shown no sign of starting its command, which must not be called running.
  */
 export function formatWatchWaited(
   elapsedMs: number,
   limitMs: number | undefined,
   capMs: number | undefined,
   stillRunning = false,
+  notStarted = false,
 ): string {
   let limit: string;
   if (limitMs === undefined) limit = "no wait limit";
@@ -240,7 +242,7 @@ export function formatWatchWaited(
   else limit = `limit ${limitMs}ms`;
   const elapsed = `${Math.round(elapsedMs)}ms`;
   return stillRunning
-    ? `Still running after ${elapsed} of waiting (${limit})`
+    ? `${notStarted ? "Not started yet" : "Still running"} after ${elapsed} of waiting (${limit})`
     : `Waited ${elapsed} (${limit})`;
 }
 
@@ -396,15 +398,20 @@ export function workerWatchStillRunning(options: {
   taskIdArg?: string;
   timeoutParam?: string;
   completionOnly?: boolean;
+  /** AFT saw no sign that the build-server job started its command. */
+  notStarted?: boolean;
 }): string {
   const taskIdArg = options.taskIdArg ?? "taskId";
   const timeoutParam = options.timeoutParam ?? "timeoutMs";
   const ran =
-    options.ranMs === undefined ? "" : ` It has run for ${formatWaitDuration(options.ranMs)}.`;
+    options.ranMs === undefined || options.notStarted
+      ? ""
+      : ` It has run for ${formatWaitDuration(options.ranMs)}.`;
   const tail = outputTail(options.output);
   const output = tail === "" ? "No output yet." : `Recent output:\n${tail}`;
   if (options.completionOnly) return `${ran} ${WORKER_KEEP_WAITING}\n${output}`;
-  return `The command is still running after ${formatWaitDuration(options.waitedMs)} of watching; this is not a failure.${ran} Call bash_watch({ ${taskIdArg}: "${options.taskId}" }) again to keep waiting (without ${timeoutParam} a watch waits up to the worker wait limit, then reports it is still running), or bash_kill({ ${taskIdArg}: "${options.taskId}" }) if it should have finished by now. Don't report a result until it finishes.\n${output}`;
+  const state = options.notStarted ? "hasn't started yet," : "is still running";
+  return `The command ${state} after ${formatWaitDuration(options.waitedMs)} of watching; this is not a failure.${ran} Call bash_watch({ ${taskIdArg}: "${options.taskId}" }) again to keep waiting (without ${timeoutParam} a watch waits up to the worker wait limit, then reports it is still running), or bash_kill({ ${taskIdArg}: "${options.taskId}" }) if it should have finished by now. Don't report a result until it finishes.\n${output}`;
 }
 
 /**

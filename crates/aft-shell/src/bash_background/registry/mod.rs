@@ -678,6 +678,7 @@ struct CachedRunonLaunchState {
     inputs_copied: bool,
     progress: remote::RemoteProgress,
     admission_progress: Option<remote::RemoteAdmissionProgress>,
+    not_started: bool,
     terminal: Option<BgTaskSnapshot>,
 }
 
@@ -786,6 +787,10 @@ pub struct BgTaskSnapshot {
     /// or running with the runner's stop deadline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_phase_note: Option<String>,
+    /// AFT has seen no sign that a live remote task's command started, so no
+    /// text may say that it runs. False also when an old record can't tell.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub remote_not_started: bool,
 }
 
 impl BgTaskSnapshot {

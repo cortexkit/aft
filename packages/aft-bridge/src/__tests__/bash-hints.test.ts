@@ -302,6 +302,35 @@ describe("worker still-running texts", () => {
     expect(text.endsWith("line 30")).toBe(true);
   });
 
+  test("a job that has not started is never called running, and the rest stays", () => {
+    const watch = {
+      taskId: "bash-1",
+      waitedMs: 600_000,
+      ranMs: 660_000,
+      output: "",
+    };
+    const running = workerWatchStillRunning(watch);
+    const waiting = workerWatchStillRunning({ ...watch, notStarted: true });
+    expect(waiting).toStartWith("The command hasn't started yet, after 10 minutes of watching;");
+    expect(waiting).toBe(
+      running
+        .replace("The command is still running after", "The command hasn't started yet, after")
+        .replace(" It has run for 11 minutes.", ""),
+    );
+    expect(workerWatchStillRunning({ ...watch, completionOnly: true, notStarted: true })).toBe(
+      workerWatchStillRunning({ ...watch, completionOnly: true }).replace(
+        " It has run for 11 minutes.",
+        "",
+      ),
+    );
+    expect(formatWatchWaited(8_451, 8_400, undefined, true, true)).toBe(
+      "Not started yet after 8451ms of waiting (limit 8400ms)",
+    );
+    expect(formatWatchWaited(8_451, 8_400, undefined, false, true)).toBe(
+      "Waited 8451ms (limit 8400ms)",
+    );
+  });
+
   test("Pi spellings and an empty output are honoured", () => {
     const text = workerWatchStillRunning({
       taskId: "bash-2",

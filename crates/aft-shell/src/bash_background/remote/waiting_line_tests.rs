@@ -104,8 +104,21 @@ impl Job {
             .admission_note
     }
 
+    /// The reminder's line. Every other text about the same job reads the
+    /// snapshot, so the two must agree on whether the command started.
     fn reminder(&self) -> Option<String> {
-        reminder(&self.registry, &self.task_id)
+        let line = reminder(&self.registry, &self.task_id);
+        let snapshot = self.registry.observed_status(&self.task_id, "session", 0);
+        assert_eq!(
+            snapshot.unwrap().remote_not_started,
+            line.as_ref().is_some_and(|line| line.contains(QUEUED)),
+            "{line:?}"
+        );
+        line
+    }
+
+    fn not_started(&self) -> bool {
+        self.registry.runon_not_started(&self.task_id, "session")
     }
 }
 
@@ -197,6 +210,7 @@ fn waiting_line_follows_every_step_until_the_command_starts() {
     assert_eq!(job.status().as_deref(), Some(line));
     assert_eq!(job.reply_line().as_deref(), Some(line));
     assert_eq!(job.reminder(), reminders[5]);
+    assert!(job.not_started());
     // Retries, cancellation and time limits read only the saved record and the
     // stream position.
     assert_eq!(serde_json::to_value(job.metadata()).unwrap(), saved);
@@ -211,6 +225,7 @@ fn waiting_line_follows_every_step_until_the_command_starts() {
     );
     assert_eq!(job.reply_line(), None);
     assert_eq!(job.reminder(), reminders[6]);
+    assert!(!job.not_started());
 }
 
 #[test]

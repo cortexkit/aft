@@ -14,7 +14,7 @@ mod output_progress;
 mod phase_timing;
 pub use phase_timing::RemotePhase;
 pub(crate) use phase_timing::{
-    admission_now_ms, awaits_start, remote_phase_note, remote_reminder_timing,
+    admission_now_ms, awaits_start, command_not_started, remote_phase_note, remote_reminder_timing,
     RemoteAdmissionProgress,
 };
 #[cfg(unix)]

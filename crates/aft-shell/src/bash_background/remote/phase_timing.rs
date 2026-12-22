@@ -258,6 +258,15 @@ pub(crate) fn remote_reminder_timing(
     }
 }
 
+/// Whether AFT has no sign that the task's remote command started. Uses the
+/// reminder's own decision, so no two texts can disagree about the same job.
+pub(crate) fn command_not_started(metadata: &PersistedTask) -> bool {
+    matches!(
+        remote_reminder_timing(metadata, metadata.started_at),
+        Some(BashRemoteTiming::Queued { .. })
+    )
+}
+
 /// Describe the remote phase for bash_status and bash_watch, using the durable
 /// start observation when available. A refusal still awaiting retry
 /// is submitting; a final refusal, a finished task or a local task has no note.

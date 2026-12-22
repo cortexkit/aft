@@ -303,6 +303,47 @@ pub fn format_worker_wait_limit_message(
     task_id: &str,
     limit_ms: u64,
     ran_ms: u64,
+    tail: Option<&str>,
+    caller: WaitLimitCaller,
+    bash_watch_available: bool,
+    hints: BashHintNames,
+) -> String {
+    wait_limit_message(
+        task_id,
+        limit_ms,
+        Some(ran_ms),
+        tail,
+        caller,
+        bash_watch_available,
+        hints,
+    )
+}
+
+/// The same reply for a remote job whose command AFT has not seen start.
+pub fn format_not_started_wait_limit_message(
+    task_id: &str,
+    limit_ms: u64,
+    tail: Option<&str>,
+    caller: WaitLimitCaller,
+    bash_watch_available: bool,
+    hints: BashHintNames,
+) -> String {
+    wait_limit_message(
+        task_id,
+        limit_ms,
+        None,
+        tail,
+        caller,
+        bash_watch_available,
+        hints,
+    )
+}
+
+/// `ran_ms` is `None` when the command has not started.
+fn wait_limit_message(
+    task_id: &str,
+    limit_ms: u64,
+    ran_ms: Option<u64>,
     // `None` when the reply was built without reading the task's output (a
     // reply prepared ahead of time so it needs no task lock). Saying "No output
     // yet" there would be a false claim about a command that may have printed.
@@ -313,7 +354,20 @@ pub fn format_worker_wait_limit_message(
 ) -> String {
     let task_arg = hints.task_id;
     let limit = format_wait_limit(limit_ms);
-    let ran = format_seconds(ran_ms);
+    let ran = ran_ms.map_or_else(String::new, |ms| {
+        format!(" It has run for {}.", format_seconds(ms))
+    });
+    // A job still waiting for its machine must not be described as running.
+    let opening = match (caller, ran_ms) {
+        (WaitLimitCaller::Primary, Some(_)) => {
+            format!("The wait ended; the command is still running in the background as {task_id}")
+        }
+        (WaitLimitCaller::Primary, None) => {
+            format!("The wait ended; the command hasn't started yet, after {limit}")
+        }
+        (_, Some(_)) => format!("The command is still running after {limit}"),
+        (_, None) => format!("The command hasn't started yet, after {limit}"),
+    };
     let output = match tail.map(str::trim_end) {
         None => format!(
             "Its output was not read for this reply; use bash_status({{ {task_arg}: \"{task_id}\" }}) to see it."
@@ -334,13 +388,13 @@ pub fn format_worker_wait_limit_message(
     };
     match caller {
         WaitLimitCaller::RunnerWorker => format!(
-            "The command is still running after {limit}, so it now runs in the background as {task_id}; it was not killed. Its result reaches you when it ends, even after you end your turn. It has run for {ran}. {next_step}, or stop it with bash_kill({{ {task_arg}: \"{task_id}\" }}) if it should have finished by now. Don't report a result until it finishes.\n{output}"
+            "{opening}, so it now runs in the background as {task_id}; it was not killed. Its result reaches you when it ends, even after you end your turn.{ran} {next_step}, or stop it with bash_kill({{ {task_arg}: \"{task_id}\" }}) if it should have finished by now. Don't report a result until it finishes.\n{output}"
         ),
         WaitLimitCaller::PluginWorker => format!(
-            "The command is still running after {limit}, so it now runs in the background as {task_id}; it was not killed. It has run for {ran}. It won't wake you when it finishes. {next_step}, or stop it with bash_kill({{ {task_arg}: \"{task_id}\" }}) if it should have finished by now. Don't report a result until it finishes.\n{output}"
+            "{opening}, so it now runs in the background as {task_id}; it was not killed.{ran} It won't wake you when it finishes. {next_step}, or stop it with bash_kill({{ {task_arg}: \"{task_id}\" }}) if it should have finished by now. Don't report a result until it finishes.\n{output}"
         ),
         WaitLimitCaller::Primary => format!(
-            "The wait ended; the command is still running in the background as {task_id}. A completion notice will bring the result. It has run for {ran}. Don't poll bash_status. {next_step}, or stop it with bash_kill({{ {task_arg}: \"{task_id}\" }}) if it should have finished by now. Don't report a result until it finishes.\n{output}"
+            "{opening}. A completion notice will bring the result.{ran} Don't poll bash_status. {next_step}, or stop it with bash_kill({{ {task_arg}: \"{task_id}\" }}) if it should have finished by now. Don't report a result until it finishes.\n{output}"
         ),
     }
 }
@@ -938,21 +992,22 @@ pub fn promote_bash(
                 .as_ref()
                 .map(|snapshot| snapshot.output_preview.as_str())
                 .unwrap_or_default();
+            let not_started = snapshot
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.remote_not_started);
+            let message = wait_limit_message(
+                task_id,
+                wait_window_ms,
+                (!not_started).then_some(ran_ms),
+                Some(tail),
+                wait_limit_caller,
+                bash_watch_available,
+                hints,
+            );
             Response::success(
                 request_id,
                 json!({
-                    "output": format!(
-                        "{}{deadline_note}",
-                        format_worker_wait_limit_message(
-                            task_id,
-                            wait_window_ms,
-                            ran_ms,
-                            Some(tail),
-                            wait_limit_caller,
-                            bash_watch_available,
-                            hints,
-                        )
-                    ),
+                    "output": format!("{message}{deadline_note}"),
                     "duration_ms": ran_ms,
                     "task_id": task_id,
                     "status": "running",
@@ -1916,6 +1971,7 @@ mod tests {
             elapsed_ms: None,
             remote_job_id: None,
             remote_phase_note: None,
+            remote_not_started: false,
         }
     }
 
@@ -2664,6 +2720,42 @@ mod tests {
         ];
         for text in &primary {
             assert!(text.contains("completion reminder"), "{text}");
+        }
+    }
+
+    #[test]
+    fn wait_limit_reply_for_a_job_that_has_not_started_changes_only_what_says_it_runs() {
+        for (caller, started, not_started) in [
+            (
+                WaitLimitCaller::RunnerWorker,
+                "The command is still running after 10 minutes, so it now runs in the background as bash-1;",
+                "The command hasn't started yet, after 10 minutes, so it now runs in the background as bash-1;",
+            ),
+            (
+                WaitLimitCaller::PluginWorker,
+                "The command is still running after 10 minutes, so it now runs in the background as bash-1;",
+                "The command hasn't started yet, after 10 minutes, so it now runs in the background as bash-1;",
+            ),
+            (
+                WaitLimitCaller::Primary,
+                "The wait ended; the command is still running in the background as bash-1. A completion",
+                "The wait ended; the command hasn't started yet, after 10 minutes. A completion",
+            ),
+        ] {
+            let running = format_worker_wait_limit_message(
+                "bash-1", 600_000, 600_000, Some(""), caller, true, CATALOG,
+            );
+            let waiting = format_not_started_wait_limit_message(
+                "bash-1", 600_000, Some(""), caller, true, CATALOG,
+            );
+            assert!(waiting.starts_with(not_started), "{waiting}");
+            assert!(running.contains(" It has run for 600s."), "{running}");
+            assert_eq!(
+                waiting,
+                running
+                    .replace(started, not_started)
+                    .replace(" It has run for 600s.", "")
+            );
         }
     }
 
