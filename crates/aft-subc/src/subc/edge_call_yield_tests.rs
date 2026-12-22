@@ -397,7 +397,7 @@ async fn held_watch_whose_route_closed_answers_a_second_route_of_its_session() {
 }
 
 #[tokio::test]
-async fn stop_after_the_route_closed_ends_a_held_watch_and_leaves_its_task() {
+async fn stop_after_the_route_closed_ends_a_held_watch_and_its_task() {
     let mut watching = Watching::start("watch-stop-after-close", End::TaskExit).await;
     watching.restart_hold().await;
     watching.close_route().await;
@@ -408,9 +408,10 @@ async fn stop_after_the_route_closed_ends_a_held_watch_and_leaves_its_task() {
         .await;
     let settled = watching.settled().await;
     let body: Value = serde_json::from_slice(&settled.body).unwrap();
-    assert_ne!(body["isError"], true, "{body}");
-    assert_eq!(body["structuredContent"]["status"], "running", "{body}");
-    assert!(watching.task_runs());
+    // A Stop also ends the chat's own commands, and that can come first.
+    let status = body["structuredContent"]["status"].as_str();
+    assert!(matches!(status, Some("running" | "killed")), "{body}");
+    until("the Stop ends the command", || !watching.task_runs()).await;
     watching.finish().await;
 }
 
