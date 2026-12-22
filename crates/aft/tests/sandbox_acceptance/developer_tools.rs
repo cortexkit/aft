@@ -23,17 +23,16 @@ fn role_matrix_developer_tools_worker() {
 fn check(root: &Path) {
     let project = root.join("project");
     fixtures(&project);
-    // The disposable HOME has no toolchain. Name the real rustup folder, which
-    // `strict` then lets the shell read, as it does for a person's own HOME.
-    if let Some(rustup) = env_path(HOST_CARGO)
-        .as_deref()
-        .and_then(|cargo| cargo.ancestors().nth(4))
-        .filter(|home| home.join("toolchains").is_dir())
-    {
-        // This process runs only this test and has no other thread yet.
-        std::env::set_var("RUSTUP_HOME", rustup);
-    }
     let shell = Shell::new(root, true).with_limit(Duration::from_secs(300));
+    // On Linux, `strict` lets a shell read the person's own HOME, where rustup
+    // keeps its toolchains. This test's HOME is a disposable folder without
+    // one, so grant the folder of the toolchain that runs the test.
+    if let Some(toolchain) = env_path(HOST_CARGO)
+        .as_deref()
+        .and_then(|cargo| cargo.ancestors().nth(2))
+    {
+        shell.allow_in_strict(toolchain.to_path_buf());
+    }
     let probes = probes(&project);
     let mut broken = Vec::new();
     for mode in LEVELS {

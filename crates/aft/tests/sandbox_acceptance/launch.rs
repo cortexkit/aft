@@ -114,6 +114,12 @@ impl Shell {
             .update_config(|config| config.sandbox.read_deny.push(path));
     }
 
+    /// Let commands at the `strict` level use a folder outside the project.
+    pub(super) fn allow_in_strict(&self, path: PathBuf) {
+        self.ctx
+            .update_config(|config| config.sandbox.write_allow.push(path));
+    }
+
     pub(super) fn run_task(
         &self,
         mode: SandboxMode,
