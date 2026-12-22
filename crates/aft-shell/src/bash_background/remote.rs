@@ -2576,6 +2576,13 @@ impl BgTaskRegistry {
         initial: Option<(preflight::Request, LocalFallback)>,
         timings: Option<exec::LaunchTimings>,
     ) -> Result<(), String> {
+        // A caller's wait can end before the runner's first record. Its reply
+        // reads only this projection, so it must exist by then.
+        if let Ok(state) = task.state.lock() {
+            if !state.metadata.is_terminal() {
+                task.publish_runon_launch_state(&state);
+            }
+        }
         {
             // A finished task whose owed runner cancel the startup pass
             // (`start_owed_cancel_pass`) sends or has sent gets no worker:

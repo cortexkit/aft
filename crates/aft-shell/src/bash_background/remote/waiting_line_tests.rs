@@ -145,6 +145,17 @@ fn reminder(registry: &BgTaskRegistry, task_id: &str) -> Option<String> {
 }
 
 #[test]
+fn waiting_line_job_without_any_record_has_not_started() {
+    let job = Job::submitted();
+    let task = job.registry.task(&job.task_id).unwrap();
+    // The worker itself isn't part of this, so let it seem to run already.
+    task.remote_worker_running
+        .store(true, std::sync::atomic::Ordering::Release);
+    job.registry.resume_remote_task(&job.task_id).unwrap();
+    assert!(job.not_started());
+}
+
+#[test]
 fn waiting_line_follows_every_step_until_the_command_starts() {
     let mut job = Job::submitted();
     let still = |after: &str, timing: &str| {

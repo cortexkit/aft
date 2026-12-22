@@ -110,6 +110,9 @@ fn short_patterns_are_refused() {
             ("pkill -u me 0", short_pattern("pkill", "0")),
             ("pkill -f 'vite dev|0'", short_pattern("pkill", "0")),
             ("pkill -f '.*|gate.sh'", short_pattern("pkill", ".*")),
+            ("pkill -f '[n]ode|0'", short_pattern("pkill", "0")),
+            ("pkill -f 'gate\\.sh|0'", short_pattern("pkill", "0")),
+            ("pkill -f '(node|0)'", short_pattern("pkill", "(node|0)")),
             ("pkill -n 0", short_pattern("pkill", "0")),
             ("pkill -- 0", short_pattern("pkill", "0")),
             ("pkill -x \"foo $X\" 0", short_pattern("pkill", "0")),
@@ -124,6 +127,7 @@ fn short_patterns_are_refused() {
             // `-l` prints each kill command on macOS and still sends the signal.
             ("pkill -l -f 0", short_pattern("pkill", "0")),
             ("killall -m '.'", short_pattern("killall", ".")),
+            ("killall -m 'g++'", short_pattern("killall", "g++")),
         ],
     );
     assert_refused(
@@ -135,6 +139,7 @@ fn short_patterns_are_refused() {
             // `-s` takes a signal here; it only shows what would happen on macOS.
             ("killall -s KILL 0", short_pattern("killall", "0")),
             ("killall -g sh", short_pattern("killall", "sh")),
+            ("killall -r 'g++'", short_pattern("killall", "g++")),
         ],
     );
     assert_allowed(
@@ -142,6 +147,9 @@ fn short_patterns_are_refused() {
         &[
             "pkill node",
             "pkill -f '[n]ode'",
+            "pkill -f 'vite [|] dev'",
+            "pkill -f '(vite|next) dev'",
+            "killall g++",
             "pkill -f 'a\\.sh'",
             "pkill -P 12 0",
             "pkill -P12 0",
@@ -333,7 +341,10 @@ fn literal_characters_leave_out_regex_signs() {
         ("[^a]", 0),
         ("[n]ode", 4),
         ("a{2,3}", 1),
-        ("(a|b)?", 2),
+        ("(a|b)?", 1),
+        ("node (dev|0)", 6),
+        ("(server|x)y|[n]ode", 2),
+        ("a\\|b", 3),
         ("\\.\\w", 1),
         ("gate.sh", 6),
     ] {

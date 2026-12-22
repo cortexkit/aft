@@ -315,6 +315,9 @@ struct ByNameSyntax {
     signal_only_first: bool,
     /// macOS pkill reads an option after a pattern as one more expression.
     late_option_is_pattern: bool,
+    /// Options that make the names regular expressions, or `None` when they
+    /// always are.
+    expressions: Option<&'static [&'static str]>,
     /// Options that print something and signal no process.
     show_only: &'static [&'static str],
     /// Options that limit the command to a parent, group, terminal, session
@@ -335,6 +338,7 @@ const PKILL_MACOS: ByNameSyntax = ByNameSyntax {
     options_follow_patterns: false,
     signal_only_first: true,
     late_option_is_pattern: true,
+    expressions: None,
     show_only: &[],
     limits: &["P", "g", "t", "F"],
     narrows: &["n", "o", "v"],
@@ -380,6 +384,7 @@ const PKILL_LINUX: ByNameSyntax = ByNameSyntax {
     options_follow_patterns: true,
     signal_only_first: false,
     late_option_is_pattern: false,
+    expressions: None,
     show_only: &[],
     limits: &[
         "P", "g", "t", "F", "s", "parent", "pgroup", "terminal", "pidfile", "session",
@@ -413,6 +418,7 @@ const KILLALL_MACOS: ByNameSyntax = ByNameSyntax {
     options_follow_patterns: false,
     signal_only_first: false,
     late_option_is_pattern: false,
+    expressions: Some(&["m"]),
     show_only: &["d", "l", "s"],
     limits: &["t"],
     narrows: &["c"],
@@ -446,6 +452,7 @@ const KILLALL_LINUX: ByNameSyntax = ByNameSyntax {
     options_follow_patterns: true,
     signal_only_first: false,
     late_option_is_pattern: false,
+    expressions: Some(&["r", "regexp"]),
     // `-s` takes a signal name here, unlike on macOS.
     show_only: &["V", "l", "list", "version"],
     limits: &[],
@@ -545,8 +552,16 @@ fn judge_by_name(
                 program == "pkill" || *index == 0 || !word.text.starts_with('-')
             })
             .filter_map(|(_, word)| word.literal())
-            .map(shortest_alternative)
-            .filter(|pattern| literal_characters(pattern) < MIN_LITERAL_CHARACTERS)
+            // `killall g++` names exactly one program, so every sign counts.
+            .filter_map(|name| {
+                let (pattern, literals) = if syntax.expressions.is_none_or(|on| has(on)) {
+                    let pattern = shortest_alternative(name);
+                    (pattern, literal_characters(pattern))
+                } else {
+                    (name, name.chars().count())
+                };
+                (literals < MIN_LITERAL_CHARACTERS).then_some(pattern)
+            })
             .map(|pattern| Problem::ShortPattern {
                 program: program.to_owned(),
                 pattern: pattern.to_owned(),
@@ -612,53 +627,100 @@ fn is_null_signal(signal: &str) -> bool {
 }
 
 /// The alternative with the fewest literal characters: in `server|0`, the `0`
-/// alone already matches unrelated programs. Alternatives in a group share the
-/// text around it, and `[|]` or `\|` is a plain character, so such a pattern
-/// stays whole.
+/// alone already matches unrelated programs.
 fn shortest_alternative(pattern: &str) -> &str {
-    if pattern.contains(['(', '[', '\\']) {
-        return pattern;
+    let mut alternatives = Vec::new();
+    let mut start = 0;
+    let mut depth = 0_usize;
+    let mut chars = pattern.char_indices();
+    while let Some((at, ch)) = chars.next() {
+        match ch {
+            '\\' => {
+                chars.next();
+            }
+            '[' => {
+                class_members(chars.by_ref().map(|(_, ch)| ch));
+            }
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            '|' if depth == 0 => {
+                alternatives.push(&pattern[start..at]);
+                start = at + 1;
+            }
+            _ => {}
+        }
     }
-    pattern
-        .split('|')
+    alternatives.push(&pattern[start..]);
+    alternatives
+        .into_iter()
         .min_by_key(|alternative| literal_characters(alternative))
         .unwrap_or(pattern)
 }
 
-/// Count the characters a match must contain. A one-character class such as
-/// `[n]` in `[n]ode` stands for that character; larger classes don't.
+/// Count the characters a match must contain; alternatives count as their
+/// shortest one. A one-character class such as `[n]` in `[n]ode` stands for
+/// that character; larger classes don't.
 fn literal_characters(pattern: &str) -> usize {
-    let mut count = 0;
+    /// One group: its shortest finished alternative, and the current one.
+    #[derive(Default)]
+    struct Group {
+        shortest: Option<usize>,
+        current: usize,
+    }
+    impl Group {
+        fn count(&self) -> usize {
+            self.shortest
+                .map_or(self.current, |shortest| shortest.min(self.current))
+        }
+    }
+    let mut outer = Vec::new();
+    let mut group = Group::default();
     let mut chars = pattern.chars().peekable();
     while let Some(ch) = chars.next() {
         match ch {
-            '^' | '$' | '.' | '*' | '+' | '?' | '(' | ')' | '|' | ']' | '}' => {}
+            '^' | '$' | '.' | '*' | '+' | '?' | ']' | '}' => {}
+            '|' => {
+                group.shortest = Some(group.count());
+                group.current = 0;
+            }
+            '(' => outer.push(std::mem::take(&mut group)),
+            ')' => {
+                if let Some(parent) = outer.pop() {
+                    let count = group.count();
+                    group = parent;
+                    group.current += count;
+                }
+            }
             // `\.` is a plain dot, while `\w` or `\b` is another regex sign.
             '\\' => {
                 if chars.next().is_some_and(|next| !next.is_alphanumeric()) {
-                    count += 1;
+                    group.current += 1;
                 }
             }
-            '[' => {
-                let mut members = 0;
-                while let Some(member) = chars.next() {
-                    if member == ']' && members > 0 {
-                        break;
-                    }
-                    members += 1;
-                }
-                count += usize::from(members == 1);
-            }
+            '[' => group.current += usize::from(class_members(chars.by_ref()) == 1),
             '{' => {
                 while chars
                     .next_if(|next| next.is_ascii_digit() || *next == ',')
                     .is_some()
                 {}
             }
-            _ => count += 1,
+            _ => group.current += 1,
         }
     }
-    count
+    // An unclosed group is a broken pattern; its text still counts.
+    outer.iter().map(Group::count).sum::<usize>() + group.count()
+}
+
+/// Read a character class up to its `]` and count its members.
+fn class_members(chars: impl Iterator<Item = char>) -> usize {
+    let mut members = 0;
+    for member in chars {
+        if member == ']' && members > 0 {
+            break;
+        }
+        members += 1;
+    }
+    members
 }
 
 /// Whether `kill` gets the target -1, which stands for every process of the
