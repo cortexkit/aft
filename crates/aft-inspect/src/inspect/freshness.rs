@@ -54,3 +54,29 @@ pub fn verify_contribution_file(
 pub fn contribution_is_fresh(path: &Path, cached: impl Into<SourceStamp>) -> bool {
     verify_contribution_file(path, cached).is_fresh()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A check that finds only new times renews the stamp. An edit during that
+    /// check must not be renewed with it.
+    #[test]
+    fn renewed_stamp_describes_the_file_before_it_was_hashed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.ts");
+        std::fs::write(&path, "old").unwrap();
+        let stamp = SourceStamp::collect(&path).unwrap();
+        filetime::set_file_mtime(&path, filetime::FileTime::from_unix_time(1, 0)).unwrap();
+        let edited = path.clone();
+        cache_freshness::after_next_hash_for_test(move || {
+            std::fs::write(edited, "edited").unwrap();
+        });
+        let renewed = verify_contribution_file(&path, stamp).freshness().unwrap();
+        assert_ne!(renewed, stamp);
+        assert_eq!(
+            verify_contribution_file(&path, renewed),
+            ContributionFreshness::Stale
+        );
+    }
+}

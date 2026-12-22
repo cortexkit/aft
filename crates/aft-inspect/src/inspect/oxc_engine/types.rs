@@ -335,6 +335,6 @@ impl OxcEngineResult {
         self.stamps
             .get(path)
             .copied()
-            .or_else(|| path.exists().then(|| SourceStamp::unproven(zero_hash())))
+            .or_else(|| path.exists().then(|| SourceStamp::unread(None)))
     }
 }

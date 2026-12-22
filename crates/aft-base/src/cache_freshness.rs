@@ -27,6 +27,19 @@ thread_local! {
 #[cfg(any(debug_assertions, any(test, feature = "test-support")))]
 static WATCHED_HASH_FILE: OnceLock<Mutex<Option<(PathBuf, usize)>>> = OnceLock::new();
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static AFTER_NEXT_HASH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `edit` once, right after this thread next hashed a file.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn after_next_hash_for_test(edit: impl FnOnce() + 'static) {
+    AFTER_NEXT_HASH.with(|hook| *hook.borrow_mut() = Some(Box::new(edit)));
+}
+
 const VERIFY_MEMO_TTL: Duration = Duration::from_secs(10 * 60);
 static VERIFY_MEMO: OnceLock<Mutex<VerifyMemo>> = OnceLock::new();
 
@@ -130,6 +143,15 @@ impl SourceStamp {
         }
     }
 
+    /// The stamp of a failed read: the file's state from before it, or an
+    /// unproven one. The text wasn't read, so its hash is zero.
+    pub fn unread(before: Option<&fs::Metadata>) -> Self {
+        before.map_or_else(
+            || Self::unproven(zero_hash()),
+            |metadata| Self::new(metadata, zero_hash()),
+        )
+    }
+
     pub fn from_parts(freshness: FileFreshness, changed_ns: Option<i64>) -> Self {
         Self {
             freshness,
@@ -231,6 +253,10 @@ pub fn hash_file_if_small(path: &Path, size: u64) -> std::io::Result<Option<blak
     // The same read-policy gate as `project_content::read`, but streamed.
     // The work counters match what that read and `hash_bytes` record.
     let (hash, bytes_read) = hash_small_reader(crate::project_content::open(path)?)?;
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(hook) = AFTER_NEXT_HASH.with(|hook| hook.borrow_mut().take()) {
+        hook();
+    }
     let work = &crate::io_accounting::WORK;
     work.content_read_bytes
         .fetch_add(bytes_read, std::sync::atomic::Ordering::Relaxed);
@@ -699,6 +725,18 @@ pub mod tests {
 
     pub fn write(path: &Path, bytes: &[u8]) {
         fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn stamp_describes_the_file_before_it_was_hashed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        write(&path, b"old");
+        let edited = path.clone();
+        after_next_hash_for_test(move || write(&edited, b"edited"));
+        let stamp = SourceStamp::collect(&path).unwrap();
+        assert_eq!(stamp.content_hash, hash_bytes(b"old"));
+        assert!(!stamp.matches_metadata(&fs::metadata(&path).unwrap()));
     }
 
     #[test]

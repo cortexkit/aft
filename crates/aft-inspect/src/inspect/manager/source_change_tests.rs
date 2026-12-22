@@ -2,6 +2,7 @@
 //! restores the old modification time, and a file that is gone.
 
 use super::super::oxc_engine::CROSS_FILE_ANALYSIS_HOOK;
+use super::super::scanners::source_text::{break_during_next_read, replace_after_next_read};
 use super::*;
 use crate::config::Config;
 use crate::parser::SymbolCache;
@@ -137,6 +138,43 @@ fn cycles_read_a_file_made_readable_during_a_scan() {
     read_a_file_made_readable_during_a_scan(InspectCategory::Cycles);
 }
 
+/// The file changes right after its text was read, before the scan records which
+/// state of the file that text came from.
+#[test]
+fn edit_right_after_a_file_was_read_is_seen_by_the_next_run() {
+    let app = |project: &Project| project.snapshot.project_root.join("src/app.ts");
+    let project = Project::new(&[("src/util.ts", UTIL), ("src/app.ts", "export {};\n")]);
+    replace_after_next_read(&app(&project), APP);
+    let during = project.run(InspectCategory::UnusedExports);
+    assert_eq!(during["count"], 2, "{during:#}");
+    project.assert_cache_agrees(InspectCategory::UnusedExports, 1);
+
+    let project = Project::new(&[
+        ("src/util.ts", "import './app';\nexport const util = 1;\n"),
+        ("src/app.ts", "export {};\n"),
+    ]);
+    replace_after_next_read(&app(&project), "import './util';\nexport {};\n");
+    let during = project.run(InspectCategory::Cycles);
+    assert_eq!(during["count"], 0, "{during:#}");
+    project.assert_cache_agrees(InspectCategory::Cycles, 1);
+}
+
+#[test]
+fn file_broken_only_while_it_was_read_is_read_again() {
+    let oversized = oversized_app().into_bytes();
+    for category in [InspectCategory::UnusedExports, InspectCategory::Cycles] {
+        for broken in [oversized.clone(), vec![0xff]] {
+            let project = Project::new(&[("src/util.ts", UTIL), ("src/app.ts", APP)]);
+            let app = project.snapshot.project_root.join("src/app.ts");
+            break_during_next_read(&app, broken);
+            let during = project.run(category);
+            assert_eq!(during["complete"], false, "{during:#}");
+            let unused = category == InspectCategory::UnusedExports;
+            project.assert_cache_agrees(category, u64::from(unused));
+        }
+    }
+}
+
 /// Windows records no change time, so this edit stays unseen there.
 #[cfg(unix)]
 #[test]
@@ -263,5 +301,31 @@ fn only_the_link_out_of_the_project_carries_its_gap() {
         assert_eq!((gone.len(), kept.len()), (1, 1));
         let without_link = roll_up_tier2_contributions(&job, &kept);
         assert_eq!(without_link["complete"], true, "{without_link:#}");
+    }
+}
+
+/// Both files are the same size and neither is hashed, but only the oversized
+/// one leaves a gap.
+#[test]
+fn oversized_and_generated_files_of_one_size_get_their_own_answers() {
+    let oversized = oversized_app();
+    let generated = super::super::scanners::source_text::handwritten_graph_source_for_test(
+        oversized.len(),
+        "// @generated\n",
+    );
+    let category = InspectCategory::UnusedExports;
+    for (before, after, complete) in [
+        (&oversized, &generated, true),
+        (&generated, &oversized, false),
+    ] {
+        let project = Project::new(&[("src/util.ts", UTIL), ("src/app.ts", before)]);
+        let first = project.run(category);
+        assert_eq!(first["complete"], !complete, "{first:#}");
+        project.write("src/app.ts", after);
+        let cold = project.run_without_cache(category);
+        assert_eq!(cold["complete"], complete, "{cold:#}");
+        let warm = project.run(category);
+        assert_eq!(warm["complete"], cold["complete"], "{warm:#}");
+        assert_eq!(warm["count"], cold["count"], "{warm:#}");
     }
 }

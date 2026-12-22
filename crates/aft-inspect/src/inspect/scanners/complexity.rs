@@ -476,9 +476,11 @@ fn scan_file(project_root: &Path, path: &Path) -> Result<Option<FileComplexitySc
     }
     let bytes = match read_source_bytes(path) {
         Ok(SourceBytes::Bytes(bytes)) => bytes,
+        // The file was small enough a moment ago, so its state from then can't
+        // vouch for the skip.
         Ok(SourceBytes::TooLarge) => {
             return scan(
-                metadata_freshness,
+                SourceStamp::unread(None),
                 unreadable_contribution(project_root, path, TOO_LARGE),
             );
         }
@@ -510,7 +512,7 @@ pub(crate) fn supports_language(language: LangId) -> bool {
 fn unreadable_scan(project_root: &Path, path: &Path, error: &std::io::Error) -> FileComplexityScan {
     FileComplexityScan {
         path: path.to_path_buf(),
-        freshness: SourceStamp::unproven(crate::cache_freshness::zero_hash()),
+        freshness: SourceStamp::unread(None),
         contribution: unreadable_contribution(
             project_root,
             path,
@@ -1154,6 +1156,29 @@ mod tests {
                 .is_none(),
             "a file removed after the walk is treated as deleted"
         );
+    }
+
+    #[test]
+    fn file_changed_around_its_read_is_stale() {
+        use super::super::source_text::{break_during_next_read, replace_after_next_read};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lib.rs");
+        fs::write(&path, "fn good() {}\n").unwrap();
+        let scan_is_stale = |skipped| {
+            let scan = scan_file(dir.path(), &path).unwrap().unwrap();
+            assert_eq!(scan.contribution.skipped_reason.is_some(), skipped);
+            assert_eq!(
+                crate::inspect::verify_contribution_file(&path, &scan.freshness),
+                crate::inspect::ContributionFreshness::Stale
+            );
+        };
+        let oversized = vec![b'x'; super::super::source_text::MAX_SOURCE_BYTES as usize + 1];
+        for broken in [oversized, vec![0xff]] {
+            break_during_next_read(&path, broken);
+            scan_is_stale(true);
+        }
+        replace_after_next_read(&path, "// edited\n");
+        scan_is_stale(false);
     }
 
     #[test]

@@ -194,10 +194,32 @@ fn read_source_bytes_with_limit(path: &Path, limit: u64) -> std::io::Result<Sour
             SourceBytes::Bytes(bytes)
         })
     };
-    match read() {
+    #[cfg(test)]
+    let after = SOURCE_READ_HOOKS
+        .with(|hooks| hooks.borrow_mut().take())
+        .map(|(before, after)| {
+            before();
+            after
+        });
+    let result = read();
+    #[cfg(test)]
+    if let Some(after) = after {
+        after();
+    }
+    match result {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(SourceBytes::Vanished),
         result => result,
     }
+}
+
+#[cfg(test)]
+type SourceReadHook = Box<dyn FnOnce()>;
+#[cfg(test)]
+thread_local! {
+    /// Run once around the next source read on this thread: the first right
+    /// before the file is opened, the second right after it was read.
+    pub(crate) static SOURCE_READ_HOOKS: std::cell::RefCell<Option<(SourceReadHook, SourceReadHook)>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Oversized contributions need metadata for invalidation, not a content hash.
@@ -340,6 +362,34 @@ pub(crate) fn handwritten_graph_source_for_test(bytes: usize, header: &str) -> S
     );
     source.push_str(&" ".repeat(bytes - source.len()));
     source
+}
+
+/// Breaks `path` with `broken` for the next source read on this thread and
+/// repairs it right after, as an editor that saves twice can.
+#[cfg(test)]
+pub(crate) fn break_during_next_read(path: &Path, broken: Vec<u8>) {
+    let good = std::fs::read(path).unwrap();
+    let (broken_path, good_path) = (path.to_path_buf(), path.to_path_buf());
+    SOURCE_READ_HOOKS.with(|hooks| {
+        *hooks.borrow_mut() = Some((
+            Box::new(move || std::fs::write(broken_path, broken).unwrap()),
+            Box::new(move || std::fs::write(good_path, good).unwrap()),
+        ));
+    });
+}
+
+/// Writes `text` to `path` right after the next source read on this thread,
+/// before the reader gets the old text. A stamp taken after the read then
+/// describes the new file and passes the old text off as current.
+#[cfg(test)]
+pub(crate) fn replace_after_next_read(path: &Path, text: &str) {
+    let (path, text) = (path.to_path_buf(), text.to_string());
+    SOURCE_READ_HOOKS.with(|hooks| {
+        *hooks.borrow_mut() = Some((
+            Box::new(|| {}),
+            Box::new(move || std::fs::write(path, text).unwrap()),
+        ));
+    });
 }
 
 #[cfg(test)]

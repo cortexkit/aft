@@ -5,7 +5,7 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::cache_freshness::{zero_hash, SourceStamp};
+use crate::cache_freshness::SourceStamp;
 use crate::inspect::job::{canonicalize_normalized, normalize_path};
 use crate::inspect::oxc_engine::{
     analyze_file_facts, AnalyzeOptions, DynamicImportFact, ExportFact, FileFacts, FileId,
@@ -788,7 +788,7 @@ fn outside_root_contribution(project_root: &Path, file: &Path, target: &Path) ->
     FileContribution::new(
         InspectCategory::Cycles,
         file,
-        SourceStamp::unproven(zero_hash()),
+        SourceStamp::unread(None),
         json!({
             "format_version": CYCLE_FACTS_FORMAT_VERSION,
             "file": relative_string(project_root, file),

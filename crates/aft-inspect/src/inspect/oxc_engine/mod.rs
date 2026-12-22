@@ -19,6 +19,7 @@ use std::time::SystemTime;
 use crate::cache_freshness::SourceStamp;
 use crate::inspect::scanners::source_text::{
     graph_source_permit, read_graph_source_text, SourceText, GRAPH_TOO_LARGE,
+    MAX_GRAPH_SOURCE_BYTES,
 };
 use oxc_span::SourceType;
 
@@ -330,7 +331,16 @@ pub(crate) fn collect_facts_with_cache(
                     .ok()
                     .and_then(|facts| blake3::Hash::from_hex(&facts.content_hash).ok())
                     .unwrap_or_else(crate::cache_freshness::zero_hash);
-                stamps.insert(path.clone(), SourceStamp::new(&metadata, hash));
+                // A file that grew past the limit after its stat has no state
+                // to vouch for the gap: the stat describes a small file.
+                let grew = metadata.len() <= MAX_GRAPH_SOURCE_BYTES
+                    && read.as_ref().is_err_and(|error| error == GRAPH_TOO_LARGE);
+                let stamp = if grew {
+                    SourceStamp::unproven(hash)
+                } else {
+                    SourceStamp::new(&metadata, hash)
+                };
+                stamps.insert(path.clone(), stamp);
                 read
             });
         match read {

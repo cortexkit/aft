@@ -527,6 +527,20 @@ mod tests {
     }
 
     #[test]
+    fn file_changed_after_its_read_is_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lib.rs");
+        fs::write(&path, "fn good() {}\n").unwrap();
+        super::super::source_text::replace_after_next_read(&path, "// edited\n");
+        let (stamp, metric) = scan_file(&path, None, |_, _, _| {});
+        assert_eq!(metric.loc, 1);
+        assert_eq!(
+            crate::inspect::verify_contribution_file(&path, stamp.unwrap()),
+            crate::inspect::ContributionFreshness::Stale
+        );
+    }
+
+    #[test]
     fn downloaded_grammar_files_count_under_their_own_language() {
         let expected = if cfg!(feature = "wasm-grammars") {
             ["hlsl", "luau", "systemverilog"]

@@ -11,7 +11,7 @@ use super::source_text::{
     graph_source_freshness, read_graph_source_text, SourceText, GRAPH_TOO_LARGE,
     MAX_GRAPH_SOURCE_BYTES,
 };
-use crate::cache_freshness::{zero_hash, SourceStamp};
+use crate::cache_freshness::{hash_bytes, zero_hash, SourceStamp};
 use crate::imports::{parse_imports, specifier_imported_name, ImportBlock, ImportStatement};
 use crate::inspect::job::{is_test_tree_file, ExcludedTestTally};
 use crate::inspect::oxc_engine::{
@@ -715,7 +715,7 @@ fn outside_root_contribution(project_root: &Path, file: &Path, target: &Path) ->
     FileContribution::new(
         InspectCategory::UnusedExports,
         file,
-        SourceStamp::unproven(zero_hash()),
+        SourceStamp::unread(None),
         json!({
             "file": relative_string(project_root, file),
             "generated": false,
@@ -883,7 +883,7 @@ fn scan_file(path: &Path, project_root: &Path) -> Option<FileScan> {
                 project_root,
                 file_path,
                 relative_file,
-                freshness,
+                SourceStamp::unread(None),
             ))
         }
         _ => {
@@ -891,11 +891,13 @@ fn scan_file(path: &Path, project_root: &Path) -> Option<FileScan> {
                 project_root,
                 file_path,
                 relative_file,
-                freshness,
+                freshness.with_hash(zero_hash()),
                 None,
             ))
         }
     };
+    // The file may have changed since it was hashed above.
+    let freshness = freshness.with_hash(hash_bytes(source.as_bytes()));
     let Ok(tree) = crate::parser::parse_source_with_cached_parser(&file_path, &source, lang) else {
         return Some(empty_file_scan(
             project_root,
@@ -2055,6 +2057,26 @@ export function bannerUnused() {}
                 .and_then(Value::as_bool),
             Some(false)
         );
+    }
+
+    #[test]
+    fn file_changed_around_its_read_is_stale() {
+        let (_dir, root, paths) = fixture_project(&[("src/a.ts", "export const a = 1;\n")]);
+        let oversized = vec![b'x'; MAX_GRAPH_SOURCE_BYTES as usize + 1];
+        let other_text = b"export const b = 1;\n".to_vec();
+        let scan_is_stale = || {
+            let scan = scan_file(&paths[0], &root).unwrap();
+            assert_eq!(
+                crate::inspect::verify_contribution_file(&paths[0], &scan.contribution.freshness),
+                crate::inspect::ContributionFreshness::Stale
+            );
+        };
+        for broken in [oversized, vec![0xff], other_text] {
+            super::super::source_text::break_during_next_read(&paths[0], broken);
+            scan_is_stale();
+        }
+        super::super::source_text::replace_after_next_read(&paths[0], "// edited\n");
+        scan_is_stale();
     }
 
     #[test]

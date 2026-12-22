@@ -1115,17 +1115,19 @@ impl InspectCache {
                 contribution.contribution.clone(),
                 &contribution.type_ref_names,
             ))?;
+            let unhashed_entry = unhashed_entry(&contribution.freshness, &blob);
             tx.execute(
                 "INSERT INTO tier2_contributions \
-                 (category, project_key, file_path, file_mtime_ns, file_size, file_hash, contribution, generated_at, facts_version, file_ctime_ns) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
+                 (category, project_key, file_path, file_mtime_ns, file_size, file_hash, contribution, generated_at, facts_version, file_ctime_ns, unhashed_entry) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
                  ON CONFLICT(category, project_key, file_path) DO UPDATE SET \
                  file_mtime_ns = excluded.file_mtime_ns, \
                  file_size = excluded.file_size, \
                  file_hash = excluded.file_hash, \
                  contribution = excluded.contribution, \
                  generated_at = excluded.generated_at, facts_version = excluded.facts_version, \
-                 file_ctime_ns = excluded.file_ctime_ns",
+                 file_ctime_ns = excluded.file_ctime_ns, \
+                 unhashed_entry = excluded.unhashed_entry",
                 params![
                     contribution.category.as_str(),
                     self.project_key,
@@ -1137,6 +1139,7 @@ impl InspectCache {
                     now,
                     contribution_facts_version(contribution),
                     contribution.freshness.changed_ns(),
+                    unhashed_entry,
                 ],
             )?;
         }
@@ -1240,17 +1243,19 @@ impl InspectCache {
                 contribution.contribution.clone(),
                 &contribution.type_ref_names,
             ))?;
+            let unhashed_entry = unhashed_entry(&contribution.freshness, &blob);
             tx.execute(
                 "INSERT INTO tier2_contributions \
-                 (category, project_key, file_path, file_mtime_ns, file_size, file_hash, contribution, generated_at, facts_version, file_ctime_ns) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
+                 (category, project_key, file_path, file_mtime_ns, file_size, file_hash, contribution, generated_at, facts_version, file_ctime_ns, unhashed_entry) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
                  ON CONFLICT(category, project_key, file_path) DO UPDATE SET \
                  file_mtime_ns = excluded.file_mtime_ns, \
                  file_size = excluded.file_size, \
                  file_hash = excluded.file_hash, \
                  contribution = excluded.contribution, \
                  generated_at = excluded.generated_at, facts_version = excluded.facts_version, \
-                 file_ctime_ns = excluded.file_ctime_ns",
+                 file_ctime_ns = excluded.file_ctime_ns, \
+                 unhashed_entry = excluded.unhashed_entry",
                 params![
                     contribution.category.as_str(),
                     self.project_key,
@@ -1262,6 +1267,7 @@ impl InspectCache {
                     now,
                     contribution_facts_version(&contribution),
                     contribution.freshness.changed_ns(),
+                    unhashed_entry,
                 ],
             )?;
         }
@@ -2420,8 +2426,12 @@ fn initialize_schema(conn: &Connection) -> Result<(), InspectCacheError> {
         .prepare("PRAGMA table_info(tier2_contributions)")?
         .query_map([], |row| row.get::<_, String>(1))?
         .collect::<Result<BTreeSet<_>, _>>()?;
-    if !columns.contains("file_ctime_ns") {
-        conn.execute_batch("ALTER TABLE tier2_contributions ADD COLUMN file_ctime_ns INTEGER;")?;
+    for (column, kind) in [("file_ctime_ns", "INTEGER"), ("unhashed_entry", "TEXT")] {
+        if !columns.contains(column) {
+            conn.execute_batch(&format!(
+                "ALTER TABLE tier2_contributions ADD COLUMN {column} {kind};"
+            ))?;
+        }
     }
     // A migrated row has no trusted format metadata. Leave it at zero so the
     // manager rebuilds source facts rather than decoding old payloads as new ones.
@@ -2528,32 +2538,30 @@ fn contribution_set_hash_with_version(
     resolver_configs: Option<&ResolverConfigObservation>,
 ) -> Result<String, InspectCacheError> {
     let mut stmt = conn.prepare(
-        "SELECT file_path, file_hash, file_size FROM tier2_contributions \
+        "SELECT file_path, file_hash, unhashed_entry FROM tier2_contributions \
          WHERE category = ?1 AND project_key = ?2 ORDER BY file_path ASC",
     )?;
     let rows = stmt.query_map(params![category.as_str(), project_key], |row| {
         Ok((
             row.get::<_, String>(0)?,
             row.get::<_, String>(1)?,
-            row.get::<_, i64>(2)?,
+            row.get::<_, Option<String>>(2)?,
         ))
     })?;
 
-    let unread = hash_to_hex(crate::cache_freshness::zero_hash());
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"tier2-contributions\0");
     hasher.update(&cache_version.to_le_bytes());
     hasher.update(b"\0");
     for row in rows {
-        let (file_path, file_hash, file_size) = row?;
+        let (file_path, file_hash, unhashed_entry) = row?;
         hasher.update(file_path.as_bytes());
         hasher.update(b"\0");
         hasher.update(file_hash.as_bytes());
         hasher.update(b"\0");
-        if file_hash == unread {
-            // Neither an oversized file nor a generated one is hashed. Their
-            // sizes keep one from standing for the other.
-            hasher.update(&file_size.to_le_bytes());
+        if let Some(entry) = unhashed_entry {
+            hasher.update(entry.as_bytes());
+            hasher.update(b"\0");
         }
     }
     update_manifest_fingerprint_hash(&mut hasher, project_root)?;
@@ -2983,6 +2991,14 @@ fn relative_string(project_root: &Path, path: &Path) -> String {
     }
 
     path.to_string_lossy().to_string()
+}
+
+/// The hash of an entry whose file has no content hash. Oversized, generated and
+/// unreadable files all share the zero hash, so the key of a stored result needs
+/// what the entry says about the file to tell them apart.
+fn unhashed_entry(stamp: &SourceStamp, entry: &[u8]) -> Option<String> {
+    (stamp.content_hash == crate::cache_freshness::zero_hash())
+        .then(|| hash_to_hex(blake3::hash(entry)))
 }
 
 fn stamp_from_row(

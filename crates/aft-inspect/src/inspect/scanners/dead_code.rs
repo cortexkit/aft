@@ -39,9 +39,11 @@ pub(crate) mod index;
 pub(crate) mod kept;
 pub(crate) use crate::data_layer::dead_code_reads as reads;
 pub(crate) mod section;
+mod unread;
 
 use index::{Index, TrackedIndex, TrackedPairIndex, TrackedRustItems};
 use reads::{Lookup, Tracked};
+use unread::oversized_file_contribution;
 
 pub(crate) const DEAD_CODE_FACTS_FORMAT_VERSION: u32 = 11;
 #[cfg(test)]
@@ -185,7 +187,14 @@ impl DeadCodeFileAnalyzer {
                     ..Default::default()
                 }
             }
-            _ => return FileAnalysis::default(),
+            // The read may have failed on a file that is repaired by now, so the
+            // entry keeps the file state from before the read.
+            _ => {
+                return FileAnalysis {
+                    freshness: Some(SourceStamp::unread(metadata.as_ref())),
+                    ..Default::default()
+                }
+            }
         };
         let tree = if file.extension().and_then(|ext| ext.to_str()) == Some("h") {
             crate::parser::parse_source_with_cached_parser(file, &source, lang).ok()
@@ -680,18 +689,22 @@ fn gather_file_contribution(
         return FileContribution::new(
             InspectCategory::DeadCode,
             file.to_path_buf(),
-            before_classifying
-                .unwrap_or_else(|_| SourceStamp::unproven(cache_freshness::zero_hash())),
+            before_classifying.unwrap_or_else(|_| SourceStamp::unread(None)),
             json!({"file": file_name, "facts_format_version": DEAD_CODE_FACTS_FORMAT_VERSION,
                 "exports": [], "generated": false, "excluded_from_graph": true}),
         );
     }
-    if fs::metadata(file).is_ok_and(|metadata| metadata.len() > MAX_GRAPH_SOURCE_BYTES)
-        || oxc_parse_errors_by_file
-            .get(&file_name)
-            .is_some_and(|errors| errors.iter().any(|error| error == GRAPH_TOO_LARGE))
+    if let Some(now) = super::source_text::metadata_freshness(file)
+        .ok()
+        .filter(|now| now.size > MAX_GRAPH_SOURCE_BYTES)
     {
-        return oversized_file_contribution(file, &file_name);
+        return oversized_file_contribution(file, &file_name, Some(now));
+    }
+    if oxc_parse_errors_by_file
+        .get(&file_name)
+        .is_some_and(|errors| errors.iter().any(|error| error == GRAPH_TOO_LARGE))
+    {
+        return oversized_file_contribution(file, &file_name, None);
     }
     let generated = crate::inspect::generated::is_generated_file(&job.project_root, file);
     if let Some(language) = dead_code_skipped_language(file) {
@@ -735,7 +748,7 @@ fn gather_file_contribution(
         type_ref_names,
     } = source.analyze(file_analyzer, file, &file_name, oxc_facts.is_some());
     if oversized {
-        return oversized_file_contribution(file, &file_name);
+        return oversized_file_contribution(file, &file_name, None);
     }
 
     let mut payload = json!({
@@ -839,20 +852,6 @@ fn gather_file_contribution(
         payload,
     )
     .with_type_ref_names(type_ref_names)
-}
-
-fn oversized_file_contribution(file: &Path, file_name: &str) -> FileContribution {
-    let freshness = super::source_text::metadata_freshness(file)
-        .unwrap_or_else(|_| SourceStamp::unproven(cache_freshness::zero_hash()));
-    FileContribution::new(
-        InspectCategory::DeadCode,
-        file.to_path_buf(),
-        freshness,
-        json!({
-            "file": file_name, "facts_format_version": DEAD_CODE_FACTS_FORMAT_VERSION,
-            "exports": [], "skipped_files": [{"file": file_name, "reason": GRAPH_TOO_LARGE}]
-        }),
-    )
 }
 
 fn oxc_fact_export_contributions(facts: &FileFacts) -> Vec<ExportContribution> {
@@ -4740,7 +4739,7 @@ fn language_for_file(file: &str) -> &'static str {
 fn collect_freshness(file: &Path) -> SourceStamp {
     super::source_text::graph_source_freshness(file)
         .map(|(freshness, _permit)| freshness)
-        .unwrap_or_else(|_| SourceStamp::unproven(cache_freshness::zero_hash()))
+        .unwrap_or_else(|_| SourceStamp::unread(None))
 }
 
 fn relative_path(project_root: &Path, path: &Path) -> String {
@@ -5394,6 +5393,56 @@ mod tests {
             cache_freshness::verify_file(&path, &contribution.freshness),
             crate::cache_freshness::FreshnessVerdict::Stale
         );
+    }
+
+    #[test]
+    fn file_changed_around_its_read_is_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lib.rs");
+        fs::write(&path, "pub fn good() {}\n").unwrap();
+        let job = job(
+            dir.path(),
+            vec![path.clone()],
+            snapshot(vec![], vec![], vec![]),
+        );
+        let scan = |errors: &BTreeMap<String, Vec<String>>| {
+            gather_file_contribution(
+                &job,
+                &path,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                errors,
+                &[],
+                &mut DeadCodeFileAnalyzer::default(),
+                FactSource::Parse,
+            )
+        };
+        let assert_stale = |contribution: &FileContribution| {
+            assert_eq!(
+                crate::inspect::verify_contribution_file(&path, &contribution.freshness),
+                crate::inspect::ContributionFreshness::Stale
+            );
+        };
+
+        let oversized = vec![b'x'; MAX_GRAPH_SOURCE_BYTES as usize + 1];
+        crate::inspect::scanners::source_text::break_during_next_read(&path, oversized);
+        let contribution = scan(&BTreeMap::new());
+        assert!(contribution.contribution["skipped_files"].is_array());
+        assert_stale(&contribution);
+
+        // The earlier read of the import graph found it oversized.
+        let contribution = scan(&BTreeMap::from([(
+            "lib.rs".to_string(),
+            vec![GRAPH_TOO_LARGE.to_string()],
+        )]));
+        assert!(contribution.contribution["skipped_files"].is_array());
+        assert_stale(&contribution);
+
+        crate::inspect::scanners::source_text::break_during_next_read(&path, vec![0xff]);
+        assert_stale(&scan(&BTreeMap::new()));
+
+        crate::inspect::scanners::source_text::replace_after_next_read(&path, "// edited\n");
+        assert_stale(&scan(&BTreeMap::new()));
     }
 
     #[test]
