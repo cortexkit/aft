@@ -1731,8 +1731,8 @@ pub fn maybe_spawn_retention(
 
 fn build_totals_index(db: &SharedDb) {
     let started = std::time::Instant::now();
-    match totals_index::build_if_missing(db) {
-        Ok(totals_index::Build::NotNeeded) => {}
+    match totals_index::SCHEDULE.build_if_missing(db, started) {
+        Ok(totals_index::Build::NotNeeded | totals_index::Build::Postponed) => {}
         Ok(outcome) => crate::slog_debug!(
             "compression totals index: outcome={outcome:?} elapsed_ms={}",
             started.elapsed().as_millis()

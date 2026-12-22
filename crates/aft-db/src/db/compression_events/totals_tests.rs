@@ -1,8 +1,13 @@
-use super::totals_index::{build_if_missing, build_if_missing_observed, Build, BUILD_AT_OPEN_ROWS};
+use super::totals_index::{
+    build_observed, Build, Schedule, BUILD_AT_OPEN_ROWS, RETRY_AFTER_LONG_BUILD,
+};
 use super::*;
 use crate::db::DbMutex;
 use std::sync::{mpsc, Arc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// A build limit that no test build reaches.
+const NO_LIMIT: Duration = Duration::from_secs(60 * 60);
 
 const HARNESS: &str = "opencode";
 const PROJECT: &str = "project-a";
@@ -287,12 +292,16 @@ fn store_without_index(events: usize) -> (tempfile::TempDir, Arc<DbMutex>) {
     (dir, Arc::new(DbMutex::new(conn)))
 }
 
+fn build(db: &Arc<DbMutex>) -> Build {
+    build_observed(db, NO_LIMIT, || {}).unwrap()
+}
+
 #[test]
 fn opening_a_large_store_leaves_the_index_to_maintenance() {
     let rows = usize::try_from(BUILD_AT_OPEN_ROWS).unwrap();
     let (_dir, small) = store_without_index(rows);
     assert!(totals_index::exists(&small.lock().unwrap()).unwrap());
-    assert_eq!(build_if_missing(&small).unwrap(), Build::NotNeeded);
+    assert_eq!(build(&small), Build::NotNeeded);
 
     let (dir, db) = store_without_index(rows + 1);
     let (before, names) = {
@@ -304,8 +313,8 @@ fn opening_a_large_store_leaves_the_index_to_maintenance() {
     let cache = CompressionAggregateCache::default();
     assert_eq!(sum(&cache, &db, || {}), before);
 
-    assert_eq!(build_if_missing(&db).unwrap(), Build::Built);
-    assert_eq!(build_if_missing(&db).unwrap(), Build::NotNeeded);
+    assert_eq!(build(&db), Build::Built);
+    assert_eq!(build(&db), Build::NotNeeded);
     let conn = db.lock().unwrap();
     assert_eq!(exact(&conn), before);
     // An older AFT names the original indexes and accepts this schema version.
@@ -335,7 +344,7 @@ fn an_index_build_gives_way_to_a_write_on_the_shared_connection() {
     let (written, write_done) = mpsc::channel();
     let writer_db = Arc::clone(&db);
     let mut checks = 0;
-    let outcome = build_if_missing_observed(&db, move || {
+    let outcome = build_observed(&db, NO_LIMIT, move || {
         checks += 1;
         if checks == 1 {
             let (db, holding, written) = (Arc::clone(&writer_db), holding.clone(), written.clone());
@@ -352,17 +361,77 @@ fn an_index_build_gives_way_to_a_write_on_the_shared_connection() {
         }
     })
     .unwrap();
-    assert_eq!(outcome, Build::GaveUp);
+    assert_eq!(outcome, Build::CallerWaiting);
     write_done.recv_timeout(Duration::from_secs(60)).unwrap();
     {
         let conn = db.lock().unwrap();
         assert!(!totals_index::exists(&conn).unwrap());
         assert_eq!(exact(&conn).0.events, before.0.events + 1);
     }
-    assert_eq!(build_if_missing(&db).unwrap(), Build::Built);
+    assert_eq!(build(&db), Build::Built);
     assert_eq!(
         exact(&db.lock().unwrap()).0.events,
         before.0.events + 1,
         "the covering index holds the interrupted build's rows and the new one"
+    );
+}
+
+/// Another process waiting for the write lock is invisible here, so a slow
+/// build stops by itself and leaves the store as it was for an hour.
+#[test]
+fn an_index_build_over_its_time_limit_stops_and_waits_an_hour() {
+    let (_dir, db) = store_without_index(5_000);
+    let before = exact(&db.lock().unwrap());
+    let schedule = Schedule::new();
+    let now = Instant::now();
+    assert_eq!(
+        schedule.build_within(&db, now, Duration::ZERO).unwrap(),
+        Build::TookTooLong
+    );
+    {
+        let conn = db.lock().unwrap();
+        assert!(!totals_index::exists(&conn).unwrap());
+        assert_eq!(exact(&conn), before);
+        // The stopped build no longer has the write lock.
+        insert(&conn, PROJECT, "afterwards", 2);
+    }
+    for wait in [
+        Duration::from_secs(60),
+        RETRY_AFTER_LONG_BUILD - Duration::from_millis(1),
+    ] {
+        assert_eq!(
+            schedule.build_within(&db, now + wait, NO_LIMIT).unwrap(),
+            Build::Postponed
+        );
+    }
+    let cache = CompressionAggregateCache::default();
+    let totals = sum(&cache, &db, || {});
+    assert_eq!(totals.0.events, before.0.events + 1);
+    assert_eq!(
+        schedule
+            .build_within(&db, now + RETRY_AFTER_LONG_BUILD, NO_LIMIT)
+            .unwrap(),
+        Build::Built
+    );
+    assert_eq!(exact(&db.lock().unwrap()), totals);
+}
+
+/// Giving way to a caller must not postpone the next try.
+#[test]
+fn an_index_build_that_gave_way_is_tried_again_at_the_next_tick() {
+    let (_dir, db) = store_without_index(5_000);
+    let schedule = Schedule::new();
+    let now = Instant::now();
+    let held = db.lock().unwrap();
+    assert_eq!(
+        schedule.build_within(&db, now, NO_LIMIT).unwrap(),
+        Build::CallerWaiting
+    );
+    drop(held);
+    assert_eq!(
+        schedule
+            .build_within(&db, now + Duration::from_secs(60), NO_LIMIT)
+            .unwrap(),
+        Build::Built
     );
 }
