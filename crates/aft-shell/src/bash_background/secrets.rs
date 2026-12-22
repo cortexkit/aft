@@ -141,6 +141,9 @@ pub(crate) fn prepare_local(
         test_https_port,
         task.paths.task_id.clone(),
     );
+    // A trusted Git on Windows is Git for Windows. Naming its TLS backend would
+    // stop another Git, such as Cygwin's, from starting.
+    let schannel_git = cfg!(windows) && remote_https.is_some();
     let delivery = crate::secret_proxy::LocalDelivery::new(remote_https).with_sources(
         sources.map(|sources| Arc::new(sources) as Arc<dyn crate::secret_proxy::GitApproval>),
     );
@@ -170,6 +173,7 @@ pub(crate) fn prepare_local(
     let runtime = Arc::new(Mutex::new(Runtime {
         ssh: None,
         proxy,
+        schannel_git,
         bundle: bundle.clone(),
         lifetime: call.scopes.lifetime.clone(),
         authorization: call.scopes.authorization.clone(),
@@ -418,6 +422,7 @@ impl Runtime {
         Arc::new(Mutex::new(Self {
             ssh: None,
             proxy,
+            schannel_git: false,
             bundle,
             lifetime: scope.clone(),
             authorization: scope,
@@ -544,6 +549,7 @@ impl Runtime {
                 &mut environment,
                 &url,
                 &self.bundle,
+                self.schannel_git,
             );
             if let Some(ssh) = &self.ssh {
                 ssh.inject_environment(&mut environment);
@@ -680,6 +686,7 @@ pub fn authorize(
         runtime: Arc::new(Mutex::new(Runtime {
             ssh: None,
             proxy,
+            schannel_git: false,
             bundle,
             lifetime: scopes.lifetime,
             authorization: scopes.authorization,
@@ -895,6 +902,7 @@ pub(crate) mod test_support {
             authorization,
             armed: false,
             local: false,
+            schannel_git: false,
             ssh: None,
         }))
     }

@@ -470,7 +470,8 @@ fn local_proxy_windows_all_tiers_receive_git_config_and_task_owned_runtime() {
             &wait_for_windows_confinement_file(&marker, &registry, &id, "git environment"),
         )
         .unwrap();
-        assert_eq!(facts["count"], "7");
+        // Three more settings follow when this machine has a Git that AFT trusts.
+        assert!(facts["count"] == "5" || facts["count"] == "8", "{facts}");
         assert_eq!(facts["key0"], "http.proxy");
         assert!(facts["proxy"].as_str().unwrap().starts_with("http://"));
         assert_eq!(facts["key1"], "http.sslCAInfo");
