@@ -18,6 +18,7 @@ The daemon may call the tools; the tools do not depend on the daemon. This inven
 | `commands::bash_orchestrate::promote_bash` | function | Public API | Both shell paths promote foreground tasks without killing them. |
 | `commands::bash_orchestrate::remote_block_handback_ms` | function | Public API | Both shell paths calculate the same remote blocking wait budget. |
 | `commands::bash_orchestrate::REMOTE_INPUT_CAPTURE_WARNING` | const | Public API | Both shell paths reuse the same warning until the runner confirms capture. |
+| `commands::bash_orchestrate::{remote_input_advice, sync_input_advice, with_input_advice}` | fn | Public API | Both shell paths choose between that warning and the note that the build server has its copy. |
 | `commands::bash_orchestrate::remote_job_sentence` | function | Public API | Standalone remote handback and daemon restart describe the same job state. |
 | `commands::bash_orchestrate::reply_announces_live_task` | function | Public API | Both shell paths distinguish handoff replies from terminal results. |
 | `commands::bash_orchestrate::resolve_foreground_wait_window_ms` | function | Public API | The tools' test and the daemon use the same environment override for foreground waits. |

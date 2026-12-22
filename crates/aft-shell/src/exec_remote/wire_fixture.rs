@@ -257,6 +257,9 @@ pub enum Script {
     /// at once reports it exited 0: a job that waited long for admission and
     /// then finished.
     GatedAcceptanceThenExit,
+    /// Like `GatedAcceptanceThenExit`, but the first progress record already
+    /// says that the job's files are copied.
+    CopiedThenGatedAcceptance,
     /// Like `GatedAcceptance`, but once released the runner accepts the inputs
     /// and then refuses before the command starts.
     GatedAcceptanceThenRefused,
@@ -1074,7 +1077,11 @@ async fn daemon_with_options(
                             } else {
                             if !attaching && body["params"]["progress"] == true && claims.iter().any(|claim| claim == PROGRESS_CAPABILITY) {
                                 let progress = Progress::new(ProgressPhase::Upload, 14_000, Some("plain <detail>".into())).unwrap();
-                                replies.push(reply(FrameType::StreamData, serde_json::to_value(StreamRecord::Progress(progress)).unwrap()));
+                                let mut progress = serde_json::to_value(StreamRecord::Progress(progress)).unwrap();
+                                if matches!(script, Script::CopiedThenGatedAcceptance) {
+                                    progress["inputs_captured_at_ms"] = json!(1);
+                                }
+                                replies.push(reply(FrameType::StreamData, progress));
                             }
                             let draining = matches!(script, Script::Draining { refusals, .. } | Script::DiskFull { refusals, .. } | Script::SignerRefused { refusals, .. } if runs <= refusals)
                                 || matches!(script, Script::DrainingThenSigner { signer_refusals, .. } if runs <= 1 + signer_refusals)
@@ -1087,7 +1094,7 @@ async fn daemon_with_options(
                                 // Drop the connection and listener with the run in flight.
                                 return;
                             }
-                            if !attaching && !draining && !matches!(script, Script::Refused | Script::GatedPreStartRefusal { .. } | Script::KnownRefused | Script::WorkspaceSetupRefused | Script::RefusedWithDetail | Script::NetworkUnsupported | Script::GatedAcceptance | Script::GatedAcceptanceThenExit | Script::GatedAcceptanceThenRefused | Script::GatedAdmission { .. } | Script::DrainingGatedAcceptance) {
+                            if !attaching && !draining && !matches!(script, Script::Refused | Script::GatedPreStartRefusal { .. } | Script::KnownRefused | Script::WorkspaceSetupRefused | Script::RefusedWithDetail | Script::NetworkUnsupported | Script::GatedAcceptance | Script::GatedAcceptanceThenExit | Script::CopiedThenGatedAcceptance | Script::GatedAcceptanceThenRefused | Script::GatedAdmission { .. } | Script::DrainingGatedAcceptance) {
                                 let mut accepted = Accepted::new(id(), if let Script::Staged { position, .. } | Script::GatedStages { position } | Script::DetachSafeStages { position } = script { position } else { 1 });
                                 if matches!(script, Script::Windows { acknowledge: true, .. }) {
                                     accepted = accepted.with_platform(Platform::Windows);
@@ -1123,7 +1130,7 @@ async fn daemon_with_options(
                                     Script::Windows { code: None, .. } | Script::WindowsCancelRetryAcks => Outcome::OutcomeUnknown,
                                     _ => Outcome::Exit { code: 0 },
                                 }};
-                            if matches!(script, Script::Cancel | Script::CancelTerminal { .. } | Script::CancelRefused | Script::Continuous | Script::GappedCancel | Script::Staged { .. } | Script::GatedStages { .. } | Script::DetachSafeStages { .. } | Script::Started | Script::RestartRunning { .. } | Script::GatedAcceptance | Script::GatedAcceptanceThenExit | Script::GatedAcceptanceThenRefused | Script::GatedPreStartRefusal { .. } | Script::GatedAdmission { .. } | Script::DrainingGatedAcceptance) && !attaching && !draining { /* held-open run stream */ }
+                            if matches!(script, Script::Cancel | Script::CancelTerminal { .. } | Script::CancelRefused | Script::Continuous | Script::GappedCancel | Script::Staged { .. } | Script::GatedStages { .. } | Script::DetachSafeStages { .. } | Script::Started | Script::RestartRunning { .. } | Script::GatedAcceptance | Script::GatedAcceptanceThenExit | Script::CopiedThenGatedAcceptance | Script::GatedAcceptanceThenRefused | Script::GatedPreStartRefusal { .. } | Script::GatedAdmission { .. } | Script::DrainingGatedAcceptance) && !attaching && !draining { /* held-open run stream */ }
                             else if attaching && matches!(script, Script::GappedAttach | Script::GappedCancel) { /* output is sent below; completion waits for the test's release */ }
                             else {
                                 if matches!(script, Script::Restart) {
@@ -1340,7 +1347,7 @@ async fn daemon_with_options(
                 if (matches!(
                     script,
                     Script::GatedAcceptance
-                        | Script::GatedAcceptanceThenExit
+                        | Script::GatedAcceptanceThenExit | Script::CopiedThenGatedAcceptance
                         | Script::GatedAcceptanceThenRefused
                         | Script::GatedPreStartRefusal { .. }
                 ) || matches!(script, Script::DrainingGatedAcceptance) && runs > 1)
@@ -1368,7 +1375,7 @@ async fn daemon_with_options(
                         }
                         if matches!(
                             script,
-                            Script::GatedAcceptanceThenExit
+                            Script::GatedAcceptanceThenExit | Script::CopiedThenGatedAcceptance
                                 | Script::GatedAcceptanceThenRefused
                                 | Script::GatedPreStartRefusal { .. }
                         ) {
@@ -1976,9 +1983,15 @@ async fn outage_daemon_with(
                                                     }
                                                     SubmissionOutage::Early(answers) => {
                                                         assert_eq!(request["progress"], true);
-                                                        replies.push(record(&StreamRecord::Progress(Progress::new(ProgressPhase::PlacementWait, 0, None).unwrap())));
+                                                        let next = answers[(saved.2 - 1).min(answers.len() - 1)];
+                                                        let mut progress = serde_json::to_value(StreamRecord::Progress(Progress::new(ProgressPhase::PlacementWait, 0, None).unwrap())).unwrap();
+                                                        if matches!(next, EarlyAnswer::NeverAccepted) {
+                                                            // The refused job had copied the files.
+                                                            progress["inputs_captured_at_ms"] = json!(1);
+                                                        }
+                                                        replies.push(reply(FrameType::StreamData, progress));
                                                         let error = |code: &str| reply(FrameType::Error, json!({"code":code, "message":"placement failed"}));
-                                                        match answers[(saved.2 - 1).min(answers.len() - 1)] {
+                                                        match next {
                                                             EarlyAnswer::Accepted => replies.push(record(&StreamRecord::Accepted(Accepted::new(id(), 1).with_attached(true)))),
                                                             EarlyAnswer::NeverAccepted => replies.push(record(&StreamRecord::Terminal(TerminalRecord::new(
                                                                 Uuid::from_bytes([0x77; 16]),

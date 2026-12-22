@@ -660,6 +660,7 @@ impl RemoteRefusal {
 #[derive(Clone)]
 pub struct RunonLaunchState {
     pub accepted: bool,
+    pub inputs_copied: bool,
     pub progress: remote::RemoteProgress,
     pub admission_note: Option<String>,
     pub terminal: Option<BgTaskSnapshot>,
@@ -668,6 +669,7 @@ pub struct RunonLaunchState {
 #[derive(Clone)]
 struct CachedRunonLaunchState {
     accepted: bool,
+    inputs_copied: bool,
     progress: remote::RemoteProgress,
     admission_progress: Option<remote::RemoteAdmissionProgress>,
     terminal: Option<BgTaskSnapshot>,
@@ -727,6 +729,10 @@ pub struct BgTaskSnapshot {
     /// Whether the runner confirmed input capture, retained through disk recovery.
     #[serde(skip)]
     pub remote_inputs_captured: Option<bool>,
+    /// The build server said it has its copy of the files, which it can do
+    /// before it accepts the job. False also means it hasn't said.
+    #[serde(skip)]
+    pub remote_inputs_copied: bool,
     /// The remote stream's phase: submitting, queued, waiting on a retained job,
     /// or running after execution evidence. Local and finished tasks omit it.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1440,6 +1446,7 @@ pub struct BashDrainReplyState {
     pub deadline: Option<(HardKillDeadline, u64)>,
     pub mode: BgMode,
     pub inputs_captured: Option<bool>,
+    pub inputs_copied: bool,
     /// A remote task's job ID and phase, so a reply formatted on the module
     /// loop can name the build-server job without reading task state.
     pub remote: Option<remote::RemoteProgress>,
@@ -1483,6 +1490,10 @@ impl BashDrainReplyCache {
         published.deadline = deadline;
         published.mode = metadata.mode.clone();
         published.inputs_captured = inputs_captured;
+        published.inputs_copied = metadata
+            .remote
+            .as_ref()
+            .is_some_and(|remote| remote.inputs_copied());
         published.remote = metadata.remote.as_ref().map(remote::RemoteProgress::of);
         published.uncaptured_terminal_facts = terminal_facts;
         if inputs_captured != Some(false) || !metadata.is_terminal() {

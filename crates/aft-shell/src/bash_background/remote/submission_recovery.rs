@@ -264,6 +264,8 @@ impl BgTaskRegistry {
                 if fresh {
                     r.job_id = None;
                     r.admission_deadline_ms = None;
+                    // A new job copies the files again.
+                    r.capture_notes.inputs_captured_at_ms = None;
                     r.last_seq = None;
                     r.accepted = false;
                     r.started = None;

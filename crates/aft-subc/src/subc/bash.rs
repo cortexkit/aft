@@ -1528,13 +1528,7 @@ fn bash_result_from_response(
     crate::subc::runner_notices::notice_templates::deliver(&mut response, None);
     let mut text =
         crate::subc_format::format_response_with_context("bash", &response, format_context);
-    if response.data["output"]
-        .as_str()
-        .is_some_and(|output| output.ends_with(REMOTE_INPUT_CAPTURE_WARNING))
-        && !text.contains(REMOTE_INPUT_CAPTURE_WARNING)
-    {
-        text.push_str(&format!("\n{REMOTE_INPUT_CAPTURE_WARNING}"));
-    }
+    sync_input_advice(&mut text, &response);
     ToolCallResult { text, response }
 }
 
@@ -1596,7 +1590,8 @@ fn bash_background_launch_response(
 // command timeout rather than appended to the caller's existing budget.
 const REMOTE_INPUT_CAPTURE_WAIT: Duration = Duration::from_secs(60);
 use crate::commands::bash_orchestrate::{
-    with_capture_warning, WaitLimitCaller, REMOTE_INPUT_CAPTURE_WARNING,
+    sync_input_advice, with_capture_warning, with_input_advice, WaitLimitCaller,
+    REMOTE_INPUTS_COPIED_NOTE, REMOTE_INPUT_CAPTURE_WARNING,
 };
 
 /// Restart handoff text for a foreground call whose command keeps running.
@@ -1605,7 +1600,7 @@ use crate::commands::bash_orchestrate::{
 pub(crate) fn format_detached_call_message(
     task_id: &str,
     remote: Option<&crate::bash_background::registry::remote::RemoteProgress>,
-    inputs_uncaptured: bool,
+    input_advice: Option<&str>,
     worker_session: bool,
     bash_watch_available: bool,
     hints: BashHintNames,
@@ -1618,11 +1613,7 @@ pub(crate) fn format_detached_call_message(
             )
         })
         .unwrap_or_default();
-    let capture = if inputs_uncaptured {
-        format!("\n{REMOTE_INPUT_CAPTURE_WARNING}")
-    } else {
-        String::new()
-    };
+    let capture = input_advice.map_or_else(String::new, |advice| format!("\n{advice}"));
     format!(
         "call detached; command still running in the background as {}\nDetached because AFT is restarting.{remote}{capture}",
         crate::commands::bash_orchestrate::format_background_handoff_tail(task_id, worker_session, bash_watch_available, hints),
@@ -1789,7 +1780,8 @@ fn accepted_runon_launch_reply(
     if let Some(output) = reply.data[output_field].as_str() {
         let mut output = output.to_owned();
         for warning in [
-            crate::commands::bash_orchestrate::REMOTE_INPUT_CAPTURE_WARNING,
+            REMOTE_INPUT_CAPTURE_WARNING,
+            REMOTE_INPUTS_COPIED_NOTE,
             admission_note.as_deref().unwrap_or(""),
             REMOTE_ADMISSION_PENDING_NOTE,
         ] {
@@ -1812,7 +1804,9 @@ fn cached_runon_launch_reply(
     response: &Response,
     background_runon: bool,
 ) -> Option<Response> {
+    let mut inputs_copied = false;
     if let Some(launch) = registry.runon_launch_state(task_id, session) {
+        inputs_copied = launch.inputs_copied;
         if let Some(terminal) = launch.terminal {
             let now = Instant::now();
             if let crate::commands::bash_orchestrate::BashStep::Done(reply) =
@@ -1835,10 +1829,10 @@ fn cached_runon_launch_reply(
         if let Some(note) = launch.admission_note {
             let mut reply = copy_response(response);
             reply.data["remote_admission_note"] = json!(note);
-            return Some(with_capture_warning(&reply));
+            return Some(with_input_advice(&reply, inputs_copied));
         }
     }
-    Some(with_capture_warning(response))
+    Some(with_input_advice(response, inputs_copied))
 }
 
 /// The launch reply when a deadline or module drain ends the capture wait.
@@ -1929,7 +1923,10 @@ fn foreground_runon_reply(
             "remote_job_id": Value::Null,
         }),
     );
-    (with_capture_warning(&reply), !background_runon)
+    let inputs_copied = response.data["output"]
+        .as_str()
+        .is_some_and(|output| output.ends_with(REMOTE_INPUTS_COPIED_NOTE));
+    (with_input_advice(&reply, inputs_copied), !background_runon)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3236,7 +3233,9 @@ fn submit_admitted_bash(
                                 );
                                 launch.data["status"] = status;
                                 let launch = if remote {
-                                    with_capture_warning(&launch)
+                                    let copied =
+                                        ctx.bash_background().runon_inputs_copied(&key, &session);
+                                    with_input_advice(&launch, copied)
                                 } else {
                                     launch
                                 };
@@ -4756,15 +4755,7 @@ async fn recheck_runon_capture(
         text: result.text,
         response: replacement,
     };
-    if result.response.data["output"]
-        .as_str()
-        .is_some_and(|text| text.ends_with(REMOTE_INPUT_CAPTURE_WARNING))
-        && !result.text.contains(REMOTE_INPUT_CAPTURE_WARNING)
-    {
-        result
-            .text
-            .push_str(&format!("\n{REMOTE_INPUT_CAPTURE_WARNING}"));
-    }
+    sync_input_advice(&mut result.text, &result.response);
     result
 }
 
@@ -9599,6 +9590,60 @@ mod grant_path_tests {
                 .any(|completion| completion.task_id == task_id),
             "the promoted task must deliver its completion on the task id the reply named"
         );
+    }
+
+    /// Once the build server says it copied the files, the launch reply, the
+    /// restart handoff and bash_status say so while the job still waits.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn waiting_runon_replies_say_when_the_files_are_copied() {
+        use aft_engine::test_bridge::bash_remote::remote_wire::Script;
+        let (daemon, _dir, root, executor, ctx) = capture_fixture_with_claims(
+            Script::CopiedThenGatedAcceptance,
+            &["exec-remote/v1", "exec-remote-progress/v1"],
+        )
+        .await;
+        ctx.update_config(|config| config.foreground_wait_window_ms = 3_000);
+        let mut rx = capture_call(
+            &executor,
+            &root,
+            json!({"command":"uname -s", "runon":"linux", "timeout":600_000}),
+        );
+        let done = tokio::time::timeout(Duration::from_secs(30), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let task_id = done.response_for_test().data["task_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let launch = done.text_for_test().unwrap().to_owned();
+        let request = crate::protocol::RawRequest {
+            id: "copied-status".into(),
+            command: "bash_status".into(),
+            params: json!({"task_id": task_id}),
+            session_id: Some("deadline-session".into()),
+            lsp_hints: None,
+        };
+        let status = crate::commands::bash_status::handle(&request, &ctx);
+        let cached = ctx
+            .bash_background()
+            .drain_reply_cache(&task_id, "deadline-session")
+            .snapshot();
+        assert_eq!(cached.inputs_captured, Some(false));
+        assert!(cached.inputs_copied);
+        for text in [
+            launch,
+            status.data["output_preview"].as_str().unwrap().to_owned(),
+        ] {
+            assert!(text.contains(REMOTE_INPUTS_COPIED_NOTE), "{text}");
+            assert!(!text.contains(REMOTE_INPUT_CAPTURE_WARNING), "{text}");
+        }
+        assert!(
+            !status.data.to_string().contains("inputs_cop"),
+            "{status:?}"
+        );
+        daemon.acceptance_gate().notify_one();
     }
 
     /// A remote job the runner accepts and finishes inside the foreground

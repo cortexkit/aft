@@ -5,6 +5,33 @@ use terminal_proof::{cancel_once, follow, read_proof, saved_proof};
 const QUEUE_WAIT_WRITE_INTERVAL: Duration = Duration::from_secs(1);
 
 impl TaskSink {
+    /// Keep the first reported time for the job. It changes only what replies
+    /// and the copy warning say.
+    pub(super) fn save_inputs_captured(&mut self, at_ms: u64) {
+        let mut db = DeferredDbWrites::new(&self.registry, &self.task);
+        let Ok(mut state) = self.task.lock_state() else {
+            return;
+        };
+        let Some(remote) = state.metadata.remote.as_mut() else {
+            return;
+        };
+        if remote.inputs_copied() {
+            return;
+        }
+        remote.capture_notes.inputs_captured_at_ms = Some(at_ms);
+        if remote.accepted {
+            // Acceptance already noted overlapping commands without this time.
+            runon_capture::store_warning(&self.task, remote);
+        }
+        if let Err(error) = self
+            .registry
+            .persist_task_locked(&self.task, &state.metadata, &mut db)
+        {
+            log::warn!("could not persist the remote input copy time: {error}");
+        }
+        self.task.publish_runon_launch_state(&state);
+    }
+
     pub(super) fn update_admission_progress(&mut self, progress: &Progress) {
         let received_at_ms = admission_now_ms(Some(&self.task.project_root));
         let queue_wait_ms = queue_wait_progress_ms(progress);

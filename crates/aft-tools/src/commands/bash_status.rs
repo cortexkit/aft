@@ -287,6 +287,7 @@ pub fn handle_with_task_scopes(
                 }
             }
             let inputs_captured = snapshot.remote_inputs_captured;
+            let inputs_copied = snapshot.remote_inputs_copied;
             // The capture warning asks the caller to wait for acceptance, so it
             // is added only while the task is not terminal; a terminal task's
             // reply is returned without it.
@@ -475,7 +476,7 @@ pub fn handle_with_task_scopes(
                 response
             };
             if inputs_captured == Some(false) && in_flight {
-                super::bash_orchestrate::with_capture_warning(&response)
+                super::bash_orchestrate::with_input_advice(&response, inputs_copied)
             } else {
                 response
             }

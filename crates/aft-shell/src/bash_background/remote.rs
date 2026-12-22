@@ -1532,6 +1532,10 @@ impl OutputSink for TaskSink {
         Ok(())
     }
 
+    fn inputs_captured(&mut self, at_ms: u64) {
+        self.save_inputs_captured(at_ms);
+    }
+
     fn admission_progress(&mut self, progress: &exec::types::Progress) {
         self.note_stream_report();
         self.update_admission_progress(progress);
@@ -3573,6 +3577,7 @@ impl BgTaskRegistry {
             remote.terminal = None;
             remote.job_id = None;
             remote.admission_deadline_ms = None;
+            remote.capture_notes.inputs_captured_at_ms = None;
             remote.host_connect_seen = false;
             remote.last_seq = None;
             let retry = remote
@@ -3729,6 +3734,7 @@ impl BgTaskRegistry {
             remote.terminal = None;
             remote.job_id = None;
             remote.admission_deadline_ms = None;
+            remote.capture_notes.inputs_captured_at_ms = None;
             remote.host_connect_seen = false;
             remote.last_seq = None;
             if let Some(saved) = remote.retry.as_mut() {

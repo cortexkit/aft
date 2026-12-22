@@ -1118,9 +1118,59 @@ pub fn handback_remote_bash(
     with_runon_capture_state(ctx.bash_background(), task_id, session_id, response)
 }
 
-/// Shown until the runner accepts a job. It copies the files before the job
+/// Shown until the runner accepts a job or says it copied the files (see
+/// [`REMOTE_INPUTS_COPIED_NOTE`]). It copies the files before the job
 /// waits for a build host, but reads the folder itself until acceptance.
 pub const REMOTE_INPUT_CAPTURE_WARNING: &str = "Editing files is safe once the job waits for a build host. Don't remove the folder until the job is accepted.";
+
+/// Replaces [`REMOTE_INPUT_CAPTURE_WARNING`] once the build server says it has
+/// copied the files. A server that never says so keeps the warning.
+pub const REMOTE_INPUTS_COPIED_NOTE: &str =
+    "The build server has its copy of your files. You can edit them or remove the folder.";
+
+/// What a reply about an unaccepted job says about its files.
+pub fn remote_input_advice(copied: bool) -> &'static str {
+    if copied {
+        REMOTE_INPUTS_COPIED_NOTE
+    } else {
+        REMOTE_INPUT_CAPTURE_WARNING
+    }
+}
+
+/// The advice about the job's files that this reply's output ends with.
+fn ending_input_advice(response: &Response) -> Option<&'static str> {
+    let output = ["output", "output_preview"]
+        .iter()
+        .find_map(|field| response.data[*field].as_str())?;
+    [REMOTE_INPUTS_COPIED_NOTE, REMOTE_INPUT_CAPTURE_WARNING]
+        .into_iter()
+        .find(|advice| output.ends_with(advice))
+}
+
+/// Give rendered text the advice its reply ends with, replacing older advice
+/// that the text was rendered with.
+pub fn sync_input_advice(text: &mut String, response: &Response) {
+    let Some(advice) = ending_input_advice(response) else {
+        return;
+    };
+    if text.contains(advice) {
+        return;
+    }
+    let older = remote_input_advice(advice != REMOTE_INPUTS_COPIED_NOTE);
+    if text.contains(older) {
+        *text = text.replace(older, advice);
+    } else {
+        text.push('\n');
+        text.push_str(advice);
+    }
+}
+
+/// Add the advice about the job's files, keeping the copied note if this reply
+/// already has it.
+pub fn with_capture_warning(response: &Response) -> Response {
+    let copied = ending_input_advice(response) == Some(REMOTE_INPUTS_COPIED_NOTE);
+    with_input_advice(response, copied)
+}
 
 /// Keep launch, detach and recovered status replies consistent until the runner's
 /// Accepted stream record confirms input capture. The warning tells the caller
@@ -1129,7 +1179,7 @@ pub const REMOTE_INPUT_CAPTURE_WARNING: &str = "Editing files is safe once the j
 /// A live reply always names the phase, even when the reply it wraps carries
 /// no phase of its own (the worker-limit and drain-detach replies only carry
 /// `status`), so an agent waiting on acceptance never sees a phaseless task.
-pub fn with_capture_warning(response: &Response) -> Response {
+pub fn with_input_advice(response: &Response, copied: bool) -> Response {
     let mut response = Response {
         id: response.id.clone(),
         success: response.success,
@@ -1156,7 +1206,10 @@ pub fn with_capture_warning(response: &Response) -> Response {
             "output"
         };
     let mut output = response.data[field].as_str().unwrap_or("").to_owned();
-    if let Some(prefix) = output.strip_suffix(REMOTE_INPUT_CAPTURE_WARNING) {
+    if let Some(prefix) = output
+        .strip_suffix(REMOTE_INPUT_CAPTURE_WARNING)
+        .or_else(|| output.strip_suffix(REMOTE_INPUTS_COPIED_NOTE))
+    {
         output = prefix.trim_end_matches('\n').to_owned();
     }
     if let Some(note) = response.data["remote_admission_note"].as_str() {
@@ -1166,7 +1219,7 @@ pub fn with_capture_warning(response: &Response) -> Response {
         }
     }
     output.push('\n');
-    output.push_str(REMOTE_INPUT_CAPTURE_WARNING);
+    output.push_str(remote_input_advice(copied));
     response.data[field] = json!(output);
     response
 }
@@ -1209,7 +1262,7 @@ pub fn runon_uncaptured_reply(
     {
         response.data["remote_admission_note"] = json!(note);
     }
-    with_capture_warning(&response)
+    with_input_advice(&response, registry.runon_inputs_copied(task_id, session))
 }
 
 /// Whether this reply describes a task still in flight (`running`, `starting`,
@@ -1790,6 +1843,7 @@ mod tests {
             remote_refusal: None,
             remote_oom_kill: None,
             remote_inputs_captured: None,
+            remote_inputs_copied: false,
             phase: None,
             live_descendants: Some(Vec::new()),
             live_descendants_omitted: 0,
@@ -1825,6 +1879,26 @@ mod tests {
             .as_str()
             .unwrap()
             .ends_with(REMOTE_INPUT_CAPTURE_WARNING));
+    }
+
+    #[test]
+    fn copied_inputs_replace_the_capture_warning_in_replies_and_rendered_text() {
+        let base = Response::success(
+            "copied",
+            json!({"task_id": "task", "status": "running", "output": "launch"}),
+        );
+        let waiting = with_capture_warning(&base);
+        let mut text = waiting.data["output"].as_str().unwrap().to_owned();
+        let copied = with_input_advice(&waiting, true);
+        let expected = "launch\nThe build server has its copy of your files. You can edit them or remove the folder.";
+        assert_eq!(copied.data["output"], expected);
+        // A later wrapper that doesn't know the state keeps the note.
+        assert_eq!(with_capture_warning(&copied).data["output"], expected);
+        sync_input_advice(&mut text, &copied);
+        assert_eq!(text, expected);
+        sync_input_advice(&mut text, &copied);
+        assert_eq!(text, expected, "the note is added once");
+        assert!(copied.data.get("remote_inputs_copied").is_none());
     }
 
     #[test]

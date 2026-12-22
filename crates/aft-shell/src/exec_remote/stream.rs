@@ -93,6 +93,9 @@ pub trait OutputSink {
     fn submission_job(&mut self, _job_id: Uuid) -> io::Result<()> {
         Ok(())
     }
+    /// When the producer finished copying the job's inputs, in Unix
+    /// milliseconds. Display only; it can arrive on any progress record.
+    fn inputs_captured(&mut self, _at_ms: u64) {}
     /// Display-only pre-acceptance status, with no durable cursor or timer effect.
     fn admission_progress(&mut self, _progress: &types::Progress) {}
     fn accepted(&mut self, accepted: &Accepted) -> io::Result<()>;
@@ -159,6 +162,8 @@ pub struct StreamConsumer {
     #[cfg(unix)]
     pub(super) capture: Option<crate::bash_background::registry::runon_capture::Copy>,
     submission_job_id: Option<Uuid>,
+    /// Read from the frame being consumed, until its record is handled.
+    inputs_captured_at_ms: Option<u64>,
     run_cursor: Option<u64>,
     point: Option<ResumePoint>,
     accepted: bool,
@@ -234,6 +239,14 @@ fn json_bytes(value: &impl serde::Serialize) -> usize {
         return usize::MAX;
     }
     counter.0
+}
+
+/// The time a progress frame gives for its job's finished input copy. Read from
+/// the frame because the pinned types crate drops the field when it decodes.
+fn inputs_captured_at_ms(frame: &serde_json::Value) -> Option<u64> {
+    (frame.get("type")? == "progress")
+        .then(|| frame.get("inputs_captured_at_ms")?.as_u64())
+        .flatten()
 }
 
 impl StreamConsumer {
@@ -323,6 +336,7 @@ impl StreamConsumer {
                 }
             }
         }
+        self.inputs_captured_at_ms = inputs_captured_at_ms(&value);
         let record: StreamRecord =
             serde_json::from_value(value).map_err(|e| Error::Protocol(e.to_string()))?;
         Ok((seq, record))
@@ -432,19 +446,29 @@ impl StreamConsumer {
         sink: &mut S,
     ) -> Result<(), super::Error> {
         if let StreamRecord::Progress(progress) = record {
+            let captured_at_ms = self.inputs_captured_at_ms.take();
             if !self.accepted && self.terminal.is_none() {
                 if let Some(job_id) = progress.job_id() {
                     self.check_job(job_id)?;
                 }
-                // The runner emits progress only after copying the checkout.
-                // Close the window before publishing progress to the caller.
+                // Mark the window before publishing progress to the caller. It
+                // stays open until the runner says the copy is finished.
                 #[cfg(unix)]
-                drop(self.capture.take());
+                if captured_at_ms.is_some() {
+                    drop(self.capture.take());
+                } else if let Some(capture) = &self.capture {
+                    capture.progress_seen();
+                }
+                if let Some(at_ms) = captured_at_ms {
+                    sink.inputs_captured(at_ms);
+                }
                 if let Some(job_id) = progress.job_id().filter(|_| self.point.is_none()) {
                     sink.submission_job(job_id)?;
                     self.submission_job_id = Some(job_id);
                 }
                 sink.admission_progress(&progress);
+            } else if let Some(at_ms) = captured_at_ms {
+                sink.inputs_captured(at_ms);
             }
             return Ok(());
         }

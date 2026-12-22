@@ -10,6 +10,13 @@ pub(super) enum CallerCancel {
     Sent(Uuid),
 }
 
+impl RemoteTask {
+    /// The build server said it has its copy of the job's files.
+    pub(in crate::bash_background::registry) fn inputs_copied(&self) -> bool {
+        self.capture_notes.inputs_captured_at_ms.is_some()
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct KeyedSubmission {
     pub(super) key: String,

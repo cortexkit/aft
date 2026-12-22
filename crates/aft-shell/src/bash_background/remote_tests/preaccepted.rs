@@ -172,6 +172,12 @@ async fn runon_preaccepted_early_stream_late_never_accepted_still_sends_one_fres
     let key = |run: &serde_json::Value| run["params"]["submission_key"].clone();
     assert!(runs[..9].iter().all(|run| key(run) == key(&runs[0])));
     assert_ne!(key(&runs[9]), key(&runs[0]));
+    let task = job.registry.task(&job.task_id).unwrap();
+    let saved = read_task(&task.paths.json).unwrap().remote.unwrap();
+    assert!(
+        !saved.inputs_copied(),
+        "the refused job's copy says nothing about the fresh job's"
+    );
     assert!(job.daemon.methods("exec.attach").is_empty());
 }
 
