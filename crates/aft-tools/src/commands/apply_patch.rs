@@ -496,9 +496,9 @@ fn write_patched_file(
     created_in_call: bool,
     write_warnings: &mut Vec<String>,
     admission: &PatchAdmission,
-    exclusive_create: bool,
+    moved_from: Option<&Path>,
 ) -> Result<PatchedFile, String> {
-    let existed = !exclusive_create && path.exists();
+    let existed = moved_from.is_none() && path.exists();
     let original = if existed {
         Some(
             edit::mutation::read_regular_text(path)
@@ -523,24 +523,31 @@ fn write_patched_file(
     // it is never rolled back, and its final content is syntax-checked once
     // after every hunk has run (see `created_file_syntax_checks`).
     let config = ctx.config();
-    let write = if exclusive_create {
-        edit::create_format_validate_admitted
-    } else {
-        edit::write_format_validate_admitted
+    let written = match moved_from {
+        Some(source) => edit::create_format_validate_admitted(
+            tool_policy,
+            path,
+            content,
+            edit::WriteConfig::for_target(&config),
+            params,
+            created_in_call,
+            source,
+            &|| admission.written(path),
+        ),
+        None => edit::write_format_validate_admitted(
+            tool_policy,
+            path,
+            content,
+            edit::WriteConfig::for_target(&config),
+            params,
+            created_in_call,
+            &|| admission.written(path),
+        ),
     };
-    let written = write(
-        tool_policy,
-        path,
-        content,
-        edit::WriteConfig::for_target(&config),
-        params,
-        created_in_call,
-        &|| admission.written(path),
-    );
     let mut write_result = match written {
         Ok(result) => result,
         Err(error) => {
-            if !exclusive_create {
+            if moved_from.is_none() {
                 restore_pre_write_state(path, existed, original.as_deref());
             }
             if snapshot_taken {
@@ -880,7 +887,7 @@ fn apply_add(
         true,
         write_warnings,
         admission,
-        false,
+        None,
     )?;
     Ok(AppliedHunkResult {
         index: 0,
@@ -989,7 +996,7 @@ fn apply_update(
             target_created_in_call,
             write_warnings,
             admission,
-            false,
+            None,
         )?;
         Ok(AppliedHunkResult {
             index: 0,
@@ -1062,7 +1069,7 @@ fn apply_move_update(
         dest_created_in_call,
         write_warnings,
         admission,
-        !case_only,
+        (!case_only).then_some(source.as_path()),
     ) {
         Ok(outcome) => outcome,
         Err(error) => {

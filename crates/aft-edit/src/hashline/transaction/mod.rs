@@ -996,7 +996,11 @@ fn execute_mv(
         } else {
             ensure_parent_dirs(&mv.dest_canonical)
                 .and_then(|_| {
-                    crate::edit::atomic_create_source(&mv.dest_canonical, &mv.final_bytes)
+                    crate::edit::atomic_create_source(
+                        &mv.dest_canonical,
+                        &mv.final_bytes,
+                        &mv.source_canonical,
+                    )
                 })
                 .map(|outcome| outcome.warnings)
         };

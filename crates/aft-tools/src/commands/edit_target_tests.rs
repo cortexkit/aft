@@ -272,3 +272,109 @@ fn ast_tools_reach_a_bracketed_folder_by_escaped_glob_or_path() {
     assert!(response.success, "{}", response.data);
     assert_eq!(response.data["total_matches"], 1, "{}", response.data);
 }
+
+// ── Moves keep the source's mode ────────────────────────────────────────────
+
+fn patch(ctx: &AppContext, patch_text: &str) -> Response {
+    super::apply_patch::handle_apply_patch(
+        &request("apply_patch", json!({ "patch_text": patch_text })),
+        ctx,
+    )
+}
+
+fn hashline_context(root: &Path) -> AppContext {
+    let ctx = context(root);
+    let registration = ctx.hashline_bindings().register(
+        root,
+        "edit-target".to_string(),
+        crate::hashline::integration::RegistrationRequest {
+            configured_enabled: true,
+            edit_slot_survives: true,
+            read_slot_survives: true,
+        },
+    );
+    assert!(registration.effective);
+    ctx
+}
+
+/// Reads `name` for its tag, then sends a patch with one section of `body`.
+fn hashline_edit(ctx: &AppContext, root: &Path, name: &str, body: &str) -> Response {
+    let read = request(
+        "read",
+        json!({ "file": root.join(name), "_hashline_requested_path": name }),
+    );
+    let response = super::read::handle_read(&read, ctx);
+    let tag = response.data["hashline_tag"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no tag: {}", response.data));
+    super::hashline::handle_edit(
+        &request(
+            "hashline_edit",
+            json!({ "patch": format!("*** Begin Patch\n[{name}#{tag}]\n{body}\n*** End Patch") }),
+        ),
+        ctx,
+    )
+}
+
+#[cfg(unix)]
+fn mode(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path).unwrap().permissions().mode() & 0o7777
+}
+
+#[cfg(unix)]
+fn chmod(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// Source mode, and the mode the moved file must have. Set-user-ID and
+/// set-group-ID are not carried to a file whose content may have changed.
+#[cfg(unix)]
+const MOVED_MODES: [(u32, u32); 4] = [
+    (0o755, 0o755),
+    (0o600, 0o600),
+    (0o644, 0o644),
+    (0o6755, 0o755),
+];
+
+#[cfg(unix)]
+#[test]
+fn patch_move_keeps_the_source_mode_without_set_id_bits() {
+    let (_dir, root) = project();
+    let ctx = context(&root);
+    for (before, after) in MOVED_MODES {
+        let source = put(&root, "run.sh", "#!/bin/sh\necho one\n");
+        chmod(&source, before);
+        let moved = root.join(format!("bin/{before:o}.sh"));
+        let response = patch(
+            &ctx,
+            &format!("*** Begin Patch\n*** Update File: run.sh\n*** Move to: bin/{before:o}.sh\n@@\n-echo one\n+echo two\n*** End Patch"),
+        );
+        assert!(response.success, "{}", response.data);
+        assert_eq!(text(&moved), "#!/bin/sh\necho two\n");
+        assert!(!source.exists());
+        assert_eq!(mode(&moved), after, "from {before:o}: {:o}", mode(&moved));
+        assert!(
+            !response.data.to_string().contains("access_not_kept"),
+            "{}",
+            response.data
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn hashline_move_keeps_the_source_mode_without_set_id_bits() {
+    let (_dir, root) = project();
+    let ctx = hashline_context(&root);
+    for (before, after) in MOVED_MODES {
+        let source = put(&root, "run.sh", "#!/bin/sh\necho one\n");
+        chmod(&source, before);
+        let moved = root.join(format!("{before:o}.sh"));
+        let response = hashline_edit(&ctx, &root, "run.sh", &format!("MV {before:o}.sh"));
+        assert!(response.success, "{}", response.data);
+        assert!(!source.exists());
+        assert_eq!(mode(&moved), after, "from {before:o}: {:o}", mode(&moved));
+    }
+}
