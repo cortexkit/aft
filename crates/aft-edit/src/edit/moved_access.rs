@@ -41,15 +41,7 @@ pub(super) fn copy(
     // Attributes can only be written while the owner may write the file.
     file.set_permissions(std::fs::Permissions::from_mode(wanted | 0o200))?;
     let attributes_copied = copy_attributes(&source_file, file).is_ok();
-    let mode = if same_group && attributes_copied {
-        wanted
-    } else {
-        // Without the source's group, its group bits would admit other
-        // people. Without its ACL they may be the ACL's upper limit rather
-        // than what the group itself was given. Grant the group no more than
-        // everyone else has.
-        wanted & (0o707 | (wanted & 0o007) << 3)
-    };
+    let mode = kept_mode(wanted, same_group, attributes_copied);
     if !attributes_copied || mode != wanted {
         warnings.push(format!(
             "access_not_kept: {} could not get the group, extended attributes or ACL of {}; its mode is {mode:o}",
@@ -58,6 +50,21 @@ pub(super) fn copy(
         ));
     }
     Ok(Some(mode))
+}
+
+/// The mode a moved file ends with, given the source's mode and what could be
+/// copied.
+///
+/// Without the source's group, its group bits would admit other people.
+/// Without its ACL they may be the ACL's upper limit rather than what the group
+/// itself was given. In both cases the group gets no more than everyone else.
+#[cfg(unix)]
+fn kept_mode(wanted: u32, same_group: bool, attributes_copied: bool) -> u32 {
+    if same_group && attributes_copied {
+        wanted
+    } else {
+        wanted & (0o707 | (wanted & 0o007) << 3)
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -110,6 +117,7 @@ mod tests {
 
     use super::super::atomic_create_source;
     use super::super::source_replacement::xattrs;
+    use super::kept_mode;
 
     fn mode_of(path: &Path) -> u32 {
         fs::metadata(path).unwrap().permissions().mode() & 0o7777
@@ -165,6 +173,26 @@ mod tests {
             assert_eq!(mode_of(&moved), after, "from {before:o}");
             assert_eq!(attribute(&moved, "user.note").unwrap(), b"kept");
             fs::remove_file(&source).unwrap();
+        }
+    }
+
+    #[test]
+    fn group_gets_no_more_than_everyone_when_group_or_attributes_were_not_copied() {
+        for (wanted, limited) in [
+            (0o660, 0o600),
+            (0o750, 0o700),
+            (0o664, 0o644),
+            (0o755, 0o755),
+            (0o604, 0o604),
+        ] {
+            assert_eq!(kept_mode(wanted, true, true), wanted, "{wanted:o}");
+            for (same_group, attributes_copied) in [(false, true), (true, false), (false, false)] {
+                let kept = kept_mode(wanted, same_group, attributes_copied);
+                assert_eq!(
+                    kept, limited,
+                    "{wanted:o} became {kept:o}; same group: {same_group}, attributes copied: {attributes_copied}"
+                );
+            }
         }
     }
 
