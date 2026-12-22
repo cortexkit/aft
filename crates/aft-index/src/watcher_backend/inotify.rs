@@ -1135,7 +1135,10 @@ fn watch_new_tree(
         let Some(entries) = list_directory(&directory, &mut uncovered.borrow_mut()) else {
             continue;
         };
-        for entry in entries.flatten() {
+        for entry in entries {
+            let Some(entry) = read_entry(&directory, entry, &mut uncovered.borrow_mut()) else {
+                continue;
+            };
             let path = entry.path();
             let kind = entry.file_type();
             if entry_is_directory(&directory, kind, &mut uncovered.borrow_mut()) {
@@ -1169,6 +1172,25 @@ fn list_directory(directory: &Path, uncovered: &mut BTreeSet<PathBuf>) -> Option
             uncovered.remove(directory);
             Some(entries)
         }
+        Err(error) => {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                uncovered.insert(directory.to_path_buf());
+            }
+            None
+        }
+    }
+}
+
+/// The next entry of `directory`. A listing that fails after the folder was
+/// opened can miss a folder that has no watch, so `directory` goes in
+/// `uncovered`.
+fn read_entry<T>(
+    directory: &Path,
+    entry: std::io::Result<T>,
+    uncovered: &mut BTreeSet<PathBuf>,
+) -> Option<T> {
+    match entry {
+        Ok(entry) => Some(entry),
         Err(error) => {
             if error.kind() != std::io::ErrorKind::NotFound {
                 uncovered.insert(directory.to_path_buf());
@@ -1503,10 +1525,13 @@ fn collect_watch_directories_until(
         let Some(entries) = list_directory(&directory, &mut unread) else {
             continue;
         };
-        for entry in entries.flatten() {
+        for entry in entries {
             if cancelled() {
                 return (directories, unread);
             }
+            let Some(entry) = read_entry(&directory, entry, &mut unread) else {
+                continue;
+            };
             if entry_is_directory(&directory, entry.file_type(), &mut unread) {
                 stack.push(entry.path());
             }
@@ -2801,6 +2826,19 @@ pub(super) mod tests {
         )
         .unwrap();
         assert!(watched.is_empty());
+    }
+
+    #[test]
+    fn a_listing_that_fails_part_way_leaves_its_directory_uncovered() {
+        let directory = Path::new("folder");
+        let mut uncovered = BTreeSet::new();
+        assert_eq!(read_entry(directory, Ok(1), &mut uncovered), Some(1));
+        let gone = Err::<u8, _>(std::io::ErrorKind::NotFound.into());
+        assert_eq!(read_entry(directory, gone, &mut uncovered), None);
+        assert!(uncovered.is_empty());
+        let failed = Err::<u8, _>(std::io::ErrorKind::Other.into());
+        assert_eq!(read_entry(directory, failed, &mut uncovered), None);
+        assert_eq!(uncovered, BTreeSet::from([directory.to_path_buf()]));
     }
 
     #[test]
