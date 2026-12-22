@@ -14,6 +14,8 @@ pub static SETTLED_WATCH: std::sync::LazyLock<tokio::sync::Notify> =
     std::sync::LazyLock::new(tokio::sync::Notify::new);
 
 fn settled() {
+    #[cfg(test)]
+    SETTLED_HINTS.with(|hints| hints.set(hints.get() + 1));
     SETTLED.notify_one();
     SETTLED_WATCH.notify_waiters();
 }
@@ -162,6 +164,10 @@ pub(super) fn migrate_result_source(conn: &Connection) -> rusqlite::Result<()> {
 /// Add wake provenance outside the versioned migrations. Older builds can
 /// ignore the column, and their rows keep NULL rather than guessing from a
 /// terminal result whether the caller received a held reply.
+///
+/// The index serves the late-result publisher, which looks for newly settled
+/// held calls after every settlement. It covers only those few rows, so an
+/// ordinary settlement never writes to it. Older builds keep it up to date.
 pub(super) fn ensure_first_reply_held(conn: &Connection) -> rusqlite::Result<()> {
     fn present(conn: &Connection) -> rusqlite::Result<bool> {
         conn.query_row(
@@ -170,15 +176,19 @@ pub(super) fn ensure_first_reply_held(conn: &Connection) -> rusqlite::Result<()>
             |row| row.get(0),
         )
     }
-    if present(conn)? {
-        return Ok(());
+    if !present(conn)? {
+        let tx =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+        // Another opener may have added the column while we waited for the lock.
+        if !present(&tx)? {
+            tx.execute_batch("ALTER TABLE call_ledger ADD COLUMN first_reply_held INTEGER")?;
+        }
+        tx.commit()?;
     }
-    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
-    // Another opener may have added the column while we waited for the lock.
-    if !present(&tx)? {
-        tx.execute_batch("ALTER TABLE call_ledger ADD COLUMN first_reply_held INTEGER")?;
-    }
-    tx.commit()
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_call_ledger_held_settled ON call_ledger(settled_at)
+           WHERE state='Settled' AND first_reply_held=1",
+    )
 }
 
 /// One process-wide cursor identity, deliberately never persisted in aft.db.
@@ -453,12 +463,13 @@ pub fn admit_with_event_id(
     state: State,
     include_body: bool,
 ) -> rusqlite::Result<(Admission, Option<String>)> {
-    admit_or_probe(conn, key, digest, scope, Some(state), include_body)
+    visit(conn, key, digest, scope, Some(state), include_body, None)
         .map(|result| result.expect("admission permits creating an absent key"))
 }
 
-/// With no initial state, check the exact replay or conflict under the same
-/// transaction as admission, but leave an absent key unclaimed.
+/// One admission visit at `now`: expire the key's settled result if it is due,
+/// then decide. With no initial state, check the exact replay or conflict
+/// under the same transaction as admission, but leave an absent key unclaimed.
 pub fn admit_or_probe(
     conn: &Connection,
     key: &Key,
@@ -466,19 +477,40 @@ pub fn admit_or_probe(
     scope: Option<&ScopeIdentity>,
     state: Option<State>,
     include_body: bool,
+    now: i64,
+) -> rusqlite::Result<Option<(Admission, Option<String>)>> {
+    visit(conn, key, digest, scope, state, include_body, Some(now))
+}
+
+fn visit(
+    conn: &Connection,
+    key: &Key,
+    digest: &str,
+    scope: Option<&ScopeIdentity>,
+    state: Option<State>,
+    include_body: bool,
+    expire_at: Option<i64>,
 ) -> rusqlite::Result<Option<(Admission, Option<String>)>> {
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     if let Some(mut row) = get(&tx, key)? {
-        return Ok(Some(
-            if row.digest == digest && row.scope.as_ref() == scope {
-                if include_body && row.state == State::Settled {
-                    row.tool_result_source = load_tool_result_source(&tx, key)?;
-                }
-                (Admission::Repeat(row), None)
-            } else {
-                (Admission::Conflict, None)
-            },
-        ));
+        // Expiry comes first, so a replay never returns a payload past its
+        // retention. It is kept even when this visit ends in a conflict.
+        let reduced = match expire_at {
+            Some(now) => reduce_expired_row(&tx, &mut row, now)?,
+            None => false,
+        };
+        let decision = if row.digest == digest && row.scope.as_ref() == scope {
+            if include_body && row.state == State::Settled {
+                row.tool_result_source = load_tool_result_source(&tx, key)?;
+            }
+            Admission::Repeat(row)
+        } else {
+            Admission::Conflict
+        };
+        if reduced {
+            tx.commit()?;
+        }
+        return Ok(Some((decision, None)));
     }
     let Some(state) = state else { return Ok(None) };
     #[cfg(any(test, feature = "test-support"))]
@@ -787,12 +819,25 @@ pub fn outcome(frame: &RecordedFrame) -> String {
     if frame.ty == FrameType::StreamEnd {
         return "ok".into();
     }
-    let value: Value = serde_json::from_slice(&frame.body).unwrap_or(Value::Null);
-    if frame.ty == FrameType::Error {
+    parsed_outcome(frame.ty, &parse_body(&frame.body))
+}
+
+/// A terminal body as the ledger reads it (`Null` when it is not JSON).
+fn parse_body(body: &[u8]) -> Value {
+    #[cfg(test)]
+    BODY_PARSES.with(|parses| parses.set(parses.get() + 1));
+    serde_json::from_slice(body).unwrap_or(Value::Null)
+}
+
+fn parsed_outcome(ty: FrameType, value: &Value) -> String {
+    if ty == FrameType::StreamEnd {
+        return "ok".into();
+    }
+    if ty == FrameType::Error {
         return value["code"].as_str().unwrap_or("unknown").into();
     }
     // Tool responses carry the native Response in structuredContent.
-    let response = value.get("structuredContent").unwrap_or(&value);
+    let response = value.get("structuredContent").unwrap_or(value);
     if response["success"] == true
         || value["isError"] == false
         || (value.get("content").is_some() && value.get("isError").is_none())
@@ -872,6 +917,65 @@ pub fn forget_undispatched(conn: &Connection, key: &Key, event_id: &str) -> rusq
         aft_base::scope_watch_events::changed(aft_base::scope_watch_events::Source::Held);
     }
     Ok(forgotten)
+}
+
+/// A terminal frame with its body already parsed, so settling it under the
+/// database lock parses nothing. The tree can be several times the size of the
+/// body: build this just before taking the lock, never before queueing.
+pub struct ParsedTerminal {
+    frame: RecordedFrame,
+    body: Value,
+}
+
+impl ParsedTerminal {
+    pub fn new(frame: RecordedFrame) -> Self {
+        let body = parse_body(&frame.body);
+        Self { frame, body }
+    }
+
+    pub fn frame(&self) -> &RecordedFrame {
+        &self.frame
+    }
+
+    pub fn outcome(&self) -> String {
+        parsed_outcome(self.frame.ty, &self.body)
+    }
+}
+
+/// Settles a call whose recorded outcome depends on the row. `decide` gets the
+/// row read inside the settling transaction (`None` when the key has none) and
+/// returns the outcome and the not-started reason. Returns whether this call
+/// settled the row, and the decided outcome either way.
+pub fn settle_terminal(
+    conn: &Connection,
+    key: &Key,
+    terminal: &mut ParsedTerminal,
+    source: Option<&[u8]>,
+    now: i64,
+    decide: impl FnOnce(Option<&Row>) -> (String, Option<&'static str>),
+) -> rusqlite::Result<(bool, String)> {
+    validate_tool_result_source(&terminal.frame, source)?;
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    let row = get(&tx, key)?;
+    let (outcome, reason) = decide(row.as_ref());
+    let Some(row) = row.filter(|row| row.state != State::Settled) else {
+        return Ok((false, outcome));
+    };
+    let body = std::mem::take(&mut terminal.body);
+    settle_row_with_body(
+        &tx,
+        &row,
+        &terminal.frame,
+        &outcome,
+        reason,
+        now,
+        source,
+        Some(body),
+    )?;
+    tx.commit()?;
+    settled();
+    aft_base::scope_watch_events::changed(aft_base::scope_watch_events::Source::Held);
+    Ok((true, outcome))
 }
 
 fn validate_tool_result_source(
@@ -999,6 +1103,31 @@ fn settle_row(
     now: i64,
     tool_result_source: Option<&[u8]>,
 ) -> rusqlite::Result<()> {
+    settle_row_with_body(
+        conn,
+        row,
+        frame,
+        outcome,
+        reason,
+        now,
+        tool_result_source,
+        None,
+    )
+}
+
+/// [`settle_row`] with `body` as the frame's parsed body, when the caller
+/// already has it.
+#[allow(clippy::too_many_arguments)]
+fn settle_row_with_body(
+    conn: &Connection,
+    row: &Row,
+    frame: &RecordedFrame,
+    outcome: &str,
+    reason: Option<&str>,
+    now: i64,
+    tool_result_source: Option<&[u8]>,
+    body: Option<Value>,
+) -> rusqlite::Result<()> {
     let key = &row.key;
     let tx = conn;
     let mut seq = None;
@@ -1020,7 +1149,7 @@ fn settle_row(
         } else if outcome == "unknown" {
             value["outcome"] = json!(outcome);
         } else {
-            value["result"] = serde_json::from_slice(&frame.body).unwrap_or(Value::Null);
+            value["result"] = body.unwrap_or_else(|| parse_body(&frame.body));
         }
         entry = Some(value.to_string());
     }
@@ -1059,21 +1188,28 @@ fn answer_bytes(answer: &WithdrawAnswer) -> Vec<u8> {
 /// Expiry drops only the payload. Identity, outcome and any frozen withdrawal
 /// answer remain until the entry is acknowledged or dropped.
 pub fn reduce_expired(conn: &Connection, key: &Key, now: i64) -> rusqlite::Result<()> {
-    let Some(row) = get(conn, key)? else {
-        return Ok(());
-    };
-    if row.state != State::Settled || row.settled_at.is_none_or(|at| at + RETENTION_MS > now) {
-        return Ok(());
+    if let Some(mut row) = get(conn, key)? {
+        reduce_expired_row(conn, &mut row, now)?;
     }
-    let frame = not_retained(key, row.outcome.as_deref().unwrap_or("unknown"));
+    Ok(())
+}
+
+/// [`reduce_expired`] for a row already read in the caller's transaction.
+/// Returns whether it wrote the reduction; `row` then matches the stored row.
+fn reduce_expired_row(conn: &Connection, row: &mut Row, now: i64) -> rusqlite::Result<bool> {
+    if row.state != State::Settled || row.settled_at.is_none_or(|at| at + RETENTION_MS > now) {
+        return Ok(false);
+    }
+    let frame = not_retained(&row.key, row.outcome.as_deref().unwrap_or("unknown"));
     let entry = row
         .late_entry
+        .as_deref()
         .map(|entry| -> rusqlite::Result<String> {
             let corrupt = |error: Box<dyn std::error::Error + Send + Sync>| {
                 rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, error)
             };
             let mut value: Value =
-                serde_json::from_str(&entry).map_err(|error| corrupt(Box::new(error)))?;
+                serde_json::from_str(entry).map_err(|error| corrupt(Box::new(error)))?;
             let object = value.as_object_mut().ok_or_else(|| {
                 corrupt(Box::new(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -1087,8 +1223,11 @@ pub fn reduce_expired(conn: &Connection, key: &Key, now: i64) -> rusqlite::Resul
             Ok(value.to_string())
         })
         .transpose()?;
-    conn.execute("UPDATE call_ledger SET frame_type='Error',frame_body=?3,late_entry=?4,tool_result_source=NULL WHERE carrier=?1 AND call_key=?2", params![key.carrier,key.call_key,frame.body,entry])?;
-    Ok(())
+    conn.execute("UPDATE call_ledger SET frame_type='Error',frame_body=?3,late_entry=?4,tool_result_source=NULL WHERE carrier=?1 AND call_key=?2", params![row.key.carrier,row.key.call_key,frame.body,entry])?;
+    row.frame = Some(frame);
+    row.late_entry = entry;
+    row.tool_result_source = None;
+    Ok(true)
 }
 
 /// A SQL LIMIT bounds the work before collecting any rows.
@@ -1923,16 +2062,24 @@ pub fn observe_task_with_tool_result_source(
         carrier: carrier.into(),
         call_key: call_key.into(),
     };
+    // Almost every observation is of a live call, which its own reply settles.
+    // Answer those from one read, without reserving the writer or waking
+    // anyone. A row that becomes recovered later gets its own observation.
+    let recovered = settles_through_task(conn, &key, task_id)?;
+    let Some(frame) = result.filter(|_| recovered) else {
+        return Ok(TaskObservation {
+            recovered,
+            delivered_held_result: false,
+            settled_notice_fallback: false,
+        });
+    };
+    #[cfg(any(test, feature = "test-support"))]
+    run_after_ledger_read(conn);
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
-    let recovered: bool = tx
-        .query_row(
-            "SELECT recovered=1 AND state='DispatchStarted' AND task_id=?3 FROM call_ledger WHERE carrier=?1 AND call_key=?2",
-            params![carrier, call_key, task_id],
-            |r| r.get(0),
-        )
-        .optional()?
-        .unwrap_or(false);
-    if let Some(frame) = result.filter(|_| recovered) {
+    // The read above is not part of this transaction: a withdrawal, or another
+    // delivery of the same result, may have settled the row since.
+    let recovered = settles_through_task(&tx, &key, task_id)?;
+    if recovered {
         let row = get(&tx, &key)?;
         if row.as_ref().is_some_and(has_held_reply) {
             if row
@@ -2010,14 +2157,27 @@ pub fn observe_task_with_tool_result_source(
             validate_tool_result_source(frame, body)?;
             settle_row(&tx, &row, frame, outcome, None, now_ms(), body)?;
         }
+        tx.commit()?;
+        settled();
     }
-    tx.commit()?;
-    settled();
     Ok(TaskObservation {
         recovered,
         delivered_held_result: false,
         settled_notice_fallback: false,
     })
+}
+
+/// Whether the call is still open and only its task's result can settle it,
+/// because a restart or a detach ended the reply that was waiting for it.
+fn settles_through_task(conn: &Connection, key: &Key, task_id: &str) -> rusqlite::Result<bool> {
+    Ok(conn
+        .query_row(
+            "SELECT recovered=1 AND state='DispatchStarted' AND task_id=?3 FROM call_ledger WHERE carrier=?1 AND call_key=?2",
+            params![key.carrier, key.call_key, task_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(false))
 }
 
 #[cfg(feature = "test-timing-hooks")]
@@ -2064,6 +2224,14 @@ type RecoveryReadHook = Box<dyn FnOnce(&Connection, &Key)>;
 thread_local! {
     static AFTER_LEDGER_READ: std::cell::RefCell<Option<LedgerReadHook>> = const { std::cell::RefCell::new(None) };
     static BEFORE_RECOVERY_READ: std::cell::RefCell<Option<RecoveryReadHook>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Terminal bodies this thread parsed.
+    static BODY_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Settlement hints this thread sent.
+    static SETTLED_HINTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -4078,3 +4246,7 @@ pub mod tests {
 #[cfg(test)]
 #[path = "call_ledger_held_release_tests.rs"]
 mod held_release_tests;
+
+#[cfg(test)]
+#[path = "call_ledger_call_cost_tests.rs"]
+mod call_cost_tests;

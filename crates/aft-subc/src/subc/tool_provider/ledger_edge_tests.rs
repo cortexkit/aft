@@ -1590,3 +1590,6 @@ fn route_close_tells_attached_repeats_the_call_keeps_running() {
     );
     assert!(edge.waiting.lock().unwrap().is_empty());
 }
+
+#[path = "ledger_call_cost_tests.rs"]
+mod call_cost;

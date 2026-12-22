@@ -190,15 +190,13 @@ fn prepare(
         Some(&finalizer),
         Some(&mut entry.phase_trace),
     );
-    if let (Some(_), Some(key)) = (&ctx, entry.ledger_key) {
-        let outcome = if result.response.success {
-            "ok".to_string()
-        } else {
-            result.response.data["code"]
-                .as_str()
-                .unwrap_or("unknown")
-                .to_string()
-        };
+    // A call is deferred only on its first run, so there is no earlier error
+    // for a success to replace, and settlement ignores a saved success.
+    if let (Some(_), Some(key), false) = (&ctx, entry.ledger_key, result.response.success) {
+        let outcome = result.response.data["code"]
+            .as_str()
+            .unwrap_or("unknown")
+            .to_string();
         // Queue before terminal settlement on the same actor: both run on the
         // call-ledger lane, one at a time in submission order, so the outcome
         // lands while the row is still open. The frame loop never locks or
@@ -208,12 +206,8 @@ fn prepare(
             Lane::CallLedger,
             "ledger-deferred-outcome".into(),
             Box::new(move |ctx| {
-                let response = if outcome == "ok" {
-                    Response::success("ledger-deferred-outcome", json!({}))
-                } else {
-                    Response::error("ledger-deferred-outcome", &outcome, "")
-                };
-                tool_provider::note_native_outcome(ctx, Some(&key), &response);
+                let response = Response::error("ledger-deferred-outcome", &outcome, "");
+                tool_provider::note_native_outcome(ctx, Some(&key), &response, false);
                 Response::success("ledger-deferred-outcome", json!({}))
             }),
         ));

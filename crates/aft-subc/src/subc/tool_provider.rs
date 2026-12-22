@@ -44,6 +44,7 @@ use offered_schemas::tools_for_session_with_escape;
 mod guidance;
 mod ledger_admission;
 pub(super) use ledger_admission::LedgerPrerequisites;
+mod ledger_settlement;
 mod ledger_stop;
 pub(super) use ledger_stop::{LedgerStop, LedgerStopOutcome};
 mod route_order;
@@ -1948,11 +1949,19 @@ pub(super) fn keyed_route_frame(
             .is_ok_and(|body| body.get("call_key").and_then(Value::as_str).is_some())
 }
 
+/// Saves a tool's native error for settlement, because a reply to an untrusted
+/// route omits the code. Settlement ignores a saved `ok`, so a success needs no
+/// write, except to replace an error: `may_follow_error` says an earlier run of
+/// this call may have saved one, as a run that asked for permission does.
 pub(super) fn note_native_outcome(
     ctx: &crate::context::AppContext,
     key: Option<&crate::db::call_ledger::Key>,
     response: &crate::protocol::Response,
+    may_follow_error: bool,
 ) {
+    if response.success && !may_follow_error {
+        return;
+    }
     if let (Some(key), Some(db)) = (key, ctx.db()) {
         if let Ok(conn) = db.lock() {
             if let Err(error) = crate::db::call_ledger::note_native_outcome(&conn, key, response) {
@@ -4025,7 +4034,7 @@ impl LedgerEdge {
         metrics: std::sync::Arc<super::DispatchPathMetrics>,
     ) -> (super::WriterSender, tokio::task::JoinHandle<()>) {
         use super::*;
-        use crate::db::call_ledger::{self as ledger, RecordedFrame, State};
+        use crate::db::call_ledger::{self as ledger, RecordedFrame};
         use route_order::Reply;
         let (sender, mut receiver) = mpsc::channel::<WriterFrame>(WRITER_QUEUE_CAPACITY);
         let edge = self.clone();
@@ -4217,114 +4226,24 @@ impl LedgerEdge {
                 let detach_ready = call.detach_ready.take();
                 let custody = call.custody_identity.take();
                 let executor = executor.clone();
-                let submit =
-                    move || {
-                        executor.submit_async(
-                            call.root.clone(),
-                            Lane::CallLedger,
-                            "ledger-settle".into(),
-                            Box::new(move |ctx| {
-                                if let Some(error) = projection_error {
-                                    return Response::error(
-                                        "ledger-settle",
-                                        "database_unavailable",
-                                        error,
-                                    );
-                                }
-                                let Some(db) = ctx.db() else {
-                                    return Response::error(
-                                        "ledger-settle",
-                                        "database_unavailable",
-                                        "Call ledger is unavailable",
-                                    );
-                                };
-                                let Ok(conn) = db.lock() else {
-                                    return Response::error(
-                                        "ledger-settle",
-                                        "database_unavailable",
-                                        "Call ledger database mutex is poisoned",
-                                    );
-                                };
-                                let row = ledger::get(&conn, &call.key).ok().flatten();
-                                if let Some(freed) = row
-                                    .as_ref()
-                                    .filter(|_| told_to_retry)
-                                    .and_then(|row| admission_close::free_unapproved(&conn, row))
-                                {
-                                    return freed;
-                                }
-                                let not_started = call.withdrawn == Some("cancelled");
-                                let reason = row
-                                    .as_ref()
-                                    .filter(|row| row.state == State::Prepared && !detached)
-                                    .map(|_| {
-                                        if not_started {
-                                            "cancelled"
-                                        } else if std::time::Instant::now() >= call.expires_at {
-                                            "expired"
-                                        } else {
-                                            "denied"
-                                        }
-                                    });
-                                let inferred = ledger::outcome(&record_for_job);
-                                let reason = if not_started {
-                                    Some("cancelled")
-                                } else {
-                                    reason
-                                };
-                                let outcome = if not_started {
-                                    "not_started".into()
-                                } else if reason.is_some() {
-                                    "bash_denied_untrusted".into()
-                                } else if record_for_job.ty == FrameType::Response
-                                    && inferred == "unknown"
-                                {
-                                    row.and_then(|row| row.outcome)
-                                        .filter(|outcome| outcome != "ok")
-                                        .unwrap_or(inferred)
-                                } else {
-                                    inferred
-                                };
-                                match ledger::settle_with_tool_result_source(
-                                    &conn,
-                                    &call.key,
-                                    &record_for_job,
-                                    &outcome,
-                                    reason,
-                                    ledger::now_ms(),
-                                    tool_body_for_job.as_deref(),
-                                ) {
-                                    Ok(true) => {}
-                                    Ok(false)
-                                        if ledger::get_for_replay(&conn, &call.key)
-                                            .ok()
-                                            .flatten()
-                                            .is_some_and(|row| {
-                                                // The original route already got a held reply.
-                                                // If the ledger has settled, that late result wins
-                                                // and the frame from the old wait is obsolete.
-                                                (detached && row.state == State::Settled)
-                                                    || (row.tool_result_source.as_deref()
-                                                        == tool_body_for_job.as_deref()
-                                                        && row.frame.is_some_and(|frame| {
-                                                            frame.ty == record_for_job.ty
-                                                                && frame.body == record_for_job.body
-                                                        }))
-                                            }) => {}
-                                    result => return Response::error(
-                                        "ledger-settle",
-                                        "database_unavailable",
-                                        match result {
-                                            Err(error) => error.to_string(),
-                                            _ => "Call ledger did not retain this terminal result"
-                                                .to_owned(),
-                                        },
-                                    ),
-                                }
-                                Response::success("ledger-settle", json!({"outcome": outcome}))
-                            }),
-                        )
-                    };
+                let submit = move || {
+                    executor.submit_async(
+                        call.root.clone(),
+                        Lane::CallLedger,
+                        "ledger-settle".into(),
+                        Box::new(move |ctx| {
+                            ledger_settlement::run(
+                                ctx,
+                                &call,
+                                detached,
+                                told_to_retry,
+                                record_for_job,
+                                tool_body_for_job,
+                                projection_error,
+                            )
+                        }),
+                    )
+                };
                 let (rx, delayed) = match detach_ready {
                     Some(receipt) => (None, Some((receipt, submit))),
                     None => (Some(submit()), None),
@@ -13253,17 +13172,13 @@ mod ledger_terminal_tests {
     }
 
     #[test]
-    fn keyed_admission_sweeps_are_coalesced_per_root_and_keep_targeted_expiry() {
+    fn keyed_admission_sweeps_are_coalesced_per_root() {
         let (_dir, root) = crate::subc::test_support::test_root("sweep-rate");
         let (edge, _) = LedgerEdge::new();
         let now = std::time::Instant::now();
         assert!(edge.sweep_due(&root, now));
         assert!(!edge.sweep_due(&root, now));
         assert!(edge.sweep_due(&root, now + crate::subc::DRAIN_TICK_PERIOD));
-        let admission = include_str!("tool_provider/ledger_admission.rs");
-        let targeted_expiry = admission.find("ledger::reduce_expired").unwrap();
-        let decide = admission.find("ledger::admit_or_probe").unwrap();
-        assert!(targeted_expiry < decide);
     }
 
     #[test]

@@ -2238,6 +2238,8 @@ fn submit_admitted_bash(
     let grant_scope = crate::access_policy::current_scope();
     let grant_denial = crate::access_policy::scope_grants_denial();
     let ask_route = crate::access_policy::current_ask_route();
+    let follows_approval =
+        program_approval::follows_approval(permissions_granted.as_deref(), &ask_route);
     let ask_unavailable =
         run_scoped && matches!(ask_route, crate::access_policy::AskRoute::Unavailable);
     let shell_permission_responder = matches!(
@@ -2843,15 +2845,7 @@ fn submit_admitted_bash(
                      if let Some(task_id) = response.data["task_id"].as_str().filter(|_| response.success) {
                          step_order.shell_started(route, corr, step_background_shell, task_id);
                      }
-                     if let (Some(key), Some(db)) = (&ledger_key, ctx.db()) {
-                        if let Ok(conn) = db.lock() {
-                            if let Err(error) =
-                                crate::db::call_ledger::note_native_outcome(&conn, key, &response)
-                            {
-                                log::warn!("call ledger shell outcome recording failed: {error}");
-                            }
-                        }
-                    }
+                    super::tool_provider::note_native_outcome(ctx, ledger_key.as_ref(), &response, follows_approval);
                     if !response.success {
                         return finish_bash_spawn_immediate(
                             response,
