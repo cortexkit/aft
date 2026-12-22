@@ -237,3 +237,102 @@ fn settling_a_parsed_terminal_reports_the_decision_without_touching_a_settled_or
     assert_eq!(stored(&conn, &call), before);
     assert!(conn.is_autocommit());
 }
+
+/// A finished task of a call whose own reply settles it, the usual case.
+#[test]
+fn observing_a_live_calls_task_neither_reserves_the_writer_nor_hints() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("aft.db");
+    let mut conn = Connection::open(&path).unwrap();
+    crate::db::run_migrations(&mut conn).unwrap();
+    ensure_first_reply_held(&conn).unwrap();
+    conn.execute_batch("PRAGMA journal_mode=WAL").unwrap();
+    let call = key("carrier");
+    admit_running(&conn, &call, Some(&scope("owner")));
+    link_task(&conn, &call, "task").unwrap();
+    let before = stored(&conn, &call);
+
+    // While another process holds the write reservation, an observation that
+    // asked for it would fail instead of answering.
+    let writer = Connection::open(&path).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+    let hints = SETTLED_HINTS.with(|hints| hints.get());
+    for result in [None, Some(success())] {
+        assert!(!observe_task(
+            &conn,
+            &call.carrier,
+            &call.call_key,
+            "task",
+            result.as_ref(),
+            "ok",
+        )
+        .unwrap());
+    }
+    writer.execute_batch("ROLLBACK").unwrap();
+
+    // A detached call is recovered, but there is no result to settle it with.
+    conn.execute("UPDATE call_ledger SET recovered=1", [])
+        .unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    assert!(observe_task(
+        &conn,
+        &call.carrier,
+        &call.call_key,
+        "task",
+        None,
+        "unknown"
+    )
+    .unwrap());
+    writer.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(SETTLED_HINTS.with(|hints| hints.get()), hints);
+    conn.execute("UPDATE call_ledger SET recovered=0", [])
+        .unwrap();
+    assert_eq!(stored(&conn, &call), before);
+
+    // A real settlement still hints, once.
+    conn.execute("UPDATE call_ledger SET recovered=1", [])
+        .unwrap();
+    assert!(observe_task(
+        &conn,
+        &call.carrier,
+        &call.call_key,
+        "task",
+        Some(&success()),
+        "ok"
+    )
+    .unwrap());
+    assert_eq!(SETTLED_HINTS.with(|hints| hints.get()), hints + 1);
+    assert_eq!(get(&conn, &call).unwrap().unwrap().state, State::Settled);
+}
+
+#[test]
+fn an_observation_rechecks_the_call_after_reserving_the_writer() {
+    let conn = database();
+    let call = key("carrier");
+    admit_running(&conn, &call, Some(&scope("owner")));
+    link_task(&conn, &call, "task").unwrap();
+    conn.execute("UPDATE call_ledger SET recovered=1", [])
+        .unwrap();
+    let racing = call.clone();
+    AFTER_LEDGER_READ.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move |conn| {
+            assert!(settle(conn, &racing, &success(), "first", None, SETTLED_AT).unwrap());
+        }))
+    });
+    let observation = observe_task_with_tool_result_source(
+        &conn,
+        &call.carrier,
+        &call.call_key,
+        "task",
+        Some(&success()),
+        "second",
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(!observation.recovered && !observation.delivered_held_result);
+    let row = get(&conn, &call).unwrap().unwrap();
+    assert_eq!(row.outcome.as_deref(), Some("first"));
+    assert_eq!(row.seq, Some(1));
+}

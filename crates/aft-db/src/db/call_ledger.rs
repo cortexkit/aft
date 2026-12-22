@@ -14,6 +14,8 @@ pub static SETTLED_WATCH: std::sync::LazyLock<tokio::sync::Notify> =
     std::sync::LazyLock::new(tokio::sync::Notify::new);
 
 fn settled() {
+    #[cfg(test)]
+    SETTLED_HINTS.with(|hints| hints.set(hints.get() + 1));
     SETTLED.notify_one();
     SETTLED_WATCH.notify_waiters();
 }
@@ -2038,16 +2040,24 @@ pub fn observe_task_with_tool_result_source(
         carrier: carrier.into(),
         call_key: call_key.into(),
     };
+    // Almost every observation is of a live call, which its own reply settles.
+    // Answer those from one read, without reserving the writer or waking
+    // anyone. A row that becomes recovered later gets its own observation.
+    let recovered = settles_through_task(conn, &key, task_id)?;
+    let Some(frame) = result.filter(|_| recovered) else {
+        return Ok(TaskObservation {
+            recovered,
+            delivered_held_result: false,
+            settled_notice_fallback: false,
+        });
+    };
+    #[cfg(any(test, feature = "test-support"))]
+    run_after_ledger_read(conn);
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
-    let recovered: bool = tx
-        .query_row(
-            "SELECT recovered=1 AND state='DispatchStarted' AND task_id=?3 FROM call_ledger WHERE carrier=?1 AND call_key=?2",
-            params![carrier, call_key, task_id],
-            |r| r.get(0),
-        )
-        .optional()?
-        .unwrap_or(false);
-    if let Some(frame) = result.filter(|_| recovered) {
+    // The read above is not part of this transaction: a withdrawal, or another
+    // delivery of the same result, may have settled the row since.
+    let recovered = settles_through_task(&tx, &key, task_id)?;
+    if recovered {
         let row = get(&tx, &key)?;
         if row.as_ref().is_some_and(has_held_reply) {
             if row
@@ -2125,14 +2135,27 @@ pub fn observe_task_with_tool_result_source(
             validate_tool_result_source(frame, body)?;
             settle_row(&tx, &row, frame, outcome, None, now_ms(), body)?;
         }
+        tx.commit()?;
+        settled();
     }
-    tx.commit()?;
-    settled();
     Ok(TaskObservation {
         recovered,
         delivered_held_result: false,
         settled_notice_fallback: false,
     })
+}
+
+/// Whether the call is still open and only its task's result can settle it,
+/// because a restart or a detach ended the reply that was waiting for it.
+fn settles_through_task(conn: &Connection, key: &Key, task_id: &str) -> rusqlite::Result<bool> {
+    Ok(conn
+        .query_row(
+            "SELECT recovered=1 AND state='DispatchStarted' AND task_id=?3 FROM call_ledger WHERE carrier=?1 AND call_key=?2",
+            params![key.carrier, key.call_key, task_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(false))
 }
 
 #[cfg(feature = "test-timing-hooks")]
@@ -2185,6 +2208,8 @@ thread_local! {
 thread_local! {
     /// Terminal bodies this thread parsed.
     static BODY_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Settlement hints this thread sent.
+    static SETTLED_HINTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(any(test, feature = "test-support"))]
