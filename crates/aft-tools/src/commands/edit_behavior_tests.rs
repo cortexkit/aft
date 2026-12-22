@@ -308,3 +308,118 @@ fn glob_rollback_keeps_a_later_save_and_names_the_file() {
         "{message}"
     );
 }
+
+// Byte order marks and line endings
+
+#[test]
+fn line_edit_of_line_one_keeps_the_byte_order_mark() {
+    let (_dir, root) = project();
+    let ctx = context(config(&root));
+    for (line_end, content, expected) in [
+        (1, "changed", "\u{feff}changed\nsecond\n"),
+        (1, "\u{feff}changed", "\u{feff}changed\nsecond\n"),
+        (1, "", "\u{feff}second\n"),
+        (2, "all", "\u{feff}all\n"),
+    ] {
+        let file = put(&root, "a.txt", "\u{feff}first\nsecond\n");
+        let response = batch(
+            &ctx,
+            &file,
+            json!({ "line_start": 1, "line_end": line_end, "content": content }),
+        );
+        assert!(response.success, "{}", response.data);
+        assert_eq!(text(&file), expected, "{content:?}");
+    }
+}
+
+#[test]
+fn patch_can_change_line_one_of_a_file_with_a_byte_order_mark() {
+    let (_dir, root) = project();
+    let file = put(&root, "Program.cs", "\u{feff}using System;\n\nclass P {}\n");
+    let ctx = context(config(&root));
+    let response = patch(
+        &ctx,
+        "*** Begin Patch\n*** Update File: Program.cs\n@@\n-using System;\n+using System.IO;\n*** End Patch",
+    );
+    assert!(response.success, "{}", response.data);
+    assert_eq!(text(&file), "\u{feff}using System.IO;\n\nclass P {}\n");
+}
+
+#[test]
+fn append_uses_the_files_line_endings() {
+    let (_dir, root) = project();
+    let ctx = context(config(&root));
+    for (before, appended, after) in [
+        ("one\r\n", "two\nthree\n", "one\r\ntwo\r\nthree\r\n"),
+        ("one\n", "two\r\n", "one\ntwo\n"),
+        // No line break to follow.
+        ("one", "\r\ntwo\r\n", "one\r\ntwo\r\n"),
+    ] {
+        let file = put(&root, "a.txt", before);
+        let append = |preview: bool| {
+            super::edit_match::handle_edit_match(
+                &request(
+                    "edit_match",
+                    json!({ "op": "append", "file": file, "append_content": appended, "preview": preview }),
+                ),
+                &ctx,
+            )
+        };
+        let preview = append(true);
+        assert_eq!(text(&file), before);
+        let response = append(false);
+        assert!(response.success, "{}", response.data);
+        assert_eq!(text(&file), after);
+        assert_eq!(response.data["bytes_written"], after.len() - before.len());
+        assert_eq!(
+            preview.data["bytes_written"],
+            response.data["bytes_written"]
+        );
+    }
+}
+
+#[test]
+fn append_that_creates_a_file_writes_the_text_as_given() {
+    let (_dir, root) = project();
+    let ctx = context(config(&root));
+    let file = root.join("new.txt");
+    super::edit_match::handle_edit_match(
+        &request(
+            "edit_match",
+            json!({ "op": "append", "file": file, "append_content": "one\r\ntwo\r\n" }),
+        ),
+        &ctx,
+    );
+    assert_eq!(text(&file), "one\r\ntwo\r\n");
+}
+
+fn ast_replace(ctx: &AppContext, rewrite: &str, extra: Value) -> Response {
+    let mut params = json!({
+        "pattern": "console.log($MSG)", "rewrite": rewrite,
+        "lang": "typescript", "dry_run": false,
+    });
+    params
+        .as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    super::ast_replace::handle_ast_replace(&request("ast_replace", params), ctx)
+}
+
+#[test]
+fn ast_replace_uses_each_files_line_endings() {
+    let (_dir, root) = project();
+    let windows = put(
+        &root,
+        "windows.ts",
+        "const a = 1;\r\nconsole.log(1);\r\nconst b = 2;\r\n",
+    );
+    let unix = put(&root, "unix.ts", "const a = 1;\nconsole.log(1);\n");
+    let ctx = context(config(&root));
+    let response = ast_replace(&ctx, "logger.info(\n  $MSG,\n)", json!({}));
+    assert!(response.success, "{}", response.data);
+    assert_eq!(
+        text(&windows),
+        "const a = 1;\r\nlogger.info(\r\n  1,\r\n);\r\nconst b = 2;\r\n"
+    );
+    assert_eq!(text(&unix), "const a = 1;\nlogger.info(\n  1,\n);\n");
+}

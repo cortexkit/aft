@@ -854,8 +854,21 @@ fn resolve_edit_with_offsets(
             line_end
         };
 
-        // Convert line range to byte offsets
-        let byte_start = line_offsets.offset(line_start);
+        // Convert line range to byte offsets. A byte order mark belongs to the
+        // file, not to line 1, so it stays out of the range; `content` that
+        // spells it out must not add a second one.
+        let mark = '\u{feff}';
+        let keeps_mark = line_start == 0 && source.starts_with(mark);
+        let content = if keeps_mark {
+            content.strip_prefix(mark).unwrap_or(content)
+        } else {
+            content
+        };
+        let byte_start = if keeps_mark {
+            mark.len_utf8()
+        } else {
+            line_offsets.offset(line_start)
+        };
         // line_end is inclusive: end byte is at the end of line_end (including its newline if present)
         let byte_end = line_offsets.offset(line_end.saturating_add(1));
 

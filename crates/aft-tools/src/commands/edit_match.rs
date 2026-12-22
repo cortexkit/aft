@@ -127,6 +127,16 @@ pub fn handle_edit_match(req: &RawRequest, ctx: &AppContext) -> Response {
     handle_single_file_edit_match(req, ctx, file, match_str, replacement, &op_id)
 }
 
+/// Appended text with the line endings of the file it goes to. A file without
+/// a line break has none to follow, so it gets the text as given.
+fn appended_with_file_endings<'a>(existing: &str, appended: &'a str) -> Cow<'a, str> {
+    if existing.contains('\n') {
+        edit::LineEnding::dominant(existing).normalize(appended)
+    } else {
+        Cow::Borrowed(appended)
+    }
+}
+
 fn handle_append(req: &RawRequest, ctx: &AppContext, op_id: &str) -> Response {
     handle_append_with_open(req, ctx, op_id, open_append_file)
 }
@@ -204,6 +214,7 @@ fn handle_append_with_open(
         } else {
             String::new()
         };
+        let append_content = &*appended_with_file_endings(&before_content, append_content);
         let final_content = format!("{}{}", before_content, append_content);
         let mut result = serde_json::json!({
             "ok": true,
@@ -279,6 +290,7 @@ fn handle_append_with_open(
     } else {
         String::new()
     };
+    let append_content = &*appended_with_file_endings(&before_content, append_content);
 
     let (mut file_handle, read_access) = match open(path.as_path()) {
         Ok(opened) => opened,

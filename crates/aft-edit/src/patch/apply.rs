@@ -332,6 +332,52 @@ pub fn apply_update_chunks_reporting(
     original_content: &str,
     file_path: &str,
     chunks: &[UpdateFileChunk],
+    report_miss: impl FnMut(usize, PatchMiss<'_>),
+) -> Result<PatchedText, String> {
+    // Set a leading byte order mark aside: neither the agent nor the reply can
+    // see it, so a mark kept on line 1 would keep patches from matching that
+    // line. A patch may still spell it out. With another mark inside the file
+    // the two could not be told apart, so there the text is matched as it is.
+    let unmarked = original_content
+        .strip_prefix(BYTE_ORDER_MARK)
+        .filter(|text| !text.contains(BYTE_ORDER_MARK));
+    let Some(unmarked) = unmarked else {
+        return apply_chunks(original_content, file_path, chunks, report_miss);
+    };
+    // A patch that quotes the mark on an old line and leaves it out of the
+    // new ones asks for its removal.
+    let has_mark = |lines: &[String]| lines.iter().any(|line| line.starts_with(BYTE_ORDER_MARK));
+    let removes_mark = chunks
+        .iter()
+        .any(|chunk| has_mark(&chunk.old_lines) && !has_mark(&chunk.new_lines));
+    let strip = |line: &String| {
+        line.strip_prefix(BYTE_ORDER_MARK)
+            .unwrap_or(line)
+            .to_owned()
+    };
+    let chunks: Vec<UpdateFileChunk> = chunks
+        .iter()
+        .map(|chunk| UpdateFileChunk {
+            old_lines: chunk.old_lines.iter().map(strip).collect(),
+            new_lines: chunk.new_lines.iter().map(strip).collect(),
+            context: chunk.context.clone(),
+            change_context: chunk.change_context.as_ref().map(strip),
+            is_end_of_file: chunk.is_end_of_file,
+        })
+        .collect();
+    let mut patched = apply_chunks(unmarked, file_path, &chunks, report_miss)?;
+    if !removes_mark {
+        patched.content.insert(0, BYTE_ORDER_MARK);
+    }
+    Ok(patched)
+}
+
+const BYTE_ORDER_MARK: char = '\u{feff}';
+
+fn apply_chunks(
+    original_content: &str,
+    file_path: &str,
+    chunks: &[UpdateFileChunk],
     mut report_miss: impl FnMut(usize, PatchMiss<'_>),
 ) -> Result<PatchedText, String> {
     let line_ending = LineEnding::dominant(original_content).as_str();
@@ -1228,6 +1274,47 @@ mod loose_match_tests {
                 "The hunk at line 6 matched only after ignoring trailing whitespace.",
                 "The hunks at lines 1, 4 matched only after ignoring indentation and trailing whitespace; their added lines were re-indented to match the file.",
             ]
+        );
+    }
+}
+
+#[cfg(test)]
+mod byte_order_mark_tests {
+    use super::*;
+    use crate::patch::parser::parse_update_file_chunks;
+
+    fn apply(original: &str, patch: &str) -> Result<String, String> {
+        let lines: Vec<&str> = patch.split('\n').collect();
+        let (chunks, _) = parse_update_file_chunks(&lines, 0);
+        apply_update_chunks(original, "f.txt", &chunks)
+    }
+
+    #[test]
+    fn the_mark_may_be_left_out_or_spelled_out() {
+        let source = "\u{feff}head\r\ntail\r\n";
+        for (patch, expected) in [
+            ("@@\n-head\n+new", "\u{feff}new\r\ntail\r\n"),
+            ("@@\n-\u{feff}head\n+\u{feff}new", "\u{feff}new\r\ntail\r\n"),
+            // A mark only on the new line must not leave the file with two.
+            ("@@\n-head\n+\u{feff}new", "\u{feff}new\r\ntail\r\n"),
+            ("@@\n head\n-tail\n+end", "\u{feff}head\r\nend\r\n"),
+            ("@@ \u{feff}head\n-tail\n+end", "\u{feff}head\r\nend\r\n"),
+            ("@@\n-head", "\u{feff}tail\r\n"),
+            ("@@\n-\u{feff}head\n+head", "head\r\ntail\r\n"),
+        ] {
+            assert_eq!(apply(source, patch).as_deref(), Ok(expected), "{patch:?}");
+        }
+    }
+
+    #[test]
+    fn a_patch_can_add_a_mark_and_edit_a_line_with_one_inside_the_file() {
+        assert_eq!(
+            apply("head\n", "@@\n-head\n+\u{feff}head").unwrap(),
+            "\u{feff}head\n"
+        );
+        assert_eq!(
+            apply("\u{feff}a\n\u{feff}b\n", "@@\n-\u{feff}b\n+\u{feff}c").unwrap(),
+            "\u{feff}a\n\u{feff}c\n"
         );
     }
 }
