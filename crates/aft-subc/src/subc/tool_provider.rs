@@ -13257,17 +13257,13 @@ mod ledger_terminal_tests {
     }
 
     #[test]
-    fn keyed_admission_sweeps_are_coalesced_per_root_and_keep_targeted_expiry() {
+    fn keyed_admission_sweeps_are_coalesced_per_root() {
         let (_dir, root) = crate::subc::test_support::test_root("sweep-rate");
         let (edge, _) = LedgerEdge::new();
         let now = std::time::Instant::now();
         assert!(edge.sweep_due(&root, now));
         assert!(!edge.sweep_due(&root, now));
         assert!(edge.sweep_due(&root, now + crate::subc::DRAIN_TICK_PERIOD));
-        let admission = include_str!("tool_provider/ledger_admission.rs");
-        let targeted_expiry = admission.find("ledger::reduce_expired").unwrap();
-        let decide = admission.find("ledger::admit_or_probe").unwrap();
-        assert!(targeted_expiry < decide);
     }
 
     #[test]

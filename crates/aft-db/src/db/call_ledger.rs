@@ -453,12 +453,13 @@ pub fn admit_with_event_id(
     state: State,
     include_body: bool,
 ) -> rusqlite::Result<(Admission, Option<String>)> {
-    admit_or_probe(conn, key, digest, scope, Some(state), include_body)
+    visit(conn, key, digest, scope, Some(state), include_body, None)
         .map(|result| result.expect("admission permits creating an absent key"))
 }
 
-/// With no initial state, check the exact replay or conflict under the same
-/// transaction as admission, but leave an absent key unclaimed.
+/// One admission visit at `now`: expire the key's settled result if it is due,
+/// then decide. With no initial state, check the exact replay or conflict
+/// under the same transaction as admission, but leave an absent key unclaimed.
 pub fn admit_or_probe(
     conn: &Connection,
     key: &Key,
@@ -466,19 +467,40 @@ pub fn admit_or_probe(
     scope: Option<&ScopeIdentity>,
     state: Option<State>,
     include_body: bool,
+    now: i64,
+) -> rusqlite::Result<Option<(Admission, Option<String>)>> {
+    visit(conn, key, digest, scope, state, include_body, Some(now))
+}
+
+fn visit(
+    conn: &Connection,
+    key: &Key,
+    digest: &str,
+    scope: Option<&ScopeIdentity>,
+    state: Option<State>,
+    include_body: bool,
+    expire_at: Option<i64>,
 ) -> rusqlite::Result<Option<(Admission, Option<String>)>> {
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     if let Some(mut row) = get(&tx, key)? {
-        return Ok(Some(
-            if row.digest == digest && row.scope.as_ref() == scope {
-                if include_body && row.state == State::Settled {
-                    row.tool_result_source = load_tool_result_source(&tx, key)?;
-                }
-                (Admission::Repeat(row), None)
-            } else {
-                (Admission::Conflict, None)
-            },
-        ));
+        // Expiry comes first, so a replay never returns a payload past its
+        // retention. It is kept even when this visit ends in a conflict.
+        let reduced = match expire_at {
+            Some(now) => reduce_expired_row(&tx, &mut row, now)?,
+            None => false,
+        };
+        let decision = if row.digest == digest && row.scope.as_ref() == scope {
+            if include_body && row.state == State::Settled {
+                row.tool_result_source = load_tool_result_source(&tx, key)?;
+            }
+            Admission::Repeat(row)
+        } else {
+            Admission::Conflict
+        };
+        if reduced {
+            tx.commit()?;
+        }
+        return Ok(Some((decision, None)));
     }
     let Some(state) = state else { return Ok(None) };
     #[cfg(any(test, feature = "test-support"))]
@@ -1045,21 +1067,28 @@ fn answer_bytes(answer: &WithdrawAnswer) -> Vec<u8> {
 /// Expiry drops only the payload. Identity, outcome and any frozen withdrawal
 /// answer remain until the entry is acknowledged or dropped.
 pub fn reduce_expired(conn: &Connection, key: &Key, now: i64) -> rusqlite::Result<()> {
-    let Some(row) = get(conn, key)? else {
-        return Ok(());
-    };
-    if row.state != State::Settled || row.settled_at.is_none_or(|at| at + RETENTION_MS > now) {
-        return Ok(());
+    if let Some(mut row) = get(conn, key)? {
+        reduce_expired_row(conn, &mut row, now)?;
     }
-    let frame = not_retained(key, row.outcome.as_deref().unwrap_or("unknown"));
+    Ok(())
+}
+
+/// [`reduce_expired`] for a row already read in the caller's transaction.
+/// Returns whether it wrote the reduction; `row` then matches the stored row.
+fn reduce_expired_row(conn: &Connection, row: &mut Row, now: i64) -> rusqlite::Result<bool> {
+    if row.state != State::Settled || row.settled_at.is_none_or(|at| at + RETENTION_MS > now) {
+        return Ok(false);
+    }
+    let frame = not_retained(&row.key, row.outcome.as_deref().unwrap_or("unknown"));
     let entry = row
         .late_entry
+        .as_deref()
         .map(|entry| -> rusqlite::Result<String> {
             let corrupt = |error: Box<dyn std::error::Error + Send + Sync>| {
                 rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, error)
             };
             let mut value: Value =
-                serde_json::from_str(&entry).map_err(|error| corrupt(Box::new(error)))?;
+                serde_json::from_str(entry).map_err(|error| corrupt(Box::new(error)))?;
             let object = value.as_object_mut().ok_or_else(|| {
                 corrupt(Box::new(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -1073,8 +1102,11 @@ pub fn reduce_expired(conn: &Connection, key: &Key, now: i64) -> rusqlite::Resul
             Ok(value.to_string())
         })
         .transpose()?;
-    conn.execute("UPDATE call_ledger SET frame_type='Error',frame_body=?3,late_entry=?4,tool_result_source=NULL WHERE carrier=?1 AND call_key=?2", params![key.carrier,key.call_key,frame.body,entry])?;
-    Ok(())
+    conn.execute("UPDATE call_ledger SET frame_type='Error',frame_body=?3,late_entry=?4,tool_result_source=NULL WHERE carrier=?1 AND call_key=?2", params![row.key.carrier,row.key.call_key,frame.body,entry])?;
+    row.frame = Some(frame);
+    row.late_entry = entry;
+    row.tool_result_source = None;
+    Ok(true)
 }
 
 /// A SQL LIMIT bounds the work before collecting any rows.
@@ -4064,3 +4096,7 @@ pub mod tests {
 #[cfg(test)]
 #[path = "call_ledger_held_release_tests.rs"]
 mod held_release_tests;
+
+#[cfg(test)]
+#[path = "call_ledger_call_cost_tests.rs"]
+mod call_cost_tests;

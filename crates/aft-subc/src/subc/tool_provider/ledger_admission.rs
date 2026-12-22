@@ -156,28 +156,26 @@ pub(super) fn run(
     if sweep_due {
         ledger::sweep(&conn, now).map_err(|error| unavailable(error.to_string()))?;
     }
-    ledger::reduce_expired(&conn, &call.key, now)
-        .and_then(|_| {
-            ledger::admit_or_probe(
-                &conn,
-                &call.key,
-                &call.digest,
-                call.scope.as_ref(),
-                create_state,
-                include_body,
+    ledger::admit_or_probe(
+        &conn,
+        &call.key,
+        &call.digest,
+        call.scope.as_ref(),
+        create_state,
+        include_body,
+        now,
+    )
+    .map(|result| {
+        result.map(|(admission, event_id)| {
+            (
+                admission,
+                event_id.map(|event_id| Undispatched {
+                    db: db.clone(),
+                    key: call.key,
+                    event_id,
+                }),
             )
         })
-        .map(|result| {
-            result.map(|(admission, event_id)| {
-                (
-                    admission,
-                    event_id.map(|event_id| Undispatched {
-                        db: db.clone(),
-                        key: call.key,
-                        event_id,
-                    }),
-                )
-            })
-        })
-        .map_err(|error| unavailable(error.to_string()))
+    })
+    .map_err(|error| unavailable(error.to_string()))
 }
