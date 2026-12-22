@@ -211,7 +211,6 @@ fn fixture(agent_keys: Vec<ssh_key::PrivateKey>, enrolled: Vec<(SshTarget, Vault
         session: "ssh-test".into(),
         argv: vec!["git".into(), "push".into()],
         workdir: root.path().display().to_string(),
-        agent: "Test agent".into(),
         purpose: "must not appear on ssh cards".into(),
     };
     let db = Arc::new(crate::db::DbMutex::new(

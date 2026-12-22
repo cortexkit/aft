@@ -1126,7 +1126,6 @@ fn handle_with_preflight(
                 session: req.session().into(),
                 argv: Vec::new(),
                 workdir: String::new(),
-                agent: req.session().into(),
                 purpose: String::new(),
             },
             db,
@@ -1213,7 +1212,6 @@ fn handle_sudo(
         session: req.session().into(),
         argv: command.argv.clone(),
         workdir: workdir.to_string_lossy().into_owned(),
-        agent: req.session().into(),
         purpose: fields.purpose.clone(),
     };
     if let Err(e) = statement::Request::sudo_password(

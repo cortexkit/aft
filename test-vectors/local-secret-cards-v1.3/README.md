@@ -33,11 +33,14 @@ Approved ssh/git titles, questions and the initial `What it allows` (ssh)
 and `How it works` (git) facts are pinned in the ssh-agent, git-push and git-fetch
 samples.
 
-The ordinary cards differ from v1.2 in wording only: text that a person reads
-says `Fonso` where v1.2 says `agent` (fact labels, the ssh login sentence and
-the invented name). Field names, ids, choices and the two vault cards are
-unchanged. A worker that a Fonso started can file the same cards with the same
-text.
+The ordinary cards differ from v1.2 in two ways:
+- Text that a person reads says `Fonso` where v1.2 says `agent` (fact labels and
+  the ssh login sentence).
+- The `Agent` fact is gone. It showed only a session id; Approvals names the
+  asker from the scope stamp and the apps show that name above the card.
+
+Field names, ids, choices and the two vault cards are unchanged. A worker that a
+Fonso started can file the same cards with the same text.
 
 | Case | Choices |
 |---|---|

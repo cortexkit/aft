@@ -816,7 +816,6 @@ impl Approved {
                 session: SESSION.into(),
                 argv: Vec::new(),
                 workdir: calls.fixture.project.display().to_string(),
-                agent: "mxc-proof".into(),
                 purpose: String::new(),
             },
             database: Arc::new(aft::db::DbMutex::new(database.unwrap())),
