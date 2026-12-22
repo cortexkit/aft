@@ -238,7 +238,12 @@ impl PlainToolRun {
                                         if observation_only && bare_name == "bash_status" {
                                             crate::commands::bash_status::handle_with_observation_only(&request,ctx,observation_only)
                                         } else {
-                                            dispatch(request, ctx)
+                                            persistence::history::run_dispatch(
+                                                &identity_for_run,
+                                                ctx,
+                                                request,
+                                                &dispatch,
+                                            )
                                         }
                                     };
                                     crate::run_tool_call::run_tool_call_with_reply_visibility(
@@ -557,6 +562,32 @@ pub async fn handle_tool_call(
         rich_ui::session::ProofCapabilities::from_manifest(&manifest::build_manifest()),
     )
     .await
+}
+
+pub(super) fn dispatch_delete_with_history(
+    identity: &RouteIdentity,
+    ctx: &AppContext,
+    deferred_ctx: &Arc<AppContext>,
+    request: RawRequest,
+    force_restrict: bool,
+) -> DispatchOutcome {
+    persistence::history::run(
+        identity,
+        ctx,
+        request,
+        |request| {
+            let outcome = crate::commands::delete_file::handle_delete_deferred_with_restriction(
+                &request,
+                Arc::clone(deferred_ctx),
+                force_restrict,
+            );
+            if matches!(&outcome, DispatchOutcome::Immediate(_)) {
+                deferred_ctx.backup().lock().record_post_mutation_states();
+            }
+            outcome
+        },
+        DispatchOutcome::Immediate,
+    )
 }
 
 /// Route-channel tool call: `{name, arguments}` → executor lane → dispatch to
@@ -1732,9 +1763,11 @@ pub(super) async fn handle_tool_call_with_capabilities(
                                 Some(wait_fields),
                             )
                         } else if bare_name_for_run == "delete" {
-                            crate::commands::delete_file::handle_delete_deferred_with_restriction(
-                                &request,
-                                Arc::clone(&deferred_ctx),
+                            dispatch_delete_with_history(
+                                &identity_for_run,
+                                ctx,
+                                &deferred_ctx,
+                                request,
                                 matches!(bind_trust, BindTrust::Untrusted),
                             )
                         } else if bare_name_for_run == "bash_watch" {

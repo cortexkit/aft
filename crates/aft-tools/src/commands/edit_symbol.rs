@@ -322,14 +322,17 @@ pub fn handle_edit_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
     let _mutation = crate::runtime_drain::record_leaf_file_mutation(ctx, [path.as_path()]);
 
     // Auto-backup before writing
-    let backup_id = match edit::auto_backup_observed(
-        ctx,
-        req.session(),
-        &path,
-        &format!("edit_symbol: {} {}", operation, symbol_name),
-        Some(&op_id),
-        &observation,
-    ) {
+    let backup = crate::backup::with_expected_content(new_source.as_bytes(), || {
+        edit::auto_backup_observed(
+            ctx,
+            req.session(),
+            &path,
+            &format!("edit_symbol: {} {}", operation, symbol_name),
+            Some(&op_id),
+            &observation,
+        )
+    });
+    let backup_id = match backup {
         Ok(id) => id,
         Err(e) => {
             return Response::error(&req.id, e.code(), e.to_string());
