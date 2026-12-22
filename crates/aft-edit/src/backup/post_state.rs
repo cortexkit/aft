@@ -247,9 +247,17 @@ impl BackupStore {
         path: &Path,
         content: &[u8],
     ) {
+        // Without a matching route, the snapshot was refused as well.
+        let Ok(session) = super::namespace::request_session(session) else {
+            return;
+        };
+        let session = &*session;
+        self.select_resident_namespace();
+        let namespace = self.effective_storage_harness();
         let key = super::canonicalize_key(path);
         let Some(index) = self.pending_post_states.iter().position(|pending| {
-            pending.session == session
+            pending.namespace == namespace
+                && pending.session == session
                 && pending.key == key
                 && pending.op_id.as_deref() == Some(op_id)
         }) else {

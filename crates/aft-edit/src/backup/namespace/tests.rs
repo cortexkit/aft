@@ -174,6 +174,35 @@ fn agent_history_undo_protects_newer_native_edits_after_downgrade() {
 }
 
 #[test]
+fn agent_history_recognises_the_last_of_two_writes_after_a_crash() {
+    let fixture = tempfile::tempdir().unwrap();
+    let storage = fixture.path().join("storage");
+    fs::create_dir(&storage).unwrap();
+    let db = db(&storage);
+    let route = route();
+    let session = &route.native.session;
+    let path = fixture.path().join("tracked.txt");
+    fs::write(&path, "original").unwrap();
+    let lease = AgentHistory::enter(&storage, &db, &route, Access::Write).unwrap();
+    lease.run(&route.native, false, || {
+        // One step writes the file twice, then AFT stops before finishing it.
+        let mut store = store(&storage);
+        crate::backup::with_expected_content(b"first", || {
+            store.snapshot_with_op(session, &path, "patch", Some("patch"))
+        })
+        .unwrap();
+        fs::write(&path, "first").unwrap();
+        store.expect_content_in_step(session, "patch", &path, b"second");
+        fs::write(&path, "second").unwrap();
+    });
+    lease.run(&route.native, false, || {
+        // An outside change would be refused here.
+        store(&storage).restore_latest(session, &path).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "original");
+    });
+}
+
+#[test]
 fn agent_history_registration_crash_leaves_native_state() {
     const CHILD_ROOT: &str = "AFT_HISTORY_CRASH_TEST_ROOT";
     if let Some(storage) = std::env::var_os(CHILD_ROOT) {
