@@ -2757,7 +2757,7 @@ impl BgTaskRegistry {
             if remaining == 0 {
                 return Ok(None);
             }
-            let submit = async {
+            let submit = on_heap(|| async {
                 // The SDK may have reconnected the transport while its old
                 // provider route remains closed. Reopen it before looking up
                 // capabilities; an absent provider during restart is retryable.
@@ -2775,7 +2775,8 @@ impl BgTaskRegistry {
                         "executor does not advertise submission keys".into(),
                     ));
                 }
-                let result = run_diagnosed(self, client, &sink.task, &request, timings).await;
+                let result =
+                    on_heap(|| run_diagnosed(self, client, &sink.task, &request, timings)).await;
                 #[cfg(any(test, feature = "test-support"))]
                 let result = if result.is_ok() && seams::lose_submission_replies(_root) {
                     // A round trip confirms dispatch reached the fake executor
@@ -2789,7 +2790,7 @@ impl BgTaskRegistry {
                     result
                 };
                 result
-            };
+            });
             match tokio::time::timeout(Duration::from_millis(remaining), submit).await {
                 Ok(Ok(stream)) => {
                     sink.finish_submission_recovery()
@@ -2875,15 +2876,13 @@ impl BgTaskRegistry {
         seams::note_remote_worker_start(&task);
         let registry = self.clone();
         let spawned = Arc::clone(&task);
-        worker::thread_builder(&task.task_id)
-            .spawn(move || worker::run(registry, task, initial, timings))
-            .map_err(|e| {
-                release_worker_owed_cancel_claim(&spawned.task_id);
-                spawned
-                    .remote_worker_running
-                    .store(false, Ordering::Release);
-                e.to_string()
-            })?;
+        worker::spawn(registry, task, initial, timings).map_err(|e| {
+            release_worker_owed_cancel_claim(&spawned.task_id);
+            spawned
+                .remote_worker_running
+                .store(false, Ordering::Release);
+            e.to_string()
+        })?;
         Ok(())
     }
 

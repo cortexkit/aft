@@ -446,18 +446,25 @@ const STACK_BYTES: usize = 2 * 1024 * 1024;
 /// Unit tests give the worker half the product's stack. Their unoptimised build
 /// needs several times the stack of a release build, so frames that grow too
 /// large abort the tests long before they could overflow in the product.
-pub(super) fn thread_builder(task_id: &str) -> std::thread::Builder {
-    let stack = if cfg!(test) {
-        STACK_BYTES / 2
-    } else {
-        STACK_BYTES
-    };
+const THREAD_STACK_BYTES: usize = if cfg!(test) {
+    STACK_BYTES / 2
+} else {
+    STACK_BYTES
+};
+
+pub(super) fn spawn(
+    registry: BgTaskRegistry,
+    task: Arc<BgTask>,
+    initial: Option<(preflight::Request, LocalFallback)>,
+    timings: Option<exec::LaunchTimings>,
+) -> io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
-        .name(format!("aft-remote-{task_id}"))
-        .stack_size(stack)
+        .name(format!("aft-remote-{}", task.task_id))
+        .stack_size(THREAD_STACK_BYTES)
+        .spawn(move || run(registry, task, initial, timings))
 }
 
-pub(super) fn run(
+fn run(
     registry: BgTaskRegistry,
     task: Arc<BgTask>,
     initial: Option<(preflight::Request, LocalFallback)>,
