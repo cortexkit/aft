@@ -316,8 +316,9 @@ fn bracket_len(chars: &[char]) -> Option<usize> {
 }
 
 /// A path that leads into a per-process folder when a match of `component`
-/// in `folder` can: `folder/self` when the pattern can match a process
-/// number, `self` or `thread-self`, else `folder` itself.
+/// in `folder` can: `folder` with a number when the pattern can match a
+/// process number, `self` or `thread-self`, else `folder` itself. The number
+/// is longer than a file name can be, so outside `/proc` it is never a link.
 pub(super) fn process_probe(folder: &Path, component: &str) -> PathBuf {
     let tokens = tokens(component);
     let number = tokens
@@ -325,7 +326,7 @@ pub(super) fn process_probe(folder: &Path, component: &str) -> PathBuf {
         .all(|token| !matches!(token, Token::Char(ch) if !ch.is_ascii_digit()));
     let names = ["self", "thread-self"];
     if number || names.iter().any(|name| component_matches(component, name)) {
-        folder.join("self")
+        folder.join("1".repeat(256))
     } else {
         folder.to_path_buf()
     }
