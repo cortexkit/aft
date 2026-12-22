@@ -148,25 +148,20 @@ fn diagnostics_complete(fixture: &Fixture) -> bool {
 
 #[test]
 fn a_walk_that_ended_before_the_watcher_attached_is_followed_by_one_more() {
-    let let_go: [fn(&Fixture); 2] = [
-        // A caller waits for the result.
-        |fixture| {
+    // The walk goes first for a caller that waits, or because the watcher takes
+    // longer than the walk waits for it.
+    for (watcher_at_most, caller_waits) in [(NEVER, true), (Duration::from_millis(10), false)] {
+        let fixture = fixture();
+        fixture.waits(|waits| waits.watcher_at_most = watcher_at_most);
+        fixture.ctx.set_config(fixture.config.clone());
+        let watcher = fixture.install_watcher();
+        if caller_waits {
             assert!(fixture
                 .ctx
                 .wait_for_project_applicability(Duration::from_secs(60)));
-        },
-        // The watcher takes longer than the walk waits for it.
-        |fixture| {
-            fixture.waits(|waits| waits.watcher_at_most = Duration::from_millis(10));
-            fixture.ctx.set_config(fixture.config.clone());
+        } else {
             fixture.finished_unasked();
-        },
-    ];
-    for walk_early in let_go {
-        let fixture = fixture();
-        fixture.ctx.set_config(fixture.config.clone());
-        let watcher = fixture.install_watcher();
-        walk_early(&fixture);
+        }
         assert_eq!(fixture.started(), 1);
         assert!(diagnostics_complete(&fixture));
         // Written before anything reports changes, so no event names them.
