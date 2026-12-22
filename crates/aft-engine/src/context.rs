@@ -7424,24 +7424,6 @@ impl AppContext {
         self.lsp_forward_or_queue_watcher_changes(paths, false);
     }
 
-    /// Check the applicability cache when a watcher batch enters the drain,
-    /// before its paths are forwarded to language servers in later drain slices.
-    /// `content_only` is true only if every event for every path was a data
-    /// modification; callers with paths alone must pass false to allow creation.
-    pub(crate) fn lsp_note_watcher_batch(&self, paths: &[PathBuf], content_only: bool) {
-        let config = self.config();
-        if let Some(root) = &config.project_root {
-            if crate::lsp::manager::invalidate_applicability_batch(
-                root,
-                paths,
-                content_only,
-                &config,
-            ) {
-                self.refresh_applicability_after_change(config);
-            }
-        }
-    }
-
     pub(crate) fn lsp_forward_classified_watcher_file_events(&self, paths: &[PathBuf]) {
         #[cfg(test)]
         if let Some(batches) = self.lsp_classified_watcher_forwards.lock().as_mut() {
@@ -7830,7 +7812,7 @@ impl AppContext {
             &self.lsp_pending_change_slot,
             config,
             |lsp| {
-                lsp.forward_watcher_file_events_with_stamps(events, &markers, &stamps);
+                lsp.forward_mutation_file_events(events, &markers, &stamps);
             },
             |pending| pending.queue_mutation_watched(events, &stamps),
         );

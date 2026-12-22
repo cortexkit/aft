@@ -1,8 +1,11 @@
 use std::any::Any;
 use std::ops::Deref;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::bash_changed_files::Journal;
+use crate::lsp::manager::LspManager;
+use crate::lsp::pending_changes::send_or_queue_lsp_change;
 use crate::watcher_backend::change_sink::WatcherChangeSink;
 use crate::watcher_backend::counters::WatcherCounters;
 
@@ -80,6 +83,41 @@ impl BashChanges {
 }
 
 impl super::AppContext {
+    /// Record applicability and possible TypeScript project membership changes
+    /// at intake, before later drain slices forward watched-file notifications.
+    pub(crate) fn lsp_note_watcher_batch(&self, paths: &[PathBuf], content_only: bool) {
+        let config = self.config();
+        let Some(root) = &config.project_root else {
+            return;
+        };
+        if !content_only {
+            // Some backends report creation as an ambiguous modification. The
+            // filter only labels a batch content-only when every path is proven
+            // to be a data edit. Do not invent a wire event for ambiguous paths.
+            let members = paths
+                .iter()
+                .filter(|path| LspManager::is_typescript_project_member(path))
+                .cloned()
+                .collect::<Vec<_>>();
+            if !members.is_empty() {
+                send_or_queue_lsp_change(
+                    &self.lsp_manager,
+                    &self.lsp_pending_change_slot,
+                    Arc::clone(&config),
+                    |lsp| {
+                        lsp.invalidate_typescript_project_membership(
+                            members.iter().map(PathBuf::as_path),
+                        )
+                    },
+                    |pending| pending.queue_typescript_project_membership(&members),
+                );
+            }
+        }
+        if crate::lsp::manager::invalidate_applicability_batch(root, paths, content_only, &config) {
+            self.refresh_applicability_after_change(config);
+        }
+    }
+
     pub fn watcher_counters(&self) -> WatcherCountersHandle {
         WatcherCountersHandle::new(self.index_watcher_counters())
     }
