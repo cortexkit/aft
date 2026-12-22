@@ -161,6 +161,45 @@ fn runon_write_refusal_for(root: &Path, path: &str) -> Option<String> {
 }
 
 #[test]
+fn runon_write_interpreter_scripts_use_the_current_directory() {
+    let (_dir, request, root) = runon_write_cd_fixture();
+    let python = "python3 -c 'open(\"y.rs\", \"w\").write(\"new\")'";
+    let heredoc = "python3 - <<'PY'\np='y.rs'; s=open(p).read(); open(p,'w').write(s.replace('a','b'))\nPY\n";
+    let checkout_file = root.join("y.rs");
+    let scripts = [
+        (format!("S=$TMPDIR/src; mkdir -p $S; tar -cf - . | tar -xf - -C $S; cd $S\n{heredoc}"), None),
+        (format!("S=${{TMPDIR}}/src; T=\"$S/work\"; mkdir -p \"$T\"; cd \"$T\" && {python}"), None),
+        (format!("S=/tmp/aft-runon-copy; mkdir -p \"$S\"; cd \"$S\"; {python}"), None),
+        (format!("S=$(mktemp -d); cd \"$S\"; {python}"), None),
+        (format!("cd \"$(mktemp -d)\" && {python}"), None),
+        (format!("S=$TMPDIR/src; mkdir -p \"$S\"; ( cd \"$S\"\n{heredoc})"), None),
+        (format!("S=$TMPDIR/src; mkdir -p \"$S\"; pushd \"$S\"; {python}"), None),
+        ("S=$TMPDIR/src; mkdir -p \"$S\"; cd \"$S\"; node <<'JS'\nrequire('fs').writeFileSync('y.rs', 'new')\nJS".into(), None),
+        (format!("cd \"$X\"; {python}"), None),
+        (format!("cd $(compute_dir) && {heredoc}"), None),
+        (format!("S=$TMPDIR/src; S=$(compute_dir); cd \"$S\"; {python}"), None),
+        (format!("cd \"$X\"; python3 -c 'open(\"{}\", \"w\")'", checkout_file.display()), Some("y.rs")),
+        ("cd workers/account && python3 - <<'PY'\nopen('src/usage.ts', 'w')\nPY".into(), Some("workers/account/src/usage.ts")),
+        (format!("cd $TMPDIR/src; cd -; {python}"), Some("y.rs")),
+        (format!("cd $TMPDIR/src; cd \"$OLDPWD\"; {heredoc}"), Some("y.rs")),
+        (format!("cd $TMPDIR/src; cd '{}'; {python}", root.display()), Some("y.rs")),
+        (format!("(cd $TMPDIR/src; {python}); {python}"), Some("y.rs")),
+        ("python3 -c 'import os; os.chdir(\"/tmp\"); open(\"y.rs\", \"w\")'".into(), None),
+        ("python3 -c 'import os; os.chdir(compute_dir()); open(\"y.rs\", \"w\")'".into(), None),
+        ("python3 -c 'import os; os.chdir(\"workers/account\"); open(\"src/usage.ts\", \"w\")'".into(), Some("workers/account/src/usage.ts")),
+    ];
+    let mut failures = Vec::new();
+    for (command, path) in scripts {
+        let expected = path.and_then(|path| runon_write_refusal_for(&root, path));
+        let actual = runon_write_refusal(&command, &request);
+        if actual != expected {
+            failures.push(format!("{command:?}: expected {expected:?}, got {actual:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
 fn runon_write_follows_cd_after_a_command_that_may_change_the_checkout() {
     let (_dir, request, root) = runon_write_cd_fixture();
     // A worker's command that got past the check: `bun install` may change
