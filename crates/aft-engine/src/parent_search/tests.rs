@@ -477,6 +477,51 @@ fn a_repository_added_later_is_a_gap_until_it_is_served() {
 }
 
 #[test]
+fn a_change_behind_a_running_walk_is_a_gap_until_the_next_walk() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(temp.path()).unwrap();
+    git_init(&root.join("first"));
+    let last = root.join("last");
+    std::fs::create_dir(&last).unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let (_ctx, session) = started_session(&root, storage.path());
+    let walk_now = || {
+        session.walk_now.store(true, Ordering::SeqCst);
+        session.wake();
+    };
+
+    let running = hold_discovery_for_test(&last);
+    walk_now();
+    assert!(running.wait_until_started(Duration::from_secs(30)));
+    // The walk has listed the parent folder already, so it misses this one.
+    let added = root.join("added");
+    git_init(&added);
+    session.note_paths(std::slice::from_ref(&added));
+    assert_eq!(
+        gaps_in(&session.coverage(), &root),
+        [gap("added", CHECKING)]
+    );
+
+    // The next walk starts only after the running one's result is stored.
+    let next = hold_discovery_for_test(&root);
+    walk_now();
+    drop(running);
+    assert!(next.wait_until_started(Duration::from_secs(30)));
+    assert!(session.child_for(&added).is_none());
+    assert_eq!(
+        gaps_in(&session.coverage(), &root),
+        [gap("added", CHECKING)],
+        "a walk settled a change it had not looked at"
+    );
+
+    drop(next);
+    wait_for("the new child", || session.child_for(&added).is_some());
+    wait_for("the end of the gap", || {
+        gaps_in(&session.coverage(), &root).is_empty()
+    });
+}
+
+#[test]
 fn lost_watcher_events_leave_the_whole_folder_unchecked() {
     let temp = tempfile::tempdir().unwrap();
     let root = std::fs::canonicalize(temp.path()).unwrap();

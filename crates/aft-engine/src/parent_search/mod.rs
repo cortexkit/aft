@@ -271,6 +271,11 @@ fn walk(root: &Path, mut remaining: usize, stop: &dyn Fn(&Walk) -> bool) -> Walk
         if !boundary.allows_directory(&dir) {
             continue;
         }
+        // Lets a test stop a walk halfway, by holding a folder below the root.
+        #[cfg(test)]
+        if depth > 0 {
+            wait_for_discovery_hold(&dir);
+        }
         let entries = match std::fs::read_dir(&dir) {
             Ok(entries) => entries,
             Err(error) => {
