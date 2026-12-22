@@ -35,6 +35,8 @@ use zeroize::Zeroizing;
 
 use aft_base::lang_id::language_by_extension;
 
+#[cfg(any(test, feature = "test-support"))]
+pub mod fixture_cache;
 #[path = "url_html_refresh.rs"]
 mod html_refresh;
 #[path = "url_fetch_sensitive.rs"]

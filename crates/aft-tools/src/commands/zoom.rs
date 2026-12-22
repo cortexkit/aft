@@ -141,6 +141,8 @@ struct ZoomAnalysisMemo {
     // different times, so never use a tree from another source snapshot.
     json: HashMap<String, JsonZoomParse>,
     swift_trees: HashMap<String, tree_sitter::Tree>,
+    batch_entry: Option<usize>,
+    last_url_heading_misses: HashMap<String, (PathBuf, usize)>,
 }
 
 type JsonZoomParse = Result<(tree_sitter::Tree, LangId), crate::error::AftError>;
@@ -538,6 +540,7 @@ fn handle_zoom_targets(
                         crate::run_tool_call::read_trace::note_symbols(names.len());
                         for name in names {
                             capture::leaf(entries.len());
+                            memo.analysis.batch_entry = Some(entries.len());
                             let mut response = zoom_one_target_response(
                                 req,
                                 ctx,
@@ -624,6 +627,7 @@ fn handle_zoom_targets(
         }
     }
 
+    append_batch_url_heading_lists(ctx, &memo.analysis, &mut entries);
     let has_ambiguity = entries
         .iter()
         .any(|entry| entry["response"]["kind"] == AMBIGUOUS_SYMBOL_KIND);
@@ -1532,6 +1536,7 @@ fn zoom_batch_symbols(
 
     for name in symbol_names {
         capture::leaf(entries.len());
+        analysis.batch_entry = Some(entries.len());
         let resp = zoom_one_symbol(
             req,
             ctx,
@@ -1564,6 +1569,7 @@ fn zoom_batch_symbols(
         }));
     }
 
+    append_batch_url_heading_lists(ctx, &analysis, &mut entries);
     Response::success(
         &req.id,
         serde_json::json!({
@@ -1608,8 +1614,16 @@ fn zoom_one_symbol(
             && response.data["code"] == "symbol_not_found"
             && is_heading_zoom_language(detect_language(path))
         {
-            if let Ok(symbols) = ctx.provider().list_symbols(path) {
-                response.data["message"] = url_heading_miss(symbol_name, &symbols).into();
+            let message = format!(
+                "Heading {symbol_name:?} not found. URL zoom looks up HTML/Markdown headings."
+            );
+            if let Some(index) = analysis.batch_entry {
+                analysis
+                    .last_url_heading_misses
+                    .insert(file.to_string(), (path.to_path_buf(), index));
+                response.data["message"] = message.into();
+            } else if let Ok(symbols) = ctx.provider().list_symbols(path) {
+                response.data["message"] = append_url_heading_list(message, &symbols).into();
             }
         }
         super::url_output::disclose_download(path, &mut response);
@@ -1619,31 +1633,49 @@ fn zoom_one_symbol(
     response
 }
 
-fn url_heading_miss(requested: &str, symbols: &[Symbol]) -> String {
-    let mut message =
-        format!("Heading {requested:?} not found. URL zoom looks up HTML/Markdown headings.");
+fn append_batch_url_heading_lists(
+    ctx: &AppContext,
+    analysis: &ZoomAnalysisMemo,
+    entries: &mut [serde_json::Value],
+) {
+    // Both batch shapes render messages in request order. Attach each URL's
+    // list to its last miss so the earlier misses stay short in every host.
+    for (path, index) in analysis.last_url_heading_misses.values() {
+        let message = &mut entries[*index]["response"]["message"];
+        if let (Some(text), Ok(symbols)) = (message.as_str(), ctx.provider().list_symbols(path)) {
+            *message = append_url_heading_list(text.to_string(), &symbols).into();
+        }
+    }
+}
+
+fn append_url_heading_list(mut message: String, symbols: &[Symbol]) -> String {
     if symbols.is_empty() {
         message.push_str(" No headings available. Use a Markdown or HTML URL with headings.");
         return message;
     }
 
     let mut counts = HashMap::new();
-    for symbol in symbols {
-        *counts.entry(symbol.name.clone()).or_insert(0usize) += 1;
+    let names: Vec<_> = symbols
+        .iter()
+        .map(|symbol| visible_heading_label(&symbol.name))
+        .collect();
+    for (symbol, name) in symbols.iter().zip(&names) {
+        *counts.entry(name.clone()).or_insert(0usize) += 1;
         if !symbol.scope_chain.is_empty() {
             // A literal heading can also collide with another heading's qualified name.
-            *counts.entry(qualified_heading_name(symbol)).or_insert(0) += 1;
+            *counts
+                .entry(visible_heading_label(&qualified_heading_name(symbol)))
+                .or_insert(0) += 1;
         }
     }
     message.push_str(" Use the same URL with one of these values for `symbols`:\n");
-    for symbol in symbols {
+    for (symbol, name) in symbols.iter().zip(names) {
         let start = symbol.range.start_line + 1;
         let end = symbol.range.end_line + 1;
-        let name = &symbol.name;
         let selector = if counts[name.as_str()] > 1 {
             format!("{name}#L{start}")
         } else {
-            name.clone()
+            name
         };
         message.push_str(&format!("- {selector} (lines {start}-{end})\n"));
     }
@@ -2351,9 +2383,7 @@ fn resolve_zoom_symbol(
 ) -> Result<Vec<SymbolMatch>, crate::error::AftError> {
     let (name, anchor_line) = split_zoom_line_anchor(query);
     if is_heading_zoom_language(lang) {
-        let mut matches = resolve_heading_symbols(provider, path, name)?;
-        retain_zoom_line(&mut matches, anchor_line);
-        return Ok(matches);
+        return resolve_heading_symbols(provider, path, name, anchor_line);
     }
 
     let downloaded = crate::data_layer::grammar::downloaded_language(path);
@@ -3168,8 +3198,9 @@ fn resolve_heading_symbols(
     provider: &dyn LanguageProvider,
     path: &Path,
     query: &str,
+    anchor_line: Option<u32>,
 ) -> Result<Vec<SymbolMatch>, crate::error::AftError> {
-    let headings: Vec<SymbolMatch> =
+    let mut headings: Vec<SymbolMatch> =
         crate::parser::list_symbols_shared(provider, path, cfg!(feature = "wasm-grammars"))?
             .iter()
             .filter(|symbol| symbol.kind == SymbolKind::Heading)
@@ -3179,6 +3210,9 @@ fn resolve_heading_symbols(
                 symbol,
             })
             .collect();
+    // The line picks the heading first. Matching the name first could prefer
+    // another heading and leave nothing on that line.
+    retain_zoom_line(&mut headings, anchor_line);
 
     let anchors = if query.starts_with('#') {
         provider.heading_anchors(path)?
@@ -3196,12 +3230,22 @@ fn match_heading_identity(
 ) -> Vec<SymbolMatch> {
     // Tier 1: full-name match with the explicit id included. A query that names
     // a heading exactly (for example `FAQ [#first]`) selects only that heading,
-    // even when other headings share the same stripped title.
-    let full: Vec<_> = headings
-        .iter()
-        .filter(|candidate| heading_identity_is_full_name(&candidate.symbol, query))
-        .cloned()
-        .collect();
+    // even when other headings share the same stripped title. The name as
+    // displayed comes second: `3. FAQ` tells two numbered FAQ headings apart.
+    let named = |is_name: &dyn Fn(&Symbol) -> bool| -> Vec<SymbolMatch> {
+        headings
+            .iter()
+            .filter(|candidate| is_name(&candidate.symbol))
+            .cloned()
+            .collect()
+    };
+    let mut full = named(&|symbol| heading_identity_is_full_name(symbol, query));
+    if full.is_empty() {
+        full = named(&|symbol| {
+            visible_heading_label(&symbol.name) == query
+                || visible_heading_label(&qualified_heading_name(symbol)) == query
+        });
+    }
     if !full.is_empty() {
         return full;
     }
@@ -3486,8 +3530,25 @@ fn heading_identity_has_slug(symbol: &Symbol, query_slug: &str) -> bool {
     slugify_heading_label(&normalize_heading_base_label(&symbol.name)) == query_slug
         || slugify_heading_label(&normalize_qualified_heading_base(symbol)) == query_slug
 }
+
+/// The heading as a page shows it: link text without its target, and
+/// backslash escapes resolved.
+pub(super) fn visible_heading_label(input: &str) -> String {
+    let delinked = strip_markdown_links(input);
+    let mut chars = delinked.chars().peekable();
+    let mut visible = String::with_capacity(delinked.len());
+    while let Some(character) = chars.next() {
+        if character == '\\' && chars.peek().is_some_and(char::is_ascii_punctuation) {
+            visible.extend(chars.next());
+        } else {
+            visible.push(character);
+        }
+    }
+    visible
+}
+
 fn normalize_heading_label(input: &str) -> String {
-    let mut value = collapse_heading_whitespace(&strip_markdown_links(input));
+    let mut value = collapse_heading_whitespace(&visible_heading_label(input));
 
     // A label can contain both a document prefix and a decorative symbol cluster.
     // Repeat the small cleanup sequence so either order is handled consistently.
@@ -3527,6 +3588,11 @@ fn strip_markdown_links(input: &str) -> String {
 
     while let Some(relative_open) = input[cursor..].find('[') {
         let open = cursor + relative_open;
+        if is_backslash_escaped(input, open) {
+            output.push_str(&input[cursor..=open]);
+            cursor = open + 1;
+            continue;
+        }
         let Some(close) = find_matching_delimiter(input, open, b'[', b']') else {
             output.push_str(&input[cursor..]);
             return output;
@@ -3553,9 +3619,17 @@ fn strip_markdown_links(input: &str) -> String {
     output
 }
 
+fn is_backslash_escaped(input: &str, index: usize) -> bool {
+    let before = input.as_bytes()[..index].iter().rev();
+    before.take_while(|byte| **byte == b'\\').count() % 2 == 1
+}
+
 fn find_matching_delimiter(input: &str, start: usize, open: u8, close: u8) -> Option<usize> {
     let mut depth = 0;
     for (index, byte) in input.as_bytes().iter().enumerate().skip(start) {
+        if (*byte == open || *byte == close) && is_backslash_escaped(input, index) {
+            continue;
+        }
         if *byte == open {
             depth += 1;
         } else if *byte == close {
@@ -4167,7 +4241,7 @@ mod tests {
                         .map(|(selector, _)| selector)
                 })
                 .unwrap();
-            assert_eq!(selector, "crate\\_name/#L1");
+            assert_eq!(selector, "crate_name/#L1");
             let found = ask(selector);
             assert!(
                 found.success && found.data["kind"] == "heading",
@@ -5658,6 +5732,39 @@ def local():
     #[test]
     fn zoom_html_heading_miss_steers_to_ranged_headings() {
         assert_heading_miss_steering("zoom_steering.html");
+    }
+
+    #[test]
+    fn zoom_local_markdown_heading_matches_visible_section_labels() {
+        let ctx = make_ctx();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sections.md");
+        std::fs::write(
+            &path,
+            "## 3\\. Client Identifier\n\nfirst body\n\n\
+             ## 4\\. Repeated\n\nsecond body\n\n\
+             ## 5. Repeated\n\nthird body\n\n\
+             ## 6\\. Path\\name\n\nlast body\n",
+        )
+        .unwrap();
+        let file = path.to_str().unwrap();
+        let ask = |name| handle_zoom(&make_zoom_request("local-heading", file, name, None), &ctx);
+
+        for (label, body) in [
+            ("Client Identifier", "first body"),
+            ("3. Client Identifier", "first body"),
+            ("4. Repeated", "second body"),
+            ("5. Repeated", "third body"),
+            (r"Path\name", "last body"),
+        ] {
+            let response = ask(label);
+            assert_eq!(response.data["kind"], "heading", "{label}: {response:?}");
+            assert!(response.data["content"].as_str().unwrap().contains(body));
+        }
+        let response = ask("Repeated");
+        assert_eq!(response.data["kind"], "ambiguous_symbol", "{response:?}");
+        assert_eq!(response.data["candidates"].as_array().unwrap().len(), 2);
+        assert_eq!(ask("Pathname").data["code"], "symbol_not_found");
     }
 
     #[test]
