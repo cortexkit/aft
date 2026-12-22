@@ -86,7 +86,9 @@ fn write_session_message(
     writer: &mut impl std::fmt::Write,
     message: std::fmt::Arguments<'_>,
 ) -> std::fmt::Result {
-    CURRENT_SESSION.with(|current| {
+    // A dependency's From<fmt::Error> implementation makes an inferred closure
+    // error type ambiguous; this closure only writes formatting output.
+    CURRENT_SESSION.with(|current| -> std::fmt::Result {
         if let Some(sid) = current.borrow().as_deref() {
             writer.write_str(if sid.starts_with("ses_") {
                 "["

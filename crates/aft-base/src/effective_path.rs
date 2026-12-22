@@ -5,6 +5,8 @@
 //! helper threads start so later subprocesses inherit the same PATH a login
 //! terminal would provide.
 
+#[cfg(unix)]
+use crate::process_spawn::CommandExt as _;
 use std::ffi::{OsStr, OsString};
 use std::sync::OnceLock;
 
@@ -685,7 +687,7 @@ fn probe_login_shell_path_once(shell: &Path, timeout: Duration) -> Option<OsStri
 #[cfg(unix)]
 fn spawn_retrying_executable_file_busy(command: &mut Command, purpose: &str) -> Option<Child> {
     for retry in 0..=SPAWN_BUSY_RETRY_COUNT {
-        match command.spawn() {
+        match command.spawn_locked() {
             Ok(child) => return Some(child),
             Err(error)
                 if error.kind() == std::io::ErrorKind::ExecutableFileBusy

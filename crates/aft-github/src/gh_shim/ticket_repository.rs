@@ -1,5 +1,6 @@
 //! Memoize ticket bindings only while Git's repository inputs are unchanged.
 
+use crate::process_spawn::CommandExt as _;
 use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::fs;
@@ -261,7 +262,11 @@ impl Inputs {
 fn git_output(command: &mut Command) -> std::io::Result<Output> {
     #[cfg(test)]
     SPAWNS.with(|count| count.set(count.get() + 1));
-    command.output()
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .output_locked()
 }
 
 #[cfg(test)]

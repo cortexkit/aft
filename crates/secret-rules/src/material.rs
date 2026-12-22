@@ -11,6 +11,20 @@ use crate::location::Location;
 /// non-empty (S1, P3).
 pub const MIN_KEY_LEN: usize = 16;
 
+/// Largest in-memory local value accepted for output masking.
+pub const MAX_LOCAL_VALUE_LEN: usize = 4096;
+
+/// Check local values without applying transport or proxy-key restrictions.
+pub fn check_local_value(value: &[u8]) -> Result<(), crate::scrub::ScrubError> {
+    if value.is_empty() {
+        Err(crate::scrub::ScrubError::Empty)
+    } else if value.len() > MAX_LOCAL_VALUE_LEN {
+        Err(crate::scrub::ScrubError::TooLong)
+    } else {
+        Ok(())
+    }
+}
+
 /// Why a key cannot be used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MaterialRefusal {

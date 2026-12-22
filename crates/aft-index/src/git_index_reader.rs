@@ -4,6 +4,7 @@
 //! are clean. Callers must verify working-tree content independently.
 
 use crate::file_identity::FileIdentity;
+use crate::process_spawn::CommandExt as _;
 use sha1::Digest;
 use std::fs::{self, File, Metadata};
 use std::io::{self, Read, Write};
@@ -756,7 +757,7 @@ fn pump(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()?;
+        .spawn_locked()?;
     spawned.fetch_add(1, Ordering::Relaxed);
     crate::io_accounting::WORK
         .git_subprocesses

@@ -62,6 +62,7 @@ impl Case {
             v: SANDBOX_PROFILE_VERSION,
             mode: self.mode,
             secret_proxy: self.secret_proxy,
+            local_secret: None,
             worker_jail: self.worker,
             writable_roots: vec![],
             writable_files: vec![],

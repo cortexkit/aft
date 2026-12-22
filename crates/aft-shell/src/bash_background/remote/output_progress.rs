@@ -15,26 +15,34 @@ fn write_output_at(
     dirty: &mut bool,
     offset: u64,
     bytes: &[u8],
-) -> io::Result<()> {
+    mask: Option<&crate::local_secret::scrub::Sink>,
+) -> io::Result<u64> {
     let old_len = match *written {
         Some(len) => len,
         None => file.metadata()?.len(),
     };
-    let end = offset + bytes.len() as u64;
-    if bytes.is_empty() && end == old_len {
-        return Ok(());
+    if bytes.is_empty() && offset == old_len {
+        return Ok(offset);
     }
     file.seek(SeekFrom::Start(offset))?;
     // A partial write or failed truncate leaves the length unknown. On replay,
     // inspect the file before deciding whether an old tail needs truncating.
     *written = None;
     *dirty = true;
-    file.write_all(bytes)?;
+    // A local-secret mask can hold back or replace bytes, so the file position
+    // after the write, not the input length, is the stream's new length.
+    let end = if let Some(mask) = mask {
+        mask.write(file, bytes)?;
+        file.stream_position()?
+    } else {
+        file.write_all(bytes)?;
+        offset + bytes.len() as u64
+    };
     if end < old_len {
         file.set_len(end)?;
     }
     *written = Some(end);
-    Ok(())
+    Ok(end)
 }
 
 impl OutputProgress {
@@ -51,7 +59,8 @@ impl OutputProgress {
 }
 
 impl TaskSink {
-    fn write_known_output(&mut self, stdout: bool, bytes: &[u8]) -> io::Result<()> {
+    /// Returns the stream's length after the write.
+    fn write_known_output(&mut self, stdout: bool, bytes: &[u8]) -> io::Result<u64> {
         if stdout {
             write_output_at(
                 &mut self.stdout,
@@ -59,6 +68,7 @@ impl TaskSink {
                 &mut self.dirty.stdout,
                 self.output_progress.stdout_len,
                 bytes,
+                self.stdout_mask.as_ref(),
             )
         } else {
             write_output_at(
@@ -67,6 +77,7 @@ impl TaskSink {
                 &mut self.dirty.stderr,
                 self.output_progress.stderr_len,
                 bytes,
+                self.stderr_mask.as_ref(),
             )
         }
     }
@@ -86,8 +97,8 @@ impl TaskSink {
         if self.drop_output_over_limit(seq, Some(&stream), offset, bytes.len() as u64)? {
             return Ok(());
         }
-        self.write_known_output(stdout, bytes)?;
-        self.progress(seq, Some(stream), offset + bytes.len() as u64)?;
+        let end = self.write_known_output(stdout, bytes)?;
+        self.progress(seq, Some(stream), end)?;
         let _ = self.registry.inner.wake_tx.try_send(());
         Ok(())
     }
@@ -125,17 +136,18 @@ impl TaskSink {
             return Ok(1);
         }
         if let Some(stdout) = stdout {
-            self.write_known_output(true, &stdout)?;
+            next.stdout_len = self.write_known_output(true, &stdout)?;
         }
         if let Some(stderr) = stderr {
-            self.write_known_output(false, &stderr)?;
+            next.stderr_len = self.write_known_output(false, &stderr)?;
         }
         self.publish_output_progress(next, true)?;
         let _ = self.registry.inner.wake_tx.try_send(());
         Ok(delivered)
     }
 
-    pub(super) fn write_unknown_output(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
+    /// Returns the unknown stream's length after the write.
+    pub(super) fn write_unknown_output(&mut self, offset: u64, bytes: &[u8]) -> io::Result<u64> {
         if self.unknown.is_none() {
             let layout = resolve_task_layout(&self.task.paths.session_dir, &self.task.task_id)?;
             let name = OsStr::new("remote-unknown-output");
@@ -155,6 +167,7 @@ impl TaskSink {
             &mut self.dirty.unknown,
             offset,
             bytes,
+            self.unknown_mask.as_ref(),
         )
     }
 

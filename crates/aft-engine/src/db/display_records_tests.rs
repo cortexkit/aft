@@ -3,13 +3,14 @@ use super::display_records::{now_ms, persist, read};
 use rusqlite::Connection;
 
 #[test]
-fn display_read_cache_fresh_upgrade_and_rollback_keep_schema29_and_reader_floor() {
+fn display_read_cache_fresh_upgrade_and_rollback_keep_schema_and_reader_floor() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("aft.db");
     let fresh = crate::db::open(&path).unwrap();
-    assert_eq!(crate::db::current_schema_version(&fresh).unwrap(), 29);
+    let version = crate::db::CURRENT_SCHEMA_VERSION;
+    assert_eq!(crate::db::current_schema_version(&fresh).unwrap(), version);
     assert!(available(&fresh).unwrap());
-    // Model an existing schema-29 database that predates the optional cache.
+    // Model an existing database at the same schema version without the optional cache.
     fresh.execute_batch("DROP TABLE display_records").unwrap();
     fresh
         .execute(
@@ -24,16 +25,18 @@ fn display_read_cache_fresh_upgrade_and_rollback_keep_schema29_and_reader_floor(
     let upgraded = crate::db::open(&path).unwrap();
     let now = now_ms();
     assert!(persist(&upgraded, "retained", b"opaque pull bytes", now).unwrap());
-    assert_eq!(crate::db::current_schema_version(&upgraded).unwrap(), 29);
+    assert_eq!(
+        crate::db::current_schema_version(&upgraded).unwrap(),
+        version
+    );
     assert_eq!(std::fs::read(&floor_path).unwrap(), floor_before);
     drop(upgraded);
-    // The rollback build uses these unchanged version checks. It never needs
-    // to know or interpret the optional display cache to open the database.
+    // A reader at the same schema version need not know about the optional cache.
     let mut rollback = Connection::open(&path).unwrap();
-    assert_eq!(crate::db::peek_schema_version(&path), Some(29));
+    assert_eq!(crate::db::peek_schema_version(&path), Some(version));
     assert_eq!(
-        crate::db::run_migrations_supported(&mut rollback, 29).unwrap(),
-        29
+        crate::db::run_migrations_supported(&mut rollback, version).unwrap(),
+        version
     );
     assert_eq!(
         rollback

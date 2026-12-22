@@ -105,6 +105,7 @@ pub mod launch_fds;
 pub mod launch_nonce;
 pub mod list_envelope;
 pub mod live_db_files;
+pub mod local_secret_types;
 pub mod lock_diagnostics;
 pub mod log_ctx;
 pub mod log_redact;

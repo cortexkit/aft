@@ -34,8 +34,8 @@ impl BgTaskRegistry {
                 .then_some(scope)
             })
             .collect();
-        #[cfg(unix)]
         scopes.extend(self.secret_authorization_scope_stamps());
+        scopes.extend(self.inner.local_secret_masks.scope_stamps());
         scopes
     }
 }

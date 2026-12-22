@@ -67,6 +67,7 @@ pub fn native_profile(
     profile: &SandboxProfile,
     backend: NativeBackend,
 ) -> Result<native::SandboxProfile, String> {
+    check_local_secret_support(profile, backend)?;
     let mode = profile.mode;
     let worker = profile.worker_jail;
     let mut data_policy = native::SandboxDataPolicy {
@@ -182,6 +183,63 @@ pub fn native_profile(
     }
     translated.data_policy = data_policy;
     Ok(translated)
+}
+
+fn local_secret_resources(
+    profile: &SandboxProfile,
+) -> Option<&crate::sandbox_profile::LocalSecretProfile> {
+    profile
+        .local_secret
+        .as_ref()
+        .filter(|local| local.helper_socket.is_some() || local.proxy.is_some())
+}
+
+/// Opt in to the v2 envelope only for confined Seatbelt calls with a registered
+/// helper or proxy. The shared launcher validates the exact paths before exec.
+pub fn local_secret_rules(
+    profile: &SandboxProfile,
+    backend: NativeBackend,
+) -> Result<Option<native::SandboxOptionalRules>, String> {
+    let Some(local) =
+        local_secret_resources(profile).filter(|_| backend == NativeBackend::Seatbelt)
+    else {
+        return Ok(None);
+    };
+    let mut rules = native::SandboxOptionalRules::default();
+    if let Some(socket) = &local.helper_socket {
+        let directory = socket
+            .parent()
+            .and_then(Path::parent)
+            .ok_or("local secret helper socket has no scope directory")?;
+        rules
+            .nested_socket_scopes
+            .push(native::NestedSocketScope::new(
+                directory.to_path_buf(),
+                "aft-secret-",
+                "agent.sock",
+                vec![socket.clone()],
+            ));
+    }
+    if let Some(proxy) = &local.proxy {
+        rules.loopback_tcp_connect_allow.push(proxy.port);
+        rules.read_only_files.push(proxy.ca_bundle.clone());
+    }
+    Ok(Some(rules))
+}
+
+fn check_local_secret_support(
+    profile: &SandboxProfile,
+    backend: NativeBackend,
+) -> Result<(), String> {
+    // Neither the bubblewrap mount namespace nor the shared Landlock policy
+    // enforces these TCP connect restrictions.
+    if backend == NativeBackend::Linux
+        && local_secret_resources(profile).is_some()
+        && !profile.loopback_tcp_connect_deny.is_empty()
+    {
+        return Err("local secret delivery cannot enforce the Linux loopback port policy".into());
+    }
+    Ok(())
 }
 
 fn session_task_reads(dir: &Path) -> native::ReadableNames {

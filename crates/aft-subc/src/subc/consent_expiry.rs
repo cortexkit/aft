@@ -434,18 +434,40 @@ pub fn start(app: Arc<App>, path: PathBuf) -> watch::Sender<()> {
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut sweep = Sweep::default();
         let mut db = None;
+        let mut local_card_recovery = None;
         loop {
             // Finish any withdrawal already sent before stopping the worker.
             tokio::select! {
                 biased;
                 _ = shutdown.changed() => break,
+                _ = async {
+                    match &mut local_card_recovery {
+                        Some(recovery) => recovery.await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    local_card_recovery = None;
+                    continue;
+                }
                 _ = interval.tick() => {},
             }
             if db.is_none() {
                 let app = Arc::clone(&app);
                 let path = path.clone();
-                db = match tokio::task::spawn_blocking(move || app.open_db(&path)).await {
-                    Ok(Ok(db)) => Some(db),
+                // Reuse the idle expiry worker's open and blocking hop. The
+                // extra SELECT stops at the first card and never writes.
+                db = match tokio::task::spawn_blocking(move || {
+                    let db = app.open_db(&path)?;
+                    let pending = super::secret_consent::probe_local_cards(&db);
+                    Ok::<_, crate::db::OpenError>((db, pending))
+                })
+                .await
+                {
+                    Ok(Ok((db, pending))) => {
+                        local_card_recovery =
+                            super::secret_consent::recover_local_cards(&db, pending).map(Box::pin);
+                        Some(db)
+                    }
                     Ok(Err(error)) => {
                         log::warn!("idle consent sweep could not open aft.db: {error}");
                         None

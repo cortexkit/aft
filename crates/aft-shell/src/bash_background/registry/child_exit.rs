@@ -1,6 +1,7 @@
 //! Child reaping, exit-marker finalization, and I/O handle release.
 
 use super::*;
+use crate::local_secret::scrub::PipeDrain;
 
 /// Closes a finished task's pre-opened I/O handles: the pinned session, task,
 /// `io` and `control` directories plus the stdout, stderr, exit and
@@ -18,7 +19,7 @@ use super::*;
 /// path-based writes when the handles are gone.
 ///
 /// The handles are taken under the state lock and closed after it is released.
-pub(super) fn release_terminal_io_handles(task: &BgTask) -> bool {
+pub(in crate::bash_background) fn release_terminal_io_handles(task: &BgTask) -> bool {
     let (handles, runtime_released) = match task.lock_state() {
         Ok(mut state) if state.metadata.status.is_terminal() => {
             let runtime_released = matches!(
@@ -31,6 +32,13 @@ pub(super) fn release_terminal_io_handles(task: &BgTask) -> bool {
         _ => (None, false),
     };
     drop(handles);
+    #[cfg(windows)]
+    if runtime_released {
+        if let Ok(mut job) = task.local_secret_job.lock() {
+            job.take();
+            task.local_secret_job_released.notify_all();
+        }
+    }
     // An adopted process's pidfd or kqueue is useful only until it becomes
     // terminal. History must not keep the exit observer's descriptor alive.
     #[cfg(unix)]
@@ -52,19 +60,23 @@ impl Drop for ReleaseIoHandlesOnExit<'_> {
     }
 }
 
-/// Reap an exited direct child handle, then clear the slot. The wrapper writes
-/// its exit marker as its final statement, so waiting after observing that
-/// marker should be brief. Waiting also makes Windows child handles on stdout
-/// and stderr close before finished-task cleanup tries to remove those files.
-/// Callers hold the task state mutex, which serializes this with `reap_child`.
+/// Reap an exited direct child. A marker can precede actual process exit, so
+/// leave a live handle for the watchdog rather than waiting under the state
+/// lock. Cleanup retains Windows output files until that handle is reaped.
 pub(super) fn reap_piped_child(child_slot: &mut Option<Child>) -> bool {
-    let Some(mut child) = child_slot.take() else {
+    let Some(child) = child_slot.as_mut() else {
         return false;
     };
     match child.try_wait() {
-        Ok(Some(_)) => true,
-        Ok(None) => child.wait().is_ok(),
-        Err(_) => false,
+        Ok(Some(_)) => {
+            *child_slot = None;
+            true
+        }
+        Ok(None) => false,
+        Err(_) => {
+            *child_slot = None;
+            false
+        }
     }
 }
 
@@ -124,7 +136,26 @@ impl BgTaskRegistry {
                         #[cfg(any(test, feature = "test-support"))]
                         self.inner.child_polls.fetch_add(1, Ordering::Relaxed);
                         if let Ok(Some(status)) = child.try_wait() {
+                            #[cfg(unix)]
+                            let std::task::Poll::Ready(sudo_refusal) =
+                                crate::local_secret::sudo::poll_capture_drain(child.id())
+                            else {
+                                return;
+                            };
                             *child_slot = None;
+                            #[cfg(unix)]
+                            if let Some(refusal) = sudo_refusal {
+                                state.metadata.sudo_refusal = Some(refusal);
+                                if let Err(error) =
+                                    self.persist_task_locked(task, &state.metadata, &mut db)
+                                {
+                                    task.terminal_persist_dirty.store(true, Ordering::SeqCst);
+                                    crate::slog_warn!(
+                                        "sudo refusal checkpoint failed task_id={}: {error}",
+                                        task.task_id
+                                    );
+                                }
+                            }
                             state.detached = true;
                             state.child_exit_observed = true;
                             if let Some(handles) = state.io_handles.as_mut() {
@@ -332,6 +363,16 @@ impl BgTaskRegistry {
         marker: ExitMarker,
         reason: Option<String>,
     ) -> Result<(), String> {
+        // A marker only proves the leader exited. Its pipes may still carry
+        // teardown output, and the final scrubber tail belongs in the reply.
+        let pipe_gap = match self
+            .inner
+            .local_secret_masks
+            .poll_pipe_drain(&task.task_id, super::super::process::TERMINATE_GRACE)
+        {
+            PipeDrain::Pending => return Ok(()),
+            drained => drained.gap(),
+        };
         #[cfg(any(windows, test, feature = "test-support"))]
         let output_incomplete = match self.poll_windows_pty_output_drain(task)? {
             PtyOutputDrainPoll::Pending => return Ok(()),
@@ -340,6 +381,7 @@ impl BgTaskRegistry {
         };
         #[cfg(not(any(windows, test, feature = "test-support")))]
         let output_incomplete = self.pty_capture_gap(task);
+        let output_incomplete = pipe_gap.or(output_incomplete);
         // The PTY runtime leaves the task under the lock and is dropped after
         // it is released: dropping it closes the pseudoterminal, which on
         // Windows can wait for conhost, and that must not hold the state lock.
@@ -396,7 +438,13 @@ impl BgTaskRegistry {
                 (None, Some(incomplete)) => Some(incomplete.to_owned()),
                 (reason, None) => reason,
             };
+            let sudo_refusal = state.metadata.sudo_refusal.clone();
             let transition = |metadata: &mut PersistedTask| {
+                // This update reloads the durable record. Preserve the stderr
+                // reader's sudo outcome even if its earlier checkpoint failed.
+                if sudo_refusal.is_some() {
+                    metadata.sudo_refusal = sudo_refusal.clone();
+                }
                 let mut new_metadata = if memory_reason.is_some() {
                     let mut metadata = metadata.clone();
                     metadata.mark_terminal(BgTaskStatus::Failed, Some(137), reason.clone());
@@ -439,10 +487,8 @@ impl BgTaskRegistry {
             // A reader waiting out an in-flight kill can answer now.
             task.kill_settled.notify_all();
             match &mut state.runtime {
-                // Reap the exited direct child instead of dropping it, so it
-                // does not linger as a `<defunct>` zombie (issue #91). The
-                // wrapper writes the exit marker as its final act, so the
-                // child is already exiting and `wait()` returns immediately.
+                // Reap the exited child instead of dropping it and leaving a
+                // zombie. If it is still exiting, the watchdog will reap it.
                 TaskRuntime::Piped(child_slot) => {
                     if reap_piped_child(child_slot) {
                         state.child_exit_observed = true;

@@ -24,6 +24,7 @@ pub mod exec_remote;
 pub mod gh_shim_worker_broker;
 #[doc(hidden)]
 pub mod late_result_bus;
+pub mod local_secret;
 #[doc(hidden)]
 pub mod output_store;
 #[doc(hidden)]
@@ -56,7 +57,7 @@ use aft_base::{
     task_temp_reads, tool_call_result, windows_path,
 };
 #[cfg(unix)]
-use aft_base::{developer_tools, file_kind, posix_spawn};
+use aft_base::{developer_tools, posix_spawn};
 #[cfg(test)]
 use aft_base::{durability, test_support, walk_boundary};
 #[cfg(any(test, all(unix, feature = "test-support")))]

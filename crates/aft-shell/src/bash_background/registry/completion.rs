@@ -117,7 +117,9 @@ impl BgTaskRegistry {
         emit_frame: bool,
         token_policy: CompletionTokenPolicy,
     ) -> Result<(), String> {
-        #[cfg(unix)]
+        self.inner
+            .local_secret_masks
+            .retire_pipe_capture(&task.task_id);
         self.stop_secret_proxy(&task.task_id);
         #[cfg(target_os = "linux")]
         {
@@ -1292,6 +1294,12 @@ impl BgTaskRegistry {
                     append_bash_output_envelope(cache, &mut output_preview, blob_lines)
                 });
                 self.mask_completion_text(&task.task_id, &mut output_preview);
+                if let Some(refusal) = &metadata.sudo_refusal {
+                    let trailer = bash_output_list_envelope
+                        .as_ref()
+                        .map(crate::list_surfaces::bash::envelope_trailer);
+                    refusal.append_notice(&mut output_preview, trailer.as_deref());
+                }
                 let saved = self.save_completion_preview(
                     &task.task_id,
                     &output_preview,

@@ -124,6 +124,8 @@ pub(super) fn terminal_metadata_snapshot(metadata: PersistedTask) -> BgTaskSnaps
         .as_ref()
         .and_then(|call| display_text(&metadata, None, call.description.as_deref()?));
     BgTaskSnapshot {
+        execution_mode: metadata.execution_mode.clone(),
+        sudo_refusal: metadata.sudo_refusal.clone(),
         changed_files: None,
         info: BgTaskInfo {
             task_id: metadata.task_id,

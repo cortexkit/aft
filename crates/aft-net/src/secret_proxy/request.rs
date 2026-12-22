@@ -162,6 +162,9 @@ async fn prepare_and_send(
     {
         return Err(fail());
     }
+    if state.local.is_some() {
+        return super::git_request::forward(request, authority, state, lease).await;
+    }
     let ws = request
         .headers()
         .get("upgrade")
@@ -727,17 +730,21 @@ fn apply_edits(
     Ok(out)
 }
 
-enum Upstream {
+pub(super) enum Upstream {
     Http1(hyper::client::conn::http1::SendRequest<Body>),
     Http2(hyper::client::conn::http2::SendRequest<Body>),
 }
 
-type Reply = std::pin::Pin<
+pub(super) type Reply = std::pin::Pin<
     Box<dyn std::future::Future<Output = Result<Response<Incoming>, hyper::Error>> + Send>,
 >;
 
 impl Upstream {
-    fn send(self, request: Request<Body>) -> Reply {
+    pub(super) fn http2(&self) -> bool {
+        matches!(self, Self::Http2(_))
+    }
+
+    pub(super) fn send(self, request: Request<Body>) -> Reply {
         match self {
             Self::Http1(mut sender) => {
                 let response = sender.send_request(request);
@@ -759,24 +766,15 @@ impl Upstream {
     }
 }
 
-async fn connect_upstream(
+pub(super) async fn connect_upstream(
     authority: &ConnectAuthority,
     state: &State,
     websocket: bool,
 ) -> Result<Upstream, Refusal> {
-    let socket = tokio::time::timeout(state.idle_timeout(), async {
-        #[cfg(any(test, feature = "test-support"))]
-        {
-            let address = state.test_upstream.lock().get(&authority.host).copied();
-            if let Some(address) = address {
-                return tokio::net::TcpStream::connect(address).await;
-            }
-        }
-        tokio::net::TcpStream::connect((super::network_host(&authority.host), authority.port)).await
-    })
-    .await
-    .map_err(|_| Refusal::new(Reason::UpstreamConnectTimeout))?
-    .map_err(|_| Refusal::new(Reason::UpstreamConnect))?;
+    let socket = tokio::time::timeout(state.idle_timeout(), state.upstream_socket(authority))
+        .await
+        .map_err(|_| Refusal::new(Reason::UpstreamConnectTimeout))?
+        .map_err(|_| Refusal::new(Reason::UpstreamConnect))?;
     let socket = super::limits::IdleIo::new(socket, state.idle_timeout());
     let mut config = state.upstream.clone();
     config.alpn_protocols = if websocket {

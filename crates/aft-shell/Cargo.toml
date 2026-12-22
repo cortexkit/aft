@@ -43,7 +43,7 @@ cortexkit-bus-naming = "=0.5.18"
 cortexkit-exec-remote-types = "=0.2.24"
 cortexkit-worktree-include = "=0.1.0"
 # Shared native sandbox profile type; AFT translates its own profile at launch.
-cortexkit-sandbox = "=0.3.1"
+cortexkit-sandbox = "=0.3.2"
 cortexkit-role-agent-orchestrator = "=0.2.0"
 cortexkit-role-llm-runner = "=0.10.9"
 cortexkit-role-tool-display = "=0.1.18"
@@ -67,14 +67,17 @@ rusqlite = { version = "0.43", features = ["bundled", "backup", "trace", "functi
 rustls.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
-sha2 = { version = "0.10", features = ["compress"] }
+sha2 = { version = "0.10", features = ["compress", "oid"] }
+ssh-key = { version = "0.6.7", features = ["ed25519", "p256", "p384", "rsa", "encryption"] }
+ssh-signature = { package = "signature", version = "2" }
+rsa = "0.9"
 similar = "2"
 subc-client-rs = ">=0.49.1, <0.50"
 subc-os = { version = "=0.1.63", features = ["tokio"] }
 subc-protocol = "=0.40.0"
 subc-transport = "=0.20.0"
 tempfile = { version = "3.27.0", optional = true }
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "io-util", "time", "sync", "macros", "process"] }
 tokio-util = { version = "0.7", features = ["io"] }
 toml = { version = "0.8", default-features = false, features = ["parse"] }
 tree-sitter = "=0.26.13"
@@ -85,6 +88,9 @@ url = "2"
 which = "7"
 zeroize = "1"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+libproc = "0.14"
+security-framework = "=3.7.0"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
@@ -95,6 +101,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Threading",
     "Win32_System_JobObjects",
     "Win32_System_ProcessStatus",
+    "Win32_System_Pipes",
 ] }
 
 [dev-dependencies]

@@ -342,7 +342,7 @@ fn matches_name(key: &str, name: &str) -> bool {
     key.eq_ignore_ascii_case(name)
 }
 
-fn starts_with_prefix(key: &str, prefix: &str) -> bool {
+pub fn starts_with_prefix(key: &str, prefix: &str) -> bool {
     // Compare bytes rather than slicing at a byte index: a configured name may
     // be non-ASCII, and a cut inside a multi-byte character would panic.
     let key = key.as_bytes();

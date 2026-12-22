@@ -1,4 +1,5 @@
 use crate::access_policy::project_controls::{git_controls, GIT_ENTRY, GIT_INFO};
+use crate::process_spawn::CommandExt as _;
 use crate::sandbox_profile::SandboxProfile;
 use aft_base::policy_path::contains_resolved;
 use std::path::{Path, PathBuf};
@@ -156,6 +157,8 @@ fn command(root: &Path, args: &[&str]) -> Result<Output, String> {
         .arg(root)
         .args(args)
         .stdin(Stdio::null())
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output_locked()
         .map_err(|error| error.to_string())
 }

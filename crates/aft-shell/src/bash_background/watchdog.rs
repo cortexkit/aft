@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{tick, Receiver};
 
-use super::registry::{BgTask, BgTaskRegistry, WatchdogPassCause};
+use super::registry::{release_terminal_io_handles, BgTask, BgTaskRegistry, WatchdogPassCause};
 const WATCHDOG_INTERVAL: Duration = Duration::from_millis(500);
 
 fn watchdog_interval() -> Duration {
@@ -757,6 +757,8 @@ fn retire_terminal_task(
     if !registry.reap_terminal_child(task) {
         return;
     }
+    // Completion could not close the task's handles while its wrapper was live.
+    release_terminal_io_handles(task);
     let Ok(scratch_settled) = registry.retry_terminal_persist(task) else {
         return;
     };

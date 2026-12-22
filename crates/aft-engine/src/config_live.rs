@@ -1042,6 +1042,7 @@ macro_rules! restart_settings {
     ($field:ident) => {
         $field!("edit_mode", hashline_enabled);
         $field!("disabled_tools", disabled_tools);
+        $field!("secrets.local.enabled", secrets);
         $field!("indexes.trigram", indexes.trigram);
         $field!("indexes.semantic", indexes.semantic);
         $field!("indexes.callgraph", indexes.callgraph);
@@ -1309,6 +1310,7 @@ fn classification_is_exhaustive(config: &Config) {
         gh_shim: _,
         git: _,
         remote_exec,
+        secrets: _,
         experimental_lsp_ty: _,
         lsp_servers: _,
         lsp_auto_install: _,

@@ -651,7 +651,6 @@ impl BgTaskRegistry {
             }
             append_remote_report(&mut snapshot.output_preview, &state.metadata);
         }
-        #[cfg(unix)]
         if let Some(runtime) = self
             .inner
             .secret_proxies

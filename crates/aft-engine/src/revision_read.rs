@@ -611,6 +611,7 @@ impl GitFailureResponse for GitFailure {
         )
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;

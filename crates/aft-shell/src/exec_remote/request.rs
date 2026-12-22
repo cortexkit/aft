@@ -28,6 +28,9 @@ pub struct FrozenParams {
     pub siblings: Vec<String>,
     /// Reserved for host-specific serving; AFT does not act on it today.
     pub host: Option<String>,
+    /// Server-side catalog decision; never read from caller-supplied params.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_secrets: Option<bool>,
 }
 
 /// A frozen worker may opt into the root-only filesystem surface.
@@ -146,6 +149,7 @@ impl FrozenParams {
             return Err("siblings: paths must be absolute".into());
         }
         Ok(Self {
+            local_secrets: None,
             confine: params
                 .get("confine")
                 .map(|value| {
@@ -159,6 +163,45 @@ impl FrozenParams {
                 .and_then(|v| v.as_str())
                 .map(str::to_owned),
         })
+    }
+}
+
+#[cfg(test)]
+mod local_secret_catalog_tests {
+    use super::*;
+
+    #[test]
+    fn local_secret_frozen_policy_off_bytes_and_rollback_shape() {
+        let policy = FrozenParams::default();
+        assert_eq!(
+            serde_json::to_string(&policy).unwrap(),
+            r#"{"remote_exec":null,"siblings":[],"host":null}"#
+        );
+        // This is the persisted struct shape before the local-secret opt-in.
+        // Its permissive decoder lets an older binary read rows after rollback.
+        #[derive(serde::Deserialize, serde::Serialize)]
+        struct OldFrozenParams {
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            confine: Option<RootConfinement>,
+            remote_exec: Option<super::super::policy::RemoteExecPolicy>,
+            siblings: Vec<String>,
+            host: Option<String>,
+        }
+        let on = FrozenParams {
+            local_secrets: Some(true),
+            ..policy
+        };
+        let bytes = serde_json::to_string(&on).unwrap();
+        let old: OldFrozenParams = serde_json::from_str(&bytes).unwrap();
+        assert_eq!(
+            serde_json::to_string(&old).unwrap(),
+            r#"{"remote_exec":null,"siblings":[],"host":null}"#
+        );
+        let params = serde_json::json!({"local_secrets":true});
+        assert!(FrozenParams::decode(params.as_object().unwrap())
+            .unwrap()
+            .local_secrets
+            .is_none());
     }
 }
 

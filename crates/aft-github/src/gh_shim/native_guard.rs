@@ -217,7 +217,8 @@ fn execute_gh(real_gh: PathBuf, args: &[OsString], isolate_config: bool) -> i32 
         snapshot.configure(&mut command);
         wait_with_snapshot(&mut command, &snapshot)
     } else if quiet {
-        command.status()
+        use crate::process_spawn::CommandExt as _;
+        command.status_locked()
     } else {
         return exec_real_gh(command);
     };
@@ -284,7 +285,8 @@ fn exec_real_gh(mut command: Command) -> i32 {
 
 #[cfg(not(unix))]
 fn exec_real_gh(mut command: Command) -> i32 {
-    render_exit_status(command.status())
+    use crate::process_spawn::CommandExt as _;
+    render_exit_status(command.status_locked())
 }
 
 fn render_exit_status(status: std::io::Result<std::process::ExitStatus>) -> i32 {
