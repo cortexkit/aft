@@ -822,11 +822,7 @@ impl BgTaskRegistry {
             .push_back(task_id.clone());
         // Register watchdog monitoring before releasing the wrapper so timeout
         // and exit observation do not lag behind command execution.
-        self.inner
-            .watchdog_tasks
-            .lock()
-            .map_err(|_| "background watchdog lock poisoned")?
-            .insert(task_id.clone(), Arc::clone(&task));
+        self.enter_watchdog(&task)?;
         super::super::hard_kill_timer::arm(self, &task);
         // Admission is now represented by the registered task, not this lock.
         // A kill while startup is paused must let another background call start.
@@ -1369,11 +1365,7 @@ impl BgTaskRegistry {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push_back(task_id.clone());
-        self.inner
-            .watchdog_tasks
-            .lock()
-            .map_err(|_| "background watchdog lock poisoned")?
-            .insert(task_id.clone(), Arc::clone(&task));
+        self.enter_watchdog(&task)?;
         super::super::hard_kill_timer::arm(self, &task);
 
         drop(_admission);
