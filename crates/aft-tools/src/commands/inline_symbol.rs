@@ -482,7 +482,7 @@ pub fn handle_inline_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
     };
 
     // --- Write, format, validate ---
-    let _mutation = crate::runtime_drain::record_file_mutation(ctx, [path.as_path()]);
+    let mut mutation = crate::runtime_drain::record_file_mutation(ctx, [path.as_path()]);
     let tool_policy = &crate::sandbox_spawn::ToolLaunchPolicy::for_request(ctx);
     let mut write_result = match edit::write_format_validate_observed(
         tool_policy,
@@ -502,6 +502,7 @@ pub fn handle_inline_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
         }
     };
 
+    mutation.writes_finished();
     // Honesty: write_format_validate reverts the file when the inline produced
     // invalid syntax (e.g. inlining into expression context, or losing let/var).
     // The file is unchanged, so don't return a success response. Fail with the

@@ -102,6 +102,8 @@ mod meaning_query_tests;
 pub mod memory_census;
 pub mod move_file;
 pub mod move_symbol;
+#[cfg(test)]
+mod mutation_scan_tests;
 pub mod policy_environment;
 pub use crate::grep_executor::multi_path;
 #[cfg(test)]

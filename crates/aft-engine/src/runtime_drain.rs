@@ -1114,7 +1114,17 @@ pub struct FileMutationGuard<'a> {
     revisit: Vec<PathBuf>,
     paths: std::collections::BTreeSet<PathBuf>,
     files_before: std::collections::BTreeMap<PathBuf, bool>,
-    _view_intent: crate::write_intent::IntentGuard,
+    view_intent: crate::write_intent::IntentGuard,
+}
+
+impl FileMutationGuard<'_> {
+    /// Tell the index store about the final bytes now instead of when the
+    /// guard drops. Call it once this mutation writes no more files, before
+    /// waiting for diagnostics or running a type checker, so a query from
+    /// another session does not miss the new content meanwhile.
+    pub fn writes_finished(&mut self) {
+        self.view_intent = Default::default();
+    }
 }
 
 struct MutationRefreshBudget {
@@ -1222,7 +1232,7 @@ pub fn record_file_mutation<'a, 'p>(
         revisit,
         paths,
         files_before,
-        _view_intent: view_intent,
+        view_intent,
     }
 }
 
@@ -1250,7 +1260,7 @@ pub fn record_leaf_file_mutation<'a, 'p>(
         revisit: Vec::new(),
         paths: Default::default(),
         files_before,
-        _view_intent: view_intent,
+        view_intent,
     }
 }
 
