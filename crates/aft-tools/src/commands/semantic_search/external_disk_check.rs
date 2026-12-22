@@ -443,6 +443,27 @@ mod tests {
         assert_ne!(run(1).applied_digest, checked.applied_digest);
     }
 
+    /// A match or a ranked name would show what is in a file that the session
+    /// may not read.
+    #[test]
+    fn unpublished_pattern_corpus_neither_scans_nor_indexes_a_refused_file() {
+        let (_dir, root) = project(&[
+            ("src/open.rs", "pub fn needle() {}\n"),
+            ("src/private.rs", "pub fn needle() {}\n"),
+        ]);
+        let private = root.join("src/private.rs");
+        let checked = with_budgets_for_test(GENEROUS_BUDGETS, || {
+            collect_bounded_corpus(&root, &pattern("needle"), false, true, |path, _| {
+                path != private
+            })
+        });
+        let matched = checked.matches.files.iter().map(|file| &file.path);
+        assert_eq!(matched.collect::<Vec<_>>(), [&root.join("src/open.rs")]);
+        assert!(!checked.index.path_to_id.contains_key(&private));
+        assert_eq!(checked.check.not_scanned(), 1);
+        assert!(!checked.check.verified(), "the reply must name the gap");
+    }
+
     #[test]
     fn unpublished_pattern_corpus_leaves_out_test_files_unless_asked() {
         let (_dir, root) = project(&[
