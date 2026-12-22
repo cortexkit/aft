@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { requireStringArray } from "@cortexkit/aft-bridge";
+import { requireStringArray, UNDO_FILES_REFUSAL } from "@cortexkit/aft-bridge";
 import type { ToolContext, ToolDefinition } from "@opencode-ai/plugin";
 import { tool } from "@opencode-ai/plugin";
 import { prepareToolMap } from "../normalize-schemas.js";
@@ -96,6 +96,7 @@ export function safetyTools(ctx: PluginContext): Record<string, ToolDefinition> 
       execute: async (args, context): Promise<string> => {
         const op = args.op as string;
         const files = requireStringArray(args.files, "aft_safety", "files");
+        if (op === "undo" && files.length > 0) throw new Error(UNDO_FILES_REFUSAL);
 
         if ((op === "history" || op === "purge") && typeof args.path !== "string") {
           throw new Error(`'path' is required for '${op}' op`);

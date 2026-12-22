@@ -456,6 +456,13 @@ pub(crate) fn normalize_tool_arguments(
     if bare_name == "safety" {
         let name = aft_base::host_tool_names::reply_tool_name("aft_safety");
         normalize_string_list(map, name, "files")?;
+        // Undo takes one path. Ignoring a list would undo the whole last
+        // operation, which can cover files the caller did not name.
+        if map.get("op").and_then(Value::as_str) == Some("undo") && map.contains_key("files") {
+            return Err(invalid_request(format!(
+                "{name}: 'files' isn't used by undo; pass 'path' to undo one file, or leave it out to undo the last operation."
+            )));
+        }
     }
 
     Ok(())
@@ -5462,6 +5469,29 @@ mod placeholder_argument_tests {
         )
         .unwrap_err();
         assert_ne!(error.code, "invalid_request", "{error:?}");
+    }
+
+    #[test]
+    fn safety_undo_refuses_files_instead_of_undoing_the_whole_operation() {
+        let undo = |args: Value| subc_translate_owned("safety", args, Path::new("/project"));
+        for args in [
+            json!({"op": "undo", "files": ["a.ts"]}),
+            json!({"op": "undo", "files": ["a.ts", "b.ts"]}),
+            json!({"op": "undo", "files": "a.ts"}),
+            json!({"op": "undo", "files": ["a.ts"], "path": "a.ts"}),
+        ] {
+            let error = undo(args).unwrap_err();
+            assert_eq!(error.code, "invalid_request");
+            assert_eq!(
+                error.message,
+                "aft_safety: 'files' isn't used by undo; pass 'path' to undo one file, or leave it out to undo the last operation."
+            );
+        }
+        for files in [json!(null), json!(""), json!([]), json!(["", " "])] {
+            let translated = undo(json!({"op": "undo", "files": files})).unwrap();
+            assert_eq!(translated.command, "undo");
+            assert!(translated.args.is_empty(), "{:?}", translated.args);
+        }
     }
 
     #[test]

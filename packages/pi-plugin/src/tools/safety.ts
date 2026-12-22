@@ -2,7 +2,7 @@
  * aft_safety — operation undo, per-file history, named checkpoints, restore, list.
  */
 
-import { requireStringArray } from "@cortexkit/aft-bridge";
+import { requireStringArray, UNDO_FILES_REFUSAL } from "@cortexkit/aft-bridge";
 import { StringEnum } from "@earendil-works/pi-ai";
 import type { AgentToolResult, ExtensionAPI, Theme } from "@earendil-works/pi-coding-agent";
 import { type Static, Type } from "typebox";
@@ -233,8 +233,9 @@ export function registerSafetyTool(pi: ExtensionAPI, ctx: PluginContext): void {
           throw new Error(`op='${params.op}' requires 'name'`);
         }
 
-        const filePath = params.path ? await resolvePathArg(extCtx.cwd, params.path) : undefined;
         const fileInputs = requireStringArray(params.files, "aft_safety", "files");
+        if (params.op === "undo" && fileInputs.length > 0) throw new Error(UNDO_FILES_REFUSAL);
+        const filePath = params.path ? await resolvePathArg(extCtx.cwd, params.path) : undefined;
         const files =
           fileInputs.length > 0
             ? await Promise.all(fileInputs.map((file) => resolvePathArg(extCtx.cwd, file)))

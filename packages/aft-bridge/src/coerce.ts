@@ -68,6 +68,14 @@ export function requireStringArray(value: unknown, tool: string, name: string): 
 }
 
 /**
+ * Why `aft_safety` refuses `files` on undo: undo takes one `path`, and ignoring
+ * the list would undo the whole last operation. The server refuses it with the
+ * same text; the plugins check first so they don't ask for permission to undo.
+ */
+export const UNDO_FILES_REFUSAL =
+  "aft_safety: 'files' isn't used by undo; pass 'path' to undo one file, or leave it out to undo the last operation.";
+
+/**
  * Coerce a string param that has a compatibility alias in another harness.
  *
  * Models cross-pollinate tool schemas between hosts (e.g. sending `filePath` to
