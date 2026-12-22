@@ -847,18 +847,17 @@ fn scoped_inspect_does_not_wait_for_blocked_tier2() {
                 response["summary"]["diagnostics"].is_object(),
                 "{response:#}"
             );
-            assert_eq!(
-                response["summary"]["duplicates"]["complete"], true,
-                "{response:#}"
-            );
-            assert_eq!(
-                response["summary"]["duplicates"]["not_computed"], true,
-                "{response:#}"
-            );
-            assert!(
-                response["summary"]["duplicates"].get("count").is_none(),
-                "{response:#}"
-            );
+            if diagnostics_only {
+                let summary = &response["summary"];
+                let state = &response["scanner_state"];
+                assert!(summary.get("duplicates").is_none(), "{response:#}");
+                assert!(state.get("tier2_last_run").is_none(), "{response:#}");
+            } else {
+                let duplicates = &response["summary"]["duplicates"];
+                assert_eq!(duplicates["complete"], true, "{response:#}");
+                assert_eq!(duplicates["not_computed"], true, "{response:#}");
+                assert!(duplicates.get("count").is_none(), "{response:#}");
+            }
             let phases = response["wait_stamp"]["phases"]
                 .as_array()
                 .expect("completed phase log");
