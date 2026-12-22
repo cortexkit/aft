@@ -2115,12 +2115,12 @@ fn runon_snapshot_write_target(checkout: &Path, path: &Path, deadline: Instant) 
     if path.is_dir() && runon_snapshot_directory_known(checkout, path, Path::new("git"), deadline) {
         return true;
     }
-    let mut command = std::process::Command::new("git");
+    let mut builder = crate::effective_path::new_command("git");
+    let mut command = builder.env("GIT_OPTIONAL_LOCKS", "0").build();
     command
         .current_dir(checkout)
         .args(["check-ignore", "-q", "--"])
         .arg(relative)
-        .env("GIT_OPTIONAL_LOCKS", "0")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -2157,7 +2157,8 @@ fn runon_snapshot_directory_known(
     } else {
         relative
     };
-    let mut command = std::process::Command::new(git);
+    let mut builder = crate::effective_path::new_command(git);
+    let mut command = builder.env("GIT_OPTIONAL_LOCKS", "0").build();
     command
         .current_dir(checkout)
         .arg("--literal-pathspecs")
@@ -2170,7 +2171,6 @@ fn runon_snapshot_directory_known(
             "--",
         ])
         .arg(relative)
-        .env("GIT_OPTIONAL_LOCKS", "0")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
