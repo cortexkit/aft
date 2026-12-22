@@ -1011,8 +1011,12 @@ async fn keyed_read_database_waits_are_owned_by_stop_and_drain() {
 }
 
 /// Stops a session whose resent key was looked up and found `found`. The gate
-/// has not read the lookup, and the row was acknowledged since.
-async fn stop_after_lookup(name: &str, found: State) -> (Attaching, Value, LedgerStopOutcome) {
+/// has not read the lookup, and `since` changed the ledger after it.
+async fn stop_after_lookup(
+    name: &str,
+    found: Option<State>,
+    since: impl FnOnce(&rusqlite::Connection, &Key),
+) -> (Attaching, Value, LedgerStopOutcome) {
     let mut call = ledger_edge_fixture(name);
     let owner = call.routes[&route_key(42, 1)].clone();
     let candidate = step_order::LedgerCall {
@@ -1025,18 +1029,15 @@ async fn stop_after_lookup(name: &str, found: State) -> (Attaching, Value, Ledge
     let check = order
         .begin_key_check(frame, &owner, candidate)
         .unwrap_or_else(|_| panic!("the gate has room"));
-    admit_running(&call.ctx, &call.key);
-    if found == State::Settled {
-        call.with_conn(|conn| {
-            let now = ledger::now_ms();
-            assert!(ledger::settle(conn, &call.key, &recorded("done"), "ok", None, now).unwrap());
-        });
+    if let Some(found) = found {
+        admit_running(&call.ctx, &call.key);
+        if found == State::Settled {
+            call.with_conn(|conn| finish_call(conn, &call.key, "done"));
+        }
     }
-    let row = row(&call.ctx, &call.key).unwrap();
-    order.key_checked(&check, Ok(Some(ledger::Admission::Repeat(row))));
-    call.with_conn(|conn| {
-        conn.execute("DELETE FROM call_ledger", []).unwrap();
-    });
+    let row = row(&call.ctx, &call.key);
+    order.key_checked(&check, Ok(row.map(ledger::Admission::Repeat)));
+    call.with_conn(|conn| since(conn, &call.key));
 
     let session = stop_session::key_for_route(&owner).unwrap();
     let stopped = order.stop_session(&session).pop().unwrap();
@@ -1050,9 +1051,18 @@ async fn stop_after_lookup(name: &str, found: State) -> (Attaching, Value, Ledge
     (call, reply, outcome)
 }
 
+fn finish_call(conn: &rusqlite::Connection, key: &Key, text: &str) {
+    assert!(ledger::settle(conn, key, &recorded(text), "ok", None, ledger::now_ms()).unwrap());
+}
+
+fn acknowledge(conn: &rusqlite::Connection, _: &Key) {
+    assert_eq!(conn.execute("DELETE FROM call_ledger", []).unwrap(), 1);
+}
+
 #[tokio::test]
 async fn a_stop_returns_the_result_the_unread_key_lookup_found() {
-    let (call, reply, outcome) = stop_after_lookup("stop-found-result", State::Settled).await;
+    let (call, reply, outcome) =
+        stop_after_lookup("stop-found-result", Some(State::Settled), acknowledge).await;
     assert_eq!(reply["content"][0]["text"], "done", "{reply}");
     assert!(matches!(outcome, LedgerStopOutcome::Settled));
     assert!(row(&call.ctx, &call.key).is_none());
@@ -1060,9 +1070,61 @@ async fn a_stop_returns_the_result_the_unread_key_lookup_found() {
 
 #[tokio::test]
 async fn a_stop_records_no_row_for_a_key_that_named_a_running_call() {
-    let (call, reply, _) = stop_after_lookup("stop-found-running", State::DispatchStarted).await;
+    let found = Some(State::DispatchStarted);
+    let (call, reply, _) = stop_after_lookup("stop-found-running", found, acknowledge).await;
     assert_eq!(reply["code"], "cancelled", "{reply}");
     assert!(row(&call.ctx, &call.key).is_none());
+}
+
+#[tokio::test]
+async fn a_stop_returns_the_result_of_a_running_call_that_finished_since_the_lookup() {
+    let found = Some(State::DispatchStarted);
+    let (_call, reply, outcome) = stop_after_lookup("stop-found-finishing", found, |conn, key| {
+        finish_call(conn, key, "done");
+    })
+    .await;
+    assert_eq!(reply["content"][0]["text"], "done", "{reply}");
+    assert!(matches!(outcome, LedgerStopOutcome::Settled));
+}
+
+#[tokio::test]
+async fn a_stop_never_returns_the_result_of_a_later_call_that_reused_the_key() {
+    let found = Some(State::DispatchStarted);
+    let (call, reply, outcome) = stop_after_lookup("stop-reused-key", found, |conn, key| {
+        acknowledge(conn, key);
+        ledger::admit(conn, key, "digest", None, State::DispatchStarted).unwrap();
+        finish_call(conn, key, "later call");
+    })
+    .await;
+    assert_eq!(reply["code"], "cancelled", "{reply}");
+    assert!(matches!(outcome, LedgerStopOutcome::Stopped));
+    let later = row(&call.ctx, &call.key).unwrap();
+    assert_eq!(later.frame.unwrap().body, recorded("later call").body);
+}
+
+#[tokio::test]
+async fn a_stop_that_cannot_settle_its_row_leaves_none_for_a_resend_to_wait_on() {
+    let (mut call, reply, _) = stop_after_lookup("stop-unsettled", None, |conn, _| {
+        conn.execute_batch(
+            "CREATE TRIGGER refuse_settlement BEFORE UPDATE ON call_ledger
+             BEGIN SELECT RAISE(ABORT, 'settlement fixture failure'); END;",
+        )
+        .unwrap();
+    })
+    .await;
+    assert!(row(&call.ctx, &call.key).is_none());
+    assert_eq!(reply["code"], "cancelled", "{reply}");
+
+    call.with_conn(|conn| {
+        conn.execute_batch("DROP TRIGGER refuse_settlement")
+            .unwrap();
+    });
+    call.attach(8);
+    let resent = tokio::time::timeout(Duration::from_secs(30), call.ready.recv())
+        .await
+        .expect("the resend is admitted")
+        .unwrap();
+    assert_eq!(resent.frame.header.corr, 8);
 }
 
 fn recorded(text: &str) -> RecordedFrame {

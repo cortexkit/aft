@@ -1,6 +1,6 @@
 use super::{attach, ledger_admission, LedgerEdge};
 use crate::context::Executor;
-use crate::db::call_ledger::{Admission, State};
+use crate::db::call_ledger::{Admission, Row, State};
 use crate::executor::Lane;
 use crate::protocol::Response;
 use crate::subc::wire::WriterFrame;
@@ -18,6 +18,17 @@ pub(in crate::subc) enum LedgerStopOutcome {
 pub(in crate::subc) struct LedgerStop {
     pub request: (RouteChannel, u64),
     pub confirmation: Option<tokio::sync::oneshot::Receiver<LedgerStopOutcome>>,
+}
+
+/// What the ledger says about a stopped step call.
+enum Ended {
+    /// Its key now has a saved cancelled result, which a resend gets too.
+    NotStarted,
+    /// It repeated a call that finished.
+    Finished(Box<Row>),
+    /// No row describes it: its key names another call or one still running,
+    /// the call it repeated is gone, or the ledger could not be used.
+    NotRecorded,
 }
 
 impl LedgerEdge {
@@ -57,28 +68,40 @@ impl LedgerEdge {
             Lane::CallLedger,
             id.clone(),
             Box::new(move |ctx| {
-                // The lookup of the key ran before this job. The result it
-                // found may have been acknowledged since, which deletes the
-                // row; the call still ran and this request gets its result.
-                let recorded = match check.and_then(|check| check.take()) {
+                // The lookup of the key ran before this job. The call it found
+                // may have been acknowledged since, which deletes its row and
+                // frees the key for a later call. This request may only get
+                // the result of the call it found, never of the later one.
+                let ended = match check.and_then(|check| check.take()) {
                     Some((Ok(Some(Admission::Repeat(row))), _)) if row.state == State::Settled => {
-                        Ok(Some((Admission::Repeat(row), None)))
+                        Ended::Finished(Box::new(row))
                     }
-                    checked => {
-                        // A crash before the settlement leaves a prepared row,
-                        // which recovery never dispatches. A key that already
-                        // named a call gets no row of this request.
-                        let free = !matches!(checked, Some((Ok(Some(_)), _)));
-                        let state = free.then_some(State::Prepared);
-                        ledger_admission::run(ctx, &job_id, ledger, state, include_body, false)
+                    Some((Ok(Some(Admission::Repeat(row))), _)) => {
+                        match attach::read(ctx, &ledger.key, &row.event_id, include_body) {
+                            attach::AttachRead::Settled(row) => Ended::Finished(row),
+                            _ => Ended::NotRecorded,
+                        }
                     }
+                    Some((Ok(Some(_)), _)) => Ended::NotRecorded,
+                    _ => match ledger_admission::run_cancelled(ctx, &job_id, &ledger, include_body)
+                    {
+                        Ok(Admission::New) => Ended::NotStarted,
+                        Ok(Admission::Repeat(row)) if row.state == State::Settled => {
+                            Ended::Finished(Box::new(row))
+                        }
+                        Ok(_) => Ended::NotRecorded,
+                        Err(error) => {
+                            // Nothing was written, so a resend of the key is
+                            // admitted as a new call instead of waiting.
+                            log::warn!(
+                                "a session stop could not record a cancelled step call: {}",
+                                error.data["message"].as_str().unwrap_or("unknown error")
+                            );
+                            Ended::NotRecorded
+                        }
+                    },
                 };
-                if let Ok(Some((Admission::New, Some(new)))) = &recorded {
-                    if let Err(error) = new.settle_blocking() {
-                        log::warn!("stopped step call was not settled: {error}");
-                    }
-                }
-                let _ = result_tx.send(recorded.map(|row| row.map(|(admission, _)| admission)));
+                let _ = result_tx.send(ended);
                 Response::success(job_id, serde_json::json!({}))
             }),
         );
@@ -88,7 +111,7 @@ impl LedgerEdge {
             let _response = ResponseTaskGuard::new(&metrics);
             let _ = await_executor_response(job, id).await;
             let (reply, outcome) = match result.await {
-                Ok(Ok(Some(Admission::New))) => (
+                Ok(Ended::NotStarted) => (
                     Ok(WriterFrame::from(step_order::not_started(
                         &frame,
                         &key,
@@ -96,7 +119,7 @@ impl LedgerEdge {
                     ))),
                     LedgerStopOutcome::Stopped,
                 ),
-                Ok(Ok(Some(Admission::Repeat(row)))) if row.state == State::Settled => (
+                Ok(Ended::Finished(row)) => (
                     edge.finish_recorded_result(&frame.frame, &key, row.frame.as_ref())
                         .map(|replayed| {
                             let image_alt = frame
@@ -113,10 +136,9 @@ impl LedgerEdge {
                         }),
                     LedgerStopOutcome::Settled,
                 ),
-                // An earlier call still runs under this key, the key names
-                // another call, or the ledger could not be read. This request
-                // never started anything either way.
-                _ => (
+                // This request never started anything. A result that says so
+                // for its key would be about another call or not saved.
+                Ok(Ended::NotRecorded) | Err(_) => (
                     Self::cancelled_frame(&frame.frame).map(WriterFrame::from),
                     LedgerStopOutcome::Stopped,
                 ),

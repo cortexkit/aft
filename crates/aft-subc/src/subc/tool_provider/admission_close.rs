@@ -13,7 +13,7 @@ pub(super) struct Undispatched {
 impl Undispatched {
     /// Settles the row on the calling thread, which must not be the frame
     /// loop's. False when the row already belongs to a later call.
-    pub(super) fn settle_blocking(&self) -> rusqlite::Result<bool> {
+    fn settle_blocking(&self) -> rusqlite::Result<bool> {
         let conn = self.db.lock().map_err(|_| rusqlite::Error::InvalidQuery)?;
         if !ledger::get(&conn, &self.key)?.is_some_and(|row| row.event_id == self.event_id) {
             return Ok(false);

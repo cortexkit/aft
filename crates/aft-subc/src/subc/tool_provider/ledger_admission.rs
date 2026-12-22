@@ -8,6 +8,7 @@ use super::admission_close::Undispatched;
 use super::LedgerEdge;
 use crate::context::AppContext;
 use crate::db::call_ledger::{self as ledger, Admission, State};
+use crate::db::DbMutex;
 use crate::protocol::Response;
 use serde_json::json;
 use std::sync::Arc;
@@ -139,6 +140,54 @@ pub(super) fn run(
     include_body: bool,
     sweep_due: bool,
 ) -> Result<Option<Admitted>, Response> {
+    with_ledger(ctx, request_id, &call.key, sweep_due, |db, conn, _| {
+        let admitted = ledger::admit_or_probe(
+            conn,
+            &call.key,
+            &call.digest,
+            call.scope.as_ref(),
+            create_state,
+            include_body,
+        )?;
+        Ok(admitted.map(|(admission, event_id)| {
+            let undispatched = event_id.map(|event_id| Undispatched {
+                db: db.clone(),
+                key: call.key.clone(),
+                event_id,
+            });
+            (admission, undispatched)
+        }))
+    })
+}
+
+/// Records a call that ended before its admission as cancelled and not
+/// started, unless its key already names a call.
+pub(super) fn run_cancelled(
+    ctx: &AppContext,
+    request_id: &str,
+    call: &LedgerCall,
+    include_body: bool,
+) -> Result<Admission, Response> {
+    with_ledger(ctx, request_id, &call.key, false, |_, conn, now| {
+        ledger::admit_not_started(
+            conn,
+            &call.key,
+            &call.digest,
+            call.scope.as_ref(),
+            "cancelled",
+            include_body,
+            now,
+        )
+    })
+}
+
+fn with_ledger<T>(
+    ctx: &AppContext,
+    request_id: &str,
+    key: &ledger::Key,
+    sweep_due: bool,
+    admit: impl FnOnce(&Arc<DbMutex>, &rusqlite::Connection, i64) -> rusqlite::Result<T>,
+) -> Result<T, Response> {
     // A keyed read needs the same durable admission as a keyed writer.
     if let Some(refusal) = ctx.database_runtime_refusal(request_id, "bash") {
         return Err(refusal);
@@ -165,28 +214,7 @@ pub(super) fn run(
     if sweep_due {
         ledger::sweep(&conn, now).map_err(|error| unavailable(error.to_string()))?;
     }
-    ledger::reduce_expired(&conn, &call.key, now)
-        .and_then(|_| {
-            ledger::admit_or_probe(
-                &conn,
-                &call.key,
-                &call.digest,
-                call.scope.as_ref(),
-                create_state,
-                include_body,
-            )
-        })
-        .map(|result| {
-            result.map(|(admission, event_id)| {
-                (
-                    admission,
-                    event_id.map(|event_id| Undispatched {
-                        db: db.clone(),
-                        key: call.key,
-                        event_id,
-                    }),
-                )
-            })
-        })
+    ledger::reduce_expired(&conn, key, now)
+        .and_then(|_| admit(&db, &conn, now))
         .map_err(|error| unavailable(error.to_string()))
 }

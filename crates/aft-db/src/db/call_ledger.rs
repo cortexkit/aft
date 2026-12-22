@@ -468,17 +468,8 @@ pub fn admit_or_probe(
     include_body: bool,
 ) -> rusqlite::Result<Option<(Admission, Option<String>)>> {
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
-    if let Some(mut row) = get(&tx, key)? {
-        return Ok(Some(
-            if row.digest == digest && row.scope.as_ref() == scope {
-                if include_body && row.state == State::Settled {
-                    row.tool_result_source = load_tool_result_source(&tx, key)?;
-                }
-                (Admission::Repeat(row), None)
-            } else {
-                (Admission::Conflict, None)
-            },
-        ));
+    if let Some(admission) = existing(&tx, key, digest, scope, include_body)? {
+        return Ok(Some((admission, None)));
     }
     let Some(state) = state else { return Ok(None) };
     #[cfg(any(test, feature = "test-support"))]
@@ -488,6 +479,54 @@ pub fn admit_or_probe(
     crash_point(state);
     aft_base::scope_watch_events::changed(aft_base::scope_watch_events::Source::Held);
     Ok(Some((Admission::New, Some(event_id))))
+}
+
+/// Admits a call that will never be dispatched and settles it as not started.
+/// One transaction writes both, so no failure or crash leaves an unsettled row
+/// that a repeat of the key would wait on. When the key already names a call,
+/// its row stays as it is, and the answer is `Repeat` with that row, or
+/// `Conflict` if the arguments or the scope differ.
+pub fn admit_not_started(
+    conn: &Connection,
+    key: &Key,
+    digest: &str,
+    scope: Option<&ScopeIdentity>,
+    reason: &str,
+    include_body: bool,
+    now: i64,
+) -> rusqlite::Result<Admission> {
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    if let Some(admission) = existing(&tx, key, digest, scope, include_body)? {
+        return Ok(admission);
+    }
+    insert_call(&tx, key, digest, scope, State::Prepared)?;
+    let row = get(&tx, key)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    let frame = not_started(key, reason);
+    settle_row(&tx, &row, &frame, "not_started", Some(reason), now, None)?;
+    tx.commit()?;
+    settled();
+    aft_base::scope_watch_events::changed(aft_base::scope_watch_events::Source::Held);
+    Ok(Admission::New)
+}
+
+/// What admission answers for a key that already names a call.
+fn existing(
+    conn: &Connection,
+    key: &Key,
+    digest: &str,
+    scope: Option<&ScopeIdentity>,
+    include_body: bool,
+) -> rusqlite::Result<Option<Admission>> {
+    let Some(mut row) = get(conn, key)? else {
+        return Ok(None);
+    };
+    if row.digest != digest || row.scope.as_ref() != scope {
+        return Ok(Some(Admission::Conflict));
+    }
+    if include_body && row.state == State::Settled {
+        row.tool_result_source = load_tool_result_source(conn, key)?;
+    }
+    Ok(Some(Admission::Repeat(row)))
 }
 
 fn insert_call(
