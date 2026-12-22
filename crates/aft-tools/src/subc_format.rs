@@ -472,9 +472,13 @@ pub(crate) fn format_response_unbounded(
                 ctx.bash_watch_available.unwrap_or(ctx.worker_session),
                 ctx.bash_hint_names,
             );
-            if let Some(warning) = data["timeout_cleanup_warning"].as_str() {
-                text.push('\n');
-                text.push_str(warning);
+            for key in ["timeout_cleanup_warning", "timeout_extension"] {
+                if let Some(line) = data[key].as_str() {
+                    if !text.is_empty() {
+                        text.push('\n');
+                    }
+                    text.push_str(line);
+                }
             }
             text
         }

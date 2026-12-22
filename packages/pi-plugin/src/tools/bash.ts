@@ -418,6 +418,13 @@ const BashTaskParams = Type.Object({
 });
 
 const BashStatusParams = Type.Object({
+  extend_timeout: Type.Optional(
+    Type.Integer({
+      minimum: 1,
+      maximum: Number.MAX_SAFE_INTEGER,
+      description: "Add this many milliseconds to the running task's kill limit.",
+    }),
+  ),
   output_offset: Type.Optional(
     Type.Integer({
       minimum: 0,
@@ -1160,7 +1167,7 @@ export function createBashStatusTool(ctx: PluginContext) {
     name: "bash_status",
     label: "bash_status",
     // Point at bash_watch for waiting only when the model can call it.
-    description: `Read-only snapshot of a background bash task; a remote job ID works too. Returns immediately. Never waits. One look to check on a task is fine — never loop it to wait for completion.${bashCompanionRegistered(ctx.config, "bash_watch") ? " To wait, use bash_watch." : ""}`,
+    description: `Snapshot of a background bash task; a remote job ID works too. Returns immediately. Never waits. One look to check on a task is fine — never loop it to wait for completion.${bashCompanionRegistered(ctx.config, "bash_watch") ? " To wait, use bash_watch." : ""}`,
     promptSnippet: "Inspect a background bash task by task_id",
     parameters: BashStatusParams,
     async execute(
@@ -1175,29 +1182,33 @@ export function createBashStatusTool(ctx: PluginContext) {
       // bash_watch; if the agent passes them here they're silently ignored
       // at the TypeBox schema layer.
       const paging = params.output_offset !== undefined || params.stderr_offset !== undefined;
-      const data = paging
-        ? await callBashBridge(
-            bridge,
-            "bash_status",
-            {
-              task_id: params.task_id,
-              output_mode: params.output_mode,
-              output_offset: coerceOptionalInt(
-                params.output_offset,
-                "output_offset",
-                0,
-                Number.MAX_SAFE_INTEGER,
-              ),
-              stderr_offset: coerceOptionalInt(
-                params.stderr_offset,
-                "stderr_offset",
-                0,
-                Number.MAX_SAFE_INTEGER,
-              ),
-            },
-            extCtx,
-          )
-        : await bashStatusSnapshot(bridge, extCtx, params.task_id, params.output_mode);
+      const data = await callBashBridge(
+        bridge,
+        "bash_status",
+        {
+          task_id: params.task_id,
+          output_mode: params.output_mode,
+          output_offset: coerceOptionalInt(
+            params.output_offset,
+            "output_offset",
+            0,
+            Number.MAX_SAFE_INTEGER,
+          ),
+          stderr_offset: coerceOptionalInt(
+            params.stderr_offset,
+            "stderr_offset",
+            0,
+            Number.MAX_SAFE_INTEGER,
+          ),
+          extend_timeout: coerceOptionalInt(
+            params.extend_timeout,
+            "extend_timeout",
+            1,
+            Number.MAX_SAFE_INTEGER,
+          ),
+        },
+        extCtx,
+      );
       if (data.success === false) throw new Error(String(data.message ?? "bash_status failed"));
       const details = data as unknown as BashStatusDetails;
       const text = paging
@@ -1206,9 +1217,10 @@ export function createBashStatusTool(ctx: PluginContext) {
             role: watchCallerRole(extCtx),
             capMs: resolveBashConfig(ctx.config).watch_sync_max_ms,
           });
-      const warning = data.timeout_cleanup_warning;
       return bashStatusResult(
-        typeof warning === "string" ? [text, warning].filter(Boolean).join("\n") : text,
+        [text, data.timeout_cleanup_warning, data.timeout_extension]
+          .filter((line) => typeof line === "string" && line.length > 0)
+          .join("\n"),
         details,
       );
     },

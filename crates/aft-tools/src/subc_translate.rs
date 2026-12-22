@@ -378,6 +378,7 @@ fn trim_tool_argument_keys(
                 | "output_offset"
                 | "stderrOffset"
                 | "stderr_offset"
+                | "extend_timeout"
                 | "structured_output"
         ),
         "bash_kill" => matches!(key, "taskId" | "task_id" | "params"),
@@ -5083,14 +5084,14 @@ mod tests {
         // Catalog spelling from a model.
         let translated = subc_translate_owned(
             "bash_status",
-            serde_json::json!({ "taskId": "bash-1", "outputMode": "screen" }),
+            serde_json::json!({ "taskId": "bash-1", "outputMode": "screen", "extend_timeout": 2_000 }),
             Path::new("/project"),
         )
         .expect("bash_status must translate");
         assert_eq!(translated.command, "bash_status");
         assert_eq!(
             Value::Object(translated.args),
-            serde_json::json!({ "task_id": "bash-1", "output_mode": "screen" })
+            serde_json::json!({ "task_id": "bash-1", "output_mode": "screen", "extend_timeout": 2_000 })
         );
 
         // snake_case arguments as AFT's own plugins send them when polling
@@ -5100,6 +5101,7 @@ mod tests {
             "output_mode": "raw",
             "output_offset": 10,
             "stderr_offset": 4,
+            "extend_timeout": 8_000,
         });
         let translated = subc_translate_owned("bash_status", native.clone(), Path::new("/project"))
             .expect("native bash_status must translate");

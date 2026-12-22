@@ -302,22 +302,11 @@ fn run(timer: &'static Timer) {
     }
 }
 
-/// What a task's hard kill needs when its armed deadline arrives.
-enum Due {
-    /// The limit has passed on a running task: kill it now.
-    Now,
-    /// The limit was extended; look again after this long.
-    After(Duration),
-    /// The state lock was busy; look again shortly.
-    Busy,
-    /// The task finished, is being killed, or has no local limit.
-    Never,
-}
-
-fn due(task: &BgTask) -> Due {
+/// Queues a due hard kill, or returns how soon the timer should check again.
+fn check_deadline(registry: &BgTaskRegistry, task: &Arc<BgTask>) -> Option<Duration> {
     let state = match task.state.try_lock() {
         Ok(state) => state,
-        Err(std::sync::TryLockError::WouldBlock) => return Due::Busy,
+        Err(std::sync::TryLockError::WouldBlock) => return Some(RETRY),
         Err(std::sync::TryLockError::Poisoned(poison)) => poison.into_inner(),
     };
     // The same conditions as the watchdog's check: a running local task
@@ -326,29 +315,20 @@ fn due(task: &BgTask) -> Due {
         || state.kill_in_flight
         || state.metadata.remote.is_some()
     {
-        return Due::Never;
+        return None;
     }
-    let Some(limit_ms) = state.metadata.timeout_ms else {
-        return Due::Never;
-    };
+    let limit_ms = state.metadata.timeout_ms?;
     let remaining =
         Duration::from_millis(limit_ms).saturating_sub(task.elapsed_for_metadata(&state.metadata));
     if remaining.is_zero() {
-        Due::Now
+        (!super::watchdog::schedule_timeout_kill(registry, task, &state)).then_some(RETRY)
     } else {
-        Due::After(remaining)
+        Some(remaining)
     }
 }
 
 fn fire(registry: &BgTaskRegistry, task: &Arc<BgTask>) {
-    match due(task) {
-        Due::Now => {
-            if !super::watchdog::schedule_timeout_kill(registry, task) {
-                reschedule(task, Instant::now() + RETRY);
-            }
-        }
-        Due::After(remaining) => reschedule(task, Instant::now() + remaining),
-        Due::Busy => reschedule(task, Instant::now() + RETRY),
-        Due::Never => {}
+    if let Some(remaining) = check_deadline(registry, task) {
+        reschedule(task, Instant::now() + remaining);
     }
 }

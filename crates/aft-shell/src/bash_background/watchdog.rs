@@ -350,9 +350,30 @@ fn timeout_kills() -> Option<crossbeam_channel::Sender<TimeoutKill>> {
     started
 }
 
+pub(super) fn check_and_schedule_timeout_kill(
+    registry: &BgTaskRegistry,
+    task: &std::sync::Arc<BgTask>,
+    elapsed: impl FnOnce(&BgTask, &super::persistence::PersistedTask) -> Duration,
+) -> bool {
+    let Ok(state) = task.lock_state() else {
+        return false;
+    };
+    let due = state.metadata.remote.is_none()
+        && state.metadata.timeout_ms.is_some_and(|timeout_ms| {
+            elapsed(task, &state.metadata) >= Duration::from_millis(timeout_ms)
+        });
+    if due {
+        schedule_timeout_kill(registry, task, &state);
+    }
+    due
+}
+
+/// A timeout must be queued under the same state lock used to check the
+/// deadline, so an extension cannot land between the check and the kill.
 pub(super) fn schedule_timeout_kill(
     registry: &BgTaskRegistry,
     task: &std::sync::Arc<BgTask>,
+    _state: &std::sync::MutexGuard<'_, super::registry::BgTaskState>,
 ) -> bool {
     schedule_limit_kill(registry, task, LimitKill::Timeout)
 }
@@ -650,20 +671,9 @@ pub(super) fn run_pass(
             }
             continue;
         }
-        let timeout_expired = !timeout_check_stalled_for_test(registry)
-            && task
-                .lock_state()
-                .ok()
-                .map(|state| {
-                    state.metadata.remote.is_none()
-                        && state.metadata.timeout_ms.is_some_and(|timeout_ms| {
-                            task.elapsed_for_metadata(&state.metadata)
-                                >= Duration::from_millis(timeout_ms)
-                        })
-                })
-                .unwrap_or(false);
-        if timeout_expired {
-            schedule_timeout_kill(registry, &task);
+        if !timeout_check_stalled_for_test(registry)
+            && check_and_schedule_timeout_kill(registry, &task, BgTask::elapsed_for_metadata)
+        {
             continue;
         }
         registry.maybe_emit_long_running_reminder(&task);
