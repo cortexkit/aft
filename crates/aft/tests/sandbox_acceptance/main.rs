@@ -4,7 +4,9 @@
 
 #[path = "../helpers/aft_binary.rs"]
 mod aft_binary;
+mod app_launch;
 mod credentials;
+mod developer_tools;
 mod launch;
 #[cfg(target_os = "macos")]
 mod macos;
@@ -337,7 +339,15 @@ fn isolated(test_name: &str, credential_env: bool, run: impl FnOnce(&Path)) {
             .env("XDG_CACHE_HOME", base.join("xdg/cache"))
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_TERMINAL_PROMPT", "0");
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env(
+                developer_tools::HOST_PATH,
+                std::env::var_os("PATH").unwrap_or_default(),
+            )
+            .env(
+                developer_tools::HOST_CARGO,
+                std::env::var_os("CARGO").unwrap_or_default(),
+            );
         #[cfg(target_os = "macos")]
         for name in [GH_BINARY, ACCEPTANCE_KEYCHAIN] {
             process.env(name, std::env::var_os(name).unwrap_or_default());
