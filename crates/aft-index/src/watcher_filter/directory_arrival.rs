@@ -151,7 +151,13 @@ fn scan(
         }
         let mut entries = match exclusion_read_dir(&directory) {
             Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // A rescan of the whole root could not read a refused directory either.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                ) =>
+            {
                 changes.push(directory);
                 continue;
             }

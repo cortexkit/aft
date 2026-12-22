@@ -12,9 +12,10 @@ use notify::{ErrorKind, Event, EventKind, RecursiveMode, Watcher};
 use super::mailbox::{self, Message, Wake};
 use super::watch_repair::{BackendWatchRepair, WatchRepairSlot};
 use crate::watcher_filter::{
-    derive_watcher_exclusion_plan, start_watcher_rebuild, watcher_directory_is_ignored_by_matcher,
-    watcher_exclusion_paths, watcher_path_is_ignored_by_matcher, ExclusionPlanUnavailable,
-    SharedGitignore, WATCHER_EXCLUSION_LIMIT,
+    derive_watcher_exclusion_plan, start_watcher_rebuild, watch_error,
+    watcher_directory_is_ignored_by_matcher, watcher_exclusion_paths,
+    watcher_path_is_ignored_by_matcher, ExclusionPlanUnavailable, SharedGitignore,
+    WATCHER_EXCLUSION_LIMIT,
 };
 
 const PENDING_WORK_POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -216,8 +217,21 @@ impl ProjectWatcher {
         }
         // Edits in a directory inotify couldn't watch reach the index only at
         // the next rescan, so name the gaps where an operator will look.
-        let unwatched = !gaps.is_empty();
-        counters.set_reporting_incomplete(unwatched);
+        counters.set_reporting_incomplete(!gaps.is_empty());
+        // Directories the system refused to watch. A parent's watch still
+        // reports when their permissions change or they go away. One the rules
+        // leave out, such as `.git`, is not tried again and stays a gap.
+        let refused = gaps
+            .iter()
+            .filter(|gap| {
+                gap.kind
+                    == super::CoverageGapKind::WatchFailed(std::io::ErrorKind::PermissionDenied)
+                    && gap.path.starts_with(&root)
+                    && !watcher_directory_is_ignored_by_matcher(&matcher, &gap.path, &root)
+            })
+            .map(|gap| gap.path.clone())
+            .collect::<BTreeSet<_>>();
+        let unwatched = gaps.len() > refused.len();
         if let Some(first) = gaps.first() {
             crate::slog_warn!(
                 "watcher could not watch {} path(s) under {}; first: {} ({:?})",
@@ -259,6 +273,7 @@ impl ProjectWatcher {
                 // a generator that creates a directory and fills it straight
                 // away). Enumerating the directory once recovers those files.
                 let mut new_directory_files = PendingNewDirectoryFiles::default();
+                let mut refused = refused;
                 let mut pending_rebuild: Option<PendingWatchRebuild> = None;
                 let mut rebuild_needed = false;
                 let mut repair_retry = RepairRetry::default();
@@ -317,6 +332,14 @@ impl ProjectWatcher {
                                         })
                                         .cloned(),
                                 );
+                                // Forget those the rules leave out now, and those
+                                // whose removal was lost.
+                                refused.retain(|directory| {
+                                    DirectoryIdentity::read(directory).is_some()
+                                        && !watcher_directory_is_ignored_by_matcher(
+                                            &matcher, directory, &root,
+                                        )
+                                });
                                 let boundary = exclusion_state
                                     .boundary()
                                     .filter(|_| work.repair_sequence.is_some());
@@ -330,11 +353,19 @@ impl ProjectWatcher {
                                     }),
                                     |directory, install| {
                                         if install {
-                                            watch_directory(
+                                            let result = watch_directory(
                                                 &mut watcher,
                                                 directory,
                                                 &mut watch,
                                                 &counters,
+                                            );
+                                            skip_refused_directory(
+                                                result,
+                                                directory,
+                                                &root,
+                                                &mut refused,
+                                                &counters,
+                                                &tx,
                                             )
                                         } else {
                                             let _ = watcher.unwatch(directory);
@@ -350,7 +381,7 @@ impl ProjectWatcher {
                                 // Files in the folders watched from here on may
                                 // have changed unreported until now.
                                 counters.note_reporting_break();
-                                counters.set_reporting_incomplete(unwatched);
+                                counters.set_reporting_incomplete(unwatched || !refused.is_empty());
                                 if let Some(sequence) = work.repair_sequence {
                                     // A loss during the walk needs a new walk; acknowledge
                                     // only what was pending when this walk started.
@@ -530,7 +561,12 @@ impl ProjectWatcher {
                                     ),
                                 );
                             }
-                            let directory_arrival = is_directory_arrival(&event);
+                            let had_refused = !refused.is_empty();
+                            // inotify does not say which attribute changed.
+                            let retry_refused =
+                                matches!(event.kind, EventKind::Modify(ModifyKind::Metadata(_)))
+                                    && event.paths.iter().any(|path| refused.contains(path));
+                            let directory_arrival = is_directory_arrival(&event) || retry_refused;
                             if event.paths.iter().any(|path| {
                                 super::cookie::is_cookie_path(path)
                                     || (counters.bash_changes.get().is_some()
@@ -582,9 +618,15 @@ impl ProjectWatcher {
                                         let _ = watcher.unwatch(directory);
                                     },
                                 );
+                                refused.retain(|directory| {
+                                    !removed.iter().any(|path| directory.starts_with(path))
+                                });
                                 thread_count.store(watched_directories.len(), Ordering::Release);
                             }
-                            let scan_paths = new_tree_event_paths(&event, &changed_paths);
+                            let mut scan_paths = new_tree_event_paths(&event, &changed_paths);
+                            if retry_refused {
+                                scan_paths.extend(event.paths.iter().cloned());
+                            }
                             if let Some(boundary) = exclusion_state
                                 .boundary()
                                 .filter(|_| !scan_paths.is_empty())
@@ -604,11 +646,19 @@ impl ProjectWatcher {
                                             deadline,
                                         }),
                                         |directory| {
-                                            let installed = watch_directory(
+                                            let result = watch_directory(
                                                 &mut watcher,
                                                 directory,
                                                 &mut watch,
                                                 &counters,
+                                            );
+                                            let installed = skip_refused_directory(
+                                                result,
+                                                directory,
+                                                &root,
+                                                &mut refused,
+                                                &counters,
+                                                &tx,
                                             )?;
                                             if installed {
                                                 if let Some(work) = pending_rebuild.as_mut() {
@@ -638,6 +688,11 @@ impl ProjectWatcher {
                                         return;
                                     }
                                 }
+                            }
+                            // A rebuild that is still needed completes the reports itself.
+                            if had_refused && refused.is_empty() && !rebuild_needed {
+                                counters.note_reporting_break();
+                                counters.set_reporting_incomplete(unwatched);
                             }
                             // The kernel reports this path itself, so the
                             // enumeration need not.
@@ -816,6 +871,33 @@ where
                 Err(error)
             }
         }
+    }
+}
+
+/// Keeps the other watches when the system refuses one directory below `root`.
+/// The filter hears of each refused directory once, until it is watched or gone.
+fn skip_refused_directory(
+    result: notify::Result<bool>,
+    directory: &Path,
+    root: &Path,
+    refused: &mut BTreeSet<PathBuf>,
+    counters: &crate::watcher_backend::counters::WatcherCounters,
+    tx: &crate::watcher_filter::RawEventSender,
+) -> notify::Result<bool> {
+    match result {
+        Ok(true) => {
+            refused.remove(directory);
+            Ok(true)
+        }
+        Err(error) if watch_error::is_local(&error, root) => {
+            if refused.insert(directory.to_path_buf()) {
+                counters.set_reporting_incomplete(true);
+                tx.send(Err(error))
+                    .map_err(|_| notify::Error::generic("watcher channel disconnected"))?;
+            }
+            Ok(false)
+        }
+        result => result,
     }
 }
 
