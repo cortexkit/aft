@@ -3,6 +3,22 @@ use std::sync::mpsc as std_mpsc;
 
 const LIMIT: Duration = Duration::from_secs(30);
 
+/// Counts a reply from its acceptance until it is sent or fails.
+pub(super) struct CountedReply(Arc<DispatchPathMetrics>);
+
+impl CountedReply {
+    pub(super) fn new(metrics: &Arc<DispatchPathMetrics>) -> Self {
+        metrics.lane_replies_live.fetch_add(1, Ordering::Relaxed);
+        Self(metrics.clone())
+    }
+}
+
+impl Drop for CountedReply {
+    fn drop(&mut self) {
+        self.0.lane_replies_live.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 struct Fixture {
     lane: ReplyLane,
     task: tokio::task::JoinHandle<()>,
