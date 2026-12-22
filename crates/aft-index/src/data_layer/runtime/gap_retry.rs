@@ -1,40 +1,163 @@
+//! Comparing a checkout with its files until a comparison covers every request.
+//!
+//! The watcher can lose changes, a change can fail to be recorded, and a bind
+//! follows time in which nothing watched the files. Each of these asks here
+//! for one comparison. A request made while a comparison runs is kept, since
+//! the running scan may already have passed the file that changed, and one
+//! more comparison covers all such requests together.
+//!
+//! A comparison that fails is tried again after a growing wait. After
+//! [`COMPARE_TRIES`] failures in a row the checkout reports the failure and no
+//! timer runs. The request stays: the next bind, recorded change, query or
+//! finished build tries once more, no sooner than the last wait allows.
+
 use super::*;
+
+/// The wait after the first failed comparison; each failure in a row doubles
+/// it, up to [`COMPARE_RETRY_MAX`].
+const COMPARE_RETRY: Duration = Duration::from_secs(2);
+const COMPARE_RETRY_MAX: Duration = Duration::from_secs(300);
+
+/// The longest wait between comparisons that succeed but find another request.
+const COMPARE_REPEAT_MAX: Duration = Duration::from_secs(30);
+
+/// Failures in a row before the checkout reports that it can't be compared.
+const COMPARE_TRIES: u32 = 6;
+
+type Done = Box<dyn FnOnce(bool) + Send>;
 
 #[derive(Default)]
 pub(super) struct GapRetry {
+    /// Counts the requests made. A comparison covers those made before it
+    /// started.
     request: u64,
+    /// The newest request a comparison covered.
+    covered: u64,
     running: bool,
-    waiting_for_build: bool,
-    done: Option<Box<dyn FnOnce(bool) + Send>>,
+    /// The newest request when a comparison was left to the end of a build.
+    waiting_for_build: Option<u64>,
+    /// A request came from a bind, whose follow-up refresh runs even when
+    /// only worker routes bind the root.
+    requested: bool,
+    /// Who to tell, with the request that must be covered first.
+    done: Vec<(u64, Done)>,
+    /// `in_a_row` counts failures.
     retry: BuildRetry,
+    /// Comparisons in a row that ran but left a newer request open, or that
+    /// the executor refused.
+    unfinished: u32,
+    /// The executor refused the last attempt, so nothing is known about the
+    /// files and a bind need not wait.
+    refused: bool,
+    /// The checkout reports that the comparison failed; no timer runs unless
+    /// someone asks again.
+    failed: bool,
+    #[cfg(test)]
+    pub(super) first_wait: Option<Duration>,
+}
+
+impl GapRetry {
+    fn owed(&self) -> bool {
+        self.covered < self.request
+    }
+
+    fn wait(&self, in_a_row: u32) -> Duration {
+        #[cfg(test)]
+        if let Some(first) = self.first_wait {
+            return backoff(first, COMPARE_RETRY_MAX, in_a_row);
+        }
+        backoff(COMPARE_RETRY, COMPARE_RETRY_MAX, in_a_row)
+    }
 }
 
 impl Work {
-    pub(super) fn request_gap_scan(self: &Arc<Self>, done: Box<dyn FnOnce(bool) + Send>) {
+    /// Compares the checkout's files with its state, records what changed
+    /// unreported, then catches up as a bind does. The checkout reports its
+    /// call graph building from now until a comparison covers this request,
+    /// so a query made right after a bind waits for it.
+    pub(super) fn start_rescan(self: &Arc<Self>, requested: bool) {
+        self.request_comparison(requested, None, false);
+    }
+
+    /// As [`Self::start_rescan`], and calls `done` once a comparison made
+    /// after this request has succeeded or the checkout is gone.
+    pub(super) fn request_gap_scan(self: &Arc<Self>, done: Done) {
+        self.request_comparison(false, Some(done), false);
+    }
+
+    /// As [`Self::start_rescan`], for a change that was reported but could
+    /// not be recorded: until a comparison finds it, no plane is ready.
+    pub(super) fn compare_after_failed_recording(self: &Arc<Self>) {
+        self.request_comparison(false, None, true);
+    }
+
+    fn request_comparison(self: &Arc<Self>, requested: bool, done: Option<Done>, missed: bool) {
         {
             let mut gap = self.gap_retry.lock();
             if self.stopped.load(Ordering::Acquire) {
                 drop(gap);
-                done(true);
+                if let Some(done) = done {
+                    done(true);
+                }
                 return;
             }
+            // A bind or a new watcher starts at once. Lost events can repeat
+            // many times a second, so they wait their turn.
+            if requested || done.is_some() {
+                gap.retry.at = None;
+                gap.retry.timer = None;
+            }
             gap.request += 1;
-            gap.done = Some(done);
-            gap.retry = BuildRetry::default();
+            gap.requested |= requested;
+            let request = gap.request;
+            gap.done.extend(done.map(|done| (request, done)));
+            if missed {
+                self.checkout.note_uncompared(None);
+            }
+            if !gap.failed {
+                self.begin_comparing();
+            }
         }
-        self.start_gap_scan();
+        self.resume_comparison();
+    }
+
+    fn begin_comparing(&self) {
+        if !self.rescanning.swap(true, Ordering::AcqRel) {
+            self.checkout.begin_rescan();
+        }
+    }
+
+    fn end_comparing(&self) {
+        self.checkout.end_rescan();
+        self.rescanning.store(false, Ordering::Release);
+        self.checkout.notify_readiness_change();
     }
 
     pub(super) fn complete_stopped_gap(&self) {
         // A checkout that no longer serves views cannot hold up the root's
-        // gap scan. Take the callback once, then run it outside the lock.
-        let done = std::mem::take(&mut *self.gap_retry.lock()).done;
-        if let Some(done) = done {
+        // gap scan. Take the callbacks once, then run them outside the lock.
+        let gap = std::mem::take(&mut *self.gap_retry.lock());
+        for (_, done) in gap.done {
             done(true);
         }
     }
 
-    fn start_gap_scan(self: &Arc<Self>) {
+    /// [`Self::resume_comparison`] for a bind or an exact reader, which shows
+    /// that the root is bound again.
+    pub(super) fn resume_refused_comparison(self: &Arc<Self>) {
+        {
+            let mut gap = self.gap_retry.lock();
+            if gap.refused {
+                gap.retry.at = None;
+                gap.retry.timer = None;
+            }
+        }
+        self.resume_comparison();
+    }
+
+    /// Runs the comparison a request still waits for, now or when its wait
+    /// ends. Does nothing while one runs or when no request is open.
+    pub(super) fn resume_comparison(self: &Arc<Self>) {
         let request = {
             let mut gap = self.gap_retry.lock();
             if self.stopped.load(Ordering::Acquire) {
@@ -42,14 +165,18 @@ impl Work {
                 self.complete_stopped_gap();
                 return;
             }
-            if gap.running
-                || gap.waiting_for_build
-                || gap.done.is_none()
-                || gap.retry.at.is_some_and(|at| Instant::now() < at)
-            {
+            if gap.running || !gap.owed() || gap.waiting_for_build == Some(gap.request) {
                 return;
             }
+            if let Some(at) = gap.retry.at.filter(|at| Instant::now() < *at) {
+                self.arm_comparison(&mut gap, at);
+                return;
+            }
+            gap.retry.at = None;
+            gap.retry.timer = None;
+            gap.refused = false;
             gap.running = true;
+            self.begin_comparing();
             gap.request
         };
         // An executor refusal drops the attempt without running it. Let the
@@ -57,55 +184,55 @@ impl Work {
         let attempt = GapAttempt {
             work: Arc::clone(self),
             request,
-            outcome: GapOutcome::Failed,
+            outcome: GapOutcome::Refused,
         };
-        self.runner
-            .run("data-watcher-gap-rescan", Pool::Refresh, move || {
-                let mut attempt = attempt;
-                let work = &attempt.work;
-                if work.stopped.load(Ordering::Acquire) {
-                    return;
-                }
-                // A build that scanned before the watcher armed may still
-                // publish stale members. Its reservation wakes the gap scan
-                // at release so we compare disk with the finished view.
-                if work.defer_gap_scan_for_build() {
-                    attempt.outcome = GapOutcome::WaitingForBuild;
-                    return;
-                }
-                match scan_watcher_gap(&work.checkout) {
-                    Ok(_) => {
-                        attempt.outcome = GapOutcome::Scanned;
-                        if let Some(settle) = &work.settle {
-                            settle.note_change();
-                        }
-                        work.catch_up(Publish::WhenMany, false);
-                    }
-                    Err(error) => crate::slog_warn!(
-                        "watcher gap rescan did not cover {}: {error}",
-                        work.checkout.root().display()
-                    ),
-                }
-            });
+        self.runner.run(RESCAN_REQUEST, Pool::Refresh, move || {
+            let mut attempt = attempt;
+            attempt.run();
+        });
     }
 
-    fn defer_gap_scan_for_build(self: &Arc<Self>) -> bool {
+    /// Returns whether a timer now waits for `at`.
+    fn arm_comparison(self: &Arc<Self>, gap: &mut GapRetry, at: Instant) -> bool {
+        if gap.retry.timer.is_none() {
+            gap.retry.timer = self.checkout_retry_timer(at, |work| {
+                {
+                    let mut gap = work.gap_retry.lock();
+                    gap.retry.timer.take();
+                    gap.retry.at = None;
+                }
+                work.resume_comparison();
+            });
+        }
+        gap.retry.timer.is_some()
+    }
+
+    /// Leaves the comparison to the end of the build that is running, if one
+    /// is. `compared` says that one was already made during the build.
+    fn defer_gap_scan_for_build(self: &Arc<Self>, request: u64, compared: bool) -> bool {
         let mut gap = self.gap_retry.lock();
         let work = Arc::downgrade(self);
         if !self.checkout.defer_while_building(move || {
             if let Some(work) = work.upgrade() {
-                work.gap_retry.lock().waiting_for_build = false;
-                work.start_gap_scan();
+                work.gap_retry.lock().waiting_for_build = None;
+                work.resume_comparison();
             }
         }) {
             return false;
         }
         gap.running = false;
-        gap.waiting_for_build = true;
+        gap.waiting_for_build = Some(request);
+        if compared && gap.request == request {
+            self.end_comparing();
+        }
         true
     }
 
-    fn complete_gap_scan(self: &Arc<Self>, request: u64, scanned: bool) {
+    fn complete_comparison(self: &Arc<Self>, request: u64, outcome: GapOutcome) {
+        if matches!(outcome, GapOutcome::WaitingForBuild) {
+            // The end of the build may already have started the next attempt.
+            return;
+        }
         let mut gap = self.gap_retry.lock();
         gap.running = false;
         if self.stopped.load(Ordering::Acquire) {
@@ -113,39 +240,94 @@ impl Work {
             self.complete_stopped_gap();
             return;
         }
-        if gap.request != request {
-            drop(gap);
-            self.start_gap_scan();
-        } else if scanned {
-            gap.retry = BuildRetry::default();
-            let done = gap.done.take();
-            drop(gap);
-            if let Some(done) = done {
-                done(true);
-            }
-        } else {
-            let retry = &mut gap.retry;
-            retry.in_a_row = retry.in_a_row.saturating_add(1);
-            let at = Instant::now() + backoff(BUILD_RETRY, BUILD_RETRY_MAX, retry.in_a_row);
-            retry.at = Some(at);
-            retry.timer = self.checkout_retry_timer(at, move |work| {
-                {
-                    let mut gap = work.gap_retry.lock();
-                    if gap.request != request {
-                        return;
-                    }
-                    gap.retry.timer.take();
+        let mut finished = Vec::new();
+        let mut report = false;
+        match outcome {
+            GapOutcome::Compared { covers } => {
+                if covers {
+                    gap.covered = request;
                 }
-                work.start_gap_scan();
-            });
+                let covered = gap.covered;
+                gap.retry = BuildRetry::default();
+                gap.failed = false;
+                let (ready, open) = std::mem::take(&mut gap.done)
+                    .into_iter()
+                    .partition(|(asked, _)| *asked <= covered);
+                finished = ready;
+                gap.done = open;
+                if gap.owed() {
+                    // Repeat at once the first time. A flood of lost events
+                    // would otherwise keep the scan running without a pause.
+                    gap.unfinished += 1;
+                    if gap.unfinished > 1 {
+                        let wait = gap.wait(gap.unfinished - 1).min(COMPARE_REPEAT_MAX);
+                        gap.retry.at = Some(Instant::now() + wait);
+                        self.checkout.note_uncompared(None);
+                    }
+                } else {
+                    gap.unfinished = 0;
+                    gap.requested = false;
+                    report = self.checkout.note_compared();
+                    self.end_comparing();
+                }
+            }
+            GapOutcome::Refused => {
+                gap.unfinished += 1;
+                gap.refused = true;
+                gap.retry.at = Some(Instant::now() + gap.wait(gap.unfinished));
+                self.end_comparing();
+            }
+            GapOutcome::WaitingForBuild => {}
+            GapOutcome::Failed(error) => {
+                gap.retry.in_a_row = gap.retry.in_a_row.saturating_add(1);
+                let wait = gap.wait(gap.retry.in_a_row);
+                let at = Instant::now() + wait;
+                gap.retry.at = Some(at);
+                gap.failed =
+                    gap.retry.in_a_row >= COMPARE_TRIES || !self.arm_comparison(&mut gap, at);
+                crate::slog_warn!(
+                    "data layer could not compare {} with its files ({}): {error}",
+                    self.checkout.root().display(),
+                    if gap.failed {
+                        "gave up until it is asked again".to_string()
+                    } else {
+                        format!("checking again in {} s", wait.as_secs())
+                    }
+                );
+                report = true;
+                if gap.failed {
+                    self.checkout.note_uncompared(Some(&error));
+                    self.end_comparing();
+                } else {
+                    self.checkout.note_uncompared(None);
+                }
+            }
+        }
+        let resume = !gap.failed;
+        drop(gap);
+        for (_, done) in finished {
+            done(true);
+        }
+        if report {
+            self.notify_status_change();
+        }
+        if resume {
+            self.resume_comparison();
         }
     }
 }
 
 enum GapOutcome {
-    Failed,
+    Failed(DataError),
+    /// The executor did not run the scan, or cancelled it: the root is
+    /// unbound.
+    Refused,
     WaitingForBuild,
-    Scanned,
+    /// The scan succeeded. It doesn't cover its request when a build that
+    /// scanned the files earlier published while it ran.
+    Compared {
+        covers: bool,
+    },
 }
 
 struct GapAttempt {
@@ -154,50 +336,58 @@ struct GapAttempt {
     outcome: GapOutcome,
 }
 
+impl GapAttempt {
+    fn run(&mut self) {
+        let work = &self.work;
+        if work.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        // A build that scanned before the change may still publish without
+        // it, and before the first publication there is nothing to compare
+        // with. Its reservation wakes the comparison when it is released.
+        let building = work.checkout.is_building();
+        let hold = !work.gap_retry.lock().done.is_empty() || work.checkout.view().is_none();
+        if hold && work.defer_gap_scan_for_build(self.request, false) {
+            self.outcome = GapOutcome::WaitingForBuild;
+            return;
+        }
+        // Left in place if the scan panics.
+        self.outcome =
+            GapOutcome::Failed(DataError::Scan("the scan stopped unexpectedly".to_string()));
+        self.outcome = match scan_watcher_gap(&work.checkout) {
+            Ok(_) if building && work.defer_gap_scan_for_build(self.request, true) => {
+                GapOutcome::WaitingForBuild
+            }
+            Ok(_) => GapOutcome::Compared { covers: !building },
+            Err(DataError::Cancelled) => GapOutcome::Refused,
+            Err(_) if crate::executor::current_job_cancelled() => GapOutcome::Refused,
+            Err(error) => GapOutcome::Failed(error),
+        };
+        if let Some(settle) = &work.settle {
+            settle.note_change();
+        }
+        let requested = work.gap_retry.lock().requested;
+        work.catch_up(Publish::WhenMany, requested);
+    }
+}
+
 impl Drop for GapAttempt {
     fn drop(&mut self) {
-        match self.outcome {
-            GapOutcome::Failed => self.work.complete_gap_scan(self.request, false),
-            GapOutcome::WaitingForBuild => {}
-            GapOutcome::Scanned => self.work.complete_gap_scan(self.request, true),
-        }
+        let outcome = std::mem::replace(&mut self.outcome, GapOutcome::Refused);
+        self.work.complete_comparison(self.request, outcome);
     }
 }
 
 fn scan_watcher_gap(checkout: &Checkout) -> Result<usize, DataError> {
     #[cfg(test)]
-    if let Some(injected) = tests::GAP_SCAN_FAILURES.lock().remove(checkout.root()) {
-        injected.send(()).unwrap();
-        return Err(DataError::Scan("injected scan failure".to_string()));
-    }
-    checkout.rescan()
+    tests::before_scan(checkout.root())?;
+    let compared = checkout.rescan();
+    #[cfg(test)]
+    tests::after_scan(checkout.root());
+    compared
 }
 
 #[cfg(test)]
-mod build_completion_tests {
-    use super::super::publication_fixture::{wait_until, PublicationFixture};
-    use super::*;
-
-    #[test]
-    fn watcher_gap_scan_runs_promptly_after_build_completes() {
-        let fixture = PublicationFixture::new(Duration::from_secs(60), Duration::from_secs(60));
-        let checkout = fixture.checkout_handle();
-        let reservation = checkout.work.checkout.reserve_build().unwrap();
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
-        checkout.rescan_watcher_gap(move |scanned| {
-            let _ = done_tx.send(scanned);
-        });
-        // Let the first attempt meet the reservation before releasing it.
-        wait_until(|| !checkout.work.gap_retry.lock().running);
-        assert_eq!(
-            done_rx.try_recv(),
-            Err(std::sync::mpsc::TryRecvError::Empty)
-        );
-        drop(reservation);
-        assert_eq!(
-            done_rx.recv_timeout(Duration::from_secs(2)),
-            Ok(true),
-            "releasing the build must wake the scan before the failure backoff"
-        );
-    }
-}
+mod tests;
+#[cfg(test)]
+pub(super) use tests::before_recording;

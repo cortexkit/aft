@@ -87,6 +87,12 @@ impl IndexHost for AppContext {
         let (status, view) = checkout.checkout().status_view();
         match (status.text, view) {
             (PlaneStatus::Ready, Some(view)) => TextView::Ready(TextSource { view, checkout }),
+            // Comparing the checkout with its files failed too often, so no
+            // retry is under way and "building" would be wrong. Reading the
+            // failure also asks for one more try.
+            (PlaneStatus::Building { .. }, _) if checkout.comparison_failure().is_some() => {
+                TextView::Unavailable
+            }
             (PlaneStatus::Building { .. }, _) => TextView::Building,
             _ => TextView::Unavailable,
         }

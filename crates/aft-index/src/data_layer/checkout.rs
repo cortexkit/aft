@@ -52,6 +52,7 @@ pub(super) use build_admission::COLD_BUILD_CAP;
 mod build_report;
 #[cfg(test)]
 mod cold_build_probe;
+mod comparison;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub mod composed_checks;
@@ -564,6 +565,7 @@ struct Live {
     /// changes nobody reported may be found: until it ends, the call graph
     /// is not reported ready.
     rescanning: bool,
+    comparison: comparison::Comparison,
     /// Whether a build is running.
     building: bool,
     build_waiters: Vec<Box<dyn FnOnce() + Send + Sync>>,
@@ -593,6 +595,7 @@ struct Live {
     failure: Option<Failure>,
 }
 
+pub(crate) use comparison::COMPARE_STAGE;
 pub use status_view::Failure;
 
 /// The files resolved again since a publication, with the paths they were
@@ -1057,18 +1060,7 @@ impl Checkout {
             Err(DataError::Cancelled | DataError::DiskFullWaiting) => {}
             Err(error) => {
                 self.touch_memory();
-                live.failure = Some(Failure {
-                    stage,
-                    error: error.to_string(),
-                    refusal: error.refusal().cloned(),
-                    busy: matches!(error, DataError::Busy(_)),
-                    names_no_member: error.names_no_member(),
-                    at_ms: std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map_or(0, |elapsed| {
-                            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
-                        }),
-                });
+                live.failure = Some(Failure::new(stage, error));
             }
             Ok(_) => {
                 if stage == "build"
@@ -1099,53 +1091,6 @@ impl Checkout {
             .published
             .as_ref()
             .is_none_or(|published| self.planes.callgraph && !published.graph_built)
-    }
-
-    /// Marks a rescan as started: until [`Self::end_rescan`], the call
-    /// graph is reported building, so a reader that needs exact answers
-    /// waits for what the rescan finds instead of answering without it.
-    pub fn begin_rescan(&self) {
-        self.write_live().rescanning = true;
-    }
-
-    /// Ends what [`Self::begin_rescan`] started.
-    pub fn end_rescan(&self) {
-        self.write_live().rescanning = false;
-    }
-
-    /// Compares the checkout's files with its current state and records
-    /// every difference as a change: files edited, added or removed while no
-    /// watcher reported them, because the root was unbound or the event had
-    /// not arrived yet. Like a bind, it reads only files whose stat no longer
-    /// proves their recorded content. Returns how many paths it recorded.
-    ///
-    /// # Errors
-    ///
-    /// When the checkout cannot be scanned.
-    pub fn rescan(&self) -> Result<usize, DataError> {
-        let current = {
-            let live = self.live.read().expect("no panics while holding it");
-            match (&live.state, &live.published) {
-                (Some(state), _) => Arc::clone(state),
-                (None, Some(published)) => Arc::new(published.state.clone()),
-                (None, None) => return Ok(0),
-            }
-        };
-        let scanned = scan(
-            &self.root,
-            &self.layer.policy,
-            Some(&current),
-            &ChangeSink::default(),
-        )
-        .map_err(|error| DataError::Scan(error.to_string()))?;
-        let changed = changed_members(&current, &scanned.state);
-        let mut retry = changed.iter().cloned().collect::<BTreeSet<_>>();
-        retry.extend(current.skipped_directories().keys().cloned());
-        retry.extend(scanned.state.skipped_directories().keys().cloned());
-        // Recording scans each path again under the same rules, so a change
-        // recorded meanwhile is taken from the disk once more, not lost.
-        self.record_paths(&retry.into_iter().collect::<Vec<_>>())?;
-        Ok(changed.len())
     }
 
     /// Records that `paths` (relative to the root, such as a watcher or an
@@ -3379,8 +3324,11 @@ pub struct CheckoutStatus {
     /// Files in a parsed language that the call graph does not cover,
     /// because extracting them failed. The plane can be ready with some.
     pub unparsed: usize,
+    /// Changes may be missing: the last comparison with the files failed, or
+    /// a change could not be recorded. No plane is ready meanwhile.
+    pub uncompared: bool,
     /// The last build or call-graph refresh failed, and none has succeeded
-    /// since; [`Checkout::failure`] says why.
+    /// since, or the comparison with the files failed too often; [`Checkout::failure`] says why.
     pub failed: bool,
     /// The planes the checkout builds; a plane that is off reports
     /// [`PlaneStatus::Off`].
@@ -3403,6 +3351,8 @@ pub struct CheckoutView {
     /// A rescan was running when the view was taken (see
     /// [`Checkout::rescan`]).
     rescanning: bool,
+    /// The last comparison with the files failed (see [`comparison`]).
+    uncompared: bool,
     graph: Arc<dyn SliceSource + Send + Sync>,
     /// What the call graph resolved since the publication.
     refreshed: Option<Arc<Refreshed>>,
@@ -3595,7 +3545,7 @@ impl CheckoutView {
     pub fn status(&self) -> CheckoutStatus {
         let paths = self.published.state.paths().len();
         let text = match self.published.membership.missing() {
-            0 => PlaneStatus::Ready,
+            0 if !self.uncompared => PlaneStatus::Ready,
             missing => PlaneStatus::Building {
                 done: paths.saturating_sub(missing),
                 total: Some(paths),
@@ -3606,7 +3556,7 @@ impl CheckoutView {
                 done: 0,
                 total: None,
             },
-            0 if self.rescanning => PlaneStatus::Building {
+            0 if self.rescanning || self.uncompared => PlaneStatus::Building {
                 done: 0,
                 total: None,
             },
@@ -3624,6 +3574,7 @@ impl CheckoutView {
             callgraph_pending: self.callgraph_pending.len(),
             building: false,
             unparsed: self.unparsed.len(),
+            uncompared: self.uncompared,
             failed: false,
             planes: self.planes,
         }
@@ -4971,9 +4922,13 @@ impl Checkout {
             parts.text += text_overlay + live.text_members.heap_bytes(seen);
             parts.shared += live.state.heap_bytes(seen)
                 + live.early.heap_bytes(seen)
-                + live.failure.as_ref().map_or(0, |failure| {
-                    failure.error.heap_bytes(seen) + failure.refusal.heap_bytes(seen)
-                });
+                + [&live.failure, &live.comparison.failure]
+                    .into_iter()
+                    .flatten()
+                    .map(|failure| {
+                        failure.error.heap_bytes(seen) + failure.refusal.heap_bytes(seen)
+                    })
+                    .sum::<usize>();
             // A changed path's record is the checkout's; what the call graph
             // reads from it (its parse, or a configuration file's bytes) is
             // the call graph's.
@@ -5139,7 +5094,7 @@ impl CheckoutView {
     /// needs every current path asks the disk instead.
     #[must_use]
     pub fn rescanning(&self) -> bool {
-        self.rescanning
+        self.rescanning || self.uncompared
     }
 }
 
