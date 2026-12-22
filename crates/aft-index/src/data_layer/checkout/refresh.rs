@@ -73,9 +73,9 @@ impl Checkout {
     }
 
     /// Lets go of those files when [`Self::overlay_superseded`]; every change
-    /// is then pending in the call graph, as after a fold. Until the next
-    /// refresh, readers that do not wait for one see the published graph for
-    /// all of them. True when something was let go.
+    /// is then pending in the call graph again. Until the next refresh,
+    /// readers that do not wait for one see the published graph for all of
+    /// them. True when something was let go.
     pub fn release_superseded_overlay(&self) -> bool {
         // Held throughout, so no refresh starts from what is let go here.
         let Ok(engine) = self.engine.try_lock() else {
