@@ -1066,11 +1066,26 @@ function firstCommand(source: Source, index: number, end: number | undefined): s
   return after < 0 ? suffix : source.text.slice(index, after).trimEnd();
 }
 
-function addLineVariants(patterns: Set<string>, source: Source, words: CommandWords): void {
+/** The texts of a command, with their total length. */
+class Texts extends Set<string> {
+  characters = 0;
+
+  override add(text: string): this {
+    if (!this.has(text)) this.characters += text.length;
+    return super.add(text);
+  }
+}
+
+// Each word gives the rest of its line, so the total grows with the square of
+// the number of words, and the host compares each text with each rule.
+const MAX_CHARACTERS = 8_000_000;
+
+function addLineVariants(patterns: Texts, source: Source, words: CommandWords): void {
   const normalized = source.text;
   if (normalized) patterns.add(normalized);
   const hereDoc = normalized.includes("<<");
   for (const token of normalized.matchAll(TOKEN)) {
+    if (patterns.characters > MAX_CHARACTERS) return;
     const offset = source.at[token.index] as number;
     if (words.text.has(offset)) continue;
     const programPosition = !words.arguments.has(offset);
@@ -1092,7 +1107,10 @@ function addLineVariants(patterns: Set<string>, source: Source, words: CommandWo
   }
 }
 
-/** Give the host policy more text to match without claiming to parse the shell. */
+/**
+ * Give the host policy more text to match without claiming to parse the shell.
+ * The result is empty when the texts are too large to compare.
+ */
 export function unreadableShellPatterns(command: string): string[] {
   const whole: Source = { text: command, at: Array.from({ length: command.length }, (_, i) => i) };
   const continued = (separator: string) => linesOf(edit(whole, /\\\r?\n/g, () => separator));
@@ -1100,7 +1118,7 @@ export function unreadableShellPatterns(command: string): string[] {
   const words = commandWords(command);
   const isText = (line: Source) =>
     line.at.every((at, index) => words.text.has(at) || /[\s'"\\]/.test(line.text.charAt(index)));
-  const patterns = new Set<string>();
+  const patterns = new Texts();
   const quotedVariants: Source[] = [];
   const bare = (line: Source) => compactSource(edit(line, /\$(?=["'])|['"\\]/g, () => ""));
   for (const line of lines) {
@@ -1125,5 +1143,6 @@ export function unreadableShellPatterns(command: string): string[] {
     arguments: new Set([...words.arguments, ...words.scripts]),
   };
   for (const variant of quotedVariants) addLineVariants(patterns, variant, joinedWords);
+  if (patterns.characters > MAX_CHARACTERS) return [];
   return patterns.size ? [...patterns] : [command];
 }

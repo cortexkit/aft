@@ -207,6 +207,13 @@ describe("OpenCode 2 with bash.match_unreadable_text", () => {
     expect(prompts).toHaveLength(0);
   });
 
+  test("asks about a command that gives too much text to compare", async () => {
+    const paths = Array.from({ length: 4_000 }, (_, index) => `src/file-${index}.ts`).join(" ");
+    const { calls, prompts } = await runShell(`$x; wc -l ${paths}`, unreadable, ALLOW_ALL_BUT_TAG);
+    expect(calls[0]?.resources).toEqual(["*"]);
+    expect(prompts).toHaveLength(1);
+  });
+
   test("refuses a later line when the rule does not match the full command", async () => {
     const command = `${UNREADABLE}\r\n\r\n${TAG}\r\n`;
     expect(hostWildcardMatches(command, "git tag *")).toBe(false);

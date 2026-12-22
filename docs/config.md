@@ -830,6 +830,7 @@ An agent that works alone can stop on many of these questions. `bash.match_unrea
 - For each text, the last rule that matches decides, as for all commands. Of these results, the strictest counts: `deny` refuses the command, and `ask` gives the question. A text that no rule matches also gives the question.
 - The request also contains `*`, which only a rule for all commands matches. An agent that has only narrow `allow` rules, such as `git status *`, thus still gets the question. If its rules deny all other commands, the command is refused.
 - AFT gives OpenCode nothing to save, so the answer is for this command only.
+- A command with thousands of words can give too much text to compare. AFT then asks you, as without the setting.
 
 **What you give up:** this is a comparison of text. **A denied command that is built from variables, or read from a file, can run without a question.** With a rule that denies `git stash *` and allows all other commands, `x=stash; git $x` and `bash "$script"` run, although they can start `git stash`. Leave the setting off if you rely on a `deny` rule to stop such commands.
 

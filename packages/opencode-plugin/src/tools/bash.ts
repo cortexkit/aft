@@ -264,11 +264,14 @@ async function withPermissionLoop(
         const permission = ask.kind === "external_directory" ? "external_directory" : "bash";
         const unreadable = ask.kind === "bash" && ask.unreadable;
         const runon = params.runon !== undefined;
-        const matchText =
+        const texts =
           unreadable &&
           !runon &&
           runtime.hostVersion === 2 &&
-          resolveBashConfig(ctx.config).match_unreadable_text;
+          resolveBashConfig(ctx.config).match_unreadable_text
+            ? unreadableShellPatterns(params.command)
+            : [];
+        const matchText = texts.length > 0;
         if (
           unreadable &&
           !runon &&
@@ -286,9 +289,7 @@ async function withPermissionLoop(
           permission,
           // Only a rule for all commands allows `*`. Without `*`, a rule such as
           // `rm *` or `*true` can match each text and skip the prompt.
-          patterns: matchText
-            ? [...unreadableShellPatterns(params.command), "*"]
-            : (ask.patterns ?? []),
+          patterns: matchText ? [...texts, "*"] : (ask.patterns ?? []),
           always: matchText ? [] : (ask.always ?? []),
           metadata: {
             ...(ask.reason ? { [reasonKey]: ask.reason } : {}),
