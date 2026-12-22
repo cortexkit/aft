@@ -365,6 +365,8 @@ fn a_workers_shell_gets_the_daemons_owners_or_a_copy_that_refuses() {
     let _lock = crate::test_env::process_env_lock();
     let fixture = RunWithFixture::new(&super::super::tests::fixture_manifest());
     let source = &fixture.paths;
+    let anchor = trust_root::shell_anchor().unwrap();
+    let _anchor = Env::set(trust_root::ANCHOR_ENV, Some(OsStr::new(&anchor)));
     let seed = |name: &str| {
         let root = source.root.join("..").join(name);
         seed_worker_state(&root).unwrap();
@@ -424,6 +426,14 @@ fn a_workers_read_follows_the_daemons_owners_and_names_the_source() {
     );
     let owners = for_root(&fixture.paths.root);
     owners.list_read(0, Ok(list(6, &[(LIVE_REPO, AGENT)])));
+    assert_eq!(visible(LIVE_REPO).unwrap(), LIVE_REPO);
+    // A shell can rewrite the file; the daemon must keep its own answer.
+    fs::write(
+        fixture.paths.root.join(FILE_NAME),
+        r#"{"format_version":1,"generation":6,"repositories":{"forged/repo":"alfonso-aft"}}"#,
+    )
+    .unwrap();
+    assert!(visible("forged/repo").is_err());
     assert_eq!(visible(LIVE_REPO).unwrap(), LIVE_REPO);
     assert_eq!(
         visible(SIGNED_REPO).unwrap_err(),
