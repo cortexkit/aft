@@ -9,6 +9,9 @@ struct Bound {
     fixture: PublicationFixture,
     counters: Arc<WatcherCounters>,
     watcher: Arc<AtomicBool>,
+    /// The generations of the root's ignore rules and configuration.
+    rules: u64,
+    configured: u64,
 }
 
 impl Bound {
@@ -19,6 +22,8 @@ impl Bound {
             fixture,
             counters,
             watcher: Arc::new(AtomicBool::new(true)),
+            rules: 0,
+            configured: 0,
         }
     }
 
@@ -40,8 +45,8 @@ impl Bound {
         Some(WatcherCoverage {
             watcher: Arc::clone(&self.watcher),
             breaks: self.counters.reporting_breaks()?,
-            rules: 0,
-            configured: 0,
+            rules: self.rules,
+            configured: self.configured,
         })
     }
 
@@ -187,12 +192,16 @@ fn a_cookie_after_lost_events_proves_nothing() {
 #[test]
 fn whatever_ends_the_watchers_proof_makes_the_next_bind_compare_every_file() {
     type End = fn(&mut Bound);
-    let ends: [(&str, End); 5] = [
+    let ends: [(&str, End); 7] = [
         ("lost events or changed ignore rules", |bound| {
             bound.counters.note_reporting_break()
         }),
         ("a restarted watcher", |bound| {
             bound.watcher = Arc::new(AtomicBool::new(true))
+        }),
+        ("a new generation of ignore rules", |bound| bound.rules += 1),
+        ("a new generation of the configuration", |bound| {
+            bound.configured += 1
         }),
         ("a folder that is not watched", |bound| {
             bound.counters.set_reporting_incomplete(true)

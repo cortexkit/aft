@@ -755,7 +755,7 @@ async fn a_file_written_just_before_a_rebind_is_in_the_daemons_next_callgraph_an
     std::fs::write(root.join("src/shared.ts"), "export function shared() {}\n").unwrap();
     git(root, &["init", "-q"]);
     let mut daemon = Daemon::start_with(root, state.path(), None, true).await;
-    let callers = json!({"op": "callers", "filePath": "src/shared.ts", "symbol": "shared"});
+    let callers = json!({"op": "callers", "path": "src/shared.ts", "symbol": "shared"});
     daemon.call("callgraph", callers.clone()).await;
     wait_watcher_intake(&mut daemon, root).await;
 
