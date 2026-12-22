@@ -1602,6 +1602,9 @@ fn apply_patch(
     }
 
     drop(admission);
+    if let Some(mutation) = mutation {
+        mutation.writes_finished();
+    }
     let params = command_params(req);
     let lsp = if patch_wants_diagnostics(params) {
         // A surviving importer's diagnostics must see files added or removed

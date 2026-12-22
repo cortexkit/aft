@@ -563,7 +563,7 @@ pub fn handle_move_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
         }
     }
 
-    let _mutation = crate::runtime_drain::record_file_mutation(
+    let mut mutation = crate::runtime_drain::record_file_mutation(
         ctx,
         [source_path, dest_path]
             .into_iter()
@@ -769,6 +769,7 @@ pub fn handle_move_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
         .chain(std::iter::once(dest_path.to_path_buf()))
         .chain(consumer_rewrites.iter().map(|(path, _, _)| path.clone()))
         .collect();
+    mutation.writes_finished();
     let validation = edit::validate_written_files(tool_policy, &paths, &ctx.config(), &req.params);
     if let Some(validation) = &validation {
         for (path, result) in paths.iter().zip(&mut results) {

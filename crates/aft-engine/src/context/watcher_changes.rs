@@ -114,7 +114,7 @@ impl super::AppContext {
             }
         }
         if crate::lsp::manager::invalidate_applicability_batch(root, paths, content_only, &config) {
-            self.refresh_project_applicability(config, false);
+            self.refresh_applicability_after_change(config);
         }
     }
 

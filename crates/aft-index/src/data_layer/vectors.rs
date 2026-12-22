@@ -52,6 +52,7 @@ use crate::semantic_index::{
 use crate::symbols::SymbolKind;
 
 mod compaction_log;
+mod merge_memory;
 
 use compaction_log::{Check as MergeCheck, Outcome as MergeOutcome, Phase as MergePhase};
 
@@ -1330,10 +1331,11 @@ fn no_files(value: &usize) -> bool {
 }
 
 /// Vector segments of the plane's model a family keeps before a fill round
-/// tries to merge them. Each round publishes one, folds never copy vectors,
-/// and without merging a vector segment leaves only once no checkout reaches
-/// any of its vectors. After three days, vectors occupied 133 of one family's
-/// 212 segments and 291 of another's 335.
+/// tries to merge them, not counting those too large to merge with each
+/// other. Each round publishes one, folds never copy vectors, and without
+/// merging a vector segment leaves only once no checkout reaches any of its
+/// vectors. After three days, vectors occupied 133 of one family's 212
+/// segments and 291 of another's 335.
 const MERGE_AT: usize = 8;
 
 /// A larger segment joins a merge only when the smaller segments selected
@@ -2371,14 +2373,30 @@ impl VectorPlane {
         }
         let parts = self.checkout.vector_parts();
         if let Some(snapshot) = &loaded._snapshot {
-            let segments = loaded.open.values().map(|segment| {
+            let open = loaded.open.values().collect::<Vec<_>>();
+            let segments = open.iter().map(|segment| {
                 let entry = snapshot
                     .manifest()
                     .segment(segment.id())
                     .expect("loaded segment");
                 (segment.as_ref(), entry.len)
             });
-            let rejected = merge_group(segments, self.merge, merge_now_ms()).is_err();
+            let now = merge_now_ms();
+            let live = merge_memory::recall(family, self.producer.model.id(), now);
+            // A segment written since the last attempt has no measured size.
+            // Counting it as empty can only make a merge look possible, never
+            // hide one, so a merge that would fit the remembered sizes always
+            // reaches the writer.
+            let live_bytes = |segment: &Segment| {
+                live.as_ref()
+                    .and_then(|live| live.get(&segment.id()).copied())
+                    .unwrap_or_default()
+            };
+            let rejected =
+                merge_group(segments, self.merge, now, live_bytes).map_or(true, |group| {
+                    let mut candidates = group.candidates(|place| live_bytes(open[place]));
+                    choose_merge(&mut candidates, self.merge.budget, group.pressure).is_empty()
+                });
             // Confirm only a rejection. A concurrent publication, a damaged
             // manifest, or an unreadable directory leaves the decision to
             // the writer rather than letting an old view veto the merge.
@@ -2533,7 +2551,8 @@ impl VectorPlane {
 /// When a merge of vector segments runs and how much it copies.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct MergeLimits {
-    /// Segments of the model the family must hold more of.
+    /// Segments of the model that count (see [`MergeLimits::counts`]) the
+    /// family must hold more of.
     pub(crate) merge_at: usize,
     /// The vector bytes one merge copies at most.
     pub(crate) budget: usize,
@@ -2554,6 +2573,16 @@ impl Default for MergeLimits {
 impl MergeLimits {
     fn grace_ms(self) -> u64 {
         u64::try_from(self.grace.as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// Whether a segment with `live_bytes` in use counts towards `merge_at`.
+    /// Any two that do fit one merge together. When larger ones counted too, a
+    /// family with more than `merge_at` of them merged every small new segment
+    /// into a large one, copying the large one's live data each time. Now a
+    /// large segment is only rewritten once the small ones merging with it add
+    /// up to a quarter of its size (see [`MERGE_SIZE_RATIO`]).
+    fn counts(self, live_bytes: usize) -> bool {
+        live_bytes <= self.budget / 2
     }
 }
 
@@ -2595,21 +2624,40 @@ struct MergeGroup {
     pressure: bool,
 }
 
+impl MergeGroup {
+    fn candidates(&self, live_bytes: impl Fn(usize) -> usize) -> Vec<MergeCandidate> {
+        self.eligible
+            .iter()
+            .map(|&(place, size)| MergeCandidate {
+                place,
+                size,
+                copy_bytes: live_bytes(place),
+            })
+            .collect()
+    }
+}
+
 /// A group starts with two segments within the size ratio. If every sorted
 /// adjacent pair fails that test and there is no fan-out pressure, no group
 /// can merge even if the vectors that checkouts still use fit the copy budget.
+/// `live_bytes` is how much of a segment checkouts still use, or 0 where that
+/// is not known.
 fn merge_group<'s>(
-    segments: impl ExactSizeIterator<Item = (&'s Segment, u64)>,
+    segments: impl Iterator<Item = (&'s Segment, u64)>,
     limits: MergeLimits,
     now: u64,
+    live_bytes: impl Fn(&Segment) -> usize,
 ) -> Result<MergeGroup, MergeOutcome> {
-    if segments.len() <= limits.merge_at {
+    let segments = segments.collect::<Vec<_>>();
+    let counts = |place: usize| limits.counts(live_bytes(segments[place].0));
+    if (0..segments.len()).filter(|&place| counts(place)).count() <= limits.merge_at {
         return Err(MergeOutcome::InsufficientAgeOrCount);
     }
     let grace = limits.grace_ms();
     let mut eligible = segments
+        .iter()
         .enumerate()
-        .filter_map(|(place, (segment, len))| {
+        .filter_map(|(place, &(segment, len))| {
             (vector_only(segment) && now.saturating_sub(segment.created_unix_ms()) >= grace)
                 .then_some((place, len))
         })
@@ -2618,7 +2666,7 @@ fn merge_group<'s>(
         return Err(MergeOutcome::InsufficientAgeOrCount);
     }
     eligible.sort_unstable_by_key(|&(place, len)| (len, place));
-    let pressure = eligible.len() > limits.merge_at;
+    let pressure = eligible.iter().filter(|&&(place, _)| counts(place)).count() > limits.merge_at;
     if !pressure
         && !eligible
             .windows(2)
@@ -2678,13 +2726,14 @@ fn choose_merge(candidates: &mut [MergeCandidate], budget: usize, pressure: bool
 }
 
 /// Merges vector segments of `model` into one new segment, when the
-/// newest generation holds more than `limits.merge_at` of them.
+/// newest generation holds more than `limits.merge_at` of them that are
+/// small enough to merge with each other (see [`MergeLimits::counts`]).
 ///
 /// It groups vector-only segments older than `limits.grace` by file size,
 /// starting with the smallest segment that can merge with at least one
 /// other within `limits.budget` of reached vector bytes. When more than
-/// `limits.merge_at` segments are eligible but none can be grouped, it tries
-/// the cheapest pair. The new segment keeps the maps and vectors readers
+/// `limits.merge_at` small ones are eligible but none can be grouped, it
+/// tries the cheapest pair. The new segment keeps the maps and vectors readers
 /// reach, by the rule in [`needed_vector_segments`]: each chunk map of a
 /// checkout's path from the newest segment holding it, and each vector its
 /// chunks name from the newest segment holding that. The readers are every
@@ -2766,20 +2815,20 @@ fn merge_vector_segments(
     };
     let now = merge_now_ms();
     let manifest = snapshot.manifest();
-    let lengths = ours.iter().map(|vectors| {
-        let segment = vectors.segment();
-        let entry = manifest
-            .segment(segment.id())
-            .expect("opened under this manifest");
-        (segment, entry.len)
-    });
-    let MergeGroup { eligible, pressure } = match merge_group(lengths, limits, now) {
-        Ok(group) => group,
-        Err(outcome) => {
-            check.outcome(outcome);
-            return Ok(None);
-        }
+    let lengths = || {
+        ours.iter().map(|vectors| {
+            let segment = vectors.segment();
+            let entry = manifest
+                .segment(segment.id())
+                .expect("opened under this manifest");
+            (segment, entry.len)
+        })
     };
+    // Settles what it can before reading what every checkout still uses.
+    if let Err(outcome) = merge_group(lengths(), limits, now, |_| 0) {
+        check.outcome(outcome);
+        return Ok(None);
+    }
     check.phase(MergePhase::ReachabilitySelection);
 
     // The newest holder of each chunk map and vector of the model.
@@ -2847,22 +2896,32 @@ fn merge_vector_segments(
     }
 
     let per_vector = VectorSectionsBuilder::bytes_per_vector(model.dimensions as usize);
-    let mut candidates: Vec<MergeCandidate> = eligible
-        .into_iter()
-        .map(|(place, size)| MergeCandidate {
-            place,
-            size,
-            copy_bytes: reached_texts
-                .get(&place)
-                .map_or(0, HashSet::len)
-                .saturating_mul(per_vector),
+    let live: merge_memory::LiveBytes = ours
+        .iter()
+        .enumerate()
+        .map(|(place, segment)| {
+            let vectors = reached_texts.get(&place).map_or(0, HashSet::len);
+            (segment.segment().id(), vectors.saturating_mul(per_vector))
         })
         .collect();
-    let mut taken = choose_merge(&mut candidates, limits.budget, pressure);
-    if taken.is_empty() {
-        check.outcome(MergeOutcome::BudgetRejected);
-        return Ok(None);
-    }
+    let chosen =
+        merge_group(lengths(), limits, now, |segment| live[&segment.id()]).and_then(|group| {
+            let mut candidates = group.candidates(|place| live[&ours[place].segment().id()]);
+            let taken = choose_merge(&mut candidates, limits.budget, group.pressure);
+            if taken.is_empty() {
+                Err(MergeOutcome::BudgetRejected)
+            } else {
+                Ok(taken)
+            }
+        });
+    let mut taken = match chosen {
+        Ok(taken) => taken,
+        Err(outcome) => {
+            merge_memory::remember(parts.family.dir(), model.id(), now, live);
+            check.outcome(outcome);
+            return Ok(None);
+        }
+    };
     check.phase(MergePhase::CopyPublish);
     taken.sort_unstable();
 
@@ -3126,6 +3185,8 @@ impl VectorPlane {
 
 #[cfg(test)]
 mod tests {
+    mod compaction;
+
     use std::collections::BTreeSet;
 
     use aft_store::ids::{Digest128, FamilyId};
