@@ -16,7 +16,7 @@ use std::sync::Mutex;
 
 /// ssh reads its own file here without a check and resolves relative includes here.
 const FOLDER: &str = "/etc/ssh";
-/// ssh stops at the same depth.
+/// ssh doesn't follow nested includes any deeper.
 const MAX_DEPTH: usize = 16;
 /// A system has a handful of these files. More than this isn't followed, and ssh
 /// then behaves as it would without this list.
