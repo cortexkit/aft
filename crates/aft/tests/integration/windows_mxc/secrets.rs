@@ -68,7 +68,8 @@ fn eligible(stamp: &ScopeStamp, upstream_agent: Option<String>) -> EligibleCall 
 #[derive(Clone, Copy, Debug)]
 struct Launch<'a> {
     shell: BashShell,
-    sandboxed: bool,
+    /// Without a mode, the command runs outside the sandbox.
+    sandbox: Option<SandboxMode>,
     env: &'a [(&'a str, &'a str)],
 }
 
@@ -76,7 +77,7 @@ impl Launch<'static> {
     const fn sandboxed(shell: BashShell) -> Self {
         Self {
             shell,
-            sandboxed: true,
+            sandbox: Some(SandboxMode::Strict),
             env: &[],
         }
     }
@@ -99,12 +100,6 @@ impl Calls {
                 ..Config::default()
             },
         );
-        ctx.update_config(|config| {
-            config.sandbox.profile = SandboxRoles {
-                head: SandboxMode::Strict,
-                worker: SandboxMode::Strict,
-            };
-        });
         Some(Self {
             fixture,
             ctx,
@@ -123,8 +118,14 @@ impl Calls {
         self.launch(command, Launch::sandboxed(shell), call.into(), memory_mib)
     }
 
-    fn sandbox_plan(&self) -> SpawnPlan {
+    fn sandbox_plan(&self, mode: SandboxMode) -> SpawnPlan {
         let storage = &self.fixture.storage;
+        self.ctx.update_config(|config| {
+            config.sandbox.profile = SandboxRoles {
+                head: mode,
+                worker: mode,
+            };
+        });
         // Fixture::new checked support using the real AFT binary. The test process
         // isn't a launcher, so point the plan at that binary too.
         let mut plan = mxc::with_test_support(mxc::Support::Available, || {
@@ -151,11 +152,9 @@ impl Calls {
         call: Option<EligibleCall>,
         memory_mib: Option<u64>,
     ) -> Result<String, String> {
-        let plan = if launch.sandboxed {
-            self.sandbox_plan()
-        } else {
-            SpawnPlan::Unsandboxed
-        };
+        let plan = launch
+            .sandbox
+            .map_or(SpawnPlan::Unsandboxed, |mode| self.sandbox_plan(mode));
         let environment = launch
             .env
             .iter()

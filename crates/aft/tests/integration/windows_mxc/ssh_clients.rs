@@ -4,12 +4,17 @@
 use super::*;
 use aft::local_secret::ssh_sources::{SocketAgent, UserAgent as _};
 
-const PLACES: [Launch<'static>; 3] = [
+const PLACES: [Launch<'static>; 4] = [
     Launch::sandboxed(BashShell::Bash),
     Launch::sandboxed(BashShell::Powershell),
     Launch {
         shell: BashShell::Bash,
-        sandboxed: false,
+        sandbox: Some(SandboxMode::Standard),
+        env: &[],
+    },
+    Launch {
+        shell: BashShell::Bash,
+        sandbox: None,
         env: &[],
     },
 ];
