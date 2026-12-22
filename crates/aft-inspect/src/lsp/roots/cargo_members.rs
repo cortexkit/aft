@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
 use super::{cargo_workspace_excludes, observe_path};
-use crate::lsp::applicability_cache::capture_id;
+use crate::lsp::applicability_cache::{capture_id, observe_listing};
 use crate::walk_boundary::DeviceBoundary;
 
 type MembersByRoot = HashMap<PathBuf, HashSet<PathBuf>>;
@@ -178,7 +178,7 @@ fn expand_member(
             }
         }
         if relative.components().count() < max_depth {
-            observe_path(&dir);
+            observe_listing(&dir);
             if let Ok(entries) = std::fs::read_dir(&dir) {
                 dirs.extend(
                     entries

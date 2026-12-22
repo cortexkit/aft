@@ -415,6 +415,98 @@ fn applicability_walk_keeps_ordered_server_arguments_in_key() {
     assert_eq!(scans, 2, "server argument order changes the snapshot");
 }
 
+/// The search for a server's root passes every folder above the project when it
+/// finds no marker. Unrelated files come and go there all the time.
+#[test]
+fn applicability_walk_ignores_unrelated_entries_above_the_project() {
+    let temp = tempfile::tempdir().unwrap();
+    let parent = crate::path_identity::canonicalize_normalized(temp.path());
+    let root = parent.join("project");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("main.go"), "package main").unwrap();
+    let config = config(&root);
+    walk_applicable_area(&root, None, &config, None).unwrap();
+    let walks = applicability_metrics(&root).full_walks;
+    filetime::set_file_mtime(&parent, filetime::FileTime::from_unix_time(1, 0)).unwrap();
+    std::fs::create_dir(parent.join("another-project")).unwrap();
+    walk_applicable_area(&root, None, &config, None).unwrap();
+    assert_eq!(applicability_metrics(&root).full_walks, walks);
+}
+
+/// A session without a configured project root lets Rust's search leave the
+/// walked folder, so a manifest or lock file above it selects the workspace.
+#[test]
+fn applicability_walk_notices_a_new_cargo_file_above_the_project() {
+    for marker in ["Cargo.toml", "Cargo.lock"] {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = crate::path_identity::canonicalize_normalized(temp.path());
+        let root = parent.join("project");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("main.rs"), "fn main() {}\n").unwrap();
+        let config = Config::default();
+        let rust_root = || {
+            walk_applicable_area(&root, None, &config, None)
+                .unwrap()
+                .candidates
+                .iter()
+                .find(|candidate| candidate.key.kind == ServerKind::Rust)
+                .map(|candidate| candidate.key.root.clone())
+        };
+        assert_eq!(rust_root(), None, "{marker}");
+        std::fs::write(
+            parent.join(marker),
+            "[workspace]\nmembers = [\"project\"]\n",
+        )
+        .unwrap();
+        assert_eq!(rust_root().as_ref(), Some(&parent), "{marker}");
+        std::fs::remove_file(parent.join(marker)).unwrap();
+        assert_eq!(rust_root(), None, "{marker}");
+    }
+}
+
+#[test]
+fn applicability_walk_rechecks_a_folder_it_listed_above_the_project() {
+    use crate::lsp::applicability_cache::{observe_listing, observe_path};
+    let temp = tempfile::tempdir().unwrap();
+    let parent = crate::path_identity::canonicalize_normalized(temp.path());
+    let root = parent.join("project");
+    let listed = parent.join("members");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::create_dir(&listed).unwrap();
+    let config = config(&root);
+    let cache = ApplicabilityCache::default();
+    let walks = std::cell::Cell::new(0);
+    let walk = || {
+        cache
+            .walk(
+                &root,
+                &config,
+                Instant::now() + Duration::from_secs(30),
+                || {
+                    walks.set(walks.get() + 1);
+                    // A search may pass the folder before or after listing it.
+                    observe_path(&listed);
+                    observe_listing(&listed);
+                    observe_path(&listed);
+                    Ok(scan(&root, &config))
+                },
+            )
+            .unwrap()
+    };
+    filetime::set_file_mtime(&listed, filetime::FileTime::from_unix_time(1, 0)).unwrap();
+    walk();
+    walk();
+    assert_eq!(walks.get(), 1);
+    std::fs::create_dir(listed.join("new")).unwrap();
+    walk();
+    assert_eq!(walks.get(), 2);
+    // The same folder name can also come to mean another folder.
+    std::fs::rename(&listed, parent.join("moved")).unwrap();
+    std::fs::create_dir(&listed).unwrap();
+    walk();
+    assert_eq!(walks.get(), 3);
+}
+
 #[test]
 fn applicability_walk_rechecks_ancestor_biome_contents_and_identity() {
     let temp = tempfile::tempdir().unwrap();
