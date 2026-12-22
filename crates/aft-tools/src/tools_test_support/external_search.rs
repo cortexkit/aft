@@ -4,11 +4,21 @@ use std::path::PathBuf;
 
 /// Keep fixture scans bounded without relying on production latency targets.
 pub fn with_generous_scan_budgets<R>(run: impl FnOnce() -> R) -> R {
-    use crate::commands::semantic_search::external_disk_check;
+    use crate::bounded_io::{self, Budget};
+    use crate::commands::semantic_search::{external_disk_check, regex_route};
     use aft_engine::test_bridge::search_misc::grep_executor::with_fallback_walk_budget_for_test;
 
-    with_fallback_walk_budget_for_test(external_disk_check::GENEROUS_BUDGETS.walk, || {
-        external_disk_check::with_budgets_for_test(external_disk_check::GENEROUS_BUDGETS, run)
+    let generous = external_disk_check::GENEROUS_BUDGETS;
+    // Filesystem probes and reads have a separate access timeout within a scan.
+    let io = bounded_io::current()
+        .unwrap_or_else(|| Budget::after(generous.walk))
+        .with_access_budget(generous.walk);
+    bounded_io::with_budget(Some(io), || {
+        with_fallback_walk_budget_for_test(generous.walk, || {
+            external_disk_check::with_budgets_for_test(generous, || {
+                regex_route::with_examination_budget_for_test(generous.walk, run)
+            })
+        })
     })
 }
 

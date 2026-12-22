@@ -16498,13 +16498,41 @@ mod split_request_tests {
         let (_dir, root) = project();
         git_init(&root);
         let ctx = external_context(session.path(), storage.path(), false);
-        let response = search(
-            &ctx,
-            serde_json::json!({
-                "query": "scheduler drains the work queue", "pattern": "load_config", "path": root,
-            }),
+        let params = serde_json::json!({
+            "query": "scheduler drains the work queue", "pattern": "load_config", "path": root,
+        });
+        let bounded = crate::tools_test_support::with_generous_scan_budgets(|| {
+            regex_route::with_examination_budget_for_test(Duration::ZERO, || {
+                serde_json::to_value(handle_semantic_search(&request(params.clone()), &ctx))
+                    .expect("response")
+            })
+        });
+        assert_eq!(bounded["success"], true, "{bounded}");
+        assert_eq!(bounded["unindexed_scan"]["complete"], true, "{bounded}");
+        let summary = &bounded["pattern_summary"];
+        assert_eq!(summary["examination_capped"], true, "{bounded}");
+        assert_eq!(summary["candidate_files"], 3, "{bounded}");
+        assert_eq!(summary["files_examined"], 0, "{bounded}");
+        assert_eq!(summary["files_matched"], 0, "{bounded}");
+        assert!(
+            bounded["text"]
+                .as_str()
+                .unwrap()
+                .contains("The pattern examination was bounded"),
+            "{bounded}"
         );
+
+        let response = search(&ctx, params);
         assert_external_split(&response, &root);
+        assert_eq!(
+            response["pattern_summary"]["examination_capped"], false,
+            "{response}"
+        );
+        assert_eq!(
+            response["pattern_summary"]["files_examined"], 3,
+            "{response}"
+        );
+        assert_eq!(response["unindexed_scan"]["reread"], 5, "{response}");
         let text = response["text"].as_str().unwrap();
         assert!(text.contains("No AFT index"), "{text}");
         assert!(text.contains("5 files"), "{text}");

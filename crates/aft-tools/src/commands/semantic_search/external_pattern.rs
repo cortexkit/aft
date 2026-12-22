@@ -17,13 +17,14 @@ impl Corpus<'_> {
         compiled: &pattern_compile::CompiledPattern,
         include_tests: bool,
     ) -> std::io::Result<crate::search_index::GrepFileCollection> {
+        let limits = regex_route::limits();
         let mut collection = super::waits::timed(super::waits::SearchWait::Rayon, || {
             self.index.snapshot().collect_grep_matches_by_file(
                 compiled,
                 &PathFilters::default(),
                 self.root,
                 grep_path_exclusion(include_tests),
-                regex_route::limits(),
+                limits,
                 &regex_route::examine_priority,
                 &regex_route::keep_past_line_limit,
             )
