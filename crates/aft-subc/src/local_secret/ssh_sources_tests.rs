@@ -834,14 +834,16 @@ fn vault_signed_sshd_login_and_nested_ssh_targets() {
         Program::Ssh,
     )
     .unwrap();
+    let plan = crate::sandbox_spawn::SpawnPlan::Unsandboxed;
     *slot.lock().unwrap() = Some(Agent::new(
         CallPolicy {
             session: session.clone(),
             ssh: Some(ssh),
-            plan: crate::sandbox_spawn::SpawnPlan::Unsandboxed,
+            // The shell still waits for its go, as before a real call starts.
+            known_hosts: Arc::new(super::known_hosts::KnownHosts::read(&home, &plan)),
+            plan,
             environment: std::env::vars().collect::<HashMap<_, _>>(),
             home,
-            writable_roots: Vec::new(),
             invoking_uid: unsafe { libc::getuid() },
         },
         Arc::new(f.sources),

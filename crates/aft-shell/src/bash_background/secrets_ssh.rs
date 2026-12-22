@@ -5,6 +5,7 @@ use crate::local_secret::{
     approval,
     caller::CallSession,
     helper,
+    known_hosts::KnownHosts,
     refusal::{Program, Refusal},
     ssh_agent::{self, Backend, BackendFuture, Delivery, Identity, Login},
     ssh_sources::{SocketAgent, Sources, UnavailableEnrolledKeys},
@@ -24,6 +25,7 @@ pub(super) struct Runtime {
     plan: SpawnPlan,
     environment: HashMap<String, String>,
     home: PathBuf,
+    known_hosts: Arc<KnownHosts>,
     ssh: Option<trusted_binary::TrustedBinary>,
     #[cfg(windows)]
     paths: super::super::persistence::TaskPaths,
@@ -193,16 +195,20 @@ impl Runtime {
             Program::Ssh,
         )
         .ok();
+        let home = crate::environment::non_empty_os_var("HOME")
+            .or_else(|| crate::environment::non_empty_os_var("USERPROFILE"))
+            .map(PathBuf::from)
+            .unwrap_or_default();
+        // The command doesn't run yet, so it can't have changed these files.
+        let known_hosts = Arc::new(KnownHosts::read(&home, &plan));
         let runtime = Self {
             listener,
             handler,
             backend,
             plan,
             environment: environment.clone(),
-            home: crate::environment::non_empty_os_var("HOME")
-                .or_else(|| crate::environment::non_empty_os_var("USERPROFILE"))
-                .map(PathBuf::from)
-                .unwrap_or_default(),
+            home,
+            known_hosts,
             ssh,
             #[cfg(windows)]
             paths: paths.clone(),
@@ -216,6 +222,8 @@ impl Runtime {
             if let Some(setup) = slot.borrow().as_ref() {
                 runtime.ssh = Some(setup.image.clone());
                 runtime.home = setup.home.clone();
+                let plan = setup.known_hosts_plan.as_ref().unwrap_or(&runtime.plan);
+                runtime.known_hosts = Arc::new(KnownHosts::read(&setup.home, plan));
                 runtime.plan = trusted_binary::readonly_test_plan();
                 runtime.test_login = Some(setup.login.clone());
             }
@@ -232,7 +240,7 @@ impl Runtime {
                 plan: self.plan.clone(),
                 environment: self.environment.clone(),
                 home: self.home.clone(),
-                writable_roots: self.plan.local_secret_writable_roots(),
+                known_hosts: self.known_hosts.clone(),
                 invoking_uid: invoking_uid(),
                 #[cfg(windows)]
                 paths: self.paths.clone(),
@@ -302,6 +310,8 @@ pub struct TestSetup {
     pub lost: tokio::sync::watch::Receiver<bool>,
     pub image: trusted_binary::TrustedBinary,
     pub home: PathBuf,
+    /// Decides which known-hosts files count, instead of the call's own plan.
+    pub known_hosts_plan: Option<SpawnPlan>,
     pub login: Login,
 }
 

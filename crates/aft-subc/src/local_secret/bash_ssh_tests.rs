@@ -208,6 +208,10 @@ fn local_ssh_client() {
             "another call's socket accepted this caller"
         );
     }
+    let adds_server = std::env::var_os("AFT_SSH_WIRING_ADD");
+    if let Some(known_hosts) = &adds_server {
+        std::fs::copy(path.with_extension("line"), known_hosts).unwrap();
+    }
     let mut socket = UnixStream::connect(socket).unwrap();
     socket
         .set_read_timeout(Some(Duration::from_secs(10)))
@@ -228,7 +232,23 @@ fn local_ssh_client() {
     put_string(&mut bind, b"bound session");
     put_string(&mut bind, &signature(&host, b"bound session"));
     bind.push(0);
-    assert_eq!(exchange(&mut socket, &bind).unwrap(), [6]);
+    let finish = |outcome: &[u8]| {
+        std::fs::write(&path, outcome).unwrap();
+        while !path.with_extension("release").exists() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let bound = exchange(&mut socket, &bind);
+    if adds_server.is_some() {
+        // AFT closes the connection after it refuses a server.
+        finish(if bound.is_err() {
+            b"refused"
+        } else {
+            b"accepted"
+        });
+        return;
+    }
+    assert_eq!(bound.unwrap(), [6]);
     let mut data = Vec::new();
     put_string(&mut data, b"bound session");
     data.push(50);
@@ -247,10 +267,7 @@ fn local_ssh_client() {
     assert_eq!(reader.byte(), Some(14));
     verify_signature(&public, &data, reader.string().unwrap());
     assert!(reader.done());
-    std::fs::write(&path, b"verified").unwrap();
-    while !path.with_extension("release").exists() {
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    finish(b"verified");
 }
 
 fn wait_for_file(path: &Path, ctx: &AppContext, task: &str, root: &Path) {
@@ -293,107 +310,192 @@ fn await_terminal(ctx: &AppContext, root: &Path, task: &str) {
     }
 }
 
+/// Real bash calls whose test client plays ssh and logs in to one synthetic host.
+struct Wiring {
+    root: tempfile::TempDir,
+    _storage: tempfile::TempDir,
+    home: PathBuf,
+    host: ssh_key::PrivateKey,
+    upstream: Upstream,
+    ctx: AppContext,
+    cards: Arc<Cards>,
+}
+
+impl Wiring {
+    fn new() -> Self {
+        super::approval::install_shell_provider();
+        let root = tempfile::tempdir().unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        std::fs::create_dir_all(home.join(".ssh")).unwrap();
+        let upstream = Upstream::new(key());
+        let ctx = spawn_test_context(root.path(), storage.path());
+        ctx.app().open_db(&storage.path().join("aft.db")).unwrap();
+        ctx.update_config(|config| {
+            crate::local_secret::setting::enable_for_test(config);
+            config.bash.env.insert(
+                "SSH_AUTH_SOCK".into(),
+                upstream.socket.to_str().unwrap().into(),
+            );
+        });
+        Self {
+            root,
+            _storage: storage,
+            home,
+            host: key(),
+            upstream,
+            ctx,
+            cards: Arc::default(),
+        }
+    }
+
+    fn known_hosts(&self) -> PathBuf {
+        self.home.join(".ssh/known_hosts")
+    }
+
+    fn known_hosts_line(&self) -> String {
+        let key = self.host.public_key().to_openssh().unwrap();
+        format!("example.com {key}\n")
+    }
+
+    /// Run `calls` as an admitted agent. `plan` decides which known-hosts files
+    /// count; without one, the call's own unsandboxed plan does.
+    fn admitted(&self, plan: Option<crate::sandbox_spawn::SpawnPlan>, calls: impl FnOnce()) {
+        let (_lost, lost) = tokio::sync::watch::channel(false);
+        let setup = crate::bash_background::secrets::SshTestSetup {
+            consent: self.cards.clone(),
+            vault: Arc::new(crate::local_secret::statement::fake::StrictVault::default()),
+            lost,
+            image: crate::local_secret::trusted_binary::TrustedBinary::test_fixture_image(),
+            home: self.home.clone(),
+            known_hosts_plan: plan,
+            login: Login {
+                target: crate::local_secret::statement::SshTarget {
+                    user: "alice".into(),
+                    host: "example.com".into(),
+                    port: 22,
+                },
+                argv: vec!["ssh".into(), "alice@example.com".into()],
+                cwd: self.root.path().to_owned(),
+                identity_files: Vec::new(),
+            },
+        };
+        let stamp = serde_json::from_value(json!({
+            "owner":{"kind":"reserved","module_id":aft_base::prefrontal::MODULE_ID},
+            "ref":self.root.path().to_str().unwrap(),"scope_epoch":1,"kind":"head","owner_authorized":true
+        }))
+        .unwrap();
+        crate::subc::with_secret_identity_for_test(self.root.path(), stamp, || {
+            crate::bash_background::secrets::with_ssh_test_setup(setup, calls)
+        });
+    }
+
+    /// Start one call and return its task and where its client writes the outcome.
+    fn start(&self, name: &str, env: &[(&str, &Path)]) -> (String, PathBuf) {
+        let result = self.root.path().join(name);
+        std::fs::write(
+            result.with_extension("host"),
+            self.host
+                .to_openssh(ssh_key::LineEnding::LF)
+                .unwrap()
+                .as_bytes(),
+        )
+        .unwrap();
+        let image = crate::local_secret::trusted_binary::TrustedBinary::test_fixture_image();
+        let command = format!(
+            "'{}' --exact local_secret::bash_ssh_tests::local_ssh_client --nocapture",
+            image.path().display().to_string().replace('\'', "'\\''")
+        );
+        let mut request = spawn_test_request("ssh-wiring", &command, true);
+        request.params["params"]["timeout"] = json!(30000);
+        request.params["params"]["env"] = json!({"AFT_SSH_WIRING_RESULT":result});
+        for (name, value) in env {
+            request.params["params"]["env"][*name] = json!(value);
+        }
+        let response = handle(&request, &self.ctx);
+        assert!(response.success, "{:?}", response.data);
+        let task = response.data["task_id"].as_str().unwrap().to_owned();
+        (task, result)
+    }
+
+    fn outcome(&self, task: &str, result: &Path) -> String {
+        wait_for_file(result, &self.ctx, task, self.root.path());
+        std::fs::read_to_string(result).unwrap()
+    }
+
+    fn finish(&self, task: &str, result: &Path) {
+        std::fs::write(result.with_extension("release"), b"go").unwrap();
+        await_terminal(&self.ctx, self.root.path(), task);
+    }
+}
+
 #[test]
 fn local_ssh_bash_wiring_lists_signs_isolates_and_cleans_up() {
-    super::approval::install_shell_provider();
-    let root = tempfile::tempdir().unwrap();
-    let storage = tempfile::tempdir().unwrap();
-    let home = root.path().join("home");
-    std::fs::create_dir_all(home.join(".ssh")).unwrap();
-    let host = key();
-    std::fs::write(
-        home.join(".ssh/known_hosts"),
-        format!("example.com {}\n", host.public_key().to_openssh().unwrap()),
-    )
-    .unwrap();
-    let upstream = Upstream::new(key());
-    let ctx = spawn_test_context(root.path(), storage.path());
-    ctx.app().open_db(&storage.path().join("aft.db")).unwrap();
-    ctx.update_config(|config| {
-        crate::local_secret::setting::enable_for_test(config);
-        config.bash.env.insert(
-            "SSH_AUTH_SOCK".into(),
-            upstream.socket.to_str().unwrap().into(),
-        );
-    });
-    let image = crate::local_secret::trusted_binary::TrustedBinary::test_fixture_image();
-    let cards = Arc::new(Cards::default());
-    let (_lost, lost) = tokio::sync::watch::channel(false);
-    let setup = crate::bash_background::secrets::SshTestSetup {
-        consent: cards.clone(),
-        vault: Arc::new(crate::local_secret::statement::fake::StrictVault::default()),
-        lost,
-        image: image.clone(),
-        home,
-        login: Login {
-            target: crate::local_secret::statement::SshTarget {
-                user: "alice".into(),
-                host: "example.com".into(),
-                port: 22,
-            },
-            argv: vec!["ssh".into(), "alice@example.com".into()],
-            cwd: root.path().to_owned(),
-            identity_files: Vec::new(),
-        },
-    };
-    let command = format!(
-        "'{}' --exact local_secret::bash_ssh_tests::local_ssh_client --nocapture",
-        image.path().display().to_string().replace('\'', "'\\''")
-    );
-    let stamp = serde_json::from_value(json!({
-        "owner":{"kind":"reserved","module_id":aft_base::prefrontal::MODULE_ID},
-        "ref":root.path().to_str().unwrap(),"scope_epoch":1,"kind":"head","owner_authorized":true
-    }))
-    .unwrap();
-    let mut tasks = Vec::new();
-    let mut sockets = Vec::new();
-    crate::subc::with_secret_identity_for_test(root.path(), stamp, || {
-        crate::bash_background::secrets::with_ssh_test_setup(setup, || {
-            for index in 0..2 {
-                let result = root.path().join(format!("call-{index}"));
-                std::fs::write(
-                    result.with_extension("host"),
-                    host.to_openssh(ssh_key::LineEnding::LF).unwrap().as_bytes(),
-                )
-                .unwrap();
-                let mut request = spawn_test_request("ssh-wiring", &command, true);
-                request.params["params"]["timeout"] = json!(30000);
-                request.params["params"]["env"] = json!({"AFT_SSH_WIRING_RESULT":result});
-                if let Some(socket) = sockets.first() {
-                    request.params["params"]["env"]["AFT_SSH_WIRING_OTHER"] = json!(socket);
-                }
-                let response = handle(&request, &ctx);
-                assert!(response.success, "{:?}", response.data);
-                tasks.push(response.data["task_id"].as_str().unwrap().to_owned());
-                wait_for_file(
-                    &result.with_extension("socket"),
-                    &ctx,
-                    tasks.last().unwrap(),
-                    root.path(),
-                );
-                let socket = PathBuf::from(
-                    std::fs::read_to_string(result.with_extension("socket")).unwrap(),
-                );
-                assert!(socket.exists());
-                assert_ne!(socket, upstream.socket);
-                wait_for_file(&result, &ctx, tasks.last().unwrap(), root.path());
-                assert_eq!(std::fs::read(&result).unwrap(), b"verified");
-                sockets.push(socket);
-            }
-        });
+    let wiring = Wiring::new();
+    std::fs::write(wiring.known_hosts(), wiring.known_hosts_line()).unwrap();
+    let mut calls = Vec::new();
+    let mut sockets: Vec<PathBuf> = Vec::new();
+    wiring.admitted(None, || {
+        for index in 0..2 {
+            let other = sockets
+                .first()
+                .map(|socket| ("AFT_SSH_WIRING_OTHER", socket.as_path()));
+            let (task, result) = wiring.start(&format!("call-{index}"), other.as_slice());
+            assert_eq!(wiring.outcome(&task, &result), "verified");
+            let socket =
+                PathBuf::from(std::fs::read_to_string(result.with_extension("socket")).unwrap());
+            assert!(socket.exists());
+            assert_ne!(socket, wiring.upstream.socket);
+            sockets.push(socket);
+            calls.push((task, result));
+        }
     });
     assert_ne!(sockets[0], sockets[1]);
-    assert_eq!(upstream.signs.load(Ordering::SeqCst), 2);
+    assert_eq!(wiring.upstream.signs.load(Ordering::SeqCst), 2);
     assert_eq!(
-        cards.0.lock().unwrap().len(),
+        wiring.cards.0.lock().unwrap().len(),
         2,
         "each once approval must reach the broker"
     );
-    for (index, task) in tasks.iter().enumerate() {
-        std::fs::write(root.path().join(format!("call-{index}.release")), b"go").unwrap();
-        await_terminal(&ctx, root.path(), task);
-        assert!(!sockets[index].exists());
-        assert!(!sockets[index].parent().unwrap().exists());
+    for ((task, result), socket) in calls.iter().zip(&sockets) {
+        wiring.finish(task, result);
+        assert!(!socket.exists());
+        assert!(!socket.parent().unwrap().exists());
+    }
+}
+
+#[test]
+fn local_ssh_server_added_by_a_call_is_known_only_to_later_calls() {
+    use crate::config::SandboxMode;
+    let writable = tempfile::tempdir().unwrap();
+    let plan = |mode| crate::local_secret::trusted_binary::plan_for_test(mode, writable.path());
+    for (name, plan) in [
+        ("unsandboxed", None),
+        ("standard", Some(plan(SandboxMode::Standard))),
+        ("strict", Some(plan(SandboxMode::Strict))),
+    ] {
+        let wiring = Wiring::new();
+        std::fs::write(
+            wiring.root.path().join("adding.line"),
+            wiring.known_hosts_line(),
+        )
+        .unwrap();
+        let known_hosts = wiring.known_hosts();
+        wiring.admitted(plan, || {
+            let (task, result) =
+                wiring.start("adding", &[("AFT_SSH_WIRING_ADD", known_hosts.as_path())]);
+            assert_eq!(wiring.outcome(&task, &result), "refused", "{name}");
+            wiring.finish(&task, &result);
+            assert!(known_hosts.exists(), "{name}: the client added no server");
+            assert_eq!(wiring.upstream.signs.load(Ordering::SeqCst), 0, "{name}");
+            assert!(wiring.cards.0.lock().unwrap().is_empty(), "{name}");
+
+            let (task, result) = wiring.start("later", &[]);
+            assert_eq!(wiring.outcome(&task, &result), "verified", "{name}");
+            wiring.finish(&task, &result);
+        });
+        assert_eq!(wiring.upstream.signs.load(Ordering::SeqCst), 1, "{name}");
+        assert_eq!(wiring.cards.0.lock().unwrap().len(), 1, "{name}");
     }
 }
 

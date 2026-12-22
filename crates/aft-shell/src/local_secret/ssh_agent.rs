@@ -8,7 +8,7 @@
 
 use super::caller::{CallSession, VerifiedCaller};
 use super::helper::{Connection, Handler};
-use super::known_hosts::{self, put_string, verify_signature, Reader};
+use super::known_hosts::{self, put_string, verify_signature, KnownHosts, Reader};
 use super::refusal::{Program, Refusal};
 use super::statement::SshTarget;
 use super::trusted_binary::{self, FileIdentity, TrustedBinary};
@@ -66,7 +66,8 @@ pub struct CallPolicy {
     pub plan: SpawnPlan,
     pub environment: HashMap<String, String>,
     pub home: PathBuf,
-    pub writable_roots: Vec<PathBuf>,
+    /// Read before the call's command started, never during a login.
+    pub known_hosts: Arc<KnownHosts>,
     pub invoking_uid: u32,
     /// Where a sandboxed probe keeps its scratch and supervision files.
     #[cfg(windows)]
@@ -192,12 +193,10 @@ impl Agent {
                         .duration_since(std::time::UNIX_EPOCH)
                         .map_err(|_| unverified())?
                         .as_secs();
-                    let trusted = known_hosts::trusted(
+                    let trusted = self.policy.known_hosts.trusts(
                         &login.target.host,
                         login.target.port,
                         host_key,
-                        &self.policy.home,
-                        &self.policy.writable_roots,
                         now,
                     );
                     match state.bind(host_key, session, signature, forwarding, trusted) {
