@@ -34,8 +34,13 @@ pub fn retain_for_child(env: &mut BTreeMap<String, String>) {
     env.retain(|name, _| !is_reserved(name));
 }
 
-/// Prefer the user setting, then the daemon's cached agent socket. Neither a
-/// repository nor a caller's request may select the upstream agent.
+/// Where the ssh agent in Windows listens. It sets no environment variable, and
+/// the ssh client in Windows also looks here when `SSH_AUTH_SOCK` is missing.
+const WINDOWS_AGENT: &str = r"\\.\pipe\openssh-ssh-agent";
+
+/// Prefer the user setting, then the daemon's cached agent socket, then the agent
+/// in Windows, which may not be running. Neither a repository nor a caller's
+/// request may select the upstream agent.
 pub fn upstream_agent(user_env: &BTreeMap<String, String>) -> Option<String> {
     user_env
         .get("SSH_AUTH_SOCK")
@@ -47,6 +52,7 @@ pub fn upstream_agent(user_env: &BTreeMap<String, String>) -> Option<String> {
         })
         .cloned()
         .or_else(|| daemon_agent().clone())
+        .or_else(|| cfg!(windows).then(|| WINDOWS_AGENT.to_owned()))
 }
 
 fn daemon_agent() -> &'static Option<String> {
@@ -144,6 +150,10 @@ mod tests {
         assert_eq!(upstream_agent(&env).as_deref(), Some("user-agent"));
         retain_for_child(&mut env);
         assert_eq!(env, BTreeMap::from([("TZ".into(), "UTC".into())]));
-        assert_eq!(upstream_agent(&env), *daemon_agent());
+        let platform = cfg!(windows).then(|| WINDOWS_AGENT.to_owned());
+        assert_eq!(upstream_agent(&env), daemon_agent().clone().or(platform));
+        // An empty setting names no agent, so it also turns the default off.
+        let off = BTreeMap::from([("SSH_AUTH_SOCK".into(), String::new())]);
+        assert_eq!(upstream_agent(&off).as_deref(), Some(""));
     }
 }
