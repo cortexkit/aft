@@ -409,7 +409,8 @@ pub(super) struct Callgraphs {
 impl Callgraphs {
     /// What the cached admission states hold: the session checkout's and
     /// those of the side copies it opened. A state in use by a request is
-    /// left out and named, never waited for.
+    /// left out and named, never waited for, and so is whatever a state's own
+    /// estimate leaves out.
     pub(super) fn admission_memory(&self) -> MemoryEstimate {
         let mut busy = false;
         let mut states = vec![Arc::clone(&self.session_counts)];
@@ -428,22 +429,32 @@ impl Callgraphs {
         }
         let mut bytes = 0;
         let mut policies = 0;
+        let mut partial = false;
+        let mut gaps = Vec::new();
         for state in states {
             let memory = state.estimated_memory();
-            match memory.estimated_bytes {
-                Some(held) => {
-                    bytes += held;
-                    policies += memory.counts["policies"];
+            let Some(held) = memory.estimated_bytes else {
+                busy = true;
+                continue;
+            };
+            bytes += held;
+            policies += memory.counts["policies"];
+            partial |= memory.bytes_status != "estimated";
+            for gap in memory.not_estimated {
+                if !gaps.contains(&gap) {
+                    gaps.push(gap);
                 }
-                None => busy = true,
             }
         }
         let mut memory = MemoryEstimate::estimated(bytes)
             .count("open_generation_handles", 0)
             .count_u64("admission_bytes", bytes)
             .count_u64("admission_policies", policies);
+        memory.not_estimated = gaps;
         if busy {
             memory = memory.gap("callgraph_admission_busy");
+        }
+        if busy || partial {
             memory.bytes_status = "partial";
         }
         memory
@@ -532,9 +543,13 @@ impl ReadCountCache {
                     + admission.dynamic.heap_bytes(&mut seen);
             }
         }
-        MemoryEstimate::partial(bytes as u64)
-            .count("policies", slots.0.len())
-            .gap("admission_policy_rules")
+        let memory = MemoryEstimate::estimated(bytes as u64).count("policies", slots.0.len());
+        if slots.0.is_empty() {
+            return memory;
+        }
+        let mut memory = memory.gap("admission_policy_rules");
+        memory.bytes_status = "partial";
+        memory
     }
 
     /// The admission summary of the view named `view` under the request's

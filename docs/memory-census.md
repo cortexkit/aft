@@ -116,7 +116,9 @@ The richer status semantic estimate separates `serving_index_bytes` and
 `callgraph_admission_bytes` is what the root keeps of its recent read policies:
 which files each may read through the call graph, for the root's own checkout
 and for the side copies it opened. It is **already included** in
-`planes.callgraph`. The rules that identify each policy are not counted.
+`planes.callgraph`. The rules that identify each policy are not counted, so
+while the root keeps any policy the plane is `partial` and names
+`admission_policy_rules`.
 `symbol_table_bytes` is the hash table of the root's symbol cache, by its
 capacity, and is **already included** in `planes.symbols`. Idle eviction
 releases both, so an evicted root reports zero for each.
@@ -295,7 +297,7 @@ only sampled instances. No owner counter waits for a contended lock.
 |---|---|
 | `root_commit_cache`, `artifact_cache_key_memo` | Root histories, backing slots where exposed, and retained path, configuration and identity metadata. |
 | `bound_checkout_roots`, `project_content_storage_roots` | The root histories and retained path storage, including roots that were never bound or are no longer active. |
-| `applicability_root_metrics`, `applicability_completed_snapshots` | One metrics row per observed root; separately, bytes of completed discovery snapshots. The budget charge also includes lookup keys, cached answers, copied config and per-root scan coordination. Evicting an idle root drops its snapshots. |
+| `applicability_root_metrics`, `applicability_completed_snapshots` | One metrics row per observed root; separately, bytes of completed discovery snapshots. The budget charge also includes lookup keys, cached answers, copied config and per-root scan coordination. Evicting an idle root drops its snapshots; one still in use goes when its last use ends. |
 | `shell_task_records`, `shell_persisted_artifact_owners`, `shell_task_read_records` | Task records and scope memberships, active/terminal counts, and the two ownership/read caches. A record includes its row write order and every copy of its artifact paths. The estimates include lengths of owned metadata buffers but not their contents, disk data, or nested runtime state. |
 | `step_order`, `route_order` | Active and recent step maps and custody queues; the route `queued_frame_bytes` is the sum of body lengths still held in the route queue, not frames already passed to the writer or held by settlement tasks. |
 | `search_exact_text`, `search_matching_lines` | The two process-wide caches of normalized file text that `aft_search` keeps between requests, by the bytes charged against their 64 MiB and 32 MiB budgets. |

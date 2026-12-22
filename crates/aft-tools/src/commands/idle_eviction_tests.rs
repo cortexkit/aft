@@ -26,7 +26,16 @@ struct Held {
 fn held(ctx: &AppContext) -> Held {
     let census = ctx.memory_root_snapshot();
     assert_eq!(census.symbols.status, "ready");
-    assert_eq!(census.callgraph.bytes_status, "estimated");
+    // The rules that identify a policy are not measured, and the plane says so
+    // as long as it counts any policy.
+    let policies = census.callgraph.counts["admission_policies"];
+    let (status, gaps): (_, &[&str]) = if policies > 0 {
+        ("partial", &["admission_policy_rules"])
+    } else {
+        ("estimated", &[])
+    };
+    assert_eq!(census.callgraph.bytes_status, status);
+    assert_eq!(census.callgraph.not_estimated, gaps);
     Held {
         symbol_table: census.symbols.counts["table_bytes"],
         admission: census.callgraph.counts["admission_bytes"],
