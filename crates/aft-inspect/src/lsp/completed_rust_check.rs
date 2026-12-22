@@ -2433,6 +2433,72 @@ mod tests {
         }
     }
 
+    /// Only the build directory may differ between two starts that share a
+    /// saved check. Every other variable passed to Cargo can change its result.
+    #[test]
+    fn extra_cargo_environment_change_invalidates_completed_check() {
+        // `RUSTFLAGS` also counts as a general compiler variable; the other
+        // name counts only because it is part of the rust-analyzer options.
+        const KEYS: [&str; 2] = ["RUSTFLAGS", "AFT_TEST_EXTRA_CARGO_SETTING"];
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("checkout");
+        let storage = temp.path().join("storage");
+        write(
+            &root,
+            "Cargo.toml",
+            "[package]\nname = \"extra-env\"\nversion = \"0.1.0\"\n",
+        );
+        write(&root, "src/lib.rs", "pub fn a() {}\n");
+        let runtime = |section: &str, key: &str, value: Option<&str>| {
+            let mut extra = serde_json::json!({"CARGO_BUILD_BUILD_DIR": "target/rust-analyzer"});
+            if let Some(value) = value {
+                extra[key] = value.into();
+            }
+            Runtime {
+                // Any installed program that answers `--version` will do.
+                binary: "rustc".into(),
+                args: vec![],
+                env: HashMap::new(),
+                options: Some(serde_json::json!({section: {"extraEnv": extra}})),
+                launch_env: None,
+                validation_gate: None,
+            }
+        };
+        let mut wrongly_reused = Vec::new();
+        for section in ["cargo", "check"] {
+            for key in KEYS {
+                let reused = |saved_with, restarted_with| {
+                    CompletedRustCheck::restored_fixture(
+                        &root,
+                        &storage,
+                        runtime(section, key, saved_with),
+                    );
+                    CompletedRustCheck::new(
+                        &root,
+                        &root,
+                        &storage,
+                        runtime(section, key, restarted_with),
+                    )
+                    .unwrap()
+                    .validated(Instant::now() + FIXTURE_CAPTURE_BUDGET)
+                    .is_some()
+                };
+                let before = Some("--cfg=before");
+                assert!(reused(before, before), "control: {section} {key} unchanged");
+                for (change, saved_with, restarted_with) in [
+                    ("changed", before, Some("--cfg=after")),
+                    ("added", None, before),
+                    ("removed", before, None),
+                ] {
+                    if reused(saved_with, restarted_with) {
+                        wrongly_reused.push(format!("{section}.extraEnv.{key} {change}"));
+                    }
+                }
+            }
+        }
+        assert_eq!(wrongly_reused, Vec::<String>::new());
+    }
+
     #[test]
     fn next_write_removes_record_for_deleted_checkout() {
         let (temp, cache) = fixture();
