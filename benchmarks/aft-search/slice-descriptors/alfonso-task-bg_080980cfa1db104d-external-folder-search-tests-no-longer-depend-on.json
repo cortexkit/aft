@@ -1,0 +1,9 @@
+{
+  "slice_class": "ranking",
+  "targeted_mechanism": "none",
+  "kind": "paging",
+  "fixtures": [
+    "split_request_tests::external_pattern_split_unindexed",
+    "external_disk_check::tests::unpublished_pattern_corpus_reports_expired_read_budget"
+  ]
+}

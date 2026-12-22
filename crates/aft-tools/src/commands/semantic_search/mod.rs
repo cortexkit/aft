@@ -2130,7 +2130,7 @@ fn handle_external_unindexed_fallback(
             &terms,
             None,
             params.include_tests,
-            Instant::now() + external_exact::SWEEP_BUDGET,
+            Instant::now() + grep_executor::fallback_walk_budget(),
             |path| folder_scope::can_read_external_member(req, ctx, path),
         );
         if search_cancellation_requested() {
@@ -10727,7 +10727,9 @@ mod tests {
                 let mut req = semantic_request("", 5);
                 req.params = params.clone();
                 req.params["path"] = serde_json::json!(external);
-                let response = handle_semantic_search(&req, &caller);
+                let response = crate::tools_test_support::with_generous_scan_budgets(|| {
+                    handle_semantic_search(&req, &caller)
+                });
                 assert!(response.success, "{route}, ready={ready}: {response:?}");
                 let text = response.data["text"].as_str().expect("text");
                 assert!(
@@ -16152,7 +16154,9 @@ mod split_request_tests {
     }
 
     fn search(ctx: &AppContext, params: serde_json::Value) -> serde_json::Value {
-        serde_json::to_value(handle_semantic_search(&request(params), ctx)).expect("response")
+        crate::tools_test_support::with_generous_scan_budgets(|| {
+            serde_json::to_value(handle_semantic_search(&request(params), ctx)).expect("response")
+        })
     }
 
     fn file_names(response: &serde_json::Value) -> Vec<String> {

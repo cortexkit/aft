@@ -31,16 +31,12 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use super::extensions::{RawQuery, Token};
 use super::SearchShape;
 use crate::list_envelope::{ListEnvelope, Reason, Total, Unit};
 use crate::search_index::{decompose_regex, FileEntry, GrepMatch, SearchIndex};
-
-/// Wall-clock budget shared by enumeration and reading, the same budget the
-/// other bounded fallback walks use.
-pub(super) const SWEEP_BUDGET: Duration = crate::grep_executor::FALLBACK_WALK_BUDGET;
 
 /// Largest file the sweep reads. Higher than the index's per-file limit:
 /// captured logs and dumps routinely exceed that limit, and an exact pass that
@@ -911,6 +907,7 @@ fn render_hits_counted(page: &[&SweepHit], display_root: &Path) -> (String, usiz
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn audit1432_oversized_sweep(grows_after_stat: bool) {
         let root = tempfile::tempdir().unwrap();
@@ -1476,7 +1473,9 @@ mod tests {
             root = root.display()
         );
         for subc in [false, true] {
-            let text = rendered_search_text(&ctx, session.path(), &root, query, subc);
+            let text = crate::tools_test_support::with_generous_scan_budgets(|| {
+                rendered_search_text(&ctx, session.path(), &root, query, subc)
+            });
             assert!(text.starts_with(&expected), "{text}");
             for forbidden in [
                 crate::subc_format::FILESYSTEM_SCAN_STATUS,
