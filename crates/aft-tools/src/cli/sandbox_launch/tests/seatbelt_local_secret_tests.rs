@@ -104,6 +104,7 @@ fn local_secret_seatbelt_v2_pins_ssh_and_git_rules() {
             profile.local_secret = Some(LocalSecretProfile {
                 helper_socket,
                 proxy,
+                ..Default::default()
             });
             let mut native = native_profile(&profile, NativeBackend::Seatbelt).unwrap();
             if git {
@@ -159,6 +160,7 @@ fn local_secret_linux_does_not_drop_a_declared_loopback_deny() {
             port: 45678,
             ca_bundle: bundle,
         }),
+        ..Default::default()
     });
     assert_eq!(
         native_profile(&profile, NativeBackend::Linux).unwrap_err(),
@@ -256,6 +258,7 @@ fn native_seatbelt_local_secret_enforces_socket_proxy_and_ca_policy() {
             port: proxy.local_addr().unwrap().port(),
             ca_bundle: ca.clone(),
         }),
+        ..Default::default()
     });
     let run = |cmd: &mut Command, case| {
         let alias = Path::new("/").join(other.endpoint().strip_prefix("/private").unwrap());
@@ -354,6 +357,7 @@ fn native_seatbelt_local_secret_unavailable_resources_refuse_before_exec() {
             LocalSecretProfile {
                 helper_socket: Some(root.join("aft-secret-missing/agent.sock")),
                 proxy: None,
+                ..Default::default()
             },
         ),
         (
@@ -364,6 +368,7 @@ fn native_seatbelt_local_secret_unavailable_resources_refuse_before_exec() {
                     port: 45678,
                     ca_bundle: root.join("missing.pem"),
                 }),
+                ..Default::default()
             },
         ),
         (
@@ -371,6 +376,7 @@ fn native_seatbelt_local_secret_unavailable_resources_refuse_before_exec() {
             LocalSecretProfile {
                 helper_socket: Some(wrong_shape),
                 proxy: None,
+                ..Default::default()
             },
         ),
     ] {

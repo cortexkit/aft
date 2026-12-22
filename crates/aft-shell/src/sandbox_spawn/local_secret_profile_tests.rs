@@ -88,6 +88,64 @@ fn local_secret_registration_preserves_native_host_and_refused_plans() {
     assert_eq!(refused, before);
 }
 
+#[test]
+fn local_secret_files_are_readable_but_not_writable_at_every_level() {
+    use crate::sandbox_spawn::native_profile::{local_secret_rules, native_profile, NativeBackend};
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().canonicalize().unwrap().join("known_hosts");
+    std::fs::write(&file, "").unwrap();
+    for mode in [
+        SandboxMode::Strict,
+        SandboxMode::Standard,
+        SandboxMode::Credentials,
+    ] {
+        let mut profile = SandboxProfile::build(
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            root.path().to_owned(),
+        )
+        .unwrap();
+        profile.mode = mode;
+        profile.linux_mounts = Some(Default::default());
+        let mut plan = SpawnPlan::launcher_for_test(profile, PathBuf::from("/aft"));
+        assert!(plan.local_secret_closes_ssh_folder());
+        plan.enable_local_secret_proxy(45678, &file).unwrap();
+        let before = plan.clone();
+        plan.enable_local_secret_files([file.as_path()]).unwrap();
+        assert_ne!(plan, before);
+        let SpawnPlan::Launcher { mut profile, .. } = plan else {
+            unreachable!()
+        };
+        profile.local_secret.as_mut().unwrap().proxy = None;
+        let profile = profile.canonicalize_for_launch().unwrap();
+        let rules = local_secret_rules(&profile, NativeBackend::Seatbelt)
+            .unwrap()
+            .unwrap();
+        assert_eq!(rules.read_only_files, [file.clone()], "{mode}");
+        let linux = native_profile(&profile, NativeBackend::Linux).unwrap();
+        assert!(linux.read_allow.contains(&file), "{mode}");
+        assert!(linux.data_policy.read_allow.contains(&file), "{mode}");
+        assert!(linux.write_deny_nested.contains(&file), "{mode}");
+        // This level doesn't hide AFT's storage, so only a mount protects the file.
+        assert_eq!(
+            linux.linux_mounts.unwrap().read_only.contains(&file),
+            mode == SandboxMode::Credentials,
+            "{mode}"
+        );
+    }
+    let mut unsandboxed = SpawnPlan::Unsandboxed;
+    assert!(!unsandboxed.local_secret_closes_ssh_folder());
+    unsandboxed
+        .enable_local_secret_files([file.as_path()])
+        .unwrap();
+    assert_eq!(unsandboxed, SpawnPlan::Unsandboxed);
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn local_secret_proxy_cannot_reopen_a_protected_loopback_port() {

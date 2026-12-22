@@ -59,6 +59,138 @@ impl KnownHosts {
     pub fn trusts(&self, host: &str, port: u16, key: &[u8], now: u64) -> bool {
         trust_text(&self.0, host, port, key, now)
     }
+
+    /// The same servers in a form that a sandboxed command may read: it can't
+    /// learn from it which servers the person uses. Also returns how many lines
+    /// were left out, completely or in part.
+    ///
+    /// ssh can't hash a pattern, so a pattern would name the servers in plain text.
+    #[cfg(unix)]
+    pub(crate) fn scrambled_copy(&self) -> std::io::Result<(String, usize)> {
+        let mut copy = String::new();
+        let mut left_out = 0;
+        for entry in entries(&self.0) {
+            let Some(entry) = entry else {
+                left_out += 1;
+                continue;
+            };
+            let (hosts, complete) = entry.scrambled_hosts()?;
+            left_out += usize::from(!complete);
+            for host in hosts {
+                if !entry.marker.is_empty() {
+                    copy.push_str(entry.marker);
+                    copy.push(' ');
+                }
+                copy.push_str(&format!(
+                    "{host} {} {}\n",
+                    entry.algorithm,
+                    STANDARD.encode(&entry.key)
+                ));
+            }
+        }
+        Ok((copy, left_out))
+    }
+}
+
+/// One known-hosts line without its comment.
+struct Entry<'a> {
+    marker: &'a str,
+    hosts: &'a str,
+    #[cfg_attr(not(unix), allow(dead_code))] // Only the Unix copy writes it.
+    algorithm: &'a str,
+    key: Vec<u8>,
+}
+
+/// The entry of every line that isn't empty or a comment. `None` stands for a line
+/// that AFT can't use.
+fn entries(text: &str) -> impl Iterator<Item = Option<Entry<'_>>> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(Entry::parse)
+}
+
+impl<'a> Entry<'a> {
+    fn parse(line: &'a str) -> Option<Self> {
+        let mut fields = line.split_whitespace();
+        let first = fields.next()?;
+        let (marker, hosts) = if first.starts_with('@') {
+            (first, fields.next()?)
+        } else {
+            ("", first)
+        };
+        if !matches!(marker, "" | "@revoked" | "@cert-authority") {
+            return None;
+        }
+        let algorithm = fields.next()?;
+        let key = STANDARD.decode(fields.next()?).ok()?;
+        (Reader::new(&key).string() == Some(algorithm.as_bytes())).then_some(Self {
+            marker,
+            hosts,
+            algorithm,
+            key,
+        })
+    }
+
+    /// The host fields for the scrambled copy, and whether they cover this entry
+    /// completely.
+    #[cfg(unix)]
+    fn scrambled_hosts(&self) -> std::io::Result<(Vec<String>, bool)> {
+        // Refuse the key everywhere. Leaving out the line, for example because its
+        // host is a pattern, would make ssh accept a key that the person revoked.
+        if self.marker == "@revoked" {
+            return Ok((vec!["*".into()], true));
+        }
+        // Without its exception, the rest of the field would match too many servers.
+        if self.hosts.contains('!') {
+            return Ok((Vec::new(), false));
+        }
+        let mut hosts = Vec::new();
+        let mut complete = true;
+        for host in self.hosts.split(',').filter(|host| !host.is_empty()) {
+            if host == "*" || is_hashed_host(host) {
+                hosts.push(host.to_owned());
+            } else if host.starts_with('|') || host.contains(['*', '?']) {
+                complete = false;
+            } else {
+                hosts.push(hashed_host(host)?);
+            }
+        }
+        Ok((hosts, complete))
+    }
+}
+
+/// OpenSSH hashes a name with HMAC-SHA1 and a salt of the same length.
+#[cfg(unix)]
+const HOST_HASH_BYTES: usize = 20;
+
+#[cfg(unix)]
+fn is_hashed_host(host: &str) -> bool {
+    let is_hash = |text| {
+        STANDARD
+            .decode(text)
+            .is_ok_and(|bytes| bytes.len() == HOST_HASH_BYTES)
+    };
+    host.strip_prefix("|1|")
+        .and_then(|hash| hash.split_once('|'))
+        .is_some_and(|(salt, hash)| is_hash(salt) && is_hash(hash))
+}
+
+/// Writes a name or `[host]:port` the way `ssh-keygen -H` does. Each call uses a new
+/// salt, so equal names can't be recognized by equal hashes.
+#[cfg(unix)]
+fn hashed_host(host: &str) -> std::io::Result<String> {
+    let mut salt = [0; HOST_HASH_BYTES];
+    getrandom::fill(&mut salt).map_err(std::io::Error::other)?;
+    let hash = hmac::sign(
+        &hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, &salt),
+        host.to_ascii_lowercase().as_bytes(),
+    );
+    Ok(format!(
+        "|1|{}|{}",
+        STANDARD.encode(salt),
+        STANDARD.encode(hash)
+    ))
 }
 
 /// `None` means that this file vouches for no server.
@@ -97,30 +229,14 @@ fn trust_text(text: &str, host: &str, port: u16, key: &[u8], now: u64) -> bool {
     };
     let certificate = certificate(key);
     let mut accepted = false;
-    for line in text.lines() {
-        let mut fields = line.split_whitespace();
-        let Some(first) = fields.next() else { continue };
-        if first.starts_with('#') {
-            continue;
-        }
-        let (marker, hosts) = if first.starts_with('@') {
-            (first, fields.next().unwrap_or(""))
-        } else {
-            ("", first)
-        };
+    for Entry {
+        marker,
+        hosts,
+        key: listed,
+        ..
+    } in entries(text).flatten()
+    {
         if !matches_host(hosts, &lookup) {
-            continue;
-        }
-        let Some(algorithm) = fields.next() else {
-            continue;
-        };
-        let Some(encoded) = fields.next() else {
-            continue;
-        };
-        let Ok(listed) = STANDARD.decode(encoded) else {
-            continue;
-        };
-        if Reader::new(&listed).string() != Some(algorithm.as_bytes()) {
             continue;
         }
         if marker == "@revoked"
@@ -673,6 +789,145 @@ mod tests {
         // The other files still count.
         std::fs::write(home.path().join(".ssh/known_hosts2"), &entry).unwrap();
         assert!(known());
+    }
+
+    /// One line for each kind of host field, with what a copy must not repeat.
+    #[cfg(unix)]
+    fn servers(key: &[u8], revoked: &[u8]) -> String {
+        let salt = [7; HOST_HASH_BYTES];
+        let hash = hmac::sign(
+            &hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, &salt),
+            b"hashed.test",
+        );
+        let hashed = format!("|1|{}|{}", STANDARD.encode(salt), STANDARD.encode(hash));
+        let line = |marker: &str, hosts: &str, key: &[u8]| {
+            format!("{} alice@laptop\n", line(marker, hosts, key).trim_end())
+        };
+        [
+            line("", "Plain.test,10.0.0.5,[port.test]:2222", key),
+            line("", &hashed, key),
+            line("", "*", key),
+            line("", "*.wild.test,beside.test", key),
+            line("", "host-?.test", key),
+            line("", "*,!except.test", key),
+            line("@revoked", "*.old.test,!kept.test", revoked),
+            line("@cert-authority", "ca.test", key),
+            line("@cert-authority", "*.ca-wild.test", key),
+            "# note.test is my own server\n".into(),
+            "broken.test ssh-ed25519 not-a-key\n".into(),
+            format!("|1|smuggled.test ssh-ed25519 {}\n", STANDARD.encode(key)),
+            line("@unknown", "marked.test", key),
+        ]
+        .concat()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_scrambled_copy_has_no_name_pattern_or_comment() {
+        let ((_, key), (_, revoked)) = (test_key(1), test_key(2));
+        let source = servers(&key, &revoked);
+        let (copy, left_out) = KnownHosts(source.clone()).scrambled_copy().unwrap();
+        for name in [
+            "test", "Plain", "10.0.0.5", "port", "2222", "wild", "alice", "laptop", "note", "!",
+            "?", "#",
+        ] {
+            assert!(source.contains(name), "{name}");
+            assert!(!copy.contains(name), "{name}: {copy}");
+        }
+        let mut hashes = Vec::new();
+        let mut kept = Vec::new();
+        for line in copy.lines() {
+            let mut fields = line.split(' ').collect::<Vec<_>>();
+            let marker = if fields[0].starts_with('@') {
+                fields.remove(0)
+            } else {
+                ""
+            };
+            let [host, algorithm, encoded] = fields[..] else {
+                panic!("{line}");
+            };
+            assert_eq!(algorithm, "ssh-ed25519");
+            let listed = STANDARD.decode(encoded).unwrap();
+            if host == "*" {
+                kept.push((marker, listed));
+            } else {
+                assert!(is_hashed_host(host), "{line}");
+                hashes.push(host.to_owned());
+            }
+        }
+        assert_eq!(kept, [("", key), ("@revoked", revoked)]);
+        // Plain.test, 10.0.0.5, [port.test]:2222, hashed.test, beside.test, ca.test
+        assert_eq!(hashes.len(), 6, "{copy}");
+        // Two patterns, half a line, an exception, a CA pattern and three bad lines.
+        assert_eq!(left_out, 7);
+
+        // Every name has a salt of its own, and every call has new ones.
+        let (again, _) = KnownHosts(source.clone()).scrambled_copy().unwrap();
+        let known = hashes.iter().filter(|hash| again.contains(*hash));
+        assert_eq!(known.count(), 1, "only the hash of the source stays");
+        let salts = hashes.iter().map(|hash| hash.split('|').nth(2).unwrap());
+        assert_eq!(salts.collect::<std::collections::BTreeSet<_>>().len(), 6);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn openssh_and_aft_find_the_same_servers_in_a_scrambled_copy() {
+        let ((_, key), (_, revoked)) = (test_key(1), test_key(2));
+        let source = servers(&key, &revoked);
+        // This line is for every server, so it would hide what the others do.
+        let any = line("", "*", &key);
+        let source = source.replace(&format!("{} alice@laptop\n", any.trim_end()), "");
+        let (copy, _) = KnownHosts(source).scrambled_copy().unwrap();
+        let home = home_that_knows(&key);
+        let file = home.path().join("copy");
+        std::fs::write(&file, &copy).unwrap();
+        let find = |name: &str| {
+            let output = std::process::Command::new("ssh-keygen")
+                .args(["-F", name, "-f"])
+                .arg(&file)
+                .output()
+                .unwrap();
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .lines()
+                .filter(|line| !line.starts_with('#') && !line.starts_with("@revoked"))
+                .count()
+        };
+        let copy = KnownHosts(copy);
+        for (host, port) in [
+            ("plain.test", 22),
+            ("10.0.0.5", 22),
+            ("port.test", 2222),
+            ("hashed.test", 22),
+            ("beside.test", 22),
+        ] {
+            let name = if port == 22 {
+                host.to_owned()
+            } else {
+                format!("[{host}]:{port}")
+            };
+            assert_eq!(find(&name), 1, "{name}");
+            assert!(copy.trusts(host, port, &key, 100), "{name}");
+            assert!(!copy.trusts(host, port, &revoked, 100), "{name}");
+        }
+        assert_eq!(find("ca.test"), 1);
+        for left_out in ["a.wild.test", "host-1.test", "other.test", "a.ca-wild.test"] {
+            assert_eq!(find(left_out), 0, "{left_out}");
+            assert!(!copy.trusts(left_out, 22, &key, 100), "{left_out}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_revoked_key_is_refused_for_every_server_of_a_scrambled_copy() {
+        let (_, key) = test_key(1);
+        for hosts in ["host", "elsewhere", "*.elsewhere", "*,!host", "a,!b"] {
+            let source = line("", "host", &key) + &line("@revoked", hosts, &key);
+            let (copy, left_out) = KnownHosts(source).scrambled_copy().unwrap();
+            assert!(!trust_text(&copy, "host", 22, &key, 100), "{hosts}");
+            assert!(copy.contains("@revoked * ssh-ed25519 "), "{hosts}");
+            assert_eq!(left_out, 0, "{hosts}");
+        }
     }
 
     #[cfg(windows)]

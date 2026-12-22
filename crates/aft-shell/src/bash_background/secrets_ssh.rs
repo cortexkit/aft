@@ -1,6 +1,8 @@
 //! The task runtime owns both the listener and its deferred, session-bound agent.
 
 use super::{git_trust_plan, GIT_CONTEXT};
+#[cfg(unix)]
+use crate::local_secret::ssh_starter::Starter;
 use crate::local_secret::{
     approval,
     caller::CallSession,
@@ -27,6 +29,8 @@ pub(super) struct Runtime {
     home: PathBuf,
     known_hosts: Arc<KnownHosts>,
     ssh: Option<trusted_binary::TrustedBinary>,
+    #[cfg(unix)]
+    starter: Option<Arc<Starter>>,
     #[cfg(windows)]
     paths: super::super::persistence::TaskPaths,
     #[cfg(all(unix, any(test, feature = "test-support")))]
@@ -82,7 +86,7 @@ impl Runtime {
         call: &crate::local_secret::eligibility::EligibleCall,
         environment: &HashMap<String, String>,
         workdir: &Path,
-        #[cfg(windows)] paths: &super::super::persistence::TaskPaths,
+        paths: &super::super::persistence::TaskPaths,
     ) -> Result<Self, ()> {
         let refusals = Arc::new(Mutex::new(crate::local_secret::refusal::RefusalLines::new()));
         let sink = refusals.clone();
@@ -180,54 +184,81 @@ impl Runtime {
             let _ = error;
         })?;
         plan.enable_local_secret_helper(&listener)?;
-        let plan = git_trust_plan(plan);
+        let trust_plan = git_trust_plan(plan);
         let path = environment
             .iter()
             .find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
             .map(|(_, value)| std::ffi::OsString::from(value))
             .unwrap_or_else(|| crate::effective_path::effective_path().to_os_string());
-        let ssh = trusted_binary::resolve_for_plan(
-            std::ffi::OsStr::new(if cfg!(windows) { "ssh.exe" } else { "ssh" }),
-            &path,
-            workdir,
-            invoking_uid(),
-            &plan,
-            Program::Ssh,
-        )
-        .ok();
+        let trusted = |name: &str| {
+            trusted_binary::resolve_for_plan(
+                std::ffi::OsStr::new(name),
+                &path,
+                workdir,
+                invoking_uid(),
+                &trust_plan,
+                Program::Ssh,
+            )
+            .ok()
+        };
+        let ssh = trusted(if cfg!(windows) { "ssh.exe" } else { "ssh" });
         let home = crate::environment::non_empty_os_var("HOME")
             .or_else(|| crate::environment::non_empty_os_var("USERPROFILE"))
             .map(PathBuf::from)
             .unwrap_or_default();
         // The command doesn't run yet, so it can't have changed these files.
-        let known_hosts = Arc::new(KnownHosts::read(&home, &plan));
+        let known_hosts = Arc::new(KnownHosts::read(&home, &trust_plan));
         let runtime = Self {
             listener,
             handler,
             backend,
-            plan,
+            plan: trust_plan.clone(),
             environment: environment.clone(),
             home,
             known_hosts,
             ssh,
+            #[cfg(unix)]
+            starter: None,
             #[cfg(windows)]
             paths: paths.clone(),
             #[cfg(all(unix, any(test, feature = "test-support")))]
             test_login: None,
         };
-        #[cfg(all(unix, any(test, feature = "test-support")))]
+        #[cfg(unix)]
         let mut runtime = runtime;
         #[cfg(all(unix, any(test, feature = "test-support")))]
         TEST_SETUP.with(|slot| {
             if let Some(setup) = slot.borrow().as_ref() {
-                runtime.ssh = Some(setup.image.clone());
                 runtime.home = setup.home.clone();
                 let plan = setup.known_hosts_plan.as_ref().unwrap_or(&runtime.plan);
                 runtime.known_hosts = Arc::new(KnownHosts::read(&setup.home, plan));
-                runtime.plan = trusted_binary::readonly_test_plan();
-                runtime.test_login = Some(setup.login.clone());
+                if let Some((image, login)) = &setup.client {
+                    runtime.ssh = Some(image.clone());
+                    runtime.plan = trusted_binary::readonly_test_plan();
+                    runtime.test_login = Some(login.clone());
+                }
             }
         });
+        #[cfg(unix)]
+        if let Some(ssh) = runtime
+            .ssh
+            .as_ref()
+            .filter(|_| plan.local_secret_closes_ssh_folder())
+        {
+            // scp and sftp start the ssh of their own installation. The agent
+            // accepts it only if it is the ssh that AFT verified.
+            let copying = ["scp", "sftp"]
+                .into_iter()
+                .filter_map(|name| Some((name, trusted(name)?)))
+                .filter(|(_, program)| program.path().parent() == ssh.path().parent())
+                .collect::<Vec<_>>();
+            runtime.starter =
+                Starter::write(&paths.control_dir, &runtime.known_hosts, ssh, &copying)
+                    .map(Arc::new);
+            if let Some(starter) = &runtime.starter {
+                plan.enable_local_secret_files(starter.files())?;
+            }
+        }
         Ok(runtime)
     }
 
@@ -241,6 +272,8 @@ impl Runtime {
                 environment: self.environment.clone(),
                 home: self.home.clone(),
                 known_hosts: self.known_hosts.clone(),
+                #[cfg(unix)]
+                starter: self.starter.clone(),
                 invoking_uid: invoking_uid(),
                 #[cfg(windows)]
                 paths: self.paths.clone(),
@@ -275,6 +308,13 @@ impl Runtime {
         super::windows_ssh::SshClient::new(self.ssh.as_ref()?.path())
     }
 
+    /// The command's `PATH` with this call's starter first. Add it to the environment
+    /// that the command really gets: an earlier `PATH` can still change.
+    #[cfg(unix)]
+    pub(super) fn path_with_starter(&self, path: &std::ffi::OsStr) -> Option<std::ffi::OsString> {
+        self.starter.as_ref()?.first_on(path)
+    }
+
     pub(super) fn inject_environment(&self, env: &mut HashMap<String, String>) {
         self.listener.inject_agent_environment(env);
     }
@@ -295,6 +335,10 @@ impl Runtime {
 
     pub(super) fn stop(&self) {
         self.listener.revoke();
+        #[cfg(unix)]
+        if let Some(starter) = &self.starter {
+            starter.remove();
+        }
         self.handler
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -308,11 +352,12 @@ pub struct TestSetup {
     pub consent: Arc<dyn approval::Consent>,
     pub vault: Arc<dyn crate::secret::vault::SecretUseTransport>,
     pub lost: tokio::sync::watch::Receiver<bool>,
-    pub image: trusted_binary::TrustedBinary,
     pub home: PathBuf,
     /// Decides which known-hosts files count, instead of the call's own plan.
     pub known_hosts_plan: Option<SpawnPlan>,
-    pub login: Login,
+    /// A program that plays ssh, and its login. Without it, the call uses the real
+    /// ssh as in production.
+    pub client: Option<(trusted_binary::TrustedBinary, Login)>,
 }
 
 #[cfg(all(unix, any(test, feature = "test-support")))]

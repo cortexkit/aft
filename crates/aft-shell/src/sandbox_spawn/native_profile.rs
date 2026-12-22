@@ -188,10 +188,9 @@ pub fn native_profile(
 fn local_secret_resources(
     profile: &SandboxProfile,
 ) -> Option<&crate::sandbox_profile::LocalSecretProfile> {
-    profile
-        .local_secret
-        .as_ref()
-        .filter(|local| local.helper_socket.is_some() || local.proxy.is_some())
+    profile.local_secret.as_ref().filter(|local| {
+        local.helper_socket.is_some() || local.proxy.is_some() || !local.read_only_files.is_empty()
+    })
 }
 
 /// Opt in to the v2 envelope only for confined Seatbelt calls with a registered
@@ -224,6 +223,9 @@ pub fn local_secret_rules(
         rules.loopback_tcp_connect_allow.push(proxy.port);
         rules.read_only_files.push(proxy.ca_bundle.clone());
     }
+    rules
+        .read_only_files
+        .extend(local.read_only_files.iter().cloned());
     Ok(Some(rules))
 }
 

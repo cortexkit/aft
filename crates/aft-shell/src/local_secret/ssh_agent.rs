@@ -68,6 +68,9 @@ pub struct CallPolicy {
     pub home: PathBuf,
     /// Read before the call's command started, never during a login.
     pub known_hosts: Arc<KnownHosts>,
+    /// The `ssh` that AFT put on the call's `PATH`, if there is one.
+    #[cfg(unix)]
+    pub starter: Option<Arc<super::ssh_starter::Starter>>,
     pub invoking_uid: u32,
     /// Where a sandboxed probe keeps its scratch and supervision files.
     #[cfg(windows)]
@@ -299,6 +302,11 @@ impl Agent {
             .map_err(|_| unverified())??;
         caller.recheck(&self.policy.session, Program::Ssh)?;
         caller.verify_image(ssh, Program::Ssh)?;
+        #[cfg(unix)]
+        let argv = match &self.policy.starter {
+            Some(starter) => starter.typed_command(argv),
+            None => argv,
+        };
         parse_config(&output, argv, cwd, &self.policy.home)
     }
 
