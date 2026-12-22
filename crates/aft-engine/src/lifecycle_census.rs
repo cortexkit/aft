@@ -168,13 +168,16 @@ pub fn collect(app: &App, contexts: &[std::sync::Arc<AppContext>]) -> LifecycleC
         applicability_by_root: contexts
             .iter()
             .filter_map(|context| {
-                context.config().project_root.as_ref().map(|root| {
-                    let root = crate::path_identity::canonicalize_normalized(root);
-                    (
-                        root.display().to_string(),
-                        crate::lsp::manager::applicability_metrics(&root),
-                    )
-                })
+                // Configure already resolved the folder. Resolving it again for
+                // every root of every census costs a system call per path
+                // component, so only an unconfigured root is resolved here.
+                let project_root = context.config().project_root.clone()?;
+                let root = match context.canonical_cache_root_opt() {
+                    Some(root) => crate::path_identity::normalize_path(&root),
+                    None => crate::path_identity::canonicalize_normalized(&project_root),
+                };
+                let metrics = crate::lsp::manager::metrics_for_canonical_root(&root);
+                Some((root.display().to_string(), metrics))
             })
             .collect(),
     };

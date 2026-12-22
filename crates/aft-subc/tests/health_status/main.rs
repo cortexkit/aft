@@ -55,6 +55,7 @@ mod subc {
             Frame,
         };
 
+        mod changed_root_tests;
         mod compatibility_root_tests;
         mod findings_snapshot_tests;
         mod observability_retention_tests;
