@@ -74,10 +74,10 @@ const SKIPPED_DIRECTORY_NAMES: &[&str] = &[
 ];
 
 /// How often the worker checks the children for new publications (a child
-/// session rewriting its trigram artifact or publishing a view generation),
-/// and walks the parent folder again for repositories no event told of.
+/// session rewriting its trigram artifact or publishing a view generation).
 /// Each check reads a few small files per child; file contents are followed
-/// through watcher events instead.
+/// through watcher events instead. While nothing watches the parent folder,
+/// each check also walks it again for new repositories.
 const DEFAULT_POINTER_INTERVAL: Duration = Duration::from_secs(10);
 
 #[doc(hidden)]
@@ -668,6 +668,20 @@ pub(crate) fn session_at(root: &Path) -> Option<Arc<ParentSession>> {
         .cloned()
 }
 
+/// The watcher thread calls this once its watch on `root` is attached. What
+/// changed while nothing watched the folder told no one, so its parent folder
+/// session, if it has one, looks for new repositories again. It does so at
+/// once: every session start attaches a watcher, and the pause after a slow
+/// first walk would leave the whole folder a gap for that long.
+#[doc(hidden)]
+pub fn watcher_attached(root: &Path) {
+    if let Some(session) = session_for_root(root) {
+        session.note_lost_events();
+        session.walk_now.store(true, Ordering::SeqCst);
+        session.wake();
+    }
+}
+
 /// Failed child view loads per parent folder root. A parent session holds no
 /// handle on the contexts bound to it, so its worker records failures here
 /// and the parent root's health snapshot reads them by root.
@@ -885,6 +899,12 @@ pub struct ParentSession {
     paused: AtomicBool,
     /// Completed publication-check rounds, including the first load.
     rounds: AtomicUsize,
+    /// Walks for repositories begun, including the first.
+    walks: AtomicUsize,
+    /// The next walk does not wait for the pause after the last one.
+    walk_now: AtomicBool,
+    /// The parent root's own counters, which say whether it is watched.
+    watcher: Arc<crate::watcher_backend::counters::WatcherCounters>,
     wake: (Mutex<bool>, Condvar),
     pointer_interval: Duration,
 }
@@ -898,6 +918,7 @@ impl ParentSession {
         holder: Holder,
     ) -> Arc<Self> {
         let session = Arc::new(Self {
+            watcher: crate::watcher_backend::counters::watcher_counters_for_root(&root),
             root,
             planes,
             storage,
@@ -915,6 +936,8 @@ impl ParentSession {
             stop: AtomicBool::new(false),
             paused: AtomicBool::new(false),
             rounds: AtomicUsize::new(0),
+            walks: AtomicUsize::new(0),
+            walk_now: AtomicBool::new(false),
             wake: (Mutex::new(false), Condvar::new()),
             pointer_interval: interval(
                 "AFT_PARENT_REFRESH_MS",
@@ -1082,6 +1105,12 @@ impl ParentSession {
     /// Completed worker rounds; the first one is the initial load.
     pub fn rounds(&self) -> usize {
         self.rounds.load(Ordering::SeqCst)
+    }
+
+    /// Walks for repositories begun so far.
+    #[doc(hidden)]
+    pub fn walks(&self) -> usize {
+        self.walks.load(Ordering::SeqCst)
     }
 
     /// Waits until the worker finished `rounds` rounds, for tests and tools

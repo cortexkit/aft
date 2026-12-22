@@ -364,7 +364,8 @@ fn settled<T: std::fmt::Debug>(ask: impl Fn() -> T, done: impl Fn(&T) -> bool) -
 }
 
 /// The parent session `ctx` is bound to, once its worker's first round
-/// has loaded the children.
+/// has loaded the children and, when configure started a watcher, the walk
+/// that follows its attachment ended. Until then the whole folder is a gap.
 fn parent_session(ctx: &AppContext) -> Arc<crate::parent_search::ParentSession> {
     let deadline = Instant::now() + DEADLINE;
     let session = loop {
@@ -379,6 +380,16 @@ fn parent_session(ctx: &AppContext) -> Arc<crate::parent_search::ParentSession> 
         session.wait_rounds(1, DEADLINE),
         "the first load never ended"
     );
+    let counters = crate::watcher_backend::counters::watcher_counters_for_root(session.root());
+    while ctx.watcher_runtime_active()
+        && !(counters.watched() && session.coverage().unchecked.is_empty())
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the watched folder never settled"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
     session
 }
 

@@ -609,6 +609,7 @@ where
     let watcher_counters = crate::context::watcher_counters_for_root(&root_path);
     let db = ctx.database_for_background_observation();
     watcher_filter::load_watcher_observations(&root_path, &watcher_counters, db.as_ref());
+    let watched_root = root_path.clone();
     let check_config_on_attach = ctx.config_live().project_config_attach_check();
     let filter_config = WatcherFilterConfig::new(root_path.clone(), ctx.git_common_dir())
         .with_config_reload_signal(ctx.config_live().signal());
@@ -627,7 +628,15 @@ where
                     move |root: PathBuf,
                           extra_watch_paths: Vec<PathBuf>,
                           tx: crate::watcher_filter::RawEventSender| {
-                        let result = attach(root, extra_watch_paths, tx);
+                        // The watcher thread holds both until the watch ends.
+                        // The session hears of the attachment first, so a
+                        // watched folder never misses that walk.
+                        let result = attach(root, extra_watch_paths, tx).map(|watcher| {
+                            crate::parent_search::watcher_attached(&watched_root);
+                            let live =
+                                crate::watcher_backend::counters::LiveWatch::new(watcher_counters);
+                            (live, watcher)
+                        });
                         if result.is_ok() {
                             thread_attached.store(true, Ordering::Release);
                         }
@@ -814,6 +823,82 @@ mod initial_watcher_tests {
         assert!(!ctx.watcher_runtime_active());
         crate::runtime_drain::standalone_root_configured(&ctx);
         ctx
+    }
+
+    /// The watch attaches after the session walked its folder, and again after
+    /// a restart. A repository added before either one has no event of its own.
+    #[test]
+    fn attaching_a_parent_folders_watcher_looks_for_repositories_added_before() {
+        use crate::parent_search as parent;
+        let project = tempfile::tempdir().unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("first/.git")).unwrap();
+        let ctx = crate::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            Config {
+                project_root: Some(root.clone()),
+                storage_dir: Some(storage.path().to_path_buf()),
+                ..Config::default()
+            },
+        );
+        ctx.set_canonical_cache_root(root.clone());
+        let planes = parent::RequestedPlanes {
+            trigram: true,
+            semantic: false,
+            callgraph: false,
+        };
+        assert!(parent::prepare_with_budget(
+            &root,
+            planes,
+            Duration::from_secs(30)
+        ));
+        assert!(parent::activate(
+            &ctx,
+            &root,
+            storage.path(),
+            &ctx.config().semantic
+        ));
+        let session = parent::session_for_root(&root).unwrap();
+        assert!(session.wait_rounds(1, Duration::from_secs(30)));
+        let wait_for = |what: &str, done: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !done() {
+                assert!(Instant::now() < deadline, "{what} never happened");
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        for (added, children) in [("second", 2), ("third", 3)] {
+            // Held here, a walk cannot find the new repository first, and
+            // what the attachment told the session stays visible.
+            let hold = parent::hold_discovery_for_test(&root);
+            fs::create_dir_all(root.join(added).join(".git")).unwrap();
+            assert!(session.coverage().unchecked.is_empty(), "before {added}");
+            let result = configure_project_watcher(&ctx, ctx.configure_generation(), |wait| {
+                prepare_project_watcher_runtime(
+                    &ctx,
+                    &root,
+                    Vec::new(),
+                    |_, _, tx| Ok::<_, &'static str>(tx),
+                    |builder, job| builder.spawn(job),
+                    wait,
+                )
+            });
+            assert_eq!(result, Some(true));
+            wait_for("the attachment's request to look again", &|| {
+                session.coverage().unchecked == [root.clone()]
+            });
+            drop(hold);
+            wait_for("the added repository", &|| {
+                session.children().len() == children
+            });
+            wait_for("the end of the gap", &|| {
+                session.coverage().unchecked.is_empty()
+            });
+        }
+        ctx.stop_watcher_runtime();
+        parent::deactivate(&root);
     }
 
     #[test]

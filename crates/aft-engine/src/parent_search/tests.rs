@@ -497,7 +497,46 @@ fn lost_watcher_events_leave_the_whole_folder_unchecked() {
 }
 
 #[test]
-fn a_repository_no_event_told_of_is_found_by_the_regular_check() {
+fn an_idle_watched_folder_is_walked_once() {
+    use crate::watcher_backend::counters::{watcher_counters_for_root, LiveWatch};
+    set_default_refresh_interval(Duration::from_millis(100));
+    let temp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(temp.path()).unwrap();
+    git_init(&root.join("first"));
+    let storage = tempfile::tempdir().unwrap();
+    let watch = LiveWatch::new(watcher_counters_for_root(&root));
+    let (_ctx, session) = started_session(&root, storage.path());
+    assert!(session.wait_rounds(session.rounds() + 5, Duration::from_secs(30)));
+    assert_eq!(
+        session.walks(),
+        1,
+        "an idle session walked its folder again"
+    );
+    // Once the watch ends, only the regular check can find a repository.
+    drop(watch);
+    git_init(&root.join("second"));
+    wait_for("the new child", || session.children().len() == 2);
+}
+
+#[test]
+fn attaching_a_watcher_walks_without_the_pause_after_a_slow_walk() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(temp.path()).unwrap();
+    git_init(&root.join("first"));
+    let storage = tempfile::tempdir().unwrap();
+    // A first walk this slow is followed by a pause of at least 25 seconds.
+    set_discovery_entry_delay(&root, Duration::from_millis(500));
+    let (_ctx, session) = started_session(&root, storage.path());
+    set_discovery_entry_delay(&root, Duration::ZERO);
+    git_init(&root.join("second"));
+    let attached = Instant::now();
+    watcher_attached(&root);
+    wait_for("the new child", || session.children().len() == 2);
+    assert!(attached.elapsed() < Duration::from_secs(20));
+}
+
+#[test]
+fn a_repository_added_while_nothing_watches_is_found_by_the_regular_check() {
     set_default_refresh_interval(Duration::from_millis(100));
     let temp = tempfile::tempdir().unwrap();
     let root = std::fs::canonicalize(temp.path()).unwrap();

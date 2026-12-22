@@ -22,6 +22,10 @@ const MAX_SEMANTIC_RETRY: Duration = Duration::from_secs(5);
 /// The shortest pause between two walks for repositories, however often files
 /// outside every known repository change.
 const MIN_WALK_PAUSE: Duration = Duration::from_secs(1);
+/// The pause between two walks when nothing asks for one and a watcher runs.
+/// Its events, its reported losses and its attachment each ask for a walk, so
+/// this one only catches a change the watcher never told of.
+const WATCHED_WALK_PAUSE: Duration = Duration::from_secs(5 * 60);
 /// The pause is also this many times as long as the last walk took, so walking
 /// a large folder again and again costs at most 2% of one core.
 const WALK_PAUSE_FACTOR: u32 = 50;
@@ -101,9 +105,15 @@ pub(super) fn run(weak: Weak<ParentSession>) {
         if !paused {
             start_semantic(&session);
             let check = Instant::now() >= next_pointer_check;
-            // A change outside every known repository starts a walk soon. The
-            // regular check walks too, for repositories no event told of.
-            let walk = check && last_walk.paused(session.pointer_interval)
+            // A change outside every known repository starts a walk soon.
+            // Without a watcher no event tells of one, so every check walks.
+            let unasked = if session.watcher.watched() {
+                WATCHED_WALK_PAUSE
+            } else {
+                session.pointer_interval
+            };
+            let walk = session.walk_now.swap(false, Ordering::SeqCst)
+                || check && last_walk.paused(unasked)
                 || session.wants_walk() && last_walk.paused(MIN_WALK_PAUSE);
             if walk {
                 let Some((walked, added)) = discover(&session) else {
@@ -137,6 +147,7 @@ pub(super) fn run(weak: Weak<ParentSession>) {
 /// `None` when the session ended meanwhile. A child already served stays the
 /// same `Child`, with the search engine and results it holds.
 fn discover(session: &Arc<ParentSession>) -> Option<(LastWalk, Vec<Arc<Child>>)> {
+    session.walks.fetch_add(1, Ordering::SeqCst);
     super::wait_for_discovery_hold(session.root());
     let mark = read(&session.known).unchecked.mark();
     let started = Instant::now();
