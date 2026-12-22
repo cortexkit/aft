@@ -4410,8 +4410,8 @@ impl AppContext {
         git_common_dir: Option<&Path>,
         timings: &mut crate::root_identity::key::ArtifactCacheKeyTimings,
     ) -> Result<Option<String>, crate::root_identity::key::ArtifactCacheKeyProbeError> {
-        // A refused replay may have cached a key before it could commit.
-        if !crate::root_identity::key::bind_git::replaying() {
+        use crate::root_identity::key::bind_git;
+        if bind_git::can_reuse_key(&self.degraded_reasons.lock()) {
             let waiting = Instant::now();
             let keys = self.configure_artifact_cache_keys.lock();
             timings.context_memo_wait += waiting.elapsed();

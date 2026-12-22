@@ -26,6 +26,18 @@ pub fn retry_pending(reasons: &[String]) -> bool {
         .any(|reason| matches!(reason.as_str(), TIMED_OUT | RETAINED))
 }
 
+/// A memo can predate a topology timeout, or come from a replay refused
+/// after key resolution. Neither can certify a recovery or an explicit reopen.
+pub fn can_reuse_key(reasons: &[String]) -> bool {
+    !replaying()
+        && !reasons.iter().any(|reason| {
+            matches!(
+                reason.as_str(),
+                TIMED_OUT | EXHAUSTED | RETAINED | RETAINED_EXHAUSTED
+            )
+        })
+}
+
 #[derive(Default)]
 struct Bind {
     deadline: Option<Instant>,

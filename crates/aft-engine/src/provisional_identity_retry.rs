@@ -966,6 +966,32 @@ mod tests {
     }
 
     #[test]
+    fn equivalent_bind_supersedes_a_claim_without_changing_generation() {
+        let (ctx, request) = git_retry();
+        let slot = ctx.provisional_identity_retry();
+        let claim = Arc::new(());
+        let retry = {
+            let mut state = slot.0.lock();
+            let pending = state.pending.as_mut().unwrap();
+            pending.claim = Arc::downgrade(&claim);
+            pending.clone()
+        };
+        assert_eq!(stale_reason(&ctx, &retry), None);
+        let replay = PreparedReplay {
+            root: retry.root.clone(),
+            retry: Arc::new(parking_lot::Mutex::new(Some(retry))),
+            _claim: Some(claim),
+        };
+        ctx.note_connect_started();
+        note_configure_outcome(&ctx, &request, true);
+        let response = replay.run(&ctx, |_| panic!("stale handoff"));
+        assert_eq!(response.data["skipped"], "superseded");
+        let current = slot.0.lock().pending.clone().unwrap();
+        assert_eq!(current.connect_generation, ctx.connect_generation());
+        assert_eq!(stale_reason(&ctx, &current), None);
+    }
+
+    #[test]
     fn refused_connect_does_not_keep_failed_git_evidence() {
         with_clock_for_test(|| {
             let (ctx, _) = git_retry();

@@ -864,9 +864,8 @@ fn resolve_root_identity_with_reader(
                 // legacy memo alone cannot authorize a first bind on timeout.
                 if let Some(identity) = saved {
                     timings.retained_after_timeout = true;
-                    if let Identity::Git { root_commit, .. } = identity {
-                        bind_git::retain_family(probe_root, root_commit);
-                    }
+                    // The repository at this path may have been replaced. A
+                    // saved artifact key cannot choose its checkout store.
                     return Ok(IdentityChoice::retained(identity.clone()));
                 }
                 failure = ArtifactCacheKeyFailure::GitTimedOut;
@@ -4503,11 +4502,12 @@ pub(crate) mod tests {
         let directory = tempfile::tempdir().unwrap();
         let storage = directory.path().join("storage");
         let root = git_like_root(&directory, "repo");
+        root_commit_test_git(&root, &["init", "--quiet"]);
         let roots = "b".repeat(40);
         let saved = {
             let _probe = force_git_root_commit_probe_commits_for_test(BTreeMap::from([(
                 root.clone(),
-                roots.clone(),
+                roots,
             )]));
             artifact_cache_key_with_memo(&root, &root, &storage, None).unwrap()
         };
@@ -4522,8 +4522,8 @@ pub(crate) mod tests {
             );
             assert_eq!(timings.git_spawns, 0);
             assert!(timings.retained_after_timeout);
-            assert_eq!(root_commit_identity_or_folder(&root).unwrap(), Some(roots));
-            assert!(root_commit_identity_or_folder(directory.path()).is_err());
+            assert!(bind_git::retained_family(&root).is_none());
+            assert!(root_commit_identity_or_folder(&root).is_err());
         });
         assert_eq!(fs::read(record).unwrap(), before);
         assert!(bind_git::deadline().is_none());

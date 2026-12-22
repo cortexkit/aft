@@ -171,6 +171,21 @@ fn bind_failures() -> &'static std::sync::Mutex<std::collections::HashMap<PathBu
     FAILURES.get_or_init(Default::default)
 }
 
+/// A committed Git recovery makes a failed family lookup retryable immediately.
+/// Keep the backoff for unrelated failures, in particular a refused store.
+#[doc(hidden)]
+pub fn retry_identity_bind(root: &Path) {
+    let mut failures = bind_failures()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if failures
+        .get(root)
+        .is_some_and(|failure| matches!(failure.error, DataError::Identity(_)))
+    {
+        failures.remove(root);
+    }
+}
+
 struct BindFailure {
     retry_at: Instant,
     in_a_row: u32,
