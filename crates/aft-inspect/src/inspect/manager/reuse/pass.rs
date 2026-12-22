@@ -259,7 +259,9 @@ impl InspectManager {
             &public_api_files,
             &roles,
             &mut timings,
-            crate::inspect::scanners::dead_code::section::Use::Kept,
+            crate::inspect::scanners::dead_code::section::Use::Kept(Some(
+                self.stale_rollups.dead_code(),
+            )),
             None,
         )?;
         crate::inspect::job::attach_dead_code_language_coverage(&mut aggregate, &job.scope_files);
@@ -404,6 +406,7 @@ impl InspectManager {
         }
         let mut aggregate_job = job.clone();
 
+        let census = crate::inspect::inventory::current(&job.project_root);
         for record in cached_records {
             if crate::executor::current_job_cancelled() {
                 return Err("tier2 pass cancelled during freshness scan"
@@ -429,7 +432,7 @@ impl InspectManager {
             }
 
             let absolute = job.project_root.join(&record.file_path);
-            match verify_contribution_file(&absolute, &record.freshness) {
+            match verify_contribution_in_census(census.as_deref(), &absolute, &record.freshness) {
                 ContributionFreshness::Fresh {
                     metadata_changed,
                     freshness,

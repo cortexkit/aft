@@ -2866,6 +2866,54 @@ mod explicit_target_regressions {
     }
 
     #[test]
+    fn indexed_glob_without_matches_counts_the_listing_and_names_ignored_folders() {
+        let project = ignored_reports_project();
+        let mut aft = AftProcess::spawn();
+        configure_with_index(&mut aft, project.path());
+        wait_for_index_ready(
+            &mut aft,
+            || json!({"id":"ready", "command":"grep", "pattern":"anchor"}),
+        );
+        let mut glob = |path: Option<&str>| {
+            let mut request = reports_request("glob", path);
+            request["pattern"] = json!("**/*.missing");
+            let response = send(&mut aft, request);
+            assert_eq!(response["success"], true, "{response}");
+            assert_eq!(response["total"], 0, "{response}");
+            assert_eq!(response["complete"], true, "{response}");
+            assert!(response["fallback"].is_null(), "{response}");
+            assert!(response.get("ignored_items").is_none(), "{response}");
+            assert_eq!(
+                response["files_excluded_by_patterns"], response["files_examined"],
+                "{response}"
+            );
+            response
+        };
+
+        let root = glob(None);
+        let examined = root["files_examined"].as_u64().unwrap();
+        assert!(examined > 0, "{root}");
+        assert_eq!(
+            root["text"].as_str().unwrap(),
+            format!(
+                "0 files matching **/*.missing\n\n\
+                 (0 files searched: the include pattern matched none of {examined} files; nothing was searched.)\n\n\
+                 Not searched (ignore rules): ignored-by-gitignore/ in this folder. Name a path inside one to search it."
+            )
+        );
+        assert_eq!(root["ignored_entries"], json!(["ignored-by-gitignore/"]));
+        assert_eq!(root["ignored_entries_total"], 1, "{root}");
+
+        let source = glob(Some("src"));
+        assert_eq!(
+            source["text"].as_str().unwrap(),
+            "0 files matching **/*.missing\n\n\
+             (0 files searched: the include pattern matched none of 1 files; nothing was searched.)"
+        );
+        assert!(aft.shutdown().success());
+    }
+
+    #[test]
     fn empty_reports_scope_names_ignore_and_include_exclusions() {
         for indexed in [false, true] {
             let project = ignored_reports_project();
