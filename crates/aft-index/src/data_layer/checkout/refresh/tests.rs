@@ -197,3 +197,59 @@ fn a_refresh_that_allocates_past_its_own_ceiling_still_falls_back() {
         }
     );
 }
+
+/// The files an earlier refresh resolved go only once nothing can use them,
+/// and the refresh after that answers as a checkout that kept them.
+#[test]
+fn a_resolved_overlay_goes_once_an_edit_waits_and_its_engine_is_gone() {
+    let (root, _store, checkout) = edited_checkout(b"superseded overlay");
+    checkout.refresh_callgraph().unwrap().unwrap();
+    assert!(checkout.refreshed_files() > 0);
+    assert!(!checkout.release_superseded_overlay(), "nothing waits");
+
+    std::fs::write(
+        root.path().join("more.go"),
+        "package p\nfunc More(t T) { t.Run() }\n",
+    )
+    .unwrap();
+    checkout.record_paths(&[b"more.go".to_vec()]).unwrap();
+    assert!(
+        !checkout.release_superseded_overlay(),
+        "the engine can go on from what it resolved"
+    );
+    assert!(checkout.engine.release_idle_for_test(|| {}));
+    assert!(checkout.overlay_superseded());
+    let epoch = checkout.memory_epoch();
+    assert!(checkout.release_superseded_overlay());
+    assert!(checkout.memory_epoch() > epoch);
+    assert_eq!(checkout.refreshed_files(), 0);
+    assert_eq!(checkout.changed_paths(), 2);
+    assert_eq!(checkout.status().callgraph_pending, 2);
+    assert!(!checkout.release_superseded_overlay());
+
+    checkout.refresh_callgraph().unwrap().unwrap();
+    assert_eq!(checkout.status().callgraph_pending, 0);
+    checkout.publish_changes().unwrap().unwrap();
+    let store = tempfile::tempdir().unwrap();
+    let cold = Checkout::bind(
+        Arc::new(DataLayer::new(8 << 20, 2)),
+        store.path(),
+        FamilyId::from_digest(Digest128::of(b"superseded overlay")),
+        root.path(),
+    )
+    .unwrap();
+    cold.build().unwrap();
+    let callers = |checkout: &Checkout| {
+        crate::data_layer::checkout::composed_checks::callers_of(
+            &checkout.view().unwrap(),
+            "run.go",
+            "Run",
+        )
+    };
+    assert_eq!(callers(&checkout), callers(&cold));
+    assert!(
+        callers(&checkout).contains("More"),
+        "{}",
+        callers(&checkout)
+    );
+}

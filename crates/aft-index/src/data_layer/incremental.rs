@@ -44,9 +44,9 @@ fn is_config_named(path: &str, name: &str) -> bool {
 use aft_store::graph::TermKind;
 
 use super::callgraph::{
-    bind_all_checked, dispatch_targets, resolve_files, resolve_files_checked, resolver_index,
-    BindCache, CheckoutFacts, CheckoutInputs, FileResolution, MethodCallInputs, OwnedHeapMemo,
-    Resolutions,
+    bind_all, bind_all_checked, dispatch_targets, resolve_files, resolve_files_checked,
+    resolver_index, BindCache, CheckoutFacts, CheckoutInputs, FileResolution, MethodCallInputs,
+    OwnedHeapMemo, Resolutions,
 };
 use super::graph_store::StoredSlices;
 use super::refresh_budget::{RefreshBudget, RefreshLimit, Stage};
@@ -138,13 +138,27 @@ fn admit<'a>(
 /// filed since; every other file is found through the terms the
 /// publication stored for it (see `graph_store::input_terms`). A file set
 /// again or removed here replaces its stored terms.
+///
+/// Like the stored terms, keys are filed by hash, and files by a number: a
+/// change to a widely declared method name files hundreds of files under
+/// hundreds of keys each, and holding both as text took over 80 MB until the
+/// publication.
 #[derive(Debug)]
 struct Readers {
     kind: TermKind,
-    by_key: HashMap<String, HashSet<String>>,
-    keys_of: HashMap<String, BTreeSet<String>>,
+    /// The numbers of the files filed under each key's [`Self::hash`], in
+    /// ascending order.
+    by_key: HashMap<u64, Vec<u32>>,
+    /// The key hashes each file is filed under.
+    keys_of: HashMap<u32, Box<[u64]>>,
+    /// Every file ever filed; its number is its position.
+    files: Vec<String>,
+    numbers: HashMap<String, u32>,
     /// Files whose stored terms of this kind no longer apply.
     replaced: HashSet<String>,
+    /// Each key hash's text, kept only by the check that lists missing
+    /// stored terms (see [`LiveCheckout::stored_readers_missing`]).
+    names: Option<HashMap<u64, String>>,
     owned_heap: OwnedHeapMemo,
 }
 
@@ -154,44 +168,76 @@ impl Readers {
             kind,
             by_key: HashMap::new(),
             keys_of: HashMap::new(),
+            files: Vec::new(),
+            numbers: HashMap::new(),
             replaced: HashSet::new(),
+            names: None,
             owned_heap: OwnedHeapMemo::default(),
         }
     }
 
-    fn set(&mut self, file: &str, keys: BTreeSet<String>) {
-        self.remove(file);
-        for key in &keys {
-            self.by_key
-                .entry(key.clone())
-                .or_default()
-                .insert(file.to_string());
+    fn hash(key: &str) -> u64 {
+        use std::hash::{DefaultHasher, Hasher as _};
+        let mut hasher = DefaultHasher::new();
+        hasher.write(key.as_bytes());
+        hasher.finish()
+    }
+
+    fn number(&mut self, file: &str) -> u32 {
+        if let Some(number) = self.numbers.get(file) {
+            return *number;
         }
-        self.keys_of.insert(file.to_string(), keys);
+        let number = u32::try_from(self.files.len()).expect("a checkout holds under 2^32 files");
+        self.files.push(file.to_string());
+        self.numbers.insert(file.to_string(), number);
+        number
+    }
+
+    fn set(&mut self, file: &str, keys: &BTreeSet<String>) {
+        self.remove(file);
+        let number = self.number(file);
+        let mut hashes = keys.iter().map(|key| Self::hash(key)).collect::<Vec<_>>();
+        hashes.sort_unstable();
+        hashes.dedup();
+        for hash in &hashes {
+            let files = self.by_key.entry(*hash).or_default();
+            if let Err(at) = files.binary_search(&number) {
+                files.insert(at, number);
+            }
+        }
+        if let Some(names) = &mut self.names {
+            names.extend(keys.iter().map(|key| (Self::hash(key), key.clone())));
+        }
+        self.keys_of.insert(number, hashes.into_boxed_slice());
     }
 
     fn remove(&mut self, file: &str) {
         // `set` also comes through here, including when a file is first seen.
         self.owned_heap.invalidate();
         self.replaced.insert(file.to_string());
-        let Some(keys) = self.keys_of.remove(file) else {
+        let Some(number) = self.numbers.get(file) else {
             return;
         };
-        for key in keys {
-            if let Some(files) = self.by_key.get_mut(&key) {
-                files.remove(file);
+        let Some(hashes) = self.keys_of.remove(number) else {
+            return;
+        };
+        for hash in &hashes {
+            if let Some(files) = self.by_key.get_mut(hash) {
+                if let Ok(at) = files.binary_search(number) {
+                    files.remove(at);
+                }
                 if files.is_empty() {
-                    self.by_key.remove(&key);
+                    self.by_key.remove(hash);
                 }
             }
         }
     }
 
     /// The files that recorded one of `keys`: those filed in memory, and
-    /// those `stored` files under it that were not filed again since. A
-    /// stored term is a hash, so a few extra files may be listed; every
-    /// caller checks or redoes a listed file, so an extra one costs work,
-    /// never correctness.
+    /// those `stored` files under it that were not filed again since. Both
+    /// file keys by hash, so a few extra files may be listed; every caller
+    /// checks or redoes a listed file, so an extra one costs work, never
+    /// correctness.
     fn of<'k>(
         &self,
         keys: impl IntoIterator<Item = &'k String>,
@@ -199,11 +245,13 @@ impl Readers {
         guard: Option<&RefreshMemory>,
     ) -> Result<BTreeSet<String>, RefreshStop> {
         let mut files = BTreeSet::new();
+        // Many keys share their readers, so each file's path is copied once.
+        let mut found = HashSet::new();
         for key in keys {
-            if let Some(found) = self.by_key.get(key) {
-                for file in found {
-                    guard.file()?;
-                    files.insert(file.clone());
+            for number in self.by_key.get(&Self::hash(key)).into_iter().flatten() {
+                guard.file()?;
+                if found.insert(*number) {
+                    files.insert(self.files[*number as usize].clone());
                 }
             }
             if let Some(stored) = stored {
@@ -260,6 +308,20 @@ impl ReverseInputs {
         }
     }
 
+    /// Keeps each key's text beside its hash, for listing keys.
+    fn naming_keys(mut self) -> Self {
+        for readers in [
+            &mut self.binding,
+            &mut self.resolution,
+            &mut self.dispatch,
+            &mut self.sites,
+            &mut self.subjects,
+        ] {
+            readers.names = Some(HashMap::new());
+        }
+        self
+    }
+
     fn binding_of<'k>(
         &self,
         keys: impl IntoIterator<Item = &'k String>,
@@ -301,7 +363,7 @@ impl ReverseInputs {
     }
 
     fn note_prebound(&mut self, file: &str, binding: &ViewBindingDependencies) {
-        self.binding.set(file, binding.dependencies.clone());
+        self.binding.set(file, &binding.dependencies);
     }
 
     fn note_resolution(
@@ -310,17 +372,16 @@ impl ReverseInputs {
         resolution: &FileResolution,
         facts: &CheckoutFacts<'_>,
     ) {
-        self.resolution
-            .set(file, resolution.binding.dependencies.clone());
+        self.resolution.set(file, &resolution.binding.dependencies);
         match &resolution.dispatch {
             Some(dispatch) => {
                 let mut keys = dispatch.trace.dependencies();
                 keys.extend(dispatch.trace.probes().iter().cloned());
-                self.dispatch.set(file, keys);
+                self.dispatch.set(file, &keys);
             }
             None => self.dispatch.remove(file),
         }
-        self.sites.set(file, resolution.site_dependencies.clone());
+        self.sites.set(file, &resolution.site_dependencies);
         self.note_subjects(file, resolution, facts);
     }
 
@@ -353,7 +414,7 @@ impl ReverseInputs {
         if resolution.binding.unattributed {
             keys.insert(String::from_utf8_lossy(UNATTRIBUTED_TERM).into_owned());
         }
-        self.subjects.set(file, keys);
+        self.subjects.set(file, &keys);
     }
 
     fn remove(&mut self, file: &str) {
@@ -422,15 +483,15 @@ impl LiveCheckout {
         let facts = CheckoutFacts {
             inputs: &self.inputs,
         };
-        let mut built = ReverseInputs::new(None);
+        let mut built = ReverseInputs::new(None).naming_keys();
         let paths = self.inputs.parses.keys().collect::<Vec<_>>();
-        if let Err(error) = self.bound.bind_missing(&self.inputs, &paths) {
-            return vec![format!("binding every file failed: {error}")];
-        }
-        for path in paths {
-            if let Some(bound) = self.bound.get(path) {
-                built.note_prebound(path, &bound.binding);
+        match bind_all(&self.inputs, &paths) {
+            Ok(bound) => {
+                for (path, bound) in &bound {
+                    built.note_prebound(path, bound.binding());
+                }
             }
+            Err(error) => return vec![format!("binding every file failed: {error}")],
         }
         for (path, file) in self.resolved.iter() {
             built.note_resolution(path, file, &facts);
@@ -448,12 +509,17 @@ impl LiveCheckout {
             &built.subjects,
         ];
         for readers in kinds {
-            for (key, files) in &readers.by_key {
+            for (hash, key) in readers.names.iter().flatten() {
+                let Some(numbers) = readers.by_key.get(hash) else {
+                    continue;
+                };
+                let files = numbers
+                    .iter()
+                    .map(|number| &readers.files[*number as usize]);
                 let found = stored.files_recording(readers.kind, key.as_bytes());
                 lookups += 1;
                 postings += found.len();
                 let lost = files
-                    .iter()
                     .filter(|file| !found.contains(*file))
                     .collect::<Vec<_>>();
                 if !lost.is_empty() && missing.len() < 50 {
@@ -632,7 +698,7 @@ impl LiveCheckout {
         let facts = CheckoutFacts { inputs: &inputs };
         for path in inputs.parses.keys() {
             let bound = bound.get(path).expect("every parsed file was bound");
-            reverse.note_prebound(path, &bound.binding);
+            reverse.note_prebound(path, bound.binding());
         }
         for (path, file) in &resolved {
             reverse.note_resolution(path, file, &facts);
@@ -670,7 +736,7 @@ impl LiveCheckout {
         let reverse = ReverseInputs::new(Some(stored));
         Ok(Self {
             inputs,
-            bound: BindCache::default(),
+            bound: BindCache::surfaces(),
             resolved,
             calls,
             reverse,
@@ -801,6 +867,12 @@ impl LiveCheckout {
             self.bound.take_bound_on_first_use(),
             self.calls.take_computed_while_resolving(),
         )
+    }
+
+    /// The files held bound, and those held with their binding.
+    #[cfg(test)]
+    pub(crate) fn bound_files_for_test(&self) -> (BTreeSet<String>, BTreeSet<String>) {
+        self.bound.files_for_test()
     }
 
     /// The files whose recorded method-call sites read the method `name`:
@@ -1062,12 +1134,14 @@ impl LiveCheckout {
         let new_bound = bind_all_checked(inputs, &rebind_refs, guard)?;
         stats.rebound = rebind.len();
         // What each rebound file was bound to before: its cached binding,
-        // which holds for the old inputs, or for a file never bound since
-        // the engine started, a binding under the old inputs now.
+        // which holds for the old inputs, or for a file whose binding the
+        // cache does not hold, a binding under the old inputs now.
         let unbound = rebind
             .iter()
             .chain(&removed_parses)
-            .filter(|path| self.bound.get(path).is_none() && old.parses.contains_key(path))
+            .filter(|path| {
+                self.bound.get_with_binding(path).is_none() && old.parses.contains_key(path)
+            })
             .collect::<Vec<_>>();
         let mut old_bound = bind_all_checked(&old, &unbound, guard)?
             .into_iter()
@@ -1075,7 +1149,7 @@ impl LiveCheckout {
             .collect::<HashMap<_, _>>();
         for path in rebind.iter().chain(&removed_parses) {
             guard.file()?;
-            if let Some(bound) = self.bound.get(path) {
+            if let Some(bound) = self.bound.get_with_binding(path) {
                 old_bound.insert(path.clone(), bound);
             }
         }
@@ -1111,14 +1185,15 @@ impl LiveCheckout {
         let mut references_changed = BTreeSet::new();
         for path in &rebind {
             guard.file()?;
-            let new = &new_bound[path.as_str()].binding;
+            let new = new_bound[path.as_str()].binding();
             match old_bound.get(path) {
                 Some(old) => {
-                    if !old.binding.same_surface(new) {
+                    let old = old.binding();
+                    if !old.same_surface(new) {
                         surfaces_changed.insert(path.clone());
-                        surface_keys.extend(old.binding.changed_surface_keys(new, path));
+                        surface_keys.extend(old.changed_surface_keys(new, path));
                     }
-                    if old.binding.references != new.references {
+                    if old.references != new.references {
                         references_changed.insert(path.clone());
                     }
                 }
@@ -1151,7 +1226,7 @@ impl LiveCheckout {
             .update_lists(&self.inputs, contents.iter().chain(&membership));
         for (path, bound) in new_bound {
             guard.file()?;
-            self.reverse.note_prebound(&path, &bound.binding);
+            self.reverse.note_prebound(&path, bound.binding());
             self.bound.set(path, bound);
         }
         stats.bind_ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -1286,7 +1361,7 @@ impl LiveCheckout {
                     .bound
                     .get(path)
                     .expect("rebound just now")
-                    .binding
+                    .binding()
                     .clone();
                 binding.reuse_resolution(&old.binding);
                 // As a resolution built in memory: no surface (see
@@ -1404,7 +1479,7 @@ impl LiveCheckout {
         {
             guard.file()?;
             self.resolved.set_encoded_sites(&path, encoded);
-            self.reverse.sites.set(&path, dependencies);
+            self.reverse.sites.set(&path, &dependencies);
         }
         stats.sites_resolved = paths.len();
         stats.sites_ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -1445,13 +1520,19 @@ impl aft_store::heap::HeapBytes for Readers {
             kind,
             by_key,
             keys_of,
+            files,
+            numbers,
             replaced,
+            names,
             owned_heap,
         } = self;
         owned_heap.measure(|| {
             kind.heap_bytes(seen)
                 + by_key.heap_bytes(seen)
                 + keys_of.heap_bytes(seen)
+                + files.heap_bytes(seen)
+                + numbers.heap_bytes(seen)
+                + names.heap_bytes(seen)
                 + replaced.heap_bytes(seen)
         })
     }
@@ -1537,5 +1618,56 @@ impl LiveCheckout {
             ("engine_method_calls", calls.heap_bytes(seen)),
             ("engine_reverse_inputs", reverse.heap_bytes(seen)),
         ]
+    }
+}
+
+#[cfg(test)]
+mod readers_tests {
+    use super::*;
+    use aft_store::heap::heap_bytes_of;
+
+    fn keys(range: std::ops::Range<usize>) -> BTreeSet<String> {
+        range
+            .map(|key| format!("method\0name_{key}\0crates/demo/src/some/folder/file_{key}.rs"))
+            .collect()
+    }
+
+    #[test]
+    fn readers_list_each_keys_files_as_files_are_set_again_and_removed() {
+        let mut readers = Readers::new(TermKind::SiteKey);
+        let of = |readers: &Readers, key: usize| {
+            readers
+                .of(&keys(key..key + 1), None, None)
+                .unwrap()
+                .into_iter()
+                .collect::<Vec<_>>()
+        };
+        readers.set("c.rs", &keys(0..3));
+        readers.set("a.rs", &keys(1..4));
+        assert_eq!(of(&readers, 0), ["c.rs"]);
+        assert_eq!(of(&readers, 1), ["a.rs", "c.rs"]);
+        readers.set("c.rs", &keys(3..5));
+        assert_eq!(of(&readers, 0), Vec::<String>::new());
+        assert_eq!(of(&readers, 3), ["a.rs", "c.rs"]);
+        readers.remove("a.rs");
+        readers.remove("never.rs");
+        assert_eq!(of(&readers, 1), Vec::<String>::new());
+        assert_eq!(of(&readers, 3), ["c.rs"]);
+        readers.remove("c.rs");
+        assert!(readers.by_key.is_empty() && readers.keys_of.is_empty());
+        assert_eq!(readers.replaced.len(), 3);
+    }
+
+    /// One edit to a widely declared method name files hundreds of files
+    /// under hundreds of keys each.
+    #[test]
+    fn a_broad_refresh_files_its_readers_without_copying_their_text() {
+        let mut readers = Readers::new(TermKind::SiteKey);
+        let (files, shared) = (200, keys(0..300));
+        for file in 0..files {
+            readers.set(&format!("crates/demo/src/caller_{file}.rs"), &shared);
+        }
+        let per_pair = heap_bytes_of(&readers) / (files * shared.len());
+        assert!(per_pair < 24, "{per_pair} bytes for each file and key");
     }
 }

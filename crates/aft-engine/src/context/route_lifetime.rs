@@ -65,6 +65,34 @@ impl AppContext {
         }
     }
 
+    /// Lets go of resolved call-graph files that no refresh can use any more
+    /// (see [`Checkout::overlay_superseded`]), if no route is bound: readers
+    /// of a bound root would see more edits pending until its next call-graph
+    /// query. The check waits for nothing, since the idle reaper calls this
+    /// for every unbound root on each sweep; the release, which frees many
+    /// small allocations, runs on its own thread. True when one was started.
+    ///
+    /// [`Checkout::overlay_superseded`]: aft_index::data_layer::checkout::Checkout::overlay_superseded
+    pub fn release_superseded_overlay_in_background(self: &Arc<Self>) -> bool {
+        let superseded = self.subc_unbound_quiesced()
+            && self.data_checkout.try_lock().is_some_and(|checkout| {
+                checkout
+                    .as_ref()
+                    .is_some_and(|checkout| checkout.checkout().overlay_superseded())
+            });
+        if !superseded {
+            return false;
+        }
+        let ctx = Arc::clone(self);
+        std::thread::spawn(move || {
+            let checkout = ctx.data_checkout.lock().clone();
+            if let Some(checkout) = checkout.filter(|_| ctx.subc_unbound_quiesced()) {
+                checkout.checkout().release_superseded_overlay();
+            }
+        });
+        true
+    }
+
     /// Run the idle release again for an evicted root whose filters were kept
     /// because it still held background task records, once the last record
     /// is gone. The idle reaper calls this on every sweep for evicted,

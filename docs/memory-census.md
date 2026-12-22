@@ -114,9 +114,9 @@ The richer status semantic estimate separates `serving_index_bytes` and
 
 `process.owners_attributed_bytes` is the sum of the process-wide `owners` rows
 that no root's planes count, and is included in `total_attributed_bytes` and in
-both unattributed residuals. `live_checkouts`, `live_checkout_engines`,
-`live_generations` and `detached_drop_queue` are left out of it: they restate
-bytes the root rows already hold. `step_order` and `route_order` are listed but
+both unattributed residuals. `live_checkouts`, `live_checkout_engines` and
+`live_generations` are left out of it: they restate bytes the root rows
+already hold. `step_order` and `route_order` are listed but
 not summed. The `total_attributed_bytes` in `health.check` metrics does not
 include `owners_attributed_bytes`.
 

@@ -47,6 +47,10 @@ impl fmt::Display for RefreshWork<'_> {
     }
 }
 
+fn superseded(live: &Live) -> bool {
+    !live.building && live.refreshed.is_some() && !live.callgraph_pending.is_empty()
+}
+
 impl Checkout {
     #[doc(hidden)]
     pub fn refresh_counts(&self) -> RefreshCounts {
@@ -55,6 +59,43 @@ impl Checkout {
             guard_fallbacks: self.refresh_counts.guard_fallbacks.load(Relaxed),
             precheck_fallbacks: self.refresh_counts.precheck_fallbacks.load(Relaxed),
         }
+    }
+
+    /// Whether the files resolved since the publication save the next refresh
+    /// nothing: an edit still waits to be resolved, so nothing can publish
+    /// them, and the engine that resolved them is gone, so the refresh that
+    /// resolves the edit starts from the publication and resolves every
+    /// change again. Waits for no lock; a held one answers `false`.
+    #[must_use]
+    pub fn overlay_superseded(&self) -> bool {
+        self.engine.try_lock().is_ok_and(|engine| engine.is_none())
+            && self.live.try_read().is_ok_and(|live| superseded(&live))
+    }
+
+    /// Lets go of those files when [`Self::overlay_superseded`]; every change
+    /// is then pending in the call graph, as after a fold. Until the next
+    /// refresh, readers that do not wait for one see the published graph for
+    /// all of them. True when something was let go.
+    pub fn release_superseded_overlay(&self) -> bool {
+        // Held throughout, so no refresh starts from what is let go here.
+        let Ok(engine) = self.engine.try_lock() else {
+            return false;
+        };
+        if engine.is_some() {
+            return false;
+        }
+        let released = {
+            let mut live = self.write_live();
+            if !superseded(&live) {
+                return false;
+            }
+            live.callgraph_pending = Arc::new(live.changes.keys().cloned().collect());
+            (live.graph.take(), live.refreshed.take())
+        };
+        self.touch_memory();
+        drop(engine);
+        drop(released);
+        true
     }
 
     /// Resolves the call graph again for the paths changed since the

@@ -99,7 +99,7 @@ pub(crate) fn resolve_reusing(
                         return ((*path).clone(), None, Vec::new());
                     };
                     let own = bound.get(path).expect("every parsed file was bound");
-                    let bound = &own.binding;
+                    let bound = own.binding();
                     let checkout = CheckoutFacts { inputs };
                     let mut rejections = Vec::new();
                     for variant in variants {

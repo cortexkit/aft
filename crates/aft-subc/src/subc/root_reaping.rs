@@ -347,6 +347,11 @@ pub(super) fn reap_idle_roots_with_presence(
             if has_bound_route || !meta.unbound_quiesced || meta.idle_artifacts_evicted {
                 continue;
             }
+            if !has_pending_bind {
+                if let Some(Some(ctx)) = executor.try_actor_context(root_id) {
+                    ctx.release_superseded_overlay_in_background();
+                }
+            }
             // A busy scheduler leaves the TTL unknown; the next sweep decides.
             let Some(ttl) = root_idle_ttl(executor, root_id) else {
                 continue;

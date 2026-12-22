@@ -3,12 +3,13 @@ use crate::memory::MemoryEstimate;
 
 /// Owners whose bytes are already in a root's planes: the checkout totals are
 /// the sums of the same walks, and the engines and publications are parts of
-/// them. Adding one to the attributed total would count it twice.
-const COUNTED_ON_ROOTS: [&str; 4] = [
+/// them. Adding one to the attributed total would count it twice. What waits
+/// in the detached drop queue has already left its root's row, so it is not
+/// one of these.
+const COUNTED_ON_ROOTS: [&str; 3] = [
     "live_checkouts",
     "live_checkout_engines",
     "live_generations",
-    "detached_drop_queue",
 ];
 
 /// Every process-wide owner's estimate, and the bytes of those no root's
@@ -114,7 +115,11 @@ mod tests {
         for name in COUNTED_ON_ROOTS {
             assert!(owners[name].is_object(), "no owner is named {name}");
         }
-        for name in ["applicability_completed_snapshots", "shell_task_records"] {
+        for name in [
+            "applicability_completed_snapshots",
+            "shell_task_records",
+            "detached_drop_queue",
+        ] {
             assert!(!COUNTED_ON_ROOTS.contains(&name));
             assert!(owners[name].is_object(), "no owner is named {name}");
         }

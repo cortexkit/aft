@@ -134,6 +134,41 @@ fn worker_only_publication_thresholds_do_not_schedule_follow_up_refreshes() {
     );
 }
 
+/// Readers of a bound root would see resolved edits as pending again, so only
+/// an unbound root lets go of an overlay no refresh can use.
+#[test]
+fn only_an_unbound_root_releases_a_superseded_overlay() {
+    let long = Duration::from_secs(600);
+    let fixture = IndexFixture::new(long, long);
+    let ctx = Arc::new(compose_context(&fixture, AppContext::new));
+    ctx.mark_subc_bound();
+    let handle = fixture.checkout_handle();
+    let edit = |name: &str| {
+        let path = fixture.root().join(format!("src/{name}.rs"));
+        std::fs::write(&path, format!("pub fn {name}() {{}}\n")).unwrap();
+        fixture.note_paths(&[path]);
+    };
+    edit("resolved");
+    assert!(matches!(
+        handle.fresh_view(Duration::from_secs(60)),
+        aft_index::data_layer::runtime::Fresh::Ready(_)
+    ));
+    fixture.wait_for_work();
+    ctx.set_worker_only_routes(true);
+    edit("waiting");
+    let checkout = handle.checkout();
+    assert!(checkout.refreshed_files() > 0 && fixture.pending());
+    checkout.drop_engine_for_test();
+
+    assert!(!ctx.release_superseded_overlay_in_background());
+    assert!(checkout.refreshed_files() > 0);
+    ctx.mark_subc_unbound();
+    assert!(ctx.release_superseded_overlay_in_background());
+    wait_until(|| checkout.refreshed_files() == 0);
+    assert!(fixture.pending());
+    assert!(!ctx.release_superseded_overlay_in_background());
+}
+
 #[test]
 fn worker_only_rescans_refresh_only_when_a_bind_requests_them() {
     checks::worker_only_rescans_refresh_only_when_a_bind_requests_them(&routing_context);
