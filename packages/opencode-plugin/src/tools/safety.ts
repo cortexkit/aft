@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { coerceStringArray } from "@cortexkit/aft-bridge";
+import { requireStringArray } from "@cortexkit/aft-bridge";
 import type { ToolContext, ToolDefinition } from "@opencode-ai/plugin";
 import { tool } from "@opencode-ai/plugin";
 import { prepareToolMap } from "../normalize-schemas.js";
@@ -95,6 +95,7 @@ export function safetyTools(ctx: PluginContext): Record<string, ToolDefinition> 
       },
       execute: async (args, context): Promise<string> => {
         const op = args.op as string;
+        const files = requireStringArray(args.files, "aft_safety", "files");
 
         if ((op === "history" || op === "purge") && typeof args.path !== "string") {
           throw new Error(`'path' is required for '${op}' op`);
@@ -130,13 +131,8 @@ export function safetyTools(ctx: PluginContext): Record<string, ToolDefinition> 
         }
 
         if (op === "checkpoint") {
-          const coercedFiles = coerceStringArray(args.files);
           const checkpointFiles =
-            coercedFiles.length > 0
-              ? coercedFiles
-              : typeof args.path === "string"
-                ? [args.path]
-                : undefined;
+            files.length > 0 ? files : typeof args.path === "string" ? [args.path] : undefined;
           if (Array.isArray(checkpointFiles)) {
             const projectRoot = await resolveProjectRoot(ctx, context);
             const uniqueParents = new Set<string>();
@@ -167,9 +163,7 @@ export function safetyTools(ctx: PluginContext): Record<string, ToolDefinition> 
           if (typeof args.path === "string") {
             previewParams.file = resolvePathFromProjectRoot(projectRoot, args.path);
           }
-          const previewFiles = coerceStringArray(args.files).map((file) =>
-            resolvePathFromProjectRoot(projectRoot, file),
-          );
+          const previewFiles = files.map((file) => resolvePathFromProjectRoot(projectRoot, file));
           if (previewFiles.length > 0) previewParams.files = previewFiles;
           const preview = await callBridge(ctx, context, "checkpoint_paths", previewParams);
           if (preview.success === false) {
@@ -238,7 +232,7 @@ export function safetyTools(ctx: PluginContext): Record<string, ToolDefinition> 
         // Expand ~ on every path so Rust (which treats ~ literally) gets the real
         // target instead of creating/looking up a literal `~` path. Relative
         // paths are left for Rust to resolve against the project root.
-        const payloadFiles = coerceStringArray(args.files).map(expandTilde);
+        const payloadFiles = files.map(expandTilde);
         const filePathArg =
           typeof args.path === "string" ? expandTilde(args.path as string) : undefined;
         if (filePathArg !== undefined) rawArgs.filePath = filePathArg;

@@ -2,7 +2,7 @@
  * aft_safety — operation undo, per-file history, named checkpoints, restore, list.
  */
 
-import { coerceStringArray } from "@cortexkit/aft-bridge";
+import { requireStringArray } from "@cortexkit/aft-bridge";
 import { StringEnum } from "@earendil-works/pi-ai";
 import type { AgentToolResult, ExtensionAPI, Theme } from "@earendil-works/pi-coding-agent";
 import { type Static, Type } from "typebox";
@@ -234,9 +234,7 @@ export function registerSafetyTool(pi: ExtensionAPI, ctx: PluginContext): void {
         }
 
         const filePath = params.path ? await resolvePathArg(extCtx.cwd, params.path) : undefined;
-        // Coerce at the boundary: a bare-string/JSON-stringified `files` would
-        // otherwise crash the unchecked `.map` below before validation.
-        const fileInputs = coerceStringArray(params.files);
+        const fileInputs = requireStringArray(params.files, "aft_safety", "files");
         const files =
           fileInputs.length > 0
             ? await Promise.all(fileInputs.map((file) => resolvePathArg(extCtx.cwd, file)))
