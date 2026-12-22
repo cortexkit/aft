@@ -50,20 +50,36 @@ fn layer() -> Arc<DataLayer> {
     }))
 }
 
+/// How many generations a reader that publications do not otherwise move may
+/// fall behind. Reclaiming keeps every segment named since the oldest
+/// generation in use, so an idle reader keeps everything retired after it on
+/// disk. Reading a newer generation costs tens of milliseconds, so a reader
+/// moves once in this many publications instead of after each.
+const FAR_BEHIND: u64 = 16;
+
+/// Moves the readers of `publisher`'s family that this process holds forward
+/// to `generation`, just published, so the files of older ones can be
+/// deleted. An idle checkout that a route other than a worker's binds moves
+/// each time. Checkouts only workers bind, checkouts that are filling, the
+/// publisher's own index (a fill leaves it where it was) and every checkout's
+/// meaning search move once they are [`FAR_BEHIND`].
 pub(super) fn family_published(publisher: &Checkout, generation: Generation) {
     // The daemon owns the storage directory. A checkout in another process
     // keeps serving and protecting its old generation until it refreshes.
-    for sibling in super::bound_checkouts::newest_bound_checkouts() {
-        let work = &sibling.work;
-        if !std::ptr::eq(publisher, sibling.checkout())
-            && publisher.family_dir() == sibling.checkout().family_dir()
-            && work.maintains_folds()
-            && !work.running()
-            && !work.filling.load(Ordering::Acquire)
-        {
-            // This is opportunistic. A busy sibling or failed read keeps its
-            // original lease and can advance on the next publication.
-            let _ = sibling.checkout().advance_idle_publication(generation);
+    for bound in super::bound_checkouts::newest_bound_checkouts() {
+        let (work, checkout) = (&bound.work, bound.checkout());
+        if publisher.family_dir() != checkout.family_dir() {
+            continue;
+        }
+        // All of this is opportunistic. A busy reader or failed read keeps
+        // its original lease and can advance on the next publication.
+        let filling = work.filling.load(Ordering::Acquire);
+        if !filling {
+            work.meaning.catch_up(generation, FAR_BEHIND);
+        }
+        let follows = !std::ptr::eq(publisher, checkout) && work.maintains_folds() && !filling;
+        if !work.running() && (follows || checkout.generations_behind(generation) >= FAR_BEHIND) {
+            let _ = checkout.advance_idle_publication(generation);
         }
     }
 }
@@ -3226,6 +3242,9 @@ pub fn memory_figure_walks_for_test() -> usize {
 pub mod publication_fixture;
 
 mod gap_retry;
+
+#[cfg(test)]
+mod idle_readers;
 
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]

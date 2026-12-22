@@ -151,6 +151,23 @@ impl Checkout {
         self.adopt_publication(true)
     }
 
+    /// How many generations older than `newest` the one this checkout's
+    /// publication keeps on disk is; 0 when it has none, or its live state
+    /// is being changed.
+    pub(crate) fn generations_behind(&self, newest: aft_store::ids::Generation) -> u64 {
+        self.live
+            .try_read()
+            .ok()
+            .and_then(|live| {
+                live.published
+                    .as_ref()
+                    .map(|published| published.snapshot())
+            })
+            .map_or(0, |held| {
+                newest.get().saturating_sub(held.generation().get())
+            })
+    }
+
     /// Advances the served snapshot when a sibling publishes a newer copy
     /// of the same checkout state, without scanning or changing readiness.
     /// When the new generation still names every segment the publication

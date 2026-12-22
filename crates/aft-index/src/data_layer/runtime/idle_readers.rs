@@ -1,0 +1,214 @@
+//! How long idle readers keep retired segments on disk while another
+//! checkout of the repository keeps publishing.
+
+use super::publication_fixture::wait_until;
+use super::*;
+use std::process::Command;
+
+struct Worktrees {
+    busy: Arc<DataCheckout>,
+    idle: Arc<DataCheckout>,
+    _sandbox: tempfile::TempDir,
+}
+
+fn worktrees() -> Worktrees {
+    let sandbox = tempfile::tempdir().unwrap();
+    let busy = sandbox.path().join("busy");
+    let idle = sandbox.path().join("idle");
+    let storage = sandbox.path().join("store");
+    std::fs::create_dir(&busy).unwrap();
+    let git = |args: &[&str]| {
+        let result = Command::new("git")
+            .args(["-c", "user.name=AFT Test"])
+            .args(["-c", "user.email=aft@example.test"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .current_dir(&busy)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+    };
+    git(&["init"]);
+    git(&["commit", "--allow-empty", "-m", "Initial commit"]);
+    git(&["worktree", "add", "--detach", idle.to_str().unwrap()]);
+    let open = |root: &Path, content: &str| {
+        let root = root.canonicalize().unwrap();
+        std::fs::write(root.join("lib.rs"), content).unwrap();
+        let handle = DataCheckout::open_with_periods(
+            &root,
+            &storage,
+            None,
+            Planes::ALL,
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        assert!(matches!(
+            handle.fresh_view(Duration::from_secs(60)),
+            Fresh::Ready(_)
+        ));
+        wait_until(|| !handle.work.running());
+        handle.quiet_for_test().use_manual_clock_for_test();
+        handle.work.settle_for_test().use_manual_clock_for_test();
+        handle
+    };
+    let busy = open(&busy, "pub fn publisher() {}\n");
+    let idle = open(&idle, "pub fn original() {}\n");
+    assert_eq!(busy.checkout().family_dir(), idle.checkout().family_dir());
+    Worktrees {
+        busy,
+        idle,
+        _sandbox: sandbox,
+    }
+}
+
+/// Gives `handle` a meaning search that has read the store once.
+fn read_meaning(handle: &DataCheckout) -> Arc<VectorPlane> {
+    let config = crate::config::SemanticBackendConfig::default();
+    handle.configure_meaning_without_fill_for_test(Some(&config));
+    assert!(handle
+        .work
+        .meaning
+        .probe_plane_for_test(&handle.work.checkout, || {}));
+    let plane = handle.work.meaning.plane_for_test();
+    plane.refresh().unwrap();
+    plane
+}
+
+/// Publishes an edit and folds it: two generations, each of which retires a
+/// segment only this checkout read.
+fn publish_and_fold(busy: &DataCheckout, revision: usize) {
+    std::fs::write(
+        busy.root().join("lib.rs"),
+        format!("pub fn publisher_{revision}() {{}}\n"),
+    )
+    .unwrap();
+    let checkout = busy.checkout();
+    checkout.record_paths(&[b"lib.rs".to_vec()]).unwrap();
+    checkout.refresh_callgraph().unwrap();
+    assert!(checkout.publish_changes().unwrap().is_some());
+    assert!(matches!(checkout.fold().unwrap(), Folded::Done(_)));
+}
+
+/// Deletes what no reader needs, and returns how many segments the newest
+/// generation names and how many files are left.
+fn segments_after_reclaim(checkout: &Checkout) -> (usize, usize) {
+    let family = checkout.vector_parts().family;
+    family.try_write().unwrap().unwrap().reclaim().unwrap();
+    let named = family.snapshot().unwrap().manifest().segments().len();
+    let on_disk = std::fs::read_dir(family.dir().join("segments"))
+        .unwrap()
+        .count();
+    (named, on_disk)
+}
+
+fn far_behind() -> usize {
+    usize::try_from(FAR_BEHIND).unwrap()
+}
+
+#[test]
+fn an_idle_reader_pins_a_bounded_number_of_retired_segments() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Reader {
+        Head,
+        WorkerRoutesOnly,
+        MeaningSearch,
+        PublishersMeaningSearch,
+    }
+    for reader in [
+        Reader::Head,
+        Reader::WorkerRoutesOnly,
+        Reader::MeaningSearch,
+        Reader::PublishersMeaningSearch,
+    ] {
+        let family = worktrees();
+        let (busy, idle) = (&family.busy, &family.idle);
+        let plane = match reader {
+            Reader::Head => None,
+            Reader::WorkerRoutesOnly => {
+                idle.set_background_refresh(false);
+                None
+            }
+            Reader::MeaningSearch => Some(read_meaning(idle)),
+            Reader::PublishersMeaningSearch => Some(read_meaning(busy)),
+        };
+        let newest = || {
+            busy.checkout()
+                .vector_parts()
+                .family
+                .newest_generation()
+                .unwrap()
+        };
+        let mut moves = 0;
+        let mut before = 0;
+        for revision in 0..20 {
+            publish_and_fold(busy, revision);
+            let behind = plane.as_ref().map_or_else(
+                || idle.checkout().generations_behind(newest()),
+                |plane| plane.generations_behind(newest()),
+            );
+            assert!(behind < FAR_BEHIND, "{reader:?} fell {behind} behind");
+            moves += usize::from(behind <= before && revision > 0);
+            before = behind;
+        }
+        let (named, on_disk) = segments_after_reclaim(busy.checkout());
+        if reader == Reader::Head {
+            assert_eq!(on_disk, named, "{reader:?}");
+        } else {
+            // 40 generations, so a reader moves at most twice.
+            assert!((1..=2).contains(&moves), "{reader:?} moved {moves} times");
+            assert!(
+                on_disk <= named + far_behind(),
+                "{reader:?}: {on_disk} files for {named} segments"
+            );
+        }
+        let view = idle.view().unwrap();
+        let query = aft_store::text::plan_pattern("original", false).unwrap();
+        let found = view
+            .text_candidates(&query, aft_store::text::Scope::All)
+            .unwrap();
+        assert_eq!(found, [b"lib.rs".to_vec()], "{reader:?}");
+        assert!(view.callgraph_has_file("lib.rs"));
+    }
+}
+
+#[test]
+fn a_checkout_that_only_publishes_vectors_moves_its_own_index_forward() {
+    use aft_store::family::Publication;
+    use aft_store::vector::{ModelIdentity, TextDigest, VectorSectionsBuilder};
+
+    let family = worktrees();
+    let checkout = family.busy.checkout();
+    for round in 0..2 * far_behind() {
+        checkout
+            .disk_write_attempt(WriteClass::Large, |attempt| {
+                let mut vectors = VectorSectionsBuilder::new(ModelIdentity {
+                    name: "fixture".into(),
+                    revision: "1".into(),
+                    dimensions: 2,
+                    normalized: false,
+                    text_template: 1,
+                    chunk_template: 1,
+                })
+                .map_err(DataError::store)?;
+                vectors
+                    .add_vector(TextDigest::of(&round.to_le_bytes()), &[1.0, 0.0])
+                    .map_err(DataError::store)?;
+                let family = checkout.vector_parts().family;
+                let mut session = family.try_write().map_err(DataError::store)?.unwrap();
+                let mut pending = session.create_segment().map_err(DataError::store)?;
+                vectors.write(pending.writer()).map_err(DataError::store)?;
+                let segment = session.finish_segment(pending).map_err(DataError::store)?;
+                attempt.publish(
+                    &mut session,
+                    &Publication {
+                        add_segments: vec![segment],
+                        ..Publication::default()
+                    },
+                )
+            })
+            .unwrap();
+        let newest = checkout.vector_parts().family.newest_generation().unwrap();
+        assert!(checkout.generations_behind(newest) < FAR_BEHIND);
+    }
+}

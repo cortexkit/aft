@@ -1689,6 +1689,16 @@ impl VectorPlane {
         self.load().map(drop)
     }
 
+    /// How many generations older than `newest` the one the plane keeps on
+    /// disk is; 0 when it has read none.
+    pub(super) fn generations_behind(&self, newest: Generation) -> u64 {
+        let loaded = self.loaded.lock().expect("no panics while holding it");
+        match loaded._snapshot {
+            Some(_) => newest.get().saturating_sub(loaded.generation.get()),
+            None => 0,
+        }
+    }
+
     /// The producer whose vectors this plane reads and fills.
     #[must_use]
     pub fn producer(&self) -> &Producer {
