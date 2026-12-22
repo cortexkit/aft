@@ -16,10 +16,18 @@ BINARIES = ("ck-aft",)
 TARGETS = ("darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64", "windows-arm64", "windows-x64")
 NOTICE = "THIRD-PARTY-NOTICES.md"
 # The oldest public CortexKit core release whose daemon accepts this build.
-# AFT's settings declaration carries dependency marks (x-ck-requires,
-# x-ck-shown-when, x-ck-platforms) that only daemon 0.58 and later accept;
-# core 0.24.99 is the first public core release with that daemon.
-REQUIRES_CORE = "0.24.99"
+# AFT's settings declaration carries safety marks that older daemons refuse;
+# core 0.25.12 is the first public core release whose daemon accepts them
+# (issue #2031).
+REQUIRES_CORE = "0.25.12"
+# What `ck upgrade --undo` needs to know about AFT's data. Stores are databases
+# that it copies before an upgrade and puts back; the key is the file's path in
+# AFT's data folder. Formats are files that it leaves as they are, so it must
+# refuse to put back a program that reads only older ones. Retired stores and
+# everything AFT rebuilds from nothing are left out: losing them costs no data.
+STORES = ("aft.db",)
+FORMATS = ("backup_meta", "bash_task")
+MAX_FORMAT = 2**31 - 1
 
 
 def check_archives(directory: Path) -> list[Path]:
@@ -60,11 +68,30 @@ def check_archives(directory: Path) -> list[Path]:
     return [*archives, *sidecars.values()]
 
 
+def unique_keys(pairs: list[tuple[str, object]]) -> dict:
+    """Keep json.loads from silently using the last of several equal keys."""
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError(f"duplicate JSON keys among: {', '.join(sorted(key for key, _ in pairs))}")
+    return result
+
+
+def check_versions(manifest: dict, field: str) -> dict:
+    versions = manifest.get(field, {})
+    if not isinstance(versions, dict):
+        raise ValueError(f"{field} must be a JSON object")
+    for name, version in versions.items():
+        # bool is a subclass of int, so compare the exact type.
+        if type(version) is not int or not 1 <= version <= MAX_FORMAT:
+            raise ValueError(f"{field}.{name} must be an integer from 1 to {MAX_FORMAT}")
+    return versions
+
+
 def check_manifest(path: Path) -> None:
-    manifest = json.loads(path.read_text(encoding="utf-8"))
+    manifest = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_keys)
     if not isinstance(manifest, dict):
         raise ValueError("manifest must be a JSON object")
-    unknown = manifest.keys() - {"requires_core", "binaries"}
+    unknown = manifest.keys() - {"requires_core", "binaries", "stores", "formats"}
     if unknown:
         raise ValueError(f"unknown manifest keys: {', '.join(sorted(unknown))}")
     floor = manifest.get("requires_core")
@@ -80,6 +107,35 @@ def check_manifest(path: Path) -> None:
         if not isinstance(entry["reports"], str) or not entry["reports"].strip():
             raise ValueError(f"binaries.{name}.reports must be a non-empty string")
 
+    stores = check_versions(manifest, "stores")
+    for name in stores:
+        if re.search(r"[\\:]", name) or any(part in ("", ".", "..") for part in name.split("/")):
+            raise ValueError(f"stores key {name!r} must be a relative path with / separators")
+    formats = check_versions(manifest, "formats")
+    for name in formats:
+        if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", name):
+            raise ValueError(f"formats name {name!r} must be 1 to 64 of a-z, 0-9, '.', '_' and '-', starting with a letter or digit")
+    both = stores.keys() & formats.keys()
+    if both:
+        raise ValueError(f"names in both stores and formats: {', '.join(sorted(both))}")
+
+
+def read_formats(binary: Path) -> dict:
+    """The number the shipped program itself reports for each declared store and format."""
+    report = json.loads(
+        subprocess.check_output([binary, "--formats"], text=True, timeout=15), object_pairs_hook=unique_keys,
+    )
+    reported = report.get("stores") if isinstance(report, dict) else None
+    if not isinstance(reported, dict):
+        raise ValueError(f"{binary} --formats reports no stores object")
+    missing = [name for name in (*STORES, *FORMATS) if name not in reported]
+    if missing:
+        raise ValueError(f"{binary} --formats does not report: {', '.join(missing)}")
+    return {
+        "stores": {name: reported[name] for name in STORES},
+        "formats": {name: reported[name] for name in FORMATS},
+    }
+
 
 def assemble(directory: Path, output: Path, tag: str) -> None:
     assets = check_archives(directory)
@@ -89,8 +145,10 @@ def assemble(directory: Path, output: Path, tag: str) -> None:
     if reports != expected:
         raise ValueError(f"release binary reports {reports!r}, expected {expected!r}")
 
+    versions = read_formats(output / "aft-linux-x64")
+
     path = output / "release-manifest.json"
-    manifest = {"requires_core": REQUIRES_CORE, "binaries": {"ck-aft": {"reports": reports}}}
+    manifest = {"requires_core": REQUIRES_CORE, "binaries": {"ck-aft": {"reports": reports}}, **versions}
     path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     check_manifest(path)
     for asset in assets:

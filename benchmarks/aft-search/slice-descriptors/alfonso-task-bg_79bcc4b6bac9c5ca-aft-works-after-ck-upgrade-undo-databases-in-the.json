@@ -1,0 +1,9 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "note": "AFT accepts a database that an upgrade undo restored, writes the format floors ck reads, and names its stores and formats in the release manifest; no ranking or routing change."
+}
