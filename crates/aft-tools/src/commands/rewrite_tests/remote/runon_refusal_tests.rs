@@ -84,3 +84,65 @@ async fn background_runon_refusal_in_the_launch_reply_is_not_repeated_as_a_notic
         "the caller already has the refusal, and it is queued again: {queued:?}"
     );
 }
+
+thread_local! {
+    static RUNNING_RECORD_WRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The disk is full from the second write of the task's record on. The first
+/// one is what makes the task known to AFT.
+fn full_after_the_first_record_write() -> std::io::Result<()> {
+    let writes = RUNNING_RECORD_WRITES.with(|count| count.replace(count.get() + 1));
+    if writes == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::StorageFull,
+            "No space left on device",
+        ))
+    }
+}
+
+/// A launch that fails after its task was registered must end that task, not
+/// leave it listed as running with nothing working on it.
+#[tokio::test]
+async fn runon_launch_failing_on_a_full_disk_leaves_no_running_task() {
+    use aft_engine::test_bridge::bash_remote::{with_task_io_fault, TaskIoFault};
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = restarted_context(dir.path());
+    let daemon = return_daemon("failed-missing").await;
+    RUNNING_RECORD_WRITES.with(|count| count.set(0));
+    let reply = with_task_io_fault(
+        TaskIoFault::RunningHook(full_after_the_first_record_write),
+        || {
+            handle_with_policy(
+                &ctx,
+                Some(launch(daemon.connection().clone())),
+                serde_json::json!({
+                    "command": "uname -s", "runon": "linux",
+                }),
+            )
+        },
+    );
+    assert!(
+        RUNNING_RECORD_WRITES.with(std::cell::Cell::get) > 1,
+        "the disk never filled up: {reply:?}"
+    );
+    let registry = ctx.bash_background();
+    let tasks = registry.list(8192);
+    assert_eq!(tasks.len(), 1, "{reply:?}");
+    assert_eq!(
+        tasks[0].info.status,
+        crate::bash_background::BgTaskStatus::Failed,
+        "{reply:?} {:?}",
+        tasks[0]
+    );
+    let refusal = tasks[0].remote_refusal.as_ref().expect("a refusal");
+    assert!(
+        refusal.message.contains(
+            "runon refused: remote execution is unavailable; command did not run: No space left on device"
+        ),
+        "{refusal:?}"
+    );
+    assert!(exec_runs(&daemon).is_empty());
+}
