@@ -287,6 +287,7 @@ fn stale_write_single_writer_keeps_normal_undo() {
         let history = backup.history(req.session(), &path);
         assert_eq!(history.len(), 1, "{tool:?}");
         assert_eq!(history[0].content().unwrap(), ORIGINAL);
+        backup.record_post_mutation_states();
         backup.restore_last_operation(req.session()).unwrap();
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),

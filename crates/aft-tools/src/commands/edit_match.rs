@@ -1002,18 +1002,21 @@ fn handle_glob_edit_match_inner(
 
     for edit in &pending {
         let description = format!("glob_edit_match: {}", match_str);
-        let backup_result = if let Some(capture) = captures.get(&edit.path) {
-            edit::auto_backup_from_capture(
-                ctx,
-                req.session(),
-                &edit.path,
-                &description,
-                Some(op_id),
-                capture,
-            )
-        } else {
-            edit::auto_backup(ctx, req.session(), &edit.path, &description, Some(op_id))
-        };
+        let backup_result =
+            crate::backup::with_expected_content(edit.new_source.as_bytes(), || {
+                if let Some(capture) = captures.get(&edit.path) {
+                    edit::auto_backup_from_capture(
+                        ctx,
+                        req.session(),
+                        &edit.path,
+                        &description,
+                        Some(op_id),
+                        capture,
+                    )
+                } else {
+                    edit::auto_backup(ctx, req.session(), &edit.path, &description, Some(op_id))
+                }
+            });
         if let Err(e) = backup_result {
             if let Some(name) = &checkpoint_name {
                 delete_glob_checkpoint(ctx, req.session(), name);
@@ -2193,14 +2196,17 @@ fn handle_single_file_edit_match(
     } else {
         format!("edit_match: {}", match_str)
     };
-    let backup_id = match edit::auto_backup_observed(
-        ctx,
-        req.session(),
-        path.as_path(),
-        &label,
-        Some(op_id),
-        &observation,
-    ) {
+    let backup = crate::backup::with_expected_content(new_source.as_bytes(), || {
+        edit::auto_backup_observed(
+            ctx,
+            req.session(),
+            path.as_path(),
+            &label,
+            Some(op_id),
+            &observation,
+        )
+    });
+    let backup_id = match backup {
         Ok(id) => id,
         Err(e) => {
             return Response::error(&req.id, e.code(), e.to_string());

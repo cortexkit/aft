@@ -17,6 +17,8 @@ use sha2::{Digest, Sha256};
 #[cfg(any(test, feature = "test-support"))]
 mod bridge_fixture;
 mod capture_reads;
+#[cfg(test)]
+mod interrupted_step_tests;
 mod locks;
 use locks::*;
 pub mod latency;
@@ -38,8 +40,8 @@ mod status_inventory_tests;
 use capture_reads::read_captured_content;
 #[cfg(any(test, feature = "test-support"))]
 pub use capture_reads::{capture_read_count, reset_capture_read_count};
-pub use post_state::external_change_warning;
-use post_state::PostStateDurability;
+pub use post_state::{external_change_warning, with_expected_content};
+use post_state::{PendingPostState, PostStateDurability};
 #[doc(hidden)]
 pub use status_inventory::StatusInventory;
 #[cfg(test)]
@@ -311,8 +313,9 @@ pub struct BackupEntry {
     /// finished. Undo compares it with the live path: a mismatch means the file
     /// changed outside AFT (an editor save, `mv` over it, `rm` plus recreate),
     /// so the live content is saved to a checkpoint before restoring.
-    /// `None` for entries written before this was recorded; those undo exactly
-    /// as they always did.
+    /// `None` when that was never recorded: AFT stopped before the mutation
+    /// finished, or an older version wrote the entry. Undo then cannot tell
+    /// whose content is at the path and saves it too.
     pub post_state: Option<PathFingerprint>,
     /// True when, at snapshot time, the path no longer held what AFT left there
     /// after the previous entry's mutation: something outside AFT changed,
@@ -858,24 +861,6 @@ fn refuse_external_change(paths: &[PathBuf]) -> Result<String, AftError> {
     })
 }
 
-/// True when undoing `top` would overwrite content AFT did not leave there:
-/// the entry records what its mutation left, and the path now holds something
-/// else. A missing path has nothing to lose and restores normally, as do
-/// entries from before the post-mutation state was recorded.
-fn needs_capture_before_undo(top: &BackupEntry, path: &Path) -> bool {
-    // A directory entry holds no content that undo overwrites: a real
-    // directory at the path already satisfies it, and anything else there is
-    // refused rather than replaced.
-    if top.kind == BackupEntryKind::Directory {
-        return false;
-    }
-    let Some(expected) = top.post_state.as_ref() else {
-        return false;
-    };
-    let live = PathFingerprint::of_path(path);
-    live != *expected && live != PathFingerprint::Absent
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BackupSkippedReason {
@@ -971,10 +956,10 @@ pub struct BackupStore {
     policy: BackupPolicy,
     /// In-process mutation records whose undo snapshot was intentionally skipped.
     skipped_backups: HashMap<(Option<String>, String), Vec<SkippedBackup>>,
-    /// Stack entries snapshotted during the current request whose mutation has
-    /// not finished yet, as (session, key, backup_id, op_id). Once the request has
-    /// written, `record_post_mutation_states` stamps each with what it left.
-    pending_post_states: Vec<(Option<String>, String, PathBuf, String, Option<String>)>,
+    /// Stack entries whose mutation has not finished yet. Once the request that
+    /// took them has written, `record_post_mutation_states` stamps each with
+    /// what it left.
+    pending_post_states: Vec<PendingPostState>,
     /// Request-local operation membership survives resident stack eviction.
     /// Completed requests release it instead of indexing the session's history.
     operation_paths: HashMap<BackupOperation, BTreeSet<PathBuf>>,
@@ -1917,7 +1902,7 @@ impl BackupStore {
     ///
     /// Paths whose content changed outside AFT since the operation are first
     /// handed to `save_external` together, so one checkpoint preserves them
-    /// before anything is overwritten (see [`needs_capture_before_undo`]).
+    /// before anything is overwritten (see [`Self::needs_capture_before_undo`]).
     ///
     /// Order: directories (parents first), file contents, hard links,
     /// symlinks, tombstones, then directory modes (deepest first, so a
@@ -1952,7 +1937,7 @@ impl BackupStore {
             if let Some(guard) = &entry.imported_guard {
                 guard.check(key, self.portable_registry.as_deref())?;
             }
-            if needs_capture_before_undo(&entry, key) {
+            if self.needs_capture_before_undo(session, &entry, key) {
                 capture_targets.push(key.clone());
             }
             match entry.kind {
@@ -2303,7 +2288,7 @@ impl BackupStore {
         if let Some(guard) = &top.imported_guard {
             guard.check(path, self.portable_registry.as_deref())?;
         }
-        let checkpoint = if needs_capture_before_undo(&top, path) {
+        let checkpoint = if self.needs_capture_before_undo(session, &top, path) {
             self.ensure_preservable(path)?;
             Some(save_external(&[key.to_path_buf()])?)
         } else {
@@ -3026,21 +3011,18 @@ impl BackupStore {
         // earlier mutation of this same request, its result is exactly what
         // this snapshot captured.
         let captured_state = PathFingerprint::of_entry(&entry);
-        let mut restamped_previous = false;
+        entry.post_state = post_state::take_expected();
+        let mut restamped_previous = None;
         if let Some(previous) = stack.last_mut() {
-            match &previous.post_state {
-                Some(left) if captured_state != PathFingerprint::Other => {
-                    entry.external_change_before |= *left != captured_state
+            if self
+                .pending_post_state_index(session, key, &previous.backup_id)
+                .is_some_and(|index| self.pending_post_states[index].is_owned_by_current_thread())
+            {
+                restamped_previous = Some(previous.post_state.replace(captured_state));
+            } else if let Some(left) = &previous.post_state {
+                if captured_state != PathFingerprint::Other {
+                    entry.external_change_before |= *left != captured_state;
                 }
-                Some(_) => {}
-                None if self
-                    .pending_post_state_index(session, key, &previous.backup_id)
-                    .is_some() =>
-                {
-                    previous.post_state = Some(captured_state);
-                    restamped_previous = true;
-                }
-                None => {}
             }
         }
         let previous_id = stack.last().map(|previous| previous.backup_id.clone());
@@ -3048,7 +3030,6 @@ impl BackupStore {
         let mut evicted = drain_stack_to_depth(&mut stack, max_depth.saturating_sub(1));
         let new_entry_id = entry.backup_id.clone();
         let op_id = entry.op_id.clone();
-        let awaits_post_state = entry.post_state.is_none();
         if max_depth > 0 {
             stack.push(entry);
         }
@@ -3059,7 +3040,7 @@ impl BackupStore {
         let evicted_orders = evicted.iter().map(|entry| entry.order).collect::<Vec<_>>();
         let new_entry = (max_depth > 0).then(|| stack.last().expect("new backup entry"));
         // The restamped entry survives only if eviction did not just drop it.
-        let restamped = if restamped_previous && stack.len() >= 2 {
+        let restamped = if restamped_previous.is_some() && stack.len() >= 2 {
             stack.get(stack.len() - 2)
         } else {
             None
@@ -3076,32 +3057,28 @@ impl BackupStore {
                 stack.pop();
             }
             evicted.append(&mut stack);
-            if restamped_previous {
-                if let Some(previous) = evicted.last_mut() {
-                    previous.post_state = None;
-                }
+            if let (Some(before), Some(previous)) = (restamped_previous, evicted.last_mut()) {
+                previous.post_state = before;
             }
             self.restore_in_memory_stack(session, key, Some(evicted));
             return Err(error);
         }
 
-        if restamped_previous {
+        if restamped_previous.is_some() {
             if let Some(previous_id) = previous_id {
                 if let Some(index) = self.pending_post_state_index(session, key, &previous_id) {
                     self.pending_post_states.remove(index);
                 }
             }
         }
-        if awaits_post_state && max_depth > 0 {
-            self.pending_post_states.push((
+        if max_depth > 0 {
+            self.pending_post_states.push(PendingPostState::new(
                 self.effective_storage_harness(),
-                session.to_string(),
-                key.to_path_buf(),
+                session,
+                key,
                 new_entry_id,
                 op_id.clone(),
             ));
-        }
-        if max_depth > 0 {
             if let Some(op_id) = op_id {
                 let operation = BackupOperation {
                     storage_dir: self.storage_dir.clone(),
@@ -3143,114 +3120,6 @@ impl BackupStore {
             self.release_session_memory(session);
         }
         Ok(())
-    }
-
-    fn pending_post_state_index(
-        &self,
-        session: &str,
-        key: &Path,
-        backup_id: &str,
-    ) -> Option<usize> {
-        self.pending_post_states.iter().position(
-            |(segment, pending_session, pending_key, pending_id, _)| {
-                *segment == self.effective_storage_harness()
-                    && pending_session == session
-                    && pending_key == key
-                    && pending_id == backup_id
-            },
-        )
-    }
-
-    /// Stamp every entry snapshotted since the last call with what its
-    /// mutation left at the path. Call once a request has finished writing;
-    /// the next undo compares the live path against this to notice changes
-    /// made outside AFT.
-    pub fn record_post_mutation_states(&mut self) {
-        // A failed request already spent its cleanup time budget and reported
-        // any leftovers. Retry before a later snapshot or undo, not here.
-        self.select_resident_namespace();
-        let namespace = self.effective_storage_harness();
-        let session = namespace::active_session();
-        let matches = |segment: &Option<String>, owner: &str| {
-            *segment == namespace && session.as_deref().is_none_or(|session| session == owner)
-        };
-        self.operation_paths
-            .retain(|operation, _| !matches(&operation.namespace, &operation.session));
-        let pending = self
-            .pending_post_states
-            .extract_if(.., |(segment, owner, ..)| matches(segment, owner))
-            .collect::<Vec<_>>();
-        for (_, session, key, backup_id, _) in pending {
-            if let Err(error) = self.record_post_mutation_state(&session, &key, &backup_id) {
-                crate::slog_warn!(
-                    "backup post-mutation state not recorded for {}: {}",
-                    key.display(),
-                    error
-                );
-            }
-        }
-        // A started request may snapshot after its route's close cleanup ran.
-        // Durable stacks are only needed until annotation finishes; releasing
-        // them here also covers those late snapshots without retaining a set
-        // of every session ID the daemon has ever closed.
-        // Keep the verified SQLite mirror baseline: dropping resident metadata
-        // does not change the persisted stack or require a full mirror rebuild.
-        if self.storage_dir.is_some() {
-            self.entries = HashMap::new();
-            self.disk_index = HashMap::new();
-            self.session_meta = HashMap::new();
-        }
-    }
-
-    fn record_post_mutation_state(
-        &mut self,
-        session: &str,
-        key: &Path,
-        backup_id: &str,
-    ) -> Result<(), AftError> {
-        let _disk_lock = self.acquire_stack_disk_lock(session, key)?;
-        if !self.memory_stack_matches_disk(session, key) {
-            self.ensure_stack_hydrated_locked(session, key)?;
-        }
-        let Some(mut stack) = self
-            .entries
-            .get_mut(session)
-            .and_then(|files| files.remove(key))
-        else {
-            return Ok(());
-        };
-        let Some(index) = stack
-            .iter()
-            .position(|entry| entry.backup_id == backup_id && entry.post_state.is_none())
-        else {
-            self.restore_in_memory_stack(session, key, Some(stack));
-            return Ok(());
-        };
-        // Only the newest entry's mutation can have produced what is on disk
-        // now; an older one ended where the snapshot above it began.
-        let state = match stack.get(index + 1) {
-            Some(next) => PathFingerprint::of_entry(next),
-            None => PathFingerprint::of_path(key),
-        };
-        stack[index].post_state = Some(state);
-        let result = self.write_post_states(session, key, &stack, PostStateDurability::BestEffort);
-        if result.is_ok() {
-            self.mirror_stack_to_db(
-                session,
-                key,
-                &stack,
-                DbMirrorPlan::Append {
-                    evicted_orders: &[],
-                    new_entry: None,
-                    restamped: Some(&stack[index]),
-                },
-            );
-        }
-        if result.is_err() {
-            stack[index].post_state = None;
-        }
-        self.restore_in_memory_stack(session, key, Some(stack));
-        result
     }
 
     /// Cheap check that this process's copy of a stack is still what disk
@@ -3414,12 +3283,11 @@ impl BackupStore {
         }
         // Rolled-back mutations have no post-state to annotate. In particular,
         // annotation must not wait on a lease that cleanup just failed to take.
-        self.pending_post_states
-            .retain(|(segment, pending_session, _, _, pending_op)| {
-                *segment != namespace
-                    || pending_session != session
-                    || pending_op.as_deref() != Some(op_id)
-            });
+        self.pending_post_states.retain(|pending| {
+            pending.namespace != namespace
+                || pending.session != session
+                || pending.op_id.as_deref() != Some(op_id)
+        });
         let operation = BackupOperation {
             storage_dir: self.storage_dir.clone(),
             namespace: self.effective_storage_harness(),
@@ -3629,7 +3497,12 @@ impl BackupStore {
             return Ok(());
         }
         loop {
-            stack.pop();
+            if let Some(index) = stack.pop().and_then(|discarded| {
+                self.pending_post_state_index(session, key, &discarded.backup_id)
+            }) {
+                // A discarded step has no result left to record.
+                self.pending_post_states.remove(index);
+            }
             if !all
                 || !stack
                     .last()
@@ -7563,6 +7436,7 @@ mod tests {
             assert_eq!(entry.content().unwrap(), String::from_utf8_lossy(&bytes));
         }
         std::fs::write(&path, b"edited").unwrap();
+        store.record_post_mutation_states();
         store.restore_latest(session, &path).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
     }
@@ -7616,6 +7490,7 @@ mod tests {
             store
                 .snapshot_with_op("undo-work-count", &paths[0], "latest", Some("latest"))
                 .unwrap();
+            store.record_post_mutation_states();
             if warm {
                 for path in &paths {
                     assert_eq!(store.history("undo-work-count", path).len(), 20);
@@ -7725,6 +7600,7 @@ mod tests {
             store.snapshot("durability", &path, "edit").unwrap();
         }
         fs::write(&path, "newest").unwrap();
+        store.record_post_mutation_states();
         take();
         store.restore_latest("durability", &path).unwrap();
         let events = take();
@@ -7771,6 +7647,7 @@ mod tests {
         store.snapshot("durability", &path, "edit").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
         fs::write(&path, "edited").unwrap();
+        store.record_post_mutation_states();
         store.restore_latest("durability", &path).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "original");
         assert_eq!(
@@ -7806,7 +7683,7 @@ mod tests {
             let mut restarted = BackupStore::new();
             restarted.set_storage_dir(storage.path().to_path_buf(), 72);
             for expected in ["second edit", "first edit", "original"] {
-                restarted.restore_latest("durability", &path).unwrap();
+                undo_saving_unrecognised(&mut restarted, "durability", &path);
                 assert_eq!(fs::read_to_string(&path).unwrap(), expected);
             }
         }
@@ -8373,6 +8250,7 @@ mod tests {
         assert!(id.starts_with("backup-"));
 
         fs::write(&path, "modified").unwrap();
+        store.record_post_mutation_states();
         assert_eq!(fs::read_to_string(&path).unwrap(), "modified");
 
         let (entry, _) = store.restore_latest(DEFAULT_SESSION_ID, &path).unwrap();
@@ -8526,6 +8404,7 @@ mod tests {
                     .snapshot_with_op("bytes", &path, "binary", Some("op"))
                     .unwrap();
                 fs::write(&path, b"edited").unwrap();
+                store.record_post_mutation_states();
                 if restart {
                     drop(store);
                     store = BackupStore::new();
@@ -9135,10 +9014,12 @@ mod tests {
                         .unwrap();
                     fs::write(path, b"changed").unwrap();
                 }
+                store.record_post_mutation_states();
                 match release {
                     0 => store.release_memory(),
                     1 => store.release_session_memory("preview"),
-                    _ => store.record_post_mutation_states(),
+                    // Finishing the request has already released the stacks.
+                    _ => {}
                 }
                 if empty_sqlite {
                     store.set_db_harness(crate::harness::Harness::Opencode);
@@ -9332,6 +9213,20 @@ mod tests {
         }
     }
 
+    /// Undo the newest step of `path`, returning the content that had to be
+    /// saved first because nothing recorded that AFT had left it there.
+    fn undo_saving_unrecognised(
+        store: &mut BackupStore,
+        session: &str,
+        path: &Path,
+    ) -> Option<String> {
+        let mut saved = SavedExternal { calls: Vec::new() };
+        store
+            .restore_latest_detailed(session, path, &mut saved.saver())
+            .unwrap();
+        saved.calls.pop()?.pop()?.1
+    }
+
     #[test]
     fn snapshots_in_one_request_chain_their_post_states() {
         let path = temp_file("same_request_chain.txt", "v0");
@@ -9416,6 +9311,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
             fs::write(&file_path, "v1").unwrap();
+            store.record_post_mutation_states();
             id
         };
 
@@ -9429,6 +9325,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
             fs::write(&file_path, "v2").unwrap();
+            store.record_post_mutation_states();
             id
         };
 
@@ -9482,10 +9379,10 @@ mod tests {
             let mut shared = BackupStore::new();
             shared.set_storage_dir_for_harness(storage.path().to_path_buf(), Harness::Runner, 72);
             with_request_harness("opencode", || {
-                shared.snapshot("session-a", &path, "captures v0")
-            })
-            .unwrap();
-            fs::write(&path, "v1").unwrap();
+                shared.snapshot("session-a", &path, "captures v0").unwrap();
+                fs::write(&path, "v1").unwrap();
+                shared.record_post_mutation_states();
+            });
         }
         assert!(storage
             .path()
@@ -9514,6 +9411,7 @@ mod tests {
             assert_eq!(store.disk_io_count_for_tests(), 0);
             store.snapshot("session-a", &path, "captures v0").unwrap();
             fs::write(&path, "v1").unwrap();
+            store.record_post_mutation_states();
         }
 
         let mut fresh = BackupStore::new();
@@ -9527,6 +9425,7 @@ mod tests {
         fresh.snapshot("session-a", &path, "captures v1").unwrap();
         assert!(fresh.disk_io_count_for_tests() > 0);
         fs::write(&path, "v2").unwrap();
+        fresh.record_post_mutation_states();
 
         fresh.restore_latest("session-a", &path).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "v1");
@@ -9554,7 +9453,9 @@ mod tests {
 
         store.snapshot("session-b", &path, "session B").unwrap();
         fs::write(&path, "v2").unwrap();
-        store.restore_latest("session-a", &path).unwrap();
+        // Session A never wrote "v2", so its undo saves that first.
+        let saved = undo_saving_unrecognised(&mut store, "session-a", &path);
+        assert_eq!(saved.as_deref(), Some("v2"));
         assert_eq!(fs::read_to_string(&path).unwrap(), "v0");
         assert_eq!(store.disk_history_count("session-b", &path), 1);
     }
@@ -10027,9 +9928,9 @@ mod tests {
             reads_after_migration,
             "maintenance without new root-backup moves must not rescan legacy history"
         );
-        store
-            .restore_latest(DEFAULT_SESSION_ID, &movable_path)
-            .unwrap();
+        // A legacy entry never recorded what AFT left at the path.
+        let saved = undo_saving_unrecognised(&mut store, DEFAULT_SESSION_ID, &movable_path);
+        assert_eq!(saved.as_deref(), Some("current content"));
         assert_eq!(
             fs::read_to_string(&movable_path).unwrap(),
             "original content"
@@ -10096,7 +9997,9 @@ mod tests {
         );
         assert_eq!(store.history(DEFAULT_SESSION_ID, &path).len(), 1);
 
-        store.restore_latest(DEFAULT_SESSION_ID, &path).unwrap();
+        // A legacy entry never recorded what AFT left at the path.
+        let saved = undo_saving_unrecognised(&mut store, DEFAULT_SESSION_ID, &path);
+        assert_eq!(saved.as_deref(), Some("current content"));
         assert_eq!(fs::read_to_string(&path).unwrap(), "original content");
         assert!(store.history(DEFAULT_SESSION_ID, &path).is_empty());
     }
@@ -10213,7 +10116,8 @@ mod tests {
             let _ = release.send(());
         });
 
-        let restored = store.restore_latest(DEFAULT_SESSION_ID, &path);
+        let mut saved = SavedExternal { calls: Vec::new() };
+        let restored = store.restore_latest_detailed(DEFAULT_SESSION_ID, &path, &mut saved.saver());
         holder.release_and_join();
         assert!(
             restored.is_ok(),
@@ -10368,7 +10272,8 @@ mod tests {
 
         store.restore_latest(DEFAULT_SESSION_ID, &path).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "current content");
-        let older = store.restore_latest(DEFAULT_SESSION_ID, &path);
+        let mut saved = SavedExternal { calls: Vec::new() };
+        let older = store.restore_latest_detailed(DEFAULT_SESSION_ID, &path, &mut saved.saver());
         assert!(
             older.is_ok(),
             "legacy history must stay reachable below the new snapshot: {older:?}"
@@ -10443,7 +10348,8 @@ mod tests {
             "no entry may move while the snapshot's check holds the namespace"
         );
         store.restore_latest(DEFAULT_SESSION_ID, &path).unwrap();
-        store.restore_latest(DEFAULT_SESSION_ID, &path).unwrap();
+        // A legacy entry never recorded what AFT left at the path.
+        undo_saving_unrecognised(&mut store, DEFAULT_SESSION_ID, &path);
         assert_eq!(fs::read_to_string(&path).unwrap(), "original content");
     }
 
@@ -10613,6 +10519,7 @@ mod tests {
             .unwrap();
         fs::write(&path_a, "a2").unwrap();
         fs::write(&path_b, "b2").unwrap();
+        store.record_post_mutation_states();
 
         let restored = store.restore_last_operation(DEFAULT_SESSION_ID).unwrap();
         assert_eq!(restored.op_id, op_id);
@@ -10640,6 +10547,7 @@ mod tests {
         store
             .snapshot_op_tombstone(DEFAULT_SESSION_ID, op_id, &destination, "created dest")
             .unwrap();
+        store.record_post_mutation_states();
 
         let restored = store.restore_last_operation(DEFAULT_SESSION_ID).unwrap();
         assert_eq!(restored.op_id, op_id);
@@ -10735,6 +10643,7 @@ mod tests {
         fs::write(&path_a, "a-modified").unwrap();
         fs::write(&path_b, "b-modified").unwrap();
         fs::write(&path_c, "c-modified").unwrap();
+        store.record_post_mutation_states();
 
         let original_permissions = fs::metadata(&path_b).unwrap().permissions();
         let mut readonly_permissions = original_permissions.clone();
@@ -10975,6 +10884,7 @@ mod tests {
             .unwrap();
         fs::write(&path_a, "a2").unwrap();
         fs::write(&path_b, "b2").unwrap();
+        store.record_post_mutation_states();
 
         let restored = store.restore_last_operation(DEFAULT_SESSION_ID).unwrap();
         assert_eq!(restored.op_id, "op-newer");
@@ -11169,6 +11079,7 @@ mod tests {
             .snapshot_with_op(DEFAULT_SESSION_ID, &path, "op", Some("op-file"))
             .unwrap();
         fs::write(&path, "v2").unwrap();
+        store.record_post_mutation_states();
 
         let (entry, _) = store.restore_latest(DEFAULT_SESSION_ID, &path).unwrap();
         assert_eq!(entry.op_id.as_deref(), Some("op-file"));
@@ -11188,6 +11099,7 @@ mod tests {
             .snapshot_op_tombstone(DEFAULT_SESSION_ID, "op-create", &path, "created")
             .unwrap()
             .unwrap();
+        store.record_post_mutation_states();
 
         let (entry, _) = store.restore_latest(DEFAULT_SESSION_ID, &path).unwrap();
         assert_eq!(entry.backup_id, id);
@@ -11272,6 +11184,7 @@ mod tests {
 
         fs::write(&path_a, "a2").unwrap();
         fs::write(&path_b, "b2").unwrap();
+        store.record_post_mutation_states();
 
         let restored = store.restore_last_operation(DEFAULT_SESSION_ID).unwrap();
         assert_eq!(restored.op_id, "op-top");
@@ -11451,8 +11364,10 @@ mod tests {
 
         let mut store_b = BackupStore::new();
         store_b.set_storage_dir(storage.path().to_path_buf(), 72);
-        let (restored, _) = store_b.restore_latest(session, &path).unwrap();
-        assert_eq!(restored.content().unwrap(), "v0");
+        // Store A keeps its stack in memory only until it finishes the step, so
+        // the step stays unfinished here.
+        undo_saving_unrecognised(&mut store_b, session, &path);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "v0");
 
         fs::write(&path, "current after other restore").unwrap();
         let error = store_a.restore_latest(session, &path).unwrap_err();
@@ -11479,7 +11394,7 @@ mod tests {
         fs::write(&snapshot_path, "snapshot v1").unwrap();
         let mut store_d = BackupStore::new();
         store_d.set_storage_dir(storage.path().to_path_buf(), 72);
-        store_d.restore_latest(session, &snapshot_path).unwrap();
+        undo_saving_unrecognised(&mut store_d, session, &snapshot_path);
 
         fs::write(&snapshot_path, "snapshot current").unwrap();
         store_c
@@ -11567,6 +11482,7 @@ mod tests {
                 .snapshot_with_op(session_a, &hook_path_a, "new op", Some("op-new-a"))
                 .unwrap();
             fs::write(&hook_path_a, "v2").unwrap();
+            hook_store.record_post_mutation_states();
             false
         });
         set_restore_before_lock_hook_for_tests(session_b, |_| false);
@@ -11602,6 +11518,7 @@ mod tests {
                 .snapshot_with_op(session, &hook_path, "new op", Some("op-new"))
                 .unwrap();
             fs::write(&hook_path, "v2").unwrap();
+            store_b.record_post_mutation_states();
             false
         });
 
@@ -12134,6 +12051,7 @@ mod tests {
         // Restore still puts the recorded source mode back on each file.
         fs::write(&secret, "changed").unwrap();
         fs::set_permissions(&secret, fs::Permissions::from_mode(0o644)).unwrap();
+        store.record_post_mutation_states();
         store.restore_latest(DEFAULT_SESSION_ID, &secret).unwrap();
         assert_eq!(fs::read_to_string(&secret).unwrap(), "secret-token");
         assert_eq!(
@@ -12141,7 +12059,8 @@ mod tests {
             0o600
         );
         fs::write(&public, "changed").unwrap();
-        store.restore_latest(DEFAULT_SESSION_ID, &public).unwrap();
+        let saved = undo_saving_unrecognised(&mut store, DEFAULT_SESSION_ID, &public);
+        assert_eq!(saved.as_deref(), Some("changed"));
         assert_eq!(
             fs::metadata(&public).unwrap().permissions().mode() & 0o777,
             0o644

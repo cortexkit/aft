@@ -831,6 +831,9 @@ pub fn handle_delete_deferred_with_restriction(
     let writer = crate::concurrent_change::new_writer(req, &ctx);
     let Some((request, reason)) = external_unbacked_request(req, &ctx) else {
         let _writer = crate::concurrent_change::WriteScope::enter(writer);
+        // The daemon calls this directly, without the command dispatcher that
+        // finishes every other mutation's undo steps.
+        let _finish = crate::run_tool_call::FinishUndoSteps(&ctx);
         return DispatchOutcome::Immediate(handle_delete_file(req, &ctx));
     };
     let config = ctx.config();
