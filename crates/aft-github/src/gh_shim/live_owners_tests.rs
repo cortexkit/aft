@@ -1,6 +1,9 @@
-use super::super::speech_policy_tests::{Env, RunWithFixture};
+#[cfg(unix)]
+use super::super::speech_policy_tests::Env;
+use super::super::speech_policy_tests::RunWithFixture;
 use super::super::*;
 use super::*;
+#[cfg(unix)]
 use crate::gh_shim_speech::start_view::PROVISIONED_ENV;
 use std::cell::Cell;
 
@@ -38,6 +41,7 @@ fn comment_on(repository: &str) -> Vec<OsString> {
 
 /// Run a command the way the shim does and return its refusals. The real `gh`
 /// would use the operator's login, so reaching it fails the test.
+#[cfg(unix)]
 fn refusals(args: &[OsString]) -> Vec<String> {
     let (_capture, lines) = capture_refusals_for_test();
     let status = run_with(
@@ -50,6 +54,7 @@ fn refusals(args: &[OsString]) -> Vec<String> {
     lines
 }
 
+#[cfg(unix)]
 fn unbound_text(why: &str, repository: &str) -> String {
     format!("gh-shim: gh_shim_unbound_target: `issue comment` targets {repository}, {why}; bot speech is not possible there, and upstream gh would run it under the operator's own login. The operator can approve it: re-run with GH_SHIM_BYPASS=operator, and the shim records an operator-attributed audit line.")
 }
@@ -102,7 +107,7 @@ fn the_live_owners_replace_only_the_resolved_list_never_a_stored_one() {
     forget_for_test(&paths.root);
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(unix)]
 #[test]
 fn a_shell_follows_the_live_owner_and_not_the_signed_one() {
     let _lock = crate::test_env::process_env_lock();
@@ -143,7 +148,7 @@ fn a_shell_follows_the_live_owner_and_not_the_signed_one() {
     assert!(refusals(&comment_on(SIGNED_REPO))[0].contains("(repository_denied)"));
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(unix)]
 #[test]
 fn without_a_usable_list_every_bot_write_is_refused_and_none_runs_as_the_operator() {
     let _lock = crate::test_env::process_env_lock();
