@@ -1532,6 +1532,71 @@ fn settled_search_still_building(views: &[IdentityView], data: &serde_json::Valu
         && data["lanes"]["semantic"]["status"] == "off"
 }
 
+#[test]
+fn git_timeout_keeps_the_saved_key_and_daemon_replay_restores_main_checkout_writes() {
+    use crate::root_identity::key::{artifact_cache_key_for_bind_profiled, bind_git};
+    use aft_engine::test_bridge::display_data::provisional_identity_retry::with_timing_for_test;
+
+    let _git = crate::test_env::hermetic_git_env_guard();
+    let executor = Arc::new(Executor::new());
+    let configured = ConfiguredRoot::unconfigured(&executor);
+    let root = &configured.canonical_root;
+    let ctx = &configured.ctx;
+    // A previous process saved the identity. This actor has no topology memo.
+    let saved = artifact_cache_key_for_bind_profiled(
+        root,
+        root,
+        configured.storage.path(),
+        None,
+        &mut Default::default(),
+    )
+    .unwrap()
+    .unwrap();
+    let request = configured.bind_request(1, "opencode");
+    let replay = with_timing_for_test(Duration::ZERO, Duration::from_secs(600), || {
+        let bound = bind_git::expired_for_test(|| {
+            crate::commands::configure::handle_configure(&request, ctx)
+        });
+        assert!(bound.success, "{}", bound.data);
+        assert_eq!(ctx.cached_artifact_cache_key(root).as_ref(), Some(&saved));
+        assert!(!ctx.artifact_identity_provisional());
+        assert!(ctx.shared_artifacts_read_only());
+        assert!(ctx
+            .degraded_reasons()
+            .iter()
+            .any(|reason| reason == bind_git::RETAINED));
+        assert!(ctx.provisional_identity_retry().is_armed());
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            if let Some(replay) = run_configure_tail_maintenance(ctx).identity_replay {
+                break replay;
+            }
+            assert!(Instant::now() < deadline, "{:?}", ctx.degraded_reasons());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
+    let standing = Arc::new(standing::StandingActor::new(
+        ctx.app(),
+        Arc::clone(&executor),
+    ));
+    let mut meta = RootMeta::new(Instant::now());
+    let response = submit_identity_replay_bind(
+        &executor,
+        &mut meta,
+        configured.root.clone(),
+        replay,
+        &standing,
+    )
+    .blocking_recv()
+    .unwrap();
+    assert!(response.success, "{}", response.data);
+    assert!(!ctx.provisional_identity_retry().is_armed());
+    assert!(!bind_git::retry_pending(&ctx.degraded_reasons()));
+    assert!(!ctx.is_worktree_bridge());
+    assert!(ctx.callgraph_writer());
+    assert_eq!(ctx.cached_artifact_cache_key(root), Some(saved));
+}
+
 /// A root whose bind found aft.db busy settles through the background
 /// retry while another session keeps reading it, and no read observes a
 /// half-published root: the replayed bind runs as the actor's exclusive

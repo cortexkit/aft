@@ -1,4 +1,4 @@
-use crate::process_spawn::CommandExt as _;
+use crate::root_identity::key::bind_git;
 #[cfg(test)]
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -1060,24 +1060,16 @@ fn detect_worktree_bridge(ctx: &AppContext, project_root: &Path) -> (bool, Optio
     }
     #[cfg(test)]
     ctx.record_worktree_bridge_probe_spawn_for_test();
-    let output = crate::effective_path::new_command("git")
-        .build()
-        .arg("-C")
-        .arg(project_root)
-        .args([
-            "rev-parse",
-            "--path-format=absolute",
-            "--git-dir",
-            "--git-common-dir",
-        ])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .output_locked();
+    let output = bind_git::worktree_dirs(project_root);
     if configure_cancellation_requested() {
         return fail_closed_topology();
     }
-    let Ok(output) = output else {
+    let Some(output) = output else {
+        // Without topology a linked worktree (including a subfolder of one)
+        // must not become the shared writer just because we kept a saved key.
+        if bind_git::expired() {
+            return (true, None);
+        }
         return fail_closed_topology();
     };
     if !output.status.success() {
@@ -1146,6 +1138,7 @@ fn fast_path_admissible(ctx: &AppContext, canonical_root: &Path, config: &Config
     if ctx.subc_unbound_quiesced()
         || ctx.database_runtime_failed()
         || ctx.artifact_identity_provisional()
+        || bind_git::replaying()
     {
         return false;
     }
@@ -2792,7 +2785,8 @@ fn configure_prepared(
     // overrides, and follows installs the file watcher may not report, so the
     // memoized TypeScript server choices are recomputed.
     crate::lsp::typescript_project::clear_typescript_selection();
-    let response = handle_configure_inner(req, ctx, prepared, managed_indexes);
+    let response =
+        bind_git::foreground(|| handle_configure_inner(req, ctx, prepared, managed_indexes));
     crate::provisional_identity_retry::note_configure_outcome(ctx, req, response.success);
     // A successful configure applied the files it read; record them so a live
     // config reload can tell later edits apart and knows what is deferred.
@@ -3178,6 +3172,13 @@ fn handle_configure_inner(
 
     ctx.begin_configure_ack_phase("canonicalize");
     let canonical_root = std::fs::canonicalize(&root_path);
+    if !bind_git::replay_target_matches(canonical_root.as_deref().ok()) {
+        return Response::error(
+            &req.id,
+            "cache_key_probe_failed",
+            "Git identity changed during recovery",
+        );
+    }
     let canonicalization_failed = canonical_root.is_err();
     let canonical_cache_root = canonical_root.unwrap_or_else(|_| root_path.clone());
     debug_assert!(canonical_cache_root.is_absolute());
@@ -3329,7 +3330,17 @@ fn handle_configure_inner(
     if let Some(cancelled) = configure_cancelled(&req.id) {
         return cancelled;
     }
-    let (is_worktree_bridge, git_common_dir) = detect_worktree_bridge(ctx, &canonical_cache_root);
+    // A shared pass may have to run again on another worker. Only consume
+    // the Git budget on the final pass, never once per admission.
+    let (is_worktree_bridge, git_common_dir) = if crate::executor::current_bind_gate_is_shared() {
+        let Some(cached) = ctx.cached_worktree_bridge(&canonical_cache_root) else {
+            return defer_to_exclusive_configure(&req.id).expect("shared bind gate");
+        };
+        cached
+    } else {
+        detect_worktree_bridge(ctx, &canonical_cache_root)
+    };
+    let topology_timed_out = is_worktree_bridge && git_common_dir.is_none() && bind_git::expired();
     if let Some(cancelled) = configure_cancelled(&req.id) {
         return cancelled;
     }
@@ -3409,6 +3420,7 @@ fn handle_configure_inner(
         && (!parent_folder || crate::parent_search::held_by(ctx, &canonical_cache_root))
         && !ctx.database_runtime_failed()
         && !ctx.artifact_identity_provisional()
+        && !bind_git::replaying()
         && current_fingerprint.as_ref() == Some(&requested_fingerprint)
         && previous_config.user_formatting == next_config.user_formatting
         && ctx.configure_warm_key_matches(&preflight_warm_key)
@@ -3606,7 +3618,14 @@ fn handle_configure_inner(
     let was_identity_provisional = ctx.artifact_identity_provisional();
     let mut identity_provisional = false;
     let project_key = match project_key_result {
-        Some(Ok(Some(key))) => Some(key),
+        Some(Ok(Some(key))) => {
+            // Retaining a key doesn't certify topology. Keep it available,
+            // but don't strand a main checkout in borrow-only mode.
+            if topology_timed_out || cache_key_profile.key.retained_after_timeout {
+                degraded_reasons.push(bind_git::RETAINED.into());
+            }
+            Some(key)
+        }
         Some(Ok(None)) => {
             identity_provisional = true;
             degraded_reasons
@@ -8459,6 +8478,81 @@ mod tests {
         super::cancel_deferred_configure_maintenance(&ctx);
         assert!(!ctx.provisional_identity_retry().is_armed());
         drop(lock);
+    }
+
+    #[test]
+    fn git_timeout_recovers_only_through_a_current_admitted_bind() {
+        use crate::provisional_identity_retry::poll;
+        use crate::root_identity::key::bind_git;
+        use aft_engine::test_bridge::display_data::provisional_identity_retry::with_timing_for_test;
+        use aft_engine::test_bridge::search_misc::{read_root_identity, RootIdentity};
+
+        let _git = crate::test_env::hermetic_git_env_guard();
+        let _watcher = EnvVarGuard::set("AFT_TEST_DISABLE_FILE_WATCHER", "1");
+        for supersede in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let base = fs::canonicalize(temp.path()).unwrap();
+            let root = base.join("repo");
+            let storage = base.join("storage");
+            init_git_fixture(&root);
+            let ctx = test_context();
+            let request = trigram_bind_request(&root, &storage);
+            with_timing_for_test(Duration::ZERO, Duration::from_secs(600), || {
+                let response = bind_git::expired_for_test(|| handle_configure(&request, &ctx));
+                assert!(response.success, "{}", response.data);
+                assert_eq!(
+                    ctx.artifact_identity_provisional_reason().as_deref(),
+                    Some(bind_git::TIMED_OUT)
+                );
+                assert!(ctx.config().indexes.trigram);
+                assert!(ctx.cached_artifact_cache_key(&root).is_none());
+                assert!(ctx.data_checkout().is_none());
+                assert!(!storage.join("data").exists());
+                super::drain_deferred_configure_maintenance_yielding(&ctx);
+                assert!(poll(&ctx).is_none(), "the first poll only starts Git");
+                let guard = Instant::now() + Duration::from_secs(60);
+                while !ctx.provisional_identity_retry().is_due() {
+                    assert!(Instant::now() < guard, "background Git did not finish");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let replay = poll(&ctx).expect("finished Git probe");
+                assert!(poll(&ctx).is_none(), "only one replay can be admitted");
+                assert_eq!(
+                    ctx.provisional_identity_retry().attempts_for_test(),
+                    Some(1)
+                );
+                assert!(read_root_identity(&root, &storage).unwrap().is_none());
+                assert!(ctx.cached_artifact_cache_key(&root).is_none());
+
+                if supersede {
+                    let other = base.join("other");
+                    init_git_fixture(&other);
+                    assert!(
+                        handle_configure(&trigram_bind_request(&other, &storage), &ctx).success
+                    );
+                    let response = replay.run(&ctx, |_| panic!("handoff for a stale bind"));
+                    assert!(response.data["skipped"].is_string(), "{}", response.data);
+                    assert_eq!(ctx.canonical_cache_root(), other);
+                    assert!(read_root_identity(&root, &storage).unwrap().is_none());
+                    return;
+                }
+                let mut handed_off = false;
+                let response = replay.run(&ctx, |ctx| {
+                    assert!(!ctx.artifact_identity_provisional());
+                    assert!(ctx.cached_artifact_cache_key(&root).is_some());
+                    handed_off = true;
+                });
+                assert!(response.success && handed_off, "{}", response.data);
+                assert!(!ctx.provisional_identity_retry().is_armed());
+                assert!(matches!(
+                    read_root_identity(&root, &storage).unwrap(),
+                    Some(RootIdentity::Git { .. })
+                ));
+                // The checkout normally follows on the next tail turn. It
+                // must not need a second history walk on the request thread.
+                bind_git::expired_for_test(|| assert!(ctx.data_checkout().is_some()));
+            });
+        }
     }
 
     #[test]

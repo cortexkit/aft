@@ -13,6 +13,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::path_identity::lexical_normalize as normalize_path;
 
+#[doc(hidden)]
+pub mod bind_git;
 mod census;
 pub use census::{artifact_key_memo_memory, root_commit_cache_memory};
 
@@ -56,6 +58,7 @@ thread_local! {
 enum ArtifactCacheKeyFailure {
     IdentityUnavailable,
     GitUnavailable,
+    GitTimedOut,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -76,6 +79,9 @@ impl ArtifactCacheKeyProbeError {
 
     #[doc(hidden)]
     pub fn provisional_git_reason(&self) -> Option<String> {
+        if self.failure == ArtifactCacheKeyFailure::GitTimedOut {
+            return Some(bind_git::TIMED_OUT.to_string());
+        }
         if self.failure != ArtifactCacheKeyFailure::GitUnavailable {
             return None;
         }
@@ -125,7 +131,9 @@ pub fn artifact_cache_key(project_root: &Path) -> String {
             );
             artifact_path_identity_key(project_root)
         }
-        RootCommitResolution::Cancelled => artifact_path_identity_key(project_root),
+        RootCommitResolution::Cancelled | RootCommitResolution::TimedOut => {
+            return artifact_path_identity_key(project_root);
+        }
     };
     record_derived_cache_key(project_root, &key);
     key
@@ -182,6 +190,7 @@ pub struct ArtifactCacheKeyTimings {
     pub rev_list: Duration,
     /// Git processes actually started, including unborn-branch verification.
     pub git_spawns: usize,
+    pub retained_after_timeout: bool,
     /// Full history traversals, excluding cheap HEAD verification on reuse.
     #[doc(hidden)]
     pub root_walks: usize,
@@ -734,11 +743,16 @@ fn resolve_root_identity_with_reader(
     // the key. Any other root, and every root without `cache_dir`, is used
     // as given.
     let storage_root: &Path = &crate::cache_location::identity_storage_root(storage_root);
-    let mut git_unavailable = false;
+    let mut failure = ArtifactCacheKeyFailure::IdentityUnavailable;
     let mut choose = |pin: crate::root_identity::LegacyPin,
                       saved: Option<&crate::root_identity::Identity>|
      -> std::io::Result<crate::root_identity::IdentityChoice> {
         use crate::root_identity::{Identity, IdentityChoice, LegacyPin};
+        // We may have waited for another process's identity lock. In
+        // particular, accepting a prepared answer must not bypass cancellation.
+        if root_commit_probe_cancelled() {
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
         let pinned_path = pin == LegacyPin::Path;
         // While an older pin cannot be read, the identity chosen here is only
         // temporary, so neither refresh nor write the legacy memo from it.
@@ -806,11 +820,21 @@ fn resolve_root_identity_with_reader(
             }
             Err(error) => return Err(error),
         };
-        if marker == GitMarkerState::Absent && memo.is_none() && saved.is_none() {
+        if marker == GitMarkerState::Absent
+            && memo.is_none()
+            && saved.is_none()
+            && !bind_git::expired()
+            && !bind_git::replaying()
+        {
             return Ok(IdentityChoice::retained(Identity::Path));
         }
-        match repo_root_commit_with_retry_profiled(probe_root, timings) {
+        // The worker never chooses a key. Recheck its evidence here, under
+        // the ordinary record lock and after reading any legacy pins.
+        let resolution = bind_git::prepared_roots(probe_root)?
+            .unwrap_or_else(|| repo_root_commit_with_retry_profiled(probe_root, timings));
+        match resolution {
             RootCommitResolution::Commit(root_commit) => {
+                bind_git::retain_family(probe_root, &root_commit);
                 let key = session_artifact_key_from_git_identity(probe_root, &root_commit);
                 if persist {
                     if let Err(error) = record_artifact_cache_key_memo_profiled(
@@ -830,6 +854,19 @@ fn resolve_root_identity_with_reader(
             // A verified non-repository or unborn replacement must not inherit
             // the committed repository identity retained in an older memo.
             RootCommitResolution::NotARepo => Ok(IdentityChoice::verified(Identity::Path)),
+            RootCommitResolution::TimedOut => {
+                // Reuse the durable choice without attesting a new stamp. A
+                // legacy memo alone cannot authorize a first bind on timeout.
+                if let Some(identity) = saved {
+                    timings.retained_after_timeout = true;
+                    if let Identity::Git { root_commit, .. } = identity {
+                        bind_git::retain_family(probe_root, root_commit);
+                    }
+                    return Ok(IdentityChoice::retained(identity.clone()));
+                }
+                failure = ArtifactCacheKeyFailure::GitTimedOut;
+                Err(std::io::ErrorKind::TimedOut.into())
+            }
             RootCommitResolution::Failed(_) if saved.is_some() => {
                 Ok(IdentityChoice::retained(saved.unwrap().clone()))
             }
@@ -838,7 +875,7 @@ fn resolve_root_identity_with_reader(
                     .map(IdentityChoice::retained)
             }
             RootCommitResolution::Failed(detail) => {
-                git_unavailable = true;
+                failure = ArtifactCacheKeyFailure::GitUnavailable;
                 Err(std::io::Error::other(detail))
             }
             RootCommitResolution::Cancelled => {
@@ -862,16 +899,12 @@ fn resolve_root_identity_with_reader(
     };
     result.map_err(|error| ArtifactCacheKeyProbeError {
         root: memo_root.to_path_buf(),
-        failure: if git_unavailable {
-            ArtifactCacheKeyFailure::GitUnavailable
-        } else {
-            ArtifactCacheKeyFailure::IdentityUnavailable
-        },
-        detail: if git_unavailable {
+        detail: if failure != ArtifactCacheKeyFailure::IdentityUnavailable {
             error.to_string()
         } else {
             format!("{error}; an existing identity was not replaced. Restore unreadable identity metadata or perform an explicit identity migration. {}", if crate::developer_tools::git_usable() { "" } else { crate::developer_tools::MISSING_DEVELOPER_TOOLS_REASON })
         },
+        failure,
     })
 }
 
@@ -1309,6 +1342,11 @@ pub fn canonical_git_root_commit_identity(
             detail,
             failure: ArtifactCacheKeyFailure::GitUnavailable,
         }),
+        RootCommitResolution::TimedOut => Err(ArtifactCacheKeyProbeError {
+            root: project_root.to_path_buf(),
+            detail: bind_git::TIMED_OUT.to_string(),
+            failure: ArtifactCacheKeyFailure::GitTimedOut,
+        }),
         RootCommitResolution::Cancelled => Err(ArtifactCacheKeyProbeError {
             root: project_root.to_path_buf(),
             detail: "artifact cache key probe cancelled".to_string(),
@@ -1324,10 +1362,26 @@ pub fn canonical_git_root_commit_identity(
 /// path and later find it belongs to a repository.
 #[doc(hidden)]
 pub fn root_commit_identity_or_folder(project_root: &Path) -> Result<Option<String>, String> {
-    match repo_root_commit_with_retry(project_root) {
+    if let Some(roots) = bind_git::retained_family(project_root) {
+        return Ok(Some(roots));
+    }
+    // A worker already asked Git. Recheck discovery on every use, outside
+    // the cache lock, so a new repository invalidates that answer immediately.
+    let plain = root_commit_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(project_root)
+        .is_some_and(Option::is_none);
+    if plain && crate::git_probe::repository_absence_confirmed(project_root) {
+        return Ok(None);
+    }
+    // The checkout can also open on a later tail turn or on first use.
+    // Never leave that thread with an unlimited Git wait on a cache miss.
+    match bind_git::foreground(|| repo_root_commit_with_retry(project_root)) {
         RootCommitResolution::Commit(identity) => Ok(Some(identity)),
         RootCommitResolution::NotARepo => Ok(None),
         RootCommitResolution::Failed(detail) => Err(detail),
+        RootCommitResolution::TimedOut => Err("Git identity probe timed out".into()),
         RootCommitResolution::Cancelled => Err("the identity probe was cancelled".to_string()),
     }
 }
@@ -1370,16 +1424,19 @@ fn repo_root_commit_with_probe(
             root_commit_cache()
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(project_root.to_path_buf(), (stamp, commit.clone()));
+                .insert(project_root.to_path_buf(), Some((stamp, commit.clone())));
         }
     }
     resolution
 }
 
-/// Root-commit identities by project root, each with the repository state it
-/// was read under.
-fn root_commit_cache() -> &'static Mutex<HashMap<PathBuf, (RootCommitStamp, String)>> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (RootCommitStamp, String)>>> = OnceLock::new();
+/// `Some` carries stamped history. `None` is a confirmed plain folder from
+/// an admitted replay, never a timeout, an unborn repo or an unverified pin.
+type CachedRootCommit = Option<(RootCommitStamp, String)>;
+type RootCommitCache = HashMap<PathBuf, CachedRootCommit>;
+
+fn root_commit_cache() -> &'static Mutex<RootCommitCache> {
+    static CACHE: OnceLock<Mutex<RootCommitCache>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -1398,6 +1455,7 @@ fn cached_root_commit(project_root: &Path, stamp: &RootCommitStamp) -> Option<St
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(project_root)
+        .and_then(Option::as_ref)
         .filter(|(cached, _)| cached == stamp)
         .map(|(_, commit)| commit.clone())
 }
@@ -1406,6 +1464,10 @@ fn cached_root_commit(project_root: &Path, stamp: &RootCommitStamp) -> Option<St
 /// checks watch directory/HEAD inode and time metadata as well as history inputs.
 /// An unmodeled history view has no reusable stamp, even if those paths are stable.
 pub(crate) fn repository_identity_stamp(root: &Path) -> Option<String> {
+    repository_stamp_with_history(root).map(|(stamp, _)| stamp)
+}
+
+fn repository_stamp_with_history(root: &Path) -> Option<(String, RootCommitStamp)> {
     let history = RootCommitStamp::capture(root)?;
     let marker = crate::root_identity::nearest_git_marker(root)
         .map(|directory| directory.map(|directory| directory.join(".git")));
@@ -1443,11 +1505,12 @@ pub(crate) fn repository_identity_stamp(root: &Path) -> Option<String> {
     let git_env: BTreeMap<_, _> = std::env::vars_os()
         .filter(|(name, _)| name.to_str().is_some_and(|name| name.starts_with("GIT_")))
         .collect();
-    Some(
+    Some((
         blake3::hash(format!("{marker:?}|{watched:?}|{history:?}|{git_env:?}").as_bytes())
             .to_hex()
             .to_string(),
-    )
+        history,
+    ))
 }
 
 /// The repository state that decides `git rev-list --max-parents=0 HEAD`.
@@ -1797,6 +1860,9 @@ fn repo_root_commit_with_retry_profiled(
         if root_commit_probe_cancelled() {
             return RootCommitResolution::Cancelled;
         }
+        if bind_git::expired() {
+            return RootCommitResolution::TimedOut;
+        }
         let probe = git_root_commit_once(project_root, timings);
         if root_commit_probe_cancelled() {
             return RootCommitResolution::Cancelled;
@@ -1805,6 +1871,7 @@ fn repo_root_commit_with_retry_profiled(
             RootCommitProbe::Commit(commit) => return RootCommitResolution::Commit(commit),
             RootCommitProbe::NotARepo => return RootCommitResolution::NotARepo,
             RootCommitProbe::NoCommit => return RootCommitResolution::NotARepo,
+            RootCommitProbe::TimedOut => return RootCommitResolution::TimedOut,
             RootCommitProbe::Transient(detail) => {
                 if attempt == 2 {
                     return RootCommitResolution::Failed(detail);
@@ -1812,9 +1879,13 @@ fn repo_root_commit_with_retry_profiled(
                 if root_commit_probe_cancelled() {
                     return RootCommitResolution::Cancelled;
                 }
-                time_cache_key_work(&mut timings.retry_wait, || {
-                    std::thread::sleep(std::time::Duration::from_millis(50 * (attempt as u64 + 1)));
-                });
+                let delay = Duration::from_millis(50 * (u64::from(attempt) + 1));
+                if bind_git::deadline()
+                    .is_some_and(|end| end.saturating_duration_since(Instant::now()) <= delay)
+                {
+                    return RootCommitResolution::TimedOut;
+                }
+                time_cache_key_work(&mut timings.retry_wait, || std::thread::sleep(delay));
                 if root_commit_probe_cancelled() {
                     return RootCommitResolution::Cancelled;
                 }
@@ -1829,10 +1900,12 @@ fn root_commit_probe_cancelled() -> bool {
         .is_some_and(|token| token.cancel_requested_before_commit())
 }
 
+#[derive(Clone)]
 enum RootCommitResolution {
     Commit(String),
     NotARepo,
     Failed(String),
+    TimedOut,
     Cancelled,
 }
 
@@ -1842,6 +1915,7 @@ enum RootCommitProbe {
     NotARepo,
     /// Deterministic but still git-like: a repository exists but has no commit identity yet.
     NoCommit,
+    TimedOut,
     /// Ambiguous failure (spawn error, killed, unexpected git error): retry.
     Transient(String),
 }
@@ -1925,10 +1999,17 @@ fn git_root_commit_once_real(
     });
     if let Some(roots) = cached {
         let mut spawned = 0;
-        let head = time_cache_key_work(&mut timings.rev_list, || {
-            crate::git_probe::head_commit(project_root, &mut spawned)
+        let head = time_cache_key_work(&mut timings.rev_list, || match bind_git::deadline() {
+            Some(end) => crate::git_probe::head_commit_until(project_root, &mut spawned, end),
+            None => crate::git_probe::head_commit(project_root, &mut spawned),
         });
         timings.git_spawns += spawned;
+        if head.as_ref().is_err_and(|error| error.is_timeout()) {
+            return RootCommitProbe::TimedOut;
+        }
+        if root_commit_probe_cancelled() {
+            return RootCommitProbe::Transient("Git probe cancelled".into());
+        }
         if head.is_ok_and(|head| {
             std::str::from_utf8(&head).is_ok_and(|head| head.trim() == shared.as_ref().unwrap().1)
         }) && RootCommitStamp::capture(project_root).as_ref() == stamp.as_ref()
@@ -1941,10 +2022,11 @@ fn git_root_commit_once_real(
     // unborn branch, since they are part of deciding this probe's answer, and
     // git_spawns counts every Git process the probe actually started.
     let mut spawned = 0;
-    timings.root_walks += 1;
-    let result = time_cache_key_work(&mut timings.rev_list, || {
-        crate::git_probe::root_commits(project_root, &mut spawned)
+    let result = time_cache_key_work(&mut timings.rev_list, || match bind_git::deadline() {
+        Some(end) => crate::git_probe::root_commits_until(project_root, &mut spawned, end),
+        None => crate::git_probe::root_commits(project_root, &mut spawned),
     });
+    timings.root_walks += usize::from(spawned != 0);
     timings.git_spawns += spawned;
     match result {
         Ok(stdout) => {
@@ -1963,6 +2045,7 @@ fn git_root_commit_once_real(
             }
             result
         }
+        Err(error) if error.is_timeout() => RootCommitProbe::TimedOut,
         Err(crate::git_probe::ProbeError::Spawn(error)) => {
             RootCommitProbe::Transient(format!("spawn failed: {error}"))
         }
@@ -2851,11 +2934,13 @@ pub(crate) mod tests {
                     }),
                 }
             }
-            RootCommitResolution::Cancelled => Err(ArtifactCacheKeyProbeError {
-                root: memo_root.to_path_buf(),
-                detail: "artifact cache key probe cancelled".to_string(),
-                failure: ArtifactCacheKeyFailure::IdentityUnavailable,
-            }),
+            RootCommitResolution::TimedOut | RootCommitResolution::Cancelled => {
+                Err(ArtifactCacheKeyProbeError {
+                    root: memo_root.to_path_buf(),
+                    detail: "artifact cache key probe cancelled".to_string(),
+                    failure: ArtifactCacheKeyFailure::IdentityUnavailable,
+                })
+            }
         }
     }
 
@@ -3109,6 +3194,7 @@ pub(crate) mod tests {
         match canonicalize_root_commit_output(stdout) {
             RootCommitProbe::Commit(root_commit) => artifact_key_from_git_identity(&root_commit),
             RootCommitProbe::NoCommit => panic!("root commit output unexpectedly empty"),
+            RootCommitProbe::TimedOut => panic!("root commit probe unexpectedly timed out"),
             RootCommitProbe::NotARepo => panic!("root commit output was not a repository"),
             RootCommitProbe::Transient(detail) => panic!("root commit output failed: {detail}"),
         }
@@ -4216,6 +4302,186 @@ pub(crate) mod tests {
                 },
             );
         });
+    }
+
+    #[test]
+    fn expired_bind_starts_no_git_and_never_certifies_a_folder_or_a_legacy_memo() {
+        let _git = crate::test_env::hermetic_git_env_guard();
+        let directory = tempfile::tempdir().unwrap();
+        let storage = directory.path().join("storage");
+        let plain = fs::canonicalize(directory.path()).unwrap();
+        let repo = git_like_root(&directory, "repo");
+        record_artifact_cache_key_memo(
+            &storage,
+            &artifact_cache_key_memo_root_key(&repo),
+            &artifact_key_from_git_identity(&"c".repeat(40)),
+            &"c".repeat(40),
+        )
+        .unwrap();
+        for root in [&repo, &plain] {
+            let mut timings = ArtifactCacheKeyTimings::default();
+            let error = bind_git::expired_for_test(|| {
+                artifact_cache_key_for_bind_profiled(root, root, &storage, None, &mut timings)
+            })
+            .unwrap_err();
+            assert_eq!(error.failure, ArtifactCacheKeyFailure::GitTimedOut);
+            assert_eq!(
+                error.provisional_git_reason().as_deref(),
+                Some(bind_git::TIMED_OUT)
+            );
+            assert_eq!(timings.git_spawns, 0);
+            assert_eq!(timings.root_walks, 0);
+            assert_eq!(timings.retry_wait, Duration::ZERO);
+            assert!(crate::root_identity::read(root, &storage)
+                .unwrap()
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn plain_folder_retry_rechecks_absence_before_binding_and_opening_the_checkout() {
+        let _git = crate::test_env::hermetic_git_env_guard();
+        let directory = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(directory.path()).unwrap();
+        let storage = root.join("storage");
+        let probe = std::sync::Arc::new(
+            bind_git::PreparedGit::probe(root.clone(), Instant::now() + Duration::from_secs(60))
+                .unwrap(),
+        );
+        let bind = || {
+            let mut timings = ArtifactCacheKeyTimings::default();
+            let result =
+                artifact_cache_key_for_bind_profiled(&root, &root, &storage, None, &mut timings);
+            assert_eq!(timings.git_spawns, 0);
+            result
+        };
+        bind_git::expired_for_test(|| {
+            probe.replay(|| {
+                assert!(bind_git::replay_target_matches(Some(&root)));
+                assert!(bind_git::worktree_dirs(&root).is_some());
+                assert_eq!(bind().unwrap(), Some(artifact_path_identity_key(&root)));
+            })
+        });
+        bind_git::expired_for_test(|| assert_eq!(root_commit_identity_or_folder(&root), Ok(None)));
+
+        root_commit_test_git(&root, &["init", "--quiet"]);
+        probe.replay(|| {
+            assert!(!bind_git::replay_target_matches(Some(&root)));
+            assert!(bind_git::prepared_roots(&root).is_err());
+        });
+        bind_git::expired_for_test(|| assert!(root_commit_identity_or_folder(&root).is_err()));
+    }
+
+    #[test]
+    fn unstamped_history_is_only_probed_under_the_admitted_bind_budget() {
+        let _git = crate::test_env::hermetic_git_env_guard();
+        let directory = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(directory.path()).unwrap();
+        root_commit_test_git(&root, &["init", "--quiet"]);
+        root_commit_test_git(&root, &["config", "include.path", "other-config"]);
+        assert!(repository_identity_stamp(&root).is_none());
+        let probe = std::sync::Arc::new(
+            bind_git::PreparedGit::probe(root.clone(), Instant::now() + Duration::from_secs(60))
+                .unwrap(),
+        );
+        assert_eq!(root_commit_git_runs_for_test(&root), 0);
+        bind_git::expired_for_test(|| {
+            probe.replay(|| {
+                assert!(bind_git::prepared_roots(&root).unwrap().is_none());
+                let error = artifact_cache_key_for_bind_profiled(
+                    &root,
+                    &root,
+                    &root.join("storage"),
+                    None,
+                    &mut ArtifactCacheKeyTimings::default(),
+                )
+                .unwrap_err();
+                assert_eq!(error.failure, ArtifactCacheKeyFailure::GitTimedOut);
+            })
+        });
+    }
+
+    #[test]
+    fn cancelled_or_changed_git_replay_cannot_publish_a_key_or_start_more_git() {
+        use crate::executor::{install_job_cancellation, JobCancellation};
+        let _git = crate::test_env::hermetic_git_env_guard();
+        let directory = tempfile::tempdir().unwrap();
+        let storage = directory.path().join("storage");
+        let root = fs::canonicalize(directory.path()).unwrap();
+        let git = |args: &[&str]| root_commit_test_git(&root, args);
+        git(&["init", "--quiet"]);
+        git(&["commit", "--quiet", "--allow-empty", "-m", "first"]);
+        let now = std::time::Instant::now();
+        assert!(bind_git::PreparedGit::probe(root.clone(), now).is_none());
+        let probe = std::sync::Arc::new(
+            bind_git::PreparedGit::probe(root.clone(), now + std::time::Duration::from_secs(60))
+                .unwrap(),
+        );
+        let rejected = || {
+            let mut timings = ArtifactCacheKeyTimings::default();
+            assert!(artifact_cache_key_for_bind_profiled(
+                &root,
+                &root,
+                &storage,
+                None,
+                &mut timings
+            )
+            .is_err());
+            assert_eq!(timings.git_spawns, 0);
+            assert!(!root_commit_cache().lock().unwrap().contains_key(&root));
+            assert!(crate::root_identity::read(&root, &storage)
+                .unwrap()
+                .is_none());
+            assert!(!storage.join("cache-keys.json").exists());
+        };
+        probe.replay(|| {
+            assert!(bind_git::replay_target_matches(Some(&root)));
+            assert!(!bind_git::replay_target_matches(Some(&storage)));
+            assert!(!bind_git::replay_target_matches(None));
+            let token = JobCancellation::new();
+            token.request_cancel();
+            let _guard = install_job_cancellation(token);
+            rejected();
+        });
+        probe.replay(|| {
+            git(&["checkout", "--quiet", "--orphan", "replacement"]);
+            git(&["commit", "--quiet", "--allow-empty", "-m", "replacement"]);
+            assert!(!bind_git::replay_target_matches(Some(&root)));
+            rejected();
+        });
+    }
+
+    #[test]
+    fn expired_bind_retains_only_the_saved_identity_and_its_original_certificate() {
+        let _git = crate::test_env::hermetic_git_env_guard();
+        let directory = tempfile::tempdir().unwrap();
+        let storage = directory.path().join("storage");
+        let root = git_like_root(&directory, "repo");
+        let roots = "b".repeat(40);
+        let saved = {
+            let _probe = force_git_root_commit_probe_commits_for_test(BTreeMap::from([(
+                root.clone(),
+                roots.clone(),
+            )]));
+            artifact_cache_key_with_memo(&root, &root, &storage, None).unwrap()
+        };
+        let record = crate::root_identity::record_path(&root, &storage);
+        let before = fs::read(&record).unwrap();
+        bind_git::expired_for_test(|| {
+            let mut timings = ArtifactCacheKeyTimings::default();
+            assert_eq!(
+                artifact_cache_key_for_bind_profiled(&root, &root, &storage, None, &mut timings)
+                    .unwrap(),
+                Some(saved)
+            );
+            assert_eq!(timings.git_spawns, 0);
+            assert!(timings.retained_after_timeout);
+            assert_eq!(root_commit_identity_or_folder(&root).unwrap(), Some(roots));
+            assert!(root_commit_identity_or_folder(directory.path()).is_err());
+        });
+        assert_eq!(fs::read(record).unwrap(), before);
+        assert!(bind_git::deadline().is_none());
+        assert!(bind_git::retained_family(&root).is_none());
     }
 
     #[test]

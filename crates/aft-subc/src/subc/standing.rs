@@ -19,6 +19,7 @@ use crate::context::{App, AppContext};
 use crate::executor::{Lane, MaintenanceCoalesceKey};
 use crate::path_identity::ProjectRootId;
 use crate::root_cache;
+use crate::root_identity::key::bind_git;
 use crate::standing_roots::{StandingRootEntry, StandingRoots};
 
 /// The standing cadence is intentionally the same arm cadence that already
@@ -335,7 +336,7 @@ impl StandingActor {
     /// ensure startup has run without later replacing a bound snapshot.
     pub(super) fn reconcile_at_startup(&self) {
         let _reconciliation = self.reconciliation.lock();
-        self.reconcile_startup_once();
+        bind_git::foreground(|| self.reconcile_startup_once());
     }
 
     fn reconcile_startup_once(&self) {
@@ -389,6 +390,10 @@ impl StandingActor {
     /// not a timer or scheduler, and stale standing publication remains fenced
     /// even if a worker reaches its checkpoint late.
     pub(super) fn begin_session_bind(&self, ctx: &AppContext) {
+        bind_git::foreground(|| self.begin_session_bind_scoped(ctx));
+    }
+
+    fn begin_session_bind_scoped(&self, ctx: &AppContext) {
         ctx.begin_configure_ack_phase("standing_bind");
         let snapshot = ctx.config().as_ref().clone();
         if !snapshot.index.roots.is_empty() {
@@ -412,22 +417,20 @@ impl StandingActor {
         ctx.begin_configure_ack_step("snapshot_reconcile");
         // A new bind is an explicit retry; idle maintenance uses the backoff.
         *self.reconciliation_backoff.lock() = ReconciliationBackoff::default();
-        let report = match self.roots.reconcile(&snapshot) {
-            Ok(report) => report,
-            Err(error) => {
-                self.record_reconciliation_failure(
-                    &snapshot,
-                    &error.to_string(),
-                    std::time::Instant::now(),
-                );
-                return;
+        match self.roots.reconcile(&snapshot) {
+            Ok(report) => {
+                self.log_reconciliation_outcome(&report.refused);
+                // The next tick will not see these removals again.
+                self.retire_removed_actors(&report.removed, Some(ctx));
             }
-        };
-        self.log_reconciliation_outcome(&report.refused);
-        // This bind may be the first to observe a root removed from
-        // configuration. The next tick will not see that removal again, so
-        // retire the root's standing actor now.
-        self.retire_removed_actors(&report.removed, Some(ctx));
+            Err(error) => self.record_reconciliation_failure(
+                &snapshot,
+                &error.to_string(),
+                std::time::Instant::now(),
+            ),
+        }
+        // A failed snapshot leaves the previous publishers live. The session
+        // must still revoke any of those that share its artifact family.
         let entries = self.roots.entries();
         // With no standing family there is nothing to revoke. Deriving an
         // otherwise unused session key can spawn Git on a cold root, and must
@@ -607,6 +610,10 @@ impl StandingActor {
     }
 
     fn tick_at(&self, now: std::time::Instant) {
+        bind_git::foreground(|| self.tick_scoped(now));
+    }
+
+    fn tick_scoped(&self, now: std::time::Instant) {
         self.refresh_cache_roots(now);
         let _reconciliation = self.reconciliation.lock();
         self.reconcile_startup_once();
@@ -1954,6 +1961,27 @@ mod tests {
             actor.roots.admit_build(&literal).is_none(),
             "the bind's publication revocation must remain in force"
         );
+    }
+
+    #[test]
+    fn failed_bind_snapshot_still_pauses_the_previous_standing_publisher() {
+        let fixture = StandingFixture::new(vec![IndexKind::Search]);
+        let actor = &fixture.actor;
+        let roots = &actor.roots;
+        assert!(roots.admit_build_for_entry(&fixture.entry).is_some());
+
+        // The replacement snapshot cannot resolve, but the session itself
+        // has bound the folder that standing maintenance already publishes.
+        let mut config = fixture.config.clone();
+        config.project_root = Some(fixture.root.clone());
+        config.index.roots[0].path = fixture.root.join("missing").display().to_string();
+        let ctx = AppContext::from_app(Arc::clone(&actor.app), config);
+        ctx.set_canonical_cache_root(fixture.root.clone());
+        actor.begin_session_bind(&ctx);
+
+        assert_eq!(actor.reconciliation_backoff.lock().failures, 1);
+        assert_eq!(roots.entries(), vec![fixture.entry.clone()]);
+        assert!(roots.admit_build_for_entry(&fixture.entry).is_none());
     }
 
     /// A session whose last bind left its identity provisional has no

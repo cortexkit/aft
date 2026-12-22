@@ -9,6 +9,7 @@ use std::ffi::{OsStr, OsString};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailureKind {
@@ -24,6 +25,13 @@ pub enum FailureKind {
 pub enum ProbeError {
     Spawn(io::Error),
     Failed { kind: FailureKind, output: Output },
+}
+
+impl ProbeError {
+    /// The shared budget ran out, possibly while verifying an unborn HEAD.
+    pub fn is_timeout(&self) -> bool {
+        matches!(self, Self::Spawn(error) if error.kind() == io::ErrorKind::TimedOut)
+    }
 }
 
 /// A Git command whose diagnostics are always in the C locale.
@@ -119,6 +127,39 @@ pub(crate) fn repository_marker_or_uncertainty_in_directory(root: &Path) -> bool
     repository_marker_or_uncertainty(root, &DiscoveryLimits::from_command(&probe.command()))
 }
 
+/// Recheck a previous `root_commits` NotRepository result at bind admission.
+/// This cannot establish absence after a timeout or any other probe failure.
+#[doc(hidden)]
+pub fn repository_absence_confirmed(root: &Path) -> bool {
+    // Only the child discovery environment matters. Do not resolve Git's PATH:
+    // even that can start a login-shell probe on first use.
+    let probe = Probe::new(root, ChildDirectory::Inherited);
+    let command = probe.in_directory(Command::new("git"));
+    #[cfg(any(test, feature = "test-support"))]
+    let command = TEST_CHILD_ENV.with(|overrides| {
+        let mut command = command;
+        command.envs(overrides.borrow().iter().cloned());
+        command
+    });
+    const REDIRECTS: &[&str] = &[
+        "GIT_DIR",
+        "GIT_COMMON_DIR",
+        "GIT_WORK_TREE",
+        "GIT_OBJECT_DIRECTORY",
+    ];
+    if REDIRECTS
+        .iter()
+        .any(|key| child_environment_value(&command, key).is_some())
+    {
+        return false;
+    }
+    let Ok(start) = std::fs::canonicalize(root) else {
+        return false;
+    };
+    let limits = DiscoveryLimits::from_command(&command);
+    start.is_dir() && !marker_in_discovery_range(comparable(start), &limits, true)
+}
+
 /// A probe run with `root` as the child's working directory; see
 /// [`toplevel_in_directory`].
 pub fn probe_in_directory(root: &Path, args: &[&str]) -> Result<Vec<u8>, ProbeError> {
@@ -129,18 +170,58 @@ pub fn probe_in_directory(root: &Path, args: &[&str]) -> Result<Vec<u8>, ProbeEr
 /// the number of Git processes actually started, including the extra checks
 /// that verify an unborn branch.
 pub fn root_commits(root: &Path, spawned: &mut usize) -> Result<Vec<u8>, ProbeError> {
-    let mut probe = Probe::new(root, ChildDirectory::Inherited);
-    let result = probe.run(&["rev-list", "--max-parents=0", "HEAD"]);
-    *spawned += probe.spawned;
-    result
+    commit_probe(root, spawned, None, ROOT_COMMITS)
+}
+
+/// Like [`root_commits`], sharing one deadline across all verification steps.
+pub fn root_commits_until(
+    root: &Path,
+    spawned: &mut usize,
+    deadline: Instant,
+) -> Result<Vec<u8>, ProbeError> {
+    commit_probe(root, spawned, Some(deadline), ROOT_COMMITS)
 }
 
 /// Verify repository access and the current commit without walking its parents.
 pub fn head_commit(root: &Path, spawned: &mut usize) -> Result<Vec<u8>, ProbeError> {
+    commit_probe(root, spawned, None, HEAD_COMMIT)
+}
+
+/// Like [`head_commit`], within the caller's remaining identity budget.
+pub fn head_commit_until(
+    root: &Path,
+    spawned: &mut usize,
+    deadline: Instant,
+) -> Result<Vec<u8>, ProbeError> {
+    commit_probe(root, spawned, Some(deadline), HEAD_COMMIT)
+}
+
+const ROOT_COMMITS: &[&str] = &["rev-list", "--max-parents=0", "HEAD"];
+const HEAD_COMMIT: &[&str] = &["rev-parse", "--verify", "HEAD^{commit}"];
+
+fn commit_probe(
+    root: &Path,
+    spawned: &mut usize,
+    deadline: Option<Instant>,
+    args: &[&str],
+) -> Result<Vec<u8>, ProbeError> {
     let mut probe = Probe::new(root, ChildDirectory::Inherited);
-    let result = probe.run(&["rev-parse", "--verify", "HEAD^{commit}"]);
+    probe.deadline = deadline;
+    let result = probe.run(args);
     *spawned += probe.spawned;
     result
+}
+
+/// Get the worktree and common Git directories without classifying failures.
+pub fn worktree_dirs_until(root: &Path, deadline: Instant) -> io::Result<Output> {
+    let mut probe = Probe::new(root, ChildDirectory::Inherited);
+    probe.deadline = Some(deadline);
+    probe.output([
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-dir",
+        "--git-common-dir",
+    ])
 }
 
 /// Where a probe's Git child starts. The working directory decides how a
@@ -158,6 +239,7 @@ struct Probe<'a> {
     root: &'a Path,
     directory: ChildDirectory,
     spawned: usize,
+    deadline: Option<Instant>,
 }
 
 impl<'a> Probe<'a> {
@@ -166,11 +248,15 @@ impl<'a> Probe<'a> {
             root,
             directory,
             spawned: 0,
+            deadline: None,
         }
     }
 
     fn command(&self) -> Command {
-        let mut command = command();
+        self.in_directory(command())
+    }
+
+    fn in_directory(&self, mut command: Command) -> Command {
         match self.directory {
             ChildDirectory::Inherited => {
                 command.arg("-C").arg(self.root);
@@ -187,6 +273,9 @@ impl<'a> Probe<'a> {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
+        if let Some(deadline) = self.deadline {
+            crate::git_revision::check_probe(deadline)?;
+        }
         // Unavailable Git cannot attest repository absence. Do not launch the
         // developer-tools installer while trying to determine an identity.
         if !crate::developer_tools::git_usable() {
@@ -195,7 +284,12 @@ impl<'a> Probe<'a> {
                 crate::developer_tools::MISSING_DEVELOPER_TOOLS_REASON,
             ));
         }
-        let output = supervised_output(self.command().args(args))?;
+        let mut command = self.command();
+        command.args(args);
+        if let Some(deadline) = self.deadline {
+            return crate::git_revision::probe_output(&mut command, deadline, &mut self.spawned);
+        }
+        let output = supervised_output(&mut command)?;
         self.spawned += 1;
         Ok(output)
     }
@@ -209,7 +303,27 @@ impl<'a> Probe<'a> {
         // received, not from AFT's own process environment.
         let limits = DiscoveryLimits::from_command(&self.command());
         let root = self.root;
-        classify_failure(root, &limits, args, output, || self.unborn_head())
+        let result = classify_failure(root, &limits, args, output, || {
+            match self.unborn_head() {
+                Err(error)
+                    if self.deadline.is_some()
+                        && matches!(
+                            error.kind(),
+                            io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
+                        ) =>
+                {
+                    Err(ProbeError::Spawn(error))
+                }
+                // Any other failure to verify still leaves the original fatal
+                // diagnostic intact and cannot establish an unborn branch.
+                verified => Ok(verified.unwrap_or(false)),
+            }
+        });
+        // Discovery and loose-ref checks can also consume the remaining budget.
+        if let Some(deadline) = self.deadline {
+            crate::git_revision::check_probe(deadline).map_err(ProbeError::Spawn)?;
+        }
+        result
     }
 }
 
@@ -304,7 +418,7 @@ fn classify_failure(
     limits: &DiscoveryLimits,
     args: &[&str],
     output: Output,
-    verify_unborn: impl FnOnce() -> bool,
+    verify_unborn: impl FnOnce() -> Result<bool, ProbeError>,
 ) -> Result<Vec<u8>, ProbeError> {
     let stderr = String::from_utf8_lossy(&output.stderr);
     // Only Git's ordinary fatal exit (128) can certify absence or an unborn
@@ -317,10 +431,10 @@ fn classify_failure(
     {
         FailureKind::NotRepository
     } else if ordinary_fatal_exit
-        && args == ["rev-list", "--max-parents=0", "HEAD"]
+        && args == ROOT_COMMITS
         && (stderr.starts_with("fatal: ambiguous argument 'HEAD':")
             || stderr.starts_with("fatal: bad revision 'HEAD'"))
-        && verify_unborn()
+        && verify_unborn()?
     {
         FailureKind::NoCommit
     } else {
@@ -340,6 +454,10 @@ fn classify_failure(
 /// at the first parent on another device.
 fn repository_marker_or_uncertainty(root: &Path, limits: &DiscoveryLimits) -> bool {
     let start = comparable(std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()));
+    marker_in_discovery_range(start, limits, false)
+}
+
+fn marker_in_discovery_range(start: PathBuf, limits: &DiscoveryLimits, recheck: bool) -> bool {
     // Like Git, only a ceiling that is a proper ancestor of the start counts;
     // the starting folder itself is always searched.
     let ceiling = limits
@@ -370,14 +488,21 @@ fn repository_marker_or_uncertainty(root: &Path, limits: &DiscoveryLimits) -> bo
                 }
             }
         }
-        if git_marker_is_repository_candidate(&directory.join(".git")) {
+        let marker = directory.join(".git");
+        if git_marker_is_repository_candidate(&marker) || (recheck && marker.is_symlink()) {
             return true;
         }
         // A bare repository has no `.git` entry; recognise its layout instead.
-        if directory.join("HEAD").exists()
-            && directory.join("objects").exists()
-            && directory.join("refs").exists()
-        {
+        // At admission there's no fresh Git diagnostic to back up an unreadable
+        // marker, so only a definite missing entry rules out the bare layout.
+        if ["HEAD", "objects", "refs"].iter().all(|name| {
+            let path = directory.join(name);
+            if recheck {
+                !matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == io::ErrorKind::NotFound)
+            } else {
+                path.exists()
+            }
+        }) {
             return true;
         }
     }
@@ -429,37 +554,31 @@ fn git_marker_is_repository_candidate(marker: &Path) -> bool {
 }
 
 impl Probe<'_> {
-    fn unborn_head(&mut self) -> bool {
+    fn unborn_head(&mut self) -> io::Result<bool> {
         // A valid repository without any commit may use the path-derived cache
         // identity. Before allowing that, prove the repository is readable, HEAD
         // names a branch, and that branch's ref really does not exist: a broken
         // or unreadable ref produces the same quiet missing-HEAD result.
-        let Ok(repository) = self.output(["rev-parse", "--git-dir"]) else {
-            return false;
-        };
+        let repository = self.output(["rev-parse", "--git-dir"])?;
         if !repository.status.success() {
-            return false;
+            return Ok(false);
         }
-        let missing_head = self
-            .output(["rev-parse", "--verify", "--quiet", "HEAD"])
-            .is_ok_and(|output| output.status.code() == Some(1) && output.stderr.is_empty());
-        if !missing_head {
-            return false;
+        let head = self.output(["rev-parse", "--verify", "--quiet", "HEAD"])?;
+        if head.status.code() != Some(1) || !head.stderr.is_empty() {
+            return Ok(false);
         }
-        let Ok(symbolic) = self.output(["symbolic-ref", "--quiet", "HEAD"]) else {
-            return false;
-        };
+        let symbolic = self.output(["symbolic-ref", "--quiet", "HEAD"])?;
         if !symbolic.status.success() || !symbolic.stderr.is_empty() {
-            return false;
+            return Ok(false);
         }
         let Some(reference) = git_output_path(&symbolic.stdout) else {
-            return false;
+            return Ok(false);
         };
-        let Some(loose) = self.git_path(reference.as_os_str()) else {
-            return false;
+        let Some(loose) = self.git_path(reference.as_os_str())? else {
+            return Ok(false);
         };
-        let Some(packed) = self.git_path(OsStr::new("packed-refs")) else {
-            return false;
+        let Some(packed) = self.git_path(OsStr::new("packed-refs"))? else {
+            return Ok(false);
         };
         #[cfg(any(test, feature = "test-support"))]
         BEFORE_LOOSE_REF_CHECK.with(|slot| {
@@ -472,27 +591,26 @@ impl Probe<'_> {
         // of the loose ref proves an unborn branch.
         if !matches!(std::fs::symlink_metadata(loose), Err(error) if error.kind() == io::ErrorKind::NotFound)
         {
-            return false;
+            return Ok(false);
         }
-        match std::fs::File::open(packed) {
+        Ok(match std::fs::File::open(packed) {
             Ok(_) => true,
             Err(error) => error.kind() == io::ErrorKind::NotFound,
-        }
+        })
     }
 
-    fn git_path(&mut self, name: &OsStr) -> Option<PathBuf> {
-        let output = self
-            .output([OsStr::new("rev-parse"), OsStr::new("--git-path"), name])
-            .ok()?;
+    fn git_path(&mut self, name: &OsStr) -> io::Result<Option<PathBuf>> {
+        let output = self.output([OsStr::new("rev-parse"), OsStr::new("--git-path"), name])?;
         if !output.status.success() || !output.stderr.is_empty() {
-            return None;
+            return Ok(None);
         }
-        let path = git_output_path(&output.stdout)?;
-        Some(if path.is_absolute() {
-            path
-        } else {
-            self.root.join(path)
-        })
+        Ok(git_output_path(&output.stdout).map(|path| {
+            if path.is_absolute() {
+                path
+            } else {
+                self.root.join(path)
+            }
+        }))
     }
 }
 
@@ -765,6 +883,31 @@ mod tests {
     }
 
     #[test]
+    fn absence_recheck_vetoes_new_bare_and_worktree_markers_or_redirects() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let child = root.join("child");
+        std::fs::create_dir_all(&child).unwrap();
+        let ceiling = ("GIT_CEILING_DIRECTORIES", dir.path().as_os_str());
+        with_child_env_for_test(&[ceiling, ("GIT_DIR", OsStr::new("redirect"))], || {
+            assert!(!repository_absence_confirmed(&child));
+        });
+        with_child_env_for_test(&[ceiling], || {
+            assert!(repository_absence_confirmed(&child));
+            assert!(!repository_absence_confirmed(&root.join("missing")));
+            std::fs::write(root.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+            std::fs::create_dir(root.join("objects")).unwrap();
+            std::fs::create_dir(root.join("refs")).unwrap();
+            assert!(!repository_absence_confirmed(&child));
+        });
+        with_child_env_for_test(&[("GIT_CEILING_DIRECTORIES", root.as_os_str())], || {
+            assert!(repository_absence_confirmed(&child));
+            std::fs::write(child.join(".git"), "gitdir: ../missing\n").unwrap();
+            assert!(!repository_absence_confirmed(&child));
+        });
+    }
+
+    #[test]
     fn corrupt_git_metadata_is_not_repository_absence() {
         let dir = tempfile::tempdir().unwrap();
         crate::git_probe::init_repository_with_corrupt_head_for_test(dir.path());
@@ -861,7 +1004,7 @@ mod tests {
                 &unlimited(),
                 &["rev-list", "--max-parents=0", "HEAD"],
                 output,
-                || false,
+                || Ok(false),
             )),
             FailureKind::Other
         );
@@ -885,7 +1028,7 @@ mod tests {
                 &unlimited(),
                 &[],
                 output,
-                || false
+                || Ok(false)
             )),
             FailureKind::Other
         );
@@ -960,14 +1103,14 @@ mod tests {
             &one_filesystem,
             &[],
             absence(),
-            || false,
+            || Ok(false),
         ));
         let kind_across = failure_kind(classify_failure(
             &child,
             &unlimited(),
             &[],
             absence(),
-            || false,
+            || Ok(false),
         ));
         TEST_DEVICE_OF.with(|hook| *hook.borrow_mut() = None);
         assert_eq!(kind_on_one_filesystem, FailureKind::NotRepository);
@@ -1027,5 +1170,84 @@ mod tests {
         let mut committed = 0;
         assert!(root_commits(dir.path(), &mut committed).is_ok());
         assert_eq!(committed, 1);
+    }
+
+    #[test]
+    fn expired_identity_budget_does_not_start_git() {
+        let root = Path::new(".");
+        let mut spawned = 7;
+        let deadline = Instant::now();
+        assert!(root_commits_until(root, &mut spawned, deadline)
+            .unwrap_err()
+            .is_timeout());
+        assert!(head_commit_until(root, &mut spawned, deadline)
+            .unwrap_err()
+            .is_timeout());
+        assert_eq!(
+            worktree_dirs_until(root, deadline).unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+        assert_eq!(spawned, 7);
+    }
+
+    #[test]
+    fn deadline_probes_keep_verified_unborn_and_committed_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        init_repository(dir.path());
+        let deadline = Instant::now() + std::time::Duration::from_secs(60);
+        let mut spawned = 0;
+        assert_eq!(
+            failure_kind(root_commits_until(dir.path(), &mut spawned, deadline)),
+            FailureKind::NoCommit
+        );
+        assert_eq!(spawned, 6);
+        let dirs = worktree_dirs_until(dir.path(), deadline).unwrap();
+        assert!(dirs.status.success());
+        let dirs = String::from_utf8(dirs.stdout).unwrap();
+        let paths: Vec<_> = dirs.lines().map(Path::new).collect();
+        assert_eq!(paths.len(), 2);
+        assert!(paths[0].is_absolute());
+        assert_eq!(paths[0], paths[1]);
+        commit_empty(dir.path());
+        let root = root_commits_until(dir.path(), &mut spawned, deadline).unwrap();
+        assert_eq!(
+            head_commit_until(dir.path(), &mut spawned, deadline).unwrap(),
+            root
+        );
+        assert_eq!(spawned, 8);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deadline_probes_do_not_truncate_root_history_or_diagnostics() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let history = "0123456789abcdef0123456789abcdef01234567\n".repeat(2000);
+        assert!(history.len() > crate::git_revision::SMALL_OUTPUT_BYTES);
+        std::fs::write(root.join("history"), &history).unwrap();
+        crate::executable_cache::write_executable(
+            &root.join("git"),
+            br#"#!/bin/sh
+/bin/cat "$2/history"
+if [ "$3" = rev-parse ]; then /bin/cat "$2/history" >&2; exit 128; fi
+"#,
+        )
+        .unwrap();
+        with_child_env_for_test(&[("PATH", root.as_os_str())], || {
+            let deadline = Instant::now() + std::time::Duration::from_secs(30);
+            assert_eq!(
+                root_commits_until(root, &mut 0, deadline).unwrap(),
+                history.as_bytes()
+            );
+            let error = head_commit_until(root, &mut 0, deadline).unwrap_err();
+            let ProbeError::Failed {
+                kind: FailureKind::Other,
+                output,
+            } = error
+            else {
+                panic!("expected the original Git failure: {error:?}");
+            };
+            assert_eq!(output.stderr, history.as_bytes());
+        });
     }
 }

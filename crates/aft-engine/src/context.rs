@@ -4410,7 +4410,8 @@ impl AppContext {
         git_common_dir: Option<&Path>,
         timings: &mut crate::root_identity::key::ArtifactCacheKeyTimings,
     ) -> Result<Option<String>, crate::root_identity::key::ArtifactCacheKeyProbeError> {
-        {
+        // A refused replay may have cached a key before it could commit.
+        if !crate::root_identity::key::bind_git::replaying() {
             let waiting = Instant::now();
             let keys = self.configure_artifact_cache_keys.lock();
             timings.context_memo_wait += waiting.elapsed();
@@ -6103,9 +6104,8 @@ impl AppContext {
 
     /// The bound root's artifact identity was provisional at its last bind
     /// (aft.db was busy or Git was unreadable), so its indexes cannot serve.
-    /// A busy aft.db is retried in the background
-    /// ([`crate::provisional_identity_retry`]); an unreadable Git identity
-    /// waits for the next bind.
+    /// A busy aft.db or a Git timeout is retried in the background. Other
+    /// Git failures wait for the next bind.
     pub fn artifact_identity_provisional(&self) -> bool {
         self.artifact_identity_provisional_reason().is_some()
     }
