@@ -709,6 +709,7 @@ impl ProjectWatcher {
                                     }
                                 }
                                 thread_count.store(watched_directories.len(), Ordering::Release);
+                                new_directory_files.forget_uncovered(&uncovered.borrow());
                                 // After a rebuild only for what it recovered: the
                                 // rescan starts the next rebuild.
                                 let recovered = !after_rebuild
@@ -1015,6 +1016,17 @@ impl PendingNewDirectoryFiles {
         }
     }
 
+    /// Drop the files of directories in `uncovered`. The walk that covers such
+    /// a directory reports them. An ignore file reported before that starts a
+    /// rebuild, which walks the directory again without end.
+    fn forget_uncovered(&mut self, uncovered: &BTreeSet<PathBuf>) {
+        self.files
+            .retain(|file| !file.parent().is_some_and(|dir| uncovered.contains(dir)));
+        if self.files.is_empty() {
+            self.since = None;
+        }
+    }
+
     fn due(&self) -> bool {
         self.since
             .is_some_and(|since| since.elapsed() >= NEW_DIRECTORY_REPORT_DELAY)
@@ -1125,7 +1137,8 @@ fn watch_new_tree(
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            if entry.file_type().is_ok_and(|file_type| file_type.is_dir()) {
+            let kind = entry.file_type();
+            if entry_is_directory(&directory, kind, &mut uncovered.borrow_mut()) {
                 stack.push(path);
                 continue;
             }
@@ -1161,6 +1174,25 @@ fn list_directory(directory: &Path, uncovered: &mut BTreeSet<PathBuf>) -> Option
                 uncovered.insert(directory.to_path_buf());
             }
             None
+        }
+    }
+}
+
+/// Whether an entry of `directory` with this type is a directory. Some
+/// filesystems need search permission to tell the type. Without it the entry can
+/// be a directory that has no watch, so `directory` goes in `uncovered`.
+fn entry_is_directory(
+    directory: &Path,
+    kind: std::io::Result<std::fs::FileType>,
+    uncovered: &mut BTreeSet<PathBuf>,
+) -> bool {
+    match kind {
+        Ok(kind) => kind.is_dir(),
+        Err(error) => {
+            if error.kind() == std::io::ErrorKind::PermissionDenied {
+                uncovered.insert(directory.to_path_buf());
+            }
+            false
         }
     }
 }
@@ -1475,7 +1507,7 @@ fn collect_watch_directories_until(
             if cancelled() {
                 return (directories, unread);
             }
-            if entry.file_type().is_ok_and(|file_type| file_type.is_dir()) {
+            if entry_is_directory(&directory, entry.file_type(), &mut unread) {
                 stack.push(entry.path());
             }
         }
@@ -2772,6 +2804,21 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn an_entry_of_unknown_type_leaves_its_directory_uncovered_only_when_denied() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path();
+        let mut uncovered = BTreeSet::new();
+        let known = std::fs::metadata(directory).unwrap().file_type();
+        assert!(entry_is_directory(directory, Ok(known), &mut uncovered));
+        let gone = Err(std::io::ErrorKind::NotFound.into());
+        assert!(!entry_is_directory(directory, gone, &mut uncovered));
+        assert!(uncovered.is_empty());
+        let denied = Err(std::io::ErrorKind::PermissionDenied.into());
+        assert!(!entry_is_directory(directory, denied, &mut uncovered));
+        assert_eq!(uncovered, BTreeSet::from([directory.to_path_buf()]));
+    }
+
+    #[test]
     fn removed_directory_prunes_descendant_watches() {
         let mut watched = fixture_watches([
             PathBuf::from("/root"),
@@ -3184,6 +3231,9 @@ pub(super) mod tests {
             let Some(tree) = HiddenTree::new(mode) else {
                 return;
             };
+            tree.set_mode(0o700);
+            std::fs::write(tree.hidden.join(".gitignore"), "").unwrap();
+            tree.set_mode(mode);
             let (tx, rx) = mpsc::channel();
             let watcher = ProjectWatcher::create(
                 tree.root.clone(),
@@ -3199,15 +3249,22 @@ pub(super) mod tests {
                 assert!(Instant::now() < deadline, "repair never acknowledged");
                 thread::sleep(Duration::from_millis(5));
             }
-            let marker = tree.root.join("marker");
-            std::fs::write(&marker, "").unwrap();
+            // The backend reports the files it found before it passes a cookie on.
+            let cookie = tree.root.join(".aft-cookie-1-uncovered");
+            std::fs::write(&cookie, "").unwrap();
             loop {
                 let event = rx
                     .recv_timeout(deadline.saturating_duration_since(Instant::now()))
                     .unwrap()
                     .unwrap();
-                assert!(!event.paths.contains(&tree.hidden), "{mode:o}: {event:?}");
-                if event.paths.contains(&marker) {
+                assert!(
+                    !event
+                        .paths
+                        .iter()
+                        .any(|path| path.starts_with(&tree.hidden)),
+                    "{mode:o}: {event:?}"
+                );
+                if event.paths.contains(&cookie) {
                     break;
                 }
             }
