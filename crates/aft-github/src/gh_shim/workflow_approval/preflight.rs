@@ -1,15 +1,27 @@
 use super::{
-    check_deadline, inventory, rename_guard, Commit, Parent, Revision, Run, BAD_REVISION, HOST,
+    check_deadline, history, inventory, rename_guard, Commit, Revision, Run, BAD_REVISION, HOST,
+    TIMED_OUT,
 };
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::Value;
-use std::{collections::BTreeSet, path::PathBuf, time::Instant};
+use std::{
+    collections::BTreeSet,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 const PAGE_SIZE: usize = 100;
+// One stuck request must not use up the whole check's time. A gh process on a
+// busy computer can take several seconds before it sends anything.
+const REQUEST_LIMIT: Duration = Duration::from_secs(30);
+// Low enough not to slow down a busy computer or trip GitHub's limit on
+// simultaneous requests.
+const PARALLEL_REQUESTS: usize = 6;
 
 pub(super) struct Preflight {
     gh: PathBuf,
     deadline: Instant,
+    request_limit: Duration,
 }
 
 impl Preflight {
@@ -17,7 +29,11 @@ impl Preflight {
         check_deadline(deadline)?;
         let gh = rename_guard::resolve_preflight_gh()
             .ok_or("could not use the guarded operator GitHub read path")?;
-        Ok(Self { gh, deadline })
+        Ok(Self {
+            gh,
+            deadline,
+            request_limit: REQUEST_LIMIT,
+        })
     }
 
     pub(super) fn check_time(&self) -> Result<(), String> {
@@ -25,15 +41,15 @@ impl Preflight {
     }
 
     pub(super) fn command(&self, args: &[&str], description: &str) -> Result<String, String> {
+        self.read(args, description, rename_guard::MAX_WORKFLOW_BYTES)
+    }
+
+    fn read(&self, args: &[&str], description: &str, cap: u64) -> Result<String, String> {
         self.check_time()?;
         let args = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
-        let result = rename_guard::read_preflight_gh(
-            &self.gh,
-            &args,
-            self.deadline,
-            rename_guard::MAX_WORKFLOW_BYTES,
-        );
-        self.check_time()?;
+        let deadline = self.deadline.min(Instant::now() + self.request_limit);
+        let result = rename_guard::read_preflight_gh(&self.gh, &args, deadline, cap);
+        check_deadline(deadline)?;
         result.map_err(|_| format!("could not read {description}"))
     }
 
@@ -43,8 +59,50 @@ impl Preflight {
         self.command(&args, path)
     }
 
+    /// Reads all paths, several at a time. One failure stops the rest and is
+    /// returned with its position.
+    pub(super) fn get_many(
+        &self,
+        paths: &[String],
+        cap: u64,
+    ) -> Result<Vec<String>, (usize, String)> {
+        self.check_time().map_err(|reason| (0, reason))?;
+        let requests: Vec<Vec<String>> = paths
+            .iter()
+            .map(|path| {
+                ["api", path, "--hostname", HOST]
+                    .map(str::to_owned)
+                    .to_vec()
+            })
+            .collect();
+        rename_guard::read_preflight_gh_batch(
+            &self.gh,
+            &requests,
+            PARALLEL_REQUESTS,
+            self.request_limit,
+            self.deadline,
+            cap,
+        )
+        .map_err(|failure| {
+            let reason = if failure.timed_out {
+                TIMED_OUT.into()
+            } else {
+                format!("could not read {}", paths[failure.index])
+            };
+            (failure.index, reason)
+        })
+    }
+
     pub(super) fn json<T: DeserializeOwned>(&self, path: &str) -> Result<T, String> {
-        serde_json::from_str(&self.get(path, &[])?)
+        self.json_capped(path, rename_guard::MAX_WORKFLOW_BYTES)
+    }
+
+    pub(super) fn json_capped<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        cap: u64,
+    ) -> Result<T, String> {
+        serde_json::from_str(&self.read(&["api", path, "--hostname", HOST], path, cap)?)
             .map_err(|_| format!("invalid GitHub reply for {path}"))
     }
 
@@ -100,6 +158,8 @@ struct Pull {
 
 #[derive(Deserialize)]
 struct PullSide {
+    #[serde(rename = "ref")]
+    branch: Option<String>,
     sha: String,
     repo: PullRepo,
 }
@@ -114,13 +174,6 @@ struct PullRepo {
 struct PullOwner {
     #[serde(rename = "type")]
     kind: inventory::Owner,
-}
-
-#[derive(Deserialize)]
-struct Comparison {
-    status: String,
-    base_commit: Parent,
-    merge_base_commit: Parent,
 }
 
 pub(super) fn bind_pull(
@@ -174,17 +227,19 @@ pub(super) fn bind_pull(
     if !base.sha.eq_ignore_ascii_case(&pull.base.sha) {
         // Compare to the immutable base tip reported by the PR, not to a
         // branch name that may have moved since the PR read.
-        let history: Comparison = reader.json(&format!(
-            "repos/{repo}/compare/{}...{}?per_page=1",
-            base.sha, pull.base.sha
-        ))?;
-        if history.status != "ahead"
-            || !history.base_commit.sha.eq_ignore_ascii_case(&base.sha)
-            || !history
-                .merge_base_commit
-                .sha
-                .eq_ignore_ascii_case(&base.sha)
-        {
+        let recorded = history::compare(reader, repo, &base.sha, &pull.base.sha)?;
+        let on_branch = match recorded.status.as_str() {
+            "ahead" => recorded.joins(&base.sha, &base.sha),
+            // GitHub doesn't update the PR's base commit whenever the base
+            // branch moves, so it can be older than the merge. The first parent
+            // must then lie between it and what the base branch contains now.
+            "behind" if recorded.joins(&base.sha, &pull.base.sha) => match &pull.base.branch {
+                Some(branch) => history::is_on_branch(reader, repo, &base.sha, branch)?,
+                None => false,
+            },
+            _ => false,
+        };
+        if !on_branch {
             return Err(format!(
                 "{BAD_REVISION}: the first parent is not on PR #{number}'s base branch history"
             ));
@@ -206,4 +261,25 @@ fn expired_approval_preflight_refuses_before_reading() {
     );
     assert_eq!(reads, 0);
     assert_eq!(result.unwrap_err(), "the workflow safety check timed out");
+}
+
+#[cfg(test)]
+#[test]
+fn one_slow_request_is_refused_before_the_check_runs_out_of_time() {
+    let reader = Preflight {
+        gh: PathBuf::new(),
+        deadline: Instant::now() + Duration::from_secs(60),
+        request_limit: Duration::from_millis(10),
+    };
+    let slow = |_: &[String]| {
+        std::thread::sleep(Duration::from_millis(30));
+        Ok("{}".to_owned())
+    };
+    let ((one, many), reads) = rename_guard::with_test_preflight_runner(slow, || {
+        let paths = ["first".to_owned(), "second".to_owned()];
+        (reader.get("first", &[]), reader.get_many(&paths, 1024))
+    });
+    assert_eq!(one.unwrap_err(), TIMED_OUT);
+    assert_eq!(many.unwrap_err(), (0, TIMED_OUT.to_owned()));
+    assert_eq!(reads, 2);
 }

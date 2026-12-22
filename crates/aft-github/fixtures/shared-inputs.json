@@ -219,6 +219,7 @@
   "crates/aft-github/fixtures/gh_shim/v22-additions.json": "crates/aft/tests/fixtures/gh_shim/v22-additions.json",
   "crates/aft-github/fixtures/gh_shim/v23-additions.json": "crates/aft/tests/fixtures/gh_shim/v23-additions.json",
   "crates/aft-github/fixtures/gh_shim/v9-manifest.json": "crates/aft/tests/fixtures/gh_shim/v9-manifest.json",
+  "crates/aft-github/fixtures/gh_shim/workflow-approval-replies.json": "crates/aft/tests/fixtures/gh_shim/workflow-approval-replies.json",
   "crates/aft-github/fixtures/plexus/seen-marker-reaction.json": "crates/aft/tests/fixtures/plexus/seen-marker-reaction.json",
   "crates/aft-github/fixtures/test-vectors/manifest-binding-v1.json": "test-vectors/manifest-binding-v1.json",
   "crates/aft-github/fixtures/test-vectors/plexus-action-digest-replies/bot-request-matching.json": "test-vectors/plexus-action-digest-replies/bot-request-matching.json",

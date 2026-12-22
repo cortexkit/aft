@@ -1,0 +1,294 @@
+{
+  "source": "GitHub REST and GraphQL replies for cortexkit/aft on 22 Dec 2026. Fields the shim does not read, such as URLs and user profiles, are left out.",
+  "run_with_references": {
+    "id": 51043369923,
+    "name": "Tests",
+    "event": "pull_request",
+    "status": "completed",
+    "conclusion": "action_required",
+    "path": ".github/workflows/tests.yml",
+    "head_branch": "fix/v2-footer-not-started",
+    "head_sha": "143e3db32cea86401ecfd0e1ef0c1c16d709860c",
+    "created_at": "2026-12-22T11:15:20Z",
+    "run_attempt": 1,
+    "check_suite_id": 137903243874,
+    "pull_requests": [],
+    "referenced_workflows": [
+      {
+        "path": "cortexkit/aft/.github/workflows/sandbox-acceptance.yml@894391606b8089cb9792347227802bba5255f9b8",
+        "ref": "refs/pull/2013/merge",
+        "sha": "894391606b8089cb9792347227802bba5255f9b8"
+      },
+      {
+        "path": "cortexkit/aft/.github/workflows/_e2e-suite.yml@894391606b8089cb9792347227802bba5255f9b8",
+        "ref": "refs/pull/2013/merge",
+        "sha": "894391606b8089cb9792347227802bba5255f9b8"
+      },
+      {
+        "path": "cortexkit/aft/.github/workflows/_unit-suite.yml@894391606b8089cb9792347227802bba5255f9b8",
+        "ref": "refs/pull/2013/merge",
+        "sha": "894391606b8089cb9792347227802bba5255f9b8"
+      }
+    ],
+    "head_repository": {
+      "full_name": "yiyi-wei/aft"
+    }
+  },
+  "run_without_references": {
+    "id": 51043369301,
+    "name": "Beta-pin gate",
+    "event": "pull_request",
+    "status": "completed",
+    "conclusion": "action_required",
+    "path": ".github/workflows/beta-pin-gate.yml",
+    "head_branch": "fix/v2-footer-not-started",
+    "head_sha": "143e3db32cea86401ecfd0e1ef0c1c16d709860c",
+    "created_at": "2026-12-22T11:15:20Z",
+    "run_attempt": 1,
+    "check_suite_id": 137903242813,
+    "pull_requests": [],
+    "referenced_workflows": [],
+    "head_repository": {
+      "full_name": "yiyi-wei/aft"
+    }
+  },
+  "merge_commit": {
+    "sha": "894391606b8089cb9792347227802bba5255f9b8",
+    "parents": [
+      {
+        "sha": "4913b5a926b565742cbf74f1b5317246933fe029"
+      },
+      {
+        "sha": "143e3db32cea86401ecfd0e1ef0c1c16d709860c"
+      }
+    ]
+  },
+  "pull": {
+    "number": 2013,
+    "state": "open",
+    "merge_commit_sha": "894391606b8089cb9792347227802bba5255f9b8",
+    "head": {
+      "label": "yiyi-wei:fix/v2-footer-not-started",
+      "ref": "fix/v2-footer-not-started",
+      "sha": "143e3db32cea86401ecfd0e1ef0c1c16d709860c",
+      "repo": {
+        "full_name": "yiyi-wei/aft",
+        "default_branch": "main",
+        "owner": {
+          "login": "yiyi-wei",
+          "type": "User"
+        }
+      }
+    },
+    "base": {
+      "label": "cortexkit:main",
+      "ref": "main",
+      "sha": "4913b5a926b565742cbf74f1b5317246933fe029",
+      "repo": {
+        "full_name": "cortexkit/aft",
+        "default_branch": "main",
+        "owner": {
+          "login": "cortexkit",
+          "type": "Organization"
+        }
+      }
+    }
+  },
+  "pull_listing": [
+    {
+      "number": 2013,
+      "state": "open",
+      "merge_commit_sha": "894391606b8089cb9792347227802bba5255f9b8",
+      "head": {
+        "label": "yiyi-wei:fix/v2-footer-not-started",
+        "ref": "fix/v2-footer-not-started",
+        "sha": "143e3db32cea86401ecfd0e1ef0c1c16d709860c",
+        "repo": {
+          "full_name": "yiyi-wei/aft",
+          "default_branch": "main",
+          "owner": {
+            "login": "yiyi-wei",
+            "type": "User"
+          }
+        }
+      },
+      "base": {
+        "label": "cortexkit:main",
+        "ref": "main",
+        "sha": "4913b5a926b565742cbf74f1b5317246933fe029",
+        "repo": {
+          "full_name": "cortexkit/aft",
+          "default_branch": "main",
+          "owner": {
+            "login": "cortexkit",
+            "type": "Organization"
+          }
+        }
+      }
+    }
+  ],
+  "pull_events": [
+    {
+      "id": 39664209369,
+      "event": "head_ref_force_pushed",
+      "commit_id": "5368a4445f72c9c72d46594f7210de7adfedbb15",
+      "created_at": "2026-12-17T02:42:22Z"
+    },
+    {
+      "id": 39798833563,
+      "event": "head_ref_force_pushed",
+      "commit_id": "8e379e52b57f044c991d7805595136271f396045",
+      "created_at": "2026-12-18T02:24:40Z"
+    },
+    {
+      "id": 39995249466,
+      "event": "head_ref_force_pushed",
+      "commit_id": "02c74567f0ad8c31dbe46fe328ad64ea9a0240fa",
+      "created_at": "2026-12-20T03:41:10Z"
+    },
+    {
+      "id": 40253583441,
+      "event": "ready_for_review",
+      "commit_id": null,
+      "created_at": "2026-12-22T10:56:57Z"
+    },
+    {
+      "id": 40255219410,
+      "event": "referenced",
+      "commit_id": "b751b1a730745f38df838eb082c3d27a8d6d6126",
+      "created_at": "2026-12-22T11:11:13Z"
+    }
+  ],
+  "older_run": {
+    "id": 50954621276,
+    "name": "Tests",
+    "event": "pull_request",
+    "status": "completed",
+    "conclusion": "action_required",
+    "path": ".github/workflows/tests.yml",
+    "head_branch": "fix/v2-footer-not-started",
+    "head_sha": "1581d248a11a399fdaac0cce96d74addbe649896",
+    "created_at": "2026-12-22T02:30:43Z",
+    "run_attempt": 1,
+    "check_suite_id": 137666115536,
+    "pull_requests": [],
+    "referenced_workflows": [
+      {
+        "path": "cortexkit/aft/.github/workflows/sandbox-acceptance.yml@829cebf38f84170d62069bda250a382e44486c12",
+        "ref": "refs/pull/2013/merge",
+        "sha": "829cebf38f84170d62069bda250a382e44486c12"
+      },
+      {
+        "path": "cortexkit/aft/.github/workflows/_unit-suite.yml@829cebf38f84170d62069bda250a382e44486c12",
+        "ref": "refs/pull/2013/merge",
+        "sha": "829cebf38f84170d62069bda250a382e44486c12"
+      },
+      {
+        "path": "cortexkit/aft/.github/workflows/_e2e-suite.yml@829cebf38f84170d62069bda250a382e44486c12",
+        "ref": "refs/pull/2013/merge",
+        "sha": "829cebf38f84170d62069bda250a382e44486c12"
+      }
+    ],
+    "head_repository": {
+      "full_name": "yiyi-wei/aft"
+    }
+  },
+  "older_merge_commit": {
+    "sha": "829cebf38f84170d62069bda250a382e44486c12",
+    "parents": [
+      {
+        "sha": "be71c7b4a6123384286658532bb6f1229df3e993"
+      },
+      {
+        "sha": "1581d248a11a399fdaac0cce96d74addbe649896"
+      }
+    ]
+  },
+  "older_first_parent_comparison": {
+    "status": "behind",
+    "ahead_by": 0,
+    "behind_by": 270,
+    "total_commits": 0,
+    "commits": [],
+    "files": [],
+    "base_commit": {
+      "sha": "4913b5a926b565742cbf74f1b5317246933fe029",
+      "parents": [
+        {
+          "sha": "561b6a28780f9b6108ecd0838e25c3c0cf34a1d2"
+        },
+        {
+          "sha": "7085f6cff4c1002bdf1ea903073aeadbfb7ab861"
+        }
+      ]
+    },
+    "merge_base_commit": {
+      "sha": "be71c7b4a6123384286658532bb6f1229df3e993",
+      "parents": [
+        {
+          "sha": "4f8309484033365449def71741b1c0b415e50a73"
+        },
+        {
+          "sha": "3517a490e424cd0a8bb74420f4ec816846918195"
+        }
+      ]
+    }
+  },
+  "base_line": {
+    "data": {
+      "repository": {
+        "c0": {
+          "oid": "4913b5a926b565742cbf74f1b5317246933fe029",
+          "parents": {
+            "nodes": [
+              {
+                "oid": "561b6a28780f9b6108ecd0838e25c3c0cf34a1d2"
+              },
+              {
+                "oid": "7085f6cff4c1002bdf1ea903073aeadbfb7ab861"
+              }
+            ]
+          },
+          "file": {
+            "oid": "5579056f830899cb154fe9139128cbd983f09bc8",
+            "type": "tree"
+          }
+        },
+        "c1": {
+          "oid": "561b6a28780f9b6108ecd0838e25c3c0cf34a1d2",
+          "parents": {
+            "nodes": [
+              {
+                "oid": "dda17ff3b7c65c3f2ac29b93af26d9a6d5d9db3d"
+              },
+              {
+                "oid": "333b3e10b58420746fe80e94b2be763ff01db691"
+              }
+            ]
+          },
+          "file": {
+            "oid": "5579056f830899cb154fe9139128cbd983f09bc8",
+            "type": "tree"
+          }
+        },
+        "c2": {
+          "oid": "dda17ff3b7c65c3f2ac29b93af26d9a6d5d9db3d",
+          "parents": {
+            "nodes": [
+              {
+                "oid": "aa2fe04be3d241a6b83b40091ec28b14dd7d1bee"
+              },
+              {
+                "oid": "2d83982ee8cb25fc056f9d61620f590a89439c23"
+              }
+            ]
+          },
+          "file": {
+            "oid": "26aed9c501db4878aa7973a53361b92032bae437",
+            "type": "tree"
+          }
+        }
+      }
+    }
+  }
+}
