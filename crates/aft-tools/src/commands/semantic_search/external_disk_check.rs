@@ -6,6 +6,7 @@
 //! and reports incomplete coverage when either budget runs out. It never reads
 //! a saved legacy index or publishes anything to the target repository.
 
+#[cfg(any(test, feature = "test-support"))]
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -26,16 +27,44 @@ pub(crate) struct Budgets {
     pub reread: Duration,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
     static BUDGETS_FOR_TEST: Cell<Option<Budgets>> = const { Cell::new(None) };
 }
 
 /// The budgets, overridable per thread by tests.
-pub(super) fn budgets() -> Budgets {
-    BUDGETS_FOR_TEST.with(Cell::get).unwrap_or(Budgets {
+fn budgets() -> Budgets {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(budgets) = BUDGETS_FOR_TEST.with(Cell::get) {
+        return budgets;
+    }
+    Budgets {
         walk: WALK_BUDGET,
         reread: REREAD_BUDGET,
-    })
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn with_budgets_for_test<R>(budgets: Budgets, run: impl FnOnce() -> R) -> R {
+    struct Restore(Option<Budgets>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            BUDGETS_FOR_TEST.with(|current| current.set(self.0));
+        }
+    }
+    let _restore = Restore(BUDGETS_FOR_TEST.with(|current| current.replace(Some(budgets))));
+    run()
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) const GENEROUS_BUDGETS: Budgets = Budgets {
+    walk: Duration::from_secs(120),
+    reread: Duration::from_secs(120),
+};
+
+#[cfg(test)]
+fn collect_with_generous_budgets(root: &Path) -> CheckedIndex {
+    with_budgets_for_test(GENEROUS_BUDGETS, || collect_bounded_corpus(root, |_| true))
 }
 
 /// Coverage of the bounded walk and reads used by one pattern request.
@@ -253,7 +282,7 @@ mod tests {
         std::fs::set_permissions(&file, deny()).unwrap();
         std::fs::set_permissions(&closed, deny()).unwrap();
         let denied = std::fs::File::open(&file).is_err() && std::fs::read_dir(&closed).is_err();
-        let checked = denied.then(|| collect_bounded_corpus(&root, |_| true));
+        let checked = denied.then(|| collect_with_generous_budgets(&root));
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
         std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o700)).unwrap();
         let Some(checked) = checked else {
@@ -272,7 +301,7 @@ mod tests {
         let (_dir, root) = project(&[("a.rs", "needle"), ("b.rs", "needle"), ("c.rs", "needle")]);
         let run = |limit| {
             aft_engine::test_bridge::search_misc::grep_executor::with_walk_limit(limit, || {
-                collect_bounded_corpus(&root, |_| true)
+                collect_with_generous_budgets(&root)
             })
         };
         let capped = run(2);
@@ -291,7 +320,7 @@ mod tests {
             ("src/z.rs", "pub fn needle() {}\n"),
         ]);
         WORK_LIMIT_FOR_TEST.with(|limit| limit.set(Some(1)));
-        let checked = collect_bounded_corpus(&root, |_| true);
+        let checked = collect_with_generous_budgets(&root);
         WORK_LIMIT_FOR_TEST.with(|limit| limit.set(None));
 
         assert!(!checked.check.verified(), "{:?}", checked.check);
@@ -309,7 +338,7 @@ mod tests {
     #[test]
     fn unpublished_pattern_corpus_reports_complete_coverage() {
         let (_dir, root) = project(&[("src/lib.rs", "pub fn kept_needle() {}\n")]);
-        let checked = collect_bounded_corpus(&root, |_| true);
+        let checked = collect_with_generous_budgets(&root);
         assert!(checked.check.verified(), "{:?}", checked.check);
         assert_eq!(checked.check.files_examined, 1);
         assert_eq!(checked.check.added, 1);
@@ -324,5 +353,23 @@ mod tests {
         ] {
             assert_eq!(data[key], 0, "{data}");
         }
+    }
+
+    #[test]
+    fn unpublished_pattern_corpus_reports_expired_read_budget() {
+        let (_dir, root) = project(&[("a.rs", "needle")]);
+        let checked = with_budgets_for_test(
+            Budgets {
+                reread: Duration::ZERO,
+                ..GENEROUS_BUDGETS
+            },
+            || collect_bounded_corpus(&root, |_| panic!("the read deadline already expired")),
+        );
+        assert!(checked.check.walk_complete);
+        assert!(checked.check.time_limit_reached);
+        assert!(!checked.check.verified());
+        assert_eq!(checked.check.files_examined, 1);
+        assert_eq!(checked.check.reread, 0);
+        assert_eq!(checked.check.not_reread, 1);
     }
 }

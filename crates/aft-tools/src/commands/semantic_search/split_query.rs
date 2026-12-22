@@ -239,7 +239,9 @@ impl PatternSummary {
             .map(|(path, line)| {
                 format!(
                     "{}:{line}",
-                    path.strip_prefix(project_root).unwrap_or(path).display()
+                    aft_base::windows_path::display_path_text(
+                        path.strip_prefix(project_root).unwrap_or(path)
+                    )
                 )
             })
             .collect::<Vec<_>>();

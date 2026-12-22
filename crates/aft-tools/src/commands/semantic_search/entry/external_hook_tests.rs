@@ -27,8 +27,10 @@ fn external_search_without_hook_uses_existing_bounded_fallback() {
     let (_fixture, caller, external, req) = fixture();
     assert!(ExternalSearch::of(&caller, &external).is_none());
     // Avoid the public entry's registration, but run the same request body.
-    let reply = crate::bounded_io::with_skip_disclosure(|| {
-        handle_semantic_search_with_disclosure(&req, &caller)
+    let reply = crate::tools_test_support::with_generous_scan_budgets(|| {
+        crate::bounded_io::with_skip_disclosure(|| {
+            handle_semantic_search_with_disclosure(&req, &caller)
+        })
     });
     assert!(reply.success, "{reply:?}");
     assert_eq!(

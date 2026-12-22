@@ -60,16 +60,35 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-/// The bounds for one query.
-pub(crate) fn limits() -> GrepExaminationLimits {
-    #[cfg(test)]
-    if let Some(max_files) = MAX_EXAMINED_FILES_OVERRIDE.with(std::cell::Cell::get) {
-        return GrepExaminationLimits {
-            max_files,
-            ..LIMITS
-        };
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static EXAMINATION_BUDGET_OVERRIDE: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn with_examination_budget_for_test<R>(budget: Duration, run: impl FnOnce() -> R) -> R {
+    struct Restore(Option<Duration>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            EXAMINATION_BUDGET_OVERRIDE.set(self.0);
+        }
     }
-    LIMITS
+    let _restore = Restore(EXAMINATION_BUDGET_OVERRIDE.replace(Some(budget)));
+    run()
+}
+
+/// Capture the bounds on the calling thread before passing them to the workers.
+pub(crate) fn limits() -> GrepExaminationLimits {
+    GrepExaminationLimits {
+        #[cfg(test)]
+        max_files: MAX_EXAMINED_FILES_OVERRIDE
+            .get()
+            .unwrap_or(LIMITS.max_files),
+        #[cfg(any(test, feature = "test-support"))]
+        budget: EXAMINATION_BUDGET_OVERRIDE.get().unwrap_or(LIMITS.budget),
+        ..LIMITS
+    }
 }
 
 /// Coarse kind of a file, in ranking order.
@@ -496,11 +515,8 @@ pub(crate) fn format_ranked_page(
     let mut sections = Vec::with_capacity(page.len());
     for file in page {
         let path = &file.lines[0].file;
-        let mut section = path
-            .strip_prefix(project_root)
-            .unwrap_or(path)
-            .display()
-            .to_string();
+        let path = path.strip_prefix(project_root).unwrap_or(path);
+        let mut section = aft_base::windows_path::display_path_text(path).into_owned();
         for line in &file.lines {
             section.push_str(&format!(
                 "\n{}: {}",
