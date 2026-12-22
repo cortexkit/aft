@@ -23,15 +23,17 @@
 //! of CPU against 115 s for a cold build. What ends it is memory, since an
 //! update that goes over its ceiling pays for the cold build as well:
 //!
-//! - Sites-only files: on Spring 2,770 of them (28% of the files) took
-//!   946 MiB, and finished in 37 s of CPU against 50 s; 4,074 (42%) went
-//!   over the 1 GiB ceiling after 15 s.
+//! - Sites-only files: on Spring 2,087 of them (21% of the files) took
+//!   852 MiB; 2,770 (28%) finished once with 946 MiB, in 37 s of CPU
+//!   against 50 s, and once went over the 1 GiB ceiling after 21 s; 4,074
+//!   (42%) went over it. On AFT 3,800 took 519 MiB.
 //! - Full work takes several times the memory for each file. On AFT, with
 //!   about 2,400 sites-only files, 289 full ones finished with 959 MiB, in
 //!   82 s against 124 s; 507 went over the ceiling after 35 s.
 //!
-//! The memory ceiling still stops an update whose files turn out larger
-//! than those.
+//! So a third is too much for some repositories. An update stopped by the
+//! memory ceiling costs about a third of a cold build extra, though, while
+//! refusing one that would have finished costs half of one or more.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -416,7 +418,6 @@ mod tests {
             (9_178, 142, 289, 2_360),
             // Spring Framework.
             (9_765, 1, 1, 2_087),
-            (9_765, 1, 1, 2_770),
         ] {
             refresh(parsed, changed, full, sites).unwrap();
         }
