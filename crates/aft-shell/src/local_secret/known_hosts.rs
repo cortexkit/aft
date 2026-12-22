@@ -645,6 +645,17 @@ mod tests {
         }
     }
 
+    /// Tests run in the crate's folder, which stands in for a project here.
+    #[test]
+    fn a_relative_home_cannot_name_a_projects_known_hosts() {
+        let (_, key) = test_key(1);
+        let home = home_that_knows(&key);
+        let relative = Path::new("../../target/scratch").join(home.path().file_name().unwrap());
+        assert!(relative.join(".ssh/known_hosts").is_file());
+        assert!(!KnownHosts::read_with(&relative, None).trusts("host", 22, &key, 100));
+        assert!(KnownHosts::read_with(home.path(), None).trusts("host", 22, &key, 100));
+    }
+
     #[test]
     fn oversized_and_unreadable_known_hosts_files_name_no_server() {
         let (_, key) = test_key(1);
