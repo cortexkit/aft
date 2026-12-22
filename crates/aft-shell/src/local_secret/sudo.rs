@@ -1427,7 +1427,7 @@ mod tests {
         let executable = root.path().join("sudo");
         std::fs::write(
             &executable,
-            "#!/bin/sh\ntrap '' TERM\n: > ready\nexec /bin/sleep 30\n",
+            "#!/bin/sh\ntrap '' TERM\n: > ready\nexec /bin/sleep 120\n",
         )
         .unwrap();
         std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -1486,7 +1486,9 @@ mod tests {
         let worker = std::thread::spawn(move || {
             let _ = sent.send(registry.kill(&id, "fake-session"));
         });
-        let result = received.recv_timeout(Duration::from_secs(12));
+        // The stop's own waits add up to about 11 s. A stop that waits for the
+        // child to close stderr would take the child's whole 120 s.
+        let result = received.recv_timeout(Duration::from_secs(60));
         let was_alive = unsafe { libc::kill(pid, 0) } == 0;
         unsafe { libc::kill(pid, libc::SIGKILL) };
         worker.join().unwrap();
