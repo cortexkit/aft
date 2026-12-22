@@ -490,7 +490,7 @@ fn run(
                         return Ok(());
                     }
                     if task.state.lock().is_ok_and(|state| terminal_proof::awaiting_proof(&state.metadata)) {
-                        terminal_proof::follow(&registry, &task, &mut active).await;
+                        on_heap(|| terminal_proof::follow(&registry, &task, &mut active)).await;
                         return Ok(());
                     }
                     let result = tokio::select! {
@@ -506,10 +506,10 @@ fn run(
                                 let _ = sink.checkpoint_progress();
                             }
                             registry.remote_terminal_with_note(&task, RemoteFinish::KillUnconfirmed(deadline), None, None);
-                            terminal_proof::follow(&registry, &task, &mut active).await;
+                            on_heap(|| terminal_proof::follow(&registry, &task, &mut active)).await;
                         }
                         WorkerEnd::AdmissionExpired(job_id) => {
-                            admission::expire(&registry, &task, &mut active, job_id).await;
+                            on_heap(|| admission::expire(&registry, &task, &mut active, job_id)).await;
                         }
                     }
                     Ok(())
