@@ -134,10 +134,9 @@ fn worker_only_publication_thresholds_do_not_schedule_follow_up_refreshes() {
     );
 }
 
-/// Readers of a bound root would see resolved edits as pending again, so only
-/// an unbound root lets go of an overlay no refresh can use.
-#[test]
-fn only_an_unbound_root_releases_a_superseded_overlay() {
+/// A bound root whose checkout holds resolved files that no refresh can use:
+/// an edit waits, and the engine that resolved them is gone.
+fn superseded_overlay() -> (IndexFixture, Arc<AppContext>) {
     let long = Duration::from_secs(600);
     let fixture = IndexFixture::new(long, long);
     let ctx = Arc::new(compose_context(&fixture, AppContext::new));
@@ -159,6 +158,16 @@ fn only_an_unbound_root_releases_a_superseded_overlay() {
     let checkout = handle.checkout();
     assert!(checkout.refreshed_files() > 0 && fixture.pending());
     checkout.drop_engine_for_test();
+    (fixture, ctx)
+}
+
+/// Readers of a bound root would see resolved edits as pending again, so only
+/// an unbound root lets go of an overlay no refresh can use.
+#[test]
+fn only_an_unbound_root_releases_a_superseded_overlay() {
+    let (fixture, ctx) = superseded_overlay();
+    let handle = fixture.checkout_handle();
+    let checkout = handle.checkout();
 
     assert!(!ctx.release_superseded_overlay_in_background());
     assert!(checkout.refreshed_files() > 0);
@@ -167,6 +176,44 @@ fn only_an_unbound_root_releases_a_superseded_overlay() {
     wait_until(|| checkout.refreshed_files() == 0);
     assert!(fixture.pending());
     assert!(!ctx.release_superseded_overlay_in_background());
+}
+
+#[test]
+fn a_rebind_cannot_finish_while_a_superseded_overlay_is_taken() {
+    let (fixture, ctx) = superseded_overlay();
+    let handle = fixture.checkout_handle();
+    let checkout = handle.checkout();
+    ctx.mark_subc_unbound();
+
+    // A rebind between the check and the change finishes there unless the
+    // lifecycle lock holds it back.
+    let taken = ctx.take_superseded_overlay(|| {
+        if ctx.try_subc_unbound_quiesced().is_some() {
+            ctx.mark_subc_bound();
+        }
+    });
+    assert!(
+        ctx.subc_unbound_quiesced(),
+        "a rebind finished before the overlay was taken"
+    );
+    assert!(taken.is_some());
+    assert_eq!(checkout.refreshed_files(), 0);
+    // The overlay is still to be freed here, and a rebind does not wait.
+    assert_eq!(ctx.try_subc_unbound_quiesced(), Some(true));
+    ctx.mark_subc_bound();
+    drop(taken);
+}
+
+#[test]
+fn a_root_rebound_before_the_release_keeps_its_overlay() {
+    let (fixture, ctx) = superseded_overlay();
+    let handle = fixture.checkout_handle();
+    ctx.mark_subc_unbound();
+    ctx.mark_subc_bound();
+    assert!(ctx
+        .take_superseded_overlay(|| panic!("a bound root was admitted"))
+        .is_none());
+    assert!(handle.checkout().refreshed_files() > 0);
 }
 
 #[test]

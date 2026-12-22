@@ -205,7 +205,10 @@ fn a_resolved_overlay_goes_once_an_edit_waits_and_its_engine_is_gone() {
     let (root, _store, checkout) = edited_checkout(b"superseded overlay");
     checkout.refresh_callgraph().unwrap().unwrap();
     assert!(checkout.refreshed_files() > 0);
-    assert!(!checkout.release_superseded_overlay(), "nothing waits");
+    assert!(
+        checkout.take_superseded_overlay().is_none(),
+        "nothing waits"
+    );
 
     std::fs::write(
         root.path().join("more.go"),
@@ -214,18 +217,18 @@ fn a_resolved_overlay_goes_once_an_edit_waits_and_its_engine_is_gone() {
     .unwrap();
     checkout.record_paths(&[b"more.go".to_vec()]).unwrap();
     assert!(
-        !checkout.release_superseded_overlay(),
+        checkout.take_superseded_overlay().is_none(),
         "the engine can go on from what it resolved"
     );
     assert!(checkout.engine.release_idle_for_test(|| {}));
     assert!(checkout.overlay_superseded());
     let epoch = checkout.memory_epoch();
-    assert!(checkout.release_superseded_overlay());
+    assert!(checkout.take_superseded_overlay().is_some());
     assert!(checkout.memory_epoch() > epoch);
     assert_eq!(checkout.refreshed_files(), 0);
     assert_eq!(checkout.changed_paths(), 2);
     assert_eq!(checkout.status().callgraph_pending, 2);
-    assert!(!checkout.release_superseded_overlay());
+    assert!(checkout.take_superseded_overlay().is_none());
 
     checkout.refresh_callgraph().unwrap().unwrap();
     assert_eq!(checkout.status().callgraph_pending, 0);

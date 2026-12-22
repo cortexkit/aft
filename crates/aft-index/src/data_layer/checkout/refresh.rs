@@ -52,6 +52,15 @@ fn superseded(live: &Live) -> bool {
     !live.building && live.refreshed.is_some() && !live.callgraph_pending.is_empty()
 }
 
+/// What [`Checkout::take_superseded_overlay`] took out of a checkout.
+/// Dropping it frees many small allocations, so drop it outside any lock.
+#[must_use]
+pub struct SupersededOverlay {
+    _graph: Option<Arc<OverlaySlices<Arc<StoredSlices>>>>,
+    _refreshed: Option<Arc<Refreshed>>,
+    _pending: Arc<BTreeSet<Vec<u8>>>,
+}
+
 impl Checkout {
     #[doc(hidden)]
     pub fn refresh_counts(&self) -> RefreshCounts {
@@ -73,30 +82,28 @@ impl Checkout {
             && self.live.try_read().is_ok_and(|live| superseded(&live))
     }
 
-    /// Lets go of those files when [`Self::overlay_superseded`]; every change
+    /// Takes those files out when [`Self::overlay_superseded`]; every change
     /// is then pending in the call graph again. Until the next refresh,
     /// readers that do not wait for one see the published graph for all of
-    /// them. True when something was let go.
-    pub fn release_superseded_overlay(&self) -> bool {
-        // Held throughout, so no refresh starts from what is let go here.
-        let Ok(engine) = self.engine.try_lock() else {
-            return false;
-        };
+    /// them. Waits for no lock and frees nothing: the caller drops the result.
+    pub fn take_superseded_overlay(&self) -> Option<SupersededOverlay> {
+        // Held throughout, so no refresh starts from what is taken here.
+        let engine = self.engine.try_lock().ok()?;
         if engine.is_some() {
-            return false;
+            return None;
         }
-        let released = {
-            let mut live = self.write_live();
-            if !superseded(&live) {
-                return false;
-            }
-            live.callgraph_pending = Arc::new(live.changes.keys().cloned().collect());
-            (live.graph.take(), live.refreshed.take())
+        let mut live = self.live.try_write().ok()?;
+        if !superseded(&live) {
+            return None;
+        }
+        let pending = Arc::new(live.changes.keys().cloned().collect());
+        let taken = SupersededOverlay {
+            _pending: std::mem::replace(&mut live.callgraph_pending, pending),
+            _graph: live.graph.take(),
+            _refreshed: live.refreshed.take(),
         };
         self.touch_memory();
-        drop(engine);
-        drop(released);
-        true
+        Some(taken)
     }
 
     /// Resolves the call graph again for the paths changed since the

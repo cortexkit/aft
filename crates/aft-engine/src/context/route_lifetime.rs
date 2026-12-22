@@ -1,4 +1,5 @@
 use super::{App, AppContext};
+use aft_index::data_layer::checkout::SupersededOverlay;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -69,8 +70,8 @@ impl AppContext {
     /// (see [`Checkout::overlay_superseded`]), if no route is bound: readers
     /// of a bound root would see more edits pending until its next call-graph
     /// query. The check waits for nothing, since the idle reaper calls this
-    /// for every unbound root on each sweep; the release, which frees many
-    /// small allocations, runs on its own thread. True when one was started.
+    /// for every unbound root on each sweep; the release runs on its own
+    /// thread. True when one was started.
     ///
     /// [`Checkout::overlay_superseded`]: aft_index::data_layer::checkout::Checkout::overlay_superseded
     pub fn release_superseded_overlay_in_background(self: &Arc<Self>) -> bool {
@@ -84,13 +85,25 @@ impl AppContext {
             return false;
         }
         let ctx = Arc::clone(self);
-        std::thread::spawn(move || {
-            let checkout = ctx.data_checkout.lock().clone();
-            if let Some(checkout) = checkout.filter(|_| ctx.subc_unbound_quiesced()) {
-                checkout.checkout().release_superseded_overlay();
-            }
-        });
+        std::thread::spawn(move || drop(ctx.take_superseded_overlay(|| {})));
         true
+    }
+
+    /// Takes the overlay out of the checkout while a rebind waits, so a bound
+    /// root never loses one. The caller frees it, after the rebind can go on.
+    /// `before_taking` runs between the check and the change; tests use it to
+    /// rebind there.
+    pub(crate) fn take_superseded_overlay(
+        &self,
+        before_taking: impl FnOnce(),
+    ) -> Option<SupersededOverlay> {
+        let checkout = self.data_checkout.lock().clone()?;
+        self.subc_lifecycle
+            .run_if_unbound(|| {
+                before_taking();
+                checkout.checkout().take_superseded_overlay()
+            })
+            .flatten()
     }
 
     /// Run the idle release again for an evicted root whose filters were kept

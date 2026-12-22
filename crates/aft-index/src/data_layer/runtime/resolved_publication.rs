@@ -29,7 +29,8 @@ impl Work {
         if self.stopped.load(Ordering::Acquire) {
             return;
         }
-        *slot = self.checkout_retry_timer(at, |work| {
+        slot.at = Some(at);
+        slot.timer = self.checkout_retry_timer(at, |work| {
             // A head that joined meanwhile has its own timers.
             if work.background_refresh.load(Ordering::Acquire) {
                 return;
@@ -43,6 +44,24 @@ impl Work {
                 work.publish_resolved_at(Instant::now() + settle);
             }
         });
+    }
+
+    /// Tries a failed publication again after a wait that doubles with each
+    /// failure in a row, as a failed build does. On a full disk the attempt
+    /// only looks at the free space until the store's own pause ends (see
+    /// `publication_retry_ready`). A head's settle timer retries for it.
+    pub(super) fn retry_resolved_publication(self: &Arc<Self>) {
+        if self.background_refresh.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(settle) = &self.settle else { return };
+        let wait = {
+            let mut retry = self.resolved_publication.lock();
+            retry.in_a_row = retry.in_a_row.saturating_add(1);
+            // Sooner than the settle window, a full disk is not looked at.
+            backoff(BUILD_RETRY, BUILD_RETRY_MAX, retry.in_a_row).max(settle.quiet)
+        };
+        self.publish_resolved_at(Instant::now() + wait);
     }
 
     /// Publishes the resolved changes now, unless an edit still waits to be
@@ -64,8 +83,10 @@ impl Work {
         let work = Arc::clone(self);
         self.runner
             .run_deferred("data-layer-publish-resolved", Pool::Refresh, move || {
-                if !work.stopped.load(Ordering::Acquire) {
-                    work.maybe_publish(Publish::Always, false);
+                if !work.stopped.load(Ordering::Acquire)
+                    && !work.maybe_publish(Publish::Always, false)
+                {
+                    work.retry_resolved_publication();
                 }
                 drop(flag);
                 if work.refresh_requested.load(Ordering::Acquire) {
@@ -175,10 +196,75 @@ mod tests {
         fixture.add("resolved", 1);
         fixture.refresh();
         let work = Arc::clone(&fixture.handle.work);
-        assert!(work.resolved_publication.lock().is_some());
+        let armed = || work.resolved_publication.lock().timer.is_some();
+        assert!(armed());
         drop(fixture);
-        assert!(work.resolved_publication.lock().is_none());
+        assert!(!armed());
         work.arm_resolved_publication(true);
-        assert!(work.resolved_publication.lock().is_none());
+        work.retry_resolved_publication();
+        assert!(!armed());
+    }
+
+    #[test]
+    fn worker_checkout_retries_a_publication_the_full_disk_refused() {
+        let fixture = worker_checkout(Duration::ZERO, LONG);
+        let work = &fixture.handle.work;
+        fixture.add("resolved", 1);
+        fixture.refresh();
+        let refreshes = fixture.refreshes();
+        let space = crate::disk_full::free_bytes_for_test(fixture.storage(), Some(100));
+        let full = crate::disk_full::fail_write_for_test(fixture.storage(), "publish");
+        fixture.handle.publish_resolved();
+        fixture.wait_for_work();
+        drop(full);
+        assert_eq!(fixture.publications(), 1);
+        assert!(work.checkout.refreshed_files() > 0);
+        let next_try = || work.resolved_publication.lock().at.unwrap();
+        assert!(
+            next_try() <= Instant::now() + BUILD_RETRY,
+            "the failed publication is not tried again"
+        );
+
+        // Bring each retry forward instead of waiting for it. Without more
+        // free space it writes nothing, and the next one waits longer.
+        work.publish_resolved_at(Instant::now());
+        wait_until(|| work.resolved_publication.lock().in_a_row == 2);
+        fixture.wait_for_work();
+        assert!(next_try() > Instant::now() + BUILD_RETRY);
+        assert_eq!(fixture.publications(), 1, "wrote to a full disk again");
+        assert_eq!(fixture.refreshes(), refreshes, "a retry ran a refresh");
+
+        space.set(Some(100 + (1 << 30)));
+        work.publish_resolved_at(Instant::now());
+        wait_until(|| work.checkout.changed_paths() == 0);
+        fixture.wait_for_work();
+        assert_eq!(fixture.publications(), 2);
+        assert_eq!(work.checkout.refreshed_files(), 0);
+        assert_eq!(fixture.refreshes(), refreshes, "a retry ran a refresh");
+        assert_eq!(work.resolved_publication.lock().in_a_row, 0);
+    }
+
+    /// The refresh a query runs publishes too once a publication has failed,
+    /// and that attempt can be refused as well.
+    #[test]
+    fn a_publication_refused_after_a_query_is_retried_on_a_worker_checkout() {
+        let fixture = worker_checkout(Duration::ZERO, LONG);
+        let work = &fixture.handle.work;
+        fixture.add("resolved", 1);
+        fixture.refresh();
+        let _space = crate::disk_full::free_bytes_for_test(fixture.storage(), Some(100));
+        let _full = crate::disk_full::fail_write_for_test(fixture.storage(), "publish");
+        fixture.handle.publish_resolved();
+        fixture.wait_for_work();
+        work.resolved_publication.lock().timer.take();
+
+        fixture.add("later", 1);
+        callers_ready(&fixture);
+        assert!(!fixture.pending());
+        assert!(work.checkout.changed_paths() > 0);
+        assert!(
+            work.resolved_publication.lock().timer.is_some(),
+            "the refused publication is not tried again"
+        );
     }
 }

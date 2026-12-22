@@ -658,7 +658,7 @@ struct Work {
     quiet_period: Option<Duration>,
     /// When a checkout only workers use publishes what its queries resolved
     /// (see [`resolved_publication`]).
-    resolved_publication: parking_lot::Mutex<Option<crate::shared_timer::Timer>>,
+    resolved_publication: parking_lot::Mutex<BuildRetry>,
     many_since: parking_lot::Mutex<Option<Instant>>,
     #[cfg(test)]
     publication_delay: parking_lot::Mutex<Duration>,
@@ -996,6 +996,7 @@ impl Work {
                             continue;
                         }
                         if !work.maybe_publish(publish, requested) {
+                            work.retry_resolved_publication();
                             return;
                         }
                     }
@@ -1027,8 +1028,10 @@ impl Work {
 
     /// Publishes the changes a refresh resolved, when `publish` asks for it,
     /// and folds the checkout's segments once publications of changes have
-    /// piled up. Returns false when a failed publication is deferred to the
-    /// settle timer, so the refresh worker yields rather than retrying at once.
+    /// piled up. Returns false when a failed publication is deferred, so the
+    /// refresh worker yields rather than retrying at once. The settle timer
+    /// tries again; it is off on a checkout only workers use, where the
+    /// caller arms [`Work::retry_resolved_publication`] instead.
     fn maybe_publish(self: &Arc<Self>, publish: Publish, requested: bool) -> bool {
         let changed = self.checkout.changed_paths();
         let refreshed = self.checkout.refreshed_files();
@@ -1096,6 +1099,7 @@ impl Work {
             Ok(Some(report)) => {
                 self.publish_waiting_for_space
                     .store(false, Ordering::Release);
+                self.resolved_publication.lock().in_a_row = 0;
                 *self.many_since.lock() = None;
                 crate::slog_info!(
                     "data layer published changes for {}: {} paths, {} fragments, {} text units, {} segments ({} read in all, {} retired), {:.0} ms",
@@ -1113,6 +1117,7 @@ impl Work {
             Ok(None) => {
                 self.publish_waiting_for_space
                     .store(false, Ordering::Release);
+                self.resolved_publication.lock().in_a_row = 0;
                 // Adoption can send edits back through graph resolution.
                 // Keep this attempt's publish policy for when they are ready.
                 if pending(&self.checkout) {
@@ -1906,7 +1911,7 @@ impl Drop for DataCheckout {
         self.work.stopped.store(true, Ordering::Release);
         self.work.complete_stopped_gap();
         self.work.fold_retry.lock().timer.take();
-        self.work.resolved_publication.lock().take();
+        self.work.resolved_publication.lock().timer.take();
         if let Some(quiet) = &self.quiet {
             quiet.stop();
         }
@@ -2104,7 +2109,7 @@ impl DataCheckout {
                 }))
             }),
             quiet_period: timers.map(|(quiet_period, _)| quiet_period),
-            resolved_publication: parking_lot::Mutex::new(None),
+            resolved_publication: parking_lot::Mutex::default(),
             many_since: parking_lot::Mutex::new(None),
             #[cfg(test)]
             publication_delay: parking_lot::Mutex::new(Duration::ZERO),
