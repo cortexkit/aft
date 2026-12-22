@@ -3532,19 +3532,53 @@ fn heading_identity_has_slug(symbol: &Symbol, query_slug: &str) -> bool {
 }
 
 /// The heading as a page shows it: link text without its target, and
-/// backslash escapes resolved.
+/// backslash escapes resolved. Inside a code span both are literal text.
 pub(super) fn visible_heading_label(input: &str) -> String {
     let delinked = strip_markdown_links(input);
-    let mut chars = delinked.chars().peekable();
     let mut visible = String::with_capacity(delinked.len());
-    while let Some(character) = chars.next() {
-        if character == '\\' && chars.peek().is_some_and(char::is_ascii_punctuation) {
-            visible.extend(chars.next());
-        } else {
-            visible.push(character);
+    let mut rest = delinked.as_str();
+    while let Some(character) = rest.chars().next() {
+        if let Some(length) = code_span_length(rest) {
+            visible.push_str(&rest[..length]);
+            rest = &rest[length..];
+            continue;
+        }
+        if character == '`' {
+            // An unclosed run of backticks is plain text.
+            let after = rest.trim_start_matches('`');
+            visible.push_str(&rest[..rest.len() - after.len()]);
+            rest = after;
+            continue;
+        }
+        rest = &rest[character.len_utf8()..];
+        match rest.chars().next() {
+            Some(escaped) if character == '\\' && escaped.is_ascii_punctuation() => {
+                visible.push(escaped);
+                rest = &rest[escaped.len_utf8()..];
+            }
+            _ => visible.push(character),
         }
     }
     visible
+}
+
+/// Length of the code span that `input` starts with. A span ends at the next
+/// run of exactly as many backticks as opened it.
+fn code_span_length(input: &str) -> Option<usize> {
+    let fence = input.len() - input.trim_start_matches('`').len();
+    if fence == 0 {
+        return None;
+    }
+    let mut end = fence;
+    while let Some(next) = input[end..].find('`') {
+        let run = &input[end + next..];
+        let length = run.len() - run.trim_start_matches('`').len();
+        end += next + length;
+        if length == fence {
+            return Some(end);
+        }
+    }
+    None
 }
 
 fn normalize_heading_label(input: &str) -> String {
@@ -3586,8 +3620,19 @@ fn strip_markdown_links(input: &str) -> String {
     let mut output = String::with_capacity(input.len());
     let mut cursor = 0;
 
-    while let Some(relative_open) = input[cursor..].find('[') {
+    while let Some(relative_open) = input[cursor..].find(['[', '`']) {
         let open = cursor + relative_open;
+        if input.as_bytes()[open] == b'`' {
+            let run = input[open..].len() - input[open..].trim_start_matches('`').len();
+            let end = if is_backslash_escaped(input, open) {
+                open + 1
+            } else {
+                open + code_span_length(&input[open..]).unwrap_or(run)
+            };
+            output.push_str(&input[cursor..end]);
+            cursor = end;
+            continue;
+        }
         if is_backslash_escaped(input, open) {
             output.push_str(&input[cursor..=open]);
             cursor = open + 1;
@@ -5732,6 +5777,21 @@ def local():
     #[test]
     fn zoom_html_heading_miss_steers_to_ranged_headings() {
         assert_heading_miss_steering("zoom_steering.html");
+    }
+
+    #[test]
+    fn visible_heading_label_keeps_code_spans_as_written() {
+        for (heading, visible) in [
+            (r"Matching `\(` and \(x\)", r"Matching `\(` and (x)"),
+            (r"`[a](b)` in [the docs](u)", r"`[a](b)` in the docs"),
+            (r"[`f\(x\)`](u) returns", r"`f\(x\)` returns"),
+            (r"``a ` \* b`` \*", r"``a ` \* b`` *"),
+            // An escaped or unclosed backtick opens no span.
+            (r"\`\(\` [x](u)", "`(` x"),
+            (r"one ` \( [x](u)", "one ` ( x"),
+        ] {
+            assert_eq!(visible_heading_label(heading), visible, "{heading}");
+        }
     }
 
     #[test]
