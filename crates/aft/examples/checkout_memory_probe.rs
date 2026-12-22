@@ -509,7 +509,7 @@ fn main() {
                     &layer
                 )
             );
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(target_os = "linux")]
             let _ = aft::memory::relieve_allocator_pressure();
             let relieved = sample(
                 "after allocator relief",

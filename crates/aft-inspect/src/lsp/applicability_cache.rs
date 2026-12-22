@@ -7,7 +7,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -25,7 +25,10 @@ mod heap_probe;
 #[cfg(test)]
 #[path = "applicability_snapshot_tests.rs"]
 mod snapshot_tests;
-pub use budget::{track_bound_applicability_route, BoundApplicabilityRoute};
+pub use budget::{
+    release_applicability_walks, retained_applicability_bytes, track_bound_applicability_route,
+    BoundApplicabilityRoute,
+};
 use budget::{CacheBudget, FlightLease};
 
 type Key = (PathBuf, Arc<DiscoveryKey>);
@@ -517,6 +520,9 @@ struct Flight {
     key_bytes: usize,
     retained_bytes: AtomicUsize,
     snapshot_bytes: AtomicUsize,
+    /// The root was evicted while a lookup or watcher check held this entry.
+    /// Read and written under the `entries` lock.
+    release_requested: AtomicBool,
 }
 
 #[derive(Default)]

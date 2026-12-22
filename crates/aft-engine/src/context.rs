@@ -6332,14 +6332,6 @@ impl AppContext {
         Arc::clone(&self.symbol_cache)
     }
 
-    /// Clear the shared symbol cache and return the new active generation.
-    pub fn reset_symbol_cache(&self) -> u64 {
-        self.symbol_cache
-            .write()
-            .map(|mut cache| cache.reset())
-            .unwrap_or(0)
-    }
-
     /// Access the semantic search index.
     pub fn semantic_index(&self) -> &RwLock<Option<SemanticIndex>> {
         &self.semantic_index
@@ -7128,6 +7120,7 @@ impl AppContext {
         *self.semantic_embedding_model.lock() = None;
         self.inspect_manager.evict_idle_caches();
         self.reset_symbol_cache();
+        self.clear_callgraph_admission();
         self.clear_tsconfig_membership_cache();
         self.backup.lock().release_memory();
         true
@@ -7327,6 +7320,7 @@ impl AppContext {
                 // macOS an FSEvents run loop). Nothing reloads an unbound
                 // root's config; a rebind's configure starts them again.
                 let watches = ctx.config_live.take_watches();
+                ctx.release_applicability_walks();
                 // A query embedding model is rebuilt on the next semantic
                 // query. A local model holds its ONNX session and a query
                 // thread, which an evicted root has no use for. A model in
@@ -7371,17 +7365,6 @@ impl AppContext {
         }
         self.release_idle_reopenable_resources_in_background();
         true
-    }
-
-    /// Final cleanup for an actor whose project directory no longer exists.
-    /// The executor invokes this only after proving the actor has no queued or
-    /// running jobs, and always from a detached teardown thread.
-    pub(crate) fn teardown_deleted_root(&self) {
-        self.inspect_manager.cancel_root_work();
-        self.bash_background.detach();
-        self.bash_background.clear_db_pool();
-        self.backup.lock().clear_db_pool();
-        self.shutdown_deleted_root_lsp();
     }
 
     /// Make a running rust-analyzer reload its workspace when its Cargo
@@ -8955,8 +8938,7 @@ impl AppContext {
             .insert("worker_index_bytes".into(), worker_bytes);
         #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
         timer.mark("memory / live semantic overlay");
-        let callgraph =
-            crate::memory::MemoryEstimate::estimated(0).count("open_generation_handles", 0);
+        let callgraph = self.side_callgraphs.admission_memory();
         let callgraph_projection = self.inspect_manager.callgraph_projection_estimated_memory();
         #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
         timer.mark("memory / callgraph");

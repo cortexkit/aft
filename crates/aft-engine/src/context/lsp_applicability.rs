@@ -316,10 +316,15 @@ impl AppContext {
             });
     }
 
-    /// Walk for a newly published configuration.
+    /// Walk for a newly published configuration. Only that says an evicted
+    /// folder is in use again: a file change or an installed server can still
+    /// be reported for a folder nobody uses.
     pub(super) fn refresh_applicability_for_config(&self, config: Arc<Config>, root_changed: bool) {
         let watcher_expected =
             config.project_root.is_some() && (root_changed || !self.watcher_runtime_active());
+        self.project_applicability
+            .evicted
+            .store(false, Ordering::SeqCst);
         self.project_applicability.refresh(
             config,
             root_changed,
@@ -396,6 +401,9 @@ pub(super) struct ProjectApplicability {
     pub(super) progress: Arc<ProjectApplicabilityProgress>,
     manager: Arc<parking_lot::Mutex<LspManager>>,
     status_context: Arc<Mutex<Weak<AppContext>>>,
+    /// The project folder was evicted and has not been configured since, so
+    /// a walk that ends now leaves nothing in the shared cache.
+    evicted: Arc<AtomicBool>,
 }
 
 pub(super) struct InstallerObserver {
@@ -414,7 +422,17 @@ impl ProjectApplicability {
             progress: Arc::default(),
             manager,
             status_context,
+            evicted: Arc::default(),
         }
+    }
+
+    /// Give back the evicted folder's walks. The manager keeps which servers
+    /// applied, so a returning folder reports as before until its next walk.
+    pub(super) fn release_walks(&self, root: &Path) {
+        // Marked first: a walk that has not started yet releases its result
+        // itself when it ends.
+        self.evicted.store(true, Ordering::SeqCst);
+        crate::lsp::release_applicability_walks(root);
     }
 
     pub(super) fn observe_installer(
@@ -558,6 +576,7 @@ impl ProjectApplicability {
         drop(refresh);
         let manager = Arc::clone(&self.manager);
         let status_context = Arc::clone(&self.status_context);
+        let evicted = Arc::clone(&self.evicted);
         #[cfg(test)]
         progress.refresh_spawns.fetch_add(1, Ordering::SeqCst);
         let worker_progress = Arc::clone(&progress);
@@ -606,9 +625,12 @@ impl ProjectApplicability {
                     }
                     #[cfg(test)]
                     progress.note_scan_for_test();
-                    let walk = match crate::lsp::manager::walk_applicable_area(
-                        root, None, &config, None,
-                    ) {
+                    let walk =
+                        crate::lsp::manager::walk_applicable_area(root, None, &config, None);
+                    if evicted.load(Ordering::SeqCst) {
+                        crate::lsp::release_applicability_walks(root);
+                    }
+                    let walk = match walk {
                         Ok(walk) => walk,
                         Err(error) => {
                             // Entry-limit failures are logged by the cache once
@@ -663,5 +685,7 @@ impl ProjectApplicability {
     }
 }
 
+#[cfg(test)]
+mod eviction_tests;
 #[cfg(test)]
 mod tests;

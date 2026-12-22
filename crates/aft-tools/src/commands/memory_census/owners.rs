@@ -36,6 +36,14 @@ pub(super) fn process_owners() -> Value {
         ("shell_persisted_artifact_owners", artifact_owners),
         ("shell_task_read_records", task_reads),
         (
+            "search_exact_text",
+            aft_index::search_index::exact_lane::prepared_exact_text_memory(),
+        ),
+        (
+            "search_matching_lines",
+            crate::commands::semantic_search::matching_source_cache::owner_memory(),
+        ),
+        (
             "runner_status_sessions",
             aft_base::runner_status_state::retained_memory(),
         ),

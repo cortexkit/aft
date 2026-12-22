@@ -3,6 +3,8 @@ use std::sync::{Arc, Mutex, Weak};
 use crate::memory::{sum_owner_memory, MemoryEstimate};
 use serde_json::{json, Value};
 
+pub(super) mod schema_memory;
+
 /// Before the first census, kernel I/O counters can be read independently of
 /// the actor snapshot. Allocator and owner samples remain explicitly unknown.
 pub(super) fn placeholder_census() -> Value {
@@ -31,6 +33,7 @@ pub(super) fn append_route_owners(owners: &mut serde_json::Value) {
         "route_order",
         super::tool_provider::route_order_memory(),
     );
+    insert_memory_owner(owners, "tool_schemas", schema_memory::retained_memory());
 }
 
 /// Includes the last live instances held by settling tasks without keeping

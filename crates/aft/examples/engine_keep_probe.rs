@@ -61,10 +61,10 @@ fn cpu_seconds() -> f64 {
 }
 
 /// Hands freed allocator pages back to the operating system between
-/// measurements. AFT only knows how to do that on macOS and Linux; on other
-/// platforms the probe measures without this step.
+/// measurements. AFT only knows how to do that on Linux; on other platforms
+/// the probe measures without this step.
 fn relieve_allocator_pressure() {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(target_os = "linux")]
     let _ = aft::memory::relieve_allocator_pressure();
 }
 
