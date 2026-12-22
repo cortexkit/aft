@@ -2343,6 +2343,23 @@ mod tests {
         }
     }
 
+    fn standing_git(root: &Path, args: &[&str]) {
+        let output = crate::git_test_support::git_command()
+            .current_dir(root)
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+
+    // Plain folders can be identified without Git even under an expired
+    // deadline. Give each cold root a distinct history to verify instead.
+    fn init_standing_repo(root: &Path, message: &str) {
+        standing_git(root, &["init", "-q"]);
+        standing_git(root, &["commit", "--allow-empty", "-qm", message]);
+    }
+
     #[test]
     fn standing_git_recovery_yields_to_a_bind_and_fences_the_recovered_family() {
         let _git = crate::test_env::hermetic_git_env_guard();
@@ -2351,17 +2368,8 @@ mod tests {
         let session = &fixture.session;
         let root = session.canonical_cache_root_opt().unwrap();
         let literal = root.display().to_string();
-        let git = |args: &[&str]| {
-            let output = crate::git_test_support::git_command()
-                .current_dir(&root)
-                .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(output.status.success(), "{output:?}");
-        };
-        git(&["init", "-q"]);
-        git(&["commit", "--allow-empty", "-qm", "first"]);
+        init_standing_repo(&root, "first");
+        init_standing_repo(fixture.standing_root.as_path(), "peer");
         session.set_harness(crate::harness::Harness::Opencode);
         session.update_config(|config| {
             config.index.roots.insert(
@@ -2375,8 +2383,7 @@ mod tests {
         let key = session.memoized_artifact_cache_key(&root);
         let mut probes = Vec::new();
         bind_git::expired_for_test(|| {
-            // Even plain folders need a probe under the expired clock. A
-            // bind of the same selection during every walk must not starve it.
+            // A bind of the same selection during every walk must not starve it.
             for _ in 0..2 {
                 actor.tick_with_probe(std::time::Instant::now(), |target| {
                     assert!(actor.reconciliation.try_lock().is_some());
@@ -2399,8 +2406,8 @@ mod tests {
 
         // The session still owns this folder under the saved key, even if
         // standing recovery verifies a different family at the same path.
-        git(&["checkout", "-q", "--orphan", "replacement"]);
-        git(&["commit", "--allow-empty", "-qm", "second"]);
+        standing_git(&root, &["checkout", "-q", "--orphan", "replacement"]);
+        standing_git(&root, &["commit", "--allow-empty", "-qm", "second"]);
         bind_git::expired_for_test(|| {
             assert!(matches!(
                 actor.roots.reconcile_background(&session.config()),
@@ -2411,7 +2418,7 @@ mod tests {
             // A stamp change after the walk refuses only the stale result.
             actor.tick_with_probe(std::time::Instant::now(), |target| {
                 let prepared = bind_git::PreparedGit::probe_standing(target).unwrap();
-                git(&["commit", "--allow-empty", "-qm", "advance"]);
+                standing_git(&root, &["commit", "--allow-empty", "-qm", "advance"]);
                 Some(prepared)
             });
             assert_eq!(actor.reconciliation_backoff.lock().failures, 0);
@@ -2437,9 +2444,48 @@ mod tests {
     }
 
     #[test]
+    fn standing_git_recovery_rechecks_the_live_list_even_when_it_keeps_the_slow_root() {
+        let _git = crate::test_env::hermetic_git_env_guard();
+        let fixture = OwnedActorFixture::new();
+        let actor = &fixture.actor;
+        let slow = fixture.standing_root.as_path();
+        init_standing_repo(slow, "slow");
+        let peer = tempfile::tempdir().unwrap();
+        fixture.session.update_config(|config| {
+            config.index.roots.push(crate::config::IndexRootConfig {
+                path: peer.path().display().to_string(),
+                indexes: vec![IndexKind::Search],
+            });
+        });
+
+        let mut walks = 0;
+        bind_git::expired_for_test(|| {
+            let mut walk = |target: PathBuf| {
+                assert_eq!(target, slow);
+                walks += 1;
+                if walks == 1 {
+                    // No bind updates the locked basis. Only re-reading the
+                    // live selection can reject this otherwise valid answer.
+                    fixture
+                        .session
+                        .update_config(|config| config.index.roots.truncate(1));
+                }
+                Some(bind_git::PreparedGit::probe_standing(target).unwrap())
+            };
+            actor.tick_with_probe(std::time::Instant::now(), &mut walk);
+            assert_eq!(actor.observed_config.lock().index.roots.len(), 1);
+            assert!(actor.roots.entries().is_empty());
+            actor.tick_with_probe(std::time::Instant::now(), walk);
+        });
+        assert_eq!(walks, 2, "the new selection needs its own walk");
+        assert!(fixture.standing_actor_registered());
+    }
+
+    #[test]
     fn standing_git_recovery_discards_a_superseded_selection() {
         let _git = crate::test_env::hermetic_git_env_guard();
         let fixture = OwnedActorFixture::new();
+        init_standing_repo(fixture.standing_root.as_path(), "removed");
         let actor = &fixture.actor;
         let old = fixture.session.config();
         bind_git::expired_for_test(|| {
@@ -2472,6 +2518,8 @@ mod tests {
         let b = tempfile::tempdir().unwrap();
         let a = a.path().canonicalize().unwrap();
         let b = b.path().canonicalize().unwrap();
+        init_standing_repo(&a, "a");
+        init_standing_repo(&b, "b");
         let literal = a.display().to_string();
         fixture.session.update_config(|config| {
             for root in [&a, &b] {

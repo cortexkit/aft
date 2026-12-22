@@ -828,8 +828,8 @@ fn resolve_root_identity_with_reader(
         if marker == GitMarkerState::Absent
             && memo.is_none()
             && saved.is_none()
-            && !bind_git::expired()
             && !bind_git::replaying()
+            && (!bind_git::expired() || crate::git_probe::repository_absence_confirmed(probe_root))
         {
             return Ok(IdentityChoice::retained(Identity::Path));
         }
@@ -1370,8 +1370,8 @@ pub fn root_commit_identity_or_folder(project_root: &Path) -> Result<Option<Stri
     if let Some(roots) = bind_git::retained_family(project_root) {
         return Ok(Some(roots));
     }
-    // A worker already asked Git. Recheck discovery on every use, outside
-    // the cache lock, so a new repository invalidates that answer immediately.
+    // Recheck discovery on every use, outside the cache lock, so a new
+    // repository invalidates an earlier plain-folder answer immediately.
     let plain = root_commit_cache()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1386,6 +1386,12 @@ pub fn root_commit_identity_or_folder(project_root: &Path) -> Result<Option<Stri
         RootCommitResolution::Commit(identity) => Ok(Some(identity)),
         RootCommitResolution::NotARepo => Ok(None),
         RootCommitResolution::Failed(detail) => Err(detail),
+        RootCommitResolution::TimedOut
+            if crate::git_probe::repository_absence_confirmed(project_root) =>
+        {
+            remember_plain_folder(project_root);
+            Ok(None)
+        }
         RootCommitResolution::TimedOut => Err("Git identity probe timed out".into()),
         RootCommitResolution::Cancelled => Err("the identity probe was cancelled".to_string()),
     }
@@ -1435,14 +1441,21 @@ fn repo_root_commit_with_probe(
     resolution
 }
 
-/// `Some` carries stamped history. `None` is a confirmed plain folder from
-/// an admitted replay, never a timeout, an unborn repo or an unverified pin.
+/// `Some` carries stamped history. `None` requires an independent discovery
+/// check, never just a timeout, an unborn repo or an unverified pin.
 type CachedRootCommit = Option<(RootCommitStamp, String)>;
 type RootCommitCache = HashMap<PathBuf, CachedRootCommit>;
 
 fn root_commit_cache() -> &'static Mutex<RootCommitCache> {
     static CACHE: OnceLock<Mutex<RootCommitCache>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn remember_plain_folder(root: &Path) {
+    root_commit_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(root.to_owned(), None);
 }
 
 fn cached_root_commit(project_root: &Path, stamp: &RootCommitStamp) -> Option<String> {
@@ -4329,7 +4342,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn expired_bind_starts_no_git_and_never_certifies_a_folder_or_a_legacy_memo() {
+    fn expired_bind_requires_independent_absence_and_never_certifies_a_legacy_memo() {
         let _git = crate::test_env::hermetic_git_env_guard();
         let directory = tempfile::tempdir().unwrap();
         let storage = directory.path().join("storage");
@@ -4342,7 +4355,10 @@ pub(crate) mod tests {
             &"c".repeat(40),
         )
         .unwrap();
-        for root in [&repo, &plain] {
+        let bare = plain.join("bare");
+        fs::create_dir(&bare).unwrap();
+        root_commit_test_git(&bare, &["init", "--bare", "--quiet"]);
+        for root in [&repo, &bare] {
             let mut timings = ArtifactCacheKeyTimings::default();
             let error = bind_git::expired_for_test(|| {
                 artifact_cache_key_for_bind_profiled(root, root, &storage, None, &mut timings)
@@ -4360,6 +4376,12 @@ pub(crate) mod tests {
                 .unwrap()
                 .is_none());
         }
+        let mut timings = ArtifactCacheKeyTimings::default();
+        let key = bind_git::expired_for_test(|| {
+            artifact_cache_key_for_bind_profiled(&plain, &plain, &storage, None, &mut timings)
+        });
+        assert_eq!(key.unwrap(), Some(artifact_path_identity_key(&plain)));
+        assert_eq!(timings.git_spawns, 0);
     }
 
     #[test]

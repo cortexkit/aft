@@ -247,10 +247,7 @@ pub(super) fn prepared_roots(root: &Path) -> std::io::Result<Option<RootCommitRe
             {
                 return Err(std::io::ErrorKind::Interrupted.into());
             }
-            super::root_commit_cache()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(root.to_owned(), None);
+            super::remember_plain_folder(root);
             return Ok(Some(RootCommitResolution::NotARepo));
         }
         Evidence::Repository(expected, roots) => (expected, roots),

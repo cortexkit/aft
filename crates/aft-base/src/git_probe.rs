@@ -127,8 +127,8 @@ pub(crate) fn repository_marker_or_uncertainty_in_directory(root: &Path) -> bool
     repository_marker_or_uncertainty(root, &DiscoveryLimits::from_command(&probe.command()))
 }
 
-/// Recheck a previous `root_commits` NotRepository result at bind admission.
-/// This cannot establish absence after a timeout or any other probe failure.
+/// Check for a plain folder independently of Git, including after its budget
+/// expires. Only definite marker absence counts, never the timeout itself.
 #[doc(hidden)]
 pub fn repository_absence_confirmed(root: &Path) -> bool {
     // Only the child discovery environment matters. Do not resolve Git's PATH:
