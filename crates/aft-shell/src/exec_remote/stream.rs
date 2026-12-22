@@ -263,6 +263,15 @@ impl StreamConsumer {
             ..Self::default()
         }
     }
+    /// Let a stream that a test feeds by hand track which local commands ran
+    /// while the job's files were being copied.
+    #[cfg(all(test, unix))]
+    pub(crate) fn observe_copy_for_test(
+        &mut self,
+        copy: crate::bash_background::registry::runon_capture::Copy,
+    ) {
+        self.capture = Some(copy);
+    }
     pub fn resume(mut point: ResumePoint) -> Self {
         if let Some(gap) = point.gap_recovery.as_mut() {
             let bytes = gap
