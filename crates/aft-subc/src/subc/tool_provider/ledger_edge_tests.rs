@@ -1010,6 +1010,61 @@ async fn keyed_read_database_waits_are_owned_by_stop_and_drain() {
     assert!(call.replies.try_recv().is_err());
 }
 
+/// Stops a session whose resent key was looked up and found `found`. The gate
+/// has not read the lookup, and the row was acknowledged since.
+async fn stop_after_lookup(name: &str, found: State) -> (Attaching, Value, LedgerStopOutcome) {
+    let mut call = ledger_edge_fixture(name);
+    let owner = call.routes[&route_key(42, 1)].clone();
+    let candidate = step_order::LedgerCall {
+        key: call.key.clone(),
+        digest: "digest".into(),
+        scope: None,
+    };
+    let frame = request(7, &stepped_keyed_read(&call.key.call_key));
+    let order = call.metrics.step_order.clone();
+    let check = order
+        .begin_key_check(frame, &owner, candidate)
+        .unwrap_or_else(|_| panic!("the gate has room"));
+    admit_running(&call.ctx, &call.key);
+    if found == State::Settled {
+        call.with_conn(|conn| {
+            let now = ledger::now_ms();
+            assert!(ledger::settle(conn, &call.key, &recorded("done"), "ok", None, now).unwrap());
+        });
+    }
+    let row = row(&call.ctx, &call.key).unwrap();
+    order.key_checked(&check, Ok(Some(ledger::Admission::Repeat(row))));
+    call.with_conn(|conn| {
+        conn.execute("DELETE FROM call_ledger", []).unwrap();
+    });
+
+    let session = stop_session::key_for_route(&owner).unwrap();
+    let stopped = order.stop_session(&session).pop().unwrap();
+    let stop = call
+        .edge
+        .stop_step_call(stopped, &call.executor, &call.writer, &call.metrics);
+    let outcome = stop.confirmation.unwrap().await.unwrap();
+    let reply = next_frame(&mut call.replies).await;
+    assert_eq!(reply.frame.header.corr, 7);
+    let reply = serde_json::from_slice(&reply.frame.body).unwrap();
+    (call, reply, outcome)
+}
+
+#[tokio::test]
+async fn a_stop_returns_the_result_the_unread_key_lookup_found() {
+    let (call, reply, outcome) = stop_after_lookup("stop-found-result", State::Settled).await;
+    assert_eq!(reply["content"][0]["text"], "done", "{reply}");
+    assert!(matches!(outcome, LedgerStopOutcome::Settled));
+    assert!(row(&call.ctx, &call.key).is_none());
+}
+
+#[tokio::test]
+async fn a_stop_records_no_row_for_a_key_that_named_a_running_call() {
+    let (call, reply, _) = stop_after_lookup("stop-found-running", State::DispatchStarted).await;
+    assert_eq!(reply["code"], "cancelled", "{reply}");
+    assert!(row(&call.ctx, &call.key).is_none());
+}
+
 fn recorded(text: &str) -> RecordedFrame {
     RecordedFrame {
         ty: FrameType::Response,

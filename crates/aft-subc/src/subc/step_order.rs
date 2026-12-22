@@ -9,7 +9,7 @@ use crate::protocol::Response;
 use cortexkit_role_tool_provider::call::{self, CallStep};
 use cortexkit_role_tool_provider::stop_session::SessionKey as StopKey;
 use serde_json::Value;
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use subc_protocol::{ErrorBody, Frame, FrameType};
@@ -201,9 +201,9 @@ pub(super) struct StoppedCall {
     pub frame: DecodedFrame,
     pub owner: RouteIdentity,
     pub ledger: Option<LedgerCall>,
-    /// True when the ledger had not yet said whether this call's key already
-    /// names an execution, so an earlier call may have run under it.
-    pub unchecked_key: bool,
+    /// The lookup of the call's key, when the gate had not read its result
+    /// yet. An earlier call may have run under the key.
+    pub check: Option<Arc<KeyCheckResult>>,
 }
 
 struct KeyCheck {
@@ -215,9 +215,26 @@ struct KeyCheck {
 }
 
 #[derive(Default)]
-pub(super) struct KeyCheckResult(Mutex<Option<CheckedKey>>);
+pub(super) struct KeyCheckResult(Arc<KeyCheckSlot>);
+
+/// Shared with the lookup's own job, which stores the result here, so the
+/// ledger job that runs next can read it. `abandoned` counts references to
+/// `KeyCheckResult`, so the lookup job holds only this slot.
+type KeyCheckSlot = Mutex<Option<CheckedKey>>;
 
 impl KeyCheckResult {
+    pub(super) fn slot(&self) -> Arc<KeyCheckSlot> {
+        self.0.clone()
+    }
+
+    pub(super) fn take(&self) -> Option<CheckedKey> {
+        self.0.lock().unwrap().take()
+    }
+
+    pub(super) fn is_unread(&self) -> bool {
+        self.0.lock().unwrap().is_some()
+    }
+
     /// True once the gate has dropped its reference to this probe's outcome:
     /// it stopped waiting at the deadline (or the request left the gate), so a
     /// result stored now is never read, and neither are its timings.
@@ -932,11 +949,12 @@ impl StepOrder {
         outcome: &KeyCheckResult,
         result: Result<Option<LedgerAdmission>, Response>,
     ) {
-        self.key_checked_with_timing(outcome, (result, Default::default()));
+        *outcome.0.lock().unwrap() = Some((result, Default::default()));
+        self.key_check_finished();
     }
 
-    pub(super) fn key_checked_with_timing(&self, outcome: &KeyCheckResult, result: CheckedKey) {
-        *outcome.0.lock().unwrap() = Some(result);
+    /// Wakes the gate to read a result already stored in a check's slot.
+    pub(super) fn key_check_finished(&self) {
         self.changed.notify_one();
     }
 
@@ -963,14 +981,16 @@ impl StepOrder {
                         resume: Resume::Retry,
                     };
                 }
-                if let Some((&request, _)) = registry.checks.iter().find(|(_, check)| {
-                    now >= check.until || check.outcome.0.lock().unwrap().is_some()
-                }) {
+                if let Some((&request, _)) = registry
+                    .checks
+                    .iter()
+                    .find(|(_, check)| now >= check.until || check.outcome.is_unread())
+                {
                     let mut check = registry
                         .checks
                         .remove(&request)
                         .expect("checked step request");
-                    let result = check.outcome.0.lock().unwrap().take();
+                    let result = check.outcome.take();
                     let result = result.map(|(result, timing)| {
                         check
                             .frame
@@ -1173,7 +1193,11 @@ impl StepOrder {
     /// position, and that would start the calls waiting behind it.
     pub(super) fn stop_session(&self, session: &StopKey) -> Vec<StoppedCall> {
         let mut registry = self.registry.lock().unwrap();
-        let unchecked: HashSet<_> = registry.checks.keys().copied().collect();
+        let mut checks: HashMap<_, _> = registry
+            .checks
+            .iter()
+            .map(|(&request, check)| (request, check.outcome.clone()))
+            .collect();
         let mut owners = HashMap::new();
         let pending = registry.take_pending(false, Reason::SessionStopped, |owner, request, _| {
             let matches = super::stop_session::key_for_route(owner).as_ref() == Some(session);
@@ -1192,7 +1216,7 @@ impl StepOrder {
                 let request = request(&frame.frame);
                 StoppedCall {
                     owner: owners.remove(&request).expect("matched step owner"),
-                    unchecked_key: unchecked.contains(&request),
+                    check: checks.remove(&request),
                     frame,
                     ledger,
                 }

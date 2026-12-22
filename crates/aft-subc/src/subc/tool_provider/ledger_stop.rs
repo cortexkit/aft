@@ -36,7 +36,7 @@ impl LedgerEdge {
             frame,
             owner,
             ledger,
-            unchecked_key,
+            check,
         } = call;
         let ledger = ledger.expect("a keyed step call");
         let header = &frame.frame.header;
@@ -44,7 +44,7 @@ impl LedgerEdge {
         // A checked call is known not to have run. An unchecked key may name
         // an earlier call that finished; then this stop ended nothing.
         let (report, confirmation) = tokio::sync::oneshot::channel();
-        let confirmation = unchecked_key.then_some(confirmation);
+        let confirmation = check.is_some().then_some(confirmation);
 
         let carrier = occipital_carrier_route(&owner);
         let include_body = owner.tool_result_body && !carrier;
@@ -57,11 +57,22 @@ impl LedgerEdge {
             Lane::CallLedger,
             id.clone(),
             Box::new(move |ctx| {
-                // A crash before the settlement leaves a prepared row, which
-                // recovery never dispatches.
-                let state = Some(State::Prepared);
-                let recorded =
-                    ledger_admission::run(ctx, &job_id, ledger, state, include_body, false);
+                // The lookup of the key ran before this job. The result it
+                // found may have been acknowledged since, which deletes the
+                // row; the call still ran and this request gets its result.
+                let recorded = match check.and_then(|check| check.take()) {
+                    Some((Ok(Some(Admission::Repeat(row))), _)) if row.state == State::Settled => {
+                        Ok(Some((Admission::Repeat(row), None)))
+                    }
+                    checked => {
+                        // A crash before the settlement leaves a prepared row,
+                        // which recovery never dispatches. A key that already
+                        // named a call gets no row of this request.
+                        let free = !matches!(checked, Some((Ok(Some(_)), _)));
+                        let state = free.then_some(State::Prepared);
+                        ledger_admission::run(ctx, &job_id, ledger, state, include_body, false)
+                    }
+                };
                 if let Ok(Some((Admission::New, Some(new)))) = &recorded {
                     if let Err(error) = new.settle_blocking() {
                         log::warn!("stopped step call was not settled: {error}");
