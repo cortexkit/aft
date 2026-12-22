@@ -1,4 +1,5 @@
 use super::*;
+use crate::data_layer::callgraph::resolver_pool;
 #[cfg(feature = "test-hooks")]
 use crate::data_layer::refresh_probe;
 use std::fmt;
@@ -449,6 +450,11 @@ impl Checkout {
             .collect::<BTreeSet<_>>();
         if !changed.is_empty() {
             guard.boundary()?;
+            let pool = resolver_pool::engine_pool(
+                self.layer.resolver_threads(),
+                self.resolver_waiters.pool_priority(),
+            )
+            .map_err(UpdateError::Resolve)?;
             note_source_work(&self.root, |work| work.resolutions += 1);
             #[cfg(feature = "test-hooks")]
             refresh_probe::stage("extraction");
@@ -458,7 +464,7 @@ impl Checkout {
                 .iter()
                 .filter_map(|path| changes.get(path))
                 .collect::<Vec<_>>();
-            engine.live.install(|| {
+            crate::alloc_trace::install(&pool, || {
                 use rayon::prelude::*;
                 let carry = crate::alloc_trace::carry();
                 extracting.par_iter().try_for_each(|change| {
@@ -486,6 +492,7 @@ impl Checkout {
                 Some(budget),
                 guard,
                 &mut work.stats,
+                &pool,
             );
             // The engine reads stored parses and resolutions as it goes; a
             // read that failed made it work from an empty one.
@@ -513,7 +520,7 @@ impl Checkout {
             let files = work.stats.touched.iter().collect::<Vec<_>>();
             let (resolved, parses) = (&engine.live.resolved, &engine.live.inputs.parses);
             let graph = &published.graph;
-            let made = engine.live.install(|| {
+            let made = crate::alloc_trace::install(&pool, || {
                 use rayon::prelude::*;
                 let carry = crate::alloc_trace::carry();
                 files

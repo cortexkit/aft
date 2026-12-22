@@ -264,10 +264,11 @@ pub(super) fn verify_final_root_stats(
     initial_stats: &InspectRootStatSnapshot,
     phase_log: &InspectPhaseLog,
     deadline: InspectRequestDeadline,
+    categories: impl Iterator<Item = InspectCategory>,
 ) -> Result<(), InspectTerminal> {
     let phase_entry =
         InspectPhaseEntry::category(InspectPhaseId::StatVerification, InspectCategory::Metrics)
-            .with_also_satisfied(InspectCategory::active().iter().copied());
+            .with_also_satisfied(categories);
     if !deadline.has_work_budget() {
         return Err(request_deadline_terminal(Some(phase_entry), deadline));
     }
