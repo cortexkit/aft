@@ -793,8 +793,6 @@ fn is_sqlite_file(name: &OsStr) -> bool {
         .any(|suffix| lower.ends_with(suffix))
 }
 
-/// The common Git directory of the repository `root` is in, when `root` is
-/// a Git checkout root.
 /// Whether `path` or a folder above it holds `.git` (a folder, or the file a
 /// linked worktree has) or `.jj`.
 fn inside_work_tree(path: &Path) -> bool {
@@ -802,8 +800,14 @@ fn inside_work_tree(path: &Path) -> bool {
         .any(|dir| dir.join(".git").symlink_metadata().is_ok() || dir.join(".jj").is_dir())
 }
 
+/// The common Git directory of the repository `root` is in: `root` may be the
+/// checkout's own root or any folder below it, such as one package. The
+/// nearest folder that holds `.git` decides, as it does for Git.
 fn git_common_dir(root: &Path) -> Option<PathBuf> {
-    let dot_git = root.join(".git");
+    let dot_git = root
+        .ancestors()
+        .map(|dir| dir.join(".git"))
+        .find(|dot_git| dot_git.symlink_metadata().is_ok())?;
     let git_dir = if dot_git.is_dir() {
         dot_git
     } else {
@@ -1375,6 +1379,43 @@ mod tests {
         assert_eq!(
             paths(&scanned.state),
             vec!["src/a.rs".to_string(), "sub/lib.rs".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_linked_worktree_below_a_package_folder_is_not_a_member() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        let write = |path: &str, bytes: &[u8]| {
+            let path = repo.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        };
+        write(".git/worktrees/review/commondir", b"../..\n");
+        write("package/lib.ts", b"export {}\n");
+        write(
+            "package/review/.git",
+            b"gitdir: ../../.git/worktrees/review\n",
+        );
+        write("package/review/package/lib.ts", b"export {}\n");
+        // A submodule has a repository of its own and stays a member.
+        std::fs::create_dir_all(repo.join(".git/modules/sub")).unwrap();
+        write("package/sub/.git", b"gitdir: ../../.git/modules/sub\n");
+        write("package/sub/lib.ts", b"export {}\n");
+
+        let scan = |root: &Path| {
+            scan(root, &ScanPolicy::default(), None, &Collect::default())
+                .unwrap()
+                .state
+        };
+        assert_eq!(
+            paths(&scan(&repo.join("package"))),
+            ["lib.ts", "sub/lib.ts"]
+        );
+        // The worktree's own package folder is scanned when it is the root.
+        assert_eq!(
+            paths(&scan(&repo.join("package/review/package"))),
+            ["lib.ts"]
         );
     }
 

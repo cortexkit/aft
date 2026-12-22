@@ -62,3 +62,35 @@ fn grep_finds_files_in_a_folder_named_like_a_database_side_file() {
         },
     );
 }
+
+#[test]
+fn grep_from_a_package_folder_leaves_out_another_branchs_worktree_below_it() {
+    with_ready_checkout(
+        |repo| {
+            write(repo, "package/lib.ts", &format!("// {COMMON}\n"));
+            git(repo, &["add", "."]);
+            git(repo, &["commit", "-q", "-m", "package"]);
+            git(
+                repo,
+                &["worktree", "add", "-q", "--detach", "package/review"],
+            );
+            write(
+                repo,
+                "package/review/package/lib.ts",
+                "// OTHER_BRANCH_TOKEN\n",
+            );
+            repo.join("package")
+        },
+        |ctx, root| {
+            assert_eq!(matched_files(&grep(ctx, COMMON)).len(), 1);
+            let reply = grep(ctx, "OTHER_BRANCH_TOKEN");
+            assert!(matched_files(&reply).is_empty(), "{reply:#}");
+            // Naming the worktree searches it, or the reply says it did not.
+            let named = grep_in(ctx, "OTHER_BRANCH_TOKEN", &root.join("review"));
+            assert!(
+                !matched_files(&named).is_empty() || named["complete"] == false,
+                "{named:#}"
+            );
+        },
+    );
+}
