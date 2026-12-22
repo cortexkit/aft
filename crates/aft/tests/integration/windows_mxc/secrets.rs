@@ -15,13 +15,15 @@ use aft::bash_background::secrets::{git_context_scope, local_call_scope};
 use aft::bash_background::{BashShell, BgTaskRegistry, HardKill};
 use aft::config::{Config, SandboxMode, SandboxRoles};
 use aft::context::AppContext;
+use aft::local_secret::eligibility::{decide, EligibleCall};
 use aft::local_secret::windows_job::{ProcessHandle, WindowsJob};
-use aft::local_secret::{approval, cards, eligibility::EligibleCall, sealed_text, statement};
+use aft::local_secret::{approval, cards, sealed_text, setting, statement};
 use aft::parser::TreeSitterProvider;
 use aft::sandbox_spawn::{
     resolve_sandbox_spawn, windows_mxc as mxc, AuthenticatedPrincipal, RequestedSandboxTier,
     SandboxTaskKind, SpawnPlan,
 };
+use aft::secret::call_context::SecretScopeGuard;
 use aft::secret::eligibility::{CallScopes, EligibilityForm};
 use aft::secret::vault::{Material, SecretUseTransport};
 use aft::secret::SecretScope;
@@ -95,9 +97,10 @@ impl Calls {
         &self,
         command: &str,
         shell: BashShell,
-        call: EligibleCall,
+        call: impl Into<Option<EligibleCall>>,
         memory_mib: Option<u64>,
     ) -> Result<String, String> {
+        let call = call.into();
         let storage = &self.fixture.storage;
         // Fixture::new checked support using the real AFT binary. The test process
         // isn't a launcher, so point the plan at that binary too.
@@ -115,9 +118,11 @@ impl Calls {
             panic!("expected a native sandbox plan: {plan:?}");
         };
         *launcher_path = self.fixture.binary.clone();
-        let scope = call.scopes.lifetime.stamp().clone();
-        let _call = local_call_scope(Some(call));
-        with_scope_spawn(Some(scope), || {
+        let scope = call
+            .as_ref()
+            .map(|call| call.scopes.lifetime.stamp().clone());
+        let _call = local_call_scope(call);
+        with_scope_spawn(scope, || {
             self.registry.spawn_with_shell(
                 plan,
                 command,
@@ -337,6 +342,38 @@ fn suspend_counts(pid: u32) -> Vec<u32> {
         }
     }
     counts
+}
+
+/// With the setting on, AFT prepares a proxy and an agent for every admitted
+/// command, so a mistake there breaks commands that never use a secret.
+#[test]
+fn windows_mxc_secrets_ordinary_commands_run_with_the_setting_off_and_on() {
+    let Some(calls) = Calls::new() else { return };
+    let admitted = eligible(&stamp("ordinary"), None);
+    let _admitted = SecretScopeGuard::install(Some(Ok((admitted.scopes, admitted.form))));
+    for enabled in [false, true] {
+        if enabled {
+            calls.ctx.update_config(setting::enable_for_test);
+        }
+        let decision = decide(&calls.ctx.config(), false, false, false);
+        assert_eq!(decision.eligible().is_some(), enabled, "{decision:?}");
+        for shell in [BashShell::Powershell, BashShell::Bash] {
+            for memory in [None, Some(2048)] {
+                let case = format!("setting on: {enabled}, {shell:?}, memory limit: {memory:?}");
+                let task = calls
+                    .spawn(
+                        "echo ordinary-output; exit 7",
+                        shell,
+                        decision.eligible().cloned(),
+                        memory,
+                    )
+                    .unwrap_or_else(|error| panic!("{case}: did not start: {error}"));
+                let (code, output) = calls.finish(&task);
+                assert_eq!(code, Some(7), "{case}: {output}");
+                assert!(output.contains("ordinary-output"), "{case}: {output}");
+            }
+        }
+    }
 }
 
 #[test]
