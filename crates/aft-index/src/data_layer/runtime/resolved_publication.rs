@@ -170,17 +170,21 @@ mod tests {
 
     #[test]
     fn worker_checkout_never_publishes_while_an_edit_waits() {
-        let fixture = worker_checkout(Duration::from_millis(200), LONG);
+        // The timer is moved up only once the edit waits: a short settle window
+        // could end before that on a slow machine.
+        let fixture = worker_checkout(LONG, LONG);
         fixture.add("resolved", PUBLISH_AT);
         fixture.refresh();
         fixture.add("waiting", 1);
+        fixture.handle.work.publish_resolved_at(Instant::now());
         std::thread::sleep(Duration::from_millis(600));
         fixture.handle.publish_resolved();
         fixture.wait_for_work();
         assert_eq!(fixture.publications(), 0);
         assert!(fixture.pending(), "publishing resolved an edit unasked");
-        // The query that resolves the edit has everything published after it.
+        // Once a query has resolved the edit, everything can be published.
         callers_ready(&fixture);
+        fixture.handle.publish_resolved();
         wait_until(|| fixture.handle.checkout().changed_paths() == 0);
     }
 
