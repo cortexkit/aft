@@ -243,6 +243,9 @@ pub enum Script {
     GatedStages {
         position: u32,
     },
+    /// Like `GatedStages`, but the runner also reports that the accepted job's
+    /// machine is still being set up.
+    PreparingHost,
     /// Gated output and terminal with the executor's detach-only request Cancel;
     /// only exec.cancel stops the job, independently of its observation.
     DetachSafeStages {
@@ -1106,6 +1109,10 @@ async fn daemon_with_options(
                                     accepted = accepted.with_network(Network::Unknown("future_network".into()));
                                 }
                                 replies.push(reply(FrameType::StreamData, serde_json::to_value(StreamRecord::Accepted(accepted)).unwrap()));
+                                if matches!(script, Script::PreparingHost) {
+                                    let progress = Progress::new(ProgressPhase::Unknown("prepare".into()), 180_000, Some("installing packages".into())).unwrap().with_job_id(id());
+                                    replies.push(reply(FrameType::StreamData, serde_json::to_value(StreamRecord::Progress(progress)).unwrap()));
+                                }
                                 if matches!(script, Script::Windows { .. }) {
                                     replies.push(reply(FrameType::StreamData, serde_json::to_value(StreamRecord::Started(Started::new(0, 123, 1).with_path_mapping(PathMapping::new("/", r"C:\m")))).unwrap()));
                                 }
@@ -1131,7 +1138,7 @@ async fn daemon_with_options(
                                     Script::Windows { code: None, .. } | Script::WindowsCancelRetryAcks => Outcome::OutcomeUnknown,
                                     _ => Outcome::Exit { code: 0 },
                                 }};
-                            if matches!(script, Script::Cancel | Script::CancelTerminal { .. } | Script::CancelRefused | Script::Continuous | Script::GappedCancel | Script::Staged { .. } | Script::GatedStages { .. } | Script::DetachSafeStages { .. } | Script::Started | Script::RestartRunning { .. } | Script::GatedAcceptance | Script::GatedAcceptanceThenExit | Script::CopiedThenGatedAcceptance | Script::GatedAcceptanceThenRefused | Script::GatedPreStartRefusal { .. } | Script::GatedAdmission { .. } | Script::DrainingGatedAcceptance) && !attaching && !draining { /* held-open run stream */ }
+                            if matches!(script, Script::Cancel | Script::CancelTerminal { .. } | Script::CancelRefused | Script::Continuous | Script::GappedCancel | Script::Staged { .. } | Script::GatedStages { .. } | Script::PreparingHost | Script::DetachSafeStages { .. } | Script::Started | Script::RestartRunning { .. } | Script::GatedAcceptance | Script::GatedAcceptanceThenExit | Script::CopiedThenGatedAcceptance | Script::GatedAcceptanceThenRefused | Script::GatedPreStartRefusal { .. } | Script::GatedAdmission { .. } | Script::DrainingGatedAcceptance) && !attaching && !draining { /* held-open run stream */ }
                             else if attaching && matches!(script, Script::GappedAttach | Script::GappedCancel) { /* output is sent below; completion waits for the test's release */ }
                             else {
                                 if matches!(script, Script::Restart) {
@@ -1490,6 +1497,7 @@ async fn daemon_with_options(
                     script,
                     Script::Staged { .. }
                         | Script::GatedStages { .. }
+                        | Script::PreparingHost
                         | Script::DetachSafeStages { .. }
                 ) && body["method"] == "exec.run"
                 {

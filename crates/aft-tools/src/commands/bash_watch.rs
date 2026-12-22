@@ -1303,12 +1303,17 @@ impl WatchJob {
                 if snapshot.phase == Some("submitting") {
                     text.push_str(&format!("\nStill submitting after {elapsed}ms of waiting (limit {limit}ms{cap_note}); the runner has not confirmed input capture."));
                 } else {
+                    let state = if snapshot.remote_not_started {
+                        "Not started yet"
+                    } else {
+                        "Still running"
+                    };
                     text.push_str(&format!(
-                        "\nStill running after {elapsed}ms of waiting (limit {limit}ms{cap_note})."
+                        "\n{state} after {elapsed}ms of waiting (limit {limit}ms{cap_note})."
                     ));
                 }
                 if self.worker {
-                    if let Some(ms) = snapshot.info.duration_ms {
+                    if let Some(ms) = time_run(snapshot) {
                         text.push_str(&format!(" It has run for {}.", format_wait_limit(ms)));
                     }
                     text.push_str(" Call bash_watch again to keep waiting; don't report a result until the command finishes.\n");
@@ -1340,8 +1345,13 @@ impl WatchJob {
                 ));
             }
             WaitReason::Timeout => {
+                let state = if snapshot.remote_not_started {
+                    "hasn't started yet"
+                } else {
+                    "is still running"
+                };
                 text.push_str(&format!(
-                    "\n{waited_text}; timeout reached without match. The command is still running; this is not a failure. Watch again, do other work, or end your turn: the completion reminder wakes you."
+                    "\n{waited_text}; timeout reached without match. The command {state}; this is not a failure. Watch again, do other work, or end your turn: the completion reminder wakes you."
                 ));
             }
             WaitReason::Exited => {
@@ -1380,14 +1390,17 @@ impl WatchJob {
         let task_id = &self.task_id;
         let task_arg = self.hints.task_id;
         let timeout_arg = self.hints.timeout_ms;
-        let ran = snapshot
-            .info
-            .duration_ms
+        let ran = time_run(snapshot)
             .map(|ms| format!(" It has run for {}.", format_wait_limit(ms)))
             .unwrap_or_default();
+        let state = if snapshot.remote_not_started {
+            "hasn't started yet,"
+        } else {
+            "is still running"
+        };
         let output = worker_output(snapshot);
         format!(
-            "The command is still running after {} of watching; this is not a failure.{ran} Call bash_watch({{ {task_arg}: \"{task_id}\" }}) again to keep waiting (without {timeout_arg} a watch waits up to the worker wait limit, then reports it is still running), or bash_kill({{ {task_arg}: \"{task_id}\" }}) if it should have finished by now. Don't report a result until it finishes.\n{output}",
+            "The command {state} after {} of watching; this is not a failure.{ran} Call bash_watch({{ {task_arg}: \"{task_id}\" }}) again to keep waiting (without {timeout_arg} a watch waits up to the worker wait limit, then reports it is still running), or bash_kill({{ {task_arg}: \"{task_id}\" }}) if it should have finished by now. Don't report a result until it finishes.\n{output}",
             format_wait_limit(waited_ms)
         )
     }
@@ -1431,6 +1444,14 @@ fn remote_phase_sentence(note: &str) -> String {
         ),
         None => String::new(),
     }
+}
+
+/// How long the command has run, or `None` while a remote job still waits.
+fn time_run(snapshot: &BgTaskSnapshot) -> Option<u64> {
+    snapshot
+        .info
+        .duration_ms
+        .filter(|_| !snapshot.remote_not_started)
 }
 
 fn status_name(status: &BgTaskStatus) -> String {
@@ -1748,6 +1769,46 @@ mod tests {
             text.ends_with(snapshot.remote_phase_note.as_deref().unwrap()),
             "{text}"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn watch_of_a_remote_job_that_has_not_started_does_not_say_it_runs() {
+        let (_dir, mut job, mut snapshot) = approved_terminal_watch_fixture();
+        snapshot.info.status = BgTaskStatus::Running;
+        snapshot.info.duration_ms = Some(600_000);
+        snapshot.exit_code = None;
+        snapshot.output_preview.clear();
+        snapshot.remote_phase_note = Some("queued on the runner (600 s)".into());
+        let waited = Waited {
+            reason: WaitReason::Timeout,
+            elapsed_ms: 8_451,
+            limit_ms: 8_400,
+            matched: None,
+            masked_match: None,
+            scan_incomplete: false,
+            output_skipped: false,
+        };
+        let pattern = || {
+            let never = regex::bytes::Regex::new("NEVER").unwrap();
+            Some(WaitPattern::Substring(never, 5))
+        };
+        for (worker, pattern, not_started, started) in [
+            (false, None, "Not started yet after 8451ms of waiting (limit 8400ms).", "Still running after 8451ms of waiting (limit 8400ms)."),
+            (true, None, "Not started yet after 8451ms of waiting (limit 8400ms). Call bash_watch again", "Still running after 8451ms of waiting (limit 8400ms). It has run for 10 minutes. Call bash_watch again"),
+            (true, pattern(), "The command hasn't started yet, after 8.5s of watching; this is not a failure. Call bash_watch(", "The command is still running after 8.5s of watching; this is not a failure. It has run for 10 minutes. Call bash_watch("),
+            (false, pattern(), "timeout reached without match. The command hasn't started yet; this is not a failure. Watch again", "timeout reached without match. The command is still running; this is not a failure. Watch again"),
+        ] {
+            job.worker = worker;
+            job.pattern = pattern;
+            snapshot.remote_not_started = true;
+            let waiting = job.render(&snapshot, &waited);
+            assert!(waiting.contains(not_started), "{waiting}");
+            assert!(waiting.ends_with("Queued on the runner (600 s)."), "{waiting}");
+            snapshot.remote_not_started = false;
+            let running = job.render(&snapshot, &waited);
+            assert!(running.contains(started), "{running}");
+            assert_eq!(waiting, running.replace(started, not_started));
+        }
     }
 
     #[cfg(unix)]

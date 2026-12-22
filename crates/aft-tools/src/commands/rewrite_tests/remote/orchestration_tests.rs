@@ -2428,6 +2428,51 @@ async fn orchestrated_reply_with_probe(
 }
 
 #[tokio::test]
+async fn blocking_runon_names_the_preparation_of_its_build_host_until_output_arrives() {
+    let daemon = daemon(Script::PreparingHost, "exec-remote/v1").await;
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = restarted_context(dir.path());
+    let status_line = |task_id: &str| {
+        ctx.bash_background()
+            .observed_status(task_id, "session", 8192)
+            .and_then(|snapshot| snapshot.remote_phase_note)
+            .unwrap_or_default()
+    };
+    let start = "The remote job is preparing its build host (3m";
+    let (reply, _) = orchestrated_reply_with_probe(
+        &ctx,
+        &daemon,
+        serde_json::json!({
+            "command": "uname -s; date -u",
+            "runon": "linux",
+            "wait": true,
+            "timeout": 1_500,
+            "foreground_orchestrate": true,
+            "compressed": false,
+        }),
+        |task_id| status_line(task_id).starts_with(start),
+    )
+    .await;
+    assert!(reply.success, "{reply:?}");
+    let output = reply.data["output"].as_str().unwrap();
+    let line = output.lines().last().unwrap();
+    assert!(line.starts_with(start), "{output}");
+    assert!(line.ends_with(" so far): installing packages."), "{output}");
+    assert!(output.contains("queued on ck-motor (no output yet)"), "{output}");
+
+    let task_id = reply.data["task_id"].as_str().unwrap().to_string();
+    daemon.output_gate().notify_one();
+    wait_for("output must end the preparation line", || {
+        status_line(&task_id).starts_with("queued ").then_some(())
+    })
+    .await;
+    assert_eq!(runner_cancels(&daemon), 0);
+    daemon.completion_gate().notify_one();
+    let done = terminal(ctx.bash_background(), &task_id).await;
+    assert_eq!(done.info.status, BgTaskStatus::Completed, "{done:?}");
+}
+
+#[tokio::test]
 async fn blocking_runon_queued_past_its_timeout_answers_with_task_job_and_queue_position() {
     // The runner accepts the job at queue position 11 and holds it queued well
     // past the call's `timeout` before running it.

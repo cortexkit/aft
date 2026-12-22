@@ -181,6 +181,20 @@ describe("Pi bash_watch caller role", () => {
     expect(text).not.toContain("don't report a result");
   });
 
+  test("a primary's pattern watch says whether a build-server job has started", async () => {
+    for (const [remote_not_started, state] of [
+      [true, "hasn't started yet"],
+      [undefined, "is still running"],
+    ] as const) {
+      const tool = watchTool(() => ({ success: true, status: "running", remote_not_started }));
+      const params = { task_id: "bash-queued", pattern: "never", timeout_ms: 1 };
+      const text = (await watch(tool, params, true)).content[0].text;
+      expect(text).toContain(
+        `; timeout reached without match. The command ${state}; this is not a failure. Watch again`,
+      );
+    }
+  });
+
   test("without timeout_ms a worker's watch waits up to the worker wait limit and a primary's 30000", async () => {
     const effectiveFor = async (hasUI: boolean, config: Record<string, unknown> = {}) => {
       let polls = 0;

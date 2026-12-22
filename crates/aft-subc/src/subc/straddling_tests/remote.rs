@@ -500,6 +500,34 @@ async fn remote_restart_unaccepted_queued_progress_reaches_bash_status() {
 }
 
 #[tokio::test]
+async fn remote_restart_preparation_progress_reaches_bash_status() {
+    use aft_engine::test_bridge::bash_remote::remote_wire::{
+        outage_daemon_with_replay, OutageReplay,
+    };
+    let bytes = br#"{"type":"progress","phase":"prepare","phase_elapsed_ms":180000,"detail":"installing packages"}"#;
+    let daemon = outage_daemon_with_replay(OutageReplay::QueuedWire(bytes)).await;
+    let (dir, _clock) = paused_restart_dir();
+    let (_dir, ctx, task_id, _) =
+        restart_unaccepted_submission_in(dir, daemon.connection().clone(), Some(id()), true).await;
+    let task = ctx.bash_background().test_task(&task_id).unwrap();
+    wait_for("preparation progress must be published", || {
+        let state = task.test_state().lock().unwrap();
+        state.has_remote_admission_progress().then_some(())
+    })
+    .await;
+    let status = rendered_status(&ctx, &task_id);
+    let line = "The remote job is preparing its build host (3m so far): installing packages.";
+    assert!(status.contains(line), "{status}");
+    daemon.finish_job();
+    assert_eq!(
+        terminal(ctx.bash_background(), &task_id).await.info.status,
+        BgTaskStatus::Completed
+    );
+    let status = rendered_status(&ctx, &task_id);
+    assert!(!status.contains("The remote job is"), "{status}");
+}
+
+#[tokio::test]
 async fn remote_queue_wait_wire_vectors_reach_bash_status_as_queued_progress() {
     use aft_engine::test_bridge::bash_remote::remote_wire::{
         outage_daemon_with_replay, OutageReplay,

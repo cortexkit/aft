@@ -23,12 +23,7 @@ fn remote_admission_progress_lines_are_exact_and_detail_is_plain_text() {
     }
     assert_eq!(
         admission_progress_line(
-            &Progress::new(
-                ProgressPhase::Unknown("future_phase".into()),
-                40_000,
-                Some("unrecognized".into())
-            )
-            .unwrap()
+            &Progress::new(ProgressPhase::Unknown("future_phase".into()), 40_000, None).unwrap()
         ),
         None
     );
