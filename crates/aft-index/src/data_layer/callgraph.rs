@@ -45,6 +45,7 @@ use crate::callgraph_store::{
 
 mod binding_batch;
 mod key_order;
+pub(super) mod resolver_pool;
 mod site_records;
 mod spool;
 
@@ -1902,6 +1903,7 @@ pub(crate) fn resolve_checkout_bounded(
     budget: KeyOrderBudget,
     bind_bytes: usize,
 ) -> Result<BTreeMap<String, FileResolution>, ManifestJoinError> {
+    let pool = resolver_pool::pool(threads, resolver_pool::Priority::Awaited)?;
     // A copy shares every parse with `inputs`, so the stream below lets
     // none of them go.
     let mut copy = inputs.clone();
@@ -1918,7 +1920,7 @@ pub(crate) fn resolve_checkout_bounded(
     );
     let result = resolve_checkout_into(
         &mut copy,
-        threads,
+        &pool,
         None,
         &workspace,
         budget,
@@ -2063,7 +2065,7 @@ pub(crate) type BuildCensus = ();
 /// When the resolver fails on a file, or the sink does.
 pub(crate) fn resolve_checkout_into(
     inputs: &mut CheckoutInputs,
-    threads: usize,
+    pool: &rayon::ThreadPool,
     mut memory: Option<&mut Vec<(String, usize)>>,
     workspace: &Arc<aft_store::family::BuildScratch<super::checkout::DataError>>,
     budget: KeyOrderBudget,
@@ -2098,7 +2100,7 @@ pub(crate) fn resolve_checkout_into(
     let (range_files, sink_chunk) = (BATCH, SINK_CHUNK);
     #[cfg(test)]
     let (range_files, sink_chunk) = TEST_BATCH_SIZES.get();
-    crate::alloc_trace::install(&pool(threads)?, || {
+    crate::alloc_trace::install(pool, || {
         let paths = inputs.parses.keys().cloned().collect::<Vec<_>>();
         // An earlier attempt of the build that resolved passes 2-3 from these
         // same inputs left them as a complete stage: adopted, binding and
@@ -2520,47 +2522,6 @@ impl ResolutionLookup for NoResolutions {
     fn resolution(&self, _path: &str) -> Option<&FileResolution> {
         None
     }
-}
-
-pub(crate) fn pool(threads: usize) -> Result<rayon::ThreadPool, ManifestJoinError> {
-    rayon::ThreadPoolBuilder::new()
-        .num_threads(threads.max(1))
-        .thread_name(|index| format!("aft-resolve-{index}"))
-        .build()
-        .map_err(|error| ManifestJoinError::Parse(error.to_string()))
-}
-
-/// The thread pool every live call-graph engine (`LiveCheckout`) resolves
-/// on: one for the whole process, started the first time an engine needs
-/// it, with the current profile's resolver thread count. A pool per engine kept a full set
-/// of resolver threads alive for as long as each edited checkout's engine
-/// lived: with dozens of worktrees, hundreds of idle threads.
-///
-/// Engines run their parallel work through `ThreadPool::install`, so the
-/// parallel iterators nested inside stay in this pool. Refreshes of
-/// different checkouts share its threads; the runtime runs at most four of
-/// them at once. Cold builds keep pools of their own ([`pool`]).
-/// A profile change replaces the shared pool; running work keeps its old Arc.
-///
-/// # Errors
-///
-/// When the pool's threads cannot start.
-pub(crate) fn engine_pool() -> Result<Arc<rayon::ThreadPool>, ManifestJoinError> {
-    static POOL: Mutex<Option<(usize, Arc<rayon::ThreadPool>)>> = Mutex::new(None);
-    let mut slot = POOL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let threads = crate::memory::profile::current()
-        .resolver_threads
-        .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, usize::from));
-    if let Some((size, pool)) = slot.as_ref() {
-        if *size == threads {
-            return Ok(Arc::clone(pool));
-        }
-    }
-    let shared = Arc::new(pool(threads)?);
-    *slot = Some((threads, Arc::clone(&shared)));
-    Ok(shared)
 }
 
 /// The facts one resolver thread reads, recording every checkout read with

@@ -570,6 +570,49 @@ fn scoped_typescript_is_incomplete_when_inputs_change_during_analysis() {
 }
 
 #[test]
+fn scoped_typescript_is_incomplete_when_membership_is_queued_during_analysis() {
+    let Some(modules) = pinned_ts5_modules(
+        "scoped_typescript_is_incomplete_when_membership_is_queued_during_analysis",
+    ) else {
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    link_sdk(&root, &modules);
+    let src = root.join("src");
+    std::fs::create_dir(&src).unwrap();
+    std::fs::write(
+        root.join("tsconfig.json"),
+        r#"{"include":["src"],"watchOptions":{"excludeDirectories":["**"],"excludeFiles":["**/member.ts"]}}"#,
+    )
+    .unwrap();
+    let file = src.join("index.ts");
+    std::fs::write(&file, "export { member } from './member';\n").unwrap();
+    let ts = ScopedTypescript::start(&root, &file, &modules);
+    let before = ts.inspect();
+    assert_eq!(before["coverage"]["authoritative"], 1, "{before:#}");
+    assert_eq!(before["errors"], 1, "{before:#}");
+    assert!(
+        before.to_string().contains("Cannot find module"),
+        "{before:#}"
+    );
+
+    let member = src.join("member.ts");
+    let pending = ts.ctx.lsp().pending_change_slot();
+    set_after_typescript_reply_for_test(move || {
+        std::fs::write(&member, "export const member = true;\n").unwrap();
+        // Keep the notification queued until the inspect reader drains it.
+        pending.queue_typescript_project_membership_for_test(member);
+    });
+    let changed = ts.inspect();
+    assert_eq!(changed["coverage"]["authoritative"], 0, "{changed:#}");
+    assert_eq!(changed["complete"], false, "{changed:#}");
+    let after = ts.inspect();
+    assert_eq!(after["coverage"]["authoritative"], 1, "{after:#}");
+    assert_eq!(after["errors"], 0, "{after:#}");
+}
+
+#[test]
 fn scoped_typescript_remembers_two_projects_on_one_server() {
     let Some(modules) =
         pinned_ts5_modules("scoped_typescript_remembers_two_projects_on_one_server")

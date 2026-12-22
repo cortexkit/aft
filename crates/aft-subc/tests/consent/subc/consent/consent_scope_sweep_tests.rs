@@ -62,7 +62,6 @@ fn sibling_files(f: &Fixture) -> (PathBuf, PathBuf) {
 #[tokio::test]
 async fn consent_folder_grant_withdraw_race_uses_recorded_outcome() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
-    let _probe = DirectoryScopeProbeBudgetOverride::generous();
     let f = fixture(FakeCingulate::up());
     // Let the test's event waits fail first. This race is about the recorded
     // denial, not expiry of the hold or the I/O budget.
@@ -112,7 +111,6 @@ async fn consent_folder_grant_withdraw_race_uses_recorded_outcome() {
 #[tokio::test]
 async fn consent_folder_grant_releases_held_read_in_another_session_of_the_same_scope() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
-    let _probe = DirectoryScopeProbeBudgetOverride::generous();
     let f = fixture(FakeCingulate::up());
     set_hold_budget_for_test(Some(Duration::from_secs(5)));
     let calls = record_transport(&f);
@@ -156,7 +154,6 @@ async fn consent_folder_grant_releases_held_read_in_another_session_of_the_same_
 #[tokio::test]
 async fn consent_folder_grant_sweep_survives_detach_after_commit() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
-    let _probe = DirectoryScopeProbeBudgetOverride::generous();
     let mut f = fixture(FakeCingulate::up());
     let calls = record_transport(&f);
     set_hold_budget_for_test(Some(Duration::from_secs(8)));
@@ -192,7 +189,6 @@ async fn consent_folder_grant_sweep_survives_detach_after_commit() {
 #[tokio::test]
 async fn consent_folder_grant_sweep_releases_held_read_on_reattach() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
-    let _probe = DirectoryScopeProbeBudgetOverride::generous();
     let f = fixture(FakeCingulate::up());
     let calls = record_transport(&f);
     let (a, b) = sibling_files(&f);

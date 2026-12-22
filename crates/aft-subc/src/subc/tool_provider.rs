@@ -8444,7 +8444,7 @@ pub(in crate::subc) mod route_tests {
             overrides.path(),
             &[(
                 "bench",
-                r#"{"v":1,"tools":{"read":{"description":"Benchmark read."},"grep":{"hidden":true}}}"#,
+                r#"{"v":1,"tools":{"read":{"description":"Benchmark read.","parameters":{"offset":null}},"grep":{"hidden":true}}}"#,
             )],
         );
         let metrics = Arc::new(metrics);
@@ -8466,12 +8466,14 @@ pub(in crate::subc) mod route_tests {
         assert_eq!(tools.len(), 1);
         let tool: CatalogTool = serde_json::from_value(tools[0].clone()).unwrap();
         assert_eq!(tool.description.as_deref(), Some("Benchmark read."));
+        assert!(tool.input_schema["properties"].get("offset").is_none());
         let pin = tool.schema_pin().encode().unwrap();
         static CALLED: AtomicBool = AtomicBool::new(false);
         let call = exchange_with_actor(
-            json!({"op":"tool.call","preset":"head","name":"read","schema_pin":pin,"arguments":{"path":"file.txt"}}),
+            json!({"op":"tool.call","preset":"head","name":"read","schema_pin":pin,"arguments":{"path":"file.txt","offset":2}}),
             identity, ctx, &metrics, |request, _| {
                 assert_eq!(request.command, "read");
+                assert_eq!(request.params["start_line"], 2);
                 CALLED.store(true, Ordering::SeqCst);
                 Response::success(request.id, json!({}))
             },
