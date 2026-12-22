@@ -79,6 +79,7 @@ The `data` payload is:
     "semantic_arenas": [
       {"storage": "/storage", "family": "<family>", "runs": 0, "chunks": 0, "bytes": 0}
     ],
+    "owners_attributed_bytes": 0,
     "total_attributed_bytes": 0,
     "unattributed_bytes": 0,
     "unattributed_in_use_bytes": 1024,
@@ -112,6 +113,13 @@ after each refresh (including failed refreshes); transient in-flight buffers,
 allocator capacity/size-class overhead and embedding models are not included.
 The richer status semantic estimate separates `serving_index_bytes` and
 `worker_index_bytes`.
+
+`process.owners_attributed_bytes` is the sum of the process-wide `owners` rows
+that no root's planes count, and is included in `total_attributed_bytes` and in
+both unattributed residuals. `live_checkouts`, `live_checkout_engines` and
+`live_generations` are left out of it: they restate bytes the root rows
+already hold. The `total_attributed_bytes` in `health.check` metrics does not
+include `owners_attributed_bytes`.
 
 `callgraph_admission_bytes` is what the root keeps of its recent read policies:
 which files each may read through the call graph, for the root's own checkout

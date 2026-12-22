@@ -7,3 +7,10 @@ impl crate::data_layer::checkout::RefreshCounts {
         }
     }
 }
+
+impl crate::data_layer::checkout::Checkout {
+    /// Lets the call-graph engine go, as the idle limit would.
+    pub fn drop_engine_for_test(&self) {
+        self.clear_engine_for_build();
+    }
+}

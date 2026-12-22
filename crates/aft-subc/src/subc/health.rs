@@ -4360,7 +4360,7 @@ pub fn build_health_diagnostic_rollup_from_actors(
             &census_snapshot,
             census_rows,
         );
-        super::memory_owners::append_route_owners(&mut memory_census["owners"]);
+        super::memory_owners::append_route_owners(&mut memory_census);
         memory_census["cache_roots"] = json!(cache_roots);
         memory_census["cache_unavailable"] = json!(cache_unavailable);
         if let Some(rows) = memory_census

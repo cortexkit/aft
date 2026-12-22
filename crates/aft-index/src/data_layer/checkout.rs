@@ -76,7 +76,7 @@ use recording::{changed_members, same_member, with_changes};
 mod refresh;
 #[cfg(any(test, feature = "test-support"))]
 mod refresh_test_access;
-pub use refresh::RefreshCounts;
+pub use refresh::{RefreshCounts, SupersededOverlay};
 pub(crate) mod resume;
 pub(crate) mod staged_records;
 mod status_view;

@@ -7313,6 +7313,7 @@ impl AppContext {
                 }
                 lsp.shutdown_all();
             }
+            drop(ctx.take_idle_applicability_walks(|| {}));
             let released = ctx.subc_lifecycle.run_if_unbound(|| {
                 ctx.bash_background.clear_db_pool();
                 ctx.backup.lock().clear_db_pool();
@@ -7320,7 +7321,6 @@ impl AppContext {
                 // macOS an FSEvents run loop). Nothing reloads an unbound
                 // root's config; a rebind's configure starts them again.
                 let watches = ctx.config_live.take_watches();
-                ctx.release_applicability_walks();
                 // A query embedding model is rebuilt on the next semantic
                 // query. A local model holds its ONNX session and a query
                 // thread, which an evicted root has no use for. A model in
@@ -7344,27 +7344,6 @@ impl AppContext {
             // never holds up a rebind.
             drop(released);
         })
-    }
-
-    /// Run the idle release again for an evicted root whose filters were kept
-    /// because it still held background task records, once the last record
-    /// is gone. The idle reaper calls this on every sweep for evicted,
-    /// unbound roots: an evicted root is not reaped again, so nothing else
-    /// would retry. Returns whether a release was started. Waits on nothing;
-    /// a locked task map means "not yet".
-    pub fn retry_deferred_idle_release(self: &Arc<Self>) -> bool {
-        if !self.filter_release_deferred.load(Ordering::Acquire)
-            || self.bash_background.try_has_task_records() != Some(false)
-        {
-            return false;
-        }
-        // Cleared before the release starts, so the next sweep does not start
-        // a second one; the release sets it again if records came back.
-        if !self.filter_release_deferred.swap(false, Ordering::AcqRel) {
-            return false;
-        }
-        self.release_idle_reopenable_resources_in_background();
-        true
     }
 
     /// Make a running rust-analyzer reload its workspace when its Cargo

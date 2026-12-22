@@ -365,6 +365,7 @@ fn module_name_keys_keep_whole_surface_fallback_for_other_changes() {
             .remove("src/lib.rs")
             .unwrap()
             .binding
+            .unwrap()
     };
     let before = bound("pub fn existing() {}");
     let modules = bound("pub fn existing() {} pub mod x;");
