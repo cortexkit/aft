@@ -3627,7 +3627,7 @@ fn is_backslash_escaped(input: &str, index: usize) -> bool {
 fn find_matching_delimiter(input: &str, start: usize, open: u8, close: u8) -> Option<usize> {
     let mut depth = 0;
     for (index, byte) in input.as_bytes().iter().enumerate().skip(start) {
-        if is_backslash_escaped(input, index) {
+        if (*byte == open || *byte == close) && is_backslash_escaped(input, index) {
             continue;
         }
         if *byte == open {
