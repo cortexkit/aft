@@ -105,6 +105,10 @@ impl Upstream {
             while !stopped.load(Ordering::Acquire) {
                 match server.accept() {
                     Ok((mut socket, _)) => {
+                        // On macOS an accepted socket inherits the listener's
+                        // non-blocking mode, and then a read that comes before
+                        // the request fails instead of waiting.
+                        socket.set_nonblocking(false).unwrap();
                         socket
                             .set_read_timeout(Some(Duration::from_secs(5)))
                             .unwrap();
