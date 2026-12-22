@@ -588,6 +588,7 @@ pub struct PersistedTask {
     #[cfg(target_os = "linux")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) control_rollback: Option<super::control_rollback::DurableCapture>,
+    /// The scope's launch-time RuntimeMaxSec, not the command's current timeout.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) task_scope_runtime_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
