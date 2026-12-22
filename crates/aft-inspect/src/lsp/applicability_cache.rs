@@ -185,7 +185,54 @@ pub(super) enum PathState {
 }
 
 impl PathState {
+    /// The state of `path`. A directory's times and length are left out: they
+    /// change whenever any entry in it does, also one the walk never asked
+    /// about. A walk records every entry it asks for under its own path.
     fn read(path: &Path) -> Self {
+        Self::read_with_contents(path).without_contents()
+    }
+
+    fn without_contents(self) -> Self {
+        match self {
+            Self::Present {
+                identity,
+                is_dir: true,
+                is_file,
+                ..
+            } => Self::Present {
+                identity,
+                modified: None,
+                created: None,
+                len: 0,
+                is_dir: true,
+                is_file,
+            },
+            state => state,
+        }
+    }
+
+    /// Whether this also tells when a directory gained or lost an entry.
+    pub(super) fn has_directory_contents(&self) -> bool {
+        matches!(
+            self,
+            Self::Present {
+                is_dir: true,
+                modified: Some(_),
+                ..
+            }
+        )
+    }
+
+    fn is_current(&self, path: &Path) -> bool {
+        *self
+            == if self.has_directory_contents() {
+                Self::read_with_contents(path)
+            } else {
+                Self::read(path)
+            }
+    }
+
+    fn read_with_contents(path: &Path) -> Self {
         match std::fs::metadata(path) {
             Ok(metadata) => Self::Present {
                 identity: file_identity(path, &metadata),
@@ -261,8 +308,41 @@ thread_local! {
     static DEPENDENCIES: RefCell<Option<Dependencies>> = const { RefCell::new(None) };
 }
 
+/// Keeps the state recorded first, so a change between two reads still shows up
+/// at the next validation. A directory's contents are added once they matter.
+fn record_state(states: &mut HashMap<PathBuf, PathState>, path: PathBuf, state: PathState) {
+    use std::collections::hash_map::Entry;
+    match states.entry(path) {
+        Entry::Vacant(entry) => {
+            entry.insert(state);
+        }
+        Entry::Occupied(mut entry) => {
+            if state.has_directory_contents() && *entry.get() == state.without_contents() {
+                entry.insert(state);
+            }
+        }
+    }
+}
+
+/// Record a directory before listing it, when the walk's result depends on
+/// which entries it has.
+pub(super) fn observe_listing(dir: &Path) {
+    observe_path(dir);
+    DEPENDENCIES.with_borrow_mut(|capture| {
+        if let Some(capture) = capture {
+            let dir = crate::path_identity::normalize_path(dir);
+            if !dir.starts_with(&capture.root) {
+                let state = PathState::read_with_contents(&dir);
+                record_state(&mut capture.paths, dir, state);
+            }
+        }
+    });
+}
+
 /// Record a selection input before probing it. Watcher batches check in-root
-/// input membership; inputs outside the watcher still need stat rechecks.
+/// input membership; inputs outside the watcher still need stat rechecks. For a
+/// directory only its presence and identity count, not its entries: use
+/// [`observe_listing`] when those matter.
 pub(super) fn observe_path(path: &Path) {
     DEPENDENCIES.with_borrow_mut(|capture| {
         if let Some(capture) = capture {
@@ -409,7 +489,7 @@ fn unchanged<'a>(paths: impl IntoIterator<Item = (impl AsRef<Path>, &'a PathStat
                     identity: Some(_),
                     ..
                 }
-        ) && *state == PathState::read(path.as_ref())
+        ) && state.is_current(path.as_ref())
     })
 }
 
@@ -919,7 +999,7 @@ impl ApplicabilityCache {
                     // Keep a state recorded earlier: if it differs from the one
                     // read now, the next lookup's validation walks again.
                     for (path, path_state) in watch.dependencies {
-                        merged.dependencies.entry(path).or_insert(path_state);
+                        record_state(&mut merged.dependencies, path, path_state);
                     }
                     merged.inputs.extend(watch.inputs);
                     merged.directories.extend(watch.directories);
