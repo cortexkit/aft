@@ -600,12 +600,12 @@ class InstallerReleaseAssetTests(unittest.TestCase):
                     self.assertEqual(step["with"]["program-name"], "ck-aft")
                     self.assertEqual(step["env"]["RUSTUP_TOOLCHAIN"], "${{ needs." + toolchain + " }}")
 
-        pr_job = workflow_gates.parse_workflow(str(self.root / ".github/workflows/tests.yml"))["jobs"]["pr-checks"]
+        pr_job = workflow_gates.parse_workflow(str(self.root / ".github/workflows/tests.yml"))["jobs"]["release-notices"]
         [pr_step] = [s for s in pr_job["steps"] if s.get("uses", "").startswith(self.NOTICE_ACTION)]
         linux = next(s for _, s in notices if s["with"]["target"] == "x86_64-unknown-linux-gnu")
         self.assertEqual(pr_step["uses"], linux["uses"])
         self.assertEqual(pr_job["runs-on"], "ubuntu-latest")
-        self.assertLessEqual(int(pr_step["timeout-minutes"]), 2)
+        self.assertEqual(pr_job["if"], "${{ github.event_name == 'pull_request' }}")
         for key in ("manifest-paths", "target", "features", "program-name"):
             self.assertEqual(pr_step["with"][key], linux["with"][key])
 
