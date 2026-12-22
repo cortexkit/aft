@@ -1,7 +1,8 @@
 //! When the daemon asks Service Connections who owns each repository.
 //!
-//! The mark is read from the `role.describe` answers the relay already gets.
-//! The list is read when the mark appears, when Service Connections comes back
+//! Whether it decides ownership is read from the capabilities in the
+//! `role.describe` answers the relay already gets. The list is read when that
+//! capability appears, when Service Connections comes back
 //! or its catalog entry changes, and when a binding read before a shell start
 //! or a write contradicts the last list. There is no timer.
 
@@ -22,13 +23,14 @@ const LIST_READ_MARGIN: Duration = Duration::from_millis(250);
 pub(super) enum AfterDescribe {
     /// Service Connections is new or was away: its list may have changed.
     ReadList,
-    /// Every GitHub read asks for a description, so only a new mark counts.
+    /// Every GitHub read asks for a description, so only a
+    /// capability that appears for the first time counts.
     ReadListIfMissing,
 }
 
 /// The exact request Service Connections documents for its list. It costs no
 /// GitHub call. It must reach the service unchanged, so it takes neither the
-/// bulk form nor the action digest of other `github_read` calls.
+/// bulk form nor the extra `action_digest` field of other `github_read` calls.
 fn list_call() -> Value {
     json!({"arguments": {"action": LIST_ACTION}, "name": "github_read"})
 }
@@ -43,7 +45,7 @@ pub(super) async fn described(
     after: AfterDescribe,
 ) {
     // An error object is an answer from the transport or a starting module. It
-    // says nothing about the mark, so the mode stays as it was last known.
+    // says nothing about capabilities, so the mode stays as it was last known.
     if !description.is_object() || !description["error"].is_null() {
         return;
     }

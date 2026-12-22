@@ -211,7 +211,7 @@ async fn an_older_describe_answer_cannot_undo_a_newer_one() {
     }
     assert_eq!(fixture.owner("o/x").as_deref(), Some("agent-x"));
 
-    // A list read that began before the mark went away must not bring it back.
+    // A list read that began before the capability went away must not bring it back.
     let started = owners.read_started();
     owners.described(owners.describe_started(), false);
     owners.list_read(

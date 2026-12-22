@@ -226,7 +226,8 @@ pub(super) fn view(paths: &StatePaths) -> OwnerView {
     }
 }
 
-/// Whether a recent rung determination still answers for this target.
+/// Whether the cached check of the write route (the "rung") still answers for
+/// this target.
 ///
 /// A record that no bot was bound there would refuse a bot connected a moment
 /// later until the record expires. A new signed list has always waited for
