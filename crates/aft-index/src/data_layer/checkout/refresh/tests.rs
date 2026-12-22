@@ -1,6 +1,7 @@
 use super::*;
 
 mod cold_build_admission;
+mod wide_refresh;
 
 fn published_graph_sections(checkout: &Checkout) -> BTreeMap<(u16, u16), Vec<u8>> {
     let view = checkout.view().unwrap();

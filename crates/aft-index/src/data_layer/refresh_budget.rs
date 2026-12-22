@@ -1,29 +1,49 @@
 //! Decides whether an incremental update is cheaper than a cold build, by
-//! the files it has to work on since the call graph was published: past a tenth of the
-//! parsed files (and at least 1,024) the update gives way to a cold build.
+//! the files it has to work on since the call graph was published.
 //!
-//! Files are counted in two classes, which the limit counts together and
-//! the log reports apart:
+//! Files are counted in two classes, which the log reports apart:
 //!
 //! - full work: the changed files and every file bound, resolved or traced
 //!   again (passes 1-3);
 //! - method-call sites only: files whose call sites read a method name a
 //!   changed file declares or declared, and whose sites alone are resolved
 //!   again (pass 4). Adding a type with a `get` or `new` method reaches
-//!   every file that calls a method of that name, often a fifth or more of
+//!   every file that calls a method of that name, often a tenth or more of
 //!   a repository.
 //!
-//! Sites-only work costs far less CPU than a cold build (on Spring
-//! Framework, re-resolving the sites of 66% of the files took 75 s against
-//! 135 s for a cold build; on AFT 39% took 37 s against 279 s), but pass 4
-//! holds its whole working set in memory while a cold build is disk-backed.
-//! Its peak passed a cold build's from about a tenth of the files (AFT: 535
-//! readers peaked at 1.7 GiB against 0.9 GiB cold; Spring: 1,749 readers at
-//! 2.1 GiB against 0.8 GiB), so sites-only files count against the same
-//! limit as full work.
+//! An update always may work on 1,024 files, or a tenth of the parsed files
+//! if that is more. Past that it goes on while it is clearly the cheaper way:
+//! while its files, each full one counted [`FULL_WORK_WEIGHT`] times, stay
+//! within two thirds of the parsed files ([`work_limit`]).
+//!
+//! Both numbers come from `checkout::refresh_cost_measure::merges`, on AFT's
+//! own history (9,100-9,480 parsed files, two resolver threads, publishing
+//! included on both sides). A cold build took 97-125 s of CPU and 51-67 s of
+//! wall time. An update of one file read by 3,800 others, every file with
+//! method calls there, took 60 s and 43 s; four merges reaching 1,095-2,324
+//! files took 28-56 s and 20-38 s. Files needing full work cost more,
+//! mostly in memory: about 1.7 MiB each until the update ends, against
+//! 0.08 MiB. With 2,400 sites-only files, 289 full ones still finished
+//! (959 MiB, 81 s of CPU against 124 s), and 507 went over the 1 GiB memory
+//! ceiling and into the cold build they were meant to avoid, after half of
+//! its cost again. The memory ceiling still stops an update whose files
+//! turn out larger than those.
 
 use std::collections::BTreeSet;
 use std::fmt;
+
+/// How many files an update may always work on, however small the checkout:
+/// routine edits there never rebuild on this count.
+const ALWAYS_ADMITTED: usize = 1024;
+
+/// How many sites-only files one file needing full work counts as.
+const FULL_WORK_WEIGHT: usize = 10;
+
+/// The weighted files an update of `parsed` files may work on once it is
+/// past the files always admitted.
+fn work_limit(parsed: usize) -> usize {
+    parsed / 3 * 2
+}
 
 /// The part of an incremental update that admitted files to its budget.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,9 +96,14 @@ impl Stage {
 pub(crate) struct RefreshLimit {
     /// The stage whose files went over the limit.
     pub(crate) stage: Stage,
-    /// Files counted against the limit: `full` and `sites_only` together.
+    /// Files worked on: `full` and `sites_only` together.
     pub(crate) invalidated: usize,
+    /// How many files are always admitted.
     pub(crate) threshold: usize,
+    /// The files with each full one counted [`FULL_WORK_WEIGHT`] times, and
+    /// the most of that a refresh past `threshold` may reach.
+    pub(crate) work: usize,
+    pub(crate) work_limit: usize,
     /// Files needing full work.
     pub(crate) full: usize,
     /// Files needing only their method-call sites resolved again.
@@ -95,9 +120,11 @@ impl fmt::Display for RefreshLimit {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             formatter,
-            "invalidated={} threshold={} full={} sites_only={} parsed={} changed={} crossed_at={} admitted: {}; stages after {} did not run, so their files are not counted",
+            "invalidated={} threshold={} work={} work_limit={} full={} sites_only={} parsed={} changed={} crossed_at={} admitted: {}; stages after {} did not run, so their files are not counted",
             self.invalidated,
             self.threshold,
+            self.work,
+            self.work_limit,
             self.full,
             self.sites_only,
             self.parsed,
@@ -153,8 +180,8 @@ impl RefreshBudget {
     }
 
     /// Whether `changed` paths alone stay within the limit: checked before
-    /// anything is extracted or started, so a single watcher batch larger
-    /// than the limit never starts an engine.
+    /// anything is extracted or started, so a single watcher batch too large
+    /// to refresh never starts an engine.
     pub(crate) fn check_changed(&mut self, changed: usize) -> Result<(), RefreshLimit> {
         self.changed = self.changed.max(changed);
         self.check(Stage::Changed, Some(changed))
@@ -173,40 +200,42 @@ impl RefreshBudget {
             .count()
     }
 
-    /// Checks the files admitted so far, or `count` instead when given.
-    fn check(&self, stage: Stage, count: Option<usize>) -> Result<(), RefreshLimit> {
-        // Small checkouts rely on the memory guard rather than rebuilding on routine edits.
-        let threshold = self.parsed.div_ceil(10).max(1024);
-        let sites_only = self.sites_only();
-        let count = count.unwrap_or(self.files.len() + sites_only);
+    /// Checks the files admitted so far, or `changed` files needing full
+    /// work instead when given.
+    fn check(&self, stage: Stage, changed: Option<usize>) -> Result<(), RefreshLimit> {
+        let threshold = self.parsed.div_ceil(10).max(ALWAYS_ADMITTED);
+        let (full, sites_only) = match changed {
+            Some(changed) => (changed, 0),
+            None => (self.files.len(), self.sites_only()),
+        };
+        let count = full + sites_only;
+        let work = full * FULL_WORK_WEIGHT + sites_only;
+        let work_limit = work_limit(self.parsed);
+        if count <= threshold || work <= work_limit {
+            return Ok(());
+        }
         #[cfg(test)]
         if let Some(record) = RECORD.lock().unwrap().as_mut() {
-            if count > threshold
-                && !record
-                    .iter()
-                    .any(|entry| entry.starts_with("count crossing"))
-            {
+            if !record.iter().any(|entry| entry.starts_with("refused")) {
                 record.push(format!(
-                    "count crossing: {} {count}/{threshold}",
+                    "refused: {} files={count}/{threshold} work={work}/{work_limit}",
                     stage.name()
                 ));
             }
             return Ok(());
         }
-        if count > threshold {
-            Err(RefreshLimit {
-                stage,
-                invalidated: count,
-                threshold,
-                full: self.files.len(),
-                sites_only,
-                parsed: self.parsed,
-                changed: self.changed,
-                counts: self.counts(),
-            })
-        } else {
-            Ok(())
-        }
+        Err(RefreshLimit {
+            stage,
+            invalidated: count,
+            threshold,
+            work,
+            work_limit,
+            full: self.files.len(),
+            sites_only: self.sites_only(),
+            parsed: self.parsed,
+            changed: self.changed,
+            counts: self.counts(),
+        })
     }
 
     pub(crate) fn include<'a>(
@@ -269,9 +298,9 @@ mod tests {
         (0..count).map(|n| format!("{prefix}{n}.ts")).collect()
     }
 
-    /// Sites-only files count against the same limit as full work, each
-    /// file once whichever classes admitted it, and the refusal says which
-    /// stage crossed and how many files each class held.
+    /// Both classes count against the files always admitted, each file once
+    /// whichever classes admitted it, and the refusal says which stage
+    /// crossed and how many files each class held.
     #[test]
     fn both_classes_count_against_one_limit_and_the_refusal_reports_each() {
         let mut budget = RefreshBudget::new(2_000, BTreeSet::new(), BTreeSet::new());
@@ -289,6 +318,7 @@ mod tests {
         assert_eq!(limit.threshold, 1024);
         assert_eq!((limit.full, limit.sites_only), (101, 1_000));
         assert_eq!(limit.invalidated, 1_101);
+        assert_eq!((limit.work, limit.work_limit), (2_010, 1_332));
         assert_eq!(limit.changed, 1);
         let text = limit.to_string();
         assert!(text.contains("crossed_at=sites"), "{text}");
@@ -337,5 +367,38 @@ mod tests {
         budget.check_changed(2_000).unwrap();
         let limit = budget.check_changed(2_001).unwrap_err();
         assert_eq!(limit.threshold, 2_000);
+    }
+
+    /// Past the files always admitted, sites-only files are admitted up to
+    /// two thirds of the parsed files, and a full one takes the place of ten.
+    #[test]
+    fn a_wide_fan_out_is_admitted_by_what_it_costs_in_a_checkout_of_this_size() {
+        let refresh = |parsed, full, sites| {
+            let mut budget = RefreshBudget::new(parsed, BTreeSet::new(), BTreeSet::new());
+            budget.include(Stage::Changed, &names("changed", full))?;
+            budget.include(Stage::MethodReaders, &names("reader", sites))
+        };
+        // One changed file with readers: by checkout size.
+        assert!(refresh(1_000, 1, 1_023).is_ok());
+        assert!(refresh(1_500, 1, 1_024).is_err());
+        assert!(refresh(1_800, 1, 1_024).is_ok());
+        assert!(refresh(9_000, 1, 5_990).is_ok());
+        let limit = refresh(9_000, 1, 5_991).unwrap_err();
+        assert_eq!((limit.work, limit.work_limit), (6_001, 6_000));
+        assert_eq!(limit.stage, Stage::MethodReaders);
+        // Updates of AFT that were cheaper than a rebuild, and two that went
+        // over the memory ceiling.
+        for (parsed, full, sites) in [
+            (9_438, 14, 1_192),
+            (9_469, 52, 2_276),
+            (9_476, 1, 3_817),
+            (9_178, 289, 2_360),
+            (9_469, 201, 3_624),
+        ] {
+            assert!(refresh(parsed, full, sites).is_ok(), "{full} {sites}");
+        }
+        for (parsed, full, sites) in [(9_469, 507, 2_390), (9_111, 512, 2_529)] {
+            assert!(refresh(parsed, full, sites).is_err(), "{full} {sites}");
+        }
     }
 }

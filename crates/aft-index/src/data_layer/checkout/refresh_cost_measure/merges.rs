@@ -7,8 +7,8 @@
 //! ```
 //!
 //! `AFT_TEST_MERGES` lists merges (each measured from its first parent) or
-//! `FROM..TO` ranges, oldest first. `AFT_TEST_MERGES_MODE` is `refresh` (no
-//! file limit), `rebuild` (every measured refresh gives way to a cold build
+//! `FROM..TO` ranges, oldest first. `AFT_TEST_MERGES_MODE` is `production`
+//! (the limits as they are), `refresh` (no file limit), `rebuild` (every measured refresh gives way to a cold build
 //! at once) or `cancel` (each refresh is cancelled part way, then finished).
 //! Run each mode in its own process and compare the lines. After the merges,
 //! `AFT_TEST_MERGES_FAN` (shares of the parsed files, as `0.25,0.5`) measures
@@ -103,13 +103,15 @@ fn while_reading<T>(checkout: &Checkout, work: impl FnOnce() -> T) -> (T, String
     )
 }
 
-/// One refresh with no file limit, or, when `rebuild`, one that gives way to
-/// a cold build before it does any work.
-fn step(checkout: &Checkout, label: &str, rebuild: bool) {
+/// One refresh: with the production limits, with no file limit, or, when
+/// `mode` is `rebuild`, one that gives way to a cold build before it does any
+/// work.
+fn step(checkout: &Checkout, label: &str, mode: &str) {
+    let rebuild = mode == "rebuild";
     trim();
     let admission = Arc::new(ColdBuildAdmission::new(COLD_BUILD_CAP));
     cold_build_probe::install(admission, rebuild, || {}, || {});
-    *RECORD.lock().unwrap() = Some(Vec::new());
+    *RECORD.lock().unwrap() = (mode != "production").then(Vec::new);
     let starts = checkout.engine_starts();
     let ((result, reads), time) = timed(|| {
         while_reading(checkout, || {
@@ -121,7 +123,7 @@ fn step(checkout: &Checkout, label: &str, rebuild: bool) {
             (stats, guard.metered_peak_growth())
         })
     });
-    let log = RECORD.lock().unwrap().take().unwrap();
+    let log = RECORD.lock().unwrap().take().unwrap_or_default();
     let (stats, growth) = result;
     let stats = stats.unwrap();
     eprintln!(
@@ -145,7 +147,7 @@ fn small_edit(checkout: &Checkout, label: &str) {
     static EDIT: AtomicU64 = AtomicU64::new(0);
     let text = format!("fn merge_probe_{}() {{}}\n", EDIT.fetch_add(1, Relaxed));
     write(checkout, PROBE, &text);
-    step(checkout, label, false);
+    step(checkout, label, "refresh");
     checkout.publish_changes().unwrap();
 }
 
@@ -186,8 +188,8 @@ fn measure_merge_refreshes() {
         PathBuf::from,
     );
     let mode = std::env::var("AFT_TEST_MERGES_MODE").unwrap();
-    let rebuild = mode == "rebuild";
-    assert!(rebuild || mode == "refresh" || mode == "cancel", "{mode}");
+    let modes = ["production", "refresh", "rebuild", "cancel"];
+    assert!(modes.contains(&mode.as_str()), "{mode}");
     let list = std::env::var("AFT_TEST_MERGES").unwrap();
     let cases = list
         .split(',')
@@ -216,7 +218,7 @@ fn measure_merge_refreshes() {
     );
     for (from, to) in &cases {
         if switch(&checkout, from) > 0 {
-            step(&checkout, &format!("prepare {from}"), false);
+            step(&checkout, &format!("prepare {from}"), "refresh");
             checkout.publish_changes().unwrap();
         }
         small_edit(&checkout, &format!("warm {from}"));
@@ -225,7 +227,7 @@ fn measure_merge_refreshes() {
         if mode == "cancel" {
             cancelled(&checkout, &label);
         }
-        step(&checkout, &label, rebuild);
+        step(&checkout, &label, &mode);
         publish(&checkout, &label);
         small_edit(&checkout, &format!("next edit after {label}"));
     }
@@ -282,7 +284,7 @@ fn measure_merge_refreshes() {
             chosen.len(),
             parsed.len()
         );
-        step(&checkout, &label, rebuild);
+        step(&checkout, &label, &mode);
         publish(&checkout, &label);
         small_edit(&checkout, &format!("next edit after {label}"));
     }
