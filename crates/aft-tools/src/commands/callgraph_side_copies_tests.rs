@@ -116,11 +116,14 @@ pub(super) fn callers(ctx: &AppContext, path: &Path) -> Response {
     )
 }
 
+/// Asks again while the graph is being built, or while the disk is slower than
+/// the time a tool call allows for one file access.
 pub(super) fn settled(ask: impl Fn() -> Response) -> Response {
     let deadline = Instant::now() + Duration::from_secs(90);
     loop {
         let response = ask();
-        if response.data["code"] != "callgraph_building" {
+        if response.data["code"] != "callgraph_building" && response.data["code"] != "read_blocked"
+        {
             return response;
         }
         assert!(Instant::now() < deadline, "{response:?}");
@@ -153,7 +156,11 @@ fn side_copies_same_family_answers_and_unrelated_keeps_refusal() {
     let unrelated = f.side.with_file_name("unrelated");
     init_repo(&unrelated, "unrelated_caller");
     let outside_file = unrelated.join(TARGET);
-    assert_outside(&callers(&ctx, &outside_file), &outside_file, &f.main);
+    assert_outside(
+        &settled(|| callers(&ctx, &outside_file)),
+        &outside_file,
+        &f.main,
+    );
 
     // Build the main checkout's call graph first, so the side copy can reuse it;
     // the timed call below then measures only the one file that differs.
