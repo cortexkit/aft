@@ -400,8 +400,9 @@ fn prune_step(conn: &Connection, keys: &[TombstoneKey], cutoff: i64) -> rusqlite
     let (retired_owner, current_owner) = super::access_grants::prefrontal_owner_keys();
     for (owner, scope_ref, epoch) in keys {
         // The keys were chosen from an older snapshot. Check everything again
-        // under the write lock: since then the scope can have come back, ended
-        // anew, or become the only fence above an older epoch that is live.
+        // under the write lock: since then the scope can have come back or
+        // ended anew, or an older epoch can have become live, which requests
+        // must not reach while this tombstone stands above it.
         let deleted = tx.execute(
             &format!(
                 "DELETE FROM access_scopes WHERE rowid IN (
