@@ -149,6 +149,8 @@ struct WatcherLossRecovery {
 #[derive(Debug, Default)]
 #[doc(hidden)]
 pub struct WatcherCounters {
+    /// OS watches on this root that are attached now.
+    live_watches: AtomicUsize,
     registry_root: Option<PathBuf>,
     pub bash_flush: Arc<crate::watcher_backend::flush::FlushControl>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -334,6 +336,11 @@ impl WatcherCounters {
     pub fn note_fsevents_stream_creation(&self) {
         self.fsevents_stream_creations_total
             .fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[doc(hidden)]
+    pub fn watched(&self) -> bool {
+        self.live_watches.load(Ordering::SeqCst) > 0
     }
 
     #[doc(hidden)]
@@ -906,6 +913,26 @@ impl Drop for WatcherCounters {
         {
             registry.remove(root);
         }
+    }
+}
+
+/// Counts one attached OS watch on a root for as long as it is held. The
+/// watcher thread keeps it beside the watch itself, so both end together,
+/// also when the backend fails.
+#[doc(hidden)]
+pub struct LiveWatch(Arc<WatcherCounters>);
+
+impl LiveWatch {
+    #[doc(hidden)]
+    pub fn new(counters: Arc<WatcherCounters>) -> Self {
+        counters.live_watches.fetch_add(1, Ordering::SeqCst);
+        Self(counters)
+    }
+}
+
+impl Drop for LiveWatch {
+    fn drop(&mut self) {
+        self.0.live_watches.fetch_sub(1, Ordering::SeqCst);
     }
 }
 

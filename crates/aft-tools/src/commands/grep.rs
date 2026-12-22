@@ -515,6 +515,10 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
     } else {
         serde_json::Value::String("filesystem".to_string())
     };
+    if result.files_searched == 0 && crate::parent_search::query::still_looking(&parent_gaps) {
+        // Nothing was read yet, so no index can be called ready.
+        body["index_status"] = serde_json::json!(IndexStatus::Building.as_str());
+    }
     crate::parent_search::attach_search_gaps(&mut body, parent_gaps);
     crate::context::confinement::disclose_denied(&mut body);
     if !missing_roots.is_empty() {

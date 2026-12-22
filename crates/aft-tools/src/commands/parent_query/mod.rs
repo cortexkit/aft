@@ -146,8 +146,9 @@ fn callgraph(
         Err(response) => return response,
     };
     let mut gaps = Gaps::default();
+    let coverage = session.coverage();
     let Some(child) = session.child_for(&file) else {
-        if !discovered(session, &mut gaps) {
+        if !discovered(&coverage, &mut gaps) || gaps.unchecked(&coverage, &file) {
             return gap_response(req, operation, gaps);
         }
         gaps.push(
