@@ -413,6 +413,7 @@ async fn stop_shells_before_saved(
     let watch_database = storage_dir.join("aft.db");
     let watch_owner = key.clone();
     let watch_progress = progress.clone();
+    let watch_executor = executor.clone();
     tokio::task::spawn_blocking(move || {
         if let Err(error) = call_yield::observe_unregistered_watch_stops(
             &watch_database,
@@ -420,6 +421,7 @@ async fn stop_shells_before_saved(
             &registered_watches,
             owns_watch_fence,
             deadline.into_std(),
+            |keys| call_yield::cancel_stopped_watches(&watch_executor, keys),
             |key, state| {
                 let _ = watch_progress.send(Progress::RecordedWatch(key.clone(), state));
             },
