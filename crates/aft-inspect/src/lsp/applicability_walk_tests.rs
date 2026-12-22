@@ -2843,7 +2843,7 @@ fn releasing_a_root_frees_its_walks_and_keeps_bound_busy_and_other_roots() {
     cache.release_root(bound);
     assert_eq!(flights(), 2 * ROOTS as u64, "a bound root was released");
 
-    // A lookup in progress keeps its own entry, and only that one.
+    // A lookup in progress keeps its own entry until it ends, and only that one.
     cache.invalidate(busy, InvalidationCause::WatcherRemoved);
     cache
         .walk(busy, &config(busy), deadline(), || {
@@ -2852,7 +2852,7 @@ fn releasing_a_root_frees_its_walks_and_keeps_bound_busy_and_other_roots() {
             Ok(scan(busy, &config(busy)))
         })
         .unwrap();
-    cache.release_root(busy);
+    assert_eq!(cache.retained_root_bytes(busy), 0);
     for root in idle {
         cache.release_root(root);
         assert_eq!(cache.retained_root_bytes(root), 0);
@@ -2867,4 +2867,49 @@ fn releasing_a_root_frees_its_walks_and_keeps_bound_busy_and_other_roots() {
         assert_eq!((ask(root, &config(root)), ask(root, &ty(root))), before);
     }
     assert_eq!(flights(), 2 * ROOTS as u64);
+}
+
+/// A folder can be evicted while a lookup or a watcher check still uses its
+/// walk. Nothing asks for the release again after that.
+#[test]
+fn a_walk_held_during_its_release_goes_with_its_last_holder_unless_bound_again() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = crate::path_identity::canonicalize_normalized(temp.path());
+    std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+    std::fs::write(root.join("lib.rs"), "fn f() {}\n").unwrap();
+    let config = config(&root);
+    let cache = ApplicabilityCache::default();
+    let flights = || cache.owner_memory()[1].counts["flights"];
+    let lookup = |during: &dyn Fn()| {
+        let first = std::cell::Cell::new(true);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let walk = cache.walk(&root, &config, deadline, || {
+            if first.replace(false) {
+                during();
+            }
+            Ok(scan(&root, &config))
+        });
+        signature(&walk.unwrap())
+    };
+
+    let before = lookup(&|| {
+        cache.release_root(&root);
+        // A watcher check that starts and ends here is not the last holder.
+        cache.invalidate(&root, InvalidationCause::CreateRemoveRename);
+        assert_eq!(flights(), 1, "the lookup lost its entry");
+    });
+    assert_eq!(flights(), 0, "the released walk outlived its last holder");
+    assert_eq!(cache.retained_bytes_for_test(), 0);
+
+    let after = lookup(&|| {
+        cache.release_root(&root);
+        cache.add_bound_route_for_test(root.clone());
+    });
+    assert_eq!(after, before);
+    assert_eq!(flights(), 1, "a folder that is bound again lost its walk");
+
+    // The return voided the request, so a later lookup does not act on it.
+    cache.remove_bound_route_for_test(&root);
+    assert_eq!(lookup(&|| {}), before);
+    assert_eq!(flights(), 1);
 }

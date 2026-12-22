@@ -7,7 +7,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -520,6 +520,9 @@ struct Flight {
     key_bytes: usize,
     retained_bytes: AtomicUsize,
     snapshot_bytes: AtomicUsize,
+    /// The root was evicted while a lookup or watcher check held this entry.
+    /// Read and written under the `entries` lock.
+    release_requested: AtomicBool,
 }
 
 #[derive(Default)]
