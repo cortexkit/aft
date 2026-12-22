@@ -1139,9 +1139,7 @@ fn module_bytes(modules: &[RustModule]) -> u64 {
 /// The bytes `cached` holds for this cache alone: a shared symbol table is
 /// counted where it is shared, once for the process.
 fn cached_symbols_estimated_bytes(path: &Path, cached: &CachedSymbols) -> u64 {
-    (std::mem::size_of::<PathBuf>() as u64)
-        .saturating_add(crate::memory::path_bytes(path))
-        .saturating_add(std::mem::size_of::<CachedSymbols>() as u64)
+    crate::memory::path_bytes(path)
         .saturating_add(if cached.shared_table {
             0
         } else {
@@ -1435,33 +1433,10 @@ impl SymbolCache {
         ]
     }
 
-    /// Estimate the resident hot symbol map from cached paths and the strings
-    /// owned by each symbol. Tree-sitter parse trees are request-local and are
-    /// therefore not part of this long-lived cache estimate.
-    pub fn estimated_memory(&self) -> crate::memory::MemoryEstimate {
-        let bytes = if self.entries.is_empty() {
-            0
-        } else {
-            self.entry_bytes.saturating_add(
-                self.project_root
-                    .as_deref()
-                    .map_or(0, crate::memory::path_bytes),
-            )
-        };
-        crate::memory::MemoryEstimate::estimated(bytes)
-            .count("entries", self.entries.len())
-            .count("symbols", self.symbol_count)
-    }
-
     /// The original full walk, kept independent of the running totals as a
     /// compatibility oracle and an offline performance baseline.
     #[cfg(any(test, feature = "test-support"))]
     pub fn recounted_memory_for_test(&self) -> crate::memory::MemoryEstimate {
-        if self.entries.is_empty() {
-            return crate::memory::MemoryEstimate::estimated(0)
-                .count("entries", 0)
-                .count("symbols", 0);
-        }
         let entry_bytes = self.entries.iter().fold(0u64, |bytes, (path, cached)| {
             fn module_bytes(modules: &[RustModule]) -> u64 {
                 modules
@@ -1474,9 +1449,7 @@ impl SymbolCache {
                     .sum()
             }
             bytes
-                .saturating_add(std::mem::size_of::<PathBuf>() as u64)
                 .saturating_add(crate::memory::path_bytes(path))
-                .saturating_add(std::mem::size_of::<CachedSymbols>() as u64)
                 .saturating_add(if cached.shared_table {
                     0
                 } else {
@@ -1505,9 +1478,7 @@ impl SymbolCache {
             .values()
             .map(|cached| cached.symbols.len())
             .fold(0usize, usize::saturating_add);
-        crate::memory::MemoryEstimate::estimated(entry_bytes.saturating_add(project_root_bytes))
-            .count("entries", self.entries.len())
-            .count("symbols", symbol_count)
+        self.memory_of(entry_bytes + project_root_bytes, symbol_count)
     }
 }
 

@@ -9073,8 +9073,7 @@ impl AppContext {
             .insert("worker_index_bytes".into(), worker_bytes);
         #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
         timer.mark("memory / live semantic overlay");
-        let callgraph =
-            crate::memory::MemoryEstimate::estimated(0).count("open_generation_handles", 0);
+        let callgraph = self.side_callgraphs.admission_memory();
         let callgraph_projection = self.inspect_manager.callgraph_projection_estimated_memory();
         #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
         timer.mark("memory / callgraph");

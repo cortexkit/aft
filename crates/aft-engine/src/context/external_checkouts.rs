@@ -407,6 +407,48 @@ pub(super) struct Callgraphs {
 }
 
 impl Callgraphs {
+    /// What the cached admission states hold: the session checkout's and
+    /// those of the side copies it opened. A state in use by a request is
+    /// left out and named, never waited for.
+    pub(super) fn admission_memory(&self) -> MemoryEstimate {
+        let mut busy = false;
+        let mut states = vec![Arc::clone(&self.session_counts)];
+        match self.sides.try_lock() {
+            None => busy = true,
+            Some(sides) => {
+                for slot in sides.values() {
+                    match slot.try_lock().as_deref() {
+                        None => busy = true,
+                        Some(Some((_, side))) => states.push(Arc::clone(&side.read_counts)),
+                        // The side copy has not been opened.
+                        Some(None) => {}
+                    }
+                }
+            }
+        }
+        let mut bytes = 0;
+        let mut policies = 0;
+        for state in states {
+            let memory = state.estimated_memory();
+            match memory.estimated_bytes {
+                Some(held) => {
+                    bytes += held;
+                    policies += memory.counts["policies"];
+                }
+                None => busy = true,
+            }
+        }
+        let mut memory = MemoryEstimate::estimated(bytes)
+            .count("open_generation_handles", 0)
+            .count_u64("admission_bytes", bytes)
+            .count_u64("admission_policies", policies);
+        if busy {
+            memory = memory.gap("callgraph_admission_busy");
+            memory.bytes_status = "partial";
+        }
+        memory
+    }
+
     /// The session checkout's cached admission state, for idle eviction to
     /// take. `None` while a request is computing it.
     pub(super) fn try_lock_session_admission(&self) -> Option<MutexGuard<'_, AdmissionSlots>> {

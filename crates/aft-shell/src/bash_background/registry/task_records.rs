@@ -39,13 +39,18 @@ impl TaskRecords {
                 + task.session_id.capacity()
                 + task.project_root.capacity()
                 + task.artifact_root.capacity()
-                + super::census::path_heap_bytes(&task.paths);
+                + super::census::path_heap_bytes(&task.paths)
+                // A record is one allocation of the task and its counts, and
+                // the write order it keeps alive is another.
+                + 2 * aft_store::heap::COUNTS
+                + size_of::<super::DbWriteOrder>();
             terminal += usize::from(
                 task.terminal_published
                     .load(std::sync::atomic::Ordering::Relaxed),
             );
             if let Ok(state) = task.state.try_lock() {
-                bytes += super::census::metadata_heap_bytes(&state.metadata);
+                bytes += super::census::metadata_heap_bytes(&state.metadata)
+                    + super::census::buffer_heap_bytes(&state.buffer);
             } else {
                 locked += 1;
             }
@@ -146,6 +151,38 @@ mod tests {
     use crate::bash_background::persistence::{task_paths, PersistedTask};
     use subc_protocol::scope::{ScopeKind, ScopeStamp};
     use subc_protocol::Principal;
+
+    /// A finished `echo` task held 26.6 KB when measured with a heap profiler.
+    /// Most of it is fixed: the task, its write order and three copies of its
+    /// artifact paths.
+    #[test]
+    fn owner_census_counts_the_write_order_and_every_copy_of_the_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = BgTaskRegistry::default();
+        let id = "bash-0000000000000003";
+        let metadata = PersistedTask::starting(
+            id.into(),
+            "session".into(),
+            "echo".into(),
+            dir.path().into(),
+            None,
+            None,
+            false,
+            false,
+        );
+        let paths = task_paths(dir.path(), "session", id).unwrap();
+        // The copies hold no spare capacity, unlike the paths they are made from.
+        let path_bytes = super::super::census::path_heap_bytes(&paths.clone());
+        let before = registry.inner.tasks.lock().unwrap().owner_memory();
+        registry
+            .insert_rehydrated_task(metadata, paths, true)
+            .unwrap();
+        let after = registry.inner.tasks.lock().unwrap().owner_memory();
+        let grown = after.estimated_bytes.unwrap() - before.estimated_bytes.unwrap();
+        let least = size_of::<BgTask>() + size_of::<super::super::DbWriteOrder>() + 3 * path_bytes;
+        eprintln!("one task record: {grown} bytes counted");
+        assert!(grown as usize >= least, "{grown} < {least}");
+    }
 
     #[test]
     fn owner_census_scope_background_tasks_index_follows_record_membership() {

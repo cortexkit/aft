@@ -50,6 +50,8 @@ The `data` payload is:
       "inspect": {"status": "ready", "bytes_status": "partial", "estimated_bytes": 0, "oxc_fact_entries": 0, "oxc_fact_payload_bytes": 0},
       "semantic_worker_bytes": 0,
       "semantic_overlay_bytes": 0,
+      "callgraph_admission_bytes": 0,
+      "symbol_table_bytes": 0,
       "attributed_bytes": 0,
       "evictable_bytes": 0,
       "lsp_children": {"count": 0, "rss_bytes": 0}
@@ -110,6 +112,14 @@ after each refresh (including failed refreshes); transient in-flight buffers,
 allocator capacity/size-class overhead and embedding models are not included.
 The richer status semantic estimate separates `serving_index_bytes` and
 `worker_index_bytes`.
+
+`callgraph_admission_bytes` is what the root keeps of its recent read policies:
+which files each may read through the call graph, for the root's own checkout
+and for the side copies it opened. It is **already included** in
+`planes.callgraph`. The rules that identify each policy are not counted.
+`symbol_table_bytes` is the hash table of the root's symbol cache, by its
+capacity, and is **already included** in `planes.symbols`. Idle eviction
+releases both, so an evicted root reports zero for each.
 
 `exact_memo` attributes the root's retained exact-search candidates, duplicate
 evidence descriptors, file digests, and key/presence metadata. It estimates
@@ -285,9 +295,11 @@ only sampled instances. No owner counter waits for a contended lock.
 |---|---|
 | `root_commit_cache`, `artifact_cache_key_memo` | Root histories, backing slots where exposed, and retained path, configuration and identity metadata. |
 | `bound_checkout_roots`, `project_content_storage_roots` | The root histories and retained path storage, including roots that were never bound or are no longer active. |
-| `applicability_root_metrics`, `applicability_completed_snapshots` | One metrics row per observed root; separately, bytes of completed discovery snapshots. The budget charge also includes lookup keys, cached answers, copied config and per-root scan coordination. |
-| `shell_task_records`, `shell_persisted_artifact_owners`, `shell_task_read_records` | Task records and scope memberships, active/terminal counts, and the two ownership/read caches. The estimates include lengths of owned metadata buffers but not their contents, disk data, or nested runtime state. |
+| `applicability_root_metrics`, `applicability_completed_snapshots` | One metrics row per observed root; separately, bytes of completed discovery snapshots. The budget charge also includes lookup keys, cached answers, copied config and per-root scan coordination. Evicting an idle root drops its snapshots. |
+| `shell_task_records`, `shell_persisted_artifact_owners`, `shell_task_read_records` | Task records and scope memberships, active/terminal counts, and the two ownership/read caches. A record includes its row write order and every copy of its artifact paths. The estimates include lengths of owned metadata buffers but not their contents, disk data, or nested runtime state. |
 | `step_order`, `route_order` | Active and recent step maps and custody queues; the route `queued_frame_bytes` is the sum of body lengths still held in the route queue, not frames already passed to the writer or held by settlement tasks. |
+| `search_exact_text`, `search_matching_lines` | The two process-wide caches of normalized file text that `aft_search` keeps between requests, by the bytes charged against their 64 MiB and 32 MiB budgets. |
+| `tool_schemas` | Tool catalogs and compiled argument validators, built once at start. Each is measured as the bytes its construction left allocated; `unmeasured` counts those built without an allocation meter. |
 | `runner_status_sessions` | Live sessions, routes, and retained status segments including rendered bytes. |
 | `live_checkouts`, `live_checkout_engines`, `live_generations` | Live objects, including generations retained by a reader after replacement. Checkout and engine bytes reuse existing index-walk estimates; unopened or unwalked payloads are not guessed. Generation bytes count shallow storage, not shared index payloads. |
 | `detached_drop_queue` | Outstanding detached idle-release jobs and old publications held by the kept-graph worker. `oldest_age_ms` is the age since that work was handed off, and bytes are the last known checkout estimate or shallow generation estimate at handoff. Other resources released by those jobs are not estimated. |

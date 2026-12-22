@@ -15,7 +15,8 @@ use crate::protocol::Response;
 const FOLDERS: usize = 5;
 const EXTRA_FILES: usize = 400;
 
-/// What the owners that eviction must empty hold for one folder, in bytes.
+/// What the memory census counts, in bytes, for the owners that eviction
+/// must empty.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Held {
     symbol_table: u64,
@@ -23,13 +24,12 @@ struct Held {
 }
 
 fn held(ctx: &AppContext) -> Held {
+    let census = ctx.memory_root_snapshot();
+    assert_eq!(census.symbols.status, "ready");
+    assert_eq!(census.callgraph.bytes_status, "estimated");
     Held {
-        symbol_table: ctx.symbol_cache().read().unwrap().table_bytes(),
-        admission: ctx
-            .session_callgraph_read_counts()
-            .estimated_memory()
-            .estimated_bytes
-            .expect("no request is settling admission"),
+        symbol_table: census.symbols.counts["table_bytes"],
+        admission: census.callgraph.counts["admission_bytes"],
     }
 }
 
