@@ -810,7 +810,20 @@ impl StandingActor {
                 let claim = SessionClaim::of(&ctx, &root);
                 match ctx.try_subc_unbound_quiesced() {
                     Some(true) => None,
-                    Some(false) => Some(claim),
+                    Some(false) => {
+                        // Claimed entries skip ensure_actor. Keep the existing
+                        // session's idle/refresh exemption for its own folder,
+                        // never for a sibling that merely shares its key.
+                        if let Some(entry) =
+                            entries.iter().find(|e| e.resolved_target == claim.root)
+                        {
+                            ctx.set_standing_artifact_exempt(true);
+                            self.owned_actors
+                                .lock()
+                                .insert(entry.literal_path.clone(), (root_id, false));
+                        }
+                        Some(claim)
+                    }
                     None => {
                         // A busy session may still own this artifact family.
                         // Do not resume it or wait under standing reconciliation:
@@ -864,8 +877,7 @@ impl StandingActor {
                     continue;
                 };
                 ctx.set_standing_artifact_exempt(false);
-                // Claimed entries skip ensure_actor, so ownership recorded
-                // before a session took over may no longer be current.
+                // A session may have taken over since the last standing pass.
                 if owned_here
                     && ctx.config().harness.is_none()
                     && !binding.is_some_and(|binding| std::ptr::eq(Arc::as_ptr(&ctx), binding))
@@ -2496,6 +2508,45 @@ mod tests {
         assert_eq!(actor.roots.entries().len(), 2);
         actor.tick_at(retry_at);
         assert_eq!(actor.roots.entries().len(), 3);
+    }
+
+    #[test]
+    fn bound_before_first_standing_tick_keeps_idle_and_worker_refresh_exemptions() {
+        use crate::context::ArtifactEvictionBlocker::StandingRoot;
+
+        let fixture = OwnedActorFixture::new();
+        let session = &fixture.session;
+        let root = session.canonical_cache_root_opt().unwrap();
+        let id = ProjectRootId::from_path(&root).unwrap();
+        let literal = root.display().to_string();
+        session.update_config(|config| {
+            config.harness = Some(crate::harness::Harness::Opencode);
+            config.index.roots[0].path = literal.clone();
+        });
+        session.mark_subc_bound();
+        session.set_worker_only_routes(true);
+        fixture.actor.begin_session_bind(session);
+        assert!(!session.background_callgraph_refresh_allowed());
+
+        fixture.actor.tick();
+        assert!(session.background_callgraph_refresh_allowed());
+        assert_eq!(
+            session.try_artifact_eviction_blocker(false),
+            Some(StandingRoot)
+        );
+        assert!(fixture.actor.roots.admit_build(&literal).is_none());
+
+        fixture.remove_standing_root_from_config();
+        fixture.actor.tick();
+        assert!(!session.background_callgraph_refresh_allowed());
+        assert_ne!(
+            session.try_artifact_eviction_blocker(false),
+            Some(StandingRoot)
+        );
+        assert!(Arc::ptr_eq(
+            session,
+            &fixture.executor.actor_context(&id).unwrap()
+        ));
     }
 
     #[test]
