@@ -43,4 +43,4 @@ if skips:
     raise SystemExit(f'{package}: a selected test skipped its check: {skips}')
 PY
 done
-echo 'Systemd task-scope gate passed: 21 tests ran, zero skipped'
+echo 'Systemd task-scope gate passed: 22 tests ran, zero skipped'
