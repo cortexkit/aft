@@ -162,3 +162,149 @@ fn reflowed_edit_does_not_leave_its_block() {
         "oldString matched only after ignoring line breaks and spacing; newString was re-indented to match the file."
     ));
 }
+
+// Glob edits
+
+fn glob_edit(ctx: &AppContext, pattern: &str, find: &str, replace: &str) -> Response {
+    super::edit_match::handle_edit_match(
+        &request(
+            "edit_match",
+            json!({ "file": pattern, "match": find, "replacement": replace, "replace_all": true }),
+        ),
+        ctx,
+    )
+}
+
+#[test]
+fn glob_edit_is_not_blocked_by_a_file_that_was_already_broken() {
+    let (_dir, root) = project();
+    let good = put(&root, "src/good.ts", "export const oldName = 1;\n");
+    let broken = put(&root, "src/fixture.ts", "const = oldName {{{\n");
+    let ctx = context(config(&root));
+    let response = glob_edit(&ctx, "src/*.ts", "oldName", "newName");
+    assert!(response.success, "{}", response.data);
+    assert_eq!(text(&good), "export const newName = 1;\n");
+    assert_eq!(text(&broken), "const = newName {{{\n");
+}
+
+#[test]
+fn glob_edit_blames_only_the_file_its_replacement_broke() {
+    let (_dir, root) = project();
+    let good = put(&root, "good.ts", "export const oldName = 1;\n");
+    let broken = put(&root, "broken.ts", "const = oldName {{{\n");
+    let ctx = context(config(&root));
+    let response = glob_edit(&ctx, "*.ts", "oldName", "new Name");
+    assert_eq!(response.data["code"], "syntax_invalid");
+    assert_eq!(response.data["rollback_succeeded"], true);
+    let message = response.data["message"].as_str().unwrap();
+    assert!(message.contains("1 of 2 file(s)"), "{message}");
+    assert!(message.contains("good.ts"), "{message}");
+    assert!(!message.contains("broken.ts"), "{message}");
+    assert_eq!(text(&good), "export const oldName = 1;\n");
+    assert_eq!(text(&broken), "const = oldName {{{\n");
+}
+
+#[test]
+fn glob_edit_names_files_it_could_not_edit_as_text() {
+    let (_dir, root) = project();
+    put(&root, "a.txt", "oldName\n");
+    let latin1 = put(&root, "b.txt", b"caf\xe9 oldName\n");
+    put(&root, "unrelated.txt", b"caf\xe9\n");
+    let ctx = context(config(&root));
+    let response = glob_edit(&ctx, "*.txt", "oldName", "newName");
+    assert!(response.success);
+    assert_eq!(
+        reply_text("edit", &response),
+        format!(
+            "Edited 1 file (1 replacement).\n\nIncomplete: skipped 1 file(s)\n  {}: not_utf8",
+            latin1.display()
+        )
+    );
+    // The text is in no other file now, so the reply must not only say that
+    // it wasn't found.
+    let response = glob_edit(&ctx, "*.txt", "oldName", "newName");
+    assert_eq!(response.data["code"], "match_not_found");
+    let reply = reply_text("edit", &response);
+    assert!(
+        reply.ends_with(&format!(
+            "\n\nIncomplete: skipped 1 file(s)\n  {}: not_utf8",
+            latin1.display()
+        )),
+        "{reply}"
+    );
+}
+
+#[test]
+fn glob_edit_matches_multiline_text_whatever_the_files_line_endings() {
+    let (_dir, root) = project();
+    let unix = put(&root, "unix.txt", "one\ntwo\n");
+    let windows = put(&root, "windows.txt", "one\r\ntwo\r\n");
+    let mixed = put(&root, "mixed.txt", "one\r\ntwo\r\none\ntwo\r\n");
+    let ctx = context(config(&root));
+    let response = glob_edit(&ctx, "*.txt", "one\ntwo", "1\n2");
+    assert_eq!(response.data["total_replacements"], 4, "{}", response.data);
+    assert_eq!(text(&unix), "1\n2\n");
+    assert_eq!(text(&windows), "1\r\n2\r\n");
+    assert_eq!(text(&mixed), "1\r\n2\r\n1\r\n2\r\n");
+    // Text starting with a line break takes the carriage return with it.
+    glob_edit(&ctx, "*.txt", "\n2", "\nend");
+    assert_eq!(text(&unix), "1\nend\n");
+    assert_eq!(text(&windows), "1\r\nend\r\n");
+    // Text sent with CRLF matches files that use LF.
+    glob_edit(&ctx, "*.txt", "1\r\nend", "3\r\n4");
+    assert_eq!(text(&unix), "3\n4\n");
+    assert_eq!(text(&windows), "3\r\n4\r\n");
+}
+
+/// Install `body` as the project's prettier: `$1` is `--write`, `$2` the file.
+#[cfg(unix)]
+fn formatting_context(root: &Path, body: &str) -> AppContext {
+    use std::os::unix::fs::PermissionsExt;
+    let tool = put(
+        root,
+        "node_modules/.bin/prettier",
+        format!("#!/bin/sh\n{body}\n"),
+    );
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut settings = config(root);
+    settings.format_on_edit = true;
+    settings.formatter_timeout_secs = 20;
+    settings.formatter = [("typescript".to_string(), "prettier".to_string())].into();
+    context(settings)
+}
+
+/// A file saved while the glob edit was still formatting others keeps that
+/// save when the batch rolls back, and the reply names it.
+#[cfg(unix)]
+#[test]
+fn glob_rollback_keeps_a_later_save_and_names_the_file() {
+    let (_dir, root) = project();
+    let saved = put(&root, "a.ts", "export const a = 'oldName';\n");
+    let breaks = put(&root, "b.ts", "export const oldName = 1;\n");
+    let formatted = put(&root, "c.ts", "export const c = 'oldName';\n");
+    let later = "export const a = 'saved in the editor';\n";
+    // Formatting b.ts stands in for an editor saving a.ts meanwhile. c.ts is
+    // really changed by the formatter, which must not count as a later save.
+    let ctx = formatting_context(
+        &root,
+        &format!(
+            "case \"$2\" in *b.ts) printf '%s' \"{later}\" > '{}';; *c.ts) echo '// formatted' >> \"$2\";; esac",
+            saved.display()
+        ),
+    );
+    let response = glob_edit(&ctx, "*.ts", "oldName", "new Name");
+    assert_eq!(response.data["code"], "syntax_invalid", "{}", response.data);
+    assert_eq!(text(&saved), later);
+    assert_eq!(text(&breaks), "export const oldName = 1;\n");
+    assert_eq!(text(&formatted), "export const c = 'oldName';\n");
+    assert_eq!(response.data["rollback_succeeded"], false);
+    let message = response.data["message"].as_str().unwrap();
+    assert!(
+        message.ends_with(&format!(
+            "Affected: {}. Not rolled back, because they no longer hold what the edit wrote: {}",
+            breaks.display(),
+            saved.display()
+        )),
+        "{message}"
+    );
+}
