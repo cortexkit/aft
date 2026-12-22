@@ -917,6 +917,10 @@ async function formatBashStatusText(
     if (preview && status !== "running") {
       text += `\n${preview}`;
     }
+    // A remote job counts as running before the build server accepts it, and
+    // the caller still has to know whether its files may change.
+    const advice = data.remote_input_advice;
+    if (typeof advice === "string" && !text.includes(advice)) text += `\n${advice}`;
     if (status === "running") {
       text += `\n${runningTaskStatusHint(role)}`;
     }

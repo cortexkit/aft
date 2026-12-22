@@ -121,6 +121,7 @@ impl BgTask {
         };
         let launch = CachedRunonLaunchState {
             accepted: remote.accepted,
+            inputs_copied: remote.inputs_copied(),
             progress: remote::RemoteProgress::of(remote),
             admission_progress: (!remote.accepted && !state.metadata.is_terminal())
                 .then(|| state.remote_admission_progress.clone())
@@ -213,6 +214,7 @@ impl BgTask {
                 .as_ref()
                 .filter(|r| r.explicit_runon)
                 .map(|r| r.accepted),
+            remote_inputs_copied: metadata.remote.as_ref().is_some_and(|r| r.inputs_copied()),
             phase: metadata
                 .remote
                 .as_ref()

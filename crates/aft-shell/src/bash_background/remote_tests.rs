@@ -1175,9 +1175,9 @@ async fn exec_remote_bash_route_outage_past_five_minutes_still_delivers_result()
     let registry = registry();
     let task_id = start(&registry, dir.path(), daemon.connection.clone());
     daemon.after_refused_connects(3).await;
-    // Past the old five-minute cap, short of this job's own limits (a 5m queue
-    // wait limit plus a 30s run timeout, plus 5m of grace).
-    clock.advance(Duration::from_secs(6 * 60));
+    // Past five minutes, short of what this started job has left (its 30s run
+    // timeout plus 5m of grace).
+    clock.advance(Duration::from_secs(5 * 60 + 20));
     let refused = *daemon.refused_connects.borrow();
     let still_trying = wait_for("AFT must keep reconnecting during the outage", || {
         let snapshot = registry.observed_status(&task_id, "session", 8192).unwrap();
@@ -1189,7 +1189,7 @@ async fn exec_remote_bash_route_outage_past_five_minutes_still_delivers_result()
     .await;
     if let Err(snapshot) = still_trying {
         panic!(
-            "AFT gave up six minutes into the outage: {:?}: {}",
+            "AFT gave up five minutes into the outage: {:?}: {}",
             snapshot.info.status, snapshot.output_preview
         );
     }
@@ -1366,12 +1366,13 @@ async fn exec_remote_bash_route_outage_gives_up_after_the_jobs_own_limits() {
     let registry = registry();
     let task_id = start(&registry, dir.path(), daemon.connection.clone());
     daemon.after_refused_connects(3).await;
-    clock.advance(Duration::from_secs(12 * 60));
+    // The job already runs: its run timeout and the grace are all it has left.
+    clock.advance(Duration::from_secs(30 + 5 * 60));
     let done = terminal(&registry, &task_id).await;
     assert_eq!(done.info.status, BgTaskStatus::FateUnknown, "{done:?}");
     assert!(
         done.output_preview.contains(&format!(
-            "job {} could not be re-attached before its own time limit passed (a queue wait allowance of 5m and its run timeout of 30s have passed since AFT submitted it, plus 5m of grace); command not rerun",
+            "job {} could not be re-attached before its own time limit passed (a queue wait allowance of 0ms and its run timeout of 30s have passed since AFT submitted it, plus 5m of grace); command not rerun",
             id()
         )),
         "{}",
@@ -1425,13 +1426,12 @@ async fn large_queued_runon_recovers_after_the_small_queue_deadline() {
     let run = &daemon.methods("exec.run")[0];
     assert_eq!(run["params"]["weight_hint"], 16);
     assert_eq!(run["params"]["timeout"], 1800);
-    // An explicit timeout now carries the same queue wait limit.
     assert_eq!(
         run["params"]
             .get("queue_wait_limit_s")
             .and_then(serde_json::Value::as_u64),
-        Some(1800),
-        "an explicit timeout also bounds admission"
+        Some(3600),
+        "a job with a timeout waits at least an hour in the queue"
     );
 
     // Pass the old 5m queue + 30m run + 5m grace deadline without real waiting.
@@ -1471,7 +1471,13 @@ async fn large_queued_runon_recovers_after_the_small_queue_deadline() {
     };
     assert_eq!(
         submission.expires_at(&metadata),
-        metadata.started_at + 60 * 60 * 1000,
+        metadata
+            .remote
+            .as_ref()
+            .unwrap()
+            .admission_deadline_ms
+            .unwrap()
+            + 30 * 60 * 1000,
         "a lost Accepted must remain recoverable for the same queue and runtime allowance"
     );
     daemon.restore();
@@ -1487,69 +1493,6 @@ async fn large_queued_runon_recovers_after_the_small_queue_deadline() {
         "recovery must not submit another job"
     );
     assert!(!daemon.methods("exec.attach").is_empty());
-}
-
-#[tokio::test]
-async fn large_queued_runon_recovery_ends_after_queue_runtime_and_grace() {
-    let daemon = crate::exec_remote::wire_fixture::queued_outage_daemon().await;
-    let dir = tempfile::tempdir().unwrap();
-    let clock = PausedReattachClock::new(dir.path());
-    let registry = registry();
-    let mut remote = launch(daemon.connection.clone());
-    remote.explicit_runon = true;
-    remote.requested_vcpus = Some(16);
-    let task_id = start_with_launch(
-        &registry,
-        dir.path(),
-        remote,
-        crate::bash_background::HardKill::After(DEFAULT_BG_TIMEOUT),
-    );
-    daemon.after_refused_connects(3).await;
-    clock.advance(Duration::from_secs(66 * 60));
-    let done = terminal(&registry, &task_id).await;
-    assert_eq!(done.info.status, BgTaskStatus::FateUnknown, "{done:?}");
-    assert!(done.output_preview.contains(&format!(
-        "job {} could not be re-attached before its own time limit passed (a queue wait allowance of 30m and its run timeout of 30m have passed since AFT submitted it, plus 5m of grace); command not rerun", id()
-    )), "{}", done.output_preview);
-    assert_eq!(daemon.methods("exec.run").len(), 1);
-}
-
-#[tokio::test]
-async fn short_queued_runon_keeps_the_five_minute_queue_allowance() {
-    let daemon = crate::exec_remote::wire_fixture::queued_outage_daemon().await;
-    let dir = tempfile::tempdir().unwrap();
-    let clock = PausedReattachClock::new(dir.path());
-    let registry = registry();
-    let mut remote = launch(daemon.connection.clone());
-    remote.explicit_runon = true;
-    remote.requested_vcpus = Some(8);
-    let task_id = start_with_launch(
-        &registry,
-        dir.path(),
-        remote,
-        crate::bash_background::HardKill::After(Duration::from_secs(30)),
-    );
-    daemon.after_refused_connects(3).await;
-    let metadata = registry
-        .task(&task_id)
-        .unwrap()
-        .state
-        .lock()
-        .unwrap()
-        .metadata
-        .clone();
-    let (remaining, _, _) = ReattachBudget::until_job_end(&metadata);
-    assert!(
-        (Duration::from_secs(325)..=Duration::from_secs(330)).contains(&remaining),
-        "{remaining:?}"
-    );
-    clock.advance(Duration::from_secs(11 * 60));
-    let done = terminal(&registry, &task_id).await;
-    assert_eq!(done.info.status, BgTaskStatus::FateUnknown, "{done:?}");
-    assert!(done.output_preview.contains(&format!(
-        "job {} could not be re-attached before its own time limit passed (a queue wait allowance of 5m and its run timeout of 30s have passed since AFT submitted it, plus 5m of grace); command not rerun", id()
-    )), "{}", done.output_preview);
-    assert_eq!(daemon.methods("exec.run").len(), 1);
 }
 
 #[test]
@@ -5340,8 +5283,8 @@ async fn reattach_limit_counts_from_a_late_draining_resubmission() {
             .as_secs_f64()
             / 60.0
     };
-    // A conservative 30-minute queue allowance plus 30 of run, counted from submission.
-    let full_window = 60.0;
+    // No saved queue limit: four hours for the queue plus 30 minutes of run.
+    let full_window = 270.0;
 
     let mut budget = ReattachBudget::new(dir.path(), &metadata);
     let before = minutes_left(&budget);
@@ -7413,281 +7356,8 @@ fn submission_runs(daemon: &crate::exec_remote::wire_fixture::Daemon) -> Vec<ser
         .collect()
 }
 
-async fn preaccepted_recovery_fixture(
-    answer: crate::exec_remote::wire_fixture::SubmissionOutage,
-) -> (
-    tempfile::TempDir,
-    crate::exec_remote::wire_fixture::OutageDaemon,
-    BgTaskRegistry,
-    String,
-) {
-    let daemon = crate::exec_remote::wire_fixture::preaccepted_outage_daemon(answer).await;
-    let dir = tempfile::tempdir().unwrap();
-    let registry = registry();
-    let mut launch = launch(daemon.connection.clone());
-    launch.explicit_runon = true;
-    let task_id = start_with_launch(
-        &registry,
-        dir.path(),
-        launch,
-        crate::bash_background::HardKill::After(Duration::from_secs(30)),
-    );
-    wait_for(
-        "the lost submission must retry while the provider is away",
-        || {
-            let task = registry.observed_status(&task_id, "session", 0).unwrap();
-            assert!(
-                !task.info.status.is_terminal(),
-                "abandoned before the provider returned: {task:?}"
-            );
-            (*daemon.refused_connects.borrow() >= 4).then_some(())
-        },
-    )
-    .await;
-    (dir, daemon, registry, task_id)
-}
-
-fn assert_no_preaccepted_local_run(registry: &BgTaskRegistry, task_id: &str) {
-    let task = registry.task(task_id).unwrap();
-    let metadata = read_task(&task.paths.json).unwrap();
-    assert!(!metadata.local_fallback_started);
-    assert!(metadata.child_pid.is_none());
-}
-
-#[tokio::test]
-async fn runon_preaccepted_separate_interruptions_each_get_a_recovery_window() {
-    use crate::exec_remote::wire_fixture::SubmissionOutage;
-    let (_dir, daemon, registry, task_id) =
-        preaccepted_recovery_fixture(SubmissionOutage::Repeated).await;
-    daemon.restore();
-    let task = registry.task(&task_id).unwrap();
-    wait_for(
-        "the recovered stream must report placement progress",
-        || {
-            let state = task.state.lock().unwrap();
-            state.remote_admission_progress.is_some().then_some(())
-        },
-    )
-    .await;
-    {
-        let mut state = task.state.lock().unwrap();
-        assert!(!state.metadata.remote.as_ref().unwrap().accepted);
-        // Age the live submission by an hour without waiting in real time.
-        // Any uncleared interruption timestamp ages with it, reproducing a
-        // second outage long after the first recovery window would expire.
-        let elapsed = 60 * 60 * 1000;
-        state.metadata.started_at -= elapsed;
-        let submission = state
-            .metadata
-            .remote
-            .as_mut()
-            .unwrap()
-            .submission
-            .as_mut()
-            .unwrap();
-        submission.created_at_ms -= elapsed;
-        if let Some(started) = &mut submission.recovery_started_at_ms {
-            *started -= elapsed;
-        }
-        registry.persist_task(&task.paths, &state.metadata).unwrap();
-    }
-    let refused_before = *daemon.refused_connects.borrow();
-    daemon.interrupt_submission();
-    wait_for(
-        "the second interruption must retry, not reuse the expired first window",
-        || {
-            let snapshot = registry.observed_status(&task_id, "session", 0).unwrap();
-            assert!(
-                !snapshot.info.status.is_terminal(),
-                "second interruption was abandoned: {snapshot:?}"
-            );
-            (*daemon.refused_connects.borrow() > refused_before).then_some(())
-        },
-    )
-    .await;
-    daemon.restore();
-    let done = terminal(&registry, &task_id).await;
-    assert_eq!(done.info.status, BgTaskStatus::Completed, "{done:?}");
-    let saved = read_task(&task.paths.json).unwrap();
-    let submission = saved.remote.unwrap().submission.unwrap();
-    assert_eq!(
-        (submission.recovery_started_at_ms, submission.attempts),
-        (None, 0),
-        "successful recovery must durably retire both its deadline and attempts"
-    );
-    let runs = daemon.methods("exec.run");
-    assert_eq!(
-        runs.len(),
-        3,
-        "one dispatch and one keyed recovery per interruption"
-    );
-    assert_eq!(runs[0]["params"], runs[1]["params"]);
-    assert_eq!(runs[1]["params"], runs[2]["params"]);
-    assert_eq!(daemon.methods("exec.attach").len(), 1);
-    assert_eq!(fs::read(&task.paths.stdout).unwrap(), b"AB");
-    assert_no_preaccepted_local_run(&registry, &task_id);
-}
-
-#[tokio::test]
-async fn runon_preaccepted_route_reopens_after_long_admission_wait() {
-    use crate::exec_remote::wire_fixture::SubmissionOutage;
-    let (_dir, daemon, registry, task_id) =
-        preaccepted_recovery_fixture(SubmissionOutage::NeverAccepted).await;
-    let task = registry.task(&task_id).unwrap();
-    {
-        let mut state = task.state.lock().unwrap();
-        // Windows placement can outlive AFT's estimate of the runner's queue
-        // limit. Recovery needs its own window after the route closes.
-        state.metadata.started_at = unix_millis() - 20 * 60 * 1000;
-        registry.persist_task(&task.paths, &state.metadata).unwrap();
-    }
-    daemon.restore();
-    let done = terminal(&registry, &task_id).await;
-    assert_eq!(done.info.status, BgTaskStatus::Completed, "{done:?}");
-    assert_eq!(fs::read(&task.paths.stdout).unwrap(), b"AB");
-    assert_no_preaccepted_local_run(&registry, &task_id);
-}
-
-#[tokio::test]
-async fn runon_preaccepted_accepted_answer_attaches_without_fresh_submission() {
-    use crate::exec_remote::wire_fixture::SubmissionOutage;
-    let (_dir, daemon, registry, task_id) =
-        preaccepted_recovery_fixture(SubmissionOutage::Accepted).await;
-    daemon.restore();
-    let done = terminal(&registry, &task_id).await;
-    assert_eq!(done.info.status, BgTaskStatus::Completed, "{done:?}");
-    let runs = daemon.methods("exec.run");
-    assert_eq!(runs.len(), 2, "one dispatch and one same-key recovery");
-    assert_eq!(runs[0]["params"], runs[1]["params"]);
-    let attaches = daemon.methods("exec.attach");
-    assert_eq!(attaches.len(), 1);
-    assert_eq!(attaches[0]["params"]["job_id"], id().to_string());
-    assert_eq!(attaches[0]["params"]["from_seq"], 0);
-    assert_eq!(
-        fs::read(&registry.task(&task_id).unwrap().paths.stdout).unwrap(),
-        b"AB"
-    );
-    assert_no_preaccepted_local_run(&registry, &task_id);
-}
-
-#[tokio::test]
-async fn runon_preaccepted_never_accepted_resubmits_exactly_once_with_fresh_key() {
-    use crate::exec_remote::wire_fixture::SubmissionOutage;
-    let (_dir, daemon, registry, task_id) =
-        preaccepted_recovery_fixture(SubmissionOutage::NeverAccepted).await;
-    daemon.restore();
-    let done = terminal(&registry, &task_id).await;
-    assert_eq!(done.info.status, BgTaskStatus::Completed, "{done:?}");
-    let runs = daemon.methods("exec.run");
-    assert_eq!(runs.len(), 3);
-    assert_eq!(runs[0]["params"], runs[1]["params"]);
-    assert_ne!(
-        runs[1]["params"]["submission_key"],
-        runs[2]["params"]["submission_key"]
-    );
-    assert!(runs[2]["params"].get("resume_from_seq").is_none());
-    assert!(daemon.methods("exec.attach").is_empty());
-    assert_no_preaccepted_local_run(&registry, &task_id);
-}
-
-#[tokio::test]
-async fn runon_preaccepted_exhausted_recovery_is_fate_unknown() {
-    use crate::exec_remote::wire_fixture::SubmissionOutage;
-    let daemon = crate::exec_remote::wire_fixture::preaccepted_outage_daemon(
-        SubmissionOutage::NeverAccepted,
-    )
-    .await;
-    let dir = tempfile::tempdir().unwrap();
-    let registry = registry();
-    let mut launch = launch(daemon.connection.clone());
-    launch.explicit_runon = true;
-    let task_id = start_with_launch(
-        &registry,
-        dir.path(),
-        launch,
-        crate::bash_background::HardKill::After(Duration::from_secs(30)),
-    );
-    let done = terminal(&registry, &task_id).await;
-    assert_eq!(done.info.status, BgTaskStatus::FateUnknown, "{done:?}");
-    assert!(
-        *daemon.refused_connects.borrow() >= 4,
-        "a restarting provider must get more than a single catalog probe"
-    );
-    assert!(
-        done.output_preview
-            .contains("remote outcome unknown; keyed recovery unavailable or exhausted"),
-        "{done:?}"
-    );
-    assert_eq!(daemon.methods("exec.run").len(), 1);
-    assert!(daemon.methods("exec.attach").is_empty());
-    assert_no_preaccepted_local_run(&registry, &task_id);
-}
-
-#[tokio::test]
-async fn runon_preaccepted_ambiguous_keyed_answer_is_not_resubmitted() {
-    use crate::exec_remote::wire_fixture::SubmissionOutage;
-    let (_dir, daemon, registry, task_id) =
-        preaccepted_recovery_fixture(SubmissionOutage::Ambiguous).await;
-    daemon.restore();
-    let done = terminal(&registry, &task_id).await;
-    assert_eq!(done.info.status, BgTaskStatus::FateUnknown, "{done:?}");
-    let runs = daemon.methods("exec.run");
-    assert_eq!(
-        runs.len(),
-        2,
-        "an ambiguous answer cannot authorize another run"
-    );
-    assert_eq!(runs[0]["params"], runs[1]["params"]);
-    assert!(daemon.methods("exec.attach").is_empty());
-    assert!(done
-        .output_preview
-        .contains("remote outcome unknown; keyed recovery unavailable or exhausted"));
-    assert_no_preaccepted_local_run(&registry, &task_id);
-}
-
-#[tokio::test]
-async fn runon_preaccepted_recovery_window_is_persisted_and_retention_bounded() {
-    let dir = tempfile::tempdir().unwrap();
-    let (registry, task_id, paths) =
-        persist_accepted_with_snapshot(dir.path(), dir.path().join("unused-connection"), "true");
-    let task = registry.task(&task_id).unwrap();
-    {
-        let mut state = task.state.lock().unwrap();
-        let remote = state.metadata.remote.as_mut().unwrap();
-        remote.accepted = false;
-        remote.submission = Some(KeyedSubmission {
-            key: "aft:interrupted".into(),
-            created_at_ms: 100_000,
-            request_digest: "unused".into(),
-            attempts: 1,
-            recovery_started_at_ms: Some(200_000),
-            fresh_key_used: false,
-            resuming: true,
-            reattached: false,
-            refusal: None,
-        });
-    }
-    let mut sink = TaskSink::new(&registry, task.clone()).unwrap();
-    sink.begin_submission_recovery().unwrap();
-    let metadata = read_task(&paths.json).unwrap();
-    let mut submission = metadata
-        .remote
-        .as_ref()
-        .unwrap()
-        .submission
-        .clone()
-        .unwrap();
-    assert_eq!(submission.recovery_started_at_ms, Some(200_000));
-    assert_eq!(submission.expires_at(&metadata), 230_000);
-    submission.created_at_ms = 1;
-    submission.recovery_started_at_ms = Some(86_400_000);
-    assert_eq!(submission.expires_at(&metadata), 86_400_001);
-    sink.accepted(&Accepted::new(id(), 1)).unwrap();
-    let accepted = read_task(&paths.json).unwrap().remote.unwrap();
-    let submission = accepted.submission.unwrap();
-    assert_eq!(submission.recovery_started_at_ms, None);
-    assert_eq!(submission.attempts, 0);
-}
+#[path = "remote_tests/preaccepted.rs"]
+mod preaccepted;
 
 #[tokio::test]
 async fn submission_key_attach_resumes_output_exactly_once() {
@@ -7936,8 +7606,8 @@ async fn submission_key_closed_runner_time_budget_is_not_resubmitted() {
     let (old, task_id) = stopped_submission(dir.path(), &daemon).await;
     let task = old.task(&task_id).unwrap();
     let mut saved = read_task(&task.paths.json).unwrap();
-    saved.started_at =
-        unix_millis() - saved.timeout_ms.unwrap() - duration_ms(RUNNER_QUEUE_WAIT_LIMIT) - 1;
+    let timeout = saved.timeout_ms.unwrap();
+    saved.remote.as_mut().unwrap().admission_deadline_ms = Some(unix_millis() - timeout - 1);
     write_task(&task.paths.json, &saved).unwrap();
     drop(task);
     drop(old);

@@ -382,6 +382,14 @@ pub(super) struct RemoteCaptureNotes {
         skip_serializing_if = "BTreeMap::is_empty"
     )]
     pub(super) commands: BTreeMap<String, String>,
+    /// When each of `commands` started, in Unix milliseconds.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) command_starts: BTreeMap<String, u64>,
+    /// When the build server finished copying this job's files, as it reported
+    /// it, in Unix milliseconds. Display only: no retry, cancel or timer may
+    /// depend on it. Absent means unknown, not "still copying".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) inputs_captured_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) worktree_include_report: Option<String>,
     /// The `return_paths` files as they were at submission, in request order.

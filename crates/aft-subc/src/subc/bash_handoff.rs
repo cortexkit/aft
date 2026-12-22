@@ -112,7 +112,7 @@ pub(in crate::subc) fn background_handoff_result(
                 (*terminal).clone(),
             )
         } else {
-            with_capture_warning(&response)
+            crate::commands::bash_orchestrate::with_input_advice(&response, cached.inputs_copied)
         }
     } else {
         response
