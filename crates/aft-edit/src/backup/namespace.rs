@@ -48,7 +48,6 @@ pub struct AgentHistory {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Access {
-    Read,
     Write,
     Purge,
 }
@@ -164,9 +163,6 @@ impl AgentHistory {
         route: &HeadRoute<'_>,
         access: Access,
     ) -> Result<Self, EnterError> {
-        if access == Access::Read {
-            return Self::for_alias(root, route.agent, false).map_err(EnterError::Unavailable);
-        }
         let deadline = request_deadline();
         let guard = open_agent_lock(root, route.agent).map_err(EnterError::Unavailable)?;
         wait_for_lock(&guard, access == Access::Purge, deadline)
@@ -242,6 +238,7 @@ fn exact_binding_admitted(alias: Option<&str>, route: &HeadRoute<'_>) -> Result<
     }
 }
 
+// Copy and portable history pin the alias while they resolve native sessions.
 pub(crate) fn lock_native(
     root: &Path,
     ns: &Namespace,

@@ -81,7 +81,7 @@ fn agent_history_starts_empty_and_follows_a_harness_switch() {
     checkpoints
         .create_for_files(session, "saved", vec![path.clone()])
         .unwrap();
-    let read = AgentHistory::enter(&storage, &db, &route, Access::Read).unwrap();
+    let read = AgentHistory::for_alias(&storage, route.agent, false).unwrap();
     read.run(&route.native, true, || {
         assert!(backups.history(session, &path).is_empty());
         assert!(checkpoints.list(session).unwrap().is_empty());
@@ -182,7 +182,7 @@ fn agent_history_registration_crash_leaves_native_state() {
         assert!(binding(&conn, route.agent).unwrap().is_none());
         assert!(bound_agent(&conn, &route.native).unwrap().is_none());
     }
-    let read = AgentHistory::enter(&storage, &db, &route, Access::Read).unwrap();
+    let read = AgentHistory::for_alias(&storage, route.agent, false).unwrap();
     read.run(&route.native, true, || {
         assert!(store.history(&route.native.session, &path).is_empty());
     });
@@ -274,12 +274,13 @@ fn agent_history_one_contender_drains_writes_and_warm_writes_bypass_it() {
     let (complete, keep_leader_lease) = std::sync::mpsc::channel();
     let timeout = Duration::from_secs(10);
     std::thread::scope(|scope| {
-        let leader = scope.spawn(|| {
+        let (root_path, db_ref, next_route) = (root.path(), &db, &next);
+        let leader = scope.spawn(move || {
             HAS_REGISTRAR.set(Some(Box::new(move || {
                 registrar.send(()).unwrap();
                 keep_registering.recv_timeout(timeout).unwrap();
             })));
-            let _lease = AgentHistory::enter(root.path(), &db, &next, Access::Write).unwrap();
+            let _lease = AgentHistory::enter(root_path, db_ref, next_route, Access::Write).unwrap();
             admitted.send(()).unwrap();
             keep_leader_lease.recv_timeout(timeout).unwrap();
         });
@@ -441,7 +442,7 @@ fn agent_history_operator_purge_resolves_session_and_harness_filters() {
             &[],
         );
         assert!(report.is_complete(), "{report:?}");
-        let read = AgentHistory::enter(&storage, &db, &route, Access::Read).unwrap();
+        let read = AgentHistory::for_alias(&storage, route.agent, false).unwrap();
         read.run(&route.native, true, || {
             assert!(store.history(&route.native.session, &path).is_empty())
         });
@@ -509,7 +510,7 @@ fn agent_history_epoch_fence_accepts_a_return_with_a_new_epoch() {
         ..first.clone()
     };
     drop(AgentHistory::enter(storage, &db, &first, Access::Write).unwrap());
-    drop(AgentHistory::enter(storage, &db, &second, Access::Read).unwrap());
+    drop(AgentHistory::for_alias(storage, second.agent, false).unwrap());
     drop(AgentHistory::enter(storage, &db, &first, Access::Write).unwrap());
     drop(AgentHistory::enter(storage, &db, &second, Access::Write).unwrap());
     assert!(matches!(

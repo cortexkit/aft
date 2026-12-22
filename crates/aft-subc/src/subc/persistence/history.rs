@@ -35,17 +35,16 @@ fn head(identity: &RouteIdentity) -> Option<HeadRoute<'_>> {
     })
 }
 
-fn writes_history(command: &str) -> Option<bool> {
-    match command.strip_prefix("aft_").unwrap_or(command) {
-        "undo" | "checkpoint" | "restore_checkpoint" | "safety_purge" | "snapshot"
-        | "apply_patch" | "hashline_edit" | "write" | "delete_file" | "move_file"
-        | "edit_symbol" | "edit_match" | "batch" | "move_symbol" | "extract_function"
-        | "inline_symbol" | "ast_replace" | "lsp_rename" | "edit" | "patch" | "delete" | "move"
-        | "safety" | "ast_grep_replace" | "hashline" => Some(true),
-        "undo_preview" | "edit_history" | "list_checkpoints" | "checkpoint_paths"
-        | "safety_purge_paths" | "status" => Some(false),
-        _ => None,
-    }
+fn is_history_read(command: &str) -> bool {
+    matches!(
+        command,
+        "undo_preview"
+            | "edit_history"
+            | "list_checkpoints"
+            | "checkpoint_paths"
+            | "safety_purge_paths"
+            | "status"
+    )
 }
 
 fn is_unrelated(command: &str) -> bool {
@@ -135,15 +134,11 @@ pub(in crate::subc) fn run<R>(
     let Some(route) = head(identity).filter(|_| !is_unrelated(&request.command)) else {
         return namespace::with_request_harness(&identity.harness, || dispatch(request));
     };
-    let access = match request
+    let command = request
         .command
         .strip_prefix("aft_")
-        .unwrap_or(&request.command)
-    {
-        "safety_purge" => Access::Purge,
-        command if writes_history(command) == Some(false) => Access::Read,
-        _ => Access::Write,
-    };
+        .unwrap_or(&request.command);
+    let read_only = is_history_read(command);
     if request.session() != route.native.session {
         return refuse(Response::error(
             &request.id,
@@ -152,9 +147,14 @@ pub(in crate::subc) fn run<R>(
         ));
     }
     let storage = ctx.storage_dir();
-    let lease = if access == Access::Read {
+    let lease = if read_only {
         AgentHistory::for_alias(&storage, route.agent, false).map_err(EnterError::Unavailable)
     } else {
+        let access = if command == "safety_purge" {
+            Access::Purge
+        } else {
+            Access::Write
+        };
         ctx.db()
             .ok_or_else(|| EnterError::Unavailable("missing aft.db".into()))
             .and_then(|db| AgentHistory::enter(&storage, &db, &route, access))
@@ -177,7 +177,7 @@ pub(in crate::subc) fn run<R>(
             ));
         }
     };
-    lease.run(&route.native, access == Access::Read, || dispatch(request))
+    lease.run(&route.native, read_only, || dispatch(request))
 }
 
 #[cfg(test)]
@@ -189,7 +189,7 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
-    fn agent_history_classifies_all_advertised_mutating_tools() {
+    fn agent_history_does_not_admit_advertised_mutations_as_reads() {
         use subc_protocol::manifest::{ExecutionMode, ProviderRole};
         let manifest = super::super::super::manifest::build_manifest();
         let Some(ProviderRole::ToolProvider { tools, .. }) = manifest.provides.first() else {
@@ -202,8 +202,8 @@ mod tests {
         {
             checked += 1;
             assert!(
-                writes_history(&tool.name).is_some() || is_unrelated(&tool.name),
-                "classify undo history access for {}",
+                !is_history_read(&tool.name),
+                "{} must not be admitted with read-only undo access",
                 tool.name
             );
         }

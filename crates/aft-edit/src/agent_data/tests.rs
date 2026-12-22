@@ -1083,18 +1083,25 @@ fn agent_history_portable_uses_attested_agent_before_alias_registration() {
     let (receiver, target_lease) = stores(&target);
     drop(target_lease);
     receiver.publish(&resolve(), &projection).unwrap();
-    let reader = AgentHistory::enter(
+    let received_route = HeadRoute {
+        native: Namespace::native(&Harness::Pi, "native-session"),
+        epoch: route.epoch + 1,
+        ..route.clone()
+    };
+    let writer = AgentHistory::enter(
         &target,
         receiver.database.as_ref().unwrap(),
-        &route,
-        Access::Read,
+        &received_route,
+        Access::Write,
     )
     .unwrap();
     let mut backup = crate::backup::BackupStore::new();
     backup.set_storage_dir_for_harness(target, Harness::Pi, 0);
     backup.set_portable_registry(registry);
-    reader.run(&route.native, false, || {
-        backup.restore_latest(&route.native.session, &path).unwrap()
+    writer.run(&received_route.native, false, || {
+        backup
+            .restore_latest(&received_route.native.session, &path)
+            .unwrap()
     });
     assert_eq!(std::fs::read(&path).unwrap(), b"before");
 }
