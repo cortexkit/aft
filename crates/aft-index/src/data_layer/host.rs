@@ -35,6 +35,15 @@ pub trait IndexHost: Send + Sync {
     fn watcher_gap_pending(&self) -> bool {
         false
     }
+    /// Counts a configure of this root that succeeded, and returns the new
+    /// count.
+    fn note_configured(&self) -> u64 {
+        0
+    }
+    /// How many configures of this root have succeeded.
+    fn configures(&self) -> u64 {
+        0
+    }
     fn data_meaning_config(&self) -> Option<SemanticBackendConfig>;
     fn data_layer_withheld(&self) -> Option<Withheld>;
     fn data_layer_serves_meaning(&self) -> bool;
@@ -83,6 +92,12 @@ impl<T: IndexHost + ?Sized> IndexHost for Arc<T> {
     }
     fn watcher_gap_pending(&self) -> bool {
         (**self).watcher_gap_pending()
+    }
+    fn note_configured(&self) -> u64 {
+        (**self).note_configured()
+    }
+    fn configures(&self) -> u64 {
+        (**self).configures()
     }
     fn data_meaning_config(&self) -> Option<SemanticBackendConfig> {
         (**self).data_meaning_config()

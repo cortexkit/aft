@@ -39,6 +39,10 @@ pub(super) struct GapRetry {
     /// A request came from a bind, whose follow-up refresh runs even when
     /// only worker routes bind the root.
     requested: bool,
+    /// The newest configure of the root that made a request, as
+    /// [`IndexHost::configures`](crate::data_layer::host::IndexHost::configures)
+    /// counts them.
+    configure: Option<u64>,
     /// Who to tell, with the request that must be covered first.
     done: Vec<(u64, Done)>,
     /// `in_a_row` counts failures.
@@ -77,6 +81,21 @@ impl Work {
     /// so a query made right after a bind waits for it.
     pub(super) fn start_rescan(self: &Arc<Self>, requested: bool) {
         self.request_comparison(requested, None, false);
+    }
+
+    /// As [`Self::start_rescan`], for the root's `configure`th configure.
+    pub(super) fn compare_for_configure(self: &Arc<Self>, configure: u64) {
+        {
+            let mut gap = self.gap_retry.lock();
+            gap.configure = gap.configure.max(Some(configure));
+        }
+        self.start_rescan(true);
+    }
+
+    /// Whether the root's first `configures` configures have made their
+    /// request, which is kept until a comparison covers it.
+    pub(super) fn configures_have_asked(&self, configures: u64) -> bool {
+        self.gap_retry.lock().configure >= Some(configures)
     }
 
     /// As [`Self::start_rescan`], and calls `done` once a comparison made

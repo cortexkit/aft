@@ -2236,7 +2236,7 @@ pub struct AppContext {
     /// The configure generation a standalone AFT last bound the data
     /// layer's checkout after (see
     /// [`crate::runtime_drain::follow_configure_with_data_layer`]).
-    data_layer_followed_configure: AtomicU64,
+    data_layer_configures: index_host::DataLayerConfigures,
     /// Why the last attempt to bind `data_checkout` failed, until one
     /// succeeds; status and health report it. Kept typed, so a store file a
     /// newer build wrote is reported as that refusal.
@@ -2769,7 +2769,7 @@ impl AppContext {
             data_checkout: parking_lot::Mutex::new(None),
             data_checkout_pinned: AtomicBool::new(false),
             watcher_gap: Arc::default(),
-            data_layer_followed_configure: AtomicU64::new(0),
+            data_layer_configures: Default::default(),
             data_bind_failure: parking_lot::Mutex::new(None),
             data_children: Default::default(),
             data_external: Default::default(),
@@ -5780,9 +5780,7 @@ impl AppContext {
             return false;
         }
         let generation = self.configure_generation();
-        self.data_layer_followed_configure
-            .swap(generation, Ordering::AcqRel)
-            != generation
+        self.data_layer_configures.follow(generation)
     }
 
     /// Whether the data layer's meaning plane serves this root's semantic

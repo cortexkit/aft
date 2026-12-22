@@ -2600,69 +2600,6 @@ fn pending(checkout: &Checkout) -> bool {
     status.callgraph_published && status.callgraph_pending > 0
 }
 
-/// Called as a configure of `ctx`'s root succeeds, before its reply: when the
-/// root's checkout was bound before, starts its rescan now, so the call graph
-/// reports building before the reply and a query sent right after it waits
-/// for what the rescan finds. The rescan job owns that state and ends it
-/// however it ends, even unrun; [`root_bound`] in the configure tail starts
-/// it again only if none is running. Binds nothing.
-#[doc(hidden)]
-pub fn rebind_configured(ctx: &dyn crate::data_layer::host::IndexHost) {
-    use crate::data_layer::surfaces::DataCheckoutProbe;
-    if let Some(DataCheckoutProbe::Bound(checkout)) = ctx.probe_data_checkout() {
-        if checkout.bound_once.load(Ordering::Acquire) {
-            checkout.work.start_rescan(true);
-        }
-    }
-}
-
-/// Has a root's checkout catch up as a configure binds the root: binds it on
-/// the root's first bind, then builds it or refreshes its call graph, and
-/// fills meaning search's vectors, as its root's maintenance. A configure
-/// tail calls it, so the work starts when the root is bound rather than at
-/// the first query.
-///
-/// Opening the checkout compared its files with what was published. A later
-/// bind of the same checkout compares them again: files can change while the
-/// root is unbound and nothing watches it, or just before a configure whose
-/// watcher event has not arrived yet.
-#[doc(hidden)]
-pub fn root_bound(ctx: &dyn crate::data_layer::host::IndexHost) {
-    #[cfg(feature = "wasm-grammars")]
-    crate::grammar::configure(&ctx.config());
-    use super::bound_checkouts::{note_root, RootKind};
-    if let Some(root) = ctx.canonical_cache_root_opt() {
-        // A folder of repositories is checked first: configure switches its
-        // own indexes off, which alone would withhold it.
-        let kind = if ctx
-            .config()
-            .project_root
-            .as_deref()
-            .and_then(crate::data_layer::parent_session::session_for_root)
-            .is_some()
-        {
-            RootKind::Repositories
-        } else if ctx.data_layer_withheld().is_some() {
-            RootKind::Withheld
-        } else {
-            RootKind::Own
-        };
-        note_root(&root, kind);
-    }
-    if let Some(checkout) = ctx.data_checkout() {
-        if checkout.bound_once.swap(true, Ordering::AcqRel) {
-            checkout.work.start_rescan(true);
-        } else {
-            checkout.request_refresh();
-        }
-        checkout
-            .work
-            .meaning
-            .configure_for_root(true, || ctx.data_meaning_config());
-        checkout.meaning_and_request_fill();
-    }
-}
-
 /// Records changed `paths` with resolved parents under `root`. The checkout scans each
 /// one again, a folder with everything under it, under the same rules as a
 /// build, so this only turns the paths into checkout-relative form. Returns
@@ -3219,6 +3156,8 @@ pub fn memory_figure_walks_for_test() -> usize {
 pub mod publication_fixture;
 
 mod gap_retry;
+mod rebind;
+pub use rebind::{rebind_configured, root_bound};
 
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
