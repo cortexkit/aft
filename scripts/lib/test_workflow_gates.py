@@ -605,7 +605,7 @@ class InstallerReleaseAssetTests(unittest.TestCase):
         linux = next(s for _, s in notices if s["with"]["target"] == "x86_64-unknown-linux-gnu")
         self.assertEqual(pr_step["uses"], linux["uses"])
         self.assertEqual(pr_job["runs-on"], "ubuntu-latest")
-        self.assertLessEqual(pr_step["timeout-minutes"], 2)
+        self.assertLessEqual(int(pr_step["timeout-minutes"]), 2)
         for key in ("manifest-paths", "target", "features", "program-name"):
             self.assertEqual(pr_step["with"][key], linux["with"][key])
 

@@ -14,13 +14,6 @@
     "text_file": "icu.txt"
   },
   {
-    "name": "jemalloc (Linux)",
-    "version": "5.3.0-1-ge13ca993e8ccb9ba9847cc330696e02839f328f7",
-    "license": "BSD-2-Clause",
-    "source": "https://github.com/jemalloc/jemalloc/tree/e13ca993e8ccb9ba9847cc330696e02839f328f7",
-    "text_file": "jemalloc.txt"
-  },
-  {
     "name": "Microsoft MXC SDK (Windows launcher)",
     "version": "1.2.0 (d666552e8d88074f337ac522973341221f5f15cb)",
     "license": "MIT",
@@ -47,12 +40,5 @@
     "license": "MIT",
     "source": "https://github.com/cortexkit/tree-sitter-scss/tree/0254de4cfbf81d152447aa14285d931adf4ab0f3",
     "text_file": "tree-sitter-scss.txt"
-  },
-  {
-    "name": "XZ Utils liblzma (Windows, and Unix builds without system liblzma)",
-    "version": "5.2.5 (bundled by lzma-sys 0.1.20)",
-    "license": "LicenseRef-XZ-Utils-Public-Domain",
-    "source": "https://docs.rs/crate/lzma-sys/0.1.20/source/xz-5.2/",
-    "text_file": "xz.txt"
   }
 ]
