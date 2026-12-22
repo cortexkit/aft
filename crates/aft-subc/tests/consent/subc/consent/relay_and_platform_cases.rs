@@ -105,6 +105,67 @@ async fn standalone_reply(replies: &mut mpsc::Receiver<WriterFrame>) -> Value {
     serde_json::from_slice(&reply.body).unwrap()
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn standalone_plugin_permission_reply_survives_slow_directory_scope_probe() {
+    fn read_after_slow_scope_probe(request: RawRequest, ctx: &AppContext) -> Response {
+        let path = PathBuf::from(request.params["file"].as_str().unwrap());
+        // Stall the directory-scope helper itself. Read preparation can use
+        // other helpers for the same directory before reaching the scope probe.
+        directory_scope_with(
+            &AccessGrant {
+                path,
+                kind: GrantKind::File,
+                operation: AccessOperation::Read,
+            },
+            |_, _| {
+                std::thread::sleep(Duration::from_millis(350));
+                Some(false)
+            },
+        );
+        // The plugin read uses the cached scope if the probe succeeded. If the
+        // probe timed out, its I/O failure stays on the tool call and is reported.
+        read_dispatch(request, ctx)
+    }
+
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    assert_eq!(directory_scope_probe_budget(), Duration::from_millis(250));
+
+    for (use_fixture_budget, expected_code) in [(false, "read_blocked"), (true, "permission_required")] {
+        let f = fixture_in(
+            FakeCingulate::up(),
+            tempfile::tempdir_in(aft_base::test_support::manifest_dir()).unwrap(),
+        );
+        let f = if use_fixture_budget {
+            f
+        } else {
+            f.with_production_directory_scope_probe_budget()
+        };
+        let mut route = identity(&f.worker.project_root, None);
+        let inner = Arc::get_mut(&mut route.0).unwrap();
+        inner.harness = "opencode".into();
+        inner.role = tool_provider::RouteRole::Legacy;
+        let reply = f
+            .checkout_tool(
+                &route,
+                "read",
+                json!({"path": f.head_root.join("shared.txt")}),
+                80,
+                read_after_slow_scope_probe,
+            )
+            .await;
+        assert_eq!(code(&reply), expected_code, "{reply}");
+        if use_fixture_budget {
+            assert_eq!(
+                reply["structuredContent"]["asks"][0]["patterns"][0],
+                json!(f.head_root.join("*")),
+                "the successful probe should offer the directory: {reply}"
+            );
+        }
+        wait_for_scope_probe_idle().await;
+    }
+}
+
 #[tokio::test]
 async fn standalone_plugin_tokens_reject_forgery_replay_and_different_capabilities() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
