@@ -231,12 +231,13 @@ fn windows_mxc_secrets_end_to_end_git_uses_the_approved_key_over_ssh() {
             },
         );
     }
-    // The ssh command in the user's Git configuration still wins.
+    // The ssh command in the user's Git configuration still wins. Git refuses a
+    // port for a command it doesn't recognise as ssh, so this address has none.
     let own = proof.approved.run(
         &proof.calls,
         concat!(
             "git -c core.sshCommand='echo own-ssh-command >&2; false' ",
-            "ls-remote ssh://alice@127.0.0.1:1/none 2>&1; true"
+            "ls-remote ssh://alice@127.0.0.1/none 2>&1; true"
         ),
         upstream,
     );
