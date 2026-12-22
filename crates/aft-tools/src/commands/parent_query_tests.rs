@@ -15,6 +15,8 @@ use crate::data_layer::runtime::DataCheckout;
 use crate::parent_search::Plane;
 use crate::protocol::{RawRequest, Response};
 
+mod coverage;
+
 const DEADLINE: Duration = Duration::from_secs(180);
 /// A line each committed crate holds twice.
 const COMMON: &str = "PARENT_DATA_LAYER_COMMON_TOKEN";

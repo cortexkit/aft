@@ -410,13 +410,15 @@ fn walk_records(
     let nested_root = root.to_path_buf();
     builder.filter_entry(move |entry| {
         let name = entry.file_name();
-        if name == ".git" || is_sqlite_file(name) {
+        let is_dir = entry.file_type().is_some_and(|kind| kind.is_dir());
+        // Only a file can be a database: a folder such as `raft-wal` is
+        // entered whatever its name ends in.
+        if name == ".git" || !is_dir && is_sqlite_file(name) {
             return false;
         }
         if skip_names.iter().any(|skip| OsStr::new(skip) == name) {
             return false;
         }
-        let is_dir = entry.file_type().is_some_and(|kind| kind.is_dir());
         if is_dir && entry.depth() > 0 && skip_dirs.iter().any(|skip| OsStr::new(skip) == name) {
             return false;
         }
@@ -1374,6 +1376,41 @@ mod tests {
             paths(&scanned.state),
             vec!["src/a.rs".to_string(), "sub/lib.rs".to_string()]
         );
+    }
+
+    #[test]
+    fn folders_named_like_database_files_are_members() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join(".git")).unwrap();
+        let write = |path: &str| {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"fn f() {}\n").unwrap();
+        };
+        let expected = [
+            "cache.sqlite3/lib.rs",
+            "crates/raft-wal/src/lib.rs",
+            "internal.db/lib.rs",
+            "packages/event-journal/lib.rs",
+        ];
+        for path in expected {
+            write(path);
+        }
+        // Databases stay out by their own names, inside such a folder too.
+        for path in ["internal.db/state.db", "state.db-wal", "state.sqlite"] {
+            write(path);
+        }
+
+        let policy = ScanPolicy::default();
+        let sink = Collect::default();
+        let scanned = scan(root, &policy, None, &sink).unwrap().state;
+        assert_eq!(paths(&scanned), expected);
+
+        // An event for one such folder walks it under the same rules.
+        write("internal.db/added.rs");
+        let partial = scan_paths(root, &policy, &scanned, &[b"internal.db".to_vec()], &sink);
+        assert_eq!(partial.unwrap().changed, [b"internal.db/added.rs".to_vec()]);
     }
 
     #[test]
