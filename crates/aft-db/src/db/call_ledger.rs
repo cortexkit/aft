@@ -164,6 +164,10 @@ pub(super) fn migrate_result_source(conn: &Connection) -> rusqlite::Result<()> {
 /// Add wake provenance outside the versioned migrations. Older builds can
 /// ignore the column, and their rows keep NULL rather than guessing from a
 /// terminal result whether the caller received a held reply.
+///
+/// The index serves the late-result publisher, which looks for newly settled
+/// held calls after every settlement. It covers only those few rows, so an
+/// ordinary settlement never writes to it. Older builds keep it up to date.
 pub(super) fn ensure_first_reply_held(conn: &Connection) -> rusqlite::Result<()> {
     fn present(conn: &Connection) -> rusqlite::Result<bool> {
         conn.query_row(
@@ -172,15 +176,19 @@ pub(super) fn ensure_first_reply_held(conn: &Connection) -> rusqlite::Result<()>
             |row| row.get(0),
         )
     }
-    if present(conn)? {
-        return Ok(());
+    if !present(conn)? {
+        let tx =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+        // Another opener may have added the column while we waited for the lock.
+        if !present(&tx)? {
+            tx.execute_batch("ALTER TABLE call_ledger ADD COLUMN first_reply_held INTEGER")?;
+        }
+        tx.commit()?;
     }
-    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
-    // Another opener may have added the column while we waited for the lock.
-    if !present(&tx)? {
-        tx.execute_batch("ALTER TABLE call_ledger ADD COLUMN first_reply_held INTEGER")?;
-    }
-    tx.commit()
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_call_ledger_held_settled ON call_ledger(settled_at)
+           WHERE state='Settled' AND first_reply_held=1",
+    )
 }
 
 /// One process-wide cursor identity, deliberately never persisted in aft.db.
