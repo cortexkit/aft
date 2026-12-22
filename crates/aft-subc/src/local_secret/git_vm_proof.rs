@@ -538,7 +538,6 @@ async fn real_git_https_clone_and_push_proof() {
         session: "git-vm-proof".into(),
         argv: Vec::new(),
         workdir: root_path.display().to_string(),
-        agent: "git-vm-proof".into(),
         purpose: String::new(),
     };
     let db = Arc::new(crate::db::DbMutex::new(

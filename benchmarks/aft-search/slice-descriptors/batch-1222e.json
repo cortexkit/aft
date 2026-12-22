@@ -1,0 +1,9 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "crates/aft/tests/integration/tool_call_parity_test.rs"
+  ],
+  "note": "Third batch: broad call-graph refreshes, #2280 (local secrets on Windows) and the Fonso wording on approval cards; the stored graph and the ranking are unchanged."
+}

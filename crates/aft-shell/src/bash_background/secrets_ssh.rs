@@ -5,6 +5,7 @@ use crate::local_secret::{
     approval,
     caller::CallSession,
     helper,
+    known_hosts::KnownHosts,
     refusal::{Program, Refusal},
     ssh_agent::{self, Backend, BackendFuture, Delivery, Identity, Login},
     ssh_sources::{SocketAgent, Sources, UnavailableEnrolledKeys},
@@ -24,7 +25,10 @@ pub(super) struct Runtime {
     plan: SpawnPlan,
     environment: HashMap<String, String>,
     home: PathBuf,
+    known_hosts: Arc<KnownHosts>,
     ssh: Option<trusted_binary::TrustedBinary>,
+    #[cfg(windows)]
+    paths: super::super::persistence::TaskPaths,
     #[cfg(all(unix, any(test, feature = "test-support")))]
     test_login: Option<Login>,
 }
@@ -78,6 +82,7 @@ impl Runtime {
         call: &crate::local_secret::eligibility::EligibleCall,
         environment: &HashMap<String, String>,
         workdir: &Path,
+        #[cfg(windows)] paths: &super::super::persistence::TaskPaths,
     ) -> Result<Self, ()> {
         let refusals = Arc::new(Mutex::new(crate::local_secret::refusal::RefusalLines::new()));
         let sink = refusals.clone();
@@ -125,9 +130,37 @@ impl Runtime {
                         .ok()
                     })
             });
+        #[cfg(all(windows, any(test, feature = "test-support")))]
+        let sources = super::windows_test_support::current()
+            .and_then(|setup| {
+                let (context, db) = GIT_CONTEXT.with(|slot| slot.borrow().clone())?;
+                Sources::new(
+                    context,
+                    call.scopes.lifetime.stamp(),
+                    db,
+                    setup.consent,
+                    setup.vault,
+                    Arc::new(SocketAgent(
+                        call.upstream_ssh_auth_sock.as_ref().map(PathBuf::from),
+                    )),
+                    Arc::new(UnavailableEnrolledKeys),
+                    setup.lost,
+                    Arc::new(|_| {}),
+                )
+                .ok()
+            })
+            .or(sources);
         let backend = Arc::new(CallBackend { sources, refusals });
         let handler = Arc::new(Mutex::new(None::<helper::Handler>));
         let slot = handler.clone();
+        // Only a sandboxed command needs the extra access entry; without the
+        // sandbox its token is the user's own.
+        #[cfg(windows)]
+        let capability = matches!(plan, SpawnPlan::Launcher { .. })
+            .then(crate::local_secret::windows_job::CallCapability::generate)
+            .transpose()
+            .map_err(|_| ())?
+            .map(Arc::new);
         let listener = helper::Listener::bind_local(
             Program::Ssh,
             Arc::new(|_, _| Ok(())),
@@ -137,6 +170,8 @@ impl Runtime {
                     handler.ok_or(Refusal::SecretApprovalUnavailable)?(connection).await
                 })
             }),
+            #[cfg(windows)]
+            capability,
         )
         .map_err(|error| {
             #[cfg(test)]
@@ -160,17 +195,23 @@ impl Runtime {
             Program::Ssh,
         )
         .ok();
+        let home = crate::environment::non_empty_os_var("HOME")
+            .or_else(|| crate::environment::non_empty_os_var("USERPROFILE"))
+            .map(PathBuf::from)
+            .unwrap_or_default();
+        // The command doesn't run yet, so it can't have changed these files.
+        let known_hosts = Arc::new(KnownHosts::read(&home, &plan));
         let runtime = Self {
             listener,
             handler,
             backend,
             plan,
             environment: environment.clone(),
-            home: crate::environment::non_empty_os_var("HOME")
-                .or_else(|| crate::environment::non_empty_os_var("USERPROFILE"))
-                .map(PathBuf::from)
-                .unwrap_or_default(),
+            home,
+            known_hosts,
             ssh,
+            #[cfg(windows)]
+            paths: paths.clone(),
             #[cfg(all(unix, any(test, feature = "test-support")))]
             test_login: None,
         };
@@ -181,6 +222,8 @@ impl Runtime {
             if let Some(setup) = slot.borrow().as_ref() {
                 runtime.ssh = Some(setup.image.clone());
                 runtime.home = setup.home.clone();
+                let plan = setup.known_hosts_plan.as_ref().unwrap_or(&runtime.plan);
+                runtime.known_hosts = Arc::new(KnownHosts::read(&setup.home, plan));
                 runtime.plan =
                     trusted_binary::readonly_test_plan(setup.image.path().parent().unwrap());
                 runtime.test_login = Some(setup.login.clone());
@@ -198,8 +241,10 @@ impl Runtime {
                 plan: self.plan.clone(),
                 environment: self.environment.clone(),
                 home: self.home.clone(),
-                writable_roots: self.plan.local_secret_writable_roots(),
+                known_hosts: self.known_hosts.clone(),
                 invoking_uid: invoking_uid(),
+                #[cfg(windows)]
+                paths: self.paths.clone(),
             },
             self.backend.clone(),
             VERSIONS.get_or_init(Default::default).clone(),
@@ -219,11 +264,23 @@ impl Runtime {
         })
     }
 
+    #[cfg(windows)]
+    pub(super) fn capability(
+        &self,
+    ) -> Option<Arc<crate::local_secret::windows_job::CallCapability>> {
+        self.listener.capability()
+    }
+
+    #[cfg(windows)]
+    pub(super) fn client(&self) -> Option<super::windows_ssh::SshClient> {
+        super::windows_ssh::SshClient::new(self.ssh.as_ref()?.path())
+    }
+
     pub(super) fn inject_environment(&self, env: &mut HashMap<String, String>) {
         self.listener.inject_agent_environment(env);
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(any(all(test, unix), all(windows, any(test, feature = "test-support"))))]
     pub(super) fn endpoint(&self) -> &Path {
         self.listener.endpoint()
     }
@@ -254,6 +311,8 @@ pub struct TestSetup {
     pub lost: tokio::sync::watch::Receiver<bool>,
     pub image: trusted_binary::TrustedBinary,
     pub home: PathBuf,
+    /// Decides which known-hosts files count, instead of the call's own plan.
+    pub known_hosts_plan: Option<SpawnPlan>,
     pub login: Login,
 }
 
