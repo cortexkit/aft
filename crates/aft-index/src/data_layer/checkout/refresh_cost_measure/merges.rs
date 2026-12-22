@@ -12,8 +12,11 @@
 //! at once) or `cancel` (each refresh is cancelled part way, then finished).
 //! Run each mode in its own process and compare the lines. After the merges,
 //! `AFT_TEST_MERGES_FAN` (shares of the parsed files, as `0.25,0.5`) measures
-//! files declaring method names that this share of the files calls.
-//! `AFT_TEST_MERGES_REPO` names the Git checkout, by default this build's.
+//! files declaring method names that this share of the files calls, and
+//! `AFT_TEST_MERGES_EDITS` edits of many files at once: `200` edits 200
+//! files, `200+0.25` also adds such a declaring file.
+//! `AFT_TEST_MERGES_REPO` names the Git checkout, by default this build's,
+//! and `AFT_TEST_MERGES_LANG` (`ts` or `java`) its language if not Rust.
 //!
 //! Every measured step starts with a warm engine on a publication of the
 //! state before it.
@@ -226,20 +229,58 @@ fn measure_merge_refreshes() {
         publish(&checkout, &label);
         small_edit(&checkout, &format!("next edit after {label}"));
     }
-    let Ok(shares) = std::env::var("AFT_TEST_MERGES_FAN") else {
-        return;
+    let lang = match std::env::var("AFT_TEST_MERGES_LANG").as_deref() {
+        Ok("ts") => Lang::TypeScript,
+        Ok("java") => Lang::Java,
+        _ => Lang::Rust,
     };
+    let list = |name: &str| {
+        let list = std::env::var(name).unwrap_or_default();
+        list.split_terminator(',')
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+    let shares = list("AFT_TEST_MERGES_FAN").into_iter();
+    let shares = shares.map(|share| (0, share.parse().unwrap()));
+    let edits = list("AFT_TEST_MERGES_EDITS")
+        .into_iter()
+        .map(|edit| match edit.split_once('+') {
+            Some((files, share)) => (files.parse().unwrap(), share.parse().unwrap()),
+            None => (edit.parse().unwrap(), 0.0),
+        });
+    let steps = shares.chain(edits).collect::<Vec<(usize, f64)>>();
+    if steps.is_empty() {
+        return;
+    }
     let ranked = ranked_readers(&checkout);
-    let parsed = checkout.inspect_engine(|live| live.inputs.parses.len());
-    let parsed = parsed.unwrap().unwrap();
-    for (n, share) in shares.split(',').enumerate() {
-        let share = share.parse::<f64>().unwrap();
-        let (chosen, readers) = names_read_by(&ranked, (parsed as f64 * share) as usize);
-        let (path, text) = declaring_file(Lang::Rust, n, &chosen);
-        write(&checkout, &path, &text);
+    let extension = format!(".{}", lang.extension());
+    let parsed = checkout.inspect_engine(|live| live.inputs.parses.keys().cloned().collect());
+    let parsed: Vec<String> = parsed.unwrap().unwrap();
+    let sources = parsed
+        .iter()
+        .filter(|path| path.ends_with(&extension))
+        .collect::<Vec<_>>();
+    for (n, (edited, share)) in steps.into_iter().enumerate() {
+        for i in 0..edited {
+            let path = sources[i * sources.len() / edited];
+            let mut text = std::fs::read_to_string(root.join(path)).unwrap();
+            text.push_str(&match lang {
+                Lang::Rust => format!("\nfn measured_edit_{n}() {{}}\n"),
+                Lang::TypeScript => format!("\nfunction measuredEdit{n}() {{}}\n"),
+                Lang::Java => format!("\nclass MeasuredEdit{n} {{}}\n"),
+            });
+            write(&checkout, path, &text);
+        }
+        let wanted = (parsed.len() as f64 * share) as usize;
+        let (chosen, readers) = names_read_by(&ranked, wanted);
+        if !chosen.is_empty() {
+            let (path, text) = declaring_file(lang, n, &chosen);
+            write(&checkout, &path, &text);
+        }
         let label = format!(
-            "{mode} fan share={share} readers={readers} names={} parsed={parsed}",
-            chosen.len()
+            "{mode} edited={edited} fan share={share} readers={readers} names={} parsed={}",
+            chosen.len(),
+            parsed.len()
         );
         step(&checkout, &label, rebuild);
         publish(&checkout, &label);
