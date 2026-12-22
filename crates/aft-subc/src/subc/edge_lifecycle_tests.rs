@@ -1583,6 +1583,9 @@ async fn cancel_of_unrelated_corr_keeps_bg_events_stream_open() {
     daemon.finish().await;
 }
 
+#[cfg(unix)]
+#[path = "edge_call_yield_tests.rs"]
+mod call_yield_tests;
 #[path = "edge_ledger_lane_tests.rs"]
 mod edge_ledger_lane_tests;
 #[path = "edge_stop_order_tests.rs"]

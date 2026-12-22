@@ -430,6 +430,7 @@ pub struct YieldSignal {
     requested: AtomicBool,
     waiter: std::sync::Mutex<YieldWaiter>,
     restart: std::sync::Mutex<restart::WatchRestart>,
+    route: restart::RouteHold,
     stop_state: std::sync::atomic::AtomicU8,
     finished: tokio::sync::Notify,
 }
