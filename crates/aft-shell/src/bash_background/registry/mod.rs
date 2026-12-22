@@ -2392,6 +2392,9 @@ mod a02_tests;
 #[cfg(all(test, unix))]
 mod adopted_kill_race_tests;
 
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod app_launch_notice_tests;
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;

@@ -154,6 +154,10 @@ fn shown_on_macos(output: &str) -> bool {
     false
 }
 
+/// What a refused command printed, for tests that need one example.
+#[cfg(all(test, target_os = "linux"))]
+pub(super) const SAMPLE: &str = "sandbox-launch: profile=standard backend=bwrap unenforced=[]\nError connecting: Could not connect: Operation not permitted\n";
+
 #[cfg(test)]
 #[path = "app_launch_block_tests.rs"]
 mod tests;
