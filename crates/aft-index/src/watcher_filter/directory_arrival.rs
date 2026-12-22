@@ -364,8 +364,14 @@ mod tests {
         let (_temp, config, matcher) = fixture();
         let hidden = config.project_root.join("hidden");
         fs::DirBuilder::new().mode(0o000).create(&hidden).unwrap();
-        let paths = [hidden.clone()];
-        let result = expand(&config, &matcher, &paths, &mut intake::Intake::default());
+        let result = expand_with_limits(
+            &config,
+            &matcher,
+            std::slice::from_ref(&hidden),
+            &mut intake::Intake::default(),
+            ENTRY_LIMIT,
+            None,
+        );
         fs::set_permissions(&hidden, fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(result.unwrap(), vec![hidden]);
         let counts = config.counters.snapshot();
