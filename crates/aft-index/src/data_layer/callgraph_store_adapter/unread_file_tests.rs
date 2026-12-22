@@ -121,3 +121,61 @@ fn a_file_that_cannot_be_read_is_named() {
         json!([{"file": "caller.c", "reason": "could not be read"}])
     );
 }
+
+#[test]
+fn unread_files_the_request_may_not_read_are_neither_named_nor_counted() {
+    use aft_db::read_fence::{with_gate, with_root, ReadGate};
+
+    let answers = Answers::prepared(&[("sink.c", "int sink(int v) { return v; }\n")], |root| {
+        for folder in ["denied", "open"] {
+            std::fs::create_dir(root.join(folder)).unwrap();
+            let large = "// more lines\n".repeat(MORE_LINES);
+            std::fs::write(root.join(folder).join("large.c"), large).unwrap();
+            std::fs::write(root.join(folder).join("latin1.c"), b"/* caf\xe9 */\n").unwrap();
+        }
+    });
+    let sink = answers.root.join("sink.c");
+    let callers = callers_result(&answers.view.callgraph(), &sink, "sink", 1, true).unwrap();
+    let disclosed = |admitted: &dyn Fn(&str) -> bool| {
+        let mut reply = serialized_response("t", "callgraph", &callers);
+        coverage::disclose(&mut reply, &answers.view, &[&sink], admitted);
+        reply.data
+    };
+    // What a `sandbox.read_deny` entry for one folder does to a request.
+    let read_deny = |folder: &str, admitted: &dyn Fn(&str) -> bool| {
+        let root = answers.view.root().to_path_buf();
+        let denied = root.join(folder);
+        let gate = ReadGate::new(
+            root,
+            std::sync::Arc::new(move |path: &Path| !path.starts_with(&denied)),
+        );
+        with_root("t", || Ok(with_gate(gate, || disclosed(admitted)))).unwrap()
+    };
+
+    let everything = disclosed(&|_| true);
+    assert_eq!(everything["skipped_files_count"], 4, "{everything}");
+
+    for (denied_by, reply) in [
+        ("sandbox.read_deny", read_deny("denied", &|_| true)),
+        (
+            "the caller's own check",
+            disclosed(&|path| !path.starts_with("denied/")),
+        ),
+    ] {
+        assert_eq!(reply["complete"], false, "{denied_by}: {reply}");
+        assert_eq!(
+            reply["skipped_files"],
+            json!([
+                {"file": "open/large.c", "reason": "over the 4 MiB size limit"},
+                {"file": "open/latin1.c", "reason": "not valid UTF-8"},
+            ]),
+            "{denied_by}"
+        );
+        assert_eq!(reply["skipped_files_count"], 2, "{denied_by}: {reply}");
+    }
+
+    // With no readable one left, the reply doesn't hint at the others.
+    let none = read_deny("denied", &|path| !path.starts_with("open/"));
+    assert_eq!(none["skipped_files"], Value::Null, "{none}");
+    assert_eq!(none["skipped_files_count"], Value::Null, "{none}");
+}
