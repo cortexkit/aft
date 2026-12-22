@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::cache_freshness::FileFreshness;
+use crate::cache_freshness::SourceStamp;
 use crate::config::Config;
 use crate::parser::{LangId, SharedSymbolCache};
 
@@ -418,7 +418,7 @@ pub(crate) fn language_name(language: LangId) -> &'static str {
 pub struct FileContribution {
     pub category: InspectCategory,
     pub file_path: PathBuf,
-    pub freshness: FileFreshness,
+    pub freshness: SourceStamp,
     pub contribution: serde_json::Value,
     pub type_ref_names: BTreeSet<String>,
 }
@@ -427,14 +427,14 @@ impl FileContribution {
     pub fn new(
         category: InspectCategory,
         file_path: impl Into<PathBuf>,
-        freshness: FileFreshness,
+        freshness: impl Into<SourceStamp>,
         contribution: serde_json::Value,
     ) -> Self {
         let type_ref_names = type_ref_names_from_contribution(&contribution);
         Self {
             category,
             file_path: file_path.into(),
-            freshness,
+            freshness: freshness.into(),
             contribution,
             type_ref_names,
         }

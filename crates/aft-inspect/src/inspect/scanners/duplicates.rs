@@ -12,7 +12,7 @@ use tree_sitter::{Node, Parser, Tree};
 
 use super::duplicates_classifier::{is_anonymizable, node_cost, AnonymizeAs};
 use super::source_text::{read_source_text, write_skipped_files, SourceText, NOT_VALID_UTF8};
-use crate::cache_freshness;
+use crate::cache_freshness::SourceStamp;
 use crate::inspect::entry_points::TOP_PREVIEW_ITEMS;
 use crate::inspect::job::{is_test_tree_file, ExcludedTestTally};
 use crate::inspect::{
@@ -64,7 +64,7 @@ struct FileScan {
     /// Set when the file could not be analyzed at all (its bytes are not
     /// valid UTF-8). The aggregate names it in `skipped_files`.
     skipped_reason: Option<&'static str>,
-    freshness: cache_freshness::FileFreshness,
+    freshness: SourceStamp,
     line_count: u32,
     expected_duplicate: bool,
     generated: bool,
@@ -310,11 +310,7 @@ fn scan_file(job: &InspectJob, path: &Path) -> Result<Option<FileScan>, String> 
     let freshness = if parsed_hash == freshness.content_hash {
         freshness
     } else {
-        crate::cache_freshness::FileFreshness {
-            mtime: std::time::UNIX_EPOCH,
-            size: source.len() as u64,
-            content_hash: parsed_hash,
-        }
+        SourceStamp::unproven(parsed_hash)
     };
     let expected_duplicate = source.contains(EXPECTED_DUPLICATE_MARKER);
     let generated =
@@ -1350,15 +1346,10 @@ mod tests {
     }
 
     use super::*;
-    use crate::cache_freshness::FileFreshness;
     use serde_json::json;
 
-    fn freshness() -> FileFreshness {
-        FileFreshness {
-            mtime: std::time::SystemTime::UNIX_EPOCH,
-            size: 0,
-            content_hash: blake3::hash(b""),
-        }
+    fn freshness() -> SourceStamp {
+        SourceStamp::unproven(blake3::hash(b""))
     }
 
     /// Build a duplicates FileContribution from (start, end, cost, hash) fragments.

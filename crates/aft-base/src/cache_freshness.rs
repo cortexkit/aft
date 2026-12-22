@@ -85,6 +85,116 @@ pub struct FileFreshness {
     pub content_hash: blake3::Hash,
 }
 
+/// The state of a file when the text behind a cached entry was read. Take it
+/// before reading: an edit during or after the read then differs from it, and
+/// the entry is checked against the text's hash instead of being trusted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SourceStamp {
+    freshness: FileFreshness,
+    /// The Unix change time, which moves on every write and which tools that
+    /// restore a file's modification time can't set back. `None` when it
+    /// wasn't recorded: on Windows, where a rewrite can keep it too.
+    changed_ns: Option<i64>,
+}
+
+impl SourceStamp {
+    pub fn new(metadata: &fs::Metadata, content_hash: blake3::Hash) -> Self {
+        Self {
+            freshness: FileFreshness {
+                mtime: metadata.modified().unwrap_or(UNIX_EPOCH),
+                size: metadata.len(),
+                content_hash,
+            },
+            changed_ns: change_time_ns(metadata),
+        }
+    }
+
+    /// The state of `path` followed by a hash of its content. A file over the
+    /// hash limit gets a zero hash.
+    pub fn collect(path: &Path) -> std::io::Result<Self> {
+        let metadata = fs::metadata(path)?;
+        let content_hash = hash_file_if_small(path, metadata.len())?.unwrap_or_else(zero_hash);
+        Ok(Self::new(&metadata, content_hash))
+    }
+
+    /// A stamp for text whose file state at read time is unknown. No file
+    /// matches it, so the entry is rebuilt at its next check.
+    pub fn unproven(content_hash: blake3::Hash) -> Self {
+        Self {
+            freshness: FileFreshness {
+                mtime: UNIX_EPOCH,
+                size: 0,
+                content_hash,
+            },
+            changed_ns: Some(i64::MIN),
+        }
+    }
+
+    pub fn from_parts(freshness: FileFreshness, changed_ns: Option<i64>) -> Self {
+        Self {
+            freshness,
+            changed_ns,
+        }
+    }
+
+    pub fn with_hash(mut self, content_hash: blake3::Hash) -> Self {
+        self.freshness.content_hash = content_hash;
+        self
+    }
+
+    pub fn changed_ns(&self) -> Option<i64> {
+        self.changed_ns
+    }
+
+    pub fn matches_metadata(&self, metadata: &fs::Metadata) -> bool {
+        self.size == metadata.len()
+            && self.mtime == metadata.modified().unwrap_or(UNIX_EPOCH)
+            && (self.changed_ns.is_none() || self.changed_ns == change_time_ns(metadata))
+    }
+}
+
+impl std::ops::Deref for SourceStamp {
+    type Target = FileFreshness;
+
+    fn deref(&self) -> &FileFreshness {
+        &self.freshness
+    }
+}
+
+impl From<FileFreshness> for SourceStamp {
+    fn from(freshness: FileFreshness) -> Self {
+        Self::from_parts(freshness, None)
+    }
+}
+
+impl From<&FileFreshness> for SourceStamp {
+    fn from(freshness: &FileFreshness) -> Self {
+        (*freshness).into()
+    }
+}
+
+impl From<&SourceStamp> for SourceStamp {
+    fn from(stamp: &SourceStamp) -> Self {
+        *stamp
+    }
+}
+
+#[cfg(unix)]
+fn change_time_ns(metadata: &fs::Metadata) -> Option<i64> {
+    use std::os::unix::fs::MetadataExt;
+    Some(
+        metadata
+            .ctime()
+            .saturating_mul(1_000_000_000)
+            .saturating_add(metadata.ctime_nsec()),
+    )
+}
+
+#[cfg(not(unix))]
+fn change_time_ns(_metadata: &fs::Metadata) -> Option<i64> {
+    None
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FreshnessVerdict {
     HotFresh,
@@ -157,13 +267,6 @@ fn hash_small_reader(reader: impl std::io::Read) -> std::io::Result<(Option<blak
         }
         hasher.update(&buffer[..read]);
     }
-}
-
-pub fn metadata_matches(path: &Path, cached: &FileFreshness) -> std::io::Result<bool> {
-    let metadata = fs::metadata(path)?;
-    let new_size = metadata.len();
-    let new_mtime = metadata.modified().unwrap_or(UNIX_EPOCH);
-    Ok(new_size == cached.size && new_mtime == cached.mtime)
 }
 
 pub fn zero_hash() -> blake3::Hash {
@@ -624,9 +727,8 @@ pub mod tests {
         write(&path, b"bravo");
         filetime::set_file_mtime(&path, original_mtime).unwrap();
 
-        // Stat-diff freshness intentionally treats same-size, same-mtime edits as
-        // fresh; Tier-2's staleness ceiling heals this accepted residual with a
-        // periodic strict pass instead of hashing every file on each edit.
+        // `FileFreshness` holds no change time, so a same-size, same-mtime edit
+        // looks fresh without a strict check. `SourceStamp` can tell it apart.
         assert_eq!(verify_file(&path, &fresh), FreshnessVerdict::HotFresh);
         assert_eq!(verify_file_strict(&path, &fresh), FreshnessVerdict::Stale);
     }

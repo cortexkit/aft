@@ -2,13 +2,13 @@ use std::collections::{hash_map::Entry, BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Instant, UNIX_EPOCH};
+use std::time::Instant;
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::cache_freshness::{self, FileFreshness};
+use crate::cache_freshness::{self, SourceStamp};
 use crate::callgraph::{resolve_module_path, resolve_reexported_symbol_target};
 use crate::imports::specifier_imported_name;
 use crate::inspect::job::{
@@ -198,12 +198,10 @@ impl DeadCodeFileAnalyzer {
             relative_file,
             has_oxc_file,
         );
-        analysis.freshness = Some(crate::cache_freshness::FileFreshness {
-            mtime: metadata
-                .and_then(|metadata| metadata.modified().ok())
-                .unwrap_or(std::time::UNIX_EPOCH),
-            size: source.len() as u64,
-            content_hash: cache_freshness::hash_bytes(source.as_bytes()),
+        let hash = cache_freshness::hash_bytes(source.as_bytes());
+        analysis.freshness = Some(match &metadata {
+            Some(metadata) => SourceStamp::new(metadata, hash),
+            None => SourceStamp::unproven(hash),
         });
         #[cfg(test)]
         AFTER_ANALYSIS.with(|hook| {
@@ -459,11 +457,7 @@ impl FactSource<'_> {
         } else {
             // The facts are the content's the call graph read; nothing here
             // reads the file again to hash it.
-            fs::metadata(file).ok().map(|metadata| FileFreshness {
-                mtime: metadata.modified().unwrap_or(UNIX_EPOCH),
-                size: metadata.len(),
-                content_hash: cache_freshness::zero_hash(),
-            })
+            super::source_text::metadata_freshness(file).ok()
         };
         analysis
     }
@@ -681,15 +675,13 @@ fn gather_file_contribution(
     source: FactSource<'_>,
 ) -> FileContribution {
     let file_name = relative_path(&job.project_root, file);
+    let before_classifying = super::source_text::metadata_freshness(file);
     if super::source_text::graph_source_excluded(&job.project_root, file) {
         return FileContribution::new(
             InspectCategory::DeadCode,
             file.to_path_buf(),
-            super::source_text::metadata_freshness(file).unwrap_or(FileFreshness {
-                mtime: UNIX_EPOCH,
-                size: 0,
-                content_hash: cache_freshness::zero_hash(),
-            }),
+            before_classifying
+                .unwrap_or_else(|_| SourceStamp::unproven(cache_freshness::zero_hash())),
             json!({"file": file_name, "facts_format_version": DEAD_CODE_FACTS_FORMAT_VERSION,
                 "exports": [], "generated": false, "excluded_from_graph": true}),
         );
@@ -836,11 +828,7 @@ fn gather_file_contribution(
         .and_then(|facts| blake3::Hash::from_hex(&facts.content_hash).ok())
         .map(|hash| match freshness.as_ref() {
             Some(freshness) if freshness.content_hash == hash => *freshness,
-            _ => crate::cache_freshness::FileFreshness {
-                mtime: std::time::UNIX_EPOCH,
-                size: 0,
-                content_hash: hash,
-            },
+            _ => SourceStamp::unproven(hash),
         })
         .or(freshness);
 
@@ -854,18 +842,8 @@ fn gather_file_contribution(
 }
 
 fn oversized_file_contribution(file: &Path, file_name: &str) -> FileContribution {
-    let freshness = fs::metadata(file)
-        .ok()
-        .map(|metadata| FileFreshness {
-            mtime: metadata.modified().unwrap_or(UNIX_EPOCH),
-            size: metadata.len(),
-            content_hash: cache_freshness::zero_hash(),
-        })
-        .unwrap_or(FileFreshness {
-            mtime: UNIX_EPOCH,
-            size: 0,
-            content_hash: cache_freshness::zero_hash(),
-        });
+    let freshness = super::source_text::metadata_freshness(file)
+        .unwrap_or_else(|_| SourceStamp::unproven(cache_freshness::zero_hash()));
     FileContribution::new(
         InspectCategory::DeadCode,
         file.to_path_buf(),
@@ -4759,14 +4737,10 @@ fn language_for_file(file: &str) -> &'static str {
         .unwrap_or("unknown")
 }
 
-fn collect_freshness(file: &Path) -> FileFreshness {
+fn collect_freshness(file: &Path) -> SourceStamp {
     super::source_text::graph_source_freshness(file)
         .map(|(freshness, _permit)| freshness)
-        .unwrap_or_else(|_| FileFreshness {
-            mtime: UNIX_EPOCH,
-            size: 0,
-            content_hash: cache_freshness::zero_hash(),
-        })
+        .unwrap_or_else(|_| SourceStamp::unproven(cache_freshness::zero_hash()))
 }
 
 fn relative_path(project_root: &Path, path: &Path) -> String {

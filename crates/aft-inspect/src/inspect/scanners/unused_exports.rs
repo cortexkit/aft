@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -12,7 +11,7 @@ use super::source_text::{
     graph_source_freshness, read_graph_source_text, SourceText, GRAPH_TOO_LARGE,
     MAX_GRAPH_SOURCE_BYTES,
 };
-use crate::cache_freshness;
+use crate::cache_freshness::{zero_hash, SourceStamp};
 use crate::imports::{parse_imports, specifier_imported_name, ImportBlock, ImportStatement};
 use crate::inspect::job::{is_test_tree_file, ExcludedTestTally};
 use crate::inspect::oxc_engine::{
@@ -320,9 +319,11 @@ fn run_unused_exports_oxc_scan(
         .iter()
         .filter_map(|file| {
             let path = normalize_path(&file.file);
+            let facts = facts_by_file.get(&path)?;
             oxc_unused_exports_contribution(
                 &project_root,
-                facts_by_file.get(&path)?,
+                facts,
+                oxc_result.facts_stamp(facts),
                 parse_errors_by_file.get(&path),
                 &skipped_files_payload,
             )
@@ -496,7 +497,7 @@ fn run_unused_exports_oxc_scan(
         if facts_by_file.contains_key(&normalize_path(&error.file)) {
             continue;
         }
-        if let Some(contribution) = oxc_read_error_contribution(&project_root, error) {
+        if let Some(contribution) = oxc_read_error_contribution(&project_root, oxc_result, error) {
             contributions.push(contribution);
         }
     }
@@ -584,20 +585,23 @@ fn add_reexport_contexts(
 fn oxc_unused_exports_contribution(
     project_root: &Path,
     facts: &FileFacts,
+    freshness: SourceStamp,
     parse_errors: Option<&Vec<String>>,
     skipped_files: &[Value],
 ) -> Option<FileContribution> {
     if super::source_text::graph_source_excluded(project_root, &facts.path) {
-        return Some(excluded_file_scan(project_root, facts.path.clone())?.contribution);
+        let freshness = freshness.with_hash(zero_hash());
+        return Some(excluded_file_scan(project_root, facts.path.clone(), freshness).contribution);
     }
-    let (freshness, _permit) = graph_source_freshness(&facts.path).ok()?;
-    if freshness.size > MAX_GRAPH_SOURCE_BYTES {
+    // The file can have grown past the limit since its facts were read.
+    let now = super::source_text::metadata_freshness(&facts.path).ok()?;
+    if now.size > MAX_GRAPH_SOURCE_BYTES {
         return Some(
             oversized_file_scan(
                 project_root,
                 facts.path.clone(),
                 relative_string(project_root, &facts.path),
-                freshness,
+                now,
             )
             .contribution,
         );
@@ -669,6 +673,7 @@ fn oxc_unused_exports_contribution(
 
 fn oxc_read_error_contribution(
     project_root: &Path,
+    oxc_result: &OxcEngineResult,
     error: &OxcEngineError,
 ) -> Option<FileContribution> {
     let error_file_path = absolute_path(project_root, &error.file);
@@ -678,7 +683,7 @@ fn oxc_read_error_contribution(
     } else {
         normalize_path(&project_root.join(&relative_file))
     };
-    let freshness = freshness_for_oxc_error_file(&file_path)?;
+    let freshness = oxc_result.error_stamp(&file_path)?;
     let oversized = error.message == GRAPH_TOO_LARGE;
     let generated =
         !oversized && crate::inspect::generated::is_generated_file(project_root, &file_path);
@@ -704,15 +709,6 @@ fn oxc_read_error_contribution(
     ))
 }
 
-fn freshness_for_oxc_error_file(path: &Path) -> Option<cache_freshness::FileFreshness> {
-    let metadata = fs::metadata(path).ok()?;
-    Some(cache_freshness::FileFreshness {
-        mtime: metadata.modified().unwrap_or(std::time::UNIX_EPOCH),
-        size: metadata.len(),
-        content_hash: cache_freshness::zero_hash(),
-    })
-}
-
 fn contribution_with_relative_file(
     project_root: &Path,
     mut contribution: Value,
@@ -733,8 +729,9 @@ fn scan_non_js_empty_file(path: &Path, project_root: &Path) -> Option<FileScan> 
         return None;
     }
     if is_js_ts_path(&file_path) {
+        let freshness = super::source_text::metadata_freshness(&file_path).ok()?;
         if super::source_text::graph_source_excluded(project_root, &file_path) {
-            return excluded_file_scan(project_root, file_path);
+            return Some(excluded_file_scan(project_root, file_path, freshness));
         }
         return None;
     }
@@ -826,8 +823,9 @@ fn scan_file(path: &Path, project_root: &Path) -> Option<FileScan> {
     }
 
     let relative_file = relative_string(project_root, &file_path);
+    let freshness = super::source_text::metadata_freshness(&file_path).ok()?;
     if super::source_text::graph_source_excluded(project_root, &file_path) {
-        return excluded_file_scan(project_root, file_path);
+        return Some(excluded_file_scan(project_root, file_path, freshness));
     }
     let (freshness, _permit) = graph_source_freshness(&file_path).ok()?;
     if freshness.size > MAX_GRAPH_SOURCE_BYTES {
@@ -919,7 +917,7 @@ fn oversized_file_scan(
     _project_root: &Path,
     file_path: PathBuf,
     relative_file: String,
-    freshness: cache_freshness::FileFreshness,
+    freshness: SourceStamp,
 ) -> FileScan {
     FileScan {
         contribution: FileContribution::new(
@@ -938,10 +936,9 @@ fn oversized_file_scan(
     }
 }
 
-fn excluded_file_scan(project_root: &Path, file_path: PathBuf) -> Option<FileScan> {
+fn excluded_file_scan(project_root: &Path, file_path: PathBuf, freshness: SourceStamp) -> FileScan {
     let relative_file = relative_string(project_root, &file_path);
-    let freshness = super::source_text::metadata_freshness(&file_path).ok()?;
-    Some(FileScan {
+    FileScan {
         contribution: FileContribution::new(
             InspectCategory::UnusedExports,
             file_path.clone(),
@@ -954,14 +951,14 @@ fn excluded_file_scan(project_root: &Path, file_path: PathBuf) -> Option<FileSca
         imports: Vec::new(),
         skipped_language: None,
         generated: false,
-    })
+    }
 }
 
 fn empty_file_scan(
     project_root: &Path,
     file_path: PathBuf,
     relative_file: String,
-    freshness: cache_freshness::FileFreshness,
+    freshness: SourceStamp,
     skipped_language: Option<&'static str>,
 ) -> FileScan {
     let generated = crate::inspect::generated::is_generated_file(project_root, &file_path);
@@ -1710,9 +1707,10 @@ fn relative_string(project_root: &Path, path: &Path) -> String {
         return slash_path(relative);
     }
 
-    if let (Ok(canonical_root), Ok(canonical_path)) =
-        (fs::canonicalize(project_root), fs::canonicalize(path))
-    {
+    if let (Ok(canonical_root), Ok(canonical_path)) = (
+        std::fs::canonicalize(project_root),
+        std::fs::canonicalize(path),
+    ) {
         let canonical_root = normalize_path(&canonical_root);
         let canonical_path = normalize_path(&canonical_path);
         if let Ok(relative) = canonical_path.strip_prefix(&canonical_root) {
@@ -1744,6 +1742,7 @@ fn line_number(node: &Node) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     use std::sync::{Arc, RwLock};
 
@@ -2027,7 +2026,7 @@ export function bannerUnused() {}
             file: paths[0].clone(),
             message: "fixture parse error".to_string(),
         };
-        let error_contribution = oxc_read_error_contribution(&root, &error)
+        let error_contribution = oxc_read_error_contribution(&root, &oxc_result, &error)
             .expect("readable error file produces a contribution");
         assert_eq!(
             error_contribution
