@@ -546,9 +546,11 @@ impl Loaded {
                     let segment = snapshot
                         .open_shared_segment(entry.id, &parts.known, parts.cache)
                         .map_err(store_error)?;
-                    if VectorSegment::open(&segment)
-                        .map_err(store_error)?
-                        .is_none()
+                    // Only the section list: opening the vectors reads and
+                    // checks every scan row, which building the index does.
+                    if !segment
+                        .sections()
+                        .any(|(_, section)| is_vector_section(&section))
                     {
                         other.insert(entry.id);
                         continue;
@@ -2558,11 +2560,15 @@ impl MergeLimits {
 /// Whether `segment` holds vectors and nothing else, so no text, record or
 /// fragment is read from it.
 pub(super) fn vector_only(segment: &Segment) -> bool {
-    segment.sections().all(|(_, section)| {
-        aft_store::vector::KNOWN
-            .iter()
-            .any(|known| known.kind == section.id.kind)
-    })
+    segment
+        .sections()
+        .all(|(_, section)| is_vector_section(&section))
+}
+
+fn is_vector_section(section: &aft_store::segment::SectionInfo) -> bool {
+    aft_store::vector::KNOWN
+        .iter()
+        .any(|known| known.kind == section.id.kind)
 }
 
 fn merge_now_ms() -> u64 {
@@ -3509,6 +3515,44 @@ mod tests {
         let (surveys, members, _) = work(&plane);
         assert_eq!((surveys, members), (1, 1), "new vectors must be read");
         assert_eq!(answer(&plane), before);
+    }
+
+    /// Opening a segment's vectors reads and checks every scan row, so a
+    /// plane does it once for each new vector segment, and never for one
+    /// that holds no vectors.
+    #[test]
+    fn a_new_generation_checks_only_its_new_vectors_and_only_once() {
+        use aft_store::vector::scan_checks_for_test;
+
+        let store = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        project(root.path());
+        let checkout = bind(store.path(), root.path());
+        let plane = VectorPlane::new(Arc::clone(&checkout), producer(), 100);
+        fill(&plane, &mut Recorder::default(), 100);
+        let refresh_checks = || {
+            let before = scan_checks_for_test();
+            plane.refresh().unwrap();
+            assert_eq!(
+                plane.loaded.lock().unwrap().generation,
+                checkout.vector_parts().family.newest_generation().unwrap()
+            );
+            scan_checks_for_test() - before
+        };
+        for text in ["first", "second"] {
+            let mut vectors = VectorSectionsBuilder::new(producer().model).unwrap();
+            vectors
+                .add_vector(TextDigest::of(text.as_bytes()), &vector_of(text))
+                .unwrap();
+            publish_vectors(&checkout, vectors).unwrap();
+            assert_eq!(refresh_checks(), 1, "{text}");
+            assert!(plane.stored_vector(text).unwrap().is_some());
+        }
+        write(root.path(), "src/added.rs", "pub fn added() {}\n");
+        checkout.record_paths(&[b"src/added.rs".to_vec()]).unwrap();
+        checkout.refresh_callgraph().unwrap();
+        assert!(checkout.publish_changes().unwrap().is_some());
+        assert_eq!(refresh_checks(), 0, "a segment without vectors");
     }
 
     #[test]
