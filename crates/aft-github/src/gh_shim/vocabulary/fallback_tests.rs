@@ -2,43 +2,16 @@ use super::*;
 use serde_json::json;
 
 const READ_OTHER: &str = "github.repo.read_other";
-// Computed outside this crate from the record in `read_other`, with sorted-key
-// compact JSON and SHA-256, so an error in the loader's hashing can't hide here.
-const READ_OTHER_DIGEST: &str = "1b3b9bbddcf689da0e448ed7718f2f1bbb7b4adf4724d113dcd89c790f490354";
-const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+const READ_OTHER_DIGEST: &str = "04419c85b09e95dc34f4cd04bfb5fdf4d0611e1139295af761cde7a47268a083";
+/// The vocabulary that shipped before the fallback kind existed.
+const V1_1: &[u8] = include_bytes!("../../../fixtures/gh_shim/github-vocabulary-v1.1.json");
+/// Repository reads with the kind they select in the embedded vocabulary, or
+/// "refused". The provider runs the same file against its own matcher.
+const SELECTION: &str = include_str!("../../../fixtures/gh_shim/github-read-selection-v1.3.json");
 
-fn read_other() -> Value {
-    json!({
-        "kind": READ_OTHER,
-        "fallback": true,
-        "class": "read",
-        "approval": "none",
-        "identity": "agent",
-        "ownership": null,
-        "consent": null,
-        "credential": {"github_permissions": {"contents": "read", "metadata": "read"}},
-        "requests": [{"rest": {
-            "host": "api.github.com",
-            "method": "GET",
-            "path": "/repos/{owner}/{repo}/{path*}"
-        }}]
-    })
-}
-
-/// The embedded vocabulary in the v1.3 format plus the fallback kind.
+/// The embedded vocabulary, for tests that change one kind in it.
 fn document() -> Value {
-    let mut document: Value = serde_json::from_slice(BYTES).unwrap();
-    document["kind"] = json!("github-vocabulary/v1.3");
-    add_read(&mut document, read_other(), READ_OTHER_DIGEST);
-    document
-}
-
-fn add_read(document: &mut Value, record: Value, digest: &str) {
-    let id = record["kind"].clone();
-    document["kinds"].as_array_mut().unwrap().push(record);
-    document["actions"].as_array_mut().unwrap().push(json!({
-        "id": id, "definition": [id], "definition_digest": digest, "effect": "read"
-    }));
+    serde_json::from_slice(BYTES).unwrap()
 }
 
 fn kind<'a>(document: &'a mut Value, id: &str) -> &'a mut Value {
@@ -88,88 +61,129 @@ fn selected<'a>(vocabulary: &'a Vocabulary, path: &str) -> Option<&'a str> {
     repo_get::selected_kind(&vocabulary.kinds, &read(path))
 }
 
-/// Reads that no kind in the embedded file covers.
-fn uncovered() -> Vec<String> {
-    let mut paths: Vec<String> = [
-        "pulls",
-        "pulls?state=all&head=a:b",
-        "compare/a...b",
-        "compare/v1.0:main...fork:topic",
-        "check-suites/5",
-        "actions/runs/5/attempts/1",
-        "contents/.github/workflows?ref=x",
-        "branches/main",
-    ]
-    .map(String::from)
-    .into();
-    paths.push(format!("git/trees/{SHA}:crates"));
-    paths.push(format!("commits/{SHA}/pulls"));
-    paths
+fn selection_cases() -> Vec<Value> {
+    let selection: Value = serde_json::from_str(SELECTION).unwrap();
+    assert_eq!(
+        selection["vocabulary_sha256"],
+        format!("{:x}", Sha256::digest(BYTES))
+    );
+    let cases = selection["cases"].as_array().unwrap();
+    cases
+        .iter()
+        .map(|case| {
+            json!({
+                "expected": case["expected"],
+                "request": {
+                    "action": "github.repo.get",
+                    "repository": selection["repository"],
+                    "args": {"path": case["path"], "query": case["query"]}
+                }
+            })
+        })
+        .collect()
 }
 
-/// Every repository GET kind of the embedded file with a path that fits it.
-fn covered() -> Vec<(String, String)> {
-    let mut paths = Vec::new();
-    for kind in &loaded().unwrap().kinds {
-        let rest = &kind["requests"][0]["rest"];
-        let Some(suffix) = rest["path"]
-            .as_str()
-            .and_then(|path| path.strip_prefix("/repos/{owner}/{repo}/"))
-            .filter(|_| kind["class"] == "read")
-        else {
+#[test]
+fn the_embedded_vocabulary_selects_the_listed_kind_for_every_read() {
+    let mut kinds = std::collections::BTreeSet::new();
+    for case in selection_cases() {
+        let request = &case["request"];
+        let path_accepted =
+            serde_json::from_value::<crate::gh_shim::read_contract::Request>(request.clone())
+                .unwrap()
+                .validate()
+                .is_ok();
+        let digest = path_accepted
+            .then(|| read_request_digest(request).ok().flatten())
+            .flatten();
+        let expected = case["expected"].as_str().unwrap();
+        if expected == "refused" {
+            assert_eq!(digest, None, "{request}");
             continue;
+        }
+        kinds.insert(expected.to_string());
+        let pinned = if expected == READ_OTHER {
+            READ_OTHER_DIGEST
+        } else {
+            loaded().unwrap().actions[expected]
+                .definition_digest
+                .as_str()
         };
-        let path = suffix
-            .replace("{number}", "7")
-            .replace("{id}", "42")
-            .replace("{name}", "main")
-            .replace("{ref*}", "heads/main");
-        assert!(!path.contains('{'), "no example value for {path}");
-        paths.push((path, kind["kind"].as_str().unwrap().to_string()));
+        assert_eq!(digest, Some(pinned), "{request}");
+        // The empty path names the repository itself and has a fixed action.
+        if request["args"]["path"] != "" {
+            assert_eq!(
+                repo_get::selected_kind(&loaded().unwrap().kinds, request),
+                Some(expected),
+                "{request}"
+            );
+        }
     }
-    assert_eq!(paths.len(), 27);
-    paths
+    for kind in &loaded().unwrap().kinds {
+        let in_repository = kind["requests"][0]["rest"]["path"]
+            .as_str()
+            .is_some_and(|path| path.starts_with("/repos/"));
+        if kind["class"] == "read" && in_repository {
+            let id = kind["kind"].as_str().unwrap();
+            assert!(kinds.contains(id), "no listed read selects {id}");
+        }
+    }
 }
 
 #[test]
-fn reads_without_their_own_kind_use_the_fallback_and_its_digest() {
-    let vocabulary = Vocabulary::load(&serde_json::to_vec(&document()).unwrap()).unwrap();
-    for path in uncovered() {
-        assert_eq!(selected(&vocabulary, &path), Some(READ_OTHER), "{path}");
+fn every_read_and_write_that_had_a_digest_before_the_fallback_keeps_it() {
+    use crate::gh_shim::plexus_contract_judge::{load_vectors, ContractExpect};
+
+    assert_eq!(
+        format!("{:x}", Sha256::digest(V1_1)),
+        "28969cee3d732f0eb54e6c015199489d8c12bac4a060d756130b4a17c0056b7e"
+    );
+    let before = Vocabulary::load(V1_1).unwrap();
+    let now = loaded().unwrap();
+    assert_eq!(before.actions.len(), 56);
+    for (id, action) in &before.actions {
         assert_eq!(
-            vocabulary.read_request_digest(&read(&path)),
-            Ok(Some(READ_OTHER_DIGEST)),
-            "{path}"
+            now.actions[id].definition_digest, action.definition_digest,
+            "{id}"
         );
+        assert_eq!(now.actions[id].effect, action.effect, "{id}");
     }
-}
-
-#[test]
-fn every_specific_kind_keeps_its_reads_and_its_digest() {
-    let vocabulary = load(document()).unwrap();
-    for (path, id) in covered() {
-        assert_eq!(selected(&vocabulary, &path), Some(id.as_str()), "{path}");
-        let digest = vocabulary.read_request_digest(&read(&path));
-        assert_eq!(digest, read_request_digest(&read(&path)), "{path}");
-        assert_eq!(
-            digest,
-            Ok(Some(
-                loaded().unwrap().actions[&id].definition_digest.as_str()
-            )),
-            "{path}"
-        );
+    let mut reads = 0;
+    for case in selection_cases() {
+        let request = &case["request"];
+        match before.read_request_digest(request) {
+            Ok(digest) => {
+                assert!(digest.is_some());
+                assert_eq!(read_request_digest(request), Ok(digest), "{request}");
+                reads += 1;
+            }
+            Err(()) => assert!(
+                case["expected"] == READ_OTHER || case["expected"] == "refused",
+                "{request}"
+            ),
+        }
     }
-}
-
-#[test]
-fn the_embedded_vocabulary_still_refuses_what_it_does_not_name() {
-    for path in uncovered().iter().map(String::as_str).chain([
-        "issues/42?page=2",
-        "pulls/7/files?state=all",
-        "branches/feature%2Ftopic",
-    ]) {
-        assert_eq!(read_request_digest(&read(path)), Err(()), "{path}");
+    assert!(reads >= 28, "{reads}");
+    for (id, args) in [
+        ("github.search.code", json!({"q": "needle"})),
+        ("github.search.issues", json!({"q": "needle"})),
+        ("github.actions.job_log", json!({"job_id": 42})),
+    ] {
+        let request = json!({"action": id, "repository": "cortexkit/aft", "args": args});
+        let digest = before.read_request_digest(&request);
+        assert!(matches!(digest, Ok(Some(_))), "{id}");
+        assert_eq!(read_request_digest(&request), digest, "{id}");
     }
+    let mut writes = 0;
+    for vector in load_vectors() {
+        let digest = before.write_digest(&vector.request);
+        assert_eq!(write_digest(&vector.request), digest, "{}", vector.name);
+        if vector.expect == ContractExpect::Accepted {
+            assert!(digest.is_some(), "{}", vector.name);
+            writes += 1;
+        }
+    }
+    assert!(writes > 0);
 }
 
 #[test]
@@ -209,7 +223,7 @@ fn a_restricted_kind_keeps_its_path_from_the_fallback() {
 fn a_get_kind_of_another_class_keeps_its_path_only_when_restricted() {
     let with = |method: &str, approval: &str| {
         let mut document = document();
-        let mut other = read_other();
+        let mut other = kind(&mut document, READ_OTHER).clone();
         other.as_object_mut().unwrap().remove("fallback");
         other["kind"] = json!("another.class");
         other["class"] = json!("speech");
@@ -322,7 +336,7 @@ fn the_fallback_member_is_part_of_the_definition_digest() {
 
 #[test]
 fn formats_with_and_without_a_fallback_are_told_apart() {
-    let mut without: Value = serde_json::from_slice(BYTES).unwrap();
+    let mut without: Value = serde_json::from_slice(V1_1).unwrap();
     without["kind"] = json!("github-vocabulary/v1.3");
     assert!(load(without.clone()).is_ok());
     for format in ["github-vocabulary/v1.2", "github-vocabulary/v1.30"] {
@@ -387,7 +401,7 @@ fn an_invalid_fallback_invalidates_the_whole_vocabulary() {
     assert_eq!(error(&|kind| kind["requests"] = json!([])), one_get);
 
     let mut document = document();
-    let mut second = read_other();
+    let mut second = kind(&mut document, READ_OTHER).clone();
     second["kind"] = json!("github.repo.read_more");
     document["kinds"].as_array_mut().unwrap().push(second);
     assert_eq!(
