@@ -46,6 +46,10 @@ fn check(root: &Path, worker: bool) {
                 appears(&marker),
                 "{label}: the app must start here for this test to mean anything"
             );
+            // Without the rule the same message has another cause.
+            let printed =
+                "echo '_LSOpenURLsWithCompletionHandler() failed with error -54.' >&2; exit 1";
+            let (task, transcript) = shell.finish_task(mode, printed, false);
             assert!(!task.app_launch_blocked, "{label}: {transcript}");
             continue;
         }

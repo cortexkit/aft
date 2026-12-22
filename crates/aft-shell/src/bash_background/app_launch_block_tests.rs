@@ -81,7 +81,6 @@ fn macos_refusals_are_recognized() {
         "_LSOpenURLsWithCompletionHandler() failed with error -54.",
         "_LSOpenURLsWithCompletionHandler() failed for the application /tmp/Marker.app with error -54 for the file /tmp/file.txt.",
         "_LSOpenURLsWithCompletionHandler() failed with error -54 for the URL https://example.invalid/.",
-        "The application /tmp/Marker.app cannot be opened for an unexpected reason, error=Error Domain=NSOSStatusErrorDomain Code=-54 \"permErr\"",
         "105:111: execution error: File permission error. (-54)",
         "/tmp/sample.scpt:0:40: execution error: File permission error. (-54)",
         "33:37: execution error: Finder got an error: Application isn\u{2019}t running. (-600)",

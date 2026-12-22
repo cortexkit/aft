@@ -12,15 +12,15 @@ fn occurrences(text: &str) -> usize {
 
 #[test]
 fn a_refused_app_launch_adds_its_line_once_to_the_completion() {
-    for (native, code, expected) in [(true, 1, true), (true, 0, false), (false, 1, false)] {
-        let label = format!("native={native} exit={code}");
+    for (denied, code, expected) in [(true, 1, true), (true, 0, false), (false, 1, false)] {
+        let label = format!("denied={denied} exit={code}");
         let registry = BgTaskRegistry::default();
         let dir = tempfile::tempdir().unwrap();
         let task = lifecycle_running_fixture(&registry, &dir);
         std::fs::write(&task.paths.stderr, SAMPLE).unwrap();
         {
             let mut state = task.lock_state().unwrap();
-            state.metadata.sandbox_native = native;
+            state.metadata.app_launch_denied = denied;
             state.metadata.notify_on_completion = true;
             write_task(&task.paths.json, &state.metadata).unwrap();
         }
@@ -53,7 +53,7 @@ fn a_terminal_screen_and_a_restarted_daemon_show_the_same_refusal() {
     let dir = tempfile::tempdir().unwrap();
     let task = lifecycle_running_fixture(&registry, &dir);
     let mut metadata = task.lock_state().unwrap().metadata.clone();
-    metadata.sandbox_native = true;
+    metadata.app_launch_denied = true;
     metadata.mode = BgMode::Pty;
     std::fs::write(&task.paths.pty, SAMPLE.replace('\n', "\r\n")).unwrap();
     let screen = BgBuffer::registered(&task.paths, BgMode::Pty);
@@ -66,6 +66,6 @@ fn a_terminal_screen_and_a_restarted_daemon_show_the_same_refusal() {
         None,
     );
     assert!(ended.app_launch_blocked);
-    metadata.sandbox_native = false;
-    assert!(!blocked(&metadata, &screen), "an unsandboxed command");
+    metadata.app_launch_denied = false;
+    assert!(!blocked(&metadata, &screen), "a command without the rule");
 }

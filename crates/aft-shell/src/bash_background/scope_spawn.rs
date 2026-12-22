@@ -8,6 +8,7 @@ use std::process::{Command, Stdio};
 
 pub(super) fn attach_sandbox_metadata(metadata: &mut PersistedTask, spawn_plan: &SpawnPlan) {
     metadata.sandbox_native = spawn_plan.is_native_launcher();
+    metadata.app_launch_denied = spawn_plan.denies_app_launch();
     metadata.sandbox_temp_dir = spawn_plan.temp_dir().map(Path::to_path_buf);
 }
 

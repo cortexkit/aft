@@ -31,7 +31,7 @@ pub(super) fn record(metadata: &mut PersistedTask, buffer: &BgBuffer) {
 /// Whether the output of a command that exited with an error shows that the
 /// sandbox refused to open something. The caller checks the exit code.
 pub(super) fn blocked(metadata: &PersistedTask, buffer: &BgBuffer) -> bool {
-    if !metadata.sandbox_native
+    if !metadata.app_launch_denied
         || metadata.remote.is_some()
         || !cfg!(any(target_os = "macos", target_os = "linux"))
     {
@@ -65,37 +65,38 @@ struct SessionBus {
 }
 
 impl SessionBus {
+    #[cfg(not(unix))]
     fn on_this_computer() -> Self {
-        let mut bus = Self::default();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::FileTypeExt as _;
-            let is_socket = |path: &std::path::Path| {
-                std::fs::metadata(path).is_ok_and(|metadata| metadata.file_type().is_socket())
-            };
-            let login = crate::sandbox_profile::LoginSession::from_env();
-            // SAFETY: geteuid has no preconditions and cannot fail.
-            let own = format!("/run/user/{}", unsafe { libc::geteuid() });
-            let mut candidates = vec![std::path::Path::new(&own).join("bus")];
-            candidates.extend(
-                login
-                    .runtime_dir
-                    .map(|dir| std::path::Path::new(&dir).join("bus")),
-            );
-            candidates.extend(
-                login
-                    .bus_address
-                    .iter()
-                    .flat_map(|list| list.split(';'))
-                    .filter_map(|address| address.strip_prefix("unix:path="))
-                    .filter_map(|rest| rest.split(',').next())
-                    .map(std::path::PathBuf::from),
-            );
-            candidates.retain(|path| is_socket(path));
-            bus.session = candidates;
-            bus.system = is_socket(std::path::Path::new("/run/dbus/system_bus_socket"));
+        Self::default()
+    }
+
+    #[cfg(unix)]
+    fn on_this_computer() -> Self {
+        use std::os::unix::fs::FileTypeExt as _;
+        use std::path::{Path, PathBuf};
+        let is_socket = |path: &Path| {
+            std::fs::metadata(path).is_ok_and(|metadata| metadata.file_type().is_socket())
+        };
+        let login = crate::sandbox_profile::LoginSession::from_env();
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let own = PathBuf::from(format!("/run/user/{}", unsafe { libc::geteuid() }));
+        let named = login
+            .bus_address
+            .iter()
+            .flat_map(|list| list.split(';'))
+            .filter_map(|address| address.strip_prefix("unix:path=")?.split(',').next())
+            .map(PathBuf::from);
+        let session = [Some(own), login.runtime_dir.map(PathBuf::from)]
+            .into_iter()
+            .flatten()
+            .map(|dir| dir.join("bus"))
+            .chain(named)
+            .filter(|path| is_socket(path))
+            .collect();
+        Self {
+            session,
+            system: is_socket(Path::new("/run/dbus/system_bus_socket")),
         }
-        bus
     }
 }
 
@@ -156,17 +157,11 @@ fn shown_on_linux(output: &str, bus: impl FnOnce() -> SessionBus) -> bool {
 /// person's language, so only the numbers count there.
 fn shown_on_macos(output: &str) -> bool {
     lines(output).iter().any(|line| {
-        // open, up to macOS 26
+        // open
         if let Some(rest) = line.strip_prefix("_LSOpenURLsWithCompletionHandler() failed ") {
             return rest
                 .split_once("with error -54")
                 .is_some_and(|(_, end)| end.starts_with(['.', ' ']));
-        }
-        // open, from macOS 27
-        if let Some(rest) = line.strip_prefix("The application ") {
-            return rest.contains(
-                "cannot be opened for an unexpected reason, error=Error Domain=NSOSStatusErrorDomain Code=-54 ",
-            );
         }
         // osascript, which puts the script's name and position in front
         line.split_once("execution error: ")

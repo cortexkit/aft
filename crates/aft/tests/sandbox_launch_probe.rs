@@ -527,7 +527,8 @@ fn assert_linux_unenforced_warning(output: &Output) {
         "expected one structured warning: {stderr}"
     );
     assert!(
-        warnings[0].starts_with("sandbox-launch: unenforced=[nested_write_deny,socket_deny]"),
+        warnings[0]
+            .starts_with("sandbox-launch: unenforced=[app_launch,nested_write_deny,socket_deny]"),
         "unexpected structured warning: {}",
         warnings[0]
     );
@@ -570,7 +571,7 @@ fn dangling_socket_deny_launches_with_linux_limitation_warning() {
     assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "SHELL_RAN");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("sandbox-launch: unenforced=[socket_deny]"),
+        stderr.contains("sandbox-launch: unenforced=[app_launch,socket_deny]"),
         "{stderr}"
     );
     assert!(!target.exists());
