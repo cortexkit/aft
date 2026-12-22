@@ -37,6 +37,7 @@ mod nix;
 pub mod outline_facts;
 mod reusable;
 mod swift;
+mod symbol_table;
 #[cfg(any(test, feature = "test-support"))]
 pub use freshness::{fresh_file_stamp, Stamp};
 #[cfg(not(any(test, feature = "test-support")))]
@@ -1091,7 +1092,6 @@ pub struct SymbolCache {
     generation: u64,
     // Revisions distinguish real entry changes from successful parses that reuse cached data.
     mutation_revision: u64,
-    persisted_revision: u64,
     project_root: Option<PathBuf>,
 }
 
@@ -1176,7 +1176,6 @@ impl SymbolCache {
             symbol_count: 0,
             generation: 0,
             mutation_revision: 0,
-            persisted_revision: 0,
             project_root: None,
         }
     }
@@ -1405,18 +1404,6 @@ impl SymbolCache {
             self.symbol_count = self.symbol_count.saturating_sub(previous.symbols.len());
             self.mutation_revision = self.mutation_revision.wrapping_add(1);
         }
-    }
-
-    /// Clear all entries and advance the generation to ignore stale background writers.
-    pub fn reset(&mut self) -> u64 {
-        self.entries.clear();
-        self.entry_bytes = 0;
-        self.symbol_count = 0;
-        self.project_root = None;
-        self.generation = self.generation.wrapping_add(1);
-        self.mutation_revision = 0;
-        self.persisted_revision = 0;
-        self.generation
     }
 
     /// Current generation token.

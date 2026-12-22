@@ -6467,14 +6467,6 @@ impl AppContext {
         Arc::clone(&self.symbol_cache)
     }
 
-    /// Clear the shared symbol cache and return the new active generation.
-    pub fn reset_symbol_cache(&self) -> u64 {
-        self.symbol_cache
-            .write()
-            .map(|mut cache| cache.reset())
-            .unwrap_or(0)
-    }
-
     /// Access the semantic search index.
     pub fn semantic_index(&self) -> &RwLock<Option<SemanticIndex>> {
         &self.semantic_index
@@ -7263,6 +7255,7 @@ impl AppContext {
         *self.semantic_embedding_model.lock() = None;
         self.inspect_manager.evict_idle_caches();
         self.reset_symbol_cache();
+        self.clear_callgraph_admission();
         self.clear_tsconfig_membership_cache();
         self.backup.lock().release_memory();
         true

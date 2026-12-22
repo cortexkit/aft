@@ -191,6 +191,8 @@ mod callgraph_session_latency_bench;
 mod callgraph_side_copies_tests;
 pub(crate) mod data_callgraph;
 pub(crate) mod data_search;
+#[cfg(test)]
+mod idle_eviction_tests;
 pub mod parent_query;
 #[cfg(test)]
 mod parent_query_tests;

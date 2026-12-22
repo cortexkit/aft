@@ -122,6 +122,14 @@ impl AppContext {
         let Some(data_children) = self.data_children.try_lock_for_idle_release() else {
             return false;
         };
+        // Held while a request settles which files it may read, so a refusal
+        // here leaves that request's state whole.
+        let Some(mut admission) = self.side_callgraphs.try_lock_session_admission() else {
+            return false;
+        };
+        let Some(mut symbol_cache) = try_write_unpoisoned(&self.symbol_cache) else {
+            return false;
+        };
         if !self.search_exact_memo.try_clear_idle() {
             return false;
         }
@@ -153,6 +161,9 @@ impl AppContext {
             // Release the engine without removing the saved side-copy state.
             std::mem::take(&mut *side_callgraphs),
             data_children.take(),
+            // Both are rebuilt by the next query that needs them.
+            std::mem::take(&mut *admission),
+            symbol_cache.take_for_reset(),
         );
         self.semantic_refresh_epoch.fetch_add(1, Ordering::SeqCst);
         self.semantic_refresh_build_epoch.store(0, Ordering::SeqCst);
@@ -165,6 +176,8 @@ impl AppContext {
             data_checkout,
             data_external,
             side_callgraphs,
+            admission,
+            symbol_cache,
         ));
         // Checkout, native session and worker teardown may block the frame loop.
         let queued = aft_index::data_layer::owner_memory::track_detached_drop(
@@ -186,9 +199,16 @@ impl AppContext {
             });
         drop((semantic_index, backup));
         self.inspect_manager.evict_idle_caches();
-        self.reset_symbol_cache();
         self.clear_tsconfig_membership_cache();
         true
+    }
+
+    /// Clear the shared symbol cache and return the new active generation.
+    pub fn reset_symbol_cache(&self) -> u64 {
+        self.symbol_cache
+            .write()
+            .map(|mut cache| cache.reset())
+            .unwrap_or(0)
     }
 
     #[doc(hidden)]
