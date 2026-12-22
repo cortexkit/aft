@@ -429,13 +429,14 @@ impl BackupStore {
         let key = super::canonicalize_key(path);
         let recorded = super::namespace::request_session(session).and_then(|session| {
             self.select_resident_namespace();
-            self.record_post_mutation_state(&PendingPostState::new(
+            let pending = PendingPostState::new(
                 self.effective_storage_harness(),
                 &session,
                 &key,
                 backup_id.to_owned(),
                 None,
-            ))
+            );
+            self.record_post_mutation_state(&pending, None)
         });
         if let Err(error) = recorded {
             crate::slog_warn!(
