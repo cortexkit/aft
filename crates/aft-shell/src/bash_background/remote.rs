@@ -33,6 +33,9 @@ mod scope_fallback;
 #[path = "remote/stream_wait.rs"]
 pub(super) mod stream_wait;
 #[cfg(unix)]
+#[path = "remote/submission_recovery.rs"]
+mod submission_recovery;
+#[cfg(unix)]
 #[path = "remote/terminal_proof.rs"]
 mod terminal_proof;
 #[cfg(unix)]
@@ -76,6 +79,11 @@ use std::io;
 #[cfg(all(unix, test))]
 use std::io::Write;
 use std::path::PathBuf;
+#[cfg(unix)]
+use submission_recovery::{
+    new_submission_key, recovery_pause, PRE_ACCEPTANCE_RECOVERY_ATTEMPTS,
+    SUBMISSION_RECOVERY_ATTEMPTS,
+};
 #[cfg(unix)]
 pub(super) use terminal_proof::{
     awaiting_proof as awaiting_terminal_proof, needs_terminal_recovery,
@@ -947,66 +955,6 @@ pub struct RemoteTask {
 pub(crate) mod remote_types;
 pub(crate) use remote_types::{DrainingRetry, KeyedSubmission};
 
-#[cfg(unix)]
-impl KeyedSubmission {
-    fn recovered(&mut self) {
-        self.recovery_started_at_ms = None;
-        self.attempts = 0;
-    }
-
-    fn expires_at(&self, metadata: &PersistedTask) -> u64 {
-        let retention_end = self.created_at_ms.saturating_add(SUBMISSION_RETENTION_MS);
-        if metadata.remote.as_ref().is_some_and(|r| !r.accepted) {
-            // Placement can wait longer than our queue estimate. Once that
-            // route closes, allow recovery time independent of the run timeout.
-            return retention_end.min(
-                self.recovery_started_at_ms
-                    .unwrap_or_else(unix_millis)
-                    .saturating_add(duration_ms(PRE_ACCEPTANCE_RECOVERY_WINDOW)),
-            );
-        }
-        let run_timeout = metadata
-            .timeout_ms
-            .map(Duration::from_millis)
-            .unwrap_or(DEFAULT_BG_TIMEOUT);
-        let submitted_at = metadata
-            .remote
-            .as_ref()
-            .and_then(|r| r.retry.as_ref())
-            .and_then(|r| r.resubmitted_at_ms)
-            .unwrap_or(metadata.started_at);
-        // Admission can wait before execution starts; that wait does not
-        // consume the runner's execution timeout.
-        let job_end_ms = submitted_at
-            .saturating_add(duration_ms(admission::task_recovery_queue_wait_allowance(
-                metadata,
-                run_timeout,
-            )))
-            .saturating_add(duration_ms(run_timeout));
-        retention_end.min(job_end_ms)
-    }
-}
-
-#[cfg(unix)]
-const SUBMISSION_RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
-#[cfg(unix)]
-const SUBMISSION_RECOVERY_ATTEMPTS: u8 = 3;
-
-/// A provider restart takes seconds, not the subsecond three-attempt budget
-/// used for recovering an unknown terminal. Keep pre-acceptance recovery open
-/// for at most 30 seconds, with eight exponential pauses (100ms to 12.8s).
-#[cfg(unix)]
-const PRE_ACCEPTANCE_RECOVERY_WINDOW: Duration = Duration::from_secs(30);
-#[cfg(unix)]
-const PRE_ACCEPTANCE_RECOVERY_ATTEMPTS: u8 = 8;
-
-#[cfg(unix)]
-fn new_submission_key(task_id: &str) -> Result<String, String> {
-    let mut nonce = [0; 16];
-    getrandom::fill(&mut nonce).map_err(|e| e.to_string())?;
-    Ok(format!("aft:{task_id}:{}", Uuid::from_bytes(nonce)))
-}
-
 /// This session's earlier remote job that still held the workspace when the
 /// runner refused a later job in it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1255,6 +1203,7 @@ impl TaskSink {
             last_progress_persist: Instant::now(),
             last_queue_wait_write: None,
             sent_at: None,
+            stream_reported_at_ms: None,
             #[cfg(any(test, feature = "test-support"))]
             progress_clock: None,
             #[cfg(any(test, feature = "test-support"))]
@@ -1584,6 +1533,7 @@ impl OutputSink for TaskSink {
     }
 
     fn admission_progress(&mut self, progress: &exec::types::Progress) {
+        self.note_stream_report();
         self.update_admission_progress(progress);
     }
     fn accepted(&mut self, accepted: &Accepted) -> io::Result<()> {
@@ -1799,7 +1749,22 @@ impl OutputSink for TaskSink {
             // A keyed refusal belongs to this call, not to the existing job.
             // Keep the existing ID available for cancellation and recovery.
             if resubmit_refusal {
-                r.submission.as_mut().unwrap().refusal = Some(record.clone());
+                let answered = !r.accepted
+                    && matches!(
+                        verdict,
+                        Verdict::RunLocally {
+                            reason: RefusalReason::SubmissionNeverAccepted,
+                            ..
+                        }
+                    );
+                let submission = r.submission.as_mut().unwrap();
+                submission.refusal = Some(record.clone());
+                // The interruption is over: the runner proved the lost request
+                // never ran. The one fresh key gets its own attempts, or a job
+                // whose answer came on the last attempt could never be sent.
+                if answered {
+                    submission.recovered();
+                }
                 return;
             }
             if let Some(report) = unreported {
@@ -1850,72 +1815,6 @@ impl OutputSink for TaskSink {
 
 #[cfg(unix)]
 impl TaskSink {
-    fn begin_submission_recovery(&mut self) -> io::Result<()> {
-        self.commit(|r| {
-            if let Some(submission) = &mut r.submission {
-                // Save the first interruption so an AFT restart cannot grant
-                // another recovery window to the same uncertain dispatch.
-                submission
-                    .recovery_started_at_ms
-                    .get_or_insert_with(unix_millis);
-            }
-        })
-    }
-
-    fn finish_submission_recovery(&mut self) -> io::Result<()> {
-        self.commit(|r| {
-            // A re-established stream ends this pre-acceptance interruption.
-            // A later outage needs a new window, even if placement is still
-            // pending. Keep retries bounded when an accepted job's terminal
-            // result is unknown.
-            if !r.accepted {
-                if let Some(submission) = &mut r.submission {
-                    submission.recovered();
-                }
-            }
-        })
-    }
-
-    fn settle_never_accepted(&mut self) -> io::Result<()> {
-        let mut proven_never_accepted = false;
-        self.commit(|r| {
-            // Dispatch clears terminal and submission.refusal for the next key.
-            // Only a refusal still belonging to the current key permits fallback.
-            let current_refusal = r
-                .submission
-                .as_ref()
-                .and_then(|s| s.refusal.as_ref())
-                .or(r.terminal.as_ref());
-            let current_proof = current_refusal.is_some_and(|record| {
-                matches!(
-                    exec::grade(record),
-                    Verdict::RunLocally {
-                        reason: RefusalReason::SubmissionNeverAccepted,
-                        ..
-                    }
-                )
-            });
-            if !current_proof {
-                return;
-            }
-            proven_never_accepted = true;
-            if let Some(submission) = r.submission.as_mut() {
-                submission.resuming = false;
-                if let Some(refusal) = submission.refusal.take() {
-                    r.job_id = Some(refusal.job_id);
-                    r.terminal = Some(refusal);
-                }
-            }
-            r.cancel_pending = false;
-        })?;
-        if !proven_never_accepted {
-            return Err(io::Error::other(
-                "current keyed submission outcome unknown; local fallback withheld",
-            ));
-        }
-        Ok(())
-    }
-
     /// Save staging files and directories in the task record before the
     /// receiver creates them.
     fn record_staging(&mut self, staging: &super::return_files::StagingRecord) -> io::Result<()> {
@@ -2673,7 +2572,7 @@ impl BgTaskRegistry {
                 } else {
                     new_submission_key(&task.task_id)?
                 },
-                created_at_ms: unix_millis(),
+                created_at_ms: admission_now_ms(Some(&task.project_root)),
                 request_digest: digest,
                 attempts: 0,
                 recovery_started_at_ms: None,
@@ -2699,154 +2598,6 @@ impl BgTaskRegistry {
         self.persist_task_locked(task, &state.metadata, &mut db)
             .map_err(|e| e.to_string())?;
         Ok(request)
-    }
-
-    /// Recover only a durable key within its retention and recovery window.
-    /// Both the attempt count and first interruption survive AFT restarts.
-    async fn recover_submission(
-        &self,
-        client: &mut ExecRemoteClient,
-        sink: &mut TaskSink,
-        _root: &Path,
-        mut fresh: bool,
-    ) -> Result<Option<exec::RemoteStream>, String> {
-        sink.begin_submission_recovery()
-            .map_err(|e| e.to_string())?;
-        sink.checkpoint_progress().map_err(|e| e.to_string())?;
-        loop {
-            let mut timings = exec::LaunchTimings::new(Instant::now(), "submission_recovery");
-            let metadata = sink
-                .task
-                .state
-                .lock()
-                .map_err(|_| "task lock poisoned")?
-                .metadata
-                .clone();
-            let remote = metadata.remote.as_ref().unwrap();
-            let Some(mut submission) = remote.submission.clone() else {
-                return Ok(None);
-            };
-            let now = unix_millis();
-            let expires = submission.expires_at(&metadata);
-            let attempt_limit = if remote.accepted {
-                SUBMISSION_RECOVERY_ATTEMPTS
-            } else {
-                PRE_ACCEPTANCE_RECOVERY_ATTEMPTS
-            };
-            if remote.cancel_requested
-                || now >= expires
-                || now < submission.created_at_ms
-                || submission
-                    .recovery_started_at_ms
-                    .is_some_and(|started| now < started)
-                || submission.attempts >= attempt_limit
-            {
-                return Ok(None);
-            }
-            let delay = Duration::from_millis(100 << submission.attempts);
-            if delay.as_millis() as u64 >= expires - now {
-                return Ok(None);
-            }
-            tokio::time::sleep(delay).await;
-            if fresh {
-                if submission.fresh_key_used {
-                    return Ok(None);
-                }
-                submission.key = new_submission_key(&sink.task.task_id)?;
-                submission.created_at_ms = unix_millis();
-                submission.fresh_key_used = true;
-            }
-            let mut request = restore_retry_request(&sink.task, &submission.request_digest)?
-                .with_submission_key(&submission.key);
-            if !fresh {
-                if let Some(seq) = remote.last_seq {
-                    request = request.with_resume_from_seq(seq);
-                }
-            }
-            submission.attempts += 1;
-            submission.resuming = !fresh;
-            submission.refusal = None;
-            // Save the attempt and key before dispatch. A crash can then repeat
-            // only the same request, never invent an untracked second job.
-            let mut cancelled = false;
-            sink.commit(|r| {
-                cancelled = r.cancel_requested;
-                if cancelled {
-                    return;
-                }
-                r.submission = Some(submission);
-                r.terminal = None;
-                if fresh {
-                    r.job_id = None;
-                    r.admission_deadline_ms = None;
-                    r.last_seq = None;
-                    r.accepted = false;
-                    r.started = None;
-                    r.execution_observed_at_ms = None;
-                    r.host_connect_seen = false;
-                }
-            })
-            .map_err(|e| e.to_string())?;
-            if cancelled {
-                return Ok(None);
-            }
-            fresh = false;
-            let remaining = expires.saturating_sub(unix_millis());
-            if remaining == 0 {
-                return Ok(None);
-            }
-            let submit = async {
-                // The SDK may have reconnected the transport while its old
-                // provider route remains closed. Reopen it before looking up
-                // capabilities; an absent provider during restart is retryable.
-                let identity = subc_protocol::BindIdentity::new(
-                    remote.harness.clone(),
-                    remote.session.clone(),
-                );
-                if let Err(error) = client.reopen_route().await {
-                    let path = remote.connection_file.as_ref().ok_or(error)?;
-                    *client = ExecRemoteClient::connect(path, identity).await?;
-                }
-                timings.enter("supports_submission_key");
-                if !client.supports_submission_key().await? {
-                    return Err(exec::Error::Protocol(
-                        "executor does not advertise submission keys".into(),
-                    ));
-                }
-                let result = run_diagnosed(self, client, &sink.task, &request, timings).await;
-                #[cfg(any(test, feature = "test-support"))]
-                let result = if result.is_ok() && seams::lose_submission_replies(_root) {
-                    // A round trip confirms dispatch reached the fake executor
-                    // before losing the caller's dispatch result.
-                    let _ = client.status().await;
-                    Err(exec::Error::RecoveryRequired {
-                        resume: None,
-                        reason: "submission dispatch reply lost".into(),
-                    })
-                } else {
-                    result
-                };
-                result
-            };
-            match tokio::time::timeout(Duration::from_millis(remaining), submit).await {
-                Ok(Ok(stream)) => {
-                    sink.finish_submission_recovery()
-                        .map_err(|e| e.to_string())?;
-                    return Ok(Some(stream));
-                }
-                Ok(Err(exec::Error::CancelledBeforeCapture)) => return Ok(None),
-                result => crate::slog_warn!(
-                    "runon: keyed recovery failed task_id={} attempt={} reason={}",
-                    sink.task.task_id,
-                    remote.submission.as_ref().unwrap().attempts + 1,
-                    match result {
-                        Ok(Err(error)) => error.to_string(),
-                        Err(_) => "remote connection timed out".into(),
-                        Ok(Ok(_)) => unreachable!(),
-                    },
-                ),
-            }
-        }
     }
 
     fn start_remote_worker(
@@ -3130,7 +2881,7 @@ impl BgTaskRegistry {
                     .submission
                     .as_ref()
                     .unwrap();
-                let now = unix_millis();
+                let now = admission_now_ms(Some(&root));
                 let expires = submission.expires_at(&metadata);
                 if now < submission.created_at_ms || now >= expires {
                     return Err("remote outcome unknown; keyed recovery time limit passed".into());
@@ -3158,10 +2909,9 @@ impl BgTaskRegistry {
                             PRE_ACCEPTANCE_RECOVERY_ATTEMPTS
                         };
                         if keyed_connect_attempts < attempt_limit {
-                            tokio::time::sleep(Duration::from_millis(
-                                100 << (keyed_connect_attempts - 1),
-                            ))
-                            .await;
+                            let delay =
+                                Duration::from_millis(100 << (keyed_connect_attempts - 1));
+                            recovery_pause(&root, delay).await;
                             continue;
                         }
                         return Err(format!("remote outcome unknown; keyed recovery connection attempts exhausted: {error}"));
@@ -3392,9 +3142,13 @@ impl BgTaskRegistry {
             sink.sent_at = stream.sent_at();
             let first_attach_record = stream.is_attach() && !stream.received_frame();
             let result = tokio::select! {
-                result = stream.next_output_pass(sink) => result,
-                () = control.changed(&root, pending_cancel_deadline) => continue,
+                result = stream.next_output_pass(sink) => Some(result),
+                () = control.changed(&root, pending_cancel_deadline) => None,
             };
+            // Checked before an error is handled, so a stream that stayed open
+            // long enough gives the outage ending it a full new window.
+            sink.settle_recovered_stream();
+            let Some(result) = result else { continue };
             // Old runners may ignore the platform field even when discovery
             // advertises it. Require the acceptance to acknowledge Windows.
             let platform_ok = if remote.requested_platform == Some(Platform::Windows) {
@@ -3623,6 +3377,18 @@ impl BgTaskRegistry {
                     }
                     if matches!(&error, exec::Error::Transport(subc_client_rs::CallError::Module(body)) if body.code == "invalid_params")
                     {
+                        // The refusal covers only this request. If it repeats
+                        // one whose answer was lost, that one may have run.
+                        if task.state.lock().is_ok_and(|state| {
+                            let remote = state.metadata.remote.as_ref();
+                            remote
+                                .and_then(|remote| remote.submission.as_ref())
+                                .is_some_and(|submission| submission.resuming)
+                        }) {
+                            return Err(format!(
+                                "remote keyed resubmit refused: {error}; original job outcome unknown"
+                            ));
+                        }
                         return self.refuse_remote_before_dispatch(&task, &error.to_string());
                     }
                     let current = task

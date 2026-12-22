@@ -87,6 +87,9 @@ pub struct TaskSink {
     pub(super) last_progress_persist: Instant,
     pub(super) last_queue_wait_write: Option<Instant>,
     pub(super) sent_at: Option<Instant>,
+    /// Wall time of the first record on the stream being followed, until the
+    /// stream has stayed open long enough to end an interruption.
+    pub(super) stream_reported_at_ms: Option<u64>,
     #[cfg(any(test, feature = "test-support"))]
     pub(super) progress_clock: Option<Arc<dyn Fn() -> Instant + Send + Sync>>,
     /// Runs between the checkpoint snapshot and its file write, so a test can
