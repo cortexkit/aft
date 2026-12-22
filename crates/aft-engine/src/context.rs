@@ -7481,31 +7481,11 @@ impl AppContext {
                 let filters = (!deferred).then(|| ctx.take_filter_registry());
                 (watches, model, filters)
             });
+            ctx.release_applicability_snapshots();
             // Dropped after the lifecycle check releases, so their shutdown
             // never holds up a rebind.
             drop(released);
         })
-    }
-
-    /// Run the idle release again for an evicted root whose filters were kept
-    /// because it still held background task records, once the last record
-    /// is gone. The idle reaper calls this on every sweep for evicted,
-    /// unbound roots: an evicted root is not reaped again, so nothing else
-    /// would retry. Returns whether a release was started. Waits on nothing;
-    /// a locked task map means "not yet".
-    pub fn retry_deferred_idle_release(self: &Arc<Self>) -> bool {
-        if !self.filter_release_deferred.load(Ordering::Acquire)
-            || self.bash_background.try_has_task_records() != Some(false)
-        {
-            return false;
-        }
-        // Cleared before the release starts, so the next sweep does not start
-        // a second one; the release sets it again if records came back.
-        if !self.filter_release_deferred.swap(false, Ordering::AcqRel) {
-            return false;
-        }
-        self.release_idle_reopenable_resources_in_background();
-        true
     }
 
     /// Final cleanup for an actor whose project directory no longer exists.

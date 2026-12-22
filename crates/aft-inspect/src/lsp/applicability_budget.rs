@@ -74,6 +74,13 @@ pub fn track_bound_applicability_route(root: &Path) -> BoundApplicabilityRoute {
     BoundApplicabilityRoute(root)
 }
 
+/// Drops the finished walks kept for `root`, whose context released what it
+/// held. A root with a bound route keeps them. Canonicalizes `root`, so not
+/// for the frame loop.
+pub fn release_applicability_snapshots(root: &Path) {
+    shared().release_unbound_root(&crate::path_identity::canonicalize_normalized(root));
+}
+
 impl Drop for BoundApplicabilityRoute {
     fn drop(&mut self) {
         shared().budget.remove_bound_route(&self.0);
@@ -197,6 +204,24 @@ impl ApplicabilityCache {
         let bytes = flight.retained_bytes.load(Ordering::SeqCst);
         self.budget.retained.fetch_sub(bytes, Ordering::SeqCst);
         bytes
+    }
+
+    /// Drops every finished walk of `root` unless a route is bound to it. A
+    /// lookup or watcher check that holds one keeps it; the budget still
+    /// bounds those.
+    pub(in crate::lsp) fn release_unbound_root(&self, root: &Path) {
+        let mut entries = self.entries.lock();
+        if self.budget.bound_roots.lock().contains_key(root) {
+            return;
+        }
+        entries.retain(|(cached_root, key), flight| {
+            if cached_root != root || Arc::strong_count(flight) != 1 {
+                return true;
+            }
+            let retained_bytes = self.forget_flight_size(flight);
+            self.record_removal(root, key, RemovedFlight::Evicted { retained_bytes });
+            false
+        });
     }
 
     fn trim_to_budget(&self) {

@@ -25,7 +25,9 @@ mod heap_probe;
 #[cfg(test)]
 #[path = "applicability_snapshot_tests.rs"]
 mod snapshot_tests;
-pub use budget::{track_bound_applicability_route, BoundApplicabilityRoute};
+pub use budget::{
+    release_applicability_snapshots, track_bound_applicability_route, BoundApplicabilityRoute,
+};
 use budget::{CacheBudget, FlightLease};
 
 type Key = (PathBuf, Arc<DiscoveryKey>);

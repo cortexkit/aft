@@ -598,6 +598,45 @@ fn applicability_walk_byte_budget_prefers_routes_but_still_evicts_bound_roots() 
 }
 
 #[test]
+fn applicability_walk_release_drops_only_the_unbound_roots_snapshots() {
+    let temp = tempfile::tempdir().unwrap();
+    let parent = crate::path_identity::canonicalize_normalized(temp.path());
+    let (idle, other) = (parent.join("idle"), parent.join("other"));
+    let cache = ApplicabilityCache::default();
+    let walk = |root: &Path| {
+        let config = config(root);
+        cache
+            .walk(
+                root,
+                &config,
+                Instant::now() + Duration::from_secs(10),
+                || Ok(scan(root, &config)),
+            )
+            .unwrap();
+    };
+    std::fs::create_dir(&other).unwrap();
+    std::fs::write(other.join("main.py"), "print(1)\n").unwrap();
+    walk(&other);
+    let other_bytes = cache.retained_bytes_for_test();
+    std::fs::create_dir(&idle).unwrap();
+    std::fs::write(idle.join("main.py"), "print(1)\n").unwrap();
+    walk(&idle);
+
+    cache.add_bound_route_for_test(idle.clone());
+    cache.release_unbound_root(&idle);
+    walk(&idle);
+    assert_eq!(cache.metrics(&idle).hits, 1, "a bound root was released");
+
+    cache.remove_bound_route_for_test(&idle);
+    cache.release_unbound_root(&idle);
+    assert_eq!(cache.retained_bytes_for_test(), other_bytes);
+    walk(&other);
+    assert_eq!(cache.metrics(&other).hits, 1);
+    walk(&idle);
+    assert_eq!(cache.metrics(&idle).full_walks, 2);
+}
+
+#[test]
 fn applicability_walk_config_change_keeps_active_content_cache() {
     let temp = tempfile::tempdir().unwrap();
     let root = crate::path_identity::canonicalize_normalized(temp.path());

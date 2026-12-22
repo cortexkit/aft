@@ -77,6 +77,7 @@ The `data` payload is:
     "semantic_arenas": [
       {"storage": "/storage", "family": "<family>", "runs": 0, "chunks": 0, "bytes": 0}
     ],
+    "owners_attributed_bytes": 0,
     "total_attributed_bytes": 0,
     "unattributed_bytes": 0,
     "unattributed_in_use_bytes": 1024,
@@ -110,6 +111,14 @@ after each refresh (including failed refreshes); transient in-flight buffers,
 allocator capacity/size-class overhead and embedding models are not included.
 The richer status semantic estimate separates `serving_index_bytes` and
 `worker_index_bytes`.
+
+`process.owners_attributed_bytes` is the sum of the process-wide `owners` rows
+that no root's planes count, and is included in `total_attributed_bytes` and in
+both unattributed residuals. `live_checkouts`, `live_checkout_engines`,
+`live_generations` and `detached_drop_queue` are left out of it: they restate
+bytes the root rows already hold. `step_order` and `route_order` are listed but
+not summed. The `total_attributed_bytes` in `health.check` metrics does not
+include `owners_attributed_bytes`.
 
 `exact_memo` attributes the root's retained exact-search candidates, duplicate
 evidence descriptors, file digests, and key/presence metadata. It estimates

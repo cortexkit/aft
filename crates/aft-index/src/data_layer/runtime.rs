@@ -654,6 +654,11 @@ struct Work {
     publish_requested: parking_lot::Mutex<Publish>,
     publish_waiting_for_space: AtomicBool,
     settle: Option<Arc<QuietTimer>>,
+    /// The quiet period this checkout was opened with; `None` for a side copy.
+    quiet_period: Option<Duration>,
+    /// When a checkout only workers use publishes what its queries resolved
+    /// (see [`resolved_publication`]).
+    resolved_publication: parking_lot::Mutex<Option<crate::shared_timer::Timer>>,
     many_since: parking_lot::Mutex<Option<Instant>>,
     #[cfg(test)]
     publication_delay: parking_lot::Mutex<Duration>,
@@ -1038,7 +1043,13 @@ impl Work {
                 false
             }
         };
-        if changed == 0 || (publish != Publish::Always && !many) {
+        if changed == 0 {
+            return true;
+        }
+        if publish != Publish::Always && !many {
+            if !self.background_refresh.load(Ordering::Acquire) {
+                self.arm_resolved_publication(false);
+            }
             return true;
         }
         if let Some(settle) = &self.settle {
@@ -1048,6 +1059,8 @@ impl Work {
             {
                 if self.background_refresh.load(Ordering::Acquire) {
                     settle.arm();
+                } else {
+                    self.arm_resolved_publication(true);
                 }
                 return true;
             }
@@ -1893,6 +1906,7 @@ impl Drop for DataCheckout {
         self.work.stopped.store(true, Ordering::Release);
         self.work.complete_stopped_gap();
         self.work.fold_retry.lock().timer.take();
+        self.work.resolved_publication.lock().take();
         if let Some(quiet) = &self.quiet {
             quiet.stop();
         }
@@ -2089,6 +2103,8 @@ impl DataCheckout {
                     }
                 }))
             }),
+            quiet_period: timers.map(|(quiet_period, _)| quiet_period),
+            resolved_publication: parking_lot::Mutex::new(None),
             many_since: parking_lot::Mutex::new(None),
             #[cfg(test)]
             publication_delay: parking_lot::Mutex::new(Duration::ZERO),
@@ -2505,6 +2521,11 @@ impl QuietTimer {
     /// only need a settle timer once enough unpublished work has accumulated.
     fn note_change(&self) {
         self.last_change_ms.store(self.now_ms(), Ordering::Release);
+    }
+
+    /// When the last change was recorded, or the timer was made.
+    fn last_change(&self) -> Instant {
+        self.epoch + Duration::from_millis(self.last_change_ms.load(Ordering::Acquire))
     }
 
     fn due(&self) -> bool {
@@ -3226,6 +3247,7 @@ pub fn memory_figure_walks_for_test() -> usize {
 pub mod publication_fixture;
 
 mod gap_retry;
+mod resolved_publication;
 
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]

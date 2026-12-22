@@ -371,6 +371,7 @@ impl AppContext {
 
     /// Shut down a deleted root's analyzers before reclaiming their on-disk state.
     pub(super) fn shutdown_deleted_root_lsp(&self) {
+        self.release_applicability_snapshots();
         let cache_dir = self.cache_dir();
         let mut manager = self.lsp_manager.lock();
         manager.shutdown_all();

@@ -63,13 +63,22 @@ fn render_memory_census_with_relief(
 ) -> Value {
     let process = &snapshot.process;
     let dead_code_snapshots = crate::inspect::InspectManager::dead_code_snapshot_census();
+    let (owners, owners_attributed_bytes) = owners::process_owners();
+    // Process-wide owners have no root row, so the snapshot's total misses
+    // them; they are named here, so they are not unattributed.
+    let total_attributed_bytes = process
+        .total_attributed_bytes
+        .saturating_add(owners_attributed_bytes);
     let slack = process.allocator.retained_slack_bytes.unwrap_or(0);
     let ages = process.allocator_observation_age_ms;
     let [malloc_default_zone, jemalloc] = allocator_census_fields(Some(&process.allocator), ages);
     let unattributed_in_use_bytes = process
         .allocator
         .bytes_in_use
-        .map(|in_use| crate::memory::signed_difference(in_use, process.total_attributed_bytes));
+        .map(|in_use| crate::memory::signed_difference(in_use, total_attributed_bytes));
+    let unattributed_bytes = process.unattributed_bytes.map(|bytes| {
+        bytes.saturating_sub(i64::try_from(owners_attributed_bytes).unwrap_or(i64::MAX))
+    });
     let process_io = crate::process_io::ProcessIoSnapshot::capture().to_value();
     let mut result = json!({
         "process": {
@@ -86,8 +95,9 @@ fn render_memory_census_with_relief(
             // Shared semantic bases are attributed once for the whole process,
             // not on any root row; show them so the total adds up.
             "shared_semantic_base_bytes": snapshot.shared_semantic_bases.estimated_bytes.unwrap_or(0),
-            "total_attributed_bytes": process.total_attributed_bytes,
-            "unattributed_bytes": process.unattributed_bytes,
+            "owners_attributed_bytes": owners_attributed_bytes,
+            "total_attributed_bytes": total_attributed_bytes,
+            "unattributed_bytes": unattributed_bytes,
             "unattributed_in_use_bytes": unattributed_in_use_bytes,
             "last_relief_at_ms": relief.at_ms,
             "last_relief_source": relief.source,
@@ -107,7 +117,7 @@ fn render_memory_census_with_relief(
             },
             "process_io": process_io.clone(),
         },
-        "owners": owners::process_owners(),
+        "owners": owners,
         "process_io": process_io,
     });
     // The data layer's block cache is shared by every checkout, so it is
@@ -370,10 +380,19 @@ mod tests {
             snapshot.process.unattributed_bytes = Some(residual);
             let rendered = render_memory_census(&snapshot, None);
             assert_eq!(rendered["process"]["allocator_slack_bytes"], 1_000);
-            assert_eq!(rendered["process"]["unattributed_bytes"], residual);
+            // Other tests of this process can register shell or applicability
+            // owners, which the total also counts.
+            let owners = rendered["process"]["owners_attributed_bytes"]
+                .as_i64()
+                .unwrap();
+            assert_eq!(
+                rendered["process"]["total_attributed_bytes"],
+                i64::try_from(attributed).unwrap() + owners
+            );
+            assert_eq!(rendered["process"]["unattributed_bytes"], residual - owners);
             assert_eq!(
                 rendered["process"]["unattributed_in_use_bytes"],
-                residual - 20
+                residual - 20 - owners
             );
         }
         snapshot.process.allocator.bytes_in_use = None;

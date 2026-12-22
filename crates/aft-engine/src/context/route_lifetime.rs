@@ -57,6 +57,45 @@ impl AppContext {
         }
     }
 
+    /// Publishes the call-graph files queries resolved since the last
+    /// publication, now that no route is left to ask for them.
+    pub fn publish_resolved_callgraph(&self) {
+        if let Some(checkout) = self.data_checkout.lock().as_ref() {
+            checkout.publish_resolved();
+        }
+    }
+
+    /// Run the idle release again for an evicted root whose filters were kept
+    /// because it still held background task records, once the last record
+    /// is gone. The idle reaper calls this on every sweep for evicted,
+    /// unbound roots: an evicted root is not reaped again, so nothing else
+    /// would retry. Returns whether a release was started. Waits on nothing;
+    /// a locked task map means "not yet".
+    pub fn retry_deferred_idle_release(self: &Arc<Self>) -> bool {
+        if !self.filter_release_deferred.load(Ordering::Acquire)
+            || self.bash_background.try_has_task_records() != Some(false)
+        {
+            return false;
+        }
+        // Cleared before the release starts, so the next sweep does not start
+        // a second one; the release sets it again if records came back.
+        if !self.filter_release_deferred.swap(false, Ordering::AcqRel) {
+            return false;
+        }
+        self.release_idle_reopenable_resources_in_background();
+        true
+    }
+
+    /// Drops the finished language-server applicability walks of this root,
+    /// which the process keeps outside the root's own context. The next bind
+    /// walks the checkout again. Canonicalizes the root, so never on the frame
+    /// loop.
+    pub(super) fn release_applicability_snapshots(&self) {
+        if let Some(root) = self.canonical_cache_root_opt() {
+            crate::lsp::release_applicability_snapshots(&root);
+        }
+    }
+
     #[doc(hidden)]
     pub fn track_meaning_opener(&self) -> MeaningOpenerGuard {
         self.meaning_openers.fetch_add(1, Ordering::AcqRel);

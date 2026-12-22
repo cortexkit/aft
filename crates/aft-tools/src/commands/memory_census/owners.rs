@@ -1,7 +1,20 @@
 use super::*;
 use crate::memory::MemoryEstimate;
 
-pub(super) fn process_owners() -> Value {
+/// Owners whose bytes are already in a root's planes: the checkout totals are
+/// the sums of the same walks, and the engines and publications are parts of
+/// them. Adding one to the attributed total would count it twice.
+const COUNTED_ON_ROOTS: [&str; 4] = [
+    "live_checkouts",
+    "live_checkout_engines",
+    "live_generations",
+    "detached_drop_queue",
+];
+
+/// Every process-wide owner's estimate, and the bytes of those no root's
+/// planes count.
+pub(super) fn process_owners() -> (Value, u64) {
+    let mut attributed = 0u64;
     let mut owners = json!({
         "complete": false,
         "not_estimated": ["allocator_bookkeeping_and_uninstrumented_owners"],
@@ -44,9 +57,12 @@ pub(super) fn process_owners() -> Value {
         ("live_generations", generations),
         ("detached_drop_queue", detached),
     ] {
+        if !COUNTED_ON_ROOTS.contains(&name) {
+            attributed = attributed.saturating_add(sample.estimated_bytes.unwrap_or(0));
+        }
         insert_memory_owner(&mut owners, name, sample);
     }
-    owners
+    (owners, attributed)
 }
 
 /// Add an estimate and surface its omissions without serializing owner keys.
@@ -79,6 +95,30 @@ pub fn insert_memory_owner(owners: &mut Value, name: &'static str, sample: Memor
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owners_outside_the_root_planes_join_the_attributed_total() {
+        let (owners, attributed) = process_owners();
+        let listed = |counted: bool| {
+            owners
+                .as_object()
+                .unwrap()
+                .iter()
+                .filter(|(name, sample)| {
+                    sample.is_object() && COUNTED_ON_ROOTS.contains(&name.as_str()) == counted
+                })
+                .map(|(_, sample)| sample["estimated_bytes"].as_u64().unwrap_or(0))
+                .sum::<u64>()
+        };
+        assert_eq!(attributed, listed(false));
+        for name in COUNTED_ON_ROOTS {
+            assert!(owners[name].is_object(), "no owner is named {name}");
+        }
+        for name in ["applicability_completed_snapshots", "shell_task_records"] {
+            assert!(!COUNTED_ON_ROOTS.contains(&name));
+            assert!(owners[name].is_object(), "no owner is named {name}");
+        }
+    }
 
     #[test]
     fn owner_census_reports_locks_as_skipped_not_zero() {
