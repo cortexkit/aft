@@ -190,7 +190,7 @@ pub(super) fn free_unapproved(conn: &rusqlite::Connection, row: &ledger::Row) ->
 
 /// How long a drained call's caller waits for its key to be freed. The drain
 /// itself allows about 30 seconds.
-const RELEASE_BOUND: Duration = Duration::from_secs(8);
+pub(super) const RELEASE_BOUND: Duration = Duration::from_secs(8);
 /// Nobody waits for this write, so it may outlast a longer lock.
 pub(in crate::subc) const SETTLE_BOUND: Duration = Duration::from_secs(30);
 

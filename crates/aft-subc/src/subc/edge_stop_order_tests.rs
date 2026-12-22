@@ -241,6 +241,50 @@ async fn stop_session_gives_a_resend_the_result_its_key_already_has() {
     s.daemon.finish().await;
 }
 
+#[tokio::test]
+async fn stop_session_returns_a_result_acknowledged_after_its_key_was_looked_up() {
+    use crate::db::call_ledger as ledger;
+
+    let mut s = Stop::new("stop-acknowledged-key").await;
+    s.bind(1, "ledger-owner").await;
+    let edit = Stop::edit(Some("acknowledged-edit"));
+    s.daemon.send(FrameType::Request, 1, 21, edit.clone()).await;
+    let [done] = s.replies([(1, 21)]).await;
+    assert_eq!(done["isError"], false, "{done}");
+
+    let release = hold_lane(&s.daemon.executor, &s.root, Lane::CallLedger).await;
+    s.daemon.send(FrameType::Request, 1, 23, edit).await;
+    s.daemon.send(FrameType::Ping, 0, 1000, Value::Null).await;
+    s.daemon.reply(0, 1000).await;
+    // An acknowledgement deletes the row between the lookup and the stop's job.
+    let key = ledger::Key {
+        carrier: "direct".into(),
+        call_key: "acknowledged-edit".into(),
+    };
+    let acknowledged = key.clone();
+    let deleted = s.daemon.executor.submit_async(
+        s.root.clone(),
+        Lane::CallLedger,
+        "acknowledge".into(),
+        Box::new(move |ctx| {
+            let db = ctx.db().unwrap();
+            let deleted = ledger::drop_entry(&db.lock().unwrap(), &acknowledged).unwrap();
+            Response::success("acknowledge", json!({"deleted": deleted}))
+        }),
+    );
+    s.stop(1, 22).await;
+    s.daemon.send(FrameType::Ping, 0, 1001, Value::Null).await;
+    s.daemon.reply(0, 1001).await;
+    release.send(()).unwrap();
+    let [stopped, resent] = s.replies([(1, 22), (1, 23)]).await;
+    assert_eq!(deleted.await.unwrap().data["deleted"], true);
+    assert_eq!(resent["content"], done["content"], "{resent}");
+    assert_eq!(stopped, json!({"items": []}), "nothing was stopped");
+    let row = ledger::get(&s.ctx.db().unwrap().lock().unwrap(), &key).unwrap();
+    assert!(row.is_none(), "a cancelled row contradicts the reply");
+    s.daemon.finish().await;
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn stopping_a_shell_does_not_start_the_edit_behind_it() {

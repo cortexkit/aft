@@ -75,7 +75,10 @@ impl LedgerEdge {
             .step_order
             .begin_key_check(decoded, identity, candidate.clone())?;
         let sweep_due = self.sweep_due(&identity.root, Instant::now());
-        let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+        let (timing_tx, timing_rx) = tokio::sync::oneshot::channel();
+        // Stored by the job itself: a session stop may already have queued the
+        // next ledger job, which needs the result.
+        let slot = check.slot();
         let request_id = id.clone();
         let root = identity.root.clone();
         let submitted = Instant::now();
@@ -84,7 +87,7 @@ impl LedgerEdge {
             Lane::CallLedger,
             id.clone(),
             Box::new(move |ctx| {
-                let result = timing::measure_queued(submitted, || {
+                let checked = timing::measure_queued(submitted, || {
                     run(
                         ctx,
                         &id,
@@ -95,28 +98,34 @@ impl LedgerEdge {
                     )
                     .map(|result| result.map(|(admission, _)| admission))
                 });
-                let _ = result_tx.send(result);
+                let timing = checked.1;
+                *slot.lock().unwrap() = Some(checked);
+                let _ = timing_tx.send(timing);
                 Response::success(id, json!({}))
             }),
         );
         let metrics = metrics.clone();
         tokio::spawn(async move {
             let response = await_executor_response(rx, "ledger-admission".into()).await;
-            let checked = result_rx
-                .await
-                .unwrap_or((Err(response), Default::default()));
+            let timing = timing_rx.await.unwrap_or_else(|_| {
+                *check.slot().lock().unwrap() = Some((Err(response), Default::default()));
+                Default::default()
+            });
             // Past its deadline the gate admits the call without this probe
             // and drops its timings. The admission then queues behind the
             // probe in the same per-root lane, so a slow probe's split is
             // the only record of what that admission waited for.
-            if KeyCheckResult::abandoned(&check) && checked.1.total() >= SLOW_ABANDONED_PROBE {
+            if KeyCheckResult::abandoned(&check)
+                && check.is_unread()
+                && timing.total() >= SLOW_ABANDONED_PROBE
+            {
                 log::warn!(
                     "slow step-key probe finished after the gate stopped waiting: request={request_id} root={} {}",
                     root.as_path().display(),
-                    checked.1.summary()
+                    timing.summary()
                 );
             }
-            metrics.step_order.key_checked_with_timing(&check, checked);
+            metrics.step_order.key_check_finished();
         });
         Ok(())
     }

@@ -243,16 +243,20 @@ pub fn persist_watch_hold(
     Ok(true)
 }
 
-pub fn settle_cancelled_watch(
+fn settle_cancelled_watch(
     conn: &rusqlite::Connection,
     key: &ledger::Key,
 ) -> rusqlite::Result<bool> {
+    let frame = cancelled_watch_result();
+    ledger::settle(conn, key, &frame, "cancelled", None, ledger::now_ms())
+}
+
+pub fn cancelled_watch_result() -> ledger::RecordedFrame {
     let error = subc_protocol::ErrorBody::new("cancelled", "request cancelled");
-    let frame = ledger::RecordedFrame {
+    ledger::RecordedFrame {
         ty: subc_protocol::FrameType::Error,
         body: serde_json::to_vec(&error).expect("cancel error serializes"),
-    };
-    ledger::settle(conn, key, &frame, "cancelled", None, ledger::now_ms())
+    }
 }
 
 /// Report whether the restart path reserved the watch; takes only the restart lock.

@@ -492,25 +492,13 @@ fn visit(
     expire_at: Option<i64>,
 ) -> rusqlite::Result<Option<(Admission, Option<String>)>> {
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
-    if let Some(mut row) = get(&tx, key)? {
-        // Expiry comes first, so a replay never returns a payload past its
-        // retention. It is kept even when this visit ends in a conflict.
-        let reduced = match expire_at {
-            Some(now) => reduce_expired_row(&tx, &mut row, now)?,
-            None => false,
-        };
-        let decision = if row.digest == digest && row.scope.as_ref() == scope {
-            if include_body && row.state == State::Settled {
-                row.tool_result_source = load_tool_result_source(&tx, key)?;
-            }
-            Admission::Repeat(row)
-        } else {
-            Admission::Conflict
-        };
+    if let Some((admission, reduced)) = existing(&tx, key, digest, scope, include_body, expire_at)?
+    {
+        // The expiry is kept even when this visit ends in a conflict.
         if reduced {
             tx.commit()?;
         }
-        return Ok(Some((decision, None)));
+        return Ok(Some((admission, None)));
     }
     let Some(state) = state else { return Ok(None) };
     #[cfg(any(test, feature = "test-support"))]
@@ -520,6 +508,65 @@ fn visit(
     crash_point(state);
     aft_base::scope_watch_events::changed(aft_base::scope_watch_events::Source::Held);
     Ok(Some((Admission::New, Some(event_id))))
+}
+
+/// Admits a call that will never be dispatched and settles it as not started.
+/// One transaction writes both, so no failure or crash leaves an unsettled row
+/// that a repeat of the key would wait on. When the key already names a call,
+/// its row stays as it is, and the answer is `Repeat` with that row, or
+/// `Conflict` if the arguments or the scope differ.
+pub fn admit_not_started(
+    conn: &Connection,
+    key: &Key,
+    digest: &str,
+    scope: Option<&ScopeIdentity>,
+    reason: &str,
+    include_body: bool,
+    now: i64,
+) -> rusqlite::Result<Admission> {
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    if let Some((admission, reduced)) = existing(&tx, key, digest, scope, include_body, Some(now))?
+    {
+        if reduced {
+            tx.commit()?;
+        }
+        return Ok(admission);
+    }
+    insert_call(&tx, key, digest, scope, State::Prepared)?;
+    let row = get(&tx, key)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    let frame = not_started(key, reason);
+    settle_row(&tx, &row, &frame, "not_started", Some(reason), now, None)?;
+    tx.commit()?;
+    settled();
+    aft_base::scope_watch_events::changed(aft_base::scope_watch_events::Source::Held);
+    Ok(Admission::New)
+}
+
+/// What admission answers for a key that already names a call, and whether its
+/// row was expired, which the caller has to commit. Expiry comes first, so a
+/// replay never returns a payload past its retention.
+fn existing(
+    conn: &Connection,
+    key: &Key,
+    digest: &str,
+    scope: Option<&ScopeIdentity>,
+    include_body: bool,
+    expire_at: Option<i64>,
+) -> rusqlite::Result<Option<(Admission, bool)>> {
+    let Some(mut row) = get(conn, key)? else {
+        return Ok(None);
+    };
+    let reduced = match expire_at {
+        Some(now) => reduce_expired_row(conn, &mut row, now)?,
+        None => false,
+    };
+    if row.digest != digest || row.scope.as_ref() != scope {
+        return Ok(Some((Admission::Conflict, reduced)));
+    }
+    if include_body && row.state == State::Settled {
+        row.tool_result_source = load_tool_result_source(conn, key)?;
+    }
+    Ok(Some((Admission::Repeat(row), reduced)))
 }
 
 fn insert_call(
@@ -879,9 +926,37 @@ pub fn settle(
     settle_with_tool_result_source(conn, key, frame, outcome, reason, now, None)
 }
 
+/// Settles only the row admitted as `event_id`, for a caller that found the
+/// row earlier. Since then it may have been settled and acknowledged, and its
+/// key reused by a later call, which must keep running.
+pub fn settle_event(
+    conn: &Connection,
+    key: &Key,
+    event_id: &str,
+    frame: &RecordedFrame,
+    outcome: &str,
+    now: i64,
+) -> rusqlite::Result<bool> {
+    settle_matching(conn, key, Some(event_id), frame, outcome, None, now, None)
+}
+
 pub fn settle_with_tool_result_source(
     conn: &Connection,
     key: &Key,
+    frame: &RecordedFrame,
+    outcome: &str,
+    reason: Option<&str>,
+    now: i64,
+    source: Option<&[u8]>,
+) -> rusqlite::Result<bool> {
+    settle_matching(conn, key, None, frame, outcome, reason, now, source)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn settle_matching(
+    conn: &Connection,
+    key: &Key,
+    event_id: Option<&str>,
     frame: &RecordedFrame,
     outcome: &str,
     reason: Option<&str>,
@@ -893,7 +968,7 @@ pub fn settle_with_tool_result_source(
     let Some(row) = get(&tx, key)? else {
         return Ok(false);
     };
-    if row.state == State::Settled {
+    if row.state == State::Settled || event_id.is_some_and(|event_id| row.event_id != event_id) {
         return Ok(false);
     }
     #[cfg(any(test, feature = "test-support"))]
