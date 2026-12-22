@@ -130,6 +130,30 @@ struct Sweep {
     cancelled: Arc<AtomicBool>,
 }
 
+// Root repair leaves .session-gc-*.lock coordination entries in place. A
+// retired sibling cannot be a session hash, a flat stack or a numbered gate.
+const RETIRED_PREFIX: &str = ".session-gc-retired-";
+
+fn retired_name() -> io::Result<String> {
+    let mut bytes = [0; 16];
+    getrandom::fill(&mut bytes).map_err(|e| io::Error::other(e.to_string()))?;
+    Ok(format!(
+        "{RETIRED_PREFIX}{:032x}.lock",
+        u128::from_le_bytes(bytes)
+    ))
+}
+
+fn is_retired(name: &str) -> bool {
+    name.strip_prefix(RETIRED_PREFIX)
+        .and_then(|name| name.strip_suffix(".lock"))
+        .is_some_and(|id| {
+            id.len() == 32
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+        })
+}
+
 fn real_dir(path: &Path) -> io::Result<()> {
     if fs::symlink_metadata(path)?.is_dir() {
         Ok(())
@@ -188,10 +212,25 @@ impl Sweep {
                 }
             };
             let dir = entry.path();
+            let name = entry.file_name();
+            if name.as_encoded_bytes().starts_with(b".session-gc-") {
+                // A previous process may have stopped after detaching, even
+                // halfway through removal when no marker remains to read.
+                if name.to_str().is_some_and(is_retired) {
+                    if let Err(error) = self.remove_retired(&dir) {
+                        errors += 1;
+                        crate::slog_warn!(
+                            "failed to remove retired backup {}: {error}",
+                            dir.display()
+                        );
+                    }
+                }
+                continue;
+            }
             if self
                 .protected
                 .as_deref()
-                .is_some_and(|name| entry.file_name() == name)
+                .is_some_and(|protected| name == protected)
             {
                 kept += 1;
                 continue;
@@ -233,14 +272,14 @@ impl Sweep {
         if stale_marker(dir, cutoff).is_none() {
             return Ok(Outcome::Kept);
         }
+        let retired = self.backups.join(retired_name()?);
         check_gate(&self.storage.join(".backup-repair.lock"))?;
-        let Some(_namespace) = lock_backup_namespace_inner(&self.storage, None, true, false)?
-        else {
+        let Some(namespace) = lock_backup_namespace_inner(&self.storage, None, true, false)? else {
             return Ok(Outcome::Deferred);
         };
         self.check_namespace()?;
         check_gate(&session_gc_lock_path(dir))?;
-        let Some(_gate) = session_gc_gate(dir, false)? else {
+        let Some(gate) = session_gc_gate(dir, false)? else {
             return Ok(Outcome::Deferred);
         };
         // Another collector may have removed the session since the prefilter.
@@ -254,14 +293,26 @@ impl Sweep {
         }
         #[cfg(test)]
         tests::before_recheck(dir);
-        if self.cancelled.load(Ordering::Relaxed) {
-            return Ok(Outcome::Deferred);
-        }
         self.check_namespace()?;
         let Some(last_accessed) = stale_marker(dir, cutoff) else {
             return Ok(Outcome::Kept);
         };
-        fs::remove_dir_all(dir)?;
+        if self.cancelled.load(Ordering::Relaxed) {
+            return Ok(Outcome::Deferred);
+        }
+        // Only the same-filesystem rename is on the shared stripe. Never
+        // fall back to copying or deleting the live path, even on EXDEV.
+        if let Some(error) = crate::cross_volume::publish_no_replace(dir, &retired)? {
+            return Err(error);
+        }
+        drop(gate);
+        drop(namespace);
+        #[cfg(test)]
+        tests::after_detach(dir, &retired);
+        if self.cancelled.load(Ordering::Relaxed) {
+            return Ok(Outcome::Deferred);
+        }
+        self.remove_retired(&retired)?;
         crate::slog_debug!(
             "removed stale backup session {} (last_accessed={})",
             dir.display(),
@@ -269,9 +320,18 @@ impl Sweep {
         );
         Ok(Outcome::Removed)
     }
+
+    fn remove_retired(&self, retired: &Path) -> io::Result<()> {
+        self.check_namespace()?;
+        match real_dir(retired).and_then(|()| fs::remove_dir_all(retired)) {
+            // Another process may already have finished the detached tree.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
+    }
 }
 
-/// The caller holds the stable stripe until removal, so no writer can
+/// The caller holds the stable stripe until detachment, so no writer can
 /// re-enter a stack once probed. Retain at most one guard (and heartbeat)
 /// at a time, even when a crashed writer left thousands of leases.
 fn inactive_stacks(dir: &Path, cancelled: &AtomicBool) -> io::Result<bool> {

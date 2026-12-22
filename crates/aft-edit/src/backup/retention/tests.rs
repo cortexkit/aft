@@ -5,6 +5,16 @@ use std::sync::mpsc;
 type Hook = Box<dyn FnOnce() + Send>;
 static BEFORE_RECHECK: LazyLock<Mutex<HashMap<PathBuf, Hook>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+type DetachedHook = Box<dyn FnOnce(&Path) + Send>;
+static AFTER_DETACH: LazyLock<Mutex<HashMap<PathBuf, DetachedHook>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+pub(super) fn after_detach(dir: &Path, retired: &Path) {
+    let hook = AFTER_DETACH.lock().unwrap().remove(dir);
+    if let Some(hook) = hook {
+        hook(retired);
+    }
+}
 
 pub(super) fn before_recheck(dir: &Path) {
     let hook = BEFORE_RECHECK.lock().unwrap().remove(dir);
@@ -84,6 +94,119 @@ fn refresh_after_prefilter_wins_under_namespace_and_session_gates() {
     );
     store.gc_stale_sessions(1);
     assert!(BackupStore::read_session_last_accessed(&dir).unwrap() > 1);
+}
+
+#[test]
+fn colliding_edit_records_post_state_while_detached_removal_is_parked() {
+    let storage = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let path = project.path().join("edited");
+    fs::write(&path, "before").unwrap();
+    let mut store = BackupStore::new();
+    store.set_storage_dir(storage.path().into(), 1);
+    let live = store.session_dir("live").unwrap();
+    let stripe = session_gc_lock_path(&live);
+    let stale = (0..1024)
+        .map(|i| store.session_dir(&format!("expired-{i}")).unwrap())
+        .find(|dir| *dir != live && session_gc_lock_path(dir) == stripe)
+        .expect("a different session hashing to the same stripe");
+    mark(&stale, 1);
+    fs::write(stale.join("payload"), "old").unwrap();
+    let (entered, held) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let timeout = Duration::from_secs(15);
+    AFTER_DETACH.lock().unwrap().insert(
+        stale.clone(),
+        Box::new(move |retired| {
+            entered.send(retired.to_owned()).unwrap();
+            resume
+                .recv_timeout(timeout)
+                .expect("edit waited for removal");
+        }),
+    );
+    store.snapshot("live", &path, "edit").unwrap().unwrap();
+    let retired = held.recv_timeout(timeout).unwrap();
+    assert!(!stale.exists());
+    assert_eq!(fs::read_to_string(retired.join("payload")).unwrap(), "old");
+    assert!(backup_namespace_gate(storage.path(), None)
+        .unwrap()
+        .is_some());
+    assert!(session_gc_gate(&live, false).unwrap().is_some());
+
+    mark(&stale, current_timestamp());
+    fs::write(stale.join("payload"), "new").unwrap();
+    fs::write(&path, "after").unwrap();
+    store.record_post_mutation_states();
+    let mut reopened = BackupStore::new();
+    reopened.set_storage_dir(storage.path().into(), 1);
+    assert_eq!(
+        reopened.history("live", &path)[0].post_state,
+        Some(PathFingerprint::of_path(&path))
+    );
+    reopened.restore_latest("live", &path).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "before");
+    release.send(()).unwrap();
+    store.retention.finish();
+    assert!(!retired.exists());
+    assert_eq!(fs::read_to_string(stale.join("payload")).unwrap(), "new");
+}
+
+#[test]
+fn failed_detach_never_copies_or_removes_in_place() {
+    let storage = tempfile::tempdir().unwrap();
+    let mut store = BackupStore::new();
+    store.set_storage_dir(storage.path().into(), 1);
+    let stale = store.session_dir("mounted").unwrap();
+    mark(&stale, 1);
+    let _volume = crate::walk_boundary::simulated_volumes::simulate(&stale, u64::MAX - 22);
+    let (_, lines) = crate::logging::capture_log_lines(|| store.gc_stale_sessions(1));
+    assert!(lines
+        .iter()
+        .any(|line| line.contains("removed=0 kept=1 errors=1")));
+    assert_eq!(BackupStore::read_session_last_accessed(&stale), Some(1));
+}
+
+#[test]
+fn cancelled_detachment_survives_repair_and_only_exact_leftovers_are_reaped() {
+    let storage = tempfile::tempdir().unwrap();
+    let mut store = BackupStore::new();
+    store.set_storage_dir(storage.path().into(), 1);
+    let stale = store.session_dir("interrupted").unwrap();
+    mark(&stale, 1);
+    let cancelled = store.retention.cancelled.clone();
+    let (send, receive) = mpsc::channel();
+    AFTER_DETACH.lock().unwrap().insert(
+        stale.clone(),
+        Box::new(move |retired| {
+            cancelled.store(true, Ordering::Relaxed);
+            send.send(retired.to_owned()).unwrap();
+        }),
+    );
+    store.run_process_maintenance_once();
+    store.retention.finish();
+    let retired = receive.try_recv().unwrap();
+    fs::remove_file(retired.join("session.json")).unwrap();
+    let mut repair = BackupStore::new();
+    repair.set_storage_dir_for_harness(storage.path().into(), Harness::Opencode, 1);
+    repair.repair_root_backups_if_needed();
+    assert!(retired.is_dir());
+
+    let backups = store.backups_dir().unwrap();
+    let unrelated = backups.join(".session-gc-retired-unrelated.lock");
+    fs::create_dir(&unrelated).unwrap();
+    mark(&stale, current_timestamp());
+    #[cfg(unix)]
+    let link = backups.join(retired_name().unwrap());
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&stale, &link).unwrap();
+    let mut next = BackupStore::new();
+    next.set_storage_dir(storage.path().into(), 1);
+    next.run_process_maintenance_once();
+    next.retention.finish();
+    assert!(!retired.exists());
+    assert!(unrelated.is_dir() && stale.is_dir());
+    #[cfg(unix)]
+    assert!(link.is_symlink());
 }
 
 #[test]
