@@ -33,6 +33,7 @@ mod ordinary_format_tests;
 pub(crate) mod portable;
 mod post_state;
 pub mod purge;
+mod skipped_undo;
 mod status_inventory;
 #[cfg(test)]
 mod status_inventory_tests;
@@ -4358,77 +4359,6 @@ impl BackupStore {
                     && key.as_ref().is_none_or(|key| &skip.path == key)
             })
             .map(|skip| skip.reason)
-    }
-
-    pub fn latest_skipped_reason_for_undo(
-        &self,
-        session: &str,
-        path: Option<&Path>,
-    ) -> Option<BackupSkippedReason> {
-        if !self.resident_matches_request() {
-            return None;
-        }
-        self.latest_skipped_candidate_for_undo(&request_session(session).ok()?, path)
-            .map(|(_, reason, _)| reason)
-    }
-
-    fn latest_skipped_candidate_for_undo(
-        &self,
-        session: &str,
-        path: Option<&Path>,
-    ) -> Option<(usize, BackupSkippedReason, Option<String>)> {
-        let key = path.map(canonicalize_key);
-        let skips = self.skipped_backups.get(&self.skipped_session(session))?;
-        let (index, skip) = skips
-            .iter()
-            .enumerate()
-            .filter(|(_, skip)| key.as_ref().is_none_or(|key| &skip.path == key))
-            .max_by_key(|(_, skip)| skip.order)?;
-
-        let latest_backup = if let Some(key) = key.as_ref() {
-            self.entries
-                .get(session)
-                .and_then(|files| files.get(key))
-                .and_then(|stack| stack.last())
-                .map(|entry| (entry.order, entry.op_id.as_deref()))
-        } else {
-            self.entries.get(session).and_then(|files| {
-                files
-                    .values()
-                    .filter_map(|stack| stack.last())
-                    .max_by_key(|entry| entry.order)
-                    .map(|entry| (entry.order, entry.op_id.as_deref()))
-            })
-        };
-        if latest_backup.is_some_and(|(order, op_id)| {
-            order > skip.order || (op_id.is_some() && op_id == skip.op_id.as_deref())
-        }) {
-            return None;
-        }
-        Some((index, skip.reason, skip.op_id.clone()))
-    }
-
-    pub fn take_latest_skipped_reason_for_undo(
-        &mut self,
-        session: &str,
-        path: Option<&Path>,
-    ) -> Option<BackupSkippedReason> {
-        let session = &*request_session(session).ok()?;
-        self.select_resident_namespace();
-        let (index, reason, op_id) = self.latest_skipped_candidate_for_undo(session, path)?;
-        let skipped = self.skipped_session(session);
-        let skips = self.skipped_backups.get_mut(&skipped)?;
-        if path.is_some() {
-            skips.remove(index);
-        } else if let Some(op_id) = op_id {
-            skips.retain(|skip| skip.op_id.as_deref() != Some(op_id.as_str()));
-        } else {
-            skips.remove(index);
-        }
-        if skips.is_empty() {
-            self.skipped_backups.remove(&skipped);
-        }
-        Some(reason)
     }
 
     fn skipped_session(&self, session: &str) -> (Option<String>, String) {

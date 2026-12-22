@@ -76,6 +76,118 @@ mod audit_regressions {
         assert_eq!(std::fs::read_to_string(first).unwrap(), "before");
         assert_eq!(std::fs::read_to_string(second).unwrap(), "after");
     }
+
+    fn with_switched_undo_namespace(run: impl FnOnce(&AppContext, &Path, &Path)) {
+        use aft_engine::test_bridge::search_misc::BackupStoreTestExt as _;
+
+        let project = tempfile::tempdir().unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        let ctx = crate::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            crate::config::Config {
+                project_root: Some(project.path().to_owned()),
+                ..Default::default()
+            },
+        );
+        {
+            let mut store = ctx.backup().lock();
+            store.set_storage_dir_for_harness(
+                storage.path().to_owned(),
+                crate::harness::Harness::Pi,
+                72,
+            );
+            store.permit_temp_path_snapshots_for_test();
+        }
+        run(
+            &ctx,
+            &project.path().join("edit.txt"),
+            &project.path().join("other.txt"),
+        );
+    }
+
+    fn record_skip(ctx: &AppContext, file: &Path) {
+        ctx.backup().lock().record_skipped_without_snapshot(
+            "same-session",
+            file,
+            "skipped-op",
+            crate::backup::BackupSkippedReason::Disabled,
+        );
+    }
+
+    fn save_edit(ctx: &AppContext, file: &Path) {
+        std::fs::write(file, "before").unwrap();
+        let mut store = ctx.backup().lock();
+        assert!(store
+            .snapshot_with_op("same-session", file, "before", Some("recorded-op"))
+            .unwrap()
+            .is_some());
+        std::fs::write(file, "after").unwrap();
+        store.record_post_mutation_states();
+    }
+
+    fn undo_request(command: &str, file: Option<&Path>) -> RawRequest {
+        serde_json::from_value(serde_json::json!({
+            "id": command, "command": command, "session_id": "same-session", "file": file,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn undo_preview_reports_the_skip_after_another_namespace_writes() {
+        use crate::backup::namespace::with_request_harness;
+
+        for per_file in [false, true] {
+            with_switched_undo_namespace(|ctx, file, _| {
+                with_request_harness("pi", || {
+                    save_edit(ctx, file);
+                    record_skip(ctx, file);
+                    std::fs::write(file, "unbacked change").unwrap();
+                });
+                with_request_harness("opencode", || save_edit(ctx, file));
+                with_request_harness("pi", || {
+                    let preview = handle_undo_preview(
+                        &undo_request("undo_preview", per_file.then_some(file)),
+                        ctx,
+                    );
+                    assert_eq!(preview.data["undo_unavailable"], true, "{preview:?}");
+                    assert_eq!(preview.data["backup_skipped_reason"], "disabled");
+                    let undo = handle_undo(&undo_request("undo", per_file.then_some(file)), ctx);
+                    assert!(!undo.success, "{undo:?}");
+                    assert_eq!(undo.data["backup_skipped_reason"], "disabled");
+                    assert_eq!(std::fs::read_to_string(file).unwrap(), "after");
+                });
+            });
+        }
+    }
+
+    #[test]
+    fn undo_preview_and_undo_choose_newer_disk_history_over_a_skip() {
+        use crate::backup::namespace::with_request_harness;
+
+        for per_file in [false, true] {
+            with_switched_undo_namespace(|ctx, file, other| {
+                with_request_harness("pi", || {
+                    record_skip(ctx, file);
+                    save_edit(ctx, file);
+                });
+                with_request_harness("opencode", || save_edit(ctx, other));
+                with_request_harness("pi", || {
+                    let preview = handle_undo_preview(
+                        &undo_request("undo_preview", per_file.then_some(file)),
+                        ctx,
+                    );
+                    let undo = handle_undo(&undo_request("undo", per_file.then_some(file)), ctx);
+                    assert!(preview.success && undo.success, "{preview:?}; {undo:?}");
+                    assert_eq!(
+                        preview.data["paths"],
+                        serde_json::json!([std::fs::canonicalize(file).unwrap()])
+                    );
+                    assert_eq!(std::fs::read_to_string(file).unwrap(), "before");
+                    assert_eq!(std::fs::read_to_string(other).unwrap(), "after");
+                });
+            });
+        }
+    }
 }
 
 /// Name for the checkpoint that preserves files changed outside AFT before
