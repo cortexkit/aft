@@ -90,7 +90,8 @@ fn comparison(status: &str, base: &str, merge_base: &str) -> Value {
 }
 
 impl GitHub {
-    /// PR #2013 with its held Tests run as GitHub reported them.
+    /// A contributor's open pull request whose Tests run is held for approval,
+    /// built from GitHub's recorded replies.
     fn new() -> Self {
         let recorded = recorded();
         let mut github = Self {
