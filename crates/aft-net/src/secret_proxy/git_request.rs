@@ -7,6 +7,7 @@ use crate::local_secret::git_proxy::{basic, classify};
 use crate::local_secret::refusal::{Program, Refusal};
 use http_body_util::BodyExt;
 use hyper::body::{Body as _, Incoming};
+use hyper::http::uri::PathAndQuery;
 use hyper::{Request, Response, StatusCode, Version};
 use secret_rules::target::ConnectAuthority;
 use std::sync::{atomic::Ordering, Arc};
@@ -209,16 +210,19 @@ pub(super) async fn forward(
 }
 
 fn route(request: &mut Request<Body>, authority: &ConnectAuthority, http2: bool) -> Result<()> {
+    let target = request
+        .uri()
+        .path_and_query()
+        .cloned()
+        .unwrap_or_else(|| PathAndQuery::from_static("/"));
     if http2 {
-        let target = request
-            .uri()
-            .path_and_query()
-            .map_or("/", |value| value.as_str());
         *request.uri_mut() = format!("https://{}{target}", authority.authority())
             .parse()
             .map_err(|_| ProxyRefusal::new(Reason::InvalidRequest))?;
         *request.version_mut() = Version::HTTP_2;
     } else {
+        // A request that arrived over HTTP/2 still has its full URL here.
+        *request.uri_mut() = target.into();
         *request.version_mut() = Version::HTTP_11;
     }
     Ok(())
@@ -236,4 +240,27 @@ fn dispatch(
     value.set_sensitive(true);
     request.headers_mut().insert("authorization", value);
     Ok(upstream.send(request))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Git can speak HTTP/2 to the proxy while the server only speaks HTTP/1.1.
+    /// An HTTP/2 request carries the full URL, but an HTTP/1.1 server gets only
+    /// the path: servers may treat a full URL as an unknown path.
+    #[test]
+    fn local_proxy_sends_only_the_path_to_an_http1_server() {
+        const TARGET: &str = "/org/repo.git/info/refs?service=git-upload-pack";
+        let full = format!("https://localhost:8443{TARGET}");
+        let authority = ConnectAuthority::parse("localhost:8443").unwrap();
+        for received in [full.as_str(), TARGET] {
+            for (http2, expected) in [(false, TARGET), (true, full.as_str())] {
+                let mut request = Request::new(crate::secret_proxy::full(bytes::Bytes::new()));
+                *request.uri_mut() = received.parse().unwrap();
+                assert!(route(&mut request, &authority, http2).is_ok());
+                assert_eq!(request.uri().to_string(), expected, "from {received}");
+            }
+        }
+    }
 }
