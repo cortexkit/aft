@@ -882,12 +882,13 @@ fn incompatible(found: impl std::fmt::Display) -> ErrorBody {
 }
 fn import_error(reason: String) -> ErrorBody {
     match reason.as_str() {
-        "cut_not_published" | "cut_takeover_closed" | "cut_range_not_local" => {
+        "cut_takeover_closed" | "cut_range_not_local" => {
             let mut refusal = error(RefusalCode::ParticipantFailed, &reason);
             refusal.detail = Some(json!({"reason": reason}));
             refusal
         }
-        "cut_import_pending" | "not_found" => {
+        // The import driver owns the retry limit for cuts that may still become readable.
+        "cut_not_published" | "cut_import_pending" | "not_found" => {
             error(RefusalCode::CutNotReady, "cut is not published")
         }
         "digest_mismatch"
@@ -968,8 +969,8 @@ mod tests {
     import_refusal_test!(
         import_cut_not_published,
         "cut_not_published",
-        ParticipantFailed,
-        Abort
+        CutNotReady,
+        RetryWithinStep
     );
     import_refusal_test!(import_busy, "busy", Unavailable, Retry);
     import_refusal_test!(

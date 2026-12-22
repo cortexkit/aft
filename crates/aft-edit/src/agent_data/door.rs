@@ -40,7 +40,7 @@ const READ: &[&str] = &["session.read"];
 const ADMIT_READ: &[&str] = &["session.admit", "session.read"];
 const CLOUD: &[&str] = &["session.admit", "session.cover", "session.read"];
 
-/// The stream-method rows of engram's SESSION_WRITER_CONTRACT at 0adc0194.
+/// Engram's stream-method refusal table at `engram-session-door-v1.2` (b4ceeeef).
 pub const STREAM_REFUSALS: &[StreamRefusal] = &[
     StreamRefusal {
         code: "invalid_request",
@@ -120,7 +120,7 @@ pub const STREAM_REFUSALS: &[StreamRefusal] = &[
     StreamRefusal {
         code: "cut_not_published",
         methods: READ,
-        next: FailureClass::Stop,
+        next: FailureClass::Retry,
     },
     StreamRefusal {
         code: "cut_import_pending",
@@ -138,13 +138,18 @@ pub const STREAM_REFUSALS: &[StreamRefusal] = &[
         next: FailureClass::Stop,
     },
     StreamRefusal {
+        code: "cut_digest_mismatch",
+        methods: READ,
+        next: FailureClass::Stop,
+    },
+    StreamRefusal {
         code: "cut_item_missing",
         methods: READ,
         next: FailureClass::Stop,
     },
 ];
 
-/// Shared pre-dispatch refusals from engram's shared table at 0adc0194.
+/// Engram's shared pre-dispatch refusal table at `engram-session-door-v1.2`.
 /// Either code can arrive on any participant-door call before dispatch,
 /// including cut methods and the opening of `session.offsets_watch`, so the
 /// table carries no per-method list and `classify` consults it first.
