@@ -2434,6 +2434,18 @@ pub fn created_file_syntax_error_notice(first_error_line: u64) -> String {
     )
 }
 
+/// The reply line for an edit whose file someone else changed before it could
+/// be formatted. The edit itself may be gone from the newer version. `file`
+/// names the file in a reply that covers several.
+
+#[doc(hidden)]
+pub fn newer_version_kept_notice(file: Option<&str>) -> String {
+    format!(
+        "{} changed before it could be formatted, so the newer version was kept. Read it before editing it again.",
+        file.unwrap_or("The file")
+    )
+}
+
 #[cfg(test)]
 thread_local! {
     /// Replaces [`DIFF_TIMEOUT`] for tests that compare the diff with an
@@ -2783,6 +2795,10 @@ fn write_format_validate_impl(
     drop(format_phase);
 
     // Step 3: Validate syntax
+    #[cfg(test)]
+    if let Some(hook) = AFTER_FORMAT.with(|slot| slot.replace(None)) {
+        hook();
+    }
     #[cfg(test)]
     WRITE_PIPELINE_READS.with(|count| count.set(count.get() + 1));
     let mut final_text = ObservedFinalText::read(path);
@@ -3221,6 +3237,11 @@ pub(crate) fn first_syntax_error_line(mut node: tree_sitter::Node<'_>) -> Option
 
 thread_local! {
     static FULL_VALIDATION_START_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    /// Runs once after the formatter's result is installed and before the file
+    /// is read back, where a save from an editor can land.
+    #[cfg(test)]
+    pub(crate) static AFTER_FORMAT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) static BEFORE_SYNTAX_ROLLBACK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =

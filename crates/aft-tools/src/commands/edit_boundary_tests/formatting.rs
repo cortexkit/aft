@@ -72,49 +72,166 @@ fn batch(ctx: &AppContext, file: &Path, from: &str, to: &str) -> Response {
     )
 }
 
-#[test]
-fn formatting_keeps_an_editor_save_made_while_the_formatter_runs() {
-    let saved = "export const a = 2;\nexport const typedByThePerson = true;\n";
-    let save_then_format = |file: &Path| {
-        format!(
-            "cat >/dev/null; printf '%s' '{saved}' > '{}'; echo 'export const formatted = 1;'",
-            file.display()
+const NOTICE: &str = " changed before it could be formatted, so the newer version was kept. Read it before editing it again.";
+
+/// The text the agent reads for a reply.
+fn reply_text(tool: &str, response: &Response) -> String {
+    crate::subc_format::format_response(tool, response, false)
+}
+
+/// Every way to edit one file, as the tool that renders the reply and a call
+/// that turns `a = 1` in `a.ts` into `a = 2` (append adds a line instead).
+type Route = (
+    &'static str,
+    &'static str,
+    fn(&AppContext, &Path) -> Response,
+);
+const ROUTES: [Route; 6] = [
+    ("batch", "edit", |ctx, root| {
+        call(
+            crate::commands::batch::handle_batch,
+            ctx,
+            json!({ "file": root.join("a.ts"), "edits": [{ "match": "a = 1", "replacement": "a = 2" }], "include_diff_content": true }),
         )
-    };
-    // Every route to the formatter: one file, append, patch and glob.
-    for route in ["batch", "append", "patch", "glob"] {
-        let (_dir, root) = project();
-        let file = put(&root, "a.ts", "export const a = 1;\n");
-        prettier(&root, &save_then_format(&file));
-        let ctx = context(&root, Some(30));
-        let response = match route {
-            "batch" => batch(&ctx, &file, "const a = 1", "const a = 2"),
-            "append" => call(
-                crate::commands::edit_match::handle_edit_match,
-                &ctx,
-                json!({ "op": "append", "file": file, "append_content": "export const b = 1;\n" }),
-            ),
-            "glob" => call(
-                crate::commands::edit_match::handle_edit_match,
-                &ctx,
-                json!({ "file": root.join("*.ts"), "match": "a = 1", "replacement": "a = 2" }),
-            ),
-            _ => call(
-                crate::commands::apply_patch::handle_apply_patch,
-                &ctx,
-                json!({ "patch_text": "*** Begin Patch\n*** Update File: a.ts\n@@\n-export const a = 1;\n+export const a = 2;\n*** End Patch" }),
-            ),
-        };
-        assert!(response.success, "{route}: {}", response.data);
-        assert_eq!(fs::read_to_string(&file).unwrap(), saved, "{route}");
-        if route != "patch" {
-            assert!(
-                response.data.to_string().contains("\"file_changed\""),
-                "{route}: {}",
-                response.data
+    }),
+    ("match", "edit", |ctx, root| {
+        call(
+            crate::commands::edit_match::handle_edit_match,
+            ctx,
+            json!({ "file": root.join("a.ts"), "match": "a = 1", "replacement": "a = 2", "include_diff_content": true }),
+        )
+    }),
+    ("symbol", "edit", |ctx, root| {
+        call(
+            crate::commands::edit_symbol::handle_edit_symbol,
+            ctx,
+            json!({ "file": root.join("a.ts"), "symbol": "a", "operation": "replace", "content": "export const a = 2;", "include_diff_content": true }),
+        )
+    }),
+    ("append", "edit", |ctx, root| {
+        call(
+            crate::commands::edit_match::handle_edit_match,
+            ctx,
+            json!({ "op": "append", "file": root.join("a.ts"), "append_content": "export const b = 1;\n", "include_diff_content": true }),
+        )
+    }),
+    ("write", "write", |ctx, root| {
+        call(
+            crate::commands::write::handle_write,
+            ctx,
+            json!({ "file": root.join("a.ts"), "content": "export const a = 2;\n", "include_diff_content": true }),
+        )
+    }),
+    ("patch", "apply_patch", |ctx, _| {
+        call(
+            crate::commands::apply_patch::handle_apply_patch,
+            ctx,
+            json!({ "patch_text": "*** Begin Patch\n*** Update File: a.ts\n@@\n-export const a = 1;\n+export const a = 2;\n*** End Patch" }),
+        )
+    }),
+];
+
+#[test]
+fn a_kept_newer_version_is_reported_with_only_its_own_text() {
+    let original = "export const a = 1;\n";
+    // Their version, with this edit missing from it, and the file as it was.
+    for saved in ["export const typedByThePerson = true;\n", original] {
+        for (route, tool, edit) in ROUTES {
+            let (_dir, root) = project();
+            let file = put(&root, "a.ts", original);
+            prettier(
+                &root,
+                &format!(
+                    "cat >/dev/null; printf '%s' '{saved}' > '{}'; echo 'export const formatted = 1;'",
+                    file.display()
+                ),
             );
+            let response = edit(&context(&root, Some(30)), &root);
+            assert!(response.success, "{route}: {}", response.data);
+            assert_eq!(fs::read_to_string(&file).unwrap(), saved, "{route}");
+            let text = reply_text(tool, &response);
+            assert_eq!(
+                text.matches(&format!("The file{NOTICE}")).count(),
+                1,
+                "{route}: {text}"
+            );
+            assert!(!text.contains("byte-identical"), "{route}: {text}");
+            assert!(!text.contains("On disk now"), "{route}: {text}");
+            // Added and unchanged lines are what the file holds now.
+            let diff = response.data["metadata"]["diff"].as_str().unwrap_or("");
+            for line in diff.lines().filter(|line| !line.starts_with("+++")) {
+                if let Some(line) = line.strip_prefix(['+', ' ']) {
+                    assert!(saved.contains(line), "{route}: {diff}");
+                }
+            }
+            if let Some(after) = response.data["diff"]["after"].as_str() {
+                assert_eq!(after, saved, "{route}");
+            }
+            assert!(response.data.get("reformatted").is_none(), "{route}");
         }
     }
+}
+
+#[test]
+fn a_file_that_was_formatted_or_skipped_for_another_reason_gets_no_notice() {
+    for formatter in ["cat >/dev/null; echo 'export const a = 2;'", "exit 1"] {
+        for (route, tool, edit) in ROUTES {
+            let (_dir, root) = project();
+            put(&root, "a.ts", "export const a = 1;\n");
+            prettier(&root, formatter);
+            let response = edit(&context(&root, Some(30)), &root);
+            assert!(response.success, "{route}: {}", response.data);
+            let text = reply_text(tool, &response);
+            assert!(!text.contains(NOTICE), "{route}: {text}");
+        }
+    }
+}
+
+#[test]
+fn a_patch_of_several_files_names_the_one_whose_newer_version_was_kept() {
+    let (_dir, root) = project();
+    put(&root, "a.ts", "export const a = 1;\n");
+    put(&root, "b.ts", "export const b = 1;\n");
+    prettier(
+        &root,
+        "case \"$2\" in *moved.ts) cat >/dev/null; echo 'export const theirs = 1;' > \"$2\"; echo 'export const formatted = 1;';; *) sed '/^$/d';; esac",
+    );
+    let response = call(
+        crate::commands::apply_patch::handle_apply_patch,
+        &context(&root, Some(30)),
+        json!({ "patch_text": "*** Begin Patch\n*** Update File: a.ts\n*** Move to: moved.ts\n@@\n-export const a = 1;\n+export const a = 2;\n*** Update File: b.ts\n@@\n-export const b = 1;\n+export const b = 2;\n*** End Patch" }),
+    );
+    assert!(response.success, "{}", response.data);
+    assert_eq!(
+        reply_text("apply_patch", &response),
+        format!("Updated and moved a.ts → moved.ts\nmoved.ts{NOTICE}\nUpdated b.ts")
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("moved.ts")).unwrap(),
+        "export const theirs = 1;\n"
+    );
+}
+
+#[test]
+fn a_glob_edit_keeps_a_newer_version_and_gives_the_reason() {
+    let (_dir, root) = project();
+    let file = put(&root, "a.ts", "export const a = 1;\n");
+    let saved = "export const typedByThePerson = true;\n";
+    prettier(
+        &root,
+        &format!(
+            "cat >/dev/null; printf '%s' '{saved}' > '{}'; echo 'export const formatted = 1;'",
+            file.display()
+        ),
+    );
+    let response = call(
+        crate::commands::edit_match::handle_edit_match,
+        &context(&root, Some(30)),
+        json!({ "file": root.join("*.ts"), "match": "a = 1", "replacement": "a = 2" }),
+    );
+    assert!(response.success, "{}", response.data);
+    assert_eq!(fs::read_to_string(&file).unwrap(), saved);
+    assert!(reply_text("edit", &response).contains("result file(s): file_changed."));
 }
 
 #[test]

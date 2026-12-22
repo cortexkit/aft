@@ -4,8 +4,10 @@ use std::path::{Path, PathBuf};
 
 use super::ignore_rules::{excluded_before_run, rustfmt_ignores};
 use super::tests::format_saved;
-use super::FormatOutcome;
+use super::{auto_format, FormatOutcome, WrittenFile};
 use crate::config::Config;
+use crate::edit::test_launcher::Unconfined;
+use crate::edit::tool_launcher::{ToolCommand, ToolLauncher, ToolOutcome, ToolRefusal};
 
 const EXCLUDED: &str = "formatter_excluded_path";
 
@@ -45,15 +47,18 @@ impl Project {
         .unwrap();
     }
 
-    fn format(&self, language: &str, tool: &str, path: &Path) -> FormatOutcome {
-        let config = Config {
+    fn config(&self, language: &str, tool: &str) -> Config {
+        Config {
             project_root: Some(self.root.clone()),
             format_on_edit: true,
             formatter_timeout_secs: 60,
             formatter: [(language.to_string(), tool.to_string())].into(),
             ..Config::default()
-        };
-        format_saved(path, &config)
+        }
+    }
+
+    fn format(&self, language: &str, tool: &str, path: &Path) -> FormatOutcome {
+        format_saved(path, &self.config(language, tool))
     }
 }
 
@@ -79,6 +84,72 @@ fn installing_the_result_keeps_the_file_mode_and_replaces_it_whole() {
     // The same text again needs no write at all.
     assert!(project.format("typescript", "prettier", &file).formatted);
     assert_eq!(fs::metadata(&file).unwrap().ino(), after.ino());
+}
+
+/// AFT stops storing a tool's output at a size limit. What it has by then can
+/// be valid text, so only the launcher's flag shows that the end is missing.
+#[test]
+fn output_cut_short_at_the_size_limit_is_never_installed() {
+    struct CutShort(bool);
+    impl ToolLauncher for CutShort {
+        fn check(&self, command: &ToolCommand) -> Result<(), ToolRefusal> {
+            Unconfined.check(command)
+        }
+
+        fn run(&self, command: ToolCommand) -> ToolOutcome {
+            let mut outcome = Unconfined.run(command);
+            if let ToolOutcome::Completed { truncated, .. } = &mut outcome {
+                *truncated = self.0;
+            }
+            outcome
+        }
+    }
+    let project = Project::new(&[]);
+    project.tool("prettier", "cat >/dev/null; echo 'const a = 1;'");
+    let source = "const  a = 1;\nconst b = 2;\n";
+    let file = project.put("a.ts", source);
+    let config = project.config("typescript", "prettier");
+    let format = |cut_short| {
+        let written = WrittenFile {
+            bytes: source.as_bytes(),
+            lock_held: false,
+        };
+        auto_format(&CutShort(cut_short), &file, &config, written)
+    };
+    assert_eq!(format(true), FormatOutcome::skipped("error"));
+    assert_eq!(fs::read_to_string(&file).unwrap(), source);
+    // The same output is installed when nothing is missing.
+    assert!(format(false).formatted);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "const a = 1;\n");
+}
+
+#[test]
+fn a_save_after_formatting_is_not_rolled_back_as_our_own_text() {
+    let project = Project::new(&[]);
+    project.tool("prettier", "cat >/dev/null; echo 'const a = 2;'");
+    let file = project.put("a.ts", "const a = 1;\n");
+    // The person's save doesn't parse yet, which would undo an edit of ours.
+    let theirs = "const typing = {;\n";
+    let saved = file.clone();
+    crate::edit::AFTER_FORMAT.with(|slot| {
+        slot.replace(Some(Box::new(move || {
+            assert_eq!(fs::read_to_string(&saved).unwrap(), "const a = 2;\n");
+            fs::write(&saved, theirs).unwrap();
+        })))
+    });
+    let result = crate::edit::write_format_validate(
+        &Unconfined,
+        &file,
+        "const  a=2\n",
+        &project.config("typescript", "prettier"),
+        &serde_json::json!({}),
+    )
+    .unwrap();
+    assert!(result.formatted, "{:?}", result.format_skipped_reason);
+    assert_eq!(result.syntax_valid, Some(false));
+    assert!(!result.rolled_back);
+    assert_eq!(result.rollback_skipped_reason(), Some("file_changed"));
+    assert_eq!(fs::read_to_string(&file).unwrap(), theirs);
 }
 
 #[test]
