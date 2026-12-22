@@ -32,7 +32,7 @@ fn watcher_full_dispatch_channel_holds_and_merges_batches_without_blocking() {
 /// Errors for one folder, through the backend, the filter and the drain.
 mod folder_errors {
     use std::path::Path;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
@@ -62,6 +62,8 @@ mod folder_errors {
         let (tx, rx) = watcher_dispatch_channel();
         let shutdown = Arc::new(AtomicBool::new(false));
         let thread_shutdown = Arc::clone(&shutdown);
+        let attached = Arc::new(AtomicBool::new(false));
+        let backend_attached = Arc::clone(&attached);
         let (ready_tx, ready) = std::sync::mpsc::channel();
         let join = std::thread::spawn(move || {
             let backend_matcher = matcher.clone();
@@ -84,12 +86,23 @@ mod folder_errors {
                     if let Some(error) = error {
                         raw.send(Err(error)).unwrap();
                     }
+                    backend_attached.store(true, Ordering::Release);
                     ready_tx.send(()).unwrap();
                     Ok::<_, notify::Error>(backend)
                 },
             );
         });
-        ctx.install_watcher_runtime(rx, WatcherThreadHandle::new(shutdown, join));
+        // As configure does it, so that the first drain after the start compares
+        // the index with the files.
+        let thread_id = join.thread().id();
+        let runtime = WatcherThreadHandle::new(shutdown, join);
+        assert!(ctx.install_watcher_runtime_with_thread_id(
+            rx,
+            runtime,
+            thread_id,
+            None,
+            Some(attached)
+        ));
         ready.recv_timeout(Duration::from_secs(30)).unwrap();
     }
 
@@ -217,11 +230,15 @@ mod folder_errors {
 
             fs::set_permissions(&hidden, fs::Permissions::from_mode(0o000)).unwrap();
             let _readable = Readable(hidden.clone());
-            let error = fs::read_dir(&hidden).unwrap_err();
-            let error = notify::Error::io(error).add_path(hidden.clone());
-            start_watcher(&ctx, &root, Some(error));
-            wait_for(&ctx, &hidden);
-            assert!(!holds("hidden/seed.rs"));
+            crate::runtime_drain::standalone_root_configured(&ctx);
+            start_watcher(&ctx, &root, None);
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while holds("hidden/seed.rs") {
+                assert!(Instant::now() < deadline, "the records stayed");
+                drain_watcher_events_bounded(&ctx, usize::MAX);
+                assert!(!watcher_unavailable(&ctx), "one folder stopped the watcher");
+                std::thread::sleep(Duration::from_millis(5));
+            }
             assert!(holds("sibling.rs"));
 
             // The first file can be found by listing the folder. Only a watch
@@ -235,6 +252,8 @@ mod folder_errors {
             // Only the inotify backend lists the folder again after the change.
             #[cfg(target_os = "linux")]
             assert!(holds("hidden/seed.rs"));
+            assert!(holds("hidden/first.rs"));
+            assert!(holds("hidden/second.rs"));
         }
     }
 }
