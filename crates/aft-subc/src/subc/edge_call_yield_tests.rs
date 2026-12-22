@@ -311,6 +311,22 @@ impl Watching {
     }
 }
 
+/// Names the first difference, since the results are long.
+fn assert_same_result(left: &str, right: &str) {
+    let same = left
+        .char_indices()
+        .zip(right.chars())
+        .find(|((_, left), right)| left != right)
+        .map_or(left.len().min(right.len()), |((at, _), _)| at);
+    let excerpt = |text: &str| text[..text.ceil_char_boundary(same + 80)].to_owned();
+    assert!(
+        left == right,
+        "the results differ at byte {same}:\n{}\n{}",
+        &excerpt(left)[left.floor_char_boundary(same.saturating_sub(80))..],
+        &excerpt(right)[right.floor_char_boundary(same.saturating_sub(80))..],
+    );
+}
+
 /// The result the ledger keeps for the same watch when nothing interrupts it.
 async fn ordinary_result(end: End) -> String {
     let watching = Watching::start("watch-ordinary-result", end).await;
@@ -348,7 +364,7 @@ async fn held_watch_outlives_its_route(end: End, second_route: bool) {
     }
     let normalized = watching.normalized(&settled);
     watching.finish().await;
-    assert_eq!(normalized, ordinary_result(end).await);
+    assert_same_result(&normalized, &ordinary_result(end).await);
 }
 
 #[tokio::test]
@@ -398,7 +414,7 @@ async fn unheld_watch_whose_route_closed_ends_as_if_handed_back_for_a_message() 
     let settled = watching.settled().await;
     assert!(watching.task_runs());
     let closed = watching.normalized(&settled);
-    assert!(closed.contains("Still running after"), "{closed}");
+    assert!(closed.contains("Still running _ of waiting"), "{closed}");
     watching.finish().await;
 
     let mut watching = Watching::start("watch-message-handback", End::TaskExit).await;
@@ -406,7 +422,7 @@ async fn unheld_watch_whose_route_closed_ends_as_if_handed_back_for_a_message() 
     let settled = watching.settled().await;
     let handed_back = watching.normalized(&settled);
     watching.finish().await;
-    assert_eq!(closed, handed_back);
+    assert_same_result(&closed, &handed_back);
 }
 
 /// The watch is still queued behind another job when its route closes.
@@ -440,11 +456,12 @@ async fn held_watch_whose_route_closed_does_not_hold_back_its_step() {
     watching.restart_hold().await;
     watching.close_route().await;
     watching.bind(2).await;
-    let edit = json!({"name":"edit", "arguments":{"path":"file.txt","edits":[{"oldString":"before-needle","newString":"after-needle"}]}});
+    let edit = json!({"name":"edit", "preset":"head", "arguments":{"path":"file.txt","edits":[{"oldString":"before-needle","newString":"after-needle"}]}});
     let edit = step(edit, 1, vec![0]);
     watching.daemon.send(FrameType::Request, 2, 22, edit).await;
     let reply = watching.daemon.reply(2, 22).await;
-    assert_eq!(reply.header.ty, FrameType::Response);
+    let body = String::from_utf8_lossy(&reply.body);
+    assert_eq!(reply.header.ty, FrameType::Response, "{body}");
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "after-needle\n");
     watching.assert_unsettled();
     watching.finish().await;
@@ -502,7 +519,7 @@ async fn assert_result_after_the_race(watching: Watching) {
     let settled = watching.settled().await;
     let normalized = watching.normalized(&settled);
     watching.finish().await;
-    assert_eq!(normalized, ordinary_result(End::TaskExit).await);
+    assert_same_result(&normalized, &ordinary_result(End::TaskExit).await);
 }
 
 #[tokio::test]

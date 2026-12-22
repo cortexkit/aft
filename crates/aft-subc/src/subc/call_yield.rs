@@ -458,8 +458,8 @@ pub(super) async fn hold_watch(
     }
 }
 
-/// The delay between attempts to save the hold of a watch without a route
-/// doubles between these.
+/// How long to wait before the next attempt to save the hold of a watch without
+/// a route. The wait starts at the first value and doubles up to the second.
 const HOLD_RETRY_FIRST: Duration = Duration::from_millis(100);
 const HOLD_RETRY_MAX: Duration = Duration::from_secs(5);
 
