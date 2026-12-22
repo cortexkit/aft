@@ -1575,6 +1575,7 @@ fn format_glob_skip_reasons_note(reasons: Option<&Value>) -> Option<String> {
                 "formatter_not_installed"
                     | "formatter_version_check_timeout"
                     | "formatter_excluded_path"
+                    | "file_changed"
                     | "timeout"
                     | "error"
             )

@@ -534,7 +534,16 @@ async fn exercise_external_tools(
     let checker = root.join("checker-ran");
     for (program, marker) in [("prettier", &formatter), ("tsc", &checker)] {
         // A marker records a launch without running a real compiler or formatter.
-        let script = format!("#!/bin/sh\nprintf 'launched' > '{}'\n", marker.display());
+        // The formatter prints its input without the blank lines AFT adds.
+        let print = if program == "prettier" {
+            "sed '/^$/d'\n"
+        } else {
+            ""
+        };
+        let script = format!(
+            "#!/bin/sh\nprintf 'launched' > '{}'\n{print}",
+            marker.display()
+        );
         crate::executable_cache::write_executable(&bin.join(program), script.as_bytes()).unwrap();
     }
     ctx.update_config(|config| {

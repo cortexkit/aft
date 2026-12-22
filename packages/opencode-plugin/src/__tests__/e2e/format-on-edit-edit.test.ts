@@ -58,18 +58,17 @@ function countingTsShim(name = "biome"): FakeFormatterShim {
   return {
     name,
     script: `#!/bin/sh
-for file; do :; done
+for file; do file="\${file#--stdin-file-path=}"; done
 dir="$(dirname "$file")"
 echo "$file" >> "$dir/formatter-count.log"
-python3 - "$file" <<'PY'
+python3 -c '
 import re, sys
-p=sys.argv[1]
-s=open(p).read()
+s=sys.stdin.read().rstrip("\\n")+"\\n"
 s=re.sub(r"export\\s+const\\s+(\\w+)\\s*=\\s*([^;\\n]+);?", r"export const \\1 = \\2;", s)
 s=s.replace("return a+b;", "return a + b;")
 s=s.replace("function foo( a:number,b:number )", "function foo(a: number, b: number)")
-open(p,"w").write(s)
-PY
+sys.stdout.write(s)
+'
 exit 0
 `,
   };

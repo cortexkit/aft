@@ -396,18 +396,25 @@ fn handle_append_with_open(
     }
 
     drop(file_handle);
+    // Read under the lock, so the formatter gets exactly what this append left.
+    let written_bytes = std::fs::read(path.as_path()).unwrap_or_default();
     drop(file_locks);
 
-    // Run the project formatter on the appended file. `auto_format` honors
-    // `config.format_on_edit` internally and returns `(false, None)` when
-    // disabled, so we can call it unconditionally. Bug #4 of the v0.18.3
-    // format_on_edit audit: append previously hardcoded `formatted: false,
-    // format_skipped_reason: None` and bypassed the formatter entirely.
-    // Agents that appended messy lines kept them messy with no signal.
+    // Appended text is formatted like any other edit. The call skips formatting
+    // itself, with a reason, when `format_on_edit` is off.
     let config = ctx.config();
     let tool_policy = &crate::sandbox_spawn::ToolLaunchPolicy::for_request(ctx);
-    let (formatted, format_skipped_reason) =
-        format::auto_format_write_target(tool_policy, path.as_path(), &config);
+    let written = format::WrittenFile {
+        bytes: &written_bytes,
+        lock_held: false,
+    };
+    let format::FormatOutcome {
+        formatted,
+        skipped_reason: format_skipped_reason,
+        warnings: format_warnings,
+        ..
+    } = format::auto_format_write_target(tool_policy, path.as_path(), &config, written);
+    warnings.extend(format_warnings);
     drop(config);
 
     // Re-read final content AFTER formatting so the LSP sees the formatted
@@ -515,12 +522,15 @@ fn handle_append_with_open(
             formatted,
             format_skipped_reason.clone(),
             lsp_outcome,
-            final_content.as_deref().and_then(|content| {
-                edit::compute_reformatted_excerpt(
-                    &format!("{before_content}{append_content}"),
-                    content,
-                )
-            }),
+            final_content
+                .as_deref()
+                .filter(|_| formatted)
+                .and_then(|content| {
+                    edit::compute_reformatted_excerpt(
+                        &format!("{before_content}{append_content}"),
+                        content,
+                    )
+                }),
         );
         write_result.append_lsp_diagnostics_to(&mut result);
         write_result.append_reformatted_excerpt_to(&mut result);
@@ -1078,8 +1088,15 @@ fn handle_glob_edit_match_inner(
     let mut format_skip_reasons = std::collections::BTreeSet::new();
     for edit in &pending {
         let file_str = edit.path.display().to_string();
-        let (formatted, format_skipped_reason) =
-            format::auto_format_write_target(tool_policy, &edit.path, &config);
+        let written = format::WrittenFile {
+            bytes: edit.new_source.as_bytes(),
+            lock_held: false,
+        };
+        let format::FormatOutcome {
+            formatted,
+            skipped_reason: format_skipped_reason,
+            ..
+        } = format::auto_format_write_target(tool_policy, &edit.path, &config, written);
         if let Some(reason) = &format_skipped_reason {
             format_skipped_count += 1;
             format_skip_reasons.insert(reason.clone());

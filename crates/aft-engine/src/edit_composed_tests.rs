@@ -18,6 +18,22 @@ mod cases {
         LOCK.lock().unwrap_or_else(|error| error.into_inner())
     }
 
+    /// Format `path` as if AFT had just written its current content.
+    #[cfg(unix)]
+    fn format(
+        policy: &crate::sandbox_spawn::ToolLaunchPolicy<'_>,
+        path: &std::path::Path,
+        config: &Config,
+    ) -> (bool, Option<String>) {
+        let bytes = fs::read(path).unwrap();
+        let written = crate::format::WrittenFile {
+            bytes: &bytes,
+            lock_held: false,
+        };
+        let outcome = auto_format(policy, path, config, written);
+        (outcome.formatted, outcome.skipped_reason)
+    }
+
     #[cfg(unix)]
     #[test]
     fn ruff_policy_refusal_does_not_poison_another_sessions_version_cache() {
@@ -30,7 +46,7 @@ mod cases {
         let runs = root.path().join("ruff-runs");
         let ruff = bin.join("ruff");
         crate::executable_cache::write_executable(&ruff, format!(
-            "#!/bin/sh\nif [ \"$1\" = --warm-up ]; then exit 0; fi\nif [ \"$1\" = --version ]; then printf 'probe\\n' >> '{0}'; printf 'ruff 0.1.2\\n'; else printf 'format\\n' >> '{0}'; fi\n",
+            "#!/bin/sh\nif [ \"$1\" = --warm-up ]; then exit 0; fi\nif [ \"$1\" = --version ]; then printf 'probe\\n' >> '{0}'; printf 'ruff 0.1.2\\n'; else printf 'format\\n' >> '{0}'; cat; fi\n",
             runs.display()
         ).as_bytes()).unwrap();
         // Warm the fixture before timing the probe: macOS's first-run security
@@ -58,11 +74,11 @@ mod cases {
         );
         let allowed = ToolLaunchPolicy::resolve(&ctx);
         let refused_result = crate::log_ctx::with_session(Some("ruff-worker".into()), || {
-            auto_format(&refused, &path, &config)
+            format(&refused, &path, &config)
         });
         assert!(!runs.exists(), "a refused session must not run Ruff");
         let allowed_result = crate::log_ctx::with_session(Some("ruff-head".into()), || {
-            auto_format(&allowed, &path, &config)
+            format(&allowed, &path, &config)
         });
         assert_eq!(
             allowed_result,
@@ -71,11 +87,11 @@ mod cases {
         );
         assert_eq!(refused_result, (false, Some("sandbox_unavailable".into())));
         let warm_refusal = crate::log_ctx::with_session(Some("ruff-worker".into()), || {
-            auto_format(&refused, &path, &config)
+            format(&refused, &path, &config)
         });
         assert_eq!(warm_refusal, (false, Some("sandbox_unavailable".into())));
         let warm_allowed = crate::log_ctx::with_session(Some("ruff-head".into()), || {
-            auto_format(&allowed, &path, &config)
+            format(&allowed, &path, &config)
         });
         assert_eq!(warm_allowed, (true, None));
         assert_eq!(fs::read_to_string(runs).unwrap(), "probe\nformat\nformat\n");
@@ -121,7 +137,7 @@ mod cases {
             || ToolLaunchPolicy::resolve(&ctx),
         );
         assert_eq!(
-            auto_format(&policy, &path, &config),
+            format(&policy, &path, &config),
             (false, Some("error".into()))
         );
         assert_eq!(

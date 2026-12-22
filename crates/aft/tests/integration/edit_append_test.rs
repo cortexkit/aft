@@ -294,9 +294,10 @@ fn append_tool_reports_written_bytes_when_post_format_read_fails() {
         &formatter,
         br##"#!/bin/sh
 if [ "$1" = "--version" ]; then echo "biome 2.0.0"; exit 0; fi
-for file in "$@"; do :; done
-cp "$file" "$file.observed"
+for file in "$@"; do file="${file#--stdin-file-path=}"; done
+sed '/^$/d' > "$file.observed"
 rm "$file"
+cat "$file.observed"
 "##,
     )
     .unwrap();

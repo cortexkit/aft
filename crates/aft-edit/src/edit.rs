@@ -2224,7 +2224,7 @@ pub struct WriteResult {
     pub formatted: bool,
     /// Why formatting was skipped, if it was. Values: "unsupported_language",
     /// "no_formatter_configured", "formatter_not_installed", "formatter_excluded_path",
-    /// "timeout", "error".
+    /// "file_changed", "timeout", "error".
     pub format_skipped_reason: Option<String>,
     /// Whether full validation was requested (controls whether validation_errors is included in response).
     pub validate_requested: bool,
@@ -2541,7 +2541,8 @@ impl<'a> From<&'a std::sync::Arc<Config>> for WriteConfig<'a> {
 ///
 /// This is the shared tail for all mutation commands. The pipeline order is:
 /// 1. `fs::write` — persist content
-/// 2. `auto_format` — run the project formatter (reads the written file, writes back)
+/// 2. `auto_format` — run the project formatter on that content and install its
+///    result, unless someone else changed the file meanwhile
 /// 3. `validate_syntax` — parse the (potentially formatted) file
 /// 4. `validate_full` — run type checker if requested by params or config
 ///
@@ -2758,11 +2759,26 @@ fn write_format_validate_impl(
 
     // Step 2: Format (before validate so we validate the formatted content)
     let format_phase = crate::logging::time_edit_phase(crate::logging::EditPhase::Format);
-    let (formatted, format_skipped_reason) = if config.target_formatting {
-        format::auto_format_write_target(tool_policy, path, config.session)
-    } else {
-        format::auto_format(tool_policy, path, config.session)
+    let written = format::WrittenFile {
+        bytes: content.as_bytes(),
+        lock_held: after_syntax.is_some(),
     };
+    let format::FormatOutcome {
+        formatted,
+        skipped_reason: format_skipped_reason,
+        text: formatted_text,
+        warnings: format_warnings,
+    } = if config.target_formatting {
+        format::auto_format_write_target(tool_policy, path, config.session, written)
+    } else {
+        format::auto_format(tool_policy, path, config.session, written)
+    };
+    let expected_text = formatted_text.as_deref().unwrap_or(content);
+    for warning in format_warnings {
+        if !write_warnings.contains(&warning) {
+            write_warnings.push(warning);
+        }
+    }
     let config = config.session;
     drop(format_phase);
 
@@ -2831,7 +2847,7 @@ fn write_format_validate_impl(
                 .as_ref()
                 .zip(current.as_ref())
                 .is_some_and(|(observed, current)| {
-                    (formatted || observed.text == content)
+                    observed.text == expected_text
                         && current.text == observed.text
                         && current.version == observed.version
                 })
@@ -2889,13 +2905,15 @@ fn write_format_validate_impl(
     } else if rolled_back {
         final_text = ObservedFinalText::read(path);
     }
-    let reformatted_excerpt = if rolled_back || rollback_skipped_reason.is_some() {
-        None
-    } else {
-        final_text
-            .as_ref()
-            .and_then(|observed| compute_reformatted_excerpt(content, &observed.text))
-    };
+    let file_changed_before_format = format_skipped_reason.as_deref() == Some("file_changed");
+    let reformatted_excerpt =
+        if rolled_back || rollback_skipped_reason.is_some() || file_changed_before_format {
+            None
+        } else {
+            final_text
+                .as_ref()
+                .and_then(|observed| compute_reformatted_excerpt(content, &observed.text))
+        };
 
     crate::tool_progress::report();
     Ok(WriteResult {

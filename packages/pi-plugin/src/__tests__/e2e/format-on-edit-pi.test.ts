@@ -86,9 +86,8 @@ if [ "$1" = "--version" ]; then
   echo "biome 2.0.0"
   exit 0
 fi
-file=""
-for arg in "$@"; do file="$arg"; done
-cat > "$file" <<'EOF'
+cat > /dev/null
+cat <<'EOF'
 export function foo(a: number, b: number) {
   return a + b;
 }
