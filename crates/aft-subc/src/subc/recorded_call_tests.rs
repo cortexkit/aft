@@ -1,0 +1,338 @@
+//! A keyed call leaves the frame loop to be recorded in the call ledger and
+//! enters it a second time to be dispatched. These tests change something
+//! between those two passes: the call must still end with exactly one answer.
+
+use super::*;
+use subc_protocol::call_mode::CallMode;
+
+const OWNER: &str = "prefrontal";
+
+fn head_scope() -> Value {
+    json!({
+        "owner": {"kind": "reserved", "module_id": OWNER},
+        "ref": "head-a", "scope_epoch": 3, "kind": "head",
+        "attributes": {"agent_id": "agent-a"},
+        "owner_authorized": true,
+    })
+}
+
+fn run_scope() -> Value {
+    json!({
+        "owner": {"kind": "reserved", "module_id": OWNER},
+        "ref": "run-scope", "scope_epoch": 1, "kind": "ephemeral",
+        "attributes": {"agent_id": "agent-a", "run_id": "run-1"},
+        "parent": {"owner": {"kind": "reserved", "module_id": OWNER}, "ref": "head-a", "scope_epoch": 3},
+        "parent_state": "linked",
+        "owner_authorized": true,
+    })
+}
+
+fn worker_scope() -> Value {
+    json!({
+        "owner": {"kind": "reserved", "module_id": OWNER},
+        "ref": "worker-a", "scope_epoch": 5, "kind": "worker",
+        "parent": {"owner": {"kind": "reserved", "module_id": OWNER}, "ref": "head-a", "scope_epoch": 3},
+        "parent_state": "linked",
+        "owner_authorized": true,
+    })
+}
+
+fn worker_run_scope() -> Value {
+    json!({
+        "owner": {"kind": "reserved", "module_id": OWNER},
+        "ref": "worker-run-scope", "scope_epoch": 1, "kind": "ephemeral",
+        "attributes": {"on_behalf_of_agent": "agent-a", "run_id": "run-w"},
+        "parent": {"owner": {"kind": "reserved", "module_id": OWNER}, "ref": "worker-a", "scope_epoch": 5},
+        "parent_state": "linked",
+        "owner_authorized": true,
+    })
+}
+
+async fn bind_scoped(
+    daemon: &mut Daemon,
+    root: &Path,
+    channel: u16,
+    session: &str,
+    principal: Principal,
+    scope: Value,
+    call_mode: Option<CallMode>,
+) {
+    let corr = u64::from(channel) + 100;
+    let mut bind = serde_json::to_value(ModuleControlRequest::RouteBind {
+        route_channel: channel,
+        epoch: 1,
+        target: RouteTarget::ToolProvider {
+            module_id: "aft".into(),
+        },
+        identity: subc_protocol::BindIdentity::new("opencode", session),
+        principal: Some(principal),
+        consumer_capabilities: None,
+        admission_facts: Default::default(),
+        scope: Some(serde_json::from_value(scope).unwrap()),
+        role_versions: Some(std::collections::BTreeMap::from([(
+            "tool-provider".into(),
+            "v1".into(),
+        )])),
+        call_mode,
+    })
+    .unwrap();
+    bind["identity"]["project_root"] = json!(root);
+    daemon.send(FrameType::Request, 0, corr, bind).await;
+    let ack = daemon.reply(0, corr).await;
+    assert!(
+        matches!(
+            serde_json::from_slice(&ack.body),
+            Ok(ModuleControlResponse::RouteBindAck {})
+        ),
+        "bind refused: {}",
+        String::from_utf8_lossy(&ack.body)
+    );
+}
+
+async fn bind_run(daemon: &mut Daemon, root: &Path, channel: u16, run: Value) {
+    let basal = Principal::Reserved {
+        module_id: "basal".into(),
+    };
+    let mode = Some(CallMode::Codemode);
+    bind_scoped(daemon, root, channel, "run-session", basal, run, mode).await;
+}
+
+fn served_dispatch(request: RawRequest, ctx: &AppContext) -> Response {
+    match request.command.as_str() {
+        "configure" => crate::commands::configure::handle_configure(&request, ctx),
+        "read" => Response::success(request.id, json!({"content": "served"})),
+        other => panic!("unexpected tool dispatch: {other}"),
+    }
+}
+
+async fn codemode_fixture(
+    root: &ProjectRootId,
+    ctx: &Arc<AppContext>,
+    subc_ops: &[&str],
+    (owner, run): (Value, Value),
+) -> (Daemon, Arc<tool_provider::AdmissionHandoffGate>) {
+    let handoff = Arc::new(tool_provider::AdmissionHandoffGate::default());
+    let mut daemon = Daemon::start_inner(
+        root.as_path(),
+        ctx,
+        json!({
+            "negotiated_ver": PROTOCOL_VERSION,
+            "subc_ops": subc_ops,
+            "subc_capabilities": [],
+        }),
+        served_dispatch,
+        false,
+        Some(EdgeGates {
+            writer: Arc::default(),
+            handoff: handoff.clone(),
+            hooks: stall_watchdog::FrameLoopTestHooks {
+                before_turn_work: None,
+                metrics: Arc::new(DispatchPathMetrics::new()),
+                config: None,
+                before_speech_open: None,
+                before_frame: Arc::new(|| {}),
+                writer_setup: None,
+            },
+        }),
+        None,
+    )
+    .await;
+    bind_scoped(
+        &mut daemon,
+        root.as_path(),
+        1,
+        "owner-session",
+        Principal::Direct,
+        owner,
+        None,
+    )
+    .await;
+    bind_run(&mut daemon, root.as_path(), 9, run).await;
+    ctx.wait_for_database_settled(Instant::now() + Duration::from_secs(15))
+        .await;
+    (daemon, handoff)
+}
+
+fn program_read(preset: &str) -> Value {
+    json!({"name":"read", "preset":preset, "arguments":{"path":"README.md"}, "call_key":"program-read"})
+}
+
+async fn wait_admitted(handoff: &tool_provider::AdmissionHandoffGate) {
+    tokio::time::timeout(Duration::from_secs(30), handoff.entered.notified())
+        .await
+        .expect("the program's keyed call was durably admitted");
+}
+
+/// The reply to `(channel, corr)`. Meanwhile a scope AFT asks about is reported
+/// as ended if it is `ended`, and as live otherwise.
+async fn reply_describing(
+    daemon: &mut Daemon,
+    (channel, corr): (u16, u64),
+    scopes: &[Value],
+    ended: &str,
+) -> Frame {
+    loop {
+        let frame = daemon.recv().await;
+        if (frame.header.channel, frame.header.corr) == (channel, corr) {
+            return frame;
+        }
+        let Ok(ask) = serde_json::from_slice::<Value>(&frame.body) else {
+            continue;
+        };
+        if frame.header.channel != 0 || ask["op"] != "scope.describe" {
+            continue;
+        }
+        let scope = scopes
+            .iter()
+            .find(|scope| scope["ref"] == ask["ref"])
+            .unwrap_or_else(|| panic!("unexpected scope: {ask}"));
+        let live = scope["ref"] != ended;
+        let mut answer = json!({
+            "op": "scope.describe", "status": if live { "live" } else { "ended" },
+            "scope_epoch": scope["scope_epoch"], "owner_synced": true,
+            "owner_configured": true, "daemon_incarnation": "test-daemon",
+        });
+        if live {
+            answer["scope"] = scope.clone();
+        }
+        daemon
+            .send(FrameType::Response, 0, frame.header.corr, answer)
+            .await;
+    }
+}
+
+/// Close route `channel` and wait until the frame loop has handled it.
+async fn close_route(daemon: &mut Daemon, channel: u16, corr: u64) {
+    daemon
+        .send(FrameType::Goodbye, channel, 0, Value::Null)
+        .await;
+    daemon.send(FrameType::Ping, 0, corr, Value::Null).await;
+    daemon.reply(0, corr).await;
+}
+
+/// Close the run's route, then the connection. No request on the run's route
+/// may be answered again.
+async fn assert_no_further_answer(mut daemon: Daemon) {
+    daemon.send(FrameType::Goodbye, 9, 0, Value::Null).await;
+    daemon.send(FrameType::Goodbye, 0, 0, Value::Null).await;
+    while let Some(frame) =
+        tokio::time::timeout(Duration::from_secs(30), read_frame(&mut daemon.socket))
+            .await
+            .expect("connection closes")
+            .unwrap_or(None)
+    {
+        assert_ne!(
+            (frame.header.channel, frame.header.corr),
+            (9, 10),
+            "one request got a second answer: {}",
+            String::from_utf8_lossy(&frame.body)
+        );
+    }
+    daemon.join();
+}
+
+async fn program_call_around_policy_save(change: PolicyWait) {
+    let (_dir, root) = test_support::test_root("recorded-call-policy-saved");
+    let ctx = test_support::test_ctx();
+    let scopes = (worker_scope(), worker_run_scope());
+    let (mut daemon, handoff) = codemode_fixture(&root, &ctx, &[], scopes).await;
+    daemon
+        .send(FrameType::Request, 9, 10, program_read("worker"))
+        .await;
+    wait_admitted(&handoff).await;
+    // Every worker catalog fetch on this root does this before it saves its
+    // settings, so another worker's fetch is enough to trigger it.
+    ctx.invalidate_saved_policy_reads();
+    let expected = match change {
+        PolicyWait::Runs => {
+            handoff.release.notify_one();
+            "served"
+        }
+        PolicyWait::Cancelled | PolicyWait::Drained => {
+            // Hold the database so the call stays in its second policy read.
+            let db = ctx.db().unwrap();
+            let (locked, ready) = oneshot::channel();
+            let (unlock, held) = std::sync::mpsc::channel::<()>();
+            let holder = std::thread::spawn(move || {
+                let _conn = db.lock().unwrap();
+                locked.send(()).unwrap();
+                let _ = held.recv_timeout(Duration::from_secs(60));
+            });
+            ready.await.unwrap();
+            handoff.release.notify_one();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let expected = match change {
+                PolicyWait::Cancelled => {
+                    daemon.send(FrameType::Cancel, 9, 10, Value::Null).await;
+                    "\"cancelled\""
+                }
+                _ => {
+                    let deadline_ms = crate::db::call_ledger::now_ms() + 30_000;
+                    let draining = json!({"op":"module.draining", "reason":"restart", "deadline_ms":deadline_ms});
+                    daemon.send(FrameType::Push, 0, 0, draining).await;
+                    "module_reloading"
+                }
+            };
+            daemon.send(FrameType::Ping, 0, 1000, Value::Null).await;
+            daemon.reply(0, 1000).await;
+            unlock.send(()).unwrap();
+            holder.join().unwrap();
+            expected
+        }
+    };
+    let answer = tokio::time::timeout(Duration::from_secs(20), daemon.reply(9, 10))
+        .await
+        .expect("the call must not wait for its own ledger row");
+    let answer = String::from_utf8_lossy(&answer.body).into_owned();
+    assert!(answer.contains(expected), "{answer}");
+    assert_no_further_answer(daemon).await;
+}
+
+/// What happens to a recorded call that has to read its worker's policy again.
+#[derive(Clone, Copy)]
+enum PolicyWait {
+    Runs,
+    Cancelled,
+    Drained,
+}
+
+#[tokio::test]
+async fn recorded_program_call_runs_when_a_policy_is_saved_meanwhile() {
+    program_call_around_policy_save(PolicyWait::Runs).await;
+}
+
+#[tokio::test]
+async fn cancel_reaches_a_recorded_program_call_waiting_for_its_policy() {
+    program_call_around_policy_save(PolicyWait::Cancelled).await;
+}
+
+#[tokio::test]
+async fn drain_answers_a_recorded_program_call_waiting_for_its_policy_once() {
+    program_call_around_policy_save(PolicyWait::Drained).await;
+}
+
+/// The head's route closes while the call is recorded, but the head's scope is
+/// still live, so the call runs with the access AFT saved for that head.
+#[tokio::test]
+async fn recorded_program_call_runs_with_its_saved_head_when_the_head_route_closes() {
+    let (_dir, root) = test_support::test_root("recorded-call-saved-head");
+    let ctx = test_support::test_ctx();
+    let scopes = [head_scope(), run_scope()];
+    let bound = (head_scope(), run_scope());
+    let (mut daemon, handoff) = codemode_fixture(&root, &ctx, &["scope.describe"], bound).await;
+    daemon
+        .send(FrameType::Request, 9, 10, program_read("head"))
+        .await;
+    wait_admitted(&handoff).await;
+    close_route(&mut daemon, 1, 1000).await;
+    handoff.release.notify_one();
+    let answer = tokio::time::timeout(
+        Duration::from_secs(20),
+        reply_describing(&mut daemon, (9, 10), &scopes, ""),
+    )
+    .await
+    .expect("the call must not wait for its own ledger row");
+    let answer = String::from_utf8_lossy(&answer.body).into_owned();
+    assert!(answer.contains("served"), "{answer}");
+    assert_no_further_answer(daemon).await;
+}

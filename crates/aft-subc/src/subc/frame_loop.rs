@@ -757,6 +757,9 @@ pub(super) async fn run_module_loop_with_task_scopes(
                         Err(error) => break Err(error),
                     }
                 }
+                // A recorded call that waited for a codemode read comes back from
+                // the database waits, but it must not be recorded again.
+                let ledger_waited = ledger_waited || frame.recorded();
                 dispatch_path_metrics.mark_frame_loop_frame(&frame.frame);
                 #[cfg(test)]
                 if let Some(hooks) = watchdog_test.as_ref() {
@@ -1136,7 +1139,7 @@ pub(super) async fn run_module_loop_with_task_scopes(
                             // Admission and authority already came from the live route.
                             codemode_routes = codemode::overlay(&routes, route, identity);
                             (decoded, &codemode_routes, false)
-                        } else { match codemode_owners::admit_frame(&routes, route, decoded, &mut database_waits, &executor) {
+                        } else { match codemode_owners::admit_frame(&routes, route, decoded, ledger_waited, &mut database_waits, &executor) {
                             codemode_owners::FrameAdmission::Ready(decoded, None) => (decoded, &routes, false),
                             codemode_owners::FrameAdmission::Ready(decoded, Some(effective)) => {
                                 codemode_routes = codemode::overlay(&routes, route, effective);
@@ -1176,8 +1179,10 @@ pub(super) async fn run_module_loop_with_task_scopes(
                         // A scoped worker's saved confinement is read from aft.db on
                         // a blocking thread, never here; the call comes back carrying
                         // it, then passes the ledger and admission. Calls the ledger
-                        // hands back already went through this step.
-                        let decoded = if !ledger_waited && !management_routes.contains_key(&route) {
+                        // hands back already went through this step, but a second
+                        // policy read discards that answer, so they repeat it.
+                        let reread = decoded.recorded() && decoded.confinement.is_none();
+                        let decoded = if (!ledger_waited || reread) && !management_routes.contains_key(&route) {
                             match database_waits.read_confinement(decoded, routes_for_call, &executor) {
                                 Ok(()) => continue,
                                 Err(decoded) => decoded,

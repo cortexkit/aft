@@ -888,7 +888,7 @@ impl DatabaseWaits {
             .pending
             .iter()
             .filter_map(|(&key, (_, wait))| {
-                (wait.stop_owner.as_ref() == Some(owner)).then_some(key)
+                (!wait.recorded && wait.stop_owner.as_ref() == Some(owner)).then_some(key)
             })
             .collect();
         keys.into_iter()
@@ -899,6 +899,7 @@ impl DatabaseWaits {
     pub(super) fn held_since(&self) -> Vec<Instant> {
         self.pending
             .values()
+            .filter(|(_, wait)| !wait.recorded)
             .map(|(_, wait)| wait.held_since)
             .collect()
     }
@@ -907,9 +908,9 @@ impl DatabaseWaits {
         self.tasks.abort_all();
         self.pending
             .drain()
-            .map(|(_, (task, wait))| {
+            .filter_map(|(_, (task, wait))| {
                 task.abort();
-                wait.draining_frame()
+                (!wait.recorded).then(|| wait.draining_frame())
             })
             .collect()
     }

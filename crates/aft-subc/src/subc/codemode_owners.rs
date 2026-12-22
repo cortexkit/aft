@@ -247,6 +247,10 @@ pub(super) type Candidates = Vec<(RouteChannel, RouteIdentity)>;
 pub struct CallRead {
     pub(super) owners: Option<Candidates>,
     pub(super) policies: Option<Result<codemode::SavedPolicies, ErrorBody>>,
+    /// The call is already recorded in the call ledger, which owns its answer.
+    /// It keeps this mark while it waits for a read, because recording it again
+    /// would make it wait for its own ledger row.
+    pub(super) recorded: bool,
 }
 
 pub(super) enum FrameAdmission {
@@ -255,13 +259,21 @@ pub(super) enum FrameAdmission {
     Refused(DecodedFrame, ErrorBody),
 }
 
+/// `recorded` is true for a call that the call ledger already admitted.
 pub(super) fn admit_frame(
     routes: &HashMap<RouteChannel, RouteIdentity>,
     route: RouteChannel,
-    decoded: DecodedFrame,
+    mut decoded: DecodedFrame,
+    recorded: bool,
     waits: &mut persistence::DatabaseWaits,
     executor: &Executor,
 ) -> FrameAdmission {
+    if recorded {
+        decoded
+            .codemode_policies
+            .get_or_insert_with(Default::default)
+            .recorded = true;
+    }
     let decide = |decoded: &DecodedFrame| {
         codemode::admit_with_saved(
             routes,

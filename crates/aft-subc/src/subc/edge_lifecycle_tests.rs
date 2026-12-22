@@ -1419,3 +1419,6 @@ async fn cancel_of_unrelated_corr_keeps_bg_events_stream_open() {
     }
     daemon.finish().await;
 }
+
+#[path = "recorded_call_tests.rs"]
+mod recorded_call_tests;
