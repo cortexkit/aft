@@ -7,8 +7,9 @@ use super::{
 use crate::db::call_ledger::{Admission as LedgerAdmission, Key as LedgerKey, ScopeIdentity};
 use crate::protocol::Response;
 use cortexkit_role_tool_provider::call::{self, CallStep};
+use cortexkit_role_tool_provider::stop_session::SessionKey as StopKey;
 use serde_json::Value;
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use subc_protocol::{ErrorBody, Frame, FrameType};
@@ -193,6 +194,16 @@ pub(super) struct LedgerCall {
     pub key: LedgerKey,
     pub digest: String,
     pub scope: Option<ScopeIdentity>,
+}
+
+/// A call a session stop took out of the gate before it could start.
+pub(super) struct StoppedCall {
+    pub frame: DecodedFrame,
+    pub owner: RouteIdentity,
+    pub ledger: Option<LedgerCall>,
+    /// True when the ledger had not yet said whether this call's key already
+    /// names an execution, so an earlier call may have run under it.
+    pub unchecked_key: bool,
 }
 
 struct KeyCheck {
@@ -1155,6 +1166,55 @@ impl StepOrder {
         };
         self.changed.notify_one();
         Some(meta(&frame))
+    }
+
+    /// Removes every call of the session that has not left the gate. Take them
+    /// before anything of the session is stopped: an ended call settles its
+    /// position, and that would start the calls waiting behind it.
+    pub(super) fn stop_session(&self, session: &StopKey) -> Vec<StoppedCall> {
+        let mut registry = self.registry.lock().unwrap();
+        let unchecked: HashSet<_> = registry.checks.keys().copied().collect();
+        let mut owners = HashMap::new();
+        let pending = registry.take_pending(false, Reason::SessionStopped, |owner, request, _| {
+            let matches = super::stop_session::key_for_route(owner).as_ref() == Some(session);
+            if matches {
+                owners.insert(request, owner.clone());
+            }
+            matches
+        });
+        drop(registry);
+        if !pending.is_empty() {
+            self.changed.notify_one();
+        }
+        pending
+            .into_iter()
+            .map(|(frame, ledger)| {
+                let request = request(&frame.frame);
+                StoppedCall {
+                    owner: owners.remove(&request).expect("matched step owner"),
+                    unchecked_key: unchecked.contains(&request),
+                    frame,
+                    ledger,
+                }
+            })
+            .collect()
+    }
+
+    /// The arrival of the oldest waiting code-mode call. The gate knows only
+    /// the run's own route, so a stop of the session the run works for cannot
+    /// find the call here; it is refused once its owner is resolved.
+    pub(super) fn oldest_unresolved_owner(&self) -> Option<u64> {
+        self.registry
+            .lock()
+            .unwrap()
+            .waiters
+            .values()
+            .filter(|waiter| {
+                waiter.owner.call_mode == subc_protocol::call_mode::CallMode::Codemode
+                    && waiter.owner.run_owner.is_none()
+            })
+            .map(|waiter| waiter.frame.phase_trace.arrival_order())
+            .min()
     }
 
     pub(super) fn withdraw(

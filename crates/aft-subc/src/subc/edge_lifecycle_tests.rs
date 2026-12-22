@@ -1419,3 +1419,6 @@ async fn cancel_of_unrelated_corr_keeps_bg_events_stream_open() {
     }
     daemon.finish().await;
 }
+
+#[path = "edge_stop_order_tests.rs"]
+mod edge_stop_order_tests;

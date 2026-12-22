@@ -360,7 +360,7 @@ pub(super) async fn run_module_loop_with_task_scopes(
     );
     let mut shell_detaches = tool_provider::ShellDetaches::default();
     let loop_result: Result<ModuleLoopExit, SubcError> = 'module_loop: loop {
-        database_waits.prune_stop_fences();
+        database_waits.prune_stop_fences(|| step_order.oldest_unresolved_owner());
         dispatch_path_metrics.mark_frame_loop_step("ShellDetaches::start", "", 0);
         shell_detaches.start(&ledger_edge, &executor, &routes);
         dispatch_path_metrics.mark_frame_loop_tick();
@@ -1000,9 +1000,9 @@ pub(super) async fn run_module_loop_with_task_scopes(
                                      Ok(start) => {
                                          let mut batch = stop_session::StopBatch::new();
                                          if let Some(key) = start.session_key() {
-                                             database_waits.fence_owner(key, decoded.phase_trace.arrival_order());
+                                             database_waits.fence_owner(key, decoded.phase_trace.arrival_order(), step_order.oldest_unresolved_owner());
                                              batch.items = remote_calls.stop_session(key);
-                                             if let Err(error) = stop_session::stop_calls(key, &mut batch, &dispatch_path_metrics,
+                                             if let Err(error) = stop_session::stop_calls(key, &mut batch, &writer_tx, &dispatch_path_metrics,
                                                  &routes, &executor, &active_tool_calls, &pending_responses, &ledger_edge,
                                                  &mut database_waits, &run_scopes, &mut pending_bash_asks,
                                                  &mut live_roots, &mut route_bash_cancels) {
