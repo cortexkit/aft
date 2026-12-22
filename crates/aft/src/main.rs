@@ -1859,7 +1859,8 @@ fn dispatch_on_route(req: RawRequest, ctx: &AppContext) -> Response {
     let (watcher_pending, callgraph_pending) =
         aft::response_finalize::query_pending(ctx, &req.command);
     let requester = (req.id.clone(), req.session().to_owned());
-    let backup_bookkeeping = !aft::run_tool_call::is_read_only_request(&req);
+    let _finish_undo_steps = (!aft::run_tool_call::is_read_only_request(&req))
+        .then(|| aft::run_tool_call::FinishUndoSteps(ctx));
     let close_data_walks = matches!(
         req.command.as_str(),
         "grep" | "glob" | "semantic_search" | "outline" | "zoom"
@@ -1890,11 +1891,6 @@ fn dispatch_on_route(req: RawRequest, ctx: &AppContext) -> Response {
         &requester.0,
         &requester.1,
     );
-    // Every mutation this request made is on disk now; record what it left so
-    // a later undo can tell AFT's own result from a change made outside AFT.
-    if backup_bookkeeping {
-        ctx.backup().lock().record_post_mutation_states();
-    }
     response
 }
 
@@ -2285,7 +2281,11 @@ fn dispatch_outcome_on_route(req: RawRequest, ctx: &Arc<AppContext>) -> Dispatch
         // `dispatch` and observe their own calls, so only this entry observes.
         let repeat = aft::commands::bash_orchestrate::raw_bash_repeat(&req);
         let outcome = if aft::commands::bash_orchestrate::foreground_orchestrate_enabled(&req) {
-            let spawn_response = aft::commands::bash::handle(&req, ctx);
+            // This path skips `dispatch`, but a rewritten command can edit files.
+            let spawn_response = {
+                let _finish_undo_steps = aft::run_tool_call::FinishUndoSteps(ctx);
+                aft::commands::bash::handle(&req, ctx)
+            };
             aft::commands::bash_orchestrate::build_bash_outcome_with_wake(
                 &req,
                 ctx,

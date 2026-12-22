@@ -67,6 +67,12 @@ impl DbMutex {
         }
     }
 
+    /// Whether some thread holds the connection right now. Unlike `try_lock`
+    /// it records no hold.
+    pub(crate) fn is_held(&self) -> bool {
+        matches!(self.inner.try_lock(), Err(TryLockError::WouldBlock))
+    }
+
     pub fn into_inner(self) -> LockResult<TrackedConnection> {
         self.inner.into_inner()
     }

@@ -640,6 +640,10 @@ pub struct DispatchPathMetrics {
     pub(super) reliable_push_budget_deferrals: AtomicU64,
     pub(super) maintenance_budget_deferrals: AtomicU64,
     pub(super) response_tasks_live: AtomicUsize,
+    /// Replies the reply lane has accepted and not sent yet. Unlike
+    /// `response_tasks_live`, it leaves out maintenance jobs and binds.
+    #[cfg(test)]
+    pub(super) lane_replies_live: AtomicUsize,
     bg_subscriptions: AtomicUsize,
     bg_wake_pending: AtomicUsize,
     pub(super) bg_wake_unacked_total: AtomicUsize,
@@ -698,6 +702,8 @@ impl DispatchPathMetrics {
             reliable_push_budget_deferrals: AtomicU64::new(0),
             maintenance_budget_deferrals: AtomicU64::new(0),
             response_tasks_live: AtomicUsize::new(0),
+            #[cfg(test)]
+            lane_replies_live: AtomicUsize::new(0),
             bg_subscriptions: AtomicUsize::new(0),
             bg_wake_pending: AtomicUsize::new(0),
             bg_wake_unacked_total: AtomicUsize::new(0),

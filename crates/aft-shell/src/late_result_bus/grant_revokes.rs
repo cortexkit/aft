@@ -205,6 +205,21 @@ impl Gate {
         self.drained(self.probe_time());
     }
 
+    /// End the drained bus session, as a lost connection does. A later drain
+    /// starts the next one.
+    #[cfg(feature = "test-support")]
+    pub fn end_session_for_test(&self) {
+        drop(self.session());
+    }
+
+    /// Observe a published revoke that stays unapplied.
+    #[cfg(feature = "test-support")]
+    pub fn leave_revoke_pending_for_test(&self) {
+        for _ in 0..2 {
+            self.probed(self.probe_time(), (1, 0));
+        }
+    }
+
     /// Make the last successful probe `age` old, as if the connection had
     /// gone quiet since.
     #[cfg(any(test, feature = "test-support"))]

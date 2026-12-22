@@ -99,6 +99,9 @@ pub struct BgTask {
     pub(super) descendant_sample_saved: std::sync::Condvar,
     #[cfg(unix)]
     pub(super) remote_cancel_notify: tokio::sync::Notify,
+    /// Wakes the remote output loop when the task's cancel or stop state changes.
+    #[cfg(unix)]
+    pub(super) remote_control: remote::stream_wait::ControlChanges,
     #[cfg(unix)]
     pub(super) local_capture_command: std::sync::OnceLock<runon_capture::LocalCommand>,
     #[cfg(unix)]
@@ -181,6 +184,8 @@ impl BgTask {
             terminal_at.get_or_insert_with(Instant::now);
         }
         self.terminal_published.store(true, Ordering::Release);
+        #[cfg(unix)]
+        self.remote_control.signal();
     }
 }
 

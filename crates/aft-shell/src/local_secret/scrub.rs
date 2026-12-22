@@ -20,6 +20,8 @@ struct PipeReaders {
     stop: AtomicBool,
     deadline: OnceLock<Instant>,
     expired: AtomicBool,
+    /// A reader could not read the pipe or save what it read.
+    failed: AtomicBool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,6 +29,22 @@ pub(crate) enum PipeDrain {
     Pending,
     Complete,
     Expired,
+    Failed,
+}
+
+impl PipeDrain {
+    /// Why the saved output may lack a part, once the drain has ended.
+    pub(crate) fn gap(self) -> Option<&'static str> {
+        match self {
+            Self::Pending | Self::Complete => None,
+            Self::Expired => {
+                Some("Piped output may be incomplete: output drain deadline expired before EOF")
+            }
+            Self::Failed => {
+                Some("Piped output may be incomplete: output capture failed before EOF")
+            }
+        }
+    }
 }
 
 struct Session {
@@ -265,7 +283,9 @@ impl Sessions {
                 crate::slog_warn!("output mask reader did not settle before drain deadline");
             }
         }
-        if readers.expired.load(Ordering::Acquire) {
+        if readers.failed.load(Ordering::Acquire) {
+            PipeDrain::Failed
+        } else if readers.expired.load(Ordering::Acquire) {
             PipeDrain::Expired
         } else {
             PipeDrain::Complete
@@ -303,6 +323,7 @@ impl Sessions {
             stop: AtomicBool::new(false),
             deadline: OnceLock::new(),
             expired: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
         });
         let out_sink = self
             .task_sink(session_id, task_id)
@@ -436,6 +457,7 @@ fn start_pipe_reader(
             drop(input);
             let tail = sink.finish(&mut output);
             if result.is_err() || tail.is_err() {
+                readers.failed.store(true, Ordering::Release);
                 crate::slog_warn!("output mask reader stopped with an I/O error");
             }
             readers.remaining.fetch_sub(1, Ordering::Release);
@@ -819,5 +841,24 @@ mod pipe_lifetime_tests {
         file.read_to_end(&mut out).unwrap();
         assert_eq!(out, b"{{ck-secret:local-0123456789abcdef0123456789abcdef}}");
         drop((writer, inherited_stderr));
+    }
+
+    /// A full disk, for example. The command itself may have succeeded.
+    #[test]
+    fn output_that_could_not_be_saved_is_reported() {
+        let sessions = Sessions::default();
+        let read_only = tempfile::NamedTempFile::new().unwrap();
+        let read_only = std::fs::File::open(read_only.path()).unwrap();
+        let (mut writer, stderr) = sessions
+            .pipe_output("agent", "unsaved", read_only, tempfile::tempfile().unwrap())
+            .unwrap();
+        writer.write_all(b"lost output").unwrap();
+        drop((writer, stderr));
+        let drain = sessions.finish_pipe_drain("unsaved", std::time::Duration::from_secs(30));
+        assert_eq!(drain, PipeDrain::Failed);
+        assert_eq!(
+            drain.gap(),
+            Some("Piped output may be incomplete: output capture failed before EOF")
+        );
     }
 }

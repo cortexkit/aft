@@ -29,8 +29,9 @@ pub enum ManagedPathBackend {
 }
 
 /// A fresh project's complete input set, not just the active harness's
-/// effective configuration. The caller must supply the live owning connection
-/// and all task artifact roots (including layouts outside the storage root).
+/// effective configuration. The caller must supply a current read of the owning
+/// database and all task artifact roots (including layouts outside the storage
+/// root).
 pub struct ProjectInputs<'a> {
     pub project_root: &'a Path,
     pub tiers: &'a [aft_base::config_resolve::ConfigTier],
@@ -40,7 +41,7 @@ pub struct ProjectInputs<'a> {
     /// Roots of the other projects bound in this process. Their agents write
     /// their own roots and worktrees, so those count as write bounds here too.
     pub known_roots: &'a [PathBuf],
-    pub db: &'a rusqlite::Connection,
+    pub saved: &'a aft_db::db::saved_authority::SavedAuthority,
     #[cfg(unix)]
     pub managed_path: Option<(
         &'a crate::agent_child_env::HostPathEntries,

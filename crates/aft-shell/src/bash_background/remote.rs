@@ -21,11 +21,17 @@ pub(crate) use phase_timing::{
 mod reattach;
 #[cfg(unix)]
 use reattach::Attached;
+#[cfg(unix)]
+#[path = "remote/preflight.rs"]
+mod preflight;
 #[path = "remote/refusal_text.rs"]
 mod refusal_text;
 #[cfg(unix)]
 #[path = "remote_scope_fallback.rs"]
 mod scope_fallback;
+#[cfg(unix)]
+#[path = "remote/stream_wait.rs"]
+pub(super) mod stream_wait;
 #[cfg(unix)]
 #[path = "remote/terminal_proof.rs"]
 mod terminal_proof;
@@ -1604,6 +1610,8 @@ impl OutputSink for TaskSink {
         if let Some(receiver) = self.returns.as_mut() {
             receiver.set_cap(cap);
         }
+        // The stream may have switched to a retry: the loop must read its new send time.
+        self.task.remote_control.signal();
         Ok(true)
     }
 
@@ -2320,7 +2328,7 @@ impl BgTaskRegistry {
         let mut timings = super::super::take_runon_timings();
         timings.enter("task_setup");
         let canonical_project_root = canonicalized_path(root.as_deref().unwrap_or(&workdir));
-        let _admission = self.background_admission_guard(slot);
+        let admission = self.background_admission_guard(slot);
         self.check_background_slot_typed(slot, &session_id)?;
         let layout = match plan.prepared_task() {
             Some(p) => p.resolved_task(),
@@ -2467,7 +2475,8 @@ impl BgTaskRegistry {
             .lock()
             .map_err(|_| "task lock poisoned")?
             .io_handles = Some(handles);
-        let request_root = root.as_deref().unwrap_or(&workdir);
+        // The registered task now holds its slot; preflight need not serialize other launches.
+        drop(admission);
         timings.enter("remote_environment");
         env.remove(super::LINUX_SCOPE_ENV);
         // Configured `bash.env` values apply to local commands only: the
@@ -2519,69 +2528,48 @@ impl BgTaskRegistry {
             .collect::<Result<BTreeMap<_, _>, exec::Error>>();
         let explicit_runon = launch.explicit_runon;
         timings.enter("workdir_repository_git");
-        let request = environment.and_then(|environment| {
-            let limit = hard_kill.limit();
-            let timeout_seconds = limit
-                .as_secs()
-                .saturating_add(u64::from(limit.subsec_nanos() > 0));
-            build_remote_request(
-                request_root,
-                &workdir,
-                if explicit_runon {
-                    &launch.approved_workdir_folders
-                } else {
-                    &[]
-                },
-                command,
-                environment,
-                timeout_seconds,
-                &exec::PresetParams {
-                    platform: launch.requested_platform.clone(),
-                    siblings: launch.params.siblings,
-                    weight_hint: requested_vcpus,
-                    memory_mib: launch.requested_memory_mib,
-                    queue_wait_limit_s: admission::request_queue_wait_limit_s(
-                        hard_kill,
-                        launch.requested_platform,
-                        timeout_seconds,
-                    ),
-                    network: launch.requested_network.then_some(Network::Outbound),
-                    return_paths: launch.return_paths,
-                    ..Default::default()
-                },
-            )
-        });
-        timings.enter("cd_snapshot_git");
-        let mut request = request
-            .map_err(RemoteRequestError::Build)
-            .and_then(|request| {
-                if explicit_runon {
-                    if let Some(message) =
-                        runon_cd_refusal(command, &request).map_err(RemoteRequestError::Build)?
-                    {
-                        return Err(RemoteRequestError::CdOutsideCheckout(message));
-                    }
-                    if let Some(message) = runon_write_refusal(command, &request) {
-                        return Err(RemoteRequestError::EditsCheckout(message));
-                    }
+        let mut request = match environment {
+            Err(error) => preflight::Request::Ready(Err(RemoteRequestError::Build(error))),
+            Ok(environment) => {
+                let limit = hard_kill.limit();
+                let timeout_seconds = limit
+                    .as_secs()
+                    .saturating_add(u64::from(limit.subsec_nanos() > 0));
+                preflight::RequestBuilder {
+                    root: root.unwrap_or_else(|| workdir.clone()),
+                    workdir,
+                    command: command.to_owned(),
+                    environment,
+                    timeout_seconds,
+                    preset: exec::PresetParams {
+                        platform: launch.requested_platform.clone(),
+                        siblings: launch.params.siblings,
+                        weight_hint: requested_vcpus,
+                        memory_mib: launch.requested_memory_mib,
+                        queue_wait_limit_s: admission::request_queue_wait_limit_s(
+                            hard_kill,
+                            launch.requested_platform,
+                            timeout_seconds,
+                        ),
+                        network: launch.requested_network.then_some(Network::Outbound),
+                        return_paths: launch.return_paths,
+                        ..Default::default()
+                    },
+                    explicit_runon,
+                    worker_shims: worker_shims.cloned(),
                 }
-                Ok(worker_shell::remote_request(request, worker_shims))
-            });
-        {
-            let mut db = DeferredDbWrites::new(self, &task);
-            let mut state = task.state.lock().map_err(|_| "task lock poisoned")?;
-            state.metadata.stripped_env_names = stripped;
-            append_environment_disclosure(&mut state.metadata);
-            // Preflight checks all requested sibling paths, but Windows runners cannot mount them.
-            if let Ok(request) = &mut request {
-                task.set_remote_completion_environment(&mut state.metadata, &request.env);
-                if request.platform == Some(Platform::Windows) {
-                    state.metadata.omitted_windows_siblings = std::mem::take(&mut request.siblings);
-                }
+                .prepare(
+                    &launch.approved_workdir_folders,
+                    launch.refresh_workdir_folders,
+                    &mut timings,
+                )
             }
-            self.persist_task_locked(&task, &state.metadata, &mut db)
-                .map_err(|e| e.to_string())?;
-        }
+        };
+        let ready = match &mut request {
+            preflight::Request::Ready(request) => Some(request),
+            preflight::Request::Refresh(_) => None,
+        };
+        preflight::persist(self, &task, Some(stripped), ready)?;
         let fallback = LocalFallback {
             plan,
             shell_path,
@@ -2820,7 +2808,7 @@ impl BgTaskRegistry {
     fn start_remote_worker(
         &self,
         task: Arc<BgTask>,
-        initial: Option<(Result<RunRequest, RemoteRequestError>, LocalFallback)>,
+        initial: Option<(preflight::Request, LocalFallback)>,
         timings: Option<exec::LaunchTimings>,
     ) -> Result<(), String> {
         {
@@ -2897,7 +2885,7 @@ impl BgTaskRegistry {
     async fn run_remote_task(
         &self,
         task: Arc<BgTask>,
-        mut initial: Option<(Result<RunRequest, RemoteRequestError>, LocalFallback)>,
+        initial: Option<(preflight::Request, LocalFallback)>,
         timings: Option<exec::LaunchTimings>,
         active: &mut worker::ActiveRemote,
     ) -> Result<(), String> {
@@ -2906,6 +2894,21 @@ impl BgTaskRegistry {
         }
         let mut timings =
             timings.unwrap_or_else(|| exec::LaunchTimings::new(Instant::now(), "recovery_setup"));
+        let mut initial = match initial {
+            Some((preflight::Request::Ready(request), fallback)) => Some((request, fallback)),
+            Some((preflight::Request::Refresh(pending), fallback)) => {
+                let (mut request, updated_timings) = pending.resolve(timings).await?;
+                timings = updated_timings;
+                if self.remote_worker_should_stop(&task)? {
+                    return Ok(());
+                }
+                if request.is_ok() {
+                    preflight::persist(self, &task, None, Some(&mut request))?;
+                }
+                Some((request, fallback))
+            }
+            None => None,
+        };
         let remote = task
             .state
             .lock()
@@ -3322,20 +3325,13 @@ impl BgTaskRegistry {
         let mut cancelled = false;
         let mut pending_cancel_deadline = None;
         let mut keyed_recovery_error = None;
+        let mut control = stream_wait::ControlWait::new(&task.remote_control);
         loop {
-            if self.remote_worker_should_stop(&task)? {
+            // Checked before every record, so steady output cannot delay a cancel.
+            control.begin_check(&root).await;
+            let Some(cancel) = self.stream_cancel_requested(&task)? else {
                 return Ok(());
-            }
-            // Poll intent even when every stream read is immediately ready.
-            // A new sleep per read cannot provide fairness under steady output.
-            let cancel = task
-                .state
-                .lock()
-                .map_err(|_| "task lock poisoned")?
-                .metadata
-                .remote
-                .as_ref()
-                .is_some_and(|r| r.cancel_requested);
+            };
             if cancel && !cancelled {
                 // A job id can be known before acceptance without proving that
                 // inputs were captured. Use it for cancellation without changing
@@ -3369,6 +3365,7 @@ impl BgTaskRegistry {
                         Attached::Stopped => return Ok(()),
                     };
                     cancelled = true;
+                    pending_cancel_deadline = None;
                 } else {
                     // Request-level Cancel only detaches. Keep reading until an
                     // id arrives, then send exec.cancel before following again.
@@ -3386,10 +3383,8 @@ impl BgTaskRegistry {
             sink.sent_at = stream.sent_at();
             let first_attach_record = stream.is_attach() && !stream.received_frame();
             let result = tokio::select! {
-                result=stream.next_output_pass(sink)=>result,
-                _=tokio::time::sleep(Duration::from_millis(50))=>{
-                    continue;
-                }
+                result = stream.next_output_pass(sink) => result,
+                () = control.changed(&root, pending_cancel_deadline) => continue,
             };
             // Old runners may ignore the platform field even when discovery
             // advertises it. Require the acceptance to acknowledge Windows.
@@ -4375,6 +4370,7 @@ impl BgTaskRegistry {
                 .map_err(|e| e.to_string())?;
         }
         task.remote_cancel_notify.notify_one();
+        task.remote_control.signal();
         Ok(())
     }
 
@@ -4406,6 +4402,7 @@ impl BgTaskRegistry {
             terminal
         };
         task.kill_settled.notify_all();
+        task.remote_control.signal();
         if !terminal {
             self.remote_terminal(task, Verdict::Cancelled, None);
         }
@@ -4472,6 +4469,7 @@ fn apply_owed_cancel_outcome(task: &BgTask, outcome: &str) {
         }
     }
     task.kill_settled.notify_all();
+    task.remote_control.signal();
 }
 
 /// The owed-cancel index: next to each storage directory's `bash-tasks`
@@ -4949,7 +4947,7 @@ async fn cancel_with_backoff(
 #[cfg(unix)]
 #[path = "remote/checkout.rs"]
 mod checkout;
-#[cfg(unix)]
+#[cfg(all(unix, test))]
 use checkout::build_remote_request;
 #[cfg(unix)]
 pub use checkout::return_paths_workdir;

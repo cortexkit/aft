@@ -162,7 +162,8 @@ pub(super) enum CodeClass {
     Transient,
     /// Resend once; the daemon has dropped its cached assertion and mints anew.
     Remint,
-    /// Plexus cannot tell whether the write happened. Never resend.
+    /// Plexus cannot tell whether the write happened. Resend only when it says
+    /// the same nonce is safe.
     OutcomeUnknown,
     /// The request itself is refused; name the code.
     Terminal,
@@ -180,6 +181,12 @@ fn code_prefix(code: &str) -> &str {
 fn code_detail(code: &str) -> &str {
     code.find('{').map(|start| &code[start..]).unwrap_or("")
 }
+
+/// A write that sets a state (a close, a label) had an unknown outcome, and a
+/// read afterwards didn't show the state. The write may still land.
+const WRITE_STATE_NOT_OBSERVED: &str = "write_state_not_observed";
+/// Each resend of such a write also costs the bot a read.
+const MAX_UNOBSERVED_STATE_RETRIES: usize = 3;
 
 pub(super) fn classify_code(code: &str) -> CodeClass {
     match code_prefix(code) {
@@ -201,7 +208,7 @@ pub(super) fn classify_code(code: &str) -> CodeClass {
         "assertion_expired" | "assertion_not_yet_valid" | "assertion_binding_generation_stale" => {
             CodeClass::Remint
         }
-        "outcome_unknown" => CodeClass::OutcomeUnknown,
+        "outcome_unknown" | WRITE_STATE_NOT_OBSERVED => CodeClass::OutcomeUnknown,
         "agent_repository_conflict"
         | "repository_unbound"
         | "request_kind_unmapped"
@@ -616,6 +623,16 @@ pub(super) fn parse_reply(bytes: &[u8]) -> Reply {
                         }
                     }
                     None => Reply::Malformed("plexus refused without a refusal_code".to_string()),
+                },
+                // Service Connections sent the write and can't tell whether GitHub
+                // carried it out (a GitHub 5xx, for example). The relay reports
+                // its own unknown outcomes the same way.
+                Some("outcome_unknown") => Reply::Refused {
+                    code: "outcome_unknown".to_string(),
+                    stage: "plexus".to_string(),
+                    message: String::new(),
+                    generation,
+                    facts: RefusalFacts::from_reply(&result),
                 },
                 // New statuses need an explicit contract before they can authorize
                 // success, refusal, or retry; never infer one from other fields.
@@ -1254,6 +1271,7 @@ async fn exchange(
     }
     let mut reminted = false;
     let mut pre_read_retried = false;
+    let mut unobserved_state_retries = 0_usize;
     let mut sent_steps = Vec::new();
     let mut connector_home_reply = None;
     loop {
@@ -1343,8 +1361,14 @@ async fn exchange(
             }
             _ => (None, None),
         };
+        let state_unobserved = matches!(&reply, Reply::Refused { code, facts, .. }
+            if !facts.not_sent && code_prefix(code) == WRITE_STATE_NOT_OBSERVED);
+        // After the cap, or once the bindings no longer match, report that the
+        // write may still land instead of sending it again.
+        let report_unobserved = state_unobserved
+            && (mismatch.is_some() || unobserved_state_retries >= MAX_UNOBSERVED_STATE_RETRIES);
         let mut retry_budget_ms = None;
-        if retry_same_nonce == Some(true) && !retry_cutoff {
+        if retry_same_nonce == Some(true) && !retry_cutoff && !report_unobserved {
             if let Some(outcome) = mismatch {
                 return outcome;
             }
@@ -1363,6 +1387,7 @@ async fn exchange(
                     connector_home_reply = Some(reply);
                 }
                 transient_retries += 1;
+                unobserved_state_retries += usize::from(state_unobserved);
                 continue;
             }
             // Keep the existing connector-home refusal text after retries stop.
@@ -1437,7 +1462,14 @@ async fn exchange(
                 ..
             } => {
                 if let Some(outcome) = mismatch {
-                    return outcome;
+                    // The write may have happened. A binding error would hide
+                    // that, and a retry after fixing it could write twice. The
+                    // cleared check makes the next governed write compare again.
+                    let write_may_have_run =
+                        !facts.not_sent && classify_code(&code) == CodeClass::OutcomeUnknown;
+                    if !write_may_have_run {
+                        return outcome;
+                    }
                 }
                 if stage != PLEXUS_REPLY_STAGE {
                     return daemon_refusal(&code, &stage, &message, &facts);

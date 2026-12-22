@@ -918,6 +918,19 @@ fn malformed(segment: &Segment, reason: &'static str) -> SegmentError {
     SegmentError::new(segment.path(), ErrorKind::Malformed(reason))
 }
 
+#[cfg(feature = "test-support")]
+thread_local! {
+    static SCAN_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times this thread read and checked every scan row of a segment.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+#[must_use]
+pub fn scan_checks_for_test() -> usize {
+    SCAN_CHECKS.with(std::cell::Cell::get)
+}
+
 /// Refuses a segment any of whose `count` scan rows holds a value no writer
 /// produces (see [`ScanParams::is_sound`]). Every search trusts those values
 /// to bound its scores, so they are checked once when the segment is opened,
@@ -928,6 +941,8 @@ fn check_scan_rows(
     count: u64,
     dimensions: usize,
 ) -> Result<(), SegmentError> {
+    #[cfg(feature = "test-support")]
+    SCAN_CHECKS.with(|checks| checks.set(checks.get() + 1));
     let row_len = scan_row_len(dimensions);
     let rows_per_read = (BLOCK_LEN / row_len).max(1);
     let mut rows = Vec::new();

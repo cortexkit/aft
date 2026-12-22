@@ -173,8 +173,9 @@ pub(crate) struct Fingerprint {
     source_facts: BTreeMap<PathBuf, CachedFacts>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     macro_names: BTreeSet<String>,
+    /// The variables the compiler gets. Never saved: they can hold secrets.
     #[serde(skip)]
-    environment_overrides: BTreeMap<String, String>,
+    compiler_env: BTreeMap<String, String>,
 }
 
 fn expired(deadline: Instant) -> Option<()> {
@@ -360,8 +361,7 @@ fn fingerprint_with_reason(
     let mut inputs = vec![root.join("Cargo.toml")];
     let extra_inputs = previous.map_or_else(Vec::new, |p| p.extra_inputs.clone());
     let extra_env_keys = previous.map_or_else(Vec::new, |p| p.extra_env_keys.clone());
-    let environment_overrides =
-        previous.map_or_else(BTreeMap::new, |p| p.environment_overrides.clone());
+    let compiler_env = previous.map_or_else(BTreeMap::new, |p| p.compiler_env.clone());
     inputs.extend(extra_inputs.clone());
     if root.join("Cargo.lock").is_file() {
         inputs.push(root.join("Cargo.lock"));
@@ -555,7 +555,7 @@ fn fingerprint_with_reason(
         .flat_map(|stamp| &stamp.env_keys)
         .chain(&extra_env_keys)
     {
-        let value = environment_overrides
+        let value = compiler_env
             .get(key)
             .cloned()
             .or_else(|| std::env::var(key).ok());
@@ -588,7 +588,7 @@ fn fingerprint_with_reason(
         extra_env_keys,
         source_facts: source_inputs.facts,
         macro_names,
-        environment_overrides,
+        compiler_env,
     })
 }
 
@@ -686,6 +686,35 @@ fn relevant_environment_key(key: &str) -> bool {
         )
 }
 
+/// Where Cargo keeps intermediate files.
+const BUILD_DIR_KEY: &str = "CARGO_BUILD_BUILD_DIR";
+
+/// `options` without the build directory AFT adds when it starts rust-analyzer.
+fn options_without_build_dir(options: Option<&serde_json::Value>) -> Option<serde_json::Value> {
+    let mut options = options.cloned();
+    for section in ["cargo", "check"] {
+        let Some(section) = options
+            .as_mut()
+            .and_then(|options| options.get_mut(section))
+            .and_then(serde_json::Value::as_object_mut)
+        else {
+            continue;
+        };
+        let Some(extra) = section
+            .get_mut("extraEnv")
+            .and_then(serde_json::Value::as_object_mut)
+        else {
+            continue;
+        };
+        extra.remove(BUILD_DIR_KEY);
+        // AFT may have created this object only to hold the build directory.
+        if extra.is_empty() {
+            section.remove("extraEnv");
+        }
+    }
+    options
+}
+
 impl Runtime {
     fn effective_env(&self) -> Option<BTreeMap<String, String>> {
         let mut env = BTreeMap::new();
@@ -715,9 +744,17 @@ impl Runtime {
         // Compiler/tool-discovery variables and explicitly passed settings are
         // included here. Source env! and build-script declarations add their
         // own keys during capture; unrelated launch nonces must not prevent reuse.
+        //
+        // The build directory is left out. It moves Cargo's intermediate files
+        // without changing what the compiler reports, unless source or a build
+        // script reads the variable; capture then adds its value. AFT sets it from a
+        // time-limited `cargo metadata` call at each server start and omits it
+        // when that call fails, so two starts of an unchanged project can
+        // differ in this setting alone.
         let env = self.effective_env()?;
         let relevant = |env: &BTreeMap<String, String>| {
             env.iter()
+                .filter(|(key, _)| !key.eq_ignore_ascii_case(BUILD_DIR_KEY))
                 .filter(|(key, _)| relevant_environment_key(key) || self.env.contains_key(*key))
                 .map(|(key, value)| (key.clone(), value.clone()))
                 .collect::<BTreeMap<_, _>>()
@@ -740,7 +777,7 @@ impl Runtime {
                 &serde_json::to_vec(&(
                     &self.binary,
                     &self.args,
-                    &self.options,
+                    options_without_build_dir(self.options.as_ref()),
                     relevant(&env),
                     rustc_version,
                     analyzer_version,
@@ -781,14 +818,12 @@ impl Runtime {
             extra_env_keys: Vec::new(),
             source_facts: BTreeMap::new(),
             macro_names: BTreeSet::new(),
-            environment_overrides: BTreeMap::new(),
+            compiler_env: BTreeMap::new(),
         });
-        seed.environment_overrides = self
-            .env
-            .iter()
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect();
+        // Source can read any variable the compiler gets, including one passed
+        // only through rust-analyzer's extraEnv settings.
         let env = self.effective_env()?;
+        seed.compiler_env = env.clone();
         if let Some(home) = env.get("CARGO_HOME").map(PathBuf::from).or_else(|| {
             env.get("HOME")
                 .map(|home| PathBuf::from(home).join(".cargo"))
@@ -867,7 +902,7 @@ impl Runtime {
                         .get("build")
                         .and_then(|b| b.get("target-dir"))
                         .is_some()
-                        && !env.contains_key("CARGO_BUILD_BUILD_DIR")
+                        && !env.contains_key(BUILD_DIR_KEY)
                 {
                     return None;
                 }
@@ -907,7 +942,7 @@ impl Runtime {
                 Some(serde_json::Value::Bool(true)) => target.push("rust-analyzer"),
                 _ => {}
             }
-            if let Some(build) = env.get("CARGO_BUILD_BUILD_DIR") {
+            if let Some(build) = env.get(BUILD_DIR_KEY) {
                 // Spawn resolves Cargo's templates before injecting this path.
                 // An unresolved template cannot safely certify build inputs.
                 if build.contains('{') || build.contains('}') {
@@ -2397,6 +2432,72 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Only the build directory may differ between two starts that share a
+    /// saved check. Every other variable passed to Cargo can change its result.
+    #[test]
+    fn extra_cargo_environment_change_invalidates_completed_check() {
+        // `RUSTFLAGS` also counts as a general compiler variable; the other
+        // name counts only because it is part of the rust-analyzer options.
+        const KEYS: [&str; 2] = ["RUSTFLAGS", "AFT_TEST_EXTRA_CARGO_SETTING"];
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("checkout");
+        let storage = temp.path().join("storage");
+        write(
+            &root,
+            "Cargo.toml",
+            "[package]\nname = \"extra-env\"\nversion = \"0.1.0\"\n",
+        );
+        write(&root, "src/lib.rs", "pub fn a() {}\n");
+        let runtime = |section: &str, key: &str, value: Option<&str>| {
+            let mut extra = serde_json::json!({"CARGO_BUILD_BUILD_DIR": "target/rust-analyzer"});
+            if let Some(value) = value {
+                extra[key] = value.into();
+            }
+            Runtime {
+                // Any installed program that answers `--version` will do.
+                binary: "rustc".into(),
+                args: vec![],
+                env: HashMap::new(),
+                options: Some(serde_json::json!({section: {"extraEnv": extra}})),
+                launch_env: None,
+                validation_gate: None,
+            }
+        };
+        let mut wrongly_reused = Vec::new();
+        for section in ["cargo", "check"] {
+            for key in KEYS {
+                let reused = |saved_with, restarted_with| {
+                    CompletedRustCheck::restored_fixture(
+                        &root,
+                        &storage,
+                        runtime(section, key, saved_with),
+                    );
+                    CompletedRustCheck::new(
+                        &root,
+                        &root,
+                        &storage,
+                        runtime(section, key, restarted_with),
+                    )
+                    .unwrap()
+                    .validated(Instant::now() + FIXTURE_CAPTURE_BUDGET)
+                    .is_some()
+                };
+                let before = Some("--cfg=before");
+                assert!(reused(before, before), "control: {section} {key} unchanged");
+                for (change, saved_with, restarted_with) in [
+                    ("changed", before, Some("--cfg=after")),
+                    ("added", None, before),
+                    ("removed", before, None),
+                ] {
+                    if reused(saved_with, restarted_with) {
+                        wrongly_reused.push(format!("{section}.extraEnv.{key} {change}"));
+                    }
+                }
+            }
+        }
+        assert_eq!(wrongly_reused, Vec::<String>::new());
     }
 
     #[test]

@@ -7,9 +7,9 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use super::{
-    cache_freshness, cached_tier2_aggregate_usable, current_project_files,
-    freshness_record_relative_key, load_contribution_freshness, FileContribution, InspectCache,
-    InspectJob, InspectScanSuccess, Tier2ReuseOptions,
+    cached_tier2_aggregate_usable, current_project_files, freshness_record_relative_key,
+    load_contribution_freshness, FileContribution, InspectCache, InspectJob, InspectScanSuccess,
+    Tier2ReuseOptions,
 };
 
 pub(super) struct SharedTier2Success {
@@ -44,7 +44,9 @@ pub(super) fn quick_reuse_success(
         let Some(current_file) = current_by_relative.get(&relative) else {
             return Ok(None);
         };
-        match cache_freshness::metadata_matches(current_file, &record.freshness) {
+        match std::fs::metadata(current_file)
+            .map(|metadata| record.freshness.matches_metadata(&metadata))
+        {
             Ok(true) => {}
             Ok(false) => return Ok(None),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),

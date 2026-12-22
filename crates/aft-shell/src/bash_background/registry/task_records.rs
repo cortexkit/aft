@@ -13,6 +13,11 @@ pub(crate) use crate::db::access_grants::ScopeKey;
 pub(crate) struct TaskRecords {
     by_id: HashMap<String, Arc<BgTask>>,
     by_scope: HashMap<ScopeKey, HashSet<String>>,
+    /// Unfinished tasks that callers can already find but the watchdog does
+    /// not own: a launch between publication and registration, or a restored
+    /// task the watchdog never took. Scope discovery reads these ids instead
+    /// of checking every finished task kept in `by_id`.
+    unwatched: HashSet<String>,
 }
 
 // Let callers read by id or enumerate records as before. Route every mutation
@@ -28,7 +33,9 @@ impl Deref for TaskRecords {
 impl TaskRecords {
     pub(super) fn owner_memory(&self) -> crate::memory::MemoryEstimate {
         let mut bytes = self.by_id.capacity() * size_of::<(String, Arc<BgTask>)>()
-            + self.by_scope.capacity() * size_of::<(ScopeKey, HashSet<String>)>();
+            + self.by_scope.capacity() * size_of::<(ScopeKey, HashSet<String>)>()
+            + self.unwatched.capacity() * size_of::<String>()
+            + self.unwatched.iter().map(String::capacity).sum::<usize>();
         let mut terminal = 0;
         let mut scope_members = 0;
         let mut locked = 0;
@@ -82,11 +89,34 @@ impl TaskRecords {
                 .or_default()
                 .insert(id.clone());
         }
-        self.by_id.insert(id, task);
+        self.by_id.insert(id.clone(), task);
+        self.mark_unwatched(&id);
+    }
+
+    /// Record that the watchdog does not own this task. The published flag is
+    /// set only after a task finishes and never cleared, so it can only leave
+    /// out finished tasks. Reading it needs no task-state lock.
+    pub(super) fn mark_unwatched(&mut self, id: &str) {
+        if self.by_id.get(id).is_some_and(|task| {
+            !task
+                .terminal_published
+                .load(std::sync::atomic::Ordering::Acquire)
+        }) {
+            self.unwatched.insert(id.to_owned());
+        }
+    }
+
+    pub(super) fn clear_unwatched(&mut self, id: &str) {
+        self.unwatched.remove(id);
+    }
+
+    pub(super) fn unwatched(&self) -> impl Iterator<Item = &Arc<BgTask>> {
+        self.unwatched.iter().filter_map(|id| self.by_id.get(id))
     }
 
     pub(crate) fn remove(&mut self, id: &str) -> Option<Arc<BgTask>> {
         let task = self.by_id.remove(id)?;
+        self.unwatched.remove(id);
         if let Some(key) = &task.scope_key {
             let ids = self.by_scope.get_mut(key).expect("indexed task scope");
             ids.remove(id);
@@ -100,6 +130,7 @@ impl TaskRecords {
     pub(super) fn clear(&mut self) {
         self.by_id.clear();
         self.by_scope.clear();
+        self.unwatched.clear();
     }
 }
 

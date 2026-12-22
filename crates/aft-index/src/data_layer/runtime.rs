@@ -50,20 +50,36 @@ fn layer() -> Arc<DataLayer> {
     }))
 }
 
+/// How many generations a reader that publications do not otherwise move may
+/// fall behind. Reclaiming keeps every segment named since the oldest
+/// generation in use, so an idle reader keeps everything retired after it on
+/// disk. Reading a newer generation costs tens of milliseconds, so a reader
+/// moves once in this many publications instead of after each.
+const FAR_BEHIND: u64 = 16;
+
+/// Moves the readers of `publisher`'s family that this process holds forward
+/// to `generation`, just published, so the files of older ones can be
+/// deleted. An idle checkout that a route other than a worker's binds moves
+/// each time. Checkouts only workers bind, checkouts that are filling, the
+/// publisher's own index (a fill leaves it where it was) and every checkout's
+/// meaning search move once they are [`FAR_BEHIND`].
 pub(super) fn family_published(publisher: &Checkout, generation: Generation) {
     // The daemon owns the storage directory. A checkout in another process
     // keeps serving and protecting its old generation until it refreshes.
-    for sibling in super::bound_checkouts::newest_bound_checkouts() {
-        let work = &sibling.work;
-        if !std::ptr::eq(publisher, sibling.checkout())
-            && publisher.family_dir() == sibling.checkout().family_dir()
-            && work.maintains_folds()
-            && !work.running()
-            && !work.filling.load(Ordering::Acquire)
-        {
-            // This is opportunistic. A busy sibling or failed read keeps its
-            // original lease and can advance on the next publication.
-            let _ = sibling.checkout().advance_idle_publication(generation);
+    for bound in super::bound_checkouts::newest_bound_checkouts() {
+        let (work, checkout) = (&bound.work, bound.checkout());
+        if publisher.family_dir() != checkout.family_dir() {
+            continue;
+        }
+        // All of this is opportunistic. A busy reader or failed read keeps
+        // its original lease and can advance on the next publication.
+        let filling = work.filling.load(Ordering::Acquire);
+        if !filling {
+            work.meaning.catch_up(generation, FAR_BEHIND);
+        }
+        let follows = !std::ptr::eq(publisher, checkout) && work.maintains_folds() && !filling;
+        if !work.running() && (follows || checkout.generations_behind(generation) >= FAR_BEHIND) {
+            let _ = checkout.advance_idle_publication(generation);
         }
     }
 }
@@ -2347,6 +2363,9 @@ impl DataCheckout {
         now: impl Fn() -> Instant,
         mut wait_for_change: impl FnMut(&mut u64, Duration),
     ) -> Fresh {
+        // A bind can request the same work without waiting for it. Keep the
+        // resolver demand tied to this read, including while work is queued.
+        let _waiting = self.work.checkout.resolver_waiters.enter();
         self.request_refresh();
         let deadline = now() + wait;
         let checkout = &self.work.checkout;
@@ -3227,12 +3246,16 @@ pub mod publication_fixture;
 
 mod gap_retry;
 
+#[cfg(test)]
+mod idle_readers;
+
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub mod composed_checks;
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use super::super::callgraph::resolver_pool::Priority;
     use super::publication_fixture::{wait_until, PublicationFixture};
     use std::sync::atomic::AtomicUsize;
 
@@ -4246,6 +4269,76 @@ pub(crate) mod tests {
         drop(guard);
         assert!(fixture.quiet_armed());
         assert!(fixture.pending());
+    }
+
+    fn held_cold_checkout() -> (
+        tempfile::TempDir,
+        tempfile::TempDir,
+        Arc<DataCheckout>,
+        BuildHold,
+    ) {
+        let project = tempfile::tempdir().unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(project.path()).unwrap();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname = 'fixture'\n").unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub fn original() {}\n").unwrap();
+        let hold = hold_builds_for_test(&root);
+        let checkout = DataCheckout::open(&root, storage.path(), None).unwrap();
+        (project, storage, checkout, hold)
+    }
+
+    #[test]
+    fn background_cold_build_uses_background_resolver_pool() {
+        let (_project, _storage, checkout, hold) = held_cold_checkout();
+        assert!(
+            checkout
+                .work
+                .checkout
+                .resolver_waiters
+                .take_pool_priorities()
+                .is_empty(),
+            "the build passed its hold before the test released it"
+        );
+        drop(hold);
+        wait_until(|| {
+            checkout.view().is_some_and(|view| {
+                view.status().callgraph == super::super::checkout::PlaneStatus::Ready
+            })
+        });
+        assert_eq!(
+            checkout
+                .work
+                .checkout
+                .resolver_waiters
+                .take_pool_priorities(),
+            [Priority::Background]
+        );
+    }
+
+    #[test]
+    fn fresh_view_cold_build_uses_awaited_resolver_pool() {
+        let (_project, _storage, checkout, hold) = held_cold_checkout();
+        let mut hold = Some(hold);
+        let result =
+            checkout.fresh_view_with(Duration::from_secs(60), Instant::now, |generation, wait| {
+                // The first wait proves fresh_view_with has registered its demand.
+                // Only then may the held build choose its resolver pool.
+                drop(hold.take());
+                checkout
+                    .work
+                    .checkout
+                    .wait_for_readiness_change(generation, wait);
+            });
+        assert!(matches!(result, Fresh::Ready(_)));
+        assert_eq!(
+            checkout
+                .work
+                .checkout
+                .resolver_waiters
+                .take_pool_priorities(),
+            [Priority::Awaited]
+        );
     }
 
     /// A reader waiting for a fresh view sleeps on the checkout's readiness

@@ -709,7 +709,7 @@ pub(crate) fn format_grep_text(result: &GrepResult, project_root: &Path) -> Stri
 
     for file in &group_order {
         let matches = &groups[file];
-        let mut section = file.clone();
+        let mut section = aft_base::windows_path::display_path_text(Path::new(file)).into_owned();
         let display_count = if matches.len() > MAX_MATCHES_PER_FILE {
             MAX_DISPLAY_MATCHES_PER_FILE
         } else {

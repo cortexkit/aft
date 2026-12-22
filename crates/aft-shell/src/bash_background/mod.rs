@@ -77,6 +77,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashMap;
 use std::path::PathBuf;
+#[cfg(unix)]
+use std::sync::Arc;
 use std::time::Duration;
 
 pub use gc_memo::{persisted_gc_health, PersistedGcFailure, PersistedGcHealth, PersistedGcSummary};
@@ -872,6 +874,24 @@ pub struct RemoteLaunch {
     /// Each path carries the directory identity recorded at approval time.
     /// They do not grant file access or cause additional checkouts to be copied.
     pub approved_workdir_folders: Vec<(PathBuf, aft_base::dir_identity::DirIdentity)>,
+    #[cfg(unix)]
+    pub refresh_workdir_folders: Option<WorkdirFolderRefresh>,
+}
+
+#[cfg(unix)]
+type WorkdirFolders = Vec<(PathBuf, aft_base::dir_identity::DirIdentity)>;
+
+/// A registry read deferred until an explicit runon misses its published folders.
+#[cfg(unix)]
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct WorkdirFolderRefresh(pub Arc<dyn Fn() -> WorkdirFolders + Send + Sync>);
+
+#[cfg(unix)]
+impl std::fmt::Debug for WorkdirFolderRefresh {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WorkdirFolderRefresh")
+    }
 }
 
 /// Decide where a bash call that set `runon` runs, before anything is spawned.

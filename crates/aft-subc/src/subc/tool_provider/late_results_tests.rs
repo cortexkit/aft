@@ -114,9 +114,17 @@ async fn step_order_live_replay_cannot_follow_an_acknowledged_and_reused_key() {
     let saved_probe = {
         let conn = db.lock().unwrap();
         ledger::admit(&conn, &key, &digest, Some(&scope), State::DispatchStarted).unwrap();
-        let (saved, _) = ledger::admit_or_probe(&conn, &key, &digest, Some(&scope), None, false)
-            .unwrap()
-            .unwrap();
+        let (saved, _) = ledger::admit_or_probe(
+            &conn,
+            &key,
+            &digest,
+            Some(&scope),
+            None,
+            false,
+            ledger::now_ms(),
+        )
+        .unwrap()
+        .unwrap();
         let ledger::Admission::Repeat(first) = &saved else {
             panic!("expected a live repeat")
         };

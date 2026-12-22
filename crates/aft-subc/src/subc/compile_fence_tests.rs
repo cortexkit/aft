@@ -35,19 +35,39 @@ fn frame_loop_contains_no_direct_stderr_io() {
 
 #[test]
 fn cancelled_admission_errors_cannot_bypass_connection_teardown() {
-    let source = include_str!("frame_loop.rs");
-    let branch = source
-        .split("if ledger_waited && ledger_edge.finish_waiting(&frame)")
-        .nth(1)
+    // The frame loop ends every recorded call through `take_admitted`, which
+    // delivers the cancellation. Both halves of that branch are checked here.
+    let calls: Vec<_> = include_str!("frame_loop.rs")
+        .split("ledger_edge.take_admitted(")
+        .skip(1)
+        .collect();
+    assert_eq!(calls.len(), 3, "check a new caller's error handling too");
+    for call in calls {
+        let (handling, _) = call
+            .split_once("Err(error) => break Err(error),")
+            .expect("an error leaves through loop_result");
+        assert!(
+            !handling.contains('?') && !handling.contains("break"),
+            "cancelled admissions must leave through loop_result, not return early"
+        );
+        assert!(handling.contains("Ok(false) => continue,"));
+        assert_eq!(
+            handling.matches(".await").count(),
+            1,
+            "only take_admitted itself is awaited: {handling}"
+        );
+    }
+    let branch = include_str!("tool_provider/admission_close.rs")
+        .split_once("async fn take_admitted(")
         .unwrap()
-        .split("let result = if management_routes")
-        .next()
-        .unwrap();
-    assert!(
-        !branch.contains('?'),
-        "cancelled admissions must leave through loop_result, not return early"
-    );
-    assert_eq!(branch.matches("break Err(error)").count(), 1);
+        .1
+        .split_once("if self.finish_waiting(request) {")
+        .unwrap()
+        .1
+        .split_once("Ok(true)")
+        .unwrap()
+        .0;
+    assert!(!branch.contains('?'));
     assert!(branch.contains("wire::spawn_reliable_writer_frame"));
     assert!(
         !branch.contains(".await"),

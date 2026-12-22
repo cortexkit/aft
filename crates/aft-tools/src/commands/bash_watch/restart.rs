@@ -6,12 +6,64 @@ use crate::commands::bash_watch::YieldSignal;
 use crate::db::call_ledger as ledger;
 use crate::protocol::Response;
 
+/// The ledger row of a held watch. A held watch is settled by its row, never
+/// by its key alone: something else can settle it while its wait still runs.
+/// During a module swap, for example, the new AFT process resumes the watch
+/// while the old one still waits for it. Once that result is acknowledged, the
+/// row is deleted and a later call may use the key.
+#[derive(Clone)]
+pub struct WatchRow {
+    pub key: ledger::Key,
+    pub event_id: String,
+}
+
+impl WatchRow {
+    /// Settles this watch. False when it was settled before, whether or not
+    /// its key names a later call by now.
+    pub fn settle(
+        &self,
+        conn: &rusqlite::Connection,
+        result: &ledger::RecordedFrame,
+        outcome: &str,
+        source: Option<&[u8]>,
+    ) -> rusqlite::Result<bool> {
+        let now = ledger::now_ms();
+        ledger::settle_event(
+            conn,
+            &self.key,
+            &self.event_id,
+            result,
+            outcome,
+            now,
+            source,
+        )
+    }
+
+    pub fn settle_unknown(&self, conn: &rusqlite::Connection) -> rusqlite::Result<bool> {
+        self.settle(
+            conn,
+            &ledger::unknown_held_result(),
+            "outcome_unknown",
+            None,
+        )
+    }
+
+    pub fn settle_cancelled(&self, conn: &rusqlite::Connection) -> rusqlite::Result<bool> {
+        let error = subc_protocol::ErrorBody::new("cancelled", "request cancelled");
+        let frame = ledger::RecordedFrame {
+            ty: subc_protocol::FrameType::Error,
+            body: serde_json::to_vec(&error).expect("cancel error serializes"),
+        };
+        self.settle(conn, &frame, "cancelled", None)
+    }
+}
+
 /// A watch owns its wait independently of the route after a restart yield.
 /// The mutex also orders a racing completion against writing the held wait to the ledger.
 #[derive(Default)]
 pub(super) struct WatchRestart {
     wait: Option<WatchWait>,
-    held: Option<(ledger::Key, bool)>,
+    held: Option<(WatchRow, bool)>,
     reserved: bool,
     finished: bool,
     unknown: bool,
@@ -53,8 +105,8 @@ pub(super) fn offer_release(signal: &YieldSignal, response: &Response) -> bool {
     state.release_observed = false;
     let release = state.release.take();
     let released = match (release, &state.held, &state.wait) {
-        (Some(release), Some((key, structured)), Some(wait)) if !state.finished => {
-            release(wait, key, *structured, response)
+        (Some(release), Some((row, structured)), Some(wait)) if !state.finished => {
+            release(wait, &row.key, *structured, response)
         }
         _ => false,
     };
@@ -128,8 +180,30 @@ impl WatchWait {
             "observation_only": self.observation_only,
             "worker_limit_ms": crate::commands::bash_orchestrate::worker_wait_max_ms(&self.ctx),
             "primary_cap_ms": self.ctx.config().bash.watch_sync_max_ms,
+            "project_root": self.ctx.config().project_root.as_deref().map(canonical_root),
         })
     }
+}
+
+/// The project whose task registry the saved wait used. Only that project can
+/// find the task again: a registry refuses tasks recorded for another project.
+/// Checkpoints written before the root was saved name only the caller's folder.
+pub fn saved_project_root(saved: &Value) -> Option<std::path::PathBuf> {
+    saved["project_root"]
+        .as_str()
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            saved["principal"]["RouteBind"]["project_root"]
+                .as_str()
+                .map(|root| canonical_root(root.as_ref()))
+        })
+}
+
+/// The spelling both sides of the project comparison use. A folder that no
+/// longer exists keeps its saved spelling.
+pub fn canonical_root(root: &std::path::Path) -> std::path::PathBuf {
+    crate::path_identity::ProjectRootId::from_path(root)
+        .map_or_else(|_| root.to_owned(), |root| root.into_path_buf())
 }
 
 pub(crate) fn watch_resume_timing(
@@ -158,15 +232,10 @@ pub fn clear_watch_hold(signal: &YieldSignal) {
 }
 
 /// Restore the reservation and original timing together; takes only the restart lock.
-pub fn recover_watch_hold(
-    signal: &YieldSignal,
-    key: ledger::Key,
-    structured: bool,
-    wait: WatchWait,
-) {
+pub fn recover_watch_hold(signal: &YieldSignal, row: WatchRow, structured: bool, wait: WatchWait) {
     let mut state = signal.restart.lock().unwrap();
     state.reserved = true;
-    state.held = Some((key, structured));
+    state.held = Some((row, structured));
     state.resume = Some((wait.budget, wait.limit_ms));
     state.wait = Some(wait);
 }
@@ -182,7 +251,7 @@ pub fn persist_watch_hold(
     structured: bool,
     retained: &[u8],
     claim_reply: impl FnOnce(&ledger::Key) -> bool,
-    settle: impl FnOnce(&WatchWait, &ledger::Key, bool, Response),
+    settle: impl FnOnce(&WatchWait, &WatchRow, bool, Response),
 ) -> Result<bool, String> {
     let mut state = signal.restart.lock().unwrap();
     let wait = state.wait.as_ref().ok_or("watch is no longer waiting")?;
@@ -191,46 +260,41 @@ pub fn persist_watch_hold(
     body["_aft_restart_watch"] = wait.checkpoint();
     body["_aft_watch_incarnation"] = serde_json::json!(ledger::provider_incarnation());
     body["_aft_include_structured"] = serde_json::json!(structured);
-    {
+    let row = {
         let conn = db.lock().map_err(|e| e.to_string())?;
-        ledger::hold_watch(&conn, &key, &body.to_string().into_bytes())
-            .map_err(|e| e.to_string())?;
-    }
-    if !claim_reply(&key) {
+        hold_row(&conn, key, &body.to_string().into_bytes()).map_err(|e| e.to_string())?
+    };
+    if !claim_reply(&row.key) {
         let conn = db.lock().map_err(|e| e.to_string())?;
-        settle_cancelled_watch(&conn, &key).map_err(|e| e.to_string())?;
+        row.settle_cancelled(&conn).map_err(|e| e.to_string())?;
         return Ok(false);
     }
     if state.unknown {
         let conn = db.lock().map_err(|e| e.to_string())?;
-        ledger::settle(
-            &conn,
-            &key,
-            &ledger::unknown_held_result(),
-            "outcome_unknown",
-            None,
-            ledger::now_ms(),
-        )
-        .map_err(|e| e.to_string())?;
+        row.settle_unknown(&conn).map_err(|e| e.to_string())?;
     } else if let Some(response) = state.response.take() {
         let wait = state.wait.take().unwrap();
-        settle(&wait, &key, structured, response);
+        settle(&wait, &row, structured, response);
     } else {
-        state.held = Some((key, structured));
+        state.held = Some((row, structured));
     }
     Ok(true)
 }
 
-pub fn settle_cancelled_watch(
+/// Writes the hold and reads which row it is on, in one transaction.
+fn hold_row(
     conn: &rusqlite::Connection,
-    key: &ledger::Key,
-) -> rusqlite::Result<bool> {
-    let error = subc_protocol::ErrorBody::new("cancelled", "request cancelled");
-    let frame = ledger::RecordedFrame {
-        ty: subc_protocol::FrameType::Error,
-        body: serde_json::to_vec(&error).expect("cancel error serializes"),
-    };
-    ledger::settle(conn, key, &frame, "cancelled", None, ledger::now_ms())
+    key: ledger::Key,
+    body: &[u8],
+) -> rusqlite::Result<WatchRow> {
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    ledger::hold_watch(&tx, &key, body)?;
+    let row = ledger::get(&tx, &key)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    tx.commit()?;
+    Ok(WatchRow {
+        key,
+        event_id: row.event_id,
+    })
 }
 
 /// Report whether the restart path reserved the watch; takes only the restart lock.
@@ -250,25 +314,18 @@ pub fn watch_finished(
         return false;
     }
     state.unknown |= state.resume.is_some() && !response.success;
-    if let Some((key, structured)) = state.held.take() {
+    if let Some((row, structured)) = state.held.take() {
         if let Some(wait) = state.wait.take() {
             if state.unknown {
                 if let Some(db) = wait.ctx.db() {
                     if let Ok(conn) = db.lock() {
-                        let _ = crate::db::call_ledger::settle(
-                            &conn,
-                            &key,
-                            &crate::db::call_ledger::unknown_held_result(),
-                            "outcome_unknown",
-                            None,
-                            crate::db::call_ledger::now_ms(),
-                        );
+                        let _ = row.settle_unknown(&conn);
                     }
                 }
             } else {
                 // A release still pending here lost to the watch's own end;
                 // dropping it below answers that the watch is no longer waiting.
-                settle_watch(&wait, &key, structured, copy_watch_response(response));
+                settle_watch(&wait, &row, structured, copy_watch_response(response));
             }
         }
     } else {
@@ -295,24 +352,17 @@ pub fn watch_unknown(signal: &crate::commands::bash_watch::YieldSignal) {
     state.unknown = true;
     state.release = None;
     if state.held.is_some() {
-        if let (Some((key, _)), Some(wait)) = (state.held.take(), state.wait.take()) {
+        if let (Some((row, _)), Some(wait)) = (state.held.take(), state.wait.take()) {
             if let Some(db) = wait.ctx.db() {
                 if let Ok(conn) = db.lock() {
-                    let _ = crate::db::call_ledger::settle(
-                        &conn,
-                        &key,
-                        &crate::db::call_ledger::unknown_held_result(),
-                        "outcome_unknown",
-                        None,
-                        crate::db::call_ledger::now_ms(),
-                    );
+                    let _ = row.settle_unknown(&conn);
                 }
             }
         }
     }
 }
 
-type SettleWatch = fn(&WatchWait, &crate::db::call_ledger::Key, bool, crate::protocol::Response);
+type SettleWatch = fn(&WatchWait, &WatchRow, bool, crate::protocol::Response);
 static SETTLE_WATCH: OnceLock<SettleWatch> = OnceLock::new();
 /// Register the callback that settles completed restart-held watches.
 pub fn register(settle: SettleWatch) {
@@ -324,12 +374,12 @@ pub(crate) fn registered() -> bool {
 }
 fn settle_watch(
     wait: &WatchWait,
-    key: &crate::db::call_ledger::Key,
+    row: &WatchRow,
     structured: bool,
     response: crate::protocol::Response,
 ) {
     if let Some(settle) = SETTLE_WATCH.get() {
-        settle(wait, key, structured, response);
+        settle(wait, row, structured, response);
     }
 }
 
@@ -393,8 +443,8 @@ mod tests {
             true,
             br#"{"held":{"yielded":true}}"#,
             |_| true,
-            |wait, settled_key, structured, response| {
-                assert_eq!(settled_key, &key);
+            |wait, settled, structured, response| {
+                assert_eq!(settled.key, key);
                 assert!(structured);
                 assert_eq!(wait.request().id, "watch");
                 assert!(

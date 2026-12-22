@@ -356,6 +356,24 @@ impl Meaning {
         self.set_read_only_failure(failure);
     }
 
+    /// Reads `newest` when the plane's generation is at least `far` older,
+    /// so an idle checkout's meaning search does not keep every vector
+    /// segment merged away since on disk. A plane being made, or a read that
+    /// fails, is left as it is.
+    pub(super) fn catch_up(&self, newest: aft_store::ids::Generation, far: u64) {
+        let Some(plane) = self
+            .plane
+            .try_lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|current| Arc::clone(&current.plane)))
+        else {
+            return;
+        };
+        if plane.generations_behind(newest) >= far {
+            let _ = plane.refresh();
+        }
+    }
+
     fn set_read_only_failure(&self, failure: Option<FillFailure>) {
         let mut current = lock(&self.failure);
         if *current != failure {

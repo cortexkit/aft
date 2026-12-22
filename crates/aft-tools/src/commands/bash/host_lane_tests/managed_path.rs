@@ -87,7 +87,7 @@ fn sandbox_escape_saves_and_uses_programs_with_enforced_managed_shims() {
                     .join("io/startup-image/shims/gh")
                     .is_file()
             }));
-            let offer = sandbox_escape::make_program_offer(&ctx, &id)
+            let offer = make_program_offer(&ctx, &id)
                 .expect("shim PATH should not suppress the save offer");
             let programs = offer
                 .member
@@ -119,7 +119,7 @@ fn sandbox_escape_unenforced_managed_shims_keep_the_card() {
         let req = worker_request("seq 2", jailed);
         with_backend(None, jailed, || {
             let id = card(&launch(&req, &ctx));
-            assert!(sandbox_escape::make_program_offer(&ctx, &id).is_none());
+            assert!(make_program_offer(&ctx, &id).is_none());
         });
     }
 }
@@ -142,7 +142,7 @@ fn sandbox_escape_unmanaged_task_path_still_requires_a_card() {
             (None, None)
         });
         let id = card(&response);
-        assert!(sandbox_escape::make_program_offer(&ctx, &id).is_none());
+        assert!(make_program_offer(&ctx, &id).is_none());
     });
 }
 
@@ -175,7 +175,7 @@ fn sandbox_escape_refuses_a_managed_gh_link_to_another_executable() {
         let response = launch(&req, &ctx);
         assert_eq!(fs::read_link(gh).unwrap(), other);
         let id = card(&response);
-        assert!(sandbox_escape::make_program_offer(&ctx, &id).is_none());
+        assert!(make_program_offer(&ctx, &id).is_none());
     });
 }
 
@@ -206,12 +206,12 @@ fn sandbox_escape_managed_paths_use_all_user_tier_profiles() {
     with_backend(Some(ENFORCED), true, || {
         update("credentials", "standard");
         let id = card(&launch());
-        assert!(sandbox_escape::make_program_offer(&ctx, &id).is_none());
+        assert!(make_program_offer(&ctx, &id).is_none());
         update("standard", "standard");
         let response = launch();
         #[cfg(target_os = "macos")]
         assert_header(&output(&ctx, &req, &response));
         #[cfg(target_os = "linux")]
-        assert!(sandbox_escape::make_program_offer(&ctx, &card(&response)).is_none());
+        assert!(make_program_offer(&ctx, &card(&response)).is_none());
     });
 }

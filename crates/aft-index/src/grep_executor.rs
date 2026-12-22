@@ -121,7 +121,8 @@ pub fn with_walk_limit<R>(limit: usize, run: impl FnOnce() -> R) -> R {
 pub use crate::bounded_io::FALLBACK_WALK_BUDGET;
 const FALLBACK_WALK_RETURN_MARGIN: Duration = Duration::from_millis(100);
 
-fn fallback_walk_budget() -> Duration {
+#[doc(hidden)]
+pub fn fallback_walk_budget() -> Duration {
     #[cfg(any(test, feature = "test-support"))]
     {
         return WALK_BUDGET.with(std::cell::Cell::get);

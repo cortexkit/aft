@@ -9,6 +9,9 @@ pub trait OutputFilesTest {
     fn restore(&self, ctx: &dyn OutputStoreHost, session: &str, path: &Path);
     fn is_result_path(&self, ctx: &dyn OutputStoreHost, path: &Path) -> bool;
     fn owner(&self, path: &Path) -> Option<String>;
+    /// Makes every save wait, like one on a slow disk, until the result is
+    /// dropped. A save has created its folder by the time it waits.
+    fn hold_saves(&self) -> impl Drop + '_;
 }
 
 impl OutputFilesTest for OutputFiles {
@@ -30,5 +33,8 @@ impl OutputFilesTest for OutputFiles {
     }
     fn owner(&self, path: &Path) -> Option<String> {
         self.owner(path)
+    }
+    fn hold_saves(&self) -> impl Drop + '_ {
+        self.files.lock()
     }
 }

@@ -1164,3 +1164,210 @@ async fn settings_two_routes_share_the_project_view_and_unknown_falls_back() {
         assert!(projects.existing("registered").is_none());
     }).await.unwrap();
 }
+
+/// A connected session on settings generation 3, with a loaded user view, and
+/// the daemon's end of its control channel.
+struct LiveSession {
+    session: Arc<Session>,
+    writer: WriterSender,
+    written: mpsc::Receiver<WriterFrame>,
+    replies: readiness::PendingControlReplies,
+    metrics: Arc<DispatchPathMetrics>,
+    project: Option<Arc<Project>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl LiveSession {
+    fn start(project: Option<&str>) -> Self {
+        let (writer, written) = mpsc::channel(16);
+        let replies = readiness::PendingControlReplies::default();
+        let metrics = Arc::new(DispatchPathMetrics::new());
+        let control = Arc::new(readiness::DaemonControl::new(
+            writer.clone(),
+            metrics.clone(),
+            PROTOCOL_VERSION,
+            vec![],
+            vec![],
+            replies.clone(),
+            2,
+        ));
+        let view = Self::view(3, "standard", None);
+        let schema =
+            Arc::new(Schema::new(crate::config_live::schema::settings_declaration()).unwrap());
+        let session = Arc::new(Session::new(
+            schema.clone(),
+            crate::subc::test_support::test_ctx(),
+            validate_user(&view.effective).unwrap(),
+            view,
+            true,
+        ));
+        session.mark_ready();
+        let project = project.map(|id| session.projects.slot(id, session.user(), &schema));
+        let task = {
+            let session = session.clone();
+            tokio::spawn(async move { session.run(control, Arc::new(Executor::new())).await })
+        };
+        Self {
+            session,
+            writer,
+            written,
+            replies,
+            metrics,
+            project,
+            task,
+        }
+    }
+
+    fn view(generation: u64, head: &str, project: Option<&str>) -> ConfigView {
+        let mut view = ConfigView::new(
+            generation,
+            json!({"sandbox": {"profile": {"head": head}}}),
+            Default::default(),
+            vec![],
+            ConfigStatus::Active,
+        );
+        view.project_id = project.map(str::to_owned);
+        view
+    }
+
+    async fn announce(&self, generation: u64) {
+        let mut change = ConfigChanged::new(generation, vec![]);
+        change.project_id = self.project.as_ref().map(|project| project.id.clone());
+        assert!(self
+            .session
+            .intercept(
+                &frame(FrameType::Push, 0, json!(change)),
+                &self.writer,
+                &self.metrics
+            )
+            .await
+            .unwrap());
+    }
+
+    /// The next control request, if one is sent within ten virtual minutes.
+    async fn request(&mut self) -> Option<(u64, Value)> {
+        tokio::time::timeout(Duration::from_secs(600), next(&mut self.written))
+            .await
+            .ok()
+    }
+
+    async fn get(&mut self) -> u64 {
+        let (corr, body) = self.request().await.expect("the change is fetched");
+        assert_eq!(body["op"], "config.get");
+        corr
+    }
+
+    fn reply(&self, corr: u64, ty: FrameType, body: Value) {
+        assert!(self.replies.resolve(frame(ty, corr, body)));
+    }
+
+    fn head_sandbox(&self) -> crate::config::SandboxMode {
+        let settings = self
+            .project
+            .as_ref()
+            .map_or(self.session.user(), |project| &project.settings);
+        crate::config_resolve::resolve_config(&[settings.snapshot()])
+            .config
+            .sandbox
+            .profile
+            .head
+    }
+
+    async fn stop(self) {
+        self.task.abort();
+        let _ = self.task.await;
+    }
+}
+
+async fn assert_lost_reply_is_fetched_again(project: Option<&str>) {
+    use crate::config::SandboxMode;
+    let mut live = LiveSession::start(project);
+    live.announce(4).await;
+    // The daemon announces generation 4 once and never answers these two.
+    live.get().await;
+    let lost = tokio::time::Instant::now();
+    live.get().await;
+    assert!(lost.elapsed() <= CONFIG_TIMEOUT + FETCH_RETRY_MIN * 2);
+    let corr = live.get().await;
+    assert_ne!(live.head_sandbox(), SandboxMode::Strict);
+    live.reply(
+        corr,
+        FrameType::Response,
+        json!(ConfigGetReply::new(
+            Some(LiveSession::view(4, "strict", project)),
+            None
+        )),
+    );
+    assert_eq!(live.request().await, None, "an answered change is settled");
+    assert_eq!(live.head_sandbox(), SandboxMode::Strict);
+    live.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn settings_user_change_is_fetched_again_after_lost_replies() {
+    assert_lost_reply_is_fetched_again(None).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn settings_project_change_is_fetched_again_after_lost_replies() {
+    assert_lost_reply_is_fetched_again(Some("registered")).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn settings_new_announcement_does_not_wait_out_the_fetch_backoff() {
+    let mut live = LiveSession::start(None);
+    live.announce(4).await;
+    // Lose replies until the wait between fetches is well over a second.
+    for _ in 0..5 {
+        live.get().await;
+    }
+    tokio::time::sleep(CONFIG_TIMEOUT + Duration::from_secs(1)).await;
+    let announced = tokio::time::Instant::now();
+    live.announce(5).await;
+    live.get().await;
+    assert!(announced.elapsed() < Duration::from_secs(1));
+    live.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn settings_refused_fetch_waits_for_the_next_announcement() {
+    for project in [None, Some("registered")] {
+        let mut live = LiveSession::start(project);
+        live.announce(4).await;
+        let corr = live.get().await;
+        live.reply(
+            corr,
+            FrameType::Error,
+            json!(ErrorBody::new("config_gated", "not approved")),
+        );
+        assert_eq!(live.request().await, None, "a refusal is an answer");
+        live.announce(5).await;
+        live.get().await;
+        live.stop().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn settings_late_approval_refused_by_the_daemon_is_not_fetched_again() {
+    let mut live = LiveSession::start(None);
+    live.announce(4).await;
+    live.get().await;
+    let corr = live.get().await;
+    let mut pending = LiveSession::view(4, "strict", None);
+    pending.status = ConfigStatus::Pending;
+    pending.attempt = Some(8);
+    live.reply(
+        corr,
+        FrameType::Response,
+        json!(ConfigGetReply::new(None, Some(pending))),
+    );
+    let (corr, applied) = live.request().await.expect("the view is acknowledged");
+    assert_eq!(applied["op"], "config.applied");
+    live.reply(
+        corr,
+        FrameType::Error,
+        json!(ErrorBody::new("attempt_expired", "answered too late")),
+    );
+    assert_eq!(live.request().await, None);
+    live.stop().await;
+}

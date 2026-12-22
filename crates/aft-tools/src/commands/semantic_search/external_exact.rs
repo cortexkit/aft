@@ -31,16 +31,12 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use super::extensions::{RawQuery, Token};
 use super::SearchShape;
 use crate::list_envelope::{ListEnvelope, Reason, Total, Unit};
 use crate::search_index::{decompose_regex, FileEntry, GrepMatch, SearchIndex};
-
-/// Wall-clock budget shared by enumeration and reading, the same budget the
-/// other bounded fallback walks use.
-pub(super) const SWEEP_BUDGET: Duration = crate::grep_executor::FALLBACK_WALK_BUDGET;
 
 /// Largest file the sweep reads. Higher than the index's per-file limit:
 /// captured logs and dumps routinely exceed that limit, and an exact pass that
@@ -257,6 +253,7 @@ impl SweepOutcome {
 
     /// One plain-language line saying how much of the project was searched.
     pub(super) fn coverage_line(&self, root: &Path) -> String {
+        let root = aft_base::windows_path::display_path_text(root);
         let mut source = if self.used_index {
             format!(
                 "this project's own AFT index answered {} unchanged files without reading them and {} files were read from disk",
@@ -297,9 +294,8 @@ impl SweepOutcome {
                 ""
             };
             format!(
-                "exact pass: bounded ({} files{limit}); checked {coverage} ({source}){oversized}; source code and other files under {} not fully searched; use grep for an exhaustive check",
+                "exact pass: bounded ({} files{limit}); checked {coverage} ({source}){oversized}; source code and other files under {root} not fully searched; use grep for an exhaustive check",
                 self.files_checked,
-                root.display()
             )
         } else if !self.fully_covered() {
             let coverage = if self.walk_incomplete {
@@ -311,14 +307,12 @@ impl SweepOutcome {
                 format!("{} of {} files", self.files_checked, self.files_discovered)
             };
             format!(
-                "exact pass: checked {coverage} under {} ({source}){oversized}; use grep for an exhaustive check",
-                root.display()
+                "exact pass: checked {coverage} under {root} ({source}){oversized}; use grep for an exhaustive check"
             )
         } else {
             format!(
-                "exact pass: complete; checked all {} files under {} ({source})",
-                self.files_checked,
-                root.display()
+                "exact pass: complete; checked all {} files under {root} ({source})",
+                self.files_checked
             )
         }
     }
@@ -878,8 +872,8 @@ fn render_hits_counted(page: &[&SweepHit], display_root: &Path) -> (String, usiz
             .grep
             .file
             .strip_prefix(display_root)
-            .unwrap_or(&hit.grep.file)
-            .display();
+            .unwrap_or(&hit.grep.file);
+        let path = aft_base::windows_path::display_path_text(path);
         let marker = match hit.kind {
             HitKind::Exact if hit.exact => "[exact]".to_string(),
             HitKind::Exact => "[lexical match]".to_string(),
@@ -911,6 +905,7 @@ fn render_hits_counted(page: &[&SweepHit], display_root: &Path) -> (String, usiz
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn audit1432_oversized_sweep(grows_after_stat: bool) {
         let root = tempfile::tempdir().unwrap();
@@ -1473,10 +1468,12 @@ mod tests {
         let query = "how are unbound rows rejected";
         let expected = format!(
             "No AFT index exists for {root}, so this query could not be ranked by meaning or keywords; AFT only looked for its exact text \"{query}\" and found no line containing it. It read all 14 text files under {root}. Use grep with path for an exhaustive check, for example on one distinctive word of the query.",
-            root = root.display()
+            root = crate::path_identity::normalize_path(&root).display()
         );
         for subc in [false, true] {
-            let text = rendered_search_text(&ctx, session.path(), &root, query, subc);
+            let text = crate::tools_test_support::with_generous_scan_budgets(|| {
+                rendered_search_text(&ctx, session.path(), &root, query, subc)
+            });
             assert!(text.starts_with(&expected), "{text}");
             for forbidden in [
                 crate::subc_format::FILESYSTEM_SCAN_STATUS,

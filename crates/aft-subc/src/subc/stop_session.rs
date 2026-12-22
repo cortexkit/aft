@@ -413,6 +413,7 @@ async fn stop_shells_before_saved(
     let watch_database = storage_dir.join("aft.db");
     let watch_owner = key.clone();
     let watch_progress = progress.clone();
+    let watch_executor = executor.clone();
     tokio::task::spawn_blocking(move || {
         if let Err(error) = call_yield::observe_unregistered_watch_stops(
             &watch_database,
@@ -420,6 +421,7 @@ async fn stop_shells_before_saved(
             &registered_watches,
             owns_watch_fence,
             deadline.into_std(),
+            |keys| call_yield::cancel_stopped_watches(&watch_executor, keys),
             |key, state| {
                 let _ = watch_progress.send(Progress::RecordedWatch(key.clone(), state));
             },
@@ -686,12 +688,13 @@ fn bounded_reply(mut items: Vec<StopItem>) -> StopSessionReply {
 pub(super) fn stop_calls(
     key: &SessionKey,
     batch: &mut StopBatch,
-    metrics: &DispatchPathMetrics,
+    writer: &WriterSender,
+    metrics: &Arc<DispatchPathMetrics>,
     routes: &HashMap<RouteChannel, RouteIdentity>,
     executor: &Executor,
     active_calls: &ActiveToolCalls,
     deferred: &PendingSubcResponses,
-    ledger: &tool_provider::LedgerEdge,
+    ledger: &Arc<tool_provider::LedgerEdge>,
     database_waits: &mut persistence::DatabaseWaits,
     run_scopes: &run_scope::RunScopes,
     asks: &mut HashMap<ReverseCorrKey, PendingBashAsk>,
@@ -700,6 +703,25 @@ pub(super) fn stop_calls(
 ) -> Result<(), SubcError> {
     let items = &mut batch.items;
     let mut seen = HashSet::new();
+    for call in metrics.step_order.stop_session(key) {
+        let header = &call.frame.frame.header;
+        let (route, corr) = (super::route_key(header.channel, header.epoch), header.corr);
+        seen.insert((route, corr));
+        if call.ledger.is_some() {
+            let stop = ledger.stop_step_call(call, executor, writer, metrics);
+            batch.witnesses.ledger.push(stop);
+        } else {
+            let request = RequestFrameMeta {
+                ver: header.ver,
+                flags: header.flags,
+                deadline: None,
+            };
+            batch
+                .terminals
+                .push(queued_call::cancelled_frame(route, corr, request)?);
+            items.push(call_item(route, corr, outcomes::STOPPED, None));
+        }
+    }
     for (route, corr, request) in metrics.held_bash_calls.stop_approvals(key) {
         seen.insert((route, corr));
         items.push(call_item(route, corr, outcomes::STOPPED, None));
@@ -1392,6 +1414,7 @@ mod tests {
         stop_calls(
             &key,
             &mut batch,
+            &writer,
             &metrics,
             &HashMap::new(),
             &executor,

@@ -172,6 +172,10 @@ async fn shells_v1_record_running_samples() {
     })
     .unwrap();
 
+    // The watchdog reports new output only while someone watches the list.
+    let viewers = Arc::<ShellViewers>::default();
+    registry.share_shell_viewers(&viewers);
+    let _viewer = viewers.watch();
     // Start the watch only after the capture contains the first line.
     tokio::time::timeout(Duration::from_secs(15), async {
         while !registry

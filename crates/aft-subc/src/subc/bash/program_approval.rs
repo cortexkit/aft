@@ -67,6 +67,21 @@ impl Drop for ProgramReplyWindowForTest {
     }
 }
 
+/// Whether this launch follows an approval, so an earlier launch of the same
+/// call may have saved a refusal. A program's first launch carries an empty
+/// grant list; an approval of file access alone adds nothing to that list and
+/// is found on the ask route instead.
+pub(super) fn follows_approval(
+    permissions_granted: Option<&[String]>,
+    ask_route: &crate::access_policy::AskRoute,
+) -> bool {
+    permissions_granted.is_some_and(|granted| !granted.is_empty())
+        || matches!(
+            ask_route,
+            crate::access_policy::AskRoute::Consent { once, .. } if !once.is_empty()
+        )
+}
+
 /// The grants an approved rerun carries. A first-party head without a run
 /// owner answers the shell scanner's asks itself and retries with those
 /// grants in its own arguments; they are kept beside the approved grants so

@@ -398,13 +398,20 @@ pub(super) fn collect_with_hooks(call: CollectCall, hooks: ReadHooks<'_>) -> Res
             .collect(),
         &entry_spelling,
         |identity| {
-            let ctx = call
-                .executor
-                .actor_context(&identity.root)
-                .ok_or_else(remote_policy::policy_unavailable)?;
-            policies
-                .get(&ctx, identity)
-                .unwrap_or_else(|| Err(remote_policy::policy_unavailable()))
+            let ctx = call.executor.actor_context(&identity.root).ok_or_else(|| {
+                remote_policy::policy_unavailable(
+                    &identity.session,
+                    "page_collect.context",
+                    "candidate root no longer has an executor context",
+                )
+            })?;
+            policies.get(&ctx, identity).unwrap_or_else(|| {
+                Err(remote_policy::policy_unavailable(
+                    &identity.session,
+                    "page_collect.saved_policy",
+                    "no current policy read for the selected route",
+                ))
+            })
         },
     ) {
         Ok(identity) => identity,
