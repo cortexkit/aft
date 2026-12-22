@@ -1,0 +1,480 @@
+/// <reference path="../bun-test.d.ts" />
+
+import { expect, test } from "bun:test";
+import { hostWildcardMatches } from "@cortexkit/aft-bridge";
+import { commandWords, unreadableShellPatterns } from "../permissions/unreadable-text.js";
+
+test.each(["for", "select"])("%s list items are not programs", (keyword: string) => {
+  const command = `${keyword} d in ~/a ~/.config/opencode ~/w; do ls $d; done $(echo 1)`;
+  const patterns = unreadableShellPatterns(command);
+  expect(patterns.some((pattern) => pattern.startsWith("~/.config/opencode ~/w"))).toBe(true);
+  expect(patterns.some((pattern) => hostWildcardMatches(pattern, "opencode *"))).toBe(false);
+});
+
+test.each([
+  "cd ~/.config/opencode && git status $(echo 1)",
+  "foo /tmp/opencode/x $(echo 1)",
+  "rg -n x ~/.config/opencode/AGENTS.md $(echo 1)",
+])("argument paths retain typed suffixes without basenames: %s", (command: string) => {
+  const patterns = unreadableShellPatterns(command);
+  const pathStart = command.indexOf(command.includes("/tmp/") ? "/tmp/" : "~/");
+  expect(patterns).toContain(command.slice(pathStart));
+  expect(patterns.some((pattern) => hostWildcardMatches(pattern, "opencode *"))).toBe(false);
+  expect(patterns.some((pattern) => /^(?:x|AGENTS\.md) \$\(/.test(pattern))).toBe(false);
+});
+
+test.each([
+  ["assignment", "BIN=/tmp/bin/opencode RUN=1 bun test $(echo 1)", "BIN=/tmp/bin/opencode"],
+  [
+    "substitution redirection",
+    'bash ./outer.sh -- env RUN=1 bash ./inner.sh "$(< seed)" --build-record /x/bin/opencode record',
+    "/x/bin/opencode record",
+  ],
+])("%s does not turn a path into a program", (_label: string, command: string, path: string) => {
+  const patterns = unreadableShellPatterns(command);
+  expect(patterns.some((pattern) => pattern.startsWith(path))).toBe(true);
+  expect(patterns.some((pattern) => hostWildcardMatches(pattern, "opencode *"))).toBe(false);
+});
+
+test.each([
+  "X=1 /usr/bin/opencode run $(echo 1)",
+  '"$(< f)" ; /x/bin/opencode run',
+  "bash ./outer.sh < seed /x/bin/opencode record",
+])("an actual program or unclear outer redirection keeps its basename: %s", (command: string) => {
+  expect(
+    unreadableShellPatterns(command).some((pattern) => hostWildcardMatches(pattern, "opencode *")),
+  ).toBe(true);
+});
+
+test.each([
+  "A=1",
+  "env -u OLD --chdir=. A=1",
+  "command -p",
+  "exec -l -a name",
+  "nohup --",
+  "sudo --preserve-env=HOME -ux",
+  "doas -u x",
+  "timeout --signal=TERM 30",
+  "nice -5",
+  "ionice --class 2",
+  "stdbuf -oL",
+  "setsid --wait",
+  "chrt -f 10 --",
+  "taskset -c 1",
+  "flock --timeout 2 lock",
+  "/usr/bin/time -o output",
+  "time -p --",
+  "xargs -n1",
+  "env --unknown value",
+  "ls >/dev/null",
+  "find . -exec",
+])("wrapper or uncertain command position retains a program basename: %s", (prefix: string) => {
+  expect(unreadableShellPatterns(`${prefix} /usr/bin/git tag $(echo 1)`)).toContain(
+    "git tag $(echo 1)",
+  );
+});
+
+test("backticks start a shell policy suffix", () => {
+  const command = "echo `git tag probe` $(echo 1)";
+  expect(
+    unreadableShellPatterns(command).some((pattern) => pattern.startsWith("git tag probe")),
+  ).toBe(true);
+});
+
+test.each([
+  "--no-advice --no-pager -C .",
+  "--no-lazy-fetch",
+  "--config-env x=Y",
+  "--config-env=x=Y",
+  "--super-prefix p/",
+  "--super-prefix=p/",
+  "--exec-path=",
+])("git options before the subcommand are removed: %s", (options: string) => {
+  expect(unreadableShellPatterns(`git ${options} tag`)).toContain("git tag");
+});
+
+test("Git options are removed also after a program that AFT does not know", () => {
+  const patterns = unreadableShellPatterns("run-it git --no-pager -C . tag probe $(echo 1)");
+  expect(patterns).toContain("git tag probe $(echo 1)");
+});
+
+test("an unknown Git flag still stops option removal", () => {
+  expect(unreadableShellPatterns("git --no-pager --unknown tag")).not.toContain("git tag");
+});
+
+test.each([
+  "-c 'user.name=x y'",
+  "-C 'my dir'",
+  '--git-dir="a b"',
+  '-c "a=b c" -C "d e"',
+])("a spaced quoted Git value remains one option argument: %s", (options: string) => {
+  const command = `git ${options} tag probe $(echo 1)`;
+  const patterns = unreadableShellPatterns(command);
+  expect(patterns[0]).toBe(command);
+  expect(patterns).toContain(`git ${options.replace(/['"]/g, "")} tag probe $(echo 1)`);
+  expect(patterns).toContain("git tag probe $(echo 1)");
+});
+
+test("quoted Git option cleanup preserves a status subcommand", () => {
+  const patterns = unreadableShellPatterns("git -c 'a=b c' status $(echo 1)");
+  expect(patterns).toContain("git status $(echo 1)");
+  expect(patterns.some((pattern) => pattern.startsWith("git tag"))).toBe(false);
+});
+
+test.each([
+  ["timeout 30 $(git tag)", "git tag)"],
+  ["cd sub && $(git tag) $(echo 1)", "git tag) $(echo 1)"],
+  ["echo `git tag`", "git tag`"],
+  ["timeout 30 $(/usr/bin/git -C . tag))", "/usr/bin/git -C . tag))"],
+])("substitution forms retain the raw suffix and bare command: %s", (command: string, raw: string) => {
+  const patterns = unreadableShellPatterns(command);
+  expect(patterns).toContain(raw);
+  expect(patterns).toContain("git tag");
+});
+
+test.each([
+  "\n",
+  "\r\n",
+])("continuations generate joined and spaced Git forms: %j", (eol: string) => {
+  const patterns = unreadableShellPatterns(`git\\${eol}tag probe`);
+  expect(patterns).toContain("gittag probe");
+  expect(patterns).toContain("git tag probe");
+});
+
+test.each(["<<", "<<-", "<<<"])("here-document operator adds a bare program: %s", (op: string) => {
+  const command = `/bin/bash ${op}'EOF'`;
+  const patterns = unreadableShellPatterns(command);
+  expect(patterns).toContain(command);
+  expect(patterns).toContain("bash");
+});
+
+const OPENCODE = "~/hosts/bin/opencode";
+
+test.each([
+  ["a script value", `fish -n -c 'bash ./run.sh fixed ${OPENCODE}'`],
+  ["a script value with a later word", `fish -n -c 'bash ./run.sh ${OPENCODE} --baseline'`],
+  [
+    "each command of a nested script value",
+    `bash ./slot.sh --wait 9 -- nice -n 10 bash -c 'python3 t.py ${OPENCODE} a > a.out 2>&1; x=$?; python3 t.py ${OPENCODE} b'`,
+  ],
+  [
+    "a runner with a quoted assignment",
+    `CHECK='{"a":"b c"}' '/x/bun' '--no-env-file' '/x/bin/check' '--repo' 'org/opencode' '--title' 'two words'`,
+  ],
+  ["an attached option value", "A='b c' '/x/bun' '/x/bin/check' '--repo=org/opencode' '--body=x'"],
+  [
+    "a start folder of find",
+    `ls a 2>/dev/null; find ~/.config/opencode -name "*.log" -newer "a b"`,
+  ],
+  [
+    "an argument after a character of two code units",
+    "A='\u{1F600} b' bun /x/check --repo org/opencode",
+  ],
+  ["a plain program in a script value", "bash -c 'ls ~/.config/opencode && wc -l x'"],
+  ["a script value with a variable", 'bash ./slot.sh -- bash -c "cd $W && ls ~/.config/opencode"'],
+  ["a script in a variable folder", 'bash $D/run.sh "$(< seed)" ~/bin/opencode'],
+  [
+    "a remote script value",
+    "ssh -i key host 'readlink /opt/opencode; sha256sum /opt/bin/opencode'",
+  ],
+  ["an operand after two hyphens", 'rm -rf -- "$W/x" ~/bin/opencode'],
+  ["a text argument", "gh issue comment 1 --body 'see ~/bin/opencode now'"],
+  ["text of a here-document", "cat > x.md <<'EOF'\nIt's here:\nsee ~/bin/opencode now\nEOF"],
+  ["a folder before a here-document", "cd ~/x/opencode && bash -s <<'EOF'\nfoo\nEOF"],
+])("a path argument is not a program: %s", (_label: string, command: string) => {
+  const patterns = unreadableShellPatterns(command);
+  const lines = command.split("\n").map((line) => expect.stringContaining(line));
+  expect(patterns).toEqual(expect.arrayContaining(lines));
+  expect(patterns.some((pattern) => hostWildcardMatches(pattern, "opencode *"))).toBe(false);
+});
+
+test.each([
+  "bash -c 'GIT'",
+  "bash -c 'cd x && GIT'",
+  "sh -lc 'timeout 3 GIT'",
+  "fish -n -c 'GIT'",
+  `sh -c '"$@"' _ GIT`,
+  `bash -c 'p="$1"; "$p" tag' _ GIT`,
+  'bash -c "$X GIT"',
+  "X='a b' bash -c 'GIT'",
+  "env 'A=x y' GIT",
+  "bash -c 'ls >/dev/null; GIT'",
+  "bash -c 'watch -- GIT'",
+  "echo 'GIT' | bash",
+  "printf '%s' 'foo; GIT' | sh",
+  'bash -c "$pre foo; GIT"',
+  'bash -c "$(cat pre) foo GIT"',
+  "ssh host 'cd x; GIT'",
+  "systemd-run --user -- GIT",
+  "bash <<'EOF'\nX='\nfoo ' GIT 'b\nc'\nEOF",
+  "bun GIT",
+  "python3 -m runner GIT",
+  "$runner GIT",
+  "find . -exec GIT \\;",
+  "find . $options GIT",
+  "if x; then GIT; fi",
+  "echo a\nGIT",
+  "bash <<'EOF'\nGIT\nEOF",
+])("a program keeps its name when it can run: %s", (shape: string) => {
+  const command = shape.replace("GIT", "/usr/bin/git tag probe");
+  expect(
+    unreadableShellPatterns(command).some((pattern) => hostWildcardMatches(pattern, "git tag *")),
+  ).toBe(true);
+});
+
+test("one text that is a program and an argument keeps its program name", () => {
+  const command = "bash ./run.sh ~/bin/opencode\n~/bin/opencode";
+  expect(unreadableShellPatterns(command)).toContain("opencode");
+});
+
+test.each([
+  "git -C $(git rev-parse --show-toplevel) stash",
+  'git -C "$(echo a | head -1)" stash $(echo 1)',
+  'git --git-dir="$(pwd)/.git" stash $(echo 1)',
+  "git -C `pwd` stash $(echo 1)",
+  'git -c user.name="$(id -un)" stash $(echo 1)',
+  'X=1 git -C "$(pwd)" stash',
+  'timeout 3 /usr/bin/git -C "$(pwd)" stash $(echo 1)',
+  "git -C a\\ b stash $(echo 1)",
+  'git >/dev/null -C "$(pwd)" -c a=b stash $(echo 1)',
+  'cd x && git -C $(echo "$R" | head -1) stash list | head',
+  `bash -c 'git -C "$(pwd)" stash' $(echo 1)`,
+  '$run git -C "$(pwd)" stash',
+  'echo $((1<<2)); git -C "$(pwd)" stash',
+  "cat <<'a b'\nq\na b\ngit -C \"$(pwd)\" stash",
+  'foo `bar a\\ b; git -C "$(pwd)" stash`',
+  'foo "$(case a in a) git -C "$(pwd)" stash;; esac)"',
+  'foo `git -C "$(pwd)" stash`',
+  'foo $(case a in a) diff <(git -C "$(pwd)" stash) b;; esac)',
+  '"git" -C "$(pwd)" stash $(echo 1)',
+  `it's; git -C "$(pwd)" stash`,
+])("a substitution in a Git option does not hide the subcommand: %s", (command: string) => {
+  const patterns = unreadableShellPatterns(command);
+  expect(patterns.some((pattern) => hostWildcardMatches(pattern, "git stash *"))).toBe(true);
+  expect(patterns.some((pattern) => hostWildcardMatches(pattern, "git tag *"))).toBe(false);
+});
+
+test("a search for a Git option is not a Git command", () => {
+  const patterns = unreadableShellPatterns('rg git -C "$(echo 1 2)" stash');
+  expect(patterns.some((pattern) => hostWildcardMatches(pattern, "git stash *"))).toBe(false);
+});
+
+test("a quoted value of two lines does not hide the program after it", () => {
+  const patterns = unreadableShellPatterns("X='\nfoo ' /usr/bin/git tag probe 'b\nc'");
+  expect(patterns.some((pattern) => hostWildcardMatches(pattern, "git tag *"))).toBe(true);
+});
+
+test.each([
+  ["a dollar and a quote in double quotes", `echo "$'a"; GIT "$'b"`],
+  ["an escaped quote in an ANSI value", `echo $'a\\' b'; GIT 'x'`],
+  ["a quoted assignment after a wrapper", 'time V="$(python3 t.py GIT)"'],
+  ["a pattern of case in a substitution", "foo $(case a in a) GIT;; esac)"],
+  ["a shift in arithmetic", "echo $((1<<2)); GIT"],
+  ["a here-document delimiter in quotes", "cat <<'a b'\nx\na b\nGIT"],
+  ["a here-document line with a space after its delimiter", "cat <<E\nE \nfoo it's\nE\nGIT # it's"],
+  ["a here-document line with a carriage return", "cat <<E\nE\r\nfoo it's\nE\nGIT # it's"],
+  ["a space that is not a shell separator", "echo a\u00a0#' b\nfoo '; GIT # it's"],
+  ["the value of trap", "trap 'foo; GIT' EXIT"],
+])("quoting does not turn a program into an argument: %s", (_label: string, shape: string) => {
+  const command = shape.replace("GIT", "/usr/bin/git tag probe");
+  expect(
+    unreadableShellPatterns(command).some((pattern) => hostWildcardMatches(pattern, "git tag *")),
+  ).toBe(true);
+});
+
+test.each([
+  'git $"stash"',
+  '$"git" stash',
+  'X=1 git $"stash"; ls',
+  "X=1 git stash <<<x; ls",
+  "X=1 git stash<>/dev/null",
+  "X=1 git stash>|log",
+])("a quote or a redirect does not hide the command: %s", (command: string) => {
+  const patterns = unreadableShellPatterns(command);
+  expect(patterns.some((pattern) => hostWildcardMatches(pattern, "git stash"))).toBe(true);
+});
+
+test("an assignment after a wrapper does not hide a Git subcommand", () => {
+  const patterns = unreadableShellPatterns('time V=$(git -C "$(pwd)" stash)');
+  expect(patterns.some((pattern) => hostWildcardMatches(pattern, "git stash *"))).toBe(true);
+});
+
+test.each([
+  ["a default with a space", 'ssh host "${a:-b c}" $(echo 1)'],
+  ["deep nesting", `${"(".repeat(20_000)}x${")".repeat(20_000)}`],
+  ["deep substitutions", `${"$(".repeat(20_000)}`],
+])("a reading always ends: %s", (_label: string, command: string) => {
+  expect(commandWords(command).arguments.size).toBeLessThan(command.length);
+});
+
+test.each([
+  "X=1 git stash; ls",
+  "X=1 foo; git stash;ls",
+  "X=1 foo; git stash& ls",
+  "X=1 foo; git stash|cat",
+  "X=1 foo; if git stash; then ls; fi",
+  "X=1 foo; (git stash; ls)",
+  "X=1 foo; timeout 3 /usr/bin/git stash; ls",
+  "X=1 bash -c 'git stash; ls'",
+  'X=1 git -C "$(pwd)" stash; ls',
+  "it's; git stash; ls",
+])("a command without arguments matches its rule before a separator: %s", (command: string) => {
+  const patterns = unreadableShellPatterns(command);
+  expect(patterns.some((pattern) => hostWildcardMatches(pattern, "git stash *"))).toBe(true);
+});
+
+test.each([
+  "X=1 echo 'a; git stash; b'",
+  "X=1 echo git stash; ls",
+  "X=1 rg 'git stash;' notes; ls",
+])("a text about a command is not that command: %s", (command: string) => {
+  const patterns = unreadableShellPatterns(command);
+  expect(patterns.some((pattern) => hostWildcardMatches(pattern, "git stash *"))).toBe(false);
+});
+
+test("a long line of assignments does not make the reader slow", () => {
+  const start = performance.now();
+  commandWords("a=1 ".repeat(25_000));
+  expect(performance.now() - start).toBeLessThan(500);
+});
+
+test.each([
+  ["a comment line", "X=1 foo\n# the way back is git tag probe\nbar"],
+  ["a comment after a command", "X=1 foo # git tag probe"],
+  ["a file that cat writes", "X=1 foo\ncat > $D/a.py <<'E'\ngit tag probe\nx = \"it's\"\nE\nbar"],
+  ["a file that cat appends", "X=1 cat <<E >>notes.md\ngit tag probe\nE"],
+  ["a Python script", "X=1 foo; python3 -B - a <<'E' 2>&1 | head\ngit tag probe\nE\nbar"],
+  ["a Python script with a wrapper", "X=1 timeout 9 python3 <<'E'\ngit tag probe\nE"],
+  ["the input of a script", "X=1 bun $D/a.ts <<'E'\ngit tag probe\nE"],
+  ["the text of a search", "X=1 rg -n 'foo|git tag probe' src | head"],
+  ["the text of a search on two lines", "X=1 grep -n 'foo\ngit tag probe' src"],
+  ["an operand of a file program", "X=1 ls a git tag probe; foo"],
+  [
+    "a file that a different line names",
+    "cat > a.py <<'E'\ngit tag probe\nE\npython3 a.py\nfoo $x",
+  ],
+  ["a comment in a script for a shell", "X=1 bash -s <<'E'\nfoo\n# git tag probe\nE"],
+  ["a Python function", "X=1 python3 - <<'E'\ndef ls():\n  git tag probe\nls()\nE"],
+  ["a search for a function", "X=1 rg 'ls() {|git tag probe' src"],
+])("text that no program runs is not a command: %s", (_label: string, command: string) => {
+  const patterns = unreadableShellPatterns(command);
+  expect(patterns.some((pattern) => hostWildcardMatches(pattern, "git tag *"))).toBe(false);
+});
+
+test.each([
+  ["a file that a shell reads", "cat > a.sh <<'E'\nGIT\nE\nbash a.sh"],
+  ["a file without a type", "cat > a <<'E'\nGIT\nE"],
+  ["a file name with a variable type", "cat > a.$T <<'E'\nGIT\nE"],
+  ["a text file that a shell reads from a pipe", "cat > $D/a.md <<'E'\nGIT\nE\ncat $D/a.md | sh"],
+  ["a text file that a shell starts", "cat > a.txt <<'E'\nGIT\nE\nls; bash 'a.txt'"],
+  ["a text file that the shell sources", "cat > a.md <<'E'\nGIT\nE\n. ./a.md"],
+  ["a text file with its name in a variable", "cat > a.md <<'E'\nGIT\nE\nf=a.md\nsh \"$f\""],
+  ["a text file with a pattern for its name", "cat > a.md <<'E'\nGIT\nE\nsh a.m?"],
+  ["a text file with a second name", "cat > a.md <<'E'\nGIT\nE\nln -s a.md b.md; sh b.md"],
+  ["a text file for a shell from a variable", "cat > a.md <<'E'\nGIT\nE\ns=sh; nohup $s a.md"],
+  ["a text file that is the text of a command", "ls V=$(cat > a.md <<'E'\nGIT\nE\n$(cat a.md))"],
+  ["a text file that a value sources", "{ V=\"$(cat > a.md <<'E'\nGIT\nE\n. ./a.md)\" ls\n}"],
+  ["a text file that is a program after a redirect", "cat > a.md <<'E'\nGIT\nE\n2>x ./a.md"],
+  ["a text file for a different shell", "cat > a.md <<'E'\nGIT\nE\nf=a.md; rbash $f"],
+  ["a text file that is a program", "cat > a.md <<'E'\nGIT\nE\nchmod +x a.md; ./a.md"],
+  ["a text file that is a program by a pattern", "cat > a.md <<'E'\nGIT\nE\nchmod +x a.md; ./a.*"],
+  ["a body that a loop reads by line", "while read l; do $l; done <<'E'\nls 'a\nGIT\n'\nE"],
+  ["a body that a pipe reads by line", "cat <<'E' | while read l; do $l; done\nls 'a\nGIT\n'\nE"],
+  [
+    "a substitution in a script value of a body",
+    "cat <<E | sh\necho 'cat > a.py <<\\E\n$(GIT)\nE' | sh\nE",
+  ],
+  [
+    "a command in a substitution before the body of the outer command",
+    "cat > a.py <<'E' && ls $(# c\nGIT\n)\nx\nE",
+  ],
+  [
+    "a command in a process substitution before the body of the outer command",
+    "cat > a.py <<'E' && ls <(\nGIT\n)\nx\nE",
+  ],
+  ["a command in backticks before the body", "cat > a.py <<'E' && ls `\nGIT\n`\nx\nE"],
+  ["a body that starts in a substitution", "ls $(cat <<'E')\nx\nE\nGIT"],
+  ["a body that goes to a pipe", "cat <<'E' | sh\nGIT\nE"],
+  ["a body with only errors in the file", "cat 2> a.py <<'E' | sh\nGIT\nE"],
+  ["a body with a second output", "cat > a.py > /dev/stdout <<'E' | sh\nGIT\nE"],
+  ["a shell with a body", "bash <<'E'\nGIT\nE"],
+  ["a remote shell with a body", "ssh h <<'E'\nGIT\nE"],
+  ["a program from a variable", "$run <<'E'\nGIT\nE"],
+  ["code that gets the body", "python3 -c 'x' <<'E'\nGIT\nE"],
+  ["a substitution in a body", "python3 - <<E\nx = $(GIT)\nE"],
+  ["a backtick in a body", "cat > a.py <<E\nx = `GIT`\nE"],
+  ["a substitution after a hash in a body", "cat > a.py <<E\n# x $(GIT)\nE"],
+  ["a backtick after a hash in a body", "bash <<E\n# x `GIT`\nE"],
+  ["a substitution in single quotes in a body", "cat > a.py <<E\nrg '$(GIT)' x\nE"],
+  ["a substitution in a body in a substitution", "foo $(cat > a.py <<E\n# $(GIT)\nE\n)"],
+  ["a substitution over two lines in a body", "cat > a.py <<E\n$\\\n(GIT)\nE"],
+  ["a command after the body", "cat > a.py <<'E'\nx\nE\nGIT"],
+  ["a command after a comment", "foo # it's\nGIT"],
+  ["a hash in a word", "foo a#b; GIT"],
+  ["a hash in backticks", "foo `a # b`; GIT"],
+  ["a hash in backticks on two lines", "foo `a # b`; GIT `\nx`"],
+  ["a continued line before a hash", "foo a\\\n#b; GIT"],
+  ["a program that rg starts", "rg --pre GIT x"],
+  ["the words after a redirect", "cat a > b GIT"],
+  ["a substitution in a search", 'rg "$(GIT)" x'],
+  ["a process substitution in a file program", "diff <(GIT) b"],
+])("a text rule does not hide a program: %s", (_label: string, shape: string) => {
+  for (const git of ["git tag probe", "/usr/bin/git tag probe"]) {
+    const patterns = unreadableShellPatterns(`${shape.replace("GIT", git)}`);
+    expect(patterns.some((pattern) => hostWildcardMatches(pattern, "git tag *"))).toBe(true);
+  }
+});
+
+test.each([
+  ["an option from a variable", "rg $O git tag probe"],
+  ["a function with the name of a file program", 'ls () { "$@"; }; ls git tag probe'],
+  ["a function with a keyword", 'function ls { "$@"; }; ls git tag probe'],
+  ["an alias", "alias ls=eval\nls git tag probe"],
+  ["a function in a script value", "eval 'ls() { \"$@\"; }; ls git tag probe'"],
+  ["a function after a keyword", '! function ls { "$@"; }\nls git tag probe'],
+  ["an alias in a text for a shell", "echo 'alias ls=eval\nls git tag probe' | sh"],
+  ["a function with quotes in its name", 'eval \'l"s"() { "$@"; }\'; ls git tag probe'],
+  [
+    "a function that eval makes from parts",
+    'a=ls; b=\'() { eval "$@"; }\'; eval "$a$b"\nls git tag probe',
+  ],
+  ["a function from a file", ". ./lib.sh; ls git tag probe"],
+  ["a function from a file with a builtin", "builtin . ./lib.sh; ls git tag probe"],
+  ["a function for the interpreter", "python3() { sh; }; python3 - <<'E'\ngit tag probe\nE"],
+  ["a local program with the name of a file program", "./ls git tag probe"],
+])("a word that can be a program stays a typed text: %s", (_label: string, command: string) => {
+  const patterns = unreadableShellPatterns(command);
+  expect(patterns.some((pattern) => hostWildcardMatches(pattern, "git tag *"))).toBe(true);
+});
+
+test.each([
+  ["a Python script", "X=1 python3 - <<'E'\nopen('/x/service.json')\nE"],
+  ["a comment", "X=1 foo\n# /x/service.json"],
+  ["a search", "X=1 rg password /x/service.json"],
+])("a rule that starts with a star applies to text: %s", (_label: string, command: string) => {
+  const patterns = unreadableShellPatterns(command);
+  expect(patterns.some((pattern) => hostWildcardMatches(pattern, "*/service.json*"))).toBe(true);
+});
+
+test.each([
+  ["rm -rf $X", "rm *"],
+  ['cat "$f"', "cat *"],
+  ["grep -n x $F", "grep *"],
+  ["ls a # $X", "ls *"],
+  ["python3 - <<'E'\nx\nE", "python3 *"],
+])("a rule for one program does not permit an unreadable line: %s", (command, rule) => {
+  const patterns = unreadableShellPatterns(command);
+  expect(patterns.every((pattern) => hostWildcardMatches(pattern, rule))).toBe(false);
+});
+
+test("a line with text and a command keeps its full form", () => {
+  const patterns = unreadableShellPatterns("X=1 rg 'a\nb' x; opencode run");
+  expect(patterns.some((pattern) => hostWildcardMatches(pattern, "*; opencode *"))).toBe(true);
+});
+
+test("a long text is read in a short time", () => {
+  const body = "print('git tag probe') # it is a line\n".repeat(5_000);
+  const start = performance.now();
+  unreadableShellPatterns(`X=1 cat > a.py <<'E'\n${body}E`);
+  expect(performance.now() - start).toBeLessThan(1500);
+});

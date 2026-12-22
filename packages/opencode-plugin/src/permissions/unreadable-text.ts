@@ -1,0 +1,1054 @@
+/**
+ * Texts of a shell line that the scanner cannot read, for a comparison with the
+ * host's permission rules.
+ *
+ * This is a text comparison, not a shell parser. It cannot find a command that
+ * the line builds from variables or reads from a file. A line can hide a command
+ * after a separator, a wrapper, a folder name or a Git option, so the host gets
+ * the text from each of these positions.
+ *
+ * A path that a program only receives is not a program: `bun check.js --repo
+ * org/opencode` must not match a rule for `opencode`. A word is an argument only
+ * when the program that receives it is known and does not run it. In each other
+ * case the word stays a possible program.
+ */
+
+function basename(word: string): string {
+  return word.slice(word.lastIndexOf("/") + 1);
+}
+
+const ASSIGNMENT = /^[A-Za-z_][A-Za-z_0-9]*=/;
+
+type WrapperOptions = {
+  shortValue?: string;
+  shortFlag?: string;
+  longValue?: string;
+  longFlag?: string;
+  positional?: number;
+  numericOption?: boolean;
+  numericPosition?: boolean;
+  assignments?: boolean;
+  requiresOption?: boolean;
+};
+
+// The options agree with the wrapper table of the engine's Bash scanner.
+// Unknown options or modes keep the basename because the program position is not certain.
+const WRAPPERS: ReadonlyMap<string, WrapperOptions> = new Map([
+  [
+    "sudo",
+    {
+      shortValue: "CDRTacgprtu",
+      shortFlag: "ABEHNPSbikns",
+      assignments: true,
+      longValue:
+        "auth-type chdir chroot close-from command-timeout group host login-class prompt role type user",
+      longFlag:
+        "askpass background bell login no-update non-interactive preserve-groups reset-timestamp set-home shell stdin",
+    },
+  ],
+  ["doas", { shortValue: "au", shortFlag: "n" }],
+  [
+    "timeout",
+    {
+      shortValue: "ks",
+      shortFlag: "fpv",
+      longValue: "kill-after signal",
+      longFlag: "foreground preserve-status verbose",
+      positional: 1,
+    },
+  ],
+  ["nice", { shortValue: "n", longValue: "adjustment", numericOption: true }],
+  [
+    "ionice",
+    { shortValue: "cn", shortFlag: "t", longValue: "class classdata", longFlag: "ignore" },
+  ],
+  ["stdbuf", { shortValue: "eio", longValue: "error input output", requiresOption: true }],
+  ["setsid", { shortFlag: "cfw", longFlag: "ctty fork wait" }],
+  [
+    "chrt",
+    {
+      shortValue: "DPTUX",
+      shortFlag: "GORabdefiorv",
+      longValue: "clamp-max clamp-min sched-deadline sched-period sched-runtime",
+      longFlag: "all-tasks batch deadline ext fifo idle other reset-on-fork rr verbose",
+      positional: 1,
+      numericPosition: true,
+    },
+  ],
+  ["taskset", { shortFlag: "ac", longFlag: "all-tasks cpu-list", positional: 1 }],
+  [
+    "flock",
+    {
+      shortValue: "Ew",
+      shortFlag: "Fenosux",
+      longValue: "conflict-exit-code length start timeout wait",
+      longFlag: "close exclusive fcntl nb no-fork nonblock nonblocking shared unlock verbose",
+      positional: 1,
+    },
+  ],
+  [
+    "time",
+    {
+      shortValue: "fo",
+      shortFlag: "apqv",
+      longValue: "format output output-file",
+      longFlag: "append portability quiet verbose",
+    },
+  ],
+]);
+
+const UNCERTAIN_COMMAND =
+  /^(?:if|then|else|elif|while|until|for|select|case|do|function|coproc|\.|source|eval|find|sh|dash|zsh|ksh|fish|bun|node|python[0-9.]*|perl|ruby|awk|make|ssh)$/;
+
+function wrapperTarget(
+  words: readonly string[],
+  start: number,
+  program: string,
+): number | undefined {
+  let next = start + 1;
+  const opts = WRAPPERS.get(program);
+  if (program === "nohup") return next + Number(words[next] === "--");
+  if (program === "xargs") {
+    for (let option = words[next]; option?.startsWith("-"); option = words[next]) {
+      next++;
+      if (option === "--") break;
+      if (
+        !/^-(?:[0prtx]+|[0prtx]*[aEdILnPs].+)$/.test(option) &&
+        !/^--(?:null|interactive|no-run-if-empty|verbose|exit)$/.test(option) &&
+        !/^--(?:arg-file|delimiter|eof|max-(?:args|lines|procs|chars)|replace)=/.test(option)
+      ) {
+        return undefined;
+      }
+    }
+    return next;
+  }
+  if (start === 0 && words[0] === "time") {
+    if (words[next] === "-p") {
+      next++;
+      if (words[next] === "--") return next + 1;
+    }
+    return words[next]?.startsWith("-") ? undefined : next;
+  }
+  if (program === "env" || program === "command" || program === "exec") {
+    for (let word = words[next]; word; word = words[next]) {
+      if (word === "--") {
+        next++;
+        break;
+      }
+      if (program === "env") {
+        if (/^(?:-u|--unset|-C|--chdir)$/.test(word)) next += 2;
+        else if (
+          /^(?:-|-[i0v]|--ignore-environment|--null|--debug)$/.test(word) ||
+          /^(?:--(?:unset|chdir)=|-[uC].)/.test(word) ||
+          ASSIGNMENT.test(word)
+        )
+          next++;
+        else if (word.startsWith("-")) return undefined;
+        else break;
+      } else if (program === "command" && word === "-p") next++;
+      else if (program === "exec" && /^-(?:c|l|cl|lc)$/.test(word)) next++;
+      else if (program === "exec" && word === "-a") next += 2;
+      else if (word.startsWith("-")) return undefined;
+      else break;
+    }
+    return next;
+  }
+  if (!opts) return undefined;
+  let sawOption = false;
+  for (let word = words[next]; word; word = words[next]) {
+    if (word === "--") {
+      next++;
+      break;
+    }
+    if (opts.assignments && /^[^/=][^=]*=/.test(word) && !word.startsWith("-")) {
+      next++;
+      continue;
+    }
+    if (word === "-" || !word.startsWith("-")) break;
+    sawOption = true;
+    if (word.startsWith("--")) {
+      const [name = "", attached] = word.slice(2).split("=", 2);
+      if (opts.longValue?.split(" ").includes(name)) next += attached === undefined ? 2 : 1;
+      else if (
+        (program === "sudo" && name === "preserve-env") ||
+        (attached === undefined && opts.longFlag?.split(" ").includes(name))
+      )
+        next++;
+      else return undefined;
+      continue;
+    }
+    if (opts.numericOption && /^-\d+$/.test(word)) {
+      next++;
+      continue;
+    }
+    let step = 1;
+    for (let index = 1; index < word.length; index++) {
+      const flag = word.charAt(index);
+      if (opts.shortValue?.includes(flag)) {
+        if (index === word.length - 1) step = 2;
+        break;
+      }
+      if (!opts.shortFlag?.includes(flag)) return undefined;
+    }
+    next += step;
+  }
+  if (opts.requiresOption && !sawOption) return undefined;
+  if (opts.numericPosition && !/^\d+$/.test(words[next] ?? "")) return undefined;
+  next += opts.positional ?? 0;
+  if (program === "chrt" && words[next] === "--") next++;
+  if (program === "flock" && /^(?:-c|--command)(?:=|$)/.test(words[next] ?? "")) return undefined;
+  return next;
+}
+
+const GIT_VALUE_NAMES = "-C|-c|--git-dir|--work-tree|--namespace|--config-env|--super-prefix";
+const GIT_ATTACHED_NAMES =
+  "--git-dir|--work-tree|--namespace|--config-env|--super-prefix|--exec-path";
+const GIT_FLAGS =
+  "-p|-P|--paginate|--no-pager|--bare|--no-replace-objects|--no-lazy-fetch|--no-optional-locks|--no-advice|--literal-pathspecs|--glob-pathspecs|--noglob-pathspecs|--icase-pathspecs";
+
+/** Git options before the subcommand, as words. */
+const GIT_VALUE_OPTION = new RegExp(`^(?:${GIT_VALUE_NAMES})$`);
+const GIT_OPTION = new RegExp(`^(?:(?:${GIT_ATTACHED_NAMES})=.*|${GIT_FLAGS})$`, "s");
+
+/** The same options at the start of a text without quotes. */
+const GIT_OPTION_TEXT = new RegExp(
+  `^ (?:(?:${GIT_VALUE_NAMES}) [^ ;&|()\`]+|(?:${GIT_ATTACHED_NAMES})=[^ ;&|()\`]*|${GIT_FLAGS})(?=$|[ ;&|()\`])`,
+);
+
+type Char = { text: string; at: number };
+type Word = {
+  text: string;
+  chars: Char[];
+  quoted: boolean;
+  expands: boolean;
+  /** The operator, for the word that stands for a redirect. */
+  redirect?: string;
+};
+/** With `placed` false, the position of the command is not clear, and it has no certain argument. */
+type Command = {
+  words: Word[];
+  placed: boolean;
+  /**
+   * A here-document body that is not certainly one script. The outer shell runs each substitution
+   * in it, also after `#` or in quotes, or a program such as `read` can run each line.
+   */
+  looseBody?: boolean;
+};
+
+/** Offsets in the command text. */
+type CommandWords = {
+  arguments: Set<number>;
+  /** Text that no program of the line runs. */
+  text: Set<number>;
+  /** The part of `text` that goes to files. */
+  fileText: Set<number>;
+  /** What the line can do that makes `text`, or only `fileText`, uncertain. */
+  doubts: Set<"redefines a program" | "starts a file">;
+  /** Values that a shell runs, such as the value of `-c`. As one word, a script is not a program. */
+  scripts: Set<number>;
+  /** The first character of each Git subcommand. */
+  gitSubcommands: Set<number>;
+  /** The last character of the command of each word. */
+  commandEnds: Map<number, number>;
+};
+
+function redirectWord(redirect: string): Word {
+  return { text: ">", chars: [], quoted: false, expands: false, redirect };
+}
+
+function withoutRedirects(words: readonly Word[]): Word[] {
+  return words.filter((word, at) => {
+    const before = words[at - 1]?.redirect;
+    return word.redirect === undefined && (before === undefined || before === "<<");
+  });
+}
+
+const MAX_DEPTH = 50;
+
+/** This reader cannot follow the quoting, so it gives no argument of the text. */
+class Unclear extends Error {}
+
+/** Reads a shell text into simple commands, also those in substitutions and here-documents. */
+class ShellText {
+  readonly commands: Command[] = [];
+  /** Comments, and the bodies of here-documents that no shell reads. */
+  readonly text = new Set<number>();
+  readonly fileText = new Set<number>();
+  /** The words of the first command. They stay correct when a later part is not clear. */
+  private first: Word[] | undefined;
+  private onlyFirst = false;
+  private depth = 0;
+  private inBackticks = false;
+  private readonly hereDocs: Array<{
+    delimiter: string;
+    stripTabs: boolean;
+    quoted: boolean;
+    words: readonly Word[];
+  }> = [];
+
+  constructor(
+    private readonly chars: readonly Char[],
+    private index = 0,
+  ) {}
+
+  read(): void {
+    this.list(undefined);
+    if (this.hereDocs.length) throw new Unclear();
+  }
+
+  readFirst(): Word[] {
+    this.onlyFirst = true;
+    try {
+      this.list(undefined);
+    } catch (error) {
+      if (!(error instanceof Unclear)) throw error;
+    }
+    return this.first ?? [];
+  }
+
+  private look(ahead = 0): string {
+    return this.chars[this.index + ahead]?.text ?? "";
+  }
+
+  private take(): Char {
+    const char = this.chars[this.index++];
+    if (!char) throw new Unclear();
+    return char;
+  }
+
+  /** Commands up to `close`, or up to the end of the text. */
+  private list(close: ")" | "`" | undefined): void {
+    let words: Word[] = [];
+    let word: Word | undefined;
+    let commandsBefore = 0;
+    let hasProgram = false;
+    let done = false;
+    this.first ??= words;
+    const open = () => {
+      if (!word) {
+        word = { text: "", chars: [], quoted: false, expands: false };
+        words.push(word);
+        commandsBefore = this.commands.length;
+      }
+      return word;
+    };
+    const push = (char: Char) => {
+      open().text += char.text;
+      open().chars.push(char);
+    };
+    const endWord = () => {
+      if (word && !ASSIGNMENT.test(word.text)) {
+        hasProgram = true;
+      } else if (word && hasProgram) {
+        // After a wrapper, `NAME=$(...)` is in the position of a program.
+        for (const command of this.commands.slice(commandsBefore)) command.placed = false;
+      }
+      word = undefined;
+    };
+    const endCommand = () => {
+      endWord();
+      // The `)` of a pattern would close the substitution too early.
+      if (close && words.some((item) => item.text === "case" && !item.quoted)) throw new Unclear();
+      if (!words.length) return;
+      this.commands.push({ words, placed: true });
+      words = [];
+      hasProgram = false;
+      done = this.onlyFirst && !close;
+    };
+
+    while (!done && this.index < this.chars.length) {
+      const text = this.look();
+      if (text === close) {
+        this.index++;
+        endCommand();
+        return;
+      }
+      if (text === "\\") {
+        this.escape(push);
+      } else if (text === "'" || text === '"') {
+        open().quoted = true;
+        this.quoted(push, open(), close);
+      } else if (text === "$" && this.look(1) === '"') {
+        this.index++;
+      } else if (text === "$" || text === "`") {
+        open().expands = true;
+        if (text === "$" && this.look(1) === "'") this.ansiQuoted(push);
+        else this.expansion(push, close);
+      } else if ((text === "<" || text === ">") && this.look(1) === "(") {
+        this.index++;
+        open().expands = true;
+        this.substitution(() => this.nested());
+      } else if (text === "<" || text === ">" || (text === "&" && this.look(1) === ">")) {
+        // The digit in `2>` is not a word.
+        const descriptor = word && !word.quoted && /^\d+$/.test(word.text) ? word.text : "";
+        if (descriptor) words.pop();
+        endWord();
+        hasProgram = true;
+        this.redirect(words, descriptor);
+      } else if (text === "(") {
+        endCommand();
+        this.nested();
+      } else if (text === "\n") {
+        this.index++;
+        endCommand();
+        this.hereDocBodies();
+      } else if (";&|)".includes(text)) {
+        this.index++;
+        endCommand();
+      } else if (text === " " || text === "\t") {
+        this.index++;
+        endWord();
+      } else if (text === "#" && !word) {
+        this.comment();
+      } else {
+        push(this.take());
+      }
+    }
+    if (close) throw new Unclear();
+    endCommand();
+  }
+
+  private comment(): void {
+    while (this.index < this.chars.length && this.look() !== "\n") {
+      const char = this.take();
+      // The backtick ends the substitution, not the comment.
+      if (this.inBackticks && char.text === "`") throw new Unclear();
+      this.text.add(char.at);
+    }
+  }
+
+  private nested(): void {
+    if (this.depth >= MAX_DEPTH) throw new Unclear();
+    this.depth++;
+    this.index++;
+    this.list(")");
+    this.depth--;
+  }
+
+  /** The shell reads the bodies of the outer command after the substitution. */
+  private substitution(read: () => void): void {
+    const outer = this.hereDocs.splice(0);
+    read();
+    if (this.hereDocs.length) throw new Unclear();
+    this.hereDocs.push(...outer);
+  }
+
+  private escape(push: (char: Char) => void): void {
+    this.index++;
+    const char = this.take();
+    if (char.text === "\r") throw new Unclear();
+    if (char.text !== "\n") push(char);
+  }
+
+  private quoted(push: (char: Char) => void, word: Word, close: string | undefined): void {
+    const quote = this.take().text;
+    while (this.look() !== quote) {
+      const text = this.look();
+      if (quote === '"' && text === "\\" && '$`"\\\n'.includes(this.look(1))) {
+        this.escape(push);
+      } else if (quote === '"' && (text === "$" || text === "`")) {
+        word.expands = true;
+        this.expansion(push, close);
+      } else {
+        push(this.take());
+      }
+    }
+    this.index++;
+  }
+
+  /** `$'...'`. In double quotes, these characters are plain text. */
+  private ansiQuoted(push: (char: Char) => void): void {
+    this.index += 2;
+    while (this.look() !== "'") {
+      if (this.look() === "\\") this.index++;
+      push(this.take());
+    }
+    this.index++;
+  }
+
+  private expansion(push: (char: Char) => void, close: string | undefined): void {
+    const start = this.chars[this.index] as Char;
+    // An inner shell gets the output. For its reader, that is one more expansion.
+    if (start.text === "`" || this.look(1) === "(") push({ text: "$", at: start.at });
+    if (start.text === "`") {
+      // An inner backtick has an escape, which this reader does not remove.
+      if (close === "`") throw new Unclear();
+      const from = ++this.index;
+      this.inBackticks = true;
+      this.substitution(() => this.list("`"));
+      this.inBackticks = false;
+      const inner = this.chars.slice(from, this.index);
+      const escaped = (char: Char, at: number) =>
+        char.text === "\\" && "\\$`".includes(inner[at + 1]?.text ?? "\\");
+      if (inner.some(escaped)) throw new Unclear();
+      return;
+    }
+    if (this.look(1) === "(") {
+      this.index++;
+      if (!this.arithmetic()) this.substitution(() => this.nested());
+      return;
+    }
+    push(this.take());
+    if (this.look() === "{") {
+      do {
+        const char = this.take();
+        if (/['"\\`(]/.test(char.text)) throw new Unclear();
+        push(char);
+      } while (this.chars[this.index - 1]?.text !== "}");
+    }
+  }
+
+  /** `$((...))` has no commands, and its `<<` starts no here-document. */
+  private arithmetic(): boolean {
+    if (this.look(1) !== "(") return false;
+    let open = 0;
+    for (let at = this.index; at < this.chars.length; at++) {
+      const text = this.chars[at]?.text ?? "";
+      if (/['"`;\n]/.test(text)) return false;
+      if (text === "(") open++;
+      if (text === ")" && --open === 1) {
+        if (this.chars[at + 1]?.text !== ")") return false;
+        this.index = at + 2;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private redirect(words: Word[], descriptor: string): void {
+    const from = this.index;
+    const start = this.take().text;
+    if (start === "<" && this.look() === "<" && this.look(1) !== "<") {
+      this.index++;
+      const stripTabs = this.look() === "-";
+      if (stripTabs) this.index++;
+      while (this.look() === " " || this.look() === "\t") this.index++;
+      let delimiter = "";
+      let quote = "";
+      let quoted = false;
+      while (this.index < this.chars.length && (quote || !/[\s;&|()<>]/.test(this.look()))) {
+        const text = this.take().text;
+        if (/['"\\]/.test(text)) quoted = true;
+        if (text === quote) quote = "";
+        else if (!quote && (text === "'" || text === '"')) quote = text;
+        else if (!quote && text === "\\") delimiter += this.take().text;
+        else delimiter += text;
+      }
+      if (!delimiter) throw new Unclear();
+      this.hereDocs.push({ delimiter, stripTabs, quoted, words });
+      words.push(redirectWord("<<"));
+      return;
+    }
+    while (/^[<>&|]$/.test(this.look())) this.index++;
+    const operator = this.chars.slice(from, this.index).map((char) => char.text);
+    words.push(redirectWord(descriptor + operator.join("")));
+  }
+
+  private hereDocBodies(): void {
+    for (const { delimiter, stripTabs, quoted, words } of this.hereDocs.splice(0)) {
+      const lines: Char[][] = [];
+      for (;;) {
+        if (this.index >= this.chars.length) throw new Unclear();
+        const start = this.index;
+        while (this.index < this.chars.length && this.look() !== "\n") this.index++;
+        const line = this.chars.slice(start, ++this.index);
+        const text = line
+          .map((char) => char.text)
+          .join("")
+          .replace(/\n$/, "");
+        if (text.includes("\r")) throw new Unclear();
+        if ((stripTabs ? text.replace(/^\t+/, "") : text) === delimiter) break;
+        lines.push(line);
+      }
+      const body = lines.flat();
+      const runs = !quoted && body.some((char, at) => startsSubstitution(char, body[at + 1]));
+      const receiver = runs ? undefined : textReceiver(words);
+      const loose = runs || !isShell(words);
+      if (receiver) {
+        for (const { at } of body) {
+          this.text.add(at);
+          if (receiver === "file") this.fileText.add(at);
+        }
+        continue;
+      }
+      // A shell can run the body. A body that is no shell text is read as lines without quotes.
+      const inner = readerOf(body);
+      const readers = inner
+        ? [inner]
+        : lines.map((line) => readerOf(line.filter((char) => !/['"\\]/.test(char.text))));
+      for (const reader of readers) {
+        if (!reader) continue;
+        for (const at of reader.fileText) this.fileText.add(at);
+        for (const command of reader.commands) {
+          this.commands.push(loose ? { ...command, looseBody: true } : command);
+        }
+        // Without its quotes, a line gives no certain comment.
+        if (inner && !loose) for (const at of reader.text) this.text.add(at);
+      }
+    }
+  }
+}
+
+function startsSubstitution(char: Char, next: Char | undefined): boolean {
+  // A continued line can stand between the two characters.
+  return char.text === "`" || (char.text === "$" && /^[(\\]$/.test(next?.text ?? ""));
+}
+
+/** `undefined` when the quoting is not clear. */
+function readerOf(chars: readonly Char[]): ShellText | undefined {
+  try {
+    const reader = new ShellText(chars);
+    reader.read();
+    return reader;
+  } catch (error) {
+    if (error instanceof Unclear) return undefined;
+    throw error;
+  }
+}
+
+const LEADING_KEYWORD = /^(?:then|else|do|if|elif|while|until|!|\{)$/;
+const PLAIN_NAME = /^[\w.~+/-]+$/;
+const SHELL = /^(?:ba|da|z|k|fi)?sh$/;
+const SHELL_FLAGS = /^-[enlixuv]+$/;
+const SHELL_SCRIPT_FLAG = /^-[elixuv]*c$/;
+const RUNNER = /^(?:python[0-9.]*|node|bun|perl|ruby)$/;
+const RUNNER_FLAGS = /^(?:-[BuIEsSO]+|--no-env-file)$/;
+const SCRIPT_NAME = /\.(?:sh|py|[cm]?[jt]s|tsx|pl|rb)$/;
+/** Files that a shell does not run. */
+const TEXT_FILE =
+  /[^/]\.(?:py|[cm]?[jt]sx?|jsonc?|jsonl|md|txt|toml|ya?ml|rs|go|css|html|svg|sql|csv|tsv|patch|diff)$/;
+/** Programs that do not start a command after `--`. */
+const OPERANDS_ONLY =
+  /^(?:rm|rmdir|cp|mv|ln|ls|cat|mkdir|touch|chmod|chown|stat|du|test|head|tail|wc|sort|cut|sed|grep|rg|diff|cmp|tar|readlink|realpath|basename|dirname|sha256sum|git)$/;
+
+/** Programs that read or change files and start no other program, except `rg` with one of two options. */
+const FILE_PROGRAM =
+  /^(?:\/usr)?(?:\/bin\/)?(?:rm|rmdir|cp|mv|ln|ls|cat|mkdir|touch|chmod|chown|stat|du|test|head|tail|wc|cut|grep|rg|diff|cmp|readlink|realpath|basename|dirname|sha256sum)$/;
+
+/** An alias, or a function with the name of a program that this reader knows or with a computed name. */
+const KNOWN_NAME = [
+  "rm|rmdir|cp|mv|ln|ls|cat|mkdir|touch|chmod|chown|stat|du|test|head|tail|wc|cut|grep|rg|diff|cmp",
+  "readlink|realpath|basename|dirname|sha256sum|python[0-9.]*|node|bun|perl|ruby",
+  "env|command|exec|nohup|xargs",
+  ...WRAPPERS.keys(),
+  String.raw`\$\w+|\$\{[^}]*\}`,
+].join("|");
+const STARTS_SHELL = /(?<![\w.-])(?:(?:r?ba|da|a|z|k|mk|ya|c|tc|fi|pw)?sh|coproc)(?![\w./-])/;
+const REDEFINITION = new RegExp(
+  String.raw`\b(?:eval|source)\b|\balias\b[^\n]*=|\bfunction\s+(?:${KNOWN_NAME})(?![\w.-])|(?<![\w.-])(?:${KNOWN_NAME})\s*\(\s*\)`,
+);
+
+/** The index of the program after keywords, assignments and wrappers, or of the word where it is not certain. */
+function programAt(words: readonly Word[]): { index: number; certain: boolean } {
+  const texts = words.map((word) => word.text);
+  let index = 0;
+  const skipAssignments = () => {
+    while (ASSIGNMENT.test(texts[index] ?? "")) index++;
+  };
+  while (LEADING_KEYWORD.test(texts[index] ?? "") && !words[index]?.quoted) index++;
+  skipAssignments();
+  for (let word = words[index]; word; word = words[index]) {
+    if (word.expands || !PLAIN_NAME.test(word.text) || /^[-\d]/.test(word.text)) break;
+    const program = basename(word.text);
+    if (!WRAPPERS.has(program) && !/^(?:env|command|exec|nohup|xargs)$/.test(program)) {
+      return { index, certain: true };
+    }
+    const target = wrapperTarget(texts, index, program);
+    if (target === undefined) break;
+    index = target;
+    if (program === "env") skipAssignments();
+  }
+  return { index, certain: false };
+}
+
+/** What gets the body of a here-document when no shell reads it. */
+function textReceiver(allWords: readonly Word[]): "file" | "interpreter" | undefined {
+  const words = withoutRedirects(allWords);
+  const { index, certain } = programAt(words);
+  if (!certain) return undefined;
+  const program = basename(words[index]?.text ?? "");
+  let next = index + 1;
+  if (program === "cat" && next === words.length) {
+    const outputs = allWords.filter((word) => /^(?:1?>|&)/.test(word.redirect ?? ""));
+    const [output] = outputs;
+    if (!output || outputs.length > 1 || !/^1?>[>|]?$/.test(output.redirect ?? ""))
+      return undefined;
+    return TEXT_FILE.test(allWords[allWords.indexOf(output) + 1]?.text ?? "") ? "file" : undefined;
+  }
+  if (!RUNNER.test(program)) return undefined;
+  while (RUNNER_FLAGS.test(words[next]?.text ?? "")) next++;
+  const script = words[next]?.text ?? "-";
+  return script === "-" || (SCRIPT_NAME.test(script) && !/\.sh$/.test(script))
+    ? "interpreter"
+    : undefined;
+}
+
+/** `bash <<E`: one shell reads the full body. */
+function isShell(allWords: readonly Word[]): boolean {
+  const words = withoutRedirects(allWords);
+  const { index, certain } = programAt(words);
+  return certain && SHELL.test(basename(words[index]?.text ?? ""));
+}
+
+function addDoubts(words: readonly Word[], found: CommandWords): void {
+  const name = basename(words[programAt(words).index]?.text ?? "");
+  if (/^(?:\.|builtin)$/.test(name)) found.doubts.add("redefines a program");
+  if (/[$*?[{]/.test(name) || TEXT_FILE.test(`x${name}`)) found.doubts.add("starts a file");
+}
+
+function readCommand(allWords: readonly Word[], found: CommandWords, looseBody: boolean): void {
+  // The words after a redirect stay possible programs.
+  const end = allWords.findIndex((word) => word.redirect !== undefined);
+  const words = end < 0 ? allWords : allWords.slice(0, end);
+  const texts = words.map((word) => word.text);
+  let { index, certain } = programAt(words);
+  addDoubts(words, found);
+
+  const markArgument = (word: Word) => {
+    if (looseBody && /\$\(|[`\n]/.test(word.text)) return;
+    for (const char of word.chars) found.arguments.add(char.at);
+  };
+  const markText = (word: Word) => {
+    markArgument(word);
+    if (looseBody) return;
+    for (const char of word.chars) found.text.add(char.at);
+  };
+  /** A quoted value can be a script or plain text. Because it is not certain, its commands get no end. */
+  const readValues = (values: readonly Word[]) => {
+    for (const value of values) {
+      if (!value.quoted || !/\s/.test(value.text)) continue;
+      const inner = { ...found, commandEnds: new Map<number, number>() };
+      readScript(value, inner, looseBody);
+      for (const start of inner.commandEnds.keys()) found.commandEnds.set(start, Infinity);
+    }
+  };
+  /** The command can start a value that holds a command, and the words after `--`. */
+  const markArguments = (from: number) => {
+    const divider = texts.indexOf("--", from);
+    const values = words.slice(from, divider < 0 ? undefined : divider);
+    for (const value of values) if (!/[\s;&|()`]/.test(value.text)) markArgument(value);
+    readValues(values);
+    if (divider >= 0) readCommand(words.slice(divider + 1), found, looseBody);
+  };
+
+  while (certain) {
+    const name = texts[index++] ?? "";
+    const program = basename(name);
+    if (SHELL.test(program)) {
+      while (SHELL_FLAGS.test(texts[index] ?? "")) index++;
+      const script = words[index + 1];
+      if (script && SHELL_SCRIPT_FLAG.test(texts[index] ?? "")) {
+        readScript(script, found, looseBody);
+        // `$1` or `$@` in the script can run the words after it.
+        if (!script.text.includes("$")) markArguments(index + 2);
+        else readValues(words.slice(index + 2));
+        return;
+      }
+    } else if (RUNNER.test(program)) {
+      while (RUNNER_FLAGS.test(texts[index] ?? "")) index++;
+    } else if (program === "find") {
+      // `-exec` starts a program, and an expansion can hold `-exec`.
+      const last = words.findIndex(
+        (arg, at) => at >= index && (arg.expands || /^-(?:exec|ok)/.test(arg.text)),
+      );
+      words.slice(index, last < 0 ? undefined : last).forEach(markArgument);
+      return;
+    } else {
+      if (/^(?:for|select)$/.test(program) && texts[index + 1] === "in") index += 2;
+      else if (UNCERTAIN_COMMAND.test(program) || program === "trap" || program === "watch") break;
+      const operands = words.slice(index);
+      if (startsProgram(program, operands)) break;
+      const isText =
+        FILE_PROGRAM.test(name) && !(program === "rg" && operands.some((word) => word.expands));
+      if (isText) operands.forEach(markText);
+      else if (OPERANDS_ONLY.test(program)) operands.forEach(markArgument);
+      else markArguments(index);
+      return;
+    }
+    const script = words[index];
+    if (!script || script.text.startsWith("-")) break;
+    if (
+      !SCRIPT_NAME.test(script.text) &&
+      (SHELL.test(program) || script.expands || !script.text.includes("/"))
+    )
+      break;
+    markArguments(index + 1);
+    return;
+  }
+  readValues(words.slice(index));
+}
+
+function startsProgram(program: string, operands: readonly Word[]): boolean {
+  return (
+    program === "rg" && operands.some((word) => /^--(?:pre|hostname-bin)(?:=|$)/.test(word.text))
+  );
+}
+
+function readScript(script: Word, found: CommandWords, looseBody: boolean): void {
+  for (const char of script.chars) found.scripts.add(char.at);
+  readText(script.chars, looseBody ? { ...found, text: new Set() } : found);
+}
+
+/** A substitution in an option value can hide the subcommand from a text comparison. */
+function findGitSubcommand(allWords: readonly Word[], git: number, found: CommandWords): void {
+  const words = withoutRedirects(allWords.slice(git + 1));
+  let next = 0;
+  for (let text = words[0]?.text; text !== undefined; text = words[next]?.text) {
+    if (GIT_VALUE_OPTION.test(text)) next += 2;
+    else if (GIT_OPTION.test(text)) next++;
+    else break;
+  }
+  const subcommand = words[next]?.chars[0];
+  if (next && subcommand) found.gitSubcommands.add(subcommand.at);
+}
+
+function readText(chars: readonly Char[], found: CommandWords): void {
+  const reader = readerOf(chars);
+  if (!reader) return;
+  for (const at of reader.text) found.text.add(at);
+  for (const at of reader.fileText) found.fileText.add(at);
+  for (const { words, placed, looseBody } of reader.commands) {
+    if (placed) readCommand(words, found, looseBody === true);
+    addDoubts(withoutRedirects(words), found);
+    const end = words.flatMap((word) => word.chars).at(-1)?.at;
+    for (const [at, word] of words.entries()) {
+      const start = word.chars[0]?.at;
+      if (start === undefined || end === undefined) continue;
+      // A script value is one word of the outer command. Its own commands end earlier.
+      found.commandEnds.set(start, Math.min(end, found.commandEnds.get(start) ?? end));
+      if (basename(word.text) !== "git") continue;
+      if (!found.arguments.has(start)) findGitSubcommand(words, at, found);
+    }
+  }
+}
+
+/** Reads `command` with shell quoting. A word that it cannot place is in no set. */
+export function commandWords(command: string): CommandWords {
+  const found: CommandWords = {
+    arguments: new Set(),
+    text: new Set(),
+    fileText: new Set(),
+    doubts: new Set(),
+    scripts: new Set(),
+    gitSubcommands: new Set(),
+    commandEnds: new Map(),
+  };
+  const chars = Array.from({ length: command.length }, (_, at) => ({
+    text: command.charAt(at),
+    at,
+  }));
+  readText(chars, found);
+  const shellText = chars
+    .map(({ text, at }) => (found.text.has(at) ? " " : text))
+    .join("")
+    .replace(/['"\\]/g, "");
+  if (found.doubts.has("redefines a program") || REDEFINITION.test(shellText)) found.text.clear();
+  // `cat > a.md <<E`, then `cat a.md | sh`.
+  if (found.doubts.has("starts a file") || STARTS_SHELL.test(shellText)) {
+    for (const at of found.fileText) found.text.delete(at);
+  }
+  // This also finds a Git command after a part that is not clear.
+  for (const git of command.matchAll(/(?<![\w.-])git['"]?(?=\s+-)/g)) {
+    if (found.arguments.has(git.index)) continue;
+    findGitSubcommand(
+      [redirectWord("<<"), ...new ShellText(chars, git.index + git[0].length).readFirst()],
+      0,
+      found,
+    );
+  }
+  return found;
+}
+
+const TOKEN = /[^ ;&|()`]+/g;
+const REDIRECT_OPERATOR = String.raw`(?:&>>?|>[>|&]?|<(?:<<|<-?|[>&])?)`;
+const REDIRECTION = new RegExp(
+  String.raw`(?:(?<![^ ;&|()\`<>])\d+)?(?:[<>]&(?:\d+|-)(?=$|[ ;&|()\`<>])|${REDIRECT_OPERATOR} *[^ ;&|()\`<>]+)`,
+  "g",
+);
+function compact(text: string): string {
+  return text.replace(/\s+/g, " ").trim();
+}
+
+function withoutGitGlobals(tail: string): string {
+  let rest = tail;
+  for (let option = GIT_OPTION_TEXT.exec(rest); option; option = GIT_OPTION_TEXT.exec(rest)) {
+    rest = rest.slice(option[0].length);
+  }
+  return `git${rest}`;
+}
+
+function addPattern(patterns: Set<string>, pattern: string): void {
+  patterns.add(pattern);
+  const withoutClosers = pattern.replace(/[)`]+$/, "").trimEnd();
+  if (withoutClosers) patterns.add(withoutClosers);
+}
+
+function addSuffixForms(
+  patterns: Set<string>,
+  suffix: string,
+  hereDoc: boolean,
+  programPosition: boolean,
+): void {
+  if (!suffix) return;
+  addPattern(patterns, suffix);
+  const first = /^[^ ;&|()`]+/.exec(suffix)?.[0];
+  if (!first) return;
+  const program = basename(first);
+  const tail = suffix.slice(first.length);
+  const addBasename = programPosition && !ASSIGNMENT.test(first);
+  if (addBasename && program) addPattern(patterns, program + tail);
+  if (first === "git" || (addBasename && program === "git")) {
+    addPattern(patterns, withoutGitGlobals(tail));
+  }
+  if (hereDoc) {
+    const bare = first.split("<<", 1)[0];
+    const bareName = bare && programPosition && basename(bare);
+    if (bare) patterns.add(bare);
+    if (bareName) patterns.add(bareName);
+  }
+}
+
+function addSuffixVariants(
+  patterns: Set<string>,
+  suffix: string,
+  hereDoc: boolean,
+  programPosition: boolean,
+): void {
+  addSuffixForms(patterns, suffix, hereDoc, programPosition);
+  const noRedirections = compact(suffix.replace(REDIRECTION, " "));
+  if (noRedirections !== suffix) addSuffixForms(patterns, noRedirections, hereDoc, programPosition);
+}
+
+function firstUnmatchedCloser(suffix: string): number {
+  let depth = 0;
+  for (let index = 0; index < suffix.length; index++) {
+    if (suffix[index] === "(") depth++;
+    if (suffix[index] === ")") {
+      if (!depth) return index;
+      depth--;
+    }
+    if (suffix[index] === "`") return index;
+  }
+  return -1;
+}
+
+type Source = { text: string; at: number[] };
+
+/** Replace each match and keep the command offset of each character. */
+function edit(source: Source, pattern: RegExp, replacement: (part: string) => string): Source {
+  let text = "";
+  const at: number[] = [];
+  const copy = (from: number, to: number) => {
+    text += source.text.slice(from, to);
+    for (let index = from; index < to; index++) at.push(source.at[index] as number);
+  };
+  let last = 0;
+  for (const match of source.text.matchAll(pattern)) {
+    copy(last, match.index);
+    const replaced = replacement(match[0]);
+    text += replaced;
+    let from = match.index;
+    for (let index = 0; index < replaced.length; index++) {
+      const found = source.text.indexOf(replaced.charAt(index), from);
+      const inMatch = found >= 0 && found < match.index + match[0].length;
+      at.push(source.at[inMatch ? found : match.index] as number);
+      if (inMatch) from = found + 1;
+    }
+    last = match.index + match[0].length;
+  }
+  copy(last, source.text.length);
+  return { text, at };
+}
+
+function compactSource(source: Source): Source {
+  return edit(
+    edit(source, /\s+/g, () => " "),
+    /^ | $/g,
+    () => "",
+  );
+}
+
+function linesOf(source: Source): Source[] {
+  const lines: Source[] = [];
+  let start = 0;
+  for (const end of [...source.text.matchAll(/\r?\n/g), undefined]) {
+    const stop = end?.index ?? source.text.length;
+    lines.push({ text: source.text.slice(start, stop), at: source.at.slice(start, stop) });
+    if (end) start = stop + end[0].length;
+  }
+  return lines.filter((line) => line.text.trim());
+}
+
+/** `suffix` without the commands after its first command. */
+function firstCommand(source: Source, index: number, end: number | undefined): string {
+  const suffix = source.text.slice(index);
+  if (end === undefined) return suffix.split(/[;&|]/, 1)[0]?.trimEnd() ?? "";
+  const after = source.at.findIndex((at, position) => position >= index && at > end);
+  return after < 0 ? suffix : source.text.slice(index, after).trimEnd();
+}
+
+function addLineVariants(patterns: Set<string>, source: Source, words: CommandWords): void {
+  const normalized = source.text;
+  if (normalized) patterns.add(normalized);
+  const hereDoc = normalized.includes("<<");
+  for (const token of normalized.matchAll(TOKEN)) {
+    const offset = source.at[token.index] as number;
+    if (words.text.has(offset)) {
+      // Without this form, a rule that permits only `rm *` would permit each unreadable `rm` line.
+      patterns.add(`<< ${normalized}`);
+      continue;
+    }
+    const programPosition = !words.arguments.has(offset);
+    const gitSubcommand = words.gitSubcommands.has(offset);
+    const texts = [normalized.slice(token.index)];
+    // A rule for `git stash *` does not match `git stash; ls`.
+    if (programPosition || gitSubcommand) {
+      const command = firstCommand(source, token.index, words.commandEnds.get(offset));
+      if (command !== texts[0]) texts.push(command);
+    }
+    if (gitSubcommand) texts.push(...texts.map((text) => `git ${text}`));
+    for (const text of texts) {
+      addSuffixVariants(patterns, text, hereDoc, programPosition);
+      const closer = firstUnmatchedCloser(text);
+      if (closer >= 0 && closer < text.length - 1) {
+        addSuffixVariants(patterns, text.slice(0, closer + 1), hereDoc, programPosition);
+      }
+    }
+  }
+}
+
+/** Give the host policy more text to match without claiming to parse the shell. */
+export function unreadableShellPatterns(command: string): string[] {
+  const whole: Source = { text: command, at: Array.from({ length: command.length }, (_, i) => i) };
+  const continued = (separator: string) => linesOf(edit(whole, /\\\r?\n/g, () => separator));
+  const lines = /\\\r?\n/.test(command) ? [...continued(""), ...continued(" ")] : linesOf(whole);
+  const words = commandWords(command);
+  const isText = (line: Source) =>
+    line.at.every((at, index) => words.text.has(at) || /[\s'"\\]/.test(line.text.charAt(index)));
+  const patterns = new Set<string>();
+  const quotedVariants: Source[] = [];
+  const bare = (line: Source) => compactSource(edit(line, /\$(?=["'])|['"\\]/g, () => ""));
+  for (const line of lines) {
+    const normalized = bare(line);
+    if (isText(line)) {
+      // A rule that starts with `*` also applies to text. A rule for a program does not match after `<<`.
+      for (const text of [line.text, normalized.text]) patterns.add(`<< ${text}`);
+      continue;
+    }
+    patterns.add(line.text);
+    // Spaces inside a quoted Git option value do not start another argument.
+    const joined = edit(line, /\\.|'[^']*'|"(?:\\.|[^"\\])*"/g, (part) =>
+      part.startsWith("\\") ? part : part.replace(/\s/g, ""),
+    );
+    addLineVariants(patterns, normalized, words);
+    if (joined.text === line.text) continue;
+    const joinedNormalized = bare(joined);
+    if (joinedNormalized.text !== normalized.text) quotedVariants.push(joinedNormalized);
+  }
+  const joinedWords = {
+    ...words,
+    arguments: new Set([...words.arguments, ...words.scripts]),
+  };
+  for (const variant of quotedVariants) addLineVariants(patterns, variant, joinedWords);
+  return patterns.size ? [...patterns] : [command];
+}
