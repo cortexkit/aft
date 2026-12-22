@@ -432,3 +432,158 @@ fn hashline_still_edits_through_a_link_and_moves_files_in_a_linked_folder() {
     assert!(response.success, "{}", response.data);
     assert!(!root.join("real/moved.txt").exists());
 }
+
+// ── Glob edits ──────────────────────────────────────────────────────────────
+
+fn glob_edit(ctx: &AppContext, pattern: &str) -> Response {
+    super::edit_match::handle_edit_match(
+        &request(
+            "edit_match",
+            json!({ "file": pattern, "match": "old-name", "replacement": "new-name", "replace_all": true }),
+        ),
+        ctx,
+    )
+}
+
+fn reply_text(response: &Response) -> String {
+    crate::subc_format::format_response("edit", response, false)
+}
+
+/// Creates each file with the text the edit looks for.
+fn put_all(root: &Path, names: &[&str]) {
+    for name in names {
+        put(root, name, "old-name\n");
+    }
+}
+
+fn changed(root: &Path, names: &[&str]) -> Vec<String> {
+    names
+        .iter()
+        .filter(|name| text(&root.join(name)).contains("new-name"))
+        .map(|name| name.to_string())
+        .collect()
+}
+
+#[test]
+fn glob_edit_leaves_git_data_and_ignored_files_alone_and_counts_them() {
+    let (_dir, root) = project();
+    put(&root, ".gitignore", "node_modules/\n*.log\n!keep.log\n");
+    put(&root, "src/.gitignore", "generated.txt\n");
+    put(&root, ".aftignore", "vendor/\n");
+    let left_out = [
+        ".git/HEAD",
+        ".git/logs/HEAD",
+        "src/nested/.git/config",
+        "node_modules/pkg/readme.txt",
+        "debug.log",
+        "src/generated.txt",
+        "vendor/lib.txt",
+    ];
+    // Hidden files, tracked build folders and re-included files are ordinary
+    // project content.
+    let edited = [
+        "src/a.txt",
+        "src/nested/b.txt",
+        ".github/workflow.yml",
+        "build/steps.txt",
+        "keep.log",
+    ];
+    put_all(&root, &left_out);
+    put_all(&root, &edited);
+    // pnpm hard-links every package file to one store shared by all projects.
+    let (_store_dir, store) = project();
+    let stored = put(&store, "files/ab/cdef", "old-name\n");
+    fs::hard_link(&stored, root.join("node_modules/pkg/linked.txt")).unwrap();
+
+    let ctx = context(&root);
+    let response = glob_edit(&ctx, "**/*");
+    assert!(response.success, "{}", response.data);
+    assert_eq!(changed(&root, &left_out), Vec::<String>::new());
+    assert_eq!(text(&stored), "old-name\n");
+    assert_eq!(changed(&root, &edited), edited);
+    assert_eq!(response.data["ignored_files"], left_out.len() + 1);
+    let reply = reply_text(&response);
+    assert!(
+        reply.starts_with("Edited 5 files (5 replacements).\n\nNot edited (.git or ignore rules): 8 matching files. Name an exact path to edit one."),
+        "{reply}"
+    );
+}
+
+#[test]
+fn glob_edit_that_matches_only_ignored_files_says_so_and_an_exact_path_still_works() {
+    let (_dir, root) = project();
+    put(&root, ".gitignore", "dist/\n");
+    let bundle = put(&root, "dist/bundle.js", "// old-name\n");
+    let ctx = context(&root);
+    let response = glob_edit(&ctx, "dist/*.js");
+    assert!(!response.success, "{}", response.data);
+    assert_eq!(text(&bundle), "// old-name\n");
+    let reply = reply_text(&response);
+    assert!(
+        reply.ends_with("no files matched glob 'dist/*.js'\n\nNot edited (.git or ignore rules): 1 matching file. Name an exact path to edit one."),
+        "{reply}"
+    );
+
+    let response = glob_edit(&ctx, bundle.to_str().unwrap());
+    assert!(response.success, "{}", response.data);
+    assert_eq!(text(&bundle), "// new-name\n");
+}
+
+/// A checkout kept in a folder its parent repository ignores is still a
+/// project of its own, and a reply with nothing left out stays as it was.
+#[test]
+fn glob_edit_works_in_a_project_its_parent_repository_ignores() {
+    let (_dir, parent) = project();
+    fs::create_dir(parent.join(".git")).unwrap();
+    put(&parent, ".gitignore", "checkouts/\n");
+    let root = parent.join("checkouts/one");
+    let file = put(&root, "src/a.txt", "old-name\n");
+    let response = glob_edit(&context(&root), "**/*.txt");
+    assert!(response.success, "{}", response.data);
+    assert_eq!(text(&file), "new-name\n");
+    assert!(response.data.get("ignored_files").is_none());
+    assert_eq!(reply_text(&response), "Edited 1 file (1 replacement).");
+}
+
+/// Rules apply to the folder a pattern leads to, however it is spelled, and
+/// outside the project the other repository's own rules apply.
+#[cfg(unix)]
+#[test]
+fn glob_edit_follows_ignore_rules_through_links_and_outside_the_project() {
+    let (_dir, base) = project();
+    let root = base.join("project");
+    put(&root, ".gitignore", "cache/\n");
+    put_all(&root, &["src/a.txt", "cache/b.txt"]);
+    std::os::unix::fs::symlink("src", root.join("linked-src")).unwrap();
+    std::os::unix::fs::symlink("cache", root.join("linked-cache")).unwrap();
+    let other = base.join("other");
+    put(&other, ".gitignore", "cache/\n");
+    put_all(
+        &other,
+        &["src/a.txt", "src/cache/b.txt", ".git/hooks/c.txt"],
+    );
+    let ctx = context(&root);
+
+    assert!(glob_edit(&ctx, "linked-src/*.txt").success);
+    assert_eq!(text(&root.join("src/a.txt")), "new-name\n");
+    assert!(!glob_edit(&ctx, "linked-cache/*.txt").success);
+    assert_eq!(text(&root.join("cache/b.txt")), "old-name\n");
+
+    for pattern in ["../other/src/**/*.txt", "../other/.git/**/*.txt"] {
+        let mut matched: Vec<PathBuf> = crate::walk_boundary::expand_glob_same_file_system(
+            root.join(pattern).to_str().unwrap(),
+        )
+        .unwrap();
+        matched.retain(|path| path.is_file());
+        super::glob_edit_scope::drop_ignored_files(&root, &mut matched);
+        let kept: Vec<_> = matched
+            .iter()
+            .map(|path| fs::canonicalize(path).unwrap())
+            .collect();
+        if pattern.contains(".git") {
+            assert!(kept.is_empty(), "{kept:?}");
+        } else {
+            assert_eq!(kept, [other.join("src/a.txt")]);
+        }
+    }
+}

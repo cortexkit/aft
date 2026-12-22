@@ -70,6 +70,7 @@ mod feature_status_tests;
 mod fifo_mutation_tests;
 pub(crate) mod github_comments;
 pub mod glob;
+mod glob_edit_scope;
 #[cfg(all(
     test,
     not(all(
