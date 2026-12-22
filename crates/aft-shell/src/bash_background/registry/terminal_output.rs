@@ -140,15 +140,32 @@ pub(super) fn stream_endings(streams: [&str; 2]) -> Vec<String> {
         .collect()
 }
 
-/// Put back any stream's final line that compression dropped, and return those
-/// final lines so the later byte caps keep them. Summary extractors may see
-/// stderr's final "Finished" line and conclude the tail is intact even though
-/// stdout's verdict vanished.
-pub(super) fn restore_stream_endings(compressed: &mut String, endings: &[String]) -> Vec<String> {
+/// Put back any stream's final line that compression dropped or cut, and
+/// return those final lines so the later byte caps keep them. Summary
+/// extractors may see stderr's final "Finished" line and conclude the tail is
+/// intact even though stdout's verdict vanished.
+pub(super) fn restore_stream_endings(
+    compressed: &mut CompressionResult,
+    endings: &[String],
+) -> Vec<String> {
     for ending in endings {
         let last = ending.lines().last().unwrap();
-        if !compressed.lines().any(|line| line.trim_end() == last) {
-            *compressed = crate::compress::line_cut::ensure_final_lines(ending, compressed);
+        if compressed.text.lines().any(|line| line.trim_end() == last) {
+            continue;
+        }
+        let cut_form = compressed
+            .text
+            .lines()
+            .rfind(|line| crate::compress::line_cut::is_cut_form_of(line.trim_end(), last));
+        if let Some(line) = cut_form {
+            // Appending the whole line would show it twice.
+            let start = line.as_ptr() as usize - compressed.text.as_ptr() as usize;
+            let range = start..start + line.len();
+            compressed.text.replace_range(range, last);
+            compressed.cut_lines = compressed.cut_lines.saturating_sub(1);
+        } else {
+            compressed.text =
+                crate::compress::line_cut::ensure_final_lines(ending, &compressed.text);
         }
     }
     endings
@@ -189,7 +206,7 @@ pub(super) fn render_compressed_with_recovery(
     let mut recovery = RecoveryContext {
         final_lines,
         dropped_by_class: compressed.dropped_by_class,
-        had_inner_drop: compressed.had_inner_drop,
+        had_inner_drop: compressed.had_inner_drop || compressed.cut_lines > 0,
         offset_hint_eligible: compressed.offset_hint_eligible,
         offset_start_line: compressed.offset_start_line,
         byte_truncated: input_truncated,

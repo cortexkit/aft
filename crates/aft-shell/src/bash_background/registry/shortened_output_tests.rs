@@ -78,3 +78,55 @@ fn every_byte_cut_inside_a_compressor_is_marked_and_reported() {
         assert!(result.text.contains("\n...<truncated "), "{command}");
     }
 }
+
+#[test]
+fn long_lines_from_gh_and_curl_are_shown_whole() {
+    let body = format!(
+        "{}DECISIVE SENTENCE {}",
+        "word ".repeat(300),
+        "word ".repeat(300)
+    );
+    let stdout = format!("title: x\n--\n{body}\nclosing line\n");
+    for command in ["gh issue view 12 --comments", "curl https://example.com"] {
+        let (text, truncated) = reply_text(command, &stdout, "", 0);
+        assert!(text.contains(&body), "{command}: {text}");
+        assert!(!truncated, "{command}");
+    }
+}
+
+#[test]
+fn a_line_cut_by_a_filter_is_marked_and_reported() {
+    let long = format!("{}DECISIVE{}", "a".repeat(400), "b".repeat(400));
+    let (text, truncated) =
+        reply_text("kubectl describe pod x", &format!("Name: x\n{long}\nEvents: none\n"), "", 0);
+    assert!(!text.contains("DECISIVE"), "{text}");
+    assert!(text.contains("a...<truncated "), "{text}");
+    assert!(truncated);
+    assert!(text.contains("\n[omitted output; full output: read "), "{text}");
+}
+
+#[test]
+fn single_line_json_is_shown_once() {
+    let json = |items: usize| {
+        format!(
+            "{{\"items\":[{}]}}",
+            (0..items)
+                .map(|id| format!("{{\"id\":{id},\"name\":\"n{id}\"}}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        )
+    };
+    let small = json(200);
+    // kubectl's filter cuts long lines, but the last line is put back whole.
+    for command in ["gh api repos/o/r/pulls/1", "kubectl get --raw /api"] {
+        let (text, truncated) = reply_text(command, &small, "", 0);
+        assert_eq!(text.trim_end(), small, "{command}");
+        assert!(!truncated, "{command}");
+    }
+
+    let (text, truncated) = reply_text("gh api repos/o/r/pulls", &json(2000), "", 0);
+    assert!(truncated);
+    assert!(text.len() <= 16 * 1024, "{}", text.len());
+    assert_eq!(text.matches("{\"items\":[").count(), 1, "{text}");
+    assert!(text.contains("...<truncated "), "{text}");
+}

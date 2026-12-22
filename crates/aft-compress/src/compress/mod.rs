@@ -286,6 +286,10 @@ pub struct CompressionResult {
     pub text: String,
     pub dropped_by_class: BTreeMap<DropClass, usize>,
     pub had_inner_drop: bool,
+    /// Lines whose middle was replaced by a marker. A caller that puts one of
+    /// them back whole lowers the count, so the reply doesn't report a cut
+    /// that is no longer there.
+    pub cut_lines: usize,
     pub offset_hint_eligible: bool,
     pub offset_start_line: Option<usize>,
     pub input_line_count: usize,
@@ -305,6 +309,7 @@ impl CompressionResult {
             text,
             dropped_by_class: BTreeMap::new(),
             had_inner_drop: false,
+            cut_lines: 0,
             offset_hint_eligible: true,
             offset_start_line: None,
             input_line_count,
@@ -323,6 +328,7 @@ impl CompressionResult {
             text,
             dropped_by_class,
             had_inner_drop,
+            cut_lines: 0,
             offset_hint_eligible: !had_inner_drop,
             offset_start_line: None,
             input_line_count,
@@ -337,6 +343,7 @@ impl CompressionResult {
             text,
             dropped_by_class: BTreeMap::new(),
             had_inner_drop: true,
+            cut_lines: 0,
             offset_hint_eligible,
             offset_start_line: None,
             input_line_count,
@@ -351,6 +358,7 @@ impl CompressionResult {
             text,
             dropped_by_class: BTreeMap::new(),
             had_inner_drop: true,
+            cut_lines: 0,
             offset_hint_eligible: true,
             offset_start_line: Some(offset_start_line),
             input_line_count,
@@ -372,7 +380,7 @@ impl CompressionResult {
     }
 
     pub fn has_any_drop(&self) -> bool {
-        self.had_inner_drop || self.has_semantic_drops()
+        self.had_inner_drop || self.cut_lines > 0 || self.has_semantic_drops()
     }
 
     pub fn map_text<F>(mut self, f: F) -> Self
