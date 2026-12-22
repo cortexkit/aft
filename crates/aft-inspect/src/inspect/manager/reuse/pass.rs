@@ -259,7 +259,9 @@ impl InspectManager {
             &public_api_files,
             &roles,
             &mut timings,
-            crate::inspect::scanners::dead_code::section::Use::Kept,
+            crate::inspect::scanners::dead_code::section::Use::Kept(Some(
+                self.stale_rollups.dead_code(),
+            )),
             None,
         )?;
         crate::inspect::job::attach_dead_code_language_coverage(&mut aggregate, &job.scope_files);

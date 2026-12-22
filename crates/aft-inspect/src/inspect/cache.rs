@@ -1730,6 +1730,17 @@ impl crate::data_layer::parent_session::InspectCacheView for ReadonlyInspectCach
     }
 }
 
+/// Tells whether the stored contributions or aggregates changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ResultsVersion {
+    /// The database's own count of changes to them. Recording that a check ran
+    /// again and found nothing new does not move it.
+    Revision(i64),
+    /// SQLite's count of commits by other connections, for a database written
+    /// only by AFT versions that kept no revision. Every commit moves it.
+    AnyCommit(i64),
+}
+
 impl ReadonlyInspectCache {
     fn from_inner(inner: InspectCache) -> Self {
         Self { inner }
@@ -1751,14 +1762,28 @@ impl ReadonlyInspectCache {
         self.inner.sqlite_path()
     }
 
-    pub(super) fn data_version(&self) -> Result<i64, InspectCacheError> {
+    /// The version of the stored results, for comparing two reads made through
+    /// this reader.
+    pub(super) fn results_version(&self) -> Result<ResultsVersion, InspectCacheError> {
         self.inner.refresh_read_marker()?;
         let conn = self
             .inner
             .conn
             .lock()
             .map_err(|_| InspectCacheError::LockPoisoned("connection"))?;
-        Ok(conn.pragma_query_value(None, "data_version", |row| row.get(0))?)
+        let revision = conn.query_row(
+            "SELECT revision FROM tier2_results_revision WHERE id = 0",
+            [],
+            |row| row.get(0),
+        );
+        if let Ok(revision) = revision {
+            return Ok(ResultsVersion::Revision(revision));
+        }
+        Ok(ResultsVersion::AnyCommit(conn.pragma_query_value(
+            None,
+            "data_version",
+            |row| row.get(0),
+        )?))
     }
 
     pub fn get_aggregated_for_config(
@@ -2430,6 +2455,31 @@ fn initialize_schema(conn: &Connection) -> Result<(), InspectCacheError> {
             "ALTER TABLE tier2_contributions ADD COLUMN facts_version INTEGER NOT NULL DEFAULT 0;",
         )?;
     }
+    create_results_revision(conn)
+}
+
+/// Counts every change to the stored contributions and aggregates. Triggers do
+/// the counting, so writes by older AFT versions, which know nothing of it,
+/// count too. `tier2_meta` holds only run times and is left out: readers may
+/// keep results worked out from the rows across a run that changed none.
+fn create_results_revision(conn: &Connection) -> Result<(), InspectCacheError> {
+    let mut schema = String::from(
+        "CREATE TABLE IF NOT EXISTS tier2_results_revision (
+            id              INTEGER PRIMARY KEY CHECK (id = 0),
+            revision        INTEGER NOT NULL
+        );",
+    );
+    for table in ["tier2_contributions", "tier2_aggregates"] {
+        for change in ["INSERT", "UPDATE", "DELETE"] {
+            schema.push_str(&format!(
+                "CREATE TRIGGER IF NOT EXISTS {table}_revision_{change} AFTER {change} ON {table}
+                 BEGIN UPDATE tier2_results_revision SET revision = revision + 1; END;"
+            ));
+        }
+    }
+    // The row comes last: a reader that finds it knows the triggers exist.
+    schema.push_str("INSERT OR IGNORE INTO tier2_results_revision (id, revision) VALUES (0, 0);");
+    conn.execute_batch(&schema)?;
     Ok(())
 }
 

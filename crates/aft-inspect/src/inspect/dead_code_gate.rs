@@ -333,7 +333,7 @@ fn aggregate_from_view(
     entry_points: &[PathBuf],
     snapshot: &CallgraphSnapshot,
     timings: &mut Vec<(&'static str, f64)>,
-    use_: Use,
+    use_: Use<'_>,
     probe: Option<&mut Probe>,
 ) -> Result<Value, String> {
     let mut job = job.clone();
@@ -485,7 +485,7 @@ fn round(
             entry_points,
             snapshot,
             &mut timings,
-            Use::Kept,
+            Use::Kept(None),
             Some(&mut probe),
         )
     })?;
@@ -510,7 +510,7 @@ fn round(
                     entry_points,
                     snapshot,
                     &mut timings,
-                    Use::Kept,
+                    Use::Kept(None),
                     None,
                 )
             },
@@ -1276,7 +1276,7 @@ mod tests {
                 &[],
                 &snapshot,
                 &mut Vec::new(),
-                Use::Kept,
+                Use::Kept(None),
                 Some(&mut probe),
             );
             (aggregate, probe.path)

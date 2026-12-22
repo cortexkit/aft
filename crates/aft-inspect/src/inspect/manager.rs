@@ -1705,6 +1705,7 @@ impl InspectManager {
         if let Ok(mut facts) = self.oxc_facts_cache.lock() {
             *facts = OxcFactsCache::new();
         }
+        self.stale_rollups.dead_code().clear();
         let snapshots = self.data_layer_dead_code.release_dead_code_snapshots();
         crate::slog_info!(
             "dead-code graph released after {} idle minutes: checkout snapshots={snapshots}",
@@ -2299,6 +2300,7 @@ impl InspectManager {
             category,
             &caller_scope,
             cache.as_ref(),
+            None,
             |key| cache.get_aggregated_for_config(key, snapshot.config.as_ref()),
         )
     }
@@ -2346,7 +2348,7 @@ impl InspectManager {
             snapshot.inspect_dir.clone(),
             snapshot.project_root.clone(),
         ) {
-            Ok(Some(cache)) => cache,
+            Ok(Some(cache)) => Arc::new(cache),
             Ok(None) => return JobOutcome::pending(in_flight),
             Err(error) => {
                 return JobOutcome::Failed {
@@ -2354,13 +2356,20 @@ impl InspectManager {
                 }
             }
         };
-        self.tier2_read_cached_from_cache(&snapshot, category, &caller_scope, &cache, |key| {
-            cache.get_aggregated_with_resolver_configs(
-                key,
-                snapshot.config.as_ref(),
-                resolver_configs,
-            )
-        })
+        self.tier2_read_cached_from_cache(
+            &snapshot,
+            category,
+            &caller_scope,
+            cache.as_ref(),
+            Some(&cache),
+            |key| {
+                cache.get_aggregated_with_resolver_configs(
+                    key,
+                    snapshot.config.as_ref(),
+                    resolver_configs,
+                )
+            },
+        )
     }
 
     fn tier2_read_cached_from_cache(
@@ -2369,6 +2378,8 @@ impl InspectManager {
         category: InspectCategory,
         caller_scope: &JobScope,
         cache: &(impl InspectCacheRead + ?Sized),
+        // Reads `cache` again later, to tell whether its rows changed.
+        memo_reader: Option<&Arc<super::cache::ReadonlyInspectCache>>,
         get_aggregate: impl FnOnce(&JobKey) -> Result<Option<Value>, InspectCacheError>,
     ) -> JobOutcome {
         let key = JobKey::for_project_category(category);
@@ -2377,47 +2388,52 @@ impl InspectManager {
             .lock()
             .map(|guard| guard.contains_key(&key))
             .unwrap_or(false);
-        match get_aggregate(&key) {
-            Ok(Some(payload)) => {
-                match self.tier2_cached_aggregate_is_fresh(snapshot, category, cache) {
-                    Ok(true) => filter_outcome_for_scope_with_contributions(
+        let scope_outcome = |manager: Option<&InspectManager>, outcome: JobOutcome| {
+            memo_reader
+                .and_then(|reader| {
+                    self.stale_rollups.scoped_outcome(
+                        &outcome,
+                        snapshot,
+                        category,
+                        reader,
+                        caller_scope,
+                    )
+                })
+                .unwrap_or_else(|| {
+                    filter_outcome_for_scope_with_contributions(
                         &self.data_layer_dead_code,
-                        // Only verified source inventories may reuse a rollup.
-                        // Stale/last-complete reads still reconstruct it below.
-                        Some(self),
-                        JobOutcome::Fresh { payload },
+                        manager,
+                        outcome,
                         snapshot,
                         category,
                         cache,
                         caller_scope,
-                    ),
-                    Ok(false) => filter_outcome_for_scope_with_contributions(
-                        &self.data_layer_dead_code,
+                    )
+                })
+        };
+        match get_aggregate(&key) {
+            Ok(Some(payload)) => {
+                match self.tier2_cached_aggregate_is_fresh(snapshot, category, cache) {
+                    // Dead code reads the live call graph only for verified
+                    // source inventories.
+                    Ok(true) => scope_outcome(Some(self), JobOutcome::Fresh { payload }),
+                    Ok(false) => scope_outcome(
                         None,
                         JobOutcome::Stale {
                             cached: Some(payload),
                             in_flight,
                         },
-                        snapshot,
-                        category,
-                        cache,
-                        caller_scope,
                     ),
                     Err(message) => JobOutcome::Failed { message },
                 }
             }
             Ok(None) => match cache.latest_aggregate_any_hash(category) {
-                Ok(Some(payload)) => filter_outcome_for_scope_with_contributions(
-                    &self.data_layer_dead_code,
+                Ok(Some(payload)) => scope_outcome(
                     None,
                     JobOutcome::Stale {
                         cached: Some(payload),
                         in_flight,
                     },
-                    snapshot,
-                    category,
-                    cache,
-                    caller_scope,
                 ),
                 Ok(None) => JobOutcome::pending(in_flight),
                 Err(error) => JobOutcome::Failed {
