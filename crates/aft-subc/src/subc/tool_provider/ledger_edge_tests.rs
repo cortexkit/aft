@@ -903,7 +903,7 @@ async fn swept_after_step_check(
     use cortexkit_role_tool_provider::call::{step_body, CallStep};
 
     let call = ledger_edge_fixture(name);
-    let args = json!({"filePath":"README.md","oldString":"a","newString":"b"});
+    let args = json!({"path":"README.md","edits":[{"oldString":"a","newString":"b"}]});
     let digest = if same_call {
         composition_digest(&json!({"name":"edit","schema_pin":null,"arguments":args})).unwrap()
     } else {
