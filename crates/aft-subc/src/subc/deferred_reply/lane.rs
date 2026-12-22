@@ -144,6 +144,8 @@ async fn finish_and_send(
     shared: Arc<Shared>,
 ) -> Result<(), SubcError> {
     let _response_task = ResponseTaskGuard::new(&shared.metrics);
+    #[cfg(test)]
+    let _counted = tests::CountedReply::new(&shared.metrics);
     turn.wait_for_earlier(Stage::Finished).await;
     let permit = if reply.may_block {
         let permit = shared.blocking.clone().acquire_owned().await;
