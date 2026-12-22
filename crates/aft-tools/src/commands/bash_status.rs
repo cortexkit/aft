@@ -243,9 +243,9 @@ pub fn handle_with_observation_only(
     match snapshot {
         Some((mut snapshot, same_session)) => {
             let inputs_captured = snapshot.remote_inputs_captured;
-            // The capture warning asks the caller to wait for queued or running,
-            // so it is added only while the task is not terminal; a terminal
-            // task's reply is returned without it.
+            // The capture warning asks the caller to wait for acceptance, so it
+            // is added only while the task is not terminal; a terminal task's
+            // reply is returned without it.
             let in_flight = !snapshot.info.status.is_terminal();
             // A byte-paged read returns only its page below. Rendering the PTY
             // screen would replay the whole PTY log on every page, so the

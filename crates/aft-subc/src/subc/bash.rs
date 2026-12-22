@@ -7663,7 +7663,10 @@ mod grant_path_tests {
                     "{case}: {text}"
                 );
                 assert!(
-                    !response.data.to_string().contains("hasn't confirmed"),
+                    !response
+                        .data
+                        .to_string()
+                        .contains(REMOTE_INPUT_CAPTURE_WARNING),
                     "{case}: {response:?}"
                 );
             }
@@ -8412,7 +8415,10 @@ mod grant_path_tests {
             !body.to_string().contains(REMOTE_INPUT_CAPTURE_WARNING),
             "{body}"
         );
-        assert!(!body.to_string().contains("hasn't confirmed"), "{body}");
+        assert!(
+            !body.to_string().contains(REMOTE_INPUT_CAPTURE_WARNING),
+            "{body}"
+        );
         let done = tokio::time::timeout(Duration::from_secs(60), rx.recv())
             .await
             .unwrap()
@@ -10395,7 +10401,7 @@ mod grant_path_tests {
         assert!(response.success, "{response:?}");
         let task = response.data["task_id"].as_str().unwrap();
         assert!(response.data["output"].as_str().unwrap().ends_with(
-            "The runner hasn't confirmed the inputs were copied yet. Do not change or delete input files until bash_status shows the job queued or running."), "{response:?}");
+            "Editing files is safe once the job waits for a build host. Don't remove the folder until the job is accepted."), "{response:?}");
         assert!(ctx
             .bash_background()
             .remote_progress(task, "deadline-session")
@@ -10425,7 +10431,10 @@ mod grant_path_tests {
             .unwrap();
         let response = done.response_for_test();
         assert!(response.success, "{response:?}");
-        assert!(!done.text_for_test().unwrap().contains("hasn't confirmed"));
+        assert!(!done
+            .text_for_test()
+            .unwrap()
+            .contains(REMOTE_INPUT_CAPTURE_WARNING));
         let task = response.data["task_id"].as_str().unwrap();
         assert!(!ctx
             .bash_background()

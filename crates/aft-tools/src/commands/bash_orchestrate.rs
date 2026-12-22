@@ -1118,13 +1118,14 @@ pub fn handback_remote_bash(
     with_runon_capture_state(ctx.bash_background(), task_id, session_id, response)
 }
 
-/// Warning shown while a remote runner has not confirmed that it captured the inputs.
-pub const REMOTE_INPUT_CAPTURE_WARNING: &str = "The runner hasn't confirmed the inputs were copied yet. Do not change or delete input files until bash_status shows the job queued or running.";
+/// Shown until the runner accepts a job. It copies the files before the job
+/// waits for a build host, but reads the folder itself until acceptance.
+pub const REMOTE_INPUT_CAPTURE_WARNING: &str = "Editing files is safe once the job waits for a build host. Don't remove the folder until the job is accepted.";
 
 /// Keep launch, detach and recovered status replies consistent until the runner's
-/// Accepted stream record confirms input capture. The warning tells the caller to
-/// wait for the job to be queued or running, which is true only for a task still
-/// in flight; a reply that already carries a finished status is returned as is.
+/// Accepted stream record confirms input capture. The warning tells the caller
+/// what to wait for, which makes sense only for a task still in flight; a reply
+/// that already carries a finished status is returned as is.
 /// A live reply always names the phase, even when the reply it wraps carries
 /// no phase of its own (the worker-limit and drain-detach replies only carry
 /// `status`), so an agent waiting on acceptance never sees a phaseless task.
@@ -1176,7 +1177,7 @@ pub fn with_capture_warning(response: &Response) -> Response {
 /// (refused, failed, outcome unknown, killed or completed) before `Accepted`
 /// shows that saved outcome, rendered as a finished command's reply with its
 /// advice and without the capture warning, so the caller is never told to wait
-/// for queued or running states the task will not reach. A task still in
+/// for an acceptance that will not come. A task still in
 /// flight gets the `starting` reply with the capture warning.
 pub fn runon_uncaptured_reply(
     registry: &crate::bash_background::BgTaskRegistry,
@@ -1235,8 +1236,8 @@ pub fn with_runon_capture_state(
 }
 
 /// A finished task's reply. It never carries the input-capture warning: that
-/// warning asks the caller to wait for queued or running states a finished task
-/// will not reach, even when the runner never confirmed capture.
+/// warning asks the caller to wait for an acceptance that a finished task will
+/// not get, even when the runner never confirmed capture.
 pub fn foreground_result_response(request_id: &str, snapshot: BgTaskSnapshot) -> Response {
     let task_line = foreground_task_line(&snapshot);
     let (mut output, foreground_envelope) =
