@@ -9,6 +9,9 @@ mod rust_certification;
 #[cfg(all(test, unix))]
 #[path = "rust_certification_tests.rs"]
 mod rust_certification_tests;
+#[cfg(test)]
+#[path = "rust_saved_check_restart_tests.rs"]
+mod rust_saved_check_restart_tests;
 
 fn earliest_settle(current: Option<Instant>, candidate: Option<Instant>) -> Option<Instant> {
     current.into_iter().chain(candidate).min()
