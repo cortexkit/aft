@@ -361,6 +361,8 @@ impl BgTaskRegistry {
             .checked_add(extra.get())
             .filter(|&value| i64::try_from(value).is_ok())
             .ok_or(ExtendHardKillError::TooLarge)?;
+        #[cfg(target_os = "linux")]
+        self.check_timeout_extension_backstop(&state.metadata, current, wanted)?;
         let mut metadata = state.metadata.clone();
         metadata.timeout_ms = Some(wanted);
         metadata.timeout_explicitly_extended = true;
@@ -375,6 +377,42 @@ impl BgTaskRegistry {
         state.metadata = metadata;
         task.persisted_hard_kill_ms.store(wanted, Ordering::Relaxed);
         Ok(wanted)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn check_timeout_extension_backstop(
+        &self,
+        metadata: &PersistedTask,
+        current: u64,
+        wanted: u64,
+    ) -> Result<(), ExtendHardKillError> {
+        use super::super::{memory_limit::MemoryPolicy, task_scope};
+
+        let backstop = if let Some(recorded) = metadata.task_scope_runtime_ms {
+            Duration::from_millis(recorded)
+        } else if self.inner.task_scopes.get(&metadata.task_id).is_some()
+            || metadata
+                .memory_policy
+                .as_ref()
+                .is_some_and(|policy| policy.kind == MemoryPolicy::TASK_SCOPE_MEMORY_KIND)
+            || metadata
+                .child_pid
+                .is_some_and(|pid| task_scope::process_in_task_scope(&metadata.task_id, pid))
+        {
+            // Old scoped records did not save the backstop. Explicit timeouts
+            // had a fixed margin, but today's config may not match the
+            // default ceiling that was in force when the scope was launched.
+            if metadata.default_hard_kill {
+                return Err(ExtendHardKillError::TooLarge);
+            }
+            task_scope::timeout_with_margin(Duration::from_millis(current))
+        } else {
+            return Ok(());
+        };
+        if task_scope::timeout_with_margin(Duration::from_millis(wanted)) > backstop {
+            return Err(ExtendHardKillError::TooLarge);
+        }
+        Ok(())
     }
 
     /// Kills a task whose hard kill has come due, recording which limit
