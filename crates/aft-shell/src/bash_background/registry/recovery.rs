@@ -87,6 +87,59 @@ pub(super) fn skip_refused_task(task_id: &str, operation: &str, error: &std::io:
     }
 }
 
+/// The record's bytes were never seen: a permission, I/O or descriptor error
+/// says nothing about whether the task is damaged. The other kinds mean the
+/// record is absent, was read and is wrong, or has the wrong file type.
+fn record_read_failed(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    #[cfg(unix)]
+    if error.kind() == std::io::Error::from_raw_os_error(libc::ELOOP).kind() {
+        return false;
+    }
+    !matches!(
+        error.kind(),
+        ErrorKind::NotFound
+            | ErrorKind::InvalidData
+            | ErrorKind::InvalidInput
+            | ErrorKind::NotADirectory
+            | ErrorKind::IsADirectory
+    )
+}
+
+/// Leave a task in place when its record couldn't be read, so that a later
+/// replay or lookup can still recover it.
+pub(super) fn skip_unread_task(task_id: &str, operation: &str, error: &std::io::Error) -> bool {
+    if skip_refused_task(task_id, operation, error) {
+        return true;
+    }
+    let failed = record_read_failed(error);
+    if failed {
+        crate::slog_warn!(
+            "keeping background task {task_id} after a failed read during {operation}: {error}"
+        );
+    }
+    failed
+}
+
+/// The sweep's form of `skip_unread_task`. A record that stays unreadable for
+/// as long as an undelivered result is kept is quarantined like a damaged one.
+pub(super) fn sweep_keeps_unread_task(
+    session_dir: &Path,
+    task_id: &str,
+    error: &std::io::Error,
+) -> bool {
+    if !record_read_failed(error) {
+        return false;
+    }
+    let modified = fs::symlink_metadata(session_dir.join(task_id))
+        .or_else(|_| fs::symlink_metadata(session_dir.join(format!("{task_id}.json"))))
+        .and_then(|metadata| metadata.modified());
+    // Without an age there is no evidence that the task is old enough.
+    modified.map_or(true, |at| {
+        super::super::gc_memo::within_undelivered_retention(at, SystemTime::now())
+    })
+}
+
 fn replay_task_layout_is_absent(session_dir: &Path, task_id: &str) -> bool {
     // Flat-layout artifacts also count as surviving task data. Only explicit
     // NotFound results prove absence; permission errors must not permit deletion.
@@ -888,7 +941,7 @@ impl BgTaskRegistry {
             ) {
                 Ok(task) => task,
                 Err(error) => {
-                    if skip_refused_task(&metadata.task_id, "replay", &error) {
+                    if skip_unread_task(&metadata.task_id, "replay", &error) {
                         continue;
                     }
                     if Self::persisted_task_process_is_alive(&metadata)
@@ -974,7 +1027,7 @@ impl BgTaskRegistry {
                         metadata = disk;
                     }
                 }
-                Err(error) if skip_refused_task(&metadata.task_id, "replay", &error) => continue,
+                Err(error) if skip_unread_task(&metadata.task_id, "replay", &error) => continue,
                 Ok(_) | Err(_) => {
                     if Self::persisted_task_process_is_alive(&metadata) {
                         crate::slog_warn!(
@@ -1466,7 +1519,7 @@ impl BgTaskRegistry {
                     continue;
                 }
                 Err(error) => {
-                    if skip_refused_task(&task_id, "disk replay", &error) {
+                    if skip_unread_task(&task_id, "disk replay", &error) {
                         continue;
                     }
                     if self.db_has_live_process_for_task(&task_id) {
@@ -1508,7 +1561,7 @@ impl BgTaskRegistry {
                     }
                 }
                 Err(error) => {
-                    if skip_refused_task(&task_id, "disk replay", &error) {
+                    if skip_unread_task(&task_id, "disk replay", &error) {
                         continue;
                     }
                     if self.db_has_live_process_for_task(&task_id) {

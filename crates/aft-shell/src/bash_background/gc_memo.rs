@@ -89,6 +89,12 @@ pub(crate) fn abandonment_due(finished_at: Option<u64>, now_ms: u64) -> bool {
     finished_at.is_some_and(|finished| now_ms.saturating_sub(finished) >= UNDELIVERED_RETENTION_MS)
 }
 
+pub(crate) fn within_undelivered_retention(modified: SystemTime, now: SystemTime) -> bool {
+    now.duration_since(modified).map_or(true, |age| {
+        age.as_millis() < u128::from(UNDELIVERED_RETENTION_MS)
+    })
+}
+
 /// Why the sweep left a task in place, and what could make it deletable
 /// without its files changing.
 #[derive(Clone, Debug)]
