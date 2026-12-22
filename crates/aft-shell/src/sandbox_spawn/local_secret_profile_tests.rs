@@ -90,7 +90,7 @@ fn local_secret_registration_preserves_native_host_and_refused_plans() {
 
 #[test]
 fn local_secret_files_are_readable_but_not_writable_at_every_level() {
-    use crate::sandbox_spawn::native_profile::{local_secret_rules, native_profile, NativeBackend};
+    use crate::sandbox_spawn::native_profile::{native_profile, optional_rules, NativeBackend};
     let root = tempfile::tempdir().unwrap();
     let file = root.path().canonicalize().unwrap().join("known_hosts");
     std::fs::write(&file, "").unwrap();
@@ -123,9 +123,7 @@ fn local_secret_files_are_readable_but_not_writable_at_every_level() {
         };
         profile.local_secret.as_mut().unwrap().proxy = None;
         let profile = profile.canonicalize_for_launch().unwrap();
-        let rules = local_secret_rules(&profile, NativeBackend::Seatbelt)
-            .unwrap()
-            .unwrap();
+        let rules = optional_rules(&profile, NativeBackend::Seatbelt).unwrap();
         assert_eq!(rules.read_only_files, [file.clone()], "{mode}");
         let linux = native_profile(&profile, NativeBackend::Linux).unwrap();
         assert!(linux.read_allow.contains(&file), "{mode}");
