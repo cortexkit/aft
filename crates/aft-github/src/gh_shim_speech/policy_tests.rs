@@ -150,9 +150,9 @@ fn protected_write_detection_does_not_turn_mechanical_commands_into_writes() {
     }
 }
 
-struct Env(&'static str, Option<OsString>);
+pub(super) struct Env(&'static str, Option<OsString>);
 impl Env {
-    fn set(key: &'static str, value: Option<&OsStr>) -> Self {
+    pub(super) fn set(key: &'static str, value: Option<&OsStr>) -> Self {
         let old = std::env::var_os(key);
         match value {
             Some(value) => unsafe { std::env::set_var(key, value) },
@@ -470,15 +470,15 @@ fn tampered_accepted_envelope_cannot_provision_speech_history() {
     });
 }
 
-struct RunWithFixture {
+pub(super) struct RunWithFixture {
     _env: Vec<Env>,
     _dir: tempfile::TempDir,
-    paths: StatePaths,
+    pub(super) paths: StatePaths,
     view: PathBuf,
 }
 
 impl RunWithFixture {
-    fn new(manifest: &Manifest) -> Self {
+    pub(super) fn new(manifest: &Manifest) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("home");
         let xdg = dir.path().join("config");

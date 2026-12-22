@@ -58,6 +58,8 @@ mod state_paths;
 #[cfg(test)]
 use state_paths::gh_shim_state_dir_from;
 use state_paths::StatePaths;
+#[doc(hidden)]
+pub mod live_owners;
 mod local_text;
 pub mod manifest_sync;
 mod manifest_wire;
@@ -78,7 +80,12 @@ mod v23_queue;
 mod variable_rows;
 pub(crate) mod vocabulary;
 mod worker_reads;
+mod worker_state;
 mod workflow_approval;
+#[cfg(unix)]
+#[doc(hidden)]
+pub use worker_state::seed_worker_state;
+pub(crate) use worker_state::verified_worker_read_repository;
 
 use api_rules::{
     api_invocation_writes, api_request_shape, api_rule_matches_path, api_tuple, command_head,
@@ -1490,6 +1497,7 @@ struct UnboundWrite {
     /// (`repo create`), or `api:<METHOD>:<endpoint>` for a raw API call.
     command: String,
     target: WriteTarget,
+    owner_source: live_owners::OwnerSource,
 }
 
 /// What a write invocation acts on, as far as the shim can tell before it runs.
@@ -1554,6 +1562,7 @@ fn unbound_write(
     Some(UnboundWrite {
         command: write_command(args),
         target: write_target,
+        owner_source: manifest.owner_source,
     })
 }
 
@@ -1640,10 +1649,12 @@ fn unbound_target_refusal_text(write: &UnboundWrite) -> String {
     let command = &write.command;
     let subject = match &write.target {
         WriteTarget::Repository(repository) => format!(
-            "`{command}` targets {repository}, which is not a bot-bound repository (the signed gh routing manifest binds no bot to it)"
+            "`{command}` targets {repository}, {}",
+            live_owners::not_bot_bound(write.owner_source)
         ),
         WriteTarget::NotARepository { description, .. } => format!(
-            "`{command}` {description}, which is not a bot-bound repository (no manifest binding can cover it)"
+            "`{command}` {description}, which is not a bot-bound repository ({})",
+            live_owners::no_possible_bot(write.owner_source)
         ),
         WriteTarget::Undetermined(reason) => format!(
             "`{command}` has no determinable target repository ({reason}), so it cannot be shown to be a bot-bound repository"
@@ -1984,16 +1995,11 @@ where
         }
         (ManifestResolution::Active(manifest), Some(repository)) => {
             match manifest.bindings.get(repository) {
-                Some(agent_id) => format!(
-                    "\u{2713} Governed writes: as {agent_id} (the signed routing manifest binds {repository} to it)"
-                ),
+                Some(agent_id) => live_owners::auth_status_bound(manifest, agent_id, repository),
                 None => {
-                    unavailable.push(format!(
-                        "Governed writes unavailable: {repository} is not bound to a bot in the signed routing manifest, so writes there are refused unless the operator approves them with GH_SHIM_BYPASS=operator"
-                    ));
-                    format!(
-                        "X Governed writes: none ({repository} is unbound; writes are refused unless the operator bypass applies)"
-                    )
+                    let (line, reason) = live_owners::auth_status_unbound(manifest, repository);
+                    unavailable.push(reason);
+                    line
                 }
             }
         }
@@ -2803,12 +2809,7 @@ fn determine_rung_for_target(
         return determination;
     }
     if let Some(record) = cached.as_ref().filter(|record| record.fresh_at(now)) {
-        if record.rung != Rung::R3
-            || resolve_manifest(paths, now)
-                .manifest()
-                .and_then(|manifest| target_or_checkout_binding(manifest, target, cwd))
-                .is_some()
-        {
+        if live_owners::cached_rung_holds(paths, record, target, cwd, now) {
             return RungDetermination::cached(record.clone());
         }
     }
@@ -3177,71 +3178,6 @@ fn checkout_agent_binding(manifest: &Manifest, cwd: &Path) -> Option<AgentBindin
     resolved_agent_binding(manifest, &TargetRepository::default(), cwd)
 }
 
-pub(crate) fn verified_worker_read_repository(
-    repository_at_mint: Option<&str>,
-) -> Result<String, String> {
-    let paths = StatePaths::from_process().for_daemon();
-    let ManifestResolution::Active(manifest) = resolve_manifest(&paths, unix_seconds()) else {
-        return Err("worker read relay requires a verified active manifest".into());
-    };
-    if manifest.manifest_version < 20 {
-        return Err("worker read relay requires manifest v20".into());
-    }
-    let repository =
-        repository_at_mint.ok_or("the ticket has no repository snapshot; restart the command")?;
-    if !manifest.bindings.contains_key(repository) {
-        return Err("the ticket's repository snapshot has no signed bot binding".into());
-    }
-    Ok(repository.to_string())
-}
-
-/// Copy public signed routing data into command-local, non-authoritative state.
-/// The child still verifies signatures, while the daemon independently checks
-/// its own current manifest before serving reads. No cache or audit is shared.
-#[cfg(unix)]
-#[doc(hidden)]
-pub fn seed_worker_state(root: &Path) -> Result<(), String> {
-    use std::io::{Read, Write};
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(root)
-        .map_err(|e| e.to_string())?;
-    let result = (|| {
-        let paths = StatePaths::from_process();
-        if !paths.root.exists() {
-            return Ok(());
-        }
-        let _lock = manifest_acceptance_lock(&paths).map_err(|error| error.to_string())?;
-        trust_root::seed_worker(&paths, root).map_err(|error| error.to_string())?;
-        let source = match std::fs::File::open(&paths.manifest) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(error.to_string()),
-        };
-        let mut bytes = Vec::new();
-        source
-            .take(1_048_577)
-            .read_to_end(&mut bytes)
-            .map_err(|e| e.to_string())?;
-        if bytes.len() > 1_048_576 {
-            return Err("signed routing manifest exceeds snapshot limit".into());
-        }
-        let mut destination = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(root.join("gh-routing-manifest.json"))
-            .map_err(|e| e.to_string())?;
-        destination.write_all(&bytes).map_err(|e| e.to_string())
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_dir_all(root);
-    }
-    result
-}
-
 pub(crate) fn ticket_repository_snapshot(project_root: &Path) -> Option<String> {
     ticket_repository::snapshot(project_root)
 }
@@ -3492,6 +3428,9 @@ struct Manifest {
     bindings: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     worker_reads: Vec<TupleDecl>,
+    /// Who decided `bindings`. Never part of the signed or stored list.
+    #[serde(skip)]
+    owner_source: live_owners::OwnerSource,
 }
 
 impl Manifest {
@@ -4759,8 +4698,9 @@ pub(crate) fn speech_start_classification(
     args: &[OsString],
 ) -> Result<bool, crate::gh_shim_speech::Refusal> {
     use sha2::Digest;
-    let manifest =
-        verified_speech_manifest_at(&snapshot.signed_envelope, &StatePaths::from_process())?;
+    let paths = StatePaths::from_process();
+    let mut manifest = verified_speech_manifest_at(&snapshot.signed_envelope, &paths)?;
+    live_owners::view(&paths).apply(&mut manifest);
     if snapshot.version != manifest.manifest_version
         || snapshot.artifact_id != manifest.artifact_id
         || snapshot.digest.as_slice() != sha2::Sha256::digest(&snapshot.signed_envelope).as_slice()
@@ -4871,6 +4811,18 @@ pub(crate) fn validate_speech_policy(
     request: &Value,
     invocation: &crate::gh_shim_speech::invocation::Invocation,
 ) -> Result<(), crate::gh_shim_speech::Refusal> {
+    validate_speech_policy_for(start, current, request, invocation, true)
+}
+
+/// `signed_owner` is false while Service Connections decides who owns a
+/// repository; the caller then compares the request with the live owner.
+pub(crate) fn validate_speech_policy_for(
+    start: &crate::gh_shim_speech::model::PolicySnapshot,
+    current: &crate::gh_shim_speech::model::PolicySnapshot,
+    request: &Value,
+    invocation: &crate::gh_shim_speech::invocation::Invocation,
+    signed_owner: bool,
+) -> Result<(), crate::gh_shim_speech::Refusal> {
     use crate::gh_shim_speech::{Code, Refusal};
     use sha2::Digest;
     let paths = StatePaths::from_process().for_daemon();
@@ -4928,11 +4880,12 @@ pub(crate) fn validate_speech_policy(
             .repository
             .as_deref()
             .ok_or_else(|| Refusal::new(Code::PolicyDenied, "repository_denied"))?;
-        if manifest.bindings.get(repo).map(String::as_str)
-            != request
-                .get("metadata")
-                .and_then(|v| v.get("agent_id"))
-                .and_then(Value::as_str)
+        if signed_owner
+            && manifest.bindings.get(repo).map(String::as_str)
+                != request
+                    .get("metadata")
+                    .and_then(|v| v.get("agent_id"))
+                    .and_then(Value::as_str)
         {
             return Err(Refusal::new(Code::IdentityConflict, "binding_changed"));
         }
@@ -13751,6 +13704,7 @@ INHERITED FLAGS
                 description: "creates the new repository cortexkit/common-auth".to_string(),
                 named: Some("cortexkit/common-auth".to_string()),
             },
+            owner_source: Default::default(),
         };
 
         {

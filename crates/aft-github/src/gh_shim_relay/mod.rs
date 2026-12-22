@@ -373,6 +373,7 @@ pub struct RelayCall<'a> {
 
 mod capabilities;
 pub(crate) use capabilities::ACTION_DIGEST_UNSUPPORTED;
+mod live_owners;
 mod pending_watch;
 mod read_path_template;
 mod reservation;
@@ -1363,7 +1364,9 @@ async fn post_captured_inner(
             .ok_or_else(|| invalid("invocation_missing"))?,
     )
     .map_err(|_| invalid("invocation_decode"))?;
-    crate::gh_shim::validate_speech_policy(start, &current, request, &invocation)?;
+    let owners = crate::gh_shim::live_owners::for_daemon();
+    let live = owners.view().is_live();
+    crate::gh_shim::validate_speech_policy_for(start, &current, request, &invocation, !live)?;
     let repo = request
         .get("repository")
         .and_then(Value::as_str)
@@ -1392,12 +1395,36 @@ async fn post_captured_inner(
         &redeemed.task_id,
     )?;
     service.store.get(&stored.record.incarnation)?;
-    let current_bindings = crate::gh_shim_speech::service::parse_bindings(
-        &desired,
-        &facade_reply(&reply),
-        launch.agent()?,
-        &redeemed.session_id,
-    )?;
+    service
+        .refresh_owners(&reply, launch_agent, probe_deadline)
+        .await;
+    let current_bindings = match owners.view() {
+        crate::gh_shim::live_owners::OwnerView::SignedList => {
+            if live {
+                // Service Connections gave the decision back during this write.
+                crate::gh_shim::validate_speech_policy(start, &current, request, &invocation)?;
+            }
+            crate::gh_shim_speech::service::parse_bindings(
+                &desired,
+                &facade_reply(&reply),
+                launch_agent,
+                &redeemed.session_id,
+            )?
+        }
+        crate::gh_shim::live_owners::OwnerView::Live(list) => {
+            let bindings = crate::gh_shim_speech::service::parse_live_bindings(
+                list.as_deref(),
+                &facade_reply(&reply),
+                launch_agent,
+            )?;
+            crate::gh_shim_speech::service::require_live_owner(
+                list.as_deref(),
+                &repo,
+                request["metadata"]["agent_id"].as_str(),
+            )?;
+            bindings
+        }
+    };
     let expect = current_bindings.get(&repo).ok_or_else(|| {
         crate::gh_shim_speech::service::binding_refusal(
             Code::IdentityConflict,
@@ -2029,6 +2056,7 @@ async fn open_and_send(
     let mut discovery_generation = None;
     if body["name"] == "github_read" {
         discovery_generation = write_capabilities.generation(consumer);
+        let describe_number = write_capabilities.owners().describe_started();
         // Probe this exact scoped route, not a process-wide catalog cache:
         // restarts and rollbacks must discard the old provider's advertisement.
         // A closed route is never reopened between the probe and the read.
@@ -2042,6 +2070,19 @@ async fn open_and_send(
         };
         match capabilities::description(reply) {
             Ok(description) => {
+                // The mode follows this answer too, without delaying the read.
+                let owners = Arc::clone(write_capabilities.owners());
+                let (client, answer) = (Arc::clone(consumer), description.clone());
+                tokio::spawn(async move {
+                    live_owners::described(
+                        &owners,
+                        &client,
+                        describe_number,
+                        &answer,
+                        live_owners::AfterDescribe::ReadListIfMissing,
+                    )
+                    .await;
+                });
                 // Run the read send gate where it decides: it inserts the
                 // digest and logs the decision with the action and repository
                 // that match the relay line for this read.
@@ -2156,6 +2197,8 @@ pub struct SubcRelayTransport {
     governed_state_root: Option<PathBuf>,
     consumer: Arc<tokio::sync::Mutex<Option<Arc<subc_client_rs::SubcConsumer>>>>,
     write_capabilities: Arc<capabilities::WriteCapabilities>,
+    live_owners: Arc<crate::gh_shim::live_owners::LiveOwners>,
+    catalog_watch: live_owners::CatalogWatch,
     leases: Arc<RouteLeases>,
     /// Replaces the subc client's route-open deadline (30 s, with retries for
     /// up to 90 s) when set. Production leaves it unset; tests shorten it so a
@@ -2166,11 +2209,21 @@ pub struct SubcRelayTransport {
 
 impl SubcRelayTransport {
     fn new(connection_file: PathBuf) -> Self {
+        let owners = crate::gh_shim::live_owners::for_daemon();
+        Self::with_owners(connection_file, owners)
+    }
+
+    fn with_owners(
+        connection_file: PathBuf,
+        live_owners: Arc<crate::gh_shim::live_owners::LiveOwners>,
+    ) -> Self {
         Self {
             connection_file,
             governed_state_root: Some(crate::gh_shim::governed_state::process_root()),
             consumer: Arc::new(tokio::sync::Mutex::new(None)),
-            write_capabilities: Arc::default(),
+            write_capabilities: Arc::new(capabilities::WriteCapabilities::new(live_owners.clone())),
+            live_owners,
+            catalog_watch: Default::default(),
             leases: Arc::new(RouteLeases::default()),
             route_open_deadline: None,
             write_reply_timeout: WRITE_REPLY_TIMEOUT,
@@ -2191,7 +2244,16 @@ impl SubcRelayTransport {
         consumer: subc_client_rs::SubcConsumer,
         route_open_deadline: Option<Duration>,
     ) -> Self {
-        let mut transport = Self::new(PathBuf::from("/nonexistent/aft-gh-relay-test"));
+        // Without a test state directory, the developer's own files are the
+        // default, and a test must never change those.
+        let owners = match crate::environment::non_empty_os_var("AFT_GH_SHIM_STATE_DIR") {
+            Some(_) => crate::gh_shim::live_owners::for_daemon(),
+            None => crate::gh_shim::live_owners::for_root(std::path::Path::new(
+                "/nonexistent/aft-gh-owners-test",
+            )),
+        };
+        let mut transport =
+            Self::with_owners(PathBuf::from("/nonexistent/aft-gh-relay-test"), owners);
         transport.route_open_deadline = route_open_deadline;
         transport.governed_state_root = None;
         *transport
@@ -2208,6 +2270,7 @@ impl SubcRelayTransport {
     async fn consumer(&self) -> Result<Arc<subc_client_rs::SubcConsumer>, TransportError> {
         let mut slot = self.consumer.lock().await;
         if let Some(consumer) = slot.as_ref() {
+            self.catalog_watch.resume(&self.live_owners, consumer);
             return Ok(Arc::clone(consumer));
         }
         // The identity is fixed for the life of the process, so checking it
@@ -2230,6 +2293,7 @@ impl SubcRelayTransport {
         .map_err(|error| TransportError::Unavailable(error.to_string()))?;
         let consumer = Arc::new(consumer);
         let _ = self.write_capabilities.discover(consumer.clone());
+        self.catalog_watch.follow(&self.live_owners, &consumer);
         *slot = Some(Arc::clone(&consumer));
         Ok(consumer)
     }

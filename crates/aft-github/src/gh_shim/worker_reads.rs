@@ -386,7 +386,12 @@ fn ticket_bound_repository(
     let agent_id = manifest
         .bindings
         .get(repository)
-        .ok_or("the ticket's immutable repository snapshot has no signed bot binding")?
+        .ok_or_else(|| {
+            live_owners::no_bot_for_ticket(
+                manifest,
+                "the ticket's immutable repository snapshot has no signed bot binding",
+            )
+        })?
         .clone();
     let binding = AgentBinding {
         repo: repository.to_string(),
