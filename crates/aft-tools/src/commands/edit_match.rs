@@ -917,8 +917,15 @@ fn handle_glob_edit_match_inner(
     } else {
         root.join(pattern).display().to_string()
     };
+    // The `?` of a `\\?\` prefix would be read as a wildcard, and the search
+    // would then start at the top of the drive and find nothing.
     #[cfg(windows)]
-    let full_pattern = full_pattern.replace('\\', "/");
+    let full_pattern = {
+        let text = full_pattern.replace('/', "\\");
+        crate::windows_path::non_verbatim_path_text(&text)
+            .unwrap_or(text)
+            .replace('\\', "/")
+    };
 
     let mut paths: Vec<std::path::PathBuf> =
         match crate::walk_boundary::expand_glob_same_file_system(&full_pattern) {

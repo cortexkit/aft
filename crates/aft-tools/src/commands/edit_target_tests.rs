@@ -310,6 +310,7 @@ fn ast_tools_reach_a_bracketed_folder_by_escaped_glob_or_path() {
 
 // ── Moves keep the source's mode ────────────────────────────────────────────
 
+#[cfg(unix)]
 fn patch(ctx: &AppContext, patch_text: &str) -> Response {
     super::apply_patch::handle_apply_patch(
         &request("apply_patch", json!({ "patch_text": patch_text })),
@@ -317,6 +318,7 @@ fn patch(ctx: &AppContext, patch_text: &str) -> Response {
     )
 }
 
+#[cfg(unix)]
 fn hashline_context(root: &Path) -> AppContext {
     let ctx = context(root);
     let registration = ctx.hashline_bindings().register(
@@ -333,6 +335,7 @@ fn hashline_context(root: &Path) -> AppContext {
 }
 
 /// Reads `name` for its tag, then sends a patch with one section of `body`.
+#[cfg(unix)]
 fn hashline_edit(ctx: &AppContext, root: &Path, name: &str, body: &str) -> Response {
     let read = request(
         "read",
@@ -578,6 +581,27 @@ fn glob_edit_works_in_a_project_its_parent_repository_ignores() {
     assert_eq!(text(&file), "new-name\n");
     assert!(response.data.get("ignored_files").is_none());
     assert_eq!(reply_text(&response), "Edited 1 file (1 replacement).");
+}
+
+/// `canonicalize` spells a Windows root `\\?\C:\...`, sessions use the plain
+/// `C:\...`, and a pattern can carry either.
+#[test]
+fn glob_edit_works_with_a_resolved_and_a_plain_project_root() {
+    let (dir, resolved) = project();
+    put(&resolved, ".gitignore", "cache/\n");
+    let names = ["src/a.txt", "cache/b.txt"];
+    for root in [dir.path(), resolved.as_path()] {
+        for pattern in [
+            "**/*.txt".to_string(),
+            root.join("**/*.txt").display().to_string(),
+        ] {
+            put_all(&resolved, &names);
+            let response = glob_edit(&context(root), &pattern);
+            assert!(response.success, "{pattern}: {}", response.data);
+            assert_eq!(changed(&resolved, &names), ["src/a.txt"], "{pattern}");
+            assert_eq!(response.data["ignored_files"], 1, "{pattern}");
+        }
+    }
 }
 
 /// Rules apply to the folder a pattern leads to, however it is spelled, and
