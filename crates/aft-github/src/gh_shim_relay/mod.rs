@@ -372,7 +372,7 @@ pub struct RelayCall<'a> {
 }
 
 mod capabilities;
-pub(crate) use capabilities::ACTION_DIGEST_UNSUPPORTED;
+pub(crate) use capabilities::{ACTION_DIGEST_UNSUPPORTED, REASON_NO_MATCHING_READ};
 mod pending_watch;
 mod read_path_template;
 mod reservation;
@@ -2056,7 +2056,8 @@ async fn open_and_send(
                     {
                         return Ok(json!({"error": {
                             "code": ACTION_DIGEST_UNSUPPORTED,
-                            "transmission": "not_sent"
+                            "transmission": "not_sent",
+                            "reason": REASON_NO_MATCHING_READ
                         }}));
                     }
                     _ => {}

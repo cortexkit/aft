@@ -196,6 +196,38 @@ mod digest_reply_tests {
         };
         assert_eq!(text, "read_dispatch_failed: the GitHub read was not sent, and trying again won't help (action_digest_unsupported)");
     }
+
+    #[test]
+    fn a_read_without_a_matching_rule_is_refused_by_path_and_never_by_query() {
+        let request = wire_request(
+            "org/repo",
+            &ReadRequest::Get {
+                path: "/repos/org/repo/issues/42?labels=private-text".into(),
+                accept: None,
+            },
+        )
+        .unwrap();
+        let refusal = |error: Value| match decode_reply(&request, &json!({"error": error})) {
+            Err(ReadError::Refused(text)) => text,
+            _ => panic!("the relay's refusal must be permanent"),
+        };
+        assert_eq!(
+            refusal(json!({
+                "code": "action_digest_unsupported",
+                "transmission": "not_sent",
+                "reason": "no_matching_read"
+            })),
+            "AFT can't send this GitHub read: `issues/42` isn't among the reads that workers may do. Trying again won't help."
+        );
+        assert_eq!(
+            refusal(json!({
+                "code": "action_digest_unsupported",
+                "transmission": "sent",
+                "reason": "no_matching_read"
+            })),
+            "malformed Plexus github_read reply (code action_digest_unsupported): unexpected transmission"
+        );
+    }
 }
 
 pub(super) fn decode_reply(request: &WireRequest, value: &Value) -> Result<ReadReply, ReadError> {
@@ -219,10 +251,22 @@ pub(super) fn decode_reply(request: &WireRequest, value: &Value) -> Result<ReadR
             })
             .and_then(Value::as_str);
         if code == crate::gh_shim_relay::ACTION_DIGEST_UNSUPPORTED {
-            return Err(if transmission == Some("not_sent") {
-                ReadError::Refused(format!("read_dispatch_failed: the GitHub read was not sent, and trying again won't help ({code})"))
-            } else {
+            // An older relay sends no reason; its refusals keep the general text.
+            let unmatched_path = match request {
+                WireRequest::Get { args, .. }
+                    if error["reason"] == crate::gh_shim_relay::REASON_NO_MATCHING_READ =>
+                {
+                    Some(&args.path)
+                }
+                _ => None,
+            };
+            return Err(if transmission != Some("not_sent") {
                 malformed(code, "unexpected transmission")
+            } else if let Some(path) = unmatched_path {
+                // Only the path is named: the query may hold search text.
+                ReadError::Refused(format!("AFT can't send this GitHub read: `{path}` isn't among the reads that workers may do. Trying again won't help."))
+            } else {
+                ReadError::Refused(format!("read_dispatch_failed: the GitHub read was not sent, and trying again won't help ({code})"))
             });
         }
         let message = error["message"]
