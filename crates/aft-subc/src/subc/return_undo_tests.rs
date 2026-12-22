@@ -30,6 +30,7 @@ fn dispatch(mut request: RawRequest, ctx: &AppContext) -> Response {
                 configured_env_names: Vec::new(),
                 return_paths: Vec::new(),
                 approved_workdir_folders: Vec::new(),
+                refresh_workdir_folders: None,
                 connection_file: CONNECTIONS.lock().unwrap().get(&root).cloned(),
                 harness: "broca".into(),
                 session: "session".into(),
