@@ -8671,6 +8671,65 @@ mod grant_path_tests {
         );
     }
 
+    /// A returned file replaces the edit made to it while the job ran. The
+    /// completion says so, and undo in the same session brings the edit back.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn background_runon_return_over_a_local_edit_is_undoable_in_the_session() {
+        use aft_engine::test_bridge::bash_remote::remote_wire::Script;
+        let (daemon, dir, root, executor, ctx) = capture_fixture_with_claims(
+            Script::GatedReturnVector("failed-missing"),
+            &["exec-remote/v1", "exec-remote-return/v2"],
+        )
+        .await;
+        let hello = dir.path().join("dist/hello.txt");
+        std::fs::create_dir_all(hello.parent().unwrap()).unwrap();
+        std::fs::write(&hello, "as submitted").unwrap();
+        let mut rx = capture_call(
+            &executor,
+            &root,
+            json!({"command":"make dist", "runon":"linux", "background":true, "timeout":600_000,
+                   "return_paths":["dist/hello.txt", "dist/absent.txt"]}),
+        );
+        daemon.wait_for_requests("exec.run", 1).await;
+        let done = tokio::time::timeout(Duration::from_secs(30), rx.recv())
+            .await
+            .expect("background launch must answer before the runner accepts")
+            .unwrap();
+        let task_id = done.response_for_test().data["task_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        std::fs::write(&hello, "edited while the job ran").unwrap();
+        daemon.acceptance_gate().notify_one();
+        wait_for_task_state(&ctx, "completion queued", |registry| {
+            registry.has_completions_for_session(Some("deadline-session"))
+        })
+        .await;
+        let completion = ctx
+            .bash_background()
+            .drain_completions_for_session(Some("deadline-session"))
+            .into_iter()
+            .find(|completion| completion.task_id == task_id)
+            .expect("the task's completion must reach the caller");
+        assert!(
+            completion.output_preview.contains(
+                "dist/hello.txt: returned (5 bytes), replacing a newer local version; undo restores that version\n"
+            ),
+            "{}",
+            completion.output_preview
+        );
+        assert_eq!(std::fs::read(&hello).unwrap(), b"hello");
+        ctx.backup()
+            .lock()
+            .restore_last_operation("deadline-session")
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&hello).unwrap(),
+            "edited while the job ran"
+        );
+    }
+
     /// A runner refusal after the early launch reply still reaches the caller
     /// through the completion for the task id that reply named.
     #[cfg(unix)]

@@ -278,10 +278,13 @@ pub const RUN_ENDED_REASON: &str = "run_ended";
 pub use kill_state::{person_stop_label, scope_end_label, ShellStop, STOPPED_BY_PERSON_REASON};
 #[path = "../folder_grants.rs"]
 pub mod folder_grants;
+#[path = "../local_edits.rs"]
+pub(crate) mod local_edits;
 #[path = "../remote.rs"]
 pub mod remote;
 #[path = "../return_files.rs"]
 pub mod return_files;
+
 #[cfg(unix)]
 #[path = "../runon_capture.rs"]
 pub(crate) mod runon_capture;
@@ -1344,6 +1347,9 @@ pub(crate) struct RegistryInner {
     pub(crate) db_pool: RwLock<Option<Arc<DbMutex>>>,
     runner_completion_delivery_cutover: std::sync::OnceLock<u64>,
     speech_db_path: RwLock<Option<PathBuf>>,
+    /// Where a returned file's newer local version is saved before it is replaced.
+    #[cfg(unix)]
+    undo_store: RwLock<Option<Arc<parking_lot::Mutex<crate::backup::BackupStore>>>>,
     /// Ids of tasks whose aft.db row write found no handle attached. A
     /// configured root opens aft.db after its bind is acknowledged and
     /// releases the handle while it is unbound, so its tasks can be written
@@ -2236,6 +2242,8 @@ impl BgTaskRegistry {
                 db_pool: RwLock::new(None),
                 runner_completion_delivery_cutover: std::sync::OnceLock::new(),
                 speech_db_path: RwLock::new(None),
+                #[cfg(unix)]
+                undo_store: RwLock::new(None),
                 db_writes_awaiting_pool: Mutex::new(HashMap::new()),
                 deferred_watch_acks: Default::default(),
                 db_detached_logged: AtomicBool::new(false),

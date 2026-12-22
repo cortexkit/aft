@@ -1177,22 +1177,22 @@ impl TaskSink {
         // the manifest attaches again from the first chunk to stage afresh.
         super::return_files::remove_recorded_staging(&remote.return_staging, &task.task_id);
         let returns = if !remote.return_paths.is_empty() && remote.returned_files.is_none() {
-            let (_, checkout) = return_paths_workdir(&workdir);
-            let checkout = checkout.as_deref();
-            Some(super::return_files::ReturnReceiver::new(
+            let checkout = return_paths_workdir(&workdir).1;
+            let receiver = super::return_files::ReturnReceiver::new(
                 remote.return_paths.clone(),
                 remote.return_max_bytes,
                 &workdir,
-                checkout.or(project_root.as_deref()).unwrap_or(&workdir),
-                checkout,
-                // Staged bytes live in the task's private control folder,
-                // which sandboxed commands cannot write.
+                (checkout.as_deref().or(project_root.as_deref())).unwrap_or(&workdir),
+                checkout.as_deref(),
+                // The task's private control folder: sandboxed commands can't write it.
                 resolve_task_layout(&task.paths.session_dir, &task.task_id)?
                     .dirs
                     .control
                     .clone(),
                 &task.task_id,
-            )?)
+            )?;
+            let submitted = remote.capture_notes.return_files_submitted.clone();
+            Some(receiver.keep_local_edits(registry.local_edits(&task, submitted)))
         } else {
             None
         };
@@ -2403,7 +2403,7 @@ impl BgTaskRegistry {
         metadata.status = BgTaskStatus::Running;
         metadata.execution_note = Some(format!("remote execution requested on {RUNNER_ID}"));
         metadata.remote = Some(RemoteTask {
-            capture_notes: Default::default(),
+            capture_notes: runon_capture::capture_notes(&workdir, &launch.return_paths),
             submission: None,
             requested_platform: launch.requested_platform.clone(),
             accepted_platform: None,

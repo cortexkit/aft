@@ -73,12 +73,12 @@ fn report_lists_each_path_once_with_its_size_or_reason() {
         ReturnedPath {
             checkout_path: None,
             path: "dist/app.bin".into(),
-            outcome: ReturnOutcome::Returned { bytes: 430_112 },
+            outcome: ReturnOutcome::returned(430_112),
         },
         ReturnedPath {
             checkout_path: None,
             path: "dist/one.txt".into(),
-            outcome: ReturnOutcome::Returned { bytes: 1 },
+            outcome: ReturnOutcome::returned(1),
         },
         ReturnedPath {
             checkout_path: None,
@@ -248,9 +248,7 @@ mod receiving {
                         .unwrap();
                     assert_eq!(
                         entry.outcome,
-                        ReturnOutcome::Returned {
-                            bytes: data.len() as u64
-                        },
+                        ReturnOutcome::returned(data.len() as u64),
                         "{name}"
                     );
                     assert_eq!(fs::read(root.join(&entry.path)).unwrap(), data, "{name}");
@@ -262,6 +260,138 @@ mod receiving {
             // Nothing else is left behind: no failed path and no staging file.
             assert_eq!(files_under(&root), expected_files, "{name}");
         }
+    }
+
+    /// The returned copy was built from the submitted files. It replaces a
+    /// version written since then, which must stay reachable through undo.
+    #[test]
+    fn a_local_file_changed_while_the_job_ran_is_saved_for_undo_before_it_is_replaced() {
+        use crate::backup::BackupStore;
+        use crate::bash_background::registry::local_edits::{stamp_paths, FileStamp, LocalEdits};
+
+        let vector = "failed-missing";
+        let requested = &return_vector_paths(vector)[0];
+        let saved =
+            "returned (5 bytes), replacing a newer local version; undo restores that version";
+        let unsaved =
+            "returned (5 bytes), replacing a newer local version that was not saved for undo";
+        for (submitted, now, with_undo, expected) in [
+            (
+                Some("as submitted"),
+                Some("edited while it ran"),
+                true,
+                saved,
+            ),
+            (None, Some("created while it ran"), true, saved),
+            (
+                Some("as submitted"),
+                Some("edited while it ran"),
+                false,
+                unsaved,
+            ),
+            // Nothing is lost in these: the submitted version, no version, and
+            // the very bytes the job returned.
+            (
+                Some("as submitted"),
+                Some("as submitted"),
+                true,
+                "returned (5 bytes)",
+            ),
+            (Some("as submitted"), None, true, "returned (5 bytes)"),
+            (
+                Some("as submitted"),
+                Some("hello"),
+                true,
+                "returned (5 bytes)",
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = fs::canonicalize(dir.path()).unwrap();
+            let storage = tempfile::tempdir().unwrap();
+            let local = root.join(requested);
+            fs::create_dir_all(local.parent().unwrap()).unwrap();
+            if let Some(text) = submitted {
+                fs::write(&local, text).unwrap();
+            }
+            let stamps = stamp_paths(&root, &return_vector_paths(vector));
+            // A restarted AFT reads them back from the task record.
+            let stamps: Vec<Option<FileStamp>> =
+                serde_json::from_str(&serde_json::to_string(&stamps).unwrap()).unwrap();
+            match now {
+                None => fs::remove_file(&local).unwrap(),
+                Some(text) if now != submitted => fs::write(&local, text).unwrap(),
+                Some(_) => {}
+            }
+            let store = Arc::new(parking_lot::Mutex::new(BackupStore::new_for_unit_test()));
+            store
+                .lock()
+                .set_storage_dir(storage.path().to_path_buf(), 72);
+            let (_dir, private) = private_folder();
+            let mut receiver = receiver(vector, &root, &private).keep_local_edits(LocalEdits {
+                submitted: stamps,
+                store: with_undo.then(|| Arc::clone(&store)),
+                session: "session".into(),
+                harness: "opencode".into(),
+                operation: crate::backup::new_op_id(),
+            });
+            let (report, _) = feed(&mut receiver, vector);
+            let report = render_report(&report);
+            assert_eq!(
+                report.lines().nth(1).unwrap(),
+                format!("  {requested}: {expected}"),
+                "{submitted:?} {now:?}"
+            );
+            assert_eq!(fs::read(&local).unwrap(), b"hello");
+            let mut store = store.lock();
+            crate::backup::with_request_harness("opencode", || {
+                if expected == saved {
+                    store.restore_last_operation("session").unwrap();
+                    assert_eq!(fs::read_to_string(&local).unwrap(), now.unwrap());
+                } else {
+                    assert!(store.history("session", &local).is_empty(), "{now:?}");
+                }
+            });
+        }
+    }
+
+    /// A newer version that can't be saved is not replaced: the server's copy
+    /// can be made again, the local one can't.
+    #[test]
+    fn a_newer_local_file_that_cannot_be_saved_for_undo_is_kept() {
+        use crate::backup::BackupStore;
+        use crate::bash_background::registry::local_edits::{stamp_paths, LocalEdits};
+
+        let vector = "failed-missing";
+        let requested = &return_vector_paths(vector)[0];
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let local = root.join(requested);
+        fs::create_dir_all(local.parent().unwrap()).unwrap();
+        let submitted = stamp_paths(&root, &return_vector_paths(vector));
+        fs::write(&local, "created while it ran").unwrap();
+        // A file where the undo folder belongs makes every save fail.
+        let storage = tempfile::tempdir().unwrap();
+        let blocked = storage.path().join("blocked");
+        fs::write(&blocked, "").unwrap();
+        let mut store = BackupStore::new_for_unit_test();
+        store.set_storage_dir(blocked, 72);
+        let (_dir, private) = private_folder();
+        let mut receiver = receiver(vector, &root, &private).keep_local_edits(LocalEdits {
+            submitted,
+            store: Some(Arc::new(parking_lot::Mutex::new(store))),
+            session: "session".into(),
+            harness: "opencode".into(),
+            operation: crate::backup::new_op_id(),
+        });
+        let (report, _) = feed(&mut receiver, vector);
+        let report = render_report(&report);
+        assert!(
+            report.contains(&format!(
+                "{requested}: not returned (could not write it here: a newer local version could not be saved for undo: "
+            )),
+            "{report}"
+        );
+        assert_eq!(fs::read_to_string(&local).unwrap(), "created while it ran");
     }
 
     #[test]
@@ -290,7 +420,7 @@ mod receiving {
         fs::create_dir(root.join("dist")).unwrap();
         fs::write(root.join("dist/large.bin"), b"kept").unwrap();
         let report = receive("failed-over-cap", &root);
-        assert_eq!(report[0].outcome, ReturnOutcome::Returned { bytes: 5 });
+        assert_eq!(report[0].outcome, ReturnOutcome::returned(5));
         assert_eq!(
             report[1].outcome,
             ReturnOutcome::NotReturned {
@@ -450,8 +580,8 @@ mod receiving {
             }
         }
         let report = report.unwrap();
-        assert_eq!(report[0].outcome, ReturnOutcome::Returned { bytes: 5 });
-        assert_eq!(report[1].outcome, ReturnOutcome::Returned { bytes: 0 });
+        assert_eq!(report[0].outcome, ReturnOutcome::returned(5));
+        assert_eq!(report[1].outcome, ReturnOutcome::returned(0));
         let mode =
             |path: &str| fs::metadata(root.join(path)).unwrap().permissions().mode() & 0o7777;
         assert_eq!(fs::read(root.join("dist/hello.txt")).unwrap(), b"hello");
@@ -538,8 +668,8 @@ mod receiving {
         )
         .unwrap();
         let (report, recorded) = feed(&mut receiver(flagged, &root, &private), flagged);
-        assert_eq!(report[0].outcome, ReturnOutcome::Returned { bytes: 5 });
-        assert_eq!(report[1].outcome, ReturnOutcome::Returned { bytes: 0 });
+        assert_eq!(report[0].outcome, ReturnOutcome::returned(5));
+        assert_eq!(report[1].outcome, ReturnOutcome::returned(0));
         assert_eq!(mode("dist/tool"), 0o750);
         assert_eq!(mode("dist/empty.txt"), 0o640);
         assert_eq!(
@@ -574,7 +704,7 @@ mod receiving {
         let report = receiver.manifest(&manifest, None, &mut |_| Ok(()));
         assert!(report
             .iter()
-            .all(|entry| entry.outcome == ReturnOutcome::Returned { bytes: 0 }));
+            .all(|entry| entry.outcome == ReturnOutcome::returned(0)));
         assert_eq!(mode(".git/hooks/x"), 0o640);
         assert_eq!(mode(".git/hooks/y"), 0o640);
     }
@@ -588,8 +718,8 @@ mod receiving {
         fs::write(&probe, b"already exists").unwrap();
         let name = "two-files-executable-and-non-executable";
         let (report, recorded) = feed(&mut receiver(name, &root, &private), name);
-        assert_eq!(report[0].outcome, ReturnOutcome::Returned { bytes: 5 });
-        assert_eq!(report[1].outcome, ReturnOutcome::Returned { bytes: 0 });
+        assert_eq!(report[0].outcome, ReturnOutcome::returned(5));
+        assert_eq!(report[1].outcome, ReturnOutcome::returned(0));
         for path in ["dist/tool", "dist/empty.txt"] {
             let mode = fs::metadata(root.join(path)).unwrap().permissions().mode();
             assert_eq!(mode & 0o7777, 0o644, "{path}");
@@ -639,8 +769,8 @@ mod receiving {
         }
         let mut replay = receiver(name, &root, &private);
         let (report, _) = with_copy_for_test(|| feed(&mut replay, name));
-        assert_eq!(report[0].outcome, ReturnOutcome::Returned { bytes: 5 });
-        assert_eq!(report[1].outcome, ReturnOutcome::Returned { bytes: 0 });
+        assert_eq!(report[0].outcome, ReturnOutcome::returned(5));
+        assert_eq!(report[1].outcome, ReturnOutcome::returned(0));
         assert_eq!(fs::read(root.join("dist/hello.txt")).unwrap(), b"hello");
         assert_eq!(files_under(&root), ["dist/empty.txt", "dist/hello.txt"]);
     }
@@ -695,8 +825,8 @@ mod receiving {
         )
         .unwrap();
         let report = with_copy_for_test(|| receive("two-files-one-empty", &root));
-        assert_eq!(report[0].outcome, ReturnOutcome::Returned { bytes: 5 });
-        assert_eq!(report[1].outcome, ReturnOutcome::Returned { bytes: 0 });
+        assert_eq!(report[0].outcome, ReturnOutcome::returned(5));
+        assert_eq!(report[1].outcome, ReturnOutcome::returned(0));
         let mode = |path: &str| {
             fs::symlink_metadata(root.join(path))
                 .unwrap()
@@ -750,8 +880,8 @@ mod receiving {
                 || feed(&mut receiver, name),
             )
         });
-        assert_eq!(report[0].outcome, ReturnOutcome::Returned { bytes: 5 });
-        assert_eq!(report[1].outcome, ReturnOutcome::Returned { bytes: 0 });
+        assert_eq!(report[0].outcome, ReturnOutcome::returned(5));
+        assert_eq!(report[1].outcome, ReturnOutcome::returned(0));
         assert!(checked_before_publish.get());
         assert!(recorded
             .files
@@ -814,10 +944,7 @@ mod receiving {
             RETURN_LARGE_MAX_BYTES_CAP,
         );
         let report = with_copy_for_test(|| receiver.manifest(&manifest, None, &mut |_| Ok(())));
-        assert_eq!(
-            report[0].outcome,
-            ReturnOutcome::Returned { bytes: size as u64 }
-        );
+        assert_eq!(report[0].outcome, ReturnOutcome::returned(size as u64));
         assert_eq!(
             super::receiver::COPY_READS_FOR_TEST.with(|reads| reads.get()),
             size / bytes.len()
@@ -877,7 +1004,7 @@ mod receiving {
             let report = feed_with_repeat(&root, "three-chunks-short-last", repeat, |_| {});
             assert_eq!(
                 report[0].outcome,
-                ReturnOutcome::Returned { bytes: 10 },
+                ReturnOutcome::returned(10),
                 "chunk {repeat} replayed"
             );
             assert_eq!(fs::read(root.join("dist/app.bin")).unwrap(), b"0123456789");
@@ -1081,7 +1208,7 @@ mod receiving {
             "nothing in the project yet"
         );
         let report = receiver.manifest(&manifest.unwrap(), None, &mut record);
-        assert_eq!(report[0].outcome, ReturnOutcome::Returned { bytes: 10 });
+        assert_eq!(report[0].outcome, ReturnOutcome::returned(10));
         assert_eq!(recorded.borrow().last().unwrap().dirs, [root.join("dist")]);
         assert_eq!(files_under(&root), ["dist/app.bin"]);
         assert!(!staging.exists());
@@ -1646,10 +1773,7 @@ mod through_the_stream {
             vec![output(0), chunk(1, 0, 10), retained(2), terminal()],
         );
         assert_eq!(sink.manifests_delivered, 1);
-        assert_eq!(
-            sink.reports[0][0].outcome,
-            ReturnOutcome::Returned { bytes: 10 }
-        );
+        assert_eq!(sink.reports[0][0].outcome, ReturnOutcome::returned(10));
         assert_eq!(fs::read(root.join(PATH)).unwrap(), DATA);
     }
 

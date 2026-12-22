@@ -103,4 +103,36 @@ impl BackupStore {
         );
         Ok(())
     }
+
+    /// Save the file at `path` before a write that belongs to no request, such
+    /// as a finished background job's. Its entry leaves the list that the next
+    /// request stamps when it ends, which may be before this write happens;
+    /// call [`Self::finish_background_write`] once it has.
+    pub fn snapshot_for_background_write(
+        &mut self,
+        session: &str,
+        path: &Path,
+        description: &str,
+        op_id: &str,
+    ) -> Result<Option<String>, AftError> {
+        let id = self.snapshot_with_op(session, path, description, Some(op_id))?;
+        if let Some(id) = &id {
+            let key = super::canonicalize_key(path);
+            if let Some(index) = self.pending_post_state_index(session, &key, id) {
+                self.pending_post_states.remove(index);
+            }
+        }
+        Ok(id)
+    }
+
+    /// Record what the write left at `path`, as a request does for its own.
+    pub fn finish_background_write(&mut self, session: &str, path: &Path, backup_id: &str) {
+        let key = super::canonicalize_key(path);
+        if let Err(error) = self.record_post_mutation_state(session, &key, backup_id) {
+            crate::slog_warn!(
+                "backup post-mutation state not recorded for {}: {error}",
+                key.display()
+            );
+        }
+    }
 }
