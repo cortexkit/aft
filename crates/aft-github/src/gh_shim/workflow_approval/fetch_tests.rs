@@ -39,6 +39,8 @@ struct GitHub {
     base_line: Vec<(String, String)>,
     delay: Duration,
     reads: Vec<String>,
+    /// Runs that are held from the second listing on.
+    held_later: Option<Vec<u64>>,
 }
 
 thread_local! {
@@ -100,6 +102,7 @@ impl GitHub {
             base_line: Vec::new(),
             delay: Duration::ZERO,
             reads: Vec::new(),
+            held_later: None,
         };
         let line = &recorded["base_line"]["data"]["repository"];
         for step in ["c0", "c1", "c2"] {
@@ -139,6 +142,8 @@ impl GitHub {
         github.set(&format!("{list}&page=2"), json!([]));
         github.set(&events(1), recorded["pull_events"].clone());
         github.set(&events(2), json!([]));
+        github.set(&commit_pulls(1), json!([{"number": 2013}]));
+        github.set(&commit_pulls(2), json!([]));
         github.held(&[TESTS_RUN]);
         github.starts_from(TIP);
         let empty = |key: &str| json!({"total_count": 0, key: []});
@@ -236,7 +241,12 @@ impl GitHub {
         if path != "graphql" {
             assert_eq!(args[2..4], ["--hostname", HOST]);
         }
-        if let Some(reply) = self.replies.get(path) {
+        if let Some(reply) = self.replies.get(path).cloned() {
+            if path.contains("status=action_required") {
+                if let Some(runs) = self.held_later.take() {
+                    self.held(&runs);
+                }
+            }
             return match reply {
                 Value::Null => Err("HTTP 404".into()),
                 reply => Ok(reply.to_string()),
@@ -254,6 +264,12 @@ impl GitHub {
                 .find(|text| sources::blob_id(text.as_bytes()) == id)
                 .unwrap_or_else(|| panic!("unknown blob {id}"));
             return Ok(blob(id, text).to_string());
+        }
+        if let Some(id) = route
+            .strip_prefix("/git/trees/")
+            .and_then(|route| route.strip_suffix("?recursive=1"))
+        {
+            return Ok(self.github_listing(id).to_string());
         }
         let (file, sha) = route
             .strip_prefix("/contents/.github/workflows")
@@ -274,6 +290,24 @@ impl GitHub {
             })
             .collect();
         Ok(json!(listing).to_string())
+    }
+
+    /// Everything below `.github` in the version with this tree ID.
+    fn github_listing(&self, id: &str) -> Value {
+        let (sha, _) = self
+            .base_line
+            .iter()
+            .find(|(_, version)| version == id)
+            .unwrap_or_else(|| panic!("unknown tree {id}"));
+        let mut entries = vec![
+            json!({"path": "actions", "mode": "040000", "type": "tree", "sha": OTHER}),
+            json!({"path": "actions/setup.sh", "mode": "100644", "type": "blob", "sha": OTHER}),
+            json!({"path": "workflows", "mode": "040000", "type": "tree", "sha": OTHER}),
+        ];
+        entries.extend(self.files[&format!("{REPO}@{sha}")].iter().map(|(name, text)| {
+            json!({"path": format!("workflows/{name}"), "mode": "100644", "type": "blob", "sha": sources::blob_id(text.as_bytes())})
+        }));
+        json!({"sha": id, "truncated": false, "tree": entries})
     }
 
     fn base_commits(&self, query: &str) -> Value {
@@ -333,6 +367,13 @@ impl GitHub {
         reads
     }
 
+    fn unproven_run(self, sibling: u64, reason: &str) {
+        self.refuses(
+            BETA_RUN,
+            &format!("held run {sibling}: {BAD_REVISION}: {reason}"),
+        );
+    }
+
     /// Refusals of a run for which no executed merge could be bounded.
     fn unproven(self, reason: &str) {
         self.refuses(BETA_RUN, &format!("{BAD_REVISION}: {reason}"));
@@ -341,6 +382,10 @@ impl GitHub {
 
 fn events(page: usize) -> String {
     format!("issues/2013/events?per_page=100&page={page}")
+}
+
+fn commit_pulls(page: usize) -> String {
+    format!("commits/{HEAD}/pulls?per_page=100&page={page}")
 }
 
 fn pull_comparison() -> String {
@@ -368,8 +413,9 @@ fn unchanged_workflows_are_each_downloaded_once() {
     assert_eq!(downloads("/contents/.github/workflows/"), 8);
     assert_eq!(downloads("/contents/.github/workflows?"), 2);
     assert_eq!(downloads("/git/blobs/"), 26);
-    // Run, merge commit, pull request, held runs and three runner lists.
-    assert_eq!(reads.len(), 36 + 7);
+    // Run, merge commit, pull request, three runner lists and the held runs,
+    // which are listed again at the end.
+    assert_eq!(reads.len(), 36 + 8);
 }
 
 #[test]
@@ -387,7 +433,7 @@ fn a_listing_without_blob_ids_saves_no_download() {
     }
     // The same directory as in the test above. All 30 files are read at both
     // commits, one after another.
-    assert_eq!(github.approves(TESTS_RUN).len(), 60 + 2 + 7);
+    assert_eq!(github.approves(TESTS_RUN).len(), 60 + 2 + 8);
 }
 
 #[test]
@@ -402,6 +448,27 @@ fn another_held_run_reuses_the_downloaded_workflows() {
             .count(),
         26
     );
+}
+
+#[test]
+fn a_run_held_during_the_check_is_refused() {
+    let mut github = GitHub::new();
+    github.held_later = Some(vec![TESTS_RUN, BETA_RUN]);
+    let reads = github.refuses(
+        TESTS_RUN,
+        &format!("held run {BETA_RUN} appeared during the check"),
+    );
+    assert!(reads.last().unwrap().contains("status=action_required"));
+
+    let mut github = GitHub::new();
+    github.held_later = Some(vec![BETA_RUN]);
+    github.refuses(TESTS_RUN, "is missing from the held workflow run listing");
+
+    // A run that isn't held any more was checked and needs no approval.
+    let mut github = GitHub::new();
+    github.held(&[TESTS_RUN, BETA_RUN]);
+    github.held_later = Some(vec![TESTS_RUN]);
+    github.approves(TESTS_RUN);
 }
 
 #[test]
@@ -759,6 +826,114 @@ mod without_references {
         let mut github = behind_main();
         github.write(REPO, TIP, "moved.yml", HOSTED);
         github.unproven("the base branch added workflow \"moved.yml\"");
+    }
+
+    #[test]
+    fn any_path_added_below_github_later_is_refused() {
+        let edited = |edit: fn(&mut Value)| {
+            let mut github = behind_main();
+            let id = github.base_line[0].1.clone();
+            let mut tree = github.github_listing(&id);
+            edit(&mut tree);
+            github.set(&format!("git/trees/{id}?recursive=1"), tree);
+            github
+        };
+        edited(|_| {}).approves(BETA_RUN);
+        edited(|tree| {
+            tree["tree"].as_array_mut().unwrap().push(
+                json!({"path": "actions/moved.sh", "mode": "100644", "type": "blob", "sha": OTHER}),
+            );
+        })
+        .unproven("the base branch added \".github/actions/moved.sh\"");
+        // The path existed, but as a directory that a moved file can replace.
+        edited(|tree| tree["tree"][0]["mode"] = json!("100644"))
+            .unproven("the base branch added \".github/actions\"");
+        edited(|tree| tree["truncated"] = json!(true))
+            .unproven("a base branch .github listing is truncated");
+        edited(|tree| tree["sha"] = json!(OTHER)).refuses(BETA_RUN, "invalid GitHub reply");
+    }
+
+    #[test]
+    fn equal_github_versions_need_no_listing() {
+        let reads = GitHub::without_references().approves(BETA_RUN);
+        assert!(!reads.iter().any(|path| path.contains("recursive=1")));
+    }
+
+    /// GitHub starts these runs from the last merge it built, which can have an
+    /// earlier head than the run shows.
+    #[test]
+    fn review_events_are_refused() {
+        for event in ["pull_request_review", "pull_request_review_comment"] {
+            let mut github = GitHub::without_references();
+            github.at(&format!("actions/runs/{BETA_RUN}"))["event"] = json!(event);
+            github.unproven(&format!("a {event} run can use a merge of an earlier head"));
+
+            // With a recorded merge, the merge's own parents show its head.
+            let mut github = GitHub::new();
+            github.at(&format!("actions/runs/{TESTS_RUN}"))["event"] = json!(event);
+            github.approves(TESTS_RUN);
+        }
+    }
+
+    #[test]
+    fn another_pull_request_with_the_head_commit_is_refused() {
+        let mut github = GitHub::without_references();
+        // On a later page, so the check must read all of them.
+        github.set(&commit_pulls(2), json!([{"number": 2014}]));
+        github.set(&commit_pulls(3), json!([]));
+        github.unproven("the head commit is also in PR #2014");
+        let mut github = GitHub::without_references();
+        github.set(&commit_pulls(1), Value::Null);
+        github.refuses(BETA_RUN, "could not read repos/cortexkit/aft/commits/");
+    }
+
+    #[test]
+    fn a_run_older_than_its_pull_request_is_refused() {
+        let list = "pulls?state=all&head=yiyi-wei:fix%2Fv2-footer-not-started&per_page=100&page=1";
+        let run = format!("actions/runs/{BETA_RUN}");
+        let created = recorded()["run_without_references"]["created_at"].clone();
+        let mut github = GitHub::without_references();
+        github.at(list)[0]["created_at"] = created;
+        github.approves(BETA_RUN);
+        for time in [
+            json!("2026-12-16T04:51:39Z"),
+            json!("yesterday"),
+            Value::Null,
+        ] {
+            let mut github = GitHub::without_references();
+            github.at(&run)["created_at"] = time;
+            github.unproven("the run is older than PR #2013");
+        }
+        let mut github = GitHub::without_references();
+        github.at(list)[0]["created_at"] = json!("2026-12-16");
+        github.refuses(BETA_RUN, "invalid GitHub reply for PR #2013");
+    }
+
+    /// Two runs with the same head share the proof, but not what each says about
+    /// its pull request.
+    #[test]
+    fn each_held_run_is_bound_to_the_pull_request() {
+        let edits: [(&str, Value, &str); 2] = [
+            (
+                "created_at",
+                json!("2026-12-16T04:51:39Z"),
+                "the run is older than PR #2013",
+            ),
+            (
+                "pull_requests",
+                json!([{"number": 7}]),
+                "run metadata does not list PR #2013",
+            ),
+        ];
+        for (field, value, reason) in edits {
+            let mut github = GitHub::without_references();
+            let mut second = recorded()["run_without_references"].clone();
+            second["id"] = json!(7);
+            second[field] = value;
+            github.set("actions/runs/7", second);
+            github.held(&[BETA_RUN, 7]);
+            github.unproven_run(7, reason);
+        }
     }
 
     #[test]

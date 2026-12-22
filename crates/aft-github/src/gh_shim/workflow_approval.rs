@@ -360,20 +360,10 @@ impl Target {
 
         // Check all held runs for this SHA, even if a listing omits their PR
         // association. Each run must independently bind to its executed PR.
-        let path = format!(
-            "repos/{}/actions/runs?head_sha={}&status=action_required",
-            self.repository, run.head_sha
-        );
-        let held = reader.pages::<RunId>(&path, "workflow_runs", Some(1000), |run| run.id)?;
-        if !held.iter().any(|entry| entry.id == self.run_id) {
-            return Err(format!(
-                "run {} is missing from the held workflow run listing",
-                self.run_id
-            ));
-        }
-        for sibling in held.into_iter().filter(|entry| entry.id != self.run_id) {
+        let held = self.held_runs(&reader, &run.head_sha)?;
+        for &id in held.iter().filter(|id| **id != self.run_id) {
             let mut check = || -> Result<(), String> {
-                let sibling = self.read_run(&reader, sibling.id)?;
+                let sibling = self.read_run(&reader, id)?;
                 if !sibling.head_sha.eq_ignore_ascii_case(&run.head_sha) {
                     return Err("its head SHA does not match the held run listing".into());
                 }
@@ -382,7 +372,7 @@ impl Target {
                 }
                 Ok(())
             };
-            check().map_err(|reason| format!("held run {}: {reason}", sibling.id))?;
+            check().map_err(|reason| format!("held run {id}: {reason}"))?;
         }
         let runners = inventory::read(&reader, &self.repository, owner)?;
         for (run_id, workflow, job, labels) in jobs {
@@ -393,7 +383,28 @@ impl Target {
                 ));
             }
         }
+        // The checks above can take minutes. A run that GitHub held meanwhile was
+        // never checked, and approving this one could release it too.
+        let now = self.held_runs(&reader, &run.head_sha)?;
+        if let Some(id) = now.difference(&held).next() {
+            return Err(format!("held run {id} appeared during the check"));
+        }
         reader.check_time()
+    }
+
+    fn held_runs(&self, reader: &Preflight, head_sha: &str) -> Result<BTreeSet<u64>, String> {
+        let path = format!(
+            "repos/{}/actions/runs?head_sha={head_sha}&status=action_required",
+            self.repository
+        );
+        let held = reader.pages::<RunId>(&path, "workflow_runs", Some(1000), |run| run.id)?;
+        if !held.iter().any(|entry| entry.id == self.run_id) {
+            return Err(format!(
+                "run {} is missing from the held workflow run listing",
+                self.run_id
+            ));
+        }
+        Ok(held.into_iter().map(|entry| entry.id).collect())
     }
 
     fn read_run(&self, reader: &Preflight, id: u64) -> Result<Run, String> {
@@ -446,10 +457,21 @@ impl Audit<'_> {
             .inspect(run.id, &fork, name, None, false, jobs)
             .map_err(at_head)?;
 
-        // GitHub lists only the reusable workflows of the executed merge. An
-        // empty list is a complete answer that names no merge commit.
+        // GitHub names the executed merge only next to a reusable workflow. An
+        // empty list just selects this path. The checks here don't rely on it
+        // being complete, because they follow every local call themselves.
         if run.referenced_workflows.as_ref().is_some_and(Vec::is_empty) {
+            // A review event uses the last merge GitHub built. After a push that
+            // conflicts with the base branch, that merge still has the previous
+            // head, while the run already shows the new one.
+            if run.event != "pull_request" {
+                return Err(format!(
+                    "{BAD_REVISION}: a {} run can use a merge of an earlier head",
+                    run.event
+                ));
+            }
             let bases = self.possible_bases(run)?;
+            bases.bind(run)?;
             self.inspect_revision(run.id, &fork, name, head_graph, jobs)
                 .map_err(at_head)?;
             self.inspect_bases(run.id, &bases, name, jobs)?;
@@ -544,25 +566,12 @@ impl Audit<'_> {
     ) -> Result<(), String> {
         let revision =
             |sha| Revision::new(self.repository, sha).ok_or_else(|| BAD_REVISION.to_owned());
-        let original = self
-            .sources
-            .list(&revision(&bases.fork_point)?)
-            .map_err(|reason| format!("at base branch commit {}: {reason}", bases.fork_point))?;
         for sha in std::iter::once(&bases.fork_point).chain(&bases.later) {
             let at_base = |reason: String| format!("at base branch commit {sha}: {reason}");
             let revision = revision(sha)?;
-            let files = self.sources.list(&revision).map_err(at_base)?;
-            // Git's merge follows renames. If the base branch moved a file into
-            // this directory, the merge adds the pull request's edits of the old
-            // file, and no base branch version shows them. A moved file always
-            // has a name that didn't exist where the pull request started.
-            if let Some(added) = files.difference(&original).next() {
-                return Err(format!(
-                    "{BAD_REVISION}: the base branch added workflow {added:?} after the pull request started from it"
-                ));
-            }
             // List first, then read by blob ID: most files are the same as in a
             // version that was already read.
+            self.sources.list(&revision).map_err(at_base)?;
             self.sources.prefetch(&revision).map_err(at_base)?;
             let graph = self
                 .inspect(run_id, &revision, name, None, false, jobs)
@@ -592,6 +601,8 @@ struct Run {
     head_sha: String,
     #[serde(default)]
     head_branch: Option<String>,
+    #[serde(default)]
+    created_at: Option<String>,
     head_repository: HeadRepository,
     referenced_workflows: Option<Vec<ReferencedWorkflow>>,
     #[serde(default, deserialize_with = "present_pulls")]

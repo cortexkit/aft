@@ -93,10 +93,41 @@ pub(super) fn is_on_branch(
 /// Every version of `.github` that a pull request's executed merge can contain.
 pub(super) struct PossibleBases {
     pub(super) owner: inventory::Owner,
+    pull: u64,
+    pull_created_at: String,
     /// Where the pull request left the base branch.
     pub(super) fork_point: String,
     /// One base branch commit for each later version of `.github`.
     pub(super) later: Vec<String>,
+}
+
+impl PossibleBases {
+    /// Checks what one run says about its pull request. Runs with the same head
+    /// share the rest of the proof, so this must be asked for each of them.
+    pub(super) fn bind(&self, run: &Run) -> Result<(), String> {
+        let number = self.pull;
+        if run.pull_requests.as_ref().is_some_and(|pulls| {
+            !pulls.is_empty() && !pulls.iter().any(|pull| pull.number == number)
+        }) {
+            return Err(unproven(format!("run metadata does not list PR #{number}")));
+        }
+        // An older run belongs to another pull request, whatever happened to it.
+        let created = run.created_at.as_deref().filter(|time| is_timestamp(time));
+        if created.is_none_or(|time| time < self.pull_created_at.as_str()) {
+            return Err(unproven(format!("the run is older than PR #{number}")));
+        }
+        Ok(())
+    }
+}
+
+/// Whether `value` has GitHub's fixed-width UTC form, which sorts by time.
+fn is_timestamp(value: &str) -> bool {
+    let form = b"0000-00-00T00:00:00Z";
+    value.len() == form.len()
+        && value.bytes().zip(form).all(|(byte, form)| match form {
+            b'0' => byte.is_ascii_digit(),
+            form => byte == *form,
+        })
 }
 
 fn unproven(reason: impl std::fmt::Display) -> String {
@@ -117,14 +148,16 @@ fn unproven(reason: impl std::fmt::Display) -> String {
 /// - The default branch is never force-pushed.
 /// - Every commit it pointed to is on the first-parent line of its current tip.
 ///   GitHub's merge button and merge queue ensure this. A push of several
-///   commits at once only adds versions to check.
+///   commits at once only adds versions to check. Pushing a merge whose first
+///   parent isn't the old tip would break this: the old tip would then be on a
+///   side line that is not checked.
 pub(super) fn possible_bases(
     reader: &Preflight,
     repo: &str,
     run: &Run,
 ) -> Result<PossibleBases, String> {
-    let (owner, branch) = pull_base(reader, repo, run)?;
-    let tip = branch_tip(reader, repo, &branch)?;
+    let pull = pull_base(reader, repo, run)?;
+    let tip = branch_tip(reader, repo, &pull.base.branch)?;
     let fork_point = only_merge_base(reader, repo, &tip, &run.head_sha)?;
     let head_version = github_tree(reader, &run.head_repository.full_name, &run.head_sha)?;
     let mut versions = BTreeMap::new();
@@ -149,8 +182,12 @@ pub(super) fn possible_bases(
                     return Err(unproven("the pull request changes .github"));
                 }
                 later.retain(|sha| versions.get(sha) != Some(&version));
+                let later_versions: Vec<_> = later.iter().map(|sha| &versions[sha]).collect();
+                refuse_added_paths(reader, repo, &version, &later_versions)?;
                 return Ok(PossibleBases {
-                    owner,
+                    owner: pull.base.repo.owner.kind,
+                    pull: pull.number,
+                    pull_created_at: pull.created_at,
                     fork_point,
                     later,
                 });
@@ -183,6 +220,7 @@ pub(super) fn possible_bases(
 struct ListedPull {
     number: u64,
     state: String,
+    created_at: String,
     head: ListedHead,
     base: ListedBase,
 }
@@ -217,6 +255,11 @@ struct ListedOwner {
 }
 
 #[derive(Deserialize)]
+struct CommitPull {
+    number: u64,
+}
+
+#[derive(Deserialize)]
 struct IssueEvent {
     event: String,
 }
@@ -226,11 +269,7 @@ struct IssueEvent {
 /// Without a merge reference the run doesn't name its pull request. A
 /// contributor can open several from one branch and can change the base of each,
 /// so none of them may ever have had a base other than the default branch.
-fn pull_base(
-    reader: &Preflight,
-    repo: &str,
-    run: &Run,
-) -> Result<(inventory::Owner, String), String> {
+fn pull_base(reader: &Preflight, repo: &str, run: &Run) -> Result<ListedPull, String> {
     let branch = run
         .head_branch
         .as_deref()
@@ -276,12 +315,34 @@ fn pull_base(
                 pull.number, event.event
             )));
         }
-        if pull.state == "open" && open.replace(pull).is_some() {
+        if pull.state == "open" && open.replace(pull.number).is_some() {
             return Err(unproven("the run's head branch has several open PRs"));
         }
     }
-    let pull = open.ok_or_else(|| unproven("the run's head branch has no open PR"))?;
+    // The listing above finds pull requests by branch name. Ask by commit too, so
+    // that one it misses can't be the one that started the run.
+    let by_commit: Vec<CommitPull> = every_page(
+        reader,
+        &format!("repos/{repo}/commits/{}/pulls", run.head_sha),
+    )?;
+    if let Some(other) = by_commit
+        .iter()
+        .find(|found| !pulls.iter().any(|pull| pull.number == found.number))
+    {
+        return Err(unproven(format!(
+            "the head commit is also in PR #{}",
+            other.number
+        )));
+    }
+    let open = open.ok_or_else(|| unproven("the run's head branch has no open PR"))?;
+    let pull = pulls
+        .into_iter()
+        .find(|pull| pull.number == open)
+        .ok_or(BAD_REVISION)?;
     let number = pull.number;
+    if !is_timestamp(&pull.created_at) {
+        return Err(format!("invalid GitHub reply for PR #{number}"));
+    }
     if !pull.head.sha.eq_ignore_ascii_case(&run.head_sha)
         || !pull
             .head
@@ -293,14 +354,7 @@ fn pull_base(
             "PR #{number} does not match the run's head and base"
         )));
     }
-    if run
-        .pull_requests
-        .as_ref()
-        .is_some_and(|pulls| !pulls.is_empty() && !pulls.iter().any(|pull| pull.number == number))
-    {
-        return Err(unproven(format!("run metadata does not list PR #{number}")));
-    }
-    Ok((pull.base.repo.owner.kind, pull.base.branch.clone()))
+    Ok(pull)
 }
 
 /// Reads a list that has no total count. GitHub can leave rows out of a page
@@ -417,6 +471,7 @@ fn only_merge_base(
 
 #[derive(Deserialize)]
 struct Tree {
+    sha: String,
     truncated: bool,
     tree: Vec<TreeEntry>,
 }
@@ -424,6 +479,7 @@ struct Tree {
 #[derive(Deserialize)]
 struct TreeEntry {
     path: String,
+    mode: String,
     #[serde(rename = "type")]
     kind: String,
     sha: String,
@@ -443,6 +499,64 @@ fn github_tree(reader: &Preflight, repo: &str, commit: &str) -> Result<String, S
         (Some(entry), None) if entry.kind == "tree" => Ok(entry.sha),
         _ => Err(unproven("the head commit has no .github directory")),
     }
+}
+
+/// Refuses if a later version of `.github` has a path that `original` lacks.
+///
+/// Git's merge follows renames. If the base branch moved a file into `.github`,
+/// the merge adds the pull request's edits of the old file. If it moved a
+/// directory there, the merge can also add new files that the pull request put in
+/// the old directory. No base branch version shows either. The target of a move
+/// is always a path that didn't exist where the pull request started.
+fn refuse_added_paths(
+    reader: &Preflight,
+    repo: &str,
+    original: &String,
+    later: &[&String],
+) -> Result<(), String> {
+    if later.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<_> = std::iter::once(original)
+        .chain(later.iter().copied())
+        .collect();
+    let paths: Vec<_> = ids
+        .iter()
+        .map(|id| format!("repos/{repo}/git/trees/{id}?recursive=1"))
+        .collect();
+    let replies = reader
+        .get_many(&paths, MAX_COMPARISON_BYTES)
+        .map_err(|(_, reason)| reason)?;
+    let mut known = None;
+    for ((id, path), reply) in ids.iter().zip(&paths).zip(replies) {
+        let tree: Tree = serde_json::from_str(&reply)
+            .ok()
+            .filter(|tree: &Tree| tree.sha.eq_ignore_ascii_case(id))
+            .ok_or_else(|| format!("invalid GitHub reply for {path}"))?;
+        if tree.truncated {
+            return Err(unproven("a base branch .github listing is truncated"));
+        }
+        // Replacing a directory or link with a file frees its path for a move, so
+        // the kind of object, the first half of Git's mode, is part of the name.
+        let entries: BTreeSet<(String, String)> = tree
+            .tree
+            .into_iter()
+            .map(|entry| (entry.path, entry.mode.chars().take(3).collect()))
+            .collect();
+        let known = known.get_or_insert_with(|| entries.clone());
+        if let Some((added, _)) = entries.difference(known).next() {
+            let added = match added.strip_prefix("workflows/") {
+                Some(name) if super::workflow_filename(name).is_some() => {
+                    format!("workflow {name:?}")
+                }
+                _ => format!("{:?}", format!(".github/{added}")),
+            };
+            return Err(unproven(format!(
+                "the base branch added {added} after the pull request started from it"
+            )));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]

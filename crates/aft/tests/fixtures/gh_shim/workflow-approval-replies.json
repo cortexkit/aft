@@ -98,6 +98,7 @@
     {
       "number": 2013,
       "state": "open",
+      "created_at": "2026-12-16T04:51:40Z",
       "merge_commit_sha": "894391606b8089cb9792347227802bba5255f9b8",
       "head": {
         "label": "yiyi-wei:fix/v2-footer-not-started",
