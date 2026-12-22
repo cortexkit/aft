@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -6,7 +7,7 @@ use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use notify::event::{CreateKind, Flag, ModifyKind, RenameMode};
+use notify::event::{CreateKind, Flag, MetadataKind, ModifyKind, RenameMode};
 use notify::{ErrorKind, Event, EventKind, RecursiveMode, Watcher};
 
 use super::mailbox::{self, Message, Wake};
@@ -218,22 +219,22 @@ impl ProjectWatcher {
         // Edits in a directory inotify couldn't watch reach the index only at
         // the next rescan, so name the gaps where an operator will look.
         counters.set_reporting_incomplete(!gaps.is_empty());
-        // Directories the system refused to watch. A parent's watch still
-        // reports when their permissions change or they go away. One the rules
-        // leave out, such as `.git`, is not tried again and stays a gap.
-        let refused = gaps
+        // One the rules leave out, such as `.git`, is not tried again and stays
+        // a gap.
+        let uncovered = gaps
             .iter()
-            .filter(|gap| {
-                gap.kind
-                    == super::CoverageGapKind::WatchFailed(std::io::ErrorKind::PermissionDenied)
-                    && gap.path.starts_with(&root)
-                    && !watcher_directory_is_ignored_by_matcher(&matcher, &gap.path, &root)
+            .filter_map(directory_to_retry)
+            .filter(|directory| {
+                directory.starts_with(&root)
+                    && !watcher_directory_is_ignored_by_matcher(&matcher, directory, &root)
             })
-            .map(|gap| gap.path.clone())
+            .map(Path::to_path_buf)
             .collect::<BTreeSet<_>>();
         // One path can have two gaps: `.cortexkit` is in the tree and is also
         // watched directly.
-        let unwatched = gaps.iter().any(|gap| !refused.contains(&gap.path));
+        let unwatched = gaps.iter().any(|gap| {
+            directory_to_retry(gap).is_none_or(|directory| !uncovered.contains(directory))
+        });
         if let Some(first) = gaps.first() {
             crate::slog_warn!(
                 "watcher could not watch {} path(s) under {}; first: {} ({:?})",
@@ -275,7 +276,8 @@ impl ProjectWatcher {
                 // a generator that creates a directory and fills it straight
                 // away). Enumerating the directory once recovers those files.
                 let mut new_directory_files = PendingNewDirectoryFiles::default();
-                let mut refused = refused;
+                let uncovered = Uncovered::new(uncovered);
+                let mut retry_uncovered = None;
                 let mut pending_rebuild: Option<PendingWatchRebuild> = None;
                 let mut rebuild_needed = false;
                 let mut repair_retry = RepairRetry::default();
@@ -313,7 +315,7 @@ impl ProjectWatcher {
                             continue;
                         }
                         match outcome {
-                            Ok(desired) => {
+                            Ok((desired, unread)) => {
                                 // Create events can install replacement watches after the
                                 // helper recorded the old inode. Keep those installations
                                 // separate so the stale snapshot cannot evict them.
@@ -334,14 +336,25 @@ impl ProjectWatcher {
                                         })
                                         .cloned(),
                                 );
-                                // Forget those the rules leave out now, and those
-                                // whose removal was lost.
-                                refused.retain(|directory| {
-                                    DirectoryIdentity::read(directory).is_some()
-                                        && !watcher_directory_is_ignored_by_matcher(
-                                            &matcher, directory, &root,
-                                        )
-                                });
+                                {
+                                    let mut uncovered = uncovered.borrow_mut();
+                                    // A walk after a new watch knows better than
+                                    // the helper what it could read.
+                                    uncovered.extend(
+                                        unread
+                                            .into_iter()
+                                            .filter(|path| !concurrent_watches.contains(path)),
+                                    );
+                                    // Forget those the rules leave out now, and
+                                    // those whose removal was lost.
+                                    uncovered.retain(|directory| {
+                                        (DirectoryIdentity::read(directory).is_some()
+                                            || is_unsearchable(directory))
+                                            && !watcher_directory_is_ignored_by_matcher(
+                                                &matcher, directory, &root,
+                                            )
+                                    });
+                                }
                                 let boundary = exclusion_state
                                     .boundary()
                                     .filter(|_| work.repair_sequence.is_some());
@@ -350,6 +363,7 @@ impl ProjectWatcher {
                                     &mut watched_directories,
                                     desired,
                                     &concurrent_watches,
+                                    &uncovered,
                                     boundary.map(|boundary| {
                                         (boundary, &matcher, exclusion_paths.as_slice())
                                     }),
@@ -362,11 +376,7 @@ impl ProjectWatcher {
                                                 &counters,
                                             );
                                             skip_refused_directory(
-                                                result,
-                                                directory,
-                                                &root,
-                                                &mut refused,
-                                                &counters,
+                                                result, directory, &root, &uncovered, &counters,
                                                 &tx,
                                             )
                                         } else {
@@ -383,7 +393,17 @@ impl ProjectWatcher {
                                 // Files in the folders watched from here on may
                                 // have changed unreported until now.
                                 counters.note_reporting_break();
-                                counters.set_reporting_incomplete(unwatched || !refused.is_empty());
+                                let covered = uncovered.borrow().is_empty();
+                                counters.set_reporting_incomplete(unwatched || !covered);
+                                if !covered {
+                                    // Their new permissions can be older than this
+                                    // rebuild, so do not wait for an event.
+                                    let mut event = Event::new(EventKind::Modify(
+                                        ModifyKind::Metadata(MetadataKind::Any),
+                                    ));
+                                    event.paths = uncovered.borrow().iter().cloned().collect();
+                                    retry_uncovered = Some(event);
+                                }
                                 if let Some(sequence) = work.repair_sequence {
                                     // A loss during the walk needs a new walk; acknowledge
                                     // only what was pending when this walk started.
@@ -489,7 +509,7 @@ impl ProjectWatcher {
                             .then(|| Arc::new(AtomicBool::new(false)));
                         let walk_cancel = cancel.clone();
                         let walk = move || {
-                            boundary.map_or_else(BTreeMap::new, |boundary| {
+                            boundary.map_or_else(WatchWalk::default, |boundary| {
                                 collect_watch_directories_until(
                                     &boundary,
                                     &walk_matcher,
@@ -545,16 +565,22 @@ impl ProjectWatcher {
                                 .chain(repair_retry.at)
                                 .min()
                         };
-                    let message = if retained_before_loss == 0 {
-                        backend_rx.receive(deadline)
+                    let after_rebuild = retry_uncovered.is_some();
+                    let message = if let Some(event) = retry_uncovered.take() {
+                        Ok(Message::Events(Ok(event)))
                     } else {
-                        backend_rx.receive_retained(deadline)
+                        let message = if retained_before_loss == 0 {
+                            backend_rx.receive(deadline)
+                        } else {
+                            backend_rx.receive_retained(deadline)
+                        };
+                        if matches!(message, Ok(Message::Events(_))) {
+                            retained_before_loss = retained_before_loss.saturating_sub(1);
+                        }
+                        message
                     };
-                    if matches!(message, Ok(Message::Events(_))) {
-                        retained_before_loss = retained_before_loss.saturating_sub(1);
-                    }
                     match message {
-                        Ok(Message::Events(Ok(event))) => {
+                        Ok(Message::Events(Ok(mut event))) => {
                             if event.need_rescan() {
                                 native_loss_after_request = Some(repair.pending().unwrap_or(0));
                                 repair.note_loss(
@@ -563,12 +589,18 @@ impl ProjectWatcher {
                                     ),
                                 );
                             }
-                            let had_refused = !refused.is_empty();
-                            // inotify does not say which attribute changed.
-                            let retry_refused =
-                                matches!(event.kind, EventKind::Modify(ModifyKind::Metadata(_)))
-                                    && event.paths.iter().any(|path| refused.contains(path));
-                            let directory_arrival = is_directory_arrival(&event) || retry_refused;
+                            let had_uncovered = !uncovered.borrow().is_empty();
+                            // inotify does not say which attribute changed. A
+                            // parent's permissions count for everything below it.
+                            let retries =
+                                if matches!(event.kind, EventKind::Modify(ModifyKind::Metadata(_)))
+                                {
+                                    at_or_below(&uncovered.borrow(), &event.paths)
+                                } else {
+                                    Vec::new()
+                                };
+                            let directory_arrival =
+                                is_directory_arrival(&event) || !retries.is_empty();
                             if event.paths.iter().any(|path| {
                                 super::cookie::is_cookie_path(path)
                                     || (counters.bash_changes.get().is_some()
@@ -620,15 +652,14 @@ impl ProjectWatcher {
                                         let _ = watcher.unwatch(directory);
                                     },
                                 );
-                                refused.retain(|directory| {
-                                    !removed.iter().any(|path| directory.starts_with(path))
-                                });
+                                let gone = at_or_below(&uncovered.borrow(), removed);
+                                for directory in gone {
+                                    uncovered.borrow_mut().remove(&directory);
+                                }
                                 thread_count.store(watched_directories.len(), Ordering::Release);
                             }
                             let mut scan_paths = new_tree_event_paths(&event, &changed_paths);
-                            if retry_refused {
-                                scan_paths.extend(event.paths.iter().cloned());
-                            }
+                            scan_paths.extend(retries);
                             if let Some(boundary) = exclusion_state
                                 .boundary()
                                 .filter(|_| !scan_paths.is_empty())
@@ -642,6 +673,7 @@ impl ProjectWatcher {
                                         &matcher,
                                         &exclusion_paths,
                                         &mut watched_directories,
+                                        &uncovered,
                                         Some(FileReport {
                                             pending: &mut new_directory_files,
                                             cap: NEW_DIRECTORY_FILE_CAP,
@@ -655,11 +687,7 @@ impl ProjectWatcher {
                                                 &counters,
                                             );
                                             let installed = skip_refused_directory(
-                                                result,
-                                                directory,
-                                                &root,
-                                                &mut refused,
-                                                &counters,
+                                                result, directory, &root, &uncovered, &counters,
                                                 &tx,
                                             )?;
                                             if installed {
@@ -681,7 +709,14 @@ impl ProjectWatcher {
                                     }
                                 }
                                 thread_count.store(watched_directories.len(), Ordering::Release);
-                                if scan == NewDirectoryScan::Bounded {
+                                // After a rebuild only for what it recovered: the
+                                // rescan starts the next rebuild.
+                                let recovered = !after_rebuild
+                                    || event
+                                        .paths
+                                        .iter()
+                                        .any(|path| !uncovered.borrow().contains(path));
+                                if scan == NewDirectoryScan::Bounded && recovered {
                                     // Too many files or too slow: ask for a
                                     // rescan rather than report part of them.
                                     let rescan =
@@ -692,9 +727,20 @@ impl ProjectWatcher {
                                 }
                             }
                             // A rebuild that is still needed completes the reports itself.
-                            if had_refused && refused.is_empty() && !rebuild_needed {
+                            if !uncovered.borrow().is_empty() {
+                                counters.set_reporting_incomplete(true);
+                            } else if had_uncovered && !rebuild_needed {
                                 counters.note_reporting_break();
                                 counters.set_reporting_incomplete(unwatched);
+                            }
+                            if after_rebuild {
+                                // The filter can answer the others with a rescan.
+                                event
+                                    .paths
+                                    .retain(|path| !uncovered.borrow().contains(path));
+                                if event.paths.is_empty() {
+                                    continue;
+                                }
                             }
                             // The kernel reports this path itself, so the
                             // enumeration need not.
@@ -765,7 +811,7 @@ impl ProjectWatcher {
 
 struct PendingWatchRebuild {
     generation: u64,
-    result: mpsc::Receiver<Result<BTreeMap<PathBuf, DirectoryIdentity>, ExclusionPlanUnavailable>>,
+    result: mpsc::Receiver<Result<WatchWalk, ExclusionPlanUnavailable>>,
     installed: BTreeSet<PathBuf>,
     repair_sequence: Option<u64>,
     from_plan: bool,
@@ -781,11 +827,8 @@ impl Drop for PendingWatchRebuild {
 }
 
 fn start_mandatory_watch_repair(
-    walk: impl FnOnce() -> DirectoryWatches + Send + 'static,
-) -> Result<
-    mpsc::Receiver<Result<DirectoryWatches, ExclusionPlanUnavailable>>,
-    ExclusionPlanUnavailable,
-> {
+    walk: impl FnOnce() -> WatchWalk + Send + 'static,
+) -> Result<mpsc::Receiver<Result<WatchWalk, ExclusionPlanUnavailable>>, ExclusionPlanUnavailable> {
     let (result, receive) = mpsc::channel();
     // Coverage recovery must finish even when a listing takes too long for
     // the pool shared by optional exclusion walks. Start a dedicated worker.
@@ -815,9 +858,7 @@ impl RepairRetry {
 }
 
 impl PendingWatchRebuild {
-    fn poll(
-        &self,
-    ) -> Option<Result<BTreeMap<PathBuf, DirectoryIdentity>, ExclusionPlanUnavailable>> {
+    fn poll(&self) -> Option<Result<WatchWalk, ExclusionPlanUnavailable>> {
         match self.result.try_recv() {
             Ok(result) => Some(result),
             Err(mpsc::TryRecvError::Empty) => None,
@@ -876,23 +917,59 @@ where
     }
 }
 
+/// Directories below the root whose tree the watches do not fully cover: the
+/// system refused the watch, the listing, or a look at the children. One
+/// leaves the set when [`watch_new_tree`] has watched and listed it, or when it
+/// is gone. A child that cannot be looked at puts its parent back.
+type Uncovered = RefCell<BTreeSet<PathBuf>>;
+
+/// The directory to walk again to close `gap`, when that can help. A parent's
+/// watch reports when its permissions change or it goes away.
+fn directory_to_retry(gap: &super::CoverageGap) -> Option<&Path> {
+    use super::CoverageGapKind::{ListingFailed, MetadataFailed, WatchFailed, WatchLost};
+    match gap.kind {
+        WatchLost
+        | ListingFailed(std::io::ErrorKind::NotFound)
+        | MetadataFailed(std::io::ErrorKind::NotFound)
+        | ListingFailed(std::io::ErrorKind::PermissionDenied)
+        | WatchFailed(std::io::ErrorKind::PermissionDenied) => Some(&gap.path),
+        MetadataFailed(std::io::ErrorKind::PermissionDenied) => gap.path.parent(),
+        _ => None,
+    }
+}
+
+/// Whether the parent of `path` does not let us look at it.
+fn is_unsearchable(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied)
+}
+
+/// The members of `set` that are one of `paths` or below one.
+fn at_or_below(set: &BTreeSet<PathBuf>, paths: &[PathBuf]) -> Vec<PathBuf> {
+    // Paths sort by component, so a directory's descendants follow it.
+    paths
+        .iter()
+        .flat_map(|path| {
+            set.range(path.clone()..)
+                .take_while(move |member| member.starts_with(path))
+        })
+        .cloned()
+        .collect()
+}
+
 /// Keeps the other watches when the system refuses one directory below `root`.
 /// The filter hears of each refused directory once, until it is watched or gone.
 fn skip_refused_directory(
     result: notify::Result<bool>,
     directory: &Path,
     root: &Path,
-    refused: &mut BTreeSet<PathBuf>,
+    uncovered: &Uncovered,
     counters: &crate::watcher_backend::counters::WatcherCounters,
     tx: &crate::watcher_filter::RawEventSender,
 ) -> notify::Result<bool> {
     match result {
-        Ok(true) => {
-            refused.remove(directory);
-            Ok(true)
-        }
         Err(error) if watch_error::is_local(&error, root) => {
-            if refused.insert(directory.to_path_buf()) {
+            if uncovered.borrow_mut().insert(directory.to_path_buf()) {
                 counters.set_reporting_incomplete(true);
                 tx.send(Err(error))
                     .map_err(|_| notify::Error::generic("watcher channel disconnected"))?;
@@ -1002,12 +1079,14 @@ struct FileReport<'a> {
 /// Every new directory is still watched. File listing stops at `cap` files or
 /// at `deadline`, and the result is then `Bounded` so the caller can ask for a
 /// rescan instead of reporting a partial list.
+#[allow(clippy::too_many_arguments)]
 fn watch_new_tree(
     root: &Path,
     boundary: &crate::watcher_filter::WatcherWalkBoundary,
     matcher: &SharedGitignore,
     exclusions: &[PathBuf],
     watched: &mut DirectoryWatches,
+    uncovered: &Uncovered,
     mut files: Option<FileReport<'_>>,
     mut watch: impl FnMut(&Path) -> notify::Result<bool>,
 ) -> notify::Result<NewDirectoryScan> {
@@ -1024,20 +1103,24 @@ fn watch_new_tree(
     let mut found = 0usize;
     let mut scan = NewDirectoryScan::Complete;
     while let Some(directory) = stack.pop() {
-        if excluded(&directory, true) || !boundary.allows_directory(&directory) {
+        if excluded(&directory, true) {
             continue;
         }
-        let Some(identity) = DirectoryIdentity::read(&directory) else {
+        let identity = boundary
+            .allows_directory(&directory)
+            .then(|| DirectoryIdentity::read(&directory));
+        let Some(identity) = identity.flatten() else {
+            note_unsearchable_parent(&directory, project_root, &mut uncovered.borrow_mut());
             continue;
         };
-        if watched.get(&directory) == Some(&identity) {
+        if watched.get(&directory) == Some(&identity) && !uncovered.borrow().contains(&directory) {
             continue;
         }
         install_watch(&directory, identity, watched, &mut watch)?;
         if !watched.contains_key(&directory) {
             continue;
         }
-        let Ok(entries) = crate::watcher_filter::exclusion_read_dir(&directory) else {
+        let Some(entries) = list_directory(&directory, &mut uncovered.borrow_mut()) else {
             continue;
         };
         for entry in entries.flatten() {
@@ -1064,6 +1147,30 @@ fn watch_new_tree(
         }
     }
     Ok(scan)
+}
+
+/// Lists `directory` and keeps in `uncovered` whether that was possible.
+fn list_directory(directory: &Path, uncovered: &mut BTreeSet<PathBuf>) -> Option<std::fs::ReadDir> {
+    match crate::watcher_filter::exclusion_read_dir(directory) {
+        Ok(entries) => {
+            uncovered.remove(directory);
+            Some(entries)
+        }
+        Err(error) => {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                uncovered.insert(directory.to_path_buf());
+            }
+            None
+        }
+    }
+}
+
+/// Puts the parent of `directory` in `uncovered` when it does not let us look
+/// at `directory`.
+fn note_unsearchable_parent(directory: &Path, root: &Path, uncovered: &mut BTreeSet<PathBuf>) {
+    if directory != root && is_unsearchable(directory) {
+        uncovered.extend(directory.parent().map(Path::to_path_buf));
+    }
 }
 
 fn forget_removed_watch_paths(
@@ -1100,6 +1207,7 @@ fn reconcile_watch_directories(
     watched: &mut DirectoryWatches,
     mut desired: BTreeSet<PathBuf>,
     concurrent: &BTreeSet<PathBuf>,
+    uncovered: &Uncovered,
     repair: Option<(
         &crate::watcher_filter::WatcherWalkBoundary,
         &SharedGitignore,
@@ -1147,6 +1255,7 @@ fn reconcile_watch_directories(
                 matcher,
                 exclusions,
                 watched,
+                uncovered,
                 None,
                 |directory| {
                     let armed = update(directory, true)?;
@@ -1167,6 +1276,9 @@ fn reconcile_watch_directories(
 }
 
 type DirectoryWatches = BTreeMap<PathBuf, DirectoryIdentity>;
+
+/// The directories a rebuild found, and those of them it could not read.
+type WatchWalk = (DirectoryWatches, BTreeSet<PathBuf>);
 
 #[derive(Debug, PartialEq, Eq)]
 struct DirectoryIdentity {
@@ -1318,7 +1430,7 @@ fn collect_watch_directories(
     matcher: &SharedGitignore,
     exclusions: &[PathBuf],
 ) -> BTreeMap<PathBuf, DirectoryIdentity> {
-    collect_watch_directories_until(boundary, matcher, exclusions, || false)
+    collect_watch_directories_until(boundary, matcher, exclusions, || false).0
 }
 
 fn collect_watch_directories_until(
@@ -1326,9 +1438,10 @@ fn collect_watch_directories_until(
     matcher: &SharedGitignore,
     exclusions: &[PathBuf],
     cancelled: impl Fn() -> bool,
-) -> DirectoryWatches {
+) -> WatchWalk {
     let root = boundary.root().to_path_buf();
     let mut directories = BTreeMap::new();
+    let mut unread = BTreeSet::new();
     let mut stack = vec![root.clone()];
 
     while let Some(directory) = stack.pop() {
@@ -1342,10 +1455,11 @@ fn collect_watch_directories_until(
         {
             continue;
         }
-        if !boundary.allows_directory(&directory) {
-            continue;
-        }
-        let Some(identity) = DirectoryIdentity::read(&directory) else {
+        let identity = boundary
+            .allows_directory(&directory)
+            .then(|| DirectoryIdentity::read(&directory));
+        let Some(identity) = identity.flatten() else {
+            note_unsearchable_parent(&directory, &root, &mut unread);
             continue;
         };
         directories.insert(directory.clone(), identity);
@@ -1354,19 +1468,19 @@ fn collect_watch_directories_until(
         if cancelled() {
             break;
         }
-        let Ok(entries) = crate::watcher_filter::exclusion_read_dir(&directory) else {
+        let Some(entries) = list_directory(&directory, &mut unread) else {
             continue;
         };
         for entry in entries.flatten() {
             if cancelled() {
-                return directories;
+                return (directories, unread);
             }
             if entry.file_type().is_ok_and(|file_type| file_type.is_dir()) {
                 stack.push(entry.path());
             }
         }
     }
-    directories
+    (directories, unread)
 }
 
 fn desired_watch_directories(
@@ -1796,6 +1910,7 @@ pub(super) mod tests {
             &mut watched,
             desired,
             &BTreeSet::new(),
+            &Uncovered::default(),
             None,
             |directory, arm| {
                 if arm && directory == parent {
@@ -1848,6 +1963,7 @@ pub(super) mod tests {
             &mut watched,
             paths.iter().cloned().collect(),
             &BTreeSet::new(),
+            &Uncovered::default(),
             Some((&boundary, &matcher, &[])),
             |path, arm| {
                 if arm {
@@ -1900,6 +2016,7 @@ pub(super) mod tests {
             &mut installed,
             desired,
             &BTreeSet::new(),
+            &Uncovered::default(),
             Some((&boundary, &matcher, &[])),
             |_, arm| Ok(arm),
         )
@@ -2457,6 +2574,7 @@ pub(super) mod tests {
             &mut installed,
             desired,
             &BTreeSet::new(),
+            &Uncovered::default(),
             None,
             |_, install| Ok(install),
         )
@@ -2645,6 +2763,7 @@ pub(super) mod tests {
             &Arc::new(RwLock::new(None)),
             &[],
             &mut watched,
+            &Uncovered::default(),
             None,
             |_| panic!("symlink must not be watched"),
         )
@@ -2687,6 +2806,7 @@ pub(super) mod tests {
             &mut installed,
             desired.clone(),
             &BTreeSet::new(),
+            &Uncovered::default(),
             None,
             |path, install| {
                 if install {
@@ -3055,6 +3175,43 @@ pub(super) mod tests {
             tree.wait_until_complete();
             tree.write_and_wait(&tree.nested.join("later.rs"), &rx);
             assert_eq!(watcher.watched_directory_count(), 3);
+        }
+    }
+
+    #[test]
+    fn a_rebuild_does_not_report_a_directory_that_stays_uncovered() {
+        for mode in [0o000, 0o400] {
+            let Some(tree) = HiddenTree::new(mode) else {
+                return;
+            };
+            let (tx, rx) = mpsc::channel();
+            let watcher = ProjectWatcher::create(
+                tree.root.clone(),
+                Vec::new(),
+                tx,
+                Arc::new(RwLock::new(None)),
+                Arc::new(AtomicU64::new(1)),
+            )
+            .unwrap();
+            let repair = watcher.request_watch_repair();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !repair.is_complete() {
+                assert!(Instant::now() < deadline, "repair never acknowledged");
+                thread::sleep(Duration::from_millis(5));
+            }
+            let marker = tree.root.join("marker");
+            std::fs::write(&marker, "").unwrap();
+            loop {
+                let event = rx
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap()
+                    .unwrap();
+                assert!(!event.paths.contains(&tree.hidden), "{mode:o}: {event:?}");
+                if event.paths.contains(&marker) {
+                    break;
+                }
+            }
+            assert!(!tree.complete());
         }
     }
 
@@ -3485,6 +3642,7 @@ pub(super) mod tests {
             matcher,
             exclusions,
             &mut watched,
+            &Uncovered::default(),
             Some(FileReport {
                 pending: &mut pending,
                 cap,
