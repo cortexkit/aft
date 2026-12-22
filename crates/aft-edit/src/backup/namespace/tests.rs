@@ -386,6 +386,32 @@ fn agent_history_switch_waits_for_an_admitted_old_writer_to_drain() {
 }
 
 #[test]
+fn agent_history_purge_registers_without_releasing_its_lease() {
+    let root = tempfile::tempdir().unwrap();
+    let db = db(root.path());
+    let old = route();
+    drop(AgentHistory::enter(root.path(), &db, &old, Access::Write).unwrap());
+    let next = HeadRoute {
+        native: Namespace::native(&Harness::Opencode, "next"),
+        epoch: old.epoch + 1,
+        ..old.clone()
+    };
+    BEFORE_REGISTER.set(Some(Box::new(|| {
+        panic!("purge released its exclusive lease")
+    })));
+    let purge = AgentHistory::enter(root.path(), &db, &next, Access::Purge).unwrap();
+    BEFORE_REGISTER.set(None);
+    assert!(binding(&db.lock().unwrap(), old.agent)
+        .unwrap()
+        .unwrap()
+        .matches(&next));
+    let probe = open_agent_lock(root.path(), old.agent).unwrap();
+    assert!(!try_lock(&probe, false).unwrap());
+    drop(purge);
+    assert!(try_lock(&probe, false).unwrap());
+}
+
+#[test]
 fn agent_history_operator_purge_resolves_session_and_harness_filters() {
     use crate::backup::purge::{purge_backups, PurgeRequest};
 

@@ -169,9 +169,13 @@ impl AgentHistory {
         }
         let deadline = request_deadline();
         let guard = open_agent_lock(root, route.agent).map_err(EnterError::Unavailable)?;
-        let exclusive = access == Access::Purge;
-        wait_for_lock(&guard, exclusive, deadline).map_err(EnterError::Unavailable)?;
+        wait_for_lock(&guard, access == Access::Purge, deadline)
+            .map_err(EnterError::Unavailable)?;
         if Self::admit_under_lease(db, route)? {
+            return Ok(Self::from_guard(route.agent, guard));
+        }
+        if access == Access::Purge {
+            Self::register_until(root, db, route, deadline)?;
             return Ok(Self::from_guard(route.agent, guard));
         }
         guard
@@ -196,7 +200,7 @@ impl AgentHistory {
         #[cfg(test)]
         tests::has_registrar();
         loop {
-            wait_for_lock(&guard, exclusive, deadline).map_err(EnterError::Unavailable)?;
+            wait_for_lock(&guard, false, deadline).map_err(EnterError::Unavailable)?;
             if Self::admit_under_lease(db, route)? {
                 return Ok(Self::from_guard(route.agent, guard));
             }
