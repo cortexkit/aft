@@ -15,8 +15,9 @@
 | `cut_pending_handoff` | `session.admit` | A source cut awaiting handoff or a verified receiver cut awaiting acceptance fences admission; stop this writer. A source can clear the fence with `cut.abort` before handoff starts; on the receiver it clears on `cut.accept` or `cut.abort`. | Stop |
 | `offset_out_of_range` | `session.read` | The read starts past the stream or cut end; resend at or below `detail.streamEnd`. | Stop |
 | `below_floor` | `session.read` | The read starts below the committed trim floor; stop a cut-bound import because the requested bytes are no longer available through the door. For an unbound read, restart at `detail.floor` using its authenticated midstate. | Stop |
-| `cut_not_published` | `session.read` | The hub cut is unknown on this computer or is not readable. Unlike `cut.read`, `session.read` does not return `not_found` for a missing cut. | Stop |
+| `cut_not_published` | `session.read` | This computer has no record of the cut yet, or the source is still preparing it. Retry within the caller's own limit; the door cannot tell an unknown cut from one that has not arrived. | Retry |
 | `cut_import_pending` | `session.read` | The receiver has not imported this stream yet, including after a retryable failure such as `receiver_disk_full`. | Retry |
-| `cut_takeover_closed` | `session.read` | The receiver's takeover failed permanently before importing this stream; do not retry this cut. | Stop |
-| `cut_range_not_local` | `session.read` | This computer no longer holds the hub cut's full stream range; stop reading it here and use the receiving computer once it has imported the cut. | Stop |
+| `cut_takeover_closed` | `session.read` | The cut is closed on this computer: the takeover failed for good, or the cut was aborted or released; do not retry this cut. | Stop |
+| `cut_range_not_local` | `session.read` | The frozen history is missing from this computer's WAL and eligible cloud history; use the receiver once it has imported the cut. | Stop |
+| `cut_digest_mismatch` | `session.read` | A source record does not match the verified index for the frozen range; do not retry the read. | Stop |
 | `cut_item_missing` | `session.read` | The verified manifest has no item for this session and caller's stream; use a cut that includes it. | Stop |
