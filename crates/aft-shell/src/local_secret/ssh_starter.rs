@@ -178,16 +178,19 @@ mod tests {
         KnownHosts::read(root, &crate::sandbox_spawn::SpawnPlan::Unsandboxed)
     }
 
-    /// A starter in `control` for the fixture image, which only lends its path.
+    fn ssh() -> TrustedBinary {
+        super::super::trusted_binary::verify_path_for_plan(
+            Path::new("/usr/bin/ssh"),
+            unsafe { libc::geteuid() },
+            &crate::sandbox_spawn::SpawnPlan::Unsandboxed,
+            super::super::refusal::Program::Ssh,
+        )
+        .unwrap()
+    }
+
     fn starter(root: &Path, control: &Path) -> Option<Starter> {
         std::fs::create_dir_all(control).unwrap();
-        let image = TrustedBinary::test_fixture_image();
-        Starter::write(
-            control,
-            &known_hosts(root, ""),
-            &image,
-            &[("scp", image.clone())],
-        )
+        Starter::write(control, &known_hosts(root, ""), &ssh(), &[("scp", ssh())])
     }
 
     /// Runs the starter script for a program that prints its name and arguments.
@@ -359,8 +362,7 @@ mod tests {
         let known = known_hosts(root, &line(public.trim_end()));
         let control = root.join(control);
         std::fs::create_dir_all(&control).unwrap();
-        let image = TrustedBinary::test_fixture_image();
-        let starter = Starter::write(&control, &known, &image, &[]).unwrap();
+        let starter = Starter::write(&control, &known, &ssh(), &[]).unwrap();
         let output = Command::new("/usr/bin/ssh")
             .args(["-F", "/dev/null", "-o", &starter.option])
             .args([

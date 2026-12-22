@@ -226,6 +226,13 @@ impl Fixture {
             self.finish(&start())
         };
         println!("--- {mode} secrets={secrets} admitted={admitted}\n{command}\n{output}");
+        // Direct Landlock limits less, so a run that must prove bubblewrap can't use it.
+        if std::env::var_os("AFT_TEST_REQUIRE_BWRAP").is_some() && mode != SandboxMode::Off {
+            assert!(
+                output.contains(&format!("profile={mode} backend=bwrap")),
+                "{output}"
+            );
+        }
         output
     }
 

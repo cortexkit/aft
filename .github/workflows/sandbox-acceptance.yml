@@ -28,7 +28,7 @@ jobs:
         shell: bash
         run: |
           sudo apt-get update
-          sudo apt-get install -y -o Acquire::Retries=5 bubblewrap openssh-client python3
+          sudo apt-get install -y -o Acquire::Retries=5 bubblewrap openssh-client openssh-server python3
           test -x /usr/bin/python3
       - name: Probe bubblewrap on the stock hosted image
         id: stock-bwrap
@@ -80,6 +80,17 @@ jobs:
           bash crates/aft/tests/sandbox_acceptance/ci-test.sh \
             cargo test --features test-hooks -p agent-file-tools --test worker_jail -- \
             standard_shims::standard_pinned_worker_keeps_refusing_shims_on_path --exact --ignored --nocapture
+      - name: Log in with the real ssh and Git from an active bubblewrap sandbox
+        shell: bash
+        env:
+          AFT_TEST_REQUIRE_BWRAP: '1'
+        run: |
+          cargo build -p agent-file-tools --bin aft
+          log="$RUNNER_TEMP/known-servers.log"
+          bash crates/aft/tests/sandbox_acceptance/ci-test.sh \
+            cargo test -p aft-subc --lib -- known_servers_tests --include-ignored --test-threads=1 | tee "$log"
+          # One skipped or renamed test would leave a part of the proof out.
+          grep -Eq '^test result: ok\. 4 passed; 0 failed; 0 ignored;' "$log"
       - name: Run active bubblewrap launcher and shell regressions
         shell: bash
         run: |
