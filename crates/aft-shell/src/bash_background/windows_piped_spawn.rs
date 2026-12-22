@@ -355,6 +355,8 @@ impl BgTaskRegistry {
                 let _ = child.wait();
                 return Err(error.into());
             }
+            #[cfg(any(test, feature = "test-support"))]
+            super::super::secrets::windows_test_support::run_before_release(child_pid, job);
         }
         let released = if windows_job.is_some() {
             // Kill-on-close only protects the root after assignment. Rust's

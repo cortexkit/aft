@@ -152,21 +152,34 @@ impl StdinFormatter<'_> {
     }
 }
 
-/// Replace the file with `formatted` if it still holds what AFT wrote. Returns
-/// the write's warnings, or `None` when someone else changed the file.
+pub(super) enum InstallOutcome {
+    /// The file holds the formatted text; these are the write's warnings.
+    Installed(Vec<String>),
+    /// Someone else changed the file, so their version stays.
+    Changed,
+    /// Someone else deleted the file, so there is nothing to format.
+    Deleted,
+}
+
+/// Replace the file with `formatted` if it still holds what AFT wrote.
 pub(super) fn install(
     path: &Path,
     written: WrittenFile<'_>,
     formatted: &str,
-) -> std::io::Result<Option<Vec<String>>> {
+) -> std::io::Result<InstallOutcome> {
     let _lock = (!written.lock_held).then(|| mutation::lock_files(&[path]));
     // Compare the bytes rather than file times: AFT releases the lock before
     // formatting, so a save can land before any version could be recorded.
-    if !mutation::read_regular(path).is_ok_and(|bytes| bytes == written.bytes) {
-        return Ok(None);
+    match mutation::read_regular(path) {
+        Ok(bytes) if bytes == written.bytes => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(InstallOutcome::Deleted);
+        }
+        _ => return Ok(InstallOutcome::Changed),
     }
     if formatted.as_bytes() == written.bytes {
-        return Ok(Some(Vec::new()));
+        return Ok(InstallOutcome::Installed(Vec::new()));
     }
-    atomic_write_source(path, formatted.as_bytes()).map(|write| Some(write.warnings))
+    atomic_write_source(path, formatted.as_bytes())
+        .map(|write| InstallOutcome::Installed(write.warnings))
 }

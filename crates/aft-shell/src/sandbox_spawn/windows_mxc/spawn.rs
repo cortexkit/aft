@@ -9,6 +9,12 @@ use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::io::Write;
 
+/// The call Job and routes of a local-secret call.
+type LocalCall<'a> = (
+    &'a crate::local_secret::windows_job::WindowsJob,
+    &'a crate::bash_background::secrets::SharedRuntime,
+);
+
 const NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 const BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
 
@@ -28,6 +34,7 @@ pub(crate) fn spawn(
     env: &HashMap<String, String>,
     handles: &TaskIoHandles,
     memory_mib: Option<u64>,
+    local_call: Option<LocalCall<'_>>,
 ) -> Result<std::process::Child, String> {
     launch(
         plan,
@@ -40,6 +47,7 @@ pub(crate) fn spawn(
         env,
         handles,
         memory_mib,
+        local_call,
     )
     .map_err(|error| {
         crate::slog_warn!("could not start Windows sandbox launcher: {error}");
@@ -59,6 +67,7 @@ fn launch(
     env: &HashMap<String, String>,
     handles: &TaskIoHandles,
     memory_mib: Option<u64>,
+    local_call: Option<LocalCall<'_>>,
 ) -> Result<std::process::Child, Box<dyn std::error::Error>> {
     let shell = super::shells::shell_for_launch(requested_shell)
         .map_err(|_| io::Error::other("no compatible shell"))?;
@@ -73,6 +82,35 @@ fn launch(
             _ => "sh",
         }));
     let mut environment = environment(plan, &profile.temp_dir, env)?;
+    let mut capability = None;
+    let mut ssh_folder = None;
+    if let Some((_, runtime)) = local_call {
+        let runtime = runtime.lock().unwrap_or_else(|poison| poison.into_inner());
+        capability = runtime.capability();
+        let routes = runtime.exec_environment_with(env);
+        let ssh_client = runtime.ssh_client();
+        drop(runtime);
+        // Windows names ignore case, so drop any other spelling AFT replaces.
+        environment.retain(|key, _| {
+            !["GIT_ASKPASS", "SSH_ASKPASS"]
+                .into_iter()
+                .chain(routes.iter().map(|(name, _)| name.as_str()))
+                .any(|name| key.eq_ignore_ascii_case(name))
+        });
+        environment.extend(
+            routes
+                .into_iter()
+                .map(|(name, value)| (name.into(), value.into())),
+        );
+        if let Some(client) = ssh_client {
+            ssh_folder = client.bash_path_entry();
+            if let Some((name, value)) = client
+                .git_variable(|name| environment.keys().any(|key| key.eq_ignore_ascii_case(name)))
+            {
+                environment.insert(name.into(), value.into());
+            }
+        }
+    }
     let capture_pipes = matches!(shell, WindowsShell::Posix(_));
     let bash_start_marker = capture_pipes.then(bash_start_marker).transpose()?;
     if capture_pipes {
@@ -112,7 +150,7 @@ fn launch(
         command_line.push_str(" /d /s /v:on /c \"\"!AFT_MXC_SCRIPT!\"\"");
     } else {
         let args = if let Some(marker) = &bash_start_marker {
-            bash_args(&script_path, marker)
+            bash_args(&script_path, marker, ssh_folder.as_deref())
         } else {
             shell.wrapper_file_args(&script_path)
         };
@@ -129,16 +167,21 @@ fn launch(
         workdir,
         environment,
         memory_mib,
+        capability.as_ref().map(|capability| capability.name()),
         &cancel(paths),
         &paths.exit,
         &paths.sandbox_unavailable,
     )?;
-    Ok(start(aft, &payload, || {
+    let output = || {
         Ok((
             Stdio::from(handles.clone_file(TaskArtifact::Stdout)?),
             Stdio::from(handles.clone_file(TaskArtifact::Stderr)?),
         ))
-    })?)
+    };
+    Ok(match local_call {
+        Some((job, _)) => start_suspended_in_job(aft, payload, job, output)?,
+        None => start(aft, &payload, output)?,
+    })
 }
 
 fn bash_start_marker() -> io::Result<String> {
@@ -150,22 +193,29 @@ fn bash_start_marker() -> io::Result<String> {
     ))
 }
 
-fn bash_args(script_path: &Path, marker: &str) -> Vec<String> {
+/// `first_path` goes in front of the folders Git Bash puts first in `PATH`.
+fn bash_args(script_path: &Path, marker: &str, first_path: Option<&str>) -> Vec<String> {
     // The isolated environment drops Bash startup hooks. Require the builtin
     // to write the marker before the user script can run, then restore its argv.
-    vec![
+    let mut args = vec![
         "--noprofile".into(),
         "--norc".into(),
         "-c".into(),
-        r#"builtin printf '%s' "$2" || exit $?; set -- "$1"; . "$1""#.into(),
+        r#"builtin printf '%s' "$2" || exit $?; [ -z "$3" ] || PATH="$3:$PATH"; set -- "$1"; . "$1""#.into(),
         "aft-bash".into(),
         script_path.display().to_string(),
         marker.into(),
-    ]
+    ];
+    args.extend(first_path.map(str::to_owned));
+    args
 }
 
 pub(super) fn prepare_temp(profile: &mut SandboxProfile, paths: &TaskPaths) -> io::Result<()> {
-    let temp = paths.io_dir.canonicalize()?.join("mxc-temp");
+    prepare_temp_in(profile, &paths.io_dir)
+}
+
+pub(super) fn prepare_temp_in(profile: &mut SandboxProfile, parent: &Path) -> io::Result<()> {
+    let temp = parent.canonicalize()?.join("mxc-temp");
     if profile.temp_dir != temp {
         std::fs::create_dir(&temp)?;
         profile.temp_dir = temp.clone();
@@ -223,6 +273,7 @@ pub(super) fn payload(
     workdir: &Path,
     environment: BTreeMap<OsString, OsString>,
     memory_mib: Option<u64>,
+    call_capability: Option<&str>,
     cancel: &Path,
     exit: &Path,
     failure: &Path,
@@ -253,6 +304,9 @@ pub(super) fn payload(
     if let Some(marker) = bash_start_marker {
         payload["bash_start_marker"] = json!(marker);
     }
+    if let Some(name) = call_capability {
+        payload["call_capability"] = json!(name);
+    }
     Ok(serde_json::to_vec(&payload)?)
 }
 
@@ -261,7 +315,7 @@ fn start(
     payload: &[u8],
     output: impl Fn() -> io::Result<(Stdio, Stdio)>,
 ) -> io::Result<std::process::Child> {
-    let mut child = start_process(aft, output)?;
+    let mut child = start_process(aft, 0, output)?;
     let wrote = child.stdin.take().expect("piped stdin").write_all(payload);
     if let Err(error) = wrote {
         let _ = child.kill();
@@ -272,9 +326,35 @@ fn start(
 }
 
 pub(super) fn start_provider(aft: &Path, payload: Vec<u8>) -> io::Result<std::process::Child> {
-    let mut child = start_process(aft, || Ok((Stdio::piped(), Stdio::piped())))?;
-    let mut stdin = child.stdin.take().expect("piped stdin");
+    let child = start_process(aft, 0, || Ok((Stdio::piped(), Stdio::piped())))?;
     // Begin supervision even if the launcher stalls before reading its request.
+    send_in_background(child, payload)
+}
+
+/// Create the launcher inside the call Job without letting it run. MXC starts the
+/// guest from this process, so the whole sandbox inherits the Job. The registry
+/// resumes the launcher once the call's proxy and agent accept that Job.
+fn start_suspended_in_job(
+    aft: &Path,
+    payload: Vec<u8>,
+    job: &crate::local_secret::windows_job::WindowsJob,
+    output: impl Fn() -> io::Result<(Stdio, Stdio)>,
+) -> io::Result<std::process::Child> {
+    let mut child = start_process(
+        aft,
+        windows_sys::Win32::System::Threading::CREATE_SUSPENDED,
+        output,
+    )?;
+    job.assign_keeping_suspended(&mut child)?;
+    // A suspended launcher reads nothing, so writing here could block forever.
+    send_in_background(child, payload)
+}
+
+fn send_in_background(
+    mut child: std::process::Child,
+    payload: Vec<u8>,
+) -> io::Result<std::process::Child> {
+    let mut stdin = child.stdin.take().expect("piped stdin");
     if let Err(error) = std::thread::Builder::new().spawn(move || stdin.write_all(&payload)) {
         let _ = child.kill();
         let _ = child.wait();
@@ -285,6 +365,7 @@ pub(super) fn start_provider(aft: &Path, payload: Vec<u8>) -> io::Result<std::pr
 
 fn start_process(
     aft: &Path,
+    extra_flags: u32,
     output: impl Fn() -> io::Result<(Stdio, Stdio)>,
 ) -> io::Result<std::process::Child> {
     let start = |flags| -> io::Result<std::process::Child> {
@@ -297,7 +378,7 @@ fn start_process(
             .stderr(stderr)
             .spawn_locked()
     };
-    let flags = NO_WINDOW | NEW_PROCESS_GROUP;
+    let flags = NO_WINDOW | NEW_PROCESS_GROUP | extra_flags;
     start(flags | BREAKAWAY_FROM_JOB).or_else(|error| {
         if error.raw_os_error() == Some(5) {
             start(flags)
@@ -330,6 +411,53 @@ pub fn quote(arg: &str) -> String {
 
 #[cfg(test)]
 #[test]
+fn mxc_payload_names_a_capability_only_for_a_local_secret_call() {
+    let temp = tempfile::tempdir().unwrap();
+    let profile = SandboxProfile::build(
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        temp.path().to_path_buf(),
+    )
+    .unwrap();
+    let build = |capability: Option<&str>| {
+        let path = Path::new(r"C:\control\file");
+        let environment = BTreeMap::new();
+        serde_json::from_slice::<serde_json::Value>(
+            &payload(
+                &profile,
+                "guest.exe".into(),
+                true,
+                None,
+                temp.path(),
+                environment,
+                None,
+                capability,
+                path,
+                path,
+                path,
+            )
+            .unwrap(),
+        )
+        .unwrap()
+    };
+    let ordinary = build(None);
+    assert!(ordinary.get("call_capability").is_none(), "{ordinary}");
+    let mut local = build(Some("aftSecretTest"));
+    let added = local.as_object_mut().unwrap().remove("call_capability");
+    assert_eq!(added, Some(json!("aftSecretTest")));
+    assert_eq!(
+        local, ordinary,
+        "local secrets changed another request field"
+    );
+}
+
+#[cfg(test)]
+#[test]
 fn windows_mxc_git_bash_marks_before_sourcing_the_script() {
     let bash = std::env::var_os("AFT_TEST_GIT_BASH")
         .map(PathBuf::from)
@@ -343,17 +471,31 @@ fn windows_mxc_git_bash_marks_before_sourcing_the_script() {
         .expect("Git Bash is required; set AFT_TEST_GIT_BASH if Git is not on PATH");
     let temp = tempfile::tempdir().unwrap();
     let script = crate::windows_path::normalize_windows_path(&temp.path().join("user script.sh"));
-    std::fs::write(&script, b"printf '<%s|%s|%s>' \"$0\" \"$#\" \"$1\"\n").unwrap();
+    std::fs::write(
+        &script,
+        b"printf '<%s|%s|%s|%s>' \"$0\" \"$#\" \"$1\" \"$PATH\"\n",
+    )
+    .unwrap();
     let marker = bash_start_marker().unwrap();
-    let output = Command::new(bash)
-        .env_clear()
-        .args(bash_args(&script, &marker))
-        .output()
-        .unwrap();
-
-    assert!(output.status.success(), "{output:?}");
+    let run = |first_path: Option<&str>| {
+        let output = Command::new(&bash)
+            .env_clear()
+            .args(bash_args(&script, &marker, first_path))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let output = String::from_utf8(output.stdout).unwrap();
+        let start = format!("{marker}<aft-bash|1|{}|", script.display());
+        let path = output
+            .strip_prefix(&start)
+            .and_then(|rest| rest.strip_suffix('>'));
+        path.unwrap_or_else(|| panic!("{start} is missing from {output}"))
+            .to_owned()
+    };
+    let ordinary = run(None);
+    assert!(!ordinary.is_empty() && !ordinary.starts_with(':'));
     assert_eq!(
-        output.stdout,
-        format!("{marker}<aft-bash|1|{}>", script.display()).as_bytes()
+        run(Some("/c/Windows/System32/OpenSSH")),
+        format!("/c/Windows/System32/OpenSSH:{ordinary}")
     );
 }

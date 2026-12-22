@@ -1333,6 +1333,7 @@ fn format_bash_status(
         if let Some(label) = person_note {
             text.push_str(&format!("\n[{label}]"));
         }
+        crate::commands::bash_orchestrate::append_input_advice(&mut text, data);
         return text;
     }
     if let Some(duration_ms) = data.get("duration_ms").and_then(Value::as_u64).filter(|_| {
@@ -1415,6 +1416,7 @@ fn format_bash_status(
             text.push('\n');
             text.push_str(preview);
         }
+        crate::commands::bash_orchestrate::append_input_advice(&mut text, data);
         if running {
             // Mirrors `runningTaskStatusHint` in the plugins.
             text.push_str(if worker_session && bash_watch_available {
@@ -1520,16 +1522,16 @@ fn format_write_response(data: &Value) -> String {
     if is_truthy_formatted(data) {
         output.push_str(" Auto-formatted.");
     }
-    let newer_version_kept = newer_version_kept(data);
+    let overtaken = overtaken_edit_notice(data);
     // With a newer version on disk, equal content says nothing about this write.
-    if data.get("no_op").and_then(Value::as_bool) == Some(true) && !newer_version_kept {
+    if data.get("no_op").and_then(Value::as_bool) == Some(true) && overtaken.is_none() {
         output.push_str(
             " No net change — the written content is byte-identical to what was already on disk.",
         );
     }
-    if newer_version_kept {
+    if let Some(notice) = overtaken {
         output.push_str("\n\n");
-        output.push_str(&crate::edit::newer_version_kept_notice(None));
+        output.push_str(&notice);
     }
     append_lsp_error_lines(&mut output, data, true);
     append_lsp_server_notes(&mut output, data);
@@ -1566,9 +1568,9 @@ fn format_edit_response(data: &Value) -> String {
         result.push_str("\n\n");
         result.push_str(&note);
     }
-    if newer_version_kept(data) {
+    if let Some(notice) = overtaken_edit_notice(data) {
         result.push_str("\n\n");
-        result.push_str(&crate::edit::newer_version_kept_notice(None));
+        result.push_str(&notice);
     } else if data.get("no_op").and_then(Value::as_bool) == Some(true)
         && data.get("rolled_back").and_then(Value::as_bool) != Some(true)
     {
@@ -1596,10 +1598,10 @@ fn github_comment_text(data: &Value) -> Option<String> {
     data.get("text").and_then(Value::as_str).map(str::to_string)
 }
 
-/// Someone else changed the file before it could be formatted, so this edit may
-/// no longer be in it.
-fn newer_version_kept(data: &Value) -> bool {
-    data.get("format_skipped_reason").and_then(Value::as_str) == Some("file_changed")
+/// The line for a single-file edit that someone else's change may have removed.
+fn overtaken_edit_notice(data: &Value) -> Option<String> {
+    let reason = data.get("format_skipped_reason").and_then(Value::as_str);
+    crate::edit::overtaken_edit_notice(reason, None)
 }
 
 fn format_glob_skip_reasons_note(reasons: Option<&Value>) -> Option<String> {
@@ -6020,6 +6022,26 @@ mod bash_companion_format_tests {
             text.contains("Task bash-1: running · remote job 0192a64a-1234-7000-8000-000000000001")
         );
         assert!(text.contains("queued on the runner (1 s)"));
+    }
+
+    #[test]
+    fn unaccepted_remote_status_keeps_the_advice_about_its_files() {
+        let advice = "advice about the files";
+        for (status, preview) in [("running", ""), ("starting", advice)] {
+            let text = status_text(
+                json!({
+                    "task_id": "bash-1",
+                    "status": status,
+                    "mode": "pipes",
+                    "output_preview": preview,
+                    "remote_phase_note": "The remote job is waiting for a free build host (3s so far).",
+                    "remote_input_advice": advice,
+                }),
+                None,
+            );
+            assert_eq!(text.lines().nth(1), Some(advice), "{text}");
+            assert_eq!(text.matches(advice).count(), 1, "{text}");
+        }
     }
 
     #[test]

@@ -16,7 +16,7 @@
 //! default). Each step prints its wall and CPU time and its peak resident
 //! size, and each refresh what its budget admitted, stage by stage.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -28,6 +28,8 @@ use crate::data_layer::refresh_budget::RECORD;
 
 #[cfg(target_os = "linux")]
 mod dispatch;
+#[cfg(target_os = "linux")]
+mod merges;
 #[cfg(all(target_os = "linux", feature = "test-hooks"))]
 pub(in crate::data_layer) mod slice_measure;
 
@@ -289,6 +291,55 @@ fn declaring_file(lang: Lang, n: usize, names: &[String]) -> (String, String) {
     (path, text)
 }
 
+/// Every declared method name with the files whose sites read it, those read
+/// by the most files first. Names read by fewer than ten files are left out.
+fn ranked_readers(checkout: &Checkout) -> Vec<(String, BTreeSet<String>)> {
+    let mut ranked = checkout
+        .inspect_engine(|live| {
+            let mut names = BTreeSet::new();
+            for path in live.inputs.parses.keys() {
+                if let Some((_, parse)) = live.inputs.parses.read(path) {
+                    for method in &parse.dispatch.methods {
+                        if ident(&method.name) {
+                            names.insert(method.name.clone());
+                        }
+                    }
+                }
+            }
+            names
+                .into_iter()
+                .filter_map(|name| {
+                    let files = live.method_site_readers(&name);
+                    (files.len() >= 10).then_some((name, files))
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap()
+        .unwrap();
+    ranked.sort_by_key(|(name, files)| (std::cmp::Reverse(files.len()), name.clone()));
+    ranked
+}
+
+/// Names of `ranked` that about `wanted` files read between them, and how
+/// many files do.
+fn names_read_by(ranked: &[(String, BTreeSet<String>)], wanted: usize) -> (Vec<String>, usize) {
+    let mut union = BTreeSet::new();
+    let mut chosen = Vec::new();
+    for (name, files) in ranked {
+        if union.len() >= wanted {
+            break;
+        }
+        // Skip a name that would overshoot the target by more than half.
+        let grown = union.union(files).count();
+        if grown > wanted + wanted / 2 && !chosen.is_empty() {
+            continue;
+        }
+        union.extend(files.iter().cloned());
+        chosen.push(name.clone());
+    }
+    (chosen, union.len())
+}
+
 #[test]
 #[ignore = "measurement; AFT_TEST_REFRESH_COST_PROJECT names a checkout to copy"]
 fn measure_method_reader_refreshes() {
@@ -336,33 +387,7 @@ fn measure_method_reader_refreshes() {
     refresh(&checkout, "warm engine, one comment edit");
     publish(&checkout, "warm 2");
 
-    // Every declared method name and the files whose sites read it.
-    let (readers, time) = timed(|| {
-        checkout
-            .inspect_engine(|live| {
-                let mut names = BTreeSet::new();
-                for path in live.inputs.parses.keys() {
-                    if let Some((_, parse)) = live.inputs.parses.read(path) {
-                        for method in &parse.dispatch.methods {
-                            if ident(&method.name) {
-                                names.insert(method.name.clone());
-                            }
-                        }
-                    }
-                }
-                names
-                    .into_iter()
-                    .filter_map(|name| {
-                        let files = live.method_site_readers(&name);
-                        (files.len() >= 10).then_some((name, files))
-                    })
-                    .collect::<BTreeMap<_, _>>()
-            })
-            .unwrap()
-            .unwrap()
-    });
-    let mut ranked = readers.iter().collect::<Vec<_>>();
-    ranked.sort_by_key(|(name, files)| (std::cmp::Reverse(files.len()), (*name).clone()));
+    let (ranked, time) = timed(|| ranked_readers(&checkout));
     eprintln!(
         "MEASURE method names with 10+ readers: {} ({time}); top: {}",
         ranked.len(),
@@ -376,24 +401,11 @@ fn measure_method_reader_refreshes() {
 
     for (n, target) in [0.05, 0.10, 0.25, 0.50, 0.75].into_iter().enumerate() {
         let wanted = (parsed as f64 * target) as usize;
-        let mut union = BTreeSet::new();
-        let mut chosen = Vec::new();
-        for (name, files) in &ranked {
-            if union.len() >= wanted {
-                break;
-            }
-            // Skip a name that would overshoot the target by more than half.
-            let grown = union.union(files).count();
-            if grown > wanted + wanted / 2 && !chosen.is_empty() {
-                continue;
-            }
-            union.extend(files.iter().cloned());
-            chosen.push((*name).clone());
-        }
+        let (chosen, readers) = names_read_by(&ranked, wanted);
         let label = format!(
             "target {:.0}% ({} readers by {} names)",
             target * 100.0,
-            union.len(),
+            readers,
             chosen.len()
         );
         let (path, text) = declaring_file(lang, n, &chosen);

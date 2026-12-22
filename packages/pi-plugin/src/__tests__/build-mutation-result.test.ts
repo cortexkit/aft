@@ -56,6 +56,20 @@ describe("buildMutationResult", () => {
     }
   });
 
+  test("says once that the file was deleted, with or without the server's text", () => {
+    const response = {
+      replacements: 1,
+      formatted: false,
+      format_skipped_reason: "file_deleted",
+      diff: { additions: 0, deletions: 1 },
+    };
+    const serverText =
+      "Edited (+0/-1).\n\nThe file was deleted before it could be formatted, so the edit is gone.";
+    for (const reply of [response, { ...response, text: serverText }]) {
+      expect(buildMutationResult(reply).content).toEqual([{ type: "text", text: serverText }]);
+    }
+  });
+
   test("produces a real Pi-style diff when before/after are present", () => {
     const result = buildMutationResult({
       replacements: 1,

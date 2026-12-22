@@ -54,6 +54,20 @@ fn mxc_policy_active_levels_allow_public_egress_and_host_loopback() {
 }
 
 #[test]
+fn mxc_call_capability_changes_only_a_local_secret_request() {
+    let compiled = compile(&profile(SandboxMode::Strict), Egress::Allow)
+        .unwrap()
+        .unwrap();
+    let mut request = compiled.clone();
+    grant_call_capability(&mut request, None);
+    assert_eq!(request.to_string(), compiled.to_string());
+    grant_call_capability(&mut request, Some("aftSecretTest"));
+    let added = request.as_object_mut().unwrap().remove("processContainer");
+    assert_eq!(added, Some(json!({"capabilities": ["aftSecretTest"]})));
+    assert_eq!(request, compiled);
+}
+
+#[test]
 fn mxc_policy_deny_egress_retains_loopback_and_encodes_port_rules() {
     let mut profile = profile(SandboxMode::Strict);
     profile.loopback_tcp_connect_deny = vec![4226, 4226, 4227];

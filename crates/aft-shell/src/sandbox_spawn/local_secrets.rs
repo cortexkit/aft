@@ -14,28 +14,27 @@ impl PreparedTask {
 }
 
 impl SpawnPlan {
-    pub(crate) fn local_secret_writable_roots(&self) -> Vec<PathBuf> {
+    /// The files and folders that a strict sandbox lets the call write. `None` means
+    /// that no strict sandbox limits its writes.
+    pub(crate) fn local_secret_strict_write_roots(&self) -> Option<Vec<PathBuf>> {
         match self.policy() {
-            Self::Launcher { profile, .. } => {
-                if profile.mode != SandboxMode::Strict {
-                    return vec![PathBuf::from("/")];
-                }
+            Self::Launcher { profile, .. } if profile.mode == SandboxMode::Strict => Some(
                 profile
                     .write_allow_roots()
                     .into_iter()
                     .chain(profile.writable_files.iter().map(PathBuf::as_path))
                     .chain(profile.data_policy.write_allow.iter().map(PathBuf::as_path))
                     .map(Path::to_path_buf)
-                    .collect()
-            }
-            _ => vec![PathBuf::from("/")],
+                    .collect(),
+            ),
+            _ => None,
         }
     }
 
     pub(crate) fn local_secret_strict_trust(&self) -> bool {
         matches!(self.policy(), Self::Launcher { profile, .. }
-            if profile.v == crate::sandbox_profile::SANDBOX_PROFILE_VERSION && profile.mode == SandboxMode::Strict && profile.temp_dir.is_absolute()
-                && self.local_secret_writable_roots().iter().all(|path| path.is_absolute()))
+            if profile.v == crate::sandbox_profile::SANDBOX_PROFILE_VERSION && profile.temp_dir.is_absolute()
+                && self.local_secret_strict_write_roots().is_some_and(|roots| roots.iter().all(|path| path.is_absolute())))
     }
 
     pub(crate) fn local_secret_without_sandbox(&self) -> bool {

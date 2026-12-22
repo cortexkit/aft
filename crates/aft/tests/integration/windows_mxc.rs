@@ -6,6 +6,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+#[path = "windows_mxc/secrets.rs"]
+mod secrets;
+
 const SESSION: &str = "windows-mxc-integration";
 
 struct Fixture {
@@ -675,6 +678,19 @@ fn windows_mxc_refuses_vault_secrets_before_running_the_command() {
     assert_eq!(result["code"], "secrets_sandbox_required", "{result}");
     assert_eq!(result["message"], "Vault secrets in commands aren't supported in the Windows sandbox yet. The command didn't run.", "{result}");
     assert!(!fixture.project.join("vault.txt").exists());
+}
+
+/// The ssh client in Windows exits with 255 and no message when `ProgramData` is
+/// missing from its environment.
+#[test]
+fn windows_mxc_runs_the_ssh_client_in_windows() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let mut aft = fixture.daemon(false, 0);
+    let command =
+        r#"cmd.exe /c "$env:SystemRoot\System32\OpenSSH\ssh.exe -V 2>&1"; exit $LASTEXITCODE"#;
+    expect(&mut aft, command, "OpenSSH_for_Windows_", 0);
 }
 
 #[test]

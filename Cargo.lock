@@ -950,6 +950,7 @@ dependencies = [
  "parking_lot",
  "portable-pty",
  "rayon",
+ "rcgen",
  "regex",
  "ring",
  "rusqlite",
@@ -979,6 +980,7 @@ dependencies = [
  "url",
  "which",
  "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]

@@ -16,6 +16,8 @@ use crate::callgraph_store::join::{CallgraphBlob, ResolutionStatus};
 
 #[path = "incremental_rust_scope_tests.rs"]
 mod rust_scope;
+#[path = "incremental_use_tests.rs"]
+mod rust_use;
 
 #[test]
 fn refresh_memory_guard_checks_inside_one_large_site_batch() {

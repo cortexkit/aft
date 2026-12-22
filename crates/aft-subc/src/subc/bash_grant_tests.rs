@@ -51,7 +51,12 @@ fn bash_permissions_unknown_cwd_reason_in_consent() {
     );
     let body = bash_elicitation_request_body(command, &asks);
     let reason = crate::bash_permissions::scan::UNKNOWN_CWD_PERMISSION_REASON;
-    assert!(body["params"]["message"].as_str().unwrap().contains(reason));
+    let message = body["params"]["message"].as_str().unwrap();
+    assert!(message.contains(reason));
+    let choice = &body["params"]["requestedSchema"]["properties"]["decision"]["description"];
+    for text in [message, choice.as_str().unwrap()] {
+        assert!(!crate::local_secret::approval::says_agent(text), "{text}");
+    }
     let forwarded = body["params"]["_meta"]["aft"]["asks"].as_array().unwrap();
     let exact = forwarded
         .iter()

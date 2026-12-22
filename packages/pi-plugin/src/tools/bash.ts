@@ -588,6 +588,8 @@ interface BashStatusDetails {
   live_descendants_summary?: string;
   /** Text note saying which phase a still-running remote task has reached on the build server. */
   remote_phase_note?: string;
+  /** Whether the files of a remote task that is not accepted yet may change. */
+  remote_input_advice?: string;
   /** The build server's assigned job ID, present after it accepts a remote task. */
   remote_job_id?: string;
   waited?: BashStatusWaited;
@@ -2214,6 +2216,9 @@ ${formatWaitSummary(taskId, details.waited, details, watchRole)}`;
     if (isTerminalStatus(details.status) && details.output_preview) {
       text += `
 ${details.output_preview}`;
+    }
+    if (details.remote_input_advice && !text.includes(details.remote_input_advice)) {
+      text += `\n${details.remote_input_advice}`;
     }
     // A worker whose watch returned while the task still runs has already
     // been told to watch again; adding "don't poll" would contradict it.

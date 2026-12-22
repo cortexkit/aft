@@ -7,6 +7,8 @@ pub const GH_SHIM_BINARY_ENV: &str = "AFT_GH_SHIM_BINARY";
 /// Environment variable that carries the ticket into a spawned command.
 pub const GH_SHIM_TICKET_ENV: &str = "AFT_GH_SHIM_TICKET";
 /// Restriction hint added only by worker launch planning. It cannot grant identity.
+/// `ck motor` reads it too, to keep a command for main agents out of worker
+/// shells, so the name and the value `1` must stay.
 pub const GH_SHIM_WORKER_ENV: &str = "AFT_GH_SHIM_WORKER";
 /// Set to `1` by the daemon exactly when its resolved configuration (which
 /// honours `harnesses.<name>.github.shim`) put the shim on a child's `PATH`.
