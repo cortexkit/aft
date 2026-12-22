@@ -8367,7 +8367,7 @@ mod grant_path_tests {
         let prepared_while_queued = prepare();
         let queued = text(prepare());
         assert!(
-            queued.starts_with("The command hasn't started yet, after 10 minutes, so"),
+            queued.starts_with(&format!("The command hasn't started yet, after 10 minutes; it keeps waiting in the background as {task_id} and was not killed.")),
             "{queued}"
         );
         assert!(!queued.contains("It has run for"), "{queued}");
@@ -8383,7 +8383,7 @@ mod grant_path_tests {
         .await;
         let running = text(prepared_while_queued);
         assert!(
-            running.starts_with("The command is still running after 10 minutes, so"),
+            running.starts_with(&format!("The command is still running after 10 minutes, so it now runs in the background as {task_id}; it was not killed.")),
             "{running}"
         );
         assert!(running.contains("It has run for 600s."), "{running}");

@@ -1345,8 +1345,13 @@ impl WatchJob {
                 ));
             }
             WaitReason::Timeout => {
+                let state = if snapshot.remote_not_started {
+                    "hasn't started yet"
+                } else {
+                    "is still running"
+                };
                 text.push_str(&format!(
-                    "\n{waited_text}; timeout reached without match. The command is still running; this is not a failure. Watch again, do other work, or end your turn: the completion reminder wakes you."
+                    "\n{waited_text}; timeout reached without match. The command {state}; this is not a failure. Watch again, do other work, or end your turn: the completion reminder wakes you."
                 ));
             }
             WaitReason::Exited => {
@@ -1783,11 +1788,15 @@ mod tests {
             scan_incomplete: false,
             output_skipped: false,
         };
-        let pattern = job.pattern.take();
+        let pattern = || {
+            let never = regex::bytes::Regex::new("NEVER").unwrap();
+            Some(WaitPattern::Substring(never, 5))
+        };
         for (worker, pattern, not_started, started) in [
             (false, None, "Not started yet after 8451ms of waiting (limit 8400ms).", "Still running after 8451ms of waiting (limit 8400ms)."),
             (true, None, "Not started yet after 8451ms of waiting (limit 8400ms). Call bash_watch again", "Still running after 8451ms of waiting (limit 8400ms). It has run for 10 minutes. Call bash_watch again"),
-            (true, pattern, "The command hasn't started yet, after 8.5s of watching; this is not a failure. Call bash_watch(", "The command is still running after 8.5s of watching; this is not a failure. It has run for 10 minutes. Call bash_watch("),
+            (true, pattern(), "The command hasn't started yet, after 8.5s of watching; this is not a failure. Call bash_watch(", "The command is still running after 8.5s of watching; this is not a failure. It has run for 10 minutes. Call bash_watch("),
+            (false, pattern(), "timeout reached without match. The command hasn't started yet; this is not a failure. Watch again", "timeout reached without match. The command is still running; this is not a failure. Watch again"),
         ] {
             job.worker = worker;
             job.pattern = pattern;

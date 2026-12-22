@@ -443,7 +443,7 @@ function formatWatchResultText(
         notStarted,
       })}`;
     } else if (waited.reason === "timeout") {
-      text += `\n${waitedText}; timeout reached without match. ${watchTimeoutSteer()}`;
+      text += `\n${waitedText}; timeout reached without match. ${watchTimeoutSteer(notStarted)}`;
     } else if (waited.reason === "unavailable") {
       text += `\n${waitedText}; ${watchUnavailableSteer(role)}`;
     } else if (waited.reason === "aborted") {

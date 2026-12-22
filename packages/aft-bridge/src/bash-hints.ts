@@ -249,11 +249,12 @@ export function formatWatchWaited(
 /**
  * Appended to a primary's bash_watch reply whose sync deadline passed without
  * a match. The deadline is a property of the watch, not of the command, so the
- * caller is told the command is still running and that the completion
- * reminder wakes it. A worker gets {@link workerWatchStillRunning} instead.
+ * caller is told the command is still running, or that a build-server job has
+ * not started its command yet, and that the completion reminder wakes it. A worker gets {@link workerWatchStillRunning} instead.
  */
-export function watchTimeoutSteer(): string {
-  return "The command is still running; this is not a failure. Watch again, do other work, or end your turn: the completion reminder wakes you.";
+export function watchTimeoutSteer(notStarted = false): string {
+  const state = notStarted ? "hasn't started yet" : "is still running";
+  return `The command ${state}; this is not a failure. Watch again, do other work, or end your turn: the completion reminder wakes you.`;
 }
 
 /** A duration in words: whole minutes as minutes, anything else in seconds. */

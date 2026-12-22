@@ -360,13 +360,13 @@ fn wait_limit_message(
     // A job still waiting for its machine must not be described as running.
     let opening = match (caller, ran_ms) {
         (WaitLimitCaller::Primary, Some(_)) => {
-            format!("The wait ended; the command is still running in the background as {task_id}")
+            format!("The wait ended; the command is still running in the background as {task_id}.")
         }
         (WaitLimitCaller::Primary, None) => {
-            format!("The wait ended; the command hasn't started yet, after {limit}")
+            format!("The wait ended; the command hasn't started yet, after {limit}. It keeps waiting in the background as {task_id}.")
         }
-        (_, Some(_)) => format!("The command is still running after {limit}"),
-        (_, None) => format!("The command hasn't started yet, after {limit}"),
+        (_, Some(_)) => format!("The command is still running after {limit}, so it now runs in the background as {task_id}; it was not killed."),
+        (_, None) => format!("The command hasn't started yet, after {limit}; it keeps waiting in the background as {task_id} and was not killed."),
     };
     let output = match tail.map(str::trim_end) {
         None => format!(
@@ -388,13 +388,13 @@ fn wait_limit_message(
     };
     match caller {
         WaitLimitCaller::RunnerWorker => format!(
-            "{opening}, so it now runs in the background as {task_id}; it was not killed. Its result reaches you when it ends, even after you end your turn.{ran} {next_step}, or stop it with bash_kill({{ {task_arg}: \"{task_id}\" }}) if it should have finished by now. Don't report a result until it finishes.\n{output}"
+            "{opening} Its result reaches you when it ends, even after you end your turn.{ran} {next_step}, or stop it with bash_kill({{ {task_arg}: \"{task_id}\" }}) if it should have finished by now. Don't report a result until it finishes.\n{output}"
         ),
         WaitLimitCaller::PluginWorker => format!(
-            "{opening}, so it now runs in the background as {task_id}; it was not killed.{ran} It won't wake you when it finishes. {next_step}, or stop it with bash_kill({{ {task_arg}: \"{task_id}\" }}) if it should have finished by now. Don't report a result until it finishes.\n{output}"
+            "{opening}{ran} It won't wake you when it finishes. {next_step}, or stop it with bash_kill({{ {task_arg}: \"{task_id}\" }}) if it should have finished by now. Don't report a result until it finishes.\n{output}"
         ),
         WaitLimitCaller::Primary => format!(
-            "{opening}. A completion notice will bring the result.{ran} Don't poll bash_status. {next_step}, or stop it with bash_kill({{ {task_arg}: \"{task_id}\" }}) if it should have finished by now. Don't report a result until it finishes.\n{output}"
+            "{opening} A completion notice will bring the result.{ran} Don't poll bash_status. {next_step}, or stop it with bash_kill({{ {task_arg}: \"{task_id}\" }}) if it should have finished by now. Don't report a result until it finishes.\n{output}"
         ),
     }
 }
@@ -2728,18 +2728,18 @@ mod tests {
         for (caller, started, not_started) in [
             (
                 WaitLimitCaller::RunnerWorker,
-                "The command is still running after 10 minutes, so it now runs in the background as bash-1;",
-                "The command hasn't started yet, after 10 minutes, so it now runs in the background as bash-1;",
+                "The command is still running after 10 minutes, so it now runs in the background as bash-1; it was not killed.",
+                "The command hasn't started yet, after 10 minutes; it keeps waiting in the background as bash-1 and was not killed.",
             ),
             (
                 WaitLimitCaller::PluginWorker,
-                "The command is still running after 10 minutes, so it now runs in the background as bash-1;",
-                "The command hasn't started yet, after 10 minutes, so it now runs in the background as bash-1;",
+                "The command is still running after 10 minutes, so it now runs in the background as bash-1; it was not killed.",
+                "The command hasn't started yet, after 10 minutes; it keeps waiting in the background as bash-1 and was not killed.",
             ),
             (
                 WaitLimitCaller::Primary,
-                "The wait ended; the command is still running in the background as bash-1. A completion",
-                "The wait ended; the command hasn't started yet, after 10 minutes. A completion",
+                "The wait ended; the command is still running in the background as bash-1. A completion notice will bring the result.",
+                "The wait ended; the command hasn't started yet, after 10 minutes. It keeps waiting in the background as bash-1. A completion notice will bring the result.",
             ),
         ] {
             let running = format_worker_wait_limit_message(

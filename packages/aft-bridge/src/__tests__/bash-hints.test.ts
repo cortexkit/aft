@@ -22,6 +22,7 @@ import {
   taskKillDeadlineWithinHandoffMargin,
   type WatchCallerRole,
   watchPollDelayMs,
+  watchTimeoutSteer,
   workerBackgroundTaskNote,
   workerWatchStillRunning,
 } from "../bash-hints.js";
@@ -322,6 +323,10 @@ describe("worker still-running texts", () => {
         " It has run for 11 minutes.",
         "",
       ),
+    );
+    expect(watchTimeoutSteer()).toStartWith("The command is still running; this is not a failure.");
+    expect(watchTimeoutSteer(true)).toBe(
+      watchTimeoutSteer().replace("is still running", "hasn't started yet"),
     );
     expect(formatWatchWaited(8_451, 8_400, undefined, true, true)).toBe(
       "Not started yet after 8451ms of waiting (limit 8400ms)",

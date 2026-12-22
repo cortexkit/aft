@@ -2162,7 +2162,7 @@ function formatWaitSummary(
   if (waited.reason === "timeout") {
     // A watch deadline is not a failure of the command; the steer tells the
     // caller so.
-    return `${waitedText}; timeout reached without match. ${watchTimeoutSteer()}`;
+    return `${waitedText}; timeout reached without match. ${watchTimeoutSteer(details.remote_not_started)}`;
   }
   if (waited.reason === "unavailable") {
     return `${waitedText}; ${watchUnavailableSteer(watchRole.role)}`;
