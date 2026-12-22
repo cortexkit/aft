@@ -133,3 +133,44 @@ fn ignored_files_in_tool_folders_stay_out() {
         Vec::<String>::new()
     );
 }
+
+const CALLER: &str = "import { sink } from './sink';\nexport function press() { sink(); }\n";
+
+/// macOS and Windows open a file by either case of its name.
+#[cfg(any(target_os = "macos", windows))]
+#[test]
+fn a_rename_that_changes_only_letter_case_leaves_one_member() {
+    let project = Project::new(&[
+        ("sink.ts", "export function sink() {}\n"),
+        ("Button.ts", CALLER),
+        ("Parts/part.ts", "export function part() {}\n"),
+    ]);
+    let (_store, checkout) = project.index();
+    std::fs::rename(
+        project.root.join("Button.ts"),
+        project.root.join("button.ts"),
+    )
+    .unwrap();
+    std::fs::rename(project.root.join("Parts"), project.root.join("parts")).unwrap();
+    // The watcher reports both names of a rename.
+    project.deliver(&checkout, &["Button.ts", "button.ts", "Parts", "parts"]);
+    let (_cold_store, cold) = project.index();
+    assert_eq!(members(&checkout), members(&cold));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_replaced_by_a_symlink_leaves_the_index() {
+    let project = Project::new(&[
+        ("sink.ts", "export function sink() {}\n"),
+        ("app.ts", CALLER),
+        ("other.ts", "export function other() {}\n"),
+    ]);
+    let (_store, checkout) = project.index();
+    let link = project.root.join("link");
+    std::os::unix::fs::symlink("other.ts", &link).unwrap();
+    std::fs::rename(&link, project.root.join("app.ts")).unwrap();
+    project.deliver(&checkout, &["link", "app.ts"]);
+    let (_cold_store, cold) = project.index();
+    assert_eq!(members(&checkout), members(&cold));
+}

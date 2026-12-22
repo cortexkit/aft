@@ -481,10 +481,6 @@ impl WatcherBatchMetadata {
     }
 }
 
-pub fn canonicalize_watcher_path(path: PathBuf) -> PathBuf {
-    intake::canonicalize_watcher_path(path)
-}
-
 pub(crate) fn watcher_path_is_ignored_by_matcher(
     matcher: &SharedGitignore,
     path: &Path,
@@ -2585,7 +2581,7 @@ where
 {
     let raw_paths = raw_paths
         .into_iter()
-        .map(canonicalize_watcher_path)
+        .flat_map(intake::watcher_path_names)
         .collect::<BTreeSet<_>>();
     filter_canonical_paths(config, matcher, raw_paths)
 }
@@ -3238,8 +3234,8 @@ impl WatcherFilterThread {
     ) -> bool {
         for (index, path) in paths.into_iter().enumerate() {
             // Drop high-churn ignored dirs (target/, node_modules/)
-            // on the RAW path before canonicalizing. `canonicalize_watcher_path`
-            // is a realpath syscall; a build floods FSEvents with hundreds of
+            // on the RAW path before canonicalizing, which is a realpath
+            // syscall; a build floods FSEvents with hundreds of
             // thousands of target/ paths, and paying a syscall per path only to
             // discard them later pegged this single watcher thread. The full
             // filter still drops these (watcher_path_is_infra_skip), so this is a
@@ -3260,24 +3256,25 @@ impl WatcherFilterThread {
             // /private/var aliasing and matches the callgraph/semantic/search
             // cache keys. Same-file repeats within the window still dedup here;
             // the high-churn flood is already dropped above, before this syscall.
-            let path = self.intake.canonicalize(&self.config.project_root, path);
-            // Published before the flush window ends so that call-graph
-            // answers in the meantime already know these files are changing.
-            self.config
-                .counters
-                .note_unflushed_paths(std::iter::once(&path));
-            #[cfg(feature = "test-timing-hooks")]
-            note_watcher_intake_for_test(&path);
-            let fresh = self.raw_paths.insert(path.clone());
-            if index < removed {
-                self.removed_paths.insert(path.clone());
-            }
-            if content_only && (fresh || self.content_only_paths.contains(&path)) {
-                self.content_only_paths.insert(path);
-            } else {
-                // A create followed by a write is still a create, even when the
-                // debounce window collapses both events to one path.
-                self.content_only_paths.remove(&path);
+            for path in self.intake.names(&self.config.project_root, path) {
+                // Published before the flush window ends so that call-graph
+                // answers in the meantime already know these files are changing.
+                self.config
+                    .counters
+                    .note_unflushed_paths(std::iter::once(&path));
+                #[cfg(feature = "test-timing-hooks")]
+                note_watcher_intake_for_test(&path);
+                let fresh = self.raw_paths.insert(path.clone());
+                if index < removed {
+                    self.removed_paths.insert(path.clone());
+                }
+                if content_only && (fresh || self.content_only_paths.contains(&path)) {
+                    self.content_only_paths.insert(path);
+                } else {
+                    // A create followed by a write is still a create, even when the
+                    // debounce window collapses both events to one path.
+                    self.content_only_paths.remove(&path);
+                }
             }
         }
         if !self.raw_paths.is_empty() && self.flush_deadline.is_none() {

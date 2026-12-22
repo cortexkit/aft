@@ -26,6 +26,30 @@ pub(super) fn canonicalize_watcher_path(path: PathBuf) -> PathBuf {
     resolve_watcher_path(&path).map_or(path, |(resolved, _)| resolved)
 }
 
+/// The names one event path stands for: the path resolved whole, and the
+/// event's own name in its resolved folder when that is another path. The two
+/// differ when a rename changed only the letter case, on a filesystem that
+/// finds the file by either name, and when the name is a symlink now. The
+/// index may still hold the event's own name, and other readers know control
+/// files such as Git's `HEAD` by their resolved name.
+pub(super) fn watcher_path_names(path: PathBuf) -> impl Iterator<Item = PathBuf> {
+    let resolved = canonicalize_watcher_path(path.clone());
+    let own = own_name(&path, &resolved);
+    std::iter::once(resolved).chain(own)
+}
+
+fn own_name(raw: &Path, resolved: &Path) -> Option<PathBuf> {
+    // The system reports most paths resolved already, which needs no further
+    // system call.
+    if raw == resolved {
+        return None;
+    }
+    let own = std::fs::canonicalize(raw.parent()?)
+        .ok()?
+        .join(raw.file_name()?);
+    (own != resolved).then_some(own)
+}
+
 #[derive(Default)]
 pub(super) struct Intake {
     pub(super) attachment_root: Option<PathBuf>,
@@ -47,6 +71,17 @@ impl Intake {
             self.batch.counts.raw_high_churn_skips += 1;
         }
         skip
+    }
+
+    /// See [`watcher_path_names`].
+    pub(super) fn names(
+        &mut self,
+        root: &Path,
+        raw: PathBuf,
+    ) -> impl Iterator<Item = PathBuf> + use<> {
+        let resolved = self.canonicalize(root, raw.clone());
+        let own = own_name(&raw, &resolved);
+        std::iter::once(resolved).chain(own)
     }
 
     pub(super) fn canonicalize(&mut self, root: &Path, raw: PathBuf) -> PathBuf {

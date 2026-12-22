@@ -35,14 +35,14 @@ pub mod meaning;
 pub mod old_index;
 #[doc(hidden)]
 pub mod outline;
+#[cfg(test)]
+mod outside_change_tests;
 pub(crate) mod overlay;
 #[doc(hidden)]
 pub mod parent;
 #[doc(hidden)]
 pub mod parent_query;
 pub mod parent_session;
-#[cfg(test)]
-mod outside_change_tests;
 #[cfg(test)]
 mod publication_tests;
 #[doc(hidden)]
