@@ -22,7 +22,8 @@ fn with_home(test: &str, run: impl FnOnce(&Path)) {
     if let Some(root) = std::env::var_os(ROOT) {
         return run(Path::new(&root));
     }
-    let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/scratch");
+    let package = std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR");
+    let scratch = Path::new(&package).join("../../target/scratch");
     std::fs::create_dir_all(&scratch).unwrap();
     let root = tempfile::tempdir_in(scratch.canonicalize().unwrap()).unwrap();
     std::fs::create_dir_all(root.path().join("home/.ssh")).unwrap();
