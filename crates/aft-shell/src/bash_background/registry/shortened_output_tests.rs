@@ -132,6 +132,24 @@ fn single_line_json_is_shown_once() {
 }
 
 #[test]
+fn playwright_run_with_every_test_skipped_is_not_reported_as_passed() {
+    let stdout = "\nRunning 5 tests using 1 worker\n\n  -  1 a.spec.ts:3:5 › one\n  -  2 a.spec.ts:4:5 › two\n  -  3 a.spec.ts:5:5 › three\n  -  4 a.spec.ts:6:5 › four\n  -  5 a.spec.ts:7:5 › five\n\n  5 skipped\n";
+    let (text, _) = reply_text("npx playwright test", stdout, "", 0);
+    assert!(!text.contains("5 tests passed"), "{text}");
+}
+
+#[test]
+fn find_with_an_action_does_not_claim_no_matches() {
+    for command in [
+        "find . -name '*.tmp' -delete",
+        "find . -name '*.tmp' -exec rm {} +",
+    ] {
+        let (text, _) = reply_text(command, "", "", 0);
+        assert!(!text.contains("no matches"), "{command}: {text}");
+    }
+}
+
+#[test]
 fn wrapper_script_keeps_its_own_error_beside_a_tool_summary() {
     let stdout = "lint: 3 files\nERROR: migration 0042 failed to apply\nmypy src\nSuccess: no issues found in 12 source files\nstep 4\nstep 5\nstep 6\nstep 7\nstep 8\nall steps finished\n";
     let (text, _) = reply_text("./scripts/check.sh", stdout, "", 0);
@@ -143,4 +161,36 @@ fn printed_log_keeps_errors_beside_a_compiler_diagnostic() {
     let log = "step one ok\nsrc/a.ts(1,2): error TS2322: bad\nDEPLOY ABORTED: token expired\nother\nl5\nl6\nl7\nl8\nl9\n";
     let (text, _) = reply_text("cat build.log", log, "", 0);
     assert!(text.contains("DEPLOY ABORTED"), "{text}");
+}
+
+#[test]
+fn terraform_plan_keeps_changes_made_outside_terraform() {
+    let stdout = "Refreshing state...\nNote: Objects have changed outside of Terraform\n\nTerraform detected the following changes made outside of Terraform since the last \"terraform apply\":\n\n  # aws_db_instance.main has been deleted\n  - resource \"aws_db_instance\" \"main\" {\n      - id = \"db-1\" -> null\n    }\n\nWarning: Argument is deprecated\n\n  on main.tf line 4: use other_argument instead\n\nNo changes. Your infrastructure still matches the configuration.\n";
+    let (text, _) = reply_text("terraform plan", stdout, "", 0);
+    assert!(text.contains("has been deleted"), "{text}");
+}
+
+#[test]
+fn terraform_show_does_not_claim_no_changes() {
+    let stdout = "# release_notes:\nresource \"x\" \"y\" {\n    text = \"No changes. Ship it\"\n    size = 4\n}\n";
+    let (text, _) = reply_text("terraform show", stdout, "", 0);
+    assert!(!text.contains("terraform: no changes"), "{text}");
+}
+
+#[test]
+fn next_build_keeps_its_warnings() {
+    let stdout = "   ▲ Next.js 14.1.0\n\n   Creating an optimized production build ...\n ⚠ Compiled with warnings\n\n./src/a.ts\nAttempted import error: 'x' is not exported from './b'.\n\n   Linting and checking validity of types ...\n   Collecting page data ...\n   Generating static pages (0/5) ...\n ✓ Generating static pages (5/5)\n   Finalizing page optimization ...\n\nRoute (app)                              Size     First Load JS\n┌ ○ /                                    5 kB          90 kB\n└ ○ /about                               1 kB          85 kB\n+ First Load JS shared by all            84 kB\n\n○  (Static)  prerendered as static content\n";
+    let (text, _) = reply_text("npx next build", stdout, "", 0);
+    assert!(text.contains("Attempted import error"), "{text}");
+}
+
+#[test]
+fn rg_for_the_word_find_keeps_its_matches() {
+    let stdout: String = (1..=8)
+        .map(|n| format!("src/a.rs:{n}:fn find{n}()\n"))
+        .collect();
+    let (text, _) = reply_text("rg find src", &stdout, "", 0);
+    for line in stdout.lines() {
+        assert!(text.contains(line), "{line} is missing from:\n{text}");
+    }
 }

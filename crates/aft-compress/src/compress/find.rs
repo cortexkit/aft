@@ -9,7 +9,7 @@ pub struct FindCompressor;
 
 impl Compressor for FindCompressor {
     fn matches(&self, command: &str) -> bool {
-        command_tokens(command).any(|token| token == "find")
+        super::runs_program(command, "find")
     }
 
     fn compress_with_exit_code(
@@ -20,7 +20,9 @@ impl Compressor for FindCompressor {
     ) -> CompressionResult {
         let stripped = strip_ansi(output);
         if stripped.trim().is_empty() {
-            if matches!(exit_code, Some(code) if code != 0) {
+            // Silence only means "no matches" when a match would have been
+            // printed here.
+            if matches!(exit_code, Some(code) if code != 0) || !prints_matches(command) {
                 return GenericCompressor::compress_output(output).into();
             }
             return CompressionResult::new("find: no matches");
@@ -30,24 +32,27 @@ impl Compressor for FindCompressor {
     }
 }
 
-fn command_tokens(command: &str) -> impl Iterator<Item = String> + '_ {
-    command
-        .split_whitespace()
-        .map(|token| token.trim_matches(|ch| matches!(ch, '\'' | '"')))
-        .filter(|token| {
-            !matches!(
-                *token,
-                "npx" | "pnpm" | "yarn" | "bun" | "bunx" | "exec" | "-m"
-            )
-        })
-        .map(|token| {
-            token
-                .rsplit(['/', '\\'])
-                .next()
-                .unwrap_or(token)
-                .trim_end_matches(".cmd")
-                .to_string()
-        })
+/// Whether every match of this `find` command would show up in its output. An
+/// action such as `-delete` works on matches without printing them, `-quit`
+/// ends the search, and a redirect sends the list elsewhere.
+fn prints_matches(command: &str) -> bool {
+    !command.split_whitespace().any(|token| {
+        matches!(
+            token,
+            "-delete"
+                | "-exec"
+                | "-execdir"
+                | "-ok"
+                | "-okdir"
+                | "-fprint"
+                | "-fprint0"
+                | "-fprintf"
+                | "-fls"
+                | "-quit"
+        ) || token.starts_with('>')
+            || token.starts_with("1>")
+            || token.starts_with("&>")
+    })
 }
 
 fn compress_find_paths(_command: &str, output: &str) -> String {
@@ -110,7 +115,9 @@ mod tests {
     fn matches_find_invocations() {
         let c = FindCompressor;
         assert!(c.matches("find src -name '*.ts'"));
+        assert!(c.matches("timeout 5 find src"));
         assert!(!c.matches("findstr"));
+        assert!(!c.matches("rg find src"));
     }
 
     #[test]
@@ -118,6 +125,24 @@ mod tests {
         let c = FindCompressor;
         let r = c.compress_with_exit_code("find . -name missing", "", None);
         assert_eq!(r.text, "find: no matches");
+    }
+
+    #[test]
+    fn silent_find_with_an_action_or_a_redirect_is_not_no_matches() {
+        for command in [
+            "find . -name '*.tmp' -delete",
+            "find . -name '*.tmp' -exec rm {} +",
+            "find . -name '*.tmp' -fprintf out.txt '%p'",
+            "find . -name '*.rs' > files.txt",
+            "find . -name '*.rs' >files.txt",
+        ] {
+            let result = FindCompressor.compress_with_exit_code(command, "", Some(0));
+            assert_eq!(result.text, "", "{command}");
+        }
+        for command in ["find . -name x 2>/dev/null", "find . -name x 2>&1"] {
+            let result = FindCompressor.compress_with_exit_code(command, "", Some(0));
+            assert_eq!(result.text, "find: no matches", "{command}");
+        }
     }
 
     #[test]

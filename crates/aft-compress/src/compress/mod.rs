@@ -986,6 +986,14 @@ pub fn normalize_command_for_dispatch(command: &str) -> Option<String> {
     }
 }
 
+/// Whether `command` runs `program` itself, after `cd … &&`, `env`, `timeout`
+/// and similar prefixes. The word can also be an argument of another program,
+/// as in `rg find src`.
+fn runs_program(command: &str, program: &str) -> bool {
+    let peeled = peel_shell_prefixes(command);
+    toml_filter::program_name(peeled.as_deref().unwrap_or(command)) == Some(program)
+}
+
 /// Normalize commands for structured-output detection, where a top-level pipe
 /// must suppress structured handling instead of falling back to the raw command.
 pub fn plain_command_for_structured_output(command: &str) -> Option<String> {
