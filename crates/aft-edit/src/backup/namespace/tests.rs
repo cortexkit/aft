@@ -449,3 +449,64 @@ fn agent_history_epoch_fence_accepts_a_return_with_a_new_epoch() {
         Err(EnterError::Stale)
     ));
 }
+
+#[test]
+fn agent_history_adoption_repoints_only_the_alias() {
+    let fixture = tempfile::tempdir().unwrap();
+    let storage = fixture.path();
+    let db = db(storage);
+    let former = HeadRoute {
+        epoch: 100,
+        ..route()
+    };
+    let adopted = HeadRoute {
+        agent: "new-agent",
+        scope_ref: "new-ref",
+        epoch: 1,
+        ..former.clone()
+    };
+    let path = storage.join("adopted.txt");
+    fs::write(&path, "original").unwrap();
+    let mut store = store(storage);
+    let old = AgentHistory::enter(storage, &db, &former, Access::Write).unwrap();
+    old.run(&former.native, false, || {
+        edit(
+            &mut store,
+            &former.native.session,
+            &path,
+            "old edit",
+            "pre-adoption",
+        );
+    });
+    drop(old);
+
+    let adopted_lease = AgentHistory::enter(storage, &db, &adopted, Access::Write).unwrap();
+    assert_eq!(
+        bound_agent(&db.lock().unwrap(), &former.native)
+            .unwrap()
+            .as_deref(),
+        Some(adopted.agent)
+    );
+    adopted_lease.run(&adopted.native, false, || {
+        let session = &adopted.native.session;
+        assert!(store.history(session, &path).is_empty());
+        edit(&mut store, session, &path, "new edit", "post-adoption");
+        assert_eq!(
+            store.restore_last_operation(session).unwrap().op_id,
+            "new edit"
+        );
+        assert!(matches!(
+            store.restore_last_operation(session),
+            Err(AftError::NoUndoHistory { .. })
+        ));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "pre-adoption");
+    });
+    assert!(matches!(
+        AgentHistory::enter(storage, &db, &former, Access::Write),
+        Err(EnterError::Stale)
+    ));
+    let read = AgentHistory::for_alias(storage, former.agent, false).unwrap();
+    read.run(&former.native, true, || {
+        assert_eq!(store.history(&former.native.session, &path).len(), 1);
+    });
+}

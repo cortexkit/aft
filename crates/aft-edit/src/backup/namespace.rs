@@ -88,19 +88,14 @@ impl AgentHistory {
             .map_err(|error| EnterError::Unavailable(string(error)))?;
         let current = binding(&conn, route.agent).map_err(EnterError::Unavailable)?;
         let alias = bound_agent(&conn, &route.native).map_err(EnterError::Unavailable)?;
-        if alias.as_deref().is_some_and(|owner| owner != route.agent) {
-            return Err(EnterError::Unavailable(
-                "native session belongs to another agent".into(),
-            ));
-        }
-        if alias.is_some() && current.as_ref().is_some_and(|active| active.matches(route)) {
-            return Ok(true);
+        if current.as_ref().is_some_and(|active| active.matches(route)) {
+            return exact_binding_admitted(alias.as_deref(), route);
         }
         let seen = seen_epoch(&conn, &scope_key(route)).map_err(EnterError::Unavailable)?;
         if is_stale(current.as_ref(), seen, route) {
             return Err(EnterError::Stale);
         }
-        if alias.is_none()
+        if alias.as_deref() != Some(route.agent)
             || !current
                 .as_ref()
                 .is_some_and(|active| active.same_scope(route) && active.native == route.native)
@@ -149,12 +144,9 @@ impl AgentHistory {
             return Err(EnterError::Stale);
         }
         let alias = bound_agent(&conn, &route.native).map_err(EnterError::Unavailable)?;
-        if alias.as_deref().is_some_and(|owner| owner != route.agent) {
-            return Err(EnterError::Unavailable(
-                "native session belongs to another agent".into(),
-            ));
-        }
-        if current.as_ref().is_some_and(|active| active.matches(route)) && alias.is_some() {
+        if current.as_ref().is_some_and(|active| active.matches(route))
+            && exact_binding_admitted(alias.as_deref(), route)?
+        {
             return Ok(());
         }
         durable_transaction(&conn, |tx| {
@@ -234,6 +226,15 @@ impl AgentHistory {
             _guard: crate::fs_lock::AdvisoryLockGuard::from_locked_file(guard),
             namespace: Namespace::agent(agent),
         }
+    }
+}
+
+fn exact_binding_admitted(alias: Option<&str>, route: &HeadRoute<'_>) -> Result<bool, EnterError> {
+    match alias {
+        Some(agent) if agent == route.agent => Ok(true),
+        // Another agent registered this native session after this binding.
+        Some(_) => Err(EnterError::Stale),
+        None => Ok(false),
     }
 }
 
