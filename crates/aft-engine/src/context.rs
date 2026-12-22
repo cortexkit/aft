@@ -2058,7 +2058,7 @@ struct WatcherRuntimeIdentity {
 pub struct AppContext {
     app: Arc<App>,
     provider: Box<dyn LanguageProvider>,
-    backup: parking_lot::Mutex<BackupStore>,
+    backup: Arc<parking_lot::Mutex<BackupStore>>,
     checkpoint: parking_lot::Mutex<CheckpointStore>,
     /// Lets configure select the checkpoint store's durable namespace without
     /// taking `checkpoint`, which a command can hold while it waits on the
@@ -2643,7 +2643,7 @@ impl AppContext {
         let context = AppContext {
             app: Arc::clone(&app),
             provider,
-            backup: parking_lot::Mutex::new(backup),
+            backup: runtime_handles::shared_backups(&bash_background, backup),
             checkpoint: parking_lot::Mutex::new(checkpoint_store),
             checkpoint_namespace_request,
             config,

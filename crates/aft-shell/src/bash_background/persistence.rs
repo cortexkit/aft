@@ -384,6 +384,10 @@ pub(super) struct RemoteCaptureNotes {
     pub(super) commands: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) worktree_include_report: Option<String>,
+    /// The `return_paths` files as they were at submission, in request order.
+    /// A file that differs when its copy arrives was changed in the meantime.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) return_files_submitted: Vec<Option<super::registry::local_edits::FileStamp>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

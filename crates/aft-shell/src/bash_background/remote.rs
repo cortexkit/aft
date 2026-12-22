@@ -1183,22 +1183,22 @@ impl TaskSink {
         // the manifest attaches again from the first chunk to stage afresh.
         super::return_files::remove_recorded_staging(&remote.return_staging, &task.task_id);
         let returns = if !remote.return_paths.is_empty() && remote.returned_files.is_none() {
-            let (_, checkout) = return_paths_workdir(&workdir);
-            let checkout = checkout.as_deref();
-            Some(super::return_files::ReturnReceiver::new(
+            let checkout = return_paths_workdir(&workdir).1;
+            let receiver = super::return_files::ReturnReceiver::new(
                 remote.return_paths.clone(),
                 remote.return_max_bytes,
                 &workdir,
-                checkout.or(project_root.as_deref()).unwrap_or(&workdir),
-                checkout,
-                // Staged bytes live in the task's private control folder,
-                // which sandboxed commands cannot write.
+                (checkout.as_deref().or(project_root.as_deref())).unwrap_or(&workdir),
+                checkout.as_deref(),
+                // The task's private control folder: sandboxed commands can't write it.
                 resolve_task_layout(&task.paths.session_dir, &task.task_id)?
                     .dirs
                     .control
                     .clone(),
                 &task.task_id,
-            )?)
+            )?;
+            let submitted = remote.capture_notes.return_files_submitted.clone();
+            Some(receiver.keep_local_edits(registry.local_edits(&task, submitted)))
         } else {
             None
         };
@@ -2411,7 +2411,7 @@ impl BgTaskRegistry {
         metadata.status = BgTaskStatus::Running;
         metadata.execution_note = Some(format!("remote execution requested on {RUNNER_ID}"));
         metadata.remote = Some(RemoteTask {
-            capture_notes: Default::default(),
+            capture_notes: runon_capture::capture_notes(&workdir, &launch.return_paths),
             submission: None,
             requested_platform: launch.requested_platform.clone(),
             accepted_platform: None,
@@ -2607,7 +2607,9 @@ impl BgTaskRegistry {
             preflight::Request::Ready(request) => Some(request),
             preflight::Request::Refresh(_) => None,
         };
-        preflight::persist(self, &task, Some(stripped), ready)?;
+        if let Err(error) = preflight::persist(self, &task, Some(stripped), ready) {
+            return Ok(self.refuse_registered(&task, &error)?);
+        }
         let fallback = LocalFallback {
             plan,
             shell_path,
@@ -2618,7 +2620,11 @@ impl BgTaskRegistry {
             capture_pipeline,
         };
         timings.enter("worker_dispatch");
-        self.start_remote_worker(task, Some((request, fallback)), Some(timings))?;
+        let started =
+            self.start_remote_worker(Arc::clone(&task), Some((request, fallback)), Some(timings));
+        if let Err(error) = started {
+            return Ok(self.refuse_registered(&task, &error)?);
+        }
         self.start_watchdog();
         Ok(task_id)
     }
@@ -3268,51 +3274,25 @@ impl BgTaskRegistry {
             );
             stream
         } else if let Some((request, local)) = initial.take() {
-            let mut request = match request {
-                Ok(r) => r,
-                Err(error) => {
-                    return if remote.explicit_runon {
-                        self.refuse_remote_before_dispatch(&task, &error.to_string())
-                    } else {
-                        self.fallback_off_executor(
-                            &task,
-                            Some(local),
-                            &remote,
-                            &error.to_string(),
-                            None,
-                        )
+            let prepared = match request {
+                Ok(request) => {
+                    self.prepare_submission(client, sink, request, &mut timings)
                         .await
-                    }
+                }
+                Err(error) => Err(error.to_string()),
+            };
+            let (request, unkeyed) = match prepared {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    return self
+                        .end_undispatched(&task, Some(local), &remote, &error)
+                        .await
                 }
             };
-            if !request.return_paths.is_empty() {
-                // Build outputs may not exist locally yet. Reserve the selected
-                // runner's allowance independently of the current local files.
-                request.return_max_bytes =
-                    Some(client.return_max_bytes().await.map_err(|e| e.to_string())?);
-            }
             fallback = Some(local);
             if remote.explicit_runon {
-                let report =
-                    worker::prepare_worktree_inputs(&client, &mut request, &mut timings).await;
-                let request_digest = save_retry_request(&task, &request)?;
-                sink.commit(|r| {
-                    r.capture_notes.worktree_include_report = report;
-                    r.retry = Some(DrainingRetry {
-                        request_digest,
-                        attempts: 1,
-                        first_refusal_at_ms: None,
-                        next_retry_at_ms: None,
-                        waited_ms: None,
-                        resubmitted_at_ms: None,
-                    })
-                })
-                .map_err(|e| e.to_string())?;
-                hinted = Some(HintedRetry::start(&root, request.clone()));
+                hinted = Some(HintedRetry::start(&root, unkeyed));
             }
-            let request = self
-                .key_fresh_request(client, &task, request, &mut timings)
-                .await?;
             if task
                 .state
                 .lock()
@@ -3332,18 +3312,9 @@ impl BgTaskRegistry {
                     return Ok(());
                 }
                 Err(error) if proves_no_start(&error) => {
-                    return if remote.explicit_runon {
-                        self.refuse_remote_before_dispatch(&task, &error.to_string())
-                    } else {
-                        self.fallback_off_executor(
-                            &task,
-                            Some(fallback.take().unwrap()),
-                            &remote,
-                            &error.to_string(),
-                            None,
-                        )
+                    return self
+                        .end_undispatched(&task, fallback.take(), &remote, &error.to_string())
                         .await
-                    }
                 }
                 Err(error) => self
                     .recover_submission(client, sink, &root, false)

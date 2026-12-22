@@ -243,9 +243,9 @@ pub fn handle_with_observation_only(
     match snapshot {
         Some((mut snapshot, same_session)) => {
             let inputs_captured = snapshot.remote_inputs_captured;
-            // The capture warning asks the caller to wait for queued or running,
-            // so it is added only while the task is not terminal; a terminal
-            // task's reply is returned without it.
+            // The capture warning asks the caller to wait for acceptance, so it
+            // is added only while the task is not terminal; a terminal task's
+            // reply is returned without it.
             let in_flight = !snapshot.info.status.is_terminal();
             // A byte-paged read returns only its page below. Rendering the PTY
             // screen would replay the whole PTY log on every page, so the
@@ -346,6 +346,9 @@ pub fn handle_with_observation_only(
                                 json!(base64::engine::general_purpose::STANDARD.encode(page.bytes));
                             data["output_next_offset"] = json!(page.next_offset);
                             data["output_has_more"] = json!(page.has_more);
+                            if page.removed_prefix > 0 {
+                                data["output_removed_bytes"] = json!(page.removed_prefix);
+                            }
                         }
                         Err(error) => {
                             return Response::error(
@@ -372,6 +375,9 @@ pub fn handle_with_observation_only(
                                         .encode(page.bytes));
                                 data["stderr_next_offset"] = json!(page.next_offset);
                                 data["stderr_has_more"] = json!(page.has_more);
+                                if page.removed_prefix > 0 {
+                                    data["stderr_removed_bytes"] = json!(page.removed_prefix);
+                                }
                             }
                             Err(error) => {
                                 return Response::error(
@@ -538,13 +544,22 @@ fn read_status_artifact_page(
     text_budget: usize,
 ) -> Result<(crate::bash_background::registry::ArtifactPage, String), String> {
     let registry = ctx.bash_background();
-    let mut page = if let Some(paths) = pages.disk_paths {
-        crate::bash_background::capture_cut::read_page_with(paths, artifact, offset, || {})
-            .map_err(|error| format!("artifact_refused: {error}"))?
-    } else {
-        registry.read_artifact_page(pages.task, pages.session, artifact, offset)?
+    let read = |offset| {
+        if let Some(paths) = pages.disk_paths {
+            crate::bash_background::capture_cut::read_page_with(paths, artifact, offset, || {})
+                .map_err(|error| format!("artifact_refused: {error}"))
+        } else {
+            registry.read_artifact_page(pages.task, pages.session, artifact, offset)
+        }
     };
-    let start = page.next_offset - page.bytes.len() as u64;
+    let mut page = read(offset)?;
+    let mut start = page.next_offset - page.bytes.len() as u64;
+    if page.removed_prefix > 0 && offset > start {
+        // Only an offset from before the front was removed can lie past the
+        // end. Continue at the same byte, or at the first one still there.
+        page = read(offset.saturating_sub(page.removed_prefix))?;
+        start = page.next_offset - page.bytes.len() as u64;
+    }
     // The line budget shrinks with the byte budget when two streams share a reply.
     let line_budget = crate::tool_output::LIST_BODY_LINES * text_budget / STATUS_PAGE_TEXT_BYTES;
     let line_end = memchr::memchr_iter(b'\n', &page.bytes)

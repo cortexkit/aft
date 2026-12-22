@@ -38,20 +38,8 @@ fn render_raw_read(
 ) -> TerminalOutputCache {
     let output_path = buffer.output_path().map(|path| path.display().to_string());
     let stderr_path = buffer.stderr_path().map(|path| path.display().to_string());
-    if !raw.truncated && disk_truncation.total_prefix_bytes() == 0 {
-        return TerminalOutputCache {
-            output_preview: raw.text,
-            output_truncated: false,
-            compression_input_line_count: None,
-            kind: TerminalOutputKind::Raw,
-            output_path,
-            stderr_path,
-            artifact_access,
-            recovery: None,
-            read_only_note: None,
-        };
-    }
-
+    // Kept for a complete reply too: a completion notice shows less of the
+    // output and must be able to say where the rest is.
     let include_stderr_path = buffer.stream_len(StreamKind::Stderr) > 0;
     let mut recovery = RecoveryContext {
         final_lines: Vec::new(),

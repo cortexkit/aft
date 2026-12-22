@@ -2,6 +2,10 @@
 
 use super::*;
 
+/// Shown when a remote pipeline exits 0 and the runner sent no status for each
+/// of its parts, so a failure before the last command would go unnoticed.
+pub(crate) const REMOTE_PIPELINE_NOTE: &str = "note: only the last command's exit code is known; an earlier part of the pipe may have failed.";
+
 /// Append the pipeline-failure note after compression and output capping. The
 /// note is intentionally derived from the same scanner used before spawning;
 /// the status file only supplies numeric results for those already-known
@@ -20,36 +24,35 @@ pub(super) fn append_pipeline_warning(
     if metadata.pipeline_segments.len() < 2 {
         return;
     }
-    let mut status_file = match open_task_artifact(paths, TaskArtifact::PipelineStatus) {
-        Ok(file) => file,
-        Err(_) => {
-            let Some(shell) = metadata.pipeline_status_unavailable.as_deref() else {
+    // A remote job's values come from inside the job: they are shown, and
+    // nothing may be decided from them. They describe the last pipeline that
+    // ran, so only one entry per part of this pipeline matches them to names.
+    let status_file = open_task_artifact(paths, TaskArtifact::PipelineStatus).ok();
+    let status_file_missing = status_file.is_none();
+    let statuses = status_file
+        .and_then(|mut file| file.read_all().ok())
+        .and_then(|bytes| {
+            String::from_utf8_lossy(&bytes)
+                .lines()
+                .map(|line| line.trim().parse::<i32>().ok())
+                .collect::<Option<Vec<_>>>()
+        })
+        .filter(|statuses| statuses.len() == metadata.pipeline_segments.len());
+    let Some(statuses) = statuses else {
+        let footer = if metadata.remote.is_some() && !metadata.local_fallback_started {
+            REMOTE_PIPELINE_NOTE.to_string()
+        } else {
+            let shell = metadata.pipeline_status_unavailable.as_deref();
+            let Some(shell) = shell.filter(|_| status_file_missing) else {
                 return;
             };
-            let footer = format!(
+            format!(
                 "note: pipeline status unavailable under {shell}; an upstream failure may be masked by the final segment's exit code."
-            );
-            if cache.output_preview.trim().is_empty() {
-                cache.output_preview = footer;
-            } else {
-                cache.output_preview = format!("{}\n{footer}", cache.output_preview.trim_end());
-            }
-            return;
-        }
-    };
-    let Ok(status_bytes) = status_file.read_all() else {
+            )
+        };
+        append_note(cache, footer);
         return;
     };
-    let Some(statuses) = String::from_utf8_lossy(&status_bytes)
-        .lines()
-        .map(|line| line.trim().parse::<i32>().ok())
-        .collect::<Option<Vec<_>>>()
-    else {
-        return;
-    };
-    if statuses.len() != metadata.pipeline_segments.len() {
-        return;
-    }
     let Some((failing_index, failing_code)) = statuses
         .iter()
         .enumerate()
@@ -71,10 +74,14 @@ pub(super) fn append_pipeline_warning(
         failing_code,
         final_segment,
     );
+    append_note(cache, footer);
+}
+
+fn append_note(cache: &mut TerminalOutputCache, note: String) {
     if cache.output_preview.trim().is_empty() {
-        cache.output_preview = footer;
+        cache.output_preview = note;
     } else {
-        cache.output_preview = format!("{}\n{}", cache.output_preview.trim_end(), footer,);
+        cache.output_preview = format!("{}\n{note}", cache.output_preview.trim_end());
     }
 }
 
@@ -390,7 +397,12 @@ pub(super) fn completion_preview_pieces_for_cache(
                 cache.output_truncated,
             );
         }
-        let body = strip_recovery_marker_line_pieces(&cache.output_preview);
+        // Without a cut there is no marker, only output that may look like one.
+        let body = if recovery.has_visible_drop() {
+            strip_recovery_marker_line_pieces(&cache.output_preview)
+        } else {
+            PiecedText::whole(&cache.output_preview)
+        };
         let mut completion_recovery = recovery.clone();
         completion_recovery.byte_truncated = true;
         if let Some(marker) = recovery_marker(&completion_recovery) {

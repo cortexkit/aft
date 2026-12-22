@@ -691,7 +691,9 @@ impl BgTaskRegistry {
                             continue;
                         }
                         Err(error) => {
-                            if skip_refused_task(task_id, "GC", &error) {
+                            if skip_refused_task(task_id, "GC", &error)
+                                || sweep_keeps_unread_task(&session_dir, task_id, &error)
+                            {
                                 continue;
                             }
                             // A metadata file replaced under the open, eight times
@@ -760,7 +762,9 @@ impl BgTaskRegistry {
                     let mut metadata = match read_task_at(&resolved) {
                         Ok(metadata) => metadata,
                         Err(error) => {
-                            if skip_refused_task(task_id, "GC", &error) {
+                            if skip_refused_task(task_id, "GC", &error)
+                                || sweep_keeps_unread_task(&session_dir, task_id, &error)
+                            {
                                 continue;
                             }
                             if concurrently_replaced(&error) {

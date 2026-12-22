@@ -34,6 +34,20 @@ pub(super) fn configure_background_scope(registry: &BgTaskRegistry, app: &App, c
     );
 }
 
+/// Background jobs save files they are about to replace in the same undo
+/// history as the project's own edits.
+pub(super) fn shared_backups(
+    registry: &BgTaskRegistry,
+    backup: BackupStore,
+) -> Arc<parking_lot::Mutex<BackupStore>> {
+    let backup = Arc::new(parking_lot::Mutex::new(backup));
+    #[cfg(unix)]
+    registry.set_undo_store(Arc::clone(&backup));
+    #[cfg(not(unix))]
+    let _ = registry;
+    backup
+}
+
 pub(super) fn history_stores(app: &App, config: &Config) -> (BackupStore, CheckpointStore) {
     #[cfg(any(test, feature = "test-support"))]
     let mut backup = if app.has_isolated_test_storage() {
