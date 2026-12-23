@@ -2093,6 +2093,7 @@ pub struct AppContext {
     standing_artifact_exempt: AtomicBool,
     /// Reconciled from the daemon's installed routes, never from root paths.
     worker_only_routes: AtomicBool,
+    symbol_prewarm: Arc<crate::data_layer::outline::SymbolPrewarm>,
     project_folder_index_held: AtomicBool,
     cold_build_limiter: RwLock<Arc<crate::cold_build_limiter::ColdBuildLimiter>>,
     /// This root's checkout in the data layer that replaces the views and
@@ -2637,6 +2638,7 @@ impl AppContext {
             heavy_root_work_allowed: Arc::clone(&heavy_root_work_allowed),
             standing_artifact_exempt: AtomicBool::new(false),
             worker_only_routes: AtomicBool::new(false),
+            symbol_prewarm: Arc::default(),
             project_folder_index_held: AtomicBool::new(false),
             cold_build_limiter: RwLock::new(crate::cold_build_limiter::global_limiter()),
             data_checkout: parking_lot::Mutex::new(None),
@@ -3543,13 +3545,6 @@ impl AppContext {
             self.attach_ready_database_pools(&self.database_open.lock(), app_slot);
         }
         self.inspect_manager.resume_root_work();
-    }
-
-    pub fn mark_subc_unbound(&self) {
-        self.subc_lifecycle
-            .mark_unbound(self.configure_generation.as_ref());
-        crate::lsp_install::unbind_context(&self.app, self);
-        self.repeat_breaker.clear();
     }
 
     #[doc(hidden)]

@@ -398,7 +398,7 @@ impl Runner {
                 waiters: Arc::clone(&self.waiters),
                 refresh: request_id == REFRESH_REQUEST,
             },
-            Pool::Build | Pool::Fill => Turn::InOrder,
+            Pool::Build | Pool::Fill | Pool::Symbols => Turn::InOrder,
         };
         let executor = self.executor.lock().clone();
         let Some(executor) = executor else {
@@ -2321,6 +2321,12 @@ impl DataCheckout {
         }
     }
 
+    /// Whether only workers' routes bind the root (see
+    /// [`Self::set_background_refresh`]).
+    pub(in crate::data_layer) fn only_workers(&self) -> bool {
+        !self.work.background_refresh.load(Ordering::SeqCst)
+    }
+
     /// Records the watcher's changed `paths` (absolute).
     #[doc(hidden)]
     pub fn note_paths(&self, paths: &[PathBuf]) {
@@ -3260,7 +3266,7 @@ mod gap_retry;
 mod pool;
 mod rebind;
 mod resolved_publication;
-use pool::{Pool, Turn};
+pub(in crate::data_layer) use pool::{Pool, Turn};
 pub use rebind::{rebind_configured, root_bound};
 
 #[cfg(test)]

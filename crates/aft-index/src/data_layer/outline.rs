@@ -16,20 +16,25 @@
 //! the checkout's recorded stat evidence still proves a file's content, by
 //! the rule the store's own binds trust, the file is not read either.
 
+mod symbol_prewarm;
 #[doc(hidden)]
 pub mod tables;
 
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub use symbol_prewarm::already_claimed_for_test;
+#[doc(hidden)]
+pub use symbol_prewarm::{fill_owed, root_bound, SymbolPrewarm};
+
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock, Weak};
-use std::time::{Duration, Instant, SystemTime};
+use std::sync::Arc;
+use std::time::SystemTime;
 
 use aft_store::content::OutlineSymbol;
 use aft_store::ids::ContentKey;
 
 use super::checkout::{CheckoutView, DataError};
-use super::runtime::DataCheckout;
-use crate::data_layer::host::IndexHost;
-use crate::parser::{SharedSymbolCache, SymbolCache};
+use crate::parser::SharedSymbolCache;
 
 /// One file's outline as its stored content record holds it.
 #[doc(hidden)]
@@ -333,168 +338,4 @@ fn parsed_as(path: &Path, language: &str) -> bool {
     crate::parser::language_for_extension(path)
         .or_else(|| crate::parser::detect_language_any(path, cfg!(feature = "wasm-grammars")))
         .is_some_and(|lang| format!("{lang:?}").to_lowercase() == language)
-}
-
-/// How often a prewarm waiting for the checkout's first call graph looks
-/// again.
-const WAIT_STEP: Duration = Duration::from_millis(250);
-
-/// Fills the root's symbol cache from the data layer's records on a thread
-/// of its own, when the data layer runs: once for each root and cache
-/// generation, so the configure tails that call this again change nothing.
-/// It waits for the checkout's first call graph when none is published yet,
-/// since records are stored with it, and stops when the cache is reset, the
-/// checkout is replaced or the root is abandoned.
-#[doc(hidden)]
-pub fn root_bound(
-    ctx: &dyn IndexHost,
-    lifecycle: crate::executor::root_lifecycle::SubcLifecycleAdmission,
-) {
-    let Some(checkout) = ctx.data_checkout() else {
-        return;
-    };
-    let cache = ctx.symbol_cache();
-    let Ok(generation) = cache.read().map(|cache| cache.generation()) else {
-        return;
-    };
-    let root = checkout.root().to_path_buf();
-    let Some(claim) = Claim::take(&cache, generation, &root) else {
-        return;
-    };
-
-    let checkout = Arc::downgrade(&checkout);
-    let session = crate::log_ctx::current_session();
-    let spawned = std::thread::Builder::new()
-        .name("aft-data-symbol-prewarm".to_string())
-        .spawn(move || {
-            crate::log_ctx::with_session(session, || {
-                let stop = || {
-                    let mut abandoned = false;
-                    lifecycle.cancel_if_abandoned(|| abandoned = true);
-                    abandoned
-                        || checkout.strong_count() == 0
-                        || !cache
-                            .read()
-                            .is_ok_and(|cache| cache.generation() == generation)
-                };
-                let Some(view) = first_call_graph(&checkout, &stop) else {
-                    return;
-                };
-                let started = Instant::now();
-                match prewarm(&view, &cache, generation, &stop) {
-                    Ok(report) => {
-                        crate::slog_info!(
-                            "pre-warmed symbol cache from the data layer: {} loaded, {} cached, {} left, {:.0} ms root={}",
-                            report.loaded,
-                            report.cached,
-                            report.left,
-                            started.elapsed().as_secs_f64() * 1000.0,
-                            root.display()
-                        );
-                        if !report.stopped {
-                            claim.keep();
-                        }
-                    }
-                    Err(error) => crate::slog_warn!(
-                        "data layer symbol prewarm failed for {}: {error}",
-                        root.display()
-                    ),
-                }
-            });
-        });
-    if let Err(error) = spawned {
-        crate::slog_warn!("data layer symbol prewarm could not start: {error}");
-    }
-}
-
-/// The checkout's view once it holds a published call graph, whose records
-/// hold the outlines; `None` when `stop` asks first.
-fn first_call_graph(
-    checkout: &Weak<DataCheckout>,
-    stop: &dyn Fn() -> bool,
-) -> Option<CheckoutView> {
-    loop {
-        if stop() {
-            return None;
-        }
-        let view = checkout.upgrade()?.view();
-        if let Some(view) = view.filter(|view| view.status().callgraph_published) {
-            return Some(view);
-        }
-        std::thread::sleep(WAIT_STEP);
-    }
-}
-
-/// The roots and cache generations a prewarm has run or is running for.
-struct Claimed {
-    cache: Weak<RwLock<SymbolCache>>,
-    generation: u64,
-    root: PathBuf,
-}
-
-fn claims() -> &'static Mutex<Vec<Claimed>> {
-    static CLAIMS: Mutex<Vec<Claimed>> = Mutex::new(Vec::new());
-    &CLAIMS
-}
-
-/// A prewarm's claim on its root and cache generation. Dropped without
-/// [`Claim::keep`], it is given back, so a later bind tries again.
-struct Claim {
-    cache: Weak<RwLock<SymbolCache>>,
-    generation: u64,
-    root: PathBuf,
-    kept: bool,
-}
-
-impl Claim {
-    /// Claims `root` at `generation` of `cache`, unless a prewarm has.
-    fn take(cache: &SharedSymbolCache, generation: u64, root: &Path) -> Option<Self> {
-        let mut claims = claims()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        claims.retain(|claimed| claimed.cache.strong_count() > 0);
-        let weak = Arc::downgrade(cache);
-        if claims.iter().any(|claimed| {
-            claimed.cache.ptr_eq(&weak) && claimed.generation == generation && claimed.root == root
-        }) {
-            return None;
-        }
-        claims.push(Claimed {
-            cache: weak.clone(),
-            generation,
-            root: root.to_path_buf(),
-        });
-        Some(Self {
-            cache: weak,
-            generation,
-            root: root.to_path_buf(),
-            kept: false,
-        })
-    }
-
-    fn keep(mut self) {
-        self.kept = true;
-    }
-}
-
-impl Drop for Claim {
-    fn drop(&mut self) {
-        if self.kept {
-            return;
-        }
-        claims()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .retain(|claimed| {
-                !(claimed.cache.ptr_eq(&self.cache)
-                    && claimed.generation == self.generation
-                    && claimed.root == self.root)
-            });
-    }
-}
-
-#[cfg(any(test, feature = "test-support"))]
-#[doc(hidden)]
-pub fn already_claimed_for_test(cache: &SharedSymbolCache, generation: u64, root: &Path) -> bool {
-    Claim::take(cache, generation, root).is_none()
 }

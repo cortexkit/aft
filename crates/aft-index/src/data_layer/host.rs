@@ -111,6 +111,8 @@ pub trait IndexHost: Send + Sync {
     fn callgraph_projection(&self) -> Option<Arc<super::dead_code_snapshot::CallgraphSnapshot>>;
     /// The parser-owned cache used to prewarm symbols.
     fn symbol_cache(&self) -> SharedSymbolCache;
+    /// When that cache is prewarmed.
+    fn symbol_prewarm(&self) -> &Arc<super::outline::SymbolPrewarm>;
 }
 
 impl<T: IndexHost + ?Sized> IndexHost for Arc<T> {
@@ -208,5 +210,8 @@ impl<T: IndexHost + ?Sized> IndexHost for Arc<T> {
     }
     fn symbol_cache(&self) -> SharedSymbolCache {
         (**self).symbol_cache()
+    }
+    fn symbol_prewarm(&self) -> &Arc<super::outline::SymbolPrewarm> {
+        (**self).symbol_prewarm()
     }
 }

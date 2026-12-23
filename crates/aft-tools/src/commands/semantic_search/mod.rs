@@ -135,7 +135,7 @@ use crate::commands::symbol_render::{
 };
 use crate::config::IndexKind;
 use crate::context::{AppContext, SemanticIndexStatus};
-use crate::data_layer::status::MeaningOff;
+use crate::data_layer::{outline::fill_owed, status::MeaningOff};
 use crate::feature_status::{
     cause as feature_cause, observed_index_status, IndexEffective, IndexObservation, IndexPlane,
 };
@@ -362,7 +362,7 @@ impl extensions::ReadinessSource for RuntimeReadinessSource<'_> {
 
         let symbol_cache = self.ctx.symbol_cache();
         let symbol = match try_read_with_budget(&symbol_cache, INTERACTIVE_ARTIFACT_READ_BUDGET) {
-            Some(cache) if cache.len() > 0 => SymbolReadiness {
+            Some(cache) if cache.len() > 0 && !fill_owed(&symbol_cache) => SymbolReadiness {
                 status: SymbolIndexStatus::Ready,
                 snapshot: Some(Arc::new(cache.clone())),
                 evicted: false,
@@ -15816,6 +15816,40 @@ mod tests {
         );
         outside.source = "semantic";
         assert!(blast_radius_annotation_for_result(&view.callgraph(), &view, &outside).is_none());
+    }
+
+    /// Until a root's symbols are all loaded, search does not rank by the
+    /// few tables that single outlines left in the cache.
+    #[test]
+    fn a_symbol_cache_that_is_still_to_be_filled_is_not_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::write(root.join("one.rs"), "pub fn one() {}\n").unwrap();
+        std::fs::write(root.join("two.rs"), "pub fn two() {}\n").unwrap();
+        let ctx = test_context(&root);
+        ctx.set_canonical_cache_root(root.clone());
+        ctx.set_worker_only_routes(true);
+        crate::data_layer::outline::root_bound(&ctx, ctx.subc_lifecycle_admission());
+        let extensions = crate::commands::semantic_search::planner::install_defaults();
+        let source = RuntimeReadinessSource { ctx: &ctx };
+        let ready = || {
+            extensions
+                .sample_readiness(&extensions::Root::new(
+                    &root,
+                    &source as &dyn extensions::ReadinessSource,
+                ))
+                .symbol_index
+        };
+        ctx.provider().list_symbols(&root.join("one.rs")).unwrap();
+        assert_eq!(ctx.symbol_cache().read().unwrap().len(), 1);
+        assert!(!ready(), "one outlined file passed for the whole root");
+
+        ctx.note_tool_call();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !ready() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(ctx.symbol_cache().read().unwrap().len(), 2);
     }
 
     /// After a restart a worker checkout's waiting changes are resolved by
