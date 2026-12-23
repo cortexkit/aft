@@ -92,3 +92,8 @@ tempfile = "3"
 filetime = "0.2"
 subc-transport = "=0.20.0"
 tokio = { version = "1", features = ["test-util"] }
+
+# sha2 0.10 uses the SHA instructions of Apple chips only with this feature:
+# about 3,000 instead of 480 MB/s. Other platforms find theirs by themselves.
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+sha2 = { version = "0.10", features = ["asm"] }
