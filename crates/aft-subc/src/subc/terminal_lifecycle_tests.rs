@@ -29,6 +29,7 @@ fn register_pending_call(
         root: root.clone(),
         session_id: "session".into(),
         bare_name: tool.into(),
+        watch: None,
         format_context: crate::subc_format::FormatContext::default(),
         bind_trust: BindTrust::FirstParty,
         pending,

@@ -57,7 +57,7 @@ jobs:
             if (( 10#$hour < 1 || 10#$hour >= 6 )); then
               allowed=false
               printf 'Mac mini builds skipped: scheduled run started at %sZ, outside 01:00-06:00 UTC. %s\n' "$started_at" \
-                'macOS E2E and the full packaging rehearsal (crates.io dry run, crate size checks, Linux glibc audit, npm dry run, and candidate publication checks) are also skipped.' >> "$GITHUB_STEP_SUMMARY"
+                'macOS signing, macOS E2E and the full packaging rehearsal (installer ZIPs, crates.io dry run, crate size checks, Linux glibc audit, npm dry run, and candidate publication checks) are also skipped.' >> "$GITHUB_STEP_SUMMARY"
             fi
           fi
           printf 'allowed=%s\n' "$allowed" >> "$GITHUB_OUTPUT"
@@ -197,9 +197,11 @@ jobs:
       - build-linux-x64
       - build-win32-arm64
       - build-win32-x64
+      - sign-macos
       - e2e-darwin-arm64
       - e2e-win32-x64
       - e2e-linux-x64
+      - installer-assets
     steps:
       - uses: actions/checkout@v5
 
@@ -247,6 +249,11 @@ jobs:
     runs-on: ubuntu-latest
     # v0.62.0/v0.63.3/v0.63.4: 19.9/19.9/27.2 min; over twice the peak.
     timeout-minutes: 60
+    env:
+      # The build container's fixed folders. Its Cargo home and toolchain are
+      # already /cargo and /rust, the names that the other platforms' builds
+      # get from release-build-paths.py. cross hands CARGO_* variables over.
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: --remap-path-prefix=/project=/aft --remap-path-prefix=/target=/aft/out
     outputs:
       rust_version: ${{ steps.rust-version.outputs.version }}
     steps:
@@ -316,6 +323,8 @@ jobs:
           sudo apt-get install --no-install-recommends -y -o Acquire::Retries=5 binutils-aarch64-linux-gnu
       - name: Split and verify Linux debug symbols
         run: python3 scripts/release-debug-symbols.py linux --binary target/aarch64-unknown-linux-gnu/release/aft --objcopy aarch64-linux-gnu-objcopy --archive release-debug/aft-linux-arm64-debug.zip
+      - name: Check for build machine paths
+        run: python3 scripts/release-build-paths.py check target/aarch64-unknown-linux-gnu/release/aft --also /target/aarch64-unknown-linux-gnu --also /project/crates
       - name: Record shipped Rust version
         id: rust-version
         shell: bash
@@ -342,6 +351,11 @@ jobs:
     runs-on: ubuntu-latest
     # v0.62.0/v0.63.3/v0.63.4: 16.0/25.4/22.1 min; over twice the peak.
     timeout-minutes: 60
+    env:
+      # The build container's fixed folders. Its Cargo home and toolchain are
+      # already /cargo and /rust, the names that the other platforms' builds
+      # get from release-build-paths.py. cross hands CARGO_* variables over.
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: --remap-path-prefix=/project=/aft --remap-path-prefix=/target=/aft/out
     outputs:
       rust_version: ${{ steps.bundle.outputs.rust_version }}
     steps:
@@ -396,6 +410,8 @@ jobs:
 
       - name: Split and verify Linux debug symbols
         run: python3 scripts/release-debug-symbols.py linux --binary target/x86_64-unknown-linux-gnu/release/aft --archive release-debug/aft-linux-x64-debug.zip
+      - name: Check for build machine paths
+        run: python3 scripts/release-build-paths.py check target/x86_64-unknown-linux-gnu/release/aft --also /target/x86_64-unknown-linux-gnu --also /project/crates
       - uses: actions/upload-artifact@v4
         with:
           name: linux-x64-debug
@@ -453,6 +469,11 @@ jobs:
           toolchain: stable-aarch64-pc-windows-msvc
           targets: aarch64-pc-windows-msvc
           components: llvm-tools
+
+      # Before the caches, whose keys depend on these compiler flags.
+      - name: Hide build machine paths
+        shell: pwsh
+        run: python scripts/release-build-paths.py configure --target aarch64-pc-windows-msvc
 
       - name: Check CMake for wasm-grammars
         shell: bash
@@ -563,6 +584,10 @@ jobs:
         shell: pwsh
         run: python scripts/check-windows-crt.py target/aarch64-pc-windows-msvc/release/aft.exe target/aarch64-pc-windows-msvc/release/aft-mxc-launch.exe
 
+      - name: Check for build machine paths
+        shell: pwsh
+        run: python scripts/release-build-paths.py check target/aarch64-pc-windows-msvc/release/aft.exe target/aarch64-pc-windows-msvc/release/aft-mxc-launch.exe
+
       - name: Record shipped Rust version
         id: rust-version
         shell: bash
@@ -632,6 +657,11 @@ jobs:
         with:
           targets: x86_64-pc-windows-msvc
           components: llvm-tools
+
+      # Before the caches, whose keys depend on these compiler flags.
+      - name: Hide build machine paths
+        shell: pwsh
+        run: python scripts/release-build-paths.py configure --target x86_64-pc-windows-msvc
 
       - name: Check CMake for wasm-grammars
         shell: bash
@@ -708,6 +738,10 @@ jobs:
         shell: pwsh
         run: python scripts/check-windows-crt.py target/x86_64-pc-windows-msvc/release/aft.exe target/x86_64-pc-windows-msvc/release/aft-mxc-launch.exe
 
+      - name: Check for build machine paths
+        shell: pwsh
+        run: python scripts/release-build-paths.py check target/x86_64-pc-windows-msvc/release/aft.exe target/x86_64-pc-windows-msvc/release/aft-mxc-launch.exe
+
       - name: Bundle shipped Windows binary
         id: bundle
         run: python scripts/native-release-artifact.py pack-binary --target x86_64-pc-windows-msvc --archive "$env:RUNNER_TEMP/release.tar"
@@ -725,12 +759,82 @@ jobs:
         with:
           phase: cleanup
 
+  # Replace the builds' temporary signatures with CortexKit's Developer ID and
+  # have Apple notarize the programs. Everything after this job uses its output.
+  # It must stay on a GitHub-hosted machine, which is discarded afterwards: the
+  # certificate must never be on the Mac mini, where other jobs run. For the same
+  # reason, every action here is pinned to a commit.
+  sign-macos:
+    name: Sign and notarize macOS ${{ matrix.arch }}
+    needs: build-macos
+    runs-on: macos-26
+    # Above the notarization limit, with room for the transfers.
+    timeout-minutes: 50
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        # The Mac mini can refuse a nightly build its exclusive time slot (the
+        # "hold"); that build then produced nothing to sign.
+        include:
+          - arch: arm64
+            target: aarch64-apple-darwin
+            built: ${{ needs.build-macos.outputs.darwin_arm64_hold_granted }}
+          - arch: x64
+            target: x86_64-apple-darwin
+            built: ${{ needs.build-macos.outputs.darwin_x64_hold_granted }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        if: matrix.built == 'true'
+        with:
+          persist-credentials: false
+      - name: Download the build's bundle
+        if: matrix.built == 'true'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: shipped-darwin-${{ matrix.arch }}-${{ github.sha }}
+          path: ${{ runner.temp }}/shipped
+      - name: Import signing credentials
+        if: matrix.built == 'true'
+        env:
+          DEVELOPER_ID_APPLICATION_CERTIFICATE_BASE64: ${{ secrets.DEVELOPER_ID_APPLICATION_CERTIFICATE_BASE64 }}
+          DEVELOPER_ID_APPLICATION_CERTIFICATE_PASSWORD: ${{ secrets.DEVELOPER_ID_APPLICATION_CERTIFICATE_PASSWORD }}
+          APP_STORE_CONNECT_API_KEY: ${{ secrets.APP_STORE_CONNECT_API_KEY }}
+          APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          APP_STORE_CONNECT_API_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
+        run: bash scripts/release-macos-credentials.sh import
+      # The script itself stops waiting for Apple after 30 minutes and says so.
+      # This limit also covers a hanging upload or timestamp request.
+      - name: Verify, sign and notarize
+        if: matrix.built == 'true'
+        timeout-minutes: 35
+        env:
+          APP_STORE_CONNECT_API_KEY_PATH: ${{ runner.temp }}/notary-key.p8
+          APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          APP_STORE_CONNECT_API_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
+        run: bash scripts/release-sign-macos.sh "${{ matrix.target }}" "$RUNNER_TEMP/shipped/release.tar" "$RUNNER_TEMP/signed/release.tar"
+      - name: Remove signing credentials
+        if: always() && matrix.built == 'true'
+        run: bash scripts/release-macos-credentials.sh remove
+      - name: Upload the signed bundle
+        if: matrix.built == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: signed-darwin-${{ matrix.arch }}-${{ github.sha }}
+          retention-days: ${{ github.event_name == 'schedule' && 2 || 90 }}
+          path: ${{ runner.temp }}/signed/release.tar
+          compression-level: 1
+          if-no-files-found: error
+
   # E2E consumers never compile or mutate release binaries. They verify the
   # producer's checksum before and after testing and upload the original bundle
   # only on success. Publication consumes these tested bundles, not build output.
   e2e-darwin-arm64:
     name: Shipped E2E (macOS ARM64)
-    needs: build-macos
+    needs:
+      - build-macos
+      - sign-macos
     if: needs.build-macos.outputs.darwin_arm64_hold_granted == 'true'
     # Stays on GitHub's runner: the rented Mac downloads the 135 MB tested
     # bundle at about 160 KB/s (14 minutes), while the suite itself takes a
@@ -752,15 +856,15 @@ jobs:
         run: node scripts/version-sync.mjs --from-tag
       - uses: actions/download-artifact@v4
         with:
-          name: shipped-darwin-arm64-${{ github.sha }}
-          path: ${{ runner.temp }}/shipped-darwin-arm64
-      - name: Verify shipped binary provenance
-        run: python3 scripts/native-release-artifact.py unpack-binary --archive "$RUNNER_TEMP/shipped-darwin-arm64/release.tar"
+          name: signed-darwin-arm64-${{ github.sha }}
+          path: ${{ runner.temp }}/signed-darwin-arm64
+      - name: Verify signed binary provenance
+        run: python3 scripts/native-release-artifact.py unpack-binary --archive "$RUNNER_TEMP/signed-darwin-arm64/release.tar"
       - name: Verify signature and warm tested binary
         shell: bash
         run: |
           source scripts/lib/ck-aft-signature.sh
-          ck_aft_check_npm_signature target/release/aft release-e2e
+          ck_aft_check_release_signature target/release/aft release-e2e
           target/release/aft --version
       - name: Install dependencies and build local plugin
         run: |
@@ -805,12 +909,12 @@ jobs:
           AFT_BINARY_PATH: ${{ github.workspace }}/target/release/aft
           AFT_PLUGIN_DIST: ${{ github.workspace }}/packages/opencode-plugin/dist
       - name: Verify tested bytes are unchanged
-        run: python3 scripts/native-release-artifact.py verify-binary --archive "$RUNNER_TEMP/shipped-darwin-arm64/release.tar"
+        run: python3 scripts/native-release-artifact.py verify-binary --archive "$RUNNER_TEMP/signed-darwin-arm64/release.tar"
       - uses: actions/upload-artifact@v4
         with:
           name: tested-darwin-arm64-${{ github.sha }}
           retention-days: ${{ github.event_name == 'schedule' && 2 || 90 }}
-          path: ${{ runner.temp }}/shipped-darwin-arm64/release.tar
+          path: ${{ runner.temp }}/signed-darwin-arm64/release.tar
           compression-level: 1
           if-no-files-found: error
       - name: Upload macOS plugin log on failure
@@ -997,9 +1101,11 @@ jobs:
       - build-linux-x64
       - build-win32-arm64
       - build-win32-x64
+      - sign-macos
       - e2e-darwin-arm64
       - e2e-win32-x64
       - e2e-linux-x64
+      - installer-assets
     steps:
       - uses: actions/checkout@v5
         with:
@@ -1089,8 +1195,8 @@ jobs:
       - name: Download darwin-x64 binary
         uses: actions/download-artifact@v4
         with:
-          name: darwin-x64
-          path: packages/npm/darwin-x64/bin
+          name: signed-darwin-x64-${{ github.sha }}
+          path: ${{ runner.temp }}/signed-darwin-x64
       - name: Download linux-arm64 binary
         uses: actions/download-artifact@v4
         with:
@@ -1111,8 +1217,15 @@ jobs:
         with:
           name: win32-arm64
           path: packages/npm/win32-arm64/bin
+      - name: Download installer assets for their notices
+        uses: actions/download-artifact@v4
+        with:
+          name: installer-assets
+          path: ${{ runner.temp }}/installer-assets
       - name: Verify tested macOS binary for npm
         run: python3 scripts/native-release-artifact.py unpack-published --target aarch64-apple-darwin --archive "$RUNNER_TEMP/tested-darwin-arm64/release.tar" --binary packages/npm/darwin-arm64/bin/aft
+      - name: Verify signed macOS x64 binary for npm
+        run: python3 scripts/native-release-artifact.py unpack-published --target x86_64-apple-darwin --archive "$RUNNER_TEMP/signed-darwin-x64/release.tar" --binary packages/npm/darwin-x64/bin/aft
       - name: Verify tested Windows binary for npm
         run: python3 scripts/native-release-artifact.py unpack-published --target x86_64-pc-windows-msvc --archive "$RUNNER_TEMP/tested-win32-x64/release.tar" --binary packages/npm/win32-x64/bin/aft.exe
       - name: Verify tested Linux binary for npm
@@ -1123,10 +1236,13 @@ jobs:
       - name: Audit Linux glibc floor
         run: python3 scripts/check-glibc-floor.py packages/npm/linux-x64/bin/aft packages/npm/linux-arm64/bin/aft
 
+      - name: Add notices and license to the platform packages
+        run: python3 scripts/stage-npm-notices.py "$RUNNER_TEMP/installer-assets"
+
       - name: Prepare npm packages
         run: |
           chmod +x packages/npm/{darwin-arm64,darwin-x64,linux-arm64,linux-x64}/bin/aft
-          node scripts/validate-packages.mjs --check-windows-packs
+          node scripts/validate-packages.mjs --check-platform-packs
           bun install
           bun run --cwd packages/aft-bridge build
           bun run --filter '*' build
@@ -1164,6 +1280,7 @@ jobs:
       - build-linux-x64
       - build-win32-arm64
       - build-win32-x64
+      - sign-macos
       - e2e-darwin-arm64
       - e2e-win32-x64
       - e2e-linux-x64
@@ -1199,8 +1316,8 @@ jobs:
       - name: Download darwin-x64 binary
         uses: actions/download-artifact@v4
         with:
-          name: darwin-x64
-          path: packages/npm/darwin-x64/bin
+          name: signed-darwin-x64-${{ github.sha }}
+          path: ${{ runner.temp }}/signed-darwin-x64
 
       - name: Download linux-arm64 binary
         uses: actions/download-artifact@v4
@@ -1226,12 +1343,25 @@ jobs:
           name: win32-arm64
           path: packages/npm/win32-arm64/bin
 
+      # The GitHub release job, which this job waits for, needs these assets too,
+      # so they exist by now.
+      - name: Download installer assets for their notices
+        uses: actions/download-artifact@v4
+        with:
+          name: installer-assets
+          path: ${{ runner.temp }}/installer-assets
+
       - name: Verify tested macOS binary for npm
         run: python3 scripts/native-release-artifact.py unpack-published --target aarch64-apple-darwin --archive "$RUNNER_TEMP/tested-darwin-arm64/release.tar" --binary packages/npm/darwin-arm64/bin/aft
+      - name: Verify signed macOS x64 binary for npm
+        run: python3 scripts/native-release-artifact.py unpack-published --target x86_64-apple-darwin --archive "$RUNNER_TEMP/signed-darwin-x64/release.tar" --binary packages/npm/darwin-x64/bin/aft
       - name: Verify tested Windows binary for npm
         run: python3 scripts/native-release-artifact.py unpack-published --target x86_64-pc-windows-msvc --archive "$RUNNER_TEMP/tested-win32-x64/release.tar" --binary packages/npm/win32-x64/bin/aft.exe
       - name: Verify tested Linux binary for npm
         run: python3 scripts/native-release-artifact.py unpack-published --target x86_64-unknown-linux-gnu --archive "$RUNNER_TEMP/tested-linux-x64/release.tar" --binary packages/npm/linux-x64/bin/aft
+
+      - name: Add notices and license to the platform packages
+        run: python3 scripts/stage-npm-notices.py "$RUNNER_TEMP/installer-assets"
 
       - name: Set binary permissions
         run: |
@@ -1244,7 +1374,7 @@ jobs:
         run: node scripts/version-sync.mjs --from-tag
 
       - name: Validate packages
-        run: node scripts/validate-packages.mjs --check-windows-packs
+        run: node scripts/validate-packages.mjs --check-platform-packs
 
       - name: Install workspace dependencies
         run: bun install --frozen-lockfile
@@ -1370,26 +1500,30 @@ jobs:
           npm publish --access public --provenance
         working-directory: packages/aft-cli
 
-  # GitHub release must complete before npm publish so that checksums.sha256
-  # is available when freshly-installed @cortexkit/aft-opencode@latest triggers
-  # ensureBinary().  crates.io publish is also gated so that a failed crate
-  # publish blocks the release — no point shipping binaries if the Rust crate
-  # isn't available yet.
-  github-release:
-    name: Create GitHub Release
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+  # Build the ZIPs that `ck setup` and `ck upgrade` install, from the same signed
+  # and tested bytes as everything else. A rehearsal runs this job too, so its
+  # installer-assets artifact is a complete test package. Nothing is published
+  # here; the release job publishes this artifact unchanged.
+  installer-assets:
+    name: Build installer assets
+    # A complete set needs both macOS programs, so a nightly run without them
+    # skips this job.
+    if: >-
+      needs.build-macos.outputs.darwin_arm64_hold_granted == 'true' &&
+      needs.build-macos.outputs.darwin_x64_hold_granted == 'true'
     runs-on: ubuntu-latest
     # Resolving the Cargo graphs twice for each of the six ZIPs can take nearly
-    # 30 minutes on a busy runner. Leave time for packaging and upload retries.
+    # 30 minutes on a busy runner.
     timeout-minutes: 60
+    permissions:
+      contents: read
     needs:
-      - gate
-      - build-js-packages
       - build-macos
       - build-linux-arm64
       - build-linux-x64
       - build-win32-arm64
       - build-win32-x64
+      - sign-macos
       - e2e-darwin-arm64
       - e2e-win32-x64
       - e2e-linux-x64
@@ -1401,6 +1535,11 @@ jobs:
         with:
           name: tested-darwin-arm64-${{ github.sha }}
           path: ${{ runner.temp }}/tested-darwin-arm64
+      - name: Download signed macOS x64 artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: signed-darwin-x64-${{ github.sha }}
+          path: ${{ runner.temp }}/signed-darwin-x64
       - name: Download tested Windows artifact
         uses: actions/download-artifact@v4
         with:
@@ -1411,16 +1550,6 @@ jobs:
         with:
           name: tested-linux-x64-${{ github.sha }}
           path: ${{ runner.temp }}/tested-linux-x64
-      - name: Download macOS x64 binary
-        uses: actions/download-artifact@v4
-        with:
-          name: darwin-x64
-          path: artifacts/darwin-x64
-      - name: Download macOS x64 dSYM
-        uses: actions/download-artifact@v4
-        with:
-          name: darwin-x64-dsym
-          path: artifacts/darwin-x64-dsym
       - name: Download Linux ARM64 binary
         uses: actions/download-artifact@v4
         with:
@@ -1431,40 +1560,23 @@ jobs:
         with:
           name: win32-arm64
           path: artifacts/win32-arm64
-      - name: Download Linux debug symbols
-        uses: actions/download-artifact@v4
-        with:
-          pattern: linux-*-debug
-          path: release-assets
-          merge-multiple: true
-      - name: Download Windows PDBs
-        uses: actions/download-artifact@v4
-        with:
-          pattern: windows-*-pdb
-          path: release-assets
-          merge-multiple: true
 
-      - name: Verify tested macOS binary for release
-        run: python3 scripts/native-release-artifact.py unpack-published --target aarch64-apple-darwin --archive "$RUNNER_TEMP/tested-darwin-arm64/release.tar" --binary release-assets/aft-darwin-arm64 --dsym release-assets/aft-darwin-arm64-dsym.zip
-      - name: Verify tested Windows binary for release
+      - name: Verify tested macOS binary for the installer
+        run: python3 scripts/native-release-artifact.py unpack-published --target aarch64-apple-darwin --archive "$RUNNER_TEMP/tested-darwin-arm64/release.tar" --binary release-assets/aft-darwin-arm64
+      - name: Verify signed macOS x64 binary for the installer
+        run: python3 scripts/native-release-artifact.py unpack-published --target x86_64-apple-darwin --archive "$RUNNER_TEMP/signed-darwin-x64/release.tar" --binary release-assets/aft-darwin-x64
+      - name: Verify tested Windows binary for the installer
         run: python3 scripts/native-release-artifact.py unpack-published --target x86_64-pc-windows-msvc --archive "$RUNNER_TEMP/tested-win32-x64/release.tar" --binary artifacts/win32-x64/aft.exe
-      - name: Verify tested Linux binary for release
+      - name: Verify tested Linux binary for the installer
         run: python3 scripts/native-release-artifact.py unpack-published --target x86_64-unknown-linux-gnu --archive "$RUNNER_TEMP/tested-linux-x64/release.tar" --binary release-assets/aft-linux-x64
 
-      - name: Prepare release assets
+      - name: Prepare installer binaries
         run: |
-          mkdir -p release-assets
-          cp artifacts/darwin-x64/aft release-assets/aft-darwin-x64
           cp artifacts/linux-arm64/aft release-assets/aft-linux-arm64
           for arch in arm64 x64; do
             cp "artifacts/win32-$arch/aft.exe" "release-assets/aft-win32-$arch.exe"
-            cp "artifacts/win32-$arch/aft-mxc-launch.exe" "release-assets/aft-mxc-launch-win32-$arch.exe"
           done
           chmod +x release-assets/aft-*
-          # Split debug info (dSYM) for the darwin release binaries, so a
-          # deployed binary's thread-stack samples symbolicate by name instead
-          # of returning nameless offsets. Named aft-<target>-dsym.zip.
-          cp artifacts/darwin-x64-dsym/aft-darwin-x64-dsym.zip release-assets/
 
       - name: Install the shipped Rust versions for notices
         env:
@@ -1485,7 +1597,7 @@ jobs:
           done
 
       - name: Generate macOS ARM64 notices
-        uses: cortexkit/commons/.github/actions/third-party-notices@b8c9cef42b81dba891102af55617177ae4618d07
+        uses: cortexkit/commons/.github/actions/third-party-notices@eab5798f49b5b69b9a16d1ea7dd845980ca7ccf0
         env:
           RUSTUP_TOOLCHAIN: ${{ needs.build-macos.outputs.rust_version }}
         with:
@@ -1495,7 +1607,7 @@ jobs:
           program-name: ck-aft
           output: release-notices/darwin-arm64/THIRD-PARTY-NOTICES.md
       - name: Generate macOS x64 notices
-        uses: cortexkit/commons/.github/actions/third-party-notices@b8c9cef42b81dba891102af55617177ae4618d07
+        uses: cortexkit/commons/.github/actions/third-party-notices@eab5798f49b5b69b9a16d1ea7dd845980ca7ccf0
         env:
           RUSTUP_TOOLCHAIN: ${{ needs.build-macos.outputs.darwin_x64_rust_version }}
         with:
@@ -1505,7 +1617,7 @@ jobs:
           program-name: ck-aft
           output: release-notices/darwin-x64/THIRD-PARTY-NOTICES.md
       - name: Generate Linux ARM64 notices
-        uses: cortexkit/commons/.github/actions/third-party-notices@b8c9cef42b81dba891102af55617177ae4618d07
+        uses: cortexkit/commons/.github/actions/third-party-notices@eab5798f49b5b69b9a16d1ea7dd845980ca7ccf0
         env:
           RUSTUP_TOOLCHAIN: ${{ needs.build-linux-arm64.outputs.rust_version }}
         with:
@@ -1515,7 +1627,7 @@ jobs:
           program-name: ck-aft
           output: release-notices/linux-arm64/THIRD-PARTY-NOTICES.md
       - name: Generate Linux x64 notices
-        uses: cortexkit/commons/.github/actions/third-party-notices@b8c9cef42b81dba891102af55617177ae4618d07
+        uses: cortexkit/commons/.github/actions/third-party-notices@eab5798f49b5b69b9a16d1ea7dd845980ca7ccf0
         env:
           RUSTUP_TOOLCHAIN: ${{ needs.build-linux-x64.outputs.rust_version }}
         with:
@@ -1525,7 +1637,7 @@ jobs:
           program-name: ck-aft
           output: release-notices/linux-x64/THIRD-PARTY-NOTICES.md
       - name: Generate Windows ARM64 notices
-        uses: cortexkit/commons/.github/actions/third-party-notices@b8c9cef42b81dba891102af55617177ae4618d07
+        uses: cortexkit/commons/.github/actions/third-party-notices@eab5798f49b5b69b9a16d1ea7dd845980ca7ccf0
         env:
           RUSTUP_TOOLCHAIN: ${{ needs.build-win32-arm64.outputs.rust_version }}
         with:
@@ -1537,7 +1649,7 @@ jobs:
           program-name: ck-aft
           output: release-notices/windows-arm64/THIRD-PARTY-NOTICES.md
       - name: Generate Windows x64 notices
-        uses: cortexkit/commons/.github/actions/third-party-notices@b8c9cef42b81dba891102af55617177ae4618d07
+        uses: cortexkit/commons/.github/actions/third-party-notices@eab5798f49b5b69b9a16d1ea7dd845980ca7ccf0
         env:
           RUSTUP_TOOLCHAIN: ${{ needs.build-win32-x64.outputs.rust_version }}
         with:
@@ -1556,8 +1668,9 @@ jobs:
       # (aft-mxc-launch.exe) next to ck-aft.exe. Every ZIP also carries
       # THIRD-PARTY-NOTICES.md at its root. Each <name>.zip.sha256 holds
       # the shasum -a 256 line for the whole ZIP. The gate keys on these exact
-      # names. Additive: the bare aft-* binary assets above stay untouched for
-      # existing consumers (npm resolver, binary downloader, fleet staging).
+      # names. Additive: the release job still publishes the bare aft-* binary
+      # assets for existing consumers (npm resolver, binary downloader, fleet
+      # staging).
       - name: Package alpha distribution zips
         run: |
           mkdir installer-assets
@@ -1585,7 +1698,7 @@ jobs:
           ls -la ./*.zip ./*.zip.sha256
 
       - name: Check macOS ARM64 ZIP notices
-        uses: cortexkit/commons/.github/actions/third-party-notices@b8c9cef42b81dba891102af55617177ae4618d07
+        uses: cortexkit/commons/.github/actions/third-party-notices@eab5798f49b5b69b9a16d1ea7dd845980ca7ccf0
         env:
           RUSTUP_TOOLCHAIN: ${{ needs.build-macos.outputs.rust_version }}
         with:
@@ -1596,7 +1709,7 @@ jobs:
           program-name: ck-aft
           archive: installer-assets/ck-aft-darwin-arm64.zip
       - name: Check macOS x64 ZIP notices
-        uses: cortexkit/commons/.github/actions/third-party-notices@b8c9cef42b81dba891102af55617177ae4618d07
+        uses: cortexkit/commons/.github/actions/third-party-notices@eab5798f49b5b69b9a16d1ea7dd845980ca7ccf0
         env:
           RUSTUP_TOOLCHAIN: ${{ needs.build-macos.outputs.darwin_x64_rust_version }}
         with:
@@ -1607,7 +1720,7 @@ jobs:
           program-name: ck-aft
           archive: installer-assets/ck-aft-darwin-x64.zip
       - name: Check Linux ARM64 ZIP notices
-        uses: cortexkit/commons/.github/actions/third-party-notices@b8c9cef42b81dba891102af55617177ae4618d07
+        uses: cortexkit/commons/.github/actions/third-party-notices@eab5798f49b5b69b9a16d1ea7dd845980ca7ccf0
         env:
           RUSTUP_TOOLCHAIN: ${{ needs.build-linux-arm64.outputs.rust_version }}
         with:
@@ -1618,7 +1731,7 @@ jobs:
           program-name: ck-aft
           archive: installer-assets/ck-aft-linux-arm64.zip
       - name: Check Linux x64 ZIP notices
-        uses: cortexkit/commons/.github/actions/third-party-notices@b8c9cef42b81dba891102af55617177ae4618d07
+        uses: cortexkit/commons/.github/actions/third-party-notices@eab5798f49b5b69b9a16d1ea7dd845980ca7ccf0
         env:
           RUSTUP_TOOLCHAIN: ${{ needs.build-linux-x64.outputs.rust_version }}
         with:
@@ -1629,7 +1742,7 @@ jobs:
           program-name: ck-aft
           archive: installer-assets/ck-aft-linux-x64.zip
       - name: Check Windows ARM64 ZIP notices
-        uses: cortexkit/commons/.github/actions/third-party-notices@b8c9cef42b81dba891102af55617177ae4618d07
+        uses: cortexkit/commons/.github/actions/third-party-notices@eab5798f49b5b69b9a16d1ea7dd845980ca7ccf0
         env:
           RUSTUP_TOOLCHAIN: ${{ needs.build-win32-arm64.outputs.rust_version }}
         with:
@@ -1642,7 +1755,7 @@ jobs:
           program-name: ck-aft
           archive: installer-assets/ck-aft-windows-arm64.zip
       - name: Check Windows x64 ZIP notices
-        uses: cortexkit/commons/.github/actions/third-party-notices@b8c9cef42b81dba891102af55617177ae4618d07
+        uses: cortexkit/commons/.github/actions/third-party-notices@eab5798f49b5b69b9a16d1ea7dd845980ca7ccf0
         env:
           RUSTUP_TOOLCHAIN: ${{ needs.build-win32-x64.outputs.rust_version }}
         with:
@@ -1655,14 +1768,135 @@ jobs:
           program-name: ck-aft
           archive: installer-assets/ck-aft-windows-x64.zip
 
+      - name: Assemble and verify installer release assets
+        run: |
+          # Only a tag promises a version; a rehearsal reports the program's own.
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            version=(--tag "$GITHUB_REF_NAME")
+          else
+            version=(--rehearsal)
+          fi
+          python3 scripts/release-installer-assets.py assemble installer-assets release-assets "${version[@]}"
+
+      - name: Upload installer assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: installer-assets
+          # Long enough to install and test a rehearsal's package.
+          retention-days: 14
+          path: |
+            release-assets/ck-aft-*
+            release-assets/release-manifest.json
+            release-assets/THIRD-PARTY-NOTICES-*.md
+          compression-level: 0
+          if-no-files-found: error
+
+  # GitHub release must complete before npm publish so that checksums.sha256
+  # is available when freshly-installed @cortexkit/aft-opencode@latest triggers
+  # ensureBinary().  crates.io publish is also gated so that a failed crate
+  # publish blocks the release — no point shipping binaries if the Rust crate
+  # isn't available yet.
+  github-release:
+    name: Create GitHub Release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    # About 1.1 GB goes up one asset at a time. Leave time for upload retries.
+    timeout-minutes: 60
+    needs:
+      - gate
+      - build-js-packages
+      - build-macos
+      - build-linux-arm64
+      - build-linux-x64
+      - build-win32-arm64
+      - build-win32-x64
+      - sign-macos
+      - e2e-darwin-arm64
+      - e2e-win32-x64
+      - e2e-linux-x64
+      - installer-assets
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Download tested macOS artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: tested-darwin-arm64-${{ github.sha }}
+          path: ${{ runner.temp }}/tested-darwin-arm64
+      - name: Download tested Windows artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: tested-win32-x64-${{ github.sha }}
+          path: ${{ runner.temp }}/tested-win32-x64
+      - name: Download tested Linux artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: tested-linux-x64-${{ github.sha }}
+          path: ${{ runner.temp }}/tested-linux-x64
+      - name: Download signed macOS x64 artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: signed-darwin-x64-${{ github.sha }}
+          path: ${{ runner.temp }}/signed-darwin-x64
+      - name: Download Linux ARM64 binary
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-arm64
+          path: artifacts/linux-arm64
+      - name: Download Windows ARM64 binary
+        uses: actions/download-artifact@v4
+        with:
+          name: win32-arm64
+          path: artifacts/win32-arm64
+      - name: Download Linux debug symbols
+        uses: actions/download-artifact@v4
+        with:
+          pattern: linux-*-debug
+          path: release-assets
+          merge-multiple: true
+      - name: Download Windows PDBs
+        uses: actions/download-artifact@v4
+        with:
+          pattern: windows-*-pdb
+          path: release-assets
+          merge-multiple: true
+
+      - name: Verify tested macOS binary for release
+        run: python3 scripts/native-release-artifact.py unpack-published --target aarch64-apple-darwin --archive "$RUNNER_TEMP/tested-darwin-arm64/release.tar" --binary release-assets/aft-darwin-arm64 --dsym release-assets/aft-darwin-arm64-dsym.zip
+      - name: Verify signed macOS x64 binary for release
+        run: python3 scripts/native-release-artifact.py unpack-published --target x86_64-apple-darwin --archive "$RUNNER_TEMP/signed-darwin-x64/release.tar" --binary release-assets/aft-darwin-x64 --dsym release-assets/aft-darwin-x64-dsym.zip
+      - name: Verify tested Windows binary for release
+        run: python3 scripts/native-release-artifact.py unpack-published --target x86_64-pc-windows-msvc --archive "$RUNNER_TEMP/tested-win32-x64/release.tar" --binary artifacts/win32-x64/aft.exe
+      - name: Verify tested Linux binary for release
+        run: python3 scripts/native-release-artifact.py unpack-published --target x86_64-unknown-linux-gnu --archive "$RUNNER_TEMP/tested-linux-x64/release.tar" --binary release-assets/aft-linux-x64
+
+      # The verified macOS bundles above also delivered their split debug info
+      # as aft-<target>-dsym.zip, so a deployed binary's thread-stack samples
+      # symbolicate by name instead of returning nameless offsets.
+      - name: Prepare release assets
+        run: |
+          mkdir -p release-assets
+          cp artifacts/linux-arm64/aft release-assets/aft-linux-arm64
+          for arch in arm64 x64; do
+            cp "artifacts/win32-$arch/aft.exe" "release-assets/aft-win32-$arch.exe"
+            cp "artifacts/win32-$arch/aft-mxc-launch.exe" "release-assets/aft-mxc-launch-win32-$arch.exe"
+          done
+          chmod +x release-assets/aft-*
+
       - name: Generate checksums
         run: |
           cd release-assets
           sha256sum aft-* > checksums.sha256
           cat checksums.sha256
 
-      - name: Assemble and verify installer release assets
-        run: python3 scripts/release-installer-assets.py assemble installer-assets release-assets "$GITHUB_REF_NAME"
+      # The ZIPs, their checksums, release-manifest.json and the notices for the
+      # bare binaries. No other step may make them: a rehearsal checks this
+      # artifact, so it is what gets published.
+      - name: Download installer assets
+        uses: actions/download-artifact@v4
+        with:
+          name: installer-assets
+          path: release-assets
 
       - name: Verify curated release notes exist
         run: |

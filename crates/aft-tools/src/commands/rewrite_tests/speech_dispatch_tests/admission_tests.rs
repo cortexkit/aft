@@ -133,7 +133,7 @@ async fn preparation_distinguishes_absent_runtime_from_entered_tokio_runtime() {
     );
 }
 
-async fn call_ticket(fixture: &Fixture) -> crate::gh_shim_ticket::ScopedTicket {
+pub(super) async fn call_ticket(fixture: &Fixture) -> crate::gh_shim_ticket::ScopedTicket {
     call_ticket_after(fixture, || ()).await.0
 }
 

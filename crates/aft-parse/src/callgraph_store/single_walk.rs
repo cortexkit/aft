@@ -330,8 +330,9 @@ pub fn reparse_source(
 }
 
 test_support_visibility! {
-/// The single edit that turns `old` into `new`: everything between their
-/// common prefix and their common suffix. `None` when they are equal.
+/// Describes the change from `old` to `new` to tree-sitter as one replaced byte
+/// range, without the bytes both texts share at the start and at the end.
+/// Returns `None` if nothing changed.
 fn text_edit(old: &[u8], new: &[u8]) -> Option<tree_sitter::InputEdit> {
     if old == new {
         return None;

@@ -1,5 +1,6 @@
 //! Watch restart state belongs to the waiting tool, not its delivery route.
 use serde_json::Value;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use crate::commands::bash_watch::YieldSignal;
@@ -58,13 +59,52 @@ impl WatchRow {
     }
 }
 
+/// Whether a watch is reserved for a hold, and whether its route has ended.
+/// Whichever of the two comes first decides who answers the call, so both are
+/// in one atomic. It is apart from the restart lock because the daemon's frame
+/// loop reads it when a route closes, and a thread keeps that lock while it
+/// writes to the database.
+#[derive(Default)]
+pub(super) struct RouteHold(AtomicU8);
+
+const RESERVED: u8 = 1;
+const ROUTE_ENDED: u8 = 2;
+
+impl RouteHold {
+    /// Refused once the route has ended: the watch was then already asked to
+    /// end and answer.
+    fn reserve(&self) -> bool {
+        self.0
+            .compare_exchange(0, RESERVED, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+
+    /// False when the route ended while the hold was reserved.
+    fn clear(&self) -> bool {
+        self.0
+            .compare_exchange(RESERVED, 0, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+
+    fn reserved(&self) -> bool {
+        self.0.load(Ordering::SeqCst) & RESERVED != 0
+    }
+}
+
+/// Records that the route of the watch's call has ended. True when the watch
+/// is held or reserved for a hold: it keeps waiting, and its result goes to the
+/// call's ledger row. False when it still owes its reply; it can't be held
+/// from now on. Takes no lock.
+pub fn watch_route_ended(signal: &YieldSignal) -> bool {
+    signal.route.0.fetch_or(ROUTE_ENDED, Ordering::SeqCst) & RESERVED != 0
+}
+
 /// A watch owns its wait independently of the route after a restart yield.
 /// The mutex also orders a racing completion against writing the held wait to the ledger.
 #[derive(Default)]
 pub(super) struct WatchRestart {
     wait: Option<WatchWait>,
     held: Option<(WatchRow, bool)>,
-    reserved: bool,
     finished: bool,
     unknown: bool,
     response: Option<Response>,
@@ -218,23 +258,42 @@ pub(crate) fn watch_waiting(signal: &crate::commands::bash_watch::YieldSignal, w
 
 /// Reserve a waiting watch for handoff; takes only the restart lock.
 pub fn reserve_watch_hold(signal: &YieldSignal) -> bool {
-    let mut state = signal.restart.lock().unwrap();
-    if state.wait.is_none() || state.finished || state.reserved {
-        return false;
-    }
-    state.reserved = true;
-    true
+    let state = signal.restart.lock().unwrap();
+    state.wait.is_some() && !state.finished && signal.route.reserve()
 }
 
-/// Release the reservation after a failed persistence attempt; takes only the restart lock.
-pub fn clear_watch_hold(signal: &YieldSignal) {
-    signal.restart.lock().unwrap().reserved = false;
+/// Release the reservation after a failed persistence attempt; takes only the
+/// restart lock. False when the route has ended meanwhile: the watch then stays
+/// reserved, because its reply can no longer be delivered and only the ledger
+/// row can carry its result. The caller must persist the hold again.
+pub fn clear_watch_hold(signal: &YieldSignal) -> bool {
+    let _state = signal.restart.lock().unwrap();
+    signal.route.clear()
+}
+
+/// The ledger row of a waiting watch's call, or `None` once the call has its
+/// final answer. Takes the restart lock, then the call-ledger lock.
+pub fn running_watch_row(
+    signal: &YieldSignal,
+    key: &ledger::Key,
+) -> Result<Option<WatchRow>, String> {
+    let state = signal.restart.lock().unwrap();
+    let wait = state.wait.as_ref().ok_or("watch is no longer waiting")?;
+    let db = wait.ctx.db().ok_or("Call ledger is unavailable")?;
+    let conn = db.lock().map_err(|e| e.to_string())?;
+    let row = ledger::get(&conn, key).map_err(|e| e.to_string())?;
+    Ok(row
+        .filter(|row| row.state == ledger::State::DispatchStarted)
+        .map(|row| WatchRow {
+            key: row.key,
+            event_id: row.event_id,
+        }))
 }
 
 /// Restore the reservation and original timing together; takes only the restart lock.
 pub fn recover_watch_hold(signal: &YieldSignal, row: WatchRow, structured: bool, wait: WatchWait) {
     let mut state = signal.restart.lock().unwrap();
-    state.reserved = true;
+    signal.route.reserve();
     state.held = Some((row, structured));
     state.resume = Some((wait.budget, wait.limit_ms));
     state.wait = Some(wait);
@@ -297,9 +356,9 @@ fn hold_row(
     })
 }
 
-/// Report whether the restart path reserved the watch; takes only the restart lock.
+/// Report whether the restart path reserved the watch; takes no lock.
 pub fn watch_is_held(signal: &crate::commands::bash_watch::YieldSignal) -> bool {
-    signal.restart.lock().unwrap().reserved
+    signal.route.reserved()
 }
 
 /// Publish the terminal reply, settling it immediately if the hold is already durable.
@@ -310,7 +369,7 @@ pub fn watch_finished(
 ) -> bool {
     let mut state = signal.restart.lock().unwrap();
     state.finished = true;
-    if !state.reserved {
+    if !signal.route.reserved() {
         return false;
     }
     state.unknown |= state.resume.is_some() && !response.success;

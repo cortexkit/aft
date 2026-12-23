@@ -522,3 +522,52 @@ async fn older_definitive_end_fences_even_after_a_newer_live_or_unknown_answer()
         assert!(service.store.scope_ended(&scope).unwrap());
     }
 }
+
+#[test]
+fn live_binding_rows_need_a_list_and_must_all_belong_to_the_asking_agent() {
+    use crate::gh_shim_relay::bindings_contract::vector;
+    use serde_json::json;
+    let list = OwnerList::from_reply(
+        &serde_json::from_str(include_str!(
+            "../../../fixtures/plexus/live-owners/list.reply.json"
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    let parse = |name: &str, agent: &str| parse_live_bindings(Some(&list), &vector(name).1, agent);
+    assert_eq!(
+        parse("agent", "agent-x").unwrap()["o/x"].app_handle_id,
+        "app-x"
+    );
+    assert_eq!(parse("other-agent", "agent-y").unwrap().len(), 2);
+    assert_eq!(
+        parse("other-agent", "agent-x").unwrap_err().reason,
+        "binding_changed"
+    );
+    let refusal = parse("none", "agent-x").unwrap_err();
+    assert_eq!(refusal.reason, "binding_unverifiable");
+    assert!(refusal.detail.unwrap().starts_with("no_binding_row:"));
+    let row = json!({"repository":"o/x","agent_id":"agent-x","app_handle_id":"app-x"});
+    let twice = json!({"repo_binding_generation":6,"bindings":[row, row]});
+    assert_eq!(
+        parse_live_bindings(Some(&list), &twice, "agent-x")
+            .unwrap_err()
+            .reason,
+        "binding_changed"
+    );
+    let refusal = parse_live_bindings(None, &vector("agent").1, "agent-x").unwrap_err();
+    assert_eq!(refusal.code, Code::AuthorityUnavailable);
+    assert_eq!(refusal.reason, "binding_unverifiable");
+
+    require_live_owner(Some(&list), "o/x", Some("agent-x")).unwrap();
+    for (repository, agent) in [
+        ("o/x", Some("agent-y")),
+        ("o/a", Some("agent-x")),
+        ("signed/only", Some("agent-x")),
+        ("signed/only", None),
+    ] {
+        let refusal = require_live_owner(Some(&list), repository, agent).unwrap_err();
+        assert_eq!(refusal.code, Code::IdentityConflict);
+        assert_eq!(refusal.reason, "binding_changed");
+    }
+}

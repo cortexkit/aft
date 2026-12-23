@@ -16,7 +16,7 @@
     "THIRD-PARTY-NOTICES.txt"
   ],
   "scripts": {
-    "build": "bun build src/index.ts --outdir dist --target node --format esm --external @earendil-works/pi-coding-agent --external @earendil-works/pi-ai --external @oh-my-pi/pi-coding-agent/internal-urls --external typebox --external diff && bun scripts/check-bundle.mjs && tsc --emitDeclarationOnly",
+    "build": "bun build src/index.ts --outdir dist --target node --format esm --external @earendil-works/pi-coding-agent --external @earendil-works/pi-ai --external @oh-my-pi/pi-coding-agent/internal-urls --external typebox --external diff --metafile=dist/meta.json && bun ../../scripts/bundled-notices.mjs dist && bun scripts/check-bundle.mjs && tsc --emitDeclarationOnly",
     "typecheck": "tsc --noEmit",
     "test": "bun test src/__tests__/",
     "lint": "biome check src",

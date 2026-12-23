@@ -728,6 +728,14 @@ async fn step_order_expired_key_that_is_still_stored_is_answered_without_running
     let ctx = test_support::test_ctx();
     let path = root.as_path().join("file.txt");
     std::fs::write(&path, "before-needle\n").unwrap();
+    // The daemon's maintenance removes expired rows, at most once a minute per
+    // process. A run on an empty database uses up this minute's turn, so the row
+    // below stays stored for the whole test.
+    let unrelated = crate::db::TrackedConnection::open_in_memory(crate::db::SqliteStore::AftDb);
+    crate::bash_background::persistence::retention::maybe_spawn_retention(
+        Some(Arc::new(crate::db::DbMutex::new(unrelated.unwrap()))),
+        || None,
+    );
     let mut daemon = Daemon::start(root.as_path(), &ctx, &[], dispatch_step_file).await;
     daemon.bind(root.as_path(), 1).await;
     ctx.wait_for_database_settled(Instant::now() + Duration::from_secs(15))
@@ -1583,6 +1591,9 @@ async fn cancel_of_unrelated_corr_keeps_bg_events_stream_open() {
     daemon.finish().await;
 }
 
+#[cfg(unix)]
+#[path = "edge_call_yield_tests.rs"]
+mod call_yield_tests;
 #[path = "edge_ledger_lane_tests.rs"]
 mod edge_ledger_lane_tests;
 #[path = "edge_stop_order_tests.rs"]
