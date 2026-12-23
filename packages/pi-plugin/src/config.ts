@@ -373,7 +373,9 @@ export interface SandboxConfig {
   profile?: { worker?: SandboxMode; head?: SandboxMode };
   /** Additional absolute directories where sandboxed commands may write. User config only. */
   write_allow?: string[];
-  /** Additional absolute paths sandboxed commands may not read. Project config may add entries. */
+  /** Additional absolute folders sandboxed commands may not change. User config only. */
+  write_deny?: string[];
+  /** Additional absolute paths agents may not read. Project config may add entries. */
   read_deny?: string[];
 }
 
@@ -1008,6 +1010,7 @@ const SandboxConfigSchema = z.object({
     })
     .optional(),
   write_allow: z.array(z.string()).optional(),
+  write_deny: z.array(z.string()).max(64).optional(),
   read_deny: z.array(z.string()).optional(),
 });
 
@@ -1325,9 +1328,11 @@ function applyActiveHarnessOverride(config: AftConfig, trusted: boolean): AftCon
     warn(`Ignoring harnesses.${ACTIVE_HARNESS}.sandbox.escape (${escapeReason})`);
   }
   merged.sandbox = mergeSandboxConfig(base.sandbox, sandboxOverride, true);
-  if (!trusted && override.sandbox?.write_allow !== undefined) {
-    // Retain the attempted grant until the project-tier warning names it.
-    merged.sandbox = { ...merged.sandbox, write_allow: override.sandbox.write_allow };
+  for (const key of ["write_allow", "write_deny"] as const) {
+    if (!trusted && override.sandbox?.[key] !== undefined) {
+      // Retain the attempted change until the project-tier warning names it.
+      merged.sandbox = { ...merged.sandbox, [key]: override.sandbox[key] };
+    }
   }
   return merged;
 }
@@ -2243,6 +2248,7 @@ function getStrippedTopLevelKeys(override: AftConfig, base: AftConfig): string[]
     }
   }
   if (override.sandbox?.write_allow !== undefined) stripped.push("sandbox.write_allow");
+  if (override.sandbox?.write_deny !== undefined) stripped.push("sandbox.write_deny");
   if (override.subc !== undefined) stripped.push("subc");
   if (override.pi?.external_access_ask === false) stripped.push("pi.external_access_ask");
 

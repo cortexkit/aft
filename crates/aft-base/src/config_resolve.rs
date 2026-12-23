@@ -716,7 +716,7 @@ pub struct RawBashFeatures {
     #[serde(deserialize_with = "deserialize_opt_memory_limit_mib")]
     #[schemars(range(min = 1, max = 4294967295_u64))]
     #[schemars(
-        description = "Limit the total memory, in MiB, that local shell commands can use; off by default."
+        description = "Limit the memory, in MiB, that each local shell command can use; off by default."
     )]
     pub memory_limit_mib: Option<u64>,
     #[schemars(
@@ -804,7 +804,9 @@ pub struct RawInspectDuplicates {
 #[derive(Debug, Clone, Deserialize, PartialEq, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RawExpectedMirror {
+    #[schemars(description = "The original files, as a path pattern.")]
     pub source: String,
+    #[schemars(description = "Their copies, as a path pattern.")]
     pub mirror: String,
 }
 
@@ -952,7 +954,7 @@ pub struct RawBackup {
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(default)]
 pub struct RawRemoteExec {
-    #[schemars(description = "Let agents run commands on the remote Linux build server.")]
+    #[schemars(description = "Let agents run commands on a Linux, Windows or macOS build server.")]
     pub enabled: Option<bool>,
     #[schemars(
         description = "Choose the runner that a remote run uses when the agent names none."
@@ -969,17 +971,46 @@ pub struct RawApprovals {
     pub card_check: Option<CardCheck>,
 }
 
+/// Every entry adds rules to each command's sandbox, so the list is bounded.
+const MAX_SANDBOX_WRITE_DENY: usize = 64;
+
+/// Refuse a longer list instead of protecting only part of it.
+fn deserialize_write_deny<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<PathBuf>>, D::Error> {
+    let paths = Option::<Vec<PathBuf>>::deserialize(deserializer)?;
+    if paths
+        .as_ref()
+        .is_some_and(|paths| paths.len() > MAX_SANDBOX_WRITE_DENY)
+    {
+        return Err(serde::de::Error::custom(format!(
+            "sandbox.write_deny accepts at most {MAX_SANDBOX_WRITE_DENY} folders"
+        )));
+    }
+    Ok(paths)
+}
+
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(default)]
 pub struct RawSandbox {
     #[schemars(description = "Choose the sandbox level for each kind of session.")]
     pub profile: Option<RawSandboxRoles>,
-    #[schemars(description = "List more absolute folders that sandboxed commands may write to.")]
+    #[schemars(
+        description = "List more absolute folders that commands may write to at the Strict level."
+    )]
     pub write_allow: Option<Vec<PathBuf>>,
-    #[schemars(description = "List more absolute paths that sandboxed commands may not read.")]
+    #[serde(deserialize_with = "deserialize_write_deny")]
+    #[schemars(length(max = MAX_SANDBOX_WRITE_DENY))]
+    #[schemars(
+        description = "List more absolute folders that sandboxed commands may not change. The project itself and folders that you approved stay writable."
+    )]
+    pub write_deny: Option<Vec<PathBuf>>,
+    #[schemars(
+        description = "List more absolute paths that agents may not read. File tools always refuse them; commands do when their sandbox is on."
+    )]
     pub read_deny: Option<Vec<PathBuf>>,
     #[schemars(
-        description = "When on, file tools refuse every path in the CortexKit data folder, as in AFT 0.68.0. A session can still read its own command output, worker checkouts and the staging folder."
+        description = "When on, file tools refuse every path in the CortexKit data folder. A session can still read its own command output, worker checkouts and the staging folder."
     )]
     pub close_cortexkit_data: Option<bool>,
     #[schemars(
@@ -1014,8 +1045,12 @@ pub struct RawIndex {
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, schemars::JsonSchema)]
 #[serde(default)]
 pub struct RawIndexRoot {
+    #[schemars(description = "The folder to keep indexed.")]
     pub path: Option<String>,
-    #[schemars(schema_with = "index_root_indexes_schema")]
+    #[schemars(
+        schema_with = "index_root_indexes_schema",
+        description = "The indexes to build for this folder."
+    )]
     pub indexes: Option<Vec<String>>,
     #[serde(flatten)]
     pub unknown: BTreeMap<String, Value>,
@@ -2572,6 +2607,9 @@ fn merge_trusted_config(base: &mut RawAftConfig, override_config: RawAftConfig) 
         if next.write_allow.is_some() {
             sandbox.write_allow = next.write_allow;
         }
+        if next.write_deny.is_some() {
+            sandbox.write_deny = next.write_deny;
+        }
         if next.read_deny.is_some() {
             sandbox.read_deny = next.read_deny;
         }
@@ -2765,6 +2803,7 @@ fn merge_project_sandbox(
     }
     (sandbox.profile.is_some()
         || sandbox.write_allow.is_some()
+        || sandbox.write_deny.is_some()
         || sandbox.read_deny.is_some()
         || sandbox.close_cortexkit_data.is_some()
         || sandbox.escape.is_some()
@@ -3588,6 +3627,9 @@ fn record_project_drops(raw: &RawAftConfig, tier: &str, dropped: &mut Vec<Droppe
         if sandbox.write_allow.is_some() {
             push_drop(dropped, "sandbox.write_allow", tier, USER_ONLY_REASON);
         }
+        if sandbox.write_deny.is_some() {
+            push_drop(dropped, "sandbox.write_deny", tier, USER_ONLY_REASON);
+        }
         if sandbox.escape.is_some() {
             push_drop(dropped, "sandbox.escape", tier, USER_ONLY_REASON);
         }
@@ -4221,6 +4263,7 @@ fn resolve_sandbox_config(raw: Option<&RawSandbox>) -> SandboxConfig {
                 .is_some_and(|profile| profile.head.is_some()),
         },
         write_allow: raw.write_allow.clone().unwrap_or_default(),
+        write_deny: raw.write_deny.clone().unwrap_or_default(),
         read_deny: raw.read_deny.clone().unwrap_or_default(),
         close_cortexkit_data: raw.close_cortexkit_data.unwrap_or_default(),
         escape: raw.escape.unwrap_or_default(),
@@ -7506,6 +7549,47 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn sandbox_write_deny_comes_only_from_the_user() {
+        let user = r#"{"sandbox":{"write_deny":["~/code"]},
+            "harnesses":{"pi":{"sandbox":{"write_deny":["/pi"]}}}}"#;
+        for project in [
+            r#"{"sandbox":{"write_deny":["/project"]}}"#,
+            r#"{"sandbox":{"write_deny":[]}}"#,
+        ] {
+            let result = resolve_config(&[tier("user", user), tier("project", project)]);
+            assert!(result.errors.is_empty(), "{:?}", result.errors);
+            assert_eq!(
+                result.config.sandbox.write_deny,
+                [PathBuf::from("~/code")],
+                "{project}"
+            );
+            assert!(drop_keys(&result).contains(&"sandbox.write_deny".to_string()));
+        }
+        let pi = resolve_config_for_harness(&[tier("user", user)], Some(&Harness::Pi));
+        assert_eq!(pi.config.sandbox.write_deny, [PathBuf::from("/pi")]);
+        assert!(resolve_config(&[]).config.sandbox.write_deny.is_empty());
+    }
+
+    #[test]
+    fn sandbox_write_deny_refuses_a_list_that_is_too_long() {
+        let with = |count: usize| {
+            let paths = (0..count).map(|i| format!("/p{i}")).collect::<Vec<_>>();
+            let user = serde_json::json!({"sandbox": {"write_deny": paths}}).to_string();
+            resolve_config(&[tier("user", &user)])
+        };
+        let longest = with(MAX_SANDBOX_WRITE_DENY);
+        assert!(longest.errors.is_empty(), "{:?}", longest.errors);
+        assert_eq!(
+            longest.config.sandbox.write_deny.len(),
+            MAX_SANDBOX_WRITE_DENY
+        );
+        assert_eq!(
+            with(MAX_SANDBOX_WRITE_DENY + 1).errors,
+            ["invalid_security_config:sandbox"]
+        );
     }
 
     #[test]

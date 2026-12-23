@@ -475,7 +475,7 @@
             false,
             true
           ],
-          "x-ck-apply": "live",
+          "x-ck-apply": "new_sessions",
           "default": true,
           "x-ck-level": "advanced"
         },
@@ -493,7 +493,7 @@
             false,
             true
           ],
-          "x-ck-apply": "live",
+          "x-ck-apply": "new_sessions",
           "default": true,
           "x-ck-level": "simple"
         },
@@ -511,7 +511,7 @@
             false,
             true
           ],
-          "x-ck-apply": "live",
+          "x-ck-apply": "new_sessions",
           "default": true,
           "x-ck-level": "advanced"
         }
@@ -538,16 +538,17 @@
             "type": "object",
             "properties": {
               "path": {
+                "description": "The folder to keep indexed.",
                 "type": "string",
                 "title": "Folder",
                 "x-ck-layers": [
                   "user"
                 ],
                 "x-ck-apply": "module_restart",
-                "x-ck-required": false,
-                "description": "List the folders to keep indexed and the indexes to build for each folder."
+                "x-ck-required": false
               },
               "indexes": {
+                "description": "The indexes to build for this folder.",
                 "type": "array",
                 "items": {
                   "type": "string",
@@ -561,15 +562,14 @@
                   ],
                   "x-ck-apply": "module_restart",
                   "x-ck-required": false,
-                  "description": "List the folders to keep indexed and the indexes to build for each folder."
+                  "description": "The indexes to build for this folder."
                 },
                 "title": "Indexes",
                 "x-ck-layers": [
                   "user"
                 ],
                 "x-ck-apply": "module_restart",
-                "x-ck-required": false,
-                "description": "List the folders to keep indexed and the indexes to build for each folder."
+                "x-ck-required": false
               }
             },
             "unevaluatedProperties": false,
@@ -797,6 +797,7 @@
                 "type": "object",
                 "properties": {
                   "source": {
+                    "description": "The original files, as a path pattern.",
                     "type": "string",
                     "title": "Source pattern",
                     "x-ck-layers": [
@@ -805,10 +806,10 @@
                       "project"
                     ],
                     "x-ck-apply": "live",
-                    "x-ck-required": false,
-                    "description": "List file pairs that are meant to be copies, so the duplicate check does not report them."
+                    "x-ck-required": false
                   },
                   "mirror": {
+                    "description": "Their copies, as a path pattern.",
                     "type": "string",
                     "title": "Mirror pattern",
                     "x-ck-layers": [
@@ -817,8 +818,7 @@
                       "project"
                     ],
                     "x-ck-apply": "live",
-                    "x-ck-required": false,
-                    "description": "List file pairs that are meant to be copies, so the duplicate check does not report them."
+                    "x-ck-required": false
                   }
                 },
                 "unevaluatedProperties": false,
@@ -885,7 +885,7 @@
           "x-ck-level": "expert"
         },
         "checkout_hours": {
-          "description": "Free a checkout's memory after it goes unused for this many hours; the default is one week.",
+          "description": "Delete a checkout's index after it goes unused for this many hours; the next use builds it again. The default is one week.",
           "type": "integer",
           "title": "Idle checkout cleanup (hours)",
           "x-ck-layers": [
@@ -1270,7 +1270,7 @@
           "x-ck-level": "simple"
         },
         "write_allow": {
-          "description": "List more absolute folders that sandboxed commands may write to.",
+          "description": "List more absolute folders that commands may write to at the Strict level.",
           "type": "array",
           "items": {
             "type": "string",
@@ -1279,7 +1279,7 @@
             ],
             "x-ck-apply": "live",
             "x-ck-required": false,
-            "description": "List more absolute folders that sandboxed commands may write to."
+            "description": "List more absolute folders that commands may write to at the Strict level."
           },
           "title": "Extra writable folders",
           "x-ck-platforms": [
@@ -1293,8 +1293,8 @@
           "default": [],
           "x-ck-level": "advanced"
         },
-        "read_deny": {
-          "description": "List more absolute paths that sandboxed commands may not read.",
+        "write_deny": {
+          "description": "List more absolute folders that sandboxed commands may not change. The project itself and folders that you approved stay writable.",
           "type": "array",
           "items": {
             "type": "string",
@@ -1303,7 +1303,28 @@
             ],
             "x-ck-apply": "live",
             "x-ck-required": false,
-            "description": "List more absolute paths that sandboxed commands may not read."
+            "description": "List more absolute folders that sandboxed commands may not change. The project itself and folders that you approved stay writable."
+          },
+          "maxItems": 64,
+          "title": "Extra protected folders",
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-apply": "live",
+          "default": [],
+          "x-ck-level": "advanced"
+        },
+        "read_deny": {
+          "description": "List more absolute paths that agents may not read. File tools always refuse them; commands do when their sandbox is on.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "x-ck-layers": [
+              "user"
+            ],
+            "x-ck-apply": "live",
+            "x-ck-required": false,
+            "description": "List more absolute paths that agents may not read. File tools always refuse them; commands do when their sandbox is on."
           },
           "title": "Extra blocked paths",
           "x-ck-layers": [
@@ -1314,7 +1335,7 @@
           "x-ck-level": "advanced"
         },
         "close_cortexkit_data": {
-          "description": "When on, file tools refuse every path in the CortexKit data folder, as in AFT 0.68.0. A session can still read its own command output, worker checkouts and the staging folder.",
+          "description": "When on, file tools refuse every path in the CortexKit data folder. A session can still read its own command output, worker checkouts and the staging folder.",
           "type": "boolean",
           "title": "Keep file tools out of the CortexKit data folder",
           "x-ck-layers": [
@@ -1332,7 +1353,7 @@
           "x-ck-level": "advanced"
         },
         "escape": {
-          "description": "Choose whether a Fonso needs your approval to run a command outside its sandbox. Workers always need approval.",
+          "description": "Choose whether a Fonso needs your approval to run a command outside its sandbox. Workers always need it, except for programs that you always allow in this project.",
           "type": "string",
           "default": "ask",
           "title": "Sandbox escape",
@@ -1705,7 +1726,7 @@
             "project"
           ],
           "x-ck-apply": "live",
-          "x-ck-level": "expert"
+          "x-ck-hidden": true
         },
         "worker_wait_max_ms": {
           "description": "Set the longest time, in milliseconds, that a subagent waits on one command before it gets control back.",
@@ -1752,7 +1773,7 @@
           "x-ck-level": "expert"
         },
         "memory_limit_mib": {
-          "description": "Limit the total memory, in MiB, that local shell commands can use.",
+          "description": "Limit the memory, in MiB, that each local shell command can use.",
           "type": "integer",
           "x-ck-required": false,
           "minimum": 1,
@@ -2738,7 +2759,7 @@
       "type": "object",
       "properties": {
         "enabled": {
-          "description": "Let agents run commands on the remote Linux build server.",
+          "description": "Let agents run commands on a Linux, Windows or macOS build server.",
           "type": "boolean",
           "title": "Allow remote runs",
           "x-ck-layers": [
@@ -3223,6 +3244,7 @@
                         "type": "object",
                         "properties": {
                           "source": {
+                            "description": "The original files, as a path pattern.",
                             "type": "string",
                             "title": "Source pattern",
                             "x-ck-layers": [
@@ -3231,10 +3253,10 @@
                               "project"
                             ],
                             "x-ck-apply": "live",
-                            "x-ck-required": false,
-                            "description": "List file pairs that are meant to be copies, so the duplicate check does not report them."
+                            "x-ck-required": false
                           },
                           "mirror": {
+                            "description": "Their copies, as a path pattern.",
                             "type": "string",
                             "title": "Mirror pattern",
                             "x-ck-layers": [
@@ -3243,8 +3265,7 @@
                               "project"
                             ],
                             "x-ck-apply": "live",
-                            "x-ck-required": false,
-                            "description": "List file pairs that are meant to be copies, so the duplicate check does not report them."
+                            "x-ck-required": false
                           }
                         },
                         "unevaluatedProperties": false,
@@ -3541,7 +3562,7 @@
                   "x-ck-apply": "live"
                 },
                 "memory_limit_mib": {
-                  "description": "Limit the total memory, in MiB, that local shell commands can use; off by default.",
+                  "description": "Limit the memory, in MiB, that each local shell command can use; off by default.",
                   "type": "integer",
                   "x-ck-required": false,
                   "minimum": 1,
@@ -3902,7 +3923,7 @@
               "type": "object",
               "properties": {
                 "write_allow": {
-                  "description": "List more absolute folders that sandboxed commands may write to.",
+                  "description": "List more absolute folders that commands may write to at the Strict level.",
                   "type": "array",
                   "items": {
                     "type": "string",
@@ -3911,7 +3932,7 @@
                     ],
                     "x-ck-apply": "live",
                     "x-ck-required": false,
-                    "description": "List more absolute folders that sandboxed commands may write to."
+                    "description": "List more absolute folders that commands may write to at the Strict level."
                   },
                   "title": "Extra writable folders",
                   "x-ck-layers": [
@@ -3920,8 +3941,8 @@
                   "x-ck-apply": "live",
                   "x-ck-required": false
                 },
-                "read_deny": {
-                  "description": "List more absolute paths that sandboxed commands may not read.",
+                "write_deny": {
+                  "description": "List more absolute folders that sandboxed commands may not change. The project itself and folders that you approved stay writable.",
                   "type": "array",
                   "items": {
                     "type": "string",
@@ -3930,7 +3951,27 @@
                     ],
                     "x-ck-apply": "live",
                     "x-ck-required": false,
-                    "description": "List more absolute paths that sandboxed commands may not read."
+                    "description": "List more absolute folders that sandboxed commands may not change. The project itself and folders that you approved stay writable."
+                  },
+                  "maxItems": 64,
+                  "title": "Extra protected folders",
+                  "x-ck-layers": [
+                    "user"
+                  ],
+                  "x-ck-apply": "live",
+                  "x-ck-required": false
+                },
+                "read_deny": {
+                  "description": "List more absolute paths that agents may not read. File tools always refuse them; commands do when their sandbox is on.",
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "x-ck-layers": [
+                      "user"
+                    ],
+                    "x-ck-apply": "live",
+                    "x-ck-required": false,
+                    "description": "List more absolute paths that agents may not read. File tools always refuse them; commands do when their sandbox is on."
                   },
                   "title": "Extra blocked paths",
                   "x-ck-layers": [

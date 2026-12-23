@@ -202,7 +202,11 @@ User-selected sandbox profiles by role. Projects may only select a stricter prof
 
 ## sandbox.write_allow
 
-Additional absolute writable directories. User-scoped only; project config cannot add write access.
+Additional absolute writable directories at the `strict` profile. At `credentials` and `standard`, they stay writable inside a `sandbox.write_deny` folder. User-scoped only; project config cannot add write access.
+
+## sandbox.write_deny
+
+**Extra protected folders.** Additional absolute folders that sandboxed commands may not change, at the `credentials` and `standard` profiles. `~` means your home folder. The project itself and folders you approved stay writable inside a protected folder; when `sandbox.write_allow` names the same folder, it is protected. At most 64 folders. Default: none. User-scoped only; project config can neither set nor shorten the list. Changes apply to new commands. See docs/config.md, "Protected folders".
 
 ## sandbox.read_deny
 

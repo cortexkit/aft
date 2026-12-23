@@ -1,6 +1,5 @@
 """Tests for scripts/generate-module-page.py, which writes the Settings part of AFT's page."""
 
-import copy
 import importlib.util
 import json
 import re
@@ -85,10 +84,11 @@ class ModulePageTests(unittest.TestCase):
         self.assert_refused("/bash/compress: the schema already has a default")
 
     def test_inherited_description_and_missing_place_are_refused(self) -> None:
-        notes = copy.deepcopy(self.notes)
-        del self.notes["/index/roots/path"]["description"]
+        roots = self.schema["properties"]["index"]["properties"]["roots"]
+        path = roots["items"]["properties"]["path"]
+        own, path["description"] = path["description"], roots["description"]
         self.assert_refused("/index/roots/path: no description of its own")
-        self.notes = notes
+        path["description"] = own
         del self.schema["properties"]["memory"]["x-ck-order"]
         self.assert_refused("/memory: visible, but has no place on the Settings page")
 

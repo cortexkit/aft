@@ -113,7 +113,7 @@ Use the top-level `harnesses` object when the same machine runs more than one AF
 entry may set any normal config field except `harnesses` when AFT or a plugin reads the file
 itself. When Subconscious supplies the settings, an entry may set only settings that apply per
 session or call: for example, `lsp` accepts only `diagnostics_on_edit`, and `sandbox` only
-`read_deny` and `write_allow`. Nested `harnesses` objects are ignored with a warning. Unknown harness names are ignored so a shared config remains forward-compatible.
+`read_deny`, `write_allow` and `write_deny`. Nested `harnesses` objects are ignored with a warning. Unknown harness names are ignored so a shared config remains forward-compatible.
 
 For the active harness, AFT resolves settings in this exact order:
 
@@ -654,6 +654,9 @@ Omit an optional setting instead of using `null`.
     "profile": { "worker": "standard", "head": "off" },
     // Additional strict-profile writable roots. User config only.
     "write_allow": [],
+    // Folders that commands may not change at credentials and standard, for
+    // example the folder with all your projects. At most 64. User config only.
+    "write_deny": [],
     // Additional paths to hide from sandboxed commands.
     "read_deny": []
   },
@@ -893,12 +896,12 @@ Head agents can use AFT's read-only tools in the main checkout and linked worktr
 }
 ```
 
-These are the defaults. Sessions authenticated as Alfonso workers use `worker`; heads, standalone invocations and other trusted sessions without that worker identity use `head`. Untrusted binds, including `mcp:*` and unverified principals, always use `strict`, even when both configured roles are `off`. A project may only harden a role (`off` < `credentials` < `standard` < `strict`), never loosen the user's choice. If a project sets only one role, the other stays unchanged. Project `read_deny` entries accumulate when AFT reads the project file itself, as in standalone mode; when Subconscious supplies the settings, it takes `read_deny` only from the user's settings. The user-only `write_allow` adds grants to `strict` only; it does not carve out exceptions to fixed denies. Live changes apply to new commands; running tasks keep their original profile.
+These are the defaults. Sessions authenticated as Alfonso workers use `worker`; heads, standalone invocations and other trusted sessions without that worker identity use `head`. Untrusted binds, including `mcp:*` and unverified principals, always use `strict`, even when both configured roles are `off`. A project may only harden a role (`off` < `credentials` < `standard` < `strict`), never loosen the user's choice. If a project sets only one role, the other stays unchanged. Project `read_deny` entries accumulate when AFT reads the project file itself, as in standalone mode; when Subconscious supplies the settings, it takes `read_deny` only from the user's settings. The user-only `write_allow` adds grants to `strict`, and exceptions inside `write_deny` folders to `credentials` and `standard`; it does not carve out exceptions to fixed denies. The user-only `write_deny` protects folders at `credentials` and `standard` (see [Protected folders](#protected-folders)). Live changes apply to new commands; running tasks keep their original profile.
 
 `sandbox.close_cortexkit_data` defaults to `false`. Turn it on to restore the AFT 0.68.0 file-tool refusal for the whole CortexKit data folder, including files directly in it (`~/.local/share/cortexkit` or `$XDG_DATA_HOME/cortexkit`). A session can still read its own command output and saved tool output. Worker checkouts under `alfonso/worktrees` and the `staging` folder keep their usual access rules. A project can turn the setting on but cannot override a user's `true`. Live changes apply to new file-tool calls; this setting does not change the shell sandbox.
 
 - **`off`** installs no OS sandbox. AFT's file-tool permission asks still apply. Governed `gh`, Git co-author hooks and credential stripping are independent of the OS policy; Unix worker launches retain the short private task temporary directory even with this profile.
-- **`credentials`** is allow-by-default on macOS. It blocks the credential sources and `sandbox.read_deny` paths below, and limits worker signals. Other paths remain open: for example, a head can read CortexKit data and write to other checkouts. See the Linux and Windows limits below.
+- **`credentials`** is allow-by-default on macOS. It blocks the credential sources and `sandbox.read_deny` paths below, protects `sandbox.write_deny` folders from changes, and limits worker signals. Other paths remain open: for example, a head can read CortexKit data and write to other checkouts. See the Linux and Windows limits below.
 - **`standard`** replaces `relaxed`. It adds the fixed denies below to the macOS Credentials policy. Caches, `~/Library` outside protected paths, `/tmp`, `/var/folders`, other Mach services, network access, browsers, Xcode and other Unix sockets remain available. Shared compile servers such as sccache and configured rustc wrappers are allowed.
 - **`strict`** retains the native jail: writes are limited to the project, private task temp, configured write grants and build caches. On macOS, protected names, their enclosing directory renames, and future Cargo credential filenames stay blocked inside writable roots. Authenticated Alfonso workers additionally get narrowly scoped shared Git metadata and operator-configured build-target grants. Their connections to shared sccache servers and their rustc wrappers remain blocked because a compile server could write outside that jail.
 
@@ -941,12 +944,26 @@ Private-store read exceptions are the checkout pool (so sibling checkout reads w
 
 Additional write denies cover:
 
-- `~/Work` and the Alfonso worktree pool, except the current checkout and the narrow shared Git object/ref/log/packed-ref grants needed for commits and branch deletion. Registered main and sibling worktrees outside those trees are also protected. This is a known-checkout boundary: a previously unknown, unrelated checkout outside these locations is not discovered by a filesystem-wide scan.
+- The Alfonso worktree pool, except the current checkout and the narrow shared Git object/ref/log/packed-ref grants needed for commits and branch deletion. Registered main and sibling worktrees outside those trees are also protected. This is a known-checkout boundary: a previously unknown, unrelated checkout outside these locations is not discovered by a filesystem-wide scan.
 - CortexKit data/state and AFT storage, except the current checkout and the current task's AFT-owned I/O/temp/scratch. Managed shim and hook executables remain immutable.
 - `~/.zshrc`, `~/.zprofile`, `~/.bashrc`, `~/.profile`, `~/.gitconfig`, `~/.config/git` and `~/Library/LaunchAgents`.
 - The repository's Git `config`, linked `config.worktree`, default and effective hooks directories, core's hook stubs, and the resolved `mason.originalHooksPath` target. Git binding files and executable project policy (`.cortexkit/aft.jsonc`, `.cortexkit/aft/filters`) remain protected too.
 
+- The folders in `sandbox.write_deny`, with the exceptions below.
+
 Deny targets are re-canonicalized at launch, including missing/dangling targets; standard also retains alias paths and matches ASCII case aliases for protected names on case-insensitive volumes. Write protection includes replacing enclosing governance directories, not just overwriting their files.
+
+### Protected folders
+
+`sandbox.write_deny` lists folders that sandboxed commands may read but not change, for example `["~/code"]` to keep an agent in one project from changing the others. It is empty by default, and AFT protects no project folder of its own choice. Paths must be absolute or start with `~`. A project's settings can neither set nor shorten the list, and a list with more than 64 entries is refused. Changes apply to new commands.
+
+The setting counts at `credentials` and `standard`. `strict` ignores it, because commands there can write only to listed folders anyway. The most specific folder decides:
+
+- Inside a protected folder, these stay writable: the project with the Git data its commits need, folders you approved, AFT's task folders, a worker's configured build target, and `sandbox.write_allow` folders.
+- A protected folder inside a writable one is protected.
+- When `write_deny` names the project itself or a folder you approved, that folder stays writable. When it names the same folder as `write_allow`, the folder is protected.
+
+For a symbolic link, both the link and the folder it points to are protected. On Linux, the protection needs bubblewrap, a folder that doesn't exist is protected only once it exists, and a link inside the project stops the command with a message. File tools don't use this list; `file_access.outside_project` governs them.
 
 ### Worker project execution controls
 
@@ -956,7 +973,7 @@ On macOS these pathname denies also cover direct creation of missing controls an
 
 ### Linux and Windows guarantee boundary
 
-**Linux with bubblewrap:** Local launches use `/usr/bin/bwrap` when its user-namespace probe succeeds. `credentials` masks the credential floor and configured `sandbox.read_deny` paths but otherwise leaves filesystem access broad. `standard` also masks private stores, with explicit checkout and task exceptions, and uses read-only mounts for protected checkout controls and sibling trees. The mount layer can hide protected socket paths and protect existing nested paths that Landlock cannot subtract from a writable root. An absent mount target can be reported as unenforced; for example, an existing common Git `info/` directory can be mounted read-only before `info/attributes` exists, but an absent `info/` directory cannot be bound. The same applies to the worker project controls: a worker can still create an absent `.mcp.json` or a missing `.vscode/` tree inside a writable checkout, but an existing `.vscode/` can be mounted read-only even before `tasks.json` exists. These profiles do not isolate general network access or all Unix sockets. `strict` combines its Landlock allowlist with the mount layer on these local launches.
+**Linux with bubblewrap:** Local launches use `/usr/bin/bwrap` when its user-namespace probe succeeds. `credentials` masks the credential floor and configured `sandbox.read_deny` paths, mounts `sandbox.write_deny` folders read-only, but otherwise leaves filesystem access broad. `standard` also masks private stores, with explicit checkout and task exceptions, and uses read-only mounts for protected checkout controls and sibling trees. The mount layer can hide protected socket paths and protect existing nested paths that Landlock cannot subtract from a writable root. An absent mount target can be reported as unenforced; for example, an existing common Git `info/` directory can be mounted read-only before `info/attributes` exists, but an absent `info/` directory cannot be bound. The same applies to the worker project controls: a worker can still create an absent `.mcp.json` or a missing `.vscode/` tree inside a writable checkout, but an existing `.vscode/` can be mounted read-only even before `tasks.json` exists. These profiles do not isolate general network access or all Unix sockets. `strict` combines its Landlock allowlist with the mount layer on these local launches.
 
 **Linux direct Landlock:** AFT falls back when `/usr/bin/bwrap` is missing or its probe reports that unprivileged user namespaces are unavailable. Other probe or sandbox setup errors refuse the launch rather than silently dropping the mount layer. `credentials` and `standard` split their broad read grants around the built-in and configured read denies. Without bubblewrap neither profile is a filesystem write boundary. AFT does not install bubblewrap automatically.
 
@@ -975,7 +992,7 @@ Linux `strict` retains the allowlist and requires Landlock ABI version 3 or newe
 
 On Windows, sandboxed commands can reach the internet and localhost, but not other computers on the local network.
 
-On Windows, sandboxed commands can write only to the project, approved folders, temp and tool caches.
+On Windows, sandboxed commands can write only to the project, approved folders, temp and tool caches. At `credentials` and `standard`, a `sandbox.write_deny` folder inside one of these is read-only.
 
 ### Retired sandbox settings
 

@@ -8,6 +8,8 @@ use support::*;
 
 #[path = "failure_tests.rs"]
 mod failure_tests;
+#[path = "protected_folder_tests.rs"]
+mod protected_folder_tests;
 #[path = "roles_tests.rs"]
 mod roles_tests;
 #[path = "symlink_control_tests.rs"]

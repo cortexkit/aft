@@ -39,20 +39,15 @@
   "/indexes": {
     "note": "A project's setting can turn an index off, but can't turn on one that you turned off."
   },
-  "/indexes/trigram": { "applies": "when a session next opens in the project" },
-  "/indexes/semantic": { "applies": "when a session next opens in the project" },
-  "/indexes/callgraph": { "applies": "when a session next opens in the project" },
   "/index/roots": {
     "applies": "at once if no session is open in the folder, otherwise when a session next opens there"
   },
   "/index/roots/path": {
-    "description": "The folder to keep indexed.",
     "values": "the full path of a folder; `~` means your home folder",
     "default": "none; each entry needs one",
     "applies": "with `/index/roots`"
   },
   "/index/roots/indexes": {
-    "description": "The indexes to build for this folder.",
     "note": "`semantic` also needs the text index, so AFT adds `search` for you.",
     "values": "a list with one or more of `search`, `semantic` and `callgraph`",
     "default": "none; each entry needs one",
@@ -63,11 +58,11 @@
   },
   "/inspect/tier2_pass_timeout_ms": { "values": "a whole number above 0" },
   "/inspect/duplicates/expected_mirrors/source": {
-    "description": "The first path of the pair. It can have wildcards, such as `plugin/**`, and starts at the project folder.",
+    "note": "The pattern can have wildcards, such as `plugin/**`, and starts at the project folder.",
     "default": "none; each entry needs one"
   },
   "/inspect/duplicates/expected_mirrors/mirror": {
-    "description": "The path of the copy, written in the same way.",
+    "note": "Write it in the same way.",
     "default": "none; each entry needs one"
   },
   "/idle/root_ttl_minutes": {
@@ -76,7 +71,7 @@
   },
   "/idle/checkout_hours": {
     "values": "a whole number; AFT uses at least 1 and at most 8760",
-    "note": "The indexes on the disk stay."
+    "note": "AFT keeps the index of a project with an open session, and of the folders in `/index/roots`."
   },
   "/backup/enabled": {
     "note": "When off, agents can't undo their edits."
@@ -113,19 +108,21 @@
   },
   "/sandbox/write_allow": {
     "values": "a list of full folder paths",
-    "note": "This makes a difference only at the Strict level."
+    "note": "At Credentials only and Standard, such a folder stays writable inside one that you list in `/sandbox/write_deny`."
+  },
+  "/sandbox/write_deny": {
+    "values": "a list of at most 64 full folder paths; `~` means your home folder",
+    "note": "It counts at Credentials only and Standard; Strict already allows less. You can list the folder that holds all your projects: each command can then change only its own project in it. A folder inside the project can be listed, too. If `/sandbox/write_allow` names the same folder, it is protected. On Linux, this needs bubblewrap, and a folder that doesn't exist yet isn't protected. AFT's file tools don't use this list; for them, see `/file_access/outside_project`."
   },
   "/sandbox/read_deny": {
     "values": "a list of full paths",
-    "note": "AFT's file tools refuse these paths, too, even when the sandbox is off. No approval opens them. Without CortexKit, a project's settings can add paths, but can't remove yours."
+    "note": "No approval opens them. Without CortexKit, a project's settings can add paths, but can't remove yours."
   },
   "/sandbox/close_cortexkit_data": {
-    "description": "When on, file tools refuse every path in the CortexKit data folder. A session can still read its own command output, worker checkouts and the staging folder.",
     "note": "This doesn't change what shell commands can reach."
   },
   "/sandbox/escape": {
-    "description": "Choose whether a Fonso needs your approval to run a command outside its sandbox. This setting doesn't change what workers may do.",
-    "note": "Even with `ask`, a command runs without a card when you allowed all of its programs for the project."
+    "note": "Even with `ask`, a Fonso's command also runs without a card when you allowed all of its programs for the project."
   },
   "/bash/changed_files": {
     "note": "Changes that another program made at the same time can appear in the report, too.",
@@ -157,7 +154,7 @@
   },
   "/bash/memory_limit_mib": {
     "default": "not set: no limit",
-    "note": "The limit is for each command and doesn't count for remote builds."
+    "note": "It doesn't count for remote builds."
   },
   "/bash/disclaim_privacy": {
     "note": "Commands then can't open folders such as Downloads with that access, but AFT's own file tools still can."
@@ -326,8 +323,7 @@
     "note": "It needs the Remote Builds module."
   },
   "/remote_exec/enabled": {
-    "description": "Let agents run commands on a remote build server.",
-    "note": "The server can be a Linux, macOS or Windows computer, as Remote Builds offers them."
+    "note": "Remote Builds decides which of them you have."
   },
   "/remote_exec/default_demand": {
     "values": "`linux`, `windows` or `macos`, with options such as `linux,4c`",

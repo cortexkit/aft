@@ -82,20 +82,15 @@ pub(super) fn permissive(
     ctx: &dyn SandboxHost,
     home: &Path,
 ) -> Result<(), String> {
+    let (nested, deferred_read_only) = super::protected_folders::split_mounts(profile);
     let mut mounts = if profile.mode == SandboxMode::Credentials {
         LinuxMountPolicy {
             credential_masks: profile.read_deny.clone(),
+            read_only: nested,
+            deferred_read_only,
             ..Default::default()
         }
     } else {
-        // A recursive read-only bind also covers an allowed checkout below
-        // it. Defer these broad denies until the writable carveouts exist.
-        let writable = profile.write_allow_roots();
-        let (nested, deferred_read_only): (Vec<_>, _) = profile
-            .write_deny_nested
-            .iter()
-            .cloned()
-            .partition(|deny| !writable.iter().any(|root| root.starts_with(deny)));
         LinuxMountPolicy {
             credential_masks: configured_shell_read_denies(ctx, home)?,
             read_masks: profile.read_deny.clone(),
@@ -246,7 +241,8 @@ pub(super) fn build_relaxed_profile(
     stores.write_allow.extend(writable.iter().cloned());
     stores.write_allow.extend(files.iter().cloned());
     enter_profile_step(ProfileStep::CheckoutControls);
-    let mut checkout_denies = vec![home.join("Work")];
+    let folders = super::protected_folders::ProtectedFolders::resolve(ctx, home)?;
+    let mut checkout_denies = Vec::new();
     for (root, git) in control_roots.iter().zip(&control_git_policies) {
         write_deny.extend(shell_denies(root, git, worker_jail_active())?);
         stores.read_allow.extend(git.read_roots.iter().cloned());
@@ -270,6 +266,14 @@ pub(super) fn build_relaxed_profile(
             }
         }
     }
+    // Select these before the lists they must respect receive more entries.
+    let write_allow = folders.write_allow_outside(&[&read_deny, &stores.deny, &checkout_denies]);
+    writable.extend(write_allow.iter().cloned());
+    stores.write_allow.extend(write_allow);
+    if folders.cover(task_io) {
+        writable.push(task_io.to_path_buf());
+    }
+    checkout_denies.extend(folders.denies);
     enter_profile_step(ProfileStep::Body);
     let storage = ctx.storage_dir();
     for path in [

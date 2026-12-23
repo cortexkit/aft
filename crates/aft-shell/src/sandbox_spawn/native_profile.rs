@@ -6,8 +6,9 @@
 //! shared crate, which names only what the operating system enforces, so each
 //! AFT concept becomes one or more mechanism fields here. The translation is
 //! per backend because AFT's Seatbelt and Linux renderers used different
-//! subsets of the same profile (for example, Credentials on macOS rendered only
-//! its read denies, while Linux also enforced its write denies).
+//! subsets of the same profile (for example, Credentials on macOS renders only
+//! its read denies and protected folders, while Linux also enforces its other
+//! write denies).
 #![cfg(unix)]
 
 use crate::config::SandboxMode;
@@ -122,13 +123,13 @@ pub fn native_profile(
         NativeBackend::Seatbelt => {
             if mode == SandboxMode::Credentials {
                 // AFT's Credentials Seatbelt profile renders only its read
-                // denies (as read and write denies), its prefixes, the
-                // ancestors of both, socket denies and keychain item lookups.
+                // denies (as read and write denies), its prefixes, protected
+                // folders, the ancestors of all three, socket denies and
+                // keychain item lookups.
                 translated.deny_process_inspection = false;
                 translated.deny_authorization_services = false;
                 translated.case_insensitive_nested_write_denies = false;
                 translated.keychain_deny.clear();
-                translated.write_deny_nested.clear();
                 let read_deny = &profile.read_deny;
                 translated
                     .write_deny

@@ -1270,6 +1270,28 @@ fn successive_held_project_edits_keep_a_project_enabled_sandbox() {
 }
 
 #[test]
+fn protected_folders_apply_live_and_survive_a_held_project_edit() {
+    let fixture = Fixture::new("{}", Some(r#"{ "sandbox": { "read_deny": ["/a"] } }"#));
+    let denied = || fixture.ctx.config().sandbox.write_deny.clone();
+    write(
+        &fixture.user_path,
+        r#"{ "sandbox": { "write_deny": ["/code"] } }"#,
+    );
+    assert_eq!(applied(&fixture.reload()), vec!["sandbox.write_deny"]);
+    assert_eq!(denied(), [PathBuf::from("/code")]);
+
+    // While a loosened project edit is held, removing the folder waits too.
+    write(&fixture.project_path, "{}");
+    assert_eq!(held(&fixture.reload()), vec!["sandbox.read_deny"]);
+    write(&fixture.user_path, "{}");
+    fixture.reload();
+    assert_eq!(denied(), [PathBuf::from("/code")]);
+
+    fixture.configure();
+    assert!(denied().is_empty());
+}
+
+#[test]
 fn a_replaced_config_directory_is_watched_again() {
     enable_config_watches_for_test();
     let fixture = Fixture::new("{}", Some("{}"));

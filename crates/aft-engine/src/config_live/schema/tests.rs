@@ -253,11 +253,57 @@ fn config_settings_dependencies_validate_and_survive_normalization() {
 }
 
 #[test]
+fn config_settings_protected_folders_are_a_bounded_user_setting() {
+    let declaration = settings_declaration();
+    let setting = &declaration["properties"]["sandbox"]["properties"]["write_deny"];
+    assert_eq!(setting["title"], "Extra protected folders");
+    assert_eq!(setting["description"], "List more absolute folders that sandboxed commands may not change. The project itself and folders that you approved stay writable.");
+    assert_eq!(setting["default"], json!([]));
+    assert_eq!(setting["x-ck-layers"], json!(["user"]));
+    assert_eq!(setting["x-ck-apply"], "live");
+    assert_eq!(setting["maxItems"], 64);
+
+    let schema = validated();
+    let context = ValidationContext::new("aft", Some("project".into()));
+    let user = json!({"sandbox": {"write_deny": ["~/code"]}});
+    schema
+        .validate_layer(Layer::User, &user, &context)
+        .expect("the user may protect folders");
+    assert!(schema
+        .validate_layer(Layer::Project, &user, &context)
+        .is_err());
+    let long = json!({"sandbox": {"write_deny": vec!["/p"; 65]}});
+    let refusal = schema
+        .validate_layer(Layer::User, &long, &context)
+        .unwrap_err();
+    assert_eq!(refusal.path, "/sandbox/write_deny");
+}
+
+#[test]
 fn config_settings_provider_api_keys_apply_live() {
     let declaration = settings_declaration();
     for path in ["/semantic/api_key", "/search/rerank/api_key"] {
         let schema_path = format!("{}/x-ck-apply", path.replace('/', "/properties/"));
         assert_eq!(declaration.pointer(&schema_path), Some(&json!("live")));
+    }
+}
+
+#[test]
+fn config_settings_index_switches_apply_to_new_sessions() {
+    let schema = validated();
+    let declaration = settings_declaration();
+    for (name, served) in [
+        ("declaration", &declaration),
+        ("normalized declaration", schema.normalized()),
+    ] {
+        let indexes = served["properties"]["indexes"]["properties"]
+            .as_object()
+            .unwrap();
+        assert_eq!(indexes.len(), 3);
+        for (key, setting) in indexes {
+            assert_eq!(setting["x-ck-apply"], "new_sessions", "{key} in the {name}");
+            assert!(restart_required(&format!("indexes.{key}")), "{key}");
+        }
     }
 }
 
@@ -403,7 +449,7 @@ fn config_settings_visible_stack_settings_have_levels() {
     let mut counts = [0; 3];
     walk(schema.normalized(), "", &mut counts);
     // The page excludes secrets, secrets.local, and secrets.local.enabled.
-    assert_eq!(counts, [15, 77, 31]);
+    assert_eq!(counts, [15, 78, 30]);
 
     for (path, expected) in [
         ("indexes", "simple"),
@@ -933,7 +979,7 @@ fn config_settings_sandbox_close_cortexkit_data_is_live_and_raise_only() {
         setting["title"],
         "Keep file tools out of the CortexKit data folder"
     );
-    assert_eq!(setting["description"], "When on, file tools refuse every path in the CortexKit data folder, as in AFT 0.68.0. A session can still read its own command output, worker checkouts and the staging folder.");
+    assert_eq!(setting["description"], "When on, file tools refuse every path in the CortexKit data folder. A session can still read its own command output, worker checkouts and the staging folder.");
     assert_eq!(setting["type"], "boolean");
     assert_eq!(setting["default"], false);
     assert_eq!(setting["x-ck-level"], "advanced");
@@ -958,7 +1004,7 @@ fn sandbox_escape_declaration_is_advanced_live_and_user_only() {
     let fields = &schema.normalized()["properties"];
     let setting = &fields["sandbox"]["properties"]["escape"];
     assert_eq!(setting["title"], "Sandbox escape");
-    assert_eq!(setting["description"], "Choose whether a Fonso needs your approval to run a command outside its sandbox. Workers always need approval.");
+    assert_eq!(setting["description"], "Choose whether a Fonso needs your approval to run a command outside its sandbox. Workers always need it, except for programs that you always allow in this project.");
     assert_eq!(
         setting["oneOf"],
         json!([{"const": "allow", "title": "Allow"}, {"const": "ask", "title": "Ask me"}])

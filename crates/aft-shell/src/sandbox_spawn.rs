@@ -126,6 +126,8 @@ pub use level_policy::{effective_profile_mode, effective_sandbox_mode};
 
 #[cfg(unix)]
 mod linux_mount_policy;
+#[cfg(any(unix, windows))]
+mod protected_folders;
 #[cfg(unix)]
 use linux_mount_policy::{build_relaxed_profile, configured_shell_read_denies};
 
@@ -1641,7 +1643,13 @@ fn build_native_profile(
         };
         if mode == SandboxMode::Credentials {
             enter_profile_step(ProfileStep::Credentials);
-            return finalize(build_credentials_profile(ctx, &env_home, &temp_dir)?);
+            return finalize(protected_folders::build_credentials_profile(
+                ctx,
+                &env_home,
+                &project_roots,
+                &task_io_dir,
+                &temp_dir,
+            )?);
         }
         enter_profile_step(ProfileStep::CheckoutControls);
         let git_policies = project_roots
@@ -1969,34 +1977,6 @@ fn verify_worker_gh_fence(profile: &SandboxProfile) -> Result<(), String> {
         }
     }
     Ok(())
-}
-
-#[cfg(unix)]
-fn build_credentials_profile(
-    ctx: &dyn SandboxHost,
-    home: &Path,
-    temp: &Path,
-) -> Result<SandboxProfile, String> {
-    let mut profile = SandboxProfile::build(
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-        temp.to_path_buf(),
-    )
-    .map_err(|error| error.to_string())?;
-    profile.mode = SandboxMode::Credentials;
-    profile.worker_jail = worker_jail_active();
-    if profile.worker_jail {
-        profile.worker_gh_fence = Some(crate::sandbox_profile::WorkerGhFence::Unenforced);
-    }
-    let denies = configured_shell_read_denies(ctx, home)?;
-    profile.read_deny.extend(denies.iter().cloned());
-    profile.write_deny.extend(denies);
-    Ok(profile)
 }
 
 #[cfg(unix)]

@@ -235,8 +235,8 @@ On macOS:
 | Level | What it does | What it leaves open |
 | --- | --- | --- |
 | `off` | No fence. | Everything that you can do yourself. |
-| `credentials` | Closes your saved logins, the macOS keychain, your SSH agent and the paths in `/sandbox/read_deny`. | All other files, for reading and changing. |
-| `standard` | Also closes CortexKit's own data. Protects your shell start-up files, your Git settings, the programs that start when you log in, the `Work` folder in your home folder and other checkouts that AFT knows from changes. | Other files. Secrets in places that AFT doesn't know. |
+| `credentials` | Closes your saved logins, the macOS keychain, your SSH agent and the paths in `/sandbox/read_deny`. Protects the folders in `/sandbox/write_deny` from changes. | All other files, for reading and changing. |
+| `standard` | Also closes CortexKit's own data. Protects your shell start-up files, your Git settings, the programs that start when you log in and other checkouts that AFT knows from changes. | Other files. Secrets in places that AFT doesn't know. |
 | `strict` | Commands can write only in the project, in folders that you added, in temporary folders and in the caches of build tools. | Reading most files. |
 
 On Linux with bubblewrap, a small program that hides files from a command:
@@ -244,14 +244,14 @@ On Linux with bubblewrap, a small program that hides files from a command:
 | Level | What it does | What it leaves open |
 | --- | --- | --- |
 | `off` | No fence. | Everything that you can do yourself. |
-| `credentials` | Closes your saved logins, your SSH agent and the paths in `/sandbox/read_deny`. | All other files, for reading and changing. |
-| `standard` | Also closes CortexKit's own data. Protects your shell start-up files, your Git settings, the `Work` folder in your home folder and other checkouts that AFT knows from changes. | Other files. A protected settings file that doesn't exist yet can be created in the project. |
+| `credentials` | Closes your saved logins, your SSH agent and the paths in `/sandbox/read_deny`. Protects the folders in `/sandbox/write_deny` from changes. | All other files, for reading and changing. |
+| `standard` | Also closes CortexKit's own data. Protects your shell start-up files, your Git settings and other checkouts that AFT knows from changes. | Other files. A protected settings file that doesn't exist yet can be created in the project. |
 | `strict` | Commands can write only in the project, in folders that you added, in temporary folders and in the caches of build tools. They can read little more than that and the system's own files. Needs Linux 6.2 or newer; without it, AFT refuses the command. | Some connections to other programs on the computer. |
 
 On Linux without bubblewrap:
 
 - Your saved keys stay closed.
-- At `credentials` and `standard`, nothing stops a command from changing files.
+- At `credentials` and `standard`, nothing stops a command from changing files, not even in the folders in `/sandbox/write_deny`.
 - Agent sockets and CortexKit's own files aren't protected.
 - A command can ask another program on the computer to open a closed file for it.
 - `strict` still limits where a command can write, but doesn't protect settings files inside the project.
@@ -269,7 +269,7 @@ On Windows:
 | Level | What it does | What it leaves open |
 | --- | --- | --- |
 | `off` | No fence. | Everything that you can do yourself. |
-| `credentials` | Closes your saved logins. Commands can write only in the project, in folders that you approved, in temporary folders and in the caches of build tools. | Reading files that Windows lets a sandboxed program read. |
+| `credentials` | Closes your saved logins. Commands can write only in the project, in folders that you approved, in temporary folders and in the caches of build tools. A folder in `/sandbox/write_deny` stays protected inside them. | Reading files that Windows lets a sandboxed program read. |
 | `standard` | Also protects settings files in the project from changes by workers. | The same. |
 | `strict` | Also blocks workers from shared build helpers on the computer. | The same. |
 
@@ -277,6 +277,7 @@ The Windows sandbox needs Windows 11 build 26100.9278, 26200.9278 or later. It a
 
 On every system:
 
+- **Protect your other projects.** Put the folder that holds them in `/sandbox/write_deny`. Then commands at `credentials` and `standard` can change only their own project in it, and folders that you approved.
 - **The sandbox isn't a network filter.** Commands can use the internet. On Windows, they can't reach other computers in your local network.
 - **On macOS, and on Linux with bubblewrap, a command in a sandbox can't open apps, files or links on your desktop.**
 - **On macOS, `ps` and `top` don't work in a sandbox.** `pgrep` does.
@@ -314,7 +315,7 @@ With `/github/shim` off, a Fonso uses `gh` with your own login. A worker's `gh` 
 | Indexes, copies for undo, command output and logs | `~/.local/share/cortexkit/aft` | `%LOCALAPPDATA%\cortexkit\aft` |
 | Downloaded language servers | `~/.cache/aft` | `%LOCALAPPDATA%\aft` |
 
-`XDG_DATA_HOME` and `XDG_CACHE_HOME` move these folders. On macOS and Linux, only your account can open the storage folder. The files aren't encrypted. Copies for undo and command output can contain secrets that were in your files. AFT deletes the output of a command 24 hours after the command has ended and the agent has its result.
+`XDG_DATA_HOME` and `XDG_CACHE_HOME` move these folders. On macOS and Linux, only your account can open the storage folder. The files aren't encrypted. Copies for undo and command output can contain secrets that were in your files. AFT deletes the output of a command 24 hours after the command has ended and the agent has its result. While it runs, it also deletes other data that nobody needs any more: the index of a checkout that nobody used for a week, web pages after a day, and undo and code check data of folders that are gone. The next use of a checkout builds its index again.
 
 ### What leaves your computer
 
@@ -436,7 +437,7 @@ A CortexKit safety level sets these AFT settings:
 
 ### `/sandbox/write_allow`
 
-**Extra writable folders.** List more absolute folders that sandboxed commands may write to. This makes a difference only at the Strict level.
+**Extra writable folders.** List more absolute folders that commands may write to at the Strict level. At Credentials only and Standard, such a folder stays writable inside one that you list in `/sandbox/write_deny`.
 
 - **Values:** a list of full folder paths
 - **Default:** empty
@@ -444,9 +445,18 @@ A CortexKit safety level sets these AFT settings:
 - **Applies:** at once
 - **Works on:** macOS and Linux only
 
+### `/sandbox/write_deny`
+
+**Extra protected folders.** List more absolute folders that sandboxed commands may not change. The project itself and folders that you approved stay writable. It counts at Credentials only and Standard; Strict already allows less. You can list the folder that holds all your projects: each command can then change only its own project in it. A folder inside the project can be listed, too. If `/sandbox/write_allow` names the same folder, it is protected. On Linux, this needs bubblewrap, and a folder that doesn't exist yet isn't protected. AFT's file tools don't use this list; for them, see `/file_access/outside_project`.
+
+- **Values:** a list of at most 64 full folder paths; `~` means your home folder
+- **Default:** empty
+- **Set in:** your user settings only
+- **Applies:** at once
+
 ### `/sandbox/read_deny`
 
-**Extra blocked paths.** List more absolute paths that sandboxed commands may not read. AFT's file tools refuse these paths, too, even when the sandbox is off. No approval opens them. Without CortexKit, a project's settings can add paths, but can't remove yours.
+**Extra blocked paths.** List more absolute paths that agents may not read. File tools always refuse them; commands do when their sandbox is on. No approval opens them. Without CortexKit, a project's settings can add paths, but can't remove yours.
 
 - **Values:** a list of full paths
 - **Default:** empty
@@ -464,7 +474,7 @@ A CortexKit safety level sets these AFT settings:
 
 ### `/sandbox/escape`
 
-**Sandbox escape.** Choose whether a Fonso needs your approval to run a command outside its sandbox. This setting doesn't change what workers may do. Even with `ask`, a command runs without a card when you allowed all of its programs for the project.
+**Sandbox escape.** Choose whether a Fonso needs your approval to run a command outside its sandbox. Workers always need it, except for programs that you always allow in this project. Even with `ask`, a Fonso's command also runs without a card when you allowed all of its programs for the project.
 
 - **Values:** `allow`, `ask` (Ask me)
 - **Default:** `ask`
@@ -625,6 +635,7 @@ A CortexKit safety level sets these AFT settings:
 - **Default:** `120000`
 - **Set in:** user or project settings
 - **Applies:** at once
+- **Used by:** only AFT's plugins for coding apps, not agents that run in CortexKit
 
 ### `/bash/worker_wait_max_ms`
 
@@ -657,7 +668,7 @@ A CortexKit safety level sets these AFT settings:
 
 ### `/bash/memory_limit_mib`
 
-**Command memory limit (MiB).** Limit the total memory, in MiB, that local shell commands can use. The limit is for each command and doesn't count for remote builds.
+**Command memory limit (MiB).** Limit the memory, in MiB, that each local shell command can use. It doesn't count for remote builds.
 
 - **Values:** a whole number from 1 to 4294967295
 - **Default:** not set: no limit
@@ -1141,7 +1152,7 @@ A CortexKit safety level sets these AFT settings:
 
 ### `/inspect/duplicates/expected_mirrors/source`
 
-**Source pattern.** The first path of the pair. It can have wildcards, such as `plugin/**`, and starts at the project folder.
+**Source pattern.** The original files, as a path pattern. The pattern can have wildcards, such as `plugin/**`, and starts at the project folder.
 
 - **Values:** text
 - **Default:** none; each entry needs one
@@ -1150,7 +1161,7 @@ A CortexKit safety level sets these AFT settings:
 
 ### `/inspect/duplicates/expected_mirrors/mirror`
 
-**Mirror pattern.** The path of the copy, written in the same way.
+**Mirror pattern.** Their copies, as a path pattern. Write it in the same way.
 
 - **Values:** text
 - **Default:** none; each entry needs one
@@ -1347,7 +1358,7 @@ A CortexKit safety level sets these AFT settings:
 
 ### `/remote_exec/enabled`
 
-**Allow remote runs.** Let agents run commands on a remote build server. The server can be a Linux, macOS or Windows computer, as Remote Builds offers them.
+**Allow remote runs.** Let agents run commands on a Linux, Windows or macOS build server. Remote Builds decides which of them you have.
 
 - **Values:** `true` or `false`
 - **Default:** `false`
@@ -1493,7 +1504,7 @@ A CortexKit safety level sets these AFT settings:
 
 ### `/idle/checkout_hours`
 
-**Idle checkout cleanup (hours).** Free a checkout's memory after it goes unused for this many hours; the default is one week. The indexes on the disk stay.
+**Idle checkout cleanup (hours).** Delete a checkout's index after it goes unused for this many hours; the next use builds it again. The default is one week. AFT keeps the index of a project with an open session, and of the folders in `/index/roots`.
 
 - **Values:** a whole number; AFT uses at least 1 and at most 8760
 - **Default:** `168`
@@ -1892,6 +1903,10 @@ As `/github/write`, for one coding app only.
 
 As `/sandbox/write_allow`, for one coding app only.
 
+### `/harnesses/sandbox/write_deny`
+
+As `/sandbox/write_deny`, for one coding app only.
+
 ### `/harnesses/sandbox/read_deny`
 
 As `/sandbox/read_deny`, for one coding app only.
@@ -1999,4 +2014,4 @@ The language server may be missing. Run `npx @cortexkit/aft@latest doctor lsp <f
 
 ### AFT's data takes up too much space
 
-Delete copies for undo with `backups purge`, or move the indexes to another disk with `/storage/cache_dir`. AFT deletes the saved output of commands on its own.
+Delete copies for undo with `backups purge`, or move the indexes to another disk with `/storage/cache_dir`. AFT deletes the saved output of commands, old web pages and the indexes of unused checkouts on its own. For a shorter time than a week, change `/idle/checkout_hours`.

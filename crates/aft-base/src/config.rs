@@ -747,6 +747,8 @@ pub struct SandboxConfig {
     pub profile_explicit: SandboxProfileExplicit,
     /// User-approved writable roots in addition to projects, task artifacts, and caches.
     pub write_allow: Vec<PathBuf>,
+    /// Folders that commands may not change at Credentials and Standard. User tier only.
+    pub write_deny: Vec<PathBuf>,
     /// Extra paths that native backends should deny reading.
     pub read_deny: Vec<PathBuf>,
     /// Restore the whole CortexKit data-folder floor for file tools.

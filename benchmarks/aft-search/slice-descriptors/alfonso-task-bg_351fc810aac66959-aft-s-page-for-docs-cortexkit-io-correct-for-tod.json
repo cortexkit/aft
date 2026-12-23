@@ -3,5 +3,5 @@
   "targeted_mechanism": "none",
   "kind": "harness",
   "fixtures": ["harness-goldens"],
-  "note": "Adds AFT's page for docs.cortexkit.io, a generator for its Settings part with a copy of the settings declaration and a test that keeps the copy current, and ships the page with each release. No search ranking or routing changes."
+  "note": "Adds AFT's page for docs.cortexkit.io, a generator for its Settings part with a copy of the settings declaration and a test that keeps the copy current, and ships the page with each release. Corrects settings texts and adds the setting sandbox.write_deny for shell commands. No search ranking or routing changes."
 }
