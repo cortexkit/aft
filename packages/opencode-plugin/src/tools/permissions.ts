@@ -163,20 +163,18 @@ function restrictDenialMessage(target: string): string {
 }
 
 /**
- * Execute a `ctx.ask(...)` result.
+ * Waits for the answer to a `ctx.ask(...)`. A denial rejects with the host's
+ * `DeniedError`, `RejectedError` or `CorrectedError`.
  *
- * As of `@opencode-ai/plugin@1.15.5`, `ask()` returns `Promise<void>` again
- * (it briefly returned `Effect.Effect<void>` in 1.14.x–1.15.4; the Promise
- * shape is what the SDK originally used and what AFT supports today).
- *
- * On deny, the Promise rejects with `DeniedError`, `RejectedError`, or
- * `CorrectedError`, so callers can rely on a normal `try/catch` to detect the
- * host's rule, user, or feedback outcome. This helper
- * stays as a single chokepoint so that if the SDK ever changes its return
- * shape again, only this function needs to be touched.
+ * OpenCode 1.14.0 to 1.15.4 return an Effect here instead of a Promise.
+ * Awaiting one doesn't run it: nobody is asked, no rule is checked, and the
+ * call would pass as allowed. So anything that isn't a Promise is refused.
  */
-export async function runAsk(maybe: Promise<void>): Promise<void> {
-  await maybe;
+export async function runAsk(answer: Promise<void>): Promise<void> {
+  if (typeof (answer as { then?: unknown } | undefined)?.then !== "function") {
+    throw new Error(UNSUPPORTED_ASK_HOST);
+  }
+  await answer;
 }
 
 export function resolveAbsolutePath(context: ToolContext, target: string): string {
