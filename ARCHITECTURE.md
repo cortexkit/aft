@@ -361,5 +361,5 @@ The canonical field list is the `Response` doc comment in
 - [docs/design/subc-readiness-warmup.md](docs/design/subc-readiness-warmup.md): subc readiness and warmup
 - [docs/design/opencode-v2-plugin-playbook.md](docs/design/opencode-v2-plugin-playbook.md): OpenCode V2 plugin
 - [docs/investigations/watcher-backends-reference.md](docs/investigations/watcher-backends-reference.md): watcher backends
-- [docs/ops/aft-health-sentinel.md](docs/ops/aft-health-sentinel.md): health monitoring
+- [docs/health-freshness.md](docs/health-freshness.md): how fresh health data is, and what "unknown" means
 - [docs/benchmarks.md](docs/benchmarks.md): benchmarks

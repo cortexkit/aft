@@ -205,8 +205,7 @@ if [ "$(uname -s)" = "Darwin" ]; then
   # Each bundle is about 260 MB and only symbolicates crashes of a binary that
   # can still run. Keep the six newest, plus the bundles of the placed card, the
   # rollback images beside it and the three newest staged cards (the supervisor
-  # keeps its rollback among those). The health sentinel reports a placed card
-  # whose bundle is missing.
+  # keeps its rollback among those).
   KEEP_UUIDS=" "
   for f in "$(dirname "$DEPLOY")"/ck-aft* $(ls -t "$STAGING" | grep -E '^ck-aft\.[0-9a-f]{16}$' | head -3 | sed "s|^|$STAGING/|"); do
     [ -f "$f" ] || continue

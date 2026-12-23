@@ -101,7 +101,7 @@ still be present because its kernel counters do not require the executor. A
 contended scheduler retains the last successfully sampled memory census rather
 than replacing it with an empty one; the accompanying `health.check` metrics
 describe its freshness with `stale`, `stale_reason`, `generated_at_ms`, and
-`age_ms` (see [health freshness](ops/aft-health-sentinel.md#census-freshness-and-unknown-values)).
+`age_ms` (see [health freshness](health-freshness.md)).
 
 `semantic_worker_bytes` is the private index payload
 owned by semantic refresh threads for that root and is **already included** in
