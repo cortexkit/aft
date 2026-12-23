@@ -233,6 +233,13 @@ fn rebind_queues_ack_while_watcher_observation_database_is_locked() {
     assert!(before.callgraph_has_file("seed.rs"));
     assert!(!before.callgraph_has_file("gap_edit.rs"));
     drop(before);
+    // The fixture enables indexes after configure, so it must also register a key.
+    // Otherwise the watcher skips the DB lock and can rescan before the edit.
+    crate::root_identity::configure_artifact_access(root.as_path(), "watcher-restore", false);
+    assert!(Arc::ptr_eq(
+        &db,
+        &ctx.database_for_background_observation().unwrap()
+    ));
     let mut attach = Attach::new();
     assert!(attach.executor.register_actor(root.clone(), ctx.clone()));
     let mut evicted = RootMeta::new(Instant::now());
