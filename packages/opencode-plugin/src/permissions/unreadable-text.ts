@@ -498,7 +498,7 @@ class ShellText {
       if (this.look() === "\\") this.index++;
       this.take();
     }
-    unescaped(this.chars.slice(from, this.index++)).forEach(push);
+    unescaped(this.chars.slice(from, this.index++), true).forEach(push);
   }
 
   private expansion(push: (char: Char) => void, inQuotes = false): void {
@@ -1001,7 +1001,7 @@ const BEFORE_SCRIPT = /^(?:(?:[\w.-]+=)?!|-\w*S|--split-string=)/;
 function scriptsOf({ quoted, chars, text }: Word, prints: boolean): Array<readonly Char[]> {
   if (!quoted) return [];
   const script = chars.slice(BEFORE_SCRIPT.exec(text)?.[0].length ?? 0);
-  const texts = prints && text.includes("\\") ? [script, unescaped(script)] : [script];
+  const texts = prints && text.includes("\\") ? [script, unescaped(script, false)] : [script];
   return texts.filter((item) => item.some((char) => /\s/.test(char.text)));
 }
 
@@ -1013,25 +1013,42 @@ function sourceOf(chars: readonly Char[]): Source {
   return { text: chars.map((char) => char.text).join(""), at: chars.map((char) => char.at) };
 }
 
-const ESCAPE =
-  /\\(?:x([\da-f]{1,2})|u([\da-f]{1,4})|U([\da-f]{1,8})|0?([0-7]{1,3})|([nrtvf])|(.))/isy;
+const escapes = (octal: string) =>
+  new RegExp(
+    String.raw`\\(?:x(?:\{([\da-fA-F]+)\}?|([\da-fA-F]{1,2}))|(${octal})|u([\da-fA-F]{1,4})|U([\da-fA-F]{1,8})|(c)(\\\\|.)?|([abeEfnrtv\\'"?]))`,
+    "sy",
+  );
+const ANSI_ESCAPE = escapes("[0-7]{1,3}");
+/** `echo -e` has a zero before the three digits. */
+const PRINTED_ESCAPE = escapes("0?[0-7]{1,3}");
+const CONTROL: Record<string, string> = { a: "\x07", b: "\b", e: "\x1b", E: "\x1b", n: "\n" };
 
-/** The text of `$'...'`, or the output of `printf` and `echo -e`. */
-function unescaped(chars: readonly Char[]): Char[] {
+/** The text of `$'...'`, or the output of `printf` and `echo -e`. An unknown escape stays as it is. */
+function unescaped(chars: readonly Char[], ansi: boolean): Char[] {
   const { text, at } = sourceOf(chars);
+  const pattern = ansi ? ANSI_ESCAPE : PRINTED_ESCAPE;
   const result: Char[] = [];
   for (let index = 0; index < text.length; ) {
-    ESCAPE.lastIndex = index;
-    const match = ESCAPE.exec(text);
-    const [, x, u, long, octal, blank, plain] = match ?? [];
-    const hex = x ?? u ?? long;
-    const code = hex ? Number.parseInt(hex, 16) : Number.parseInt(octal ?? "", 8);
-    // A line end stays a line end. Each other blank separates words.
-    const char = blank ? (/n/i.test(blank) ? "\n" : " ") : plain;
-    const decoded = char ?? (code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : "");
-    for (const unit of match ? decoded.split("") : text.charAt(index)) {
-      result.push({ text: unit, at: at[index] as number });
+    pattern.lastIndex = index;
+    const match = pattern.exec(text);
+    const [, braces, hex, octal, short, long, stop, control = "", name] = match ?? [];
+    let decoded = text.charAt(index);
+    if (name) {
+      // A line end stays a line end. Each other blank separates words.
+      decoded = CONTROL[name] ?? (/[frtv]/.test(name) ? " " : name);
+    } else if (match) {
+      // `\c` ends the output of `echo`.
+      if (stop && !ansi) break;
+      const byte = braces ?? hex;
+      let code = Number.parseInt(short ?? long ?? "0", 16);
+      if (byte) code = Number.parseInt(byte, 16) & 0xff;
+      else if (octal) code = Number.parseInt(octal, 8) & 0xff;
+      else if (stop) code = control === "?" ? 0x7f : control.toUpperCase().charCodeAt(0) & 0x1f;
+      // NUL ends `$'...'`. A shell that reads printed text ignores it.
+      if (!code && ansi) break;
+      decoded = code && code <= 0x10ffff ? String.fromCodePoint(code) : "";
     }
+    for (const unit of decoded.split("")) result.push({ text: unit, at: at[index] as number });
     index += match?.[0].length ?? 1;
   }
   return result;
@@ -1064,7 +1081,7 @@ function readText(chars: readonly Char[], found: CommandWords): void {
       const ansi = part.startsWith("$");
       const inner = chars.slice(index + (ansi ? 2 : 1), index + part.length - 1);
       const scripts = ansi ? [] : [inner];
-      if (ansi || part.includes("\\")) scripts.push(unescaped(inner));
+      if (ansi || part.includes("\\")) scripts.push(unescaped(inner, ansi));
       for (const script of scripts) readValue(script, withoutMarks(found), true);
     }
     return;
