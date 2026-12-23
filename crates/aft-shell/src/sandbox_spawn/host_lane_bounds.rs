@@ -81,7 +81,7 @@ fn derive_with_home(
     };
     bounds
         .task_roots
-        .push(super::managed_task_temp_root().to_path_buf());
+        .extend(crate::task_temp_reads::scratch_parents().all());
     bounds.task_roots.extend_from_slice(project.task_roots);
     for (harness, sandbox) in resolutions {
         if let Some(harness) = harness {

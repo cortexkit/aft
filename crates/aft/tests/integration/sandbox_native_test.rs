@@ -652,11 +652,13 @@ fn native_sandbox_enforces_writes_temp_cache_and_reports_scanner_findings() {
     );
     let task_temp = PathBuf::from(std::fs::read_to_string(&temp_path_file).unwrap());
     #[cfg(target_os = "macos")]
-    let temp_root = Path::new("/private/tmp/aft-w");
+    let shared = Path::new("/private/tmp");
     #[cfg(target_os = "linux")]
-    let temp_root = Path::new("/tmp/aft-w");
+    let shared = Path::new("/tmp");
+    // SAFETY: geteuid has no arguments and cannot fail.
+    let temp_root = shared.join(format!("aft-w-{}", unsafe { libc::geteuid() }));
     assert!(
-        task_temp.parent() == Some(temp_root),
+        task_temp.parent() == Some(temp_root.as_path()),
         "task temp must live in the short private root: {}",
         task_temp.display()
     );
