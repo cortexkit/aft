@@ -1201,7 +1201,7 @@ async fn bot_request<T: RelayTransport>(
     }
     let reply = match post_captured(redeemed, params, routes, nonce, request).await {
         Ok(reply) => reply,
-        Err(error) => RelayReply::task_refused(error),
+        Err(error) => live_owners::explain(redeemed, request, error),
     };
     (reply, PATH_STAMP)
 }

@@ -135,6 +135,11 @@ impl PreparedLaunch {
     pub fn denial(&self) -> Option<&Refusal> {
         self.denial.as_ref()
     }
+
+    /// Whether the command got anything for bot writes.
+    pub fn provisioned(&self) -> bool {
+        self.provisioned
+    }
 }
 
 impl Binding {

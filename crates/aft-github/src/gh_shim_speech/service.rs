@@ -126,6 +126,10 @@ pub struct LaunchSeed {
     pub project_root: String,
 }
 
+#[path = "service_automatic.rs"]
+mod automatic;
+#[doc(hidden)]
+pub use automatic::learn_in_background;
 #[path = "launch_types.rs"]
 pub(crate) mod launch_types;
 pub(crate) use launch_types::{LaunchContext, PreparedLaunch};
@@ -629,18 +633,31 @@ mod tests;
 
 impl LaunchContext {
     pub(crate) fn prepare(&self) -> PreparedLaunch {
-        let _work = self.service.track_finalization();
-        let started = Instant::now();
-        let mut prepared = PreparedLaunch {
+        if crate::gh_shim::automatic::launching() {
+            return automatic::prepare(self);
+        }
+        self.prepare_now(crate::gh_shim::manifest_sync::shim_switched_on())
+    }
+
+    fn unprepared(&self) -> PreparedLaunch {
+        PreparedLaunch {
             context: self.clone(),
             policy: None,
             classification: None,
             bindings: BTreeMap::new(),
             denial: None,
             provisioned: false,
-        };
+        }
+    }
+
+    /// Read what a bot write of this command will need. `learn` also asks who
+    /// decides, where nothing else did yet.
+    fn prepare_now(&self, learn: bool) -> PreparedLaunch {
+        let _work = self.service.track_finalization();
+        let started = Instant::now();
+        let mut prepared = self.unprepared();
         let mut registration = self.service.register_accepted_policy_with(WriteWait::Mint);
-        if matches!(registration, Ok(None)) && self.learn_who_decides(started) {
+        if learn && matches!(registration, Ok(None)) && self.learn_who_decides(started) {
             registration = self.service.register_accepted_policy_with(WriteWait::Mint);
         }
         let (mut snapshot, desired) = match registration {
@@ -760,9 +777,7 @@ impl LaunchContext {
     /// where the shim is switched on, and at most once a minute while no answer
     /// comes. Returns whether the built-in list decides now.
     fn learn_who_decides(&self, started: Instant) -> bool {
-        if !crate::gh_shim::manifest_sync::shim_switched_on()
-            || tokio::runtime::Handle::try_current().is_ok()
-        {
+        if tokio::runtime::Handle::try_current().is_ok() {
             return false;
         }
         let handle = self

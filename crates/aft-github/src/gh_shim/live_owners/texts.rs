@@ -103,3 +103,19 @@ pub(in crate::gh_shim) fn no_bot_for_ticket(
         }
     }
 }
+
+/// The refusal of a write that `gh` would aim at a repository with a bot, while
+/// the checkout's `origin`, which the governed path uses, is another one.
+pub(in crate::gh_shim) fn other_remote(command: &str, repository: &str) -> String {
+    format!(
+        "`{command}` would act on {repository}, which has a bot, but this checkout's `origin` is another repository. Nothing was sent. Run the command again with GH_REPO={repository}."
+    )
+}
+
+/// The refusal of a bot write by another agent than the bot's own. `owner` is
+/// that agent's id: Service Connections lists no name.
+pub(crate) fn belongs_to_another(repository: &str, owner: &str) -> String {
+    format!(
+        "the bot of {repository} belongs to another Fonso ({owner}), so this one can't write there. Nothing was sent; reads still work. Ask that Fonso to write it, or tell the person."
+    )
+}

@@ -137,7 +137,7 @@ pub(super) async fn call_ticket(fixture: &Fixture) -> crate::gh_shim_ticket::Sco
     call_ticket_after(fixture, || ()).await.0
 }
 
-async fn call_ticket_after<T: Send + 'static>(
+pub(super) async fn call_ticket_after<T: Send + 'static>(
     fixture: &Fixture,
     before_mint: impl FnOnce() -> T + Send + 'static,
 ) -> (crate::gh_shim_ticket::ScopedTicket, T) {

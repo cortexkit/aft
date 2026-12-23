@@ -28,11 +28,13 @@ use super::{
 };
 use crate::gh_shim_relay::facade_reply;
 
+pub(super) mod known;
 mod texts;
 mod unread;
+pub(crate) use texts::belongs_to_another;
 pub(super) use texts::{
     auth_status_bound, auth_status_unbound, no_bot_for_ticket, no_possible_bot, not_bot_bound,
-    owner_unread,
+    other_remote, owner_unread,
 };
 pub(super) use unread::owner_required;
 
@@ -241,6 +243,8 @@ struct FileRecord {
 pub(super) fn view(paths: &StatePaths) -> OwnerView {
     if paths.daemon_trust {
         for_root(&paths.root).view()
+    } else if super::automatic::owner_unread() {
+        OwnerView::Live(None)
     } else {
         OwnerView::read(&paths.root.join(FILE_NAME))
     }
@@ -313,6 +317,9 @@ impl Observed {
 #[derive(Default)]
 struct State {
     view: OwnerView,
+    known: known::Known,
+    /// Since when Service Connections answers with an older list than the last.
+    older_since: Option<Instant>,
     /// `role.describe` calls are numbered when they are sent, so an answer
     /// that arrives after a newer one cannot change the mode back.
     describes_sent: u64,
@@ -346,13 +353,14 @@ static OWNERS: LazyLock<Mutex<HashMap<PathBuf, Arc<LiveOwners>>>> = LazyLock::ne
 pub(crate) fn for_root(root: &Path) -> Arc<LiveOwners> {
     let mut owners = OWNERS.lock().unwrap_or_else(PoisonError::into_inner);
     Arc::clone(owners.entry(root.to_path_buf()).or_insert_with(|| {
-        let path = root.join(FILE_NAME);
+        let (view, known) = known::load(root);
         Arc::new(LiveOwners {
             state: Mutex::new(State {
-                view: OwnerView::read(&path),
+                view,
+                known,
                 ..State::default()
             }),
-            path,
+            path: root.join(FILE_NAME),
             reading: tokio::sync::Mutex::default(),
         })
     }))
@@ -381,6 +389,9 @@ pub fn decide_for_test(root: &Path, file: Option<&Value>) {
     state.view = file.map_or(OwnerView::SignedList, |file| {
         OwnerView::decode(file.to_string().as_bytes())
     });
+    if let OwnerView::Live(Some(list)) = state.view.clone() {
+        state.learn(&list, Instant::now());
+    }
     owners.publish(&state);
 }
 
@@ -398,6 +409,23 @@ impl LiveOwners {
 
     pub(crate) fn view(&self) -> OwnerView {
         self.state().view.clone()
+    }
+
+    #[cfg(test)]
+    pub(super) fn learn_at(&self, list: &Arc<OwnerList>, now: Instant) {
+        self.state().learn(list, now);
+    }
+
+    /// Whether any repository is known to have a bot.
+    pub(crate) fn knows_a_bot(&self) -> bool {
+        let state = self.state();
+        known::any(&state.view, &state.known)
+    }
+
+    /// Whether this repository is known to have a bot, or may have one.
+    pub(crate) fn knows_bot_of(&self, repository: &str) -> bool {
+        let state = self.state();
+        known::bot_of(&state.view, &state.known, repository) != known::Bot::None
     }
 
     pub(crate) fn has_list(&self) -> bool {
@@ -483,7 +511,8 @@ impl LiveOwners {
             OwnerView::SignedList => false,
             OwnerView::Live(None) => true,
             OwnerView::Live(Some(list)) => {
-                list.generation != observed.generation
+                state.older_list_due(now)
+                    || list.generation != observed.generation
                     || (list.rows_of(&observed.agent) != observed.rows
                         && !state
                             .settled
@@ -524,14 +553,16 @@ impl LiveOwners {
         }
         match outcome {
             Ok(list) => {
-                if !matches!(&state.view, OwnerView::Live(Some(current)) if **current == list) {
+                let list = Arc::new(list);
+                state.learn(&list, Instant::now());
+                if !matches!(&state.view, OwnerView::Live(Some(current)) if *current == list) {
                     crate::slog_info!(
                         "gh_shim: Service Connections decides who owns a repository: {} repositories, generation {}",
                         list.owners.len(),
                         list.generation
                     );
                     state.settled.clear();
-                    state.view = OwnerView::Live(Some(Arc::new(list)));
+                    state.view = OwnerView::Live(Some(list));
                 }
             }
             Err(reason) => {
@@ -558,36 +589,50 @@ impl LiveOwners {
     /// Make the file say what the memory says. The state lock is held, so files
     /// are written in the order the memory changed.
     fn publish(&self, state: &State) {
-        let result = match state.view.encode() {
-            None => match fs::remove_file(&self.path) {
+        let known = known::encode(&state.view, &state.known);
+        // What is known must be on disk before the list that said it goes, and
+        // until the list that says it now is there.
+        let known_path = self.path.with_file_name(known::KNOWN_FILE_NAME);
+        if known.is_some() {
+            Self::store(&known_path, known.as_deref());
+            Self::store(&self.path, state.view.encode().as_deref());
+        } else if Self::store(&self.path, state.view.encode().as_deref()) {
+            Self::store(&known_path, None);
+        }
+    }
+
+    fn store(path: &Path, bytes: Option<&[u8]>) -> bool {
+        let result = match bytes {
+            None => match fs::remove_file(path) {
                 Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
                 _ => Ok(()),
             },
             Some(bytes) if bytes.len() as u64 > MAX_FILE_BYTES => {
                 Err(io::Error::other("the list exceeds the file's size limit"))
             }
-            Some(bytes) => self.replace_file(&bytes),
+            Some(bytes) => Self::replace_file(path, bytes),
         };
-        if let Err(error) = result {
-            crate::slog_warn!("gh_shim: could not update {FILE_NAME}: {error}");
+        if let Err(error) = &result {
+            crate::slog_warn!("gh_shim: could not update {}: {error}", path.display());
         }
+        result.is_ok()
     }
 
-    fn replace_file(&self, bytes: &[u8]) -> io::Result<()> {
+    fn replace_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        if fs::read(&self.path).is_ok_and(|current| current == bytes) {
+        if fs::read(path).is_ok_and(|current| current == bytes) {
             return Ok(());
         }
-        if let Some(root) = self.path.parent() {
+        if let Some(root) = path.parent() {
             crate::private_storage::create_dir_all(root)?;
         }
         // Other shells may read the file now, so it appears in one rename.
-        let temporary = self.path.with_extension(format!(
+        let temporary = path.with_extension(format!(
             "{}-{}.tmp",
             std::process::id(),
             NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
-        let result = write_new(&temporary, bytes).and_then(|()| fs::rename(&temporary, &self.path));
+        let result = write_new(&temporary, bytes).and_then(|()| fs::rename(&temporary, path));
         if result.is_err() {
             let _ = fs::remove_file(&temporary);
         }

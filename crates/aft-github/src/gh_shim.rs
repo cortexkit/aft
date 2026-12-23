@@ -38,9 +38,11 @@ use subc_protocol::{BindIdentity, RouteTarget};
 pub use user_config::configured_connection_file;
 #[cfg(test)]
 use user_config::configured_connection_file_from;
-use user_config::{connection_file_from_config_doc, read_user_config_doc};
+use user_config::{connection_file_for_route, read_user_config_doc};
 
 mod api_rules;
+#[doc(hidden)]
+pub mod automatic;
 mod bypass_audit;
 mod cache_delete;
 mod captured_dispatch;
@@ -86,6 +88,7 @@ pub(crate) mod vocabulary;
 mod worker_reads;
 mod worker_state;
 mod workflow_approval;
+mod write_names;
 #[cfg(unix)]
 #[doc(hidden)]
 pub use worker_state::seed_worker_state;
@@ -108,6 +111,7 @@ pub(crate) use speech_policy::{
 };
 #[cfg(test)]
 use speech_policy::{capture_speech_policy_at, verified_speech_manifest_at};
+use write_names::{account_write_description, write_command};
 
 use prefrontal_route::select_route_holder;
 use thread_target::{governed_thread_target, invalid_thread_target, thread_url_repository};
@@ -822,6 +826,10 @@ fn run_with_native(
         );
     }
     let paths = StatePaths::from_process();
+    let _owner = match automatic::enter(args, &paths, &mut native_dispatch) {
+        Ok(owner) => owner,
+        Err(status) => return status,
+    };
     if is_reserved_self_report(args) {
         print_self_report(&paths, status_audit_requested(args));
         return 0;
@@ -1697,20 +1705,6 @@ fn unbound_target_refusal_text(write: &UnboundWrite) -> String {
     )
 }
 
-/// The name a write goes by in its refusal and audit line.
-fn write_command(args: &[OsString]) -> String {
-    let Some((verb, subcommand, head_index)) = command_head(args) else {
-        return "this invocation".to_string();
-    };
-    if verb == "api" {
-        return match api_request_shape(&args[head_index..]) {
-            Some(shape) => format!("api:{}:{}", shape.effective_method(), shape.path),
-            None => verb,
-        };
-    }
-    verb_tuple(verb, subcommand)
-}
-
 /// True when `args` may run under the operator's login even though what it
 /// names has no bot binding: a known read, a command that acts only on the
 /// local machine (`UNBOUND_SAFE_COMMANDS`), or a `gh api` read. Everything
@@ -2091,7 +2085,7 @@ fn auth_status_routing_problem(
     config_doc: Option<&str>,
     now: u64,
 ) -> Result<String, (String, String)> {
-    let Some(connection_file) = connection_file_from_config_doc(config_doc.unwrap_or("")) else {
+    let Some(connection_file) = connection_file_for_route(config_doc) else {
         return Err((
             "no governance connection file is configured".to_string(),
             "Governed GitHub writes are not set up. Ask the person to connect this session to the service that authorizes them."
@@ -2283,20 +2277,6 @@ fn write_target(args: &[OsString], target: &TargetRepository, cwd: &Path) -> Wri
                     .to_string(),
             ),
         },
-    }
-}
-
-fn account_write_description(tuple: &str, named: Option<&str>) -> String {
-    match (tuple, named) {
-        ("repo create", Some(named)) => format!("creates the new repository {named}"),
-        ("repo create", None) => "creates a new repository".to_string(),
-        ("repo fork", Some(named)) => format!("forks {named} into the caller's account"),
-        ("repo fork", None) => "creates a fork in the caller's account".to_string(),
-        _ if tuple.starts_with("gist ") => "acts on the caller's gists".to_string(),
-        _ if tuple.starts_with("project ") => {
-            "acts on a project owned by a user or organization".to_string()
-        }
-        _ => "changes the caller's account keys".to_string(),
     }
 }
 
@@ -2761,7 +2741,7 @@ fn determine_rung_for_target(
         return RungDetermination::r1(now, R1Reason::DisabledByConfig);
     }
 
-    let Some(connection_file) = connection_file_from_config_doc(config_doc.unwrap_or("")) else {
+    let Some(connection_file) = connection_file_for_route(config_doc) else {
         // R1 has no daemon dial and no durable determination write.
         return RungDetermination::r1(now, R1Reason::AbsentOrUnparseable);
     };

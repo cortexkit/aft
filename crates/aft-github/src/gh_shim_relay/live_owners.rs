@@ -8,7 +8,7 @@
 //! one failed. There is no timer.
 
 use super::*;
-use crate::gh_shim::live_owners::{LiveOwners, Observed, OwnerList, CAPABILITY};
+use crate::gh_shim::live_owners::{LiveOwners, Observed, OwnerList, OwnerView, CAPABILITY};
 use std::sync::atomic::{AtomicBool, Ordering};
 use subc_client_rs::{CallOptions, SubcConsumer};
 
@@ -296,6 +296,40 @@ impl GhRelay {
         }
         owners.restore_file();
     }
+}
+
+/// The reply for a refused bot write. When the refusal is about the bot, and
+/// Service Connections lists the bot of that repository for another agent, the
+/// message says so. The code and the reason stay.
+pub(super) fn explain(
+    redeemed: &crate::gh_shim_ticket::Redeemed,
+    request: &Value,
+    error: crate::gh_shim_speech::Refusal,
+) -> RelayReply {
+    let about_the_bot = matches!(
+        error.reason.as_str(),
+        "binding_unverifiable" | "binding_changed" | "repository_denied"
+    );
+    let mut reply = RelayReply::task_refused(error);
+    let agent = redeemed
+        .launch
+        .as_ref()
+        .and_then(|launch| launch.agent().ok());
+    let repository = request["repository"].as_str().map(str::to_ascii_lowercase);
+    if let (true, Some(agent), Some(repository), OwnerView::Live(Some(list))) = (
+        about_the_bot,
+        agent,
+        repository,
+        crate::gh_shim::live_owners::for_daemon().view(),
+    ) {
+        if let Some(owner) = list.owner(&repository).filter(|owner| *owner != agent) {
+            reply.data["message"] = json!(crate::gh_shim::live_owners::belongs_to_another(
+                &repository,
+                owner
+            ));
+        }
+    }
+    reply
 }
 
 #[cfg(test)]

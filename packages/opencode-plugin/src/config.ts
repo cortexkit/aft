@@ -535,7 +535,7 @@ const RemoteExecConfigSchema = z.object({
 });
 
 const GithubConfigSchema = z.object({
-  /** Interpose the governed `gh` shim in agent child PATHs. Default: true. */
+  /** The governed `gh` shim: everywhere (true) or never (false). Not set: only where a repository has a bot. */
   shim: z.boolean().optional(),
   /** Allow structured issue:// and pr:// reads. Default: false. */
   read: z.boolean().optional(),

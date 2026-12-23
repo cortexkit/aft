@@ -495,12 +495,13 @@ pub(crate) fn run_governed_gh(
 ) -> Result<std::process::Output, String> {
     let config = ctx.config();
     let worker = req.worker_session() || crate::sandbox_spawn::worker_jail_active();
-    if worker && !config.github.shim {
+    if worker && !crate::gh_shim::automatic::serves_workers(&config.github) {
         return Err(format!("{}: worker bot speech requires the governed gh shim; operator gh is not available here", crate::gh_shim::RefusalCode::WorkerNativeGh.as_str()));
     }
     let mut environment = unicode_environment(std::env::vars_os());
     // This `gh` run speaks for the requesting session. Its ticket is revoked
     // when this function returns, whether or not the shim used it.
+    let _shim_launch = crate::gh_shim::automatic::launch(&config.github);
     let ticket = crate::gh_shim_ticket::ScopedTicket::issue(
         req.session(),
         &req.id,

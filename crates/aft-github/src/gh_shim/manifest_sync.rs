@@ -695,6 +695,7 @@ pub fn start(
     {
         return None;
     }
+    automatic::note_daemon_connection(&connection_file);
     Some(spawn_worker(connection_file, Box::new(read_root)))
 }
 

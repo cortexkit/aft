@@ -118,6 +118,8 @@ const POSSIBLE_LAUNCH_ADDITIONS: &[&str] = &[
     crate::privacy_spawn::CONTROL_ENV,
     crate::gh_shim_paths::GH_SHIMS_DIR_ENV,
     crate::gh_shim_paths::GH_SHIM_ENABLED_ENV,
+    crate::gh_shim::automatic::AUTOMATIC_ENV,
+    crate::gh_shim::automatic::CONNECTION_FILE_ENV,
     GIT_CO_AUTHOR_ENV,
     GIT_CO_AUTHOR_LINE_ENV,
     STORAGE_DIR_ENV,

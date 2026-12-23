@@ -28,6 +28,8 @@ use subc_protocol::scope::{ScopeAttributes, ScopeKind, ScopeStamp, ScopeStatus};
 mod admission;
 #[path = "audit_proof_tests.rs"]
 mod audit_proofs;
+#[path = "automatic_tests.rs"]
+mod automatic;
 #[path = "built_in_list_tests.rs"]
 mod built_in_list;
 #[cfg(unix)]
@@ -359,6 +361,12 @@ struct LaunchOptions {
     unsigned: bool,
     /// No signed list and no signing key, as on a customer's computer.
     no_signed_list: bool,
+    /// Nobody set `github.shim`.
+    automatic: bool,
+    /// The agent whose bot the repository has, if it isn't this session's.
+    owner: Option<String>,
+    /// How long Service Connections takes for each answer about its bots.
+    slow: Duration,
     /// The owners file an earlier daemon left behind.
     owner_file: Option<Value>,
     owner_list: Option<Value>,
@@ -457,7 +465,7 @@ impl Fixture {
             slots: Arc::new(tokio::sync::Semaphore::new(16)),
             state: Arc::new(Mutex::new(PlexState {
                 repo: repo.clone(),
-                agent: agent.clone(),
+                agent: options.owner.clone().unwrap_or_else(|| agent.clone()),
                 handle: options
                     .handle
                     .clone()
@@ -482,6 +490,7 @@ impl Fixture {
         };
         let sdk = if options.sdk_daemon {
             let server = plex.clone();
+            let slow = options.slow;
             Some(
                 aft_engine::test_bridge::bash_remote::gh_shim_relay::tests::fake_daemon_with_reply(
                     Arc::new(move |body, scope| {
@@ -492,6 +501,7 @@ impl Fixture {
                         }
                         if body["name"] == "role.describe" {
                             assert_eq!(scope, None);
+                            std::thread::sleep(slow);
                             return server.state.lock().unwrap().description.clone();
                         }
                         if args["op"]
@@ -629,8 +639,10 @@ impl Fixture {
         let pty = options.pty;
         let background = !options.foreground;
         let command = options.command.take().unwrap_or_else(|| "sleep 120".into());
+        let automatic = options.automatic;
         let (ticket, started, incarnation) = tokio::task::spawn_blocking(move || {
             std::thread::spawn(move || {
+                let _launch = automatic.then(automatic::launch);
                 crate::gh_shim_speech::service::with_launch(Some(seed), &spawn_root, || {
                     let ticket = crate::bash_background::registry::with_scope_spawn(
                         lifecycle.clone(),

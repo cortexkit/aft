@@ -13,17 +13,62 @@ repository belongs to:
   build's classifier allowlist admits it at that manifest version, so a signed
   artifact alone cannot widen what the shim will speak.
 
-The shim is off by default. Set `github.shim: true` in your user `aft.jsonc`
-to enable it for agent shells. With the shim off, AFT leaves it off the
-main agent shell's `PATH`, so `gh` runs under your own GitHub login. Changes to the
+The user-only setting `github.shim` in `aft.jsonc` has three states:
+
+- **Not set:** the shim governs only repositories that have a bot. Everywhere
+  else `gh` works as if AFT were not there. See
+  [Without a setting](#without-a-setting).
+- **`true`:** the shim governs every repository. A bot command is refused where
+  no bot is connected.
+- **`false`:** AFT leaves the shim off the main agent shell's `PATH`, so `gh`
+  always runs under your own GitHub login. Changes to the
 effective setting apply to the next command AFT launches without a restart;
 an already-running governed shell stays governed until it exits. The installed
 `gh` entry stays enabled even if its launch marker (`AFT_GH_SHIM_ENABLED`) is
 unset or invalid. It does not reread `aft.jsonc` to decide whether to turn off.
 The off switch works by leaving the installed entry off new shells' `PATH`.
-Workers can read GitHub through AFT's read broker only with `github.shim: true`
-and a list in force; with the shim off, a jailed worker's `gh` refuses
+Workers can read GitHub through AFT's read broker only with a list in force and
+`github.shim: true`, or without a setting once a bot is connected; with the shim off, a jailed worker's `gh` refuses
 GitHub commands rather than running under your login.
+
+## Without a setting
+
+AFT puts the shim on an agent shell's `PATH` once any repository is known to
+have a bot. For each command the shim then finds the repository it is aimed at:
+the one the command or `GH_REPO` names, else the one `gh` itself would take from
+the checkout (the choice of `gh repo set-default`, then the remotes `upstream`,
+`github` and `origin`). A command that acts on an account, such as `repo create`,
+follows the checkout.
+
+- **The repository has a bot:** everything below applies as with `true`. This
+  also holds when the bot belongs to another agent: reads work, writes are
+  refused.
+- **It has none:** the shim replaces itself with the real `gh` at once. It asks
+  no daemon and prints nothing.
+- **`gh` would take a repository with a bot, but the checkout's `origin` is
+  another one:** a write is refused and names the `GH_REPO` to use, because the
+  governed path reads `origin`.
+
+A repository is **known to have a bot** when the last complete list from Service
+Connections names it. AFT keeps that list on disk, in `gh-live-owners.json`, so
+it holds right after a restart of either side. A missing or refused answer
+changes nothing. If Service Connections stops offering the list, the last one
+moves to `gh-known-bots.json`; writes to its repositories are refused until a
+list arrives. If the record is damaged, writes are refused everywhere until
+then. If there never was a list, every command runs as usual.
+
+Only a newer list disconnects a bot. Service Connections can be behind for some
+seconds after it starts, so a list older than the last one must come again after
+a minute before it takes a repository out.
+
+Every start of a command asks for changes. Outside a repository with a bot it
+waits at most 250 ms for the answer; a later answer counts for the next command.
+
+A `gh` call that names no repository the shim can read, such as a GraphQL
+mutation by node ID, counts as aimed at the checkout it runs in.
+
+On Windows an unset `github.shim` leaves the shim off, because bots cannot write
+there yet.
 
 ## The built-in list
 

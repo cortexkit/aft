@@ -9,6 +9,9 @@
 //! invocations without a marker consult the raw user file. Worker shells never
 //! honor that opt-out: they must not fall back to the operator's `gh`.
 //!
+//! A shell that got the shim because a bot is connected, without any setting,
+//! has another marker (see `automatic`). It counts only without the first one.
+//!
 //! The marker can only turn the shim on. The child's own shell can set any
 //! variable, so a value other than `1` is ignored rather than treated as "off":
 //! nothing an agent writes into its environment can switch governance off.
@@ -51,7 +54,19 @@ pub(super) fn launched_enabled() -> bool {
     governed_launch(
         std::env::args_os().next().as_deref(),
         launch_marker().as_deref(),
-    )
+    ) || super::automatic::active()
+}
+
+/// Whether the daemon put the shim on this shell's `PATH` without a setting.
+/// The marker of an explicit setting wins, so adding this one to a shell that
+/// has it changes nothing.
+pub(super) fn automatic_marker() -> bool {
+    #[cfg(test)]
+    if std::env::var_os(TEST_HONOUR_MARKER_ENV).is_none() {
+        return false;
+    }
+    std::env::var_os(super::automatic::AUTOMATIC_ENV).as_deref() == Some(OsStr::new("1"))
+        && launch_marker().as_deref() != Some(OsStr::new("1"))
 }
 
 #[cfg(test)]

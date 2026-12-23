@@ -1232,6 +1232,13 @@ pub fn apply_live_config(published: &Config, candidate: &Config, connected: &Con
     // Integrations.
     live!("git.co_author", git.co_author);
     live!("github.shim", github.shim);
+    // Unset and off differ too, although both read as `false`.
+    if published.github.shim_automatic != candidate.github.shim_automatic {
+        next.github.shim_automatic = candidate.github.shim_automatic;
+        if !applied.contains(&"github.shim") {
+            applied.push("github.shim");
+        }
+    }
     // The user switch and project refusal apply to the next call, even if
     // the caller still holds a catalog that offered runon. A later catalog
     // fetch reflects the new switch; the runner default waits for reconnect.
@@ -1402,6 +1409,7 @@ fn classification_is_exhaustive(config: &Config) {
     } = backup;
     let crate::config::GithubConfig {
         shim: _,
+        shim_automatic: _,
         read: _,
         write: _,
     } = github;

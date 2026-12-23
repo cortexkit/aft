@@ -524,6 +524,10 @@ pub struct GhShimConfig {
 pub struct GithubConfig {
     /// Whether AFT interposes the governed `gh` shim in agent child PATHs.
     pub shim: bool,
+    /// Nobody set `shim`, so AFT uses it only where a repository has a bot.
+    /// Not a setting of its own, so it never appears in a written config.
+    #[serde(skip)]
+    pub shim_automatic: bool,
     /// Whether structured `issue://` and `pr://` reads are enabled.
     pub read: bool,
     /// Whether issue and pull-request comment writes are enabled.
