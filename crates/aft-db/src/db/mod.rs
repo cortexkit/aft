@@ -43,6 +43,8 @@ pub mod remote_audit_rows;
 pub mod remote_exec;
 pub mod remote_grant_rows;
 pub mod removal;
+#[cfg(test)]
+mod retention_page_tests;
 pub mod rich_ui;
 pub mod runner_harness_keys;
 pub mod sandbox_escape_records;

@@ -43,8 +43,13 @@ const STAMP_SCAN: i64 = 2_000;
 /// `host_state` key holding the stamping scan's position in
 /// `idx_access_scopes_tombstones`, as the JSON array `[owner, scope_ref,
 /// epoch]` of the last tombstone examined. Absent means the next pass starts
-/// from the first tombstone.
+/// from the first tombstone. After the last tombstone it holds the number of
+/// milliseconds since 1970 at which the next cycle may start.
 const STAMP_CURSOR_KEY: &str = "aft.access_scope_ends.stamp_cursor";
+/// Pause between two cycles of the stamping scan. It finds something only
+/// while a build without the end-time table is in use, so without the pause
+/// every maintenance pass would read thousands of index entries for nothing.
+const STAMP_REST_MS: i64 = 60 * 60 * 1_000;
 
 pub(super) fn install(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
@@ -93,7 +98,7 @@ pub(crate) fn record(conn: &Connection, key: &ScopeKey, now_ms: i64) -> rusqlite
 /// but only if the daemon still attested a scope that ended longer ago than
 /// the retention window.
 const PRUNABLE: &str = "s.ended!=0
-    AND NOT EXISTS (SELECT 1 FROM access_scopes AS o WHERE o.owner=s.owner AND o.scope_ref=s.scope_ref
+    AND NOT EXISTS (SELECT 1 FROM access_scopes AS o INDEXED BY idx_access_scopes_live WHERE o.owner=s.owner AND o.scope_ref=s.scope_ref
         AND o.ended=0
         AND (length(o.epoch)<length(s.epoch) OR (length(o.epoch)=length(s.epoch) AND o.epoch<s.epoch)))";
 
@@ -166,7 +171,11 @@ fn sweep_observed(
         let stamp_start = stamp_cursor(&snapshot)?;
         let (prune_start, counts) = prune_progress(&snapshot)?;
         during_read();
-        let unstamped = read_unstamped(&snapshot, stamp_start)?;
+        let unstamped = if stamping_rests(&snapshot, now_ms)? {
+            None
+        } else {
+            Some(read_unstamped(&snapshot, stamp_start)?)
+        };
         let prunable = read_prunable(&snapshot, prune_start, now_ms)?;
         snapshot.commit()?;
         Ok((unstamped, prunable, counts))
@@ -181,7 +190,9 @@ fn sweep_observed(
         std::thread::sleep(super::MAINTENANCE_STEP_PAUSE);
         result
     };
-    write_stamps(&unstamped, now_ms, &mut on_shared)?;
+    if let Some(unstamped) = &unstamped {
+        write_stamps(unstamped, now_ms, &mut on_shared)?;
+    }
     write_prune(&prunable, counts, now_ms, &mut on_shared)
 }
 
@@ -295,17 +306,14 @@ fn write_stamps<E>(
             Ok(stamped)
         })?;
     }
-    if window.next != window.start {
-        on_shared(&mut |conn| {
-            let next = window
-                .next
-                .as_ref()
-                .map(serde_json::to_string)
-                .transpose()
-                .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-            save_cursor(conn, STAMP_CURSOR_KEY, next.as_deref(), now_ms)
-        })?;
-    }
+    on_shared(&mut |conn| {
+        let next = match &window.next {
+            Some(key) => serde_json::to_string(key)
+                .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?,
+            None => now_ms.saturating_add(STAMP_REST_MS).to_string(),
+        };
+        save_cursor(conn, STAMP_CURSOR_KEY, Some(&next), now_ms)
+    })?;
     Ok(stamped)
 }
 
@@ -314,6 +322,14 @@ fn write_stamps<E>(
 fn stamp_cursor(conn: &Connection) -> rusqlite::Result<Option<TombstoneKey>> {
     Ok(super::state::get_host_state(conn, STAMP_CURSOR_KEY)?
         .and_then(|value| serde_json::from_str(&value).ok()))
+}
+
+/// Whether the stamping scan finished a cycle less than [`STAMP_REST_MS`] ago.
+/// A time further ahead than that means the clock was set back: don't wait.
+fn stamping_rests(conn: &Connection, now_ms: i64) -> rusqlite::Result<bool> {
+    Ok(super::state::get_host_state(conn, STAMP_CURSOR_KEY)?
+        .and_then(|value| value.parse::<i64>().ok())
+        .is_some_and(|until| (1..=STAMP_REST_MS).contains(&until.saturating_sub(now_ms))))
 }
 
 /// Examine the next [`SCAN`] expired end-time rows after `start` for up to
@@ -330,11 +346,14 @@ fn read_prunable(
     // on `e` are an index range, so SQLite reads no end-time row it does not
     // return, and `PRUNABLE` is only selected, never filtered on. A single
     // row-value comparison would be shorter, but SQLite does not always
-    // turn one that includes the rowid into an index range.
+    // turn one that includes the rowid into an index range. Both lookups per
+    // row stay inside their index: a scope's table row can sit alone on a page
+    // that once held its configuration, so thousands of them are thousands of
+    // reads from the disk.
     let window_sql = |range: &str| {
         format!(
             "SELECT e.ended_at_ms, e.rowid, e.owner, e.scope_ref, e.epoch, EXISTS (
-                 SELECT 1 FROM access_scopes AS s
+                 SELECT 1 FROM access_scopes AS s INDEXED BY idx_access_scopes_tombstones
                  WHERE s.owner=e.owner AND s.scope_ref=e.scope_ref AND s.epoch=e.epoch
                  AND {PRUNABLE})
              FROM access_scope_ends AS e INDEXED BY idx_access_scope_ends_at
@@ -634,14 +653,18 @@ mod tests {
         });
         assert!(free_during_read, "the scan ran with the shared lock held");
         assert_eq!(pruned, prunable);
-        // One hold for the path, one per step, and no scan in any of them. A
-        // step runs its transaction, a delete per key and the two statements
-        // that follow each delete, besides the two busy-wait settings.
-        assert_eq!(holds.len(), 1 + prunable.div_ceil(STEP), "{holds:?}");
+        // One hold for the path, one for the end of the stamping cycle, one
+        // per step, and no scan in any of them. A step runs its transaction, a
+        // delete per key and the two statements that follow each delete,
+        // besides the two busy-wait settings.
+        assert_eq!(holds.len(), 2 + prunable.div_ceil(STEP), "{holds:?}");
         for hold in &holds {
             assert!(
                 hold.sql.statements <= 4 + 3 * STEP as u64
-                    && !hold.sql.slowest_sql.contains("INDEXED BY"),
+                    && !hold
+                        .sql
+                        .slowest_sql
+                        .contains("access_scope_ends AS e INDEXED BY"),
                 "{hold:?}"
             );
         }
@@ -1161,5 +1184,38 @@ mod tests {
             "past the last tombstone the scan starts over"
         );
         assert_eq!(stamp(&conn, now).unwrap(), full);
+    }
+
+    #[test]
+    fn a_finished_stamping_cycle_rests_but_a_new_tombstone_is_stamped_after_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = shared(dir.path());
+        let stamped_at = |now| {
+            sweep(&db, now, WAIT).unwrap();
+            scopes(&db.lock().unwrap())
+                .into_iter()
+                .map(|(.., at)| at)
+                .collect::<Vec<_>>()
+        };
+        let start = 10 * STAMP_REST_MS;
+        assert!(stamped_at(start).is_empty());
+        // A build without the end-time table ends a scope.
+        db.lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO access_scopes(owner,scope_ref,epoch,config,ended)
+                 VALUES ('owner','w','1','{}',1)",
+                [],
+            )
+            .unwrap();
+        assert_eq!(stamped_at(start + STAMP_REST_MS - 1), [None]);
+        let after = start + STAMP_REST_MS;
+        assert_eq!(stamped_at(after), [Some(after)]);
+        // A clock set far back must not hold the scan until it catches up.
+        db.lock()
+            .unwrap()
+            .execute("DELETE FROM access_scope_ends", [])
+            .unwrap();
+        assert_eq!(stamped_at(1), [Some(1)]);
     }
 }
