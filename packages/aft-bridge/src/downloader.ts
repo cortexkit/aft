@@ -114,6 +114,8 @@ async function isExpectedCachedBinary(binaryPath: string, tag: string): Promise<
 /** Keep getCacheDir as an alias for getAftBinaryCacheDir so existing callers using the older name continue to work. */
 export { getAftBinaryCacheDir as getCacheDir } from "./cache-paths.js";
 
+// getBinaryName and getCachedBinaryPath are adapted from oh-my-opencode's ast-grep
+// downloader (MIT, THIRD-PARTY-NOTICES.txt).
 /** Binary name for the current platform. */
 export function getBinaryName(): string {
   return process.platform === "win32" ? "aft.exe" : "aft";

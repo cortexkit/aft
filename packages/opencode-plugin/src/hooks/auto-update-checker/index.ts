@@ -557,7 +557,9 @@ async function runBackgroundUpdateCheck(
     return;
   }
 
-  log(`[auto-update-checker] Update available (${channel}): ${currentVersion} → ${latestVersion}`);
+  log(
+    `[auto-update-checker] Version ${latestVersion} is out on ${channel}, this is ${currentVersion}`,
+  );
 
   if (pluginInfo.isPinned) {
     showToast(
@@ -625,7 +627,7 @@ async function runBackgroundUpdateCheck(
       "success",
       8000,
     );
-    log(`[auto-update-checker] Update installed: ${currentVersion} → ${latestVersion}`);
+    log(`[auto-update-checker] Installed ${latestVersion} in place of ${currentVersion}`);
     return;
   }
 

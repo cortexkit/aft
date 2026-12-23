@@ -1105,6 +1105,7 @@ jobs:
       - e2e-darwin-arm64
       - e2e-win32-x64
       - e2e-linux-x64
+      - installer-assets
     steps:
       - uses: actions/checkout@v5
         with:
@@ -1216,6 +1217,11 @@ jobs:
         with:
           name: win32-arm64
           path: packages/npm/win32-arm64/bin
+      - name: Download installer assets for their notices
+        uses: actions/download-artifact@v4
+        with:
+          name: installer-assets
+          path: ${{ runner.temp }}/installer-assets
       - name: Verify tested macOS binary for npm
         run: python3 scripts/native-release-artifact.py unpack-published --target aarch64-apple-darwin --archive "$RUNNER_TEMP/tested-darwin-arm64/release.tar" --binary packages/npm/darwin-arm64/bin/aft
       - name: Verify signed macOS x64 binary for npm
@@ -1230,10 +1236,13 @@ jobs:
       - name: Audit Linux glibc floor
         run: python3 scripts/check-glibc-floor.py packages/npm/linux-x64/bin/aft packages/npm/linux-arm64/bin/aft
 
+      - name: Add notices and license to the platform packages
+        run: python3 scripts/stage-npm-notices.py "$RUNNER_TEMP/installer-assets"
+
       - name: Prepare npm packages
         run: |
           chmod +x packages/npm/{darwin-arm64,darwin-x64,linux-arm64,linux-x64}/bin/aft
-          node scripts/validate-packages.mjs --check-windows-packs
+          node scripts/validate-packages.mjs --check-platform-packs
           bun install
           bun run --cwd packages/aft-bridge build
           bun run --filter '*' build
@@ -1334,6 +1343,14 @@ jobs:
           name: win32-arm64
           path: packages/npm/win32-arm64/bin
 
+      # The GitHub release job, which this job waits for, needs these assets too,
+      # so they exist by now.
+      - name: Download installer assets for their notices
+        uses: actions/download-artifact@v4
+        with:
+          name: installer-assets
+          path: ${{ runner.temp }}/installer-assets
+
       - name: Verify tested macOS binary for npm
         run: python3 scripts/native-release-artifact.py unpack-published --target aarch64-apple-darwin --archive "$RUNNER_TEMP/tested-darwin-arm64/release.tar" --binary packages/npm/darwin-arm64/bin/aft
       - name: Verify signed macOS x64 binary for npm
@@ -1342,6 +1359,9 @@ jobs:
         run: python3 scripts/native-release-artifact.py unpack-published --target x86_64-pc-windows-msvc --archive "$RUNNER_TEMP/tested-win32-x64/release.tar" --binary packages/npm/win32-x64/bin/aft.exe
       - name: Verify tested Linux binary for npm
         run: python3 scripts/native-release-artifact.py unpack-published --target x86_64-unknown-linux-gnu --archive "$RUNNER_TEMP/tested-linux-x64/release.tar" --binary packages/npm/linux-x64/bin/aft
+
+      - name: Add notices and license to the platform packages
+        run: python3 scripts/stage-npm-notices.py "$RUNNER_TEMP/installer-assets"
 
       - name: Set binary permissions
         run: |
@@ -1354,7 +1374,7 @@ jobs:
         run: node scripts/version-sync.mjs --from-tag
 
       - name: Validate packages
-        run: node scripts/validate-packages.mjs --check-windows-packs
+        run: node scripts/validate-packages.mjs --check-platform-packs
 
       - name: Install workspace dependencies
         run: bun install --frozen-lockfile
@@ -1767,6 +1787,7 @@ jobs:
           path: |
             release-assets/ck-aft-*
             release-assets/release-manifest.json
+            release-assets/THIRD-PARTY-NOTICES-*.md
           compression-level: 0
           if-no-files-found: error
 
@@ -1868,8 +1889,9 @@ jobs:
           sha256sum aft-* > checksums.sha256
           cat checksums.sha256
 
-      # The ZIPs, their checksums and release-manifest.json. No other step may
-      # make them: a rehearsal checks this artifact, so it is what gets published.
+      # The ZIPs, their checksums, release-manifest.json and the notices for the
+      # bare binaries. No other step may make them: a rehearsal checks this
+      # artifact, so it is what gets published.
       - name: Download installer assets
         uses: actions/download-artifact@v4
         with:
