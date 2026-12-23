@@ -350,19 +350,24 @@ test.each([
 test.each([
   [
     "shell",
-    "git tag *",
     ["cd sub && git tag x $y", "git tag x $y", "tag x $y", "*"],
-    "git tag x $y",
+    "`git tag x $y` (deny rule `git tag *`)",
   ],
-  ["external_directory", "/srv/*", ["/usr/a", "/srv/other"], "/srv/other"],
-])("permission loop names the denied text of an unreadable command (%s)", async (permission, resource, resources, denied) => {
+  // The host can compare folders without case, so the rule is not certain.
+  [
+    "external_directory",
+    ["/srv/One/*", "/srv/Two"],
+    "`external_directory` for `/srv/One/*`, `/srv/Two`",
+  ],
+])("permission loop names what the host denied for an unreadable command (%s)", async (permission, resources, denied) => {
   const cause = Object.assign(new Error(`Permission denied: ${permission}`), {
     _tag: "Permission.BlockedError",
     permission,
     resources,
     rules: [
       { action: "*", resource: "*", effect: "allow" },
-      { action: permission, resource, effect: "deny" },
+      { action: "shell", resource: "git tag *", effect: "deny" },
+      { action: "external_directory", resource: "/srv/One/*", effect: "deny" },
     ],
   });
   const error = await withBashPermissionLoop({
@@ -375,6 +380,6 @@ test.each([
     },
   }).catch((error) => error);
   expect(error.message).toBe(
-    `Permission denied for this shell command: the host denied \`${denied}\` (deny rule \`${resource}\`) (Permission denied: ${permission}). The parts are checked together, so one denied part denies the whole command; run the allowed parts in a separate call.`,
+    `Permission denied for this shell command: the host denied ${denied} (Permission denied: ${permission}). The parts are checked together, so one denied part denies the whole command; run the allowed parts in a separate call.`,
   );
 });

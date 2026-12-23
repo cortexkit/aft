@@ -11,7 +11,10 @@ export interface BashPermissionAsk {
    * for unknown commands; matching it does not check individual shell rules.
    */
   unreadable?: boolean;
-  /** The folders outside the project that the scanner knows on an `unreadable` line. */
+  /**
+   * The folders outside the project that the scanner knows on an `unreadable`
+   * line. Absent when the scanner did not read the line as Bash.
+   */
   directories?: string[];
 }
 
@@ -158,8 +161,13 @@ function hostDeniedParts(
 /**
  * The host can get other texts than the `*` of an unreadable ask. Name the
  * first denied text and its rule, so that the agent can correct its command.
+ * The host can compare folders without case, so a folder gets no rule.
  */
 function deniedText(blocked: BlockedRequest, platform: NodeJS.Platform): string | undefined {
+  if (blocked.permission !== "shell") {
+    const resources = blocked.resources.map((resource) => `\`${resource}\``);
+    return `\`${blocked.permission}\` for ${resources.join(", ")}`;
+  }
   for (const text of blocked.resources) {
     const rule = denyRule(blocked, text, platform);
     if (rule) return `\`${text}\` (deny rule \`${rule.resource}\`)`;
