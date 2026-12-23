@@ -367,14 +367,6 @@ impl Participant {
                     let digest = sha256(&prefix);
                     let file = format!("source-{index}.bin");
                     self.write_cut_file(cut, &file, &prefix)?;
-                    if offsets.durable_offset > 0 {
-                        let covered = self.door.cover(&session_ref).map_err(|failure| {
-                            door_failure(Op::Prepare, "session.cover", failure)
-                        })?;
-                        if covered.cloud_offset < offsets.durable_offset {
-                            return Err(unavailable("previously admitted prefix is not covered"));
-                        }
-                    }
                     items.push(contract::prepare::PreparedItem::new(
                         &reference.ref_kind,
                         &reference.r#ref,

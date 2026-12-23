@@ -918,6 +918,32 @@ fn protocol_roundtrip(reference: &str, corrupt: bool) {
         b"baseline",
         "import and activation must not write project files"
     );
+    // The chat moves back and over again. Each later move appends to a stream
+    // that already has admitted bytes, here without any cloud backup.
+    let hand_over = |from: &Participant, cut: &str| {
+        let params = json!({
+            "refs":[{"ref_kind":"pi-session","ref":reference}],"cutId":cut,"holder":"other-computer",
+        });
+        from.handle("reserved:entorhinal", "agent_data.release", &params)
+            .unwrap()
+    };
+    hand_over(&sender, cut);
+    for (from, to, cut) in [
+        (&receiver, &sender, "1123456789abcdef0123456789abcdef"),
+        (&sender, &receiver, "2123456789abcdef0123456789abcdef"),
+    ] {
+        let params = json!({"refs":[{"ref_kind":"pi-session","ref":reference}],"cutId":cut});
+        let call = |end: &Participant, method: &str| {
+            end.handle("reserved:entorhinal", method, &params)
+                .unwrap_or_else(|refusal| panic!("{method} of cut {cut}: {refusal:?}"))
+        };
+        call(from, "agent_data.prepare");
+        call(from, "agent_data.export");
+        door.entorhinal_seal(cut, reference, 0);
+        call(to, "agent_data.import");
+        call(to, "agent_data.activate");
+        hand_over(from, cut);
+    }
     let mut backups = BackupStore::new();
     backups.set_storage_dir_for_harness(dest_storage, Harness::Pi);
     backups.set_portable_registry(receiver_registry);
