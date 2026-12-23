@@ -90,7 +90,7 @@ pub(super) async fn retry_record_cancel(registry: &BgTaskRegistry, task: &BgTask
         let remaining_ms = ReattachBudget::job_end(&state.metadata)
             .0
             .saturating_add(duration_ms(REMOTE_REATTACH_GRACE))
-            .saturating_sub(unix_millis());
+            .saturating_sub(admission_now_ms(state.metadata.project_root.as_deref()));
         Some((job_id, connection, identity, remaining_ms))
     });
     let Some((job_id, connection, identity, remaining_ms)) = saved else {

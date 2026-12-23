@@ -1,0 +1,9 @@
+[
+  {
+    "name": "fallow extraction of imports and exports, port in src/inspect/oxc_engine/facts.rs",
+    "version": "2026-05-20 (b14fd612)",
+    "license": "MIT",
+    "source": "https://github.com/fallow-rs/fallow/tree/b14fd612ce21ea710ee9c41860c24d73c14d0589/crates/extract/src/visitor",
+    "text_file": "fallow.txt"
+  }
+]

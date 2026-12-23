@@ -382,6 +382,14 @@ pub(super) struct RemoteCaptureNotes {
         skip_serializing_if = "BTreeMap::is_empty"
     )]
     pub(super) commands: BTreeMap<String, String>,
+    /// When each of `commands` started, in Unix milliseconds.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) command_starts: BTreeMap<String, u64>,
+    /// When the build server finished copying this job's files, as it reported
+    /// it, in Unix milliseconds. Display only: no retry, cancel or timer may
+    /// depend on it. Absent means unknown, not "still copying".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) inputs_captured_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) worktree_include_report: Option<String>,
     /// The `return_paths` files as they were at submission, in request order.
@@ -2159,14 +2167,7 @@ fn delete_task_tombstone(session_dir: &Path, task_id: &str) -> io::Result<bool> 
     };
     validate_and_cleanup_task_tombstone_metadata(&task, task_id)?;
     remove_optional_task_directory(&task, IO_DIR, remove_tree_contents)?;
-    remove_optional_task_directory(&task, CONTROL_DIR, |control| {
-        let mut names = control.list_names()?;
-        names.sort_by_key(|name| name == OsStr::new(METADATA_FILE));
-        for name in names {
-            control.remove_file(&name)?;
-        }
-        Ok(())
-    })?;
+    remove_optional_task_directory(&task, CONTROL_DIR, remove_control_contents)?;
 
     let current = session.open_dir_at(&name)?;
     if !current.same_identity(&task)? {
@@ -2419,11 +2420,7 @@ fn remove_directory_task_with_io_cleanup(
         // metadata so a partial failure leaves the task resolvable for the next
         // cleanup pass. Keep metadata until every other control file is gone too.
         remove_io_contents(&task.dirs.io)?;
-        let mut control_names = task.dirs.control.list_names()?;
-        control_names.sort_by_key(|name| name == OsStr::new(METADATA_FILE));
-        for name in control_names {
-            task.dirs.control.remove_file(&name)?;
-        }
+        remove_control_contents(&task.dirs.control)?;
         remove_dir_entry(&task.dirs.task, IO_DIR)?;
         remove_dir_entry(&task.dirs.task, CONTROL_DIR)?;
         let name = os_cstring(&tombstone)?;
@@ -2508,6 +2505,23 @@ fn rename_task_to_tombstone(task: &ResolvedTask) -> io::Result<OsString> {
         io::ErrorKind::AlreadyExists,
         "failed to allocate randomized task deletion name",
     ))
+}
+
+/// Removes the metadata last, so that a failed cleanup can still find the task.
+#[cfg(unix)]
+fn remove_control_contents(control: &PinnedDir) -> io::Result<()> {
+    // The only folder here. It is still there if AFT stopped before the call ended.
+    remove_optional_task_directory(
+        control,
+        crate::local_secret::ssh_starter::FOLDER,
+        remove_tree_contents,
+    )?;
+    let mut names = control.list_names()?;
+    names.sort_by_key(|name| name == OsStr::new(METADATA_FILE));
+    for name in names {
+        control.remove_file(&name)?;
+    }
+    Ok(())
 }
 
 #[cfg(unix)]

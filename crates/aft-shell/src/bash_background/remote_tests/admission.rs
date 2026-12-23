@@ -23,12 +23,7 @@ fn remote_admission_progress_lines_are_exact_and_detail_is_plain_text() {
     }
     assert_eq!(
         admission_progress_line(
-            &Progress::new(
-                ProgressPhase::Unknown("future_phase".into()),
-                40_000,
-                Some("unrecognized".into())
-            )
-            .unwrap()
+            &Progress::new(ProgressPhase::Unknown("future_phase".into()), 40_000, None).unwrap()
         ),
         None
     );
@@ -189,16 +184,16 @@ async fn runon_draining_retry_does_not_reuse_its_original_key_when_capability_re
 #[tokio::test]
 async fn runon_queue_wait_has_a_floor_and_a_cap_independent_of_runtime() {
     for (platform, timeout_ms, runtime_s, queue_wait_s) in [
-        (None, None, 1800, None),
-        (Some(Platform::Linux), None, 1800, None),
-        (Some(Platform::Macos), None, 1800, Some(14_400)),
-        (Some(Platform::Macos), Some(30_001), 31, Some(300)),
-        (Some(Platform::Windows), None, 1800, Some(14_400)),
-        (Some(Platform::Windows), Some(30_001), 31, Some(300)),
-        (None, Some(30_001), 31, Some(300)),
-        (None, Some(300_001), 301, Some(301)),
-        (None, Some(4_000_001), 4001, Some(4001)),
-        (None, Some(21_600_001), 21601, Some(21_600)),
+        (None, None, 1800, 14_400),
+        (Some(Platform::Linux), None, 1800, 14_400),
+        (Some(Platform::Macos), None, 1800, 14_400),
+        (Some(Platform::Macos), Some(30_001), 31, 3_600),
+        (Some(Platform::Windows), None, 1800, 14_400),
+        (Some(Platform::Windows), Some(30_001), 31, 3_600),
+        (None, Some(30_001), 31, 3_600),
+        (None, Some(3_600_001), 3601, 3_601),
+        (None, Some(4_000_001), 4001, 4001),
+        (None, Some(21_600_001), 21601, 21_600),
     ] {
         let script = if platform == Some(Platform::Windows) {
             Script::Windows {
@@ -229,14 +224,14 @@ async fn runon_queue_wait_has_a_floor_and_a_cap_independent_of_runtime() {
         assert_eq!(runs[0]["timeout"], runtime_s);
         assert_eq!(
             runs[0].get("queue_wait_limit_s"),
-            queue_wait_s.map(serde_json::Value::from).as_ref(),
+            Some(&serde_json::Value::from(queue_wait_s)),
             "platform={platform:?}, timeout_ms={timeout_ms:?}"
         );
     }
 }
 
 #[test]
-fn remote_admission_recovery_allows_queue_and_runtime_on_a_single_machine() {
+fn remote_admission_recovery_allows_queue_and_runtime() {
     let dir = tempfile::tempdir().unwrap();
     let (registry, task_id, _) =
         persist_accepted_with_snapshot(dir.path(), dir.path().join("unused"), "true");
@@ -256,10 +251,13 @@ fn remote_admission_recovery_allows_queue_and_runtime_on_a_single_machine() {
         refusal: None,
     };
     let expected_end = metadata.started_at + (14_400 + 1_800) * 1_000;
-    for platform in [Platform::Windows, Platform::Macos] {
-        metadata.remote.as_mut().unwrap().requested_platform = Some(platform);
+    for platform in [None, Some(Platform::Windows)] {
+        metadata.remote.as_mut().unwrap().requested_platform = platform;
         assert_eq!(ReattachBudget::job_end(&metadata).0, expected_end);
-        assert_eq!(submission.expires_at(&metadata), expected_end);
+        assert_eq!(
+            submission.expires_at(&metadata),
+            expected_end + duration_ms(REMOTE_REATTACH_GRACE)
+        );
     }
 }
 
@@ -311,4 +309,114 @@ async fn runon_whose_request_cannot_be_saved_is_refused_not_unknown() {
     );
     let log = daemon.log.lock().unwrap();
     assert!(!log.iter().any(|(_, body)| body["method"] == "exec.run"));
+}
+
+/// Every end a record can prove: how long the job may still wait, and nothing
+/// left to wait for once it is known to have started.
+#[test]
+fn remote_recovery_ends_with_the_limits_the_record_proves() {
+    const MINUTE: u64 = 60 * 1_000;
+    let dir = tempfile::tempdir().unwrap();
+    let (registry, task_id, _) =
+        persist_accepted_with_snapshot(dir.path(), dir.path().join("unused"), "true");
+    let task = registry.task(&task_id).unwrap();
+    let mut metadata = task.state.lock().unwrap().metadata.clone();
+    let start = metadata.started_at;
+    let submission = KeyedSubmission {
+        created_at_ms: start,
+        ..preacceptance_submission_for_test(&task_id)
+    };
+    // A 30-minute job sent with a one-hour queue limit, plus five minutes.
+    let deadline = Some(start + 65 * MINUTE);
+    for (run, deadline, observed, attach_end, resubmit_end) in [
+        // An older record names no limit: allow the longest that could apply.
+        (30, None, None, 240 + 30, 245 + 30),
+        (300, None, None, 300 + 300, 305 + 300),
+        (600, None, None, 360 + 600, 365 + 600),
+        (30, deadline, None, 60 + 30, 65 + 30),
+        (30, deadline, Some(start + 10 * MINUTE), 10 + 30, 10 + 30),
+        // The start was seen only after an outage, but the queue limit held.
+        (30, deadline, Some(start + 200 * MINUTE), 65 + 30, 65 + 30),
+    ] {
+        metadata.timeout_ms = Some(run * MINUTE);
+        let remote = metadata.remote.as_mut().unwrap();
+        remote.admission_deadline_ms = deadline;
+        remote.execution_observed_at_ms = observed;
+        let context = format!("run {run}m, deadline {deadline:?}, observed {observed:?}");
+        assert_eq!(
+            ReattachBudget::job_end(&metadata).0,
+            start + attach_end * MINUTE,
+            "{context}"
+        );
+        assert_eq!(
+            submission.expires_at(&metadata),
+            start + resubmit_end * MINUTE,
+            "{context}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn large_queued_runon_recovery_ends_after_queue_runtime_and_grace() {
+    let daemon = crate::exec_remote::wire_fixture::queued_outage_daemon().await;
+    let dir = tempfile::tempdir().unwrap();
+    let clock = PausedReattachClock::new(dir.path());
+    let registry = registry();
+    let mut remote = launch(daemon.connection.clone());
+    remote.explicit_runon = true;
+    remote.requested_vcpus = Some(16);
+    let task_id = start_with_launch(
+        &registry,
+        dir.path(),
+        remote,
+        crate::bash_background::HardKill::After(DEFAULT_BG_TIMEOUT),
+    );
+    daemon.after_refused_connects(3).await;
+    clock.advance(Duration::from_secs((60 + 30 + 5) * 60));
+    let done = terminal(&registry, &task_id).await;
+    assert_eq!(done.info.status, BgTaskStatus::FateUnknown, "{done:?}");
+    assert!(done.output_preview.contains(&format!(
+        "job {} could not be re-attached before its own time limit passed (a queue wait allowance of 60m and its run timeout of 30m have passed since AFT submitted it, plus 5m of grace); command not rerun", id()
+    )), "{}", done.output_preview);
+    assert_eq!(daemon.methods("exec.run").len(), 1);
+}
+
+#[tokio::test]
+async fn short_queued_runon_can_be_recovered_until_its_hour_in_the_queue_has_passed() {
+    let daemon = crate::exec_remote::wire_fixture::queued_outage_daemon().await;
+    let dir = tempfile::tempdir().unwrap();
+    let clock = PausedReattachClock::new(dir.path());
+    let registry = registry();
+    let mut remote = launch(daemon.connection.clone());
+    remote.explicit_runon = true;
+    remote.requested_vcpus = Some(8);
+    let task_id = start_with_launch(
+        &registry,
+        dir.path(),
+        remote,
+        crate::bash_background::HardKill::After(Duration::from_secs(30)),
+    );
+    daemon.after_refused_connects(3).await;
+    let metadata = registry
+        .task(&task_id)
+        .unwrap()
+        .state
+        .lock()
+        .unwrap()
+        .metadata
+        .clone();
+    let (remaining, _, _) = ReattachBudget::until_job_end(&metadata);
+    assert_eq!(remaining, Duration::from_secs(60 * 60 + 30));
+    // One second before the queue wait, run timeout and grace have all passed.
+    clock.advance(Duration::from_secs(65 * 60 + 29));
+    let refused = *daemon.refused_connects.borrow();
+    daemon.after_refused_connects(refused + 3).await;
+    assert!(!registry.is_task_terminal(&task_id));
+    clock.advance(Duration::from_secs(1));
+    let done = terminal(&registry, &task_id).await;
+    assert_eq!(done.info.status, BgTaskStatus::FateUnknown, "{done:?}");
+    assert!(done.output_preview.contains(&format!(
+        "job {} could not be re-attached before its own time limit passed (a queue wait allowance of 60m and its run timeout of 30s have passed since AFT submitted it, plus 5m of grace); command not rerun", id()
+    )), "{}", done.output_preview);
+    assert_eq!(daemon.methods("exec.run").len(), 1);
 }

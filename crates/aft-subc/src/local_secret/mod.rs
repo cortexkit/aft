@@ -5,6 +5,8 @@ pub(crate) mod approval;
 mod bash_ssh_tests;
 #[cfg(all(test, unix))]
 mod git_tests;
+#[cfg(all(test, unix))]
+mod known_servers_tests;
 mod open_card;
 #[cfg(test)]
 mod ssh_sources_tests;

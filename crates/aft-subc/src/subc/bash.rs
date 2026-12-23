@@ -21,8 +21,10 @@ use super::awaited_work::Promotion as AwaitedPromotion;
 use super::*;
 mod finished_reply;
 mod handoff;
+mod wait_limit;
 pub(super) use self::finished_reply::deliver_bash_completion;
 use self::handoff::build_drain_detach_reply;
+use self::wait_limit::{unread_wait_limit_message, BlockingCapHandoff};
 #[cfg(all(test, unix))]
 mod step_order_tests;
 
@@ -165,7 +167,7 @@ enum BashSpawnControl {
         /// (`wait: true` or `block_to_completion`).
         worker_cap_ms: Option<u64>,
         /// Cached before polling so the reply watchdog never needs task locks.
-        blocking_handoff_response: Option<Response>,
+        blocking_handoff_response: Option<BlockingCapHandoff>,
         /// For a blocking call: the instant its wait hands a remote task back
         /// to the background, and that wait in milliseconds from when the
         /// call arrived (see `remote_block_handback_ms`).
@@ -928,7 +930,7 @@ mod default_kill_tests {
     fn blocking_cap_handoff_is_worded_for_the_caller() {
         let (_dir, ctx, task) = crate::tools_test_support::wait_fixture(None);
         for (caller, guidance) in CAP_HANDOFF_CASES {
-            let response = blocking_cap_handoff_response(
+            let response = wait_limit::blocking_cap_handoff_response(
                 ctx.bash_background(),
                 task.task_id(),
                 task.session_id(),
@@ -937,6 +939,7 @@ mod default_kill_tests {
                 caller,
                 caller.is_worker(),
                 BashHintNames::CATALOG,
+                false,
             );
             assert!(response.success, "{response:?}");
             assert_eq!(
@@ -971,6 +974,7 @@ mod default_kill_tests {
                 &JobCancellation::new(),
                 true,
                 crate::bash_background::BashStartupStep::Admission,
+                false,
             );
             assert!(response.success, "{response:?}");
             let output = response.data["output"]
@@ -1003,6 +1007,7 @@ mod default_kill_tests {
                 &JobCancellation::new(),
                 true,
                 crate::bash_background::BashStartupStep::Admission,
+                false,
             );
             let output = response.data["output"]
                 .as_str()
@@ -1528,13 +1533,7 @@ fn bash_result_from_response(
     crate::subc::runner_notices::notice_templates::deliver(&mut response, None);
     let mut text =
         crate::subc_format::format_response_with_context("bash", &response, format_context);
-    if response.data["output"]
-        .as_str()
-        .is_some_and(|output| output.ends_with(REMOTE_INPUT_CAPTURE_WARNING))
-        && !text.contains(REMOTE_INPUT_CAPTURE_WARNING)
-    {
-        text.push_str(&format!("\n{REMOTE_INPUT_CAPTURE_WARNING}"));
-    }
+    sync_input_advice(&mut text, &response);
     ToolCallResult { text, response }
 }
 
@@ -1596,7 +1595,8 @@ fn bash_background_launch_response(
 // command timeout rather than appended to the caller's existing budget.
 const REMOTE_INPUT_CAPTURE_WAIT: Duration = Duration::from_secs(60);
 use crate::commands::bash_orchestrate::{
-    with_capture_warning, WaitLimitCaller, REMOTE_INPUT_CAPTURE_WARNING,
+    sync_input_advice, with_capture_warning, with_input_advice, WaitLimitCaller,
+    REMOTE_INPUTS_COPIED_NOTE, REMOTE_INPUT_CAPTURE_WARNING,
 };
 
 /// Restart handoff text for a foreground call whose command keeps running.
@@ -1605,7 +1605,7 @@ use crate::commands::bash_orchestrate::{
 pub(crate) fn format_detached_call_message(
     task_id: &str,
     remote: Option<&crate::bash_background::registry::remote::RemoteProgress>,
-    inputs_uncaptured: bool,
+    input_advice: Option<&str>,
     worker_session: bool,
     bash_watch_available: bool,
     hints: BashHintNames,
@@ -1618,11 +1618,7 @@ pub(crate) fn format_detached_call_message(
             )
         })
         .unwrap_or_default();
-    let capture = if inputs_uncaptured {
-        format!("\n{REMOTE_INPUT_CAPTURE_WARNING}")
-    } else {
-        String::new()
-    };
+    let capture = input_advice.map_or_else(String::new, |advice| format!("\n{advice}"));
     format!(
         "call detached; command still running in the background as {}\nDetached because AFT is restarting.{remote}{capture}",
         crate::commands::bash_orchestrate::format_background_handoff_tail(task_id, worker_session, bash_watch_available, hints),
@@ -1747,7 +1743,13 @@ fn settled_runon_launch_reply(
             };
         }
         return background_runon.then(|| {
-            accepted_runon_launch_reply(registry.remote_progress(task_id, session), response)
+            let line = registry
+                .runon_launch_state(task_id, session)
+                .and_then(|launch| launch.admission_note);
+            crate::commands::bash_orchestrate::with_waiting_line(
+                accepted_runon_launch_reply(registry.remote_progress(task_id, session), response),
+                line,
+            )
         });
     }
     // Without Accepted, a task that already ended (refused, failed, outcome
@@ -1789,7 +1791,8 @@ fn accepted_runon_launch_reply(
     if let Some(output) = reply.data[output_field].as_str() {
         let mut output = output.to_owned();
         for warning in [
-            crate::commands::bash_orchestrate::REMOTE_INPUT_CAPTURE_WARNING,
+            REMOTE_INPUT_CAPTURE_WARNING,
+            REMOTE_INPUTS_COPIED_NOTE,
             admission_note.as_deref().unwrap_or(""),
             REMOTE_ADMISSION_PENDING_NOTE,
         ] {
@@ -1812,7 +1815,9 @@ fn cached_runon_launch_reply(
     response: &Response,
     background_runon: bool,
 ) -> Option<Response> {
+    let mut inputs_copied = false;
     if let Some(launch) = registry.runon_launch_state(task_id, session) {
+        inputs_copied = launch.inputs_copied;
         if let Some(terminal) = launch.terminal {
             let now = Instant::now();
             if let crate::commands::bash_orchestrate::BashStep::Done(reply) =
@@ -1829,16 +1834,20 @@ fn cached_runon_launch_reply(
             }
         }
         if launch.accepted {
-            return background_runon
-                .then(|| accepted_runon_launch_reply(Some(launch.progress), response));
+            return background_runon.then(|| {
+                crate::commands::bash_orchestrate::with_waiting_line(
+                    accepted_runon_launch_reply(Some(launch.progress), response),
+                    launch.admission_note,
+                )
+            });
         }
         if let Some(note) = launch.admission_note {
             let mut reply = copy_response(response);
             reply.data["remote_admission_note"] = json!(note);
-            return Some(with_capture_warning(&reply));
+            return Some(with_input_advice(&reply, inputs_copied));
         }
     }
-    Some(with_capture_warning(response))
+    Some(with_input_advice(response, inputs_copied))
 }
 
 /// The launch reply when a deadline or module drain ends the capture wait.
@@ -1929,7 +1938,10 @@ fn foreground_runon_reply(
             "remote_job_id": Value::Null,
         }),
     );
-    (with_capture_warning(&reply), !background_runon)
+    let inputs_copied = response.data["output"]
+        .as_str()
+        .is_some_and(|output| output.ends_with(REMOTE_INPUTS_COPIED_NOTE));
+    (with_input_advice(&reply, inputs_copied), !background_runon)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2996,7 +3008,7 @@ fn submit_admitted_bash(
                     // the same blocking-wait guidance while task state is still
                     // available, rather than reading it on the deadline path.
                     let blocking_handoff_response = worker_cap_ms.map(|cap| {
-                        blocking_cap_handoff_response(
+                        BlockingCapHandoff::prepare(
                             ctx.bash_background(),
                             &task_id,
                             &session_for_spawn,
@@ -3157,7 +3169,8 @@ fn submit_admitted_bash(
                     Some(response) => response,
                     None => {
                         let startup_steps = receipt.startup_step_snapshot();
-                        let response = startup_deadline_response(&request_id, &outcome, startup_window, blocking_cap_ms, owns_command, wait_limit_caller, format_context.bash_watch_available.unwrap_or(worker_session), format_context.bash_hint_names, &executor, &root_for_task, &spawn_cancel, admitted.load(Ordering::Relaxed), startup_steps.current());
+                        let not_started = matches!(&outcome, crate::bash_background::StartupOutcome::Task(task_id) if spawn_ctx.bash_background().runon_not_started(task_id, &session_id));
+                        let response = startup_deadline_response(&request_id, &outcome, startup_window, blocking_cap_ms, owns_command, wait_limit_caller, format_context.bash_watch_available.unwrap_or(worker_session), format_context.bash_hint_names, &executor, &root_for_task, &spawn_cancel, admitted.load(Ordering::Relaxed), startup_steps.current(), not_started);
                         capture_target = register_capture_target(&response);
                         let response = if blocking_intent && capture_deadline.is_some() {
                             if let Some(task_id) = response.data["task_id"].as_str().map(str::to_owned) {
@@ -3239,7 +3252,9 @@ fn submit_admitted_bash(
                                 );
                                 launch.data["status"] = status;
                                 let launch = if remote {
-                                    with_capture_warning(&launch)
+                                    let copied =
+                                        ctx.bash_background().runon_inputs_copied(&key, &session);
+                                    with_input_advice(&launch, copied)
                                 } else {
                                     launch
                                 };
@@ -3577,7 +3592,7 @@ fn submit_admitted_bash(
                                 }).await;
                                 return;
                             }
-                            let response = blocking_handoff_response.unwrap_or_else(|| deadline_handoff_response(&request_id, &deadline_target.task_id, wait_window_ms, worker_session, deadline_target.format_context.bash_watch_available.unwrap_or(worker_session), deadline_target.format_context.bash_hint_names));
+                            let response = blocking_handoff_response.map(|handoff| handoff.choose(&deadline_target.registry, &deadline_target.task_id, &deadline_target.session_id)).unwrap_or_else(|| deadline_handoff_response(&request_id, &deadline_target.task_id, wait_window_ms, worker_session, deadline_target.format_context.bash_watch_available.unwrap_or(worker_session), deadline_target.format_context.bash_hint_names));
                             // Status-bar formatting can wait on diagnostic-cache or
                             // fleet-reader mutexes, so omit it from the deadline reply.
                             // Recording repeated calls only updates in-memory state.
@@ -3770,43 +3785,6 @@ mod suspend_deadline_tests {
     }
 }
 
-/// The reply a subc foreground wait hands back when the blocking cap fires
-/// first: the command keeps running in the background under its task id. It is
-/// built up front so the deadline path needs no task lock; the wait-limit
-/// text is built without reading output so the reply says the output was not
-/// read instead of claiming there is none.
-fn blocking_cap_handoff_response(
-    registry: &crate::bash_background::BgTaskRegistry,
-    task_id: &str,
-    session_id: &str,
-    request_id: &str,
-    cap: u64,
-    wait_limit_caller: WaitLimitCaller,
-    bash_watch_available: bool,
-    hints: BashHintNames,
-) -> Response {
-    let kill_note = crate::commands::bash_orchestrate::kill_deadline_note(
-        registry,
-        task_id,
-        session_id,
-        wait_limit_caller.is_worker(),
-    );
-    Response::success(
-        request_id,
-        json!({
-            "output": format!(
-                "{}\nKill deadline recorded at launch (worker waits may extend the default):{kill_note}",
-                crate::commands::bash_orchestrate::format_worker_wait_limit_message(
-                    task_id, cap, cap, None, wait_limit_caller, bash_watch_available, hints,
-                ),
-            ),
-            "duration_ms": cap,
-            "task_id": task_id,
-            "status": "running",
-        }),
-    )
-}
-
 fn deadline_handoff_response(
     request_id: &str,
     task_id: &str,
@@ -3849,14 +3827,15 @@ fn startup_deadline_response(
     cancellation: &JobCancellation,
     admitted: bool,
     slow_step: crate::bash_background::BashStartupStep,
+    not_started: bool,
 ) -> Response {
     use crate::bash_background::StartupOutcome;
     match outcome {
         StartupOutcome::Task(task_id) if !server_completion && blocking_cap_ms.is_some() => {
             let cap = blocking_cap_ms.unwrap();
             Response::success(request_id, json!({
-                "output": crate::commands::bash_orchestrate::format_worker_wait_limit_message(
-                    task_id, cap, cap, None, wait_limit_caller, bash_watch_available, hints,
+                "output": unread_wait_limit_message(
+                    task_id, cap, wait_limit_caller, bash_watch_available, hints, not_started,
                 ),
                 "duration_ms": cap,
                 "task_id": task_id,
@@ -4759,15 +4738,7 @@ async fn recheck_runon_capture(
         text: result.text,
         response: replacement,
     };
-    if result.response.data["output"]
-        .as_str()
-        .is_some_and(|text| text.ends_with(REMOTE_INPUT_CAPTURE_WARNING))
-        && !result.text.contains(REMOTE_INPUT_CAPTURE_WARNING)
-    {
-        result
-            .text
-            .push_str(&format!("\n{REMOTE_INPUT_CAPTURE_WARNING}"));
-    }
+    sync_input_advice(&mut result.text, &result.response);
     result
 }
 
@@ -4995,6 +4966,7 @@ pub(super) async fn committed_startup_reply_for_test(
         &JobCancellation::new(),
         true,
         crate::bash_background::BashStartupStep::SpawnPreparation,
+        false,
     );
     let result = bash_result_from_response(response, &Default::default());
     finalize_timed_promotion_reply(result, registry, Some(awaited), None, Instant::now().into())
@@ -7637,6 +7609,15 @@ mod grant_path_tests {
             assert!(!output.contains(note), "{output}");
             assert!(!output.contains(REMOTE_INPUT_CAPTURE_WARNING), "{output}");
             assert!(accepted.data.get("remote_admission_note").is_none());
+            // The line of an accepted job replaces the one it had before.
+            let preparing = "The remote job is preparing its build host (3m so far).";
+            let accepted = crate::commands::bash_orchestrate::with_waiting_line(
+                accepted,
+                Some(preparing.into()),
+            );
+            let output = accepted.data["output"].as_str().unwrap();
+            assert_eq!(output.lines().last(), Some(preparing));
+            assert!(!output.contains(note), "{output}");
         }
     }
 
@@ -8341,6 +8322,76 @@ mod grant_path_tests {
                 .unwrap()
                 .contains(REMOTE_INPUT_CAPTURE_WARNING));
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn prepared_wait_limit_reply_follows_a_job_that_starts_before_the_deadline() {
+        use aft_engine::test_bridge::bash_remote::remote_wire::Script;
+        const SESSION: &str = "deadline-session";
+        let (daemon, _dir, root, executor, ctx) =
+            capture_fixture(Script::GatedStages { position: 1 }).await;
+        let mut rx = capture_call(
+            &executor,
+            &root,
+            json!({"command":"uname -s", "runon":"linux", "background":true, "timeout":10000}),
+        );
+        let launch = tokio::time::timeout(Duration::from_secs(60), rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .result
+            .unwrap();
+        let task_id = launch.response.data["task_id"].as_str().unwrap().to_owned();
+        wait_for_task_state(&ctx, "Accepted", |registry| {
+            registry.runon_inputs_captured(&task_id, SESSION) == Some(true)
+        })
+        .await;
+        let registry = ctx.bash_background();
+        let prepare = || {
+            BlockingCapHandoff::prepare(
+                registry,
+                &task_id,
+                SESSION,
+                "cap",
+                600_000,
+                WaitLimitCaller::RunnerWorker,
+                true,
+                BashHintNames::CATALOG,
+            )
+        };
+        let text = |handoff: BlockingCapHandoff| {
+            let response = handoff.choose(registry, &task_id, SESSION);
+            response.data["output"].as_str().unwrap().to_owned()
+        };
+        let prepared_while_queued = prepare();
+        let queued = text(prepare());
+        assert!(
+            queued.starts_with(&format!("The command hasn't started yet, after 10 minutes; it keeps waiting in the background as {task_id} and was not killed.")),
+            "{queued}"
+        );
+        assert!(!queued.contains("It has run for"), "{queued}");
+
+        daemon.output_gate().notify_one();
+        wait_for_task_state(&ctx, "running", |registry| {
+            registry
+                .remote_progress(&task_id, SESSION)
+                .is_some_and(|progress| {
+                    progress.phase == crate::bash_background::registry::remote::RemotePhase::Running
+                })
+        })
+        .await;
+        let running = text(prepared_while_queued);
+        assert!(
+            running.starts_with(&format!("The command is still running after 10 minutes, so it now runs in the background as {task_id}; it was not killed.")),
+            "{running}"
+        );
+        assert!(running.contains("It has run for 600s."), "{running}");
+        wait_for_task_state(&ctx, "completed", |registry| {
+            daemon.completion_gate().notify_one();
+            registry.is_task_terminal(&task_id)
+        })
+        .await;
     }
 
     /// The module loop answers a held foreground call itself when a drain is
@@ -9604,6 +9655,62 @@ mod grant_path_tests {
         );
     }
 
+    /// While a job waits, the launch reply, the restart handoff and bash_status
+    /// say whether its files may change. A job with an ID already counts as
+    /// running then, so the status text can't rely on the "starting" status.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn waiting_runon_replies_say_whether_the_files_are_copied() {
+        use aft_engine::test_bridge::bash_remote::remote_wire::Script;
+        for (script, copied) in [
+            (Script::PlacementWait { job_id: true }, false),
+            (Script::CopiedThenGatedAcceptance, true),
+        ] {
+            let (daemon, _dir, root, executor, ctx) =
+                capture_fixture_with_claims(script, &["exec-remote/v1", "exec-remote-progress/v1"])
+                    .await;
+            ctx.update_config(|config| config.foreground_wait_window_ms = 3_000);
+            let mut rx = capture_call(
+                &executor,
+                &root,
+                json!({"command":"uname -s", "runon":"linux", "timeout":600_000}),
+            );
+            let done = tokio::time::timeout(Duration::from_secs(30), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let task_id = done.response_for_test().data["task_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let request = crate::protocol::RawRequest {
+                id: "waiting-status".into(),
+                command: "bash_status".into(),
+                params: json!({"task_id": task_id}),
+                session_id: Some("deadline-session".into()),
+                lsp_hints: None,
+            };
+            let status = crate::commands::bash_status::handle(&request, &ctx);
+            assert_eq!(status.data["status"], "running", "{status:?}");
+            let status = crate::subc_format::format_response("bash_status", &status, false);
+            let cached = ctx
+                .bash_background()
+                .drain_reply_cache(&task_id, "deadline-session")
+                .snapshot();
+            assert_eq!(cached.inputs_captured, Some(false));
+            assert_eq!(cached.inputs_copied, copied);
+            for text in [done.text_for_test().unwrap(), status.as_str()] {
+                assert_eq!(text.contains(REMOTE_INPUTS_COPIED_NOTE), copied, "{text}");
+                assert_ne!(
+                    text.contains(REMOTE_INPUT_CAPTURE_WARNING),
+                    copied,
+                    "{text}"
+                );
+            }
+            daemon.acceptance_gate().notify_one();
+        }
+    }
+
     /// A remote job the runner accepts and finishes inside the foreground
     /// window answers inline with its result, exactly like a fast local
     /// command: no promotion, no capture warning, no background completion.
@@ -10416,7 +10523,7 @@ mod grant_path_tests {
         assert!(response.success, "{response:?}");
         let task = response.data["task_id"].as_str().unwrap();
         assert!(response.data["output"].as_str().unwrap().ends_with(
-            "Editing files is safe once the job waits for a build host. Don't remove the folder until the job is accepted."), "{response:?}");
+            "The build server may still need your files. Don't edit them or remove the folder while bash_status shows this line."), "{response:?}");
         assert!(ctx
             .bash_background()
             .remote_progress(task, "deadline-session")
@@ -10787,6 +10894,7 @@ mod grant_path_tests {
                         token,
                         false,
                         crate::bash_background::BashStartupStep::Admission,
+                        false,
                     );
                     if response.data.get("detail").is_some()
                         || std::time::Instant::now() >= deadline
@@ -11835,6 +11943,7 @@ mod grant_path_tests {
                 &JobCancellation::new(),
                 true,
                 receipt.startup_step_snapshot().current(),
+                false,
             );
             assert_eq!(deadline_response.success, response.success);
             if offset < 0 {

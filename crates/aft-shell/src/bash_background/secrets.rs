@@ -19,9 +19,17 @@ use aft_net::secret_proxy::{ProxyConfig, SecretProxy};
 
 #[path = "secrets_ssh.rs"]
 mod ssh;
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+#[path = "secrets_windows_ssh.rs"]
+pub(crate) mod windows_ssh;
 #[cfg(all(unix, any(test, feature = "test-support")))]
 #[doc(hidden)]
 pub use ssh::{with_test_setup as with_ssh_test_setup, TestSetup as SshTestSetup};
+#[cfg(all(windows, any(test, feature = "test-support")))]
+#[path = "secrets_windows_test_support.rs"]
+#[doc(hidden)]
+pub mod windows_test_support;
 
 #[doc(hidden)]
 pub const REMOTE_REFUSED: &str = "Secret placeholders stay local; remote commands cannot use them.";
@@ -92,6 +100,20 @@ pub(crate) fn prepare_local(
     let installation = resolve_remote_https(plan, env, workdir);
     let (git, remote_https) =
         installation.map_or((None, None), |(git, remote)| (Some(git), Some(remote)));
+    #[cfg(all(windows, any(test, feature = "test-support")))]
+    let test_sources = windows_test_support::current();
+    #[cfg(all(windows, any(test, feature = "test-support")))]
+    let test_git_sources = test_sources.as_ref().and_then(|setup| {
+        let (context, db) = GIT_CONTEXT.with(|slot| slot.borrow().clone())?;
+        crate::secret_proxy::GitSources::for_windows_test(
+            context,
+            db,
+            call.scopes.lifetime.stamp(),
+            git.clone()?,
+            git_trust_plan(plan),
+            setup,
+        )
+    });
     let sources = GIT_CONTEXT
         .with(|slot| slot.borrow().clone())
         .and_then(|(context, db)| {
@@ -105,7 +127,14 @@ pub(crate) fn prepare_local(
         });
     #[cfg(all(unix, any(test, feature = "test-support")))]
     let test_https_port = TEST_HTTPS_PORT.with(std::cell::Cell::get);
-    #[cfg(not(all(unix, any(test, feature = "test-support"))))]
+    #[cfg(all(windows, any(test, feature = "test-support")))]
+    let sources = test_git_sources.or(sources);
+    #[cfg(all(windows, any(test, feature = "test-support")))]
+    let test_https_port = test_sources
+        .as_ref()
+        .and_then(|setup| setup.https.as_ref())
+        .map(|upstream| upstream.address.port());
+    #[cfg(not(any(test, feature = "test-support")))]
     let test_https_port = None;
     let config = ProxyConfig::new(
         vault(),
@@ -116,13 +145,26 @@ pub(crate) fn prepare_local(
         test_https_port,
         task.paths.task_id.clone(),
     );
-    let proxy = SecretProxy::start_local(
-        config,
-        crate::secret_proxy::LocalDelivery::new(remote_https).with_sources(
-            sources.map(|sources| Arc::new(sources) as Arc<dyn crate::secret_proxy::GitApproval>),
-        ),
-    )
-    .map_err(|_| PROXY_UNAVAILABLE.to_owned())?;
+    let schannel_git = cfg!(windows)
+        && remote_https
+            .as_ref()
+            .is_some_and(|helper| is_git_for_windows_helper(helper.path()));
+    let delivery = crate::secret_proxy::LocalDelivery::new(remote_https).with_sources(
+        sources.map(|sources| Arc::new(sources) as Arc<dyn crate::secret_proxy::GitApproval>),
+    );
+    #[cfg(all(windows, any(test, feature = "test-support")))]
+    let proxy = match test_sources.and_then(|setup| setup.https) {
+        Some(upstream) => {
+            SecretProxy::start_local_for_test(config, upstream.tls, delivery).map(|proxy| {
+                proxy.test_upstream(&upstream.host, upstream.address);
+                proxy
+            })
+        }
+        None => SecretProxy::start_local(config, delivery),
+    };
+    #[cfg(not(all(windows, any(test, feature = "test-support"))))]
+    let proxy = SecretProxy::start_local(config, delivery);
+    let proxy = proxy.map_err(|_| PROXY_UNAVAILABLE.to_owned())?;
     let bundle = task.paths.control_dir.join("git-trust.pem");
     write_bundle(&bundle, proxy.ca_pem()).map_err(|_| PROXY_UNAVAILABLE.to_owned())?;
     // The public bundle is read-only and outside the call's writable roots.
@@ -136,6 +178,7 @@ pub(crate) fn prepare_local(
     let runtime = Arc::new(Mutex::new(Runtime {
         ssh: None,
         proxy,
+        schannel_git,
         bundle: bundle.clone(),
         lifetime: call.scopes.lifetime.clone(),
         authorization: call.scopes.authorization.clone(),
@@ -145,7 +188,7 @@ pub(crate) fn prepare_local(
     plan.enable_local_secret_proxy(runtime.lock().unwrap().proxy.address().port(), &bundle)
         .map_err(|_| PROXY_UNAVAILABLE.to_owned())?;
     runtime.lock().unwrap().ssh = Some(
-        ssh::Runtime::prepare(plan, &call, env, workdir)
+        ssh::Runtime::prepare(plan, &call, env, workdir, &task.paths)
             .map_err(|_| PROXY_UNAVAILABLE.to_owned())?,
     );
     #[cfg(unix)]
@@ -203,23 +246,40 @@ fn resolve_remote_https(
         }
     }
     let prefix = git.path().parent()?.parent()?;
-    [
-        "libexec/git-core",
-        "lib/git-core",
-        "mingw64/libexec/git-core",
-        "mingw32/libexec/git-core",
-    ]
-    .into_iter()
-    .find_map(|directory| {
-        trusted_binary::verify_path_for_plan(
-            &prefix.join(directory).join(helper_name),
-            uid,
-            plan,
-            Program::Git,
-        )
-        .ok()
+    GIT_HELPER_DIRECTORIES
+        .into_iter()
+        .find_map(|directory| {
+            trusted_binary::verify_path_for_plan(
+                &prefix.join(directory).join(helper_name),
+                uid,
+                plan,
+                Program::Git,
+            )
+            .ok()
+        })
+        .map(|helper| (git, helper))
+}
+
+/// Where Git keeps its remote helpers below its installation folder. Git for
+/// Windows uses one toolchain folder per architecture: `clangarm64` on ARM64,
+/// `mingw64` or `mingw32` on x86.
+const GIT_HELPER_DIRECTORIES: [&str; 5] = [
+    "libexec/git-core",
+    "lib/git-core",
+    "clangarm64/libexec/git-core",
+    "mingw64/libexec/git-core",
+    "mingw32/libexec/git-core",
+];
+
+/// Whether this helper belongs to Git for Windows, which knows the Windows TLS
+/// backend. Its toolchain folder tells: a protected Cygwin Git passes the same
+/// trust check, but knows only OpenSSL and would fail on that setting.
+fn is_git_for_windows_helper(helper: &Path) -> bool {
+    helper.components().any(|component| {
+        ["clangarm64", "mingw64", "mingw32"]
+            .iter()
+            .any(|toolchain| component.as_os_str().eq_ignore_ascii_case(toolchain))
     })
-    .map(|helper| (git, helper))
 }
 
 fn git_trust_plan(plan: &SpawnPlan) -> SpawnPlan {
@@ -371,6 +431,7 @@ impl Runtime {
         Arc::new(Mutex::new(Self {
             ssh: None,
             proxy,
+            schannel_git: false,
             bundle,
             lifetime: scope.clone(),
             authorization: scope,
@@ -437,6 +498,20 @@ impl Runtime {
         Ok(())
     }
 
+    /// The capability that lets this call's sandbox open its own agent pipe.
+    #[cfg(windows)]
+    pub(crate) fn capability(
+        &self,
+    ) -> Option<Arc<crate::local_secret::windows_job::CallCapability>> {
+        self.ssh.as_ref()?.capability()
+    }
+
+    /// The ssh client that can use this call's agent, if AFT could verify one.
+    #[cfg(windows)]
+    pub(crate) fn ssh_client(&self) -> Option<windows_ssh::SshClient> {
+        self.ssh.as_ref()?.client()
+    }
+
     pub(crate) fn is_local(&self) -> bool {
         self.local
     }
@@ -464,6 +539,12 @@ impl Runtime {
         }
     }
 
+    /// `path` with this call's ssh starter first, or `None` if the call has none.
+    #[cfg(unix)]
+    pub(crate) fn path_with_starter(&self, path: &std::ffi::OsStr) -> Option<std::ffi::OsString> {
+        self.ssh.as_ref()?.path_with_starter(path)
+    }
+
     pub(crate) fn stop(&mut self) {
         if let Some(ssh) = self.ssh.take() {
             ssh.stop();
@@ -489,6 +570,7 @@ impl Runtime {
                 &mut environment,
                 &url,
                 &self.bundle,
+                self.schannel_git,
             );
             if let Some(ssh) = &self.ssh {
                 ssh.inject_environment(&mut environment);
@@ -625,6 +707,7 @@ pub fn authorize(
         runtime: Arc::new(Mutex::new(Runtime {
             ssh: None,
             proxy,
+            schannel_git: false,
             bundle,
             lifetime: scopes.lifetime,
             authorization: scopes.authorization,
@@ -840,6 +923,7 @@ pub(crate) mod test_support {
             authorization,
             armed: false,
             local: false,
+            schannel_git: false,
             ssh: None,
         }))
     }
@@ -1151,6 +1235,26 @@ mod local_launch_tests {
             } else {
                 assert!(plan.changed_files_read_profile().is_none());
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod git_for_windows_tests {
+    use super::*;
+
+    #[test]
+    fn only_git_for_windows_gets_the_windows_tls_backend() {
+        let programs = Path::new("Program Files");
+        for (helper, expected) in [
+            ("Git/mingw64/libexec/git-core/git-remote-https.exe", true),
+            ("Git/clangarm64/libexec/git-core/git-remote-https.exe", true),
+            ("Git/MINGW32/libexec/git-core/git-remote-https.exe", true),
+            ("cygwin64/usr/libexec/git-core/git-remote-https.exe", false),
+            ("cygwin64/lib/git-core/git-remote-https.exe", false),
+        ] {
+            let path = programs.join(helper);
+            assert_eq!(is_git_for_windows_helper(&path), expected, "{helper}");
         }
     }
 }

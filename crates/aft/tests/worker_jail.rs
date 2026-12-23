@@ -1523,7 +1523,9 @@ async fn off_worker_keeps_private_temp_and_governance_without_os_confinement() {
     let reply = jail.bash(&format!("cat {} && printf off > {} && test -z \"$SUBC_CONNECTION_FILE\" && test -n \"$TMPDIR\" && test \"$(command -v gh)\" = \"$AFT_GH_SHIMS_DIR/gh\" && echo TEMP=\"$TMPDIR\" && echo OFF_$((1+1))", quote(&secret), quote(&jail.base.join("sibling/off-write")))).await;
     assert!(reply.contains("OFF_2"), "{reply}");
     assert!(reply.contains("off-secret-readable"), "{reply}");
-    assert!(reply.contains("/tmp/aft-w/"), "{reply}");
+    // SAFETY: geteuid has no arguments and cannot fail.
+    let own_root = format!("/tmp/aft-w-{}/", unsafe { libc::geteuid() });
+    assert!(reply.contains(&own_root), "{reply}");
     assert!(
         reply.contains("profile=off unenforced=[operator gh fence: unenforced"),
         "{reply}"

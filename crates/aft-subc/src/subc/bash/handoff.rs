@@ -70,7 +70,9 @@ fn detached_call_message(target: &drain::BashDetachTarget, cached: &BashDrainRep
         format_detached_call_message(
             &target.task_id,
             cached.remote.as_ref(),
-            cached.inputs_captured == Some(false),
+            (cached.inputs_captured == Some(false)).then(|| {
+                crate::commands::bash_orchestrate::remote_input_advice(cached.inputs_copied)
+            }),
             target.worker_session,
             target
                 .format_context

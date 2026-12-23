@@ -1107,10 +1107,11 @@ comparison, use Vera's no-reranker baseline from
 
 ## Attribution
 
-The external task definitions in `external-fixtures.json` are vendored from
-Vera's `eval/tasks/*.json` corpus. The metric formulas in `metrics.py` mirror
-Vera's `eval/src/metrics.rs` and are reimplemented independently here rather
-than copied wholesale.
+The external task definitions in `external-fixtures.json` are vendored from the
+`eval/tasks/*.json` corpus of [Vera](https://github.com/VeraTools/vera), whose MIT
+license is in [`../THIRD-PARTY-NOTICES.txt`](../THIRD-PARTY-NOTICES.txt). The metric
+formulas in `metrics.py` mirror Vera's `eval/src/metrics.rs` and are reimplemented
+independently here rather than copied wholesale.
 
 ## Docker
 

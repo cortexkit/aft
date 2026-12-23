@@ -48,9 +48,12 @@ impl Vocabulary {
     fn load(bytes: &[u8]) -> Result<Self, String> {
         let document: Document =
             serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
-        if document.kind != "github-vocabulary/v1.1" {
-            return Err("unexpected GitHub vocabulary format".into());
-        }
+        let allows_fallback = match document.kind.as_str() {
+            "github-vocabulary/v1.1" => false,
+            "github-vocabulary/v1.3" => true,
+            _ => return Err("unexpected GitHub vocabulary format".into()),
+        };
+        check_fallback(&document.kinds, allows_fallback)?;
         let mut kinds = BTreeMap::new();
         for record in &document.kinds {
             let id = record["kind"].as_str().ok_or("kind record lacks an ID")?;
@@ -89,6 +92,62 @@ impl Vocabulary {
             kinds: document.kinds,
         })
     }
+
+    fn read_digest(&self, id: &str) -> Option<&str> {
+        let action = self.actions.get(id)?;
+        (action.effect == Effect::Read).then_some(action.definition_digest.as_str())
+    }
+
+    fn read_request_digest(&self, arguments: &Value) -> Result<Option<&str>, ()> {
+        let id = arguments["action"].as_str().ok_or(())?;
+        if id != "github.repo.get" || arguments["args"]["path"] == "" {
+            return Ok(self.read_digest(id));
+        }
+        let kind = repo_get::selected_kind(&self.kinds, arguments).ok_or(())?;
+        let action = self.actions.get(kind).ok_or(())?;
+        if action.effect != Effect::Read || !action.definition.iter().any(|member| member == kind) {
+            return Err(());
+        }
+        Ok(Some(action.definition_digest.as_str()))
+    }
+
+    fn write_digest(&self, request: &Value) -> Option<&str> {
+        let action = self.actions.get(write_action::from_request(request)?)?;
+        (action.effect != Effect::Read).then_some(action.definition_digest.as_str())
+    }
+}
+
+/// A fallback kind admits reads that no other kind names, so a malformed one
+/// invalidates the whole vocabulary instead of being ignored.
+fn check_fallback(kinds: &[Value], allowed: bool) -> Result<(), String> {
+    let mut found = false;
+    for record in kinds {
+        let Some(fallback) = record.get("fallback") else {
+            continue;
+        };
+        let id = record["kind"].as_str().unwrap_or("without an ID");
+        if !allowed {
+            return Err(format!(
+                "kind {id} has a fallback member, which this vocabulary format doesn't define"
+            ));
+        }
+        if fallback != true {
+            return Err(format!("fallback of kind {id} must be true"));
+        }
+        if record["class"] != "read" {
+            return Err(format!("fallback kind {id} must have class read"));
+        }
+        let single_get = record["requests"]
+            .as_array()
+            .is_some_and(|requests| requests.len() == 1 && requests[0]["rest"]["method"] == "GET");
+        if !single_get {
+            return Err(format!("fallback kind {id} must have exactly one GET rule"));
+        }
+        if std::mem::replace(&mut found, true) {
+            return Err(format!("kind {id} is a second fallback"));
+        }
+    }
+    Ok(())
 }
 
 fn loaded() -> Option<&'static Vocabulary> {
@@ -107,31 +166,15 @@ pub(crate) fn available() -> bool {
     loaded().is_some()
 }
 
-pub(crate) fn read_digest(id: &str) -> Option<&'static str> {
-    let action = loaded()?.actions.get(id)?;
-    (action.effect == Effect::Read).then_some(action.definition_digest.as_str())
-}
-
 pub(crate) fn read_request_digest(arguments: &Value) -> Result<Option<&'static str>, ()> {
-    let id = arguments["action"].as_str().ok_or(())?;
-    if id != "github.repo.get" || arguments["args"]["path"] == "" {
-        return Ok(read_digest(id));
-    }
-    let vocabulary = loaded().ok_or(())?;
-    let kind = repo_get::selected_kind(&vocabulary.kinds, arguments).ok_or(())?;
-    let action = vocabulary.actions.get(kind).ok_or(())?;
-    if action.effect != Effect::Read || !action.definition.iter().any(|member| member == kind) {
-        return Err(());
-    }
-    Ok(Some(action.definition_digest.as_str()))
+    loaded().ok_or(())?.read_request_digest(arguments)
 }
 
 pub(crate) fn write_digest(request: &Value) -> Option<&'static str> {
-    let action = loaded()?
-        .actions
-        .get(write_action::from_request(request)?)?;
-    (action.effect != Effect::Read).then_some(action.definition_digest.as_str())
+    loaded()?.write_digest(request)
 }
 
+#[cfg(test)]
+mod fallback_tests;
 #[cfg(test)]
 mod tests;

@@ -69,27 +69,6 @@ afterEach(() => {
 });
 
 describe("auto-update-checker/checker", () => {
-  describe("extractChannel", () => {
-    test("returns latest for null, empty, and normal semver", async () => {
-      const { extractChannel } = await freshCheckerImport();
-
-      expect(extractChannel(null)).toBe("latest");
-      expect(extractChannel("")).toBe("latest");
-      expect(extractChannel("1.0.0")).toBe("latest");
-    });
-
-    test("keeps dist-tags and extracts common prerelease channels", async () => {
-      const { extractChannel } = await freshCheckerImport();
-
-      expect(extractChannel("beta")).toBe("beta");
-      expect(extractChannel("next")).toBe("next");
-      expect(extractChannel("1.0.0-alpha.1")).toBe("alpha");
-      expect(extractChannel("2.3.4-beta.5")).toBe("beta");
-      expect(extractChannel("0.1.0-rc.1")).toBe("rc");
-      expect(extractChannel("1.0.0-canary.0")).toBe("canary");
-    });
-  });
-
   describe("findPluginEntry", () => {
     test("detects bare and @latest entries as unpinned", async () => {
       const existsSpy = spyOn(fs, "existsSync").mockImplementation((p: fs.PathLike) =>

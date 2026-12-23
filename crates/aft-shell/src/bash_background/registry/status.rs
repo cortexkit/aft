@@ -116,6 +116,7 @@ pub(super) fn terminal_metadata_snapshot(metadata: PersistedTask) -> BgTaskSnaps
         .as_ref()
         .filter(|r| r.explicit_runon)
         .map(|r| r.accepted);
+    let remote_inputs_copied = metadata.remote.as_ref().is_some_and(|r| r.inputs_copied());
     let remote_job_id = remote_job_id(&metadata);
     let remote_oom_kill = remote::remote_oom_kill(&metadata);
     let display_command = display_text(&metadata, None, &metadata.command);
@@ -160,6 +161,7 @@ pub(super) fn terminal_metadata_snapshot(metadata: PersistedTask) -> BgTaskSnaps
         remote_refusal,
         remote_oom_kill,
         remote_inputs_captured,
+        remote_inputs_copied,
         phase: None,
         live_descendants: metadata.live_descendants.clone(),
         live_descendants_omitted: metadata.live_descendants_omitted,
@@ -174,6 +176,7 @@ pub(super) fn terminal_metadata_snapshot(metadata: PersistedTask) -> BgTaskSnaps
         elapsed_ms: None,
         remote_job_id,
         remote_phase_note: None,
+        remote_not_started: false,
     }
 }
 
@@ -243,7 +246,8 @@ impl BgTaskRegistry {
         Some(!task.remote_launch_ready.load(Ordering::Acquire))
     }
 
-    /// Only the remote stream's `Accepted` record proves the runner copied inputs;
+    /// Whether the runner accepted the job. A runner that doesn't report when it
+    /// copied the files (`runon_inputs_copied`) proves that only by accepting;
     /// the dispatch worker can also finish after an uncaptured refusal or error.
     pub fn runon_inputs_captured(&self, task_id: &str, session: &str) -> Option<bool> {
         let task = self.task_for_session(task_id, session)?;
@@ -256,16 +260,36 @@ impl BgTaskRegistry {
         Some(remote.accepted)
     }
 
+    /// Whether the build server said it has its copy of the task's files.
+    pub fn runon_inputs_copied(&self, task_id: &str, session: &str) -> bool {
+        self.task_for_session(task_id, session).is_some_and(|task| {
+            task.lock_state().is_ok_and(|state| {
+                let remote = state.metadata.remote.as_ref();
+                remote.is_some_and(|remote| remote.inputs_copied())
+            })
+        })
+    }
+
     pub fn runon_launch_state(&self, task_id: &str, session: &str) -> Option<RunonLaunchState> {
         let task = self.task_for_session(task_id, session)?;
         let launch = task.runon_launch_state.lock().ok()?.clone()?;
         Some(RunonLaunchState {
             accepted: launch.accepted,
+            inputs_copied: launch.inputs_copied,
             progress: launch.progress,
             admission_note: launch.admission_progress.as_ref().map(|progress| {
                 progress.render(remote::admission_now_ms(Some(&task.project_root)))
             }),
             terminal: launch.terminal,
+        })
+    }
+
+    /// Whether the last published state of a `runon` task shows no sign that its
+    /// command started. Reads no task state, so a deadline reply can ask.
+    pub fn runon_not_started(&self, task_id: &str, session: &str) -> bool {
+        self.task_for_session(task_id, session).is_some_and(|task| {
+            let launch = task.runon_launch_state.lock();
+            launch.is_ok_and(|launch| launch.as_ref().is_some_and(|launch| launch.not_started))
         })
     }
 

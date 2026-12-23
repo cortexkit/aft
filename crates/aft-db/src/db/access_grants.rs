@@ -443,7 +443,9 @@ pub fn insert_with_source(
     card_ref: Option<&str>,
     source: Option<super::access_grant_rows::GrantSource>,
 ) -> rusqlite::Result<()> {
-    if !grant.path.is_absolute() {
+    // Resolving a path through `/proc/self` or its kin gives the folder this
+    // process finds there, not the one the permission was given for.
+    if !grant.path.is_absolute() || crate::path_resolution::differs_per_process(&grant.path) {
         return Err(rusqlite::Error::InvalidQuery);
     }
     let mut resolved = grant.clone();
@@ -451,7 +453,9 @@ pub fn insert_with_source(
     insert_resolved_with_source(conn, key, &resolved, card_ref, source)
 }
 
-/// Insert the already-resolved grant key without probing the filesystem.
+/// Insert the already-resolved grant key without probing the filesystem. The
+/// caller checks the path as it was given: once resolved, one that led through
+/// a per-process folder to an ordinary folder no longer shows it.
 pub fn insert_resolved_with_source(
     conn: &Connection,
     key: &ScopeKey,
@@ -459,7 +463,9 @@ pub fn insert_resolved_with_source(
     card_ref: Option<&str>,
     source: Option<super::access_grant_rows::GrantSource>,
 ) -> rusqlite::Result<()> {
-    if !grant.path.is_absolute() {
+    if !grant.path.is_absolute()
+        || crate::path_resolution::resolved_differs_per_process(&grant.path)
+    {
         return Err(rusqlite::Error::InvalidQuery);
     }
     super::grant_ids::write(conn, |conn| {
@@ -884,6 +890,48 @@ pub fn restore_launch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn grants_for_folders_that_differ_per_process_are_never_stored() {
+        use crate::access_policy::AccessGrant;
+
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::db::open(&dir.path().join("aft.db")).unwrap();
+        let key = ScopeKey {
+            owner: "owner".into(),
+            scope_ref: "scope".into(),
+            epoch: 1,
+        };
+        register_scope(&conn, &key, None, &Config::default()).unwrap();
+        let grant = |path: PathBuf| AccessGrant {
+            path,
+            kind: GrantKind::Subtree,
+            operation: AccessOperation::Read,
+        };
+        let link = |target: &Path, name: &str| {
+            let link = dir.path().join(name);
+            std::os::unix::fs::symlink(target, &link).unwrap();
+            link
+        };
+        let own = format!("/proc/{}/cwd", std::process::id());
+        for path in ["/proc/self/cwd", "/proc/thread-self/cwd", &own, "/dev/fd"] {
+            let grant = grant(path.into());
+            assert!(insert(&conn, &key, &grant).is_err(), "{path}");
+            assert!(
+                insert_resolved_with_source(&conn, &key, &grant, None, None).is_err(),
+                "{path}"
+            );
+        }
+        let me = link(Path::new("/proc/self"), "me").join("cwd");
+        assert!(insert(&conn, &key, &grant(me)).is_err());
+        assert_eq!(list(&conn, &key).unwrap(), []);
+
+        let folder = crate::policy_path::policy_path(dir.path()).join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        insert(&conn, &key, &grant(link(&folder, "alias"))).unwrap();
+        assert_eq!(list(&conn, &key).unwrap(), [grant(folder)]);
+    }
 
     #[test]
     fn unended_scope_batch_uses_live_index_for_keyset_paging() {

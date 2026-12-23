@@ -1,6 +1,8 @@
 //! Background pipe and PTY launch, including platform-specific wrappers.
 
 use super::*;
+#[cfg(unix)]
+use crate::bash_background::scope_start::CaptureMarks;
 
 pub(in crate::bash_background) struct UncommittedLayout<'a> {
     task: &'a ResolvedTask,
@@ -561,6 +563,11 @@ impl BgTaskRegistry {
         let mut io_handles =
             TaskIoHandles::create(&task_layout, BgMode::Pipes, capture_pipeline_status)
                 .map_err(|error| format!("failed to pre-open task output handles: {error}"))?;
+        let capture_marks = scope
+            .as_ref()
+            .map(|_| CaptureMarks::take(&io_handles))
+            .transpose()
+            .map_err(|error| format!("failed to measure task output captures: {error}"))?;
         // Commit point: the starting record and every control/output file
         // exist; the process is created next. A refused receipt deletes the
         // record, and the database row is mirrored only after the commit, so
@@ -592,8 +599,8 @@ impl BgTaskRegistry {
             )
         };
         let child_result = spawn_child(scope.as_ref()).and_then(|mut child| {
-            if let Some(launch) = scope.as_ref() {
-                if self.place_task_scope(&mut child, launch)? {
+            if let (Some(launch), Some(marks)) = (scope.as_ref(), &capture_marks) {
+                if self.place_task_scope(&mut child, launch, marks)? {
                     scope = None;
                     memory_monitor = Self::prepare_memory_limit(memory_limit_mib, &task_id)?;
                     return spawn_child(None);

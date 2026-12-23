@@ -2011,12 +2011,15 @@ describe("bash_status tool", () => {
       success: true,
       status: "running",
       remote_phase_note: "submitting to the runner (capturing inputs; not accepted yet)",
+      output_preview: "advice about the files",
+      remote_input_advice: "advice about the files",
     }));
 
     const text = await statusTool.execute({ taskId: "bash-remote" }, createMockSdkContext());
 
     expect(text).toContain("Task bash-remote: running");
     expect(text).not.toContain("remote job");
+    expect(text.split("\n")[1]).toBe("advice about the files");
   });
 
   test("bash_status shows AFT's incomplete-listing sentence exactly", async () => {
@@ -2504,6 +2507,27 @@ describe("bash_status tool", () => {
     expect(result).not.toContain("without match");
     expect(result).toContain("Do other work or end your turn; the completion reminder wakes you.");
     expect(result).not.toContain("don't report a result");
+  });
+
+  test("a primary's pattern watch says whether a build-server job has started", async () => {
+    for (const [remote_not_started, state] of [
+      [true, "hasn't started yet"],
+      [undefined, "is still running"],
+    ] as const) {
+      _resetSubagentCacheForTest();
+      const { watchTool } = makeCtx(() => ({
+        success: true,
+        status: "running",
+        remote_not_started,
+      }));
+      const result = await watchTool.execute(
+        { taskId: "bash-queued", pattern: "never", timeoutMs: 1 },
+        createMockSdkContext({ sessionID: "ses_watch_queued" }),
+      );
+      expect(result).toContain(
+        `; timeout reached without match. The command ${state}; this is not a failure. Watch again`,
+      );
+    }
   });
 
   test("bash_watch without timeoutMs waits up to the worker wait limit for a worker and 30000 for a primary", async () => {

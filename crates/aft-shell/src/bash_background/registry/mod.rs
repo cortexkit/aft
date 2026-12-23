@@ -160,6 +160,7 @@ mod composition;
 mod git_blob;
 mod recovered_output;
 mod saved_delivery;
+mod saved_task_scan;
 mod session_stop;
 use session_stop::scope_remote_cancel;
 pub use session_stop::{SessionStopEntry, SessionStopKind, SessionStopOutcome, SessionStopTask};
@@ -666,6 +667,7 @@ impl RemoteRefusal {
 #[derive(Clone)]
 pub struct RunonLaunchState {
     pub accepted: bool,
+    pub inputs_copied: bool,
     pub progress: remote::RemoteProgress,
     pub admission_note: Option<String>,
     pub terminal: Option<BgTaskSnapshot>,
@@ -674,8 +676,10 @@ pub struct RunonLaunchState {
 #[derive(Clone)]
 struct CachedRunonLaunchState {
     accepted: bool,
+    inputs_copied: bool,
     progress: remote::RemoteProgress,
     admission_progress: Option<remote::RemoteAdmissionProgress>,
+    not_started: bool,
     terminal: Option<BgTaskSnapshot>,
 }
 
@@ -739,6 +743,10 @@ pub struct BgTaskSnapshot {
     /// Whether the runner confirmed input capture, retained through disk recovery.
     #[serde(skip)]
     pub remote_inputs_captured: Option<bool>,
+    /// The build server said it has its copy of the files, which it can do
+    /// before it accepts the job. False also means it hasn't said.
+    #[serde(skip)]
+    pub remote_inputs_copied: bool,
     /// The remote stream's phase: submitting, queued, waiting on a retained job,
     /// or running after execution evidence. Local and finished tasks omit it.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -780,6 +788,10 @@ pub struct BgTaskSnapshot {
     /// or running with the runner's stop deadline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_phase_note: Option<String>,
+    /// AFT has seen no sign that a live remote task's command started, so no
+    /// text may say that it runs. False also when an old record can't tell.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub remote_not_started: bool,
 }
 
 impl BgTaskSnapshot {
@@ -1080,6 +1092,7 @@ mod promotion;
 pub use completion_listener::BgCompletion;
 #[path = "../poll_artifacts.rs"]
 mod poll_artifacts;
+pub use poll_artifacts::WaitCaptureStamp;
 #[path = "../scratch_retention.rs"]
 mod scratch_retention;
 #[path = "../shell_registry.rs"]
@@ -1452,6 +1465,7 @@ pub struct BashDrainReplyState {
     pub deadline: Option<(HardKillDeadline, u64)>,
     pub mode: BgMode,
     pub inputs_captured: Option<bool>,
+    pub inputs_copied: bool,
     /// A remote task's job ID and phase, so a reply formatted on the module
     /// loop can name the build-server job without reading task state.
     pub remote: Option<remote::RemoteProgress>,
@@ -1495,6 +1509,10 @@ impl BashDrainReplyCache {
         published.deadline = deadline;
         published.mode = metadata.mode.clone();
         published.inputs_captured = inputs_captured;
+        published.inputs_copied = metadata
+            .remote
+            .as_ref()
+            .is_some_and(|remote| remote.inputs_copied());
         published.remote = metadata.remote.as_ref().map(remote::RemoteProgress::of);
         published.uncaptured_terminal_facts = terminal_facts;
         if inputs_captured != Some(false) || !metadata.is_terminal() {
@@ -2092,6 +2110,9 @@ use read_only_status::{push_read_only_note, source_read_only_note_for};
 #[path = "../spawn_tests.rs"]
 mod spawn_tests;
 
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../scope_start_tests.rs"]
+mod scope_start_tests;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "../task_scope_tests.rs"]
 mod task_scope_tests;

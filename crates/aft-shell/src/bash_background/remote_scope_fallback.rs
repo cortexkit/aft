@@ -1,4 +1,5 @@
 use super::*;
+use crate::bash_background::scope_start::CaptureMarks;
 
 impl BgTaskRegistry {
     pub(super) fn remote_fallback(
@@ -107,6 +108,9 @@ impl BgTaskRegistry {
                 metadata.timeout_ms.unwrap_or(0),
             ))
         };
+        let capture_marks =
+            CaptureMarks::take(state.io_handles.as_ref().ok_or("task handles absent")?)
+                .map_err(|error| error.to_string())?;
         let mut scope = self
             .inner
             .task_scopes
@@ -183,7 +187,7 @@ impl BgTaskRegistry {
         )
         .and_then(|mut child| {
             if let Some(launch) = scope.as_ref() {
-                if self.place_task_scope(&mut child, launch)? {
+                if self.place_task_scope(&mut child, launch, &capture_marks)? {
                     scope = None;
                     state.metadata.task_scope_runtime_ms = None;
                     self.persist_task_locked(task, &state.metadata, &mut db)

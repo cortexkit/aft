@@ -1,0 +1,9 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "note": "Third batch: broad call-graph refreshes, #2280 (local secrets on Windows) the Fonso wording on approval cards, runon queue waits and copy notes, and a formatter reply; the stored graph and the ranking are unchanged. Also carries #2282 (stale undo cleanup off the first edit)."
+}

@@ -33,11 +33,9 @@ import {
 } from "@cortexkit/aft-bridge";
 import type { ToolContext, ToolDefinition } from "@opencode-ai/plugin";
 import { tool } from "@opencode-ai/plugin";
-
 import { trackBgTask } from "../bg-notifications.js";
 import { remoteRunsOffered, resolveBashConfig, toolEnabled } from "../config.js";
 import { flushLog, sessionLog } from "../logger.js";
-import { normalizeToolArgSchemas } from "../normalize-schemas.js";
 import { v1BashRestrictions } from "../permissions/bash-policy.js";
 import { tagUnreadableCommand } from "../permissions/unreadable.js";
 import { resolveIsSubagent, resolveSubagentStatus } from "../shared/subagent-detect.js";
@@ -452,13 +450,11 @@ export function createBashTool(
         .replaceAll(`\n\n${BASH_RUNON_GUIDANCE}`, "");
     },
     get args() {
-      return normalizeToolArgSchemas({
-        args: {
-          ...args,
-          ...(remoteRuns() ? runonArg : {}),
-          ...(localSecrets() ? sudoArg : {}),
-        } as ToolDefinition["args"],
-      }).args;
+      return {
+        ...args,
+        ...(remoteRuns() ? runonArg : {}),
+        ...(localSecrets() ? sudoArg : {}),
+      } as ToolDefinition["args"];
     },
     execute: async (args, context) => {
       if (args.escape_sandbox !== undefined) {
@@ -917,6 +913,10 @@ async function formatBashStatusText(
     if (preview && status !== "running") {
       text += `\n${preview}`;
     }
+    // A remote job counts as running before the build server accepts it, and
+    // the caller still has to know whether its files may change.
+    const advice = data.remote_input_advice;
+    if (typeof advice === "string" && !text.includes(advice)) text += `\n${advice}`;
     if (status === "running") {
       text += `\n${runningTaskStatusHint(role)}`;
     }

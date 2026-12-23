@@ -331,6 +331,16 @@ function hostPermission(name: string): string | undefined {
   return undefined;
 }
 
+/**
+ * Reads each schema's metadata from the schema itself. zod keeps descriptions in
+ * a registry owned by the zod copy that built the schema, and the search tools
+ * build some arguments with this plugin's own zod instead of `tool.schema`. The
+ * default registry of `tool.schema` does not know their text; `meta()` does.
+ */
+const argumentMetadata = tool.schema.registry<Record<string, unknown>>();
+argumentMetadata.get = ((schema: { meta?: () => Record<string, unknown> | undefined }) =>
+  schema.meta?.()) as typeof argumentMetadata.get;
+
 function assertV2Contract(name: string, input: ReturnType<typeof tool.schema.object>): void {
   if (!V2_TOOL_NAME.test(name)) {
     throw new Error(
@@ -452,12 +462,16 @@ export function projectV2Tool(
       io: "input" | "output",
       { target }: Parameters<ZodType["~standard"]["jsonSchema"]["input"]>[0],
     ) => {
-      // Normalized argument overrides emit 2020-12; reject other dialects
-      // rather than mixing their root declaration with 2020-12 properties.
+      // Only 2020-12 is produced here. Refuse any other dialect rather than
+      // answer in one the caller did not ask for.
       if (target !== "draft-2020-12") {
         throw new Error(`Unsupported JSON Schema target: ${target}`);
       }
-      return tool.schema.toJSONSchema(input, { io, target: "draft-2020-12" });
+      return tool.schema.toJSONSchema(input, {
+        io,
+        target: "draft-2020-12",
+        metadata: argumentMetadata,
+      });
     };
     // Let the host use our converter rather than traversing argument internals
     // with a different Zod version. Keep the root schema and its validator intact.

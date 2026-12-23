@@ -2,7 +2,7 @@ use super::super::{native_commands, rename_guard};
 use std::{
     fs,
     io::{self, Read},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, Command},
 };
 
@@ -57,6 +57,20 @@ impl Snapshot {
         command.env("GH_CONFIG_DIR", self.dir.path());
     }
 
+    /// Copies the snapshot into `count` directories, one for each gh process
+    /// that runs at the same time.
+    pub(in crate::gh_shim) fn slots(&self, count: usize) -> io::Result<Vec<PathBuf>> {
+        (0..count)
+            .map(|slot| {
+                let dir = self.dir.path().join(format!("slot-{slot}"));
+                fs::create_dir(&dir)?;
+                fs::copy(self.dir.path().join("config.yml"), dir.join("config.yml"))?;
+                copy_hosts(self.dir.path(), &dir)?;
+                Ok(dir)
+            })
+            .collect()
+    }
+
     pub(in crate::gh_shim) fn spawn(&self, command: &mut Command) -> io::Result<Child> {
         #[cfg(unix)]
         if SIGNAL_STATE.load(Ordering::SeqCst) != SNAPSHOT_ACTIVE {
@@ -67,10 +81,18 @@ impl Snapshot {
     }
 
     pub(in crate::gh_shim) fn forward_signals(&self, child: &Child, group: bool) {
+        self.forward_signals_to(std::iter::once(child), group);
+    }
+
+    pub(in crate::gh_shim) fn forward_signals_to<'a>(
+        &self,
+        children: impl Iterator<Item = &'a Child> + Clone,
+        group: bool,
+    ) {
         #[cfg(unix)]
-        self.signals.forward(child, group);
+        self.signals.forward(children, group);
         #[cfg(not(unix))]
-        let _ = (child, group);
+        let _ = (children, group);
     }
 }
 
@@ -206,15 +228,17 @@ impl Signals {
         })
     }
 
-    fn forward(&self, child: &Child, group: bool) {
+    fn forward<'a>(&self, children: impl Iterator<Item = &'a Child> + Clone, group: bool) {
         let pending = SIGNAL_STATE.fetch_and(SNAPSHOT_ACTIVE, Ordering::SeqCst);
-        let pid = child.id() as i32;
         for (signal, bit) in SIGNAL_BITS {
             if pending & bit != 0 {
                 self.forwarded.set(self.forwarded.get().or(Some(signal)));
-                // The caller still owns the unreaped child, so its PID cannot
-                // be reused. Preflight children have a separate process group.
-                unsafe { libc::kill(if group { -pid } else { pid }, signal) };
+                for child in children.clone() {
+                    let pid = child.id() as i32;
+                    // The caller still owns the unreaped child, so its PID cannot
+                    // be reused. Preflight children have a separate process group.
+                    unsafe { libc::kill(if group { -pid } else { pid }, signal) };
+                }
             }
         }
     }

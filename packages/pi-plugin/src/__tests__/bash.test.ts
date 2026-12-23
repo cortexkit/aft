@@ -2337,6 +2337,8 @@ describe("bash tool adapter", () => {
     const { bridge } = makeTrackableMockBridge({
       status: "running",
       remote_phase_note: "submitting to the runner (capturing inputs; not accepted yet)",
+      output_preview: "advice about the files",
+      remote_input_advice: "advice about the files",
     });
     registerBashTool(api, makeMockContext(bridge));
 
@@ -2346,6 +2348,7 @@ describe("bash tool adapter", () => {
 
     expect(toolText(result)).toContain("Task bash-remote: running");
     expect(toolText(result)).not.toContain("remote job");
+    expect(toolText(result).split("\n")[1]).toBe("advice about the files");
   });
 
   test("bash_status shows AFT's incomplete-listing sentence exactly", async () => {

@@ -40,6 +40,7 @@ impl BgTaskRegistry {
         recovery: &mut ReattachBudget,
     ) -> Result<Attached, String> {
         point.attach_request().map_err(|e| e.to_string())?;
+        recovery.follow_record(task)?;
         loop {
             if self.remote_worker_should_stop(task)? {
                 return Ok(Attached::Stopped);

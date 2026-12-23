@@ -1,8 +1,8 @@
 {
   "name": "codegraph-original",
   "description": "Exact CodeGraph structured retrieval-quality eval corpus from codegraph/__tests__/evaluation/test-cases.ts. Intended for codebases containing the Elasticsearch symbols used by CodeGraph's original tests.",
-  "source": "/Users/ufukaltinok/Work/OSS/codegraph/__tests__/evaluation/test-cases.ts",
-  "attribution": "Copied as data for methodology compatibility; CodeGraph remains read-only.",
+  "source": "https://github.com/colbymchenry/codegraph/blob/c626dfa989b20acf41073c680d3dc5b38b2b59ef/__tests__/evaluation/test-cases.ts",
+  "attribution": "Copied as data for methodology compatibility. CodeGraph is MIT, Copyright (c) 2026 Colby Mchenry; see ../../THIRD-PARTY-NOTICES.txt.",
   "cases": [
     { "id": "search-class-exact", "query": "TransportService", "api": "searchNodes", "expectedSymbols": ["TransportService"], "kinds": ["class"] },
     { "id": "search-method-qualified", "query": "TransportService sendRequest", "api": "searchNodes", "expectedSymbols": ["sendRequest"], "kinds": ["method"] },

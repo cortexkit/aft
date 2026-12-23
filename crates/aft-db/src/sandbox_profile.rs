@@ -215,6 +215,10 @@ pub struct LinuxMountPolicy {
     /// only to plan the mounts that hide the bus; the command never sees it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub login_session: Option<LoginSession>,
+    /// Root's files that the call sees read-only as its own, with the same text. ssh
+    /// refuses an included configuration file whose owner is unknown in the sandbox.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub user_owned_files: Vec<PathBuf>,
 }
 
 /// The daemon's values of the two variables that place a Linux session bus.
@@ -274,6 +278,9 @@ pub struct LocalSecretProfile {
     pub helper_socket: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<LocalSecretProxy>,
+    /// AFT's other files for the call, which it may read but not change.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read_only_files: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -331,9 +338,27 @@ impl LocalSecretProfile {
                 Ok(proxy)
             })
             .transpose()?;
+        for file in &self.read_only_files {
+            validate_absolute(file, "local_secret.read_only_files")?;
+            validate_normalized(file, "local_secret.read_only_files")?;
+        }
+        let canonical = canonicalize_required_paths(
+            self.read_only_files.clone(),
+            "local_secret.read_only_files",
+        )?;
+        let changed = self
+            .read_only_files
+            .iter()
+            .any(|file| !canonical.contains(file) || !file.is_file());
+        if changed {
+            return Err(SandboxProfileError::new(
+                "a read-only file changed its path or type",
+            ));
+        }
         Ok(Self {
             helper_socket,
             proxy,
+            read_only_files: self.read_only_files,
         })
     }
 }
@@ -388,6 +413,7 @@ mod local_secret_profile_tests {
                 port: 45678,
                 ca_bundle: bundle.clone(),
             }),
+            read_only_files: vec![bundle.clone()],
         });
         let serialized = serde_json::to_string(&profile).unwrap();
         let decoded: SandboxProfile = serde_json::from_str(&serialized).unwrap();

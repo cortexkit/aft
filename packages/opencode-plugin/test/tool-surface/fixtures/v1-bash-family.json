@@ -130,8 +130,7 @@
               },
               "required": [
                 "regex"
-              ],
-              "additionalProperties": false
+              ]
             }
           ]
         },
@@ -209,8 +208,7 @@
                     },
                     "required": [
                       "key"
-                    ],
-                    "additionalProperties": false
+                    ]
                   }
                 ]
               }
