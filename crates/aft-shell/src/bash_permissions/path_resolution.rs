@@ -137,6 +137,12 @@ fn resolve_with(path: &Path, streams: Option<Option<&Path>>) -> Option<PathBuf> 
     resolve_walk(path, streams, &[], &[], &mut Stop::Failed)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The names that walks on this thread have looked up.
+    pub(super) static LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// `stop` keeps its value unless the walk stops for one of the other
 /// reasons of [`Stop`].
 fn resolve_walk(
@@ -202,6 +208,8 @@ fn resolve_walk(
                 walk(target, resolved, state)?;
                 continue;
             }
+            #[cfg(test)]
+            LOOKUPS.set(LOOKUPS.get() + 1);
             match std::fs::symlink_metadata(&resolved) {
                 Ok(metadata) if metadata.is_symlink() => {
                     state.links = state.links.checked_sub(1)?;

@@ -9,6 +9,7 @@
 
 use std::path::Path;
 
+use super::path_resolution::LOOKUPS;
 use super::review_twenty_four_tests::{reads_inside, unknown_cwd};
 use super::scan::UNKNOWN_CWD_PERMISSION_REASON;
 use super::scanner_review_one_tests::{assert_rows, project, targets};
@@ -104,6 +105,20 @@ fn a_spelled_process_path_asks_for_that_path_and_the_exact_command() {
                 Read,
             ),
             ("cat /dev/fd/3/x", "/dev/fd/3/x", File, Read),
+            // The kernel always puts a folder there.
+            (
+                "cat /proc/4294967295/fd",
+                "/proc/4294967295/fd",
+                Subtree,
+                Read,
+            ),
+            // The second command writes through the open descriptor.
+            (
+                "exec 4< /proc/4294967295/cwd/y; echo x > /dev/fd/4",
+                out,
+                File,
+                Write,
+            ),
             ("cd /proc && cat 4294967295/environ", environ, File, Read),
             (
                 "tar -C /proc/4294967295/cwd -xf a.tar",
@@ -151,35 +166,85 @@ fn a_path_that_leaves_the_process_folder_asks_for_the_process_folder() {
     );
 }
 
-/// Through a symlink, on disk or made by the line, the ask is for the
-/// process folder where the walk stops.
+/// `cd` shortens `..` as text before it follows a link, so it can enter an
+/// ordinary folder. `cd -P`, and a folder that does not exist under the
+/// shortened name, go through the link.
 #[test]
-fn a_link_into_a_process_folder_asks_for_that_folder() {
-    let (_temp, project) = linked_project();
+fn a_cd_with_parent_steps_asks_for_the_folder_it_enters() {
+    let (_temp, project) = project();
     let scan = |line: &str| super::scan::scan_with_project_root(line, &project, &project);
+    let line = "cd /proc/self/../../etc && cat passwd";
+    let asks = scan(line);
+    assert!(targets(&asks).count() > 0, "{asks:?}");
+    assert!(
+        targets(&asks).all(|target| target.path.starts_with("/etc")),
+        "{asks:?}"
+    );
+    assert!(!unknown_cwd(&asks), "{asks:?}");
     assert_asks(
         &[
-            ("cat n/environ", PID, Subtree, Read),
-            ("cp n/environ ./e", PID, Subtree, Read),
-            ("cp f n/cwd/x", PID, Subtree, Write),
-            ("echo x > n/cwd/x", PID, Subtree, Write),
-            ("cat me/root/etc/hostname", "/proc/self", Subtree, Read),
             (
-                "ln -s /proc/self link && cat link/root/etc/hostname",
+                "cd -P /proc/self/../../etc && cat passwd",
                 "/proc/self",
                 Subtree,
                 Read,
             ),
             (
-                "ln -s /proc/4294967295 link && echo x > link/cwd/x",
-                PID,
+                "cd /proc/self/cwd/../../aft-none && cat f",
+                "/proc/self",
                 Subtree,
+                Read,
+            ),
+        ],
+        scan,
+    );
+}
+
+/// Through a symlink, on disk or made by the line, the ask is for the
+/// process folder with the part of the path behind the link.
+#[test]
+fn a_link_into_a_process_folder_asks_for_the_path_behind_it() {
+    let (_temp, project) = linked_project();
+    let scan = |line: &str| super::scan::scan_with_project_root(line, &project, &project);
+    let environ = "/proc/4294967295/environ";
+    let out = "/proc/4294967295/cwd/x";
+    let hostname = "/proc/self/root/etc/hostname";
+    assert_asks(
+        &[
+            ("cat n/environ", environ, File, Read),
+            ("cp n/environ ./e", environ, File, Read),
+            ("cp f n/cwd/x", out, File, Write),
+            ("echo x > n/cwd/x", out, File, Write),
+            ("cat me/root/etc/hostname", hostname, File, Read),
+            ("cat n", PID, Subtree, Read),
+            // The text after the link leads out of the process folder.
+            ("cat n/cwd/../x", PID, Subtree, Read),
+            // Links of the kernel into `/proc/self`.
+            ("cat /proc/mounts", "/proc/self/mounts", File, Read),
+            ("cat /proc/net/tcp", "/proc/self/net/tcp", File, Read),
+            (
+                "ln -s /proc/self link && cat link/root/etc/hostname",
+                hostname,
+                File,
+                Read,
+            ),
+            (
+                "ln -s /proc/4294967295 link && echo x > link/cwd/x",
+                out,
+                File,
                 Write,
             ),
             (
                 "ln -s /proc link && cat link/4294967295/environ",
-                PID,
-                Subtree,
+                environ,
+                File,
+                Read,
+            ),
+            // A link to a link: each one adds the part behind it.
+            (
+                "ln -s n/cwd one; ln -s one/a two; cat two/b",
+                "/proc/4294967295/cwd/a/b",
+                File,
                 Read,
             ),
             (
@@ -194,12 +259,11 @@ fn a_link_into_a_process_folder_asks_for_that_folder() {
     );
 }
 
-/// A pattern that can match a process folder, or that matches a link into
-/// one, has one ask for the folder that holds the process folders. Other
-/// processes can be there when the command runs.
+/// A pattern in `/proc` that can match a process folder has one ask for
+/// `/proc`. Other processes can be there when the command runs.
 #[test]
-fn a_pattern_that_matches_a_process_folder_asks_for_the_folder_around_it() {
-    let (_temp, project) = linked_project();
+fn a_pattern_in_proc_that_can_match_a_process_asks_for_proc() {
+    let (_temp, project) = project();
     let scan = |line: &str| {
         let asks = super::scan::scan_with_project_root(line, &project, &project);
         assert_eq!(targets(&asks).count(), 1, "{line}: {asks:?}");
@@ -214,23 +278,124 @@ fn a_pattern_that_matches_a_process_folder_asks_for_the_folder_around_it() {
             ("cat /proc/1*/environ", "/proc", Subtree, Read),
             ("cat /proc/*/environ", "/proc", Subtree, Read),
             ("cat /proc/[0-9]*/environ", "/proc", Subtree, Read),
-            ("cat /pr?c/*/status", "/proc", Subtree, Read),
             // A word that starts with a pattern may become an option, so the
             // folder of the line counts as written.
             ("cd /proc && cat */environ", "/proc", Subtree, Write),
             ("rm /proc/*/cwd/x", "/proc", Subtree, Write),
             ("ln -s a b && cat /proc/s*/environ", "/proc", Subtree, Read),
-            // Links in the project.
-            ("cat */environ", "/proc", Subtree, Read),
-            ("cat m*/environ", "/proc", Subtree, Read),
-            ("cat me*/environ", "/proc", Subtree, Read),
-            ("cat m*/cwd/aft-none*.txt", "/proc", Subtree, Read),
-            // The process folder is in front of the pattern.
-            ("cat me/e*", "/proc/self", Subtree, Read),
-            ("cat /proc/4294967295/e*", PID, Subtree, Read),
         ],
         scan,
     );
+}
+
+/// Every match of a pattern has its ask, those through links into process
+/// folders and the others. A pattern that goes on in a process folder is not
+/// listed there, so its ask is for that folder.
+#[test]
+fn a_pattern_asks_for_each_place_it_matches() {
+    let (_temp, project) = linked_project();
+    std::os::unix::fs::symlink("/etc", project.join("e")).unwrap();
+    let scan = |line: &str| super::scan::scan_with_project_root(line, &project, &project);
+    assert_asks(
+        &[
+            ("cat */passw*", "/etc/passwd", File, Read),
+            ("cat */passw*", "/proc/self", Subtree, Read),
+            ("cat */passw*", PID, Subtree, Read),
+            ("cat < */passwd", "/etc/passwd", File, Read),
+            ("cat < */passwd", "/proc/self/passwd", File, Read),
+            ("make -C */aft-none", "/etc/aft-none", File, Write),
+            ("make -C */aft-none", "/proc/self/aft-none", Subtree, Write),
+            ("cat */environ", "/proc/4294967295/environ", File, Read),
+            ("cat */environ", "/proc/self/environ", File, Read),
+            ("cat */environ", "/proc/thread-self/environ", File, Read),
+            ("cat m*/environ", "/proc/self/environ", File, Read),
+            ("cat me*/environ", "/proc/self/environ", File, Read),
+            ("cat m*", "/proc/self", Subtree, Read),
+            ("cat m*/cwd/aft-none*.txt", "/proc/self/cwd", Subtree, Read),
+            ("cat me/e*", "/proc/self", Subtree, Read),
+            ("cat /proc/4294967295/e*", PID, Subtree, Read),
+            ("cat /pr?c/*/status", "/proc", Subtree, Read),
+        ],
+        scan,
+    );
+    // The scope is not wider than the matches.
+    let asks = scan("cat m*/environ");
+    assert_eq!(targets(&asks).count(), 1, "{asks:?}");
+}
+
+/// A pattern looks up the names of its fixed part. The folders it finds from
+/// there without a link are not walked again, however many there are.
+#[test]
+fn a_pattern_walks_no_folder_that_it_reaches_without_a_link() {
+    let (_temp, project) = project();
+    for (tree, count) in [("one", 1), ("many", 6)] {
+        for outer in 0..count {
+            for inner in 0..count {
+                let folder = project.join(format!("{tree}/a{outer}/b{inner}"));
+                std::fs::create_dir_all(&folder).unwrap();
+                std::fs::write(folder.join("x.rs"), "").unwrap();
+            }
+        }
+    }
+    let lookups = |line: &str| {
+        LOOKUPS.set(0);
+        super::scan::scan_with_project_root(line, &project, &project);
+        LOOKUPS.get()
+    };
+    let one = lookups("cat one/*/*/*.rs");
+    let plain = lookups("cat one/a0/b0/x.rs");
+    assert!(plain > 0);
+    assert_eq!(lookups("cat many/*/*/*.rs"), one);
+    assert!(one <= 3 * plain, "{one} for a pattern, {plain} without");
+}
+
+/// A line with a part that the scan can't read still names its process
+/// paths, as it does its ordinary ones.
+#[test]
+fn an_unreadable_line_keeps_its_process_paths() {
+    let (_temp, project) = linked_project();
+    let scan = |line: &str| super::scan::scan_with_project_root(line, &project, &project);
+    let environ = "/proc/4294967295/environ";
+    let out = "/proc/4294967295/cwd/y";
+    let mut wrong = Vec::new();
+    for (line, path, kind, operation) in [
+        ("cat /etc/passwd; $X", "/etc/passwd", File, Read),
+        ("cat /proc/4294967295/environ; $X", environ, File, Read),
+        ("cat < /proc/4294967295/environ; $X", environ, File, Read),
+        ("cp f /proc/4294967295/cwd/y; $X", out, File, Write),
+        ("echo x > /proc/4294967295/cwd/y; $X", out, File, Write),
+        ("cd /proc/4294967295; $X", PID, Subtree, Read),
+        ("cat /proc/mounts; $X", "/proc/self/mounts", File, Read),
+        // `cd` goes through the link here, as with `cd -P`.
+        (
+            "set -P; cd /proc/self/../../etc",
+            "/proc/self",
+            Subtree,
+            Read,
+        ),
+        (
+            "bash -c 'cat /proc/4294967295/environ'; $X",
+            environ,
+            File,
+            Read,
+        ),
+        ("bash -c 'cd /proc/4294967295'; $X", PID, Subtree, Read),
+    ] {
+        let asks = scan(line);
+        let named = asks
+            .iter()
+            .filter(|ask| ask.unreadable)
+            .flat_map(|ask| &ask.targets)
+            .any(|target| {
+                target.path == Path::new(path)
+                    && target.kind == kind
+                    && target.operation == operation
+            });
+        if !named {
+            wrong.push(format!("{line:?}: {asks:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// A pattern for process numbers stands for a process only in `/proc`. In
@@ -251,7 +416,13 @@ fn a_number_pattern_outside_proc_asks_for_the_files_it_matches() {
         .map(|target| target.path.as_path())
         .collect();
     assert_eq!(found, [Path::new("/etc/hostname")], "{asks:?}");
-    assert_asks(&[("cat procs/1*/environ", "/proc", Subtree, Read)], scan);
+    assert_asks(
+        &[
+            ("cat procs/1*/environ", "/proc", Subtree, Read),
+            ("cat pr*/1*/environ", "/proc", Subtree, Read),
+        ],
+        scan,
+    );
 }
 
 /// Going into a process folder keeps both asks, and the folder is written
