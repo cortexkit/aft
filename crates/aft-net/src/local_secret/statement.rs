@@ -513,8 +513,8 @@ struct Response {
     error: Option<ResultError>,
 }
 
+/// Members that AFT doesn't know are ignored here: a refusal releases nothing.
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct ResultError {
     code: String,
     class: String,
@@ -2618,6 +2618,15 @@ mod tests {
                     .unwrap()
                 )
                 .unwrap(),
+            Answer::NotFound
+        ));
+    }
+
+    #[test]
+    fn a_refusal_with_a_member_aft_does_not_know_keeps_its_code() {
+        let reply = br#"{"result":{"error":{"class":"permanent","code":"not_found","reason":"unknown_name"}}}"#;
+        assert!(matches!(
+            decode_answer(&sudo(), reply).unwrap(),
             Answer::NotFound
         ));
     }
