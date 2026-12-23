@@ -50,6 +50,7 @@ use super::callgraph::{
     OwnedHeapMemo, Resolutions,
 };
 use super::graph_store::StoredSlices;
+use super::overlay::{CacheKey, PreparedSlice};
 use super::refresh_budget::{RefreshBudget, RefreshLimit, Stage};
 use super::refresh_memory::{RefreshChecks, RefreshMemory, RefreshStop};
 use super::subjects::{affected_by, subjects, Subject};
@@ -442,8 +443,14 @@ pub struct LiveCheckout {
     pub(crate) resolved: Resolutions,
     calls: MethodCallInputs,
     reverse: ReverseInputs,
+    /// The slices an update makes while it resolves method-call sites, when
+    /// its caller asked for them ([`Self::make_slices`]).
+    slices: Option<MadeSlices>,
     owner: super::owner_memory::LiveOwner,
 }
+
+/// Each file's slice, and the key they are cached under.
+type MadeSlices = (Arc<CacheKey>, BTreeMap<String, PreparedSlice>);
 
 /// Files whose recorded checkout reads now get different answers, by the
 /// part of their resolution that made the read.
@@ -716,6 +723,7 @@ impl LiveCheckout {
             resolved: resolved.into(),
             calls,
             reverse,
+            slices: None,
             owner: super::owner_memory::ENGINES.track(size_of::<Self>() as u64),
         })
     }
@@ -737,6 +745,7 @@ impl LiveCheckout {
             resolved,
             calls,
             reverse,
+            slices: None,
             owner: super::owner_memory::ENGINES.track(size_of::<Self>() as u64),
         }
     }
@@ -839,8 +848,21 @@ impl LiveCheckout {
             resolved,
             calls,
             reverse: ReverseInputs::new(Some(stored)),
+            slices: None,
             owner: self.owner,
         })
+    }
+
+    /// Has the next update make the slice of each file whose method-call
+    /// sites it resolves, cached under `cached_as`.
+    pub(super) fn make_slices(&mut self, cached_as: &Arc<CacheKey>) {
+        self.slices = Some((Arc::clone(cached_as), BTreeMap::new()));
+    }
+
+    /// The slices the update made, by file. A touched file without one
+    /// resolved no sites.
+    pub(super) fn take_slices(&mut self) -> BTreeMap<String, PreparedSlice> {
+        self.slices.take().map(|(_, made)| made).unwrap_or_default()
     }
 
     /// The files resolution itself bound, and the files whose method-call
@@ -1475,13 +1497,17 @@ impl LiveCheckout {
         sites.retain(|path| inputs.parses.contains_key(path));
         admit(&mut budget, Stage::Sites, &sites)?;
         let paths = sites.iter().collect::<Vec<_>>();
-        for (path, (encoded, dependencies)) in
+        let cached_as = self.slices.as_ref().map(|(cached_as, _)| cached_as);
+        for (path, file) in
             self.calls
-                .resolve_sites_encoded(inputs, &self.resolved, &paths, guard)?
+                .resolve_sites_encoded(inputs, &self.resolved, &paths, cached_as, guard)?
         {
             guard.file()?;
-            self.resolved.set_encoded_sites(&path, encoded);
-            self.reverse.sites.set(&path, &dependencies);
+            self.resolved.set_encoded_sites(&path, file.resolution);
+            self.reverse.sites.set(&path, &file.dependencies);
+            if let (Some((_, made)), Some(slice)) = (&mut self.slices, file.slice) {
+                made.insert(path, slice);
+            }
         }
         stats.sites_resolved = paths.len();
         stats.sites_ms = started.elapsed().as_secs_f64() * 1000.0;

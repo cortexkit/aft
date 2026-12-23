@@ -61,7 +61,9 @@ use super::checkout::staged_records::{StagedAt, StagedRecords};
 use super::graph_rows::references_by_key;
 use super::graph_store::StoredSlices;
 use super::incremental::UpdateError;
+use super::overlay::{CacheKey, PreparedSlice};
 use super::refresh_memory::{RefreshChecks, RefreshMemory, RefreshStop};
+use super::slice::FileSlice;
 
 /// What resolving a checkout reads.
 #[derive(Clone, Debug)]
@@ -3075,24 +3077,36 @@ impl MethodCallInputs {
         .map_err(UpdateError::unguarded)
     }
 
+    /// [`Self::resolve_sites`] with each file's whole resolution encoded, and
+    /// with `slices`, the file's slice for the shared slice cache to file
+    /// under that key: what both are made from is at hand here.
     pub(super) fn resolve_sites_encoded(
         &mut self,
         inputs: &CheckoutInputs,
         resolved: &Resolutions,
         paths: &[&String],
+        slices: Option<&Arc<CacheKey>>,
         guard: Option<&RefreshMemory>,
-    ) -> Result<Vec<(String, (EncodedResolution, BTreeSet<String>))>, UpdateError> {
-        self.resolve_sites_into(inputs, resolved, paths, guard, true, &|_, file| {
+    ) -> Result<Vec<(String, EncodedSites)>, UpdateError> {
+        self.resolve_sites_into(inputs, resolved, paths, guard, true, &|path, file| {
             let before = file.before.expect("held for each file");
             let bytes =
                 super::fragment::encode_with_sites(before, &file.sites, &file.dependencies, guard)?;
-            Ok((
-                EncodedResolution {
+            let slice = slices
+                .map(|cached_as| {
+                    let (rows, sites) = (&before.rows, &file.sites);
+                    FileSlice::build_of(path, file.key, file.parse, rows, sites, guard)
+                        .map(|slice| PreparedSlice::of(&slice, file.key, cached_as))
+                })
+                .transpose()?;
+            Ok(EncodedSites {
+                resolution: EncodedResolution {
                     record_key: file.key.as_str().into(),
                     bytes: bytes.into_boxed_slice(),
                 },
-                file.dependencies,
-            ))
+                dependencies: file.dependencies,
+                slice,
+            })
         })
     }
 
@@ -3165,9 +3179,18 @@ impl MethodCallInputs {
     }
 }
 
+/// What a refresh keeps of a file whose method-call sites it resolved.
+pub(super) struct EncodedSites {
+    pub(super) resolution: EncodedResolution,
+    /// The dependency keys resolving the sites read.
+    pub(super) dependencies: BTreeSet<String>,
+    pub(super) slice: Option<PreparedSlice>,
+}
+
 /// One file whose method-call sites were just resolved.
 struct ResolvedSites<'f> {
     key: &'f BlobKey,
+    parse: &'f ParseBlob,
     /// Its resolution from before the pass, when the run holds it. Its sites
     /// may be missing: `sites` replaces them.
     before: Option<&'f FileResolution>,
@@ -3494,6 +3517,7 @@ fn resolve_chunk<T>(
             dependencies.insert(dependency::file(path));
             let file = ResolvedSites {
                 key: &key,
+                parse: &parse,
                 before,
                 sites,
                 dependencies,
