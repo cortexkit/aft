@@ -811,8 +811,9 @@ fn a_compact_task_stays_well_under_two_kilobytes() {
     let retention = Duration::from_secs(24 * 60 * 60);
     f.registry.cleanup_finished_at(retention, Instant::now());
     let compact = (live(), census(&f));
-    // What deleting the tasks frees is what they held. Comparing with the time
-    // before they ran would also count caches that are filled only once.
+    // Count what deleting the tasks frees. Comparing with the time before they
+    // ran would also count caches that fill up once, and the write counters,
+    // which keep an entry for every task folder until the process ends.
     f.registry
         .cleanup_finished_at(retention, Instant::now() + retention * 2);
     assert!(!f.registry.has_task_records());
