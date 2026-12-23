@@ -66,3 +66,33 @@ fn a_link_into_a_process_folder_has_nothing_to_save() {
     let ask = pushed(link("/usr", "usr"));
     assert_eq!(ask.always, ask.patterns);
 }
+
+/// `/proc/*` covers the folder of every process, those that start later as
+/// well, so an answer for it is never saved. An ordinary file in `/proc` is.
+#[test]
+fn an_ask_for_the_folder_of_all_processes_has_nothing_to_save() {
+    let (_temp, project) = super::scanner_review_one_tests::project();
+    std::os::unix::fs::symlink("/proc", project.join("procs")).unwrap();
+    let folder_asks = |line: &str| {
+        scan_with_project_root(line, &project, &project)
+            .into_iter()
+            .filter(|ask| ask.kind == PermissionKind::ExternalDirectory)
+            .collect::<Vec<_>>()
+    };
+    for line in [
+        "cat /proc/*/environ",
+        "cat procs/[0-9]*/environ",
+        "rm /proc/*/cwd/x",
+    ] {
+        let asks = folder_asks(line);
+        assert!(!asks.is_empty(), "{line}");
+        for ask in asks {
+            assert_eq!(ask.patterns, ["/proc/*"], "{line}");
+            assert!(ask.always.is_empty(), "{line}: {ask:?}");
+        }
+    }
+    let ask = pushed("/proc".into());
+    assert!(ask.always.is_empty(), "{ask:?}");
+    let ask = pushed("/proc/meminfo".into());
+    assert_eq!(ask.always, ask.patterns);
+}

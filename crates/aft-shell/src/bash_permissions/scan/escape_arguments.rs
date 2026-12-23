@@ -487,6 +487,8 @@ fn repeated_directory_change(node: Node<'_>, source: &str, head: &str) -> Option
     Some(
         literal
             .and_then(|word| super::cd_text_destination(&word, None, physical, &|_| false))
+            // A per-process folder is not the same one here and in the shell.
+            .filter(|path| super::resolve_physical(path).is_some())
             .map_or(RepeatedChange::Unfollowable, RepeatedChange::Absolute),
     )
 }

@@ -359,6 +359,7 @@ fn bash_escape_refuses_multi_step_relative_loop_changes() {
         "until false; do cat key; pushd ..; done",
         "for ((i=0; i<3; i++)); do cat key; command cd ..; done",
         "for i in 1 2 3; do cat key; popd; done",
+        "while true; do cat key; cd /proc/self/cwd; done",
     ] {
         let report = bash_report_from(&f, &cwd, command, false);
         assert!(report.unplaced_relative, "{command}: {report:?}");

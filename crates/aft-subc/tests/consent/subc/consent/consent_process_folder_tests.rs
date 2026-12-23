@@ -52,6 +52,8 @@ async fn consent_saved_answer_for_a_process_folder_covers_one_call() {
         PathBuf::from("/dev/fd"),
         own,
         me.join("cwd"),
+        // It holds the folders of all processes.
+        PathBuf::from("/proc"),
     ]
     .iter()
     .enumerate()
@@ -68,7 +70,7 @@ async fn consent_saved_answer_for_a_process_folder_covers_one_call() {
     std::fs::create_dir(&folder).unwrap();
     let alias = f.dir.path().join("alias");
     std::os::unix::fs::symlink(&folder, &alias).unwrap();
-    let reply = answered(&f, &alias, 10, "allow_scope").await;
+    let reply = answered(&f, &alias, 12, "allow_scope").await;
     assert_eq!(code(&reply), "served", "{reply}");
     assert_eq!(
         f.worker_grants(),
