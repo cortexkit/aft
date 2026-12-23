@@ -6065,6 +6065,8 @@ mod tests {
             watcher_observation_state_key(&root),
             Some(format!("{WATCHER_OBSERVATION_STATE_PREFIX}:settled"))
         );
+        let ((), holds) = record_holds(|| load_watcher_observations(&root, &counters, Some(&db)));
+        assert!(!holds.is_empty(), "a settled root reads its observations");
     }
 
     #[test]
