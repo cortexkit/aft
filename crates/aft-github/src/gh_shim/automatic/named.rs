@@ -159,7 +159,7 @@ pub(super) fn bot(args: &[OsString], bots: &known::Bots) -> Option<String> {
     if found.is_some() || acts_on_no_repository(&words) {
         return found;
     }
-    let overridden = explicit(&words).is_some_and(|(_, sure)| sure);
+    let overridden = explicit(&words).is_some_and(|(value, sure)| sure && !value.is_empty());
     match gh_repo().filter(|_| !overridden).map(|value| read(&value)) {
         Some(Named::Repository(repository)) => known(repository),
         _ => None,
@@ -192,7 +192,8 @@ pub(super) fn elsewhere(args: &[OsString], bots: &known::Bots) -> Elsewhere {
     if REPOSITORY_VERBS.contains(&verb) || verb == "repo" {
         if let Some((value, sure)) = explicit(&words) {
             match verdict(value) {
-                Elsewhere::Unreadable(None) if !sure => {
+                // `gh` ignores an empty value and asks the variable, too.
+                Elsewhere::Unreadable(None) if !sure || value.is_empty() => {
                     without_variable = Elsewhere::Unreadable(None);
                 }
                 // It may be the value of another flag. Then the variable counts.
@@ -344,7 +345,8 @@ pub(super) fn last_two(path: &str) -> Option<String> {
     repository_path_key(&path[start..])
 }
 
-/// The value of the last `-R` or `--repo`, which is the one that counts, and
+/// The value of the last `-R` or `--repo`, which is the one that counts even if
+/// it is empty, and
 /// whether it surely is that flag and not the value of another one.
 fn explicit<'a>(words: &[&'a str]) -> Option<(&'a str, bool)> {
     let mut found = None;
@@ -355,6 +357,8 @@ fn explicit<'a>(words: &[&'a str]) -> Option<(&'a str, bool)> {
         if matches!(word, "-R" | "--repo") {
             found = Some((words.get(index + 1).copied().unwrap_or(""), sure));
             index += 1;
+        } else if matches!(word, "-R=" | "--repo=") {
+            found = Some(("", sure));
         } else if let Some(value) = attached_repo_value(word) {
             found = Some((value, sure));
         } else if let Some(value) = word.strip_prefix("-R").filter(|_| sure) {

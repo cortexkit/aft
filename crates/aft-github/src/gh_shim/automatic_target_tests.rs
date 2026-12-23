@@ -871,3 +871,27 @@ fn a_forks_checkout_names_the_repository_that_a_command_acts_on() {
         assert_eq!(text(args), "plain", "{args:?}");
     }
 }
+
+/// `gh` then takes the repository of the checkout, not the one before.
+#[test]
+fn an_empty_last_repository_flag_names_nothing() {
+    let _lock = crate::test_env::process_env_lock();
+    let computer = Automatic::new();
+    computer.answers(list(1, &[REPO]));
+    let own = checkout("git@github.com:example/project.git");
+    let empties: &[&[&str]] = &[&["--repo="], &["-R="], &["-R", ""], &["--repo", ""]];
+    for empty in empties {
+        let command = [
+            &["issue", "comment", "7", "-R", OTHER_REPO],
+            *empty,
+            &["-b", "x"],
+        ]
+        .concat();
+        let route = || computer.route(&os(&command), own.path());
+        assert_eq!(route(), "refused", "{command:?}");
+        for (repository, expected) in [(OTHER_REPO, "plain"), (REPO, "governed")] {
+            let _repo = Env::set("GH_REPO", Some(OsStr::new(repository)));
+            assert_eq!(route(), expected, "{command:?}");
+        }
+    }
+}
