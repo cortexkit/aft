@@ -117,8 +117,8 @@ export function packageNotice({ folder, manifest }) {
 function main() {
   const dist = process.argv[2];
   if (!dist) throw new Error("usage: bundled-notices.mjs <dist folder>");
-  const metafilePath = join(dist, "meta.json");
-  const metafile = JSON.parse(readFileSync(metafilePath, "utf8"));
+  const metadata = join(dist, "meta.json");
+  const metafile = JSON.parse(readFileSync(metadata, "utf8"));
   const packages = bundledPackages(metafile, process.cwd());
   const notices = packages.map(packageNotice).filter((notice) => notice !== "");
   const introduction =
@@ -126,7 +126,7 @@ function main() {
     "licenses follow. The build writes this file from what it copied.\n";
   writeFileSync(join(dist, NOTICE), [introduction, ...notices].join(RULE));
   // Only an input of this script; npm would publish it with the folder.
-  rmSync(metafilePath);
+  rmSync(metadata);
   console.log(`Wrote ${join(dist, NOTICE)} for ${notices.length} bundled packages`);
 }
 

@@ -10,13 +10,6 @@
 
 FIXTURE_OPEN_NAMESPACE
 
-struct accepted {
-  static constexpr bool value = true;
-};
-struct rejected {
-  static constexpr bool value = false;
-};
-
 // Units that a sample may be measured in.
 template <class Unit>
 struct is_sample_unit : rejected {};
