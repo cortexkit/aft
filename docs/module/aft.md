@@ -1996,4 +1996,4 @@ The language server may be missing. Run `npx @cortexkit/aft@latest doctor lsp <f
 
 ### AFT's data takes up too much space
 
-Delete copies for undo with `backups purge`, or move the indexes to another disk with `/storage/cache_dir`. A project's output files go away on their own.
+Delete copies for undo with `backups purge`, or move the indexes to another disk with `/storage/cache_dir`. AFT deletes the saved output of commands on its own.
