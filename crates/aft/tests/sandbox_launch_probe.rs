@@ -2140,6 +2140,7 @@ fn report_test_profile(root: &Path, mode: aft::config::SandboxMode) -> SandboxPr
 }
 
 /// Launch with a report file that this test opened first, as AFT does.
+/// The command gets the file's inode number as its last argument.
 fn launch_with_report(root: &Path, profile: &SandboxProfile, command: &[&str]) -> (Output, String) {
     let path = root.join("launch-report");
     let mut held = fs::OpenOptions::new()
@@ -2148,6 +2149,10 @@ fn launch_with_report(root: &Path, profile: &SandboxProfile, command: &[&str]) -
         .create_new(true)
         .open(&path)
         .unwrap();
+    let inode = {
+        use std::os::unix::fs::MetadataExt as _;
+        held.metadata().unwrap().ino().to_string()
+    };
     let output = Command::new(aft_binary::source_binary())
         .args(["sandbox-launch", "--profile-json"])
         .arg(serde_json::to_string(profile).unwrap())
@@ -2155,6 +2160,7 @@ fn launch_with_report(root: &Path, profile: &SandboxProfile, command: &[&str]) -
         .arg(&path)
         .arg("--")
         .args(command)
+        .arg(inode)
         .output()
         .unwrap();
     assert!(!path.exists(), "the launcher left the report's name behind");
@@ -2169,12 +2175,13 @@ fn the_report_file_gets_the_report_and_the_command_never_sees_it() {
     skip_if_landlock_absent!();
     // Looks for the report as an own descriptor, and as one of another process.
     let search = r#"
-import glob, os
+import glob, os, sys
+report = int(sys.argv[1])
 found = []
-for fd in range(3, 1024):
+for fd in range(0, 1024):
     try:
-        os.fstat(fd)
-        found.append(fd)
+        if os.fstat(fd).st_ino == report:
+            found.append(fd)
     except OSError:
         pass
 for link in glob.glob("/proc/[0-9]*/fd/*"):
@@ -2253,5 +2260,64 @@ fn a_refused_launch_prints_its_report_next_to_the_refusal() {
     assert!(
         position("sandbox-launch: unenforced=[") < position("sandbox_unavailable:"),
         "{stderr}"
+    );
+}
+
+/// The launcher that bubblewrap starts gets the report as a descriptor. This
+/// starts it without bubblewrap, as it only reads what it is given.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_launcher_inside_bubblewrap_writes_to_the_inherited_report() {
+    use aft::sandbox_spawn::native_profile::{native_profile, NativeBackend};
+    use std::os::unix::process::CommandExt as _;
+    skip_if_landlock_absent!();
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let profile = report_test_profile(&root, aft::config::SandboxMode::Standard);
+    let envelope = serde_json::json!({
+        "profile": native_profile(&profile, NativeBackend::Linux).unwrap(),
+        "unenforced": ["example"],
+        "signals": {"ignore_int": false, "ignore_quit": false},
+    });
+    let mut input = tempfile::tempfile_in(&root).unwrap();
+    input.write_all(envelope.to_string().as_bytes()).unwrap();
+    input.rewind().unwrap();
+    let setup = tempfile::tempfile_in(&root).unwrap();
+    let mut report = tempfile::tempfile_in(&root).unwrap();
+    let passed = [
+        (input.as_raw_fd(), 60),
+        (setup.as_raw_fd(), 61),
+        (report.as_raw_fd(), 65),
+    ];
+    let mut command = Command::new(aft_binary::source_binary());
+    command
+        .args(["sandbox-launch", "--report-fd", "65", "--bwrap-inner"])
+        .args(["--profile-fd", "60", "--setup-fd", "61", "--"])
+        .args([
+            "/bin/sh",
+            "-c",
+            "for fd in 60 61 65; do if [ -e /proc/self/fd/$fd ]; then echo open $fd; fi; done; echo ran",
+        ]);
+    // SAFETY: dup2 is async-signal-safe, and the numbers are free in the child.
+    unsafe {
+        command.pre_exec(move || {
+            for (from, to) in passed {
+                if libc::dup2(from, to) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+    let output = command.output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "ran\n");
+    assert_eq!(String::from_utf8_lossy(&output.stderr), "");
+    let mut text = String::new();
+    report.rewind().unwrap();
+    report.read_to_string(&mut text).unwrap();
+    assert_eq!(
+        text,
+        "sandbox-launch: profile=standard backend=bwrap unenforced=[example]\n"
     );
 }

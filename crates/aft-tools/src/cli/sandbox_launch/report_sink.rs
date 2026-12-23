@@ -114,3 +114,37 @@ pub(super) fn pass_to_inner(from: RawFd, to: RawFd) -> bool {
     // number that was just found to be free.
     unsafe { libc::fcntl(to, libc::F_GETFD) < 0 && libc::dup2(from, to) == to }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_next_program_gets_the_report_under_the_promised_number() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("report");
+        std::fs::write(&path, "").unwrap();
+        let held = File::open(&path).unwrap();
+        let sink = ReportSink::open(Some(&path));
+        assert!(!path.exists());
+        let from = sink.descriptor().unwrap();
+        let to = inner_number(&sink).unwrap();
+        assert!(from >= LOWEST_DESCRIPTOR && to > from);
+        let write = |fd: RawFd| {
+            std::process::Command::new("/bin/bash")
+                .args(["-c", &format!("printf inner >&{fd}")])
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        };
+        assert!(!write(to), "nothing was passed yet");
+        assert!(pass_to_inner(from, to));
+        assert!(!pass_to_inner(from, to), "the number is taken now");
+        assert!(!write(from), "the launcher's own descriptor must close");
+        assert!(write(to));
+        assert_eq!(std::io::read_to_string(held).unwrap(), "inner");
+        // SAFETY: this test made the copy and nothing else uses it.
+        unsafe { libc::close(to) };
+    }
+}

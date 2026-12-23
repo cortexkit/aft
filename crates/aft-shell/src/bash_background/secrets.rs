@@ -993,7 +993,7 @@ mod local_launch_tests {
     fn probe_plan(directory: &Path) -> SpawnPlan {
         use std::os::unix::fs::PermissionsExt;
         let launcher = directory.join("probe-launcher");
-        std::fs::write(&launcher, format!("#!/bin/sh\ntest \"$1\" = sandbox-launch && test \"$2\" = --profile-json || exit 9\ncase \"$3\" in *'\"mode\":\"strict\"'*) ;; *) exit 10;; esac\nprintf profile > '{}'\nshift 3\ntest \"$1\" = -- || exit 11\nshift\nexec \"$@\"\n", directory.join("used-profile").display())).unwrap();
+        std::fs::write(&launcher, format!("#!/bin/sh\ntest \"$1\" = sandbox-launch && test \"$2\" = --profile-json || exit 9\ncase \"$3\" in *'\"mode\":\"strict\"'*) ;; *) exit 10;; esac\nprintf profile > '{}'\nshift 3\ntest \"$1\" != --report-file || shift 2\ntest \"$1\" = -- || exit 11\nshift\nexec \"$@\"\n", directory.join("used-profile").display())).unwrap();
         std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700)).unwrap();
         let mut plan = crate::local_secret::trusted_binary::readonly_test_plan(directory);
         if let SpawnPlan::Launcher { launcher_path, .. } = &mut plan {

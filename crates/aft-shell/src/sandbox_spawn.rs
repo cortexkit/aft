@@ -6575,9 +6575,9 @@ pub(crate) mod tests {
     }
 
     /// The fake launcher's argv is `sandbox-launch --profile-json <json>
-    /// --failure-fd <fd> -- <target...>`.
+    /// --failure-fd <fd> --report-file <path> -- <target...>`.
     const FAILING_LAUNCHER: &str = "#!/bin/sh\nprintf %s sandbox_unavailable >&\"$5\"\nexit 78\n";
-    const EXEC_LAUNCHER: &str = "#!/bin/sh\nshift 6\nexec \"$@\"\n";
+    const EXEC_LAUNCHER: &str = "#!/bin/sh\nshift 8\nexec \"$@\"\n";
 
     #[test]
     fn supervisor_reports_unavailable_only_when_the_launcher_says_so() {
@@ -6865,7 +6865,7 @@ pub(crate) mod tests {
             temp,
         )
         .unwrap();
-        let (_program, args, retained) = launcher_argv(
+        let (_program, args, report) = launcher_argv(
             &profile,
             Path::new("/bin/aft"),
             OsStr::new("/bin/sh"),
@@ -6878,7 +6878,10 @@ pub(crate) mod tests {
         assert_eq!(args[0], "sandbox-launch");
         assert_eq!(args[1], "--profile-json");
         assert!(serde_json::from_str::<SandboxProfile>(args[2].to_str().unwrap()).is_ok());
-        assert!(retained.is_none());
+        let report = report.unwrap();
+        assert_eq!(args[3], "--report-file");
+        assert_eq!(args[4], report.path());
+        assert_eq!(args[5], "--");
         assert!(!root.path().join("sandbox-profile.json").exists());
     }
 }
@@ -7258,7 +7261,7 @@ mod policy_tests {
         let ctx = context(project);
         ctx.update_config(|config| config.storage_dir = Some(root.path().join("store")));
         let launcher = root.path().join("launcher");
-        std::fs::write(&launcher, "#!/bin/sh\nshift 4\nexec \"$@\"\n").unwrap();
+        std::fs::write(&launcher, "#!/bin/sh\nshift 6\nexec \"$@\"\n").unwrap();
         std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700)).unwrap();
         let mut policy = ToolLaunchPolicy::resolve(&ctx);
         let temp = match &mut policy.resolved_mut_for_test().plan {
