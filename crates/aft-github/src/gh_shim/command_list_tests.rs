@@ -2,7 +2,6 @@ use std::cell::Cell;
 
 use super::super::live_owners::{for_root, forget_for_test, FILE_NAME};
 use super::super::speech_policy_tests::{Env, RunWithFixture};
-use super::super::*;
 use super::*;
 use crate::gh_shim_speech::start_view::PROVISIONED_ENV;
 
@@ -32,6 +31,7 @@ fn invocation(tuple: &str) -> Vec<OsString> {
     };
     match tuple {
         "pr enqueue" => os(&["pr", "merge", "7", "--match-head-commit", SHA]),
+        "pr merge" => os(&["pr", "merge", "7", "--squash"]),
         "secret set" => os(&["secret", "set", "NAME", "--env", "live"]),
         "variable set" => os(&["variable", "set", "NAME", "--body", "x"]),
         "cache delete" => os(&["cache", "delete", "7"]),
@@ -214,7 +214,7 @@ fn the_list_has_no_repository_no_login_no_name_and_no_date() {
         })
     );
     let forbidden = regex::Regex::new(
-        r"(?i)cortexkit|alfonso|fonso|ck[a-z]{3,}|agent_|plexus|prefrontal|operator|ruled|approved by|signed|manifest|@|~|https?:|\d{4}|\bv\d",
+        r"(?i)cortexkit|alfonso|fonso|\bck|agent_|plexus|prefrontal|operator|ruled|approved by|signed|manifest|@|~|https?:|\d{4}|\bv\d",
     )
     .unwrap();
     assert_eq!(forbidden.find(TEXT).map(|found| found.as_str()), None);
@@ -419,7 +419,12 @@ fn a_signed_list_that_changes_during_a_command_stops_it_only_while_it_decides() 
 fn nothing_a_person_or_agent_reads_names_a_signed_list_while_the_built_in_one_decides() {
     let _lock = crate::test_env::process_env_lock();
     let signed = super::super::tests::fixture_manifest();
-    for fixture in [empty_computer(), RunWithFixture::new(&signed)] {
+    for with_signed_list in [false, true] {
+        let fixture = if with_signed_list {
+            RunWithFixture::new(&signed)
+        } else {
+            empty_computer()
+        };
         let paths = &fixture.paths;
         owners(paths, Some(&[(REPO, BOT)]));
         let status: Value =
@@ -630,7 +635,7 @@ fn a_worker_on_an_empty_computer_gets_the_reads_of_its_repositorys_bot() {
     // The daemon's memory counts, also when its directory is gone.
     assert!(for_root(&source.root).view().is_live());
     fs::remove_dir_all(&source.root).unwrap();
-    let shell = source.root.join("../worker");
+    let shell = source.root.parent().unwrap().join("worker");
     seed_worker_state(&shell).unwrap();
     let names: Vec<_> = fs::read_dir(&shell)
         .unwrap()

@@ -27,16 +27,14 @@ fn options(signed_list: bool, live: bool) -> LaunchOptions {
     }
 }
 
-/// Change who decides, as the daemon learns it between two calls.
-fn decide(fixture: &Fixture, live: bool) {
-    let root = fixture._dir.path().join("shim");
-    let path = root.join("gh-live-owners.json");
-    if live {
-        fs::write(path, owners(&[(REPO, AGENT)]).to_string()).unwrap();
-    } else {
-        fs::remove_file(path).unwrap();
-    }
-    aft_engine::gh_shim::live_owners::forget_for_test(&root);
+/// Change who decides, as the daemon learns it at any moment.
+fn decide(root: &Path, live: bool) {
+    let owners = owners(&[(REPO, AGENT)]);
+    aft_engine::gh_shim::live_owners::decide_for_test(root, live.then_some(&owners));
+}
+
+fn state_root(fixture: &Fixture) -> PathBuf {
+    fixture._dir.path().join("shim")
 }
 
 fn sends(fixture: &Fixture) -> usize {
@@ -161,10 +159,10 @@ async fn a_command_started_under_the_other_kind_of_list_needs_both_to_allow_it()
             .iter()
             .enumerate()
         {
-            decide(&fixture, *live);
+            decide(&state_root(&fixture), *live);
             posts(&fixture, &format!("switch-{turn}")).await;
         }
-        decide(&fixture, true);
+        decide(&state_root(&fixture), true);
         let stricter = OtherVersionForTest::with("issue comment", None);
         refuses(
             &fixture,
@@ -185,16 +183,11 @@ async fn a_switch_during_a_write_checks_the_list_that_decides_then() {
     for allowed in [true, false] {
         let fixture = Fixture::new_with_options(false, options(true, false)).await;
         let _stricter = (!allowed).then(|| OtherVersionForTest::with("issue comment", None));
-        let root = fixture._dir.path().join("shim");
+        let root = state_root(&fixture);
         fixture.partners(|partners| {
             let read = partners.bindings().clone();
             *partners.bindings_mut() = Arc::new(move |project, session| {
-                fs::write(
-                    root.join("gh-live-owners.json"),
-                    owners(&[(REPO, AGENT)]).to_string(),
-                )
-                .unwrap();
-                aft_engine::gh_shim::live_owners::forget_for_test(&root);
+                decide(&root, true);
                 read(project, session)
             });
         });
@@ -211,16 +204,11 @@ async fn a_switch_during_a_write_checks_the_list_that_decides_then() {
 
         // Later than that, the write starts over instead of guessing.
         let fixture = Fixture::new_with_options(false, options(true, false)).await;
-        let root = fixture._dir.path().join("shim");
+        let root = state_root(&fixture);
         fixture.partners(|partners| {
             let reserve = partners.reserve().clone();
             *partners.reserve_mut() = Arc::new(move |project, session, scope, body| {
-                fs::write(
-                    root.join("gh-live-owners.json"),
-                    owners(&[(REPO, AGENT)]).to_string(),
-                )
-                .unwrap();
-                aft_engine::gh_shim::live_owners::forget_for_test(&root);
+                decide(&root, true);
                 reserve(project, session, scope, body)
             });
         });
@@ -254,7 +242,7 @@ async fn a_saved_record_keeps_the_shape_that_older_versions_read() {
     );
     assert_eq!(policy["version"], 1);
     // The older version registers its signed list as the first one.
-    decide(&fixture, false);
+    decide(&state_root(&fixture), false);
     let (signed, _) = fixture.service.register_accepted_policy().unwrap().unwrap();
     fixture.service.store.advance_policy(&signed).unwrap();
     assert!(ledger(&fixture)

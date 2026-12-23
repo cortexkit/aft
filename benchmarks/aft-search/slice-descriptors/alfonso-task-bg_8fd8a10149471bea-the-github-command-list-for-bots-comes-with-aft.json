@@ -1,0 +1,9 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "note": "The gh shim takes its list of GitHub commands for bots from a file built into AFT while Service Connections decides who owns a repository. No search code."
+}

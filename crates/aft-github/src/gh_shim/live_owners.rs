@@ -372,6 +372,18 @@ pub fn forget_for_test(root: &Path) {
         .remove(root);
 }
 
+/// Make the daemon's memory and file say what `file` says, or that the signed
+/// list decides, as an answer from Service Connections does.
+#[cfg(any(test, feature = "test-support"))]
+pub fn decide_for_test(root: &Path, file: Option<&Value>) {
+    let owners = for_root(root);
+    let mut state = owners.state();
+    state.view = file.map_or(OwnerView::SignedList, |file| {
+        OwnerView::decode(file.to_string().as_bytes())
+    });
+    owners.publish(&state);
+}
+
 /// Make the newest description of a state directory a failed one.
 #[cfg(any(test, feature = "test-support"))]
 pub fn fail_describe_for_test(root: &Path) {

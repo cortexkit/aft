@@ -1,10 +1,17 @@
 # gh routing shim: declared rows
 
-The shim classifies each `gh` invocation against the signed
-`gh-routing-manifest` and routes it by authority class. A row is only live when
-BOTH the signed manifest declares it AND this build's classifier allowlist
-admits it at that manifest version, so a signed artifact alone cannot widen what
-the shim will speak.
+The shim classifies each `gh` invocation against a list of commands and routes
+it by authority class. Which list that is depends on who decides which bot a
+repository belongs to:
+
+- **Service Connections decides** (it offers
+  `plexus:github.bindings-authority/v1`): the list built into AFT counts, on
+  every computer. A signed list has no effect then, whether it is missing, valid
+  or damaged.
+- **Otherwise** the signed `gh-routing-manifest` counts, with the owners it
+  names. A row is only live when BOTH the signed manifest declares it AND this
+  build's classifier allowlist admits it at that manifest version, so a signed
+  artifact alone cannot widen what the shim will speak.
 
 The shim is off by default. Set `github.shim: true` in your user `aft.jsonc`
 to enable it for agent shells. With the shim off, AFT leaves it off the
@@ -15,10 +22,38 @@ an already-running governed shell stays governed until it exits. The installed
 unset or invalid. It does not reread `aft.jsonc` to decide whether to turn off.
 The off switch works by leaving the installed entry off new shells' `PATH`.
 Workers can read GitHub through AFT's read broker only with `github.shim: true`
-and the signed setup below; with the shim off, a jailed worker's `gh` refuses
+and a list in force; with the shim off, a jailed worker's `gh` refuses
 GitHub commands rather than running under your login.
 
+## The built-in list
+
+The list is `crates/aft-github/src/gh_shim/command_list.json`. It has the
+format of the signed manifest without repositories, a version, a date and a
+signature: commands by class, `gh api` rules, the argument shape of each bot
+command, and the reads of workers. It is the same on every computer, so it names
+no repository, login or person. A new command for bots comes with an AFT update.
+
+A computer without a signed list learns at the first shell start with the shim
+switched on whether Service Connections decides. While no answer comes, a shell
+start asks again at most once a minute. The daemon remembers a positive answer
+across restarts. An empty list of bots is a full answer: no repository has a bot.
+A refused or missing answer is not: AFT keeps the last list, and without one it
+refuses every write that a bot might own.
+
+A shell's start saves the list it started under. A bot write is sent only if
+that list and the list in force both give the command to the bot. A saved
+built-in list is known by the digest of its bytes. It has no version that must
+rise and is not in the ledger of signed lists in `aft.db`, so an update of AFT,
+the way back to an older AFT and another update do not stop a running command
+because of a number. An AFT from before the built-in list can read such a record
+but not check it; it asks to start the command again.
+
+If who decides changes while a shell runs, the same rule applies across both
+kinds of list. The bot, too, must still be the one the shell started with.
+
 ## Signing root
+
+This section applies while the signed list decides.
 
 The shim verifies lists only against this installation's policy root. The
 operator pins the vault's signing root with `ck policy-root set --vault-key
@@ -81,6 +116,9 @@ replaces `cached_manifest.compiled_trust_set_key_ids`. It reports the cached
 pin only when it matches the key and generation AFT gave the shell at launch
 and is fresh. `verified_by_key_id`
 is unchanged and reports the key that verified the list.
+While the built-in list decides, `cached_manifest.state` is `built_in` and the
+other fields of `cached_manifest` are empty; `shim_version` names the AFT version
+the list came with.
 The audit fields are `bypass_audit_count`
 (the total number of operator-bypass entries) and `bypass_audit_recent`
 (the newest 10 entries, or all entries when fewer exist, with the newest last).
@@ -102,16 +140,17 @@ corresponding audit fields are `null`, not a zero count or an empty list.
 | SPEECH-AS-BOT | `governed` | the seat's bot App | canonicalized into a structured request and routed to the holder |
 | ADMINISTRATION | `admin` | the operator | refused unless `GH_SHIM_BYPASS=operator` and no bot credentials are detected; accepted bypasses record an operator-attributed audit line |
 
-An unclassified command is refused with `gh_shim_unclassified` (exit 86,
+A command outside the list in force is unclassified and is refused with `gh_shim_unclassified` (exit 86,
 nothing sent). A classification refusal names the verb the shim decided on.
 
 ## Operator bypass
 
 `GH_SHIM_BYPASS=operator` is asserted by the caller, not an identity check.
 Before any audited bypass, the shim checks the same ambient bot-credential
-inventory used to admit governed routing: the signed manifest's credential
+inventory used to admit governed routing: the list's credential
 variables (including `GH_TOKEN`, `GITHUB_TOKEN` and `GH_ENTERPRISE_TOKEN`), wrapper configuration
 directories, and a `GH_CONFIG_DIR` matching a declared bot directory pattern.
+The built-in list declares the three variables above and no directories.
 An ordinary operator `GH_CONFIG_DIR` outside those patterns is unchanged.
 
 If bot credentials are detected, the shim refuses with
@@ -129,7 +168,7 @@ even with the bypass set.
 
 ## Commands on repositories no bot is bound to
 
-A command aimed at a repository the signed manifest binds no bot to cannot be
+A command aimed at a repository without a bot cannot be
 bot speech, and upstream `gh` would run it under the operator's own login.
 Unless it is known to be safe (below), such a command is refused with
 `gh_shim_unbound_target` (exit 86, nothing sent) unless
@@ -195,7 +234,7 @@ could call the GitHub API directly, around the shim. `gh auth login`,
 `logout`, `refresh`, `switch` and `setup-git`, and any other `auth`
 subcommand other than `status` and `token`, can change the operator's gh login
 or git's credential configuration. The shim refuses those changes even with
-operator bypass. With a verified manifest, commands that print the token are
+operator bypass. With a list in force, commands that print the token are
 refused with `gh_shim_operator_credentials` (exit 86, nothing sent) unless the
 operator approves the bypass:
 
@@ -206,18 +245,18 @@ gh-shim: gh_shim_operator_credentials: `auth token` prints the operator's GitHub
 With the bypass the command runs after an audit line
 `{as_of_unix_secs, tuple: "auth token", repository: null}`.
 
-**`gh auth status`.** Without a token flag, and while a signed routing
-manifest is installed, the shim answers `gh auth status` itself, from local
+**`gh auth status`.** Without a token flag, and while the built-in list
+decides or a signed routing manifest is installed, the shim answers `gh auth status` itself, from local
 state only: it runs neither the real `gh` nor a governance probe. The answer
 names the repository resolved from the working directory (or `GH_REPO`), the
 bot identity governed writes use there (or that the repository is unbound, so
-writes are refused unless the operator bypass applies), the manifest version
-and whether it verified, and whether governed routing is ready, from the last
+writes are refused unless the operator bypass applies), the list in force (the
+built-in one with its AFT version, or the manifest version and whether it
+verified), and whether governed routing is ready, from the last
 recorded rung. It exits 0 when governed writes work in that repository and 1
 otherwise, with one `Governed writes unavailable: <reason>` line per reason,
 mirroring upstream `gh`'s not-logged-in status. Only `--hostname github.com`
-(`-h`) is accepted; other flags are refused by name. With no manifest
-installed, or with `github.shim` turned off, `gh auth status` passes through to
+(`-h`) is accepted; other flags are refused by name. With no list in force, or with `github.shim` turned off, `gh auth status` passes through to
 the real `gh` unchanged and reports the operator's own login.
 
 **What the target is.** The same resolver the governed rows use: `--repo`/`-R`,
@@ -239,7 +278,8 @@ be resolved (nothing named and no github.com `origin`, or a `--repo` that is
 not a github.com `owner/name`) is refused the same way, and the refusal says
 why.
 
-The check needs a verified signed manifest to compare against. Without one (no
+The check needs the built-in list in force or a verified signed manifest to
+compare against. Without one (no
 manifest installed, or one that never verified) nothing is bound and the shim
 may pass commands through subject to the native command guards. An installed
 manifest that fails validation after an earlier one verified (a regressed
@@ -254,7 +294,8 @@ the operator types reaches upstream `gh` directly.
 
 ## Rows
 
-The **Since** column names the minimum signed manifest version unless noted.
+The **Since** column names the minimum signed manifest version unless noted. The
+built-in list has every row, except those refused as destructive.
 
 | Row | Class | Since |
 | --- | --- | --- |
@@ -423,7 +464,11 @@ variable name, not the value. These commands are available in the main session,
 not in shells launched for delegated workers.
 
 Every row is declared for `macos` and `linux`: the schema requires a non-empty
-`platform` list on tuples and API rules alike, so no row is OS-neutral.
+`platform` list on tuples and API rules alike, so no row is OS-neutral. The
+built-in list declares the same two. On Windows no row applies, so with a list in
+force the shim refuses every bot and administration command as unclassified or
+unbound and sends nothing. Only the safe commands above run, under the person's
+login.
 
 ## The v14 rows
 
@@ -659,8 +704,9 @@ particular `gh` executable nor process ancestry is authenticated by the bearer.
 
 The daemon derives the command identity, live scope and repository binding; it
 admits only session-context lookup and the typed governed read operation. The
-worker's signed manifest snapshot is not daemon authority, and the daemon checks
-its own active v20-or-later manifest before serving reads.
+worker's copy of the owners or the signed manifest is not daemon authority, and
+the daemon checks the list in force itself (a signed one must be v20 or later)
+before serving reads.
 
 Only the worker broker's `github.repo.get` query map has the following closed
 key set. Existing operator/head execution paths retain their current behavior.
