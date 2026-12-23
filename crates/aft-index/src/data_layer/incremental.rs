@@ -99,6 +99,9 @@ pub struct UpdateStats {
     /// Files whose stored resolution changed: rebound, resolved, traced or
     /// re-sited again, or removed.
     pub touched: BTreeSet<String>,
+    /// Resolutions held decoded when the method-call sites' pass began.
+    #[cfg(test)]
+    pub decoded_before_sites: usize,
 }
 
 pub(super) enum UpdateError {
@@ -1516,6 +1519,18 @@ impl LiveCheckout {
         sites.retain(|path| inputs.parses.contains_key(path));
         admit(&mut budget, Stage::Sites, &sites)?;
         let paths = sites.iter().collect::<Vec<_>>();
+        // This pass holds the most memory, and each of its workers reads one
+        // file's resolution at a time. So before it starts, what the passes
+        // above resolved is encoded and the old checkout goes.
+        drop(old);
+        let parses = &inputs.parses;
+        self.resolved
+            .encode_changed(|path| parses.key(path), guard)?;
+        self.resolved.release_decoded();
+        #[cfg(test)]
+        {
+            stats.decoded_before_sites = self.resolved.held_for_test();
+        }
         let cached_as = self.slices.as_ref().map(|(cached_as, _)| cached_as);
         for (path, file) in
             self.calls

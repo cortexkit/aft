@@ -11,6 +11,8 @@
 //!
 //! - `production`: the limits as they are;
 //! - `refresh`: no file limit;
+//! - `unlimited`: no file limit and no memory ceiling, for the memory a
+//!   refresh over the ceiling would have needed;
 //! - `rebuild`: every measured refresh gives way to a cold build at once;
 //! - `cancel`: each refresh is cancelled part way, then finished.
 //!
@@ -23,7 +25,8 @@
 //! and `AFT_TEST_MERGES_LANG` (`ts` or `java`) its language if not Rust.
 //!
 //! Every measured step starts with a warm engine on a publication of the
-//! state before it.
+//! state before it, or with none, as after a restart, if
+//! `AFT_TEST_MERGES_FRESH` is set.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -112,6 +115,9 @@ fn while_reading<T>(checkout: &Checkout, work: impl FnOnce() -> T) -> (T, String
 /// work.
 fn step(checkout: &Checkout, label: &str, mode: &str) {
     let rebuild = mode == "rebuild";
+    if std::env::var_os("AFT_TEST_MERGES_FRESH").is_some() {
+        checkout.drop_engine_for_test();
+    }
     trim();
     let admission = Arc::new(ColdBuildAdmission::new(COLD_BUILD_CAP));
     cold_build_probe::install(admission, rebuild, || {}, || {});
@@ -122,7 +128,11 @@ fn step(checkout: &Checkout, label: &str, mode: &str) {
             if rebuild {
                 return (checkout.refresh_callgraph().unwrap(), None);
             }
-            let guard = RefreshMemory::start(checkout.family.dir());
+            let guard = if mode == "unlimited" {
+                RefreshMemory::new(u64::MAX)
+            } else {
+                RefreshMemory::start(checkout.family.dir())
+            };
             let stats = checkout.refresh_callgraph_with(None, &guard).unwrap();
             (stats, guard.metered_peak_growth())
         })
@@ -192,7 +202,7 @@ fn measure_merge_refreshes() {
         PathBuf::from,
     );
     let mode = std::env::var("AFT_TEST_MERGES_MODE").unwrap();
-    let modes = ["production", "refresh", "rebuild", "cancel"];
+    let modes = ["production", "refresh", "unlimited", "rebuild", "cancel"];
     assert!(modes.contains(&mode.as_str()), "{mode}");
     let list = std::env::var("AFT_TEST_MERGES").unwrap();
     let cases = list
