@@ -571,6 +571,28 @@ test.each([
   expect(stops(command, "git stash *")).toBe(false);
 });
 
+test.each([
+  "function f { eval 'rm -rf /srv/a'; }; f $x",
+  "function f { trap 'rm -rf /srv/a' EXIT; }; f $x",
+  "function f { coproc rm -rf /srv/a; }; f; ls $x",
+  "X=1 sudo -s <<'E'\nrm -rf /srv/a\nE",
+  "sudo -u root -i <<'E'\nrm -rf /srv/a\nE\nls $x",
+  "echo 'rm -rf /srv/a' | sudo --login; ls $x",
+  "su root <<'E'\nrm -rf /srv/a\nE\nls $x",
+  "su -c 'rm -rf /srv/a'; ls $x",
+  "X=1 timeout 9 su -c 'rm -rf /srv/a'",
+])("a shell whose script the module does not read keeps the question: %s", (command: string) => {
+  expect(unreadableShellPatterns(command)).toEqual([]);
+});
+
+test.each([
+  "X=1 sudo -u root ls a",
+  "X=1 sudo -n ls -s",
+  "function f { ls a; }; f $x",
+])("a command without such a shell gives texts: %s", (command: string) => {
+  expect(unreadableShellPatterns(command)).not.toEqual([]);
+});
+
 test("a script gives the text of a command with a quoted line end up to its end", () => {
   const command = `$x; run-it 'git commit -m "a\nb" --no-verify; ls'; bash ./a.sh`;
   const patterns = unreadableShellPatterns(command);

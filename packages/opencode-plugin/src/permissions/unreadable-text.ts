@@ -797,7 +797,8 @@ function programAt(
   from = 0,
   texts: readonly string[] = words.map((word) => word.text),
 ): { index: number; certain: boolean } {
-  let index = from;
+  // `function f { ls; }`
+  let index = texts[from] === "function" && !words[from]?.quoted ? from + 2 : from;
   const skipAssignments = () => {
     while (ASSIGNMENT.test(texts[index] ?? "")) index++;
   };
@@ -858,7 +859,14 @@ function hidesFolders(words: readonly Word[]): boolean {
   }
   const name = basename(texts[index] ?? "");
   const first = texts[index + 1];
-  if (/^(?:eval|coproc)$/.test(name)) return true;
+  if (/^(?:eval|coproc|su)$/.test(name)) return true;
+  // `sudo -s` and `sudo -i` start a shell. Their options stand before the program.
+  const sudo = texts.findIndex((text) => /^(?:sudo|doas)$/.test(basename(text)));
+  if (
+    sudo >= 0 &&
+    texts.slice(sudo, index).some((text) => /^(?:-\w*[si]|--(?:shell|login)$)/.test(text))
+  )
+    return true;
   // One word after `-S`, or an alias of Git without `!`, continues with the next words.
   const splits = texts.findIndex((text) => /^(?:-\w*S|--split)/.test(text));
   if (name === "env" && splits >= 0) {
