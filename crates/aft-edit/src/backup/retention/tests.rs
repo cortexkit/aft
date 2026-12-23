@@ -416,7 +416,7 @@ fn a_malformed_lease_keeps_its_session_and_a_pass_warns_once_about_io_errors() {
     }
     // Harness history in a place that isn't a folder.
     fs::create_dir(storage.path().join("pi")).unwrap();
-    let misplaced = storage.path().join("pi/backups");
+    let misplaced = storage.path().join("pi").join("backups");
     fs::write(&misplaced, "not a directory").unwrap();
 
     let (done, lines) = crate::logging::capture_log_lines(|| sweep(storage.path()));
