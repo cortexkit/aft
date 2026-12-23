@@ -54,12 +54,40 @@ describe("V2 TUI status presentation", () => {
     expect(formatAftStatusSegment(status)).toBe("AFT E? W2 | T?");
   });
 
-  test("claims startup only before a real snapshot has arrived", () => {
-    expect(formatAftStatusSegment(null)).toBe("AFT starting…");
-    const placeholder = snapshot();
-    placeholder.cache_role = "not_initialized";
-    placeholder.status_bar = undefined;
-    expect(formatAftStatusSegment(placeholder)).toBe("AFT starting…");
+  test("omits the footer segment when AFT has not started yet and shows counts once started", () => {
+    expect(formatAftStatusSegment(null)).toBeNull();
+    const notStarted = coerceAftStatus({
+      success: true,
+      status: "not_initialized",
+      cache_role: "not_initialized",
+      startup_state: "not_started",
+      message: "Starts on the first tool call.",
+    });
+    expect(notStarted.startup_state).toBe("not_started");
+    expect(formatAftStatusSegment(notStarted)).toBeNull();
+
+    // Once the bridge is up, the segment appears with its usual counts.
+    expect(formatAftStatusSegment(snapshot())).toBe("AFT E1 W2 | T6");
+  });
+
+  test("shows AFT starting… only when a bridge spawn is actually in progress", () => {
+    const starting = snapshot();
+    starting.cache_role = "not_initialized";
+    starting.startup_state = "starting";
+    starting.status_bar = undefined;
+    expect(formatAftStatusSegment(starting)).toBe("AFT starting…");
+
+    // An explicit `started` state must never be overridden by a missing/legacy cache_role.
+    const startedWithoutRole = snapshot();
+    startedWithoutRole.cache_role = "not_initialized";
+    startedWithoutRole.startup_state = "started";
+    expect(formatAftStatusSegment(startedWithoutRole)).toBe("AFT E1 W2 | T6");
+
+    // Legacy snapshots without `startup_state` still fall back to cache_role.
+    const preReady = snapshot();
+    preReady.cache_role = "not_initialized";
+    preReady.status_bar = undefined;
+    expect(formatAftStatusSegment(preReady)).toBe("AFT starting…");
   });
 
   test("shows known categories when one producer is unavailable", () => {
