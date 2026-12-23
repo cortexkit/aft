@@ -42,7 +42,7 @@ impl ReportSink {
     }
 
     /// The report descriptor that the outer launcher passed through bubblewrap.
-    /// The caller seals it before the target starts.
+    /// The caller makes sure that it closes when the target starts.
     #[cfg(target_os = "linux")]
     pub(super) fn inherited(fd: Option<RawFd>) -> Self {
         Self {
@@ -106,7 +106,8 @@ pub(super) fn inner_number(sink: &ReportSink) -> Option<RawFd> {
 
 /// Give the program that this process starts next a copy of the report's
 /// descriptor. Only bubblewrap may be started after this: it passes the
-/// descriptor to the launcher inside, which seals it.
+/// descriptor to the launcher inside, which closes it
+/// when the target starts.
 #[cfg(target_os = "linux")]
 pub(super) fn pass_to_inner(from: RawFd, to: RawFd) -> bool {
     // SAFETY: F_GETFD only inspects the descriptor table, and dup2 fills a

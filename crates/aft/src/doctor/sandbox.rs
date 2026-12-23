@@ -55,7 +55,7 @@ fn sandbox_is_off(settings: Option<&str>) -> bool {
     profile.head == Off && profile.worker == Off
 }
 
-/// doctor/v1 allows 200 characters and one line for each finding, so the text
+/// The doctor protocol allows 200 characters and one line for each finding, so the text
 /// is split at its sentences, in reading order. All parts are warnings, because
 /// `ck doctor` only counts findings of a lower severity. It also ends each text
 /// with a full stop, which the backticks keep apart from a command.

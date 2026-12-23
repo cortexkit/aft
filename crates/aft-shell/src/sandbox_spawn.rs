@@ -35,6 +35,7 @@ use std::collections::{HashSet, VecDeque};
 
 use std::ffi::{OsStr, OsString};
 
+#[cfg(unix)]
 use std::fs::File;
 
 #[cfg(unix)]
