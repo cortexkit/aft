@@ -8453,6 +8453,64 @@ mod tests {
     }
 
     #[test]
+    fn slow_background_walks_do_not_hold_back_a_new_projects_bind() {
+        use crate::root_identity::key::bind_git;
+
+        let _git = crate::test_env::hermetic_git_env_guard();
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let root = base.join("repo");
+        init_git_fixture(&root);
+        let ctx = test_context();
+        let _walks = bind_git::hold_history_walks_for_test();
+        let response = handle_configure(&trigram_bind_request(&root, &base.join("storage")), &ctx);
+        assert!(response.success, "{}", response.data);
+        assert!(
+            !ctx.artifact_identity_provisional(),
+            "{:?}",
+            ctx.degraded_reasons()
+        );
+        assert!(!ctx.provisional_identity_retry().is_armed());
+        assert!(ctx.cached_artifact_cache_key(&root).is_some());
+        assert!(ctx.data_checkout().is_some());
+    }
+
+    #[test]
+    fn slow_background_walks_do_not_hold_back_reopening_a_checkout_after_a_commit() {
+        use crate::root_identity::key::bind_git;
+
+        let _git = crate::test_env::hermetic_git_env_guard();
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let root = base.join("repo");
+        let storage = base.join("storage");
+        init_git_fixture(&root);
+        let ctx = test_context();
+        let response = handle_configure(&trigram_bind_request(&root, &storage), &ctx);
+        assert!(response.success, "{}", response.data);
+        let family = ctx
+            .data_checkout()
+            .unwrap()
+            .checkout()
+            .family_dir()
+            .to_path_buf();
+
+        // Release the open checkout. The new commit makes its next lookup walk
+        // the history again.
+        ctx.forget_unverified_git_binding(&storage, &root, &root);
+        assert!(git_command(&root)
+            .args(["-c", "user.name=AFT Tests"])
+            .args(["-c", "user.email=aft-tests@example.com"])
+            .args(["commit", "--quiet", "--allow-empty", "-m", "next"])
+            .status()
+            .unwrap()
+            .success());
+        let _walks = bind_git::hold_history_walks_for_test();
+        let reopened = ctx.data_checkout().expect("the checkout must reopen");
+        assert_eq!(reopened.checkout().family_dir(), family);
+    }
+
+    #[test]
     fn git_timeout_cannot_open_the_old_store_or_delay_the_replacement_after_replay() {
         use crate::data_layer::runtime::has_family_store;
         use crate::root_identity::key::{artifact_cache_key_for_bind_profiled, bind_git};

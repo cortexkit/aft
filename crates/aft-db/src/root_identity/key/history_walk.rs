@@ -1,6 +1,8 @@
-//! Foreground binds, daemon retries and standing roots share two Git walkers.
+//! Background retries and standing roots share two Git walkers, because each of
+//! their walks can take minutes. A foreground lookup never queues here: it has
+//! its own short limit, and a small project must not wait for large ones.
 
-use super::{root_commit_probe_cancelled, RootCommitProbe};
+use super::{bind_git, root_commit_probe_cancelled, RootCommitProbe};
 use parking_lot::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -16,7 +18,11 @@ impl Drop for Permit {
     }
 }
 
-pub(super) fn acquire(deadline: Option<Instant>) -> Result<Permit, RootCommitProbe> {
+/// `None` means the walk needs no slot because it runs in the foreground.
+pub(super) fn acquire(deadline: Option<Instant>) -> Result<Option<Permit>, RootCommitProbe> {
+    if !bind_git::background() {
+        return Ok(None);
+    }
     // Releasing a slot wakes a waiter immediately. Cancellation doesn't signal
     // this condvar, so check it at the same cadence as Git child supervision.
     const POLL: Duration = Duration::from_millis(20);
@@ -34,7 +40,7 @@ pub(super) fn acquire(deadline: Option<Instant>) -> Result<Permit, RootCommitPro
         }
         if *active < 2 {
             *active += 1;
-            return Ok(Permit);
+            return Ok(Some(Permit));
         }
         AVAILABLE.wait_for(&mut active, wait);
         drop(active);
@@ -45,6 +51,14 @@ pub(super) fn acquire(deadline: Option<Instant>) -> Result<Permit, RootCommitPro
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
+pub(super) fn slot_for_test() -> Permit {
+    bind_git::background_for_test(|| acquire(bind_git::deadline()))
+        .ok()
+        .flatten()
+        .expect("two history walks must fit")
+}
+
 #[cfg(test)]
 thread_local! {
     static ON_WAIT: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
@@ -52,21 +66,23 @@ thread_local! {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{bind_git, git_root_commit_once_real, ArtifactCacheKeyTimings};
+    use super::super::{git_root_commit_once_real, ArtifactCacheKeyTimings};
     use super::*;
-
-    fn slot() -> Permit {
-        acquire(Some(Instant::now() + Duration::from_secs(30)))
-            .ok()
-            .expect("two history walks must fit")
-    }
 
     #[test]
     fn third_walk_observes_deadline_and_cancellation_without_starting_git() {
         let _env = crate::test_env::hermetic_git_env_guard();
-        let (_first, _second) = (slot(), slot());
+        let (_first, _second) = (slot_for_test(), slot_for_test());
         let end = Instant::now() + Duration::from_millis(20);
-        assert!(matches!(acquire(Some(end)), Err(RootCommitProbe::TimedOut)));
+        bind_git::background_for_test(|| {
+            assert!(matches!(acquire(Some(end)), Err(RootCommitProbe::TimedOut)));
+        });
+        // Foreground lookups and lookups without a bind don't queue at all.
+        assert!(matches!(
+            bind_git::foreground(|| acquire(Some(end))),
+            Ok(None)
+        ));
+        assert!(matches!(acquire(None), Ok(None)));
 
         // Another thread shares both slots. Cancel only after it actually waits.
         std::thread::spawn(|| {
@@ -75,8 +91,9 @@ mod tests {
             ON_WAIT.set(Some(Box::new(move || token.request_cancel())));
             let dir = tempfile::tempdir().unwrap();
             let mut timings = ArtifactCacheKeyTimings::default();
-            let result =
-                bind_git::foreground(|| git_root_commit_once_real(dir.path(), &mut timings));
+            let result = bind_git::background_for_test(|| {
+                git_root_commit_once_real(dir.path(), &mut timings)
+            });
             assert!(root_commit_probe_cancelled());
             assert!(matches!(result, RootCommitProbe::Transient(_)));
             assert_eq!((timings.root_walks, timings.git_spawns), (0, 0));
@@ -91,14 +108,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let repo = crate::git_probe::init_repo_with_nested_worktree_for_test(dir.path(), "history");
         let root = repo.root;
-        let (_first, second) = (slot(), slot());
+        let (_first, second) = (slot_for_test(), slot_for_test());
         // Publish from another worktree after the miss, before the waiter can
         // take the released permit. No sleeps or assumptions about Git speed.
         ON_WAIT.set(Some(Box::new(move || {
             drop(second);
             std::thread::spawn(move || {
                 let mut timings = ArtifactCacheKeyTimings::default();
-                let result = git_root_commit_once_real(&root, &mut timings);
+                let result = bind_git::background_for_test(|| {
+                    git_root_commit_once_real(&root, &mut timings)
+                });
                 assert!(matches!(result, RootCommitProbe::Commit(_)));
                 assert_eq!((timings.root_walks, timings.git_spawns), (1, 1));
             })
@@ -107,13 +126,14 @@ mod tests {
         })));
         let verify_head_only = || {
             let mut timings = ArtifactCacheKeyTimings::default();
-            let result =
-                bind_git::foreground(|| git_root_commit_once_real(&repo.worktree, &mut timings));
+            let result = bind_git::background_for_test(|| {
+                git_root_commit_once_real(&repo.worktree, &mut timings)
+            });
             assert!(matches!(result, RootCommitProbe::Commit(_)));
             assert_eq!((timings.root_walks, timings.git_spawns), (0, 1));
         };
         verify_head_only();
-        let _second = slot();
+        let _second = slot_for_test();
         verify_head_only();
     }
 }

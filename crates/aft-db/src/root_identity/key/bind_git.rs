@@ -40,6 +40,9 @@ pub fn can_reuse_key(reasons: &[String]) -> bool {
 
 #[derive(Default)]
 struct Bind {
+    // A worker is collecting evidence for a later bind. Nobody waits for it,
+    // so its history walks may queue behind other workers.
+    background: bool,
     deadline: Option<Instant>,
     prepared: Option<Arc<PreparedGit>>,
     family: Option<(PathBuf, String)>,
@@ -78,6 +81,29 @@ pub fn expired_for_test<T>(run: impl FnOnce() -> T) -> T {
         },
         run,
     )
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub(super) fn background_for_test<T>(run: impl FnOnce() -> T) -> T {
+    scoped(
+        Bind {
+            background: true,
+            deadline: Some(Instant::now() + BACKGROUND),
+            ..Default::default()
+        },
+        run,
+    )
+}
+
+/// Occupy every history walk slot, like slow workers on other projects.
+#[cfg(any(test, feature = "test-support"))]
+pub fn hold_history_walks_for_test() -> impl Sized {
+    use super::history_walk::slot_for_test;
+    [slot_for_test(), slot_for_test()]
+}
+
+pub(super) fn background() -> bool {
+    BIND.with_borrow(|slot| slot.as_ref().is_some_and(|bind| bind.background))
 }
 
 pub(super) fn deadline() -> Option<Instant> {
@@ -148,6 +174,7 @@ impl PreparedGit {
         let end = retry_until.min(now + BACKGROUND);
         scoped(
             Bind {
+                background: true,
                 deadline: Some(end),
                 ..Default::default()
             },
