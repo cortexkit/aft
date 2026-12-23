@@ -140,7 +140,7 @@ fn profile_rollup_over_bound_folders() {
                     entry.path.starts_with(b"crates/aft-tools/src/") && entry.path.ends_with(b".rs")
                 })
                 .take(40)
-                .map(|entry| entry.path.clone())
+                .map(|entry| entry.path.to_vec())
                 .collect();
             for path in &folder.edited {
                 edit(&folder, path, &format!("seed_{index}"));

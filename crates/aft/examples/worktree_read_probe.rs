@@ -105,8 +105,9 @@ fn aged(state: &CheckoutState) -> CheckoutState {
         .map(|record| PathRecord {
             stat: StatEvidence {
                 observed_ns: record.stat.mtime_ns.max(record.stat.ctime_ns) + RACY_WINDOW_NS,
-                ..record.stat
-            },
+                ..record.stat.evidence()
+            }
+            .into(),
             ..record.clone()
         })
         .collect();

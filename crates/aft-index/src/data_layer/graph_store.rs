@@ -23,6 +23,7 @@ use aft_store::graph::{
     FragmentKey, GraphSectionsBuilder, GraphSectionsSpill, GraphSegment, PackedFragment, TermKind,
 };
 use aft_store::ids::Digest128;
+use aft_store::names::PathName;
 use aft_store::segment::{KnownSection, Segment, SegmentMeta, SegmentWriter};
 
 use super::callgraph::{CheckoutInputs, FileResolution};
@@ -731,14 +732,46 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// A parsed file of a checkout: its path, and the record and fragment its
+/// slice is read from.
+pub(crate) struct StoredFile {
+    path: PathName,
+    record: RecordKey,
+    fragment: FragmentKey,
+}
+
+impl StoredFile {
+    /// `None` when `path` is not UTF-8: the call graph names files as text.
+    pub(crate) fn new(path: PathName, record: RecordKey, fragment: FragmentKey) -> Option<Self> {
+        path.to_str()?;
+        Some(Self {
+            path,
+            record,
+            fragment,
+        })
+    }
+}
+
 /// Where one path's record and fragment are: each as (index into the
 /// reader's segments, ordinal in that segment).
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct Located {
-    record_key: String,
+    path: PathName,
+    record_key: RecordKey,
+    fragment_key: FragmentKey,
     record: (u32, u32),
     fragment: (u32, u32),
-    fragment_key: FragmentKey,
+}
+
+impl Located {
+    fn path(&self) -> &str {
+        self.path.to_str().expect("a stored file's path is text")
+    }
+
+    /// The key as a parse and a slice name it.
+    fn record_key(&self) -> String {
+        self.record_key.digest().to_string()
+    }
 }
 
 /// A checkout's slices read from its segments.
@@ -757,8 +790,10 @@ pub struct StoredSlices {
     /// Failed reads append counted strings after publication, without an edit.
     memory_epoch: std::sync::OnceLock<Arc<std::sync::atomic::AtomicU64>>,
     segments: Vec<Arc<Segment>>,
-    paths: BTreeMap<String, Located>,
-    by_fragment: HashMap<(u32, u32), String>,
+    /// Every parsed file, sorted by path.
+    files: Vec<Located>,
+    /// Where each fragment's file is in `files`, sorted by fragment.
+    by_fragment: Vec<((u32, u32), u32)>,
     /// This set's key in the process's shared cache of decoded files
     /// ([`super::slice_cache`]), which bounds what all checkouts hold.
     token: super::slice_cache::SourceToken,
@@ -817,14 +852,15 @@ impl StoredSlices {
                 let fragment = fragments
                     .get(file)
                     .ok_or_else(|| format!("no fragment key for {file}"))?;
-                Ok((file.clone(), key.clone(), *fragment))
+                StoredFile::new(file.as_str().into(), record_key_of(key)?, *fragment)
+                    .ok_or_else(|| format!("{file} is not UTF-8"))
             })
             .collect::<Result<Vec<_>, String>>()?;
-        Self::open_files(segments, &files)
+        Self::open_files(segments, files)
     }
 
-    /// Opens the slices of `files`, each a (path, parse key, fragment key),
-    /// in `segments` (oldest first).
+    /// Opens the slices of `files`, sorted by path, in `segments` (oldest
+    /// first).
     ///
     /// # Errors
     ///
@@ -832,7 +868,7 @@ impl StoredSlices {
     /// any segment.
     pub(crate) fn open_files(
         segments: Vec<Arc<Segment>>,
-        files: &[(String, String, FragmentKey)],
+        files: Vec<StoredFile>,
     ) -> Result<Self, String> {
         match Self::open_files_if_held(segments, files)? {
             Held::All(slices) => Ok(slices),
@@ -851,10 +887,11 @@ impl StoredSlices {
     /// When a segment is malformed.
     pub(crate) fn open_files_if_held(
         segments: Vec<Arc<Segment>>,
-        files: &[(String, String, FragmentKey)],
+        files: Vec<StoredFile>,
     ) -> Result<Held, String> {
-        let mut paths = BTreeMap::new();
-        let mut by_fragment = HashMap::new();
+        debug_assert!(files.is_sorted_by(|a, b| a.path < b.path));
+        let mut located = Vec::with_capacity(files.len());
+        let mut by_fragment = Vec::with_capacity(files.len());
         {
             let contents = segments
                 .iter()
@@ -866,36 +903,51 @@ impl StoredSlices {
                 .map(|segment| GraphSegment::open(segment))
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|error| error.to_string())?;
-            for (file, key, fragment_key) in files {
-                let record_key = record_key_of(key)?;
-                let Some(record) = find_newest(&contents, |content| content.find(record_key))?
-                else {
-                    return Ok(Held::Missing(format!("no stored record for {file}")));
+            for (position, file) in files.into_iter().enumerate() {
+                let missing = |what: &str| {
+                    let path = String::from_utf8_lossy(&file.path);
+                    Held::Missing(format!("no stored {what} for {path}"))
                 };
-                let Some(fragment) = find_newest(&graphs, |graph| graph.find(*fragment_key))?
+                let Some(record) = find_newest(&contents, |content| content.find(file.record))?
                 else {
-                    return Ok(Held::Missing(format!("no stored fragment for {file}")));
+                    return Ok(missing("record"));
                 };
-                by_fragment.insert(fragment, file.clone());
-                paths.insert(
-                    file.clone(),
-                    Located {
-                        record_key: key.clone(),
-                        record,
-                        fragment,
-                        fragment_key: *fragment_key,
-                    },
-                );
+                let Some(fragment) = find_newest(&graphs, |graph| graph.find(file.fragment))?
+                else {
+                    return Ok(missing("fragment"));
+                };
+                let position = u32::try_from(position).map_err(|_| "too many files".to_string())?;
+                by_fragment.push((fragment, position));
+                located.push(Located {
+                    path: file.path,
+                    record_key: file.record,
+                    fragment_key: file.fragment,
+                    record,
+                    fragment,
+                });
             }
         }
+        by_fragment.sort_unstable();
         Ok(Held::All(Self {
             segments,
-            paths,
+            files: located,
             by_fragment,
             token: super::slice_cache::SourceToken::next(),
             memory_epoch: std::sync::OnceLock::new(),
             failures: Mutex::new(Vec::new()),
         }))
+    }
+
+    /// The bytes of the lists with an entry per file.
+    #[cfg(test)]
+    pub(super) fn list_bytes(&self) -> usize {
+        use aft_store::heap::heap_bytes_of;
+        heap_bytes_of(&self.files) + heap_bytes_of(&self.by_fragment)
+    }
+
+    #[cfg(test)]
+    pub(super) fn names(&self) -> impl Iterator<Item = &PathName> {
+        self.files.iter().map(|located| &located.path)
     }
 
     /// Reads that failed.
@@ -925,6 +977,13 @@ impl StoredSlices {
         let _ = self.memory_epoch.set(epoch);
     }
 
+    fn located(&self, file: &str) -> Option<&Located> {
+        self.files
+            .binary_search_by(|located| (*located.path).cmp(file.as_bytes()))
+            .ok()
+            .map(|position| &self.files[position])
+    }
+
     fn content(&self, index: u32) -> Result<ContentSegment<'_>, String> {
         ContentSegment::open(&self.segments[index as usize])
             .map_err(|error| error.to_string())?
@@ -939,13 +998,13 @@ impl StoredSlices {
 
     fn load(&self, file: &str, located: &Located) -> Result<FileSlice, String> {
         let graph = self.graph(located.fragment.0)?;
+        let record_key = located.record_key();
         // The slice stored with the fragment, when its segment has one.
         if let Some(bytes) = graph
             .slice(located.fragment.1)
             .map_err(|error| error.to_string())?
         {
-            return FileSlice::decode(file, &located.record_key, &bytes)
-                .map_err(|error| error.to_string());
+            return FileSlice::decode(file, &record_key, &bytes).map_err(|error| error.to_string());
         }
         // Otherwise assembled from the content record and the fragment.
         let record = self
@@ -960,14 +1019,9 @@ impl StoredSlices {
         let bytes = graph
             .fragment(located.fragment.1)
             .map_err(|error| error.to_string())?;
-        let resolution = super::fragment::decode(&located.record_key, file, &bytes)
+        let resolution = super::fragment::decode(&record_key, file, &bytes)
             .map_err(|error| error.0.to_string())?;
-        Ok(FileSlice::build(
-            file,
-            &located.record_key,
-            &parse,
-            &resolution,
-        ))
+        Ok(FileSlice::build(file, &record_key, &parse, &resolution))
     }
 
     /// The configuration bytes of every path of `state` the resolver reads
@@ -1003,7 +1057,7 @@ impl StoredSlices {
                 .record(ordinal)
                 .map_err(|error| error.to_string())?;
             if let aft_store::content::RecordBody::Config { source } = stored.data {
-                configs.insert(record.path.clone(), Arc::from(source));
+                configs.insert(record.path.to_vec(), Arc::from(source));
             }
         }
         Ok(configs)
@@ -1011,17 +1065,15 @@ impl StoredSlices {
 
     /// Every file with a stored resolution, with its record key, in path
     /// order.
-    pub(crate) fn parsed_files(&self) -> impl Iterator<Item = (&String, &str)> {
-        self.paths
+    pub(crate) fn parsed_files(&self) -> impl ExactSizeIterator<Item = (&str, RecordKey)> {
+        self.files
             .iter()
-            .map(|(file, located)| (file, located.record_key.as_str()))
+            .map(|located| (located.path(), located.record_key))
     }
 
     /// The record key of `file`'s stored parse, read without decoding it.
-    pub(crate) fn record_key_of(&self, file: &str) -> Option<&str> {
-        self.paths
-            .get(file)
-            .map(|located| located.record_key.as_str())
+    pub(crate) fn record_key_of(&self, file: &str) -> Option<RecordKey> {
+        self.located(file).map(|located| located.record_key)
     }
 
     /// `file`'s record key and parse, read and decoded now. A read that
@@ -1030,7 +1082,7 @@ impl StoredSlices {
         &self,
         file: &str,
     ) -> Option<(String, Arc<crate::callgraph_store::join::ParseBlob>)> {
-        let located = self.paths.get(file)?;
+        let located = self.located(file)?;
         let read = || -> Result<_, String> {
             let record = self
                 .content(located.record.0)?
@@ -1044,7 +1096,7 @@ impl StoredSlices {
             }
         };
         match read() {
-            Ok(parse) => Some((located.record_key.clone(), Arc::new(parse))),
+            Ok(parse) => Some((located.record_key(), Arc::new(parse))),
             Err(error) => {
                 self.fail(format!("parse of {file}: {error}"));
                 None
@@ -1082,8 +1134,7 @@ impl StoredSlices {
         read: impl FnOnce(ContentSegment<'_>, u32) -> Result<T, String>,
     ) -> Result<T, String> {
         let located = self
-            .paths
-            .get(file)
+            .located(file)
             .ok_or_else(|| format!("no stored parse for {file}"))?;
         self.content(located.record.0)
             .and_then(|content| read(content, located.record.1))
@@ -1092,9 +1143,9 @@ impl StoredSlices {
 
     /// `file`'s stored record key and fragment key: together they identify
     /// what the stored call graph says about the file.
-    pub(crate) fn identity_of(&self, file: &str) -> Option<(&str, FragmentKey)> {
-        let located = self.paths.get(file)?;
-        Some((located.record_key.as_str(), located.fragment_key))
+    pub(crate) fn identity_of(&self, file: &str) -> Option<(RecordKey, FragmentKey)> {
+        let located = self.located(file)?;
+        Some((located.record_key, located.fragment_key))
     }
 
     /// A digest of `file`'s stored fragment bytes: equal digests mean the
@@ -1104,7 +1155,7 @@ impl StoredSlices {
     ///
     /// When the fragment cannot be read.
     pub(crate) fn fragment_digest(&self, file: &str) -> Result<Option<String>, String> {
-        let Some(located) = self.paths.get(file) else {
+        let Some(located) = self.located(file) else {
             return Ok(None);
         };
         let bytes = self
@@ -1116,7 +1167,7 @@ impl StoredSlices {
 
     /// Whether `file` is a parsed file of the stored call graph.
     pub(crate) fn has_parsed_file(&self, file: &str) -> bool {
-        self.paths.contains_key(file)
+        self.located(file).is_some()
     }
 
     /// The dead-code facts `file`'s stored record holds, `None` when it
@@ -1127,8 +1178,7 @@ impl StoredSlices {
     /// When the file has no stored record or it cannot be read.
     pub(crate) fn dead_code_facts_of(&self, file: &str) -> Result<Option<Vec<u8>>, String> {
         let located = self
-            .paths
-            .get(file)
+            .located(file)
             .ok_or_else(|| format!("no stored record for {file}"))?;
         let content = self.content(located.record.0)?;
         let error = |error: aft_store::segment::SegmentError| format!("record of {file}: {error}");
@@ -1142,13 +1192,13 @@ impl StoredSlices {
     /// `file`'s stored resolution, read and decoded now. A read that fails
     /// is recorded in [`Self::failures`].
     pub(crate) fn resolution_of(&self, file: &str) -> Option<FileResolution> {
-        let located = self.paths.get(file)?;
+        let located = self.located(file)?;
         let read = || -> Result<_, String> {
             let bytes = self
                 .graph(located.fragment.0)?
                 .fragment(located.fragment.1)
                 .map_err(|error| error.to_string())?;
-            super::fragment::decode(&located.record_key, file, &bytes)
+            super::fragment::decode(&located.record_key(), file, &bytes)
                 .map_err(|error| error.0.to_string())
         };
         match read() {
@@ -1182,11 +1232,14 @@ impl StoredSlices {
             };
             let index = u32::try_from(index).expect("fewer than 2^32 segments");
             match graph.candidates(kind, term) {
-                Ok(ordinals) => files.extend(
-                    ordinals
-                        .into_iter()
-                        .filter_map(|ordinal| self.by_fragment.get(&(index, ordinal)).cloned()),
-                ),
+                Ok(ordinals) => files.extend(ordinals.into_iter().filter_map(|ordinal| {
+                    let found = self
+                        .by_fragment
+                        .binary_search_by_key(&(index, ordinal), |(fragment, _)| *fragment)
+                        .ok()?;
+                    let (_, position) = self.by_fragment[found];
+                    Some(self.files[position as usize].path().to_string())
+                })),
                 Err(error) => self.fail(format!("{kind:?} lookup: {error}")),
             }
         }
@@ -1214,7 +1267,7 @@ impl SliceSource for StoredSlices {
         if let Some(slice) = cache.get(self.token, path) {
             return Some(slice);
         }
-        let located = self.paths.get(path)?;
+        let located = self.located(path)?;
         match self.load(path, located) {
             Ok(slice) => Some(cache.insert(self.token, path, Arc::new(slice))),
             Err(error) => {
@@ -1244,20 +1297,24 @@ impl SliceSource for StoredSlices {
     }
 
     fn files(&self) -> Vec<String> {
-        self.paths.keys().cloned().collect()
+        self.files
+            .iter()
+            .map(|located| located.path().to_string())
+            .collect()
     }
 }
 
 aft_store::heap_bytes_of_fields!(Located {
+    path,
     record_key,
+    fragment_key,
     record,
     fragment,
-    fragment_key,
 });
 aft_store::heap_bytes_of_fields!(StoredSlices {
     memory_epoch,
     segments,
-    paths,
+    files,
     by_fragment,
     token,
     failures,
@@ -1269,7 +1326,8 @@ mod memory_tests {
 
     #[test]
     fn memory_figure_stored_read_failures_advance_the_epoch() {
-        let Held::All(slices) = StoredSlices::open_files_if_held(Vec::new(), &[]).unwrap() else {
+        let Held::All(slices) = StoredSlices::open_files_if_held(Vec::new(), Vec::new()).unwrap()
+        else {
             panic!("empty slices need no stored records");
         };
         let epoch = Arc::new(std::sync::atomic::AtomicU64::new(0));

@@ -78,7 +78,7 @@ impl CheckoutInputs {
                 (
                     record.path.as_slice(),
                     self.configs
-                        .get(&record.path)
+                        .get(record.path.as_slice())
                         .filter(|_| record.language == super::content::CSHARP_PROJECT_CONFIG)
                         .map(|markers| markers.as_ref()),
                 )
@@ -258,7 +258,7 @@ impl Parses {
                 .parsed_files()
                 .map(|(path, _)| {
                     (
-                        path.clone(),
+                        path.to_string(),
                         Arc::new(ParseSlot {
                             value: std::sync::OnceLock::new(),
                             stored: Some(Arc::clone(stored)),
@@ -362,7 +362,7 @@ impl Parses {
         let mut map = BTreeMap::new();
         for (path, slot) in &self.map {
             let (held_path, held_key) = held.next()?;
-            if held_path != path || self.known_key(path)? != held_key {
+            if held_path != path || !held_key.digest().is_spelled(&self.known_key(path)?) {
                 return None;
             }
             let value = std::sync::OnceLock::new();
@@ -438,7 +438,7 @@ impl Parses {
         slot.stored
             .as_ref()
             .and_then(|stored| stored.record_key_of(path))
-            .map(str::to_string)
+            .map(|key| key.digest().to_string())
     }
 
     pub(crate) fn contains_key(&self, path: &str) -> bool {
@@ -748,7 +748,7 @@ impl Resolutions {
                 .parsed_files()
                 .map(|(path, _)| {
                     (
-                        path.clone(),
+                        path.to_string(),
                         ResolutionSlot {
                             value: std::sync::OnceLock::new(),
                             source: ResolutionSource::Stored(Arc::clone(stored)),

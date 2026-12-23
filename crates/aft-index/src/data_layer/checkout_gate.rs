@@ -382,7 +382,7 @@ impl EngineInputs {
                         String::from_utf8_lossy(&record.link)
                     )
                 };
-                (record.path.clone(), what)
+                (record.path.to_vec(), what)
             })
             .collect();
         let parses = if decode {

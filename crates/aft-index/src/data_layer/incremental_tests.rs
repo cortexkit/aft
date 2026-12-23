@@ -68,13 +68,13 @@ pub(super) fn checkout(files: &[(&str, &str)], links: &[(&str, &str)]) -> Checko
         let bytes = text.as_bytes();
         let language = language_for(path, bytes).unwrap_or_default();
         records.push(PathRecord {
-            path: path.as_bytes().to_vec(),
+            path: (*path).into(),
             mode: 0o100_644,
             kind: PathKind::Text,
             content: ContentKey::of(bytes),
-            link: Vec::new(),
-            stat: StatEvidence::default(),
-            language: language.clone(),
+            link: Vec::new().into(),
+            stat: StatEvidence::default().into(),
+            language: language.as_str().into(),
         });
         if language.is_empty() {
             continue;
@@ -96,13 +96,13 @@ pub(super) fn checkout(files: &[(&str, &str)], links: &[(&str, &str)]) -> Checko
     }
     for (path, target) in links {
         records.push(PathRecord {
-            path: path.as_bytes().to_vec(),
+            path: (*path).into(),
             mode: 0o120_000,
             kind: PathKind::Symlink,
             content: ContentKey::of(target.as_bytes()),
-            link: target.as_bytes().to_vec(),
-            stat: StatEvidence::default(),
-            language: String::new(),
+            link: target.as_bytes().to_vec().into(),
+            stat: StatEvidence::default().into(),
+            language: "".into(),
         });
     }
     records.sort_by(|a, b| a.path.cmp(&b.path));
