@@ -132,7 +132,7 @@ pub(super) fn spawn_detached_child(
             }
             _ => (base_executable, base_args),
         };
-        let (mut child_command, profile_handle) = crate::sandbox_spawn::detached_command_for_plan(
+        let (mut child_command, report) = crate::sandbox_spawn::detached_command_for_plan(
             spawn_plan,
             executable.as_os_str(),
             &args,
@@ -140,6 +140,7 @@ pub(super) fn spawn_detached_child(
             crate::sandbox_spawn::CHILD_EXIT_FD,
             crate::sandbox_spawn::CHILD_FAILURE_FD,
         )?;
+        io_handles.launch_report = report;
         child_command.current_dir(workdir);
         crate::agent_child_env::apply_to_command(&mut child_command, env);
         crate::sandbox_spawn::apply_sandbox_environment(spawn_plan, &mut child_command, env);
@@ -174,7 +175,7 @@ pub(super) fn spawn_detached_child(
                 error,
             )
         });
-        drop((payload, exit, failure, profile_handle));
+        drop((payload, exit, failure));
         child
     }
     #[cfg(windows)]

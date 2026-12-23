@@ -37,7 +37,7 @@ pub(super) fn replay_terminal_metadata(
     } else {
         let mut metadata = terminal_metadata_from_marker(metadata, marker, reason);
         let buffer = BgBuffer::registered(paths, metadata.mode.clone());
-        app_launch_block::record(&mut metadata, &buffer);
+        app_launch_block::record(&mut metadata, &buffer, None);
         metadata
     }
 }

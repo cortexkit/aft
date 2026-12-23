@@ -1,6 +1,7 @@
 //! AFT's Linux launcher lines, built from the shared launcher's report
-//! events. These lines become the task's output, so agents and AFT's
-//! worker-jail tests read them; their wording and order are fixed.
+//! events. They go to AFT's log, or next to the refusal when a launch is
+//! refused. AFT reads the backend from them, and its worker-jail tests the
+//! rest, so their wording and order are fixed.
 
 use aft::config::SandboxMode;
 use aft::sandbox_profile::SandboxProfile;

@@ -750,12 +750,22 @@ fn launcher_support_reports_first_party_backend() {
     assert!(output.status.success());
     let support: serde_json::Value =
         serde_json::from_slice(&output.stdout).expect("parse support JSON");
-    assert_eq!(support["supported"], true);
     #[cfg(target_os = "macos")]
-    assert_eq!(support["backend"], "seatbelt");
+    {
+        assert_eq!(support["supported"], true);
+        assert_eq!(support["backend"], "seatbelt");
+    }
     #[cfg(target_os = "linux")]
     {
-        assert_eq!(support["backend"], "landlock");
+        // The backend is the one that a launch would use on this computer.
+        let backend = match support["bubblewrap"].as_str() {
+            Some("usable") => serde_json::json!("bwrap"),
+            Some("missing" | "blocked") => serde_json::json!("landlock"),
+            Some("too_old" | "failed") => serde_json::Value::Null,
+            other => panic!("unexpected bubblewrap state {other:?}: {support}"),
+        };
+        assert_eq!(support["backend"], backend);
+        assert_eq!(support["supported"], !backend.is_null());
         assert!(support["landlock_abi"].as_str().is_some());
     }
     eprintln!("sandbox support: {support}");
@@ -1826,10 +1836,12 @@ fn linux_support_reports_sccache_server_unblockable_on_landlock() {
         String::from_utf8_lossy(&output.stderr)
     );
     let support: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(support["backend"], "landlock");
     // Kernels before Landlock ABI 6 cannot scope signals, so the worker signal
     // limit is listed as unenforced there and nowhere else.
-    let mut expected = vec!["sccache_server_unblockable_on_landlock"];
+    let mut expected = Vec::new();
+    if support["backend"] != "bwrap" {
+        expected.push("sccache_server_unblockable_on_landlock");
+    }
     match support["signal_scope"].as_str() {
         Some("same_command") => {}
         Some("not_enforced") => expected.push("signal_scope"),

@@ -241,6 +241,7 @@ pub const COMMANDS: &[Command] = &[
         value!("--profile-json", "json", "Read the sandbox profile from inline JSON."),
         value!("--failure-fd", "fd", "Report a launch failure on a file descriptor."),
         value!("--failure-marker", "path", "Write a marker file if the launch fails.", true),
+        value!("--report-file", "path", "Write what the sandbox doesn't enforce to this file, not to the command's output."),
         OptionSpec::flag(&["--remote-strict"], "Require the sandbox backend's strict remote mode."),
         #[cfg(target_os = "linux")]
         OptionSpec::flag(&["--bwrap-inner"], "Internal: run inside bubblewrap's namespace (used by AFT itself)."),
@@ -248,6 +249,8 @@ pub const COMMANDS: &[Command] = &[
         value!("--setup-fd", "fd", "Internal: report setup to the outer launcher (with --bwrap-inner)."),
         #[cfg(target_os = "linux")]
         value!("--keep-fd", "fd", "Internal: pass a descriptor to the command (with --bwrap-inner)."),
+        #[cfg(target_os = "linux")]
+        value!("--report-fd", "fd", "Internal: write the sandbox report to a descriptor (with --bwrap-inner)."),
         #[cfg(feature = "test-timing-hooks")]
         value!("--test-start-gate", "path", "Wait for the test start gate."),
     ], operands: Operand::SandboxTarget),

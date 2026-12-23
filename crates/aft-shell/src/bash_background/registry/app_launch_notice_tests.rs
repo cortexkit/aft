@@ -57,7 +57,13 @@ fn a_terminal_screen_and_a_restarted_daemon_show_the_same_refusal() {
     metadata.mode = BgMode::Pty;
     std::fs::write(&task.paths.pty, SAMPLE.replace('\n', "\r\n")).unwrap();
     let screen = BgBuffer::registered(&task.paths, BgMode::Pty);
-    assert!(blocked(&metadata, &screen));
+    assert!(blocked(&metadata, &screen, None));
+    // Without bubblewrap nothing is hidden on Linux, so the message has
+    // another cause.
+    assert_eq!(
+        blocked(&metadata, &screen, Some(false)),
+        cfg!(target_os = "macos")
+    );
     let ended = scope_runtime::replay_terminal_metadata(
         metadata.clone(),
         &task.paths,
@@ -67,5 +73,8 @@ fn a_terminal_screen_and_a_restarted_daemon_show_the_same_refusal() {
     );
     assert!(ended.app_launch_blocked);
     metadata.app_launch_denied = false;
-    assert!(!blocked(&metadata, &screen), "a command without the rule");
+    assert!(
+        !blocked(&metadata, &screen, None),
+        "a command without the rule"
+    );
 }

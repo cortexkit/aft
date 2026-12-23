@@ -13,7 +13,22 @@ enum SavedSpawnPolicy {
         #[cfg(target_os = "linux")]
         #[serde(default)]
         launcher_identity: Option<super::launcher_image::LauncherIdentity>,
+        /// Whether the saved launcher knows `--report-file`. Snapshots from
+        /// before that option lack this field.
+        #[serde(default)]
+        report_file: bool,
     },
+}
+
+/// How to call the saved launcher, which can be older than this program.
+#[cfg(unix)]
+fn wire_mode(policy: &SavedSpawnPolicy) -> LauncherWireMode {
+    match policy {
+        SavedSpawnPolicy::Launcher {
+            report_file: false, ..
+        } => LauncherWireMode::WithoutReportFile,
+        _ => LauncherWireMode::Current,
+    }
 }
 
 /// Private recovery data, never serialized into agent-readable task metadata.
@@ -84,6 +99,7 @@ pub(crate) fn save_local_launch(
                 super::launcher_image::LauncherIdentity::capture(launcher_path)
                     .ok_or(SNAPSHOT_DIGEST_MISMATCH)?,
             ),
+            report_file: true,
         },
         _ => return Err("refused local launch cannot be saved".into()),
     };
@@ -153,7 +169,11 @@ pub(crate) fn restore_local_launch(
     }
     let json = std::str::from_utf8(&bytes).map_err(|e| e.to_string())?;
     let (snapshot, wire_mode): (SavedLocalLaunch, _) = match serde_json::from_str(json) {
-        Ok(snapshot) => (snapshot, LauncherWireMode::Current),
+        Ok(snapshot) => {
+            let snapshot: SavedLocalLaunch = snapshot;
+            let wire_mode = wire_mode(&snapshot.policy);
+            (snapshot, wire_mode)
+        }
         Err(_) => {
             // The compatibility decoder only translates the saved launcher's `relaxed`
             // mode. The retained launcher still needs that spelling on its command line.
@@ -177,6 +197,7 @@ pub(crate) fn restore_local_launch(
             profile,
             launcher_path,
             launcher_identity,
+            ..
         } => {
             super::launcher_image::LauncherIdentity::validate_saved(
                 launcher_identity,
@@ -201,6 +222,7 @@ pub(crate) fn restore_local_launch(
         SavedSpawnPolicy::Launcher {
             profile,
             launcher_path,
+            ..
         } => SpawnPlan::Launcher {
             profile,
             launcher_path,
