@@ -116,6 +116,36 @@ fn the_classifier_admits_every_listed_command_in_its_class() {
     }
 }
 
+/// Nothing in the list is offered on Windows, whatever a shell calls its system
+/// there. A command must be refused then and not become the person's own.
+#[test]
+fn on_other_systems_every_bot_and_administration_command_is_refused() {
+    let list = built_in();
+    for platform in ["windows", "unsupported"] {
+        for tier in [Tier::Governed, Tier::Admin] {
+            for row in &list.tiers[&tier] {
+                assert_eq!(class_of(&invocation(row.tuple()), platform), None);
+            }
+            for rule in list.api_rules.iter().filter(|rule| rule.tier == tier) {
+                assert_eq!(class_of(&api_invocation(rule), platform), None);
+            }
+        }
+    }
+    let _lock = crate::test_env::process_env_lock();
+    let fixture = empty_computer();
+    owners(&fixture.paths, Some(&[(REPO, BOT)]));
+    for provisioned in [None, Some(OsStr::new("1"))] {
+        let _provisioned = Env::set(PROVISIONED_ENV, provisioned);
+        for repository in [REPO, OTHER_REPO] {
+            let (status, native, lines) = run_command(&comment_on(repository));
+            assert_eq!((status, native), (REFUSAL_EXIT_STATUS, false));
+            println!("{}: {lines:?}", current_platform());
+        }
+        let read = os(&["issue", "list", "--repo", REPO]);
+        assert_eq!(run_command(&read), (0, true, Vec::new()));
+    }
+}
+
 /// Every command the classifier knows for bots or the person is in the list, in
 /// the class that the newest signed lists gave it.
 #[test]

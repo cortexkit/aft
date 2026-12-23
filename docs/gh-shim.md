@@ -323,6 +323,10 @@ built-in list has every row, except those refused as destructive.
 | `workflow disable`, `workflow enable` | ADMINISTRATION-AS-OPERATOR | v19 |
 | `api` PUT and DELETE `/repos/*/*/private-vulnerability-reporting` | ADMINISTRATION-AS-OPERATOR | v19 |
 | `release edit`, `release upload` | ADMINISTRATION | v13 |
+| `cache delete` | ADMINISTRATION | v32 |
+| `extension install`, `extension upgrade`, `extension remove`, `stack merge` and the `gh stack` commands that write | ADMINISTRATION | v22 |
+| `api` POST `/repos/*/*/rulesets`, PUT `/repos/*/*/rulesets/*` | ADMINISTRATION | v1 (any administration rule) |
+| `api` PUT `/repos/*/*/actions/permissions` and its `workflow`, `fork-pr-contributor-approval` and `fork-pr-workflows-private-repos` settings | listed as ADMINISTRATION, but refused (see below) | — |
 | `api` PUT and DELETE `/repos/*/*/branches/*/protection` | ADMINISTRATION | v13 |
 | **`issue edit`, label flags only, under `GH_SHIM_BYPASS=operator`** | **ADMINISTRATION (operator label row)** | **v14** |
 | **`pr edit`, label flags only, under `GH_SHIM_BYPASS=operator`** | **ADMINISTRATION (operator label row)** | **v14** |

@@ -17,7 +17,8 @@ pub(in crate::gh_shim) fn undeclared(args: &[OsString], manifest: &Manifest) -> 
     undeclared_in(args, manifest.is_built_in(), manifest.manifest_version)
 }
 
-/// The same where only the kind of the list and a signed one's number are left.
+/// [`undeclared`] for a caller that no longer has the list itself.
+/// `manifest_version` is the version of a signed list.
 pub(in crate::gh_shim) fn undeclared_in(
     args: &[OsString],
     built_in: bool,

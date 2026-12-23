@@ -32,7 +32,7 @@ struct CommandList {
     snapshot: PolicySnapshot,
 }
 
-/// The lists have no owners, so owners in the file would be ignored.
+/// The fields of the file. Owners are not one of them, so any in it are ignored.
 #[derive(Deserialize)]
 struct Document {
     #[serde(default)]

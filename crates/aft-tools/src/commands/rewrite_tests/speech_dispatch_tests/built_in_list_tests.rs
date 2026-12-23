@@ -16,7 +16,8 @@ fn offered() -> Value {
     json!({"capabilities":["plexus:github.bindings-authority/v1"]})
 }
 
-/// A repository whose bot both lists name, unless there is no signed one.
+/// Start a command for the bot of [`REPO`]. `live` makes Service Connections
+/// (and with it the built-in list) decide from the start.
 fn options(signed_list: bool, live: bool) -> LaunchOptions {
     LaunchOptions {
         repository: Some(REPO.into()),
