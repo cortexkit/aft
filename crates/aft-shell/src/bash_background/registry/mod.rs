@@ -2109,6 +2109,9 @@ use read_only_status::{push_read_only_note, source_read_only_note_for};
 mod spawn_tests;
 
 #[cfg(all(test, target_os = "linux"))]
+#[path = "../scope_start_tests.rs"]
+mod scope_start_tests;
+#[cfg(all(test, target_os = "linux"))]
 #[path = "../task_scope_tests.rs"]
 mod task_scope_tests;
 
