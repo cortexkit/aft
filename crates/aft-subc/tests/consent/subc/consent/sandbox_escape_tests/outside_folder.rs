@@ -59,7 +59,10 @@ async fn answer_card(
         answer(&card, "answered", Some(choice)),
     );
     let done = escape_reply(completed).await;
-    done.response_for_test().clone()
+    let response = done.response_for_test();
+    let mut reply = Response::success(&response.id, response.data.clone());
+    reply.success = response.success;
+    reply
 }
 
 /// Neither a folder nor a program was saved.
@@ -195,7 +198,8 @@ async fn sandbox_escape_outside_folder_keeps_every_floor_before_the_card() {
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
     assert!(f.fake.calls("consent.request").is_empty());
 
-    // The folder alone reaches the card, so each refusal above came from its floor.
+    // The command that only names the folder reaches the card, so something
+    // else in each command above caused its refusal.
     f.ctx
         .update_config(|cfg| cfg.file_access.outside_project = OutsideProject::Ask);
     let done = submit(&f, &identity, &plain);
