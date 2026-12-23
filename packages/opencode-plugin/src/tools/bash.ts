@@ -264,8 +264,11 @@ async function withPermissionLoop(
         const permission = ask.kind === "external_directory" ? "external_directory" : "bash";
         const unreadable = ask.kind === "bash" && ask.unreadable;
         const runon = params.runon !== undefined;
+        // The texts are Bash texts. Without `directories`, the module did not read
+        // the line as Bash.
         const texts =
           unreadable &&
+          ask.directories &&
           !runon &&
           runtime.hostVersion === 2 &&
           resolveBashConfig(ctx.config).match_unreadable_text

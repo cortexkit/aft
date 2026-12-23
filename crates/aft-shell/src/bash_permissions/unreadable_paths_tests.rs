@@ -425,6 +425,7 @@ fn directories(command: &str, project: &Path, cwd: &Path) -> Vec<String> {
     ask.unwrap_or_else(|| panic!("{command}: {asks:?}"))
         .directories
         .clone()
+        .expect("the scanner read this line as Bash")
 }
 
 #[cfg(unix)]

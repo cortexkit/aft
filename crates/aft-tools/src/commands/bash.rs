@@ -1501,7 +1501,7 @@ fn conservative_powershell_permission_asks(
         always: Vec::new(),
         reason: None,
         unreadable: false,
-        directories: Vec::new(),
+        directories: None,
         copy_budget_only: false,
         targets: Vec::new(),
     }]
@@ -2108,7 +2108,10 @@ mod tests {
         };
         assert_eq!(target.path, canonical_source);
         assert_eq!(target.operation, AccessOperation::Read);
-        assert_eq!(unreadable[0].directories, [source_pattern.as_str()]);
+        assert_eq!(
+            unreadable[0].directories,
+            Some(vec![source_pattern.clone()])
+        );
         assert!(!permissions_granted_cover(
             &unreadable,
             std::slice::from_ref(&source_pattern)
@@ -2548,7 +2551,7 @@ mod tests {
             always: vec![folder.clone()],
             reason: None,
             unreadable: false,
-            directories: Vec::new(),
+            directories: None,
             copy_budget_only: false,
             targets: vec![target],
         };

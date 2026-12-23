@@ -390,7 +390,7 @@ fn bash_ask(command: &Command, canonical: &str, legacy: bool) -> PermissionAsk {
         always,
         reason: None,
         unreadable: false,
-        directories: Vec::new(),
+        directories: None,
         copy_budget_only: false,
         targets: Vec::new(),
     }

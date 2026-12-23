@@ -161,7 +161,7 @@ pub fn scan_with_cwd_for_session_and_launch_env(
     };
     with_launch_shell(use_mxc_shell, |syntax| {
         if !safe_locale && matches!(syntax, Some(LaunchSyntax::Posix(_))) {
-            return unparsed_line(&project_root, cwd);
+            return vec![parse_failed_ask(true)];
         }
         let registry = ctx.bash_background();
         let owned_artifact =
@@ -274,20 +274,15 @@ pub(super) fn scan_in_launch_shell(
 ) -> Vec<PermissionAsk> {
     let syntax = match syntax {
         // The CMD fallback has no argument reader.
-        None => return unparsed_line(project_root, cwd),
+        None => return vec![parse_failed_ask(true)],
         Some(LaunchSyntax::Posix(syntax)) => syntax,
         Some(LaunchSyntax::PowerShell { legacy }) => {
-            let asks = super::powershell::policy::permission_asks(
+            return super::powershell::policy::permission_asks(
                 command,
                 project_root,
                 cwd,
                 legacy,
                 read_exemption,
-            );
-            return name_directories(
-                asks,
-                &resolve_existing(project_root),
-                &resolve_existing(cwd),
             );
         }
     };
@@ -332,7 +327,7 @@ pub fn scan_with_project_root(
     cwd: &Path,
 ) -> Vec<PermissionAsk> {
     if !crate::agent_child_env::bash_launch_locale_is_safe(None) {
-        return unparsed_line(project_root, cwd);
+        return vec![parse_failed_ask(true)];
     }
     scan_with_read_exemption(
         command,
@@ -354,7 +349,7 @@ pub fn scan_with_project_root_for_sandbox(
         if matches!(syntax, Some(LaunchSyntax::Posix(_)))
             && !crate::agent_child_env::bash_launch_locale_is_safe(None)
         {
-            return unparsed_line(project_root, cwd);
+            return vec![parse_failed_ask(true)];
         }
         scan_in_launch_shell(
             command,
@@ -519,39 +514,41 @@ fn scan_with_cdpath(
     name_directories(asks, &project_root, &cwd)
 }
 
-/// Add the known outside folders to each unreadable ask. A folder that has
-/// its own ask is not named again.
+/// Add the starting folder to the targets of each unreadable ask, and name the
+/// folders of these targets. A folder that has its own ask is not added again.
 fn name_directories(
     mut asks: Vec<PermissionAsk>,
     project_root: &Path,
     cwd: &Path,
 ) -> Vec<PermissionAsk> {
-    let asked: Vec<String> = asks
+    let external: Vec<PermissionAsk> = asks
         .iter()
         .filter(|ask| ask.kind == PermissionKind::ExternalDirectory)
-        .flat_map(|ask| ask.patterns.iter().cloned())
+        .cloned()
         .collect();
-    let start = external_target(project_root, cwd, AccessOperation::Write, None);
+    let start = external_target(project_root, cwd, AccessOperation::Write, None).filter(|start| {
+        !external
+            .iter()
+            .flat_map(|ask| &ask.targets)
+            .any(|target| same_external_target(target, start))
+    });
     for ask in asks.iter_mut().filter(|ask| ask.unreadable) {
+        if let Some(start) = &start {
+            ask.targets
+                .retain(|target| !same_external_target(target, start));
+            ask.targets.insert(0, start.clone());
+        }
         let mut directories = Vec::new();
-        for grant in start.iter().chain(&ask.targets) {
-            let pattern = external_pattern(grant);
-            if !asked.contains(&pattern) && !directories.contains(&pattern) {
+        for pattern in ask.targets.iter().map(external_pattern) {
+            if !external.iter().any(|ask| ask.patterns.contains(&pattern))
+                && !directories.contains(&pattern)
+            {
                 directories.push(pattern);
             }
         }
-        ask.directories = directories;
+        ask.directories = Some(directories);
     }
     asks
-}
-
-/// The ask for a line that is not parsed at all. Its folder is still known.
-fn unparsed_line(project_root: &Path, cwd: &Path) -> Vec<PermissionAsk> {
-    name_directories(
-        vec![parse_failed_ask(true)],
-        &resolve_existing(project_root),
-        &resolve_existing(cwd),
-    )
 }
 
 /// `path_syntax` is the shell whose builtin names run without a `PATH`
@@ -1638,7 +1635,7 @@ fn scan_at_depth(
             always: Vec::new(),
             reason: Some(UNKNOWN_CWD_PERMISSION_REASON.into()),
             unreadable: false,
-            directories: Vec::new(),
+            directories: None,
             copy_budget_only: false,
             targets: Vec::new(),
         });
@@ -1665,7 +1662,7 @@ pub(super) fn parse_failed_ask(unreadable: bool) -> PermissionAsk {
         always: Vec::new(),
         reason: None,
         unreadable,
-        directories: Vec::new(),
+        directories: None,
         copy_budget_only: false,
         targets: Vec::new(),
     }
@@ -4525,7 +4522,7 @@ fn push_bash_ask(
             always: vec![format!("{stable} *")],
             reason: None,
             unreadable: false,
-            directories: Vec::new(),
+            directories: None,
             copy_budget_only: false,
             targets: Vec::new(),
         },
@@ -4624,7 +4621,7 @@ fn push_scoped_external_path(
             always: vec![pattern],
             reason: None,
             unreadable: false,
-            directories: Vec::new(),
+            directories: None,
             copy_budget_only: false,
             targets: vec![grant],
         },
@@ -5973,7 +5970,7 @@ mod tests {
             always: vec![pattern.into()],
             reason: None,
             unreadable: false,
-            directories: Vec::new(),
+            directories: None,
             copy_budget_only: false,
             targets: vec![target],
         };

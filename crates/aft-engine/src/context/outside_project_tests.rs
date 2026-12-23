@@ -342,7 +342,7 @@ fn refuse_applies_to_shells_that_keep_their_outside_asks() {
         always: vec![pattern],
         reason: None,
         unreadable: false,
-        directories: Vec::new(),
+        directories: None,
         copy_budget_only: false,
         targets: vec![AccessGrant {
             path: f.target.clone(),
@@ -438,6 +438,45 @@ fn outside_project_still_checks_known_writes_on_an_unreadable_shell_line() {
     assert!(asks.iter().flat_map(|ask| &ask.targets).any(|grant| {
         grant.path == target && grant.operation == access_policy::AccessOperation::Write
     }));
+}
+
+#[cfg(unix)]
+#[test]
+fn outside_project_refuses_an_unreadable_line_in_an_outside_working_folder() {
+    let f = Fixture::new();
+    let _temp = access_policy::temp::override_roots_for_test(Vec::new());
+    let _route = access_policy::ask_route_guard(Some(consent()));
+    let root = f.target.with_file_name("project");
+    let outside = f.target.with_file_name("outside-directory");
+    std::fs::create_dir(&outside).unwrap();
+    let outside = outside.canonicalize().unwrap();
+
+    // The second line also has a readable part, which asks for the folder.
+    for command in ["X=1 rm -rf build", "touch a; $X"] {
+        let scan = |cwd: &std::path::Path| {
+            let asks =
+                aft_shell::bash_permissions::scan::scan_with_project_root(command, &root, cwd);
+            assert!(asks.iter().any(|ask| ask.unreadable), "{command}: {asks:?}");
+            asks
+        };
+        f.set(OutsideProject::Refuse);
+        let error = f
+            .ctx
+            .filter_bash_outside_asks("outside", &mut scan(&outside), true)
+            .expect_err("the working folder is outside the project");
+        assert_eq!(error.data["code"], "path_outside_root", "{command}");
+        f.ctx
+            .filter_bash_outside_asks("outside", &mut scan(&root), true)
+            .expect("the project folder is not refused");
+
+        f.set(OutsideProject::Ask);
+        let mut asks = scan(&outside);
+        let before = serde_json::to_value(&asks).unwrap();
+        f.ctx
+            .filter_bash_outside_asks("outside", &mut asks, true)
+            .unwrap();
+        assert_eq!(serde_json::to_value(&asks).unwrap(), before, "{command}");
+    }
 }
 
 #[cfg(unix)]

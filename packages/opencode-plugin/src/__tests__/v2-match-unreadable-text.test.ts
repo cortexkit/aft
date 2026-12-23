@@ -133,7 +133,13 @@ async function runShell(
 }
 
 describe("OpenCode 2 with bash.match_unreadable_text", () => {
-  const unreadable = { kind: "bash", patterns: ["*"], always: [], unreadable: true };
+  const unreadable = {
+    kind: "bash",
+    patterns: ["*"],
+    always: [],
+    unreadable: true,
+    directories: [],
+  };
 
   test.each([
     "cd sub && git tag probe $(echo 1)",
@@ -407,6 +413,15 @@ describe("OpenCode 2 with bash.match_unreadable_text", () => {
     );
     expect(calls).toMatchObject([{ resources: [READABLE], save: always }]);
     expect(prompts).toHaveLength(0);
+  });
+
+  test("a line that the module did not read as Bash keeps the request of the scanner", async () => {
+    const { directories: _, ...notBash } = unreadable;
+    const on = await runShell(UNREADABLE, notBash, ALLOW_ALL_BUT_TAG);
+    const off = await runShell(UNREADABLE, notBash, ALLOW_ALL_BUT_TAG, { matchText: false });
+    expect(on.calls).toMatchObject([{ action: "shell", resources: ["*"] }]);
+    expect(on.prompts).toHaveLength(1);
+    expect(JSON.stringify(on.calls)).toBe(JSON.stringify(off.calls));
   });
 
   test("the setting off sends the request of the scanner", async () => {
