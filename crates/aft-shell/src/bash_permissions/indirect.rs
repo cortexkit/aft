@@ -54,6 +54,11 @@ impl CodeFile {
         self.location(cwd, project).is_some()
     }
 
+    /// The file as written, and the folder it is read from.
+    pub(super) fn written<'a>(&'a self, cwd: Option<&'a Path>) -> (&'a str, Option<&'a Path>) {
+        (&self.path, cwd.filter(|_| self.same_directory))
+    }
+
     /// The file's resolved path, read from `cwd` when relative and the code
     /// runs in the launcher's folder. `None` for a stream the shell serves
     /// (below `/dev` or `/proc`) or a relative path whose folder is unknown.

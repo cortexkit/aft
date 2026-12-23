@@ -425,6 +425,10 @@ fn audit2_a_process_folder_ask_offers_nothing_to_save() {
     let pattern = process["patterns"][0].as_str().unwrap();
     assert!(pattern.starts_with(&folder), "{process}");
     assert_eq!(process["always"], json!([]));
+    // `/proc` holds the folders of all processes.
+    let all = ask("/proc");
+    assert_eq!(all["patterns"], json!(["/proc/*"]));
+    assert_eq!(all["always"], json!([]));
     let through = ask("/proc/self/root/usr");
     assert_eq!(through["always"], through["patterns"]);
     assert_eq!(through["path"], "/usr");

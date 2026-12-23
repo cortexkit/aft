@@ -55,6 +55,8 @@ mod path_lookup;
 mod powershell;
 #[cfg(all(test, unix))]
 mod process_folder_answers_tests;
+#[cfg(all(test, target_os = "linux"))]
+mod process_folder_tests;
 mod readability;
 #[cfg(test)]
 mod readability_tests;
@@ -228,7 +230,8 @@ impl PermissionAsk {
 
     /// Let an answer for a folder reached through `/proc/self` or its kin
     /// cover this call only. The next command is another process and finds
-    /// another folder there. An empty `always` is what a host reads as
+    /// another folder there. The same goes for `/proc`, which holds the
+    /// folders of all processes. An empty `always` is what a host reads as
     /// "nothing to save".
     fn keep_process_folders_unsaved(&mut self) {
         if self.kind == PermissionKind::ExternalDirectory
