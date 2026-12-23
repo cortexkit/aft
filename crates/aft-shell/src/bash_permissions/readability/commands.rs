@@ -196,13 +196,18 @@ impl Checker<'_> {
                     // The read builtin runs no external command, so it may
                     // use a temporary IFS.
                     let is_read_builtin = head == "read" && !self.functions.contains("read");
-                    self.assignment(
+                    let assignment = self.assignment(
                         child,
                         Assignment::Inline {
                             builtin_read: is_read_builtin,
                         },
                         local,
-                    )?;
+                    );
+                    // An unknown variable makes the line unreadable. It does
+                    // not change the words of the command after it.
+                    if matches!(mode, CommandCheck::Full) {
+                        assignment?;
+                    }
                 }
                 "file_redirect" | "heredoc_redirect" | "herestring_redirect" => {
                     redirected = true;
