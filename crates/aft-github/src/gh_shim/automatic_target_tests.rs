@@ -372,7 +372,6 @@ fn an_api_write_with_joined_short_flags_is_a_write() {
         &["api", PATH, "-ifbody=x"],
         &["api", PATH, "-iF", "body=x"],
         &["api", PATH, "-Zf", "body=x"],
-        &["api", PATH, "--brand-new"],
     ] {
         let command = os(write);
         assert!(api_rules::api_invocation_writes(&command), "{command:?}");

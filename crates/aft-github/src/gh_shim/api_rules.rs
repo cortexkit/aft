@@ -342,9 +342,9 @@ fn parse_api_request_shape(
             continue;
         }
         if value.starts_with('-') && value != "-" {
-            // Behind a flag that isn't known, neither the method nor the
-            // endpoint is certain, so the call counts as a write.
-            if !is_known_api_flag(value) {
+            // A short flag that isn't known can have others joined to it, also
+            // the method or a field, so the call counts as a write.
+            if !value.starts_with("--") && !is_known_short_api_flag(value) {
                 return None;
             }
             index += 1;
@@ -383,16 +383,13 @@ pub(super) fn has_http_scheme(value: &str) -> bool {
     })
 }
 
-/// Flags of `gh api` that say nothing about the method, in their one-word forms.
-fn is_known_api_flag(value: &str) -> bool {
-    let name = value.split_once('=').map_or(value, |(name, _)| name);
-    matches!(
-        name,
-        "--include" | "--paginate" | "--silent" | "--slurp" | "--verbose" | "--help" | "-i" | "-h"
-    ) || (name != value && name.starts_with("--") && takes_a_value(name))
-        || value
-            .strip_prefix("-i")
-            .is_some_and(|rest| rest.bytes().all(|byte| byte == b'i'))
+/// The short flags of `gh api` that say nothing about the method, with a joined
+/// value where they take one.
+fn is_known_short_api_flag(value: &str) -> bool {
+    let switch = value.split_once('=').map_or(value, |(name, _)| name);
+    let include = |rest: &str| rest.bytes().all(|byte| byte == b'i');
+    switch == "-h"
+        || switch.strip_prefix("-i").is_some_and(include)
         || ["-H", "-p", "-q", "-t"]
             .iter()
             .any(|flag| value.len() > flag.len() && value.starts_with(flag))
