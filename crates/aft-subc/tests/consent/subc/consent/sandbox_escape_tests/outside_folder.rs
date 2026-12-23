@@ -157,13 +157,10 @@ async fn sandbox_escape_outside_folder_keeps_every_floor_before_the_card() {
         ("cp x ~/.ssh/config".into(), "path_access_denied"),
         ("rsync -a ~/ x".into(), "path_access_denied"),
         (
-            "zip r.zip ~/.config/gh/hosts.yml".into(),
+            "zip r.zip ~/.gnupg/pubring.kbx".into(),
             "path_access_denied",
         ),
-        (
-            format!("cp x ~/{folder}/link/copy"),
-            "path_access_denied",
-        ),
+        (format!("cp x ~/{folder}/link/copy"), "path_access_denied"),
         (
             format!("cp ~/{folder}/notes/key copy"),
             "path_access_denied",

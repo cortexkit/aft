@@ -968,7 +968,8 @@ fn scan_at_depth(
         let program = program_name(decoded, names);
         let head = basename(program.as_ref());
         parts[0].text = head.to_owned();
-        // The words as typed, for the patterns that host rules match.
+        // The words as typed, so permission patterns keep the command's own
+        // spelling.
         let typed: Vec<String> = parts.iter().map(|part| part.text.clone()).collect();
         #[cfg(unix)]
         if depth == 0
