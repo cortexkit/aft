@@ -78,6 +78,15 @@ impl BgTaskRegistry {
         tasks
     }
 
+    /// Whether this registry holds a task started under `scope`, finished or
+    /// not. Reads no task state, so it never waits for a running stop.
+    pub fn holds_scope_tasks(&self, scope: &subc_protocol::scope::ScopeStamp) -> bool {
+        let key = task_records::ScopeKey::from_stamp(scope);
+        self.task_arcs()
+            .iter()
+            .any(|task| task.scope_key.as_ref() == Some(&key))
+    }
+
     /// The members of an owner's pause (see [`Self::begin_scope_pause`])
     /// that are still running, which the pause must not report as done.
     pub fn unstopped_pause_members(&self, members: &HashSet<String>) -> Vec<String> {

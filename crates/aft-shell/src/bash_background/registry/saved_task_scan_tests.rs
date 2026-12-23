@@ -416,6 +416,8 @@ fn saved_task_scan_scope_pause_does_not_wait_for_a_task_of_another_scope() {
     }
     let being_stopped = registry.task(&task_id(1)).unwrap();
     let stopping = being_stopped.lock_state().unwrap();
+    assert!(registry.holds_scope_tasks(&wanted));
+    assert!(!registry.holds_scope_tasks(&scope("nobody")));
     let (sent, members) = std::sync::mpsc::channel();
     let pausing = registry.clone();
     let caller = std::thread::spawn(move || {

@@ -165,8 +165,14 @@ fn stop_scope(
             #[cfg(all(test, unix))]
             observe_remote_pause(RemotePauseEvent::Deadline(deadline));
         }
+        // Each registry is stopped on a thread of its own. Most of a hundred
+        // open projects hold nothing of this scope, and starting a thread
+        // for each of them took longer than the rest of the call.
         let stopped = crate::bash_background::registry::stop_tasks_in_parallel(
-            all_registries.iter().zip(&members),
+            all_registries
+                .iter()
+                .zip(&members)
+                .filter(|((registry, _), _)| registry.holds_scope_tasks(scope)),
             |((registry, from_saved_record), members)| {
                 (
                     registry,
