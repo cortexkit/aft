@@ -793,6 +793,56 @@ fn db_hints_native_sandbox_reads_allowed_schema_and_refuses_denied_schema() {
 }
 
 #[test]
+fn native_sandbox_lets_macos_cargo_fetch_through_git_unless_configured() {
+    skip_if_landlock_absent!();
+    let fixture = tempfile::tempdir().unwrap();
+    let project = fixture.path().join("project");
+    let storage = fixture.path().join("artifacts");
+    // A strict head's commands don't inherit CARGO_HOME, so use the folder that
+    // Cargo reads with and without it.
+    let home = fixture.path().join("home");
+    let cargo_home = home.join(".cargo");
+    for folder in [&project, &storage, &cargo_home] {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    let mut aft = AftProcess::spawn_with_env(&[
+        ("HOME", OsStr::new(&home)),
+        ("CARGO_HOME", OsStr::new(&cargo_home)),
+    ]);
+    let configured = configure_native(&mut aft, &project, &storage, true);
+    assert_eq!(configured["success"], true, "{configured:?}");
+    let setting = |aft: &mut AftProcess, id: &str, env: Value| {
+        let response = foreground_env(aft, id, env);
+        assert_eq!(response["status"], "completed", "{response:?}");
+        response["output"]
+            .as_str()
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("CARGO_NET_GIT_FETCH_WITH_CLI="))
+            .map(str::to_owned)
+    };
+
+    let expected = cfg!(target_os = "macos").then(|| "true".to_string());
+    assert_eq!(setting(&mut aft, "cargo-git-default", json!({})), expected);
+    assert_eq!(
+        setting(
+            &mut aft,
+            "cargo-git-requested",
+            json!({ "CARGO_NET_GIT_FETCH_WITH_CLI": "false" })
+        )
+        .as_deref(),
+        Some("false")
+    );
+    std::fs::write(
+        cargo_home.join("config.toml"),
+        "[net]\ngit-fetch-with-cli = false\n",
+    )
+    .unwrap();
+    assert_eq!(setting(&mut aft, "cargo-git-configured", json!({})), None);
+    assert!(aft.shutdown().success());
+}
+
+#[test]
 fn native_sandbox_filters_ambient_environment_but_disabled_mode_preserves_it() {
     skip_if_landlock_absent!();
     let fixture = tempfile::tempdir().unwrap();

@@ -15,6 +15,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::config::Config;
 
+#[cfg(unix)]
+pub(crate) mod cargo_git_fetch;
 pub(crate) mod gradle_home;
 pub(crate) use gradle_home::launcher_environment;
 mod launch_names;
