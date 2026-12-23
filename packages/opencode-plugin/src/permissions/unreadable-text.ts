@@ -598,7 +598,7 @@ class ShellText {
     this.depth--;
   }
 
-  /** `$((...))` has no commands, and its `<<` starts no here-document. */
+  /** Skip `$((...))`, whose `<<` starts no here-document, if it has no command in it. */
   private arithmetic(): boolean {
     if (this.look(1) !== "(") return false;
     let open = 0;
@@ -606,6 +606,7 @@ class ShellText {
       spend(1);
       const text = this.chars[at]?.text ?? "";
       if (/['"`;\n]/.test(text)) return false;
+      if (text === "$" && this.chars[at + 1]?.text === "(") return false;
       if (text === "(") open++;
       if (text === ")" && --open === 1) {
         if (this.chars[at + 1]?.text !== ")") return false;
