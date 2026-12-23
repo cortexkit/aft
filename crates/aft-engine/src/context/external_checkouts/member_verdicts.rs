@@ -159,7 +159,7 @@ impl MemberVerdicts {
             };
             match admitted {
                 Some(admitted) => denied += usize::from(!admitted),
-                None => dynamic.push(record.path.clone()),
+                None => dynamic.push(record.path.to_vec()),
             }
             let index = members
                 .binary_search(&member)
@@ -200,7 +200,7 @@ fn fingerprint(record: &PathRecord) -> u64 {
     KEY.hash_one((
         &record.path,
         std::mem::discriminant(&record.kind),
-        &record.link,
+        record.link.as_slice(),
         record.content,
         record.stat.file_id,
         record.stat.device,

@@ -44,6 +44,10 @@ pub(super) fn process_owners() -> (Value, u64) {
             "project_content_storage_roots",
             aft_base::project_content::storage_roots_memory(),
         ),
+        (
+            "path_names",
+            aft_index::data_layer::owner_memory::path_names_memory(),
+        ),
         ("applicability_root_metrics", applicability_metrics),
         ("applicability_completed_snapshots", applicability_snapshots),
         ("shell_task_records", shell_records),
@@ -142,6 +146,7 @@ mod tests {
             assert!(owners[name].is_object(), "no owner is named {name}");
         }
         for name in [
+            "path_names",
             "applicability_completed_snapshots",
             "shell_task_records",
             "detached_drop_queue",

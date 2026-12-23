@@ -83,7 +83,7 @@ impl Fixture {
             .map(|(index, record)| {
                 let file = std::str::from_utf8(&record.path).unwrap();
                 (
-                    record.path.clone(),
+                    record.path.to_vec(),
                     published.state.fragment(index),
                     published.graph.fragment_digest(file).unwrap(),
                 )

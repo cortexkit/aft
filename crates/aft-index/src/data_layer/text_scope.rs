@@ -252,7 +252,7 @@ impl ViewScope {
         let published = state.paths()[range]
             .iter()
             .filter(|record| record.kind != PathKind::Symlink)
-            .filter(|record| !self.changed.contains_key(&record.path))
+            .filter(|record| !self.changed.contains_key(record.path.as_slice()))
             .filter(|record| {
                 admits_data_path(self.close_cortexkit_data, self.view.root(), &record.path)
             })

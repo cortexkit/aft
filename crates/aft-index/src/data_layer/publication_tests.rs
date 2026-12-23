@@ -30,6 +30,8 @@ use super::graph_store::{known_sections, write_segment, StoredSlices};
 use super::incremental::LiveCheckout;
 use crate::callgraph_store::join::CallgraphBlob;
 
+mod golden_segment;
+
 /// Every parsed file's content record, by the parse key its parse carries.
 type Records = HashMap<String, (RecordKey, Arc<ContentRecord>)>;
 type Fragments = BTreeMap<String, FragmentKey>;
@@ -103,13 +105,13 @@ fn checkout(files: &[(&str, &str)], links: &[(&str, &str)]) -> Fixture {
         let content = ContentKey::of(bytes);
         let language = language_for(path, bytes).unwrap_or_default();
         records.push(PathRecord {
-            path: path.as_bytes().to_vec(),
+            path: (*path).into(),
             mode: 0o100_644,
             kind: PathKind::Text,
             content,
-            link: Vec::new(),
-            stat: StatEvidence::default(),
-            language: language.clone(),
+            link: Vec::new().into(),
+            stat: StatEvidence::default().into(),
+            language: language.as_str().into(),
         });
         if language.is_empty() {
             continue;
@@ -133,13 +135,13 @@ fn checkout(files: &[(&str, &str)], links: &[(&str, &str)]) -> Fixture {
     }
     for (path, target) in links {
         records.push(PathRecord {
-            path: path.as_bytes().to_vec(),
+            path: (*path).into(),
             mode: 0o120_000,
             kind: PathKind::Symlink,
             content: ContentKey::of(target.as_bytes()),
-            link: target.as_bytes().to_vec(),
-            stat: StatEvidence::default(),
-            language: String::new(),
+            link: target.as_bytes().to_vec().into(),
+            stat: StatEvidence::default().into(),
+            language: "".into(),
         });
     }
     records.sort_by(|a, b| a.path.cmp(&b.path));
@@ -387,13 +389,13 @@ fn changed(before: &CheckoutInputs, after: &CheckoutInputs) -> BTreeSet<String> 
         match after.state.get(&record.path) {
             Some(now) if same(record, now) => {}
             _ => {
-                out.insert(String::from_utf8(record.path.clone()).unwrap());
+                out.insert(String::from_utf8(record.path.to_vec()).unwrap());
             }
         }
     }
     for record in after.state.paths() {
         if before.state.get(&record.path).is_none() {
-            out.insert(String::from_utf8(record.path.clone()).unwrap());
+            out.insert(String::from_utf8(record.path.to_vec()).unwrap());
         }
     }
     out

@@ -132,3 +132,7 @@ crates/aft-github/fixtures/gh_shim/** -text
 crates/aft-github/fixtures/gh_shim/plexus-contract/** text eol=lf
 crates/aft-github/fixtures/gh_shim/plexus-bindings-contract/** text eol=lf
 crates/aft-github/fixtures/test-vectors/** -text
+# A checkout state and a call-graph segment written by an older build, compared
+# byte for byte with what this build writes.
+crates/aft-store/tests/fixtures/checkout_state/** binary
+crates/aft-index/tests/fixtures/graph_segment/** binary

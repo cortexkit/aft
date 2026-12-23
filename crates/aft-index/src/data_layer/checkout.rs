@@ -35,7 +35,7 @@ use super::callgraph::{CheckoutInputs, EncodedResolution, FileResolution};
 use super::content::language_for_extraction;
 #[cfg(test)]
 use super::content::EXTRACTOR_VERSION;
-use super::graph_store::{Held, SectionsWriter, StoredSlices};
+use super::graph_store::{Held, SectionsWriter, StoredFile, StoredSlices};
 use super::incremental::{LiveCheckout, UpdateError, UpdateStats};
 use super::overlay::{CacheKey, OverlaySlices, PreparedSlice};
 use super::query::{SliceReader, SliceSource};
@@ -102,6 +102,8 @@ pub(super) mod publication_tests;
 pub(super) mod refresh_cost_measure;
 #[cfg(test)]
 mod resume_tests;
+#[cfg(test)]
+mod shared_names_tests;
 #[cfg(test)]
 mod todo_tests;
 
@@ -847,8 +849,8 @@ impl ChangeContent {
         }
         Arc::new(Self {
             source: Mutex::new(Some(Arc::new(RecordedSource {
-                path: record.path.clone(),
-                language: record.language.clone(),
+                path: record.path.to_vec(),
+                language: record.language.to_string(),
                 content: record.content,
                 bytes,
             }))),
@@ -1503,8 +1505,8 @@ impl Checkout {
             .map(|record| PathRecord {
                 language: collected
                     .languages
-                    .get(&record.path)
-                    .cloned()
+                    .get(record.path.as_slice())
+                    .map(|language| language.as_str().into())
                     .unwrap_or_default(),
                 ..record.clone()
             })
@@ -1863,7 +1865,7 @@ impl Checkout {
         let records = sibling
             .paths()
             .iter()
-            .map(|record| match scanned.state.get(&record.path) {
+            .map(|record| match scanned.state.get(record.path.as_slice()) {
                 Some(now) if same_member(record, now) => PathRecord {
                     stat: now.stat,
                     ..record.clone()
@@ -3108,19 +3110,16 @@ impl Published {
             let Some(fragment) = state.fragment(index) else {
                 if graph_built
                     && is_unparsed(record)
-                    && !state.skipped_parses().contains_key(&record.path)
+                    && !state.skipped_parses().contains_key(record.path.as_slice())
                 {
-                    unparsed.insert(record.path.clone());
+                    unparsed.insert(record.path.to_vec());
                 }
                 continue;
             };
-            let Ok(path) = std::str::from_utf8(&record.path) else {
-                continue;
-            };
-            let key = crate::data_layer::content::record_key(record.content, &record.language);
-            files.push((
-                path.to_string(),
-                key.digest().to_string(),
+            // A path that is not UTF-8 is never parsed.
+            files.extend(StoredFile::new(
+                record.path.clone(),
+                crate::data_layer::content::record_key(record.content, &record.language),
                 FragmentKey::from_digest(fragment),
             ));
         }
@@ -3128,7 +3127,7 @@ impl Published {
         // alone. Missing records or fragments also make the graph unbuilt;
         // the checkout's own bind builds it again (see `needs_build`), while a read-only bind
         // answers text alone instead of failing.
-        let (graph, graph_built) = match StoredSlices::open_files_if_held(segments.clone(), &files)
+        let (graph, graph_built) = match StoredSlices::open_files_if_held(segments.clone(), files)
             .map_err(DataError::Store)?
         {
             Held::All(graph) => (graph, graph_built),
@@ -3137,7 +3136,7 @@ impl Published {
                     "index store call graph of {} needs a rebuild: {what}",
                     root.display()
                 );
-                let graph = match StoredSlices::open_files_if_held(segments.clone(), &[])
+                let graph = match StoredSlices::open_files_if_held(segments.clone(), Vec::new())
                     .map_err(DataError::Store)?
                 {
                     Held::All(graph) => graph,
@@ -3677,7 +3676,7 @@ impl ViewGraphFiles<'_> {
         }
         let (record, fragment) = self.published.identity_of(path)?;
         Some(GraphIdentity {
-            record: record.to_string(),
+            record: record.digest().to_string(),
             fragment: Some(format!("{fragment:?}")),
             digest: None,
         })
@@ -3695,7 +3694,7 @@ impl ViewGraphFiles<'_> {
             return Ok(None);
         };
         Ok(Some(GraphIdentity {
-            record: record.to_string(),
+            record: record.digest().to_string(),
             fragment: Some(format!("{fragment:?}")),
             digest: self.published.fragment_digest(path)?,
         }))
@@ -4177,7 +4176,7 @@ impl Collected {
             };
             match &stored.data {
                 RecordBody::Config { source } => {
-                    configs.insert(record.path.clone(), Arc::from(source.as_slice()));
+                    configs.insert(record.path.to_vec(), Arc::from(source.as_slice()));
                 }
                 RecordBody::Parsed { .. } => {
                     converts
@@ -4246,7 +4245,7 @@ impl Collected {
             };
             match &entry.kind {
                 StagedKind::Config(source) => {
-                    configs.insert(record.path.clone(), Arc::clone(source));
+                    configs.insert(record.path.to_vec(), Arc::clone(source));
                 }
                 StagedKind::Parsed {
                     converts: true,
@@ -4821,41 +4820,7 @@ impl CheckoutView {
 
 #[doc(hidden)]
 pub use super::todo_counts::{PathTodoCounts, PathTodos, TodoSummary};
-
-/// One entry per path, replaced on edits and reused across publications by
-/// record key. Limits bound both entry overhead and unusually long paths.
-#[derive(Default)]
-struct TodoCountMemo {
-    entries: HashMap<Vec<u8>, (RecordKey, PathTodoCounts)>,
-    path_bytes: usize,
-}
-
-aft_store::heap_bytes_none!(PathTodoCounts);
-aft_store::heap_bytes_of_fields!(TodoCountMemo {
-    entries,
-    path_bytes
-});
-
-impl TodoCountMemo {
-    const MAX_ENTRIES: usize = 16_384;
-    const MAX_PATH_BYTES: usize = 1_048_576;
-
-    fn insert(&mut self, path: &[u8], key: RecordKey, counts: PathTodoCounts) {
-        if path.len() > Self::MAX_PATH_BYTES {
-            return;
-        }
-        if !self.entries.contains_key(path) {
-            if self.entries.len() == Self::MAX_ENTRIES
-                || self.path_bytes + path.len() > Self::MAX_PATH_BYTES
-            {
-                self.entries.clear();
-                self.path_bytes = 0;
-            }
-            self.path_bytes += path.len();
-        }
-        self.entries.insert(path.to_vec(), (key, counts));
-    }
-}
+use super::todo_counts::{TodoCountMemo, TodoEntry};
 
 impl Checkout {
     #[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
@@ -4864,7 +4829,7 @@ impl Checkout {
         use aft_store::heap::HeapBytes as _;
         let memo = self.todo_counts.lock().unwrap();
         (
-            memo.entries.len(),
+            memo.len(),
             memo.heap_bytes(&mut aft_store::heap::Seen::new()),
         )
     }
@@ -4914,17 +4879,11 @@ impl Checkout {
                 })
                 .collect::<Vec<_>>()
         };
-        let mut counts = {
-            let memo = self.todo_counts.lock().expect("no panics while holding it");
-            paths
-                .iter()
-                .zip(&keys)
-                .map(|(path, key)| {
-                    let (cached_key, counts) = memo.entries.get(path)?;
-                    (Some(cached_key) == key.as_ref()).then(|| counts.clone())
-                })
-                .collect::<Vec<_>>()
-        };
+        let mut counts = self
+            .todo_counts
+            .lock()
+            .expect("no panics while holding it")
+            .get_all(paths, &keys);
         let missing = paths
             .iter()
             .zip(&counts)
@@ -4933,17 +4892,24 @@ impl Checkout {
             .collect::<Vec<_>>();
         if !missing.is_empty() {
             let mut found = self.todo_markers(view, &missing, max_len)?.into_iter();
-            let mut memo = self.todo_counts.lock().expect("no panics while holding it");
+            let mut decoded = Vec::new();
             for ((path, key), counts) in paths.iter().zip(keys).zip(&mut counts) {
                 if counts.is_some() {
                     continue;
                 }
                 let summary = PathTodoCounts::from(found.next().expect("one result per path"));
-                if let (Some(key), PathTodoCounts::Recorded(_)) = (key, &summary) {
-                    memo.insert(path, key, summary.clone());
+                if let (Some(key), PathTodoCounts::Recorded(summary)) = (key, &summary) {
+                    // A path with a key is one of the view's.
+                    if let Some(record) = view.current_state().get(path) {
+                        decoded.push(TodoEntry::new(record.path.clone(), key, summary.as_ref()));
+                    }
                 }
                 *counts = Some(summary);
             }
+            self.todo_counts
+                .lock()
+                .expect("no panics while holding it")
+                .insert_all(decoded);
             self.touch_memory();
         }
         Ok(counts
@@ -5961,7 +5927,7 @@ pub fn other() { callee(); }
         let mut records = HashMap::new();
         let mut encoded = ContentSectionsBuilder::default();
         for index in 0..state.paths().len() {
-            let path = state.paths()[index].path.clone();
+            let path = state.paths()[index].path.to_vec();
             let Some(language) = collected.languages.get(&path) else {
                 continue;
             };
@@ -8826,7 +8792,7 @@ pub fn other() { callee(); }
             .cloned()
             .map(|mut record| {
                 if !record.language.is_empty() {
-                    record.language.push_str("-older");
+                    record.language = format!("{}-older", record.language).into();
                 }
                 record
             })

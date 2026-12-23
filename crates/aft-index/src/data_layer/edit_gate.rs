@@ -178,13 +178,13 @@ impl Files {
             .entries
             .iter()
             .map(|(path, (content, language, _))| PathRecord {
-                path: path.as_bytes().to_vec(),
+                path: path.as_str().into(),
                 mode: 0o100_644,
                 kind: PathKind::Text,
                 content: *content,
-                link: Vec::new(),
-                stat: StatEvidence::default(),
-                language: language.clone(),
+                link: Vec::new().into(),
+                stat: StatEvidence::default().into(),
+                language: language.as_str().into(),
             })
             .collect();
         let state = CheckoutState::new(Vec::new(), Digest128::of(b""), records)

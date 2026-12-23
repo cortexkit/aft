@@ -36,7 +36,7 @@ impl CallGraphFiles for ViewGraphFiles<'_> {
         let mut paths = self
             .published
             .parsed_files()
-            .map(|(path, _)| path.clone())
+            .map(|(path, _)| path.to_string())
             .collect::<BTreeSet<_>>();
         if let Some(refreshed) = self.refreshed {
             for path in &refreshed.removed {

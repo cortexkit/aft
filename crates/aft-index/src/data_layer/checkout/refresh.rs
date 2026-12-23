@@ -588,8 +588,10 @@ impl Checkout {
                         };
                         let refreshed = RefreshedFile {
                             resolution,
-                            parse: (graph.record_key_of(file) != Some(key.as_str()))
-                                .then_some(parse),
+                            parse: (!graph
+                                .record_key_of(file)
+                                .is_some_and(|stored| stored.digest().is_spelled(&key)))
+                            .then_some(parse),
                         };
                         Ok(Some((
                             PreparedSlice::of(&slice, &key, &cached_as),

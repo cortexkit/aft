@@ -13,6 +13,8 @@ use crate::content::DecodeError;
 use crate::content::codec::{Decoder, Encoder};
 use crate::family::record::RecordError;
 use crate::ids::{ContentKey, Digest128};
+use crate::language::LanguageName;
+use crate::names::{NameBatch, PathName};
 
 /// What a stat call said about a file when its content was last read.
 ///
@@ -35,6 +37,109 @@ pub struct StatEvidence {
     pub journal: Option<u64>,
     /// When the stat was taken.
     pub observed_ns: i64,
+}
+
+/// [`StatEvidence`] as a checkout's record keeps it: the optional fields share
+/// one byte that says which are there, instead of eight bytes each.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct RecordStat {
+    pub size: u64,
+    pub mtime_ns: i64,
+    pub ctime_ns: i64,
+    pub file_id: u64,
+    pub device: u64,
+    pub observed_ns: i64,
+    // Zero when absent, so equal evidence is equal field by field.
+    birth_ns: i64,
+    usn: u64,
+    journal: u64,
+    present: u8,
+}
+
+impl RecordStat {
+    const BIRTH: u8 = 1;
+    const USN: u8 = 2;
+    const JOURNAL: u8 = 4;
+
+    #[must_use]
+    pub fn evidence(&self) -> StatEvidence {
+        let has = |field| self.present & field != 0;
+        StatEvidence {
+            size: self.size,
+            mtime_ns: self.mtime_ns,
+            ctime_ns: self.ctime_ns,
+            birth_ns: has(Self::BIRTH).then_some(self.birth_ns),
+            file_id: self.file_id,
+            device: self.device,
+            usn: has(Self::USN).then_some(self.usn),
+            journal: has(Self::JOURNAL).then_some(self.journal),
+            observed_ns: self.observed_ns,
+        }
+    }
+
+    /// See [`StatEvidence::proves_unchanged`].
+    #[must_use]
+    pub fn proves_unchanged(&self, now: &StatEvidence) -> bool {
+        self.evidence().proves_unchanged(now)
+    }
+}
+
+impl From<StatEvidence> for RecordStat {
+    fn from(stat: StatEvidence) -> Self {
+        let bit = |there: bool, field| if there { field } else { 0 };
+        Self {
+            size: stat.size,
+            mtime_ns: stat.mtime_ns,
+            ctime_ns: stat.ctime_ns,
+            file_id: stat.file_id,
+            device: stat.device,
+            observed_ns: stat.observed_ns,
+            birth_ns: stat.birth_ns.unwrap_or(0),
+            usn: stat.usn.unwrap_or(0),
+            journal: stat.journal.unwrap_or(0),
+            present: bit(stat.birth_ns.is_some(), Self::BIRTH)
+                | bit(stat.usn.is_some(), Self::USN)
+                | bit(stat.journal.is_some(), Self::JOURNAL),
+        }
+    }
+}
+
+impl std::fmt::Debug for RecordStat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.evidence().fmt(f)
+    }
+}
+
+/// A symbolic link's target bytes; empty for every other kind of path, and
+/// then nothing is allocated.
+#[derive(Clone, PartialEq, Eq, Default)]
+pub struct LinkTarget(Option<Box<Box<[u8]>>>);
+
+impl LinkTarget {
+    #[must_use]
+    pub fn as_slice(&self) -> &[u8] {
+        self.0.as_deref().map_or(&[], |target| target)
+    }
+}
+
+impl std::ops::Deref for LinkTarget {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl From<Vec<u8>> for LinkTarget {
+    fn from(target: Vec<u8>) -> Self {
+        Self((!target.is_empty()).then(|| Box::new(target.into_boxed_slice())))
+    }
+}
+
+impl std::fmt::Debug for LinkTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        String::from_utf8_lossy(self).fmt(f)
+    }
 }
 
 /// What AFT knows about a path's bytes.
@@ -97,17 +202,17 @@ impl PathKind {
 pub struct PathRecord {
     /// The path relative to the checkout root, `/`-separated, exactly as
     /// the filesystem spells it.
-    pub path: Vec<u8>,
+    pub path: PathName,
     /// The Unix mode bits Git records, or zero.
     pub mode: u32,
     pub kind: PathKind,
     pub content: ContentKey,
     /// A symlink's target bytes, exactly as stored in the link; empty for
     /// every other kind.
-    pub link: Vec<u8>,
-    pub stat: StatEvidence,
+    pub link: LinkTarget,
+    pub stat: RecordStat,
     /// The language the file is parsed as, empty when it is not parsed.
-    pub language: String,
+    pub language: LanguageName,
 }
 
 const MAX_PATH_EDITS: usize = 1024;
@@ -117,7 +222,7 @@ const MAX_PATH_EDITS: usize = 1024;
 #[derive(Clone, Debug)]
 struct PathRecords {
     base: Arc<Vec<PathRecord>>,
-    edits: Arc<BTreeMap<Vec<u8>, Option<PathRecord>>>,
+    edits: Arc<BTreeMap<PathName, Option<PathRecord>>>,
     len: usize,
     flat: Arc<OnceLock<Vec<PathRecord>>>,
 }
@@ -144,7 +249,7 @@ impl PathRecords {
 
     fn base_position(&self, path: &[u8]) -> Option<usize> {
         self.base
-            .binary_search_by(|record| record.path.as_slice().cmp(path))
+            .binary_search_by(|record| (*record.path).cmp(path))
             .ok()
     }
 
@@ -160,33 +265,34 @@ impl PathRecords {
     }
 
     fn directory(&self, dir: &[u8]) -> impl Iterator<Item = &PathRecord> {
+        let mut prefix = dir.to_vec();
+        prefix.push(b'/');
+        // The first name after every name inside the folder.
+        let mut upper = dir.to_vec();
+        upper.push(b'/' + 1);
         let (range, bounds) = if dir.is_empty() {
             (
                 0..self.base.len(),
                 (std::ops::Bound::Unbounded, std::ops::Bound::Unbounded),
             )
         } else {
-            let mut prefix = dir.to_vec();
-            prefix.push(b'/');
-            let start = self.base.partition_point(|record| record.path < prefix);
+            let start = self.base.partition_point(|record| *record.path < *prefix);
             let end = start
                 + self.base[start..].partition_point(|record| record.path.starts_with(&prefix));
-            let mut upper = prefix.clone();
-            *upper.last_mut().expect("prefix ends with a slash") = b'/' + 1;
             (
                 start..end,
                 (
-                    std::ops::Bound::Included(prefix),
-                    std::ops::Bound::Excluded(upper),
+                    std::ops::Bound::Included(prefix.as_slice()),
+                    std::ops::Bound::Excluded(upper.as_slice()),
                 ),
             )
         };
-        Self::merge(self.base[range].iter(), self.edits.range(bounds))
+        Self::merge(self.base[range].iter(), self.edits.range::<[u8], _>(bounds))
     }
 
     fn merge<'a>(
         base: impl Iterator<Item = &'a PathRecord>,
-        edits: impl Iterator<Item = (&'a Vec<u8>, &'a Option<PathRecord>)>,
+        edits: impl Iterator<Item = (&'a PathName, &'a Option<PathRecord>)>,
     ) -> impl Iterator<Item = &'a PathRecord> {
         let mut base = base.peekable();
         let mut edits = edits.peekable();
@@ -224,7 +330,7 @@ impl PathRecords {
         paths
     }
 
-    fn apply(&mut self, changes: BTreeMap<Vec<u8>, Option<PathRecord>>) {
+    fn apply(&mut self, changes: BTreeMap<PathName, Option<PathRecord>>) {
         if changes.is_empty() {
             return;
         }
@@ -331,6 +437,8 @@ impl CheckoutState {
         {
             return Err(StateError::TooLong);
         }
+        // A scan gathers the records in a list that doubles as it grows.
+        paths.shrink_to_fit();
         Ok(Self {
             skipped_directories: Arc::default(),
             skipped_parses: Arc::default(),
@@ -499,7 +607,7 @@ impl CheckoutState {
     /// sorted base. The caller supplies a record under its own path.
     pub(crate) fn apply_scan_changes(
         &mut self,
-        changes: BTreeMap<Vec<u8>, Option<PathRecord>>,
+        changes: BTreeMap<PathName, Option<PathRecord>>,
     ) -> Result<(), StateError> {
         if changes.values().flatten().any(|record| {
             u32::try_from(record.path.len()).is_err()
@@ -530,7 +638,7 @@ impl CheckoutState {
             return Err(StateError::TooLong);
         }
         if self.paths.edits.is_empty() {
-            Arc::make_mut(&mut self.paths.base)[index].language = language;
+            Arc::make_mut(&mut self.paths.base)[index].language = language.into();
         } else {
             let path = self.paths()[index].path.clone();
             self.set_languages_at([(path.as_slice(), language)])?;
@@ -558,8 +666,8 @@ impl CheckoutState {
                 .filter(|record| record.language != language)
             {
                 let mut record = record.clone();
-                record.language = language;
-                changes.insert(path.to_vec(), Some(record));
+                record.language = language.into();
+                changes.insert(record.path.clone(), Some(record));
             }
         }
         self.paths.apply(changes);
@@ -576,7 +684,7 @@ impl CheckoutState {
     #[must_use]
     pub fn position(&self, path: &[u8]) -> Option<usize> {
         self.paths()
-            .binary_search_by(|record| record.path.as_slice().cmp(path))
+            .binary_search_by(|record| (*record.path).cmp(path))
             .ok()
     }
 
@@ -590,7 +698,7 @@ impl CheckoutState {
         let mut prefix = dir.to_vec();
         prefix.push(b'/');
         let paths = self.paths();
-        let start = paths.partition_point(|record| record.path.as_slice() < prefix.as_slice());
+        let start = paths.partition_point(|record| *record.path < *prefix);
         let end = start + paths[start..].partition_point(|record| record.path.starts_with(&prefix));
         start..end
     }
@@ -628,7 +736,7 @@ impl CheckoutState {
                 previous
                     .path
                     .iter()
-                    .zip(&record.path)
+                    .zip(record.path.iter())
                     .take_while(|(a, b)| a == b)
                     .count()
             });
@@ -638,7 +746,7 @@ impl CheckoutState {
             out.byte(record.kind.code());
             out.blob(record.content.digest().as_bytes());
             out.blob(&record.link);
-            let stat = &record.stat;
+            let stat = record.stat.evidence();
             let before = previous.map(|previous| &previous.stat);
             out.u64(stat.size);
             out.u64(zigzag(stat.mtime_ns));
@@ -768,15 +876,17 @@ impl CheckoutState {
         };
         let count = input.count_of(MIN_PATH_RECORD_LEN).map_err(invalid)?;
         let mut paths = Vec::<PathRecord>::with_capacity(count);
+        // The names are made together at the end, so the process's table of
+        // names is locked for as few and as short times as can be.
+        let mut names = NameBatch::with_capacity(count);
+        let unnamed = PathName::placeholder();
+        let mut languages = Vec::<(&str, LanguageName)>::new();
         for _ in 0..count {
             let shared = input.usize().map_err(invalid)?;
             let suffix = input.blob().map_err(invalid)?;
-            let mut path = match paths.last() {
-                Some(last) if shared <= last.path.len() => last.path[..shared].to_vec(),
-                None if shared == 0 => Vec::new(),
-                _ => return Err(RecordError::Invalid("shared path prefix too long")),
-            };
-            path.extend_from_slice(suffix);
+            let in_order = names
+                .push(shared, suffix)
+                .ok_or(RecordError::Invalid("shared path prefix too long"))?;
             let mode = input.u32().map_err(invalid)?;
             let kind = PathKind::from_code(input.byte().map_err(invalid)?)
                 .ok_or(RecordError::Invalid("path kind"))?;
@@ -787,7 +897,7 @@ impl CheckoutState {
                     .try_into()
                     .map_err(|_| RecordError::Invalid("content key length"))?,
             ));
-            let link = input.blob().map_err(invalid)?.to_vec();
+            let link = input.blob().map_err(invalid)?.to_vec().into();
             let before = paths.last().map(|last| last.stat);
             let size = input.u64().map_err(invalid)?;
             let mtime_ns = unzigzag(input.u64().map_err(invalid)?);
@@ -803,15 +913,29 @@ impl CheckoutState {
             let observed_ns = before
                 .map_or(0, |before| before.observed_ns)
                 .wrapping_add(unzigzag(input.u64().map_err(invalid)?));
-            let language = input.string().map_err(invalid)?;
-            if language.len() > usize::from(u8::MAX) {
-                return Err(RecordError::Invalid("language too long"));
-            }
-            if paths.last().is_some_and(|last| last.path >= path) {
+            // A payload holds each language's name once, so one read before is
+            // the same text at the same place.
+            let name = input.str().map_err(invalid)?;
+            let known = languages
+                .iter()
+                .find(|(known, _)| std::ptr::eq(*known, name));
+            let language = match known {
+                Some((_, language)) => *language,
+                None => {
+                    if name.len() > usize::from(u8::MAX) {
+                        return Err(RecordError::Invalid("language too long"));
+                    }
+                    let language = LanguageName::named(name)
+                        .ok_or(RecordError::Invalid("too many languages"))?;
+                    languages.push((name, language));
+                    language
+                }
+            };
+            if !in_order {
                 return Err(RecordError::Invalid("paths out of order"));
             }
             paths.push(PathRecord {
-                path,
+                path: unnamed.clone(),
                 mode,
                 kind,
                 content,
@@ -826,9 +950,13 @@ impl CheckoutState {
                     usn,
                     journal,
                     observed_ns,
-                },
+                }
+                .into(),
                 language,
             });
+        }
+        for (record, name) in paths.iter_mut().zip(names.finish()) {
+            record.path = name;
         }
         let mut fragments = Vec::new();
         let mut graph_extractor = None;
@@ -885,7 +1013,7 @@ impl CheckoutState {
                 let reason = input.str().map_err(invalid)?.to_string();
                 if reason.len() > 2048
                     || paths
-                        .binary_search_by(|record| record.path.cmp(&path))
+                        .binary_search_by(|record| (*record.path).cmp(&path))
                         .is_err()
                 {
                     return Err(RecordError::Invalid("invalid parse gap"));
@@ -999,7 +1127,14 @@ fn optional(input: &mut Decoder<'_>) -> Result<Option<u64>, RecordError> {
     }
 }
 
-crate::heap_bytes_none!(StatEvidence, PathKind);
+crate::heap_bytes_none!(StatEvidence, RecordStat, PathKind);
+
+impl crate::heap::HeapBytes for LinkTarget {
+    fn heap_bytes(&self, seen: &mut crate::heap::Seen) -> usize {
+        self.0.heap_bytes(seen)
+    }
+}
+
 crate::heap_bytes_of_fields!(PathRecord {
     path,
     mode,
@@ -1021,6 +1156,11 @@ crate::heap_bytes_of_fields!(CheckoutState {
 });
 
 #[cfg(test)]
+mod golden_tests;
+#[cfg(test)]
+mod sharing_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1040,7 +1180,7 @@ mod tests {
                 previous
                     .path
                     .iter()
-                    .zip(&record.path)
+                    .zip(record.path.iter())
                     .take_while(|(a, b)| a == b)
                     .count()
             });
@@ -1050,7 +1190,7 @@ mod tests {
             out.byte(record.kind.code());
             out.blob(record.content.digest().as_bytes());
             out.blob(&record.link);
-            let stat = &record.stat;
+            let stat = record.stat.evidence();
             let before = previous.map(|previous| &previous.stat);
             out.u64(stat.size);
             out.u64(zigzag(stat.mtime_ns));
@@ -1189,11 +1329,11 @@ mod tests {
 
     fn record(path: &str, content: &str) -> PathRecord {
         PathRecord {
-            path: path.as_bytes().to_vec(),
+            path: path.into(),
             mode: 0o100_644,
             kind: PathKind::Text,
             content: ContentKey::of(content.as_bytes()),
-            link: Vec::new(),
+            link: LinkTarget::default(),
             stat: StatEvidence {
                 size: content.len() as u64,
                 mtime_ns: -5,
@@ -1201,8 +1341,9 @@ mod tests {
                 usn: Some(9),
                 observed_ns: 11,
                 ..StatEvidence::default()
-            },
-            language: "rust".to_string(),
+            }
+            .into(),
+            language: "rust".into(),
         }
     }
 
@@ -1312,7 +1453,8 @@ mod tests {
             usn: Some(0),
             journal: Some(u64::MAX),
             observed_ns: i64::MIN,
-        };
+        }
+        .into();
         let state = CheckoutState::new(
             Vec::new(),
             Digest128::of(b""),
@@ -1418,13 +1560,13 @@ mod tests {
         // Every field as short as the layout allows: no path count of a real
         // state is ever refused by the bound.
         let smallest = |path: Vec<u8>| PathRecord {
-            path,
+            path: path.into(),
             mode: 0,
             kind: PathKind::Text,
             content: ContentKey::of(b""),
-            link: Vec::new(),
-            stat: StatEvidence::default(),
-            language: String::new(),
+            link: LinkTarget::default(),
+            stat: StatEvidence::default().into(),
+            language: LanguageName::default(),
         };
         let paths = std::iter::once(Vec::new())
             .chain((1..=200u8).map(|byte| vec![byte]))

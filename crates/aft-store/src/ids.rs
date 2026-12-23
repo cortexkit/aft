@@ -51,16 +51,30 @@ impl Digest128 {
             *byte = u8::from_str_radix(text.get(2 * index..2 * index + 2)?, 16).ok()?;
         }
         let digest = Self(bytes);
-        (digest.to_string() == text).then_some(digest)
+        digest.is_spelled(text).then_some(digest)
+    }
+
+    /// Whether `text` is how `Display` writes this digest.
+    #[must_use]
+    pub fn is_spelled(&self, text: &str) -> bool {
+        self.hex() == text.as_bytes()
+    }
+
+    /// The digest as lowercase hexadecimal digits, in ASCII.
+    fn hex(&self) -> [u8; 2 * Self::LEN] {
+        const DIGITS: &[u8; 16] = b"0123456789abcdef";
+        let mut hex = [0; 2 * Self::LEN];
+        for (pair, byte) in hex.chunks_exact_mut(2).zip(self.0) {
+            pair[0] = DIGITS[usize::from(byte >> 4)];
+            pair[1] = DIGITS[usize::from(byte & 0xf)];
+        }
+        hex
     }
 }
 
 impl fmt::Display for Digest128 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for byte in self.0 {
-            write!(f, "{byte:02x}")?;
-        }
-        Ok(())
+        f.write_str(std::str::from_utf8(&self.hex()).expect("hexadecimal digits are ASCII"))
     }
 }
 
@@ -276,6 +290,7 @@ mod tests {
             format!("+{}", &text[1..]),
         ] {
             assert_eq!(Digest128::from_hex(&other), None, "{other}");
+            assert!(!digest.is_spelled(&other), "{other}");
         }
     }
 
