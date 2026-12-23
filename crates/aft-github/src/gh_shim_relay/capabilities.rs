@@ -16,6 +16,12 @@ pub(super) const REASON_PROVIDER_REJECTED: &str = "provider_rejected";
 pub(super) const REASON_DESCRIBE_UNAVAILABLE: &str = "describe_unavailable";
 pub(super) const DESCRIBE: &[u8] = br#"{"name":"role.describe","arguments":{}}"#;
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(3);
+/// The client shares one route per session name, and whoever is answered first
+/// closes it. Each caller that may ask for a description at the same time as
+/// another therefore has a name of its own.
+pub(super) const PROBE_SESSION: &str = "write-capabilities";
+pub(super) const CATALOG_WATCH_SESSION: &str = "live-owners-catalog";
+pub(super) const SHELL_START_SESSION: &str = "live-owners-start";
 
 #[derive(Default)]
 struct Discovery {
@@ -143,7 +149,7 @@ impl WriteCapabilities {
         let cache = Arc::clone(self);
         Some(tokio::spawn(async move {
             let number = cache.owners.describe_started();
-            let described = describe(&consumer).await;
+            let described = describe(&consumer, PROBE_SESSION).await;
             let enabled = match &described {
                 Ok(description) => advertises(description, ACTION_DIGEST_CAPABILITY),
                 Err(error) => {
@@ -162,16 +168,14 @@ impl WriteCapabilities {
                     state.action_digest = enabled;
                 }
             }
-            if let Ok(description) = described {
-                live_owners::described(
-                    &cache.owners,
-                    &consumer,
-                    number,
-                    &description,
-                    live_owners::AfterDescribe::ReadList,
-                )
-                .await;
-            }
+            live_owners::described(
+                &cache.owners,
+                &consumer,
+                number,
+                described.as_ref().ok(),
+                live_owners::AfterDescribe::ReadList,
+            )
+            .await;
         }))
     }
 
@@ -310,15 +314,13 @@ pub(super) fn rejected_read_digest(reply: &Value) -> bool {
         && error["transmission"] == "not_sent"
 }
 
-pub(super) async fn describe(consumer: &SubcConsumer) -> Result<Value, String> {
+pub(super) async fn describe(consumer: &SubcConsumer, session: &str) -> Result<Value, String> {
     let options = CallOptions {
         timeout: DISCOVERY_TIMEOUT,
         route_retry_deadline: DISCOVERY_TIMEOUT,
         ..Default::default()
     };
-    description(
-        request_on_own_route(consumer, "write-capabilities", DESCRIBE.to_vec(), options).await?,
-    )
+    description(request_on_own_route(consumer, session, DESCRIBE.to_vec(), options).await?)
 }
 
 /// Send one request to Service Connections on an unscoped route of its own.

@@ -2078,7 +2078,7 @@ async fn open_and_send(
                         &owners,
                         &client,
                         describe_number,
-                        &answer,
+                        Some(&answer),
                         live_owners::AfterDescribe::ReadListIfMissing,
                     )
                     .await;
@@ -2114,6 +2114,7 @@ async fn open_and_send(
                 }
             }
             Err(reason) => {
+                write_capabilities.owners().describe_failed(describe_number);
                 crate::slog_warn!(
                     "gh_shim relay: plexus role.describe failed ({reason}); using the legacy request"
                 );
