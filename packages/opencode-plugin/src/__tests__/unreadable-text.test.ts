@@ -581,6 +581,8 @@ test("a quoted line end does not join two commands", () => {
   const patterns = unreadableShellPatterns('git commit -m "a\nb" $x; foo --no-verify');
   const command = patterns.filter((text) => !text.includes(";") && text.includes("--no-verify"));
   expect(command.every((text) => !text.startsWith("git"))).toBe(true);
+  const lines = unreadableShellPatterns("git commit -m a $x\nfoo --no-verify\ngit add b");
+  expect(lines.some((text) => hostWildcardMatches(text, "git commit *--no-verify*"))).toBe(false);
   // The words of the message do not each give one more text.
   const long = unreadableShellPatterns(`git commit -m "a\n${"word ".repeat(400)}" $x`);
   expect(long.length).toBeLessThan(900);

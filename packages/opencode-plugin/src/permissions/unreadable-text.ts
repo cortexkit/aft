@@ -447,8 +447,9 @@ class ShellText {
         // After an array, `#` belongs to the word.
         if (isArray && this.look() === "#") throw new Unclear();
       } else if (text === "\n") {
-        this.index++;
+        // This line end is not a part of the last word.
         endCommand();
+        this.index++;
         this.hereDocBodies();
       } else if (";&|)".includes(text)) {
         this.index++;
