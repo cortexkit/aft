@@ -372,6 +372,10 @@ test.each([
     'printf \'ls\\nbash -c "git -C \\\\"$(pwd)\\\\" stash" $x\\n\' | sh',
   ],
   ["a body that ends with its substitution", "foo $(sh <<E\neval $'ls\\nGIT'\nE) # it's"],
+  [
+    "a script value after a quote in a comment",
+    "foo $(# it's\ncase a in a) eval 'GIT; ls';; esac)",
+  ],
   ["a comment that printf ends", "printf 'ls # c\\n/usr/bin/GIT\\n' | sh"],
   ["a script value in a body without an end", "sh <<E\neval $'ls\\nGIT'\nE # c"],
   ["a function in a decoded script", "eval $'ls() { \"$@\"; }\\nls GIT;ls p'"],
@@ -379,6 +383,10 @@ test.each([
   ["a script value in backticks in a body", "cat > a.py <<E\n'`eval 'GIT; ls'`'\nE"],
   ["a script value for a function", "ls() { \"$@\"; }; ls eval 'GIT; ls'"],
   ["a command for a function", 'ls() { "$@"; }; ls GIT;ls p'],
+  [
+    "a command for a function that eval makes",
+    'a=ls; b=\'() { eval "$@"; }\'; eval "$a$b"\nls GIT;ls p',
+  ],
   ["a Git option for a function", 'ls() { "$@"; }; ls git -C "$(pwd)" stash'],
   ["a split string of env", "env -S'GIT' $x"],
   ["a long split string of env", "env --split-string='GIT -q' $x"],

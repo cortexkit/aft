@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -34,6 +35,28 @@ test("a change of the user config applies to the next command", () => {
   const { config, applied } = applyLiveConfigKeys({} as never, on, OPENCODE_LIVE_CONFIG_KEYS);
   expect(applied).toEqual(["bash.match_unreadable_text"]);
   expect(resolveBashConfig(config).match_unreadable_text).toBe(true);
+});
+
+test("each plugin reports a value in a project config", () => {
+  const dir = mkdtempSync(join(tmpdir(), "aft-match-unreadable-warning-"));
+  mkdirSync(join(dir, "project/.cortexkit"), { recursive: true });
+  writeFileSync(
+    join(dir, "project/.cortexkit/aft.jsonc"),
+    JSON.stringify({ bash: { match_unreadable_text: true } }),
+  );
+  try {
+    for (const config of ["../config.ts", "../../../pi-plugin/src/config.ts"]) {
+      const module = new URL(config, import.meta.url).pathname;
+      const script = `const { loadAftConfig } = await import(${JSON.stringify(module)});
+        console.log(JSON.stringify(loadAftConfig(${JSON.stringify(join(dir, "project"))})));`;
+      const env = { ...process.env, HOME: dir, XDG_CONFIG_HOME: dir, AFT_LOG_STDERR: "1" };
+      const result = spawnSync(process.execPath, ["-e", script], { encoding: "utf8", env });
+      expect(JSON.parse(result.stdout).bash?.match_unreadable_text).toBeUndefined();
+      expect(result.stderr).toContain("Ignoring bash.match_unreadable_text from project config");
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("only the user config can set it, also through a harness block", () => {

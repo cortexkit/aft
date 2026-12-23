@@ -244,7 +244,7 @@ type CommandWords = {
   gitSubcommands: Set<number>;
   /** The last character of the command of each word. */
   commandEnds: Map<number, number>;
-  /** The line changes what a program name means, so no word is certainly an argument. */
+  /** The line defines a function or an alias, so no word is certainly an argument. */
   redefined: boolean;
   /** The scripts as the inner shell gets them, each with the command ends of its reading. */
   sources: Script[];
@@ -740,7 +740,7 @@ const RUNS_FILE =
 const PROGRAM_FOLDER = /(?<!\w)PATH(?!\w)|(?<![\w.-])s?bin(?![\w.-])|\.git\/|\bhooks\b/;
 const MAKES_PROGRAM = /(?<![\w.-])(?:ln|cp|mv|install|chmod)(?![\w./-])/;
 const REDEFINITION = new RegExp(
-  String.raw`\b(?:eval|source)\b|\balias\b[^\n]*=|\bfunction\s+(?:${KNOWN_NAME})(?![\w.-])|(?<![\w.-])(?:${KNOWN_NAME})\s*\(\s*\)`,
+  String.raw`\balias\b[^\n]*=|(?<![\w./-])eval\s[^\n;&|]*[$\`]|\bfunction\s+(?:${KNOWN_NAME})(?![\w.-])|(?<![\w.-])(?:${KNOWN_NAME})\s*\(\s*\)`,
 );
 
 /** The index of the program after keywords, assignments and wrappers, or of the word where it is not certain. */
@@ -1050,7 +1050,8 @@ function findGitSubcommand(allWords: readonly Word[], git: number, found: Comman
   if (subcommand && words[next] !== allWords[git + 1]) found.gitSubcommands.add(subcommand.at);
 }
 
-const QUOTED_PART = /\$'(?:[^'\\]|\\.)*'|'[^']*'|"(?:[^"\\]|\\.)*"/gs;
+/** A quote in a comment does not start a quoted part. */
+const QUOTED_PART = /(?<=^|\s)#[^\n]*|\$'(?:[^'\\]|\\.)*'|'[^']*'|"(?:[^"\\]|\\.)*"/gs;
 
 function readText(chars: readonly Char[], found: CommandWords): void {
   const reader = readerOf(chars);
@@ -1059,6 +1060,7 @@ function readText(chars: readonly Char[], found: CommandWords): void {
     found.doubts.add("starts a file");
     const { text } = sourceOf(chars);
     for (const { index, 0: part } of text.matchAll(QUOTED_PART)) {
+      if (part.startsWith("#")) continue;
       const ansi = part.startsWith("$");
       const inner = chars.slice(index + (ansi ? 2 : 1), index + part.length - 1);
       readValue(ansi ? unescaped(inner) : inner, withoutMarks(found), true);
@@ -1125,13 +1127,12 @@ export function commandWords(command: string, redefined = false): CommandWords {
     for (const doubt of value.doubts) found.doubts.add(doubt);
   }
   const replacesProgram = PROGRAM_FOLDER.test(shellText) && MAKES_PROGRAM.test(shellText);
-  const redefines = [shellText, ...found.sources.map(({ source }) => source.text)].some((text) =>
+  const defines = [shellText, ...found.sources.map(({ source }) => source.text)].some((text) =>
     REDEFINITION.test(text.replace(/['"\\]/g, "")),
   );
-  if (replacesProgram || redefines || found.doubts.has("redefines a program")) {
-    if (!redefined) return commandWords(command, true);
-    found.text.clear();
-  }
+  if (defines && !redefined) return commandWords(command, true);
+  const unseen = found.doubts.has("redefines a program") || /\b(?:eval|source)\b/.test(shellText);
+  if (defines || replacesProgram || unseen) found.text.clear();
   if (runsText) for (const at of found.fileText) found.text.delete(at);
   // This also finds a Git command after a part that is not clear.
   for (const git of command.matchAll(/(?<![\w.-])git['"]?(?=\s+-|\s*\d?[<>])/g)) {
