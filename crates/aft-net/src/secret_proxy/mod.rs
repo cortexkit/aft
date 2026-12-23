@@ -834,12 +834,6 @@ async fn connect(
             ))))
         }
     };
-    if state.local.is_none() && request.method() != Method::CONNECT {
-        if let Some(response) = unfilled::refuse_plain_http(&request, &state) {
-            return Ok(response);
-        }
-        return refused(Reason::ConnectMethod);
-    }
     if state.stopped.load(Ordering::Acquire) {
         return refused(Reason::Stopped);
     }
@@ -854,8 +848,19 @@ async fn connect(
         }
         Some(_) => None,
     };
+    // A wrong login on a plain request keeps the refusal of such requests.
+    if state.local.is_none()
+        && auth_refusal != Some(Reason::ProxyAuthMissing)
+        && request.method() != Method::CONNECT
+    {
+        if let Some(response) = unfilled::refuse_plain_http(&request, &state) {
+            return Ok(response);
+        }
+        return refused(Reason::ConnectMethod);
+    }
     if let Some(reason) = auth_refusal {
-        if state.local.is_none() {
+        // Git sends its login only after the proxy has asked for it.
+        if state.local.is_none() && reason != Reason::ProxyAuthMissing {
             return refused(Reason::ProxyAuth);
         }
         diagnostics::log_refusal(&state, reason, "", "");

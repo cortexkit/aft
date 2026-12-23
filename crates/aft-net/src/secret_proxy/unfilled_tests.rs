@@ -308,7 +308,7 @@ async fn plain_http_that_names_a_key_is_refused_with_the_port_reason() {
     let (proxy, mut client) = start(&server, vault.clone(), &["test"]);
     let send = |client: &mut Client, target: &str, header: &str| {
         let wire = format!(
-            "GET {target} HTTP/1.1\r\nHost: ignored\r\nConnection: close\r\n{header}\r\n\r\n"
+            "GET {target} HTTP/1.1\r\nHost: ignored\r\nConnection: close\r\nProxy-Authorization: Basic <login>\r\n{header}\r\n\r\n"
         );
         client.command(json!({"op":"plain","wire":wire}))["wire"]
             .as_str()
@@ -339,6 +339,79 @@ async fn plain_http_that_names_a_key_is_refused_with_the_port_reason() {
         r#"secret proxy refused reason=https_port_only label="test" host="example.com" port=80 sent=false"#
     );
     assert_eq!(vault.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_missing_login_is_asked_for_and_a_wrong_one_is_refused() {
+    let server = Server::new("plain").await;
+    let vault = Vault::new();
+    let (proxy, mut client) = start(&server, vault.clone(), &["test"]);
+    let authority = format!("localhost:{}", server.address.port());
+    let wrong = "Proxy-Authorization: Basic d3Jvbmc6\r\n";
+    for target in [
+        format!("CONNECT {authority}"),
+        format!("GET http://{authority}/?key={MARKER}"),
+    ] {
+        let mut send = |login: &str| {
+            let wire = format!("{target} HTTP/1.1\r\nHost: {authority}\r\n{login}\r\n");
+            client.command(json!({"op":"plain","wire":wire}))["wire"]
+                .as_str()
+                .unwrap()
+                .to_ascii_lowercase()
+        };
+        let asked = send("");
+        let (head, body) = asked.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("http/1.1 407"), "{asked}");
+        let mut fields: Vec<_> = head
+            .lines()
+            .skip(1)
+            .filter(|field| !field.starts_with("date:"))
+            .collect();
+        fields.sort_unstable();
+        assert_eq!(
+            fields,
+            [
+                "connection: close",
+                "content-length: 0",
+                r#"proxy-authenticate: basic realm="aft""#,
+            ],
+            "the answer tells nothing about the login or the command"
+        );
+        assert!(body.is_empty(), "{body}");
+        assert!(proxy.saved_key_lines().is_empty());
+        let close = format!("Connection: close\r\n{wrong}");
+        assert!(send(&close).starts_with("http/1.1 403"));
+    }
+    assert!(server.seen.lock().is_empty());
+    assert_eq!(vault.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_git_gets_its_key_and_is_refused_where_there_is_none() {
+    let server = Server::new("echo-request").await;
+    let (proxy, mut client) = start(&server, Vault::new(), &["test"]);
+    let refused = client.command(json!({"op":"git","path":"/outside"}));
+    assert!(
+        refused["stderr"].as_str().unwrap().contains("403"),
+        "{refused}"
+    );
+    assert!(server.seen.lock().is_empty());
+    assert_eq!(proxy.saved_key_lines(), [REFUSED]);
+    // The site isn't a real repository. What counts is Git's first request.
+    let reply = client.command(json!({"op":"git","path":"/approved"}));
+    let seen = server.seen.lock();
+    let first = seen.first().unwrap_or_else(|| panic!("{reply}"));
+    assert!(first["target"]
+        .as_str()
+        .unwrap()
+        .contains("/approved/info/refs"));
+    assert_eq!(
+        first["headers"]["authorization"],
+        "Bearer test-key-12345678"
+    );
+    assert!(first["headers"].get("proxy-authorization").is_none());
+    drop(seen);
+    assert!(proxy.saved_key_lines().is_empty());
 }
 
 #[test]

@@ -699,6 +699,22 @@ fn client_child() {
                         .output().map_err(|_| ())?;
                     return Ok(json!({"ok":output.status.success(), "wire":String::from_utf8_lossy(&output.stdout), "stderr":String::from_utf8_lossy(&output.stderr)}));
                 }
+                if value["op"] == "git" {
+                    let mut ca = tempfile::NamedTempFile::new().map_err(|_| ())?;
+                    ca.write_all(std::env::var("AFT_PROXY_CA").unwrap().as_bytes()).map_err(|_| ())?;
+                    let output = Command::new("git")
+                        .args(["-c", &format!("http.extraHeader=Authorization: Bearer {MARKER}"), "ls-remote"])
+                        .arg(format!("https://{}{}", std::env::var("AFT_UPSTREAM").unwrap(), value["path"].as_str().ok_or(())?))
+                        .env("HTTPS_PROXY", std::env::var("AFT_PROXY").unwrap())
+                        .env("GIT_SSL_CAINFO", ca.path())
+                        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                        .env("GIT_CONFIG_NOSYSTEM", "1")
+                        .env("GIT_TERMINAL_PROMPT", "0")
+                        .env_remove("https_proxy").env_remove("NO_PROXY").env_remove("no_proxy")
+                        .env_remove("GIT_HTTP_PROXY_AUTHMETHOD")
+                        .output().map_err(|_| ())?;
+                    return Ok(json!({"stderr":String::from_utf8_lossy(&output.stderr)}));
+                }
                 if value["op"] == "raw" {
                     let socket: &mut tokio_rustls::client::TlsStream<TcpStream> = raw_sockets.last_mut().ok_or(())?;
                     socket.write_all(value["wire"].as_str().ok_or(())?.as_bytes()).await.map_err(|_| ())?;
@@ -722,7 +738,9 @@ fn client_child() {
                 if value["op"] == "plain" {
                     let proxy = url::Url::parse(&std::env::var("AFT_PROXY").unwrap()).unwrap();
                     let mut socket = TcpStream::connect((proxy.host_str().unwrap(), proxy.port().unwrap())).await.map_err(|_| ())?;
-                    socket.write_all(value["wire"].as_str().ok_or(())?.as_bytes()).await.map_err(|_| ())?;
+                    let login = base64::engine::general_purpose::STANDARD.encode(format!("{}:", proxy.username()));
+                    let wire = value["wire"].as_str().ok_or(())?.replace("<login>", &login);
+                    socket.write_all(wire.as_bytes()).await.map_err(|_| ())?;
                     let mut response = Vec::new();
                     socket.read_to_end(&mut response).await.map_err(|_| ())?;
                     return Ok(json!({"wire":String::from_utf8_lossy(&response)}));
