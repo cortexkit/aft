@@ -156,8 +156,8 @@ async fn without_the_mark_nothing_is_requested_or_written() {
     assert_eq!(fixture.root.path().read_dir().unwrap().count(), 0);
 }
 
-/// The number stays when AFT's permission for a bot is taken away or given back,
-/// because every bot write that is under way names it.
+/// The generation stays when AFT's permission for a bot is taken away or given
+/// back, because every bot write that is under way names it.
 #[tokio::test]
 async fn a_changed_permission_makes_the_next_command_read_the_list() {
     let list = |usable: bool| {

@@ -167,8 +167,8 @@ fn an_older_aft_finds_the_repository_in_the_file() {
     );
 }
 
-/// Taking a permission away and giving it back leaves the number as it is. Only
-/// the rows of the agent's next command show it.
+/// Taking a permission away and giving it back leaves the generation as it is.
+/// Only the rows of the agent's next command show it.
 #[test]
 fn a_permission_that_changes_is_noticed_under_the_same_number() {
     let _lock = crate::test_env::process_env_lock();
