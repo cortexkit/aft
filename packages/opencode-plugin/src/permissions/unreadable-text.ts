@@ -8,9 +8,10 @@
  * the text from each of these positions.
  *
  * A path that a program only receives is not a program: `bun check.js --repo
- * org/opencode` must not match a rule for `opencode`. A plain word after a
- * program is an argument, also when the program is not known. A quoted value is
- * read as a script when a program of the line can run it.
+ * org/opencode` must not match a rule for `opencode`. So a path after a program
+ * keeps its folder in the texts, also when the program is not known, such as
+ * `strace /usr/bin/git`. A quoted value is read as a script when a program of
+ * the line can run it.
  */
 
 function basename(word: string): string {

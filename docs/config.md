@@ -826,13 +826,20 @@ Some shell commands contain a part that AFT cannot read, for example a variable 
 
 An agent that works alone can stop on many of these questions. `bash.match_unreadable_text: true` makes AFT compare the text of the command with your rules instead:
 
-- A rule is compared with each line of the command and with the text from each position where a program can start: after a separator such as `;` or `&&`, in a substitution, and after a wrapper such as `env`, `timeout` or `sudo`. AFT also compares forms without the folder of a program, without Git options before the subcommand, and without redirects.
+- A rule is compared with each line of the command and with the text from each position where a program can start: after a separator such as `;` or `&&`, in a substitution, after a wrapper such as `env`, `timeout` or `sudo`, and in a quoted script such as the text of `bash -c` or `eval`. AFT also compares forms without the folder of a program, without Git options before the subcommand, and without redirects.
 - For each text, the last rule that matches decides, as for all commands. Of these results, the strictest counts: `deny` refuses the command, and `ask` gives the question. A text that no rule matches also gives the question.
 - The request also contains `*`, which only a rule for all commands matches. An agent that has only narrow `allow` rules, such as `git status *`, thus still gets the question. If its rules deny all other commands, the command is refused.
 - AFT gives OpenCode nothing to save, so the answer is for this command only.
+- If the command names a folder outside the project, or runs in one, AFT first sends an `external_directory` request for it. If your rules refuse the folder, the command does not run. AFT cannot send this request for a folder that it does not know, for example in `rm -rf "$DIR"`.
 - A command with thousands of words can give too much text to compare. AFT then asks you, as without the setting.
 
 **What you give up:** this is a comparison of text. **A denied command that is built from variables, or read from a file, can run without a question.** With a rule that denies `git stash *` and allows all other commands, `x=stash; git $x` and `bash "$script"` run, although they can start `git stash`. Leave the setting off if you rely on a `deny` rule to stop such commands.
+
+Some other commands can also start `git stash` without a question:
+
+- a program in a variable that a different program reads: `EDITOR='git stash' git commit $x`
+- a program with its folder after a program that AFT does not know: `strace /usr/bin/git stash $x`. AFT finds `strace git stash $x`.
+- a script in more than one part: `eval git 'stash; ls' $x`
 
 AFT leaves out text that no program in the command runs, such as a comment, the words of a `grep` search, or a Python script in a here-document. A Python script can start a denied command itself. This comparison does not find that.
 
