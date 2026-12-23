@@ -163,6 +163,9 @@ fn dead_code_graph(project_root: &Path) -> DeadCodeGraph {
             aft::data_layer::surfaces::WarmState::Failed(reason) => {
                 panic!("the call graph failed to build: {reason}")
             }
+            aft::data_layer::surfaces::WarmState::Off(off) => {
+                panic!("only search by meaning can be off: {off:?}")
+            }
             aft::data_layer::surfaces::WarmState::Pending(state) => {
                 assert!(
                     Instant::now() < deadline,

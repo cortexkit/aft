@@ -8,6 +8,87 @@ use subc_transport::connection_file::{self, ConnectionInfo, Endpoint, SCHEMA_VER
 // matching version metadata lets its scope and lease behavior be exercised.
 const FAKE_DAEMON_VERSION: &str = "0.39.0";
 
+/// What the fake daemon says about one computer's Local AI Engine. A test
+/// changes it while the daemon runs, as a download or an install would.
+#[derive(Clone)]
+pub struct Computer {
+    /// The daemon has the Synapse module configured.
+    pub installed: bool,
+    /// The module is in the daemon's catalog. A configured module can be
+    /// missing from it while the daemon starts.
+    pub listed: bool,
+    /// The `models.list` reply.
+    pub models: Value,
+    /// The `models.catalog` reply; `None` for a Synapse without a catalog.
+    pub catalog: Option<Value>,
+}
+
+impl Computer {
+    /// Synapse without any model. `catalog` lists the embedding models that
+    /// can run on the computer, each with its `install_state`.
+    pub fn without_models(catalog: Option<&[&str]>) -> Self {
+        Self {
+            installed: true,
+            listed: true,
+            models: json!({"result": {"alias_rows": [], "models": [], "module_generation": 1, "table_epoch": 2}}),
+            catalog: catalog.map(|states| {
+                let models = states
+                    .iter()
+                    .map(|state| json!({"id": "qwen3-embedding-0.6b", "task": "embed", "name": "Qwen3 Embedding 0.6B", "download_bytes": 1_203_010_848_u64, "install_state": state}))
+                    .collect::<Vec<_>>();
+                json!({"result": {"catalog_revision": 2, "models": models}})
+            }),
+        }
+    }
+
+    pub fn without_engine() -> Self {
+        Self {
+            installed: false,
+            listed: false,
+            ..Self::without_models(None)
+        }
+    }
+
+    pub fn with_model() -> Self {
+        Self {
+            models: json!({"result": {"models": [{"model_id": pause_test_support::MODEL, "default_for_task": "embed", "fingerprint": "pinned", "dims": 2, "recommended_batch": {"rows": 100, "token_budget": 8192}}], "table_epoch": 1}}),
+            ..Self::without_models(Some(&["installed"]))
+        }
+    }
+
+    fn reply(&self, request: &Value) -> Option<Value> {
+        if request["op"] == "supervisor.list" {
+            let modules = self.installed.then(|| {
+                json!({"module_id": "synapse", "state": "starting", "enabled": true, "live": false, "health": "unknown"})
+            });
+            return Some(
+                json!({"op": "supervisor.list", "generation": 1, "modules": modules.into_iter().collect::<Vec<_>>()}),
+            );
+        }
+        match request["method"].as_str()? {
+            MODELS_LIST_OPERATION => Some(self.models.clone()),
+            MODELS_CATALOG_OPERATION => {
+                assert_eq!(
+                    request["params"],
+                    json!({"task": "embed", "runnable_here": true})
+                );
+                Some(self.catalog.clone().unwrap_or_else(
+                    || json!({"error": {"code": "unknown_method", "message": "unknown method"}}),
+                ))
+            }
+            BATCH_OPERATION => {
+                let vectors = request["params"]["items"]
+                    .as_array()?
+                    .iter()
+                    .map(|item| json!({"id": item["id"], "content_sha256": item["content_sha256"], "vector": [1.0, 0.0]}))
+                    .collect::<Vec<_>>();
+                Some(json!({"fingerprint": "pinned", "table_epoch": 1, "vectors": vectors}))
+            }
+            _ => None,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Counts {
     #[doc(hidden)]
@@ -38,16 +119,20 @@ pub struct Daemon {
 
 impl Daemon {
     pub fn start(query_group: usize, disconnect_first_group: bool) -> Self {
-        Self::start_inner(query_group, disconnect_first_group, None, None)
+        Self::start_inner(query_group, disconnect_first_group, None, None, None)
     }
 
     pub fn with_held_consent_open(scope: Value) -> Self {
-        Self::start_inner(1, false, Some(scope), None)
+        Self::start_inner(1, false, Some(scope), None, None)
+    }
+
+    pub fn with_computer(computer: Arc<Mutex<Computer>>) -> Self {
+        Self::start_inner(1, false, None, None, Some(computer))
     }
 
     #[cfg(test)]
     pub(super) fn with_catalog_state(state: Option<&'static str>) -> Self {
-        Self::start_inner(1, false, None, state)
+        Self::start_inner(1, false, None, state, None)
     }
 
     fn start_inner(
@@ -55,6 +140,7 @@ impl Daemon {
         disconnect_first_group: bool,
         held_open_scope: Option<Value>,
         state: Option<&'static str>,
+        computer: Option<Arc<Mutex<Computer>>>,
     ) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("connection.json");
@@ -100,6 +186,7 @@ impl Daemon {
                             let mut open_released = open_released.clone();
                             let mut disconnected = disconnected.clone();
                             let held_open_scope = held_open_scope.clone();
+                            let computer = computer.clone();
                             tasks.spawn(async move {
                                 subc_transport::authenticate_server(&mut stream, &key, &daemon_id, FAKE_DAEMON_VERSION, Duration::from_secs(2)).await.unwrap();
                                 let connection = {
@@ -150,6 +237,13 @@ impl Daemon {
                                     }
                                     if request.header.ty != FrameType::Request { continue; }
                                     let value: Value = serde_json::from_slice(&request.body).unwrap();
+                                    let computer = computer
+                                        .as_ref()
+                                        .map(|computer| computer.lock().unwrap_or_else(PoisonError::into_inner).clone());
+                                    if let Some(reply) = computer.as_ref().and_then(|computer| computer.reply(&value)) {
+                                        respond(&mut stream, &request, reply, false).await;
+                                        continue;
+                                    }
                                     let reply = match value["op"].as_str() {
                                         Some("catalog.list") => {
                                             let mut module = json!({"module_id":"synapse","module_version":"1","roles":[{"role":"management_surface",
@@ -158,7 +252,9 @@ impl Daemon {
                                             if let Some(state) = state {
                                                 module["state"] = json!(state);
                                             }
-                                            json!({"op":"catalog.list","generation":1,"modules":[module],"subc_ops":["catalog.list","route.open"]})
+                                            let listed = computer.as_ref().is_none_or(|computer| computer.listed);
+                                            let modules = if listed { vec![module] } else { Vec::new() };
+                                            json!({"op":"catalog.list","generation":1,"modules":modules,"subc_ops":["catalog.list","route.open"]})
                                         },
                                         Some("route.open") => {
                                             {

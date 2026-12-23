@@ -25,6 +25,11 @@ export {
   semanticIndexStatusKind,
 };
 
+/** Inline code, unless the text already marks a command inside it. */
+function inlineCode(text: string): string {
+  return text.includes("`") ? text : `\`${text}\``;
+}
+
 /**
  * The status label for a snapshot's semantic index, including the backend URL
  * and reason when the embedding backend is unavailable. Every surface that
@@ -512,7 +517,7 @@ export function formatStatusMarkdown(status: AftStatusSnapshot): string {
     `- **Trigrams:** ${formatCount(status.search_index.trigrams)}`,
     "",
     "### Semantic index",
-    `- **Status:** \`${formatSemanticIndexLabel(status.semantic_index)}\``,
+    `- **Status:** ${inlineCode(formatSemanticIndexLabel(status.semantic_index))}`,
   );
   const refreshing = formatSemanticRefreshing(status.semantic_index.refreshing_count);
   if (refreshing) {

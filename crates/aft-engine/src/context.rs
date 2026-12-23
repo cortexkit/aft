@@ -643,7 +643,7 @@ impl RootHealthSnapshot {
             && self
                 .semantic_index
                 .as_ref()
-                .is_some_and(|semantic| matches!(semantic.status, "ready" | "disabled"))
+                .is_some_and(|semantic| matches!(semantic.status, "ready" | "disabled" | "off"))
             && self
                 .callgraph_store
                 .as_ref()
@@ -3065,49 +3065,14 @@ impl AppContext {
                         fill: None,
                     }
                 }
-                SemanticIndexStatus::Disabled => SemanticHealthComponentSnapshot {
-                    status: "disabled",
-                    reason: None,
-                    since_ms: None,
-                    next_retry_ms: None,
-                    paused_until_ms: None,
-                    stage: None,
-                    embedded_chunks: None,
-                    total_chunks: None,
-                    current_batch: None,
-                    total_batches: None,
-                    fill: None,
-                },
+                SemanticIndexStatus::Disabled => SemanticHealthComponentSnapshot::of("disabled"),
+                SemanticIndexStatus::Off(off) => SemanticHealthComponentSnapshot::meaning_off(*off),
                 SemanticIndexStatus::Failed(message)
                     if crate::semantic_admission::is_not_opened_status(message) =>
                 {
-                    SemanticHealthComponentSnapshot {
-                        status: crate::semantic_admission::NOT_OPENED_LABEL,
-                        reason: None,
-                        since_ms: None,
-                        next_retry_ms: None,
-                        paused_until_ms: None,
-                        stage: None,
-                        embedded_chunks: None,
-                        total_chunks: None,
-                        current_batch: None,
-                        total_batches: None,
-                        fill: None,
-                    }
+                    SemanticHealthComponentSnapshot::of(crate::semantic_admission::NOT_OPENED_LABEL)
                 }
-                SemanticIndexStatus::Failed(_) => SemanticHealthComponentSnapshot {
-                    status: "degraded",
-                    reason: None,
-                    since_ms: None,
-                    next_retry_ms: None,
-                    paused_until_ms: None,
-                    stage: None,
-                    embedded_chunks: None,
-                    total_chunks: None,
-                    current_batch: None,
-                    total_batches: None,
-                    fill: None,
-                },
+                SemanticIndexStatus::Failed(_) => SemanticHealthComponentSnapshot::of("degraded"),
             }
         };
         if let Some(health) = data_store
@@ -6983,7 +6948,7 @@ impl AppContext {
         {
             SemanticIndexStatus::Building { .. } => true,
             SemanticIndexStatus::Ready { refreshing, .. } => !refreshing.is_empty(),
-            SemanticIndexStatus::Disabled | SemanticIndexStatus::Failed(_) => false,
+            _ => false,
         };
         if crate::runtime_drain::any_build_in_flight(self) {
             return Some(ArtifactEvictionBlocker::BuildInFlight);
@@ -7088,7 +7053,7 @@ impl AppContext {
             Some(status) => match &*status {
                 SemanticIndexStatus::Building { .. } => true,
                 SemanticIndexStatus::Ready { refreshing, .. } => !refreshing.is_empty(),
-                SemanticIndexStatus::Disabled | SemanticIndexStatus::Failed(_) => false,
+                _ => false,
             },
             None => return Some(Blocker::LockContended),
         };
@@ -12994,19 +12959,7 @@ mod data_layer_health_tests {
         RootHealthSummary {
             state: RootHealthState::Ready,
             search_index_status: Some(search),
-            semantic_index: Some(SemanticHealthComponentSnapshot {
-                status: "disabled",
-                reason: None,
-                since_ms: None,
-                next_retry_ms: None,
-                paused_until_ms: None,
-                stage: None,
-                embedded_chunks: None,
-                total_chunks: None,
-                current_batch: None,
-                total_batches: None,
-                fill: None,
-            }),
+            semantic_index: Some(SemanticHealthComponentSnapshot::of("disabled")),
             callgraph_store_status: Some(callgraph),
             tier2_status: Some("ready"),
             ..RootHealthSummary::busy()

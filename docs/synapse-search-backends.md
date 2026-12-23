@@ -27,19 +27,47 @@ SubC daemon with Synapse registered. Synapse is not an in-process embedding
 model. AFT uses the running daemon's connection unless you set
 `subc.connection_file` in user config. Missing
 connection configuration reports `synapse_missing_connection_file`; failed
-daemon connections report `synapse_daemon_unavailable`; a missing management
-surface reports `synapse_capability_unavailable`. These reasons explain why the
+daemon connections report `synapse_daemon_unavailable`; an installed Synapse
+without the needed operations, or one that is stopped, reports
+`synapse_capability_unavailable`. These reasons explain why the
 semantic index is not ready; lexical search remains usable.
 
 The semantic index records the selected fingerprint. With no model set, AFT
 sends the default model's fingerprint on each request without sending a model
 name; a different default fingerprint on restart causes a rebuild. If an older
-Synapse lists no default and no model is configured, meaning search reports the
-missing model and uses word matching. Setup has no provider picker,
+Synapse lists models but no default and no model is configured, meaning search
+reports the missing model and uses word matching. Setup has no provider picker,
 and doctor does not probe Synapse specifically: inspect live semantic-index
 status in a running AFT session rather than interpreting installed binaries as
 proof of Synapse connectivity. A future provider picker/doctor probe would need
 to use the daemon's catalog and `models.list`, not a local model-file check.
+
+## Search by meaning: off
+
+In three cases a computer cannot search by meaning although nothing is broken.
+AFT is healthy then, and searches answer from text and names.
+
+| Case | How AFT recognizes it |
+|---|---|
+| No model yet | `models.list` has no embedding model, and `models.catalog` lists one that can run here. Also when the Local AI Engine is too old for `models.catalog` or it fails. |
+| Graphics that the Local AI Engine can't use | `models.list` has no embedding model, and `models.catalog` with `{"task": "embed", "runnable_here": true}` is empty. |
+| Local AI Engine not installed | The daemon has no Synapse module configured, in its catalog or in its supervisor's list. |
+
+`ck health aft --verbose` shows "Search by meaning: off" with the reason, and
+the health metrics carry it as `search_by_meaning`. In `aft status` and in each
+project's health, `semantic_index.status` is `off` and `reason` says why.
+`aft_search` says why once in a conversation, and again only when the reason
+changes. Every result ends with `[semantic: off]`; the reply's
+`semantic_status` is `off`, and `semantic_off` is `no_model`,
+`graphics_unusable` or `engine_not_installed`.
+
+With no model yet, download one with
+`ck synapse models download qwen3-embedding-0.6b` (1.2 GB). AFT keeps looking
+and finds it by itself within five minutes.
+
+Everything else is still a fault: an engine that has a model and fails, and
+also an engine that is restarting or cannot be reached for a moment. AFT then
+reports the failure and tries again.
 
 ## Reranker backend integration
 

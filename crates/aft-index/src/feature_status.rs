@@ -12,7 +12,7 @@
 use serde_json::{json, Value};
 
 use crate::data_layer::host::IndexHost;
-use crate::data_layer::status::SemanticIndexStatus;
+use crate::data_layer::status::{MeaningOff, SemanticIndexStatus};
 use crate::read_policy::ReadPolicy;
 use crate::root_identity::key::GIT_IDENTITY_UNAVAILABLE_REASON;
 
@@ -62,7 +62,8 @@ impl IndexPlane {
 /// Effective feature state shared by setup, doctor and consumers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IndexEffective {
-    /// Resolved configuration turns the index off.
+    /// Resolved configuration turns the index off, the root is not indexed,
+    /// or this computer has no usable model for search by meaning.
     Off,
     /// Enabled and a build is in progress; not yet usable.
     Building,
@@ -144,6 +145,24 @@ impl IndexObservation {
             effective: IndexEffective::Ready,
             unavailable_reason: None,
         }
+    }
+
+    /// Search by meaning on a computer that has no usable model for it.
+    pub fn meaning_off(off: MeaningOff) -> Self {
+        Self {
+            effective: IndexEffective::Off,
+            unavailable_reason: Some(off.code().into()),
+        }
+    }
+
+    /// Why this computer cannot search by meaning, when that is what was
+    /// observed.
+    pub fn meaning_off_reason(&self) -> Option<MeaningOff> {
+        if self.effective != IndexEffective::Off {
+            return None;
+        }
+        let code = self.unavailable_reason.as_deref()?;
+        MeaningOff::ALL.into_iter().find(|off| off.code() == code)
     }
 
     pub fn building() -> Self {
@@ -377,8 +396,12 @@ fn observe_semantic(ctx: &dyn IndexHost) -> IndexObservation {
                     unavailable_reason: Some(crate::data_layer::surfaces::reason::DISK_FULL.into()),
                 };
             }
+            if let Some(off) = meaning.off() {
+                return IndexObservation::meaning_off(off);
+            }
         }
         return match data.status() {
+            SemanticIndexStatus::Off(off) => IndexObservation::meaning_off(off),
             SemanticIndexStatus::Failed(message) if crate::view_disk_full::is_message(&message) => {
                 IndexObservation::unavailable(crate::data_layer::surfaces::reason::DISK_FULL)
             }
@@ -401,6 +424,9 @@ fn observe_semantic(ctx: &dyn IndexHost) -> IndexObservation {
     };
     if let SemanticIndexStatus::Failed(message) = &status {
         return IndexObservation::unavailable(semantic_failure_cause(ctx, message));
+    }
+    if let SemanticIndexStatus::Off(off) = &status {
+        return IndexObservation::meaning_off(*off);
     }
     if ctx
         .try_semantic_backend_health_snapshot()

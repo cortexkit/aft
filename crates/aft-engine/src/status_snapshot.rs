@@ -207,6 +207,15 @@ impl AppContext {
                                         "model": config.semantic.model.as_str(),
                                     })
                                 }
+                                SemanticIndexStatus::Off(off) => serde_json::json!({
+                                    "status": "off",
+                                    "state": "off",
+                                    "refreshing_count": 0,
+                                    "reason": off.reason(),
+                                    "code": off.code(),
+                                    "backend": config.semantic_backend_label(),
+                                    "model": config.semantic.model.as_str(),
+                                }),
                                 SemanticIndexStatus::Failed(error)
                                     if crate::semantic_admission::is_not_opened_status(
                                         error.as_str(),

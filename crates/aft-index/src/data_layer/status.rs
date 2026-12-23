@@ -176,6 +176,41 @@ pub struct SemanticHealthComponentSnapshot {
     pub fill: Option<SemanticFillHealth>,
 }
 
+impl SemanticHealthComponentSnapshot {
+    /// A report that says `status` and nothing else.
+    pub fn of(status: &'static str) -> Self {
+        Self {
+            status,
+            reason: None,
+            since_ms: None,
+            next_retry_ms: None,
+            paused_until_ms: None,
+            stage: None,
+            embedded_chunks: None,
+            total_chunks: None,
+            current_batch: None,
+            total_batches: None,
+            fill: None,
+        }
+    }
+
+    /// The healthy report of a computer that cannot search by meaning.
+    pub fn meaning_off(off: MeaningOff) -> Self {
+        Self {
+            reason: Some(off.reason().to_string()),
+            ..Self::of(crate::data_layer::surfaces::OFF)
+        }
+    }
+
+    /// Why this computer cannot search by meaning, when that is what the
+    /// report says.
+    pub fn meaning_off_reason(&self) -> Option<MeaningOff> {
+        (self.status == crate::data_layer::surfaces::OFF)
+            .then(|| MeaningOff::from_text(self.reason.as_deref()?))
+            .flatten()
+    }
+}
+
 /// The fill of the data layer's meaning plane as each root's health carries
 /// it inside `semantic_index`, beside the status, `stage` and `reason`.
 /// Health replies are held to a byte budget, so only what says something is

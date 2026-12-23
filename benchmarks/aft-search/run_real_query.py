@@ -269,7 +269,7 @@ class NdjsonClient:
             lexical = last.get("search_index", {})
             semantic_status = semantic.get("status") if isinstance(semantic, Mapping) else None
             lexical_status = lexical.get("status") if isinstance(lexical, Mapping) else None
-            if semantic_status == "failed":
+            if semantic_status in {"failed", "off"}:
                 raise AftProtocolError(f"semantic_index_failed:{semantic}:{self.stderr_text()}")
             if semantic_status == "ready" and lexical_status == "ready":
                 settled = bench_rerank.settle(lambda: self.call("status", timeout=30.0))
@@ -1047,7 +1047,7 @@ def run(args: argparse.Namespace) -> int:
                                 assert readiness_request is not None
                                 status = building.readiness_reply(readiness_request, deadline - time.monotonic())
                                 semantic_status = status.get("semantic_status")
-                                if semantic_status in {"failed", "unavailable"}:
+                                if semantic_status in {"failed", "unavailable", "off"}:
                                     raise InputFault(f"semantic_building_fixture_not_building:{semantic_status}")
                                 if semantic_status == "ready":
                                     if full_views_coverage(status):

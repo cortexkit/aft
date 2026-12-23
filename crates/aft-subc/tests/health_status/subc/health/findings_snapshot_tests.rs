@@ -369,3 +369,87 @@ fn diagnostics_findings_ignore_expired_allocator_in_fresh_idle_rollups() {
     }
     assert_eq!(crate::memory::allocator_snapshot_calls_for_test(), walks);
 }
+
+#[test]
+fn search_by_meaning_being_off_is_healthy_and_says_why() {
+    use crate::context::SemanticIndexStatus;
+    use crate::data_layer::status::MeaningOff;
+    use crate::subc::route_key;
+    use crate::subc::test_support::{test_ctx, test_root};
+
+    let cache = HealthRollupCache::new();
+    let executor = Executor::new();
+    let app = App::default_shared();
+    let metrics = DispatchPathMetrics::new();
+    let (_dir, root) = test_root("meaning-off-rollup");
+    let ctx = test_ctx();
+    ctx.update_config(|config| {
+        config.indexes.semantic = true;
+        config.indexes.trigram = false;
+        config.indexes.callgraph = false;
+    });
+    assert!(executor.register_actor(root.clone(), Arc::clone(&ctx)));
+    let mut routes = HashMap::new();
+    let mut channels = HashMap::new();
+    install_route(
+        &executor,
+        &app.route_delivery_sessions,
+        &mut routes,
+        &mut channels,
+        route_key(1, 1),
+        meaning_test_route(&root, "head"),
+        &root,
+        &metrics,
+    );
+    let check = |status, at_ms| {
+        *ctx.semantic_index_status().write().unwrap() = status;
+        cache.clock_ms.store(at_ms, Ordering::Relaxed);
+        cache.refresh_for_test(&executor, &app);
+        build_health_report(&cache, &executor, &HashMap::new(), &metrics, &app)
+    };
+    let hour = 3_600_000;
+    let mut now = 0;
+    for (off, reason) in [
+        (
+            MeaningOff::NoModel,
+            "No model yet. Download it with `ck synapse models download qwen3-embedding-0.6b` (1.2 GB).",
+        ),
+        (
+            MeaningOff::UnusableGraphics,
+            "The Local AI Engine can't use this computer's graphics.",
+        ),
+        (
+            MeaningOff::EngineNotInstalled,
+            "The Local AI Engine isn't installed.",
+        ),
+    ] {
+        for _ in 0..2 {
+            now += hour + 1;
+            let health = check(SemanticIndexStatus::Off(off), now);
+            assert_eq!(health.status, HealthStatus::Ok);
+            assert_eq!(
+                health.detail,
+                Some(format!("Search by meaning: off. {reason}"))
+            );
+            let metrics = health.metrics.unwrap();
+            assert_eq!(metrics["search_by_meaning"], format!("off. {reason}"));
+            assert_eq!(metrics["index_plane_counts"]["semantic_index"]["off"], 1);
+        }
+    }
+
+    let fault = || SemanticIndexStatus::Failed("the engine refused the model".into());
+    assert_eq!(check(fault(), now).status, HealthStatus::Ok);
+    let health = check(fault(), now + hour + 1);
+    assert_eq!(health.status, HealthStatus::Degraded);
+    assert!(
+        health
+            .detail
+            .as_deref()
+            .unwrap()
+            .contains("semantic_build_failed"),
+        "{:?}",
+        health.detail
+    );
+    assert!(health.metrics.unwrap().get("search_by_meaning").is_none());
+    clear_installed_routes(&mut routes);
+}

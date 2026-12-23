@@ -230,7 +230,7 @@ impl IdleLspFixtureTestExt for crate::lsp_idle_fixture::IdleLspFixture {
 
 pub mod synapse_embed {
     pub mod route_tests {
-        pub use crate::synapse_embed::route_fixture::{Counts, Daemon};
+        pub use crate::synapse_embed::route_fixture::{Computer, Counts, Daemon};
     }
 }
 

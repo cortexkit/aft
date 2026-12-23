@@ -32,6 +32,9 @@ say so instead of returning an empty result:
 - `aft_search` uses whichever lanes are ready and names the ones it left out. With no lane
   ready it refuses with `no_search_lanes_enabled` (both indexes configured off) or
   `search_lanes_unavailable`, with each lane's status and cause. Use `grep` meanwhile.
+- When this computer cannot search by meaning although nothing is broken, `aft_search` answers
+  from text and names. It says why once in a conversation, and every result ends with
+  `[semantic: off]`. See [Search by meaning: off](synapse-search-backends.md#search-by-meaning-off).
 - `aft_callgraph` refuses with `callgraph_off`, `callgraph_building` or `callgraph_unavailable`.
 - `aft_inspect` reports dead code as unavailable rather than zero findings.
 - `glob` and `aft_search` leave out indexed paths that no longer exist on disk and count them

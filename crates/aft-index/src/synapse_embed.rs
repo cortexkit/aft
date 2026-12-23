@@ -14,9 +14,11 @@ use subc_protocol::manifest::ProviderRole;
 use subc_protocol::{BindIdentity, RouteTarget};
 
 use crate::config::SemanticBackendConfig;
+use crate::data_layer::status::MeaningOff;
 
 const SYNAPSE_MODULE_ID: &str = "synapse";
 const MODELS_LIST_OPERATION: &str = "models.list";
+const MODELS_CATALOG_OPERATION: &str = "models.catalog";
 const QUERY_OPERATION: &str = "embed.query";
 const BATCH_OPERATION: &str = "embed.batch";
 const MAX_RESULT_PAGE_BYTES: usize = 512 * 1024;
@@ -24,6 +26,9 @@ const MAX_CALL_ATTEMPTS: usize = 4;
 const MAX_NO_PROGRESS_POLLS: usize = 5;
 const CIRCUIT_TIMEOUT_THRESHOLD: usize = 3;
 const CIRCUIT_COOLDOWN: Duration = Duration::from_secs(5);
+/// How long to wait for the daemon's module list. It answers from memory, and
+/// without an answer the caller still reports that Synapse is unavailable.
+const SUPERVISOR_LIST_TIMEOUT: Duration = Duration::from_millis(500);
 const RETRY_BACKOFF_MS: [u64; 3] = [100, 200, 400];
 static LIVE_CAPTURE_SEQUENCE: AtomicUsize = AtomicUsize::new(0);
 
@@ -35,6 +40,10 @@ pub mod route_fixture;
 #[cfg(test)]
 #[path = "synapse_route_tests.rs"]
 pub(crate) mod route_tests;
+
+#[cfg(test)]
+#[path = "synapse_off_tests.rs"]
+mod off_tests;
 
 const LANE_PAUSE_MARKER: &str = "[lane_paused] ";
 pub(crate) const MAX_LANE_PAUSE_MS: u64 = 120 * 60 * 1_000;
@@ -331,7 +340,10 @@ pub fn share_lane_pause(root: &Path, pause: &LanePause) {
 pub enum SynapseEmbeddingError {
     MissingConnectionFile,
     InvalidConnectionFile(String),
+    /// Synapse has models, but marks none as the default for embedding.
     MissingModel,
+    /// This computer cannot search by meaning, and nothing is broken.
+    Off(MeaningOff),
     DaemonUnavailable(String),
     CapabilityUnavailable(String),
     ModelUnavailable {
@@ -372,6 +384,7 @@ impl fmt::Display for SynapseEmbeddingError {
             Self::MissingModel => formatter.write_str(
                 "The meaning-search service has no model selected. Use exact search or ask the person to select a model."
             ),
+            Self::Off(off) => formatter.write_str(off.reason()),
             Self::DaemonUnavailable(error) => {
                 write!(formatter, "synapse_daemon_unavailable: {error}")
             }
@@ -1336,6 +1349,17 @@ impl SynapseState {
         let raw = serde_json::to_vec(&reply)
             .map_err(|error| SynapseEmbeddingError::InvalidEnvelope(error.to_string()))?;
         let mut models = parse_models_list(&raw)?;
+        // A Synapse that marks task defaults and marks none for embedding has
+        // no embedding model, for example when only a reranker is downloaded.
+        // An older Synapse marks nothing, so its missing mark says nothing.
+        let no_embedding_model = models.is_empty()
+            || (pin.is_none()
+                && self.model.is_empty()
+                && !models.iter().any(|model| model.is_embedding_default)
+                && marks_task_defaults(&reply));
+        if no_embedding_model {
+            return Err(self.no_model_error(timeout).await);
+        }
         let selected = if let Some(pin) = pin {
             let model = models
                 .iter_mut()
@@ -1395,6 +1419,39 @@ impl SynapseState {
         })
     }
 
+    /// Why Synapse has no embedding model: its catalog tells a computer that
+    /// has not downloaded one from a computer that can run none.
+    async fn no_model_error(&mut self, timeout: Duration) -> SynapseEmbeddingError {
+        let catalog = self
+            .call(
+                MODELS_CATALOG_OPERATION,
+                json!({ "task": "embed", "runnable_here": true }),
+                timeout,
+            )
+            .await;
+        // An older Synapse has no catalog. Without its answer, assume the
+        // common case: nothing has been downloaded yet.
+        let Some(models) = catalog
+            .as_ref()
+            .ok()
+            .and_then(|catalog| catalog.get("models"))
+            .and_then(Value::as_array)
+        else {
+            return SynapseEmbeddingError::Off(MeaningOff::NoModel);
+        };
+        if models.is_empty() {
+            SynapseEmbeddingError::Off(MeaningOff::UnusableGraphics)
+        } else if models
+            .iter()
+            .any(|model| model["install_state"] == "installed")
+        {
+            // Synapse has a model that can run here, yet does not serve it.
+            SynapseEmbeddingError::MissingModel
+        } else {
+            SynapseEmbeddingError::Off(MeaningOff::NoModel)
+        }
+    }
+
     async fn call(
         &mut self,
         operation: &str,
@@ -1452,7 +1509,10 @@ impl SynapseState {
             match self.ensure_route().await {
                 // A successful catalog read already answered whether Synapse
                 // can serve this call. Retrying would delay keyword fallback.
-                Err(error @ SynapseEmbeddingError::CapabilityUnavailable(_)) => return Err(error),
+                Err(
+                    error @ (SynapseEmbeddingError::CapabilityUnavailable(_)
+                    | SynapseEmbeddingError::Off(_)),
+                ) => return Err(error),
                 Err(error) => last_error = Some(error),
                 Ok(connection) => {
                     // Do not hold the connection-slot lock across a request. The
@@ -1485,7 +1545,10 @@ impl SynapseState {
                                 }
                                 _ => {
                                     self.consecutive_timeouts = 0;
-                                    if operation != MODELS_LIST_OPERATION {
+                                    if !matches!(
+                                        operation,
+                                        MODELS_LIST_OPERATION | MODELS_CATALOG_OPERATION
+                                    ) {
                                         lane_pauses()
                                             .lock()
                                             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1558,6 +1621,14 @@ impl SynapseState {
             .await
             .map_err(|error| classify_call_failure("route setup", &error))?;
         if !catalog_advertises_operations(&catalog.modules, self.required_operations) {
+            if !catalog
+                .modules
+                .iter()
+                .any(|entry| entry.module_id == SYNAPSE_MODULE_ID)
+                && synapse_is_not_configured(&consumer).await
+            {
+                return Err(SynapseEmbeddingError::Off(MeaningOff::EngineNotInstalled));
+            }
             return Err(SynapseEmbeddingError::CapabilityUnavailable(format!(
                 "Synapse is not registered with required operations: {}",
                 self.required_operations.join(", ")
@@ -1620,6 +1691,30 @@ fn validate_connection_file(path: &Path) -> Result<(), SynapseEmbeddingError> {
         ));
     }
     Ok(())
+}
+
+/// Whether the daemon has no Synapse module configured. The catalog alone
+/// cannot say so: it can omit a module that is stopped or not registered yet.
+/// The supervisor lists every configured module whatever its state, so only a
+/// successful reply without Synapse counts.
+async fn synapse_is_not_configured(consumer: &SubcConsumer) -> bool {
+    let list = tokio::time::timeout(SUPERVISOR_LIST_TIMEOUT, consumer.supervisor_list()).await;
+    matches!(list, Ok(Ok(list)) if !list
+        .modules
+        .iter()
+        .any(|entry| entry.module_id == SYNAPSE_MODULE_ID))
+}
+
+/// Whether any `models.list` entry names the task it is the default for.
+fn marks_task_defaults(reply: &Value) -> bool {
+    reply
+        .get("models")
+        .and_then(Value::as_array)
+        .is_some_and(|models| {
+            models
+                .iter()
+                .any(|model| model.get("default_for_task").is_some_and(Value::is_string))
+        })
 }
 
 fn catalog_advertises_operations(
@@ -2844,11 +2939,14 @@ mod tests {
     }
 
     #[test]
-    fn synapse_default_embedding_without_embed_mark_keeps_missing_model_error() {
+    fn synapse_without_an_embedding_default_is_a_fault_only_when_it_has_models() {
         use super::pause_test_support::*;
-        for catalog in [
-            legacy_models_list(),
-            models_list_default_sample("nothing-installed"),
+        for (catalog, expected) in [
+            (legacy_models_list(), SynapseEmbeddingError::MissingModel),
+            (
+                models_list_default_sample("nothing-installed"),
+                SynapseEmbeddingError::Off(MeaningOff::NoModel),
+            ),
         ] {
             with_fake_synapse_catalog(
                 catalog,
@@ -2857,10 +2955,10 @@ mod tests {
                 |_| unreachable!("discovery does not embed"),
                 |mut config, requests| {
                     config.model.clear();
-                    assert!(matches!(
-                        SynapseEmbeddingClient::from_config(&config),
-                        Err(SynapseEmbeddingError::MissingModel)
-                    ));
+                    assert_eq!(
+                        SynapseEmbeddingClient::from_config(&config).err(),
+                        Some(expected)
+                    );
                     assert_eq!(
                         requests.lock().unwrap()[0].1["method"],
                         MODELS_LIST_OPERATION
