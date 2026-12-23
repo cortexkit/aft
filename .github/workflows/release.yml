@@ -1766,6 +1766,8 @@ jobs:
           retention-days: 14
           path: |
             release-assets/ck-aft-*
+            release-assets/module-aft.md
+            release-assets/module-aft.md.sha256
             release-assets/release-manifest.json
           compression-level: 0
           if-no-files-found: error
@@ -1868,8 +1870,9 @@ jobs:
           sha256sum aft-* > checksums.sha256
           cat checksums.sha256
 
-      # The ZIPs, their checksums and release-manifest.json. No other step may
-      # make them: a rehearsal checks this artifact, so it is what gets published.
+      # The ZIPs, AFT's documentation page, their checksums and
+      # release-manifest.json. No other step may make them: a rehearsal checks
+      # this artifact, so it is what gets published.
       - name: Download installer assets
         uses: actions/download-artifact@v4
         with:

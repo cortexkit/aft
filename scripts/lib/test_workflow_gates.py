@@ -544,6 +544,8 @@ class InstallerReleaseAssetTests(unittest.TestCase):
         self.stage_assets(linux_x64_payload=binary.read_bytes())
         (self.workdir / "scripts").mkdir()
         shutil.copy(self.script, self.workdir / "scripts")
+        (self.workdir / "docs/module").mkdir(parents=True)
+        shutil.copy(self.root / "docs/module/aft.md", self.workdir / "docs/module")
         def assemble_for(event: str, ref: str) -> subprocess.CompletedProcess:
             return subprocess.run(
                 ["bash", "-e", "-c", steps[assemble]["run"]],
@@ -560,7 +562,8 @@ class InstallerReleaseAssetTests(unittest.TestCase):
         self.assertIn("release binary reports 'aft 99.8.7-rc.1', expected 'aft 99.8.8'", result.stderr)
         for event, ref in (("push", self.TAG), ("workflow_dispatch", "main"), ("schedule", "main")):
             with self.subTest(event=event):
-                (self.output / "release-manifest.json").unlink(missing_ok=True)
+                for name in ("release-manifest.json", "module-aft.md", "module-aft.md.sha256"):
+                    (self.output / name).unlink(missing_ok=True)
                 result = assemble_for(event, ref)
                 self.assertEqual(result.returncode, 0, result)
                 self.check_assembled(binary)
@@ -576,6 +579,15 @@ class InstallerReleaseAssetTests(unittest.TestCase):
         self.assertEqual(manifest["binaries"], {"ck-aft": {"reports": expected}})
         self.assertEqual(manifest["stores"], {"aft.db": 41})
         self.assertEqual(manifest["formats"], {"backup_meta": 6, "bash_task": 7})
+        self.check_page()
+
+    def check_page(self) -> None:
+        source = (self.root / "docs/module/aft.md").read_text(encoding="utf-8").splitlines()
+        page = (self.output / "module-aft.md").read_text(encoding="utf-8")
+        self.assertEqual(page.splitlines(), [line for line in source if not line.startswith("[//]: #")])
+        self.assertIn("\n### `/sandbox/profile/worker`\n", page)
+        digest = hashlib.sha256(page.encode("utf-8")).hexdigest()
+        self.assertEqual((self.output / "module-aft.md.sha256").read_text(), f"{digest}  module-aft.md\n")
 
     def test_assembly_refuses_a_program_that_reports_unusable_formats(self) -> None:
         complete = {"aft.db": 41, "backup_meta": 6, "bash_task": 7}
@@ -626,7 +638,12 @@ class InstallerReleaseAssetTests(unittest.TestCase):
         upload = job["steps"][-1]
         self.assertEqual(upload["uses"], "actions/upload-artifact@v4")
         self.assertEqual(upload["with"]["name"], "installer-assets")
-        self.assertEqual(upload["with"]["path"].split(), ["release-assets/ck-aft-*", "release-assets/release-manifest.json"])
+        self.assertEqual(upload["with"]["path"].split(), [
+            "release-assets/ck-aft-*",
+            "release-assets/module-aft.md",
+            "release-assets/module-aft.md.sha256",
+            "release-assets/release-manifest.json",
+        ])
         self.assertEqual(upload["with"]["retention-days"], "14")
         self.assertEqual(upload["with"]["if-no-files-found"], "error")
 
@@ -642,7 +659,7 @@ class InstallerReleaseAssetTests(unittest.TestCase):
                 continue
             with self.subTest(job=name):
                 text = json.dumps(other)
-                for maker in ("release-installer-assets.py", "ck-aft-$target.zip", self.NOTICE_ACTION):
+                for maker in ("release-installer-assets.py", "ck-aft-$target.zip", "module-aft.md", self.NOTICE_ACTION):
                     self.assertNotIn(maker, text)
 
     def write_program(self, path: Path, stores: object) -> None:

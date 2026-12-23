@@ -1,0 +1,342 @@
+{
+  "/memory": {
+    "default": "`lean` below 8 GiB of memory, otherwise `balanced`; also `balanced` when AFT can't read the memory size"
+  },
+  "/durability/macos_full_sync": {
+    "note": "Without it, a power loss can cost you the last few writes. A crash of AFT or macOS costs nothing extra."
+  },
+  "/storage/cache_dir": {
+    "values": "`{\"kind\": \"default\"}` (default location), `{\"kind\": \"main_disk\"}` (inside AFT's storage folder) or `{\"kind\": \"dir\", \"path\": \"/your/folder\"}` (a folder of your choice)",
+    "note": "The folder must already exist, on a different disk from AFT's storage. AFT makes its own `aft` folder in it. If the disk is missing, AFT works without its caches until it is back. AFT builds new caches after a change and doesn't move the old ones. To go back to the storage folder, choose `main_disk`; removing the setting keeps the caches off."
+  },
+  "/edit_mode": {
+    "note": "With `hashline`, each line that an agent reads carries a tag, and the agent's edits name those tags."
+  },
+  "/format_on_edit": {
+    "note": "AFT waits until a file has had no more edits for about 90 seconds. It finds the formatter from your project's own files, such as `biome.json`, `.prettierrc`, `Cargo.toml` or `go.mod`."
+  },
+  "/validate_on_edit": {
+    "default": "not set: no extra check"
+  },
+  "/formatter": {
+    "values": "one entry for each language, such as `typescript`, `python`, `rust`, `go` or `nix`, set to `biome`, `oxfmt`, `prettier`, `deno`, `ruff`, `black`, `rustfmt`, `goimports`, `gofmt`, `nixfmt` (only for `nix`) or `none`"
+  },
+  "/checker": {
+    "values": "one entry for each language, such as `typescript`, `python`, `rust` or `go`, set to `tsc`, `tsgo`, `biome`, `pyright`, `ruff`, `cargo`, `go`, `staticcheck` or `none`"
+  },
+  "/configure_warnings_delivery": {
+    "applies": "when the coding app next starts"
+  },
+  "/disabled_tools": {
+    "note": "Your list replaces the default list, so an empty list turns every tool on. In CortexKit, this setting does nothing: the role of the Fonso or worker decides its tools.",
+    "values": "a list of tool names",
+    "set_in": "user or project settings; a project can only add tools, and can't turn off undo or a tool that replaces one of the coding app's own",
+    "applies": "when the coding app next starts"
+  },
+  "/file_access/outside_project": {
+    "note": "This is about AFT's file tools. The sandbox level decides what shell commands can reach."
+  },
+  "/indexes": {
+    "note": "A project's setting can turn an index off, but can't turn on one that you turned off."
+  },
+  "/indexes/trigram": { "applies": "when a session next opens in the project" },
+  "/indexes/semantic": { "applies": "when a session next opens in the project" },
+  "/indexes/callgraph": { "applies": "when a session next opens in the project" },
+  "/index/roots": {
+    "applies": "at once if no session is open in the folder, otherwise when a session next opens there"
+  },
+  "/index/roots/path": {
+    "description": "The folder to keep indexed.",
+    "values": "the full path of a folder; `~` means your home folder",
+    "default": "none; each entry needs one",
+    "applies": "with `/index/roots`"
+  },
+  "/index/roots/indexes": {
+    "description": "The indexes to build for this folder.",
+    "note": "`semantic` also needs the text index, so AFT adds `search` for you.",
+    "values": "a list with one or more of `search`, `semantic` and `callgraph`",
+    "default": "none; each entry needs one",
+    "applies": "with `/index/roots`"
+  },
+  "/inspect/diagnostics_timeout_ms": {
+    "values": "a whole number above 0; AFT uses at least 10000 and at most 600000"
+  },
+  "/inspect/tier2_pass_timeout_ms": { "values": "a whole number above 0" },
+  "/inspect/duplicates/expected_mirrors/source": {
+    "description": "The first path of the pair. It can have wildcards, such as `plugin/**`, and starts at the project folder.",
+    "default": "none; each entry needs one"
+  },
+  "/inspect/duplicates/expected_mirrors/mirror": {
+    "description": "The path of the copy, written in the same way.",
+    "default": "none; each entry needs one"
+  },
+  "/idle/root_ttl_minutes": {
+    "values": "a whole number; AFT uses at least 5 and at most 30",
+    "note": "AFT loads the indexes again when a tool next needs them."
+  },
+  "/idle/checkout_hours": {
+    "values": "a whole number; AFT uses at least 1 and at most 8760",
+    "note": "The indexes on the disk stay."
+  },
+  "/backup/enabled": {
+    "note": "When off, agents can't undo their edits."
+  },
+  "/backup/max_depth": { "values": "a whole number above 0" },
+  "/backup/max_file_size": {
+    "values": "a whole number, 0 or more",
+    "note": "The default is 64 MiB. An agent can still change a larger file, but nobody can undo that change with AFT."
+  },
+  "/github/shim": {
+    "note": "See \"GitHub commands\" under Security for what this can and can't stop."
+  },
+  "/gh_shim/binary_path": {
+    "values": "the full path of a program",
+    "default": "the AFT program that is running",
+    "note": "You need this only to test another build of AFT."
+  },
+  "/git/co_author": {
+    "values": "`off`, `auto` (the GitHub identity of the Fonso behind the commit) or a name and address in the form `Name <email>`"
+  },
+  "/pi/tool_presentation": {
+    "values": "`top_level` or `host_default`",
+    "applies": "when the coding app next starts"
+  },
+  "/pi/external_access_ask": {
+    "note": "Pi can ask only in its terminal window. In its print, JSON and RPC modes it allows the access without a question. OMP uses its own approval mode instead.",
+    "applies": "when the coding app next starts, at the latest"
+  },
+  "/sandbox/profile/worker": {
+    "note": "See \"The command sandbox\" under Security for what each level does on your system. On Windows without a working sandbox, the default is `off`."
+  },
+  "/sandbox/profile/head": {
+    "note": "This is also the level for the main session of OpenCode, Pi and OMP. The old value `relaxed` means `standard`."
+  },
+  "/sandbox/write_allow": {
+    "values": "a list of full folder paths",
+    "note": "This makes a difference only at the Strict level."
+  },
+  "/sandbox/read_deny": {
+    "values": "a list of full paths",
+    "note": "Without CortexKit, a project's settings can add paths, but can't remove yours."
+  },
+  "/sandbox/close_cortexkit_data": {
+    "description": "When on, file tools refuse every path in the CortexKit data folder. A session can still read its own command output, worker checkouts and the staging folder.",
+    "note": "This doesn't change what shell commands can reach."
+  },
+  "/sandbox/escape": {
+    "description": "Choose whether a Fonso needs your approval to run a command outside its sandbox. This setting doesn't change what workers may do.",
+    "note": "Even with `ask`, a command runs without a card when you allowed all of its programs for the project."
+  },
+  "/bash/changed_files": {
+    "note": "Changes that another program made at the same time can appear in the report, too.",
+    "set_in": "user or project settings; a project can only turn it off"
+  },
+  "/bash/project_filters": {
+    "note": "Such a filter can hide errors from the agent, so trust a project before you let it use its own."
+  },
+  "/bash/host_fallback": { "applies": "when the coding app next starts, at the latest" },
+  "/bash/subagent_background": { "applies": "when the coding app next starts, at the latest" },
+  "/bash/detach_on_user_message": {
+    "note": "When off, the text `&detach` in a message still ends the wait."
+  },
+  "/bash/db_schema_hints": { "note": "This doesn't work on Windows." },
+  "/bash/long_running_reminder_interval_ms": { "values": "a whole number above 0" },
+  "/bash/foreground_wait_window_ms": {
+    "values": "a whole number above 0; AFT uses at least 5000"
+  },
+  "/bash/watch_sync_max_ms": {
+    "values": "a whole number above 0; AFT uses at least 1000 and at most 1800000",
+    "note": "This limit is for the main session in OpenCode, Pi and OMP. In CortexKit, a Fonso is told when a command ends, and workers use `/bash/worker_wait_max_ms`."
+  },
+  "/bash/worker_wait_max_ms": {
+    "values": "a whole number, 60000 or more",
+    "note": "The command keeps running after the wait ends. The limit also applies when a main agent waits for a command to finish."
+  },
+  "/bash/linux_scope": {
+    "note": "It needs systemd. Commands in a sandbox and interactive commands don't use it. Commands in such a group can keep running while AFT restarts."
+  },
+  "/bash/memory_limit_mib": {
+    "default": "not set: no limit",
+    "note": "The limit is for each command and doesn't count for remote builds."
+  },
+  "/bash/disclaim_privacy": {
+    "note": "Commands then can't open folders such as Downloads with that access, but AFT's own file tools still can."
+  },
+  "/bash/env": {
+    "values": "names with text values",
+    "set_in": "user or project settings; a project's values count only after you trust the project, and yours win",
+    "note": "AFT refuses names that could change which program or code runs, such as `LD_PRELOAD`, `NODE_OPTIONS` or `GIT_SSH`. Don't put secrets here."
+  },
+  "/bash/runon_env": {
+    "values": "a list of variable names from `/bash/env`",
+    "note": "A project's values never leave this computer."
+  },
+  "/shell/env_provider/kind": { "default": "none; needed when you use a loader" },
+  "/shell/env_provider/command": {
+    "values": "a list: the program, then its arguments",
+    "default": "`mise env --json` for mise and `direnv export json` for direnv; your own loader needs one",
+    "note": "The command must print one JSON object with text values."
+  },
+  "/shell/env_provider/timeout_ms": {
+    "values": "a whole number from 100 to 10000",
+    "note": "If the loader fails or takes too long, the command still runs, without the project's environment, and says so."
+  },
+  "/shell/env_provider/watch": {
+    "values": "a list of file names",
+    "note": "Without any, your loader runs before every command."
+  },
+  "/lsp/idle_minutes": { "values": "a whole number; AFT uses at least 5 and at most 1440" },
+  "/lsp/max_servers": { "values": "a whole number, 0 or more; with 0, AFT starts none" },
+  "/lsp/worker_rust_analyzers": { "values": "a whole number, 0 or more; with 0, AFT starts none" },
+  "/lsp/servers": {
+    "note": "Use the name of a built-in server to change that server.",
+    "values": "one entry for each name you choose, with the settings below"
+  },
+  "/lsp/servers/extensions": {
+    "description": "The file endings that this server handles, such as `.tf` and `.tfvars`.",
+    "values": "a list of file endings",
+    "default": "for a built-in server, its own; a new server needs some"
+  },
+  "/lsp/servers/binary": {
+    "description": "The program that AFT starts.",
+    "values": "a program name or a full path",
+    "default": "for a built-in server, its own; a new server needs one"
+  },
+  "/lsp/servers/args": {
+    "description": "Arguments for the program.",
+    "values": "a list",
+    "default": "empty"
+  },
+  "/lsp/servers/root_markers": {
+    "description": "Files or folders that mark the top of a project. AFT looks for them from the opened file upward.",
+    "values": "a list of file or folder names",
+    "default": "`.git`"
+  },
+  "/lsp/servers/disabled": {
+    "description": "Turn this server off, but keep its other settings.",
+    "default": "`false`"
+  },
+  "/lsp/servers/env": {
+    "description": "More environment variables for the program.",
+    "values": "names with text values",
+    "default": "empty"
+  },
+  "/lsp/servers/initialization_options": {
+    "description": "Options that AFT sends to the server when it starts. With text that isn't valid JSON, the server doesn't start.",
+    "values": "JSON, written as text",
+    "default": "not set"
+  },
+  "/lsp/disabled": {
+    "values": "a list of server names, such as `typescript`, `python` (Pyright), `rust`, `go`, `bash`, `yaml`, `dockerfile`, `clangd` or `biome`"
+  },
+  "/lsp/grace_days": {
+    "values": "a whole number above 0",
+    "note": "The wait protects you from a bad release that is withdrawn soon after it appears. Versions that you pin with `/lsp/versions` don't wait."
+  },
+  "/lsp/versions": {
+    "values": "one entry for each npm package or GitHub project, such as `\"typescript-language-server\": \"5.0.0\"` or `\"clangd/clangd\": \"21.1.0\"`"
+  },
+  "/url_fetch_allow_private": {
+    "note": "Turn it on only if agents need pages from your own network. A web page could otherwise lead an agent to devices there."
+  },
+  "/semantic/backend": {
+    "note": "Without CortexKit, the default is `fastembed`, which runs on this computer. With `openai_compatible`, AFT sends pieces of your code to the server you choose."
+  },
+  "/semantic/model": {
+    "values": "the name of a model",
+    "default": "with Local AI Engine, its own default; otherwise `all-MiniLM-L6-v2`",
+    "note": "For an OpenAI-compatible or Ollama server, name a model that the server has. A new model makes AFT build the index again."
+  },
+  "/semantic/base_url": {
+    "values": "an address that starts with `http://` or `https://`; `{env:NAME}` takes the text from an environment variable",
+    "default": "`http://localhost:11434` for Ollama, otherwise not set"
+  },
+  "/semantic/api_key": {
+    "values": "`{vault:<credential id>}`; without CortexKit, `{env:NAME}`",
+    "default": "not set",
+    "note": "Never put the key itself here; AFT refuses it. A new key works within five minutes."
+  },
+  "/semantic/timeout_ms": { "values": "a whole number above 0; AFT uses at most 120000" },
+  "/semantic/query_timeout_ms": {
+    "values": "a whole number above 0; AFT uses at least 500 and at most 30000",
+    "note": "After that, the search uses words only."
+  },
+  "/semantic/query_instruction": {
+    "values": "`auto` (what the model's maker advises), `off` or your own text"
+  },
+  "/semantic/max_batch_size": { "values": "a whole number above 0; AFT uses at most 1024" },
+  "/semantic/max_input_tokens": {
+    "values": "a whole number above 0",
+    "default": "not set: AFT keeps each item short enough for small models"
+  },
+  "/semantic/max_files": {
+    "values": "a whole number above 0",
+    "note": "Meaning search doesn't find files past this number; text search still does."
+  },
+  "/search/rerank/backend": {
+    "note": "Without CortexKit, the default is `off`. `onnx` downloads a model and uses a lot of processor time. `remote` sends your question and pieces of your code to the server you choose.",
+    "set_in": "user or project settings; a project can only choose `off`"
+  },
+  "/search/rerank/model": {
+    "values": "the name of a model; for `onnx`: `bge-reranker-base`, `bge-reranker-v2-m3`, `jina-reranker-v1-turbo` or `gte-reranker-modernbert-base`",
+    "default": "`bge-reranker-base` for `onnx`; with Local AI Engine, its own default; a remote server needs one"
+  },
+  "/search/rerank/endpoint": {
+    "values": "an address that starts with `http://` or `https://`; `{env:NAME}` takes the text from an environment variable",
+    "default": "not set",
+    "note": "AFT adds `/rerank` to the address. Put `tei+` in front of it for a Hugging Face TEI server."
+  },
+  "/search/rerank/api_key": {
+    "values": "`{vault:<credential id>}`; without CortexKit, `{env:NAME}`",
+    "default": "not set",
+    "note": "Never put the key itself here; AFT refuses it."
+  },
+  "/search/rerank/top_n": {
+    "values": "a whole number above 0; AFT uses at most 200, and each provider has its own lower limit",
+    "default": "`20`"
+  },
+  "/search/rerank/timeout_ms": {
+    "values": "a whole number above 0; AFT uses at least 50 and at most 15000",
+    "default": "`1500`"
+  },
+  "/$schema": {
+    "default": "not set",
+    "applies": "in your editor only"
+  },
+  "/auto_update": {
+    "note": "It works only when your OpenCode settings name the plugin without a version. AFT's setup writes a version, so update with `npx @cortexkit/aft@latest doctor --fix`.",
+    "applies": "when the coding app next starts"
+  },
+  "/bridge/request_timeout_ms": {
+    "values": "a whole number, 1000 or more",
+    "applies": "when the coding app next starts"
+  },
+  "/subc": { "title": "Connection to CortexKit" },
+  "/subc/connection_file": {
+    "description": "Set the connection file of the CortexKit service, so that the plugin uses the AFT that CortexKit runs instead of starting its own.",
+    "values": "the full path of the file",
+    "default": "not set: the plugin starts its own AFT",
+    "applies": "when the coding app next starts"
+  },
+  "/subc/client_reaper": { "applies": "when the coding app next starts" },
+  "/secrets": { "only": "Settings for a feature that isn't ready for use." },
+  "/secrets/local": { "only": "Settings for a feature that isn't ready for use." },
+  "/secrets/local/enabled": { "only": "For a feature that isn't ready for use. Leave it out." },
+  "/remote_exec": {
+    "note": "It needs the Remote Builds module."
+  },
+  "/remote_exec/enabled": {
+    "description": "Let agents run commands on a remote build server.",
+    "note": "The server can be a Linux, macOS or Windows computer, as Remote Builds offers them."
+  },
+  "/remote_exec/default_demand": {
+    "values": "`linux`, `windows` or `macos`, with options such as `linux,4c`",
+    "default": "not set: `linux`"
+  },
+  "/restrict_to_project_root": { "only": "An old setting. Use `/file_access/outside_project` instead." },
+  "/dev": { "only": "Settings for AFT's own speed and quality tests." },
+  "/dev/text_overrides": { "only": "For AFT's own speed and quality tests. Leave it out." },
+  "/harnesses": {
+    "description": "Give a setting another value for one coding app only. Put the name of the app under `harnesses`, for example `{\"harnesses\": {\"pi\": {\"format_on_edit\": true}}}`. The names are `opencode` and `pi`; OMP uses `pi`. Used by the plugins only: agents that run in CortexKit don't have such values."
+  }
+}

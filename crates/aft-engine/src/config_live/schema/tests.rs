@@ -133,6 +133,19 @@ fn config_settings_editor_output_is_unchanged() {
 }
 
 #[test]
+fn config_settings_declaration_copy_is_current() {
+    // The Settings part of docs/module/aft.md is generated from this copy.
+    let mut bytes = serde_json::to_vec_pretty(&super::settings_declaration()).unwrap();
+    bytes.push(b'\n');
+    assert!(
+        bytes == include_bytes!("../../../../../assets/aft.settings.json"),
+        "assets/aft.settings.json is out of date. Run `cargo run -p agent-file-tools --example \
+         aft-settings-schema -- --declaration > assets/aft.settings.json`, then \
+         `python3 scripts/generate-module-page.py`."
+    );
+}
+
+#[test]
 fn config_settings_safety_marks_match_intent_and_survive_validation() {
     fn collect(node: &Value, pointer: &str, marks: &mut serde_json::Map<String, Value>) {
         if let Some(safety) = node.get("x-ck-safety") {
