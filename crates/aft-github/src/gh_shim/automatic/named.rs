@@ -202,10 +202,15 @@ fn endpoint_shows_its_target(words: &[&str]) -> bool {
     };
     with_path_segments(api_path(endpoint), |segments| match segments {
         ["repos", owner, name, ..] => {
-            // `gh` fills placeholders from `GH_REPO` or the checkout.
-            contains_placeholder(owner)
-                || contains_placeholder(name)
-                || repository_path_key(&format!("{owner}/{name}")).is_some()
+            // `gh` fills placeholders from `GH_REPO` or the checkout. With only
+            // one of them, the target is neither that repository nor a named one.
+            match (contains_placeholder(owner), contains_placeholder(name)) {
+                (true, true) => {
+                    matches!(*owner, "{owner}" | ":owner") && matches!(*name, "{repo}" | ":repo")
+                }
+                (false, false) => repository_path_key(&format!("{owner}/{name}")).is_some(),
+                _ => false,
+            }
         }
         [first, rest @ ..] => {
             OTHER_ENDPOINTS.contains(first)

@@ -302,6 +302,16 @@ fn parse_api_request_shape(
     let mut index = 1;
     while index < args.len() {
         let value = args[index].to_str()?;
+        // Short flags can share one dash: `-iXDELETE` is `-i -XDELETE`. `-i` is
+        // the only one without a value, so it alone can stand before another.
+        let unbundled;
+        let value = match value.strip_prefix("-i") {
+            Some(rest) if !rest.trim_start_matches('i').is_empty() && !rest.starts_with('=') => {
+                unbundled = format!("-{}", rest.trim_start_matches('i'));
+                unbundled.as_str()
+            }
+            _ => value,
+        };
         if matches!(value, "--method" | "-X") {
             method = Some(args.get(index + 1)?.to_str()?.to_ascii_uppercase());
             index += 2;
@@ -331,7 +341,12 @@ fn parse_api_request_shape(
             index += 2;
             continue;
         }
-        if value.starts_with('-') {
+        if value.starts_with('-') && value != "-" {
+            // Behind a flag that isn't known, neither the method nor the
+            // endpoint is certain, so the call counts as a write.
+            if !is_known_api_flag(value) {
+                return None;
+            }
             index += 1;
             continue;
         }
@@ -366,6 +381,21 @@ pub(super) fn has_http_scheme(value: &str) -> bool {
     value.split_once(':').is_some_and(|(scheme, _)| {
         scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
     })
+}
+
+/// Flags of `gh api` that say nothing about the method, in their one-word forms.
+fn is_known_api_flag(value: &str) -> bool {
+    let name = value.split_once('=').map_or(value, |(name, _)| name);
+    matches!(
+        name,
+        "--include" | "--paginate" | "--silent" | "--slurp" | "--verbose" | "--help" | "-i" | "-h"
+    ) || (name != value && name.starts_with("--") && takes_a_value(name))
+        || value
+            .strip_prefix("-i")
+            .is_some_and(|rest| rest.bytes().all(|byte| byte == b'i'))
+        || ["-H", "-p", "-q", "-t"]
+            .iter()
+            .any(|flag| value.len() > flag.len() && value.starts_with(flag))
 }
 
 fn is_api_field_argument(value: &str) -> bool {

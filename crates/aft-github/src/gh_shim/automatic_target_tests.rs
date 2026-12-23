@@ -353,3 +353,67 @@ fn an_alias_counts_as_the_command_it_stands_for() {
     assert_eq!(route(&["say", "7"]), "governed", "it may be an alias");
     assert_eq!(run_command(&comment_on(OTHER_REPO)), untouched());
 }
+
+/// `gh` lets short flags share one dash, so a method or a field can hide
+/// behind `-i`.
+#[test]
+fn an_api_write_with_joined_short_flags_is_a_write() {
+    let _lock = crate::test_env::process_env_lock();
+    let computer = Automatic::new();
+    computer.answers(list(1, &[REPO]));
+    let other = checkout("git@github.com:example/other.git");
+    const PATH: &str = "repos/example/project/issues/7/comments";
+    for write in [
+        &["api", "-iX", "DELETE", PATH][..],
+        &["api", "-iXDELETE", PATH],
+        &["api", "-iX=DELETE", PATH],
+        &["api", "-iiXDELETE", PATH],
+        &["api", PATH, "-if", "body=x"],
+        &["api", PATH, "-ifbody=x"],
+        &["api", PATH, "-iF", "body=x"],
+        &["api", PATH, "-Zf", "body=x"],
+        &["api", PATH, "--brand-new"],
+    ] {
+        let command = os(write);
+        assert!(api_rules::api_invocation_writes(&command), "{command:?}");
+        assert_ne!(
+            computer.route(&command, other.path()),
+            "plain",
+            "{command:?}"
+        );
+    }
+    for read in [
+        &["api", "-i", PATH][..],
+        &["api", "-iXGET", PATH],
+        &["api", "-iq.[].body", PATH],
+        &["api", "-HAccept: text/plain", "--paginate=false", PATH],
+        &["api", "--jq=.[].body", "--cache=1h", PATH, "--slurp"],
+        &["api", PATH, "-t", "-iXDELETE"],
+    ] {
+        let command = os(read);
+        assert!(!api_rules::api_invocation_writes(&command), "{command:?}");
+    }
+}
+
+/// `gh` fills one placeholder from the checkout and keeps the other part.
+#[test]
+fn an_endpoint_with_one_placeholder_shows_no_target() {
+    let _lock = crate::test_env::process_env_lock();
+    let computer = Automatic::new();
+    computer.answers(list(1, &[REPO]));
+    let sibling = checkout("git@github.com:example/other.git");
+    for endpoint in [
+        "repos/{owner}/project/issues",
+        "repos/:owner/project/issues",
+        "repos/{owner}x/{repo}/issues",
+    ] {
+        let command = os(&["api", endpoint, "-f", "title=x"]);
+        assert_ne!(
+            computer.route(&command, sibling.path()),
+            "plain",
+            "{command:?}"
+        );
+    }
+    let command = os(&["api", "repos/{owner}/{repo}/issues", "-f", "title=x"]);
+    assert_eq!(computer.route(&command, sibling.path()), "plain");
+}
