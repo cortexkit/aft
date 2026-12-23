@@ -19,8 +19,8 @@ import type { PluginInput } from "@opencode-ai/plugin";
 
 import { log, warn } from "../../logger.js";
 import { preparePackageUpdate, resolveInstallContext, runNpmInstallSafe } from "./cache.js";
+import { extractChannel } from "./channel.js";
 import {
-  extractChannel,
   findPluginEntry,
   getCachedVersion,
   getLatestVersion,
