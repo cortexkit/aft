@@ -9,9 +9,9 @@ use super::super::{
 use super::operands::PathWord;
 use super::{
     basename, collect_redirect_targets_with, external_target, file_operands, literal_path_target,
-    node_text, permission_tree, program_name, redirect_operation, same_external_target,
-    ExecutableNames, Part, PathArgTarget, ProcessPath, ReadExemption, RedirectTarget, CWD_COMMANDS,
-    FILE_COMMANDS, LINK_MAKERS,
+    may_name_outside_path, node_text, path_arg_target, permission_tree, program_name,
+    redirect_operation, same_external_target, Directories, ExecutableNames, Part, PathArgTarget,
+    ProcessPath, ReadExemption, RedirectTarget, CWD_COMMANDS, FILE_COMMANDS, LINK_MAKERS,
 };
 use crate::access_policy::{AccessGrant, AccessOperation, GrantKind};
 use crate::bash_parse::decode_literal_word;
@@ -25,8 +25,8 @@ pub(super) struct Recovery<'a> {
 }
 
 impl Recovery<'_> {
-    /// The targets, and whether every command was read. Without that, a
-    /// target can be missing.
+    /// The targets, and more folders for the host, or `None` when a folder of
+    /// the line can be missing from both.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn known_targets<'tree>(
         &self,
@@ -38,7 +38,7 @@ impl Recovery<'_> {
         input_tail: bool,
         depth: usize,
         trust_directory_vars: bool,
-    ) -> (Vec<AccessGrant>, bool) {
+    ) -> (Vec<AccessGrant>, Option<Directories>) {
         let nodes = heredoc::preorder(root);
         if nodes
             .iter()
@@ -46,7 +46,7 @@ impl Recovery<'_> {
             .filter_map(|node| node.child_by_field_name("name"))
             .any(|name| node_text(source, name) == "POSIXLY_CORRECT")
         {
-            return (Vec::new(), false);
+            return (Vec::new(), None);
         }
         let trust_directory_vars =
             trust_directory_vars && directory_vars_unchanged(nodes.iter().copied(), source);
@@ -62,7 +62,7 @@ impl Recovery<'_> {
                 .get(locale_quotes.partition_point(|&start| start < node.start_byte()))
                 .is_some_and(|&start| start < node.end_byte())
         };
-        let mut complete = true;
+        let mut folders = Some(Directories::default());
         let mut targets: Vec<AccessGrant> = Vec::new();
         let mut report = |target, operation, exemption| {
             let grant = match target {
@@ -97,7 +97,7 @@ impl Recovery<'_> {
             // A redirect and the words after it can look like separate arguments
             // in the tree even when Bash would read them as one word.
             let Some(mut args) = redirect_args::arguments(command, source) else {
-                return (Vec::new(), false);
+                return (Vec::new(), None);
             };
             let Some(head_node) = command.child_by_field_name("name") else {
                 continue;
@@ -105,20 +105,23 @@ impl Recovery<'_> {
             if has_locale_quote(head_node) {
                 // A translated command name could name a shell builtin that
                 // changes how the rest of the line is parsed.
-                return (Vec::new(), false);
+                return (Vec::new(), None);
             }
+            args.extend(heredoc_args.get(&command).into_iter().flatten().copied());
+            let words: Vec<_> = args.iter().map(|&node| node_text(source, node)).collect();
             let Some(head) = decode_literal_word(node_text(source, head_node)) else {
+                if self.hides_file_command(&words) {
+                    folders = None;
+                }
                 continue;
             };
-            args.extend(heredoc_args.get(&command).into_iter().flatten().copied());
             let translated =
                 has_locale_quote(command) || args.iter().copied().any(has_locale_quote);
-            let words: Vec<_> = args.iter().map(|&node| node_text(source, node)).collect();
             if aliases_may_expand(syntax, &head, &words, translated) {
-                return (Vec::new(), false);
+                return (Vec::new(), None);
             }
             if translated {
-                complete = false;
+                folders = None;
                 continue;
             }
             let in_function = std::iter::successors(command.parent(), Node::parent)
@@ -133,6 +136,9 @@ impl Recovery<'_> {
             if functions.contains(head.as_str())
                 || (self.names.fold_case && !basename(&head).is_ascii())
             {
+                if self.hides_file_command(&words) {
+                    folders = None;
+                }
                 continue;
             }
             let program = program_name(basename(&head), self.names);
@@ -197,10 +203,26 @@ impl Recovery<'_> {
                     }
                 }
             }
+            let mut follows = is_file_command(&program) || CWD_COMMANDS.contains(&program.as_ref());
+            if follows {
+                let exemption = (program == "cat").then_some(self.read_exemption).flatten();
+                for word in &words {
+                    self.name_expanded(word, trust_directory_vars, exemption, &mut folders);
+                }
+            }
             for folder in
                 folder_options::write_folders_for_refusal(&program, &words, trust_directory_vars)
             {
                 use folder_options::FolderWord::*;
+                follows = true;
+                let named: &[String] = match &folder {
+                    Raw(raw) | Parent(raw) => std::slice::from_ref(raw),
+                    Chain(words) => words,
+                    _ => &[],
+                };
+                for word in named {
+                    self.name_expanded(word, trust_directory_vars, None, &mut folders);
+                }
                 let mut write = |target| report(target, AccessOperation::Write, None);
                 match folder {
                     Raw(raw) => write(literal_word_target(&raw)),
@@ -242,6 +264,7 @@ impl Recovery<'_> {
                         None,
                     );
                 }
+                follows |= !readable.delegated(command).is_empty();
                 for script in readable
                     .delegated(command)
                     .iter()
@@ -256,9 +279,9 @@ impl Recovery<'_> {
                     }
                     let trust_directory_vars =
                         trust_directory_vars && !script.changes_directory_vars;
-                    let (known, script_complete) =
+                    let (known, script_folders) =
                         self.delegated_targets(script, syntax, depth + 1, trust_directory_vars);
-                    complete &= script_complete;
+                    folders = Directories::both(folders, script_folders);
                     for target in known {
                         let place = match ProcessPath::granted(&target) {
                             Some(place) => PathArgTarget::process(place),
@@ -268,12 +291,20 @@ impl Recovery<'_> {
                     }
                 }
             }
+            if !follows && self.hides_file_command(&words) {
+                folders = None;
+            }
         }
 
         for node in nodes
             .into_iter()
             .filter(|&node| node.kind() == "file_redirect" && !has_locale_quote(node))
         {
+            let mut cursor = node.walk();
+            for word in node.named_children(&mut cursor) {
+                let word = node_text(source, word);
+                self.name_expanded(word, trust_directory_vars, None, &mut folders);
+            }
             collect_redirect_targets_with(source, node, &literal_word_target, &mut |target| {
                 let (place, input_only, descriptor) = match target {
                     RedirectTarget::Path {
@@ -292,7 +323,58 @@ impl Recovery<'_> {
                 report(place, redirect_operation(reads_only), self.read_exemption);
             });
         }
-        (targets, complete)
+        (targets, folders)
+    }
+
+    /// Name the folder of a word that the shell expands, with the rule of a
+    /// readable line. The folder is not a target, because the refusal of
+    /// outside paths checks only literal words of a line like this.
+    fn name_expanded(
+        &self,
+        word: &str,
+        trust_directory_vars: bool,
+        exemption: Option<ReadExemption<'_>>,
+        folders: &mut Option<Directories>,
+    ) {
+        if decode_literal_word(word).is_some() {
+            return;
+        }
+        // The rule reads `/srv/{a,b}` as one name.
+        let known = trust_directory_vars && !word.replace("${HOME}", "").contains('{');
+        let paths = match path_arg_target(word, None) {
+            PathArgTarget::Path(path) if known => vec![path],
+            PathArgTarget::Paths(paths, process) if known && process.is_empty() => paths,
+            _ => {
+                if may_name_outside_path(word, self.project_root) {
+                    *folders = None;
+                }
+                return;
+            }
+        };
+        let Some(folders) = folders else {
+            return;
+        };
+        for path in paths {
+            if let Some(target) =
+                external_target(self.project_root, &path, AccessOperation::Read, exemption)
+            {
+                folders.add(&target);
+            }
+        }
+    }
+
+    /// Whether a program that this scan does not follow, such as `strace`, can
+    /// start a file command that gets an outside path.
+    fn hides_file_command(&self, words: &[&str]) -> bool {
+        words
+            .iter()
+            .position(|word| {
+                decode_literal_word(word).is_some_and(|word| {
+                    let program = program_name(basename(&word), self.names);
+                    !matches!(program.as_ref(), "cd" | "source" | ".") && is_file_command(&program)
+                })
+            })
+            .is_some_and(|at| may_name_outside_path(&words[at + 1..].join(" "), self.project_root))
     }
 
     fn delegated_targets(
@@ -301,21 +383,21 @@ impl Recovery<'_> {
         syntax: ShellSyntax,
         depth: usize,
         trust_directory_vars: bool,
-    ) -> (Vec<AccessGrant>, bool) {
+    ) -> (Vec<AccessGrant>, Option<Directories>) {
         if depth > indirect::MAX_DEPTH {
-            return (Vec::new(), false);
+            return (Vec::new(), None);
         }
         let Some((tree, repaired)) = permission_tree(&script.code) else {
-            return (Vec::new(), false);
+            return (Vec::new(), None);
         };
         let source = repaired.as_deref().unwrap_or(&script.code);
         let root = tree.root_node();
         let syntax = script.syntax.unwrap_or(syntax);
         if !readability::trusted_boundaries(root, source, syntax) {
-            return (Vec::new(), false);
+            return (Vec::new(), None);
         }
         let Some((commands, heredoc_args)) = heredoc_args::permission_commands(root) else {
-            return (Vec::new(), false);
+            return (Vec::new(), None);
         };
         self.known_targets(
             root,
@@ -328,6 +410,10 @@ impl Recovery<'_> {
             trust_directory_vars,
         )
     }
+}
+
+fn is_file_command(program: &str) -> bool {
+    FILE_COMMANDS.contains(&program) || LINK_MAKERS.contains(&program)
 }
 
 /// Use the whole tree: a loop or function can run a change written later

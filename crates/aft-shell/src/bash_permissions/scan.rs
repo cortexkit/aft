@@ -517,6 +517,35 @@ fn scan_with_cdpath(
     name_directories(command, asks, &project_root, &cwd)
 }
 
+impl Directories {
+    fn add(&mut self, target: &AccessGrant) {
+        let pattern = external_pattern(target);
+        if self.directories.contains(&pattern) {
+            return;
+        }
+        if !super::path_resolution::differs_per_process(&target.path) {
+            self.savable_directories.push(pattern.clone());
+        }
+        self.directories.push(pattern);
+    }
+
+    /// One reading without a list makes the list of the other incomplete.
+    fn both(first: Option<Self>, second: Option<Self>) -> Option<Self> {
+        let (mut all, more) = (first?, second?);
+        for (all, more) in [
+            (&mut all.directories, more.directories),
+            (&mut all.savable_directories, more.savable_directories),
+        ] {
+            for pattern in more {
+                if !all.contains(&pattern) {
+                    all.push(pattern);
+                }
+            }
+        }
+        Some(all)
+    }
+}
+
 /// Add the starting folder to the targets of each unreadable ask, and name the
 /// folders of these targets. A folder that has its own ask is not added again.
 /// An ask without the field stands for a text that was not read. It gets no
@@ -547,30 +576,28 @@ pub(super) fn name_directories(
         if ask.directories.is_none() && may_name_outside_path(command, project_root) {
             continue;
         }
-        let mut known = Directories::default();
+        let asked = |pattern: &String| external.iter().any(|ask| ask.patterns.contains(pattern));
+        let mut known = ask.directories.take().unwrap_or_default();
         for target in &ask.targets {
-            let pattern = external_pattern(target);
-            if external.iter().any(|ask| ask.patterns.contains(&pattern))
-                || known.directories.contains(&pattern)
-            {
-                continue;
-            }
-            if !super::path_resolution::differs_per_process(&target.path) {
-                known.savable_directories.push(pattern.clone());
-            }
-            known.directories.push(pattern);
+            known.add(target);
         }
+        known.directories.retain(|pattern| !asked(pattern));
+        known.savable_directories.retain(|pattern| !asked(pattern));
         ask.directories = Some(known);
     }
     asks
 }
 
-/// Whether a text that was not read can have an absolute path outside the
-/// project. Quotes are only removed, so each doubt counts as such a path.
+/// Whether a text can have an absolute path outside the project. Quotes are
+/// only removed, so each doubt counts as such a path.
 fn may_name_outside_path(command: &str, project_root: &Path) -> bool {
     const BEFORE_PATH: &str = "=:<>(){},;&|`";
     // An escape can hide the start of a path.
     if command.contains("$'\\") || (cfg!(windows) && command.contains(":\\")) {
+        return true;
+    }
+    // The home folder is usually outside the project.
+    if command.contains("$HOME") || command.contains("${HOME") {
         return true;
     }
     let text = command.replace("\\\n", "").replace(['\'', '"', '\\'], "");
@@ -658,7 +685,7 @@ fn scan_at_depth(
     let recover_permission_ask = || {
         let mut ask = parse_failed_ask(true);
         if let Some(project_root) = local_project {
-            let (targets, complete) = unreadable_paths::Recovery {
+            let (targets, folders) = unreadable_paths::Recovery {
                 project_root,
                 read_exemption,
                 names,
@@ -674,7 +701,7 @@ fn scan_at_depth(
                 trust_directory_vars,
             );
             ask.targets = targets;
-            ask.directories = complete.then(Directories::default);
+            ask.directories = folders;
         }
         ask
     };
@@ -729,7 +756,7 @@ fn scan_at_depth(
     // outside-project policy or a command deny rule can still check.
     let mut unreadable = false;
     let mut unreadable_targets = Vec::new();
-    let mut unread_script = false;
+    let mut script_folders = Some(Directories::default());
     let nested_directory_vars = std::cell::OnceCell::new();
     let mut copy_budget_exhausted = false;
     // An outside working folder is a read only when every command in the
@@ -1678,7 +1705,9 @@ fn scan_at_depth(
                     copy_budget_exhausted = true;
                 } else if ask.unreadable {
                     unreadable = true;
-                    unread_script |= ask.directories.is_none() && !script.remote;
+                    if !script.remote {
+                        script_folders = Directories::both(script_folders, ask.directories);
+                    }
                     unreadable_targets.extend(ask.targets);
                 } else {
                     push_ask(&mut asks, &mut seen, ask);
@@ -1743,7 +1772,7 @@ fn scan_at_depth(
         let mut ask = parse_failed_ask(true);
         ask.copy_budget_only = !unreadable;
         ask.targets = unreadable_targets;
-        ask.directories = (!unread_script).then(Directories::default);
+        ask.directories = script_folders;
         asks.push(ask);
     }
     asks
@@ -4910,9 +4939,8 @@ pub(super) fn push_ask(
             && existing.always == ask.always
     }) {
         if ask.unreadable {
-            // One reading without a list makes the list of the other incomplete.
             existing.directories = if existing.unreadable {
-                existing.directories.take().and(ask.directories)
+                Directories::both(existing.directories.take(), ask.directories)
             } else {
                 ask.directories
             };

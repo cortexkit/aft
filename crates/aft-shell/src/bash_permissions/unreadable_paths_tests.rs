@@ -521,6 +521,73 @@ fn a_line_that_was_not_read_gives_no_folders_if_it_can_name_one() {
     }
 }
 
+/// An empty list says that the line has no outside folder, so the host asks
+/// nothing.
+#[cfg(unix)]
+#[test]
+fn a_line_with_an_outside_path_never_gives_an_empty_list() {
+    let project = tempfile::tempdir().unwrap();
+    for (command, empty) in [
+        ("X=1 rm -rf /srv/other/*", false),
+        ("rm -rf /srv/{a,b}; X=1 true", false),
+        ("rm -rf /srv/other/$name; X=1 true", false),
+        ("X=1 rm -rf \"/srv/other/\"$name", false),
+        ("X=1 rm -rf \"$HOME/$name\"", false),
+        ("X=1 echo a >/srv/other/$name", false),
+        ("X=1 cd /srv/$name", false),
+        ("X=1 ln -s a /srv/$name", false),
+        ("X=1 tee /srv/$name", false),
+        ("X=1 bash -c 'rm /srv/other/$name'", false),
+        ("X=1 git -C /srv/$name commit -m a", false),
+        ("X=1 strace rm -rf /srv/other", false),
+        ("X=1 strace -f -o log rm -rf /srv/other", false),
+        ("strace rm -rf /srv/other; $X", false),
+        ("$x rm -rf /srv/other", false),
+        ("f() { \"$@\"; }; X=1 f rm -rf /srv/other", false),
+        // These lines have no outside path, or a readable line does not ask for it.
+        ("X=1 rm -rf *", true),
+        ("X=1 rm -rf /tmp/aft-other/$name", true),
+        ("X=1 rm -rf \"$D/other\"", true),
+        ("X=1 ls /srv/other/*", true),
+        ("X=1 git commit -m \"see /srv/other $x\"", true),
+        ("X=1 strace rm -rf build", true),
+        ("X=1 strace ls /srv/other", true),
+    ] {
+        let known = known_directories(command, project.path(), project.path());
+        let found = known.is_some_and(|known| known.directories.is_empty());
+        assert_eq!(found, empty, "{command}");
+    }
+}
+
+/// The shell expands these words, but to a place that the scanner knows.
+#[cfg(unix)]
+#[test]
+fn unreadable_ask_names_the_folders_of_the_home_folder() {
+    let project = tempfile::tempdir().unwrap();
+    let home = std::env::var("HOME").unwrap();
+    let literal = format!("X=1 rm -rf '{home}/aft-other'");
+    let expected = directories(&literal, project.path(), project.path());
+    for command in [
+        "X=1 rm -rf ~/aft-other",
+        "X=1 rm -rf \"$HOME/aft-other\"",
+        "X=1 rm -rf \"${HOME}/aft-other\"",
+        "X=1 echo a >~/aft-other",
+        "X=1 cd ~/aft-other",
+        "X=1 bash -c 'rm -rf ~/aft-other'",
+    ] {
+        let found = directories(command, project.path(), project.path());
+        assert_eq!(found, expected, "{command}");
+        // The refusal of outside paths does not change.
+        assert!(recovered(command, project.path()).is_empty(), "{command}");
+    }
+    // The line can change the home folder.
+    let command = "HOME=$x; rm -rf \"$HOME/aft-other\"";
+    assert_eq!(
+        known_directories(command, project.path(), project.path()),
+        None
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn unreadable_ask_names_an_outside_working_folder_once() {
