@@ -8,6 +8,10 @@
 //! one that continues past the matched name with a component the listing
 //! didn't check. The listing is bounded; past the bound the matches are
 //! unknown.
+//!
+//! The check before a sandbox escape compares paths with protected files,
+//! which may lie in the pattern's own folder: `~/.s*` matches `~/.ssh`. So
+//! while it collects its targets, every match is returned.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -28,7 +32,7 @@ const SCAN_ENTRIES: usize = 40_000;
 /// Wall time for listing all the patterns of one scan.
 const SCAN_DEADLINE: Duration = Duration::from_millis(500);
 
-/// The matches of a pattern that may lead through a symlink, or `None` when
+/// The matches of a pattern that the caller must check, or `None` when
 /// the listing stops before its end, and the process folders found by then
 /// that the pattern goes on in.
 type Matches = (Option<Vec<PathBuf>>, Vec<ProcessPath>);
@@ -99,7 +103,8 @@ pub(super) fn with_scan_budget<T>(scan: impl FnOnce() -> T) -> T {
 }
 
 /// The matches of `pattern` in the physical path `folder` that may lead
-/// through a symlink, or `None` when the listing passes its bounds (its own,
+/// through a symlink (for a sandbox escape, every match), or `None` when the
+/// listing passes its bounds (its own,
 /// or what is left of the scan's budget) or a folder can't be read for a
 /// reason other than not existing.
 pub(super) fn linked_matches(folder: &Path, pattern: &str) -> Matches {
@@ -176,6 +181,7 @@ fn list(
     if !spend(0, false) {
         return None;
     }
+    let all = super::scan::capturing_omitted_targets();
     // Each path with whether a symlink or an unchecked name led to it.
     let mut paths = vec![(folder.to_owned(), false)];
     let mut globbed = false;
@@ -245,7 +251,7 @@ fn list(
                 }
                 let symlink = entry.file_type().ok()?.is_symlink();
                 // A last name that isn't a symlink stays in its folder.
-                if last && !(linked || symlink) {
+                if last && !(linked || symlink || all) {
                     continue;
                 }
                 next.push((folder.join(&name), linked || symlink));
@@ -258,7 +264,7 @@ fn list(
     }
     let linked: Vec<PathBuf> = paths
         .into_iter()
-        .filter(|(_, linked)| *linked)
+        .filter(|(_, linked)| *linked || all)
         .map(|(path, _)| path)
         .collect();
     // The caller resolves every match it gets, which counts too.

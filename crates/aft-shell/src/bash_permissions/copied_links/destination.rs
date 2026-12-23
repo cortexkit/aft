@@ -68,6 +68,13 @@ pub(super) struct Copy {
     force_dir: bool,
     no_target_dir: bool,
     known_layout: bool,
+    /// `cp --parents`: each source lands under its whole path.
+    pub(super) keeps_parents: bool,
+    /// Whether the copy writes through links that already lie where its
+    /// files land, instead of replacing them.
+    pub(super) writes_through_links: bool,
+    /// Whether the copy takes in the folders that links in a source lead to.
+    pub(super) follows_folders: bool,
 }
 
 impl Copy {
@@ -107,6 +114,9 @@ impl Copy {
                 force_dir: false,
                 no_target_dir: false,
                 known_layout,
+                keeps_parents: false,
+                writes_through_links: false,
+                follows_folders: false,
             }]);
         }
         // Use the same GNU/BSD option readings as the folder and link-region
@@ -150,6 +160,19 @@ impl Copy {
                 no_target_dir: reading.has(&["-T", "--no-target-directory"]),
                 known_layout: !reading.has(&["--parents", "--relative", "--files-from"])
                     && !(tool == Tool::Rsync && reading.has(&["-R"])),
+                keeps_parents: tool == Tool::Cp && reading.has(&["--parents"]),
+                // rsync replaces a link unless it is told to keep one to a
+                // folder.
+                writes_through_links: tool == Tool::Cp || reading.has(&["-K", "--keep-dirlinks"]),
+                follows_folders: reading.has(&[
+                    "-H",
+                    "-L",
+                    "-k",
+                    "--dereference",
+                    "--copy-links",
+                    "--copy-dirlinks",
+                    "--copy-unsafe-links",
+                ]),
             };
             if !copies.contains(&copy) {
                 copies.push(copy);
@@ -175,6 +198,16 @@ impl Copy {
             return None;
         }
         (paths.resolve)(dest, cwd).ok().flatten()
+    }
+
+    /// The folder the line names as the destination, even when the option
+    /// readings leave open which names appear in it.
+    pub(super) fn written_destination(
+        &self,
+        cwd: Option<&Path>,
+        paths: &Paths<'_>,
+    ) -> Option<PathBuf> {
+        (paths.resolve)(self.dest.as_deref()?, cwd).ok().flatten()
     }
 
     pub(super) fn place(

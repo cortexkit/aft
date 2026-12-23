@@ -123,6 +123,7 @@ pub mod no_follow_file;
 pub mod opened_floor;
 pub mod ort_lifecycle;
 pub mod os_metadata;
+pub mod path_aliases;
 pub mod path_identity;
 pub mod path_resolution;
 pub mod pattern_compile;
