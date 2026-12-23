@@ -474,10 +474,36 @@ test.each([
   }
 });
 
+test.each([
+  ["the cells of a table", "X=1 tee a.html <<'E'\n", "<td>a</td>", "\nE"],
+  ["words after a redirect", "$x; b ", "<a", ""],
+  ["a double hyphen", "$x; ", "a -- ", ""],
+  ["words", "$x; b ", "word ", ""],
+  ["short commands", "$x; ", "a;", ""],
+  ["a name of a builtin", "$x; ", "b eval ", ""],
+  ["a name of an alias", "$x; ", "alias ", ""],
+  ["open braces", "$x; b ", "${", ""],
+  ["open calculations", "$x; b ", "$((1 ", ""],
+])("100 KB of %s do not make the reader slow", (_label, before, part, after) => {
+  const command = before + part.repeat(100_000 / part.length) + after;
+  const start = performance.now();
+  unreadableShellPatterns(command);
+  expect(performance.now() - start).toBeLessThan(600);
+});
+
+test("the host does not get a very large number of texts", () => {
+  const lines = (count: number) =>
+    Array.from({ length: count }, (_, id) => `value_${id} = compute(first_${id}, second)\n`).join(
+      "",
+    );
+  expect(unreadableShellPatterns(`X=1 foo <<'E'\n${lines(200)}E`)).not.toEqual([]);
+  expect(unreadableShellPatterns(`X=1 foo <<'E'\n${lines(2_000)}E`)).toEqual([]);
+});
+
 test("the work of the reader has a limit", () => {
   // The value is read again as a script. Its comment gives no text of its own.
   const command = (length: number) => `run-it '# ${"x".repeat(length)}\nls a'`;
-  expect(unreadableShellPatterns(command(60_000))).not.toEqual([]);
+  expect(unreadableShellPatterns(command(40_000))).not.toEqual([]);
   expect(unreadableShellPatterns(command(110_000))).toEqual([]);
 });
 

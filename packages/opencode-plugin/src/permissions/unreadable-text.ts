@@ -268,15 +268,27 @@ function withoutRedirects(words: readonly Word[]): Word[] {
 
 const MAX_DEPTH = 50;
 
-/** This reader cannot follow the quoting, or it read too much. */
+/** This reader cannot follow the quoting. */
 class Unclear extends Error {}
 
+/** The line takes too much time, so it gives no texts. */
+class TooMuchWork extends Error {}
+
 /**
- * Each script in a script is read again, so nested scripts can take much more
- * time than their length shows.
+ * One limit for all work on a line, in characters. A script in a script is read
+ * again, each word gives the rest of its line, and the host compares each text
+ * with each rule. So the time can grow much faster than the line. To read a
+ * character takes more time than to compare it, and each text has a fixed cost.
  */
-const MAX_READ_CHARACTERS = 200_000;
-let readCharacters = 0;
+const MAX_WORK = 2_500_000;
+const READ_COST = 15;
+const TEXT_COST = 300;
+let work = 0;
+
+function spend(cost: number): void {
+  work += cost;
+  if (work > MAX_WORK) throw new TooMuchWork();
+}
 
 /** Reads a shell text into simple commands, also those in substitutions and here-documents. */
 class ShellText {
@@ -298,8 +310,7 @@ class ShellText {
     private readonly chars: readonly Char[],
     private depth = 0,
   ) {
-    readCharacters += chars.length;
-    if (readCharacters > MAX_READ_CHARACTERS) throw new Unclear();
+    spend(chars.length * READ_COST);
   }
 
   read(): void {
@@ -545,6 +556,7 @@ class ShellText {
     if (this.look(1) !== "(") return false;
     let open = 0;
     for (let at = this.index; at < this.chars.length; at++) {
+      spend(1);
       const text = this.chars[at]?.text ?? "";
       if (/['"`;\n]/.test(text)) return false;
       if (text === "(") open++;
@@ -696,7 +708,7 @@ const KNOWN_NAME = [
   "readlink|realpath|basename|dirname|sha256sum|python[0-9.]*|node|bun|perl|ruby",
   "env|command|exec|nohup|xargs",
   ...WRAPPERS.keys(),
-  String.raw`\$\w+|\$\{[^}]*\}`,
+  String.raw`\$\w+|\$\{[^{}]*\}`,
 ].join("|");
 const STARTS_SHELL = /(?<![\w.-])(?:(?:r?ba|da|a|z|k|mk|ya|c|tc|fi|pw)?sh|coproc)(?![\w./-])/;
 /** Programs that do not run the text of a file that the line writes. An interpreter reads its own language. */
@@ -721,8 +733,10 @@ const RUNS_FILE =
 /** With a changed `PATH` or in a program folder, a link or a copy can take the place of a program. */
 const PROGRAM_FOLDER = /(?<!\w)PATH(?!\w)|(?<![\w.-])s?bin(?![\w.-])|\.git\/|\bhooks\b/;
 const MAKES_PROGRAM = /(?<![\w.-])(?:ln|cp|mv|install|chmod)(?![\w./-])/;
+// Each search stops at the next `alias` or `eval`, so many of them do not take much time.
+const EVAL = String.raw`(?<![\w./-])eval\s`;
 const REDEFINITION = new RegExp(
-  String.raw`\balias\s[^\n]*=|(?<![\w./-])eval\s[^\n;&|]*[$\`]|\bfunction\s+(?:${KNOWN_NAME})(?![\w.-])|(?<![\w.-])(?:${KNOWN_NAME})\s*\(\s*\)`,
+  String.raw`\balias\s(?:(?!\balias\s)[^\n])*=|${EVAL}(?:(?!${EVAL})[^\n;&|])*[$\`]|\bfunction\s+(?:${KNOWN_NAME})(?![\w.-])|(?<![\w.-])(?:${KNOWN_NAME})\s*\(\s*\)`,
 );
 
 /** The index of the program after keywords, assignments and wrappers, or of the word where it is not certain. */
@@ -878,6 +892,8 @@ function readCommand(
   looseBody: boolean,
   placed = true,
 ): void {
+  // Each `--` starts a new reading of the words after it.
+  spend(allWords.length * READ_COST);
   // The words after a redirect stay possible programs.
   const end = allWords.findIndex((word) => word.redirect !== undefined);
   const words = end < 0 ? allWords : allWords.slice(0, end);
@@ -971,10 +987,11 @@ function readCommand(
 /** `eval >log '...'` and `bash <<<'...'`. The command reads the text of a here-string. */
 function readAfterRedirect(words: readonly Word[], found: CommandWords, looseBody: boolean): void {
   const from = words.findIndex((word) => word.redirect !== undefined);
+  const prints = printsText(words);
   for (const [at, word] of words.entries()) {
     if (from < 0 || at <= from) continue;
     const input = words[at - 1]?.redirect?.endsWith("<<<");
-    const scripts = input ? [word.chars] : scriptsOf(word, printsText(words));
+    const scripts = input ? [word.chars] : scriptsOf(word, prints);
     readValueScripts(scripts, found, looseBody);
   }
 }
@@ -1079,6 +1096,7 @@ function unescaped(chars: readonly Char[], ansi: boolean): Char[] {
 
 /** A substitution in an option value can hide the subcommand from a text comparison. */
 function findGitSubcommand(allWords: readonly Word[], git: number, found: CommandWords): void {
+  spend(allWords.length - git);
   const words = withoutRedirects(allWords.slice(git + 1));
   let next = 0;
   for (let text = words[0]?.text; text !== undefined; text = words[next]?.text) {
@@ -1120,7 +1138,7 @@ function readText(chars: readonly Char[], found: CommandWords): void {
 
 /** Reads `command` with shell quoting. A word that it cannot place is in no set. */
 export function commandWords(command: string): CommandWords {
-  readCharacters = 0;
+  work = 0;
   const found: CommandWords = {
     arguments: new Set(),
     text: new Set(),
@@ -1294,32 +1312,28 @@ function joinedLinesOf(source: Source): Source[] {
 
 /** `suffix` without the commands after its first command. */
 function firstCommand(source: Source, index: number, end: number | undefined): string {
-  const suffix = source.text.slice(index);
-  if (end === undefined) return suffix.split(/[;&|]/, 1)[0]?.trimEnd() ?? "";
-  const after = source.at.findIndex((at, position) => position >= index && at > end);
-  return after < 0 ? suffix : source.text.slice(index, after).trimEnd();
+  if (end === undefined) return source.text.slice(index).split(/[;&|]/, 1)[0]?.trimEnd() ?? "";
+  if (end === Infinity) return source.text.slice(index);
+  // The search starts at the command, because a line can have many commands.
+  let after = index;
+  while (after < source.at.length && (source.at[after] as number) <= end) after++;
+  const text = source.text.slice(index, after);
+  return after < source.at.length ? text.trimEnd() : text;
 }
 
-/** The texts of a command, with their total length. */
+/** The texts of a command. */
 class Texts extends Set<string> {
-  characters = 0;
-
   override add(text: string): this {
-    if (!this.has(text)) this.characters += text.length;
+    if (!this.has(text)) spend(text.length + TEXT_COST);
     return super.add(text);
   }
 }
-
-// Each word gives the rest of its line, so the total grows with the square of
-// the number of words, and the host compares each text with each rule.
-const MAX_CHARACTERS = 8_000_000;
 
 function addLineVariants(patterns: Texts, source: Source, words: CommandWords): void {
   const normalized = source.text;
   if (normalized) patterns.add(normalized);
   const hereDoc = normalized.includes("<<");
   for (const token of normalized.matchAll(TOKEN)) {
-    if (patterns.characters > MAX_CHARACTERS) return;
     const offset = source.at[token.index] as number;
     if (words.text.has(offset)) continue;
     const programPosition = !words.arguments.has(offset);
@@ -1344,9 +1358,18 @@ function addLineVariants(patterns: Texts, source: Source, words: CommandWords): 
 /**
  * Give the host policy more text to match without claiming to parse the shell.
  * The result is empty when the reader cannot tell what a part of the line is,
- * or when the texts are too large to compare.
+ * or when the line takes too much time.
  */
 export function unreadableShellPatterns(command: string): string[] {
+  try {
+    return textsOf(command);
+  } catch (error) {
+    if (error instanceof TooMuchWork) return [];
+    throw error;
+  }
+}
+
+function textsOf(command: string): string[] {
   const words = commandWords(command);
   if (words.doubts.has("unread")) return [];
   const lines = joinedLinesOf({
@@ -1384,6 +1407,5 @@ export function unreadableShellPatterns(command: string): string[] {
     arguments: new Set([...words.arguments, ...words.scripts]),
   };
   for (const variant of quotedVariants) addLineVariants(patterns, variant, joinedWords);
-  if (patterns.characters > MAX_CHARACTERS) return [];
   return patterns.size ? [...patterns] : [command];
 }
