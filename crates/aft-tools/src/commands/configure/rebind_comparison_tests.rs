@@ -97,7 +97,17 @@ impl Project {
 
     /// The configure tail, as the daemon's maintenance runs it after a bind.
     fn tail(&self) {
-        drain_deferred_configure_maintenance(&self.ctx);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            drain_deferred_configure_maintenance(&self.ctx);
+            if self.ctx.data_checkout().is_some() {
+                break;
+            }
+            // Git answered too late for the bind, which goes on without an
+            // index until the repeated question is answered.
+            assert!(Instant::now() < deadline, "the checkout never opened");
+            thread::sleep(Duration::from_millis(20));
+        }
         crate::data_layer::runtime::root_bound(self.ctx.as_ref());
     }
 
