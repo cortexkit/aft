@@ -242,7 +242,7 @@ fn a_link_into_a_process_folder_asks_for_the_path_behind_it() {
             ),
             // A link to a link: each one adds the part behind it.
             (
-                "ln -s n/cwd one; ln -s one/a two; cat two/b",
+                "ln -s n/cwd one; ln -sT one/a two; cat two/b",
                 "/proc/4294967295/cwd/a/b",
                 File,
                 Read,
@@ -303,8 +303,8 @@ fn a_pattern_asks_for_each_place_it_matches() {
             ("cat */passw*", PID, Subtree, Read),
             ("cat < */passwd", "/etc/passwd", File, Read),
             ("cat < */passwd", "/proc/self/passwd", File, Read),
-            ("make -C */aft-none", "/etc/aft-none", File, Write),
-            ("make -C */aft-none", "/proc/self/aft-none", Subtree, Write),
+            ("ninja -C */aft-none", "/etc/aft-none", File, Write),
+            ("ninja -C */aft-none", "/proc/self/aft-none", Subtree, Write),
             ("cat */environ", "/proc/4294967295/environ", File, Read),
             ("cat */environ", "/proc/self/environ", File, Read),
             ("cat */environ", "/proc/thread-self/environ", File, Read),
@@ -368,7 +368,8 @@ fn an_unreadable_line_keeps_its_process_paths() {
     for (line, path, kind, operation) in [
         ("cat /etc/passwd; $X", "/etc/passwd", File, Read),
         ("cat /proc/4294967295/environ; $X", environ, File, Read),
-        ("cat < /proc/4294967295/environ; $X", environ, File, Read),
+        // `$X` can write through a descriptor alias when the line names `/proc`.
+        ("cat < /proc/4294967295/environ; $X", environ, File, Write),
         ("cp f /proc/4294967295/cwd/y; $X", out, File, Write),
         ("echo x > /proc/4294967295/cwd/y; $X", out, File, Write),
         ("cd /proc/4294967295; $X", PID, Subtree, Read),

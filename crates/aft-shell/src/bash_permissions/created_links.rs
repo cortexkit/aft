@@ -267,8 +267,9 @@ pub(super) fn resolve(path: &Path) -> Resolved {
 }
 
 /// The per-process folder that `path` leads into once the line's links
-/// exist, and the part of the path that is left there. Regions don't count: a link the scan can't see can hide such a
-/// folder, but the path may still lead there.
+/// exist, and the part of the path that is left there. Regions don't count:
+/// a link the scan can't see can hide such a folder, but the path may still
+/// lead there.
 pub(super) fn process_place(path: &Path) -> Option<(PathBuf, PathBuf)> {
     let links = STATE.with(|state| {
         let state = state.borrow();

@@ -3963,11 +3963,12 @@ fn cd_pwd(
 
 /// The directory, as `$PWD` spells it, that `cd` enters for `joined` (see
 /// [`cd_pwd`]), also when that leads through a per-process folder; `None`
-/// when the scan can't tell. When the folded path can't be entered (it doesn't exist, or the line removed, renamed or
-/// locked it first), bash passes the operand to `chdir` unchanged, which
-/// follows links as the kernel does. So where the two readings differ,
-/// the folded one counts only when that folder exists now and `settled`
-/// tells that nothing in the line can change it before the `cd` runs.
+/// when the scan can't tell. When the folded path can't be entered (it
+/// doesn't exist, or the line removed, renamed or locked it first), bash
+/// passes the operand to `chdir` unchanged, which follows links as the
+/// kernel does. So where the two readings differ, the folded one counts
+/// only when that folder exists now and `settled` tells that nothing in
+/// the line can change it before the `cd` runs.
 fn cd_destination(
     joined: PathBuf,
     physical: bool,
