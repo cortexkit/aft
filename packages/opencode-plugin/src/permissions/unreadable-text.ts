@@ -17,8 +17,13 @@
  * so the question of the scanner stays.
  */
 
+/** macOS and Windows find `git` for the name `GIT`. */
+let foldsCase = false;
+
+/** The name of a program, as the host finds it. */
 function basename(word: string): string {
-  return word.slice(word.lastIndexOf("/") + 1);
+  const name = word.slice(word.lastIndexOf("/") + 1);
+  return foldsCase ? name.toLowerCase() : name;
 }
 
 const ASSIGNMENT = /^[A-Za-z_][A-Za-z_0-9]*=/;
@@ -219,6 +224,8 @@ type Word = {
   chars: Char[];
   quoted: boolean;
   expands: boolean;
+  /** A character code gives a letter. The texts have the code, so a rule does not match the word. */
+  decoded?: boolean;
   /** The operator, for the word that stands for a redirect. */
   redirect?: string;
 };
@@ -226,6 +233,8 @@ type Word = {
 type Command = {
   words: Word[];
   placed: boolean;
+  /** A label of `case`, such as `*)`. */
+  label?: boolean;
   /**
    * A here-document body that is not certainly one script. The outer shell runs each substitution
    * in it, also after `#` or in quotes, or a program such as `read` can run each line.
@@ -240,8 +249,8 @@ type CommandWords = {
   text: Set<number>;
   /** The part of `text` that goes to files. */
   fileText: Set<number>;
-  /** What makes `text`, or only `fileText`, uncertain. With `unread`, the line gives no texts. */
-  doubts: Set<"redefines a program" | "starts a file" | "unread">;
+  /** What makes `text`, or only `fileText`, uncertain. With `unread` or `pattern`, the line gives no texts. */
+  doubts: Set<"redefines a program" | "starts a file" | "unread" | "pattern">;
   /** Values that a shell runs, such as the value of `-c`. As one word, a script is not a program. */
   scripts: Set<number>;
   /** The first character of each Git subcommand. */
@@ -371,12 +380,12 @@ class ShellText {
       }
       word = undefined;
     };
-    const endCommand = () => {
+    const endCommand = (label = false) => {
       endWord();
       // The `)` of a pattern would close the substitution too early.
       if (nested && words.some((item) => item.text === "case" && !item.quoted)) throw new Unclear();
       if (!words.length) return;
-      this.commands.push({ words, placed: true });
+      this.commands.push({ words, placed: true, label });
       words = [];
       hasProgram = false;
     };
@@ -403,7 +412,7 @@ class ShellText {
         open().expands = true;
         if (text === "$" && this.look(1) === "'") {
           open().quoted = true;
-          this.ansiQuoted(push);
+          this.ansiQuoted(push, open());
         } else this.expansion(push);
       } else if ((text === "<" || text === ">") && this.look(1) === "(") {
         this.index++;
@@ -426,7 +435,8 @@ class ShellText {
         this.hereDocBodies();
       } else if (";&|)".includes(text)) {
         this.index++;
-        endCommand();
+        // The `)` of a subshell does not come here.
+        endCommand(text === ")");
       } else if (text === " " || text === "\t") {
         this.index++;
         endWord();
@@ -502,14 +512,21 @@ class ShellText {
   }
 
   /** `$'...'`. In double quotes, these characters are plain text. */
-  private ansiQuoted(push: (char: Char) => void): void {
+  private ansiQuoted(push: (char: Char) => void, word: Word): void {
     this.index += 2;
     const from = this.index;
     while (this.look() !== "'") {
       if (this.look() === "\\") this.index++;
       this.take();
     }
-    unescaped(this.chars.slice(from, this.index++), true).forEach(push);
+    const raw = this.chars.slice(from, this.index++);
+    const codes = raw.filter(
+      (char, at) => char.text === "\\" && /[xuU0-7]/.test(raw[at + 1]?.text ?? ""),
+    );
+    const hidden = new Set(codes.map((char) => char.at));
+    const text = unescaped(raw, true);
+    if (text.some((char) => hidden.has(char.at) && /[!-~]/.test(char.text))) word.decoded = true;
+    text.forEach(push);
   }
 
   private expansion(push: (char: Char) => void, inQuotes = false): void {
@@ -546,6 +563,10 @@ class ShellText {
       const text = this.look();
       if (/[$`]/.test(text)) this.expansion(push, inQuotes);
       else if (text === "\\") this.escape(push);
+      else if (/[<>]/.test(text) && this.look(1) === "(" && !inQuotes) {
+        this.index++;
+        this.substitution(() => this.nested());
+      }
       // In double quotes, the operator tells if a single quote is plain text.
       else if (text === "'" && inQuotes) throw new Unclear();
       else if (text === "'" || text === '"') this.quoted(push);
@@ -849,12 +870,23 @@ function gitRunsNoFile(operands: readonly Word[]): boolean {
   return true;
 }
 
+/** The shell expands these words to names that this reader does not know. An array element is no such word. */
+function isPattern(word: Word): boolean {
+  const text = word.text.replace(/\$(?:\{[^}]*\}|[*?@])/g, "");
+  return (
+    /[*?]|\[.*\]|\{[^{}]*(?:,|\.\.)[^{}]*\}/s.test(text) &&
+    !/^(?:\[\[?$|\w+\[[^\]]*\]\+?=)/.test(text)
+  );
+}
+
 /** Whether a program does not run the text of a file with these operands. */
 function runsNoFile(name: string, operands: readonly Word[]): boolean {
   const texts = operands.map((word) => word.text);
   // An expansion can hold an option.
   const expands = operands.some((word) => word.expands);
   if (name === "git") return gitRunsNoFile(operands);
+  // It runs a command from `package.json`.
+  if (name === "node" && texts.some((text) => text.startsWith("--run"))) return false;
   if (name === "rg") return !expands && !startsProgram(name, operands);
   if (name === "sort") return !expands && !texts.some((text) => text.startsWith("--c"));
   // `sed -n '1,5p'` prints lines. Other `sed` scripts can run a line of the file.
@@ -874,7 +906,12 @@ function runsNoFile(name: string, operands: readonly Word[]): boolean {
 function addDoubts(words: readonly Word[], found: CommandWords): void {
   const { index, certain } = programAt(words);
   const word = words[index];
-  if (!word) return;
+  if (!word) {
+    // `xargs env` gets its program from the input.
+    const starts = words.some(({ text }) => !ASSIGNMENT.test(text) && !LEADING_KEYWORD.test(text));
+    if (starts) found.doubts.add("starts a file");
+    return;
+  }
   const name = basename(word.text);
   const isSyntax = !word.quoted && SHELL_SYNTAX.test(word.text);
   // A computed name without a folder can be `.` or `eval`.
@@ -888,6 +925,16 @@ function addDoubts(words: readonly Word[], found: CommandWords): void {
   if (!certain || word.text.startsWith("./") || !runsNoFile(name, words.slice(index + 1))) {
     found.doubts.add("starts a file");
   }
+}
+
+/** Whether a pattern or braces give the name of the program or of the Git subcommand. */
+function hasPatternName(words: readonly Word[]): boolean {
+  const { index } = programAt(words);
+  const program = words[index];
+  if (!program || SHELL_SYNTAX.test(program.text)) return false;
+  if (basename(program.text) !== "git") return isPattern(program);
+  const operand = words.slice(index + 1).find(({ text }) => !text.startsWith("-"));
+  return operand !== undefined && isPattern(operand);
 }
 
 function readCommand(
@@ -1123,11 +1170,15 @@ function readText(chars: readonly Char[], found: CommandWords): void {
   for (const at of reader.fileText) found.fileText.add(at);
   // `while read` can run each line of a file.
   for (const body of reader.files) readValue(body, found, true);
-  for (const { words, placed, looseBody } of reader.commands) {
+  for (const { words, placed, looseBody, label } of reader.commands) {
     readCommand(words, found, looseBody === true, placed);
     readAfterRedirect(words, found, looseBody === true);
-    addDoubts(withoutRedirects(words), found);
-    if (hidesFolders(withoutRedirects(words))) found.doubts.add("unread");
+    const plain = withoutRedirects(words);
+    addDoubts(plain, found);
+    if (hidesFolders(plain)) found.doubts.add("unread");
+    // A quoted script is read with its decoded letters.
+    const decoded = plain.some((word) => word.decoded && !/\s/.test(word.text));
+    if (!looseBody && !label && (decoded || hasPatternName(plain))) found.doubts.add("pattern");
     const end = words.flatMap((word) => word.chars).at(-1)?.at;
     const long = words.findIndex((word) => word.text.includes("\n"));
     for (const [at, word] of words.entries()) {
@@ -1182,7 +1233,8 @@ export function commandWords(command: string): CommandWords {
     }
     if (!runsText) continue;
     found.sources.push(value);
-    for (const doubt of value.doubts) found.doubts.add(doubt);
+    // A value is often a pattern for a search, not a script.
+    for (const doubt of value.doubts) if (doubt !== "pattern") found.doubts.add(doubt);
   }
   const replacesProgram = PROGRAM_FOLDER.test(shellText) && MAKES_PROGRAM.test(shellText);
   const defines = [shellText, ...found.sources.map(({ source }) => source.text)].some((text) =>
@@ -1378,7 +1430,11 @@ function addLineVariants(
  * The result is empty when the reader cannot tell what a part of the line is,
  * or when the line takes too much time.
  */
-export function unreadableShellPatterns(command: string): string[] {
+export function unreadableShellPatterns(
+  command: string,
+  platform: NodeJS.Platform = process.platform,
+): string[] {
+  foldsCase = platform === "darwin" || platform === "win32";
   try {
     return textsOf(command);
   } catch (error) {
@@ -1389,7 +1445,7 @@ export function unreadableShellPatterns(command: string): string[] {
 
 function textsOf(command: string): string[] {
   const words = commandWords(command);
-  if (words.doubts.has("unread")) return [];
+  if (words.doubts.has("unread") || words.doubts.has("pattern")) return [];
   const whole: Source = { text: command, at: Array.from({ length: command.length }, (_, i) => i) };
   const lines = joinedLinesOf(whole);
   const isText = (line: Source) =>

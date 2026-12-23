@@ -530,6 +530,57 @@ test("a quoted line end does not join two commands", () => {
   expect(long.length).toBeLessThan(900);
 });
 
+test.each([
+  "{git,stash} $x",
+  "/usr/bin/gi? stash $x",
+  "X=1 timeout 9 /usr/bin/g[i]t stash",
+  "git {stash,} $x",
+  "git $'st\\x61sh' $x",
+  "$'\\147it' stash $x",
+])("a name that the shell makes keeps the question: %s", (command: string) => {
+  expect(unreadableShellPatterns(command)).toEqual([]);
+});
+
+test.each([
+  "X=1 ls *.ts {a,b}",
+  "case $x in a*) ls b;; *) ls c;; esac",
+  "${run%% *} a; ${PIPESTATUS[@]}",
+  "X=1 git add src/*.ts",
+  "[ -f a ] && ls $x",
+  "[[ $x == a* ]] && ls b",
+  "a[1]=b; ls $x",
+  "{ ls a; ls $x; }",
+  "X=1 sed 's/a*/b c/' f; bash ./a.sh",
+  "X=1 foo <<'E'\nx*y = 2\nE",
+  "grep $'\\t' a $x",
+  "printf $'\\x1b[0m' $x",
+])("a pattern at a different position gives texts: %s", (command: string) => {
+  expect(unreadableShellPatterns(command)).not.toEqual([]);
+});
+
+test.each([
+  ["a process substitution in an expansion", "ls ${y:-<(git stash)}"],
+  ["a launcher that reads its program", "cat > cmds.txt <<'E'\ngit stash\nE\nxargs env < cmds.txt"],
+  ["a script of node from package.json", "cat > a.md <<'E'\ngit stash\nE\nnode --run x"],
+])("a command is found in %s", (_label: string, command: string) => {
+  expect(stops(command, "git stash *")).toBe(true);
+});
+
+test.each([
+  "GIT stash $x",
+  "GIT -C a stash $x",
+  "/usr/bin/Git stash $x",
+  "Timeout 9 GIT stash $x",
+])("a host that ignores the case of a name also gets the lower-case name: %s", (command: string) => {
+  const matches = (platform: NodeJS.Platform) =>
+    unreadableShellPatterns(command, platform).some((text) =>
+      hostWildcardMatches(text, "git stash *"),
+    );
+  expect(matches("darwin")).toBe(true);
+  expect(matches("win32")).toBe(true);
+  expect(matches("linux")).toBe(false);
+});
+
 test("a here-string of one word is a command", () => {
   const patterns = unreadableShellPatterns("$sh <<<'gitk'");
   expect(patterns.some((pattern) => hostWildcardMatches(pattern, "gitk *"))).toBe(true);

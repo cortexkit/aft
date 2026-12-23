@@ -831,11 +831,11 @@ An agent that works alone can stop on many of these questions. `bash.match_unrea
 - The request also contains `*`, which only a rule for all commands matches. An agent that has only narrow `allow` rules, such as `git status *`, thus still gets the question. If its rules deny all other commands, the command is refused.
 - For the command, AFT gives OpenCode nothing to save, so the answer is for this command only.
 - If AFT knows a folder outside the project that the command uses, it first sends an `external_directory` request for it. If your rules refuse the folder, the command does not run. You can save the answer to this question, but not for a folder of a process such as `/proc/self/cwd`, because each process finds another folder there.
-- From a line that it cannot read, AFT knows only absolute paths and the working folder. `X=1 cat ../other/a` and `rm -rf "$DIR"` thus give no question for a folder.
+- From a line that it cannot read, AFT knows only absolute paths, paths in your home folder and the working folder. `X=1 cat ../other/a` and `rm -rf "$DIR"` thus give no question for a folder. If a path starts outside the project but its end is not known, such as `/srv/$name`, AFT asks you about the command.
 - AFT asks you, as without the setting, when it cannot tell what a part of the command is or which folders it uses. Examples are quotes that it cannot follow, `eval`, `trap`, a shell that reads its script from a here-document or a pipe, `bash -c` with a variable in its script, and a function that replaces a program such as `ls`.
-- A command with thousands of words, or with many scripts in scripts, can give too much text to compare. AFT then also asks you.
+- A very long command, or a command with many scripts in scripts, can take too much time to compare. AFT then also asks you.
 
-**What you give up:** this is a comparison of text. **A denied command that is built from variables, or read from a file, can run without a question.** With a rule that denies `git stash *` and allows all other commands, `x=stash; git $x` and `bash "$script"` run, although they can start `git stash`. Leave the setting off if you rely on a `deny` rule to stop such commands.
+**What you give up:** this is a comparison of text. **A denied command that is built from variables, or read from a file, can run without a question.** With a rule that denies `git stash *` and allows all other commands, `x=stash; git $x` and `bash "$script"` run, although they can start `git stash`. A command can also use a folder outside the project without a question. Leave the setting off if you rely on a `deny` rule to stop such commands.
 
 Some other commands can also start `git stash` without a question, for example:
 
