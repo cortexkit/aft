@@ -17,3 +17,11 @@ test("the package ships the notice for Codex's patch text", async () => {
   expect(notices).toContain("Apache License");
   expect(notices).toContain("END OF TERMS AND CONDITIONS");
 });
+
+// The descriptions of the two code pattern tools started from the text of
+// oh-my-opencode, at a version under the MIT license.
+test("the package ships the notice for the code pattern tools' descriptions", async () => {
+  const notices = await readFile(join(packageRoot, "THIRD-PARTY-NOTICES.txt"), "utf8");
+  expect(notices).toContain("Copyright (c) 2025 YeonGyu Kim");
+  expect(notices).toContain("Permission is hereby granted, free of charge");
+});
