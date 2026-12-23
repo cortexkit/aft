@@ -3,9 +3,8 @@ import { createHash } from "node:crypto";
 import { DEFAULT_DISABLED_TOOLS, translateConfigDocument } from "@cortexkit/aft-bridge";
 import { type ToolDefinition, tool } from "@opencode-ai/plugin";
 import { Effect } from "effect";
-
-import type { AftConfig } from "../../src/config.js";
 import { withArgumentDescriptions } from "../../src/argument-schemas.js";
+import type { AftConfig } from "../../src/config.js";
 import {
   buildAftToolDefinitions,
   registerAftTools,
