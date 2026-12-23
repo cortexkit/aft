@@ -237,7 +237,7 @@ async fn sandbox_escape_outside_folder_keeps_every_floor_before_the_card() {
 }
 
 /// The sandbox protects more login files than the file tools refuse. Their
-/// folder question stays, so a head without anyone to answer it is refused.
+/// folder question stays, so a session without anyone to answer it is refused.
 #[tokio::test]
 async fn sandbox_escape_card_does_not_cover_a_login_file() {
     let _lock = CONSENT_TEST_LOCK.lock().await;

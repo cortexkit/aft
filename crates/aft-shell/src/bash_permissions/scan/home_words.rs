@@ -45,8 +45,9 @@ const MAY_CHANGE_HOME: &[&str] = &[
 ];
 
 /// Syntax that cannot assign a variable or run code in this shell beyond the
-/// commands it holds. Assignments, functions, arithmetic, substitutions,
-/// compound commands and everything not listed end the reading.
+/// commands it holds. In a line with any other syntax (an assignment, a
+/// function, arithmetic, a substitution, a compound command) `HOME` may
+/// change, so its `~/` words stay as written.
 const PLAIN_SYNTAX: &[&str] = &[
     "program",
     "list",
