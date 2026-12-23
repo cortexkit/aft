@@ -186,6 +186,13 @@ impl RequestSecrets {
             deadline: self.clock.deadline(),
         }
     }
+    /// How many of the current uses wait for a person's answer.
+    pub(crate) fn waiting(&self) -> usize {
+        self.status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
     #[rustfmt::skip]
     aft_base::test_support_visibility! {
     pub(crate) fn status(&self) -> Vec<String> {

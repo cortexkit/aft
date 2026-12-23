@@ -86,11 +86,62 @@ struct Envelope {
     #[serde(default, deserialize_with = "present")]
     message: Option<Text>,
 }
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Failure {
     code: Text,
     class: Option<Text>,
+    /// A member besides `code` and `class` was present. Its content is skipped,
+    /// never copied. Only a `not_found` answer may carry one.
+    extended: bool,
+}
+impl<'de> Deserialize<'de> for Failure {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(field_identifier, rename_all = "lowercase")]
+        enum Member {
+            Code,
+            Class,
+            #[serde(other)]
+            Other,
+        }
+        struct Members;
+        impl<'de> serde::de::Visitor<'de> for Members {
+            type Value = Failure;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a refusal with a code and a class")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Failure, A::Error> {
+                use serde::de::Error;
+                let mut code: Option<Text> = None;
+                let mut class: Option<Option<Text>> = None;
+                let mut extended = false;
+                while let Some(member) = map.next_key()? {
+                    match member {
+                        Member::Code if code.is_some() => {
+                            return Err(A::Error::duplicate_field("code"))
+                        }
+                        Member::Code => code = Some(map.next_value()?),
+                        Member::Class if class.is_some() => {
+                            return Err(A::Error::duplicate_field("class"))
+                        }
+                        Member::Class => class = Some(map.next_value()?),
+                        Member::Other => {
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                            extended = true;
+                        }
+                    }
+                }
+                Ok(Failure {
+                    code: code.ok_or_else(|| A::Error::missing_field("code"))?,
+                    class: class.flatten(),
+                    extended,
+                })
+            }
+        }
+        d.deserialize_map(Members)
+    }
 }
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
@@ -146,6 +197,9 @@ impl ResultBody {
         let count = self.count();
         if let Some(error) = &self.error {
             if count != 1 {
+                return Err(malformed());
+            }
+            if error.extended && error.code.as_str() != "not_found" {
                 return Err(malformed());
             }
             return Ok(SecretUseAnswer::Refused(VaultError {
@@ -346,6 +400,53 @@ mod classified_error_tests {
             };
             assert_eq!(error.code, code);
             assert_eq!(error.class.as_deref(), Some(class));
+        }
+    }
+
+    #[test]
+    fn only_not_found_may_carry_an_unknown_member_which_is_ignored() {
+        for reason in [
+            r#""unknown_name""#,
+            r#""a value from a later \u0076ault""#,
+            "null",
+            "7",
+            r#"{"code":"store_error","list":[1,{"a":null}]}"#,
+        ] {
+            for payload in [
+                format!(
+                    r#"{{"result":{{"error":{{"code":"not_found","class":"permanent","reason":{reason}}}}}}}"#
+                ),
+                format!(
+                    r#"{{"result":{{"error":{{"reason":{reason},"code":"not_found","class":"permanent"}}}}}}"#
+                ),
+            ] {
+                let answer = parse(payload.as_bytes())
+                    .unwrap_or_else(|_| panic!("reason {reason} spoiled the answer"));
+                assert_eq!(answer.refusal(), Some(SecretUseRefusal::NotFound));
+                let SecretUseAnswer::Refused(error) = answer else {
+                    panic!("a refusal")
+                };
+                assert_eq!(error.class.as_deref(), Some("permanent"));
+            }
+            for (code, class) in [
+                ("limit_exceeded", "context_overflow"),
+                ("secret_setup_incomplete", "permanent"),
+                ("pending_limit", "transient"),
+                ("store_error", "transient"),
+            ] {
+                let payload = format!(
+                    r#"{{"result":{{"error":{{"code":"{code}","class":"{class}","reason":{reason}}}}}}}"#
+                );
+                assert!(parse(payload.as_bytes()).is_err(), "{payload}");
+            }
+        }
+        for outside in [
+            r#"{"result":{"error":{"code":"not_found","class":"permanent"},"reason":"x"}}"#,
+            r#"{"result":{"error":{"code":"not_found","class":"permanent"}},"reason":"x"}"#,
+            r#"{"result":{"error":{"code":"not_found","code":"not_found"}}}"#,
+            r#"{"result":{"error":{"class":"permanent","reason":"x"}}}"#,
+        ] {
+            assert!(parse(outside.as_bytes()).is_err(), "{outside}");
         }
     }
 }

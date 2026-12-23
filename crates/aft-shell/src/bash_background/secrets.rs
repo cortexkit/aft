@@ -457,6 +457,11 @@ impl Runtime {
         }
         status
     }
+
+    pub(crate) fn saved_key_lines(&self) -> Vec<String> {
+        self.proxy.saved_key_lines()
+    }
+
     #[cfg(any(test, all(unix, feature = "test-support")))]
     pub(crate) fn address(&self) -> std::net::SocketAddr {
         self.proxy.address()
