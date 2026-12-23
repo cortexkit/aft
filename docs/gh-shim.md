@@ -45,11 +45,13 @@ names one: a link, `owner/name`, an API path or the value of any flag. In a
 checkout of such a repository only `-R` or `GH_REPO` can aim a write elsewhere.
 A link or an API path to another repository doesn't. `gh repo` ignores `GH_REPO`,
 so there it counts only together with the same repository as an argument. An alias
-counts as the command it stands for, and the shim runs no alias where a bot is.
+counts as the command it stands for, and the shim runs none that writes to a
+repository with a bot.
 
-- **The repository has a bot:** everything below applies as with `true`. This
-  also holds when the bot belongs to another agent: reads work, writes are
-  refused.
+- **The repository has a bot:** for writes, everything below applies as with
+  `true`. This also holds when the bot belongs to another agent: its writes are
+  refused. Reads, help and commands that only change the local computer run as
+  usual and ask no daemon.
 - **It has none:** the shim replaces itself with the real `gh` at once. It asks
   no daemon and prints nothing.
 - **`gh` would take a repository with a bot, but the checkout's `origin` is

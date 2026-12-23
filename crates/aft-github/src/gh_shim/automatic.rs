@@ -170,7 +170,7 @@ pub(super) fn route(args: &[OsString], paths: &StatePaths, cwd: &Path) -> Option
     }
     let bots = known::Bots::read(&paths.root);
     let decision = if bots.any() {
-        decide(args, cwd, &bots, 0)
+        decide(args, cwd, &bots, worker, 0)
     } else {
         Decision::Plain
     };
@@ -184,8 +184,6 @@ pub(super) fn route(args: &[OsString], paths: &StatePaths, cwd: &Path) -> Option
     })
 }
 
-/// From the least to the most careful one.
-#[derive(Debug, Eq, Ord, PartialEq, PartialOrd)]
 enum Decision {
     Plain,
     Governed { unread: bool },
@@ -214,31 +212,45 @@ impl Decision {
     }
 }
 
-/// An alias counts as the command it stands for. That it is an alias stays: the
-/// governed path runs none.
-fn decide(args: &[OsString], cwd: &Path, bots: &known::Bots, depth: usize) -> Decision {
-    let own = decide_command(args, cwd, bots);
-    let behind = match aliases::of(args) {
-        aliases::Alias::None => return own,
-        aliases::Alias::Command(command) if depth < 8 => decide(&command, cwd, bots, depth + 1),
+/// An alias counts as the command it stands for. The governed path runs none, so
+/// it refuses one behind which a write to a bot's repository stands.
+fn decide(
+    args: &[OsString],
+    cwd: &Path,
+    bots: &known::Bots,
+    worker: bool,
+    depth: usize,
+) -> Decision {
+    match aliases::of(args) {
+        aliases::Alias::None => decide_command(args, cwd, bots, worker),
+        aliases::Alias::Command(command) if depth < 8 => {
+            decide(&command, cwd, bots, worker, depth + 1)
+        }
         // The governed path runs no alias, whatever stands behind it.
         aliases::Alias::Command(_) | aliases::Alias::Unreadable => {
             Decision::Governed { unread: false }
         }
+        // A `gh` in the text starts the shim again.
         aliases::Alias::Shell(text) => {
             let words: Vec<_> = text.split_whitespace().map(OsString::from).collect();
             named::bot(&words, bots).map_or(Decision::Plain, |repository| {
                 Decision::by(bots.of(&repository))
             })
         }
-    };
-    own.max(behind)
+    }
 }
 
-fn decide_command(args: &[OsString], cwd: &Path, bots: &known::Bots) -> Decision {
+fn decide_command(args: &[OsString], cwd: &Path, bots: &known::Bots, worker: bool) -> Decision {
     let has_bot = |repository: &str| bots.has(repository);
-    if is_unbound_safe(args) {
-        // A read may run as the person anywhere, so a wrong guess does no harm.
+    let read = is_unbound_safe(args);
+    if read && !worker && !is_local_auth_status(args) {
+        // The governed path would hand it to the same `gh`, after it asked the
+        // daemon. Without that, no read waits for one that doesn't answer.
+        return Decision::Plain;
+    }
+    if read {
+        // A worker reads as the bot, and the shim answers `gh auth status`
+        // itself.
         let repository = match TargetRepository::from_invocation(args).named() {
             Some(named) => canonical_repository_key(named),
             None => match target::checkout(cwd, &has_bot) {

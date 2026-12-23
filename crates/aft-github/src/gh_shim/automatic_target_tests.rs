@@ -641,3 +641,59 @@ fn a_joined_body_file_leaves_the_next_argument_alone() {
         assert!(request(args).is_err(), "{args:?}");
     }
 }
+
+#[test]
+fn a_read_in_a_bots_checkout_runs_at_once() {
+    let _lock = crate::test_env::process_env_lock();
+    let computer = Automatic::new();
+    computer.answers(list(1, &[REPO]));
+    let own = checkout("git@github.com:example/project.git");
+    let config = tempfile::tempdir().unwrap();
+    let _config = Env::set("GH_CONFIG_DIR", Some(config.path().as_os_str()));
+    let aliases = "aliases:\n    co: pr checkout\n    land: pr merge --squash\n";
+    fs::write(config.path().join("config.yml"), aliases).unwrap();
+    let route = |args: &[&str]| computer.route(&os(args), own.path());
+    for args in [
+        &["issue", "list"][..],
+        &["pr", "checkout", "7"],
+        &["co", "7"],
+        &["co", "--help"],
+        &["land", "--help"],
+        &["pr", "create", "--help"],
+        &["pr", "merge", "7", "-h"],
+        &["api", "--help"],
+        &["issue", "--help"],
+        &["status"],
+        &["browse", "-n"],
+        &["config", "get", "pager"],
+        &["alias", "list"],
+        &["repo", "set-default", "--view"],
+        &["project", "item-list", "1"],
+        &["api", "repos/example/project/pulls"],
+    ] {
+        assert_eq!(route(args), "plain", "{args:?}");
+    }
+    for args in [
+        &["land", "7"][..],
+        &["issue", "comment", "7", "-b", "--help"],
+        &["issue", "comment", "7", "--body", "-h"],
+        &["pr", "merge", "7", "--squash", "-t", "--help"],
+        &["issue", "comment", "7", "-b", "x", "--", "--help"],
+        &["some-extension", "--help"],
+        &["repo", "set-default", "example/other"],
+        &["browse"],
+        &["auth", "token"],
+        &["auth", "status"],
+    ] {
+        assert_ne!(route(args), "plain", "{args:?}");
+    }
+    let _worker = Env::set(
+        crate::gh_shim_paths::GH_SHIM_WORKER_ENV,
+        Some(OsStr::new("1")),
+    );
+    assert_ne!(
+        route(&["issue", "list"]),
+        "plain",
+        "a worker reads as the bot"
+    );
+}

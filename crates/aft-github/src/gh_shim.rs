@@ -33,6 +33,7 @@ use subc_protocol::manifest::ProviderRole;
 use crate::db::github_read_cache::{invalidate_github_read_cache_resource, GithubReadResourceKind};
 
 #[path = "gh_shim/user_config.rs"]
+mod unbound_safe;
 mod user_config;
 use subc_protocol::{BindIdentity, RouteTarget};
 pub use user_config::configured_connection_file;
@@ -120,6 +121,7 @@ use write_names::{account_write_description, write_command};
 use prefrontal_route::select_route_holder;
 use thread_target::{governed_thread_target, invalid_thread_target, thread_url_repository};
 
+use unbound_safe::{help_requested, is_unbound_safe};
 use v22_rows::{
     canonicalize_pr_edit_from, canonicalize_review_thread, canonicalize_v22_api_from,
     classify_review_thread_mutation, is_review_thread_tuple, review_reply_tuple,
@@ -1710,50 +1712,6 @@ fn unbound_target_refusal_text(write: &UnboundWrite) -> String {
     )
 }
 
-/// True when `args` may run under the operator's login even though what it
-/// names has no bot binding: a known read, a command that acts only on the
-/// local machine (`UNBOUND_SAFE_COMMANDS`), or a `gh api` read. Everything
-/// else, including a verb or subcommand this build does not recognise and any
-/// `gh auth` use that reveals or changes the operator's credentials, is not
-/// safe.
-fn is_unbound_safe(args: &[OsString]) -> bool {
-    if has_exact_flag(args, "--help") {
-        // Upstream `gh` prints help and runs nothing.
-        return true;
-    }
-    let Some((verb, subcommand, head_index)) = command_head(args) else {
-        // No verb: upstream `gh` prints help or its version. An argument the
-        // shim cannot read might hide a verb, so it is not safe.
-        return args.iter().all(|arg| arg.to_str().is_some());
-    };
-    // A flag before the verb is one the shim does not model: its value could
-    // be what `command_head` took for the verb, so the real verb is unknown.
-    if args[..head_index]
-        .iter()
-        .any(|arg| arg.to_str().is_none_or(|value| value.starts_with('-')))
-    {
-        return false;
-    }
-    if operator_credential_use(args).is_some() {
-        return false;
-    }
-    if verb == "api" {
-        return !api_invocation_writes(&args[head_index..]);
-    }
-    if verb == "browse" {
-        // One location argument at most (read as the subcommand); a second
-        // positional is something the shim does not model.
-        return has_exact_flag(args, "--no-browser") && nested_action(args).is_none();
-    }
-    let tuple = verb_tuple(verb, subcommand);
-    if NESTED_ACTION_GROUPS.contains(&tuple.as_str()) {
-        return matches!(nested_action(args).as_deref(), Some("list" | "view"));
-    }
-    READ_ONLY_ACTION_TUPLES.contains(&tuple.as_str())
-        || UNBOUND_SAFE_COMMANDS.contains(&tuple.as_str())
-        || local_text::UNBOUND_TUPLES.contains(&tuple.as_str())
-}
-
 /// How a `gh auth` command touches the operator's credentials.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum CredentialUse {
@@ -1770,7 +1728,7 @@ enum CredentialUse {
 /// credentials, or `None` when it does not: `auth status` without a token
 /// flag, `gh auth` alone (help), or any other verb.
 fn operator_credential_use(args: &[OsString]) -> Option<(String, CredentialUse)> {
-    if has_exact_flag(args, "--help") {
+    if help_requested(args) {
         return None;
     }
     let (verb, subcommand, head_index) = command_head(args)?;
@@ -1870,7 +1828,7 @@ enum AuthStatusAnswer {
 /// `--show-token`) stay on the operator-credential refusal path, and
 /// `--help` stays with the real `gh`, which only prints help.
 fn is_local_auth_status(args: &[OsString]) -> bool {
-    if has_exact_flag(args, "--help") {
+    if help_requested(args) {
         return false;
     }
     let Some((verb, Some(subcommand), head_index)) = command_head(args) else {
