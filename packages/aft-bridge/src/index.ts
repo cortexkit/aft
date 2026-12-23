@@ -441,6 +441,7 @@ export {
   indexDiskPauseMessage,
   semanticIndexStatusKind,
 } from "./semantic-status.js";
+export { parseSemver } from "./semver.js";
 export {
   isTestEnvironment,
   resolveAftLogPath,
