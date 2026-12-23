@@ -25,6 +25,8 @@ fn connection_file_from_user_config(config_path: &Path) -> Option<PathBuf> {
     // d5e09914b0791a66f2a5a00a9bb3422860ade95e: compare `(rung, guard)` pairs with
     // `subc-transport/src/connection_file.rs::discovery_candidates_with_environment`
     // and resolve `CONNECTION_FILE_NAME` and `PROD_CONNECTION_RELATIVE_PATH`.
+    // Pass an explicit path to it: on its own it also looks in the temp folder,
+    // where another account can put a file first (it refuses one it finds there).
     // Until the call lands here, only trusted user config can provide the explicit
     // path; invalid or unreadable paths resolve to `None` for the rung classifier.
     let doc = fs::read_to_string(config_path).ok()?;

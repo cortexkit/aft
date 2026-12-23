@@ -33,6 +33,23 @@ export interface RotatingLogOptions {
   retryDelayMs?: number;
 }
 
+let stderrErrorsHandled = false;
+
+/** Write `text` to stderr. A stderr that is closed or broken loses it silently. */
+export function writeToStderr(text: string): void {
+  try {
+    if (!stderrErrorsHandled) {
+      // A pipe whose reader is gone reports the failure as an "error" event
+      // after write() has returned; without a listener that ends the host.
+      process.stderr.on("error", () => {});
+      stderrErrorsHandled = true;
+    }
+    process.stderr.write(text);
+  } catch {
+    // There is no other place to report a broken stderr to.
+  }
+}
+
 /**
  * Asynchronous append-only sink with bounded size rotation.
  *
@@ -124,13 +141,9 @@ export class RotatingLogSink {
         this.directoryReady = false;
         if (!this.failureReported) {
           this.failureReported = true;
-          try {
-            process.stderr.write(
-              `[aft-plugin] durable log paused for ${this.path}: ${error instanceof Error ? error.message : String(error)}; retrying in ${Math.round(this.retryDelayMs / 1000)}s\n`,
-            );
-          } catch {
-            // Logging failures must never escape into the host process.
-          }
+          writeToStderr(
+            `[aft-plugin] durable log paused for ${this.path}: ${error instanceof Error ? error.message : String(error)}; retrying in ${Math.round(this.retryDelayMs / 1000)}s\n`,
+          );
         }
       });
   }

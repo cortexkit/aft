@@ -1100,7 +1100,7 @@ fn attach_project_language_coverage(
         stats
             .0
             .iter()
-            .map(|(path, _, _)| path.clone())
+            .map(|(path, _)| path.clone())
             .filter(|path| scope.contains(path))
             .collect::<Vec<_>>()
     } else {
@@ -1162,8 +1162,8 @@ fn scoped_in_root_files(
                 let files = stats
                     .0
                     .iter()
-                    .filter(|(file, _, _)| scope.contains(file))
-                    .map(|(file, _, _)| file.clone())
+                    .filter(|(file, _)| scope.contains(file))
+                    .map(|(file, _)| file.clone())
                     .collect();
                 (files, true)
             },
@@ -9198,6 +9198,24 @@ mod deferred_terminal_tests {
         );
         std::fs::remove_file(&manifest).unwrap();
         assert_eq!(
+            initial,
+            capture_inspect_root_stats_until(root.path(), None).unwrap()
+        );
+    }
+
+    /// Windows records no change time, so this edit stays unseen there.
+    #[cfg(unix)]
+    #[test]
+    fn inspect_final_stat_verification_sees_a_source_edit_that_keeps_size_and_time() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("lib.rs");
+        std::fs::write(&source, "fn alpha() {}\n").unwrap();
+        let mtime = filetime::FileTime::from_unix_time(1_700_000_000, 0);
+        filetime::set_file_mtime(&source, mtime).unwrap();
+        let initial = capture_inspect_root_stats_until(root.path(), None).unwrap();
+        std::fs::write(&source, "fn gamma() {}\n").unwrap();
+        filetime::set_file_mtime(&source, mtime).unwrap();
+        assert_ne!(
             initial,
             capture_inspect_root_stats_until(root.path(), None).unwrap()
         );

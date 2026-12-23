@@ -557,6 +557,7 @@ fn catalog_inner(
             served_runon.err().unwrap_or("none"),
         );
     });
+    note_use(ctx, source(identity, Some(catalog_preset.name())));
     Ok(answer)
 }
 
@@ -1050,6 +1051,15 @@ pub(super) fn lookup(
                 refresh_workdir_folders: None,
             })
         }
+    }
+}
+
+/// Note that an admitted call or catalog fetch used the worker policy `source`
+/// names. This only touches memory, so the frame loop may call it: a database
+/// that is opening right now misses one note, and the next use brings another.
+pub(super) fn note_use(ctx: &AppContext, source: RemoteSource) {
+    if let (RemoteSource::Worker(Some(key)), Some(Some(db))) = (source, ctx.app().try_db()) {
+        store::note_use(&db, key);
     }
 }
 

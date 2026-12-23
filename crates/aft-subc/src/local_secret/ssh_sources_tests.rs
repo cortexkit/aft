@@ -211,7 +211,6 @@ fn fixture(agent_keys: Vec<ssh_key::PrivateKey>, enrolled: Vec<(SshTarget, Vault
         session: "ssh-test".into(),
         argv: vec!["git".into(), "push".into()],
         workdir: root.path().display().to_string(),
-        agent: "Test agent".into(),
         purpose: "must not appear on ssh cards".into(),
     };
     let db = Arc::new(crate::db::DbMutex::new(
@@ -364,14 +363,14 @@ async fn encrypted_file_cards_name_the_file_and_every_signature_needs_new_input(
         assert!(text.contains(passphrase_line));
         assert!(text.contains("sealed_text"));
         assert!(text.contains("AFT unlocks the key itself; ssh never sees the passphrase."));
-        assert!(text.contains("A login gives the agent a shell on host.test as alice."));
+        assert!(text.contains("A login gives the Fonso a shell on host.test as alice."));
         assert!(card["facts"]
             .as_array()
             .unwrap()
             .iter()
             .any(|fact| fact["label"] == "Command"
                 && fact["value"] == "/usr/bin/ssh -o BatchMode=yes alice@host.test 'a b'"));
-        assert!(!text.contains("The agent says"));
+        assert!(!text.contains("The Fonso says"));
     }
 }
 
@@ -437,8 +436,8 @@ async fn agent_hour_rule_covers_another_ssh_not_another_target_or_key() {
         .iter()
         .any(|fact| fact["label"] == "Command"
             && fact["value"] == "/usr/bin/ssh -o BatchMode=yes alice@host.test 'a b'"));
-    assert!(text.contains("A login gives the agent a shell on host.test as alice."));
-    assert!(!text.contains("The agent says"));
+    assert!(text.contains("A login gives the Fonso a shell on host.test as alice."));
+    assert!(!text.contains("The Fonso says"));
 }
 
 #[tokio::test]
@@ -834,14 +833,17 @@ fn vault_signed_sshd_login_and_nested_ssh_targets() {
         Program::Ssh,
     )
     .unwrap();
+    let plan = crate::sandbox_spawn::SpawnPlan::Unsandboxed;
     *slot.lock().unwrap() = Some(Agent::new(
         CallPolicy {
             session: session.clone(),
             ssh: Some(ssh),
-            plan: crate::sandbox_spawn::SpawnPlan::Unsandboxed,
+            // The shell still waits for its go, as before a real call starts.
+            known_hosts: Arc::new(super::known_hosts::KnownHosts::read(&home, &plan)),
+            plan,
             environment: std::env::vars().collect::<HashMap<_, _>>(),
             home,
-            writable_roots: Vec::new(),
+            starter: None,
             invoking_uid: unsafe { libc::getuid() },
         },
         Arc::new(f.sources),

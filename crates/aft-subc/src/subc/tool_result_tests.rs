@@ -2701,10 +2701,10 @@ fn tool_result_real_reply_validation_report() {
         covered.len()
     );
     live_cases(Arc::new(ctx), root, &scratch);
-    // Each case exercises both trusted and untrusted replies. The unconfirmed
-    // shell termination fixture adds one case to the captured replies.
+    // Each case exercises both trusted and untrusted replies, including the
+    // captured edit and write replies that keep a newer version of the file.
     #[cfg(unix)]
-    assert_eq!(REPLIES.get(), 252, "the real-reply corpus size changed");
+    assert_eq!(REPLIES.get(), 260, "the real-reply corpus size changed");
     println!(
         "Validated {} opted-in replies and {} legacy replies (byte-identical when deliverable); machine codes: {:?}",
         REPLIES.get(),

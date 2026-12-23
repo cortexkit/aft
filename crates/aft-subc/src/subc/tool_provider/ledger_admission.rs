@@ -74,7 +74,6 @@ impl LedgerEdge {
         let check = metrics
             .step_order
             .begin_key_check(decoded, identity, candidate.clone())?;
-        let sweep_due = self.sweep_due(&identity.root, Instant::now());
         let (timing_tx, timing_rx) = tokio::sync::oneshot::channel();
         // Stored by the job itself: a session stop may already have queued the
         // next ledger job, which needs the result.
@@ -88,15 +87,8 @@ impl LedgerEdge {
             id.clone(),
             Box::new(move |ctx| {
                 let checked = timing::measure_queued(submitted, || {
-                    run(
-                        ctx,
-                        &id,
-                        candidate,
-                        None,
-                        include_tool_result_body,
-                        sweep_due,
-                    )
-                    .map(|result| result.map(|(admission, _)| admission))
+                    run(ctx, &id, candidate, None, include_tool_result_body)
+                        .map(|result| result.map(|(admission, _)| admission))
                 });
                 let timing = checked.1;
                 *slot.lock().unwrap() = Some(checked);
@@ -131,13 +123,15 @@ impl LedgerEdge {
     }
 }
 
+/// Admit one call, or only look its key up when `create_state` is `None`.
+/// The call waits for this, so it does nothing else: storage maintenance
+/// removes expired ledger rows (`call_ledger::sweep_backlog`).
 pub(super) fn run(
     ctx: &AppContext,
     request_id: &str,
     call: LedgerCall,
     create_state: Option<State>,
     include_body: bool,
-    sweep_due: bool,
 ) -> Result<Option<Admitted>, Response> {
     // A keyed read needs the same durable admission as a keyed writer.
     if let Some(refusal) = ctx.database_runtime_refusal(request_id, "bash") {
@@ -161,10 +155,6 @@ pub(super) fn run(
             "Call ledger database mutex is poisoned",
         )
     })?;
-    let now = ledger::now_ms();
-    if sweep_due {
-        ledger::sweep(&conn, now).map_err(|error| unavailable(error.to_string()))?;
-    }
     ledger::admit_or_probe(
         &conn,
         &call.key,
@@ -172,7 +162,7 @@ pub(super) fn run(
         call.scope.as_ref(),
         create_state,
         include_body,
-        now,
+        ledger::now_ms(),
     )
     .map(|result| {
         result.map(|(admission, event_id)| {

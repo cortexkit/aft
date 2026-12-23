@@ -35,6 +35,8 @@ mod cold;
 mod crash;
 #[path = "lifecycle_dispatch_tests.rs"]
 mod lifecycle;
+#[path = "live_owner_tests.rs"]
+mod live_owners;
 #[path = "pty_dispatch_tests.rs"]
 mod pty;
 #[cfg(unix)]
@@ -79,6 +81,10 @@ struct PlexState {
     sends: usize,
     fingerprints: HashMap<String, Value>,
     nonces: HashMap<String, (Value, Value)>,
+    /// Overrides the reply to `github.bindings.list`.
+    owner_list: Option<Value>,
+    /// The reply to `role.describe` on a route without a scope.
+    description: Value,
 }
 
 fn refused(code: &str, role: &str) -> Value {
@@ -115,6 +121,15 @@ impl FakePlex {
             state.generation,
             true,
         )
+    }
+
+    fn owner_list(&self) -> Value {
+        let state = self.state.lock().unwrap();
+        state.owner_list.clone().unwrap_or_else(|| {
+            json!({"result":{"generation":state.generation,"bindings":[{
+                "repository":state.repo,"agent_id":state.agent,"app_handle_id":state.handle
+            }]}})
+        })
     }
 
     fn describe(
@@ -338,6 +353,11 @@ struct LaunchOptions {
     agent: Option<String>,
     handle: Option<String>,
     initial_binding_outages: usize,
+    /// Leave `repository` out of the signed list.
+    unsigned: bool,
+    /// The owners file an earlier daemon left behind.
+    owner_file: Option<Value>,
+    owner_list: Option<Value>,
     pause: Option<(
         std::sync::mpsc::Sender<String>,
         std::sync::mpsc::Receiver<()>,
@@ -373,11 +393,19 @@ impl Fixture {
         fs::create_dir_all(&project).unwrap();
         fs::create_dir_all(&state_dir).unwrap();
         let env = Env::set("AFT_GH_SHIM_STATE_DIR", state_dir.as_os_str());
+        if let Some(owners) = &options.owner_file {
+            fs::write(state_dir.join("gh-live-owners.json"), owners.to_string()).unwrap();
+        }
         let mut manifest = SpeechManifest::new();
+        if options.unsigned {
+            manifest.sign_and_load(state_dir.clone());
+        }
         if let Some(repo) = &options.repository {
             manifest.insert_binding(repo.clone(), options.agent.clone().unwrap());
         }
-        manifest.sign_and_load(state_dir);
+        if !options.unsigned {
+            manifest.sign_and_load(state_dir);
+        }
         let (repo, agent) = options
             .repository
             .as_ref()
@@ -439,6 +467,8 @@ impl Fixture {
                 sends: 0,
                 fingerprints: HashMap::new(),
                 nonces: HashMap::new(),
+                owner_list: options.owner_list.take(),
+                description: json!({"error":{"code":"unavailable"}}),
             })),
         };
         let sdk = if options.sdk_daemon {
@@ -447,6 +477,14 @@ impl Fixture {
                 aft_engine::test_bridge::bash_remote::gh_shim_relay::tests::fake_daemon_with_reply(
                     Arc::new(move |body, scope| {
                         let args = &body["arguments"];
+                        if body == &json!({"name":"github_read","arguments":{"action":"github.bindings.list"}}) {
+                            assert_eq!(scope, None);
+                            return server.owner_list();
+                        }
+                        if body["name"] == "role.describe" {
+                            assert_eq!(scope, None);
+                            return server.state.lock().unwrap().description.clone();
+                        }
                         if args["op"]
                             .as_str()
                             .is_some_and(|op| op.starts_with("bindings."))

@@ -2258,6 +2258,34 @@ describe("bash tool adapter", () => {
     }
   });
 
+  test("bash_status forwards extend_timeout with paging and appends the confirmation once", async () => {
+    const line =
+      "Timeout extended: the task stops at 31 minutes after launch if it is still running.";
+    const { bridge, calls } = makeTrackableMockBridge({
+      status: "running",
+      output_page_text: "captured page",
+      output_next_offset: 13,
+      output_has_more: false,
+      timeout_extension: line,
+    });
+    const tools = new Map<string, MockToolDef>();
+    registerBashTool(makeMockApi(tools), makeMockContext(bridge));
+    const result = await tools
+      .get("bash_status")!
+      .execute(
+        "call",
+        { task_id: "bash-running", output_offset: 0, extend_timeout: 60_000 },
+        undefined,
+        undefined,
+        { cwd: projectRoot },
+      );
+    expect(toolText(result)).toBe(
+      `output page (next output_offset: 13, has_more: false):\ncaptured page\n${line}`,
+    );
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.[1]).toMatchObject({ extend_timeout: 60_000, output_offset: 0 });
+  });
+
   test("PTY lost exit status uses the approved line and real kills stay killed", async () => {
     for (const [status, exitCode, reason, expected] of [
       [
@@ -2309,6 +2337,8 @@ describe("bash tool adapter", () => {
     const { bridge } = makeTrackableMockBridge({
       status: "running",
       remote_phase_note: "submitting to the runner (capturing inputs; not accepted yet)",
+      output_preview: "advice about the files",
+      remote_input_advice: "advice about the files",
     });
     registerBashTool(api, makeMockContext(bridge));
 
@@ -2318,6 +2348,7 @@ describe("bash tool adapter", () => {
 
     expect(toolText(result)).toContain("Task bash-remote: running");
     expect(toolText(result)).not.toContain("remote job");
+    expect(toolText(result).split("\n")[1]).toBe("advice about the files");
   });
 
   test("bash_status shows AFT's incomplete-listing sentence exactly", async () => {

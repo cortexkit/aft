@@ -7,24 +7,36 @@ use super::{
     ManifestResolution, RefusalCode, StatePaths, Tier,
 };
 use serde::Deserialize;
-use std::collections::BTreeSet;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
-use std::time::Instant;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
 use tree_sitter::Node;
 
 mod api_input;
 mod checks;
+// Windows refuses fork run approval before any read.
+#[cfg(all(test, not(windows)))]
+mod fetch_tests;
+mod history;
 mod inventory;
 mod preflight;
 mod rerun;
 mod runners;
+mod sources;
 mod triggers;
 
 use preflight::Preflight;
+use sources::Sources;
 
 pub(super) const PATH_GLOB: &str = "/repos/*/*/actions/runs/*/approve";
 const VERSION: u64 = 30;
 const HOST: &str = "github.com";
+// An ordinary check makes about 30 requests one after another and reads up to 30
+// workflow files six at a time. Each can take a few seconds on a busy computer.
+const CHECK_BUDGET: Duration = Duration::from_secs(180);
+const TIMED_OUT: &str = "the workflow safety check timed out";
 const MAX_REUSABLE_DEPTH: usize = 4;
 const BAD_ARGV: &str = "use gh api --method POST repos/OWNER/REPO/actions/runs/ID/approve with an explicit repository and no other flags";
 const REPOSITORY_ALIAS: &str =
@@ -192,7 +204,7 @@ pub(super) fn dispatch(
     if let Some(status) = refuse_bypass_bot_credentials(&manifest.detectors) {
         return status;
     }
-    if let Err(reason) = target.check(Instant::now() + rename_guard::CHECK_BUDGET) {
+    if let Err(reason) = target.check(Instant::now() + CHECK_BUDGET) {
         return refusal(&reason);
     }
     let approved = ApprovedPost(args);
@@ -336,35 +348,31 @@ impl Target {
 
     fn check(&self, deadline: Instant) -> Result<(), String> {
         let reader = Preflight::new(deadline)?;
+        let audit = Audit {
+            repository: &self.repository,
+            sources: Sources::new(&reader),
+            reader: &reader,
+            possible_bases: RefCell::default(),
+        };
         let run = self.read_run(&reader, self.run_id)?;
         let mut jobs = Vec::new();
-        let owner = self.check_run(&reader, &run, &mut jobs)?;
+        let owner = audit.check_run(&run, &mut jobs)?;
 
         // Check all held runs for this SHA, even if a listing omits their PR
         // association. Each run must independently bind to its executed PR.
-        let path = format!(
-            "repos/{}/actions/runs?head_sha={}&status=action_required",
-            self.repository, run.head_sha
-        );
-        let held = reader.pages::<RunId>(&path, "workflow_runs", Some(1000), |run| run.id)?;
-        if !held.iter().any(|entry| entry.id == self.run_id) {
-            return Err(format!(
-                "run {} is missing from the held workflow run listing",
-                self.run_id
-            ));
-        }
-        for sibling in held.into_iter().filter(|entry| entry.id != self.run_id) {
+        let held = self.held_runs(&reader, &run.head_sha)?;
+        for &id in held.iter().filter(|id| **id != self.run_id) {
             let mut check = || -> Result<(), String> {
-                let sibling = self.read_run(&reader, sibling.id)?;
+                let sibling = self.read_run(&reader, id)?;
                 if !sibling.head_sha.eq_ignore_ascii_case(&run.head_sha) {
                     return Err("its head SHA does not match the held run listing".into());
                 }
-                if self.check_run(&reader, &sibling, &mut jobs)? != owner {
+                if audit.check_run(&sibling, &mut jobs)? != owner {
                     return Err("its PR names a different type of base repository owner".into());
                 }
                 Ok(())
             };
-            check().map_err(|reason| format!("held run {}: {reason}", sibling.id))?;
+            check().map_err(|reason| format!("held run {id}: {reason}"))?;
         }
         let runners = inventory::read(&reader, &self.repository, owner)?;
         for (run_id, workflow, job, labels) in jobs {
@@ -375,7 +383,28 @@ impl Target {
                 ));
             }
         }
+        // The checks above can take minutes. A run that GitHub held meanwhile was
+        // never checked, and approving this one could release it too.
+        let now = self.held_runs(&reader, &run.head_sha)?;
+        if let Some(id) = now.difference(&held).next() {
+            return Err(format!("held run {id} appeared during the check"));
+        }
         reader.check_time()
+    }
+
+    fn held_runs(&self, reader: &Preflight, head_sha: &str) -> Result<BTreeSet<u64>, String> {
+        let path = format!(
+            "repos/{}/actions/runs?head_sha={head_sha}&status=action_required",
+            self.repository
+        );
+        let held = reader.pages::<RunId>(&path, "workflow_runs", Some(1000), |run| run.id)?;
+        if !held.iter().any(|entry| entry.id == self.run_id) {
+            return Err(format!(
+                "run {} is missing from the held workflow run listing",
+                self.run_id
+            ));
+        }
+        Ok(held.into_iter().map(|entry| entry.id).collect())
     }
 
     fn read_run(&self, reader: &Preflight, id: u64) -> Result<Run, String> {
@@ -387,13 +416,19 @@ impl Target {
         }
         Ok(run)
     }
+}
 
-    fn check_run(
-        &self,
-        reader: &Preflight,
-        run: &Run,
-        jobs: &mut Vec<CheckedJob>,
-    ) -> Result<inventory::Owner, String> {
+/// What one approval check has read so far. Held runs of one pull request share
+/// most of their files, so later runs reuse what earlier ones verified.
+struct Audit<'a> {
+    repository: &'a str,
+    reader: &'a Preflight,
+    sources: Sources<'a>,
+    possible_bases: RefCell<BTreeMap<String, Rc<history::PossibleBases>>>,
+}
+
+impl Audit<'_> {
+    fn check_run(&self, run: &Run, jobs: &mut Vec<CheckedJob>) -> Result<inventory::Owner, String> {
         if !matches!(
             run.event.as_str(),
             "pull_request" | "pull_request_review" | "pull_request_review_comment"
@@ -416,69 +451,141 @@ impl Target {
         let name = workflow_name(&run.path).ok_or(BAD_METADATA)?;
         let fork =
             Revision::new(&run.head_repository.full_name, &run.head_sha).ok_or(BAD_METADATA)?;
-        let mut inspect = |revision: &Revision<'_>,
-                           name: &str,
-                           expected: Option<&BTreeSet<&str>>,
-                           only_releasable: bool| {
-            let fetch = |name: &str| {
-                reader
-                    .get(
-                        &revision.contents_path(name),
-                        &["-H", "Accept: application/vnd.github.raw+json"],
-                    )
-                    .map_err(|reason| {
-                        format!("could not fetch the workflow file at the checked commit: {reason}")
-                    })
-            };
-            let mut visited = BTreeSet::new();
-            check_workflow(
-                name,
-                &fetch,
-                &mut Vec::new(),
-                &mut visited,
-                expected,
-                only_releasable,
-                &mut |workflow, job, labels| {
-                    jobs.push((run.id, workflow.to_owned(), job.to_owned(), labels));
-                },
-            )?;
-            reader.check_time()?;
-            Ok::<_, String>(visited)
-        };
         let at_head = |reason: String| format!("at the run's head commit: {reason}");
         let at_merge = |reason: String| format!("at the run's executed merge commit: {reason}");
-        let head_graph = inspect(&fork, name, None, false).map_err(at_head)?;
+        let head_graph = self
+            .inspect(run.id, &fork, name, None, false, jobs)
+            .map_err(at_head)?;
 
-        let (executed, pull, references) = run.executed_revision(&self.repository)?;
-        let owner = preflight::bind_pull(reader, &executed, run, pull)?;
-        let merge_graph = inspect(&executed, name, Some(&references), false).map_err(at_merge)?;
-
-        // Approval can cover the head SHA, not just the runs we can already see.
-        // Check other workflow files that could be held, even if no listed run names them yet.
-        for (revision, mut checked, context) in [
-            (&fork, head_graph, at_head as fn(String) -> String),
-            (&executed, merge_graph, at_merge),
-        ] {
-            let files = revision.workflows(reader).map_err(context)?;
-            checked.insert(name.to_owned());
-            for other in &files {
-                if checked.insert(other.clone()) {
-                    checked.extend(inspect(revision, other, None, true).map_err(context)?);
-                }
-            }
-            if !checked.is_subset(&files) {
-                return Err(context(
-                    "a checked workflow is missing from the workflow directory listing".into(),
+        // GitHub names the executed merge only next to a reusable workflow. An
+        // empty list just selects this path. The checks here don't rely on it
+        // being complete, because they follow every local call themselves.
+        if run.referenced_workflows.as_ref().is_some_and(Vec::is_empty) {
+            // A review event uses the last merge GitHub built. After a push that
+            // conflicts with the base branch, that merge still has the previous
+            // head, while the run already shows the new one.
+            if run.event != "pull_request" {
+                return Err(format!(
+                    "{BAD_REVISION}: a {} run can use a merge of an earlier head",
+                    run.event
                 ));
             }
+            let bases = self.possible_bases(run)?;
+            bases.bind(run)?;
+            self.inspect_revision(run.id, &fork, name, head_graph, jobs)
+                .map_err(at_head)?;
+            self.inspect_bases(run.id, &bases, name, jobs)?;
+            return Ok(bases.owner);
         }
+
+        let (executed, pull, references) = run.executed_revision(self.repository)?;
+        let owner = preflight::bind_pull(self.reader, &executed, run, pull)?;
+        let merge_graph = self
+            .inspect(run.id, &executed, name, Some(&references), false, jobs)
+            .map_err(at_merge)?;
+        self.inspect_revision(run.id, &fork, name, head_graph, jobs)
+            .map_err(at_head)?;
+        self.inspect_revision(run.id, &executed, name, merge_graph, jobs)
+            .map_err(at_merge)?;
         Ok(owner)
+    }
+
+    /// Checks one workflow and the local workflows it calls. Returns the called ones.
+    fn inspect(
+        &self,
+        run_id: u64,
+        revision: &Revision<'_>,
+        name: &str,
+        expected: Option<&BTreeSet<&str>>,
+        only_releasable: bool,
+        jobs: &mut Vec<CheckedJob>,
+    ) -> Result<BTreeSet<String>, String> {
+        let mut visited = BTreeSet::new();
+        check_workflow(
+            name,
+            &|name: &str| self.sources.read(revision, name),
+            &mut Vec::new(),
+            &mut visited,
+            expected,
+            only_releasable,
+            &mut |workflow, job, labels| {
+                jobs.push((run_id, workflow.to_owned(), job.to_owned(), labels));
+            },
+        )?;
+        self.reader.check_time()?;
+        Ok(visited)
+    }
+
+    /// Checks the workflow files at `revision` that the run's own graph, already
+    /// in `checked`, didn't reach.
+    ///
+    /// Approval can cover the head SHA, not just the runs we can already see, so
+    /// this includes files that could be held even if no listed run names them yet.
+    fn inspect_revision(
+        &self,
+        run_id: u64,
+        revision: &Revision<'_>,
+        name: &str,
+        mut checked: BTreeSet<String>,
+        jobs: &mut Vec<CheckedJob>,
+    ) -> Result<(), String> {
+        let files = self.sources.list(revision)?;
+        self.sources.prefetch(revision)?;
+        checked.insert(name.to_owned());
+        for other in &files {
+            if checked.insert(other.clone()) {
+                checked.extend(self.inspect(run_id, revision, other, None, true, jobs)?);
+            }
+        }
+        if !checked.is_subset(&files) {
+            return Err("a checked workflow is missing from the workflow directory listing".into());
+        }
+        Ok(())
+    }
+
+    fn possible_bases(&self, run: &Run) -> Result<Rc<history::PossibleBases>, String> {
+        let key = format!(
+            "{}:{:?}@{}",
+            run.head_repository.full_name, run.head_branch, run.head_sha
+        );
+        if let Some(bases) = self.possible_bases.borrow().get(&key) {
+            return Ok(bases.clone());
+        }
+        let bases = Rc::new(history::possible_bases(self.reader, self.repository, run)?);
+        self.possible_bases.borrow_mut().insert(key, bases.clone());
+        Ok(bases)
+    }
+
+    /// Checks every version of the workflows that the run's merge can contain.
+    fn inspect_bases(
+        &self,
+        run_id: u64,
+        bases: &history::PossibleBases,
+        name: &str,
+        jobs: &mut Vec<CheckedJob>,
+    ) -> Result<(), String> {
+        let revision =
+            |sha| Revision::new(self.repository, sha).ok_or_else(|| BAD_REVISION.to_owned());
+        for sha in std::iter::once(&bases.fork_point).chain(&bases.later) {
+            let at_base = |reason: String| format!("at base branch commit {sha}: {reason}");
+            let revision = revision(sha)?;
+            // List first, then read by blob ID: most files are the same as in a
+            // version that was already read.
+            self.sources.list(&revision).map_err(at_base)?;
+            self.sources.prefetch(&revision).map_err(at_base)?;
+            let graph = self
+                .inspect(run_id, &revision, name, None, false, jobs)
+                .map_err(at_base)?;
+            self.inspect_revision(run_id, &revision, name, graph, jobs)
+                .map_err(at_base)?;
+        }
+        Ok(())
     }
 }
 
 fn check_deadline(deadline: Instant) -> Result<(), String> {
     if Instant::now() >= deadline {
-        return Err("the workflow safety check timed out".into());
+        return Err(TIMED_OUT.into());
     }
     Ok(())
 }
@@ -492,6 +599,10 @@ struct Run {
     conclusion: Option<String>,
     path: String,
     head_sha: String,
+    #[serde(default)]
+    head_branch: Option<String>,
+    #[serde(default)]
+    created_at: Option<String>,
     head_repository: HeadRepository,
     referenced_workflows: Option<Vec<ReferencedWorkflow>>,
     #[serde(default, deserialize_with = "present_pulls")]
@@ -549,6 +660,7 @@ struct WorkflowEntry {
     path: String,
     #[serde(rename = "type")]
     kind: String,
+    sha: Option<String>,
     submodule_git_url: Option<String>,
 }
 
@@ -562,6 +674,10 @@ impl<'a> Revision<'a> {
         .then_some(Self { repository, sha })
     }
 
+    fn key(&self) -> String {
+        format!("{}@{}", self.repository, self.sha)
+    }
+
     fn contents_path(&self, name: &str) -> String {
         format!(
             "repos/{}/contents/.github/workflows/{}?ref={}",
@@ -571,7 +687,8 @@ impl<'a> Revision<'a> {
         )
     }
 
-    fn workflows(&self, reader: &Preflight) -> Result<BTreeSet<String>, String> {
+    /// Lists the workflow files with their blob IDs, if GitHub sent them.
+    fn workflows(&self, reader: &Preflight) -> Result<BTreeMap<String, Option<String>>, String> {
         let entries: Vec<WorkflowEntry> = reader.json(&format!(
             "repos/{}/contents/.github/workflows?ref={}",
             self.repository, self.sha
@@ -581,7 +698,7 @@ impl<'a> Revision<'a> {
         if entries.len() >= 1_000 {
             return Err("the workflow directory listing may be incomplete".into());
         }
-        let mut names = BTreeSet::new();
+        let mut files = BTreeMap::new();
         for entry in entries {
             if entry.path != format!(".github/workflows/{}", entry.name)
                 || entry.name.is_empty()
@@ -594,7 +711,11 @@ impl<'a> Revision<'a> {
                 if entry.kind != "file"
                     || entry.submodule_git_url.is_some()
                     || workflow_filename(&entry.name).is_none()
-                    || !names.insert(entry.name.clone())
+                    || entry
+                        .sha
+                        .as_ref()
+                        .is_some_and(|sha| Revision::new(self.repository, sha).is_none())
+                    || files.insert(entry.name.clone(), entry.sha).is_some()
                 {
                     return Err(format!(
                         "cannot verify workflow directory entry {:?}",
@@ -603,7 +724,7 @@ impl<'a> Revision<'a> {
                 }
             }
         }
-        Ok(names)
+        Ok(files)
     }
 }
 
@@ -686,7 +807,7 @@ fn workflow_filename(name: &str) -> Option<&str> {
 
 fn check_workflow(
     name: &str,
-    fetch: &impl Fn(&str) -> Result<String, String>,
+    fetch: &impl Fn(&str) -> Result<Rc<str>, String>,
     parents: &mut Vec<String>,
     visited: &mut BTreeSet<String>,
     expected: Option<&BTreeSet<&str>>,

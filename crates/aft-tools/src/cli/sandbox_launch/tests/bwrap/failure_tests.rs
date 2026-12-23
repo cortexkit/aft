@@ -263,6 +263,7 @@ fn bwrap_failures_permissive_fallback_enforces_read_denies_but_keeps_broad_write
                 token.into(),
                 format!("mask:{}*", cargo.join("credentials").display()),
                 format!("operator gh fence: unenforced ({mode} profile)"),
+                "app_launch".into(),
                 "session_dbus_keyring".into(),
             ];
             if mode == SandboxMode::Standard {
@@ -438,7 +439,9 @@ for path in (denied, key, new):
         assert!(stderr.contains(token), "{stderr}");
         assert!(
             stderr.lines().any(|line| line
-                == format!("sandbox-launch: profile={mode} backend=landlock unenforced=[]")),
+                == format!(
+                    "sandbox-launch: profile={mode} backend=landlock unenforced=[app_launch]"
+                )),
             "{stderr}"
         );
         for path in [&denied, &ssh] {

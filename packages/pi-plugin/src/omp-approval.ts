@@ -37,7 +37,7 @@ export type OmpToolTier = "read" | "write" | "exec";
  * A tool missing from this table declares nothing, and OMP treats it as `exec`.
  */
 export const OMP_TOOL_TIERS: Readonly<Record<string, OmpToolTier>> = {
-  // Read-only: they read files, indexes or background-task state.
+  // Reads files, indexes or background-task state by default.
   read: "read",
   grep: "read",
   glob: "read",
@@ -289,6 +289,15 @@ export function ompCallTier(
   prepare?: (args: unknown) => unknown,
 ): OmpToolTier {
   const natural = OMP_TOOL_TIERS[tool] ?? "exec";
+  if (
+    tool === "bash_status" &&
+    args !== null &&
+    typeof args === "object" &&
+    "extend_timeout" in args &&
+    args.extend_timeout != null
+  ) {
+    return "exec";
+  }
   if (natural === "exec" || !root) return natural;
   try {
     const prepared = prepare ? prepare(args) : args;

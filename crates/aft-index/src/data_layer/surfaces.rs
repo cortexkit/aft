@@ -26,7 +26,7 @@ use serde_json::{json, Value};
 
 use super::checkout::{
     refusal_message, CheckoutMemory, CheckoutStatus, CheckoutView, DataError, EngineMemory,
-    PlaneStatus, INDEX_STORE,
+    PlaneStatus, COMPARE_STAGE, INDEX_STORE,
 };
 use super::runtime::{DataCheckout, DataFailure};
 use crate::data_layer::host::IndexHost;
@@ -62,6 +62,9 @@ pub mod reason {
     /// Resolving the edits recorded since the publication failed.
     #[doc(hidden)]
     pub const REFRESH_FAILED: &str = "refresh_failed";
+    /// Comparing the checkout's files with the index failed, so changes may
+    /// be missing.
+    pub const COMPARE_FAILED: &str = "compare_failed";
     /// Another process held the family store's writer past the wait.
     #[doc(hidden)]
     pub const STORE_BUSY: &str = "store_busy";
@@ -147,6 +150,8 @@ impl PlaneReport {
             reason::STORE_BUSY
         } else if failure.stage == "refresh" {
             reason::REFRESH_FAILED
+        } else if failure.stage == COMPARE_STAGE {
+            reason::COMPARE_FAILED
         } else {
             reason::BUILD_FAILED
         };
@@ -306,7 +311,7 @@ fn no_skipped_folders(count: &usize) -> bool {
 /// The last failed build or refresh of a checkout.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct DataStoreFailure {
-    /// `build` or `refresh`.
+    /// `build`, `refresh` or `compare`.
     pub stage: &'static str,
     pub error: String,
     /// Another process held the store's writer past the wait.
@@ -990,6 +995,9 @@ fn report_from(
     let refresh_failure = failure
         .as_ref()
         .filter(|failure| failure.stage == "refresh");
+    let compare_failure = failure
+        .as_ref()
+        .filter(|failure| failure.stage == COMPARE_STAGE);
     // Keep the pause visible while the next build attempt is queued or running.
     let disk_paused = failure
         .as_ref()
@@ -1004,11 +1012,12 @@ fn report_from(
         Some(failure) if !status.building || disk_paused.is_some() => PlaneReport::failed(failure),
         _ => PlaneReport::of(BUILDING),
     };
-    let (text, indexed_files) = match (files, status.text) {
+    let (text, indexed_files) = match (files, status.text, compare_failure) {
         // Switched off in the configuration: not built, and grep walks.
         _ if !status.planes.text => (PlaneReport::of(OFF), None),
-        (Some(_), PlaneStatus::Ready) => (ready(), None),
-        (Some(_), PlaneStatus::Building { done, .. }) if disk_paused.is_none() => {
+        (Some(_), _, Some(failure)) => (PlaneReport::failed(failure), None),
+        (Some(_), PlaneStatus::Ready, _) => (ready(), None),
+        (Some(_), PlaneStatus::Building { done, .. }, _) if disk_paused.is_none() => {
             (PlaneReport::of(BUILDING), Some(done))
         }
         _ => (unpublished(), None),
@@ -1019,6 +1028,10 @@ fn report_from(
         PlaneReport::of(OFF)
     } else if !status.callgraph_published {
         unpublished()
+    } else if let Some(failure) = compare_failure {
+        PlaneReport::failed(failure)
+    } else if status.uncompared {
+        PlaneReport::of(BUILDING)
     } else if let Some(failure) =
         refresh_failure.filter(|failure| !crate::view_disk_full::is_message(&failure.error))
     {
@@ -2167,6 +2180,7 @@ pub(crate) mod tests {
             callgraph_pending,
             building,
             unparsed: 1,
+            uncompared: false,
             failed: false,
             planes: crate::data_layer::checkout::Planes::ALL,
         }

@@ -2473,16 +2473,9 @@ fn edit_match_glob_formats_each_matched_file() {
         r#"#!/bin/sh
 if [ "$1" = "--version" ]; then echo "biome 2.0.0"; exit 0; fi
 file=""
-for arg in "$@"; do file="$arg"; done
+for arg in "$@"; do file="${arg#--stdin-file-path=}"; done
 echo "$file" >> "$(dirname "$file")/formatter-count.log"
-python3 - "$file" <<'PY'
-import re, sys
-p=sys.argv[1]
-s=open(p).read()
-s=re.sub(r"export\s+const\s+(\w+)\s*=\s*([^;\n]+);?", r"export const \1 = \2;", s)
-open(p,"w").write(s)
-PY
-exit 0
+sed -E '/^$/d; s/^export +const +([a-z]+) *= */export const \1 = /'
 "#,
     );
 
@@ -2657,9 +2650,9 @@ fn edit_match_glob_mixed_success_and_skip_reasons() {
         r#"#!/bin/sh
 if [ "$1" = "--version" ]; then echo "biome 2.0.0"; exit 0; fi
 file=""
-for arg in "$@"; do file="$arg"; done
+for arg in "$@"; do file="${arg#--stdin-file-path=}"; done
 case "$file" in
-  *.ts) sed -E 's/  +/ /g' "$file" > "$file.tmp" && mv "$file.tmp" "$file"; exit 0 ;;
+  *.ts) sed -E '/^$/d; s/  +/ /g'; exit 0 ;;
   *.py) echo "No files were processed in the specified paths." >&2; exit 1 ;;
 esac
 exit 0

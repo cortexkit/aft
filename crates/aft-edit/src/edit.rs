@@ -58,6 +58,7 @@ use crate::parser::{
 use ports::{BackupSnapshots, SnapshotRequest};
 
 mod c_preprocessor;
+mod checker_rewrites;
 
 #[doc(hidden)]
 pub mod ports;
@@ -68,6 +69,8 @@ pub(crate) mod test_launcher;
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub mod test_support;
+
+mod moved_access;
 
 #[cfg(windows)]
 mod windows_replace;
@@ -91,8 +94,8 @@ pub(crate) enum SourceWriteMode {
 pub struct SourceWriteOutcome {
     pub(crate) mode: SourceWriteMode,
     /// Each warning starts with a stable code and a colon:
-    /// `recovery_copy_found`, `no_recovery_copy`, `mode_not_restored` or
-    /// `non_atomic_windows_write`.
+    /// `recovery_copy_found`, `no_recovery_copy`, `mode_not_restored`,
+    /// `access_not_kept` or `non_atomic_windows_write`.
     pub warnings: Vec<String>,
 }
 
@@ -127,15 +130,19 @@ pub fn atomic_write_source(path: &Path, bytes: &[u8]) -> std::io::Result<SourceW
     atomic_write_source_with_mode(path, bytes, None)
 }
 
+/// Create `path` for a file being moved from `moved_from`, keeping its mode,
+/// extended attributes and ACL (see [`moved_access`]). Fails when something
+/// already exists at `path`. The caller deletes `moved_from`.
 pub(crate) fn atomic_create_source(
     path: &Path,
     bytes: &[u8],
+    moved_from: &Path,
 ) -> std::io::Result<SourceWriteOutcome> {
     atomic_write_source_to(
         path,
         bytes,
         None,
-        SourceWriteTarget::CreateNew,
+        SourceWriteTarget::CreateNew { moved_from },
         |file, bytes| {
             use std::io::Write;
             file.write_all(bytes)
@@ -171,16 +178,16 @@ fn atomic_write_source_with(
     )
 }
 
-enum SourceWriteTarget {
+enum SourceWriteTarget<'a> {
     ReplaceOrCreate,
-    CreateNew,
+    CreateNew { moved_from: &'a Path },
 }
 
 fn atomic_write_source_to(
     path: &Path,
     bytes: &[u8],
-    restore_mode: Option<u32>,
-    target: SourceWriteTarget,
+    mut restore_mode: Option<u32>,
+    target: SourceWriteTarget<'_>,
     mut writer: impl FnMut(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
 ) -> std::io::Result<SourceWriteOutcome> {
     use crate::durability::{sync_immediately, EventKind};
@@ -188,7 +195,11 @@ fn atomic_write_source_to(
     use std::io;
     // Follow an existing symlink just as an in-place write would, rather than
     // replacing the link itself with a regular file.
-    let create_only = matches!(target, SourceWriteTarget::CreateNew);
+    let moved_from = match target {
+        SourceWriteTarget::ReplaceOrCreate => None,
+        SourceWriteTarget::CreateNew { moved_from } => Some(moved_from),
+    };
+    let create_only = moved_from.is_some();
     let destination = match fs::symlink_metadata(path) {
         Ok(_) if create_only => return Err(io::ErrorKind::AlreadyExists.into()),
         Ok(metadata) if metadata.file_type().is_symlink() => fs::canonicalize(path)?,
@@ -237,6 +248,13 @@ fn atomic_write_source_to(
     if let Some(metadata) = original.as_ref() {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         options.mode(metadata.permissions().mode() & 0o777);
+    }
+    #[cfg(unix)]
+    if let Some(source) = moved_from {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Restrict the file from the start: someone who opened it while it was
+        // still empty could read a private file's content later.
+        options.mode(moved_access::mode(source)?);
     }
     let file = match options.open(&temporary) {
         Ok(file) => file,
@@ -288,6 +306,9 @@ fn atomic_write_source_to(
         }
     }
     remote_links::check_open(file, &temporary)?;
+    if let Some(source) = moved_from {
+        restore_mode = moved_access::copy(source, &destination, &temporary, file, &mut warnings)?;
+    }
     #[cfg(unix)]
     if let Some(mode) = restore_mode {
         use std::os::unix::fs::PermissionsExt;
@@ -750,17 +771,26 @@ mod source_replacement {
         /// received on creation (for example an ACL inherited from the parent
         /// directory's default ACL).
         pub(crate) fn replace_all(file: &File, wanted: &Snapshot) -> io::Result<()> {
+            replace_except(file, wanted, |_| false)
+        }
+
+        /// [`replace_all`], leaving the attributes `skip` selects as they are.
+        fn replace_except(
+            file: &File,
+            wanted: &Snapshot,
+            skip: impl Fn(&CStr) -> bool,
+        ) -> io::Result<()> {
             let fd = file.as_raw_fd();
             for name in snapshot(file)?
                 .keys()
-                .filter(|name| !wanted.contains_key(*name))
+                .filter(|name| !wanted.contains_key(*name) && !skip(name.as_c_str()))
             {
                 // SAFETY: `name` is a NUL-terminated C string.
                 if unsafe { remove_raw(fd, name) } != 0 {
                     return Err(io::Error::last_os_error());
                 }
             }
-            for (name, value) in wanted {
+            for (name, value) in wanted.iter().filter(|(name, _)| !skip(name.as_c_str())) {
                 // SAFETY: `name` is a NUL-terminated C string and `value` a
                 // live byte slice.
                 if unsafe { set_raw(fd, name, value) } != 0 {
@@ -768,6 +798,31 @@ mod source_replacement {
                 }
             }
             Ok(())
+        }
+
+        /// Give `moved` the extended attributes and ACL of `source`, and none
+        /// it inherited from its new folder. The kernel's own `security.*`
+        /// attributes stay as they are: they hold labels it assigns itself,
+        /// and file capabilities, which raise privileges like set-user-ID.
+        #[cfg(target_os = "linux")]
+        pub(crate) fn copy_to_moved(source: &File, moved: &File) -> io::Result<()> {
+            replace_except(moved, &snapshot(source)?, |name| {
+                name.to_bytes().starts_with(b"security.")
+            })
+        }
+
+        /// Give `moved` the extended attributes and ACL of `source`, and no
+        /// ACL entries it inherited from its new folder. The system's own
+        /// copier decides which attributes a copy may carry.
+        #[cfg(target_os = "macos")]
+        pub(crate) fn copy_to_moved(source: &File, moved: &File) -> io::Result<()> {
+            clear_extended_acl(moved)?;
+            copy_platform_security(source, moved)?;
+            if platform_acls_match(source, moved) {
+                Ok(())
+            } else {
+                Err(io::Error::other("the copied ACL did not read back equal"))
+            }
         }
 
         /// macOS ACLs are not extended attributes; copy them (and the
@@ -2224,7 +2279,7 @@ pub struct WriteResult {
     pub formatted: bool,
     /// Why formatting was skipped, if it was. Values: "unsupported_language",
     /// "no_formatter_configured", "formatter_not_installed", "formatter_excluded_path",
-    /// "timeout", "error".
+    /// "file_changed", "file_deleted", "timeout", "error".
     pub format_skipped_reason: Option<String>,
     /// Whether full validation was requested (controls whether validation_errors is included in response).
     pub validate_requested: bool,
@@ -2310,6 +2365,23 @@ impl WriteResult {
     #[doc(hidden)]
     pub fn rollback_skipped_reason(&self) -> Option<&'static str> {
         self.rollback_skipped_reason
+    }
+
+    /// Whether someone else deleted the file before it could be formatted.
+    #[doc(hidden)]
+    pub fn deleted_before_format(&self) -> bool {
+        self.format_skipped_reason.as_deref() == Some("file_deleted")
+    }
+
+    /// What the reply's diff ends in when the file can't be read: nothing if
+    /// the file was deleted before formatting, otherwise the text AFT wrote.
+    #[doc(hidden)]
+    pub fn text_if_unreadable<'a>(&self, written: &'a str) -> &'a str {
+        if self.deleted_before_format() {
+            ""
+        } else {
+            written
+        }
     }
 
     /// Return the validated final text only while the live path still has the
@@ -2434,6 +2506,28 @@ pub fn created_file_syntax_error_notice(first_error_line: u64) -> String {
     )
 }
 
+/// The reply line for an edit whose file someone else changed or deleted before
+/// it could be formatted, so the edit may be lost. `None` for every other
+/// `format_skipped_reason`. `file` names the file in a reply that covers several.
+#[doc(hidden)]
+pub fn overtaken_edit_notice(
+    format_skipped_reason: Option<&str>,
+    file: Option<&str>,
+) -> Option<String> {
+    match format_skipped_reason? {
+        "file_changed" => Some(format!(
+            "{} changed before it could be formatted, so the newer version was kept. Read it before editing it again.",
+            file.unwrap_or("The file")
+        )),
+        "file_deleted" => Some(format!(
+            "{} was deleted before it could be formatted, so {} edit is gone.",
+            file.unwrap_or("The file"),
+            if file.is_some() { "its" } else { "the" }
+        )),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     /// Replaces [`DIFF_TIMEOUT`] for tests that compare the diff with an
@@ -2504,7 +2598,9 @@ pub fn validate_written_files(
     }
     notify_full_validation_start();
     let _phase = crate::logging::time_edit_phase(crate::logging::EditPhase::Validate);
-    Some(format::validate_full_batch(tool_policy, paths, config))
+    Some(checker_rewrites::reporting(paths, || {
+        format::validate_full_batch(tool_policy, paths, config)
+    }))
 }
 
 /// Keep validation on the session config even when formatting depends on the target.
@@ -2541,7 +2637,8 @@ impl<'a> From<&'a std::sync::Arc<Config>> for WriteConfig<'a> {
 ///
 /// This is the shared tail for all mutation commands. The pipeline order is:
 /// 1. `fs::write` — persist content
-/// 2. `auto_format` — run the project formatter (reads the written file, writes back)
+/// 2. `auto_format` — run the project formatter on that content and install its
+///    result, unless someone else changed the file meanwhile
 /// 3. `validate_syntax` — parse the (potentially formatted) file
 /// 4. `validate_full` — run type checker if requested by params or config
 ///
@@ -2568,7 +2665,7 @@ pub fn write_format_validate(
         false,
         None,
         None,
-        false,
+        None,
     )
 }
 
@@ -2625,7 +2722,7 @@ pub fn write_format_validate_bytes_observed<'a>(
         false,
         Some(locks),
         None,
-        false,
+        None,
     )
 }
 
@@ -2655,11 +2752,12 @@ pub fn write_format_validate_admitted<'a>(
         created,
         None,
         Some(after_syntax),
-        false,
+        None,
     )
 }
 
-/// Like `write_format_validate_admitted`, without replacing a destination that
+/// Like `write_format_validate_admitted`, for the new file of a move: it keeps
+/// the access metadata of `moved_from`, and does not replace a destination that
 /// appeared after the caller checked it.
 #[doc(hidden)]
 pub fn create_format_validate_admitted<'a>(
@@ -2669,6 +2767,7 @@ pub fn create_format_validate_admitted<'a>(
     config: impl Into<WriteConfig<'a>>,
     params: &serde_json::Value,
     created: bool,
+    moved_from: &Path,
     after_syntax: &dyn Fn(),
 ) -> Result<WriteResult, AftError> {
     write_format_validate_impl(
@@ -2682,7 +2781,7 @@ pub fn create_format_validate_admitted<'a>(
         created,
         None,
         Some(after_syntax),
-        true,
+        Some(moved_from),
     )
 }
 
@@ -2705,14 +2804,14 @@ fn write_format_validate_impl(
     syntax_checked_by_caller: bool,
     file_locks: Option<Vec<mutation::FileLock>>,
     after_syntax: Option<&dyn Fn()>,
-    exclusive_create: bool,
+    moved_from: Option<&Path>,
 ) -> Result<WriteResult, AftError> {
     // A file this call creates has no prior content: it cannot be rolled back
     // to anything, so an invalid result is kept and reported through
     // `syntax_error_line` instead. With `syntax_checked_by_caller`, the file
     // was created earlier in the caller's own multi-step operation: it also
     // has no prior content to protect, and the caller checks its syntax.
-    let existed = !exclusive_create
+    let existed = moved_from.is_none()
         && !syntax_checked_by_caller
         && (captured_original.is_some() || path.exists());
     let pre_write_content = if let Some(source) = captured_original {
@@ -2740,8 +2839,8 @@ fn write_format_validate_impl(
     let _view_intent = crate::write_intent::record_paths([path]);
     // Step 1: Write
     let write_phase = crate::logging::time_edit_phase(crate::logging::EditPhase::Write);
-    let write = if exclusive_create {
-        atomic_create_source(path, content.as_bytes())
+    let write = if let Some(source) = moved_from {
+        atomic_create_source(path, content.as_bytes(), source)
     } else {
         atomic_write_source(path, content.as_bytes())
     };
@@ -2758,15 +2857,34 @@ fn write_format_validate_impl(
 
     // Step 2: Format (before validate so we validate the formatted content)
     let format_phase = crate::logging::time_edit_phase(crate::logging::EditPhase::Format);
-    let (formatted, format_skipped_reason) = if config.target_formatting {
-        format::auto_format_write_target(tool_policy, path, config.session)
-    } else {
-        format::auto_format(tool_policy, path, config.session)
+    let written = format::WrittenFile {
+        bytes: content.as_bytes(),
+        lock_held: after_syntax.is_some(),
     };
+    let format::FormatOutcome {
+        formatted,
+        skipped_reason: format_skipped_reason,
+        text: formatted_text,
+        warnings: format_warnings,
+    } = if config.target_formatting {
+        format::auto_format_write_target(tool_policy, path, config.session, written)
+    } else {
+        format::auto_format(tool_policy, path, config.session, written)
+    };
+    let expected_text = formatted_text.as_deref().unwrap_or(content);
+    for warning in format_warnings {
+        if !write_warnings.contains(&warning) {
+            write_warnings.push(warning);
+        }
+    }
     let config = config.session;
     drop(format_phase);
 
     // Step 3: Validate syntax
+    #[cfg(test)]
+    if let Some(hook) = AFTER_FORMAT.with(|slot| slot.replace(None)) {
+        hook();
+    }
     #[cfg(test)]
     WRITE_PIPELINE_READS.with(|count| count.set(count.get() + 1));
     let mut final_text = ObservedFinalText::read(path);
@@ -2831,7 +2949,7 @@ fn write_format_validate_impl(
                 .as_ref()
                 .zip(current.as_ref())
                 .is_some_and(|(observed, current)| {
-                    (formatted || observed.text == content)
+                    observed.text == expected_text
                         && current.text == observed.text
                         && current.version == observed.version
                 })
@@ -2889,7 +3007,11 @@ fn write_format_validate_impl(
     } else if rolled_back {
         final_text = ObservedFinalText::read(path);
     }
-    let reformatted_excerpt = if rolled_back || rollback_skipped_reason.is_some() {
+    let overtaken = matches!(
+        format_skipped_reason.as_deref(),
+        Some("file_changed" | "file_deleted")
+    );
+    let reformatted_excerpt = if rolled_back || rollback_skipped_reason.is_some() || overtaken {
         None
     } else {
         final_text
@@ -3203,6 +3325,11 @@ pub(crate) fn first_syntax_error_line(mut node: tree_sitter::Node<'_>) -> Option
 
 thread_local! {
     static FULL_VALIDATION_START_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    /// Runs once after the formatter's result is installed and before the file
+    /// is read back, where a save from an editor can land.
+    #[cfg(test)]
+    pub(crate) static AFTER_FORMAT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) static BEFORE_SYNTAX_ROLLBACK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
@@ -3997,11 +4124,14 @@ mod audit11_regressions {
     fn atomic_source_create_preserves_destination_that_appears_during_staging() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("file.txt");
+        let source = tempfile::NamedTempFile::new().unwrap();
         let error = atomic_write_source_to(
             &path,
             b"new",
             None,
-            SourceWriteTarget::CreateNew,
+            SourceWriteTarget::CreateNew {
+                moved_from: source.path(),
+            },
             |file, bytes| {
                 use std::io::Write;
                 file.write_all(bytes)?;

@@ -13,12 +13,15 @@ use super::{
     worker_reads::{grant_worker_pool_reads, worker_cargo_configs, worker_target_roots},
 };
 #[cfg(target_os = "linux")]
-use crate::sandbox_profile::LinuxMountPolicy;
+use crate::sandbox_profile::{LinuxMountPolicy, LoginSession};
 use crate::{
     bash_background::profile_steps::{enter_profile_step, ProfileStep},
     config::SandboxMode,
     sandbox_profile::{resolved_env_deny_paths, SandboxProfile},
 };
+
+#[cfg(target_os = "linux")]
+pub(super) mod system_ssh_config;
 
 pub(super) fn configured_shell_read_denies(
     ctx: &dyn SandboxHost,
@@ -79,7 +82,7 @@ pub(super) fn permissive(
     ctx: &dyn SandboxHost,
     home: &Path,
 ) -> Result<(), String> {
-    let mounts = if profile.mode == SandboxMode::Credentials {
+    let mut mounts = if profile.mode == SandboxMode::Credentials {
         LinuxMountPolicy {
             credential_masks: profile.read_deny.clone(),
             ..Default::default()
@@ -101,6 +104,8 @@ pub(super) fn permissive(
             ..Default::default()
         }
     };
+    mounts.login_session = Some(LoginSession::from_env());
+    mounts.user_owned_files = system_ssh_config::included_files();
     profile.linux_mounts = Some(mounts);
     Ok(())
 }
@@ -130,6 +135,8 @@ pub(super) fn strict(
         read_masks: profile.read_deny.clone(),
         credential_masks: configured_shell_read_denies(ctx, env_home)?,
         read_only,
+        login_session: Some(LoginSession::from_env()),
+        user_owned_files: system_ssh_config::included_files(),
         ..Default::default()
     });
     Ok(())

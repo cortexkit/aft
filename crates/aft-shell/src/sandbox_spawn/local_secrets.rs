@@ -14,28 +14,27 @@ impl PreparedTask {
 }
 
 impl SpawnPlan {
-    pub(crate) fn local_secret_writable_roots(&self) -> Vec<PathBuf> {
+    /// The files and folders that a strict sandbox lets the call write. `None` means
+    /// that no strict sandbox limits its writes.
+    pub(crate) fn local_secret_strict_write_roots(&self) -> Option<Vec<PathBuf>> {
         match self.policy() {
-            Self::Launcher { profile, .. } => {
-                if profile.mode != SandboxMode::Strict {
-                    return vec![PathBuf::from("/")];
-                }
+            Self::Launcher { profile, .. } if profile.mode == SandboxMode::Strict => Some(
                 profile
                     .write_allow_roots()
                     .into_iter()
                     .chain(profile.writable_files.iter().map(PathBuf::as_path))
                     .chain(profile.data_policy.write_allow.iter().map(PathBuf::as_path))
                     .map(Path::to_path_buf)
-                    .collect()
-            }
-            _ => vec![PathBuf::from("/")],
+                    .collect(),
+            ),
+            _ => None,
         }
     }
 
     pub(crate) fn local_secret_strict_trust(&self) -> bool {
         matches!(self.policy(), Self::Launcher { profile, .. }
-            if profile.v == crate::sandbox_profile::SANDBOX_PROFILE_VERSION && profile.mode == SandboxMode::Strict && profile.temp_dir.is_absolute()
-                && self.local_secret_writable_roots().iter().all(|path| path.is_absolute()))
+            if profile.v == crate::sandbox_profile::SANDBOX_PROFILE_VERSION && profile.temp_dir.is_absolute()
+                && self.local_secret_strict_write_roots().is_some_and(|roots| roots.iter().all(|path| path.is_absolute())))
     }
 
     pub(crate) fn local_secret_without_sandbox(&self) -> bool {
@@ -43,6 +42,45 @@ impl SpawnPlan {
             self.policy(),
             Self::Unsandboxed | Self::Host { .. } | Self::Unenforced { .. }
         ) || matches!(self.policy(), Self::Launcher { profile, .. } if profile.mode == SandboxMode::Off)
+    }
+
+    /// Every level except Off closes the credential folders, with `~/.ssh` among them.
+    #[cfg(unix)]
+    pub(crate) fn local_secret_closes_ssh_folder(&self) -> bool {
+        matches!(self.policy(), Self::Launcher { profile, .. } if profile.mode != SandboxMode::Off)
+    }
+
+    /// Let the call read these files of its control folder, but not change them.
+    #[cfg(unix)]
+    pub(crate) fn enable_local_secret_files<'a>(
+        &mut self,
+        files: impl IntoIterator<Item = &'a Path>,
+    ) -> Result<(), ()> {
+        let profile = match self {
+            Self::Prepared { plan, .. } => return plan.enable_local_secret_files(files),
+            Self::Launcher { profile, .. } => profile,
+            _ => return Ok(()),
+        };
+        for file in files {
+            let file = file.canonicalize().map_err(|_| ())?;
+            profile.read_allow.push(file.clone());
+            profile.data_policy.read_allow.push(file.clone());
+            profile.write_deny_nested.push(file.clone());
+            // Bubblewrap ignores nested write denies. The other levels hide AFT's
+            // storage and show these files in it read-only. Credentials leaves the
+            // storage open, so there each file needs its own read-only mount.
+            if profile.mode == SandboxMode::Credentials {
+                if let Some(mounts) = &mut profile.linux_mounts {
+                    mounts.read_only.push(file.clone());
+                }
+            }
+            profile
+                .local_secret
+                .get_or_insert_with(Default::default)
+                .read_only_files
+                .push(file);
+        }
+        Ok(())
     }
 
     pub(crate) fn enable_local_secret_proxy(&mut self, port: u16, bundle: &Path) -> Result<(), ()> {
@@ -168,6 +206,16 @@ pub(super) fn apply_secret_runtime(
             command.env_remove(key);
         }
         runtime.configure_command(command, request_environment);
+        // The command's shell reads no startup file, so nothing puts another ssh
+        // before the starter. A terminal needs no starter: it never gets a local
+        // secret runtime.
+        let path = command
+            .get_envs()
+            .find(|(name, _)| *name == "PATH")
+            .and_then(|(_, path)| runtime.path_with_starter(path?));
+        if let Some(path) = path {
+            command.env("PATH", path);
+        }
     }
 }
 

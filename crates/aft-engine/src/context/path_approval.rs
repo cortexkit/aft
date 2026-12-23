@@ -243,8 +243,13 @@ impl AppContext {
                 GrantKind::File => saved_scope.path,
                 GrantKind::Subtree => saved_scope.path.join("*"),
             };
+            // `/proc/<pid>` belongs to another process once this one ends, so
+            // the host gets nothing to save for it.
+            let always = (!aft_base::path_resolution::resolved_differs_per_process(identity))
+                .then_some(&pattern);
             let mut ask = serde_json::json!({
-                "kind": "external_directory", "patterns": [pattern], "always": [pattern],
+                "kind": "external_directory", "patterns": [pattern],
+                "always": always.into_iter().collect::<Vec<_>>(),
                 "grant_id": id, "path": identity, "operation": operation,
                 "parentDir": if is_dir { identity } else { identity.parent().unwrap_or(identity) },
             });

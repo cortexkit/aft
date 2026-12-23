@@ -1,0 +1,9 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "note": "Shell launch only: on Linux an approved command starts in its systemd scope, and a failed scope start leaves nothing in the command's output. No search code."
+}

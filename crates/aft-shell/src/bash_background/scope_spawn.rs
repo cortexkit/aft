@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(unix)]
+use crate::bash_background::scope_start::ManagerSession;
 #[cfg(windows)]
 use crate::process_spawn::CommandExt as _;
 #[cfg(windows)]
@@ -8,6 +10,7 @@ use std::process::{Command, Stdio};
 
 pub(super) fn attach_sandbox_metadata(metadata: &mut PersistedTask, spawn_plan: &SpawnPlan) {
     metadata.sandbox_native = spawn_plan.is_native_launcher();
+    metadata.app_launch_denied = spawn_plan.denies_app_launch();
     metadata.sandbox_temp_dir = spawn_plan.temp_dir().map(Path::to_path_buf);
 }
 
@@ -121,10 +124,13 @@ pub(super) fn spawn_detached_child(
             super::super::process::oom_priority_marker(spawn_plan.temp_dir(), &paths.io_dir)
                 .into_os_string(),
         ]);
-        let (executable, args) = if let Some(scope) = scope {
-            scope.argv(&base_executable, &base_args)
-        } else {
-            (base_executable, base_args)
+        let manager_session = scope.map(|_| ManagerSession::for_plan(spawn_plan, env));
+        let (executable, args) = match (scope, &manager_session) {
+            (Some(scope), Some(session)) => {
+                let (program, args) = session.with_command_environment(&base_executable, base_args);
+                scope.argv(&program, &args)
+            }
+            _ => (base_executable, base_args),
         };
         let (mut child_command, profile_handle) = crate::sandbox_spawn::detached_command_for_plan(
             spawn_plan,
@@ -137,6 +143,12 @@ pub(super) fn spawn_detached_child(
         child_command.current_dir(workdir);
         crate::agent_child_env::apply_to_command(&mut child_command, env);
         crate::sandbox_spawn::apply_sandbox_environment(spawn_plan, &mut child_command, env);
+        for (name, value) in manager_session.iter().flat_map(|s| s.launcher_variables()) {
+            match value {
+                Some(value) => child_command.env(name, value),
+                None => child_command.env_remove(name),
+            };
+        }
         // After the plan's environment, which may clear everything set before.
         child_command.env(
             super::super::process::PAYLOAD_WRAPPER_ENV,
@@ -198,11 +210,18 @@ pub(super) fn spawn_detached_child(
                     env,
                     io_handles,
                     mxc_memory_limit,
+                    local_secret_job.zip(local_proxy),
                 )
                 .map(Into::into);
             }
         }
         let candidates = crate::windows_shell::bash_tool_candidates(shell);
+        let ssh_client = local_proxy.and_then(|runtime| {
+            runtime
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .ssh_client()
+        });
         // Win32 process creation flags. We try with CREATE_BREAKAWAY_FROM_JOB
         // first (so the bg child outlives the AFT process when AFT is killed),
         // then fall back without it for environments where the parent is in a
@@ -254,6 +273,13 @@ pub(super) fn spawn_detached_child(
                 } else {
                     (stdout, stderr)
                 };
+                let ssh_folder = ssh_client
+                    .as_ref()
+                    .filter(|_| matches!(shell, crate::windows_shell::WindowsShell::Posix(_)))
+                    .and_then(|client| client.bash_path_entry());
+                let with_ssh = ssh_folder
+                    .map(|folder| crate::windows_shell::with_first_path_entry(command, &folder));
+                let command = with_ssh.as_deref().unwrap_or(command);
                 let (mut cmd, waiter_environment) = detached_shell_command_for(
                     shell,
                     command,
@@ -289,6 +315,14 @@ pub(super) fn spawn_detached_child(
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .configure_command(&mut cmd, env);
+                }
+                if let Some((name, value)) = ssh_client.as_ref().and_then(|client| {
+                    client.git_variable(|name| {
+                        std::env::var_os(name).is_some()
+                            || env.keys().any(|key| key.eq_ignore_ascii_case(name))
+                    })
+                }) {
+                    cmd.env(name, value);
                 }
                 if let Some((key, value)) = waiter_environment {
                     cmd.env(key, value);

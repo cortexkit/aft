@@ -177,7 +177,7 @@ pub fn handle_batch(req: &RawRequest, ctx: &AppContext) -> Response {
     };
 
     // Phase 6: Write, format, and validate via shared pipeline
-    let _mutation = crate::runtime_drain::record_file_mutation(ctx, [path.as_path()]);
+    let mut mutation = crate::runtime_drain::record_file_mutation(ctx, [path.as_path()]);
     let tool_policy = &crate::sandbox_spawn::ToolLaunchPolicy::for_request(ctx);
     let mut write_result = match edit::write_format_validate_observed(
         tool_policy,
@@ -197,6 +197,7 @@ pub fn handle_batch(req: &RawRequest, ctx: &AppContext) -> Response {
         }
     };
 
+    mutation.writes_finished();
     if write_result.rolled_back {
         ctx.backup()
             .lock()
@@ -225,6 +226,7 @@ pub fn handle_batch(req: &RawRequest, ctx: &AppContext) -> Response {
     if let Some(reason) = write_result.syntax_skipped_reason {
         result["syntax_skipped_reason"] = serde_json::json!(reason);
     }
+    write_result.append_rollback_skipped_to(&mut result);
 
     if let Some(ref reason) = write_result.format_skipped_reason {
         result["format_skipped_reason"] = serde_json::json!(reason);
@@ -250,7 +252,8 @@ pub fn handle_batch(req: &RawRequest, ctx: &AppContext) -> Response {
 
     write_result.append_lsp_diagnostics_to(&mut result);
     write_result.append_reformatted_excerpt_to(&mut result);
-    let final_content = write_result.final_content(&path).unwrap_or(&content);
+    let unreadable = write_result.text_if_unreadable(&content);
+    let final_content = write_result.final_content(&path).unwrap_or(unreadable);
     edit::attach_edit_diff(&mut result, &req.params, file, &source, final_content);
     Response::success(&req.id, result)
 }
@@ -778,8 +781,9 @@ fn resolve_edit_with_offsets(
 
         let total_lines = line_offsets.line_count();
 
-        // Allow line_start == total_lines for appending at end of file
-        if line_start > total_lines {
+        // Allow line_start == total_lines for appending at end of file. Empty
+        // content deletes lines, and there is no line there to delete.
+        if line_start > total_lines || (line_start == total_lines && content.is_empty()) {
             return Err(Response::error(
                 req_id,
                 "batch_edit_failed",
@@ -857,8 +861,21 @@ fn resolve_edit_with_offsets(
             line_end
         };
 
-        // Convert line range to byte offsets
-        let byte_start = line_offsets.offset(line_start);
+        // Convert line range to byte offsets. A byte order mark belongs to the
+        // file, not to line 1, so it stays out of the range; `content` that
+        // spells it out must not add a second one.
+        let mark = '\u{feff}';
+        let keeps_mark = line_start == 0 && source.starts_with(mark);
+        let content = if keeps_mark {
+            content.strip_prefix(mark).unwrap_or(content)
+        } else {
+            content
+        };
+        let byte_start = if keeps_mark {
+            mark.len_utf8()
+        } else {
+            line_offsets.offset(line_start)
+        };
         // line_end is inclusive: end byte is at the end of line_end (including its newline if present)
         let byte_end = line_offsets.offset(line_end.saturating_add(1));
 

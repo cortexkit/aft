@@ -96,6 +96,35 @@ pub fn is_omitted_lines_marker(line: &str) -> bool {
     !count.is_empty() && count.bytes().all(|byte| byte.is_ascii_digit()) && !noun.trim().is_empty()
 }
 
+/// Marker standing in for `bytes` cut from the middle of a text or of one line.
+pub fn truncated_marker(bytes: usize) -> String {
+    format!("...<truncated {bytes} bytes>...")
+}
+
+/// True for a line that is nothing but a [`truncated_marker`]. Line counters
+/// use this to keep the marker out of the number of lines shown.
+pub fn is_truncated_marker_line(line: &str) -> bool {
+    line.trim()
+        .strip_prefix("...<truncated ")
+        .and_then(|rest| rest.strip_suffix(" bytes>..."))
+        .is_some_and(|count| !count.is_empty() && count.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+/// Whether `line` is `original` with its middle replaced by a
+/// [`truncated_marker`] that counts exactly the bytes left out.
+pub fn is_cut_form_of(line: &str, original: &str) -> bool {
+    let Some((head, rest)) = line.split_once("...<truncated ") else {
+        return false;
+    };
+    let Some((omitted, tail)) = rest.split_once(" bytes>...") else {
+        return false;
+    };
+    original
+        .strip_prefix(head)
+        .and_then(|middle| middle.strip_suffix(tail))
+        .is_some_and(|middle| omitted.parse::<usize>() == Ok(middle.len()))
+}
+
 /// Keep at most `max_lines` of `lines`: the head, a marker naming the omitted
 /// count, then the tail window. Returns the lines unchanged when they fit.
 pub fn cap_lines_head_tail<S: AsRef<str>>(
@@ -301,6 +330,29 @@ mod tests {
         assert!(!is_omitted_lines_marker("... 12x lines omitted ..."));
         assert!(!is_omitted_lines_marker("12 lines omitted"));
         assert_eq!(omitted_marker(1, "lines"), "... 1 line omitted ...");
+        assert!(is_truncated_marker_line(&truncated_marker(12)));
+        assert!(!is_truncated_marker_line(
+            "head...<truncated 12 bytes>...tail"
+        ));
+        assert!(!is_truncated_marker_line("...<truncated x bytes>..."));
+    }
+
+    #[test]
+    fn a_cut_line_matches_only_the_line_it_was_cut_from() {
+        let original = "head middle tail";
+        assert!(is_cut_form_of(
+            "head ...<truncated 6 bytes>... tail",
+            original
+        ));
+        assert!(!is_cut_form_of(
+            "head ...<truncated 5 bytes>... tail",
+            original
+        ));
+        assert!(!is_cut_form_of(
+            "head ...<truncated 6 bytes>... tale",
+            original
+        ));
+        assert!(!is_cut_form_of(original, original));
     }
 
     #[test]

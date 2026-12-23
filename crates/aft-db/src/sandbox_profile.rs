@@ -211,6 +211,43 @@ pub struct LinuxMountPolicy {
     /// Strict credential writes enforced by mounts when active, and still
     /// mandatory Landlock denies on direct fallback.
     pub fallback_write_deny: Vec<PathBuf>,
+    /// Where the daemon's own login session keeps its bus. The launcher uses it
+    /// only to plan the mounts that hide the bus; the command never sees it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_session: Option<LoginSession>,
+    /// Root's files that the call sees read-only as its own, with the same text. ssh
+    /// refuses an included configuration file whose owner is unknown in the sandbox.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub user_owned_files: Vec<PathBuf>,
+}
+
+/// The daemon's values of the two variables that place a Linux session bus.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LoginSession {
+    /// `XDG_RUNTIME_DIR`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_dir: Option<String>,
+    /// `DBUS_SESSION_BUS_ADDRESS`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bus_address: Option<String>,
+}
+
+impl LoginSession {
+    /// Read this process's environment. A value that is not UTF-8 names a
+    /// different path after this conversion, so the launcher then reports the
+    /// place as not covered instead of hiding it.
+    pub fn from_env() -> Self {
+        let value = |name| {
+            std::env::var_os(name)
+                .filter(|value| !value.is_empty())
+                .map(|value| value.to_string_lossy().into_owned())
+        };
+        Self {
+            runtime_dir: value("XDG_RUNTIME_DIR"),
+            bus_address: value("DBUS_SESSION_BUS_ADDRESS"),
+        }
+    }
 }
 
 impl LinuxMountPolicy {
@@ -241,6 +278,9 @@ pub struct LocalSecretProfile {
     pub helper_socket: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<LocalSecretProxy>,
+    /// AFT's other files for the call, which it may read but not change.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read_only_files: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -298,9 +338,27 @@ impl LocalSecretProfile {
                 Ok(proxy)
             })
             .transpose()?;
+        for file in &self.read_only_files {
+            validate_absolute(file, "local_secret.read_only_files")?;
+            validate_normalized(file, "local_secret.read_only_files")?;
+        }
+        let canonical = canonicalize_required_paths(
+            self.read_only_files.clone(),
+            "local_secret.read_only_files",
+        )?;
+        let changed = self
+            .read_only_files
+            .iter()
+            .any(|file| !canonical.contains(file) || !file.is_file());
+        if changed {
+            return Err(SandboxProfileError::new(
+                "a read-only file changed its path or type",
+            ));
+        }
         Ok(Self {
             helper_socket,
             proxy,
+            read_only_files: self.read_only_files,
         })
     }
 }
@@ -355,6 +413,7 @@ mod local_secret_profile_tests {
                 port: 45678,
                 ca_bundle: bundle.clone(),
             }),
+            read_only_files: vec![bundle.clone()],
         });
         let serialized = serde_json::to_string(&profile).unwrap();
         let decoded: SandboxProfile = serde_json::from_str(&serialized).unwrap();

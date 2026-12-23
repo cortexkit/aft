@@ -1671,12 +1671,22 @@ pub fn maybe_spawn_retention(
     if next_due.is_some_and(|due| Instant::now() < due) || IN_FLIGHT.swap(true, Ordering::AcqRel) {
         return;
     }
+    // Dropped with the worker, even if it panics: a flag left set would stop all
+    // later runs, and the call ledger would grow without a limit.
+    struct InFlight;
+    impl Drop for InFlight {
+        fn drop(&mut self) {
+            IN_FLIGHT.store(false, Ordering::Release);
+        }
+    }
+    let in_flight = InFlight;
     *next_due = Some(Instant::now() + crate::db::maintenance_interval());
     drop(next_due);
     let guard = guard();
     if let Err(error) = std::thread::Builder::new()
         .name("aft-retention".into())
         .spawn(move || {
+            let _in_flight = in_flight;
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
@@ -1719,12 +1729,14 @@ pub fn maybe_spawn_retention(
             // other maintenance writes: under another process's write lock they
             // defer to the next run instead of holding the connection mutex for
             // the steady busy timeout, which would stall every request's reads.
-            run_write_chores(&db, i64::try_from(now).unwrap_or(i64::MAX));
+            if run_write_chores(&db, i64::try_from(now).unwrap_or(i64::MAX))
+                == LedgerBacklog::Remains
+            {
+                schedule_retention_retry(retention_next_due());
+            }
             build_totals_index(&db);
-            IN_FLIGHT.store(false, Ordering::Release);
         })
     {
-        IN_FLIGHT.store(false, Ordering::Release);
         crate::slog_warn!("compression retention worker failed: {}", error);
     }
 }
@@ -1741,8 +1753,23 @@ fn build_totals_index(db: &SharedDb) {
     }
 }
 
-/// One bounded pass of the retention sweeps that delete expired or excess rows.
-pub(crate) fn run_write_chores(db: &crate::db::DbMutex, now_ms: i64) {
+/// How long one storage maintenance run may spend on expired call ledger rows
+/// before the rest waits for the next run, a few seconds later.
+const LEDGER_SWEEP_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long one step of a longer maintenance job waits for the database.
+const MAINTENANCE_STEP_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Whether expired call ledger rows are left after a maintenance run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LedgerBacklog {
+    Remains,
+    None,
+}
+
+/// One bounded pass of the maintenance writes: the retention sweeps that
+/// delete expired or excess rows, and the noted uses of saved policies.
+pub(crate) fn run_write_chores(db: &crate::db::DbMutex, now_ms: i64) -> LedgerBacklog {
     let budget = crate::db::maintenance_busy_budget(RETENTION_MUTATION_BUSY_WAIT);
     let report = |what: &str, outcome: Result<(), crate::db::MaintenanceWriteError>| match outcome {
         Ok(()) | Err(crate::db::MaintenanceWriteError::MutexHeld) => {}
@@ -1756,6 +1783,20 @@ pub(crate) fn run_write_chores(db: &crate::db::DbMutex, now_ms: i64) {
             crate::slog_warn!("{what} retention failed: {error}");
         }
     };
+    let step_wait = crate::db::maintenance_busy_budget(MAINTENANCE_STEP_WAIT);
+    let ledger = crate::db::call_ledger::sweep_backlog(db, now_ms, LEDGER_SWEEP_BUDGET, step_wait);
+    let backlog = match &ledger {
+        Ok(false)
+        | Err(
+            crate::db::MaintenanceWriteError::MutexHeld | crate::db::MaintenanceWriteError::Busy(_),
+        ) => LedgerBacklog::Remains,
+        _ => LedgerBacklog::None,
+    };
+    report("call ledger", ledger.map(|_| ()));
+    report(
+        "saved policy use",
+        crate::db::remote_exec::write_policy_uses(db, crate::db::maintenance_interval(), step_wait),
+    );
     report(
         "display record",
         crate::db::maintenance_write(db, budget, |conn| {
@@ -1776,9 +1817,7 @@ pub(crate) fn run_write_chores(db: &crate::db::DbMutex, now_ms: i64) {
     );
     report(
         "scope tombstone",
-        crate::db::maintenance_write(db, budget, |conn| {
-            crate::db::access_scope_ends::sweep(conn, now_ms).map(|_| ())
-        }),
+        crate::db::access_scope_ends::sweep(db, now_ms, step_wait).map(|_| ()),
     );
     report(
         "GitHub read cache",
@@ -1786,6 +1825,7 @@ pub(crate) fn run_write_chores(db: &crate::db::DbMutex, now_ms: i64) {
             crate::db::github_read_cache::sweep(conn, now_ms).map(|_| ())
         }),
     );
+    backlog
 }
 
 fn heavy_retention_due(db: &SharedDb, now_ms: i64) -> bool {

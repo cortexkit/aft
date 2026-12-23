@@ -50,6 +50,11 @@ pub struct ScanPolicy {
     /// ignore file names them: dependency, build and environment folders.
     /// The checkout's root itself is never skipped.
     pub skip_dirs: Vec<String>,
+    /// File names that are never members, chosen by a rule rather than from
+    /// a list: files a running AFT creates and removes for itself.
+    pub skip_file: Option<fn(&Path) -> bool>,
+    /// How many threads walk the checkout; 0 lets the walker choose.
+    pub threads: usize,
 }
 
 impl Default for ScanPolicy {
@@ -76,6 +81,8 @@ impl Default for ScanPolicy {
             ]
             .map(String::from)
             .to_vec(),
+            skip_file: None,
+            threads: 0,
         }
     }
 }
@@ -401,22 +408,29 @@ fn walk_records(
         // the project walk and the watcher's filter apply them.
         .require_git(inside_work_tree(root))
         .follow_links(false)
-        .same_file_system(true);
+        .same_file_system(true)
+        .threads(policy.threads);
     for name in &policy.ignore_files {
         builder.add_custom_ignore_filename(name);
     }
     let skip_names = policy.skip_names.clone();
     let skip_dirs = policy.skip_dirs.clone();
+    let skip_file = policy.skip_file;
     let nested_root = root.to_path_buf();
     builder.filter_entry(move |entry| {
         let name = entry.file_name();
-        if name == ".git" || is_sqlite_file(name) {
+        let is_dir = entry.file_type().is_some_and(|kind| kind.is_dir());
+        // Only a file can be a database: a folder such as `raft-wal` is
+        // entered whatever its name ends in.
+        if name == ".git" || !is_dir && is_sqlite_file(name) {
             return false;
         }
         if skip_names.iter().any(|skip| OsStr::new(skip) == name) {
             return false;
         }
-        let is_dir = entry.file_type().is_some_and(|kind| kind.is_dir());
+        if !is_dir && skip_file.is_some_and(|skip| skip(entry.path())) {
+            return false;
+        }
         if is_dir && entry.depth() > 0 && skip_dirs.iter().any(|skip| OsStr::new(skip) == name) {
             return false;
         }
@@ -791,8 +805,6 @@ fn is_sqlite_file(name: &OsStr) -> bool {
         .any(|suffix| lower.ends_with(suffix))
 }
 
-/// The common Git directory of the repository `root` is in, when `root` is
-/// a Git checkout root.
 /// Whether `path` or a folder above it holds `.git` (a folder, or the file a
 /// linked worktree has) or `.jj`.
 fn inside_work_tree(path: &Path) -> bool {
@@ -800,8 +812,14 @@ fn inside_work_tree(path: &Path) -> bool {
         .any(|dir| dir.join(".git").symlink_metadata().is_ok() || dir.join(".jj").is_dir())
 }
 
+/// The common Git directory of the repository `root` is in: `root` may be the
+/// checkout's own root or any folder below it, such as one package. The
+/// nearest folder that holds `.git` decides, as it does for Git.
 fn git_common_dir(root: &Path) -> Option<PathBuf> {
-    let dot_git = root.join(".git");
+    let dot_git = root
+        .ancestors()
+        .map(|dir| dir.join(".git"))
+        .find(|dot_git| dot_git.symlink_metadata().is_ok())?;
     let git_dir = if dot_git.is_dir() {
         dot_git
     } else {
@@ -1374,6 +1392,78 @@ mod tests {
             paths(&scanned.state),
             vec!["src/a.rs".to_string(), "sub/lib.rs".to_string()]
         );
+    }
+
+    #[test]
+    fn a_linked_worktree_below_a_package_folder_is_not_a_member() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        let write = |path: &str, bytes: &[u8]| {
+            let path = repo.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        };
+        write(".git/worktrees/review/commondir", b"../..\n");
+        write("package/lib.ts", b"export {}\n");
+        write(
+            "package/review/.git",
+            b"gitdir: ../../.git/worktrees/review\n",
+        );
+        write("package/review/package/lib.ts", b"export {}\n");
+        // A submodule has a repository of its own and stays a member.
+        std::fs::create_dir_all(repo.join(".git/modules/sub")).unwrap();
+        write("package/sub/.git", b"gitdir: ../../.git/modules/sub\n");
+        write("package/sub/lib.ts", b"export {}\n");
+
+        let scan = |root: &Path| {
+            scan(root, &ScanPolicy::default(), None, &Collect::default())
+                .unwrap()
+                .state
+        };
+        assert_eq!(
+            paths(&scan(&repo.join("package"))),
+            ["lib.ts", "sub/lib.ts"]
+        );
+        // The worktree's own package folder is scanned when it is the root.
+        assert_eq!(
+            paths(&scan(&repo.join("package/review/package"))),
+            ["lib.ts"]
+        );
+    }
+
+    #[test]
+    fn folders_named_like_database_files_are_members() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join(".git")).unwrap();
+        let write = |path: &str| {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"fn f() {}\n").unwrap();
+        };
+        let expected = [
+            "cache.sqlite3/lib.rs",
+            "crates/raft-wal/src/lib.rs",
+            "internal.db/lib.rs",
+            "packages/event-journal/lib.rs",
+        ];
+        for path in expected {
+            write(path);
+        }
+        // Databases stay out by their own names, inside such a folder too.
+        for path in ["internal.db/state.db", "state.db-wal", "state.sqlite"] {
+            write(path);
+        }
+
+        let policy = ScanPolicy::default();
+        let sink = Collect::default();
+        let scanned = scan(root, &policy, None, &sink).unwrap().state;
+        assert_eq!(paths(&scanned), expected);
+
+        // An event for one such folder walks it under the same rules.
+        write("internal.db/added.rs");
+        let partial = scan_paths(root, &policy, &scanned, &[b"internal.db".to_vec()], &sink);
+        assert_eq!(partial.unwrap().changed, [b"internal.db/added.rs".to_vec()]);
     }
 
     #[test]

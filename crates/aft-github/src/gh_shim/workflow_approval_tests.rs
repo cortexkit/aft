@@ -459,7 +459,7 @@ fn approval_ignores_schedule_only_self_hosted_workflows() {
         );
     }
     let (status, reads, lines) = fixture.run(&["api", "-XPOST", ENDPOINT], upstream, |_| 17);
-    assert_eq!((status, reads, lines), (17, 16, Vec::new()));
+    assert_eq!((status, reads, lines), (17, 17, Vec::new()));
 }
 
 #[cfg(not(windows))]
@@ -986,7 +986,7 @@ fn hosted_workflow_is_checked_at_the_fork_head_and_audited_before_post() {
                 );
                 0
             });
-        assert_eq!((status, reads, lines), (0, 14, Vec::new()));
+        assert_eq!((status, reads, lines), (0, 15, Vec::new()));
     }
 }
 
@@ -1170,7 +1170,7 @@ fn a_completed_run_held_for_approval_is_approved() {
     upstream.bind(LOCAL_CALL, &[("unit.yml", HOSTED)]);
     let (status, reads, lines) =
         fixture.run(&["api", "--method", "POST", ENDPOINT], upstream, |_| 0);
-    assert_eq!((status, reads, lines), (0, 14, Vec::new()));
+    assert_eq!((status, reads, lines), (0, 15, Vec::new()));
 }
 
 #[cfg(not(windows))]
@@ -1202,7 +1202,7 @@ fn nested_local_workflows_prove_matrix_and_literal_runner_labels() {
         ],
     );
     let (status, reads, lines) = fixture.run(&["api", "-XPOST", ENDPOINT], upstream, |_| 0);
-    assert_eq!((status, reads, lines), (0, 16, Vec::new()));
+    assert_eq!((status, reads, lines), (0, 17, Vec::new()));
 }
 
 #[cfg(not(windows))]
@@ -1451,7 +1451,7 @@ mod audit_regressions {
             );
             0
         });
-        assert_eq!((status, reads, lines), (0, 14, Vec::new()));
+        assert_eq!((status, reads, lines), (0, 15, Vec::new()));
     }
 
     #[test]
@@ -1473,7 +1473,7 @@ mod audit_regressions {
             );
             0
         });
-        assert_eq!((status, reads, lines), (0, 13, Vec::new()));
+        assert_eq!((status, reads, lines), (0, 14, Vec::new()));
     }
 
     #[test]
@@ -1537,7 +1537,7 @@ mod audit_regressions {
             "held run 43: its head SHA does not match",
         );
         let (status, reads, lines) = fixture.run(APPROVE, upstream(LOCAL_CALL), |_| 0);
-        assert_eq!((status, reads, lines), (0, 32, Vec::new()));
+        assert_eq!((status, reads, lines), (0, 33, Vec::new()));
     }
 
     #[test]
@@ -1597,7 +1597,7 @@ mod audit_regressions {
         fixture.refuses(APPROVE, upstream(&["UBUNTU-LATEST", "macos-26"]), 15,
             "run 42, workflow \"unit.yml\", job \"smoke\": self-hosted runner \"registered-runner\" has matching labels");
         let (status, reads, lines) = fixture.run(APPROVE, upstream(&["macos-26"]), |_| 0);
-        assert_eq!((status, reads, lines), (0, 15, Vec::new()));
+        assert_eq!((status, reads, lines), (0, 16, Vec::new()));
     }
 
     #[test]

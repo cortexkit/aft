@@ -55,7 +55,6 @@ pub struct Context {
     pub session: String,
     pub argv: Vec<String>,
     pub workdir: String,
-    pub agent: String,
     pub purpose: String,
 }
 

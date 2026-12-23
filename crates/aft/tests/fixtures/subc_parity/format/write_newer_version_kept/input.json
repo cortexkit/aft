@@ -1,0 +1,22 @@
+{
+  "tool_name": "write",
+  "native_response_json": {
+    "id": "1",
+    "success": true,
+    "created": false,
+    "no_op": true,
+    "formatted": false,
+    "format_skipped_reason": "file_changed",
+    "diff": {
+      "additions": 0,
+      "deletions": 0
+    }
+  },
+  "ctx": {
+    "agent_args": {
+      "path": "src/main.ts",
+      "content": "const other = 1;\n"
+    },
+    "project_root": "<PROJECT_ROOT>"
+  }
+}

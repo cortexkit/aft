@@ -150,15 +150,15 @@ fn redirect_before_the_arguments_still_hits_argument_deny_rules() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
-/// A redirect after the last word leaves the raw text starting with the
-/// whole argv, so no pattern is added.
+/// An exact rule matches neither the raw text, which ends with the redirect,
+/// nor a part of it. So the argv must be a pattern of its own.
 #[test]
-fn a_redirect_after_the_last_word_reads_as_before() {
-    for line in [
-        "git push --force > /dev/null",
-        "git push --force 2>&1",
-        "rm -rf /tmp/x 2>/dev/null",
-        "cat <<EOF\nbody\nEOF",
+fn a_redirect_after_the_last_word_leaves_the_argv_as_a_pattern() {
+    for (line, argv) in [
+        ("git push --force > /dev/null", "git push --force"),
+        ("git push --force 2>&1", "git push --force"),
+        ("rm -rf /tmp/x 2>/dev/null", "rm -rf /tmp/x"),
+        ("cat <<EOF\nbody\nEOF", "cat"),
     ] {
         let asks = scan(line);
         // Only the Bash ask matters here: on Windows /tmp/x is outside the
@@ -168,10 +168,27 @@ fn a_redirect_after_the_last_word_reads_as_before() {
             .filter(|ask| ask.kind == PermissionKind::Bash)
             .collect();
         assert!(
-            matches!(bash.as_slice(), [ask] if ask.patterns == [line] && !ask.unreadable),
+            matches!(bash.as_slice(), [ask] if ask.patterns == [line, argv] && !ask.unreadable),
             "{line:?}: {asks:?}"
         );
     }
+}
+
+#[test]
+fn an_exact_deny_rule_holds_whatever_redirect_follows() {
+    let rules = [("git restore -- *", "allow"), ("git restore -- .", "deny")];
+    for line in [
+        "git restore -- .",
+        "git restore -- . 2>&1",
+        "git restore -- . >/dev/null",
+        "git restore -- . > log 2>&1",
+        "git restore 2>&1 -- .",
+        "ls | git restore -- . 2>&1",
+    ] {
+        assert_eq!(verdict(line, &rules), "deny", "{line:?}: {:?}", scan(line));
+    }
+    let named = "git restore -- src/lib.rs 2>&1";
+    assert_eq!(verdict(named, &rules), "allow", "{:?}", scan(named));
 }
 
 #[test]

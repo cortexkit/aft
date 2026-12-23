@@ -30,7 +30,7 @@ impl Compressor for BiomeCompressor {
         output: &str,
         _exit_code: Option<i64>,
     ) -> CompressionResult {
-        compress_biome(output).into()
+        compress_biome(output)
     }
 
     fn matches_output(&self, output: &str) -> bool {
@@ -72,20 +72,20 @@ fn is_biome_output_rule_header(trimmed: &str) -> bool {
             || trimmed.starts_with("format/"))
 }
 
-fn compress_biome(output: &str) -> String {
+fn compress_biome(output: &str) -> CompressionResult {
     let trimmed = output.trim_start();
     if trimmed.starts_with('{') {
         if let Some(compressed) = compress_json(trimmed) {
             return finish(&compressed);
         }
-        return GenericCompressor::compress_output(output);
+        return GenericCompressor::compress_output(output).into();
     }
 
     if let Some(compressed) = compress_text(output) {
         return finish(&compressed);
     }
 
-    GenericCompressor::compress_output(output)
+    GenericCompressor::compress_output(output).into()
 }
 
 fn command_tokens(command: &str) -> impl Iterator<Item = String> + '_ {
@@ -321,13 +321,11 @@ fn string_field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     value.get(key).and_then(Value::as_str)
 }
 
-fn finish(input: &str) -> String {
+fn finish(input: &str) -> CompressionResult {
     let stripped = strip_ansi(input);
     let deduped = dedup_consecutive(&stripped);
-    crate::compress::line_cut::cap_text_head_tail(
-        &middle_truncate(&deduped, 24 * 1024, 12 * 1024, 12 * 1024),
-        MAX_LINES,
-    )
+    middle_truncate(&deduped, 24 * 1024, 12 * 1024, 12 * 1024)
+        .map_text(|text| crate::compress::line_cut::cap_text_head_tail(text, MAX_LINES))
 }
 
 #[cfg(test)]

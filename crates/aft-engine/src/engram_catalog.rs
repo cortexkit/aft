@@ -33,8 +33,9 @@
 //! `aft.db` is declared as one entry: ENGRAM's page-db capture reads its
 //! `-wal`/`-shm` sidecars through SQLite, so they are never declared alone.
 //! Excluded entries carry a `reason`, which ENGRAM requires. Anything else in
-//! the storage root (lock folders, small UI state files, the catalog itself)
-//! is intentionally not declared.
+//! the storage root (lock folders, small UI state files, the two format-floor
+//! files `reader-floor.json` and `format-floor.json`, the catalog itself) is
+//! intentionally not declared.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -871,6 +872,10 @@ pub mod tests {
             "aft.db-shm",
             "trusted-filter-projects.json",
             "last-update-check.json",
+            // They describe the files of this storage root, so a copy in
+            // another root would be wrong.
+            "reader-floor.json",
+            "format-floor.json",
         ] {
             fs::write(root.join(file), b"x").unwrap();
         }

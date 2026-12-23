@@ -241,7 +241,7 @@ pub(super) fn with_outages(
     (HealthStatus::Degraded, Some(detail))
 }
 
-/// A build or refresh failure can leave an earlier publication serving, in
+/// A build, refresh or comparison failure can leave an earlier publication serving, in
 /// which case the store reports a failure without replacing the status reason.
 pub fn data_store_failure_reason(
     store: &crate::data_layer::surfaces::DataStoreHealth,
@@ -254,6 +254,7 @@ pub fn data_store_failure_reason(
             Some(
                 code @ (reason::BUILD_FAILED
                 | reason::REFRESH_FAILED
+                | reason::COMPARE_FAILED
                 | reason::STORE_BUSY
                 | reason::DISK_FULL),
             ),
@@ -265,6 +266,8 @@ pub fn data_store_failure_reason(
             reason::STORE_BUSY
         } else if failure.stage == "refresh" {
             reason::REFRESH_FAILED
+        } else if failure.stage == "compare" {
+            reason::COMPARE_FAILED
         } else {
             reason::BUILD_FAILED
         }),

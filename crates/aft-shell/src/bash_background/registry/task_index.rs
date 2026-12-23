@@ -121,10 +121,12 @@ impl BgTask {
         };
         let launch = CachedRunonLaunchState {
             accepted: remote.accepted,
+            inputs_copied: remote.inputs_copied(),
             progress: remote::RemoteProgress::of(remote),
-            admission_progress: (!remote.accepted && !state.metadata.is_terminal())
+            admission_progress: remote::awaits_start(&state.metadata)
                 .then(|| state.remote_admission_progress.clone())
                 .flatten(),
+            not_started: remote::command_not_started(&state.metadata),
             // Before Accepted there is no command output; an accepted refusal
             // also never started. Accepted results keep the launch task handle.
             terminal: (state.metadata.is_terminal()
@@ -161,6 +163,7 @@ impl BgTask {
         BgTaskSnapshot {
             execution_mode: metadata.execution_mode.clone(),
             sudo_refusal: metadata.sudo_refusal.clone(),
+            app_launch_blocked: metadata.app_launch_blocked,
             changed_files: None,
             info: BgTaskInfo {
                 task_id: self.task_id.clone(),
@@ -212,6 +215,7 @@ impl BgTask {
                 .as_ref()
                 .filter(|r| r.explicit_runon)
                 .map(|r| r.accepted),
+            remote_inputs_copied: metadata.remote.as_ref().is_some_and(|r| r.inputs_copied()),
             phase: metadata
                 .remote
                 .as_ref()
@@ -235,20 +239,16 @@ impl BgTask {
             elapsed_ms: (!metadata.status.is_terminal())
                 .then(|| self.elapsed_for_metadata(metadata).as_millis() as u64),
             remote_job_id: remote_job_id(metadata),
-            remote_phase_note: metadata.remote.as_ref().and_then(|remote| {
+            remote_phase_note: metadata.remote.as_ref().and_then(|_| {
                 let now_ms = remote::admission_now_ms(Some(&self.project_root));
                 state
                     .remote_admission_progress
                     .as_ref()
-                    .filter(|_| {
-                        !metadata.is_terminal()
-                            && metadata.child_pid.is_none()
-                            && !remote.accepted
-                            && remote::RemotePhase::of(remote) != remote::RemotePhase::Running
-                    })
+                    .filter(|_| remote::awaits_start(metadata))
                     .map(|progress| progress.render(now_ms))
                     .or_else(|| remote::remote_phase_note(metadata, now_ms))
             }),
+            remote_not_started: remote::command_not_started(metadata),
         }
     }
 

@@ -193,6 +193,8 @@ pub(crate) fn restore_local_launch(
                 profile,
                 launcher_path,
                 task_launcher: None,
+                #[cfg(any(test, feature = "test-support"))]
+                test_trust_anchor: None,
             }
         }
         #[cfg(not(target_os = "linux"))]
@@ -203,6 +205,8 @@ pub(crate) fn restore_local_launch(
             profile,
             launcher_path,
             task_launcher: None,
+            #[cfg(any(test, feature = "test-support"))]
+            test_trust_anchor: None,
         },
     };
     let mut prepared = verify_payload(

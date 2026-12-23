@@ -1,8 +1,12 @@
 use super::*;
-use crate::gh_shim::vocabulary;
+use crate::gh_shim::{live_owners::LiveOwners, vocabulary};
 use std::sync::{Mutex, Weak};
 use subc_client_rs::{CallOptions, CloseRouteOptions, SubcConsumer};
 
+/// Marks the relay's own refusal of a read that no vocabulary rule covers. The
+/// provider uses the same error code when both sides know the action but hold
+/// different definitions of it, and only the first case is about the path.
+pub(crate) const REASON_NO_MATCHING_READ: &str = "no_matching_read";
 pub(super) const ACTION_DIGEST_CAPABILITY: &str = "plexus:github.action-digest/v1";
 pub(crate) const ACTION_DIGEST_UNSUPPORTED: &str = "action_digest_unsupported";
 pub(super) const REASON_CAPABILITY_ABSENT: &str = "capability_absent";
@@ -12,6 +16,12 @@ pub(super) const REASON_PROVIDER_REJECTED: &str = "provider_rejected";
 pub(super) const REASON_DESCRIBE_UNAVAILABLE: &str = "describe_unavailable";
 pub(super) const DESCRIBE: &[u8] = br#"{"name":"role.describe","arguments":{}}"#;
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(3);
+/// The client shares one route per session name, and whoever is answered first
+/// closes it. Each caller that may ask for a description at the same time as
+/// another therefore has a name of its own.
+pub(super) const PROBE_SESSION: &str = "write-capabilities";
+pub(super) const CATALOG_WATCH_SESSION: &str = "live-owners-catalog";
+pub(super) const SHELL_START_SESSION: &str = "live-owners-start";
 
 #[derive(Default)]
 struct Discovery {
@@ -20,8 +30,20 @@ struct Discovery {
     generation: u64,
 }
 
-#[derive(Default)]
-pub(super) struct WriteCapabilities(Mutex<Discovery>);
+pub(super) struct WriteCapabilities {
+    discovery: Mutex<Discovery>,
+    /// The same description also says who decides a repository's owner.
+    owners: Arc<LiveOwners>,
+}
+
+#[cfg(test)]
+impl Default for WriteCapabilities {
+    fn default() -> Self {
+        Self::new(crate::gh_shim::live_owners::for_root(std::path::Path::new(
+            "/nonexistent/aft-gh-owners-test",
+        )))
+    }
+}
 
 /// The action-digest send gate's decision for one call. `Sent` carries the
 /// 12-hex prefix of the digest actually added to the wire body; the full
@@ -60,6 +82,17 @@ impl ActionDigestOutcome {
 }
 
 impl WriteCapabilities {
+    pub(super) fn new(owners: Arc<LiveOwners>) -> Self {
+        Self {
+            discovery: Mutex::default(),
+            owners,
+        }
+    }
+
+    pub(super) fn owners(&self) -> &Arc<LiveOwners> {
+        &self.owners
+    }
+
     /// Fetch metadata on an independent route. Writes use legacy bytes until
     /// a capability is known and never wait for the probe or its cleanup.
     pub(super) fn discover(
@@ -71,7 +104,7 @@ impl WriteCapabilities {
 
     pub(super) fn generation(&self, consumer: &Arc<SubcConsumer>) -> Option<u64> {
         let state = self
-            .0
+            .discovery
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state
@@ -92,7 +125,7 @@ impl WriteCapabilities {
         let connection = Arc::downgrade(&consumer);
         let generation = {
             let mut state = self
-                .0
+                .discovery
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let same_connection = state.consumer.ptr_eq(&connection);
@@ -115,8 +148,10 @@ impl WriteCapabilities {
         };
         let cache = Arc::clone(self);
         Some(tokio::spawn(async move {
-            let enabled = match describe(&consumer).await {
-                Ok(description) => advertises(&description, ACTION_DIGEST_CAPABILITY),
+            let number = cache.owners.describe_started();
+            let described = describe(&consumer, PROBE_SESSION).await;
+            let enabled = match &described {
+                Ok(description) => advertises(description, ACTION_DIGEST_CAPABILITY),
                 Err(error) => {
                     crate::slog_warn!(
                         "gh_shim relay: plexus role.describe failed ({error}); using legacy writes"
@@ -124,13 +159,23 @@ impl WriteCapabilities {
                     false
                 }
             };
-            let mut state = cache
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if state.consumer.ptr_eq(&connection) && state.generation == generation {
-                state.action_digest = enabled;
+            {
+                let mut state = cache
+                    .discovery
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if state.consumer.ptr_eq(&connection) && state.generation == generation {
+                    state.action_digest = enabled;
+                }
             }
+            live_owners::described(
+                &cache.owners,
+                &consumer,
+                number,
+                described.as_ref().ok(),
+                live_owners::AfterDescribe::ReadList,
+            )
+            .await;
         }))
     }
 
@@ -152,7 +197,7 @@ impl WriteCapabilities {
         }
         let enabled = {
             let state = self
-                .0
+                .discovery
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             state.action_digest && state.consumer.ptr_eq(&Arc::downgrade(consumer))
@@ -269,29 +314,40 @@ pub(super) fn rejected_read_digest(reply: &Value) -> bool {
         && error["transmission"] == "not_sent"
 }
 
-async fn describe(consumer: &SubcConsumer) -> Result<Value, String> {
+pub(super) async fn describe(consumer: &SubcConsumer, session: &str) -> Result<Value, String> {
     let options = CallOptions {
         timeout: DISCOVERY_TIMEOUT,
         route_retry_deadline: DISCOVERY_TIMEOUT,
         ..Default::default()
     };
+    description(request_on_own_route(consumer, session, DESCRIBE.to_vec(), options).await?)
+}
+
+/// Send one request to Service Connections on an unscoped route of its own.
+/// The outer error means the route did not open.
+pub(super) async fn request_on_own_route(
+    consumer: &SubcConsumer,
+    session: &str,
+    body: Vec<u8>,
+    options: CallOptions,
+) -> Result<Result<Vec<u8>, subc_client_rs::CallError>, String> {
     let route = consumer
         .open_route(
             subc_protocol::RouteTarget::ToolProvider {
                 module_id: PLEXUS_MODULE_ID.into(),
             },
-            subc_protocol::BindIdentity::new("aft-gh-relay", "write-capabilities"),
+            subc_protocol::BindIdentity::new("aft-gh-relay", session),
             options.clone(),
         )
         .await
         .map_err(|error| error.to_string())?;
-    let result = description(consumer.request(&route, DESCRIBE.to_vec(), options).await);
+    let result = consumer.request(&route, body, options).await;
     let _ = tokio::time::timeout(
         RELAY_CLEANUP_TIMEOUT,
         consumer.close_handle(&route, CloseRouteOptions::default()),
     )
     .await;
-    result
+    Ok(result)
 }
 
 pub(super) fn description(

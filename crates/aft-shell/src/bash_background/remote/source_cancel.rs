@@ -259,7 +259,7 @@ impl BgTaskRegistry {
                 })
             });
             // This proof wait does not block the executor or extend the foreground deadline.
-            let proof = tokio::time::timeout(REMOTE_PLACEMENT_CANCEL_ACK_WAIT, async {
+            let read_proof = on_heap(|| async {
                 #[cfg(test)]
                 if queue_original_terminal {
                     // The fixture sends the run terminal before replying to status.
@@ -322,10 +322,11 @@ impl BgTaskRegistry {
                     Ok(record) = cancel_and_attach => Some(record),
                     else => None,
                 }
-            })
-            .await
-            .ok()
-            .flatten();
+            });
+            let proof = tokio::time::timeout(REMOTE_PLACEMENT_CANCEL_ACK_WAIT, read_proof)
+                .await
+                .ok()
+                .flatten();
             let runner_ended = proof
                 .as_ref()
                 .is_some_and(terminal_proof::has_terminal_proof);

@@ -70,12 +70,8 @@ fn legacy_relaxed_local_launch_runs_with_its_saved_launcher() {
         root.clone(),
     )
     .unwrap();
-    let plan = SpawnPlan::Launcher {
-        profile,
-        launcher_path: launcher_path.clone(),
-        task_launcher: None,
-    }
-    .with_prepared_task(prepared);
+    let plan =
+        SpawnPlan::launcher_for_test(profile, launcher_path.clone()).with_prepared_task(prepared);
     let SpawnPlan::Launcher { profile, .. } = plan.policy() else {
         panic!("expected a prepared launcher plan");
     };

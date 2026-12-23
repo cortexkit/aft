@@ -11,6 +11,9 @@ use super::{
     RefusalCode, RegressedDisposition, StatePaths, NO_TRUST_ROOT_REFUSAL,
 };
 
+pub(super) const POLICY_CHANGED: &str =
+    "GitHub routing policy changed before the command could run. Start the command again.";
+
 /// Refusal text for an undeclared invocation.
 ///
 /// Native commands name their verb; API commands name their method and endpoint
@@ -149,10 +152,7 @@ impl<'a> ManifestGuard<'a> {
     ) -> i32 {
         let current = self.observe(unix_seconds());
         if self.basis_changed.get() {
-            return refuse(
-                RefusalCode::ManifestUnavailable,
-                "GitHub routing policy changed before the command could run. Start the command again.",
-            );
+            return refuse(RefusalCode::ManifestUnavailable, POLICY_CHANGED);
         }
         match current {
             ManifestResolution::Invalid(_) | ManifestResolution::Dormant => {

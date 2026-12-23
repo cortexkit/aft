@@ -5,7 +5,7 @@
 /// <reference path="../bun-test.d.ts" />
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { BridgePool } from "@cortexkit/aft-bridge";
@@ -16,7 +16,8 @@ import type { PluginContext } from "../types.js";
 let projectRoot: string;
 
 beforeAll(() => {
-  projectRoot = mkdtempSync(join(tmpdir(), "aft-test-repo-"));
+  // The tools send resolved paths, and the temp folder of macOS is a link.
+  projectRoot = realpathSync(mkdtempSync(join(tmpdir(), "aft-test-repo-")));
 });
 
 afterAll(() => {
@@ -75,5 +76,23 @@ describe("AST tool adapters", () => {
     expect(calls[0]?.name).toBe("ast_replace");
     expect(calls[0]?.rawArgs.dryRun).toBe("true");
     expect(calls[0]?.rawArgs).not.toHaveProperty("dry_run");
+
+    const scoped = {
+      pattern: "foo($A)",
+      rewrite: "bar($A)",
+      lang: "javascript",
+      paths: "src",
+      globs: "**/*.js",
+      dryRun: true,
+    };
+    await tools.ast_grep_replace.execute(scoped as never, sdkCtx);
+    expect(calls[1]?.rawArgs.paths).toEqual([join(projectRoot, "src")]);
+    expect(calls[1]?.rawArgs.globs).toEqual(["**/*.js"]);
+    for (const key of ["paths", "globs"]) {
+      await expect(
+        tools.ast_grep_replace.execute({ ...scoped, [key]: 5 } as never, sdkCtx),
+      ).rejects.toThrow(`ast_replace: '${key}' must be an array of strings`);
+    }
+    expect(calls).toHaveLength(2);
   });
 });

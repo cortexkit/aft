@@ -10,9 +10,10 @@ use aft_engine::context::external_checkouts::SideCallgraph;
 
 use crate::callgraph_store::CallGraphStoreError;
 use crate::context::AppContext;
-use crate::data_layer::checkout::{CheckoutView, DataError};
+use crate::data_layer::checkout::{CheckoutView, DataError, Failure};
 use crate::data_layer::query::{SliceReader, SliceSource};
 use crate::data_layer::runtime::{DataCheckout, Fresh, SideCopyFamily};
+use crate::data_layer::surfaces::DataCheckoutProbe;
 use crate::protocol::RawRequest;
 
 mod answer;
@@ -46,7 +47,15 @@ pub(crate) enum Access {
 /// waits for it, or [`Access::Building`] if the wait expires.
 pub(crate) fn access(ctx: &AppContext) -> Access {
     if ctx.watcher_gap_pending() && ctx.config().indexes.callgraph {
-        return Access::Building;
+        // The gap ends only with a comparison, so say when that one failed.
+        return match ctx.probe_data_checkout() {
+            Some(DataCheckoutProbe::Bound(checkout)) => checkout
+                .comparison_failure()
+                .map_or(Access::Building, |failure| {
+                    failed_graph(&checkout, &failure)
+                }),
+            _ => Access::Building,
+        };
     }
     #[cfg(feature = "wasm-grammars")]
     crate::grammar::configure(&ctx.config());
@@ -63,15 +72,19 @@ fn fresh_graph(checkout: &DataCheckout) -> Access {
     match checkout.fresh_callgraph_view() {
         Fresh::Ready(view) => Access::Ready(view.callgraph(), view, None),
         Fresh::Building => Access::Building,
-        Fresh::Failed(failure) => Access::Failed(
-            CallGraphStoreError::Unavailable(format!(
-                "the call graph is unavailable: {}",
-                failure.error
-            )),
-            failure.names_no_member,
-            checkout.view(),
-        ),
+        Fresh::Failed(failure) => failed_graph(checkout, &failure),
     }
+}
+
+fn failed_graph(checkout: &DataCheckout, failure: &Failure) -> Access {
+    Access::Failed(
+        CallGraphStoreError::Unavailable(format!(
+            "the call graph is unavailable: {}",
+            failure.error
+        )),
+        failure.names_no_member,
+        checkout.view(),
+    )
 }
 
 fn access_side_copy(ctx: &AppContext, side: &SideCopyFamily) -> Access {

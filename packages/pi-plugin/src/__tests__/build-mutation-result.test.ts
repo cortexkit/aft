@@ -40,6 +40,36 @@ describe("buildMutationResult", () => {
     expect(result.details?.deletions).toBe(17);
   });
 
+  test("says once that a newer version was kept, with or without the server's text", () => {
+    const notice =
+      "The file changed before it could be formatted, so the newer version was kept. Read it before editing it again.";
+    const response = {
+      replacements: 1,
+      no_op: true,
+      formatted: false,
+      format_skipped_reason: "file_changed",
+      diff: { additions: 0, deletions: 0 },
+    };
+    const serverText = `Edited (+0/-0).\n\n${notice}`;
+    for (const reply of [response, { ...response, text: serverText }]) {
+      expect(buildMutationResult(reply).content).toEqual([{ type: "text", text: serverText }]);
+    }
+  });
+
+  test("says once that the file was deleted, with or without the server's text", () => {
+    const response = {
+      replacements: 1,
+      formatted: false,
+      format_skipped_reason: "file_deleted",
+      diff: { additions: 0, deletions: 1 },
+    };
+    const serverText =
+      "Edited (+0/-1).\n\nThe file was deleted before it could be formatted, so the edit is gone.";
+    for (const reply of [response, { ...response, text: serverText }]) {
+      expect(buildMutationResult(reply).content).toEqual([{ type: "text", text: serverText }]);
+    }
+  });
+
   test("produces a real Pi-style diff when before/after are present", () => {
     const result = buildMutationResult({
       replacements: 1,

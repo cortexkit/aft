@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "Decides by cost when a call-graph refresh gives way to a rebuild, and which files a Rust use line reaches; the stored graph is unchanged, no ranking or routing change."
+}

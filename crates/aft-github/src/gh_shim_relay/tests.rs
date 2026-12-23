@@ -1693,11 +1693,17 @@ async fn action_digest_read_routing_requires_advertisement_and_uses_the_matching
         ),
         (
             vec![capabilities::ACTION_DIGEST_CAPABILITY],
-            "unsupported/path",
+            "compare/a...b",
+            Some("04419c85b09e95dc34f4cd04bfb5fdf4d0611e1139295af761cde7a47268a083"),
+            false,
+        ),
+        (
+            vec![capabilities::ACTION_DIGEST_CAPABILITY],
+            "branches/feature%2Ftopic",
             None,
             false,
         ),
-        (vec![], "unsupported/path", None, false),
+        (vec![], "branches/feature%2Ftopic", None, false),
     ] {
         let rejects = !caps.is_empty() && digest.is_none();
         *advertised.lock().unwrap() = json!({"capabilities":caps});
@@ -1717,6 +1723,7 @@ async fn action_digest_read_routing_requires_advertisement_and_uses_the_matching
             assert_eq!(sent.len(), 1, "unmatched read reached Service Connections");
             assert_eq!(reply["error"]["code"], ACTION_DIGEST_UNSUPPORTED);
             assert_eq!(reply["error"]["transmission"], "not_sent");
+            assert_eq!(reply["error"]["reason"], REASON_NO_MATCHING_READ);
         } else {
             assert_eq!(sent.len(), 2);
             assert_eq!(reply["result"]["sent"], true);
@@ -3509,7 +3516,7 @@ async fn action_digest_gate_omitted_without_vocabulary_action() {
 fn action_digest_gate_omitted_for_unsupported_read() {
     // Reads that cannot map to a single vocabulary action report
     // `unsupported_action`; writes never return this reason.
-    let mut body = json!({"name":"github_read", "arguments":{"action":"github.repo.get", "repository":"cortexkit/aft", "args":{"path":"unsupported/path"}}});
+    let mut body = json!({"name":"github_read", "arguments":{"action":"github.repo.get", "repository":"cortexkit/aft", "args":{"path":"branches/feature%2Ftopic"}}});
     let description = json!({"capabilities":[capabilities::ACTION_DIGEST_CAPABILITY]});
     let outcome = capabilities::WriteCapabilities::prepare_read(&mut body, &description);
     assert_eq!(

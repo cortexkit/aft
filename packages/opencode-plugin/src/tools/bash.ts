@@ -33,11 +33,9 @@ import {
 } from "@cortexkit/aft-bridge";
 import type { ToolContext, ToolDefinition } from "@opencode-ai/plugin";
 import { tool } from "@opencode-ai/plugin";
-
 import { trackBgTask } from "../bg-notifications.js";
 import { remoteRunsOffered, resolveBashConfig, toolEnabled } from "../config.js";
 import { flushLog, sessionLog } from "../logger.js";
-import { normalizeToolArgSchemas } from "../normalize-schemas.js";
 import { v1BashRestrictions } from "../permissions/bash-policy.js";
 import { tagUnreadableCommand } from "../permissions/unreadable.js";
 import { resolveIsSubagent, resolveSubagentStatus } from "../shared/subagent-detect.js";
@@ -452,13 +450,11 @@ export function createBashTool(
         .replaceAll(`\n\n${BASH_RUNON_GUIDANCE}`, "");
     },
     get args() {
-      return normalizeToolArgSchemas({
-        args: {
-          ...args,
-          ...(remoteRuns() ? runonArg : {}),
-          ...(localSecrets() ? sudoArg : {}),
-        } as ToolDefinition["args"],
-      }).args;
+      return {
+        ...args,
+        ...(remoteRuns() ? runonArg : {}),
+        ...(localSecrets() ? sudoArg : {}),
+      } as ToolDefinition["args"];
     },
     execute: async (args, context) => {
       if (args.escape_sandbox !== undefined) {
@@ -754,7 +750,7 @@ export function createBashStatusTool(ctx: PluginContext): ToolDefinition {
     ? " To wait, use bash_watch."
     : "";
   return {
-    description: `Read-only snapshot of a background or PTY bash task's current state and output; a remote job ID works too. Returns immediately. Never waits. One look to check on a task is fine — never loop it to wait for completion.${waitSteer}`,
+    description: `Snapshot of a background or PTY bash task's current state and output; a remote job ID works too. Returns immediately. Never waits. One look to check on a task is fine — never loop it to wait for completion.${waitSteer}`,
     args: {
       taskId: z
         .string()
@@ -766,6 +762,9 @@ export function createBashStatusTool(ctx: PluginContext): ToolDefinition {
       ),
       stderrOffset: optionalInt(0, Number.MAX_SAFE_INTEGER).describe(
         "Read a bounded stderr byte page from this offset; returns masked text and the next byte offset.",
+      ),
+      extend_timeout: optionalInt(1, Number.MAX_SAFE_INTEGER).describe(
+        "Add this many milliseconds to the running task's kill limit.",
       ),
       outputMode: z
         .enum(["screen", "raw", "both"])
@@ -781,24 +780,28 @@ export function createBashStatusTool(ctx: PluginContext): ToolDefinition {
       // timeoutMs moved to bash_watch — if the agent passes them here, they're
       // silently ignored at the Zod schema layer (extra keys stripped).
       const paging = args.outputOffset !== undefined || args.stderrOffset !== undefined;
-      const data = paging
-        ? await callBashBridge(ctx, context, "bash_status", {
-            task_id: taskId,
-            output_mode: outputMode,
-            output_offset: coerceOptionalInt(
-              args.outputOffset,
-              "outputOffset",
-              0,
-              Number.MAX_SAFE_INTEGER,
-            ),
-            stderr_offset: coerceOptionalInt(
-              args.stderrOffset,
-              "stderrOffset",
-              0,
-              Number.MAX_SAFE_INTEGER,
-            ),
-          })
-        : await bashStatusSnapshot(ctx, context, taskId, outputMode);
+      const data = await callBashBridge(ctx, context, "bash_status", {
+        task_id: taskId,
+        output_mode: outputMode,
+        output_offset: coerceOptionalInt(
+          args.outputOffset,
+          "outputOffset",
+          0,
+          Number.MAX_SAFE_INTEGER,
+        ),
+        stderr_offset: coerceOptionalInt(
+          args.stderrOffset,
+          "stderrOffset",
+          0,
+          Number.MAX_SAFE_INTEGER,
+        ),
+        extend_timeout: coerceOptionalInt(
+          args.extend_timeout,
+          "extend_timeout",
+          1,
+          Number.MAX_SAFE_INTEGER,
+        ),
+      });
       if (data.success === false) throw new Error(String(data.message ?? "bash_status failed"));
       let text: string;
       if (paging) {
@@ -817,8 +820,9 @@ export function createBashStatusTool(ctx: PluginContext): ToolDefinition {
           isSubagent ? "worker" : "primary",
         );
       }
-      const warning = data.timeout_cleanup_warning;
-      return typeof warning === "string" ? [text, warning].filter(Boolean).join("\n") : text;
+      return [text, data.timeout_cleanup_warning, data.timeout_extension]
+        .filter((line) => typeof line === "string" && line.length > 0)
+        .join("\n");
     },
   };
 }
@@ -865,26 +869,6 @@ export function createBashKillTool(ctx: PluginContext): ToolDefinition {
   };
 }
 
-async function bashStatusSnapshot(
-  ctx: PluginContext,
-  runtime: ToolContext,
-  taskId: string,
-  outputMode: string | undefined,
-  options?: BridgeRequestOptions,
-): Promise<Record<string, unknown>> {
-  const data = await callBashBridge(
-    ctx,
-    runtime,
-    "bash_status",
-    { task_id: taskId, output_mode: outputMode },
-    options,
-  );
-  if (data.success === false) {
-    throw new Error((data.message as string | undefined) ?? "bash_status failed");
-  }
-  return data;
-}
-
 async function formatBashStatusText(
   runtime: ToolContext,
   taskId: string,
@@ -929,6 +913,10 @@ async function formatBashStatusText(
     if (preview && status !== "running") {
       text += `\n${preview}`;
     }
+    // A remote job counts as running before the build server accepts it, and
+    // the caller still has to know whether its files may change.
+    const advice = data.remote_input_advice;
+    if (typeof advice === "string" && !text.includes(advice)) text += `\n${advice}`;
     if (status === "running") {
       text += `\n${runningTaskStatusHint(role)}`;
     }

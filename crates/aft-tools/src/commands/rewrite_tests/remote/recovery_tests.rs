@@ -137,19 +137,19 @@ async fn runon_capture_recovered_terminal_status_omits_in_flight_warning() {
 
 #[tokio::test]
 async fn runon_explicit_timeout_prevents_a_hinted_retry_at_the_queue_deadline() {
-    let daemon = daemon(retry_backoff_script(true, 300_000), "exec-remote/v1").await;
+    let daemon = daemon(retry_backoff_script(true, 3_600_000), "exec-remote/v1").await;
     let dir = tempfile::tempdir().unwrap();
     let mut clock = PausedDrainingClock::new(dir.path());
     let registry = registry();
     let task = start_runon_retry(&registry, dir.path(), daemon.connection().clone());
     let first = clock.now();
-    clock.expect_sleep(first, first + 300_000).await;
+    clock.expect_sleep(first, first + 3_600_000).await;
     let runs = exec_runs(&daemon);
     assert_eq!(runs.len(), 1);
     assert_eq!(runs[0]["timeout"], 30);
-    assert_eq!(runs[0]["queue_wait_limit_s"], 300);
+    assert_eq!(runs[0]["queue_wait_limit_s"], 3_600);
 
-    clock.advance(299_999);
+    clock.advance(3_599_999);
     assert_eq!(exec_runs(&daemon).len(), 1, "must honour the runner's hint");
     clock.advance(1);
     let done = terminal(&registry, &task).await;
@@ -2218,6 +2218,36 @@ async fn runon_write_python_heredoc_refusal_never_submits_or_spawns() {
 }
 
 #[tokio::test]
+async fn runon_write_python_heredoc_in_a_temporary_copy_submits() {
+    let daemon = daemon(Script::Plain, "exec-remote/v1").await;
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = remote_test_context(dir.path());
+    let command = concat!(
+        "S=$TMPDIR/src; mkdir -p $S; tar -cf - . | tar -xf - -C $S; cd $S\n",
+        "python3 - <<'PY'\n",
+        "p='tracked.txt'; s=open(p).read(); open(p,'w').write(s.replace('fixture','changed'))\n",
+        "PY",
+    );
+    let response = handle_with_policy(
+        &ctx,
+        Some(launch(daemon.connection().clone())),
+        serde_json::json!({"command": command, "runon": "linux", "compressed": false}),
+    );
+    assert!(response.success, "{response:?}");
+    let done = terminal(
+        ctx.bash_background(),
+        response.data["task_id"].as_str().unwrap(),
+    )
+    .await;
+    assert_eq!(done.info.status, BgTaskStatus::Completed, "{done:?}");
+    assert_eq!(done.child_pid, None);
+    let runs = exec_runs(&daemon);
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0]["command"], command);
+    assert_eq!(fs::read_to_string(dir.path().join("tracked.txt")).unwrap(), "fixture\n");
+}
+
+#[tokio::test]
 async fn runon_write_check_never_refuses_without_runon() {
     let daemon = daemon(Script::Plain, "exec-remote/v1").await;
     let dir = tempfile::tempdir().unwrap();
@@ -3158,7 +3188,7 @@ async fn runon_return_paths_side_worktree_uses_copied_checkout_for_submit_and_co
         );
         assert_eq!(
             report[0].outcome,
-            aft_engine::test_bridge::bash_remote::ReturnOutcome::Returned { bytes: 5 }
+            aft_engine::test_bridge::bash_remote::ReturnOutcome::returned(5)
         );
         let mut refused = return_call(&["../../outside.txt"]);
         refused["workdir"] = serde_json::json!(cwd);

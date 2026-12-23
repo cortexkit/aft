@@ -5,6 +5,8 @@
 #[doc(hidden)]
 pub mod frames;
 
+#[doc(hidden)]
+pub mod app_launch_block;
 pub mod buffer;
 pub mod capture_cut;
 #[cfg(target_os = "linux")]
@@ -45,6 +47,8 @@ pub mod registry;
 pub use registry::awaited_work::{AwaitedSpawn, OpenOutcome};
 #[doc(hidden)]
 pub mod runner_notice_scheduler;
+#[cfg(unix)]
+mod scope_start;
 #[doc(hidden)]
 pub mod scoped_tasks;
 #[doc(hidden)]
@@ -1246,7 +1250,7 @@ pub enum HardKill {
     /// extended by a delegated worker's waits on the task.
     Default,
     /// Killed once it has run this long (the caller's explicit `timeout`).
-    /// Never extended: the caller chose the limit.
+    /// Waits do not renew this limit; the caller can explicitly extend it.
     After(Duration),
 }
 
@@ -1555,7 +1559,12 @@ pub fn spawn_with_secrets(
                 config.github.shim,
             );
             enter_bash_startup_step(BashStartupStep::Environment);
-            let environment = crate::sandbox_spawn::approved_environment_for_plan(&plan, &env);
+            let mut environment = crate::sandbox_spawn::approved_environment_for_plan(&plan, &env);
+            crate::agent_child_env::cargo_git_fetch::use_git_command(
+                &plan,
+                &workdir,
+                &mut environment,
+            );
             enter_bash_startup_step(BashStartupStep::ControlFiles);
             match crate::sandbox_spawn::prepare_task_payload(
                 &task,

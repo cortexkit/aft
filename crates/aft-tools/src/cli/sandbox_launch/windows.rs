@@ -21,6 +21,7 @@ struct Launch {
     cwd: PathBuf,
     environment: Vec<String>,
     memory_mib: Option<u64>,
+    call_capability: Option<String>,
     cancel: PathBuf,
     exit: PathBuf,
     failure: PathBuf,
@@ -113,6 +114,7 @@ impl Launch {
         };
         let mut request = mxc_policy::compile(&profile, egress)?
             .ok_or_else(|| io::Error::other("MXC needs an active sandbox level"))?;
+        mxc_policy::grant_call_capability(&mut request, self.call_capability.as_deref());
         filesystem::prepare(&mut request["filesystem"])?;
         // Compare the working directory by its resolved spelling, as the policy
         // paths are; the child still starts in the directory as spelled.

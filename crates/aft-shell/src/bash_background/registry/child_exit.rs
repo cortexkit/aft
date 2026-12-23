@@ -1,6 +1,7 @@
 //! Child reaping, exit-marker finalization, and I/O handle release.
 
 use super::*;
+use crate::bash_background::app_launch_block;
 use crate::local_secret::scrub::PipeDrain;
 
 /// Closes a finished task's pre-opened I/O handles: the pinned session, task,
@@ -386,6 +387,13 @@ impl BgTaskRegistry {
         // it is released: dropping it closes the pseudoterminal, which on
         // Windows can wait for conhost, and that must not hold the state lock.
         let mut retired_pty_runtime = None;
+        // Read the output before taking the lock for the transition.
+        let app_launch_blocked = matches!(marker, ExitMarker::Code(code) if code != 0)
+            && task
+                .lock_state()
+                .ok()
+                .map(|state| (state.metadata.clone(), state.buffer.clone()))
+                .is_some_and(|(metadata, buffer)| app_launch_block::blocked(&metadata, &buffer));
         {
             // The aft.db mirror of the terminal row is written when this
             // scope ends, after the state lock is released: the aft.db mutex
@@ -461,7 +469,13 @@ impl BgTaskRegistry {
                     metadata.mark_terminal(target_status, exit_code, reason.clone());
                     metadata
                 } else {
-                    terminal_metadata_from_marker(metadata.clone(), marker.clone(), reason.clone())
+                    let mut metadata = terminal_metadata_from_marker(
+                        metadata.clone(),
+                        marker.clone(),
+                        reason.clone(),
+                    );
+                    metadata.app_launch_blocked = app_launch_blocked;
+                    metadata
                 };
                 // Capture uncertainty must not turn a successful command
                 // into a failure: retrying it could repeat side effects.

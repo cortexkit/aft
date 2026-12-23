@@ -26,11 +26,11 @@ impl Compressor for GitCompressor {
         exit_code: Option<i64>,
     ) -> CompressionResult {
         let compressed = match git_subcommand(command).as_deref() {
+            Some("diff") => return compress_diff(output, false),
+            Some("show") => return compress_diff(output, true),
             Some("add") => compress_add(output),
             Some("status") => compress_status(output),
-            Some("diff") => compress_diff(output, false),
             Some("log") => compress_log(output),
-            Some("show") => compress_diff(output, true),
             Some("branch") => trim_trailing_lines(&dedup_consecutive(output)),
             Some("blame") => compress_blame(output),
             Some("commit") => compress_commit(output),
@@ -184,7 +184,9 @@ fn compress_push(output: &str) -> String {
     }
     let result: Vec<String> = output
         .lines()
-        .filter(|line| is_remote_destination(line) || is_ref_update_line(line))
+        .filter(|line| {
+            is_remote_destination(line) || is_ref_update_line(line) || is_remote_message(line)
+        })
         .map(|line| line.trim_end().to_string())
         .collect();
     if result.is_empty() {
@@ -293,6 +295,24 @@ fn looks_like_commit_summary(line: &str) -> bool {
 
 fn is_remote_destination(line: &str) -> bool {
     line.starts_with("To ")
+}
+
+/// A line the server wrote for the person pushing, such as the link that opens
+/// a pull request or a count of known vulnerabilities, not its own progress.
+fn is_remote_message(line: &str) -> bool {
+    line.strip_prefix("remote:").is_some_and(|message| {
+        let message = message.trim();
+        !message.is_empty()
+            && ![
+                "Enumerating objects:",
+                "Counting objects:",
+                "Compressing objects:",
+                "Resolving deltas:",
+                "Total ",
+            ]
+            .iter()
+            .any(|progress| message.starts_with(progress))
+    })
 }
 
 fn is_fetch_from_line(line: &str) -> bool {
@@ -421,12 +441,12 @@ fn flush_status_entries(result: &mut Vec<String>, entries: &mut Vec<String>) {
     entries.clear();
 }
 
-fn compress_diff(output: &str, keep_commit_header: bool) -> String {
+fn compress_diff(output: &str, keep_commit_header: bool) -> CompressionResult {
     let files = split_diff_files(output, keep_commit_header);
     let total_hunks: usize = files.iter().map(|file| count_hunks(&file.lines)).sum();
 
     if files.is_empty() || total_hunks <= 2 && output.len() <= 5 * 1024 {
-        return trim_trailing_lines(output);
+        return trim_trailing_lines(output).into();
     }
 
     let max_files = if total_hunks > DIFF_MAX_HUNKS {
@@ -823,6 +843,14 @@ mod tests {
         assert_eq!(
             compressed,
             "To github.com:example/repo.git\n   9d8c7b6..1a2b3c4  main -> main"
+        );
+    }
+    #[test]
+    fn push_keeps_the_pull_request_link_and_vulnerability_notice() {
+        let raw = "Counting objects: 100% (5/5), done.\nremote: Resolving deltas: 100% (4/4), completed with 4 local objects.\nremote: \nremote: Create a pull request for 'fix' on GitHub by visiting:\nremote:      https://github.com/o/r/pull/new/fix\nremote: \nremote: GitHub found 3 vulnerabilities on o/r's default branch (1 high, 2 moderate). To find out more, visit:\nremote:      https://github.com/o/r/security/dependabot\nremote: \nTo github.com:o/r.git\n * [new branch]      fix -> fix\n";
+        assert_eq!(
+            compress("git push -u origin fix", raw),
+            "remote: Create a pull request for 'fix' on GitHub by visiting:\nremote:      https://github.com/o/r/pull/new/fix\nremote: GitHub found 3 vulnerabilities on o/r's default branch (1 high, 2 moderate). To find out more, visit:\nremote:      https://github.com/o/r/security/dependabot\nTo github.com:o/r.git\n * [new branch]      fix -> fix"
         );
     }
     #[test]

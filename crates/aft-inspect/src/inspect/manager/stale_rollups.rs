@@ -1,12 +1,19 @@
 use super::*;
-use crate::inspect::cache::ReadonlyInspectCache;
+use crate::inspect::cache::{ReadonlyInspectCache, ResultsVersion};
 use crate::inspect::entry_points::{resolve_entry_points, resolve_project_roles, ProjectRoles};
 use crate::inspect::rollup_reads::{self, ReadSet};
+use crate::inspect::scanners::dead_code::section::LastRead;
 use aft_base::file_identity::{self, FileIdentity};
 
+/// Whole-project results worked out from the stored rows of one checkout, kept
+/// between scoped requests. A request filters them to its scope, whether it
+/// reports them as current or as the last complete result.
 #[derive(Default)]
 pub(super) struct StaleRollups {
     checkout: Mutex<Option<Checkout>>,
+    /// Dead code depends on the published call graph rather than on the stored
+    /// rows, so its result has a key of its own.
+    dead_code: LastRead,
     #[cfg(test)]
     disabled: bool,
 }
@@ -14,13 +21,13 @@ pub(super) struct StaleRollups {
 struct Checkout {
     reader: Arc<ReadonlyInspectCache>,
     identity: FileIdentity,
-    version: i64,
+    version: Option<ResultsVersion>,
     entries: HashMap<InspectCategory, Arc<Entry>>,
 }
 
 struct Stamp {
     reader: Arc<ReadonlyInspectCache>,
-    version: i64,
+    version: ResultsVersion,
 }
 
 struct Entry {
@@ -68,13 +75,13 @@ impl UnusedExportsInputs {
 
 impl Checkout {
     fn matches(&self, stamp: &Stamp) -> bool {
-        self.version == stamp.version && Arc::ptr_eq(&self.reader, &stamp.reader)
+        self.version == Some(stamp.version) && Arc::ptr_eq(&self.reader, &stamp.reader)
     }
 }
 
 impl Stamp {
     fn is_current(&self) -> bool {
-        self.reader.data_version().ok() == Some(self.version)
+        self.reader.results_version().ok() == Some(self.version)
     }
 }
 
@@ -83,19 +90,24 @@ impl StaleRollups {
         if let Ok(mut checkout) = self.checkout.lock() {
             *checkout = None;
         }
+        self.dead_code.clear();
+    }
+
+    pub(super) fn dead_code(&self) -> &LastRead {
+        &self.dead_code
     }
 
     pub(super) fn estimated_bytes(&self) -> u64 {
-        let Ok(checkout) = self.checkout.try_lock() else {
-            return 0;
-        };
-        checkout.as_ref().map_or(0, |checkout| {
-            checkout
-                .entries
-                .values()
-                .map(|entry| entry.estimated_bytes)
-                .sum()
-        })
+        let rows = self.checkout.try_lock().map_or(0, |checkout| {
+            checkout.as_ref().map_or(0, |checkout| {
+                checkout
+                    .entries
+                    .values()
+                    .map(|entry| entry.estimated_bytes)
+                    .sum()
+            })
+        });
+        rows.saturating_add(self.dead_code.estimated_bytes())
     }
 
     fn stamp(&self, cache: &Arc<ReadonlyInspectCache>) -> Option<Stamp> {
@@ -111,7 +123,7 @@ impl StaleRollups {
         let checkout = slot.get_or_insert_with(|| Checkout {
             reader: Arc::clone(cache),
             identity,
-            version: 0,
+            version: None,
             entries: HashMap::new(),
         });
         if checkout.reader.sqlite_path() != cache.sqlite_path()
@@ -121,17 +133,17 @@ impl StaleRollups {
             *checkout = Checkout {
                 reader: Arc::clone(cache),
                 identity,
-                version: 0,
+                version: None,
                 entries: HashMap::new(),
             };
         }
 
-        // SQLite compares data_version only on the same connection. Keep a
+        // SQLite's own commit count compares only on the same connection. Keep a
         // read-only observer for this generation so writes from any connection
         // invalidate the memo, including contribution-only and foreign writes.
-        let version = checkout.reader.data_version().ok()?;
-        if version != checkout.version {
-            checkout.version = version;
+        let version = checkout.reader.results_version().ok()?;
+        if checkout.version != Some(version) {
+            checkout.version = Some(version);
             checkout.entries.clear();
         }
         Some(Stamp {
@@ -163,7 +175,7 @@ impl StaleRollups {
         category: InspectCategory,
         cache: &ReadonlyInspectCache,
         scope: &JobScope,
-    ) -> Value {
+    ) -> Result<Value, String> {
         let inputs = match category {
             InspectCategory::UnusedExports => {
                 Inputs::UnusedExports(UnusedExportsInputs::read(&snapshot.project_root))
@@ -179,17 +191,14 @@ impl StaleRollups {
         };
         if let Some(entry) = self.get(stamp, category) {
             if entry.inputs == inputs && entry.live_reads.is_current() && stamp.is_current() {
-                return filter_payload_for_scope(entry.payload.clone(), scope);
+                return Ok(filter_payload_for_scope(entry.payload.clone(), scope));
             }
         }
 
         let project_scope = JobScope::for_project(snapshot.project_root.clone());
-        let Ok(job) = scoped_tier2_rollup_job(None, snapshot, category, &project_scope) else {
-            return Value::Null;
-        };
-        let Ok(contributions) = load_contributions(cache, &job) else {
-            return Value::Null;
-        };
+        let job = scoped_tier2_rollup_job(None, snapshot, category, &project_scope)
+            .map_err(|error| error.to_string())?;
+        let contributions = load_contributions(cache, &job)?;
         let (payload, live_reads) = ReadSet::capture(|| {
             // Cycles normalizes the checkout before constructing paths for OXC.
             let _ = rollup_reads::canonicalize(&snapshot.project_root);
@@ -222,7 +231,61 @@ impl StaleRollups {
                 estimated_bytes,
             },
         );
-        scoped
+        Ok(scoped)
+    }
+
+    /// Whether `category`'s result depends only on the stored rows and on live
+    /// inputs an [`Entry`] can check. Dead code also reads live callgraph
+    /// readiness, liveness and language coverage; those inputs do not share the
+    /// inspect cache's lifecycle, so [`Self::dead_code`] keeps its result.
+    fn supports(category: InspectCategory) -> bool {
+        matches!(
+            category,
+            InspectCategory::UnusedExports
+                | InspectCategory::Cycles
+                | InspectCategory::Duplicates
+                | InspectCategory::Complexity
+        )
+    }
+
+    /// `outcome`'s project payload narrowed to `scope`. `None` when the memo
+    /// cannot answer and the caller has to work the result out itself.
+    pub(super) fn scoped_outcome(
+        &self,
+        outcome: &JobOutcome,
+        snapshot: &InspectSnapshot,
+        category: InspectCategory,
+        cache: &Arc<ReadonlyInspectCache>,
+        scope: &JobScope,
+    ) -> Option<JobOutcome> {
+        if scope.is_project_wide() || !Self::supports(category) {
+            return None;
+        }
+        let (project_payload, in_flight) = match outcome {
+            JobOutcome::Fresh { payload } => (payload, None),
+            JobOutcome::Stale {
+                cached: Some(payload),
+                in_flight,
+            } => (payload, Some(*in_flight)),
+            _ => return None,
+        };
+        if project_payload["status"] == "pending" {
+            return None;
+        }
+        let stamp = self.stamp(cache)?;
+        Some(
+            match (
+                self.scoped_payload(&stamp, snapshot, category, cache, scope),
+                in_flight,
+            ) {
+                (Ok(payload), None) => JobOutcome::Fresh { payload },
+                (Ok(payload), Some(in_flight)) => JobOutcome::Stale {
+                    cached: Some(payload),
+                    in_flight,
+                },
+                (Err(message), _) => JobOutcome::Failed { message },
+            },
+        )
     }
 }
 
@@ -315,18 +378,9 @@ impl InspectManager {
             )
             .ok()??,
         );
-        // Dead code also reads live callgraph readiness, liveness and language
-        // coverage; those inputs do not share the inspect cache's lifecycle.
-        let stamp = (!scope.is_project_wide()
-            && matches!(
-                category,
-                InspectCategory::UnusedExports
-                    | InspectCategory::Cycles
-                    | InspectCategory::Duplicates
-                    | InspectCategory::Complexity
-            ))
-        .then(|| self.stale_rollups.stamp(&cache))
-        .flatten();
+        let stamp = (!scope.is_project_wide() && StaleRollups::supports(category))
+            .then(|| self.stale_rollups.stamp(&cache))
+            .flatten();
         let cached = cache.latest_aggregate_any_hash(category).ok()??;
         if cached.get("callgraph_available").and_then(Value::as_bool) == Some(false) {
             return None;
@@ -336,7 +390,8 @@ impl InspectManager {
         let cached = match stamp {
             Some(stamp) if cached["status"] != "pending" => self
                 .stale_rollups
-                .scoped_payload(&stamp, snapshot, category, &cache, scope),
+                .scoped_payload(&stamp, snapshot, category, &cache, scope)
+                .unwrap_or(Value::Null),
             _ => filter_outcome_for_scope_with_contributions(
                 &self.data_layer_dead_code,
                 None,

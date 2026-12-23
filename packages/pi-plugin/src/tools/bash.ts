@@ -449,6 +449,13 @@ const BashTaskParams = Type.Object({
 });
 
 const BashStatusParams = Type.Object({
+  extend_timeout: Type.Optional(
+    Type.Integer({
+      minimum: 1,
+      maximum: Number.MAX_SAFE_INTEGER,
+      description: "Add this many milliseconds to the running task's kill limit.",
+    }),
+  ),
   output_offset: Type.Optional(
     Type.Integer({
       minimum: 0,
@@ -581,6 +588,10 @@ interface BashStatusDetails {
   live_descendants_summary?: string;
   /** Text note saying which phase a still-running remote task has reached on the build server. */
   remote_phase_note?: string;
+  /** Set while AFT has seen no sign that a remote task's command started. */
+  remote_not_started?: boolean;
+  /** Whether the files of a remote task that is not accepted yet may change. */
+  remote_input_advice?: string;
   /** The build server's assigned job ID, present after it accepts a remote task. */
   remote_job_id?: string;
   waited?: BashStatusWaited;
@@ -1200,7 +1211,7 @@ export function createBashStatusTool(ctx: PluginContext) {
     name: "bash_status",
     label: "bash_status",
     // Point at bash_watch for waiting only when the model can call it.
-    description: `Read-only snapshot of a background bash task; a remote job ID works too. Returns immediately. Never waits. One look to check on a task is fine — never loop it to wait for completion.${bashCompanionRegistered(ctx.config, "bash_watch") ? " To wait, use bash_watch." : ""}`,
+    description: `Snapshot of a background bash task; a remote job ID works too. Returns immediately. Never waits. One look to check on a task is fine — never loop it to wait for completion.${bashCompanionRegistered(ctx.config, "bash_watch") ? " To wait, use bash_watch." : ""}`,
     promptSnippet: "Inspect a background bash task by task_id",
     parameters: BashStatusParams,
     async execute(
@@ -1215,29 +1226,33 @@ export function createBashStatusTool(ctx: PluginContext) {
       // bash_watch; if the agent passes them here they're silently ignored
       // at the TypeBox schema layer.
       const paging = params.output_offset !== undefined || params.stderr_offset !== undefined;
-      const data = paging
-        ? await callBashBridge(
-            bridge,
-            "bash_status",
-            {
-              task_id: params.task_id,
-              output_mode: params.output_mode,
-              output_offset: coerceOptionalInt(
-                params.output_offset,
-                "output_offset",
-                0,
-                Number.MAX_SAFE_INTEGER,
-              ),
-              stderr_offset: coerceOptionalInt(
-                params.stderr_offset,
-                "stderr_offset",
-                0,
-                Number.MAX_SAFE_INTEGER,
-              ),
-            },
-            extCtx,
-          )
-        : await bashStatusSnapshot(bridge, extCtx, params.task_id, params.output_mode);
+      const data = await callBashBridge(
+        bridge,
+        "bash_status",
+        {
+          task_id: params.task_id,
+          output_mode: params.output_mode,
+          output_offset: coerceOptionalInt(
+            params.output_offset,
+            "output_offset",
+            0,
+            Number.MAX_SAFE_INTEGER,
+          ),
+          stderr_offset: coerceOptionalInt(
+            params.stderr_offset,
+            "stderr_offset",
+            0,
+            Number.MAX_SAFE_INTEGER,
+          ),
+          extend_timeout: coerceOptionalInt(
+            params.extend_timeout,
+            "extend_timeout",
+            1,
+            Number.MAX_SAFE_INTEGER,
+          ),
+        },
+        extCtx,
+      );
       if (data.success === false) throw new Error(String(data.message ?? "bash_status failed"));
       const details = data as unknown as BashStatusDetails;
       const text = paging
@@ -1246,9 +1261,10 @@ export function createBashStatusTool(ctx: PluginContext) {
             role: watchCallerRole(extCtx),
             capMs: resolveBashConfig(ctx.config).watch_sync_max_ms,
           });
-      const warning = data.timeout_cleanup_warning;
       return bashStatusResult(
-        typeof warning === "string" ? [text, warning].filter(Boolean).join("\n") : text,
+        [text, data.timeout_cleanup_warning, data.timeout_extension]
+          .filter((line) => typeof line === "string" && line.length > 0)
+          .join("\n"),
         details,
       );
     },
@@ -2112,6 +2128,7 @@ function formatWaitSummary(
     waited.limit_ms,
     watchRole.role === "primary" ? watchRole.capMs : undefined,
     completionOnlyTimeout,
+    details.remote_not_started,
   );
   if (waited.reason === "matched") {
     const stream = waited.match_stream ? ` in ${waited.match_stream}` : "";
@@ -2139,12 +2156,13 @@ function formatWaitSummary(
       taskIdArg: "task_id",
       timeoutParam: "timeout_ms",
       completionOnly: completionOnlyTimeout,
+      notStarted: details.remote_not_started,
     })}`;
   }
   if (waited.reason === "timeout") {
     // A watch deadline is not a failure of the command; the steer tells the
     // caller so.
-    return `${waitedText}; timeout reached without match. ${watchTimeoutSteer()}`;
+    return `${waitedText}; timeout reached without match. ${watchTimeoutSteer(details.remote_not_started)}`;
   }
   if (waited.reason === "unavailable") {
     return `${waitedText}; ${watchUnavailableSteer(watchRole.role)}`;
@@ -2202,6 +2220,9 @@ ${formatWaitSummary(taskId, details.waited, details, watchRole)}`;
     if (isTerminalStatus(details.status) && details.output_preview) {
       text += `
 ${details.output_preview}`;
+    }
+    if (details.remote_input_advice && !text.includes(details.remote_input_advice)) {
+      text += `\n${details.remote_input_advice}`;
     }
     // A worker whose watch returned while the task still runs has already
     // been told to watch again; adding "don't poll" would contradict it.

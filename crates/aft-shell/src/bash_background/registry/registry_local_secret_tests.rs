@@ -470,7 +470,9 @@ fn local_proxy_windows_all_tiers_receive_git_config_and_task_owned_runtime() {
             &wait_for_windows_confinement_file(&marker, &registry, &id, "git environment"),
         )
         .unwrap();
-        assert_eq!(facts["count"], "5");
+        // Three more settings follow when the call's Git is a Git for Windows that
+        // the current user can't replace.
+        assert!(facts["count"] == "5" || facts["count"] == "8", "{facts}");
         assert_eq!(facts["key0"], "http.proxy");
         assert!(facts["proxy"].as_str().unwrap().starts_with("http://"));
         assert_eq!(facts["key1"], "http.sslCAInfo");
@@ -758,7 +760,7 @@ fn windows_confinement_terminal_revokes_existing_pipe_and_tcp_callers() {
     )
     .unwrap();
     let short_name = format!("aft-terminal-{}-{task_id}", std::process::id());
-    let pipe = create_helper_pipe(OsStr::new(&format!(r"\\.\pipe\{short_name}"))).unwrap();
+    let pipe = create_helper_pipe(OsStr::new(&format!(r"\\.\pipe\{short_name}")), None).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let script = format!("$p=[System.IO.Pipes.NamedPipeClientStream]::new('.', '{short_name}', [System.IO.Pipes.PipeDirection]::InOut); $p.Connect(10000); $c=[System.Net.Sockets.TcpClient]::new('127.0.0.1',{port}); Start-Sleep -Seconds 90");

@@ -12,8 +12,9 @@
  *
  * Checks: os/cpu fields match directory, preferUnplugged, bin field,
  * optionalDependencies in core, plugins' aft-bridge dep version,
- * version alignment, required fields. Pass --check-windows-packs after staging
- * native artifacts to check the actual Windows npm pack file lists.
+ * version alignment, required fields. Pass --check-platform-packs after staging
+ * the native artifacts and their notices to check what npm would really publish
+ * in each platform package.
  *
  * Exit 0 = all pass. Exit 1 = failures printed to stderr.
  */
@@ -37,6 +38,9 @@ const PLATFORMS = [
 
 const errors = [];
 const windowsExecutables = ["bin/aft.exe", "bin/aft-mxc-launch.exe"];
+// The binary contains other people's work, so every package that ships it must
+// carry their notices and AFT's own license.
+const legalFiles = ["LICENSE", "THIRD-PARTY-NOTICES.md"];
 
 function fail(pkg, msg) {
   errors.push(`[${pkg}] ${msg}`);
@@ -89,27 +93,27 @@ for (const { dir, os, cpu } of PLATFORMS) {
     fail(label, "bin field missing 'aft' entry");
   }
 
-  if (os === "win32") {
-    if (
-      !Array.isArray(pkg.files) ||
-      pkg.files.length !== windowsExecutables.length ||
-      !windowsExecutables.every((file) => pkg.files.includes(file))
-    ) {
-      fail(label, `files must list ${windowsExecutables.join(" and ")}`);
-    }
-    if (process.argv.includes("--check-windows-packs")) {
-      try {
-        const [pack] = JSON.parse(
-          execFileSync("npm", ["pack", "--dry-run", "--json", pkgDir], { encoding: "utf8" }),
-        );
-        for (const file of windowsExecutables) {
-          if (!pack.files.some((entry) => entry.path === file && entry.size > 0)) {
-            fail(label, `npm pack is missing nonempty ${file}`);
-          }
+  const shippedFiles = [...(os === "win32" ? windowsExecutables : ["bin/aft"]), ...legalFiles];
+  if (
+    os === "win32" &&
+    (!Array.isArray(pkg.files) ||
+      pkg.files.length !== shippedFiles.length ||
+      !shippedFiles.every((file) => pkg.files.includes(file)))
+  ) {
+    fail(label, `files must list ${shippedFiles.join(" and ")}`);
+  }
+  if (process.argv.includes("--check-platform-packs")) {
+    try {
+      const [pack] = JSON.parse(
+        execFileSync("npm", ["pack", "--dry-run", "--json", pkgDir], { encoding: "utf8" }),
+      );
+      for (const file of shippedFiles) {
+        if (!pack.files.some((entry) => entry.path === file && entry.size > 0)) {
+          fail(label, `npm pack is missing nonempty ${file}`);
         }
-      } catch (error) {
-        fail(label, `npm pack failed: ${error.message}`);
       }
+    } catch (error) {
+      fail(label, `npm pack failed: ${error.message}`);
     }
   }
 

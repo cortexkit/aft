@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "Repository owners for the gh shim from Service Connections do not change search routing, candidates, scoring, or rendering."
+}

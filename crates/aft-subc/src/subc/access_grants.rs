@@ -57,6 +57,7 @@ fn head_source(
 use crate::access_policy::{AccessGrant, AccessOperation, AccessPolicy, GrantKind, HeadPolicy};
 use crate::db::access_grants::{self as store, ScopeKey};
 use crate::policy_path::policy_path;
+use aft_base::path_resolution::differs_per_process;
 
 fn refusal(code: &str, message: impl Into<String>) -> subc_protocol::ErrorBody {
     subc_protocol::ErrorBody::new(code, message.into())
@@ -897,6 +898,11 @@ pub fn validate(
                 head_key,
             ));
         };
+        // `/proc/self/cwd` and its kin would become the folder this daemon
+        // finds there, which is not the one the worker finds.
+        if differs_per_process(Path::new(path)) {
+            return Err(malformed());
+        }
         let grant = AccessGrant {
             path: policy_path(Path::new(path)),
             kind: GrantKind::Subtree,

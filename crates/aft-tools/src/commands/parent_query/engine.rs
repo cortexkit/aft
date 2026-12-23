@@ -415,7 +415,8 @@ fn search_with_disclosure(req: &RawRequest, ctx: &AppContext, session: &ParentSe
     };
 
     let mut gaps = Gaps::default();
-    if !crate::parent_search::query::discovered(session, &mut gaps) {
+    let coverage = session.coverage();
+    if !crate::parent_search::query::discovered(&coverage, &mut gaps) {
         let mut body = json!({
             "status": "building",
             "complete": false,
@@ -663,7 +664,7 @@ fn search_with_disclosure(req: &RawRequest, ctx: &AppContext, session: &ParentSe
     // Ranked gaps do not invalidate a complete regex pass. Scope gaps leave
     // part of the requested area unsearched, even if every child replied.
     let mut scope_gaps = Gaps::default();
-    scope_gaps.scope(session, &scope);
+    scope_gaps.scope(&coverage, &scope);
     let scope_gaps = scope_gaps.into_values();
 
     let total = lists.iter().map(VecDeque::len).sum::<usize>();

@@ -543,7 +543,7 @@ impl NativeWatcher {
             assert!(ignores.add(root.join(".gitignore")).is_none());
         }
         let matcher = Arc::new(std::sync::RwLock::new(Some(Arc::new(
-            ignores.build().unwrap(),
+            ignores.build().unwrap().into(),
         ))));
         let (tx, rx) = std::sync::mpsc::channel();
         let observed_matcher = matcher.clone();

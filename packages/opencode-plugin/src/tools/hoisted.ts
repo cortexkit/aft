@@ -1172,6 +1172,8 @@ function createEditTool(ctx: PluginContext, writeToolName = "write"): ToolDefini
 // APPLY_PATCH tool
 // ---------------------------------------------------------------------------
 
+// The text about the patch format is from OpenAI Codex (Apache-2.0); see
+// THIRD-PARTY-NOTICES.txt and crates/aft-subc/licenses.
 function applyPatchDescription(ctx: PluginContext): string {
   const backupBehavior =
     ctx.config.backup?.enabled === false
