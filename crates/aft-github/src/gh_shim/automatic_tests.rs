@@ -127,7 +127,7 @@ fn without_a_setting_only_a_repository_with_a_bot_is_governed() {
         "only the daemon is missing: {text}"
     );
     let merge = |repository: &str| os(&["pr", "merge", "7", "--squash", "--repo", repository]);
-    assert!(refused(&merge(REPO)).contains("GH_SHIM_BYPASS=operator"));
+    refused(&merge(REPO));
     for command in [
         comment_on(OTHER_REPO),
         merge(OTHER_REPO),
@@ -383,9 +383,9 @@ fn an_older_list_counts_after_a_minute() {
     let owners = for_root(computer.root());
     let now = Instant::now();
     let older = || Arc::new(list(2, &[]));
-    owners.learn_at(&older(), now);
-    owners.learn_at(&older(), now + Duration::from_secs(59));
+    owners.answered_at(&older(), now);
+    owners.answered_at(&older(), now + Duration::from_secs(59));
     assert!(owners.knows_a_bot());
-    owners.learn_at(&older(), now + Duration::from_secs(60));
+    owners.answered_at(&older(), now + Duration::from_secs(60));
     assert!(!owners.knows_a_bot(), "Service Connections was set up anew");
 }

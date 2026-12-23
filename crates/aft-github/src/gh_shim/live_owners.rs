@@ -412,8 +412,10 @@ impl LiveOwners {
     }
 
     #[cfg(test)]
-    pub(super) fn learn_at(&self, list: &Arc<OwnerList>, now: Instant) {
-        self.state().learn(list, now);
+    pub(super) fn answered_at(&self, list: &Arc<OwnerList>, now: Instant) {
+        let mut state = self.state();
+        state.learn(list, now);
+        state.view = OwnerView::Live(Some(Arc::clone(list)));
     }
 
     /// Whether any repository is known to have a bot.

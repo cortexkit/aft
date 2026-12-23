@@ -756,6 +756,27 @@ fn a_settled_difference_is_asked_about_again_after_five_minutes() {
     assert!(after(300));
 }
 
+/// The older list agrees with what a command's start reads, so only this makes
+/// AFT ask for it again and accept it.
+#[test]
+fn an_older_list_is_read_again_after_a_minute() {
+    let temp = tempfile::tempdir().unwrap();
+    let owners = for_root(temp.path());
+    let observed = Observed::from_reply(
+        &json!({"result":{"repo_binding_generation":2,"bindings":[]}}),
+        AGENT,
+    )
+    .unwrap();
+    owners.described(owners.describe_started(), true);
+    owners.list_read(owners.read_started(), Ok(list(7, &[(LIVE_REPO, AGENT)])));
+    owners.list_read(owners.read_started(), Ok(list(2, &[])));
+    let after =
+        |seconds| owners.needs_list_at(&observed, Instant::now() + Duration::from_secs(seconds));
+    assert!(!after(0));
+    assert!(!after(50));
+    assert!(after(60));
+}
+
 #[test]
 fn a_shell_start_asks_again_only_after_a_failure_and_once_a_minute() {
     let temp = tempfile::tempdir().unwrap();
