@@ -18,6 +18,8 @@ use crate::checkout::CheckoutState;
 use crate::ids::{CheckoutId, Digest128, Generation, SegmentId, WriterIncarnation};
 use crate::segment::{SegmentMeta, SegmentWriter};
 
+mod removal;
+
 /// The one writer of a family, for as long as it holds `writer.lock`.
 /// Dropping the session releases the lock.
 #[derive(Debug)]
@@ -802,6 +804,9 @@ pub struct ReclaimReport {
     /// Files that could not be removed this time, such as a segment another
     /// Windows process still has open. The next reclamation retries them.
     pub failed_removals: usize,
+    /// The size of the removed files, apart from those another name still
+    /// holds.
+    pub freed_bytes: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1248,6 +1253,7 @@ impl<'f> WriteSession<'f> {
             removed_horizons: 0,
             removed_leases: 0,
             failed_removals: 0,
+            freed_bytes: 0,
         };
 
         // Ended processes' files go first: they protect nothing.
@@ -1510,7 +1516,10 @@ fn sync_horizon(path: &Path) -> io::Result<()> {
 /// Removes one file nothing can reach. A failure is counted, not returned:
 /// the file stays unreachable, and the next reclamation tries again.
 fn remove(path: &std::path::Path, report: &mut ReclaimReport) -> bool {
+    let bytes = std::fs::symlink_metadata(path)
+        .map_or(0, |metadata| crate::fs::bytes_freed_by_removing(&metadata));
     if crate::fs::remove_file(path).is_ok() {
+        report.freed_bytes = report.freed_bytes.saturating_add(bytes);
         true
     } else {
         report.failed_removals += 1;
@@ -1556,17 +1565,7 @@ fn segment_id_of(path: &std::path::Path) -> Option<u64> {
 }
 
 fn checkout_id_of(path: &std::path::Path) -> Option<CheckoutId> {
-    let name = path.file_name()?.to_str()?;
-    if name.len() != 2 * Digest128::LEN {
-        return None;
-    }
-    let mut bytes = [0; Digest128::LEN];
-    for (index, byte) in bytes.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(name.get(2 * index..2 * index + 2)?, 16).ok()?;
-    }
-    let checkout = CheckoutId::from_digest(Digest128::from_bytes(bytes));
-    // Only the lowercase spelling this crate writes names a checkout.
-    (checkout.to_string() == name).then_some(checkout)
+    Digest128::from_hex(path.file_name()?.to_str()?).map(CheckoutId::from_digest)
 }
 
 fn now_unix_ms() -> u64 {
