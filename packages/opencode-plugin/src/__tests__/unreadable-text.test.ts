@@ -89,6 +89,9 @@ test.each([
   "--super-prefix p/",
   "--super-prefix=p/",
   "--exec-path=",
+  "--exec-path=/x --html-path",
+  "--attr-source=HEAD",
+  "--attr-source HEAD",
 ])("git options before the subcommand are removed: %s", (options: string) => {
   expect(unreadableShellPatterns(`git ${options} tag`)).toContain("git tag");
 });
@@ -98,8 +101,8 @@ test("Git options are removed also after a program that AFT does not know", () =
   expect(patterns).toContain("git tag probe $(echo 1)");
 });
 
-test("an unknown Git flag still stops option removal", () => {
-  expect(unreadableShellPatterns("git --no-pager --unknown tag")).not.toContain("git tag");
+test("a Git option that AFT does not know is removed too", () => {
+  expect(unreadableShellPatterns("git --no-pager --unknown=x -y tag")).toContain("git tag");
 });
 
 test.each([
@@ -248,6 +251,13 @@ test.each([
   'foo $(case a in a) diff <(git -C "$(pwd)" stash) b;; esac)',
   '"git" -C "$(pwd)" stash $(echo 1)',
   `it's; git -C "$(pwd)" stash`,
+  'git -C "${DIR:-$(pwd)}" stash $x',
+  "git -C ${DIR:-`pwd`} stash $x",
+  'git -C "${A:-${B:-$(pwd)}}" stash $x',
+  "git --attr-source=HEAD stash $x",
+  'git >"$(date) x" stash $x',
+  'git 2>"a b" stash $x',
+  `it's; git >"$(date) x" stash`,
 ])("a substitution in a Git option does not hide the subcommand: %s", (command: string) => {
   const patterns = unreadableShellPatterns(command);
   expect(patterns.some((pattern) => hostWildcardMatches(pattern, "git stash *"))).toBe(true);
@@ -324,6 +334,43 @@ test.each([
 });
 
 test.each([
+  ["eval", "eval 'GIT; git log'"],
+  ["eval with an escaped line end", "eval $'cd sub\\nGIT'"],
+  ["eval with an escape for each character", "eval $'cd sub\\x0a\\147it st\\u0061sh'"],
+  ["trap", "trap 'GIT; ls' EXIT"],
+  ["a remote shell", "ssh h 'GIT; ls'"],
+  ["a program that AFT does not know", "run-it 'GIT; ls'"],
+  ["echo to a shell", "echo 'GIT; git log' | sh"],
+  ["echo with escapes to a shell", "echo -e 'cd sub\\nGIT\\n' | sh"],
+  ["echo with an ANSI value to a shell", "echo $'cd sub\\nGIT' | sh"],
+  ["printf to a shell", "printf 'GIT\\n' | sh"],
+  ["printf with an octal escape", "printf 'ls\\012GIT\\012' | sh"],
+  ["printf with a path", "printf 'ls\\n/usr/bin/GIT\\n' | sh"],
+  ["a script value with an escape", "bash -c $'cd sub\\nGIT' $x"],
+  ["a script value in a script value", "bash -c \"eval 'GIT; ls'\" $x"],
+  ["a here-string", "bash <<<'GIT'"],
+  ["a here-string with two commands", "bash <<< 'cd sub; GIT; ls'"],
+  ["a here-string with an escape", "bash <<<$'cd sub\\nGIT'"],
+  ["a quoted value after a redirect", "X=1 eval >log 'GIT; ls'"],
+  ["a split string of env", "env -S'GIT' $x"],
+  ["a long split string of env", "env --split-string='GIT -q' $x"],
+  ["a Git alias", "git -c alias.x='!GIT' x"],
+  ["a Git alias with two commands", "git -c 'alias.x=!cd sub; GIT; ls' x"],
+  ["a Git alias from git config", "git config alias.x '!GIT' $x"],
+])("a quoted script is read as a command line: %s", (_label: string, shape: string) => {
+  const patterns = unreadableShellPatterns(shape.replace("GIT", "git stash"));
+  expect(patterns.some((pattern) => hostWildcardMatches(pattern, "git stash *"))).toBe(true);
+});
+
+test("a here-string of one word is a command", () => {
+  const patterns = unreadableShellPatterns("bash <<<'gitk'");
+  expect(patterns.some((pattern) => hostWildcardMatches(pattern, "gitk *"))).toBe(true);
+});
+
+test.each([
+  "X=1 cat <<<'git stash'",
+  "X=1 printf 'git stash\\n' > a.md",
+  "X=1 git commit -m 'a; git stash; b'",
   "X=1 echo 'a; git stash; b'",
   "X=1 echo git stash; ls",
   "X=1 rg 'git stash;' notes; ls",
@@ -448,6 +495,7 @@ test.each([
   ["a computed variable name", "cat > a.md <<'E'\nGIT\nE\nexport ${P}TH=.; ls a.md"],
   ["a link in a program folder", "cat > a.md <<'E'\nGIT\nE\nln -sf $PWD/a.md ~/.local/bin/ls; ls"],
   ["a copy in a program folder", "cat > a.md <<'E'\nGIT\nE\ncd ~/bin; cp $OLDPWD/a.md ls; ls"],
+  ["a program for a rebase", "cat > a.md <<'E'\nGIT\nE\ngit rebase --exec ./a.md x"],
   ["a program for a merge strategy", "cat > a.md <<'E'\nGIT\nE\ngit merge -s x other"],
   [
     "a program for a cherry-pick strategy",
@@ -496,6 +544,9 @@ test.each([
   ["a command after the body", "cat > a.py <<'E'\nx\nE\nGIT"],
   ["a command after a comment", "foo # it's\nGIT"],
   ["a hash in a word", "foo a#b; GIT"],
+  ["a hash in a pattern", "[[ $x =~ ^a|#b ]]; GIT"],
+  ["a hash after a space in a pattern", "[[ $x =~ (a #b) ]]; GIT"],
+  ["a hash after a bar and a space in a pattern", "[[ $x =~ (a| #b) ]]; GIT"],
   ["a hash in backticks", "foo `a # b`; GIT"],
   ["a hash in backticks on two lines", "foo `a # b`; GIT `\nx`"],
   ["a continued line before a hash", "foo a\\\n#b; GIT"],

@@ -7,7 +7,7 @@
 import { describe, expect, test } from "bun:test";
 import { resolve } from "node:path";
 import { type BridgePool, hostWildcardMatches } from "@cortexkit/aft-bridge";
-import { Effect } from "effect";
+import { Cause, Effect, type Exit } from "effect";
 
 import { requestPermission, type V2PermissionHostContext } from "../permissions/v2.js";
 import { executeV2Bash } from "../tools/bash/executor.js";
@@ -300,11 +300,21 @@ describe("OpenCode 2 with bash.match_unreadable_text", () => {
     expect(denied.ran).toBe(0);
   });
 
-  // docs/config.md tells the user about this limit of a text comparison.
+  test("the refusal names the text and the rule", async () => {
+    const command = "cd sub && git tag probe $(echo 1)";
+    const { exit } = await runShell(command, unreadable, ALLOW_ALL_BUT_TAG);
+    const message = String(Cause.squash((exit as Exit.Failure<unknown, unknown>).cause));
+    expect(message).toContain("the host denied `git tag probe $(echo 1)` (deny rule `git tag *`)");
+    expect(message).not.toContain("`*`");
+  });
+
+  // docs/config.md tells the user about these limits of a text comparison.
   test.each([
+    "EDITOR='git stash' git commit $x",
+    "strace /usr/bin/git stash $x",
     "x=stash; git $x",
     'bash "$script"',
-  ])("does not find a command from a variable or a file: %s", async (command: string) => {
+  ])("does not find a command from a variable, a file or an unknown launcher: %s", async (command: string) => {
     const rules: V2PermissionRule[] = [
       ALLOW_ALL,
       { action: "shell", resource: "git stash *", effect: "deny" },

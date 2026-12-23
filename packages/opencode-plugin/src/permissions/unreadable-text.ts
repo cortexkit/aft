@@ -8,9 +8,9 @@
  * the text from each of these positions.
  *
  * A path that a program only receives is not a program: `bun check.js --repo
- * org/opencode` must not match a rule for `opencode`. A word is an argument only
- * when the program that receives it is known and does not run it. In each other
- * case the word stays a possible program.
+ * org/opencode` must not match a rule for `opencode`. A plain word after a
+ * program is an argument, also when the program is not known. A quoted value is
+ * read as a script when a program of the line can run it.
  */
 
 function basename(word: string): string {
@@ -200,19 +200,13 @@ function wrapperTarget(
   return next;
 }
 
-const GIT_VALUE_NAMES = "-C|-c|--git-dir|--work-tree|--namespace|--config-env|--super-prefix";
-const GIT_ATTACHED_NAMES =
-  "--git-dir|--work-tree|--namespace|--config-env|--super-prefix|--exec-path";
-const GIT_FLAGS =
-  "-p|-P|--paginate|--no-pager|--bare|--no-replace-objects|--no-lazy-fetch|--no-optional-locks|--no-advice|--literal-pathspecs|--glob-pathspecs|--noglob-pathspecs|--icase-pathspecs";
-
-/** Git options before the subcommand, as words. */
+/** Git options with their value in the next word. Each other word with a hyphen is one option. */
+const GIT_VALUE_NAMES =
+  "-C|-c|--git-dir|--work-tree|--namespace|--config-env|--super-prefix|--attr-source";
 const GIT_VALUE_OPTION = new RegExp(`^(?:${GIT_VALUE_NAMES})$`);
-const GIT_OPTION = new RegExp(`^(?:(?:${GIT_ATTACHED_NAMES})=.*|${GIT_FLAGS})$`, "s");
-
-/** The same options at the start of a text without quotes. */
+/** An option before the subcommand, at the start of a text without quotes. */
 const GIT_OPTION_TEXT = new RegExp(
-  `^ (?:(?:${GIT_VALUE_NAMES}) [^ ;&|()\`]+|(?:${GIT_ATTACHED_NAMES})=[^ ;&|()\`]*|${GIT_FLAGS})(?=$|[ ;&|()\`])`,
+  `^ (?:(?:${GIT_VALUE_NAMES}) [^ ;&|()\`]+|-[^ ;&|()\`]*)(?=$|[ ;&|()\`])`,
 );
 
 type Char = { text: string; at: number };
@@ -250,6 +244,10 @@ type CommandWords = {
   gitSubcommands: Set<number>;
   /** The last character of the command of each word. */
   commandEnds: Map<number, number>;
+  /** The scripts as the inner shell gets them. */
+  sources: Source[];
+  /** Quoted values that are scripts only when a program of the line can run them. */
+  values: Array<Pick<CommandWords, "commandEnds" | "doubts"> & { source: Source }>;
 };
 
 function redirectWord(redirect: string): Word {
@@ -374,8 +372,10 @@ class ShellText {
         this.index++;
       } else if (text === "$" || text === "`") {
         open().expands = true;
-        if (text === "$" && this.look(1) === "'") this.ansiQuoted(push);
-        else this.expansion(push, close);
+        if (text === "$" && this.look(1) === "'") {
+          open().quoted = true;
+          this.ansiQuoted(push);
+        } else this.expansion(push, close);
       } else if ((text === "<" || text === ">") && this.look(1) === "(") {
         this.index++;
         open().expands = true;
@@ -411,6 +411,8 @@ class ShellText {
   }
 
   private comment(): void {
+    // `[[ $x =~ a|#b ]]` has no comment.
+    if (this.look(-1) === "|") throw new Unclear();
     while (this.index < this.chars.length && this.look() !== "\n") {
       const char = this.take();
       // The backtick ends the substitution, not the comment.
@@ -461,11 +463,12 @@ class ShellText {
   /** `$'...'`. In double quotes, these characters are plain text. */
   private ansiQuoted(push: (char: Char) => void): void {
     this.index += 2;
+    const from = this.index;
     while (this.look() !== "'") {
       if (this.look() === "\\") this.index++;
-      push(this.take());
+      this.take();
     }
-    this.index++;
+    unescaped(this.chars.slice(from, this.index++)).forEach(push);
   }
 
   private expansion(push: (char: Char) => void, close: string | undefined): void {
@@ -491,13 +494,15 @@ class ShellText {
       return;
     }
     push(this.take());
-    if (this.look() === "{") {
-      do {
-        const char = this.take();
-        if (/['"\\`(]/.test(char.text)) throw new Unclear();
-        push(char);
-      } while (this.chars[this.index - 1]?.text !== "}");
+    if (this.look() !== "{") return;
+    if (this.depth++ >= MAX_DEPTH) throw new Unclear();
+    while (this.look() !== "}") {
+      if (/[$`]/.test(this.look())) this.expansion(push, close);
+      else if (/['"\\(]/.test(this.look())) throw new Unclear();
+      else push(this.take());
     }
+    push(this.take());
+    this.depth--;
   }
 
   /** `$((...))` has no commands, and its `<<` starts no here-document. */
@@ -786,21 +791,21 @@ function readCommand(allWords: readonly Word[], found: CommandWords, looseBody: 
     if (looseBody) return;
     for (const char of word.chars) found.text.add(char.at);
   };
-  /** A quoted value can be a script or plain text. Because it is not certain, its commands get no end. */
-  const readValues = (values: readonly Word[]) => {
+  /** A quoted value can be a script or plain text. */
+  const readValues = (values: readonly Word[], prints = false) => {
     for (const value of values) {
-      if (!value.quoted || !/\s/.test(value.text)) continue;
-      const inner = { ...found, commandEnds: new Map<number, number>() };
-      readScript(value, inner, looseBody);
-      for (const start of inner.commandEnds.keys()) found.commandEnds.set(start, Infinity);
+      readValue(scriptChars(value, prints), found, looseBody);
     }
   };
   /** The command can start a value that holds a command, and the words after `--`. */
   const markArguments = (from: number) => {
     const divider = texts.indexOf("--", from);
     const values = words.slice(from, divider < 0 ? undefined : divider);
-    for (const value of values) if (!/[\s;&|()`]/.test(value.text)) markArgument(value);
-    readValues(values);
+    const prints = /^(?:echo|printf)$/.test(basename(texts[from - 1] ?? ""));
+    for (const value of values) {
+      if (!/[\s;&|()`]/.test(value.text) && !scriptChars(value, prints)) markArgument(value);
+    }
+    readValues(values, prints);
     if (divider >= 0) readCommand(words.slice(divider + 1), found, looseBody);
   };
 
@@ -811,7 +816,8 @@ function readCommand(allWords: readonly Word[], found: CommandWords, looseBody: 
       while (SHELL_FLAGS.test(texts[index] ?? "")) index++;
       const script = words[index + 1];
       if (script && SHELL_SCRIPT_FLAG.test(texts[index] ?? "")) {
-        readScript(script, found, looseBody);
+        found.sources.push(sourceOf(script.chars));
+        readScript(script.chars, found, looseBody);
         // `$1` or `$@` in the script can run the words after it.
         if (!script.text.includes("$")) markArguments(index + 2);
         else readValues(words.slice(index + 2));
@@ -834,8 +840,11 @@ function readCommand(allWords: readonly Word[], found: CommandWords, looseBody: 
       const isText =
         FILE_PROGRAM.test(name) && !(program === "rg" && operands.some((word) => word.expands));
       if (isText) operands.forEach(markText);
-      else if (OPERANDS_ONLY.test(program)) operands.forEach(markArgument);
-      else markArguments(index);
+      else if (OPERANDS_ONLY.test(program)) {
+        const runs = (word: Word) => program === "git" && GIT_ALIAS.test(word.text);
+        for (const word of operands) if (!runs(word)) markArgument(word);
+        readValues(operands.filter(runs));
+      } else markArguments(index);
       return;
     }
     const script = words[index];
@@ -851,15 +860,80 @@ function readCommand(allWords: readonly Word[], found: CommandWords, looseBody: 
   readValues(words.slice(index));
 }
 
+/** `eval >log '...'` and `bash <<<'...'`. The command reads the text of a here-string. */
+function readAfterRedirect(words: readonly Word[], found: CommandWords, looseBody: boolean): void {
+  const from = words.findIndex((word) => word.redirect !== undefined);
+  for (const [at, word] of from < 0 ? [] : words.slice(from).entries()) {
+    const input = words[from + at - 1]?.redirect?.endsWith("<<<");
+    readValue(input ? word.chars : scriptChars(word, false), found, looseBody);
+  }
+}
+
+function readValue(
+  chars: readonly Char[] | undefined,
+  found: CommandWords,
+  looseBody: boolean,
+): void {
+  if (!chars) return;
+  const value = {
+    source: sourceOf(chars),
+    commandEnds: new Map(),
+    doubts: new Set() as CommandWords["doubts"],
+  };
+  readScript(chars, { ...found, ...value }, looseBody);
+  found.values.push(value);
+}
+
 function startsProgram(program: string, operands: readonly Word[]): boolean {
   return (
     program === "rg" && operands.some((word) => /^--(?:pre|hostname-bin)(?:=|$)/.test(word.text))
   );
 }
 
-function readScript(script: Word, found: CommandWords, looseBody: boolean): void {
-  for (const char of script.chars) found.scripts.add(char.at);
-  readText(script.chars, looseBody ? { ...found, text: new Set() } : found);
+function readScript(chars: readonly Char[], found: CommandWords, looseBody: boolean): void {
+  for (const char of chars) found.scripts.add(char.at);
+  readText(chars, looseBody ? { ...found, text: new Set() } : found);
+}
+
+/** `alias.x=!git stash`: Git starts the text after `!` in a shell. */
+const GIT_ALIAS = /^(?:[\w.-]+=)?!/;
+/** The part of a value before a script: a Git alias, or `-S` of `env`. */
+const BEFORE_SCRIPT = /^(?:(?:[\w.-]+=)?!|-\w*S|--split-string=)/;
+
+/** The characters of a quoted value that can be a script. */
+function scriptChars({ quoted, chars, text }: Word, prints: boolean): readonly Char[] | undefined {
+  if (!quoted) return undefined;
+  const script = chars.slice(BEFORE_SCRIPT.exec(text)?.[0].length ?? 0);
+  const printed = prints ? unescaped(script) : script;
+  return printed.some((char) => /\s/.test(char.text)) ? printed : undefined;
+}
+
+function sourceOf(chars: readonly Char[]): Source {
+  return { text: chars.map((char) => char.text).join(""), at: chars.map((char) => char.at) };
+}
+
+const ESCAPE =
+  /\\(?:x([\da-f]{1,2})|u([\da-f]{1,4})|U([\da-f]{1,8})|0?([0-7]{1,3})|([nrtvf])|(.))/isy;
+
+/** The text of `$'...'`, or the output of `printf` and `echo -e`. */
+function unescaped(chars: readonly Char[]): Char[] {
+  const { text, at } = sourceOf(chars);
+  const result: Char[] = [];
+  for (let index = 0; index < text.length; ) {
+    ESCAPE.lastIndex = index;
+    const match = ESCAPE.exec(text);
+    const [, x, u, long, octal, blank, plain] = match ?? [];
+    const hex = x ?? u ?? long;
+    const code = hex ? Number.parseInt(hex, 16) : Number.parseInt(octal ?? "", 8);
+    // A line end stays a line end. Each other blank separates words.
+    const char = blank ? (/n/i.test(blank) ? "\n" : " ") : plain;
+    const decoded = char ?? (code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : "");
+    for (const unit of match ? decoded.split("") : text.charAt(index)) {
+      result.push({ text: unit, at: at[index] as number });
+    }
+    index += match?.[0].length ?? 1;
+  }
+  return result;
 }
 
 /** A substitution in an option value can hide the subcommand from a text comparison. */
@@ -868,11 +942,12 @@ function findGitSubcommand(allWords: readonly Word[], git: number, found: Comman
   let next = 0;
   for (let text = words[0]?.text; text !== undefined; text = words[next]?.text) {
     if (GIT_VALUE_OPTION.test(text)) next += 2;
-    else if (GIT_OPTION.test(text)) next++;
+    else if (text.startsWith("-")) next++;
     else break;
   }
   const subcommand = words[next]?.chars[0];
-  if (next && subcommand) found.gitSubcommands.add(subcommand.at);
+  // An option or a redirect stands before the subcommand.
+  if (subcommand && words[next] !== allWords[git + 1]) found.gitSubcommands.add(subcommand.at);
 }
 
 function readText(chars: readonly Char[], found: CommandWords): void {
@@ -882,6 +957,7 @@ function readText(chars: readonly Char[], found: CommandWords): void {
   for (const at of reader.fileText) found.fileText.add(at);
   for (const { words, placed, looseBody } of reader.commands) {
     if (placed) readCommand(words, found, looseBody === true);
+    readAfterRedirect(words, found, looseBody === true);
     addDoubts(withoutRedirects(words), found);
     const end = words.flatMap((word) => word.chars).at(-1)?.at;
     for (const [at, word] of words.entries()) {
@@ -905,6 +981,8 @@ export function commandWords(command: string): CommandWords {
     scripts: new Set(),
     gitSubcommands: new Set(),
     commandEnds: new Map(),
+    sources: [],
+    values: [],
   };
   const chars = Array.from({ length: command.length }, (_, at) => ({
     text: command.charAt(at),
@@ -915,19 +993,24 @@ export function commandWords(command: string): CommandWords {
     .map(({ text, at }) => (found.text.has(at) ? " " : text))
     .join("")
     .replace(/\\\n|\$(?=['"])|['"\\]/g, "");
+  const runsText = STARTS_SHELL.test(shellText) || found.doubts.has("starts a file");
+  // `echo 'git stash; ls'` is a text, but `echo 'git stash; ls' | sh` runs it.
+  for (const { source, commandEnds, doubts } of found.values) {
+    for (const [at, end] of commandEnds) found.commandEnds.set(at, runsText ? end : Infinity);
+    if (!runsText) continue;
+    found.sources.push(source);
+    for (const doubt of doubts) found.doubts.add(doubt);
+  }
   const replacesProgram = PROGRAM_FOLDER.test(shellText) && MAKES_PROGRAM.test(shellText);
   if (replacesProgram || found.doubts.has("redefines a program") || REDEFINITION.test(shellText)) {
     found.text.clear();
   }
   // `cat > a.md <<E`, then `cat a.md | sh`.
-  if (
-    [STARTS_SHELL, RUNS_FILE].some((rule) => rule.test(shellText)) ||
-    found.doubts.has("starts a file")
-  ) {
+  if (runsText || RUNS_FILE.test(shellText)) {
     for (const at of found.fileText) found.text.delete(at);
   }
   // This also finds a Git command after a part that is not clear.
-  for (const git of command.matchAll(/(?<![\w.-])git['"]?(?=\s+-)/g)) {
+  for (const git of command.matchAll(/(?<![\w.-])git['"]?(?=\s+-|\s*\d?[<>])/g)) {
     if (found.arguments.has(git.index)) continue;
     findGitSubcommand(
       [redirectWord("<<"), ...new ShellText(chars, git.index + git[0].length).readFirst()],
@@ -1121,6 +1204,9 @@ export function unreadableShellPatterns(command: string): string[] {
   const patterns = new Texts();
   const quotedVariants: Source[] = [];
   const bare = (line: Source) => compactSource(edit(line, /\$(?=["'])|['"\\]/g, () => ""));
+  for (const source of words.sources) {
+    for (const line of linesOf(source)) addLineVariants(patterns, bare(line), words);
+  }
   for (const line of lines) {
     const normalized = bare(line);
     if (isText(line)) {
