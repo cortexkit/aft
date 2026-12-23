@@ -325,7 +325,9 @@ fn task_scope_failed_start_keeps_the_unenforced_warning_once_in_pipes() {
                 .unwrap(),
         )
     };
-    let mut launcher = shell(&format!("echo '{BUS_ERROR}' | tee /dev/fd/2; exit 1"));
+    let mut launcher = shell(&format!(
+        "echo '{BUS_ERROR}'; echo '{BUS_ERROR}' >&2; exit 1"
+    ));
     // `wait` would close the launch gate, which must still be held.
     until(|| launcher.try_wait().unwrap().is_some());
     let retry = super::super::task_scope::with_stop_observer_for_test(
