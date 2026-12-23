@@ -354,6 +354,21 @@ impl Walk {
 #[derive(Debug, Hash, PartialEq, Eq)]
 struct FileId(u64, u128);
 
+/// Whether `file` is still the file `path` names. A filesystem that cannot
+/// tell files apart counts as one where it is.
+pub(super) fn names_open_file(path: &Path, file: &fs::File) -> io::Result<bool> {
+    #[cfg(unix)]
+    let identity = |file: &fs::File| file_identity(path, &file.metadata()?);
+    #[cfg(windows)]
+    let identity = handle_identity;
+    let named = match crate::fs::open_read(path) {
+        Ok(named) => named,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    Ok(identity(&named)?.map(|(id, _)| id) == identity(file)?.map(|(id, _)| id))
+}
+
 #[cfg(unix)]
 fn file_identity(_path: &Path, metadata: &Metadata) -> io::Result<Option<(FileId, bool)>> {
     use std::os::unix::fs::MetadataExt;
@@ -366,13 +381,17 @@ fn file_identity(_path: &Path, metadata: &Metadata) -> io::Result<Option<(FileId
 
 #[cfg(windows)]
 fn file_identity(path: &Path, _metadata: &Metadata) -> io::Result<Option<(FileId, bool)>> {
+    handle_identity(&crate::fs::open_read(path)?)
+}
+
+#[cfg(windows)]
+fn handle_identity(file: &fs::File) -> io::Result<Option<(FileId, bool)>> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, FILE_ID_INFO, FileIdInfo, GetFileInformationByHandle,
         GetFileInformationByHandleEx,
     };
 
-    let file = crate::fs::open_read(path)?;
     let handle = file.as_raw_handle();
     let mut basic = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: the live file handle and output pointer are valid for the call.

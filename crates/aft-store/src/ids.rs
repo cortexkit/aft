@@ -38,6 +38,21 @@ impl Digest128 {
     pub const fn as_bytes(&self) -> &[u8; Self::LEN] {
         &self.0
     }
+
+    /// The digest `text` spells the way `Display` writes one: exactly two
+    /// lowercase hexadecimal digits a byte.
+    #[must_use]
+    pub fn from_hex(text: &str) -> Option<Self> {
+        if text.len() != 2 * Self::LEN {
+            return None;
+        }
+        let mut bytes = [0; Self::LEN];
+        for (index, byte) in bytes.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(text.get(2 * index..2 * index + 2)?, 16).ok()?;
+        }
+        let digest = Self(bytes);
+        (digest.to_string() == text).then_some(digest)
+    }
 }
 
 impl fmt::Display for Digest128 {
@@ -248,6 +263,20 @@ mod tests {
         let digest = Digest128::of(b"fn main() {}\n");
         assert_eq!(digest.as_bytes()[..], full.as_bytes()[..16]);
         assert_eq!(digest.to_string(), full.to_hex()[..32]);
+    }
+
+    #[test]
+    fn a_digest_reads_back_only_from_its_own_spelling() {
+        let digest = Digest128::of(b"a");
+        let text = digest.to_string();
+        assert_eq!(Digest128::from_hex(&text), Some(digest));
+        for other in [
+            text.to_uppercase(),
+            text[1..].to_string(),
+            format!("+{}", &text[1..]),
+        ] {
+            assert_eq!(Digest128::from_hex(&other), None, "{other}");
+        }
     }
 
     #[test]

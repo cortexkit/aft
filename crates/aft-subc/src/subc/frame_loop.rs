@@ -227,6 +227,12 @@ pub(super) async fn run_module_loop_with_task_scopes(
         standing_for_worker.tick();
     });
     let mut next_standing_pass_at = tokio::time::Instant::now();
+    let mut index_upkeep = index_upkeep::IndexUpkeep::start(
+        storage_dir,
+        Arc::clone(&standing_actor),
+        Arc::clone(&executor),
+        startup_ctx.clone(),
+    );
     let (maintenance_tx, mut maintenance_rx) = mpsc::channel::<MaintenanceCompletion>(256);
     // Completions of binds replayed by the identity retry; see
     // `finish_identity_replay`.
@@ -1967,6 +1973,8 @@ pub(super) async fn run_module_loop_with_task_scopes(
                     next_standing_pass_at = tokio::time::Instant::now()
                         + standing::STANDING_MAINTENANCE_INTERVAL;
                 }
+                dispatch_path_metrics.mark_frame_loop_step("IndexUpkeep::request_if_due", "", 0);
+                index_upkeep.request_if_due(now, &live_roots, &pending_binds, &root_channels);
                 if tokio::time::Instant::now() >= next_checkpoint_sweep_at {
                     next_checkpoint_sweep_at = tokio::time::Instant::now() + checkpoint_sweep_interval;
                     if checkpoint_sweep.as_ref().is_none_or(|task| task.is_finished()) {

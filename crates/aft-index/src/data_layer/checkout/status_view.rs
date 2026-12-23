@@ -32,8 +32,12 @@ impl Checkout {
     /// publishes.
     #[must_use]
     pub fn view(&self) -> Option<CheckoutView> {
-        let live = self.live.read().expect("no panics while holding it");
-        self.view_from_live(&live)
+        let view = {
+            let live = self.live.read().expect("no panics while holding it");
+            self.view_from_live(&live)?
+        };
+        self.note_used();
+        Some(view)
     }
 
     /// An already-published call graph for callers that can do without it.

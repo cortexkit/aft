@@ -334,6 +334,34 @@ impl StandingActor {
         }
     }
 
+    /// Every folder a standing root may have its checkout at: as configured,
+    /// and as resolved. A root that could not be resolved, such as one on a
+    /// disk that is not connected, is here as configured. `None` until
+    /// startup reconciliation has read the stored roots.
+    pub(super) fn standing_folders(&self) -> Option<Vec<PathBuf>> {
+        if !self.startup.is_completed() {
+            return None;
+        }
+        let home = aft_base::environment::non_empty_os_var("HOME")
+            .or_else(|| aft_base::environment::non_empty_os_var("USERPROFILE"))
+            .map(PathBuf::from);
+        let configured = self
+            .observe_config_snapshot()
+            .index
+            .roots
+            .into_iter()
+            .filter_map(|root| {
+                crate::config::expand_index_root_path(&root.path, home.as_deref()).ok()
+            })
+            .collect::<Vec<_>>();
+        let resolved = self.roots.entries().into_iter().flat_map(|entry| {
+            [PathBuf::from(entry.literal_path), entry.resolved_target]
+                .into_iter()
+                .chain(entry.resolved_git_toplevel)
+        });
+        Some(resolved.chain(configured).collect())
+    }
+
     /// Point startup reconciliation at the daemon's storage directory, so it
     /// never opens the default store when the daemon runs with another one.
     pub(super) fn with_startup_storage_dir(mut self, storage_dir: &std::path::Path) -> Self {
