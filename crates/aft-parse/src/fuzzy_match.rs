@@ -1,4 +1,4 @@
-//! Fuzzy string matching for edit_match, adapted from OpenCode's 4-pass approach.
+//! Fuzzy string matching for edit_match; passes 1-4 are adapted from OpenCode.
 //!
 //! When exact matching fails, progressively relaxes comparison:
 //!   Pass 1: Exact match (str::find / match_indices)
