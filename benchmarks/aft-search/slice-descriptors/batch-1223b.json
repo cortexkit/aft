@@ -8,8 +8,17 @@
   "fenced_files": [
     "crates/aft-base/src/lib.rs",
     "crates/aft-engine/src/lib.rs",
+    "crates/aft-index/src/search_state/rerank/synapse.rs",
+    "crates/aft-index/src/semantic_index.rs",
+    "crates/aft-tools/src/commands/semantic_search/external_pattern.rs",
+    "crates/aft-tools/src/commands/semantic_search/lane_gap.rs",
+    "crates/aft-tools/src/commands/semantic_search/meaning_off.rs",
+    "crates/aft-tools/src/commands/semantic_search/meaning_off_tests.rs",
+    "crates/aft-tools/src/commands/semantic_search/mod.rs",
+    "crates/aft-tools/src/commands/semantic_search/planner/readiness.rs",
     "crates/aft-tools/src/lib.rs",
-    "crates/aft/src/lib.rs"
+    "crates/aft/src/lib.rs",
+    "packages/pi-plugin/src/tools/semantic.ts"
   ],
-  "note": "Sixth batch: removal of stale rows, downloads and unused indexes, a faster library for packed index data, private folders for aft profile, sandbox reasons in the log. The ranking fence hits are module lines in lib.rs files. No search code changes; ranked rows must stay byte-identical to the committed reference."
+  "note": "Sixth batch: removal of stale rows, downloads and unused indexes, a faster library for packed index data, lighter call-graph refreshes and symbol loading, a computer without a model for search by meaning, saved keys, one approval card, GitHub bots by themselves. No ranking rule changes; ranked rows must stay byte-identical to the committed reference."
 }
