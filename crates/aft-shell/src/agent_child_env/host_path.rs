@@ -28,8 +28,9 @@ impl HostPathEntries {
             None
         };
         super::inject(config, storage, environment, None)?;
-        let gh = (config.github.shim || sandbox_spawn::worker_jail_active())
-            .then(|| pinned_executable::shims_dir(storage));
+        let gh = (crate::gh_shim::automatic::interposed(&config.github)
+            || sandbox_spawn::worker_jail_active())
+        .then(|| pinned_executable::shims_dir(storage));
         Ok(Self {
             gh,
             worker: worker_dir,

@@ -194,7 +194,7 @@ fn load(conn: &rusqlite::Connection, incarnation: &str) -> Result<StoredAuthorit
 /// policy. The policy holds a full copy of the signed routing manifest, most of
 /// the record's size, and only the send gate of a live row reads it. A revoked
 /// row is refused before any policy check, and the manifest itself stays in
-/// `gh_speech_policy_versions`. Every field a refused lookup still verifies
+/// `gh_speech_policy_versions` (a built-in list stays in the program). Every field a refused lookup still verifies
 /// (identity columns, launch scopes, seal) is kept.
 ///
 /// `None` leaves the record as it is: the row is absent or already revoked, or
@@ -892,19 +892,23 @@ fn validate_gate(
             serde_json::json!({"incarnation": incarnation}),
         )
     })?;
-    if current_policy.artifact_id != start.artifact_id || current_policy.version < start.version {
-        return Err(rollback());
+    if current_policy.is_built_in() {
+        if !current_policy.is_built_in_now()
+            || expected_policy_generation != BUILT_IN_POLICY_GENERATION
+        {
+            return Err(rollback());
+        }
+    } else {
+        check_signed_policy_in_force(conn, start, expected_policy_generation, current_policy)?;
     }
-    let generation = policy_generation(conn, current_policy)?;
-    let held: String = conn
-        .query_row(
-            "SELECT version FROM gh_speech_policy_watermarks WHERE artifact_id=?1",
-            [&current_policy.artifact_id],
-            |row| row.get(0),
-        )
-        .map_err(db_error)?;
-    if generation != expected_policy_generation || held != current_policy.version.to_string() {
-        return Err(rollback());
+    if start.is_built_in() {
+        // The caller compared its commands with the list in force. The record
+        // that holds it was checked by its own digest when it was loaded.
+        return if policy_bytes_valid(start) {
+            Ok(())
+        } else {
+            Err(rollback())
+        };
     }
     let start_digest: Option<Vec<u8>> = conn
         .query_row(
@@ -919,6 +923,38 @@ fn validate_gate(
     }
     Ok(())
 }
+
+/// The ledger of signed lists must still name this one as the newest.
+fn check_signed_policy_in_force(
+    conn: &rusqlite::Connection,
+    start: &PolicySnapshot,
+    expected_policy_generation: i64,
+    current_policy: &PolicySnapshot,
+) -> Result<(), Refusal> {
+    if !start.is_built_in()
+        && (current_policy.artifact_id != start.artifact_id
+            || current_policy.version < start.version)
+    {
+        return Err(rollback());
+    }
+    let generation = policy_generation(conn, current_policy)?;
+    let held: String = conn
+        .query_row(
+            "SELECT version FROM gh_speech_policy_watermarks WHERE artifact_id=?1",
+            [&current_policy.artifact_id],
+            |row| row.get(0),
+        )
+        .map_err(db_error)?;
+    if generation != expected_policy_generation || held != current_policy.version.to_string() {
+        return Err(rollback());
+    }
+    Ok(())
+}
+
+/// A built-in list is not in the ledger of signed lists: another AFT may bring
+/// another list, and the ledger only lets numbers rise. An older AFT also reads
+/// the ledger and expects nothing but signed lists there.
+const BUILT_IN_POLICY_GENERATION: i64 = 0;
 
 fn rollback() -> Refusal {
     Refusal::new(Code::PolicyDenied, "manifest_rollback")
@@ -995,6 +1031,9 @@ impl Store {
         strict_legacy_version: u64,
         wait: WriteWait,
     ) -> Result<(), Refusal> {
+        if policy.is_built_in() {
+            return Ok(());
+        }
         self.initialize_policy_with_wait(policy, strict_legacy_version, wait)?;
         self.advance_policy_with_wait(policy, wait)?;
         Ok(())
@@ -1061,6 +1100,9 @@ impl Store {
     }
 
     pub(crate) fn advance_policy(&self, policy: &PolicySnapshot) -> Result<i64, Refusal> {
+        if policy.is_built_in() {
+            return Ok(BUILT_IN_POLICY_GENERATION);
+        }
         self.advance_policy_with_wait(policy, WriteWait::Default)
     }
 

@@ -878,12 +878,10 @@ fn config_settings_text_overrides_are_hidden_live_and_user_only() {
 }
 
 #[test]
-fn gh_shim_default_off_in_settings_declaration() {
+fn gh_shim_declares_no_default_because_unset_is_a_state_of_its_own() {
     let declaration = settings_declaration();
-    assert_eq!(
-        declaration["properties"]["github"]["properties"]["shim"]["default"],
-        false
-    );
+    let shim = &declaration["properties"]["github"]["properties"]["shim"];
+    assert!(shim.get("default").is_none(), "{shim}");
 }
 
 #[test]

@@ -997,7 +997,7 @@
             }
           },
           "x-ck-apply": "live",
-          "default": false,
+          "x-ck-required": false,
           "x-ck-level": "advanced"
         },
         "read": {

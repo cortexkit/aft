@@ -887,7 +887,7 @@ pub(crate) fn managed_sandbox_paths(
     worker: bool,
 ) -> Result<Vec<PathBuf>, String> {
     let mut paths = Vec::new();
-    let use_shim = config.github.shim || worker;
+    let use_shim = crate::gh_shim::automatic::interposed(&config.github) || worker;
     if use_shim {
         paths.push(crate::pinned_executable::shims_dir(storage_root));
     }
@@ -906,7 +906,9 @@ fn maintain_with_probe(
     probe: impl FnOnce(&Path) -> Result<(), String>,
 ) -> Result<(), String> {
     let shims_dir = crate::pinned_executable::shims_dir(storage_root);
-    if config.github.shim || crate::sandbox_spawn::worker_jail_active() {
+    if crate::gh_shim::automatic::interposed(&config.github)
+        || crate::sandbox_spawn::worker_jail_active()
+    {
         let binary = shim_binary(config)?;
         match reject_self_referential_pin(&binary, &shims_dir).and_then(|()| probe(&binary)) {
             Ok(()) => ensure_gh_entry(&shims_dir, &binary)?,
@@ -964,6 +966,9 @@ pub fn scrub_inherited_process_markers() {
     std::env::remove_var(GH_SHIM_BINARY_ENV);
     std::env::remove_var(crate::gh_shim::trust_root::ANCHOR_ENV);
     std::env::remove_var(crate::gh_shim_paths::GH_SHIM_ENABLED_ENV);
+    std::env::remove_var(crate::gh_shim::automatic::AUTOMATIC_ENV);
+    std::env::remove_var(crate::gh_shim::automatic::CONNECTION_FILE_ENV);
+    std::env::remove_var(crate::gh_shim::automatic::STATE_DIR_ENV);
     let original: HashMap<String, OsString> = std::env::vars_os()
         .filter_map(|(key, value)| {
             key.into_string()
@@ -1118,7 +1123,9 @@ pub fn inject(
 
     let gh_enabled = config.github.shim;
     let worker = crate::sandbox_spawn::worker_jail_active();
-    let use_shim = gh_enabled || worker;
+    // Without a setting, a main agent's shell gets the shim once a bot is known.
+    let automatic = !worker && crate::gh_shim::automatic::in_the_way(&config.github);
+    let use_shim = gh_enabled || automatic || worker;
     scrub_shim_launch_environment(environment, cfg!(windows));
     if gh_enabled {
         crate::gh_shim::manifest_sync::activate_for_launch();
@@ -1134,7 +1141,7 @@ pub fn inject(
         );
     }
     environment.remove(crate::gh_shim_paths::GH_SHIM_TICKET_ENV);
-    if gh_enabled && !worker {
+    if (gh_enabled || automatic) && !worker {
         if let Some(ticket) = gh_shim_ticket {
             environment.insert(
                 crate::gh_shim_paths::GH_SHIM_TICKET_ENV.to_string(),
@@ -1154,6 +1161,9 @@ pub fn inject(
     // The enable marker must describe this daemon's resolved config, never an
     // outer daemon's. Workers use their own marker and jail canary instead.
     environment.remove(crate::gh_shim_paths::GH_SHIM_ENABLED_ENV);
+    environment.remove(crate::gh_shim::automatic::AUTOMATIC_ENV);
+    environment.remove(crate::gh_shim::automatic::CONNECTION_FILE_ENV);
+    environment.remove(crate::gh_shim::automatic::STATE_DIR_ENV);
     if !use_shim {
         if let Some(stale_shims) = environment.remove(GH_SHIMS_DIR_ENV) {
             if let Some(inherited) = environment.get("PATH").map(OsString::from) {
@@ -1224,6 +1234,11 @@ pub fn inject(
                 crate::gh_shim_paths::GH_SHIM_ENABLED_ENV.to_string(),
                 "1".to_string(),
             );
+        }
+        if automatic {
+            for (name, value) in crate::gh_shim::automatic::shell_environment() {
+                environment.insert(name.to_string(), value);
+            }
         }
     }
 
@@ -2454,6 +2469,63 @@ mod tests {
         config.github.shim = false;
         inject(&config, storage.path(), &mut environment, None).unwrap();
         assert!(!environment.contains_key(marker));
+    }
+
+    /// Without a setting, a shell gets the shim only while a bot is known, and
+    /// otherwise the very environment it had before.
+    #[cfg(unix)]
+    #[test]
+    fn an_unset_shim_follows_the_connected_bots() {
+        use crate::gh_shim::{automatic, live_owners::decide_for_test};
+        let _lock = crate::test_env::process_env_lock();
+        let storage = tempfile::tempdir().unwrap();
+        let state = storage.path().join("state");
+        std::fs::create_dir(&state).unwrap();
+        struct StateDir(Option<OsString>);
+        impl Drop for StateDir {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(value) => std::env::set_var(GH_SHIM_STATE_DIR_ENV, value),
+                    None => std::env::remove_var(GH_SHIM_STATE_DIR_ENV),
+                }
+            }
+        }
+        let _state = StateDir(std::env::var_os(GH_SHIM_STATE_DIR_ENV));
+        std::env::set_var(GH_SHIM_STATE_DIR_ENV, &state);
+        let binary = storage.path().join("aft");
+        write_self_reporting_shim(&binary);
+        let mut config = Config::default();
+        config.gh_shim.binary_path = Some(binary);
+        config.git.co_author = "off".to_owned();
+        let shell = |config: &Config| {
+            let mut environment = HashMap::from([("PATH".to_owned(), "/usr/bin".to_owned())]);
+            inject(config, storage.path(), &mut environment, Some("ticket")).unwrap();
+            environment
+        };
+        let off = shell(&config);
+        assert_eq!(off["PATH"], "/usr/bin");
+
+        config.github.shim_automatic = true;
+        let bots = |rows: serde_json::Value| serde_json::json!({"format_version":1,"generation":1,"repositories":rows});
+        assert_eq!(shell(&config), off, "nothing is known");
+        decide_for_test(&state, Some(&bots(serde_json::json!({}))));
+        assert_eq!(shell(&config), off, "no bot is connected");
+        assert!(!storage.path().join("shims").exists());
+
+        decide_for_test(&state, Some(&bots(serde_json::json!({"o/r":"agent"}))));
+        let on = shell(&config);
+        let shims = storage.path().join("shims");
+        assert_eq!(on["PATH"], format!("{}:/usr/bin", shims.display()));
+        assert_eq!(on[automatic::AUTOMATIC_ENV], "1");
+        assert_eq!(on[crate::gh_shim_paths::GH_SHIM_TICKET_ENV], "ticket");
+        assert!(!on.contains_key(crate::gh_shim_paths::GH_SHIM_ENABLED_ENV));
+
+        config.github.shim_automatic = false;
+        assert_eq!(shell(&config), off, "an explicit off");
+        config.github.shim = true;
+        let explicit = shell(&config);
+        assert_eq!(explicit[crate::gh_shim_paths::GH_SHIM_ENABLED_ENV], "1");
+        assert!(!explicit.contains_key(automatic::AUTOMATIC_ENV));
     }
 
     #[cfg(unix)]

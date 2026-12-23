@@ -1,7 +1,15 @@
 use super::*;
 
 pub fn configured_connection_file() -> Option<PathBuf> {
-    connection_file_from_user_config(&crate::subc_config::cortexkit_user_config_path()?)
+    crate::subc_config::cortexkit_user_config_path()
+        .and_then(|path| connection_file_from_user_config(&path))
+        .or_else(automatic::connection_file)
+}
+
+/// The connection file for a check of the bot's route: the configured one, or
+/// the daemon's own where the shim is on without a setting.
+pub(super) fn connection_file_for_route(config_doc: Option<&str>) -> Option<PathBuf> {
+    connection_file_from_config_doc(config_doc.unwrap_or("")).or_else(automatic::connection_file)
 }
 
 #[cfg(test)]

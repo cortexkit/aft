@@ -1,0 +1,424 @@
+//! Which repositories the words of a write name.
+//!
+//! The shim doesn't know every flag of every `gh` version, so it can't always
+//! tell a target from the value of a flag. That may only cost a refusal:
+//! wherever a write names a repository with a bot, it counts as aimed there,
+//! and only `-R` or `GH_REPO` can show that it goes somewhere else.
+
+use super::super::api_rules::{contains_placeholder, is_graphql_endpoint, with_path_segments};
+use super::super::repo_scope::{address, repository_path_key, Address};
+use super::*;
+
+/// Commands that take `-R` and `GH_REPO` for the repository they act on.
+const REPOSITORY_VERBS: &[&str] = &[
+    "issue", "pr", "release", "run", "workflow", "cache", "label", "secret", "variable", "ruleset",
+];
+/// Commands that act on an account or on this computer.
+const OTHER_VERBS: &[&str] = &[
+    "alias",
+    "auth",
+    "codespace",
+    "completion",
+    "config",
+    "extension",
+    "gist",
+    "gpg-key",
+    "help",
+    "org",
+    "project",
+    "search",
+    "ssh-key",
+    "status",
+    "version",
+];
+/// First path parts of API endpoints that act on no repository.
+const OTHER_ENDPOINTS: &[&str] = &[
+    "user",
+    "users",
+    "gists",
+    "orgs",
+    "notifications",
+    "enterprises",
+    "markdown",
+];
+/// Flags without a value. Behind any other flag, `-R` may be that flag's value.
+const SWITCHES: &[&str] = &[
+    "--admin",
+    "--approve",
+    "--auto",
+    "--clobber",
+    "--delete-branch",
+    "--draft",
+    "--fill",
+    "--force",
+    "--generate-notes",
+    "--merge",
+    "--prerelease",
+    "--rebase",
+    "--request-changes",
+    "--squash",
+    "--undo",
+    "--web",
+    "--yes",
+    "-w",
+    "-y",
+];
+const API_VALUE_FLAGS: &[&str] = &[
+    "--cache",
+    "--field",
+    "--header",
+    "--hostname",
+    "--input",
+    "--jq",
+    "--method",
+    "--preview",
+    "--raw-field",
+    "--template",
+    "-F",
+    "-H",
+    "-X",
+    "-f",
+    "-p",
+    "-q",
+    "-t",
+];
+const API_SWITCHES: &[&str] = &[
+    "--include",
+    "--paginate",
+    "--silent",
+    "--slurp",
+    "--verbose",
+    "-i",
+];
+/// Longer arguments without a space are data and not an address.
+const LONGEST_ADDRESS: usize = 2_048;
+
+/// The first repository with a bot that the command or `GH_REPO` names.
+pub(super) fn bot(args: &[OsString], bots: &known::Bots) -> Option<String> {
+    let args: Vec<_> = args.iter().map(|arg| arg.to_string_lossy()).collect();
+    let words: Vec<&str> = args.iter().map(AsRef::as_ref).collect();
+    let head = head(&words);
+    let known = |repository: String| bots.has(&repository).then_some(repository);
+    let found = words
+        .iter()
+        .flat_map(|word| spellings(word))
+        .find_map(|word| repository_in(word).and_then(known));
+    if found.is_some() {
+        return found;
+    }
+    let found = match head {
+        Some(("api", _)) => words
+            .iter()
+            .find_map(|word| in_api_word(word, bots))
+            .or_else(|| {
+                // The text of a GraphQL call can name a repository anywhere.
+                words
+                    .iter()
+                    .any(|word| is_graphql_endpoint(api_path(word)))
+                    .then(|| words.iter().find_map(|word| in_text(word, bots)))
+                    .flatten()
+            }),
+        // Without an owner, `gh repo` means the person's own account, and
+        // whether that is the owner here isn't known.
+        Some(("repo", rest)) if !matches!(rest.first(), Some(&("create" | "fork" | "rename"))) => {
+            rest.iter().skip(1).find_map(|word| {
+                let name = word.trim_end_matches(".git").to_ascii_lowercase();
+                bots.names()
+                    .find(|known| known.split_once('/').is_some_and(|(_, own)| own == name))
+                    .map(str::to_string)
+            })
+        }
+        _ => None,
+    };
+    if found.is_some() || acts_on_no_repository(&words) {
+        return found;
+    }
+    let overridden = explicit(&words).is_some_and(|(_, sure)| sure);
+    match gh_repo().filter(|_| !overridden).map(|value| read(&value)) {
+        Some(Named::Repository(repository)) => known(repository),
+        _ => None,
+    }
+}
+
+/// What `-R` or `GH_REPO` says about a write that names no known bot.
+pub(super) enum Elsewhere {
+    /// It goes to a repository without a bot, wherever the command runs.
+    Yes,
+    /// Nothing takes it out of the checkout it runs in.
+    No,
+    /// They name a repository that can't be read, or possibly this one.
+    Unreadable(Option<String>),
+}
+
+pub(super) fn elsewhere(args: &[OsString], bots: &known::Bots) -> Elsewhere {
+    let args: Vec<_> = args.iter().map(|arg| arg.to_string_lossy()).collect();
+    let words: Vec<&str> = args.iter().map(AsRef::as_ref).collect();
+    let Some((verb, _)) = head(&words) else {
+        return Elsewhere::Unreadable(None);
+    };
+    let verdict = |value: &str| match read(value) {
+        Named::Repository(_) => Elsewhere::Yes,
+        Named::OtherHost(Some(like)) if bots.has(&like) => Elsewhere::Unreadable(Some(like)),
+        Named::OtherHost(_) => Elsewhere::Yes,
+        Named::Unreadable => Elsewhere::Unreadable(None),
+    };
+    if REPOSITORY_VERBS.contains(&verb) || verb == "repo" {
+        if let Some((value, sure)) = explicit(&words) {
+            match verdict(value) {
+                Elsewhere::Yes if !sure => return Elsewhere::No,
+                verdict => return verdict,
+            }
+        }
+    }
+    let Some(value) = gh_repo() else {
+        return Elsewhere::No;
+    };
+    if REPOSITORY_VERBS.contains(&verb) || verb == "api" {
+        return verdict(&value);
+    }
+    // `gh repo` doesn't read the variable. It can only confirm the repository
+    // that the command names itself.
+    let confirmed = verb == "repo"
+        && matches!(read(&value), Named::Repository(own)
+            if words.iter().any(|word| repository_in(word).as_ref() == Some(&own)));
+    if confirmed {
+        Elsewhere::Yes
+    } else {
+        Elsewhere::No
+    }
+}
+
+/// Whether the command can write to a repository without naming it, such as a
+/// GraphQL mutation by node id or a `/repositories/<id>` endpoint.
+pub(super) fn hides_its_repository(args: &[OsString]) -> bool {
+    let args: Vec<_> = args.iter().map(|arg| arg.to_string_lossy()).collect();
+    let words: Vec<&str> = args.iter().map(AsRef::as_ref).collect();
+    matches!(head(&words), Some(("api", _))) && !endpoint_shows_its_target(&words)
+}
+
+fn endpoint_shows_its_target(words: &[&str]) -> bool {
+    let Some(endpoint) = api_endpoint(words) else {
+        return false;
+    };
+    with_path_segments(api_path(endpoint), |segments| match segments {
+        ["repos", owner, name, ..] => {
+            // `gh` fills placeholders from `GH_REPO` or the checkout.
+            contains_placeholder(owner)
+                || contains_placeholder(name)
+                || repository_path_key(&format!("{owner}/{name}")).is_some()
+        }
+        [first, rest @ ..] => {
+            OTHER_ENDPOINTS.contains(first)
+                && !rest
+                    .iter()
+                    .any(|part| part.eq_ignore_ascii_case("repositories"))
+        }
+        [] => false,
+    })
+    .unwrap_or(false)
+}
+
+/// Whether the command acts on an account or this computer, so that it needs
+/// no repository.
+pub(super) fn needs_no_repository(args: &[OsString]) -> bool {
+    let args: Vec<_> = args.iter().map(|arg| arg.to_string_lossy()).collect();
+    let words: Vec<&str> = args.iter().map(AsRef::as_ref).collect();
+    acts_on_no_repository(&words)
+}
+
+/// Whether `GH_REPO` decides which repository the command writes to.
+pub(super) fn reads_gh_repo(args: &[OsString]) -> bool {
+    command_head(args)
+        .is_some_and(|(verb, _, _)| verb == "api" || REPOSITORY_VERBS.contains(&verb.as_str()))
+}
+
+/// Whether the checkout has no say in what the command writes to: it needs no
+/// repository, or it is an API call whose endpoint names one.
+pub(super) fn needs_no_checkout(args: &[OsString]) -> bool {
+    let args: Vec<_> = args.iter().map(|arg| arg.to_string_lossy()).collect();
+    let words: Vec<&str> = args.iter().map(AsRef::as_ref).collect();
+    let named = || {
+        matches!(head(&words), Some(("api", _)))
+            && endpoint_shows_its_target(&words)
+            && api_endpoint(&words).is_some_and(|endpoint| !contains_placeholder(endpoint))
+    };
+    acts_on_no_repository(&words) || named()
+}
+
+fn acts_on_no_repository(words: &[&str]) -> bool {
+    match head(words) {
+        Some(("api", _)) => {
+            endpoint_shows_its_target(words)
+                && api_endpoint(words).is_some_and(|endpoint| {
+                    with_path_segments(api_path(endpoint), |segments| segments[0] != "repos")
+                        .unwrap_or(false)
+                })
+        }
+        Some((verb, rest)) => {
+            let tuple = format!("{verb} {}", rest.first().unwrap_or(&""));
+            OTHER_VERBS.contains(&verb) || ACCOUNT_WRITE_TUPLES.contains(&tuple.as_str())
+        }
+        None => false,
+    }
+}
+
+/// The command word and what follows it, without flags in front of it.
+fn head<'a, 'b>(words: &'b [&'a str]) -> Option<(&'a str, &'b [&'a str])> {
+    let owned: Vec<OsString> = words.iter().map(OsString::from).collect();
+    let (_, _, index) = command_head(&owned)?;
+    Some((words[index], &words[index + 1..]))
+}
+
+fn gh_repo() -> Option<String> {
+    std::env::var_os("GH_REPO")
+        .map(|value| value.to_string_lossy().trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+enum Named {
+    Repository(String),
+    /// A repository on a host that isn't github.com by its name.
+    OtherHost(Option<String>),
+    Unreadable,
+}
+
+fn read(value: &str) -> Named {
+    match address(value) {
+        Address::GitHub(path) | Address::Path(path) => {
+            repository_path_key(path).map_or(Named::Unreadable, Named::Repository)
+        }
+        Address::OtherHost(path) if path.trim_matches('/').is_empty() => Named::Unreadable,
+        Address::OtherHost(path) => Named::OtherHost(last_two(path)),
+    }
+}
+
+/// The repository that the last two parts of a path would name.
+pub(super) fn last_two(path: &str) -> Option<String> {
+    let path = path.trim_end_matches('/');
+    let start = path
+        .rmatch_indices('/')
+        .nth(1)
+        .map_or(0, |(index, _)| index + 1);
+    repository_path_key(&path[start..])
+}
+
+/// The value of the last `-R` or `--repo`, which is the one that counts, and
+/// whether it surely is that flag and not the value of another one.
+fn explicit<'a>(words: &[&'a str]) -> Option<(&'a str, bool)> {
+    let mut found = None;
+    let mut index = 0;
+    while index < words.len() && words[index] != "--" {
+        let sure = index == 0 || {
+            let before = words[index - 1];
+            !before.starts_with('-') || before.contains('=') || SWITCHES.contains(&before)
+        };
+        let word = words[index];
+        if matches!(word, "-R" | "--repo") {
+            found = Some((words.get(index + 1).copied().unwrap_or(""), sure));
+            index += 1;
+        } else if let Some(value) = attached_repo_value(word) {
+            found = Some((value, sure));
+        }
+        index += 1;
+    }
+    found
+}
+
+/// Every part of an argument that can be a value of its own: the argument, what
+/// follows `=`, what is joined to a short flag, and the entries of a list.
+fn spellings(word: &str) -> Vec<&str> {
+    let mut parts = vec![word];
+    if let Some((_, value)) = word.split_once('=') {
+        parts.push(value);
+    }
+    let address = word.len() <= LONGEST_ADDRESS && !word.contains(char::is_whitespace);
+    if address && word.starts_with('-') && !word.starts_with("--") {
+        parts.extend(word.char_indices().skip(2).map(|(index, _)| &word[index..]));
+    }
+    parts.into_iter().flat_map(|part| part.split(',')).collect()
+}
+
+/// The repository at the start of an `owner/name` or a github.com address.
+fn repository_in(word: &str) -> Option<String> {
+    let word = word.trim();
+    if word.contains(char::is_whitespace) || word.len() > LONGEST_ADDRESS {
+        return None;
+    }
+    let path = match address(word) {
+        Address::GitHub(path) => path.trim_start_matches('/'),
+        // A path on this computer names no repository.
+        Address::Path(path) if !path.starts_with(['/', '.', '~']) => path,
+        Address::OtherHost(_) if !word.contains([':', '@']) => word,
+        Address::Path(_) | Address::OtherHost(_) => return None,
+    };
+    let path = path.split(['?', '#', '@', ':']).next().unwrap_or(path);
+    let path = aft_base::percent_decode::percent_decode(path)?;
+    let mut parts = path.split('/').filter(|part| !part.is_empty());
+    repository_path_key(&format!("{}/{}", parts.next()?, parts.next()?))
+}
+
+/// A bot's repository anywhere in an API path, such as
+/// `/orgs/<org>/teams/<team>/repos/<owner>/<name>`.
+fn in_api_word(word: &str, bots: &known::Bots) -> Option<String> {
+    let value = word.split_once('=').map_or(word, |(_, value)| value);
+    [word, value].into_iter().find_map(|word| {
+        if word.contains(char::is_whitespace) || word.len() > LONGEST_ADDRESS {
+            return None;
+        }
+        with_path_segments(api_path(word), |segments| {
+            segments
+                .windows(2)
+                .filter_map(|pair| repository_path_key(&pair.join("/")))
+                .find(|repository| bots.has(repository))
+        })
+        .flatten()
+    })
+}
+
+fn in_text(text: &str, bots: &known::Bots) -> Option<String> {
+    let text = text.to_ascii_lowercase();
+    let continues =
+        |byte: Option<&u8>| byte.is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'-');
+    bots.names()
+        .find(|name| {
+            text.match_indices(name).any(|(start, _)| {
+                let bytes = text.as_bytes();
+                !continues(start.checked_sub(1).and_then(|index| bytes.get(index)))
+                    && !continues(bytes.get(start + name.len()))
+            })
+        })
+        .map(str::to_string)
+}
+
+/// The path of an API endpoint that is given as a full address.
+fn api_path(endpoint: &str) -> &str {
+    match endpoint.split_once("://") {
+        Some((_, rest)) => rest.split_once('/').map_or("", |(_, path)| path),
+        None => endpoint,
+    }
+}
+
+/// The endpoint of a `gh api` call, or `None` when a flag in front of it isn't
+/// known: its value would look like the endpoint.
+fn api_endpoint<'a>(words: &[&'a str]) -> Option<&'a str> {
+    let (_, rest) = head(words)?;
+    let mut rest = rest.iter();
+    while let Some(word) = rest.next() {
+        if !word.starts_with('-') {
+            return Some(word);
+        }
+        if API_VALUE_FLAGS.contains(word) {
+            rest.next()?;
+            continue;
+        }
+        let known = API_SWITCHES.contains(word)
+            || API_VALUE_FLAGS.iter().any(|flag| {
+                word.strip_prefix(flag)
+                    .is_some_and(|value| !flag.starts_with("--") || value.starts_with('='))
+            });
+        if !known {
+            return None;
+        }
+    }
+    None
+}

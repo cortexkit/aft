@@ -1285,6 +1285,11 @@ pub(super) async fn handle_control_request(
                             );
                             if response.success {
                                 job_gh_shim.store(ctx.config().github.shim, Ordering::Release);
+                                if ctx.config().github.shim_automatic {
+                                    crate::gh_shim_speech::service::learn_in_background(
+                                        &ctx.storage_dir(),
+                                    );
+                                }
                                 output_identity.output_scope.get_or_init(|| {
                                     Arc::new(crate::output_store::OutputScope::new(
                                         ctx,

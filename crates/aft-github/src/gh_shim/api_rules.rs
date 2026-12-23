@@ -144,11 +144,7 @@ pub(super) fn targets_pull_patch(args: &[OsString]) -> bool {
     if verb != "api" {
         return false;
     }
-    parse_api_request_shape(&args[index..], |value| {
-        matches!(value, "--hostname" | "--header" | "-H" | "--cache")
-            || is_separate_api_output_filter(value)
-    })
-    .is_some_and(|shape| {
+    api_request_shape(&args[index..]).is_some_and(|shape| {
         shape.method.as_deref() == Some(PULL_EDIT_METHOD)
             && matches_segment_glob(
                 PULL_EDIT_PATH_GLOB,
@@ -180,22 +176,16 @@ impl ApiRequestShape {
 }
 
 pub(super) fn api_request_shape(args: &[OsString]) -> Option<ApiRequestShape> {
-    let shape = parse_api_request_shape(args, |_| false);
-    if shape
-        .as_ref()
-        .is_some_and(|shape| is_graphql_endpoint(&shape.path))
-        || !args
-            .iter()
-            .any(|arg| arg.to_str().is_some_and(is_separate_api_output_filter))
-    {
-        return shape;
-    }
-    // A filter can precede `graphql`, so its value is not necessarily the
-    // endpoint. Only GraphQL uses this fallback; its readers check the full
-    // argument list and decide whether the filter is allowed.
-    parse_api_request_shape(args, is_separate_api_output_filter)
-        .filter(|shape| is_graphql_endpoint(&shape.path))
-        .or(shape)
+    parse_api_request_shape(args, takes_a_value)
+}
+
+/// Flags whose next argument is their value and not the endpoint. The method
+/// and the fields are read apart from these.
+fn takes_a_value(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--hostname" | "--header" | "-H" | "--cache" | "--preview" | "-p"
+    ) || is_separate_api_output_filter(flag)
 }
 
 /// Extract only GraphQL documents whose bytes are visible in argv and cannot

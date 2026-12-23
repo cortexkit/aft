@@ -318,7 +318,7 @@ mod tests {
                     .is_some_and(|description| description.contains("{env:NAME}")));
                 continue;
             }
-            // The search defaults changed; the shipped schema pins their new descriptions.
+            // These defaults changed; the shipped schema pins their new descriptions.
             if key.1 == "description"
                 && [
                     ".semantic.backend",
@@ -326,6 +326,7 @@ mod tests {
                     ".search.rerank",
                     ".search.rerank.backend",
                     ".search.rerank.model",
+                    ".github.shim",
                 ]
                 .iter()
                 .any(|suffix| key.0.ends_with(suffix))

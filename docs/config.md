@@ -677,7 +677,7 @@ Omit an optional setting instead of using `null`.
 
   // User-only GitHub integration gates.
   "github": {
-    "shim": true,    // Interpose the governed gh shim in agent child PATHs.
+    "shim": true,    // Govern gh in every repository. Leave it out to govern only where a bot is connected.
     "read": false,   // Enable issue:// and pr:// reads, outlines, and zooms.
     "write": false   // Create and edit conversation comments (implies read).
   },
@@ -773,7 +773,7 @@ argument's behavior.
 
 ## GitHub integration
 
-The user-only `github` block controls the AFT GitHub integrations. `shim`, `read`, and `write` all default to `false`. With the shim off, AFT does not put it on agent shells' `PATH`; commands use the real `gh` under your login. Set `github.shim: true` to opt in to [governed GitHub routing](gh-shim.md). GitHub capabilities never unregister host tools. Project `github` blocks are ignored with a configuration warning because repositories cannot grant themselves network-backed capabilities or vary host-wide tool descriptions.
+The user-only `github` block controls the AFT GitHub integrations. `read` and `write` default to `false`. Without `shim`, agents write as a bot in the repositories that have one, and `gh` works as usual everywhere else ([details](gh-shim.md#without-a-setting)). `github.shim: true` applies [governed GitHub routing](gh-shim.md) to every repository, so bot commands are refused where no bot is connected. With `github.shim: false`, AFT never puts the shim on agent shells' `PATH`; commands use the real `gh` under your login. On Windows, no setting means `false`. GitHub capabilities never unregister host tools. Project `github` blocks are ignored with a configuration warning because repositories cannot grant themselves network-backed capabilities or vary host-wide tool descriptions.
 
 ```jsonc
 {

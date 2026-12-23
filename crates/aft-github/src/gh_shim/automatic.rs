@@ -1,0 +1,326 @@
+//! The shim while nobody set `github.shim`.
+//!
+//! It then governs `gh` only where a repository has a bot, whichever agent the
+//! bot belongs to. Everywhere else a command runs as if AFT were not there.
+//! `github.shim: true` (every repository) and `false` (never) always win.
+//!
+//! "Has a bot" is what Service Connections said last, see
+//! [`live_owners::known`]. Its silence never changes that: while a repository
+//! is known to have a bot and the current owner cannot be read, a write is
+//! refused and does not become the person's. The same holds for a write whose
+//! repository the shim can't tell.
+//!
+//! Two processes take part. The daemon puts the shim on a shell's `PATH` once
+//! any bot is known and marks the shell with [`AUTOMATIC_ENV`]. The shim then
+//! decides for each command by the repository the command is aimed at.
+
+use std::cell::Cell;
+use std::sync::OnceLock;
+
+use super::live_owners::known;
+use super::*;
+use crate::config::GithubConfig;
+
+mod aliases;
+mod credentials;
+mod named;
+mod target;
+
+/// Marks a shell that got the shim without a setting. A shell can set it too,
+/// so it counts only without the marker of an explicit `github.shim: true`.
+pub const AUTOMATIC_ENV: &str = "AFT_GH_SHIM_AUTOMATIC";
+/// The daemon's connection file for such a shell. An explicit setting comes
+/// with a configuration file that names it; here there may be none.
+pub const CONNECTION_FILE_ENV: &str = "AFT_GH_SHIM_CONNECTION_FILE";
+
+/// The state folder of the daemon that marked such a shell.
+pub const STATE_DIR_ENV: &str = "AFT_GH_SHIM_AUTOMATIC_STATE_DIR";
+
+static DAEMON_CONNECTION: OnceLock<PathBuf> = OnceLock::new();
+
+/// Note the connection file this daemon module was started with.
+pub(super) fn note_daemon_connection(path: &Path) {
+    let _ = DAEMON_CONNECTION.set(path.to_path_buf());
+}
+
+/// Whether shells get the shim although nobody set it: a bot is connected.
+pub fn in_the_way(config: &GithubConfig) -> bool {
+    !config.shim && config.shim_automatic && live_owners::for_daemon().knows_a_bot()
+}
+
+/// Whether a main agent's shell gets the shim, by setting or automatically.
+pub fn interposed(config: &GithubConfig) -> bool {
+    config.shim || in_the_way(config)
+}
+
+/// Whether a worker's shell gets the read broker. Without a setting it needs
+/// the current list, because a worker may only read as the bot.
+pub fn serves_workers(config: &GithubConfig) -> bool {
+    config.shim || (in_the_way(config) && live_owners::for_daemon().has_list())
+}
+
+/// The variables of a main agent's shell that got the shim automatically.
+pub fn shell_environment() -> Vec<(&'static str, String)> {
+    let state = StatePaths::process_root();
+    let mut environment = vec![
+        (AUTOMATIC_ENV, "1".to_string()),
+        (STATE_DIR_ENV, state.to_string_lossy().into_owned()),
+    ];
+    if let Some(path) = DAEMON_CONNECTION.get() {
+        environment.push((CONNECTION_FILE_ENV, path.to_string_lossy().into_owned()));
+    }
+    environment
+}
+
+thread_local! {
+    static LAUNCHING: Cell<bool> = const { Cell::new(false) };
+    static OWNER_UNREAD: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Sets one of the switches above until it is dropped.
+pub struct Switched(&'static std::thread::LocalKey<Cell<bool>>, bool);
+
+impl Switched {
+    fn on(switch: &'static std::thread::LocalKey<Cell<bool>>, value: bool) -> Self {
+        Self(switch, switch.replace(value))
+    }
+}
+
+impl Drop for Switched {
+    fn drop(&mut self) {
+        self.0.set(self.1);
+    }
+}
+
+/// While this lives, a command that starts on this thread prepares its bot
+/// writes for the given configuration.
+pub fn launch(config: &GithubConfig) -> Switched {
+    Switched::on(&LAUNCHING, !config.shim && config.shim_automatic)
+}
+
+pub(crate) fn launching() -> bool {
+    LAUNCHING.get()
+}
+
+/// Whether this process is the shim in a shell that got it automatically. A
+/// jailed worker never counts: it has no `gh` of the person's, setting or not.
+pub(super) fn active() -> bool {
+    enable_gate::automatic_marker() && !native_guard::native_sandbox_active()
+}
+
+/// Whether AFT marked this shell or tool as a worker's.
+pub(super) fn worker_marked() -> bool {
+    std::env::var_os(crate::gh_shim_paths::GH_SHIM_WORKER_ENV).is_some()
+}
+
+/// The state folder of the AFT that marked this shell. The shell's own
+/// `HOME` or `XDG_STATE_HOME` can lead to another one.
+pub(super) fn state_dir() -> Option<PathBuf> {
+    if !enable_gate::automatic_marker() {
+        return None;
+    }
+    crate::environment::non_empty_os_var(STATE_DIR_ENV)
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+}
+
+/// The daemon's connection file, where the configuration names none.
+pub(super) fn connection_file() -> Option<PathBuf> {
+    if !active() {
+        return None;
+    }
+    let path = crate::environment::non_empty_os_var(CONNECTION_FILE_ENV).map(PathBuf::from)?;
+    path.is_absolute().then_some(path)
+}
+
+/// Whether this command's repository is known to have a bot whose owner cannot
+/// be read now. The list then counts as unread, whatever the file says.
+pub(super) fn owner_unread() -> bool {
+    OWNER_UNREAD.get()
+}
+
+/// What the shim does with a command in an automatic shell.
+pub(super) enum Route {
+    /// No bot is involved: run the real `gh`, untouched.
+    Plain,
+    /// The repository has a bot: go on as with `github.shim: true`.
+    Governed(Switched),
+    /// The command may write to a repository with a bot, but the governed path
+    /// would read another target or none.
+    Refused(String),
+}
+
+/// Decide the route, or `None` when the shell got the shim by a setting.
+pub(super) fn route(args: &[OsString], paths: &StatePaths, cwd: &Path) -> Option<Route> {
+    if !active() {
+        return None;
+    }
+    let worker = worker_marked();
+    if !worker && credentials::asked_by_git(args) {
+        return Some(Route::Plain);
+    }
+    let bots = known::Bots::read(&paths.root);
+    let decision = if bots.any() {
+        decide(args, cwd, &bots, 0)
+    } else {
+        Decision::Plain
+    };
+    Some(match decision {
+        // A worker writes and reads only as the bot. The governed path refuses
+        // it wherever that isn't possible.
+        Decision::Plain if worker => Route::Governed(Switched::on(&OWNER_UNREAD, false)),
+        Decision::Plain => Route::Plain,
+        Decision::Governed { unread } => Route::Governed(Switched::on(&OWNER_UNREAD, unread)),
+        Decision::Refused(text) => Route::Refused(text),
+    })
+}
+
+/// From the least to the most careful one.
+#[derive(Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum Decision {
+    Plain,
+    Governed { unread: bool },
+    Refused(String),
+}
+
+impl Decision {
+    fn by(bot: known::Bot) -> Self {
+        match bot {
+            known::Bot::None => Self::Plain,
+            known::Bot::Listed => Self::Governed { unread: false },
+            known::Bot::Unread => Self::Governed { unread: true },
+        }
+    }
+
+    /// `gh` would write to a repository that the shim can't tell. The refusal
+    /// advises `GH_REPO`, so a command that ignores it goes on as with a setting
+    /// and gets the refusal that fits it. So does the operator bypass, which is
+    /// refused there or leaves an audit line.
+    fn unsure(args: &[OsString], like: Option<&str>) -> Self {
+        if native_guard::operator_bypass_requested() || !named::reads_gh_repo(args) {
+            Self::Governed { unread: false }
+        } else {
+            Self::Refused(live_owners::target_unread(&write_command(args), like))
+        }
+    }
+}
+
+/// An alias counts as the command it stands for. That it is an alias stays: the
+/// governed path runs none.
+fn decide(args: &[OsString], cwd: &Path, bots: &known::Bots, depth: usize) -> Decision {
+    let own = decide_command(args, cwd, bots);
+    let behind = match aliases::of(args) {
+        aliases::Alias::None => return own,
+        aliases::Alias::Command(command) if depth < 8 => decide(&command, cwd, bots, depth + 1),
+        // The governed path runs no alias, whatever stands behind it.
+        aliases::Alias::Command(_) | aliases::Alias::Unreadable => {
+            Decision::Governed { unread: false }
+        }
+        aliases::Alias::Shell(text) => {
+            let words: Vec<_> = text.split_whitespace().map(OsString::from).collect();
+            named::bot(&words, bots).map_or(Decision::Plain, |repository| {
+                Decision::by(bots.of(&repository))
+            })
+        }
+    };
+    own.max(behind)
+}
+
+fn decide_command(args: &[OsString], cwd: &Path, bots: &known::Bots) -> Decision {
+    let has_bot = |repository: &str| bots.has(repository);
+    if is_unbound_safe(args) {
+        // A read may run as the person anywhere, so a wrong guess does no harm.
+        let repository = match TargetRepository::from_invocation(args).named() {
+            Some(named) => canonical_repository_key(named),
+            None => match target::checkout(cwd, &has_bot) {
+                target::Checkout::Of { gh, origin } if origin.as_ref() == Some(&gh) => Some(gh),
+                _ => None,
+            },
+        };
+        return repository.map_or(Decision::Plain, |repository| {
+            Decision::by(bots.of(&repository))
+        });
+    }
+    if let Some(repository) = named::bot(args, bots) {
+        return Decision::by(bots.of(&repository));
+    }
+    if bots.lost() {
+        // Any repository may have a bot, and this command names none.
+        return match target::checkout(cwd, &has_bot) {
+            target::Checkout::Of { .. } => Decision::Governed { unread: true },
+            _ if named::needs_no_repository(args) => Decision::Plain,
+            _ => Decision::Refused(live_owners::owner_unread(&write_command(args), None)),
+        };
+    }
+    match named::elsewhere(args, bots) {
+        named::Elsewhere::Yes => return Decision::Plain,
+        named::Elsewhere::Unreadable(like) => return Decision::unsure(args, like.as_deref()),
+        named::Elsewhere::No => {}
+    }
+    match target::checkout(cwd, &has_bot) {
+        target::Checkout::Of { gh, origin } if has_bot(&gh) => {
+            if origin.as_ref() == Some(&gh) {
+                return Decision::by(bots.of(&gh));
+            }
+            // The governed path would take `origin`, not this repository.
+            return Decision::Refused(live_owners::other_remote(&write_command(args), &gh));
+        }
+        // This may be a bot's checkout. What the command writes to is clear, so
+        // the governed path can say why it refuses.
+        target::Checkout::Maybe(_) | target::Checkout::Unreadable
+            if named::needs_no_checkout(args) =>
+        {
+            return Decision::Governed { unread: false };
+        }
+        target::Checkout::Maybe(like) => return Decision::unsure(args, Some(&like)),
+        target::Checkout::Unreadable => return Decision::unsure(args, None),
+        target::Checkout::Of { .. } | target::Checkout::None => {}
+    }
+    if named::hides_its_repository(args) {
+        return Decision::unsure(args, None);
+    }
+    Decision::Plain
+}
+
+type NativeDispatch<'a> = dyn FnMut(
+        Option<&manifest_guard::ManifestGuard<'_>>,
+        &[OsString],
+        &relay_client::CommandRelay,
+    ) -> i32
+    + 'a;
+
+/// Take the route of a command that starts, or return how it already ended.
+/// The result must live while a governed command runs.
+pub(super) fn enter(
+    args: &[OsString],
+    paths: &StatePaths,
+    native: &mut NativeDispatch<'_>,
+) -> Result<Option<Switched>, i32> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    match route(args, paths, &cwd) {
+        None => Ok(None),
+        Some(Route::Governed(owner)) => Ok(Some(owner)),
+        Some(Route::Refused(text)) => Err(refuse(RefusalCode::UnboundTarget, &text)),
+        Some(Route::Plain) => Err(native(
+            None,
+            args,
+            &relay_client::CommandRelay::from_process(),
+        )),
+    }
+}
+
+/// End as a shell does that finds no `gh`.
+pub(super) fn gh_not_found() -> i32 {
+    eprintln!("gh: command not found");
+    127
+}
+
+#[cfg(test)]
+#[path = "automatic_record_tests.rs"]
+mod record_tests;
+#[cfg(test)]
+#[path = "automatic_target_tests.rs"]
+mod target_tests;
+#[cfg(test)]
+#[path = "automatic_tests.rs"]
+mod tests;

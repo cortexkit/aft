@@ -109,6 +109,55 @@ fn parent_process() -> (Option<u32>, Option<String>) {
     (Some(pid as u32), executable_name(pid))
 }
 
+/// The programs that started this one, the nearest first, at most two.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn ancestors() -> Vec<String> {
+    let (parent, name) = parent_process();
+    let caller = parent
+        .and_then(|pid| parent_of(pid as libc::pid_t))
+        .and_then(executable_name);
+    name.into_iter().chain(caller).collect()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(super) fn ancestors() -> Vec<String> {
+    parent_process().1.into_iter().collect()
+}
+
+#[cfg(target_os = "linux")]
+fn parent_of(pid: libc::pid_t) -> Option<libc::pid_t> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("PPid:"))?
+        .trim()
+        .parse()
+        .ok()
+        .filter(|pid| *pid > 0)
+}
+
+#[cfg(target_os = "macos")]
+fn parent_of(pid: libc::pid_t) -> Option<libc::pid_t> {
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: the call receives a writable buffer of the supplied length.
+    let read = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if read != size {
+        return None;
+    }
+    // SAFETY: the kernel filled the whole structure.
+    let parent = unsafe { info.assume_init() }.pbi_ppid;
+    libc::pid_t::try_from(parent).ok().filter(|pid| *pid > 0)
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn executable_basename(path: &std::path::Path) -> Option<String> {
     path.file_name()

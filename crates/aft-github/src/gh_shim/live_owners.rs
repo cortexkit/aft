@@ -2,8 +2,9 @@
 //!
 //! The signed command list names an owner per repository, but nobody signs a
 //! new list when a bot is connected or moved. When Service Connections offers
-//! [`CAPABILITY`], its list is therefore the only source of ownership, and the
-//! signed list keeps deciding only which commands exist and in which class.
+//! [`CAPABILITY`], its list is therefore the only source of ownership. The
+//! commands and their classes come from the list built into AFT then, and the
+//! signed list has no effect.
 //!
 //! The daemon keeps the list in memory and writes it to [`FILE_NAME`] beside
 //! the shim's other state, for the short-lived shim processes and for its own
@@ -27,11 +28,14 @@ use super::{
 };
 use crate::gh_shim_relay::facade_reply;
 
+mod files;
+pub(super) mod known;
 mod texts;
 mod unread;
+pub(crate) use texts::belongs_to_another;
 pub(super) use texts::{
     auth_status_bound, auth_status_unbound, no_bot_for_ticket, no_possible_bot, not_bot_bound,
-    owner_unread,
+    other_remote, owner_unread, target_unread,
 };
 pub(super) use unread::owner_required;
 
@@ -50,7 +54,7 @@ const SETTLED_FOR: Duration = Duration::from_secs(5 * 60);
 const DESCRIBE_AGAIN_AFTER: Duration = Duration::from_secs(60);
 
 /// Where the owners in a resolved [`Manifest`] come from. It is never
-/// serialized: a stored or compared manifest is always the signed one.
+/// serialized.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) enum OwnerSource {
     #[default]
@@ -139,8 +143,7 @@ impl OwnerView {
         matches!(self, Self::Live(_))
     }
 
-    /// Put the live owners into a manifest that already passed every check of
-    /// the signed list.
+    /// Put the live owners into a list of commands.
     pub(super) fn apply(&self, manifest: &mut Manifest) {
         match self {
             Self::SignedList => {}
@@ -241,6 +244,8 @@ struct FileRecord {
 pub(super) fn view(paths: &StatePaths) -> OwnerView {
     if paths.daemon_trust {
         for_root(&paths.root).view()
+    } else if super::automatic::owner_unread() {
+        OwnerView::Live(None)
     } else {
         OwnerView::read(&paths.root.join(FILE_NAME))
     }
@@ -253,7 +258,8 @@ pub(super) fn view(paths: &StatePaths) -> OwnerView {
 /// later until the record expires. A record made under other owners is already
 /// left out (`rung_cache::for_target`), but this one may also come from another
 /// checkout, and only this one has a bot. The signed list has always waited for
-/// the expiry then; an owner from Service Connections counts at once.
+/// the expiry then; an owner from Service Connections counts at once. So does
+/// the built-in list, which an older AFT without a signed list did not have.
 pub(super) fn cached_rung_holds(
     paths: &StatePaths,
     record: &RungRecord,
@@ -263,7 +269,10 @@ pub(super) fn cached_rung_holds(
 ) -> bool {
     let unbound = record
         .inputs
-        .contains_key(R2Reason::AgentBindingUnavailable.diagnostic());
+        .contains_key(R2Reason::AgentBindingUnavailable.diagnostic())
+        || record
+            .inputs
+            .contains_key(R2Reason::ManifestUnavailable.diagnostic());
     if record.rung != Rung::R3 && !(unbound && view(paths).is_live()) {
         return true;
     }
@@ -309,6 +318,10 @@ impl Observed {
 #[derive(Default)]
 struct State {
     view: OwnerView,
+    known: known::Known,
+    /// The answer of Service Connections while it is older than the last list.
+    older: Option<known::Older>,
+    disk: files::Disk,
     /// `role.describe` calls are numbered when they are sent, so an answer
     /// that arrives after a newer one cannot change the mode back.
     describes_sent: u64,
@@ -342,13 +355,16 @@ static OWNERS: LazyLock<Mutex<HashMap<PathBuf, Arc<LiveOwners>>>> = LazyLock::ne
 pub(crate) fn for_root(root: &Path) -> Arc<LiveOwners> {
     let mut owners = OWNERS.lock().unwrap_or_else(PoisonError::into_inner);
     Arc::clone(owners.entry(root.to_path_buf()).or_insert_with(|| {
-        let path = root.join(FILE_NAME);
+        let disk = files::Disk::load(root);
+        let (view, known) = known::load(root);
         Arc::new(LiveOwners {
             state: Mutex::new(State {
-                view: OwnerView::read(&path),
+                view,
+                known,
+                disk,
                 ..State::default()
             }),
-            path,
+            path: root.join(FILE_NAME),
             reading: tokio::sync::Mutex::default(),
         })
     }))
@@ -368,6 +384,21 @@ pub fn forget_for_test(root: &Path) {
         .remove(root);
 }
 
+/// Make the daemon's memory and file say what `file` says, or that the signed
+/// list decides, as an answer from Service Connections does.
+#[cfg(any(test, feature = "test-support"))]
+pub fn decide_for_test(root: &Path, file: Option<&Value>) {
+    let owners = for_root(root);
+    let mut state = owners.state();
+    state.view = file.map_or(OwnerView::SignedList, |file| {
+        OwnerView::decode(file.to_string().as_bytes())
+    });
+    if let OwnerView::Live(Some(list)) = state.view.clone() {
+        state.learn(&list, Instant::now());
+    }
+    owners.publish(&mut state);
+}
+
 /// Make the newest description of a state directory a failed one.
 #[cfg(any(test, feature = "test-support"))]
 pub fn fail_describe_for_test(root: &Path) {
@@ -382,6 +413,27 @@ impl LiveOwners {
 
     pub(crate) fn view(&self) -> OwnerView {
         self.state().view.clone()
+    }
+
+    #[cfg(test)]
+    pub(super) fn answered_at(&self, list: &Arc<OwnerList>, now: Instant) {
+        let mut state = self.state();
+        state.learn(list, now);
+        state.view = OwnerView::Live(Some(Arc::clone(list)));
+    }
+
+    /// Whether any repository is known to have a bot.
+    pub(crate) fn knows_a_bot(&self) -> bool {
+        let state = self.state();
+        known::any(&state.view, &state.known)
+    }
+
+    /// Whether this repository is known by its name to have a bot.
+    pub(crate) fn names_bot_of(&self, repository: &str) -> bool {
+        let state = self.state();
+        let names = |list: &OwnerList| list.owner(repository).is_some();
+        matches!(&state.view, OwnerView::Live(Some(list)) if names(list))
+            || matches!(&state.known, known::Known::List(list) if names(list))
     }
 
     pub(crate) fn has_list(&self) -> bool {
@@ -411,13 +463,13 @@ impl LiveOwners {
                 );
                 state.view = OwnerView::SignedList;
                 state.settled.clear();
-                self.publish(&state);
+                self.publish(&mut state);
             }
         } else if !state.view.is_live() {
             // Say so before the first list is read: until then, the owner of a
             // repository isn't known and must not come from the signed list.
             state.view = OwnerView::Live(None);
-            self.publish(&state);
+            self.publish(&mut state);
         }
         offered
     }
@@ -433,8 +485,20 @@ impl LiveOwners {
     /// by now is not known. Live ownership stays as it was last known, so there
     /// is nothing to find out then. A `true` counts as the attempt.
     pub(crate) fn describe_again(&self, now: Instant) -> bool {
+        self.describe_due(now, false)
+    }
+
+    /// The same when nothing else asks: without a signed list, a shell start is
+    /// the first to need an answer, so none at all counts as unknown, too.
+    pub(crate) fn describe_first(&self, now: Instant) -> bool {
+        self.describe_due(now, true)
+    }
+
+    fn describe_due(&self, now: Instant, first: bool) -> bool {
         let mut state = self.state();
-        let unknown = !state.view.is_live() && state.describe_failed > state.describe_applied;
+        let unknown = !state.view.is_live()
+            && (state.describe_failed > state.describe_applied
+                || (first && state.describe_applied == 0));
         let waited = state
             .described_again
             .is_none_or(|last| now.saturating_duration_since(last) >= DESCRIBE_AGAIN_AFTER);
@@ -455,7 +519,9 @@ impl LiveOwners {
             OwnerView::SignedList => false,
             OwnerView::Live(None) => true,
             OwnerView::Live(Some(list)) => {
-                list.generation != observed.generation
+                state.known == known::Known::Lost
+                    || state.older_list_due(now)
+                    || list.generation != observed.generation
                     || (list.rows_of(&observed.agent) != observed.rows
                         && !state
                             .settled
@@ -496,14 +562,16 @@ impl LiveOwners {
         }
         match outcome {
             Ok(list) => {
-                if !matches!(&state.view, OwnerView::Live(Some(current)) if **current == list) {
+                let list = Arc::new(list);
+                state.learn(&list, Instant::now());
+                if !matches!(&state.view, OwnerView::Live(Some(current)) if *current == list) {
                     crate::slog_info!(
                         "gh_shim: Service Connections decides who owns a repository: {} repositories, generation {}",
                         list.owners.len(),
                         list.generation
                     );
                     state.settled.clear();
-                    state.view = OwnerView::Live(Some(Arc::new(list)));
+                    state.view = OwnerView::Live(Some(list));
                 }
             }
             Err(reason) => {
@@ -517,67 +585,8 @@ impl LiveOwners {
                 }
             }
         }
-        self.publish(&state);
+        self.publish(&mut state);
     }
-
-    /// Repair a file that was deleted or changed since the daemon wrote it, and
-    /// remove one that it never wrote. Shells follow any file they find, also
-    /// while the signed list decides.
-    pub(crate) fn restore_file(&self) {
-        self.publish(&self.state());
-    }
-
-    /// Make the file say what the memory says. The state lock is held, so files
-    /// are written in the order the memory changed.
-    fn publish(&self, state: &State) {
-        let result = match state.view.encode() {
-            None => match fs::remove_file(&self.path) {
-                Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-                _ => Ok(()),
-            },
-            Some(bytes) if bytes.len() as u64 > MAX_FILE_BYTES => {
-                Err(io::Error::other("the list exceeds the file's size limit"))
-            }
-            Some(bytes) => self.replace_file(&bytes),
-        };
-        if let Err(error) = result {
-            crate::slog_warn!("gh_shim: could not update {FILE_NAME}: {error}");
-        }
-    }
-
-    fn replace_file(&self, bytes: &[u8]) -> io::Result<()> {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        if fs::read(&self.path).is_ok_and(|current| current == bytes) {
-            return Ok(());
-        }
-        if let Some(root) = self.path.parent() {
-            crate::private_storage::create_dir_all(root)?;
-        }
-        // Other shells may read the file now, so it appears in one rename.
-        let temporary = self.path.with_extension(format!(
-            "{}-{}.tmp",
-            std::process::id(),
-            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        let result = write_new(&temporary, bytes).and_then(|()| fs::rename(&temporary, &self.path));
-        if result.is_err() {
-            let _ = fs::remove_file(&temporary);
-        }
-        result
-    }
-}
-
-fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut options = crate::private_storage::options();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
-    }
-    let mut file = options.open(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()
 }
 
 /// Give a worker's shell its own copy, written from the daemon's memory. When
@@ -585,7 +594,7 @@ fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
 #[cfg(unix)]
 pub(super) fn seed_worker(source: &Path, worker: &Path) -> io::Result<()> {
     match for_root(source).view().encode() {
-        Some(bytes) => write_new(&worker.join(FILE_NAME), &bytes),
+        Some(bytes) => files::write_new(&worker.join(FILE_NAME), &bytes),
         None => Ok(()),
     }
 }

@@ -405,7 +405,7 @@
       "type": "object",
       "properties": {
         "shim": {
-          "description": "Interpose the governed gh shim in agent child PATHs.",
+          "description": "Not set: agents write on GitHub as a bot wherever one is connected, and use gh as usual everywhere else. On: they can write only where a bot is connected. Off: they always use your own sign-in.",
           "type": "boolean"
         },
         "read": {
@@ -1431,7 +1431,7 @@
             "type": "object",
             "properties": {
               "shim": {
-                "description": "Interpose the governed gh shim in agent child PATHs.",
+                "description": "Not set: agents write on GitHub as a bot wherever one is connected, and use gh as usual everywhere else. On: they can write only where a bot is connected. Off: they always use your own sign-in.",
                 "type": "boolean"
               },
               "read": {

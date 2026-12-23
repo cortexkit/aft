@@ -861,7 +861,9 @@ pub struct RawSubc {
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(default)]
 pub struct RawGithub {
-    #[schemars(description = "Interpose the governed gh shim in agent child PATHs.")]
+    #[schemars(
+        description = "Not set: agents write on GitHub as a bot wherever one is connected, and use gh as usual everywhere else. On: they can write only where a bot is connected. Off: they always use your own sign-in."
+    )]
     pub shim: Option<bool>,
     #[schemars(
         description = "Enable structured issue:// and pr:// reads. github.write=true also enables this to keep comment ordinals visible."
@@ -2580,8 +2582,13 @@ fn merge_trusted_config(base: &mut RawAftConfig, override_config: RawAftConfig) 
     if override_config.backup.is_some() {
         base.backup = override_config.backup;
     }
-    if override_config.github.is_some() {
-        base.github = override_config.github;
+    if let Some(mut github) = override_config.github {
+        // The block replaces the base block, but an explicit setting there must
+        // not turn into "not set", which is a state of its own.
+        github.shim = github
+            .shim
+            .or_else(|| base.github.as_ref().and_then(|base| base.shim));
+        base.github = Some(github);
     }
     if override_config.gh_shim.is_some() {
         base.gh_shim = override_config.gh_shim;
@@ -4185,13 +4192,19 @@ fn resolve_backup_config(raw: Option<&RawBackup>) -> BackupConfig {
     backup
 }
 
+/// Where AFT uses the `gh` shim without a setting. Bots can't write on Windows
+/// yet: the shim offers no bot command there and would only refuse what works
+/// today. Once they can, this line turns the automatic use on there.
+const SHIM_WITHOUT_A_SETTING: bool = !cfg!(windows);
+
 fn resolve_github_config(
     raw: Option<&RawGithub>,
     warnings: &mut Vec<ConfigWarning>,
 ) -> GithubConfig {
     let mut github = GithubConfig::default();
-    if let Some(value) = raw.and_then(|raw| raw.shim) {
-        github.shim = value;
+    match raw.and_then(|raw| raw.shim) {
+        Some(value) => github.shim = value,
+        None => github.shim_automatic = SHIM_WITHOUT_A_SETTING,
     }
     if let Some(value) = raw.and_then(|raw| raw.read) {
         github.read = value;
@@ -6922,6 +6935,47 @@ mod tests {
             assert!(resolved.errors.is_empty(), "{doc}: {:?}", resolved.errors);
             assert_eq!(resolved.config.github.shim, enabled, "{doc}");
         }
+    }
+
+    #[test]
+    fn the_gh_shim_is_automatic_only_while_nobody_set_it() {
+        let github = |doc: &str| {
+            resolve_config_for_harness(
+                &[tier("user", doc)],
+                Some(&crate::harness::Harness::Opencode),
+            )
+            .config
+            .github
+        };
+        let unset = (false, SHIM_WITHOUT_A_SETTING);
+        for (doc, expected) in [
+            ("{}", unset),
+            (r#"{"github":{"read":true}}"#, unset),
+            (r#"{"github":{"shim":true}}"#, (true, false)),
+            (r#"{"github":{"shim":false}}"#, (false, false)),
+            (
+                r#"{"harnesses":{"opencode":{"github":{"shim":true}}}}"#,
+                (true, false),
+            ),
+            // A harness block replaces the base block, but not an explicit setting.
+            (
+                r#"{"github":{"shim":true},"harnesses":{"opencode":{"github":{"read":true}}}}"#,
+                (true, false),
+            ),
+            (
+                r#"{"github":{"shim":false},"harnesses":{"opencode":{"github":{"read":true}}}}"#,
+                (false, false),
+            ),
+            (
+                r#"{"github":{"shim":false},"harnesses":{"opencode":{"github":{"shim":true}}}}"#,
+                (true, false),
+            ),
+        ] {
+            let github = github(doc);
+            assert_eq!((github.shim, github.shim_automatic), expected, "{doc}");
+        }
+        assert_eq!(SHIM_WITHOUT_A_SETTING, !cfg!(windows));
+        assert_eq!(resolve_config(&[]).config.github.shim_automatic, unset.1);
     }
 
     #[test]

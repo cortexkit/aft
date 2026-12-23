@@ -1380,10 +1380,12 @@ pub fn spawn_with_secrets(
     // The ticket lets this command's `gh` shim relay bot writes for the
     // session that spawned it. Dropping it on any early return revokes it; a
     // spawned task's terminal transition revokes it after `bind_task`.
+    let shim_launch = crate::gh_shim::automatic::launch(&config.github);
     let gh_shim_ticket = crate::gh_shim_ticket::PendingTicket::issue_for_project(
         session_id,
         project_root.as_deref(),
     );
+    drop(shim_launch);
     let _speech_ticket = crate::gh_shim_ticket::spawn_ticket_guard(gh_shim_ticket.value());
     crate::gh_shim_ticket::mark_spawn_background(require_background_flag || pty);
     let mut start_view = None;
@@ -1556,7 +1558,7 @@ pub fn spawn_with_secrets(
                 std::time::Instant::now() + hard_kill.limit(),
                 ctx.bash_background().clone(),
                 &mut env,
-                config.github.shim,
+                crate::gh_shim::automatic::serves_workers(&config.github),
             );
             enter_bash_startup_step(BashStartupStep::Environment);
             let mut environment = crate::sandbox_spawn::approved_environment_for_plan(&plan, &env);
