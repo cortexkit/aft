@@ -136,7 +136,7 @@ pub(super) fn route(args: &[OsString], paths: &StatePaths, cwd: &Path) -> Option
     let repository = match target::find(args, cwd, &has_bot) {
         target::Target::Named(repository) => repository,
         target::Target::Checkout { gh, origin } if origin.as_ref() == Some(&gh) => gh,
-        target::Target::Checkout { gh, origin } => {
+        target::Target::Checkout { gh, .. } => {
             // The governed path would take `origin`, not this repository.
             if is_unbound_safe(args) || !has_bot(&gh) {
                 return Some(Route::Plain);

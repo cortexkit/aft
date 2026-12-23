@@ -92,14 +92,15 @@ async fn a_silent_service_connections_holds_no_command_up() {
     let _lock = crate::test_env::process_env_lock();
     let mut options = customer();
     options.slow = Duration::from_secs(8);
-    // The first start asks who decides; the second finds that question open.
+    // It is known to decide, so each start asks it for this agent's bots.
+    options.owner_file = Some(json!({"format_version":1,"generation":4,"repositories":{}}));
     let began = std::time::Instant::now();
     let fixture = Fixture::new_with_options(false, options).await;
     let ticket = start_command(&fixture).await;
     let took = began.elapsed();
-    assert!(took < Duration::from_secs(4), "{took:?}");
+    assert!(took < Duration::from_secs(3), "{took:?}");
     assert!(!provisioned(&ticket));
-    assert!(!mode::interposed(&unset()), "nothing is known yet");
+    assert!(!mode::interposed(&unset()), "no bot is known yet");
 }
 
 /// Also with the setting on: the refusal is the same, only its words are new.

@@ -365,7 +365,7 @@ struct LaunchOptions {
     automatic: bool,
     /// The agent whose bot the repository has, if it isn't this session's.
     owner: Option<String>,
-    /// How long Service Connections takes for each answer about its bots.
+    /// How long Service Connections takes for each answer.
     slow: Duration,
     /// The owners file an earlier daemon left behind.
     owner_file: Option<Value>,
@@ -495,13 +495,13 @@ impl Fixture {
                 aft_engine::test_bridge::bash_remote::gh_shim_relay::tests::fake_daemon_with_reply(
                     Arc::new(move |body, scope| {
                         let args = &body["arguments"];
+                        std::thread::sleep(slow);
                         if body == &json!({"name":"github_read","arguments":{"action":"github.bindings.list"}}) {
                             assert_eq!(scope, None);
                             return server.owner_list();
                         }
                         if body["name"] == "role.describe" {
                             assert_eq!(scope, None);
-                            std::thread::sleep(slow);
                             return server.state.lock().unwrap().description.clone();
                         }
                         if args["op"]
