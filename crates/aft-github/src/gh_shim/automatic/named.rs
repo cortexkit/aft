@@ -226,6 +226,12 @@ pub(super) fn needs_no_repository(args: &[OsString]) -> bool {
     acts_on_no_repository(&words)
 }
 
+/// Whether `GH_REPO` decides which repository the command writes to.
+pub(super) fn reads_gh_repo(args: &[OsString]) -> bool {
+    command_head(args)
+        .is_some_and(|(verb, _, _)| verb == "api" || REPOSITORY_VERBS.contains(&verb.as_str()))
+}
+
 /// Whether the checkout has no say in what the command writes to: it needs no
 /// repository, or it is an API call whose endpoint names one.
 pub(super) fn needs_no_checkout(args: &[OsString]) -> bool {

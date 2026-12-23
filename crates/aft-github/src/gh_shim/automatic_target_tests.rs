@@ -280,6 +280,10 @@ fn every_spelling_of_the_bots_repository_is_read_or_refused() {
     for command in clear {
         assert_eq!(computer.route(&os(command), dir.path()), "governed");
     }
+    // These ignore `GH_REPO`, so naming a repository there wouldn't help.
+    for command in [&["some-extension"][..], &["repo", "delete", "--yes"]] {
+        assert_eq!(computer.route(&os(command), dir.path()), "governed");
+    }
     set_origin(dir.path(), "git@work:example/project.git");
     for command in clear {
         assert_eq!(computer.route(&os(command), dir.path()), "governed");
@@ -338,7 +342,7 @@ fn an_alias_counts_as_the_command_it_stands_for() {
         (&["issue", "say", REPO], "governed"),
         (&["issue", "say", OTHER_REPO], "plain"),
         (&["script"], "governed"),
-        (&["long", "7"], "refused"),
+        (&["long", "7"], "governed"),
         (&["harmless", "7"], "plain"),
         (&["ask"], "refused"),
         (&["no-alias"], "plain"),
@@ -346,6 +350,6 @@ fn an_alias_counts_as_the_command_it_stands_for() {
         assert_eq!(route(args), expected, "{args:?}");
     }
     fs::write(config.path().join("config.yml"), "aliases: [\n").unwrap();
-    assert_eq!(route(&["say", "7"]), "refused", "it may be an alias");
+    assert_eq!(route(&["say", "7"]), "governed", "it may be an alias");
     assert_eq!(run_command(&comment_on(OTHER_REPO)), untouched());
 }

@@ -133,18 +133,21 @@ fn without_a_setting_only_a_repository_with_a_bot_is_governed() {
         comment_on(OTHER_REPO),
         merge(OTHER_REPO),
         os(&["release", "delete", "v1", "--yes", "--repo", OTHER_REPO]),
-        os(&["some-extension", "--repo", OTHER_REPO]),
         os(&["issue", "list", "--repo", OTHER_REPO]),
         os(&["issue", "list", "--repo", REPO]),
     ] {
         assert_eq!(run_command(&command), untouched(), "{command:?}");
     }
-    // An endpoint doesn't take a command out of a checkout, so this one needs a
-    // folder that is none.
+    // Neither an endpoint nor the flag of an extension takes a command out of a
+    // checkout, so these run in a directory that isn't part of one.
     let nowhere = tempfile::tempdir().unwrap();
     let endpoint = "repos/example/other/issues/7/comments";
-    let command = os(&["api", endpoint, "-f", "body=x"]);
-    assert_eq!(computer.route(&command, nowhere.path()), "plain");
+    for command in [
+        &["api", endpoint, "-f", "body=x"][..],
+        &["some-extension", "--repo", OTHER_REPO],
+    ] {
+        assert_eq!(computer.route(&os(command), nowhere.path()), "plain");
+    }
 }
 
 #[test]
@@ -414,7 +417,8 @@ fn an_older_list_counts_after_a_minute() {
     let now = Instant::now();
     let at = |seconds| now + Duration::from_secs(seconds);
     let older = |generation| Arc::new(list(generation, &[]));
-    // An answer that nobody asked for again says nothing about another one.
+    // The first older list came ten minutes ago, but the minute starts again
+    // with a different one.
     owners.answered_at(&older(5), at(0));
     owners.answered_at(&older(2), at(600));
     owners.answered_at(&older(2), at(659));

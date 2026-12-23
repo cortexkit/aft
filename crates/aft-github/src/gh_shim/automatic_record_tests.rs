@@ -118,7 +118,7 @@ fn a_second_aft_process_neither_deletes_nor_replaces_a_newer_list() {
         }
         assert!(second.knows_a_bot(), "it takes the news over");
         refused(&comment_on(REPO));
-        // Its next answer from Service Connections counts as ever.
+        // A newer list that it reads itself replaces the other one.
         second.described(second.describe_started(), true);
         second.list_read(second.read_started(), Ok(list(5, &[OTHER_REPO])));
         assert_eq!(run_command(&comment_on(REPO)), untouched());

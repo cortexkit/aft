@@ -192,11 +192,12 @@ impl Decision {
         }
     }
 
-    /// `gh` would write to a repository that the shim can't tell. The operator
-    /// bypass goes on as with a setting, which refuses it or leaves an audit
-    /// line.
+    /// `gh` would write to a repository that the shim can't tell. The refusal
+    /// advises `GH_REPO`, so a command that ignores it goes on as with a setting
+    /// and gets the refusal that fits it. So does the operator bypass, which is
+    /// refused there or leaves an audit line.
     fn unsure(args: &[OsString], like: Option<&str>) -> Self {
-        if native_guard::operator_bypass_requested() {
+        if native_guard::operator_bypass_requested() || !named::reads_gh_repo(args) {
             Self::Governed { unread: false }
         } else {
             Self::Refused(live_owners::target_unread(&write_command(args), like))
@@ -211,7 +212,10 @@ fn decide(args: &[OsString], cwd: &Path, bots: &known::Bots, depth: usize) -> De
     let behind = match aliases::of(args) {
         aliases::Alias::None => return own,
         aliases::Alias::Command(command) if depth < 8 => decide(&command, cwd, bots, depth + 1),
-        aliases::Alias::Command(_) | aliases::Alias::Unreadable => Decision::unsure(args, None),
+        // The governed path runs no alias, whatever stands behind it.
+        aliases::Alias::Command(_) | aliases::Alias::Unreadable => {
+            Decision::Governed { unread: false }
+        }
         aliases::Alias::Shell(text) => {
             let words: Vec<_> = text.split_whitespace().map(OsString::from).collect();
             named::bot(&words, bots).map_or(Decision::Plain, |repository| {

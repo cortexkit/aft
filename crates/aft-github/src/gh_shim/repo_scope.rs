@@ -67,8 +67,8 @@ fn is_github(authority: &str) -> bool {
 pub(super) fn canonical_repository_key(value: &str) -> Option<String> {
     match address(value) {
         Address::GitHub(path) | Address::Path(path) => repository_path_key(path),
-        // Bindings identify GitHub repositories. A foreign remote is
-        // intentionally unmapped rather than treated as an owner/name string.
+        // Only a repository on github.com can have a bot, so the same name on
+        // another host must not count as that repository.
         Address::OtherHost(_) => None,
     }
 }
