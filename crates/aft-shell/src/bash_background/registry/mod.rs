@@ -160,6 +160,7 @@ mod composition;
 mod git_blob;
 mod recovered_output;
 mod saved_delivery;
+mod saved_task_scan;
 mod session_stop;
 use session_stop::scope_remote_cancel;
 pub use session_stop::{SessionStopEntry, SessionStopKind, SessionStopOutcome, SessionStopTask};
