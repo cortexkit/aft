@@ -2127,7 +2127,10 @@ mod tests {
     #[test]
     fn the_log_names_why_the_sandbox_did_not_start() {
         let reason = "sandbox_unavailable: bubblewrap namespace probe failed: bwrap: x";
-        for output in [reason.to_string(), format!("sandbox-launch: a\n{reason}\nmore\n")] {
+        for output in [
+            reason.to_string(),
+            format!("sandbox-launch: a\n{reason}\nmore\n"),
+        ] {
             assert_eq!(launcher_reason(&output), reason);
         }
         assert_eq!(launcher_reason("other"), "no reason in the output");
