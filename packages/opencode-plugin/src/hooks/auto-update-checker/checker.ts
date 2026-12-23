@@ -22,8 +22,6 @@ import {
   type PluginEntryInfo,
 } from "./types.js";
 
-export { extractChannel } from "./channel.js";
-
 function isString(value: unknown): value is string {
   return typeof value === "string";
 }

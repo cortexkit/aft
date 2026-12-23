@@ -10,7 +10,6 @@ const logMock = mock(() => {});
 const warnMock = mock(() => {});
 
 const checkerMocks = {
-  extractChannel: mock(() => "latest"),
   findPluginEntry: mock(() => null),
   getCachedVersion: mock(() => null),
   getCurrentRuntimePackageJsonPath: mock(() => null),
@@ -74,8 +73,6 @@ describe("auto-update-checker/index", () => {
     logMock.mockClear();
     warnMock.mockClear();
 
-    checkerMocks.extractChannel.mockReset();
-    checkerMocks.extractChannel.mockImplementation(() => "latest");
     checkerMocks.findPluginEntry.mockReset();
     checkerMocks.findPluginEntry.mockImplementation(() => null);
     checkerMocks.getCachedVersion.mockReset();
