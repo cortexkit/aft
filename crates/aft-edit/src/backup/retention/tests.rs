@@ -433,3 +433,148 @@ fn first_operation(undo: bool) {
     store.retention.finish();
     assert!(!other.exists(), "configured harness needs its own sweep");
 }
+
+/// A store with a database, holding real history for each of `sessions`: one
+/// edited file and one file that did not exist before.
+fn store_with_rows(
+    storage: &Path,
+    harness: Harness,
+    db: &Arc<DbMutex>,
+    sessions: &[&str],
+) -> BackupStore {
+    let project = tempfile::tempdir().unwrap();
+    let edited = project.path().join("edited");
+    fs::write(&edited, "before").unwrap();
+    let mut store = BackupStore::new();
+    store.set_storage_dir_for_harness(storage.into(), harness.clone(), 72);
+    store.set_db_harness(harness.clone());
+    store.set_db_project_key("project".into());
+    store.set_db_pool(db.clone());
+    store.run_process_maintenance_once();
+    store.retention.finish();
+    for session in sessions {
+        store.snapshot(session, &edited, "edit").unwrap().unwrap();
+        store
+            .snapshot_op_tombstone(session, "op", &project.path().join("new"), "create")
+            .unwrap();
+        assert_eq!(rows_of(db, &harness.storage_segment(), session), 2);
+    }
+    store
+}
+
+fn rows_of(db: &DbMutex, harness: &str, session: &str) -> i64 {
+    db.lock()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM backups WHERE harness=?1 AND session_id=?2",
+            [harness, session],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+fn age_marker(dir: &Path, session: &str) {
+    fs::write(
+        dir.join("session.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "session_id": session,
+            "last_accessed": current_timestamp() - 73 * 3600,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn the_sweep_removes_the_rows_of_the_sessions_it_removes_and_no_others() {
+    let storage = tempfile::tempdir().unwrap();
+    let db = Arc::new(DbMutex::new(
+        crate::db::open(&storage.path().join("aft.db")).unwrap(),
+    ));
+    let store = store_with_rows(
+        storage.path(),
+        Harness::Opencode,
+        &db,
+        &["stale", "recent", "in-use"],
+    );
+    // The same session id under another harness is another session.
+    let _other = store_with_rows(storage.path(), Harness::Pi, &db, &["stale"]);
+    for session in ["stale", "in-use"] {
+        age_marker(&store.session_dir(session).unwrap(), session);
+    }
+    let lease_dir = store.session_dir("in-use").unwrap().join(".locks");
+    fs::create_dir_all(&lease_dir).unwrap();
+    let lease = crate::fs_lock::try_acquire_once(&lease_dir.join("stack.lock")).unwrap();
+
+    store.gc_stale_sessions(72);
+
+    assert!(!store.session_dir("stale").unwrap().exists());
+    assert_eq!(rows_of(&db, "opencode", "stale"), 0);
+    assert_eq!(rows_of(&db, "opencode", "recent"), 2);
+    assert_eq!(rows_of(&db, "opencode", "in-use"), 2);
+    assert_eq!(rows_of(&db, "pi", "stale"), 2);
+    drop(lease);
+}
+
+#[test]
+fn the_catch_up_removes_only_rows_whose_session_folder_is_gone() {
+    let storage = tempfile::tempdir().unwrap();
+    let db = Arc::new(DbMutex::new(
+        crate::db::open(&storage.path().join("aft.db")).unwrap(),
+    ));
+    let store = store_with_rows(
+        storage.path(),
+        Harness::Opencode,
+        &db,
+        &["gone", "there", "unmoved"],
+    );
+    let other = store_with_rows(storage.path(), Harness::Pi, &db, &["whole-harness-gone"]);
+    fs::remove_dir_all(store.session_dir("gone").unwrap()).unwrap();
+    fs::remove_dir_all(storage.path().join("pi")).unwrap();
+    drop(other);
+    // Still in the layout without harnesses.
+    fs::create_dir_all(storage.path().join("backups")).unwrap();
+    fs::rename(
+        store.session_dir("unmoved").unwrap(),
+        storage.path().join("backups").join(hash_session("unmoved")),
+    )
+    .unwrap();
+
+    let now = 1;
+    let run = stale_rows::run(&db, storage.path(), now).unwrap();
+
+    assert_eq!(
+        run,
+        crate::db::backup_rows::Run::Finished(crate::db::backup_rows::Totals {
+            sessions_examined: 4,
+            sessions_removed: 2,
+            rows_removed: 4
+        })
+    );
+    assert_eq!(rows_of(&db, "opencode", "gone"), 0);
+    assert_eq!(rows_of(&db, "pi", "whole-harness-gone"), 0);
+    assert_eq!(rows_of(&db, "opencode", "there"), 2);
+    assert_eq!(rows_of(&db, "opencode", "unmoved"), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn history_on_a_disconnected_disk_is_not_gone() {
+    let storage = tempfile::tempdir().unwrap();
+    let disk = tempfile::tempdir().unwrap();
+    let elsewhere = disk.path().join("mounted/opencode");
+    fs::create_dir_all(elsewhere.join("backups")).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, storage.path().join("opencode")).unwrap();
+    let gone = || stale_rows::session_folder_is_gone(storage.path(), "opencode", "session");
+    assert!(gone(), "the disk is there, without the session");
+    fs::remove_dir_all(disk.path().join("mounted")).unwrap();
+    assert!(!gone());
+    // A name that is no single folder never decides anything.
+    for harness in ["", "..", "a/b", "/"] {
+        assert!(!stale_rows::session_folder_is_gone(
+            storage.path(),
+            harness,
+            "session"
+        ));
+    }
+}
