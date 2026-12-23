@@ -7866,18 +7866,22 @@ mod tests {
             "an equivalent configure must reuse the successful git topology probe"
         );
 
-        filetime::set_file_mtime(
-            root.join(".git"),
-            filetime::FileTime::from_system_time(
-                std::time::SystemTime::now() + Duration::from_secs(5),
-            ),
-        )
-        .expect("advance root git marker mtime");
+        let later = filetime::FileTime::from_system_time(
+            std::time::SystemTime::now() + Duration::from_secs(5),
+        );
+        filetime::set_file_mtime(root.join(".git"), later).expect("advance .git mtime");
+        assert!(handle_configure_for_test(&request(), &ctx).success);
+        assert_eq!(
+            ctx.worktree_bridge_probe_spawns_for_test(),
+            1,
+            "a commit changes the time of .git, not the topology"
+        );
+        filetime::set_file_mtime(root.join(".git/config"), later).expect("advance config mtime");
         assert!(handle_configure_for_test(&request(), &ctx).success);
         assert_eq!(
             ctx.worktree_bridge_probe_spawns_for_test(),
             2,
-            "a changed root .git marker must invalidate the cached topology"
+            "a changed repository config must invalidate the cached topology"
         );
 
         ctx.force_worktree_bridge_reprobe_for_test(true);

@@ -3445,3 +3445,51 @@ fn configure_tail_burst_measurement_from_env() {
         },
     );
 }
+
+/// A commit changes files in `.git`, but not the repository's layout. The next
+/// session that opens the project must use the remembered layout and not wait
+/// for exclusive access behind a read that is still running.
+#[test]
+fn rebind_after_a_commit_is_answered_beside_a_held_read() {
+    let _git_env = crate::test_env::hermetic_git_env_guard();
+    let executor = Executor::new();
+    let fixture = ConfiguredRoot::new(&executor);
+    assert!(crate::git_test_support::git_command()
+        .current_dir(fixture.dir.path())
+        .args(["-c", "user.name=AFT Tests"])
+        .args(["-c", "user.email=aft-tests@example.com"])
+        .args(["commit", "--quiet", "--allow-empty", "-m", "next"])
+        .status()
+        .unwrap()
+        .success());
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let read = executor.submit(
+        fixture.root.clone(),
+        Lane::PureRead,
+        "held-read".into(),
+        Box::new(move |_| {
+            started_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+            Response::success("held-read", json!({}))
+        }),
+    );
+    started_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    // The production limit for a route bind, after which it is refused.
+    let bind = fixture.submit_bind(&executor, fixture.bind_request(1, "opencode"));
+    let bound =
+        runtime.block_on(async { tokio::time::timeout(Duration::from_millis(10_500), bind).await });
+    release_tx.send(()).unwrap();
+    assert!(read.recv_timeout(Duration::from_secs(30)).unwrap().success);
+    assert!(
+        bound
+            .expect("the rebind waited for the held read")
+            .unwrap()
+            .success
+    );
+}
