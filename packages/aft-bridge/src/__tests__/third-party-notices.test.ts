@@ -20,3 +20,16 @@ test("the package ships the notices for the code taken from other projects", asy
   expect(notices).toContain("Copyright (c) 2025 YeonGyu Kim\n");
   expect(notices.match(/Permission is hereby granted, free of charge/g)).toHaveLength(2);
 });
+
+// npm adds a LICENSE file to a package by itself, but only from the package's own
+// folder, so each JavaScript package has a copy of the one at the repository root.
+test.each([
+  "aft-bridge",
+  "aft-cli",
+  "opencode-plugin",
+  "pi-plugin",
+])("%s carries the same license as the repository", async (name) => {
+  const root = await readFile(join(packageRoot, "../../LICENSE"), "utf8");
+  expect(root).toContain("MIT License");
+  expect(await readFile(join(packageRoot, "..", name, "LICENSE"), "utf8")).toBe(root);
+});
