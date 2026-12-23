@@ -28,7 +28,7 @@ impl PathWord<'_> {
     pub(super) fn literal_absolute_target(&self) -> PathArgTarget {
         match self {
             Self::Raw(raw) => super::unreadable_paths::literal_word_target(raw),
-            Self::Literal(text) | Self::Folder(text) => literal_path_target(text, None),
+            Self::Literal(_) | Self::Folder(_) => self.target(None),
             Self::Unknown => PathArgTarget::None,
         }
     }

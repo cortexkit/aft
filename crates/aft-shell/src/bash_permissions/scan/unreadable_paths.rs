@@ -6,6 +6,7 @@ use super::super::{
     indirect::{self, ShellSyntax},
     readability, redirect_args,
 };
+use super::operands::PathWord;
 use super::{
     basename, collect_redirect_targets_with, external_target, file_operands, literal_path_target,
     node_text, permission_tree, program_name, redirect_operation, same_external_target,
@@ -142,7 +143,7 @@ impl Recovery<'_> {
             if head == "cd" {
                 if let Some(path) = literal_cd_directory(&words) {
                     report(
-                        literal_path_target(&path, None),
+                        PathWord::Folder(path).target(None),
                         AccessOperation::Read,
                         None,
                     );
@@ -155,8 +156,12 @@ impl Recovery<'_> {
                     }
                     _ => None,
                 };
-                if let Some(path) = path {
-                    report(literal_word_target(path), AccessOperation::Read, None);
+                if let Some(path) = path.and_then(|path| decode_literal_word(path)) {
+                    report(
+                        PathWord::Folder(path).target(None),
+                        AccessOperation::Read,
+                        None,
+                    );
                 }
             } else if FILE_COMMANDS.contains(&program.as_ref()) && program != "cd" {
                 let exemption = (program == "cat").then_some(self.read_exemption).flatten();
@@ -218,6 +223,12 @@ impl Recovery<'_> {
                 for file in readable.code_files(command) {
                     if let Some(path) = file.location(None, Some(self.project_root)) {
                         report(PathArgTarget::Path(path), AccessOperation::Read, None);
+                        continue;
+                    }
+                    let (path, cwd) = file.written(None);
+                    let place = literal_path_target(path, cwd);
+                    if matches!(place, PathArgTarget::Paths(..)) {
+                        report(place, AccessOperation::Read, None);
                     }
                 }
                 for (path, _) in readable.write_dirs() {

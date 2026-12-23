@@ -227,9 +227,11 @@ fn a_pattern_over_too_many_files_is_unknown() {
     for index in 0..2_100 {
         std::fs::create_dir(base.join(format!("d{index}"))).unwrap();
     }
-    assert!(super::glob_matches::linked_matches(&base, "d*/x").is_none());
-    let (links, process) = super::glob_matches::linked_matches(&base, "d*").unwrap();
-    assert!(links.is_empty() && process.is_empty());
+    assert!(super::glob_matches::linked_matches(&base, "d*/x")
+        .0
+        .is_none());
+    let (links, process) = super::glob_matches::linked_matches(&base, "d*");
+    assert!(links.unwrap().is_empty() && process.is_empty());
 }
 
 /// A link the line creates leads where it points once the line runs it,

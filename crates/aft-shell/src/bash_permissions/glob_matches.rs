@@ -28,9 +28,10 @@ const SCAN_ENTRIES: usize = 40_000;
 /// Wall time for listing all the patterns of one scan.
 const SCAN_DEADLINE: Duration = Duration::from_millis(500);
 
-/// The matches of a pattern that may lead through a symlink, and the process
-/// folders that the pattern goes on in.
-type Matches = (Vec<PathBuf>, Vec<ProcessPath>);
+/// The matches of a pattern that may lead through a symlink, or `None` when
+/// the listing stops before its end, and the process folders found by then
+/// that the pattern goes on in.
+type Matches = (Option<Vec<PathBuf>>, Vec<ProcessPath>);
 
 /// What is left for listing patterns in the scan running on this thread.
 struct Budget {
@@ -38,7 +39,7 @@ struct Budget {
     deadline: Instant,
     /// Each pattern's result, so a pattern written many times, or checked
     /// from several working folders that give the same path, is listed once.
-    listed: HashMap<PathBuf, Option<Matches>>,
+    listed: HashMap<PathBuf, Matches>,
 }
 
 thread_local! {
@@ -101,7 +102,7 @@ pub(super) fn with_scan_budget<T>(scan: impl FnOnce() -> T) -> T {
 /// through a symlink, or `None` when the listing passes its bounds (its own,
 /// or what is left of the scan's budget) or a folder can't be read for a
 /// reason other than not existing.
-pub(super) fn linked_matches(folder: &Path, pattern: &str) -> Option<Matches> {
+pub(super) fn linked_matches(folder: &Path, pattern: &str) -> Matches {
     let place = folder.join(pattern);
     let started = now();
     let mut scan_left = usize::MAX;
@@ -116,25 +117,34 @@ pub(super) fn linked_matches(folder: &Path, pattern: &str) -> Option<Matches> {
         ))
     });
     if let Some((listed, entries, scan_deadline)) = budgeted {
-        if let Some(listed) = listed {
+        if let Some((links, process)) = listed {
             // The caller resolves every match again for this word, which
             // counts against the budget as on the first listing.
-            let count = listed.as_ref().map_or(0, |(links, _)| links.len());
+            let count = links.as_ref().map_or(0, Vec::len);
             if count > entries || now() > scan_deadline {
-                return None;
+                return (None, process);
             }
             BUDGET.with(|budget| {
                 if let Some(budget) = budget.borrow_mut().as_mut() {
                     budget.entries -= count;
                 }
             });
-            return listed;
+            return (links, process);
         }
         scan_left = entries;
         deadline = deadline.min(scan_deadline);
     }
     let mut used = 0;
-    let result = list(folder, pattern, scan_left, deadline, &mut used);
+    let mut process = Vec::new();
+    let links = list(
+        folder,
+        pattern,
+        scan_left,
+        deadline,
+        &mut used,
+        &mut process,
+    );
+    let result = (links, process);
     BUDGET.with(|budget| {
         if let Some(budget) = budget.borrow_mut().as_mut() {
             budget.entries = budget.entries.saturating_sub(used);
@@ -153,7 +163,8 @@ fn list(
     scan_left: usize,
     deadline: Instant,
     used: &mut usize,
-) -> Option<Matches> {
+    process: &mut Vec<ProcessPath>,
+) -> Option<Vec<PathBuf>> {
     let mut entries = 0;
     let mut spend = |count: usize, entry: bool| {
         *used += count;
@@ -168,7 +179,6 @@ fn list(
     // Each path with whether a symlink or an unchecked name led to it.
     let mut paths = vec![(folder.to_owned(), false)];
     let mut globbed = false;
-    let mut process = Vec::new();
     let components: Vec<Component<'_>> = Path::new(pattern).components().collect();
     for (index, component) in components.iter().enumerate() {
         let last = index + 1 == components.len();
@@ -252,7 +262,7 @@ fn list(
         .map(|(path, _)| path)
         .collect();
     // The caller resolves every match it gets, which counts too.
-    spend(linked.len(), false).then_some((linked, process))
+    spend(linked.len(), false).then_some(linked)
 }
 
 /// Whether bash's filename expansion can match `name` with the pattern

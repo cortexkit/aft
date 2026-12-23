@@ -4310,9 +4310,15 @@ fn path_text_target(text: &str, cwd: Option<&Path>, pattern: bool) -> PathArgTar
     }
     // A match that is a symlink leads wherever the link points, so check
     // the names the pattern matches now as well as its fixed part.
-    let matches = super::glob_matches::linked_matches(&folder, &text[start..]);
-    let Some((matches, mut process)) = matches else {
-        return PathArgTarget::RelativeToUnknown;
+    let (matches, mut process) = super::glob_matches::linked_matches(&folder, &text[start..]);
+    let Some(matches) = matches else {
+        // The process places known without the rest of the listing stay.
+        process.extend(ProcessPath::of(&joined));
+        return if process.is_empty() {
+            PathArgTarget::RelativeToUnknown
+        } else {
+            PathArgTarget::Paths(Vec::new(), process)
+        };
     };
     let mut paths = Vec::from_iter(resolved);
     let mut unknown = false;
