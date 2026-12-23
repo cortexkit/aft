@@ -110,6 +110,7 @@ pub(super) fn bot(args: &[OsString], bots: &known::Bots) -> Option<String> {
         Some(("api", _)) => words
             .iter()
             .find_map(|word| in_api_word(word, bots))
+            .or_else(|| in_filled_endpoint(&words, bots))
             .or_else(|| {
                 // The text of a GraphQL call can name a repository anywhere.
                 words
@@ -378,6 +379,21 @@ fn in_api_word(word: &str, bots: &known::Bots) -> Option<String> {
         })
         .flatten()
     })
+}
+
+/// The bot's repository that `gh` makes of an endpoint such as
+/// `repos/{owner}/name`, whose placeholders it fills from `GH_REPO`.
+fn in_filled_endpoint(words: &[&str], bots: &known::Bots) -> Option<String> {
+    let Named::Repository(repository) = read(&gh_repo()?) else {
+        return None;
+    };
+    let (owner, name) = repository.split_once('/')?;
+    let endpoint = api_endpoint(words)?
+        .replace("{owner}", owner)
+        .replace(":owner", owner)
+        .replace("{repo}", name)
+        .replace(":repo", name);
+    in_api_word(&endpoint, bots)
 }
 
 fn in_text(text: &str, bots: &known::Bots) -> Option<String> {
