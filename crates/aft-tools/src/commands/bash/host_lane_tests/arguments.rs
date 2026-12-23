@@ -137,6 +137,52 @@ fn saved_arguments_send_outside_project_asks_to_the_run_once_card() {
     );
 }
 
+/// Allowing a program for the project never approved another folder: the
+/// command gets its card, and nothing that card approves is kept.
+#[test]
+fn saved_program_that_writes_an_outside_folder_always_gets_the_card() {
+    use crate::access_policy::{ask_route_guard, AskRoute};
+    use crate::sandbox_spawn::sandbox_escape::CARD_COVERS_OUTSIDE;
+
+    let (_dir, _base, project, ctx, _reader) = drained_project();
+    grant(&ctx, &project, &[], &["cp"]);
+    fs::write(project.join("input.txt"), "fixture").unwrap();
+    let outside = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let copy = outside.path().canonicalize().unwrap().join("copy.txt");
+    assert!(!aft_base::system_temp::is_system_temp_path(&copy));
+    ctx.update_config(|cfg| cfg.file_access.outside_project = crate::config::OutsideProject::Ask);
+    let _route = ask_route_guard(Some(AskRoute::Consent {
+        once: Vec::new(),
+        launch: None,
+    }));
+    let run = |req: &RawRequest| {
+        crate::bash_permissions::with_no_shell_permission_responder(true, || {
+            launch_and_settle(&ctx, req)
+        })
+    };
+
+    let inside = run(&request("cp input.txt copy.txt"));
+    assert!(inside.success, "the saved program needs no card: {:?}", inside.data);
+    assert!(project.join("copy.txt").exists());
+
+    let mut req = request(&format!("cp input.txt '{}'", copy.display()));
+    let first = run(&req);
+    let id = card(&first);
+    assert_eq!(first.data[CARD_COVERS_OUTSIDE], true, "{:?}", first.data);
+    assert!(!copy.exists());
+
+    let mut approved = req.clone();
+    approved.params["params"]["permissions_granted"] = json!([id]);
+    let ran = run(&approved);
+    assert!(ran.success, "{:?}", ran.data);
+    assert_eq!(fs::read_to_string(&copy).unwrap(), "fixture");
+
+    fs::remove_file(&copy).unwrap();
+    req.session_id = Some("after-the-approval".into());
+    card(&run(&req));
+    assert!(!copy.exists());
+}
+
 #[test]
 fn saved_argument_build_commands_keep_project_paths_and_card_system_paths() {
     let (_dir, base, project, ctx, _reader) = drained_project();

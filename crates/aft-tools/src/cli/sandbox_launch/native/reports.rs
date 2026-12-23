@@ -51,6 +51,7 @@ pub(super) fn fallback_line(
 ) -> String {
     let cause = match cause {
         FailureReason::BubblewrapMissing => "bwrap_missing",
+        FailureReason::BubblewrapTooOld => "bwrap_too_old",
         FailureReason::UserNamespacesBlocked => "bwrap_user_namespace_unavailable",
         other => other.code(),
     };

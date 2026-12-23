@@ -118,6 +118,7 @@ fn approved_level(path: &str) -> Level {
         | "sandbox.profile.worker"
         | "sandbox.read_deny"
         | "sandbox.write_allow"
+        | "sandbox.write_deny"
         | "sandbox.worker_escape_route"
         | "search"
         | "search.rerank"

@@ -155,22 +155,22 @@ mod tests {
 
     fn record(path: &str, kind: PathKind, link: &str) -> PathRecord {
         PathRecord {
-            path: path.as_bytes().to_vec(),
+            path: path.into(),
             mode: 0o100_644,
             kind,
             content: ContentKey::of(path.as_bytes()),
-            link: link.as_bytes().to_vec(),
-            stat: StatEvidence::default(),
-            language: String::new(),
+            link: link.as_bytes().to_vec().into(),
+            stat: StatEvidence::default().into(),
+            language: "".into(),
         }
     }
 
     fn inputs(records: Vec<PathRecord>) -> CheckoutInputs {
-        CheckoutInputs {
-            state: CheckoutState::new(Vec::new(), Digest128::of(b""), records).unwrap(),
-            parses: crate::data_layer::callgraph::Parses::default(),
-            configs: HashMap::new(),
-        }
+        CheckoutInputs::new(
+            CheckoutState::new(Vec::new(), Digest128::of(b""), records).unwrap(),
+            crate::data_layer::callgraph::Parses::default(),
+            HashMap::new(),
+        )
     }
 
     /// Whether the change to `changed` reaches a subject of `question`, by
@@ -232,7 +232,7 @@ mod tests {
                 "link",
                 Box::new(|records: &mut Vec<PathRecord>| {
                     for r in records.iter_mut().filter(|r| r.path == b"link") {
-                        r.link = b"docs".to_vec();
+                        r.link = b"docs".to_vec().into();
                     }
                 }),
             ),

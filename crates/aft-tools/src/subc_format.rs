@@ -2738,6 +2738,11 @@ fn js_template_string(value: &Value) -> String {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn format_search_for_test(data: &Value) -> String {
+    format_search(data)
+}
+
 // Mirrors packages/opencode-plugin/src/tools/semantic.ts semanticTools.
 fn format_search(data: &Value) -> String {
     let envelope = data

@@ -41,7 +41,7 @@ struct DbBackupRow {
 
 fn store_with_db(storage: &Path, harness: Harness) -> (BackupStore, Arc<aft::db::DbMutex>) {
     let mut store = BackupStore::new();
-    store.set_storage_dir(storage.to_path_buf(), 72);
+    store.set_storage_dir(storage.to_path_buf());
     store.set_db_harness(harness);
     store.set_db_project_key(PROJECT_KEY.to_string());
     let conn = aft::db::open(&storage.join("aft.db")).expect("open test DB");
@@ -240,7 +240,7 @@ fn backups_dual_write_backup_disabled_db_path_skips_dual_write() {
     let project = non_temp_dir().unwrap();
     let storage = non_temp_dir().unwrap();
     let mut store = BackupStore::new();
-    store.set_storage_dir(storage.path().to_path_buf(), 72);
+    store.set_storage_dir(storage.path().to_path_buf());
     store.set_db_harness(Harness::Opencode);
     store.set_db_project_key(PROJECT_KEY.to_string());
     let file = temp_file(project.path(), "no-db.txt", "original");
@@ -453,7 +453,7 @@ fn backup_process_maintenance_repairs_legacy_root_backups() {
     fs::write(legacy.join("sentinel"), "legacy").unwrap();
 
     let mut store = BackupStore::new();
-    store.set_storage_dir_for_harness(storage.path().to_path_buf(), Harness::Opencode, 72);
+    store.set_storage_dir_for_harness(storage.path().to_path_buf(), Harness::Opencode);
     store.run_process_maintenance_once();
 
     assert!(

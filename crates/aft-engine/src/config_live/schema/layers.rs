@@ -24,6 +24,7 @@ pub(crate) fn user_only(path: &str) -> bool {
         "sandbox.escape",
         "sandbox.read_deny",
         "sandbox.write_allow",
+        "sandbox.write_deny",
         "disabled_tools",
         "dev",
     ];
@@ -95,6 +96,15 @@ pub(super) fn set(node: &mut Map<String, Value>, path: &str) {
     if let Some(ordering) = ordering {
         node.insert("x-ck-ordering".into(), ordering);
     }
+}
+
+/// Settings that the declaration marks as applying to new sessions. A changed
+/// index switch waits until a session next connects to the folder.
+pub(super) fn new_sessions(path: &str) -> bool {
+    matches!(
+        path,
+        "indexes.trigram" | "indexes.semantic" | "indexes.callgraph"
+    )
 }
 
 pub(super) fn next_session(path: &str) -> bool {

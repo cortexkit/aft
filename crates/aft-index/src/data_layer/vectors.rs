@@ -453,7 +453,7 @@ fn meaning_gap<'a>(
     // stored, so a file whose parse was skipped has nothing to embed.
     state
         .skipped_parses()
-        .get(&record.path)
+        .get(record.path.as_slice())
         .map(String::as_str)
         .filter(|reason| downloaded.is_some() || *reason != super::grammar::INVALID_UTF8_REASON)
         .map(Cow::Borrowed)
@@ -484,7 +484,7 @@ fn survey(
             applicable += 1;
         }
         while earlier
-            .next_if(|(_, file)| file.path < record.path)
+            .next_if(|(_, file)| *file.path < *record.path)
             .is_some()
         {}
         let kept = earlier
@@ -493,7 +493,7 @@ fn survey(
                 file.embedded
                     && gap.is_none()
                     && record.kind.has_content()
-                    && file.path == record.path
+                    && record.path == file.path
                     && file.content == record.content
             })
             .map(|(position, _)| *position);
@@ -505,7 +505,7 @@ fn survey(
         };
         files.push(Surveyed {
             gap: gap.map(Cow::into_owned),
-            path: record.path.clone(),
+            path: record.path.to_vec(),
             kind: record.kind,
             content: record.content,
             admitted,
@@ -1892,7 +1892,7 @@ impl FillQueue {
             } else if downloaded.is_some() && view.awaits_parse_publication(&record.path) {
                 queue.awaiting_publication += 1;
             } else {
-                queue.pending.push((record.path.clone(), record.content));
+                queue.pending.push((record.path.to_vec(), record.content));
             }
         }
         queue.pending.reverse();
@@ -2952,7 +2952,7 @@ fn merge_vector_segments(
                 .unwrap_or_default();
             reached_maps.entry(holder).or_default().push((
                 map_content(record.content, &record.path),
-                record.path.clone(),
+                record.path.to_vec(),
             ));
             for chunk in chunks {
                 reach_text(chunk.text);

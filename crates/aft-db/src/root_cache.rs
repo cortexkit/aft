@@ -41,12 +41,9 @@ pub use crate::cache_location::CACHE_DOMAINS;
 pub use crate::process_identity::process_start_time_ms;
 #[doc(hidden)]
 pub use location::canonical_root;
-#[cfg(any(test, feature = "test-support"))]
-#[doc(hidden)]
-pub use location::markers::sweep_all_read_markers;
 pub use location::markers::{
-    ReadMarker, ReadMarkerMetadata, ReadMarkerSweep, READ_MARKER_CROSS_HOST_STALE_MS,
-    READ_MARKER_TOUCH_INTERVAL_MS,
+    sweep_all_read_markers, ReadMarker, ReadMarkerMetadata, ReadMarkerSweep,
+    READ_MARKER_CROSS_HOST_STALE_MS, READ_MARKER_TOUCH_INTERVAL_MS,
 };
 #[cfg(all(test, unix))]
 pub(crate) use location::pin_cache_path;

@@ -67,8 +67,8 @@ pub const MIN_BASH_WORKER_WAIT_MAX_MS: u64 = 60_000;
 pub const DEFAULT_IDLE_ROOT_TTL_MINUTES: u32 = 30;
 pub const MIN_IDLE_ROOT_TTL_MINUTES: u32 = 5;
 pub const MAX_IDLE_ROOT_TTL_MINUTES: u32 = 30;
-/// Hours without use after which a checkout's in-memory index state is
-/// dropped (`idle.checkout_hours`).
+/// Hours without use after which a checkout's index leaves memory and disk
+/// (`idle.checkout_hours`).
 pub const DEFAULT_IDLE_CHECKOUT_HOURS: u32 = 168;
 pub const MIN_IDLE_CHECKOUT_HOURS: u32 = 1;
 pub const MAX_IDLE_CHECKOUT_HOURS: u32 = 24 * 365;
@@ -136,7 +136,7 @@ pub fn open_config_file(path: &std::path::Path) -> std::io::Result<std::fs::File
 /// `root_ttl_minutes` controls when an unbound root's indexes are evicted.
 /// Reclaimed indexes rebuild on the next request. `checkout_hours` controls
 /// when a checkout that has not been used for that long counts as idle and
-/// drops its in-memory index state; it replaces `views.idle_checkout_hours`.
+/// its index leaves memory and disk; it replaces `views.idle_checkout_hours`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct IdleConfig {
@@ -751,6 +751,8 @@ pub struct SandboxConfig {
     pub profile_explicit: SandboxProfileExplicit,
     /// User-approved writable roots in addition to projects, task artifacts, and caches.
     pub write_allow: Vec<PathBuf>,
+    /// Folders that commands may not change at Credentials and Standard. User tier only.
+    pub write_deny: Vec<PathBuf>,
     /// Extra paths that native backends should deny reading.
     pub read_deny: Vec<PathBuf>,
     /// Restore the whole CortexKit data-folder floor for file tools.
@@ -1171,10 +1173,6 @@ pub struct Config {
     pub project_root: Option<PathBuf>,
     /// Legacy serialized setting (default: 1); validation does not consume it.
     pub validation_depth: u32,
-    /// Hours before legacy backup-session maintenance may collect inactive history
-    /// (default: 24). Named checkpoint retention is intentionally fixed at fourteen
-    /// days and is not controlled by configuration.
-    pub checkpoint_ttl_hours: u32,
     /// Legacy serialized setting (default: 10); symbol resolution does not consume it.
     pub max_symbol_depth: u32,
     /// Seconds before killing a formatter subprocess (default: 10).
@@ -1339,7 +1337,6 @@ impl Default for Config {
             storage_lease: None,
             project_root: None,
             validation_depth: 1,
-            checkpoint_ttl_hours: 24,
             max_symbol_depth: 10,
             formatter_timeout_secs: 10,
             type_checker_timeout_secs: 30,

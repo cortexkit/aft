@@ -530,7 +530,6 @@ fn status_push_backup_inventory_cost_probe() {
     backup.set_storage_dir_for_harness(
         fixture._dir.path().join("storage"),
         crate::harness::Harness::Opencode,
-        0,
     );
     for file in 0..256 {
         assert!(backup
@@ -591,7 +590,7 @@ fn status_push_backup_listing_cost_probe() {
     let fixture = Fixture::new(256);
     let mut backup = fixture.ctx.backup().lock();
     let storage = fixture._dir.path().join("storage");
-    backup.set_storage_dir_for_harness(storage.clone(), crate::harness::Harness::Opencode, 0);
+    backup.set_storage_dir_for_harness(storage.clone(), crate::harness::Harness::Opencode);
     for file in 0..256 {
         assert!(backup
             .snapshot(

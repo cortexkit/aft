@@ -186,7 +186,7 @@ pub(super) fn reclaim(family: &Family, layout: &Layout, states: &BTreeSet<(Check
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::checkout::{PathKind, PathRecord};
+    use crate::checkout::{PathKind, PathRecord, StatEvidence};
     use crate::family::Publication;
     use crate::ids::FamilyId;
 
@@ -286,12 +286,12 @@ mod tests {
             Vec::new(),
             Digest128::of(b""),
             vec![PathRecord {
-                path: b"src/file.ts".to_vec(),
+                path: b"src/file.ts".into(),
                 content,
                 kind: PathKind::Text,
                 mode: 0,
-                link: Vec::new(),
-                stat: Default::default(),
+                link: Vec::new().into(),
+                stat: StatEvidence::default().into(),
                 language: "typescript".into(),
             }],
         )

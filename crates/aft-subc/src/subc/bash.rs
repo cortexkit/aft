@@ -12044,7 +12044,7 @@ mod grant_path_tests {
         });
         ctx.backup()
             .lock()
-            .set_storage_dir_for_harness(storage.clone(), Harness::Runner, 0);
+            .set_storage_dir_for_harness(storage.clone(), Harness::Runner);
         ctx.set_db(Arc::new(crate::db::DbMutex::new(
             crate::db::open(&storage.join("aft.db")).unwrap(),
         )));

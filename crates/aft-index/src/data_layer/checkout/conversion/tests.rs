@@ -18,12 +18,12 @@ fn invalid_record() -> ContentRecord {
 
 fn member(path: &str, bytes: &[u8]) -> PathRecord {
     PathRecord {
-        path: path.as_bytes().to_vec(),
+        path: path.into(),
         mode: 0o100_644,
         kind: PathKind::Text,
         content: ContentKey::of(bytes),
-        link: Vec::new(),
-        stat: Default::default(),
+        link: Vec::new().into(),
+        stat: aft_store::checkout::StatEvidence::default().into(),
         language: "csharp".into(),
     }
 }

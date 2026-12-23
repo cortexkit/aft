@@ -1230,6 +1230,14 @@ pub fn sync_input_advice(text: &mut String, response: &Response) {
     }
 }
 
+/// The line in which the sandbox launcher says why it didn't start a command.
+fn launcher_reason(output: &str) -> &str {
+    output
+        .lines()
+        .find(|line| line.starts_with("sandbox_unavailable:"))
+        .unwrap_or("no reason in the output")
+}
+
 /// Add a status reply's advice about the job's files to its rendered text.
 pub(crate) fn append_input_advice(text: &mut String, data: &serde_json::Value) {
     let advice = data["remote_input_advice"].as_str();
@@ -1446,6 +1454,13 @@ pub fn foreground_result_response(request_id: &str, snapshot: BgTaskSnapshot) ->
                 crate::sandbox_spawn::SANDBOX_UNAVAILABLE_EXIT_CODE,
             ))
     {
+        // The launcher prints its reason into the command's output, and the
+        // reply drops everything but the message.
+        crate::slog_warn!(
+            "native sandbox failed before command execution: task={} {}",
+            snapshot.info.task_id,
+            launcher_reason(&output)
+        );
         #[cfg(windows)]
         let message = crate::sandbox_spawn::windows_mxc::START_FAILED;
         #[cfg(not(windows))]
@@ -2107,6 +2122,18 @@ mod tests {
         let mut remote = unknown(sentence, sentence);
         remote.remote_inputs_captured = Some(false);
         assert_eq!(format_foreground_result(&remote), sentence);
+    }
+
+    #[test]
+    fn the_log_names_why_the_sandbox_did_not_start() {
+        let reason = "sandbox_unavailable: bubblewrap namespace probe failed: bwrap: x";
+        for output in [
+            reason.to_string(),
+            format!("sandbox-launch: a\n{reason}\nmore\n"),
+        ] {
+            assert_eq!(launcher_reason(&output), reason);
+        }
+        assert_eq!(launcher_reason("other"), "no reason in the output");
     }
 
     #[test]

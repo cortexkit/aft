@@ -33,9 +33,11 @@ use std::fmt;
 mod edge_assembly;
 use edge_assembly::{EdgeKey, EdgeRow};
 
-use super::callgraph::FileResolution;
+use super::callgraph::{FileResolution, SiteResolution};
 use super::graph_rows::{macro_body_call, references_by_key};
-use crate::callgraph_store::join::{BlobRefKind, BlobSymbol, ParseBlob, ResolutionStatus};
+use crate::callgraph_store::join::{
+    BlobRefKind, BlobSymbol, DerivedRow, ParseBlob, ResolutionStatus,
+};
 use crate::callgraph_store::{
     MACRO_BODY_CALL_REF_KIND, MACRO_MENTION_REF_KIND, PROVENANCE_NAME_MATCH, PROVENANCE_TREESITTER,
     PROVENANCE_TYPE_MATCH,
@@ -1063,6 +1065,26 @@ impl FileSlice {
         resolution: &FileResolution,
         guard: Option<&super::refresh_memory::RefreshMemory>,
     ) -> Result<Self, super::refresh_memory::RefreshStop> {
+        Self::build_of(
+            path,
+            record_key,
+            parse,
+            &resolution.rows,
+            &resolution.sites,
+            guard,
+        )
+    }
+
+    /// [`Self::build_checked`] from the two parts of a resolution a slice
+    /// shows.
+    pub(super) fn build_of(
+        path: &str,
+        record_key: &str,
+        parse: &ParseBlob,
+        rows: &[DerivedRow],
+        sites: &[SiteResolution],
+        guard: Option<&super::refresh_memory::RefreshMemory>,
+    ) -> Result<Self, super::refresh_memory::RefreshStop> {
         use super::refresh_memory::RefreshChecks;
 
         let mut ordinary = HashMap::<&str, NodeId>::new();
@@ -1078,7 +1100,7 @@ impl FileSlice {
         let references = references_by_key(parse);
         let mut refs = BTreeMap::<String, RefRow<'_>>::new();
         let mut edges = BTreeMap::<EdgeKey<'_>, EdgeRow<'_>>::new();
-        let mut rows = resolution.rows.iter().collect::<Vec<_>>();
+        let mut rows = rows.iter().collect::<Vec<_>>();
         rows.sort();
         for row in rows {
             let Some(reference) = references.get(&row.ref_ordinal) else {
@@ -1152,7 +1174,7 @@ impl FileSlice {
         }
         // Method-call sites replace their reference's ordinary edge and
         // target with the dispatch pass's.
-        for kept in &resolution.sites {
+        for kept in sites {
             guard.site()?;
             let site = &kept.site;
             let resolution = &kept.resolution;

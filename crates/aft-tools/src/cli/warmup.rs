@@ -382,6 +382,8 @@ enum SubsystemState {
     Pending(String),
     Ready,
     Disabled,
+    /// This computer cannot search by meaning, and nothing is broken.
+    Off(aft::data_layer::status::MeaningOff),
     Failed(String),
 }
 
@@ -395,6 +397,7 @@ impl SubsystemState {
             Self::Pending(detail) => format!("building ({detail})"),
             Self::Ready => "ready".to_string(),
             Self::Disabled => "disabled".to_string(),
+            Self::Off(off) => format!("off ({})", off.reason()),
             Self::Failed(error) => format!("failed ({error})"),
         }
     }
@@ -527,6 +530,7 @@ fn semantic_index_state(ctx: &AppContext) -> SubsystemState {
                 SubsystemState::Pending(detail)
             }
             aft::data_layer::surfaces::WarmState::Ready => SubsystemState::Ready,
+            aft::data_layer::surfaces::WarmState::Off(off) => SubsystemState::Off(off),
             aft::data_layer::surfaces::WarmState::Failed(error) => SubsystemState::Failed(error),
         };
     }
@@ -538,6 +542,7 @@ fn semantic_index_state(ctx: &AppContext) -> SubsystemState {
     {
         SemanticIndexStatus::Disabled => SubsystemState::Disabled,
         SemanticIndexStatus::Ready { .. } => SubsystemState::Ready,
+        SemanticIndexStatus::Off(off) => SubsystemState::Off(off),
         SemanticIndexStatus::Failed(error) => SubsystemState::Failed(error),
         SemanticIndexStatus::Building {
             stage,
@@ -562,9 +567,7 @@ fn symbol_cache_state(search_index: &SubsystemState) -> SubsystemState {
         SubsystemState::Pending(_) => {
             SubsystemState::Pending("waiting_for_search_index".to_string())
         }
-        SubsystemState::Ready | SubsystemState::Disabled | SubsystemState::Failed(_) => {
-            SubsystemState::Ready
-        }
+        _ => SubsystemState::Ready,
     }
 }
 
@@ -591,6 +594,7 @@ fn data_layer_states(
     let convert = |state: aft::data_layer::surfaces::WarmState| match state {
         aft::data_layer::surfaces::WarmState::Pending(detail) => SubsystemState::Pending(detail),
         aft::data_layer::surfaces::WarmState::Ready => SubsystemState::Ready,
+        aft::data_layer::surfaces::WarmState::Off(off) => SubsystemState::Off(off),
         aft::data_layer::surfaces::WarmState::Failed(error) => SubsystemState::Failed(error),
     };
     let (text, graph) = aft::data_layer::surfaces::warm(ctx);

@@ -23,7 +23,7 @@ pub(super) fn with_changes(
     let mut records = base
         .paths()
         .iter()
-        .filter(|record| !changes.contains_key(&record.path))
+        .filter(|record| !changes.contains_key(record.path.as_slice()))
         .cloned()
         .collect::<Vec<_>>();
     records.extend(changes.values().filter_map(|change| change.record.clone()));
@@ -38,16 +38,16 @@ pub(super) fn changed_members(before: &CheckoutState, after: &CheckoutState) -> 
     let same = same_member;
     let mut changed = BTreeSet::new();
     for record in before.paths() {
-        match after.get(&record.path) {
+        match after.get(record.path.as_slice()) {
             Some(now) if same(record, now) => {}
             _ => {
-                changed.insert(record.path.clone());
+                changed.insert(record.path.to_vec());
             }
         }
     }
     for record in after.paths() {
-        if before.get(&record.path).is_none() {
-            changed.insert(record.path.clone());
+        if before.get(record.path.as_slice()).is_none() {
+            changed.insert(record.path.to_vec());
         }
     }
     changed.into_iter().collect()
@@ -503,7 +503,7 @@ impl PreparedScan {
                         (record.language.is_empty()
                             && before.content == record.content
                             && !before.language.is_empty())
-                        .then(|| before.language.clone())
+                        .then(|| before.language.to_string())
                     })
                     .map(|language| (path.as_slice(), language))
             });
@@ -542,7 +542,7 @@ impl PreparedScan {
                         && before.content == record.content
                         && !before.language.is_empty()
                 }) {
-                    languages.push((index, before.language.clone()));
+                    languages.push((index, before.language.to_string()));
                 }
             }
             for (index, language) in languages {

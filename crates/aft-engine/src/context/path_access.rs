@@ -285,6 +285,65 @@ impl super::AppContext {
         Ok(())
     }
 
+    /// Remove the questions about folders outside the project that the
+    /// approval card of a sandbox escape stands for, and return their targets.
+    /// The card shows the exact command and says that it gets full access, so
+    /// a session with nobody to answer a separate folder question needs only
+    /// that one approval.
+    ///
+    /// Nothing is removed on a route that cannot show the card or when
+    /// `outside_project` is not `ask`. An ask stays, and refuses the call, if
+    /// a target is unknown, is denied by the access policy, or is one of the
+    /// login files that the sandbox protects or a folder holding one. The
+    /// access policy itself covers only some of those login files.
+    pub fn take_outside_asks_for_escape_card(
+        &self,
+        req_id: &str,
+        asks: &mut Vec<crate::bash_permissions::PermissionAsk>,
+    ) -> Result<Vec<access_policy::AccessGrant>, Response> {
+        use crate::access_policy::AskRoute;
+        use crate::bash_permissions::PermissionKind::ExternalDirectory;
+        use crate::sandbox_spawn::credential_floor::CredentialList;
+
+        if self.request_outside_roots(req_id) != OutsideRoots::Ask
+            || !matches!(access_policy::current_ask_route(), AskRoute::Consent { .. })
+            || !asks.iter().any(|ask| ask.kind == ExternalDirectory)
+        {
+            return Ok(Vec::new());
+        }
+        let policy = self.access_policy(req_id)?;
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+            .unwrap_or_default();
+        let logins = match CredentialList::load(&home, &policy.roots) {
+            Ok(logins) => logins,
+            Err(error) => {
+                log::warn!("folder questions stay beside the escape card: {error}");
+                return Ok(Vec::new());
+            }
+        };
+        let mut taken = Vec::new();
+        asks.retain(|ask| {
+            let covered = ask.kind == ExternalDirectory
+                && !ask.unreadable
+                && ask.reason.is_none()
+                && !ask.targets.is_empty()
+                && ask.targets.iter().all(|target| {
+                    let path = shell_policy_path(&target.path);
+                    matches!(
+                        policy.decide_capability(target.operation, target.kind, &path),
+                        AccessDecision::Allow | AccessDecision::Ask
+                    ) && !logins.touches(&path)
+                });
+            if covered {
+                taken.extend(ask.targets.iter().cloned());
+            }
+            !covered
+        });
+        Ok(taken)
+    }
+
     /// Escape approval is not file access approval. Refuse known policy denials
     /// even when the ordinary shell permission scan omits a project or temp path.
     pub fn check_shell_escape_targets(

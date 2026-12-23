@@ -79,7 +79,7 @@ fn while_reading<T>(checkout: &Checkout, work: impl FnOnce() -> T) -> (T, String
     let file = {
         let view = checkout.view().unwrap();
         let (file, _) = view.published.graph.parsed_files().next().unwrap();
-        file.clone()
+        file.to_string()
     };
     let (done, slowest, reads) = (AtomicBool::new(false), AtomicU64::new(0), AtomicU64::new(0));
     let value = std::thread::scope(|scope| {

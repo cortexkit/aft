@@ -104,7 +104,7 @@ fn luau_s4_no_luau_luaurc_parity() {
                 );
                 luaurc_record = Some(summary);
             } else {
-                other_records.insert(String::from_utf8(record.path.clone()).unwrap(), summary);
+                other_records.insert(String::from_utf8(record.path.to_vec()).unwrap(), summary);
             }
         }
     }

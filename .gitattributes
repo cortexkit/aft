@@ -118,6 +118,8 @@ crates/aft/tests/fixtures/notice-records/phone-reader-*/** -text
 # The settings schema is compared byte-for-byte with the generated editor
 # schema, so it must stay LF on every platform.
 assets/aft.schema.json text eol=lf
+# The same holds for the copy of the settings that CortexKit gets.
+assets/aft.settings.json text eol=lf
 # The rendered settings layer policy is compared byte-for-byte with this golden.
 crates/aft-engine/tests/fixtures/settings_wire/layers.golden text eol=lf
 # Doctor validates the embedded manifest against its canonical bytes, including the final LF.
@@ -132,3 +134,7 @@ crates/aft-github/fixtures/gh_shim/** -text
 crates/aft-github/fixtures/gh_shim/plexus-contract/** text eol=lf
 crates/aft-github/fixtures/gh_shim/plexus-bindings-contract/** text eol=lf
 crates/aft-github/fixtures/test-vectors/** -text
+# A checkout state and a call-graph segment written by an older build, compared
+# byte for byte with what this build writes.
+crates/aft-store/tests/fixtures/checkout_state/** binary
+crates/aft-index/tests/fixtures/graph_segment/** binary

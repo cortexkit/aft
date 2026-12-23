@@ -15,8 +15,9 @@ use std::path::Path;
 const SESSION_REASON: &str =
     " session_dbus_keyring_reason=Landlock_does_not_mediate_AF_UNIX_connect";
 
-const CAUSES: [(FailureReason, &str); 2] = [
+const CAUSES: [(FailureReason, &str); 3] = [
     (FailureReason::BubblewrapMissing, "bwrap_missing"),
+    (FailureReason::BubblewrapTooOld, "bwrap_too_old"),
     (
         FailureReason::UserNamespacesBlocked,
         "bwrap_user_namespace_unavailable",

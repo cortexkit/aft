@@ -312,7 +312,7 @@ impl Checkout {
 
     /// The segments `read` leaves unmarked that hold no vectors `readers`
     /// need, and the checkouts `gone`.
-    fn retired(
+    pub(super) fn retired(
         read: SegmentsRead,
         readers: &[&CheckoutState],
         gone: Vec<CheckoutId>,

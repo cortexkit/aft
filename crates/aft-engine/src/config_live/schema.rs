@@ -37,8 +37,14 @@ const PLUGIN_ONLY_KEYS: &[&str] = &[
 // The Settings page serves the stack, so it also hides these settings that
 // only plugins act on: `subc` holds the connection file that only plugins
 // read, every stack session runs as one harness so per-app overrides never
-// apply there, and the persona alone picks a stack session's tools.
-const STACK_HIDDEN_SETTINGS: &[&str] = &["subc", "harnesses", "disabled_tools"];
+// apply there, and the persona alone picks a stack session's tools. Stack main
+// agents don't get `bash_watch`, and workers wait up to `worker_wait_max_ms`.
+const STACK_HIDDEN_SETTINGS: &[&str] = &[
+    "subc",
+    "harnesses",
+    "disabled_tools",
+    "bash.watch_sync_max_ms",
+];
 
 // Keep local secret delivery configurable in files but off the Settings page
 // until its platform and card flows are verified.
@@ -349,6 +355,8 @@ fn declare(
         "x-ck-apply".into(),
         json!(if settings_restart_required(path) {
             "module_restart"
+        } else if layers::new_sessions(path) {
+            "new_sessions"
         } else {
             "live"
         }),

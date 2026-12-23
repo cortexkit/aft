@@ -243,9 +243,11 @@
             "type": "object",
             "properties": {
               "path": {
+                "description": "The folder to keep indexed.",
                 "type": "string"
               },
               "indexes": {
+                "description": "The indexes to build for this folder.",
                 "type": "array",
                 "items": {
                   "type": "string",
@@ -339,9 +341,11 @@
                 "type": "object",
                 "properties": {
                   "source": {
+                    "description": "The original files, as a path pattern.",
                     "type": "string"
                   },
                   "mirror": {
+                    "description": "Their copies, as a path pattern.",
                     "type": "string"
                   }
                 },
@@ -367,7 +371,7 @@
           }
         },
         "checkout_hours": {
-          "description": "Free a checkout's memory after it goes unused for this many hours; the default is one week.",
+          "description": "Delete a checkout's index after it goes unused for this many hours; the next use builds it again. The default is one week.",
           "not": {
             "type": "null"
           }
@@ -479,21 +483,29 @@
           }
         },
         "write_allow": {
-          "description": "List more absolute folders that sandboxed commands may write to.",
+          "description": "List more absolute folders that commands may write to at the Strict level.",
           "type": "array",
           "items": {
             "type": "string"
           }
         },
+        "write_deny": {
+          "description": "List more absolute folders that sandboxed commands may not change. The project itself and folders that you approved stay writable.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 64
+        },
         "read_deny": {
-          "description": "List more absolute paths that sandboxed commands may not read.",
+          "description": "List more absolute paths that agents may not read. File tools always refuse them; commands do when their sandbox is on.",
           "type": "array",
           "items": {
             "type": "string"
           }
         },
         "close_cortexkit_data": {
-          "description": "When on, file tools refuse every path in the CortexKit data folder, as in AFT 0.68.0. A session can still read its own command output, worker checkouts and the staging folder.",
+          "description": "When on, file tools refuse every path in the CortexKit data folder. A session can still read its own command output, worker checkouts and the staging folder.",
           "type": "boolean",
           "default": false,
           "title": "Keep file tools out of the CortexKit data folder"
@@ -636,7 +648,7 @@
           "default": 86400
         },
         "memory_limit_mib": {
-          "description": "Limit the total memory, in MiB, that local shell commands can use; off by default.",
+          "description": "Limit the memory, in MiB, that each local shell command can use; off by default.",
           "type": "integer",
           "format": "uint64",
           "minimum": 1,
@@ -1004,7 +1016,7 @@
       "type": "object",
       "properties": {
         "enabled": {
-          "description": "Let agents run commands on the remote Linux build server.",
+          "description": "Let agents run commands on a Linux, Windows or macOS build server.",
           "type": "boolean"
         },
         "default_demand": {
@@ -1257,9 +1269,11 @@
                   "type": "object",
                   "properties": {
                     "path": {
+                      "description": "The folder to keep indexed.",
                       "type": "string"
                     },
                     "indexes": {
+                      "description": "The indexes to build for this folder.",
                       "type": "array",
                       "items": {
                         "type": "string",
@@ -1353,9 +1367,11 @@
                       "type": "object",
                       "properties": {
                         "source": {
+                          "description": "The original files, as a path pattern.",
                           "type": "string"
                         },
                         "mirror": {
+                          "description": "Their copies, as a path pattern.",
                           "type": "string"
                         }
                       },
@@ -1381,7 +1397,7 @@
                 }
               },
               "checkout_hours": {
-                "description": "Free a checkout's memory after it goes unused for this many hours; the default is one week.",
+                "description": "Delete a checkout's index after it goes unused for this many hours; the next use builds it again. The default is one week.",
                 "not": {
                   "type": "null"
                 }
@@ -1493,14 +1509,22 @@
                 }
               },
               "write_allow": {
-                "description": "List more absolute folders that sandboxed commands may write to.",
+                "description": "List more absolute folders that commands may write to at the Strict level.",
                 "type": "array",
                 "items": {
                   "type": "string"
                 }
               },
+              "write_deny": {
+                "description": "List more absolute folders that sandboxed commands may not change. The project itself and folders that you approved stay writable.",
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 64
+              },
               "read_deny": {
-                "description": "List more absolute paths that sandboxed commands may not read.",
+                "description": "List more absolute paths that agents may not read. File tools always refuse them; commands do when their sandbox is on.",
                 "type": "array",
                 "items": {
                   "type": "string"
@@ -1603,7 +1627,7 @@
                 "default": 86400
               },
               "memory_limit_mib": {
-                "description": "Limit the total memory, in MiB, that local shell commands can use; off by default.",
+                "description": "Limit the memory, in MiB, that each local shell command can use; off by default.",
                 "type": "integer",
                 "format": "uint64",
                 "minimum": 1,
@@ -1964,7 +1988,7 @@
             "type": "object",
             "properties": {
               "enabled": {
-                "description": "Let agents run commands on the remote Linux build server.",
+                "description": "Let agents run commands on a Linux, Windows or macOS build server.",
                 "type": "boolean"
               },
               "default_demand": {

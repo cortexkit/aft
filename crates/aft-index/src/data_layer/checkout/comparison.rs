@@ -130,14 +130,15 @@ impl Checkout {
         state
             .skipped_directories()
             .keys()
+            .map(Vec::as_slice)
             .chain(
                 state
                     .paths()
                     .iter()
                     .filter(|record| record.kind == PathKind::Unreadable)
-                    .map(|record| &record.path),
+                    .map(|record| record.path.as_slice()),
             )
-            .cloned()
+            .map(<[u8]>::to_vec)
             .collect()
     }
 }

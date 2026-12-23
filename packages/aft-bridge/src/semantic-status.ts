@@ -74,7 +74,9 @@ const SEMANTIC_PROGRESS_STATUSES = new Set(["building", "loading", "refreshing"]
 // queryable one. It stays recognised here because a plugin can be talking to a
 // daemon older than that change.
 const SEMANTIC_READY_STATUSES = new Set(["ready", "empty"]);
-const SEMANTIC_INACTIVE_STATUSES = new Set(["disabled", "busy"]);
+// `off` means this computer has no model that search by meaning can use. AFT
+// is healthy and keeps looking for one, so it is neither progress nor failure.
+const SEMANTIC_INACTIVE_STATUSES = new Set(["disabled", "busy", "off"]);
 
 /**
  * Failure words and what a reader shows for each. The labels stay close to the
@@ -124,7 +126,8 @@ function semanticFailureLabel(
 /**
  * What the daemon reports alongside a `backend_unavailable` status: the
  * engine's own reason (for example "connection refused") and the configured
- * backend URL when the backend is remote.
+ * backend URL when the backend is remote. An `off` status carries the reason
+ * too, as one or two plain sentences.
  */
 export interface SemanticBackendDetail {
   reason?: string | null;
@@ -191,6 +194,10 @@ export function formatSemanticIndexStatus(
   // will never finish.
   if (status === "backend_unavailable" && !mentionsMissingOnnxRuntime(error, stage)) {
     return backendUnavailableLabel(backend);
+  }
+  if (status === "off") {
+    const reason = backend?.reason?.trim();
+    return reason ? `off. ${reason}` : "off";
   }
   const failure = semanticFailureLabel(status, stage, error);
   if (failure) return failure;

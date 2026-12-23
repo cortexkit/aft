@@ -22,8 +22,9 @@ use std::sync::{Arc, Mutex};
 
 use ignore::{WalkBuilder, WalkState};
 
-use crate::checkout::{CheckoutState, PathKind, PathRecord, StatEvidence, StateError};
+use crate::checkout::{CheckoutState, LinkTarget, PathKind, PathRecord, StatEvidence, StateError};
 use crate::ids::{ContentKey, Digest128};
+use crate::language::LanguageName;
 use crate::stat::observe;
 
 /// What a scan admits and how much of a file it indexes.
@@ -259,8 +260,8 @@ pub fn scan_paths(
         if restrict.covers_ancestor(scope) {
             continue;
         }
-        if previous.get(scope).is_some() {
-            edits.insert(scope.clone(), None);
+        if let Some(record) = previous.get(scope) {
+            edits.insert(record.path.clone(), None);
         }
         for record in previous.directory_records(scope) {
             edits.insert(record.path.clone(), None);
@@ -280,13 +281,13 @@ pub fn scan_paths(
             _ => true,
         };
         if member_changed {
-            changed.push(path.clone());
+            changed.push(path.to_vec());
         }
         if before == after {
             return false;
         }
         if after.is_some() {
-            updated.push(path.clone());
+            updated.push(path.to_vec());
         }
         true
     });
@@ -581,9 +582,7 @@ fn record_file(
     {
         counters.reused.fetch_add(1, Ordering::Relaxed);
         return Some(PathRecord {
-            path: relative,
             mode,
-            stat: previous.stat,
             ..previous.clone()
         });
     }
@@ -591,13 +590,13 @@ fn record_file(
         counters.oversize.fetch_add(1, Ordering::Relaxed);
         let content = ContentKey::stand_in(&relative, &evidence_bytes(&stat));
         return Some(PathRecord {
-            path: relative,
+            path: relative.into(),
             mode,
             kind: PathKind::Oversize,
             content,
-            link: Vec::new(),
-            stat,
-            language: String::new(),
+            link: LinkTarget::default(),
+            stat: stat.into(),
+            language: LanguageName::default(),
         });
     }
     let limit = match class {
@@ -633,13 +632,13 @@ fn record_file(
         counters.oversize.fetch_add(1, Ordering::Relaxed);
         let content = ContentKey::stand_in(&relative, &evidence_bytes(&stat));
         return Some(PathRecord {
-            path: relative,
+            path: relative.into(),
             mode,
             kind: PathKind::Oversize,
             content,
-            link: Vec::new(),
-            stat,
-            language: String::new(),
+            link: LinkTarget::default(),
+            stat: stat.into(),
+            language: LanguageName::default(),
         });
     };
     let content = ContentKey::of(&bytes);
@@ -652,7 +651,7 @@ fn record_file(
     };
     sink.read(&relative, content, kind, &bytes);
     Some(PathRecord {
-        path: relative,
+        path: relative.into(),
         mode,
         kind: match kind {
             ContentKind::Text => PathKind::Text,
@@ -660,9 +659,9 @@ fn record_file(
             ContentKind::Large => PathKind::Large,
         },
         content,
-        link: Vec::new(),
-        stat,
-        language: String::new(),
+        link: LinkTarget::default(),
+        stat: stat.into(),
+        language: LanguageName::default(),
     })
 }
 
@@ -677,12 +676,12 @@ fn record_symlink(path: &Path, relative: Vec<u8>) -> Option<PathRecord> {
     let link = os_bytes(target.as_os_str());
     Some(PathRecord {
         content: ContentKey::stand_in(&relative, &link),
-        path: relative,
+        path: relative.into(),
         mode: 0o120_000,
         kind: PathKind::Symlink,
-        link,
-        stat: StatEvidence::default(),
-        language: String::new(),
+        link: link.into(),
+        stat: StatEvidence::default().into(),
+        language: LanguageName::default(),
     })
 }
 
@@ -695,12 +694,12 @@ fn unreadable(relative: Vec<u8>, stat: StatEvidence, counters: &Counters) -> Pat
     };
     PathRecord {
         content: ContentKey::stand_in(&relative, &evidence_bytes(&stat)),
-        path: relative,
+        path: relative.into(),
         mode: 0,
         kind: PathKind::Unreadable,
-        link: Vec::new(),
-        stat,
-        language: String::new(),
+        link: LinkTarget::default(),
+        stat: stat.into(),
+        language: LanguageName::default(),
     }
 }
 
@@ -917,8 +916,9 @@ mod tests {
             .map(|record| PathRecord {
                 stat: StatEvidence {
                     observed_ns: record.stat.observed_ns + 2 * RACY_WINDOW_NS,
-                    ..record.stat
-                },
+                    ..record.stat.evidence()
+                }
+                .into(),
                 ..record.clone()
             })
             .collect();
@@ -1047,7 +1047,7 @@ mod tests {
                     String::from_utf8_lossy(&record.path).into_owned(),
                     record.kind,
                     record.content,
-                    record.link.clone(),
+                    record.link.to_vec(),
                 )
             })
             .collect()
@@ -1066,7 +1066,7 @@ mod tests {
         std::fs::write(root.join("src/current.ts"), b"initial\n").unwrap();
         let seed = scan(root, &policy, None, &sink).unwrap().state;
         let synthetic = |index| PathRecord {
-            path: format!("unvisited/file-{index:06}.ts").into_bytes(),
+            path: format!("unvisited/file-{index:06}.ts").as_str().into(),
             ..seed.get(&path).unwrap().clone()
         };
         let mut records = (0..99_999).map(synthetic).collect::<Vec<_>>();

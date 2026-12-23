@@ -220,8 +220,9 @@ impl DoorError {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Offsets {
+    /// What this computer has stored. Engram also reports a cloud offset, which
+    /// stays 0 without cloud backup, so nothing may wait for it.
     pub durable_offset: u64,
-    pub cloud_offset: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -244,7 +245,6 @@ pub struct ReadPage {
 
 pub trait SessionDoor: Send + Sync {
     fn admit(&self, session: &str, offset: u64, bytes: &[u8]) -> Result<Offsets, DoorError>;
-    fn cover(&self, session: &str) -> Result<Offsets, DoorError>;
     fn offsets(&self, session: &str) -> Result<Offsets, DoorError>;
     fn read(
         &self,
@@ -269,8 +269,8 @@ pub trait JsonDoorTransport: Send + Sync {
 pub struct EngramDoor<T>(pub T);
 
 impl<T: JsonDoorTransport> EngramDoor<T> {
-    fn offsets_call(&self, method: &str, params: Value, long: bool) -> Result<Offsets, DoorError> {
-        let timeout = std::time::Duration::from_secs(if long { 600 } else { 30 });
+    fn offsets_call(&self, method: &str, params: Value) -> Result<Offsets, DoorError> {
+        let timeout = std::time::Duration::from_secs(30);
         serde_json::from_value(
             self.0
                 .call(method, params, timeout)
@@ -291,14 +291,10 @@ impl<T: JsonDoorTransport> SessionDoor for EngramDoor<T> {
         self.offsets_call(
             "session.admit",
             json!({"sessionRef":session,"fromOffset":offset,"bytes":hex(bytes)}),
-            false,
         )
     }
-    fn cover(&self, session: &str) -> Result<Offsets, DoorError> {
-        self.offsets_call("session.cover", json!({"sessionRef":session}), true)
-    }
     fn offsets(&self, session: &str) -> Result<Offsets, DoorError> {
-        self.offsets_call("session.offsets", json!({"sessionRef":session}), false)
+        self.offsets_call("session.offsets", json!({"sessionRef":session}))
     }
     fn read(
         &self,

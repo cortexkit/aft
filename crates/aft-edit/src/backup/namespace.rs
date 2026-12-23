@@ -554,7 +554,6 @@ impl super::BackupStore {
         &mut self,
         dir: PathBuf,
         harness: crate::harness::Harness,
-        ttl_hours: u32,
         db: Arc<DbMutex>,
         project_key: String,
     ) {
@@ -562,7 +561,7 @@ impl super::BackupStore {
             return;
         }
         self.set_db_harness(harness.clone());
-        self.set_storage_dir_for_harness(dir, harness, ttl_hours);
+        self.set_storage_dir_for_harness(dir, harness);
         self.set_db_project_key(project_key);
         self.set_db_pool(db);
     }

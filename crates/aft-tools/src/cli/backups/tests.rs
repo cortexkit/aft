@@ -44,7 +44,7 @@ fn allow_temp_backups() {
 
 fn store_for(storage: &Path, db: &Arc<DbMutex>) -> BackupStore {
     let mut store = BackupStore::new();
-    store.set_storage_dir_for_harness(storage.to_path_buf(), Harness::Opencode, 72);
+    store.set_storage_dir_for_harness(storage.to_path_buf(), Harness::Opencode);
     store.set_db_harness(Harness::Opencode);
     store.set_db_project_key("cli-purge-project".to_string());
     store.set_db_pool(Arc::clone(db));

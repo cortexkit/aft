@@ -30,7 +30,7 @@ use super::checkout::{
 };
 use super::runtime::{DataCheckout, DataFailure};
 use crate::data_layer::host::IndexHost;
-use crate::data_layer::status::{SemanticFillHealth, SemanticHealthComponentSnapshot};
+use crate::data_layer::status::{MeaningOff, SemanticFillHealth, SemanticHealthComponentSnapshot};
 use crate::feature_status::cause::GIT_IDENTITY_UNAVAILABLE;
 use crate::memory::MemoryEstimate;
 use aft_store::family::NewerFormat;
@@ -679,7 +679,8 @@ fn report_of_inner(checkout: &DataCheckout, cached_only: bool) -> DataStoreRepor
 /// Meaning search's plane as the status tool and each root's health report
 /// it: ready once every file meaning search applies to is filled; building
 /// while the fill is under way (with how many files it has accounted for)
-/// or before it has learned the model; failed when no fill could start.
+/// or before it has learned the model; off when this computer has no model it
+/// can use; failed when no fill could start.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub struct MeaningReport {
@@ -718,6 +719,8 @@ pub(crate) enum MeaningPlane {
     },
     /// No fill could start, with why.
     Failed(String),
+    /// This computer cannot search by meaning, and nothing is broken.
+    Off(MeaningOff),
     /// Git could not identify the repository that owns the index store.
     GitIdentityUnavailable(String),
     Disabled,
@@ -820,6 +823,11 @@ impl MeaningReport {
                 PlaneReport::because(UNAVAILABLE, reason::DISK_FULL, Some(error.clone())).to_json()
             }
             MeaningPlane::Failed(error) => json!({ "status": "failed", "error": error }),
+            MeaningPlane::Off(off) => json!({
+                "status": OFF,
+                "reason": off.reason(),
+                "code": off.code(),
+            }),
             MeaningPlane::GitIdentityUnavailable(error) => {
                 PlaneReport::because(UNAVAILABLE, GIT_IDENTITY_UNAVAILABLE, Some(error.clone()))
                     .to_json()
@@ -911,6 +919,9 @@ impl MeaningReport {
                 health.status = "degraded";
                 health.reason = Some(error.clone());
             }
+            MeaningPlane::Off(off) => {
+                return SemanticHealthComponentSnapshot::meaning_off(*off);
+            }
             MeaningPlane::GitIdentityUnavailable(error) => {
                 health.status = UNAVAILABLE;
                 health.reason = Some(error.clone());
@@ -951,6 +962,11 @@ fn meaning_report(
     };
     let filling = checkout.filling();
     let plane = match semantic {
+        // Vectors an earlier model left behind answer nothing without a model
+        // to embed the query.
+        DataSemantic::Serving(meaning) if meaning.off().is_some() => {
+            MeaningPlane::Off(meaning.off().expect("checked by the guard"))
+        }
         DataSemantic::Serving(meaning) => MeaningPlane::Serving {
             complete: meaning.complete(),
             refreshing: checkout.meaning_filled(),
@@ -969,6 +985,7 @@ fn meaning_report(
             entries_total,
         },
         DataSemantic::NotServing(SemanticIndexStatus::Failed(error)) => MeaningPlane::Failed(error),
+        DataSemantic::NotServing(SemanticIndexStatus::Off(off)) => MeaningPlane::Off(off),
         DataSemantic::NotServing(SemanticIndexStatus::Disabled) => MeaningPlane::Disabled,
         DataSemantic::NotServing(SemanticIndexStatus::Ready { .. }) => MeaningPlane::Ready,
     };
@@ -1861,6 +1878,8 @@ pub enum WarmState {
     /// Still building, with a word on what it waits for.
     Pending(String),
     Ready,
+    /// This computer cannot search by meaning, and nothing is broken.
+    Off(MeaningOff),
     /// The build failed; waiting longer would not change it.
     Failed(String),
 }
@@ -2107,6 +2126,7 @@ pub fn warm_meaning(ctx: &dyn IndexHost) -> Option<WarmState> {
             WarmState::Pending(detail)
         }
         DataSemantic::NotServing(SemanticIndexStatus::Failed(error)) => WarmState::Failed(error),
+        DataSemantic::NotServing(SemanticIndexStatus::Off(off)) => WarmState::Off(off),
         DataSemantic::NotServing(SemanticIndexStatus::Building {
             stage,
             files,
@@ -2401,6 +2421,34 @@ pub(crate) mod tests {
             serde_json::to_value(failed.health()).unwrap(),
             json!({"status": "degraded", "reason": "embedding model: no backend"})
         );
+        for (off, reason) in [
+            (
+                MeaningOff::NoModel,
+                "No model yet. Download it with `ck synapse models download qwen3-embedding-0.6b` (1.2 GB).",
+            ),
+            (
+                MeaningOff::UnusableGraphics,
+                "The Local AI Engine can't use this computer's graphics.",
+            ),
+            (
+                MeaningOff::EngineNotInstalled,
+                "The Local AI Engine isn't installed.",
+            ),
+        ] {
+            let report = MeaningReport {
+                plane: MeaningPlane::Off(off),
+                filling: false,
+                waiting: false,
+                times: FillTimes::default(),
+            };
+            assert_eq!(
+                serde_json::to_value(report.health()).unwrap(),
+                json!({"status": "off", "reason": reason})
+            );
+            assert_eq!(report.health().meaning_off_reason(), Some(off));
+            assert_eq!(report.status_json()["status"], "off");
+            assert_eq!(report.status_json()["reason"], reason);
+        }
         let starting = MeaningReport {
             plane: MeaningPlane::Building {
                 stage: crate::data_layer::meaning::STARTING_STAGE.into(),

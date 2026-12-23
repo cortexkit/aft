@@ -34,6 +34,8 @@ pub fn capture_omitted_targets<T>(scan: impl FnOnce() -> T) -> (T, OmittedTarget
 mod cd_fallback;
 pub(super) mod escape_arguments;
 #[cfg(unix)]
+mod home_words;
+#[cfg(unix)]
 mod list_arguments;
 mod operands;
 mod process_path;
@@ -966,6 +968,21 @@ fn scan_at_depth(
         let program = program_name(decoded, names);
         let head = basename(program.as_ref());
         parts[0].text = head.to_owned();
+        // The words as typed, so permission patterns keep the command's own
+        // spelling.
+        let typed: Vec<String> = parts.iter().map(|part| part.text.clone()).collect();
+        #[cfg(unix)]
+        if depth == 0
+            && capturing_omitted_targets()
+            && home_words::is_copy_program(head)
+            && home_words::line_keeps_home(root, source)
+        {
+            for part in &mut parts[1..] {
+                if let Some(path) = home_words::spelled_out(&part.text) {
+                    part.text = path;
+                }
+            }
+        }
         let tokens: Vec<String> = parts.iter().map(|part| part.text.clone()).collect();
 
         // A function the line defines takes precedence over the `cd`,
@@ -1421,7 +1438,7 @@ fn scan_at_depth(
             };
             let head_len = raw_head.len();
             let argv = std::iter::once(raw_head)
-                .chain(tokens[1..].iter().cloned())
+                .chain(typed[1..].iter().cloned())
                 .collect::<Vec<_>>()
                 .join(" ");
             host_patterns(&argv, Some(0..head_len), names)
@@ -1435,7 +1452,7 @@ fn scan_at_depth(
                 }
             }
         }
-        let canonical = super::indirect::normalized_words(&tokens);
+        let canonical = super::indirect::normalized_words(&typed);
         let first = node
             .child_by_field_name("name")
             .map(|name| node_text(source, name));
@@ -1443,15 +1460,12 @@ fn scan_at_depth(
             command,
             node,
             first.unwrap_or(head),
-            &tokens[1..],
+            &typed[1..],
             &patterns,
             names,
             quoted_argv_time,
         );
-        if first != Some(head)
-            || depth != 0
-            || !patterns[0].starts_with(head)
-            || canonical != tokens
+        if first != Some(head) || depth != 0 || !patterns[0].starts_with(head) || canonical != typed
         {
             let normalized = canonical.join(" ");
             extra.retain(|pattern| *pattern != normalized);
@@ -1499,7 +1513,7 @@ fn scan_at_depth(
                         let raw_head = super::indirect::quote(&program);
                         let head_len = raw_head.len();
                         let candidate = std::iter::once(raw_head)
-                            .chain(tokens[1..].iter().cloned())
+                            .chain(typed[1..].iter().cloned())
                             .collect::<Vec<_>>();
                         let argv = candidate.join(" ");
                         push_bash_ask(

@@ -24,7 +24,7 @@ any command or subcommand to see its own options, for example
 the AFT plugin). When multiple harnesses are detected, prompts you to pick which ones to
 configure. It then shows a checklist of features (search and navigation tools, editing tools,
 the `bash` tool and its settings, the three indexes, GitHub read and write) and saves your
-choices to `~/.config/cortexkit/aft.jsonc`, keeping its comments and other keys. Rerun it, or
+choices to `~/.config/cortexkit/aft.jsonc` (on Windows `%APPDATA%\cortexkit\aft.jsonc`), keeping its comments and other keys. Rerun it, or
 run `doctor --reconfigure`, to change them. For scripts, three modes skip the prompts:
 
 - `aft setup --plan` prints every feature with its default, your value and its current state
@@ -79,7 +79,7 @@ before mutating state.
 file's extension, where each binary resolves (Python workspace virtualenv, project
 `node_modules/.bin`, managed AFT cache, `PATH`, or not found), whether the workspace root marker
 resolves walking up from the file, the spawn outcome, and the diagnostics returned (if any). Use
-this when `lsp_diagnostics` returns `total: 0` and you can't tell whether the file is genuinely
+this when `aft_inspect` shows no problems for a file and you can't tell whether the file is genuinely
 clean or no server ever spawned. Pass `--harness opencode` or `--harness pi` if you have both
 plugins installed and need to disambiguate. Example output:
 

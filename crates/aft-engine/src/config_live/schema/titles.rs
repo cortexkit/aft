@@ -73,6 +73,7 @@ pub(super) fn title(path: &str) -> Option<&'static str> {
         "sandbox.profile.worker" => Some("Worker sandbox level"),
         "sandbox.profile.head" => Some("Main agent sandbox level"),
         "sandbox.write_allow" => Some("Extra writable folders"),
+        "sandbox.write_deny" => Some("Extra protected folders"),
         "sandbox.read_deny" => Some("Extra blocked paths"),
         "bash" => Some("Shell commands"),
         "bash.changed_files" => Some("Report changed files"),

@@ -120,7 +120,7 @@ class AftClient:
             search = response.get("search_index")
             semantic_status = semantic.get("status") if isinstance(semantic, dict) else None
             search_status = search.get("status") if isinstance(search, dict) else None
-            if self.semantic_search_enabled and semantic_status == "failed":
+            if self.semantic_search_enabled and semantic_status in {"failed", "off"}:
                 raise AftProtocolError(f"semantic index failed: {semantic}")
             semantic_ready = semantic_status == "ready" if self.semantic_search_enabled else semantic_status == "disabled"
             if semantic_ready and (not require_search or search_status == "ready"):

@@ -27,6 +27,7 @@ pub mod oxc_engine;
 pub mod phase_log;
 mod rollup_reads;
 pub mod scanners;
+pub mod scope_sweep;
 #[cfg(test)]
 mod test_support;
 pub mod tier2_scheduler;

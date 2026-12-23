@@ -323,6 +323,46 @@ mod tests {
     }
 
     #[test]
+    fn owner_move_does_not_restore_the_pruned_only_epoch() {
+        use crate::db::access_scope_ends::{sweep_on, RETENTION_MS};
+
+        let new = new_owner();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("aft.db");
+        let conn = crate::db::open(&path).unwrap();
+        scope(&conn, OLD_OWNER, "w", "10", true);
+        scope(&conn, &new, "w", "10", true);
+        conn.execute(
+            "INSERT INTO access_scope_ends(owner,scope_ref,epoch,ended_at_ms)
+             VALUES (?1,'w','10',0)",
+            [&new],
+        )
+        .unwrap();
+        assert_eq!(sweep_on(&conn, RETENTION_MS + 1).unwrap(), 2);
+
+        // A rolled-back build writes the epoch again under the retired owner.
+        scope(&conn, OLD_OWNER, "w", "10", false);
+        scope(&conn, OLD_OWNER, "w", "11", false);
+        for table in CATALOG_TABLES {
+            insert(&conn, table, (OLD_OWNER, "w", "10", "stale", 1));
+        }
+        drop(conn);
+
+        let conn = crate::db::open(&path).unwrap();
+        let epochs: Vec<(String, String)> = conn
+            .prepare("SELECT owner,epoch FROM access_scopes")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(epochs, [(new, "11".to_string())]);
+        for table in CATALOG_TABLES {
+            assert!(rows(&conn, table).is_empty(), "{table}");
+        }
+    }
+
+    #[test]
     fn owner_move_carries_catalog_tables_and_drops_rows_under_tombstones() {
         let new = new_owner();
         let dir = tempfile::tempdir().unwrap();

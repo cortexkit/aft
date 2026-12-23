@@ -18,6 +18,7 @@ use serde_json::{json, Value};
 
 use crate::commands::semantic_search::{self, regex_route, split_query, ChildPatternPage};
 use crate::context::AppContext;
+use crate::data_layer::status::MeaningOff;
 use crate::protocol::{RawRequest, Response};
 use crate::search_index::{GrepMatch, GrepResult, IndexStatus};
 
@@ -463,7 +464,9 @@ fn search_with_disclosure(req: &RawRequest, ctx: &AppContext, session: &ParentSe
             *lock(&semantic.model) = model.take();
         }
     }
-    if let Some(reason) = query_for_embedding.and_then(|_| semantic.gap_reason("semantic")) {
+    let semantic_gap = query_for_embedding.and_then(|_| semantic.gap_reason("semantic"));
+    let meaning_off = semantic_gap.as_deref().and_then(MeaningOff::from_text);
+    if let Some(reason) = semantic_gap.filter(|_| meaning_off.is_none()) {
         // A normal answer without semantic search is incomplete too; the
         // parent says why once instead of once per child.
         gaps.push("parent_semantic_unavailable", ".".into(), reason);
@@ -772,5 +775,8 @@ fn search_with_disclosure(req: &RawRequest, ctx: &AppContext, session: &ParentSe
         &mut body,
         gaps.into_values().into_iter().chain(scope_gaps).collect(),
     );
+    if let Some(off) = meaning_off {
+        semantic_search::end_with_meaning_off(&mut body, req.session(), off);
+    }
     Response::success(&req.id, body)
 }

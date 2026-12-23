@@ -31,7 +31,7 @@ pub(super) fn fields(base: &Map<String, Value>) -> Map<String, Value> {
     for (name, leaves) in [
         ("file_access", &["outside_project"][..]),
         ("github", &["read", "write"][..]),
-        ("sandbox", &["read_deny", "write_allow"][..]),
+        ("sandbox", &["read_deny", "write_allow", "write_deny"][..]),
         ("lsp", &["diagnostics_on_edit"][..]),
         ("semantic", &["query_timeout_ms", "query_instruction"][..]),
     ] {

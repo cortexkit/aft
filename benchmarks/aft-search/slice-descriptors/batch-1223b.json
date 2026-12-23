@@ -1,0 +1,15 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "crates/aft/tests/integration/tool_call_parity_test.rs"
+  ],
+  "fenced_files": [
+    "crates/aft-base/src/lib.rs",
+    "crates/aft-engine/src/lib.rs",
+    "crates/aft-tools/src/lib.rs",
+    "crates/aft/src/lib.rs"
+  ],
+  "note": "Sixth batch: removal of stale rows, downloads and unused indexes, a faster library for packed index data, private folders for aft profile, sandbox reasons in the log. The ranking fence hits are module lines in lib.rs files. No search code changes; ranked rows must stay byte-identical to the committed reference."
+}

@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use crate::data_layer::host::IndexHost;
 use crate::data_layer::meaning::{self, FillFailure, MeaningState};
-use crate::data_layer::status::SemanticIndexStatus;
+use crate::data_layer::status::{MeaningOff, SemanticIndexStatus};
 use crate::data_layer::vectors::{Coverage, MeaningSnapshot};
 use crate::search_state::waits::{self, SearchWait};
 use crate::semantic_index::SemanticSkipReason;
@@ -95,6 +95,16 @@ impl DataMeaning {
                 .map(|_| "The embedding fill could not finish.")
         } else {
             self.failure.as_ref().map(FillFailure::message)
+        }
+    }
+
+    /// Why this computer cannot search by meaning, when the last fill found
+    /// that it cannot.
+    #[doc(hidden)]
+    pub fn off(&self) -> Option<MeaningOff> {
+        match self.failure {
+            Some(FillFailure::Off(off)) => Some(off),
+            _ => None,
         }
     }
 
@@ -250,6 +260,8 @@ impl DataSemantic {
                         .is_none()
                         .then(|| meaning.coverage());
                     Self::NotServing(match &meaning.failure {
+                        // Names no file, so it is safe to show in full.
+                        Some(FillFailure::Off(off)) => SemanticIndexStatus::Off(*off),
                         Some(failure) if coverage.is_some() => blocked(failure, coverage),
                         None => building(meaning::FILLING_STAGE, coverage),
                         Some(_) => building(meaning::FILLING_STAGE, None),
@@ -351,7 +363,8 @@ fn building(stage: &str, coverage: Option<&Coverage>) -> SemanticIndexStatus {
 
 /// A plane with nothing to serve after `failure`, in the status today's
 /// semantic build reports for the same failure: building while it waits for
-/// the backend or for ONNX Runtime (it is retried), failed otherwise.
+/// the backend or for ONNX Runtime (it is retried), off while this computer
+/// has no usable model, failed otherwise.
 fn blocked(failure: &FillFailure, coverage: Option<&Coverage>) -> SemanticIndexStatus {
     match failure {
         FillFailure::Unreachable(reason) => building(
@@ -363,6 +376,7 @@ fn blocked(failure: &FillFailure, coverage: Option<&Coverage>) -> SemanticIndexS
             coverage,
         ),
         FillFailure::Failed(message) => SemanticIndexStatus::Failed(message.clone()),
+        FillFailure::Off(off) => SemanticIndexStatus::Off(*off),
         FillFailure::DiskFull => SemanticIndexStatus::Failed(crate::view_disk_full::MESSAGE.into()),
     }
 }

@@ -42,7 +42,7 @@ use crate::write_intent::{resolve_paths, WriteIntentListener, WriteNotification,
 static LAYER: OnceLock<Arc<DataLayer>> = OnceLock::new();
 
 /// The process's data layer: one block cache for every checkout's reads.
-fn layer() -> Arc<DataLayer> {
+pub(super) fn layer() -> Arc<DataLayer> {
     Arc::clone(LAYER.get_or_init(|| {
         let threads = std::thread::available_parallelism().map_or(4, usize::from);
         let layer = DataLayer::with_memory_profile(threads);
@@ -80,6 +80,24 @@ pub(super) fn family_published(publisher: &Checkout, generation: Generation) {
         let follows = !std::ptr::eq(publisher, checkout) && work.maintains_folds() && !filling;
         if !work.running() && (follows || checkout.generations_behind(generation) >= FAR_BEHIND) {
             let _ = checkout.advance_idle_publication(generation);
+        }
+    }
+}
+
+/// Moves every idle reader this process has in the family in `family_dir` to
+/// `newest`, its newest generation, however few generations behind it is.
+/// Publications let idle readers stay behind, and reclaim before the readers
+/// they do move have moved, so once publishing stops the last generations
+/// would keep their files for as long as those readers live.
+pub(super) fn release_older_generations(family_dir: &Path, newest: Generation) {
+    for bound in super::bound_checkouts::newest_bound_checkouts() {
+        let (work, checkout) = (&bound.work, bound.checkout());
+        if checkout.family_dir() != family_dir || work.filling.load(Ordering::Acquire) {
+            continue;
+        }
+        work.meaning.catch_up(newest, 1);
+        if !work.running() && checkout.generations_behind(newest) > 0 {
+            let _ = checkout.advance_idle_publication(newest);
         }
     }
 }
@@ -169,6 +187,21 @@ fn bind_failures() -> &'static std::sync::Mutex<std::collections::HashMap<PathBu
     static FAILURES: OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, BindFailure>>> =
         OnceLock::new();
     FAILURES.get_or_init(Default::default)
+}
+
+/// A committed Git recovery makes a failed family lookup retryable immediately.
+/// Keep the backoff for unrelated failures, in particular a refused store.
+#[doc(hidden)]
+pub fn retry_identity_bind(root: &Path) {
+    let mut failures = bind_failures()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if failures
+        .get(root)
+        .is_some_and(|failure| matches!(failure.error, DataError::Identity(_)))
+    {
+        failures.remove(root);
+    }
 }
 
 struct BindFailure {
@@ -684,6 +717,8 @@ struct Work {
     /// again (see [`gap_retry`]).
     rescanning: AtomicBool,
     retry: std::sync::Mutex<BuildRetry>,
+    /// When a refresh that was refused as busy is tried again.
+    busy_retry: parking_lot::Mutex<busy_retry::BusyRetry>,
     gap_retry: parking_lot::Mutex<gap_retry::GapRetry>,
     rebind: parking_lot::Mutex<rebind::Rebind>,
     /// A comparison that bounds what the watcher may miss is running.
@@ -982,6 +1017,13 @@ impl Work {
                 if !matches!(result, Ok(None) | Err(DataError::Cancelled)) {
                     work.notify_status_change();
                 }
+                // Before the flag is free for another refresh, so that an older
+                // result cannot change the retry after a newer one.
+                match &result {
+                    Err(DataError::Busy(_)) => work.retry_busy_refresh(),
+                    Err(DataError::Cancelled) => {}
+                    _ => work.busy_retry.lock().clear(),
+                }
                 if matches!(result, Ok(Some(_))) {
                     let retried_grammar = work.checkout.retry_grammar_gaps().unwrap_or(false);
                     if retried_grammar {
@@ -1033,7 +1075,8 @@ impl Work {
                         return;
                     }
                     // The changes stay pending; the next change or query
-                    // that waits for the call graph tries again.
+                    // that waits for the call graph tries again, or the
+                    // timer of a refresh that was refused as busy.
                     Err(_) => return,
                     Ok(_) => {}
                 }
@@ -1144,6 +1187,9 @@ impl Work {
                 if pending(&self.checkout) {
                     let mut requested = self.publish_requested.lock();
                     *requested = (*requested).max(publish);
+                } else if self.checkout.was_retired() {
+                    // Nothing in the store holds what the changes build on.
+                    self.start_build(requested);
                 }
             }
             Err(DataError::Cancelled) => {}
@@ -1895,6 +1941,7 @@ impl Drop for DataCheckout {
         self.work.forget_cookie();
         self.work.complete_stopped_gap();
         self.work.fold_retry.lock().timer.take();
+        self.work.busy_retry.lock().clear();
         self.work.resolved_publication.lock().timer.take();
         if let Some(quiet) = &self.quiet {
             quiet.stop();
@@ -2101,6 +2148,7 @@ impl DataCheckout {
             publications_started: std::sync::atomic::AtomicUsize::new(0),
             rescanning: AtomicBool::new(false),
             retry: std::sync::Mutex::default(),
+            busy_retry: parking_lot::Mutex::default(),
             gap_retry: parking_lot::Mutex::default(),
             rebind: parking_lot::Mutex::default(),
             comparing_in_background: Arc::new(AtomicBool::new(false)),
@@ -2265,6 +2313,8 @@ impl DataCheckout {
         settle.set_enabled(allowed);
         if !allowed {
             self.work.fold_retry.lock().timer.take();
+            // The quiet window of the next non-worker route starts it again.
+            self.work.busy_retry.lock().clear();
             self.work
                 .retry
                 .lock()
@@ -3204,6 +3254,7 @@ pub fn memory_figure_walks_for_test() -> usize {
 #[doc(hidden)]
 pub mod publication_fixture;
 
+mod busy_retry;
 mod gap_retry;
 mod rebind;
 mod resolved_publication;
@@ -4992,5 +5043,35 @@ pub(crate) mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(fired.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn identity_recovery_keeps_the_backoff_of_store_failures_and_other_folders() {
+        let base = tempfile::tempdir().unwrap();
+        let fail = |name: &str, error: DataError| {
+            let root = base.path().join(name);
+            bind_failures().lock().unwrap().insert(
+                root.clone(),
+                BindFailure {
+                    retry_at: Instant::now() + BIND_RETRY_MAX,
+                    in_a_row: 4,
+                    error,
+                },
+            );
+            root
+        };
+        let git = fail("git", DataError::Identity("timed out".into()));
+        let store = fail("store", DataError::Store("refused".into()));
+        let busy = fail("busy", DataError::Busy("held".into()));
+        let full = fail("full", DataError::DiskFull);
+        let other = fail("other", DataError::Identity("timed out".into()));
+        for root in [&git, &store, &busy, &full] {
+            retry_identity_bind(root);
+        }
+        let mut failures = bind_failures().lock().unwrap();
+        assert!(!failures.contains_key(&git));
+        for root in [&store, &busy, &full, &other] {
+            assert!(failures.remove(root).is_some(), "{}", root.display());
+        }
     }
 }

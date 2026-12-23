@@ -99,11 +99,14 @@ impl JsonDoorTransport for MemoryDoor {
                     .entry(session.into())
                     .or_default()
                     .extend(bytes);
-                Ok(json!({"durableOffset":state.streams[session].len(),"cloudOffset":0}))
+                Ok(
+                    json!({"durableOffset":state.streams[session].len(),"cloudOffset":0,"cloudBackup":false}),
+                )
             }
-            "session.offsets" | "session.cover" => {
+            // A computer without cloud backup: the cloud offset stays 0.
+            "session.offsets" => {
                 let end = state.streams.get(session).map_or(0, Vec::len);
-                Ok(json!({"durableOffset":end,"cloudOffset":end}))
+                Ok(json!({"durableOffset":end,"cloudOffset":0,"cloudBackup":false}))
             }
             "session.read" => {
                 let start = params["fromOffset"].as_u64().unwrap();
@@ -384,9 +387,9 @@ fn session_read_hub_and_legacy_refusals_survive_normalization() {
                 .code,
             code
         );
-        assert_eq!(classify("session.cover", code), FailureClass::Retry);
+        assert_eq!(classify("session.offsets", code), FailureClass::Retry);
         assert_eq!(
-            EngramDoor(Refusing(code)).cover("one").unwrap_err().code,
+            EngramDoor(Refusing(code)).offsets("one").unwrap_err().code,
             "unavailable"
         );
     }
@@ -537,11 +540,6 @@ fn door_shared_refusals_apply_before_dispatch_on_every_session_method() {
                 .read("one", 0, 1, Some("cut"))
                 .unwrap_err()
                 .code,
-            code
-        );
-        assert_eq!(classify("session.cover", code), expected, "{code}");
-        assert_eq!(
-            EngramDoor(Refusing(code)).cover("one").unwrap_err().code,
             code
         );
         assert_eq!(
