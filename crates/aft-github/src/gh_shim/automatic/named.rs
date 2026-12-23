@@ -141,7 +141,7 @@ pub(super) fn bot(args: &[OsString], bots: &known::Bots) -> Option<String> {
                 words
                     .iter()
                     .any(|word| is_graphql_endpoint(api_path(word)))
-                    .then(|| words.iter().find_map(|word| in_text(word, bots)))
+                    .then(|| words.iter().find_map(|word| bot_in_text(word, bots)))
                     .flatten()
             }),
         // Without an owner, `gh repo` means the person's own account, and
@@ -510,7 +510,12 @@ fn in_filled_endpoint(words: &[&str], bots: &known::Bots) -> Option<String> {
     in_api_word(&endpoint, bots)
 }
 
-fn in_text(text: &str, bots: &known::Bots) -> Option<String> {
+/// Whether a text names a repository with a bot.
+pub(super) fn in_text(text: &str, bots: &known::Bots) -> bool {
+    bot_in_text(text, bots).is_some()
+}
+
+fn bot_in_text(text: &str, bots: &known::Bots) -> Option<String> {
     let text = text.to_ascii_lowercase();
     let continues =
         |byte: Option<&u8>| byte.is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'-');

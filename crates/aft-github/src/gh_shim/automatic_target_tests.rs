@@ -332,7 +332,7 @@ fn an_alias_counts_as_the_command_it_stands_for() {
     let _config = Env::set("GH_CONFIG_DIR", Some(config.path().as_os_str()));
     fs::write(
         config.path().join("config.yml"),
-        "aliases:\n    say: issue comment --repo example/project\n    twice: say\n    \"issue say\": 'issue comment -R $1 7'\n    script: '!gh pr merge 7 -R example/project'\n    long: |-\n        issue comment\n    harmless: issue comment -R example/other\n    ask: api graphql -f query=mutation{a}\n",
+        "aliases:\n    say: issue comment --repo example/project\n    twice: say\n    \"issue say\": 'issue comment -R $1 7'\n    script: '!gh pr merge 7 -R example/project'\n    long: |-\n        issue comment\n        -R example/project\n    script2: |-\n        !gh pr view \"$1\" |\n        jq .\n    odd: &x pr list\n    odd2: &y pr merge -R example/project\n    harmless: issue comment -R example/other\n    ask: api graphql -f query=mutation{a}\n",
     )
     .unwrap();
     let route = |args: &[&str]| computer.route(&os(args), Path::new("/"));
@@ -343,6 +343,9 @@ fn an_alias_counts_as_the_command_it_stands_for() {
         (&["issue", "say", OTHER_REPO], "plain"),
         (&["script"], "governed"),
         (&["long", "7"], "governed"),
+        (&["script2", "7"], "plain"),
+        (&["odd"], "plain"),
+        (&["odd2"], "governed"),
         (&["harmless", "7"], "plain"),
         (&["ask"], "refused"),
         (&["no-alias"], "plain"),

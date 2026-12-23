@@ -228,6 +228,11 @@ fn decide(
         aliases::Alias::Command(command) if depth < 8 => {
             decide(&command, cwd, bots, worker, depth + 1)
         }
+        // What it runs isn't known, but a bot's repository would stand there.
+        aliases::Alias::Text(text) if !bots.lost() && !named::in_text(&text, bots) => {
+            decide_command(args, cwd, bots, worker)
+        }
+        aliases::Alias::Text(_) => Decision::Governed { unread: false },
         // The governed path runs no alias, whatever stands behind it.
         aliases::Alias::Command(_) | aliases::Alias::Unreadable => {
             Decision::Governed { unread: false }
