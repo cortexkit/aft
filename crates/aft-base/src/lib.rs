@@ -123,6 +123,7 @@ pub mod opened_floor;
 pub mod ort_lifecycle;
 pub mod os_metadata;
 pub mod path_identity;
+pub mod path_resolution;
 pub mod pattern_compile;
 pub mod pending_notices;
 pub mod pending_response;
