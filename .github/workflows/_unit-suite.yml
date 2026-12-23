@@ -491,6 +491,13 @@ jobs:
       - name: Validate release-notes rendering
         run: node scripts/check-release-notes.mjs .alfonso/release-notes/v*.md
 
+      # Same reasoning one step down again: the Pi extension's CHANGELOG.md is
+      # generated from the release notes and ships inside the npm tarball. A
+      # release note that lands without regenerating it would leave Pi's
+      # "Extension Updates" stale.
+      - name: Validate Pi extension changelog
+        run: node scripts/build-pi-changelog.mjs --check
+
       - name: Build aft-bridge dist (workspace consumers depend on it)
         run: bun run --cwd packages/aft-bridge build
 

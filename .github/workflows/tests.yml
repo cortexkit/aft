@@ -264,6 +264,7 @@ jobs:
         run: |
           node scripts/validate-packages.mjs
           node scripts/check-release-notes.mjs .alfonso/release-notes/v*.md
+          node scripts/build-pi-changelog.mjs --check
 
   # ---------------------------------------------------------------------------
   # All unit-level coverage (Linux, macOS, Windows cargo, Windows bash e2e),

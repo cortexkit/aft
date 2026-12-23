@@ -310,6 +310,13 @@ echo "→ Syncing versions to $VERSION..."
 bun scripts/version-sync.mjs "$VERSION"
 echo ""
 
+# Pi shows a package's CHANGELOG.md under "Extension Updates" when the
+# installed version changes. Rebuild it from the release notes so the tagged
+# npm tarball carries this release's entry.
+echo "→ Rebuilding Pi extension changelog..."
+node scripts/build-pi-changelog.mjs || { echo "Error: Pi changelog generation failed"; exit 1; }
+echo ""
+
 # Refresh bun.lock so workspace package versions match the bumped
 # package.json files. Without this, CI's `bun install --frozen-lockfile`
 # fails because the lockfile still pins the old versions.

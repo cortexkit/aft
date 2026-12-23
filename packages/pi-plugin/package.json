@@ -12,6 +12,7 @@
   },
   "files": [
     "dist",
+    "CHANGELOG.md",
     "README.md",
     "THIRD-PARTY-NOTICES.txt"
   ],
