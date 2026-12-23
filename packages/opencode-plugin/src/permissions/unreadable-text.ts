@@ -297,7 +297,7 @@ class TooMuchWork extends Error {}
  */
 const MAX_WORK = 2_500_000;
 const READ_COST = 15;
-const TEXT_COST = 300;
+const TEXT_COST = 350;
 let work = 0;
 
 function spend(cost: number): void {
@@ -937,9 +937,8 @@ function hasPatternName(words: readonly Word[], inValue: boolean): boolean {
   const program = words[index];
   if (!program || SHELL_SYNTAX.test(program.text)) return false;
   if (basename(program.text) === "find") {
-    return words.some(
-      (word, at) => /^-(?:exec|ok)/.test(words[at - 1]?.text ?? "") && isPattern(word),
-    );
+    const at = words.findIndex(({ text }) => /^-(?:exec|ok)/.test(text));
+    return at >= 0 && hasPatternName(words.slice(at + 1), inValue);
   }
   if (basename(program.text) !== "git")
     return isPattern(program) && (!inValue || CLEAR_PATTERN.test(program.text));
@@ -1104,7 +1103,8 @@ function scriptsOf({ quoted, chars, text }: Word, prints: boolean): Array<readon
   if (!quoted) return [];
   const script = chars.slice(BEFORE_SCRIPT.exec(text)?.[0].length ?? 0);
   const texts = prints && text.includes("\\") ? [script, unescaped(script, false)] : [script];
-  return texts.filter((item) => item.some((char) => /\s/.test(char.text)));
+  const isName = CLEAR_PATTERN.test(text);
+  return texts.filter((item) => isName || item.some((char) => /\s/.test(char.text)));
 }
 
 function printsText(words: readonly Word[]): boolean {

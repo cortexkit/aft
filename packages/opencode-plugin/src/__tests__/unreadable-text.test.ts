@@ -484,11 +484,13 @@ test.each([
   ["a name of an alias", "$x; ", "alias ", ""],
   ["open braces", "$x; b ", "${", ""],
   ["open calculations", "$x; b ", "$((1 ", ""],
-])("100 KB of %s do not make the reader slow", (_label, before, part, after) => {
-  const command = before + part.repeat(100_000 / part.length) + after;
-  const start = performance.now();
-  unreadableShellPatterns(command);
-  expect(performance.now() - start).toBeLessThan(600);
+])("many of %s do not make the reader slow", (_label, before, part, after) => {
+  for (const length of [40_000, 100_000]) {
+    const command = before + part.repeat(length / part.length) + after;
+    const start = performance.now();
+    unreadableShellPatterns(command);
+    expect(performance.now() - start).toBeLessThan(600);
+  }
 });
 
 test("the host does not get a very large number of texts", () => {
@@ -521,6 +523,12 @@ test.each([
   expect(both.length).toBeGreaterThan(0);
 });
 
+test("a script gives the text of a command with a quoted line end up to its end", () => {
+  const command = `$x; bash -c 'git commit -m "a\nb" --no-verify; ls'`;
+  const patterns = unreadableShellPatterns(command);
+  expect(patterns.some((text) => hostWildcardMatches(text, "git commit *--no-verify"))).toBe(true);
+});
+
 test("a quoted line end does not join two commands", () => {
   const patterns = unreadableShellPatterns('git commit -m "a\nb" $x; foo --no-verify');
   const command = patterns.filter((text) => !text.includes(";") && text.includes("--no-verify"));
@@ -542,6 +550,8 @@ test.each([
   "cat > a.sh <<'E'\n/usr/bin/gi? stash\nE\nsh a.sh",
   "cat > a.sh <<'E'\ngit $'st\\x61sh'\nE\nsh a.sh",
   "find . -exec {git,stash} \\; $x",
+  "find . -exec git {stash,list} \\; $x",
+  "echo '{git,stash}' | $sh",
 ])("a name that the shell makes keeps the question: %s", (command: string) => {
   expect(unreadableShellPatterns(command)).toEqual([]);
 });
