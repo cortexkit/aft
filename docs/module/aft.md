@@ -111,16 +111,16 @@ ck config status
 
 ### Let agents use GitHub
 
-AFT has two separate parts for GitHub. Both are off at first.
+AFT has two separate parts for GitHub. The first is off until you turn it on. The second works by itself wherever a GitHub bot is connected.
 
 - **Read and comment.** `/github/read` lets agents read issues, pull requests and their changes. `/github/write` also lets them write and edit comments.
-- **Managed `gh` command.** `/github/shim` puts AFT's own `gh` in front of the real GitHub command in agent shells. Agents then post as the GitHub bot of the repository, not as you. Connect the bots in Service Connections. See [GitHub commands](#github-commands) for the rules.
+- **Managed `gh` command.** AFT puts its own `gh` in front of the real GitHub command in agent shells. Agents then post as the GitHub bot of the repository, not as you. Connect the bots in Service Connections. With `/github/shim`, you can make this stricter or turn it off. See [GitHub commands](#github-commands) for the rules.
 
 To name a co-author in the commits that agents make, set `/git/co_author`.
 
 ### Use a paid provider for search
 
-Under CortexKit, meaning search runs on your computer. To use an online provider instead, save its key in Credential Vault. Then name the key in your settings. Don't write the key itself there:
+Under CortexKit, meaning search runs on your computer. It needs a model, which you download once with `ck synapse models download qwen3-embedding-0.6b` (1.2 GB). Until then, search works with text and names. To use an online provider instead, save its key in Credential Vault. Then name the key in your settings. Don't write the key itself there:
 
 ```jsonc
 {
@@ -137,7 +137,7 @@ The part after `vault:` is the credential's name in Credential Vault. AFT refuse
 
 ### Use a secret in a command
 
-An agent can use a secret from Credential Vault in a web request without ever seeing it. It writes a placeholder such as `{{ck-secret:weather-api}}` where the key belongs. When the command sends the request, AFT asks you if needed, and puts the real value in on the way out. This works on macOS and Linux, for `https` requests, and only to the web address that the secret is meant for.
+An agent can use a secret from Credential Vault in a web request without ever seeing it. It writes a placeholder such as `{{ck-secret:weather-api}}` where the key belongs. When the command sends the request, AFT asks you if needed, and puts the real value in on the way out. This works on macOS and Linux, for `https` requests on the usual port 443, and only to the web address that the secret is meant for. If AFT couldn't put the value in, the agent sees that in the command's result.
 
 ### Run commands on a build server
 
@@ -256,7 +256,7 @@ On Linux without bubblewrap:
 - A command can ask another program on the computer to open a closed file for it.
 - `strict` still limits where a command can write, but doesn't protect settings files inside the project.
 
-So install bubblewrap. On Ubuntu 24.04, bubblewrap alone isn't enough, because the system blocks it. Run:
+So install bubblewrap. `ck doctor` tells you when it is missing or can't start. On Ubuntu 24.04, bubblewrap alone isn't enough, because the system blocks it. Run:
 
 ```sh
 sudo apt install bubblewrap apparmor-profiles
