@@ -486,6 +486,8 @@ test.each([
   ["a name of a builtin", "$x; ", "b eval ", ""],
   ["a name of an alias", "$x; ", "alias ", ""],
   ["open braces", "$x; b ", "${", ""],
+  ["commas in open braces", "X=1 git {", ",", ""],
+  ["open brackets", "$x; ", "[", ""],
   ["open calculations", "$x; b ", "$((1 ", ""],
 ])("many of %s do not make the reader slow", (_label, before, part, after) => {
   for (const length of [40_000, 100_000]) {

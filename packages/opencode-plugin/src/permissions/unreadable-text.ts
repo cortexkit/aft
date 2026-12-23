@@ -917,7 +917,7 @@ function gitRunsNoFile(operands: readonly Word[]): boolean {
 function isPattern(word: Word): boolean {
   const text = word.text.replace(/\$(?:\{[^{}]*\}|[*?@])/g, "");
   return (
-    /[*?]|\[.*\]|\{[^{}]*(?:,|\.\.)[^{}]*\}/s.test(text) &&
+    /[*?]|\[[^[]*\]|\{(?=[^{}]*\})[^{}]*(?:,|\.\.)[^{}]*\}/s.test(text) &&
     !/^(?:\[\[?$|\w+\[[^\]]*\]\+?=)/.test(text)
   );
 }
