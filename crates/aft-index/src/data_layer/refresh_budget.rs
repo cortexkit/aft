@@ -14,26 +14,28 @@
 //! An update always may work on 1,024 files, or a tenth of the parsed files
 //! if that is more. The room past that is for sites-only files: the update
 //! goes on while its files, each full one counted [`FULL_WORK_WEIGHT`]
-//! times, stay within a third of the parsed files ([`work_limit`]).
+//! times, stay within two thirds of the parsed files ([`work_limit`]).
 //!
-//! The numbers come from `checkout::refresh_cost_measure::merges`, run on
-//! AFT's own history and on Spring Framework (9,100-9,800 parsed files
-//! each, publishing included on both sides). By time alone an update is
-//! cheaper far beyond this limit: on AFT, one reaching 3,800 files took 60 s
-//! of CPU against 115 s for a cold build. What ends it is memory, since an
-//! update that goes over its ceiling pays for the cold build as well:
+//! The numbers come from `checkout::refresh_cost_measure::merges`, run with
+//! no limit and a new engine on histories of AFT and opencode and on Spring
+//! Framework, publishing included on both sides:
 //!
-//! - Sites-only files: on Spring 2,087 of them (21% of the files) took
-//!   852 MiB; 2,770 (28%) finished once with 946 MiB, in 37 s of CPU
-//!   against 50 s, and once went over the 1 GiB ceiling after 21 s; 4,074
-//!   (42%) went over it. On AFT 3,800 took 519 MiB.
-//! - Full work takes several times the memory for each file. On AFT, with
-//!   about 2,400 sites-only files, 289 full ones finished with 959 MiB, in
-//!   82 s against 124 s; 507 went over the ceiling after 35 s.
+//! - Time alone would admit far more. In a checkout of 3,200 files, updates
+//!   of 150 to 420 changed files with about 1,200 sites-only ones took half
+//!   to two thirds of a cold build's CPU. On AFT (9,900 files) 600 full
+//!   files took 112 s against 154 s, on opencode (12,500 files) 7,900
+//!   sites-only ones 128 s against 276 s.
+//! - What ends an update is memory, since one that goes over its ceiling
+//!   pays for the cold build as well. A full file takes 0.8 to 0.9 MiB, a
+//!   sites-only one about 0.1, on Spring 0.2: a ratio of at least four.
+//! - Checkouts under 6,000 files stayed under 710 MiB whatever was changed.
+//!   In the large ones, 586 full files and 2,054 sites-only ones took
+//!   963 MiB on AFT, and 1,087 with 2,759 took 1,482 MiB, over the ceiling.
+//!   Sites-only files alone went over it on Spring from about 4,000.
 //!
-//! So a third is too much for some repositories. An update stopped by the
-//! memory ceiling costs about a third of a cold build extra, though, while
-//! refusing one that would have finished costs half of one or more.
+//! So a few updates admitted here still end at the ceiling. Such an update
+//! costs about half a cold build extra, though, while refusing one that would
+//! have finished costs half of one or more, and those are far more frequent.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -43,12 +45,12 @@ use std::fmt;
 const ALWAYS_ADMITTED: usize = 1024;
 
 /// How many sites-only files one file needing full work counts as.
-const FULL_WORK_WEIGHT: usize = 2;
+const FULL_WORK_WEIGHT: usize = 4;
 
 /// The weighted files an update of `parsed` files may work on once it is
 /// past the files always admitted.
 fn work_limit(parsed: usize) -> usize {
-    parsed / 3
+    parsed * 2 / 3
 }
 
 /// The part of an incremental update that admitted files to its budget.
@@ -334,7 +336,7 @@ mod tests {
         assert_eq!(limit.threshold, 1024);
         assert_eq!((limit.full, limit.sites_only), (101, 1_000));
         assert_eq!(limit.invalidated, 1_101);
-        assert_eq!((limit.work, limit.work_limit), (1_202, 666));
+        assert_eq!((limit.work, limit.work_limit), (1_404, 1_333));
         assert_eq!(limit.changed, 1);
         let text = limit.to_string();
         assert!(text.contains("crossed_at=sites"), "{text}");
@@ -386,51 +388,51 @@ mod tests {
     }
 
     /// Past the files always admitted, sites-only files are admitted up to
-    /// a third of the parsed files, and a full one takes the place of two.
+    /// two thirds of the parsed files, and a full one takes the place of four.
     #[test]
     fn a_wide_fan_out_is_admitted_by_what_it_costs_in_a_checkout_of_this_size() {
         // One changed file with readers: by checkout size.
         assert!(refresh(1_000, 1, 1, 1_023).is_ok());
-        assert!(refresh(3_000, 1, 1, 1_024).is_err());
-        assert!(refresh(3_100, 1, 1, 1_024).is_ok());
-        assert!(refresh(9_000, 1, 1, 2_996).is_ok());
-        let limit = refresh(9_000, 1, 1, 2_997).unwrap_err();
-        assert_eq!((limit.work, limit.work_limit), (3_001, 3_000));
+        assert!(refresh(1_500, 1, 1, 1_024).is_err());
+        assert!(refresh(1_600, 1, 1, 1_024).is_ok());
+        assert!(refresh(9_000, 1, 1, 5_992).is_ok());
+        let limit = refresh(9_000, 1, 1, 5_993).unwrap_err();
+        assert_eq!((limit.work, limit.work_limit), (6_001, 6_000));
         assert_eq!(limit.stage, Stage::MethodReaders);
-        let limit = refresh(9_000, 1, 400, 2_201).unwrap_err();
-        assert_eq!((limit.work, limit.work_limit), (3_001, 3_000));
+        let limit = refresh(9_000, 1, 400, 4_401).unwrap_err();
+        assert_eq!((limit.work, limit.work_limit), (6_001, 6_000));
         assert_eq!(limit.stage, Stage::Resolve);
         // The room past the files always admitted is not for full work.
         assert!(refresh(9_000, 1, 1_024, 0).is_ok());
         assert!(refresh(9_000, 1, 1_025, 0).is_err());
     }
 
-    /// Changes as measured with no limit: those that finished cost less
-    /// than a cold build, the others went over the memory ceiling and are
-    /// refused before any file is bound.
+    /// Changes as measured with no limit. Those that finished cost less than
+    /// a cold build. Those far over the memory ceiling are refused before any
+    /// file is bound.
     #[test]
     fn measured_changes_are_refreshed_only_where_that_was_cheaper() {
         for (parsed, changed, full, sites) in [
             // AFT.
-            (9_438, 14, 14, 1_192),
-            (9_469, 38, 52, 2_276),
-            (9_129, 112, 194, 2_347),
-            (9_178, 142, 289, 2_360),
+            (9_842, 93, 119, 2_629),
+            (9_906, 262, 586, 2_371),
+            (9_967, 83, 83, 3_453),
+            (9_966, 1, 1, 4_108),
+            // AFT when it had fewer files.
+            (3_220, 1, 1, 1_198),
+            (3_224, 91, 91, 1_198),
+            (5_223, 1, 1, 2_112),
             // Spring Framework.
-            (9_765, 1, 1, 2_087),
+            (9_766, 1, 1, 2_770),
+            // opencode.
+            (12_486, 1, 1, 6_420),
+            (12_489, 301, 301, 4_297),
         ] {
             refresh(parsed, changed, full, sites).unwrap();
         }
-        for (parsed, changed, full, sites) in [
-            (9_469, 236, 507, 2_390),
-            (9_111, 444, 512, 2_529),
-            (9_389, 536, 1_442, 2_281),
-            (9_765, 1, 1, 4_074),
-            (9_765, 1, 1, 6_037),
-        ] {
-            let limit = refresh(parsed, changed, full, sites).unwrap_err();
-            assert_eq!(limit.stage, Stage::MethodReaders, "{limit}");
-        }
+        // AFT, 1,482 MiB.
+        let limit = refresh(9_965, 483, 1_087, 3_608).unwrap_err();
+        assert_eq!(limit.stage, Stage::MethodReaders, "{limit}");
     }
 
     /// An update of `changed` files whose method names `sites` files read,
