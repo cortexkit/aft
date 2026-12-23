@@ -2473,9 +2473,8 @@ class WindowsArm64WorkflowTests(unittest.TestCase):
     def setUp(self) -> None:
         self.suite = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/workflows/_unit-suite.yml"))
 
-    def test_watcher_has_extra_time_only_on_arm64(self) -> None:
-        self.assertEqual(self.suite["jobs"]["unit-windows-watcher"]["timeout-minutes"],
-                         "${{ inputs.windows_arm64_only && 40 || 25 }}")
+    def test_watcher_has_time_for_a_build_without_stored_results(self) -> None:
+        self.assertEqual(self.suite["jobs"]["unit-windows-watcher"]["timeout-minutes"], "40")
 
     def test_tests_calls_arm64_without_masking_failures_or_duplicating_main_runs(self) -> None:
         self.assertFalse((REPO_ROOT / ".github/workflows/windows-arm64.yml").exists())
