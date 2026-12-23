@@ -77,10 +77,15 @@ pub(super) fn log_management_refusal(
         ManagementAdmission::ProjectFree { .. } => "ProjectFree",
     };
     log::warn!(
-        "subc management request refused: operation={operation:?} admission={admission} channel={} epoch={} code={}",
+        "subc management request refused: operation={operation:?} admission={admission} channel={} epoch={} code={} field={:?} preset={:?}",
         frame.header.channel,
         frame.header.epoch,
         error.code,
+        cortexkit_role_tool_provider::errors::invalid_request_field(error),
+        body.as_ref().and_then(|body| {
+            let arguments = body.get("arguments").unwrap_or(body);
+            arguments.get("preset").and_then(Value::as_str)
+        }),
     );
 }
 
