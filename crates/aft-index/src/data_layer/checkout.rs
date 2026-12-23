@@ -476,6 +476,9 @@ pub struct Checkout {
     pub(super) resolver_waiters: Arc<super::callgraph::resolver_pool::Waiters>,
     todo_counts: Mutex<TodoCountMemo>,
     used: storage_upkeep::UseMark,
+    /// Whether only workers use the checkout, which then keeps no copy of its
+    /// previous call graph (see [`kept_graph`]).
+    only_workers: std::sync::atomic::AtomicBool,
 }
 
 /// A checkout's call graph kept up to date between publications.
@@ -1035,6 +1038,7 @@ impl Checkout {
             resolver_waiters: Default::default(),
             todo_counts: Mutex::new(TodoCountMemo::default()),
             used: storage_upkeep::UseMark::default(),
+            only_workers: Default::default(),
         };
         // Renewed before its publication is read: comparing the files with it
         // can take seconds, in which an upkeep pass could retire a checkout
@@ -1047,41 +1051,6 @@ impl Checkout {
             handle.note_used();
         }
         Ok(handle)
-    }
-
-    pub fn readiness_generation(&self) -> u64 {
-        *self
-            .readiness
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    /// Capture the generation before checking readiness, then wait with no
-    /// checkout or writer lock held. A publication between the check and this
-    /// wait changes the generation, so its wake cannot be lost.
-    pub fn wait_for_readiness_change(&self, generation: &mut u64, wait: std::time::Duration) {
-        let guard = self
-            .readiness
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (guard, _) = self
-            .readiness
-            .1
-            .wait_timeout_while(guard, wait, |current| *current == *generation)
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *generation = *guard;
-    }
-
-    pub(crate) fn notify_readiness_change(&self) {
-        let mut generation = self
-            .readiness
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *generation = generation.wrapping_add(1);
-        self.readiness.1.notify_all();
     }
 
     /// The checkout's root folder.

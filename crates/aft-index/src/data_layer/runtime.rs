@@ -2158,6 +2158,7 @@ impl DataCheckout {
                     settle: Arc::clone(settle),
                 });
                 crate::write_intent::register_listener(&listener);
+                work.checkout.set_only_workers(!background_refresh);
                 quiet.set_enabled(background_refresh);
                 settle.set_enabled(background_refresh);
                 // A bind may have recorded what changed while nothing watched.
@@ -2282,6 +2283,7 @@ impl DataCheckout {
         if self.work.background_refresh.swap(allowed, Ordering::SeqCst) == allowed {
             return;
         }
+        self.checkout().set_only_workers(!allowed);
         quiet.set_enabled(allowed);
         settle.set_enabled(allowed);
         if !allowed {
