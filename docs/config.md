@@ -628,8 +628,9 @@ Omit an optional setting instead of using `null`.
     // Minutes without tool traffic before an unbound root's artifacts are
     // evicted. Default 30; clamped to 5..=30.
     "root_ttl_minutes": 30,
-    // Hours without use after which a checkout counts as idle and drops its
-    // in-memory index state; its state on disk stays. Default 168 (7 days);
+    // Hours without use after which a checkout counts as idle: its index
+    // leaves memory and disk, and the next use builds it again. Projects with an
+    // open session and folders in index.roots are kept. Default 168 (7 days);
     // clamped to 1..=8760. Replaces views.idle_checkout_hours. Applies live.
     "checkout_hours": 168
   },

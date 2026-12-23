@@ -291,8 +291,8 @@ export interface IdleConfig {
   /** Unbound-root artifact eviction idle window in minutes. Default 30; clamped to 5..=30. */
   root_ttl_minutes?: number;
   /**
-   * Hours without use after which a checkout counts as idle and drops its
-   * in-memory index state. Default 168; clamped to 1..=8760. Replaces
+   * Hours without use after which a checkout counts as idle: its index
+   * leaves memory and disk, and the next use builds it again. Default 168; clamped to 1..=8760. Replaces
    * `views.idle_checkout_hours`.
    */
   checkout_hours?: number;
@@ -536,8 +536,7 @@ export interface AftConfig {
   inspect?: InspectConfig;
   /**
    * Idle windows: when the indexes of a root no session is using any more are
-   * evicted, and when an unused checkout drops its in-memory index state.
-   * Merged per key.
+   * evicted, and when the index of an unused checkout is deleted. Merged per key.
    */
   idle?: IdleConfig;
   /** Undo backup config. User-only: project config cannot disable or shrink a user's safety net. */

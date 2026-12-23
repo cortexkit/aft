@@ -148,7 +148,7 @@ Minutes without tool traffic before an unbound root's indexes are evicted. Defau
 
 ## idle.checkout_hours
 
-Hours without use after which a checkout counts as idle and drops its in-memory index state; its state on disk stays. Default 168 (one week); values outside 1..=8760 are clamped. Replaces views.idle_checkout_hours. User and project tiers. Applies live.
+Hours without use after which a checkout counts as idle: AFT drops its in-memory index state and deletes its index from disk. The next use builds it again. Projects with an open session and folders in index.roots are kept. Default 168 (one week); values outside 1..=8760 are clamped. Replaces views.idle_checkout_hours. User and project tiers. Applies live.
 
 ## backup.enabled
 

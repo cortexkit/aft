@@ -822,7 +822,7 @@ pub struct RawIdle {
     )]
     pub root_ttl_minutes: Option<Value>,
     #[schemars(
-        description = "Free a checkout's memory after it goes unused for this many hours; the default is one week."
+        description = "Delete a checkout's index after it goes unused for this many hours; the next use builds it again. The default is one week."
     )]
     pub checkout_hours: Option<Value>,
 }

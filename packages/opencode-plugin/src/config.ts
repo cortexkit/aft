@@ -633,8 +633,8 @@ const IdleConfigSchema = z.object({
     .optional()
     .transform((value) => (value === undefined ? undefined : clampIdleRootTtlMinutes(value))),
   /**
-   * Hours without use after which a checkout counts as idle and drops its
-   * in-memory index state. Default 168; clamped to 1..=8760. Replaces
+   * Hours without use after which a checkout counts as idle: its index
+   * leaves memory and disk, and the next use builds it again. Default 168; clamped to 1..=8760. Replaces
    * `views.idle_checkout_hours`.
    */
   checkout_hours: z
@@ -777,8 +777,8 @@ const AftConfigFieldsSchema = z.object({
   inspect: InspectConfigSchema.optional(),
   /**
    * Idle windows: when the indexes of a root no session is using any more are
-   * evicted, and when an unused checkout drops its in-memory index state. User
-   * and project tiers, merged per key.
+   * evicted, and when the index of an unused checkout is deleted. User and project
+   * tiers, merged per key.
    */
   idle: IdleConfigSchema.optional(),
   /** Undo backup config. User-only: project config cannot disable or shrink a user's safety net. */
