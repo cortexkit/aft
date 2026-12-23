@@ -977,11 +977,8 @@ impl WatchJob {
                         result.masked_match = masked_match;
                         return Some(result);
                     }
-                    scanned = stamp.filter(|stamp| {
-                        !stdout.has_more
-                            && !stderr.has_more
-                            && stamp.read_to_end(stdout.next, stderr.next)
-                    });
+                    // A read that failed has not seen what the stamp shows.
+                    scanned = stamp.filter(|stamp| stamp.read_to_end(stdout.next, stderr.next));
                 }
                 // Task exit is not the end of a paged scan. Check unread
                 // captured bytes before reporting a terminal non-match.

@@ -2,7 +2,7 @@
 //! and asserts nothing about them. Run it from a release-like build:
 //! `cargo test --profile ci-storm -p aft-tools --lib -- --ignored --nocapture watch_look_cost`
 
-use super::scan_tests::{Subject, SESSION};
+use super::scan_tests::Subject;
 use super::*;
 use crate::bash_background::HardKill;
 use std::io::Write as _;

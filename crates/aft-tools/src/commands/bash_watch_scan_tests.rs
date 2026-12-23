@@ -10,10 +10,9 @@ use crate::bash_background::persistence::{
 use crate::bash_background::{BashShell, HardKill, TaskSlot};
 use crate::sandbox_spawn::SpawnPlan;
 use aft_engine::test_bridge::bash_remote::remote_support::accepted_task_past_runner_timeout_for_test;
-use aft_engine::test_bridge::bash_remote::BgTaskTestExt as _;
 use std::io::Write as _;
 
-pub(super) const SESSION: &str = "watch-scan";
+const SESSION: &str = "watch-scan";
 /// How long a test waits for a process or a thread. Generous: only a broken
 /// test reaches it.
 const PATIENCE: Duration = Duration::from_secs(120);
@@ -285,6 +284,36 @@ fn bash_watch_reads_an_unusual_capture_on_every_look() {
     let second_name = subject.dir.path().join("second-name");
     std::fs::hard_link(subject.paths().stdout, second_name).unwrap();
     assert_eq!(scans_in(&subject, 10), 10);
+}
+
+/// A read that fails once is repeated on the next look, although the capture
+/// has not changed since.
+#[test]
+fn bash_watch_reads_again_after_a_failed_read() {
+    let subject = Subject::local("echo ready; sleep 300", HardKill::Default).ready();
+    let paths = subject.paths();
+    // Reads are refused while a second record of the same task lies next to
+    // its folder. The captures themselves stay as they are.
+    let second_record = paths.session_dir.join(format!("{}.json", paths.task_id));
+    let mut looks = 0;
+    let _hook = on_park(move |_, _| {
+        looks += 1;
+        match looks {
+            QUIET_LOOKS => {
+                std::fs::write(&second_record, "{}").unwrap();
+                append(&paths.stdout, b"FINAL-MATCH");
+            }
+            // The look before this one could not read the new output.
+            6 => std::fs::remove_file(&second_record).unwrap(),
+            _ => assert!(looks < QUIET_LOOKS, "the new output was never read"),
+        }
+        true
+    });
+    let waited = subject
+        .job(Some("FINAL-MATCH"))
+        .wait(&crate::executor::JobCancellation::new())
+        .unwrap();
+    assert_eq!(waited.reason, WaitReason::Matched);
 }
 
 /// Output longer than one page is read to its end without a pause, although
