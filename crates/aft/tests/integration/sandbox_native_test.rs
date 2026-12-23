@@ -796,11 +796,17 @@ fn native_sandbox_lets_macos_cargo_fetch_through_git_unless_configured() {
     let fixture = tempfile::tempdir().unwrap();
     let project = fixture.path().join("project");
     let storage = fixture.path().join("artifacts");
-    let cargo_home = fixture.path().join("cargo-home");
+    // A strict head's commands don't inherit CARGO_HOME, so use the folder that
+    // Cargo reads with and without it.
+    let home = fixture.path().join("home");
+    let cargo_home = home.join(".cargo");
     for folder in [&project, &storage, &cargo_home] {
         std::fs::create_dir_all(folder).unwrap();
     }
-    let mut aft = AftProcess::spawn_with_env(&[("CARGO_HOME", OsStr::new(&cargo_home))]);
+    let mut aft = AftProcess::spawn_with_env(&[
+        ("HOME", OsStr::new(&home)),
+        ("CARGO_HOME", OsStr::new(&cargo_home)),
+    ]);
     let configured = configure_native(&mut aft, &project, &storage, true);
     assert_eq!(configured["success"], true, "{configured:?}");
     let setting = |aft: &mut AftProcess, id: &str, env: Value| {
