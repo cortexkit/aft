@@ -685,6 +685,7 @@ fn provisioned_head_run_rerun_names_the_audited_operator_bypass() {
         serde_json::from_value(json!({ "tuple": "run rerun", "platform": ["macos", "linux"] }))
             .unwrap(),
     );
+    let manifest = super::tests::on_this_system(manifest);
     let _fixture = RunWithFixture::new(&manifest);
     let _provisioned = Env::set(
         crate::gh_shim_speech::start_view::PROVISIONED_ENV,
@@ -993,6 +994,7 @@ fn provisioned_admin_or_pr_labels_without_bypass_cannot_delegate() {
             ],
         ),
     ] {
+        let manifest = super::tests::on_this_system(manifest);
         let _fixture = RunWithFixture::new(&manifest);
         let _provisioned = Env::set(
             crate::gh_shim_speech::start_view::PROVISIONED_ENV,

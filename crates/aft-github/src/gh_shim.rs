@@ -14280,7 +14280,8 @@ INHERITED FLAGS
         ));
 
         let mut variant = |name: &str, mutate: fn(&mut Manifest), seed: &[u8; 32], key_id: &str| {
-            let mut manifest = fixture_manifest();
+            let mut manifest: Manifest =
+                serde_json::from_slice(&canonical).expect("canonical manifest");
             mutate(&mut manifest);
             let bytes = serde_json::to_vec(&manifest).expect("variant manifest bytes");
             fixtures.push((

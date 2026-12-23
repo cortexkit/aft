@@ -110,6 +110,11 @@ struct Computer {
 
 impl Computer {
     fn new() -> Self {
+        Self::answering("success-result.response.json")
+    }
+
+    /// A computer where the bot's side answers every write with this reply.
+    fn answering(reply: &str) -> Self {
         let root = tempfile::tempdir().unwrap();
         for dir in ["home", "bin", "install", "work", "state"] {
             fs::create_dir(root.path().join(dir)).unwrap();
@@ -117,7 +122,7 @@ impl Computer {
         install_fake_gh(&root.path().join("bin"));
         let aft = root.path().join("install/aft.exe");
         aft::pinned_executable::link_or_copy(&aft_binary(), &aft).unwrap();
-        let reply = fs::read(goldens_dir().join("responses/success-result.response.json")).unwrap();
+        let reply = fs::read(goldens_dir().join("responses").join(reply)).unwrap();
         let holder = CapturingHolder::spawn(Some(reply));
         let connection = root.path().join("subc-connection.json");
         holder.write_connection_file(&connection);
@@ -142,7 +147,7 @@ impl Computer {
     }
 
     fn shims(&self) -> PathBuf {
-        self.at("storage/shims")
+        self.at("storage").join("shims")
     }
 
     /// What AFT does before it starts a shell.
@@ -182,6 +187,7 @@ impl Computer {
             .env("HOME", self.at("home"))
             .env("XDG_CONFIG_HOME", self.at("config"))
             .env("AFT_GH_SHIM_STATE_DIR", self.at("state"))
+            .env("AFT_GH_SHIM_AUTOMATIC_STATE_DIR", self.at("state"))
             .env("AFT_STORAGE_DIR", self.at("storage"))
             .env("GH_SHIM_TEST_UNITS", self.at("units.json"))
             // Git Bash would turn `/repos/...` into a Windows path.
@@ -444,11 +450,12 @@ fn an_unverified_entry_refuses_everywhere() {
     assert_eq!(computer.persons_arguments(), None);
 }
 
-/// The daemon is gone or silent, or the bot is another agent's: whatever the
-/// reason, the write must not become the person's.
+/// The bot is another agent's, so its side refuses the write. The daemon is
+/// gone, or the list of bots is damaged. The write must never become the
+/// person's.
 #[test]
-fn a_write_that_cannot_reach_the_bot_never_goes_out_as_the_person() {
-    let mut computer = Computer::new();
+fn a_write_that_the_bot_does_not_send_never_goes_out_as_the_person() {
+    let mut computer = Computer::answering("refusal-identity_mismatch.response.json");
     let owners = computer.at("state/gh-live-owners.json");
     let line = |shell| comment(shell, REPOSITORY, "x", "").unwrap();
     fs::write(
@@ -460,8 +467,11 @@ fn a_write_that_cannot_reach_the_bot_never_goes_out_as_the_person() {
     for shell in SHELLS {
         let (output, persons) = computer.run(shell, &line(shell), true);
         assert_eq!(persons, None, "{shell:?}: {output:?}");
-        assert_ne!(output.status.code(), Some(0), "{shell:?}: {output:?}");
-        assert!(computer.posted().is_empty(), "{shell:?}");
+        assert_eq!(output.status.code(), Some(86), "{shell:?}: {output:?}");
+        assert_eq!(output.stdout, b"", "{shell:?}");
+        let posted = computer.posted();
+        assert_eq!(posted.len(), 1, "{shell:?}");
+        assert_eq!(posted[0]["metadata"]["agent_id"], json!("agent-other"));
     }
     drop(computer.holder.take());
     for list in [
@@ -487,7 +497,10 @@ fn a_workers_shell_is_refused_as_before() {
         ("gh issue list -R example/other", read),
         ("gh pr view 7 -R cortexkit/aft", read),
         ("gh api repos/cortexkit/aft", read),
-        ("gh variable list -R cortexkit/aft", read),
+        (
+            "gh variable list -R cortexkit/aft",
+            "gh_shim_worker_native_gh: repository variable commands are not available in worker shells",
+        ),
         ("gh version", read),
         ("gh auth token", "gh_shim_operator_credentials: "),
         ("gh issue comment 7 -R example/other --body x", write),
