@@ -948,8 +948,6 @@ pub struct BackupStore {
     /// turn it off because they address one namespace explicitly.
     follow_request_harness: bool,
     resident_namespace: Option<String>,
-    maintenance_ttl_hours: u32,
-    retention: retention::Worker,
     db_pool: RwLock<Option<Arc<DbMutex>>>,
     db_harness: RwLock<Option<String>>,
     db_project_key: RwLock<Option<String>>,
@@ -1060,8 +1058,6 @@ impl BackupStore {
             storage_harness: None,
             follow_request_harness: true,
             resident_namespace: None,
-            maintenance_ttl_hours: 0,
-            retention: retention::Worker::default(),
             db_pool: RwLock::new(None),
             db_harness: RwLock::new(None),
             db_project_key: RwLock::new(None),
@@ -1250,9 +1246,8 @@ impl BackupStore {
         self.set_storage_dir_inner(dir, Some(harness.storage_segment()), ttl_hours);
     }
 
-    fn set_storage_dir_inner(&mut self, dir: PathBuf, harness: Option<String>, ttl_hours: u32) {
+    fn set_storage_dir_inner(&mut self, dir: PathBuf, harness: Option<String>, _ttl_hours: u32) {
         crate::project_content::register_storage_root(&dir);
-        self.maintenance_ttl_hours = ttl_hours;
         if self.storage_dir.as_ref() == Some(&dir) && self.storage_harness == harness {
             return;
         }
@@ -1271,9 +1266,8 @@ impl BackupStore {
     }
 
     /// Retry moving root backups from `<storage>/backups` into
-    /// `<storage>/<harness>/backups` on backup operations. Schedule stale-session GC
-    /// and tighten permissions once for each storage-directory/harness pair in this
-    /// process. Attempt flat-layout migration on the first pass, retry after a busy
+    /// `<storage>/<harness>/backups` on backup operations. Tighten permissions
+    /// once for each storage-directory/harness pair in this process. Attempt flat-layout migration on the first pass, retry after a busy
     /// namespace deferral, then rerun it only when this call moves root backups into
     /// the harness directory.
     ///
@@ -1283,9 +1277,7 @@ impl BackupStore {
     pub fn run_process_maintenance_once(&mut self) {
         // A busy namespace only defers the layout work here; the next backup
         // operation retries it.
-        if self.run_process_maintenance(None).is_ok() {
-            self.schedule_retention(None);
-        }
+        let _ = self.run_process_maintenance(None);
     }
 
     /// Maintenance for restores. A restore reads history from the current
@@ -1694,9 +1686,6 @@ impl BackupStore {
             let _stack_lock = latency::time(latency::Part::StackLock);
             self.acquire_stack_disk_lock(session, key)?
         };
-        // Start only after stack admission: even unrelated sessions can share
-        // this session's striped GC gate. Undo follows the same order.
-        self.schedule_retention(Some(session));
         let _hydrate = latency::time(latency::Part::Hydrate);
         self.ensure_stack_hydrated_locked(session, key)?;
         Ok(disk_lock)
@@ -1743,9 +1732,7 @@ impl BackupStore {
     ) -> Result<RestoredOperation, AftError> {
         let session = &*request_session(session)?;
         self.run_restore_maintenance()?;
-        let selected = self.select_last_operation_locked(session);
-        self.schedule_retention(Some(session));
-        let (disk_locks, plan) = selected?;
+        let (disk_locks, plan) = self.select_last_operation_locked(session)?;
         let restored = self.apply_planned_operation_locked(session, &plan, save_external);
         drop(disk_locks);
         restored
@@ -1758,9 +1745,9 @@ impl BackupStore {
     pub fn plan_last_operation(&mut self, session: &str) -> Result<OperationPlan, AftError> {
         let session = &*request_session(session)?;
         self.run_restore_maintenance()?;
-        let selected = self.select_last_operation_locked(session);
-        self.schedule_retention(Some(session));
-        let (disk_locks, plan) = selected?;
+        let (disk_locks, plan) = self.select_last_operation_locked(session)?;
+        // Keep the retention sweep away from the plan while the person decides.
+        self.touch_session(session);
         drop(disk_locks);
         Ok(plan)
     }
@@ -2201,7 +2188,6 @@ impl BackupStore {
         self.run_restore_maintenance()?;
         let key = canonicalize_key(path);
         let _disk_lock = self.acquire_stack_disk_lock(session, &key)?;
-        self.schedule_retention(Some(session));
 
         match self.read_stack_from_disk_unlocked(session, &key) {
             Ok(Some(entries)) if !entries.is_empty() => {
@@ -7055,122 +7041,6 @@ mod tests {
     }
 
     #[test]
-    fn stale_session_gc_summarizes_removals_and_kept_sessions() {
-        let storage = tempfile::tempdir().unwrap();
-        let backups = storage.path().join("backups");
-        let stale = backups.join("stale-session");
-        let fresh = backups.join("fresh-session");
-        std::fs::create_dir_all(&stale).unwrap();
-        std::fs::create_dir_all(&fresh).unwrap();
-        std::fs::write(
-            stale.join("session.json"),
-            serde_json::to_vec(&serde_json::json!({"last_accessed": 1})).unwrap(),
-        )
-        .unwrap();
-        std::fs::write(
-            fresh.join("session.json"),
-            serde_json::to_vec(&serde_json::json!({"last_accessed": current_timestamp()})).unwrap(),
-        )
-        .unwrap();
-        let mut store = BackupStore::new();
-        store.set_storage_dir(storage.path().to_path_buf(), 1);
-
-        let (_, lines) = crate::logging::capture_log_lines(|| store.gc_stale_sessions(1));
-
-        assert!(!stale.exists());
-        assert!(fresh.exists());
-        assert!(lines.iter().any(|line| {
-            line.starts_with("INFO ")
-                && line.contains("backup session retention sweep removed=1 kept=1 errors=0")
-                && line.contains("elapsed_ms=")
-        }));
-        assert!(lines.iter().any(|line| {
-            line.starts_with("DEBUG ") && line.contains("removed stale backup session")
-        }));
-        assert!(!lines.iter().any(|line| {
-            line.starts_with("WARN ") && line.contains("removed stale backup session")
-        }));
-
-        let failed_session = backups.join("failed-session");
-        std::fs::create_dir_all(&failed_session).unwrap();
-        std::fs::write(
-            failed_session.join("session.json"),
-            serde_json::to_vec(&serde_json::json!({"last_accessed": 1})).unwrap(),
-        )
-        .unwrap();
-        std::fs::write(failed_session.join(".locks"), b"not a directory").unwrap();
-        let (_, error_lines) = crate::logging::capture_log_lines(|| store.gc_stale_sessions(1));
-
-        assert!(failed_session.exists());
-        assert!(error_lines.iter().any(|line| {
-            line.starts_with("WARN ")
-                && line.contains("backup session retention sweep")
-                && line.contains("removed=0 kept=2 errors=1")
-                && line.contains("path=")
-        }));
-        assert!(!error_lines.iter().any(|line| {
-            line.starts_with("INFO ") && line.contains("backup session retention sweep")
-        }));
-    }
-
-    #[test]
-    fn stale_session_gc_read_dir_failure_warns_with_path_and_error() {
-        let storage = tempfile::tempdir().unwrap();
-        let backups = storage.path().join("backups");
-        std::fs::write(&backups, b"not a directory").unwrap();
-        let mut store = BackupStore::new();
-        store.set_storage_dir(storage.path().to_path_buf(), 1);
-
-        let (_, lines) = crate::logging::capture_log_lines(|| store.gc_stale_sessions(1));
-
-        assert!(lines.iter().any(|line| {
-            line.starts_with("WARN ")
-                && line.contains("backup session retention sweep failed")
-                && line.contains(&format!("path={}", backups.display()))
-                && line.contains("errors=1")
-                && line.contains("error=")
-        }));
-        assert!(!lines.iter().any(|line| {
-            line.starts_with("INFO ") && line.contains("backup session retention sweep")
-        }));
-    }
-
-    #[test]
-    fn stale_session_gc_preserves_active_stack_lease() {
-        let storage = tempfile::tempdir().unwrap();
-        let mut writer = BackupStore::new();
-        writer.set_storage_dir(storage.path().to_path_buf(), 1);
-        let session = "paused-writer";
-        let key = storage.path().join("source.txt");
-        let lock = writer.acquire_stack_disk_lock(session, &key).unwrap();
-        writer.write_session_marker(session, 1);
-        let session_dir = writer.session_dir(session).unwrap();
-        let lock_path = lock.as_ref().unwrap().path().to_path_buf();
-        let epoch = lock.as_ref().unwrap().writer_epoch().to_owned();
-        let mut collector = BackupStore::new();
-        collector.set_storage_dir(storage.path().to_path_buf(), 1);
-        collector.gc_stale_sessions(1);
-        assert!(
-            session_dir.exists(),
-            "collector removed the paused writer's session"
-        );
-        assert!(matches!(
-            crate::fs_lock::try_acquire_once(&lock_path),
-            Err(crate::fs_lock::AcquireError::Timeout)
-        ));
-        let metadata: serde_json::Value =
-            serde_json::from_slice(&crate::fs_lock::read_lease_settled(&lock_path).unwrap())
-                .unwrap();
-        assert_eq!(metadata["writer_epoch"].as_str(), Some(epoch.as_str()));
-        drop(lock);
-        collector.gc_stale_sessions(1);
-        assert!(
-            !session_dir.exists(),
-            "inactive stale session should still be reclaimed"
-        );
-    }
-
-    #[test]
     fn session_marker_does_not_reuse_fixed_temporary() {
         let storage = tempfile::tempdir().unwrap();
         let mut store = BackupStore::new();
@@ -10212,35 +10082,6 @@ mod tests {
             !store.default_session_stack_exists(&key),
             "no default-session stack may be created in front of the legacy entry"
         );
-    }
-
-    #[test]
-    fn process_maintenance_removes_stale_backup_sessions() {
-        let dir = std::env::temp_dir().join("aft_backup_gc_test");
-        let _ = fs::remove_dir_all(&dir);
-        let backups = dir.join("backups");
-        fs::create_dir_all(&backups).unwrap();
-
-        let stale_session_dir = backups.join("stale-session");
-        fs::create_dir_all(&stale_session_dir).unwrap();
-        let stale_marker = serde_json::json!({
-            "schema_version": SCHEMA_VERSION,
-            "session_id": "stale",
-            "last_accessed": 1,
-        });
-        fs::write(
-            stale_session_dir.join("session.json"),
-            serde_json::to_string_pretty(&stale_marker).unwrap(),
-        )
-        .unwrap();
-
-        let mut store = BackupStore::new();
-        store.set_storage_dir(dir.clone(), 1);
-        assert_eq!(store.disk_io_count_for_tests(), 0);
-        store.run_process_maintenance_once();
-        store.retention.finish();
-        assert!(!stale_session_dir.exists());
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -1,11 +1,12 @@
-//! Removes stored data that nothing can use any more: database rows of backup
-//! sessions whose folder is gone, expired downloads, and inspect caches of
-//! deleted projects.
+//! Removes stored data that nothing uses any more: undo history of sessions
+//! unused for 72 hours, database rows of backup sessions whose folder is gone,
+//! expired downloads, and inspect caches of deleted projects.
 //!
 //! The daemon's and the standalone process's maintenance ticks call
 //! [`maybe_spawn`]. Once a minute it starts a thread that does a small part of
 //! each cleanup. A cleanup that went through everything rests for an hour.
 
+use crate::backup::retention::{self, SessionSweep};
 use crate::config::Config;
 use crate::db::{backup_rows, DbMutex};
 use crate::inspect::scope_sweep::InspectScopeSweep;
@@ -30,6 +31,8 @@ struct Schedule {
 static SCHEDULE: Mutex<Schedule> = Mutex::new(Schedule {
     next_run: None,
     work: Some(Work {
+        sessions: None,
+        sessions_due: None,
         rows_due: None,
         caches: None,
     }),
@@ -42,6 +45,9 @@ fn schedule() -> MutexGuard<'static, Schedule> {
 /// The cleanups' positions. A cleanup is due when its time is unset or past.
 #[derive(Default)]
 struct Work {
+    /// `None` stands for a sweep at the start of a pass.
+    sessions: Option<SessionSweep>,
+    sessions_due: Option<Instant>,
     rows_due: Option<Instant>,
     /// By cache folder. `None` stands for an empty map.
     caches: Option<HashMap<PathBuf, CacheWork>>,
@@ -117,11 +123,15 @@ fn run_at(work: &mut Work, db: &DbMutex, storage: &Path, caches: &BTreeSet<PathB
     let due = |at: Option<Instant>| at.is_none_or(|at| now >= at);
     // A development build must not change the account's own storage.
     let allowed = |folder: &Path| !crate::production_storage::protected(folder);
+    if due(work.sessions_due) && allowed(storage) {
+        let ran = work.sessions.get_or_insert_default().run(db, storage);
+        work.sessions_due = after_run("undo history of unused sessions", ran, now);
+    }
     if due(work.rows_due) && allowed(storage) {
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |now| i64::try_from(now.as_millis()).unwrap_or(i64::MAX));
-        work.rows_due = match crate::backup::retention::stale_rows::run(db, storage, now_ms) {
+        work.rows_due = match retention::stale_rows::run(db, storage, now_ms) {
             Ok(backup_rows::Run::Unfinished) => None,
             Ok(backup_rows::Run::Finished(_)) => Some(now + REST),
             Err(error) => {
@@ -171,10 +181,24 @@ fn after_run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backup::BackupStore;
+    use crate::harness::Harness;
     use crate::path_identity::project_scope_key;
     use std::fs;
+    use std::io::Write;
 
     const EXPIRED: &str = "url_cache/00000000000000aa.md";
+    const UNUSED: &str = "opencode/backups/unused";
+
+    /// Write a session's marker as a use `hours` ago left it.
+    fn mark_used(session: &Path, hours: u64) {
+        let at = SystemTime::now() - Duration::from_secs(hours * 60 * 60);
+        let secs = at.duration_since(UNIX_EPOCH).unwrap().as_secs();
+        fs::create_dir_all(session).unwrap();
+        let mut marker = fs::File::create(session.join("session.json")).unwrap();
+        write!(marker, r#"{{"last_accessed":{secs}}}"#).unwrap();
+        marker.set_modified(at).unwrap();
+    }
 
     /// Storage with one stale thing of each kind.
     fn make_stale(storage: &Path, db: &DbMutex) -> PathBuf {
@@ -186,6 +210,7 @@ mod tests {
                 [],
             )
             .unwrap();
+        mark_used(&storage.join(UNUSED), 73);
         let expired = storage.join(EXPIRED);
         fs::create_dir_all(expired.parent().unwrap()).unwrap();
         fs::File::create(&expired)
@@ -201,13 +226,18 @@ mod tests {
         scope
     }
 
-    fn is_stale(storage: &Path, db: &DbMutex, scope: &Path) -> [bool; 3] {
+    fn is_stale(storage: &Path, db: &DbMutex, scope: &Path) -> [bool; 4] {
         let rows: i64 = db
             .lock()
             .unwrap()
             .query_row("SELECT COUNT(*) FROM backups", [], |row| row.get(0))
             .unwrap();
-        [rows > 0, storage.join(EXPIRED).exists(), scope.exists()]
+        [
+            rows > 0,
+            storage.join(UNUSED).exists(),
+            storage.join(EXPIRED).exists(),
+            scope.exists(),
+        ]
     }
 
     #[test]
@@ -220,14 +250,72 @@ mod tests {
         let start = Instant::now();
 
         let scope = make_stale(storage, &db);
-        assert_eq!(is_stale(storage, &db, &scope), [true; 3]);
+        assert_eq!(is_stale(storage, &db, &scope), [true; 4]);
         run_at(&mut work, &db, storage, &caches, start);
-        assert_eq!(is_stale(storage, &db, &scope), [false; 3]);
+        assert_eq!(is_stale(storage, &db, &scope), [false; 4]);
 
         make_stale(storage, &db);
         run_at(&mut work, &db, storage, &caches, start + REST / 2);
-        assert_eq!(is_stale(storage, &db, &scope), [true; 3]);
+        assert_eq!(is_stale(storage, &db, &scope), [true; 4]);
         run_at(&mut work, &db, storage, &caches, start + REST);
-        assert_eq!(is_stale(storage, &db, &scope), [false; 3]);
+        assert_eq!(is_stale(storage, &db, &scope), [false; 4]);
+    }
+
+    #[test]
+    fn a_session_that_goes_stale_after_the_first_pass_is_removed_by_a_later_one() {
+        let folder = tempfile::tempdir().unwrap();
+        let storage = folder.path();
+        let db = DbMutex::new(crate::db::open(&storage.join("aft.db")).unwrap());
+        let caches = BTreeSet::from([storage.to_path_buf()]);
+        let mut work = Work::default();
+        let start = Instant::now();
+        let project = tempfile::tempdir().unwrap();
+        let file = project.path().join("file");
+        fs::write(&file, "content").unwrap();
+        let mut store = BackupStore::new();
+        store.set_storage_dir_for_harness(storage.to_path_buf(), Harness::Opencode, 72);
+        let backups = storage.join("opencode/backups");
+        store.set_temp_path_policy_for_tests(false);
+        let session_folder = |store: &mut BackupStore, session: &str| {
+            store.snapshot(session, &file, "edit").unwrap().unwrap();
+            fs::read_dir(&backups)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| {
+                    fs::read_to_string(path.join("session.json"))
+                        .is_ok_and(|marker| marker.contains(session))
+                })
+                .unwrap()
+        };
+        let idle = session_folder(&mut store, "idle");
+        let used = session_folder(&mut store, "used");
+
+        run_at(&mut work, &db, storage, &caches, start);
+        assert!(idle.is_dir() && used.is_dir());
+
+        mark_used(&idle, 73);
+        mark_used(&used, 73);
+        session_folder(&mut store, "used");
+        // Still resting.
+        run_at(&mut work, &db, storage, &caches, start + REST / 2);
+        assert!(idle.is_dir());
+        run_at(&mut work, &db, storage, &caches, start + REST);
+        assert!(!idle.exists());
+        assert!(used.is_dir());
+        assert_eq!(store.history("used", &file).len(), 2);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_development_build_leaves_the_accounts_own_storage_alone() {
+        let folder = tempfile::tempdir().unwrap();
+        let storage = folder.path();
+        let db = DbMutex::new(crate::db::open(&storage.join("aft.db")).unwrap());
+        let caches = BTreeSet::from([storage.to_path_buf()]);
+        let scope = make_stale(storage, &db);
+        crate::production_storage::with_test_account(storage, false, || {
+            run_at(&mut Work::default(), &db, storage, &caches, Instant::now());
+        });
+        assert_eq!(is_stale(storage, &db, &scope), [true; 4]);
     }
 }
