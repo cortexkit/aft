@@ -117,9 +117,9 @@ mod tests {
         let _lock = crate::test_env::process_env_lock();
         let person = tempfile::tempdir().unwrap();
         let _unset = [GH_SHIM_STATE_DIR_ENV, "XDG_STATE_HOME"].map(|name| Env::set(name, None));
-        let _profile = Env::set("USERPROFILE", Some(person.path().as_os_str()));
+        let _profile = Env::set("USERPROFILE", person.path().to_str());
         let expected = person.path().join(".local/state/cortexkit/aft/gh-shim");
-        for home in [None, Some(person.path().as_os_str())] {
+        for home in [None, person.path().to_str()] {
             let _home = Env::set("HOME", home);
             assert_eq!(StatePaths::process_root(), expected, "{home:?}");
             assert_eq!(default_root(), expected, "{home:?}");
