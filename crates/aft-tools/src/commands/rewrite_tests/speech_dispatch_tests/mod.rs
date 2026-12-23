@@ -32,7 +32,6 @@ mod audit_proofs;
 mod automatic;
 #[path = "built_in_list_tests.rs"]
 mod built_in_list;
-#[cfg(unix)]
 #[path = "cold_redemption_tests.rs"]
 mod cold;
 #[path = "crash_dispatch_tests.rs"]
@@ -43,7 +42,6 @@ mod lifecycle;
 mod live_owners;
 #[path = "pty_dispatch_tests.rs"]
 mod pty;
-#[cfg(unix)]
 #[path = "start_view_tests.rs"]
 mod start_views;
 

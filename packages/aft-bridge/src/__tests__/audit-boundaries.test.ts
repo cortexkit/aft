@@ -12,7 +12,7 @@ test("host fallback prepends the platform gh shim", () => {
     const shims = join(root, "shims");
     mkdirSync(shims);
     for (const platform of ["win32", "linux"] as const) {
-      const name = platform === "win32" ? "gh.cmd" : "gh";
+      const name = platform === "win32" ? "gh.exe" : "gh";
       writeFileSync(join(shims, name), "shim");
       expect(hostFallbackPathWithShims({ AFT_STORAGE_DIR: root, PATH: "ambient" }, platform)).toBe(
         `${shims}${platform === "win32" ? ";" : ":"}ambient`,

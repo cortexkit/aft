@@ -2509,7 +2509,8 @@ fn speech_windows_boot_id() -> Option<String> {
         flags: 0,
     };
     let mut returned = 0;
-    // SystemBootEnvironmentInformation (90) supplies the kernel's per-boot GUID.
+    // SystemBootEnvironmentInformation (90) names the installed system that was
+    // started. That name stays the same when the computer starts again.
     let status = unsafe {
         nt_query_system_information(
             90,
@@ -2521,7 +2522,16 @@ fn speech_windows_boot_id() -> Option<String> {
     if status < 0 || returned < 16 || info.id == [0; 16] {
         return None;
     }
-    Some(info.id.iter().map(|byte| format!("{byte:02x}")).collect())
+    // Windows shares this page with every process and counts each start of the
+    // computer in it (KUSER_SHARED_DATA.BootId, since Windows 10).
+    const BOOT_COUNT: *const u32 = 0x7FFE_02C4 as *const u32;
+    // SAFETY: the page is mapped readable at this address in every process.
+    let boots = unsafe { BOOT_COUNT.read_volatile() };
+    if boots == 0 {
+        return None;
+    }
+    let system: String = info.id.iter().map(|byte| format!("{byte:02x}")).collect();
+    Some(format!("{system}-{boots}"))
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
@@ -2733,6 +2743,35 @@ pub mod retry_clock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The identity belongs to one running process of this start of the
+    /// computer, and an ended process has none.
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    fn speech_process_identity_belongs_to_one_running_process() {
+        // Linux counts the start of a process in hundredths of a second.
+        std::thread::sleep(Duration::from_millis(50));
+        let mut child = std::process::Command::new(if cfg!(windows) { "sort" } else { "cat" })
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let own = speech_process_identity(std::process::id()).unwrap();
+        let other = speech_process_identity(child.id()).unwrap();
+        assert_ne!(own, other);
+        assert_eq!(speech_process_identity(child.id()), Some(other.clone()));
+        let boot = |identity: &str| identity.rsplit_once(':').unwrap().0.to_string();
+        assert_eq!(boot(&own), boot(&other));
+        #[cfg(windows)]
+        {
+            let boots = boot(&own).rsplit_once('-').unwrap().1.to_string();
+            assert!(boots.parse::<u32>().unwrap() > 0, "{own}");
+        }
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        assert_ne!(speech_process_identity(child.id()), Some(other));
+    }
+
     use std::io::BufRead as _;
     use std::io::Write;
     use std::process::Child;

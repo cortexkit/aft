@@ -32,6 +32,9 @@ struct PinnedExecutable {
 
 struct PinState {
     owner: Option<std::fs::File>,
+    /// Another copy of the program, once the first can't take more links.
+    #[cfg(windows)]
+    spare: Option<PathBuf>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     source: std::fs::File,
     #[cfg(target_os = "linux")]
@@ -50,6 +53,9 @@ thread_local! {
 }
 
 const OWNER_LOCK: &str = "owner.lock";
+/// The daemon's own second name for the program it was started from.
+#[cfg(windows)]
+const PIN_IMAGE: &str = "aft.exe";
 pub const TASK_IMAGE_DIR: &str = "startup-image";
 
 /// Directories used by the initialized pin. The image may live separately
@@ -161,12 +167,18 @@ fn prepare(storage: &Path) -> io::Result<PinnedExecutable> {
         // placement cannot replace a running .exe at its deployment pathname.
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let executable = std::env::current_exe()?;
+        // An update can still rename the running program and put a new one in
+        // its place. The commands this daemon starts keep the old one.
+        #[cfg(windows)]
+        link_or_copy(&executable, &directory.join(PIN_IMAGE))?;
         std::fs::metadata(&executable)?;
         Ok(PinnedExecutable {
             executable,
             directory: directory.clone(),
             state: Mutex::new(PinState {
                 owner: Some(owner),
+                #[cfg(windows)]
+                spare: None,
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
                 source: source_file,
                 #[cfg(target_os = "linux")]
@@ -233,6 +245,11 @@ fn cleanup(run: &Path) -> io::Result<()> {
             match std::fs::remove_dir_all(entry.path()) {
                 Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                // Windows keeps the file of a running program, and a command can
+                // outlive its daemon. A later start removes the rest.
+                Err(error) if cfg!(windows) => {
+                    log::debug!("kept {}: {error}", entry.path().display())
+                }
                 Err(error) => return Err(error),
             }
         }
@@ -393,24 +410,92 @@ impl PinnedExecutable {
         }
         #[cfg(windows)]
         {
-            // Windows keeps the running deployment image locked, but not the
-            // daemon-owned gh.cmd pathname. Retain both in the task's lifetime.
-            if std::fs::hard_link(&executable, &destination).is_err() {
-                std::fs::copy(&executable, &destination)?;
-            }
-            let shim = self.directory.join("shims/gh.cmd");
-            if shim.is_file() {
-                let contents = std::fs::read(&shim)?;
-                let contents = if contents == crate::gh_shim_paths::windows_gh_cmd(&executable) {
-                    crate::gh_shim_paths::windows_gh_cmd(&destination)
-                } else {
-                    contents
-                };
-                crate::private_storage::create_dir(&directory.join("shims"))?;
-                std::fs::write(directory.join("shims/gh.cmd"), contents)?;
-            }
+            // The task's own names for the program last as long as the task,
+            // also when the daemon and its folder are gone.
+            let _ = executable;
+            self.place_image(&destination)?;
+            self.retain_windows_entries(&directory.join("shims"))?;
         }
         Ok(directory)
+    }
+
+    /// Give this daemon's program another name. Without a link (another drive,
+    /// or a file that has as many names as NTFS allows) the program is copied
+    /// once, and later names are links to that copy.
+    #[cfg(windows)]
+    fn place_image(&self, destination: &Path) -> io::Result<()> {
+        let image = self.directory.join(PIN_IMAGE);
+        let source = if image.is_file() {
+            &image
+        } else {
+            &self.executable
+        };
+        match std::fs::hard_link(source, destination) {
+            Err(error) if error.kind() != io::ErrorKind::AlreadyExists => {}
+            result => return result,
+        }
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(spare) = &state.spare {
+            if std::fs::hard_link(spare, destination).is_ok() {
+                return Ok(());
+            }
+        }
+        let spare = tempfile::Builder::new()
+            .prefix("aft-")
+            .suffix(".exe")
+            .tempfile_in(&self.directory)?
+            .into_temp_path()
+            .keep()
+            .map_err(|error| error.error)?;
+        std::fs::copy(source, &spare)?;
+        link_or_copy(&spare, destination)?;
+        state.spare = Some(spare);
+        Ok(())
+    }
+
+    /// Keep what the daemon put on the `PATH` as `gh`: its own program or a
+    /// configured one, and the mark that makes it refuse.
+    #[cfg(windows)]
+    fn retain_windows_entries(&self, retained: &Path) -> io::Result<()> {
+        use crate::file_identity::{self, FileIdentity};
+        let entries = self.directory.join("shims");
+        let identity = |path: &Path| match file_identity::metadata(path) {
+            Ok((_, identity @ FileIdentity::Known { .. })) => Some(identity),
+            _ => None,
+        };
+        for name in [
+            crate::gh_shim_paths::WINDOWS_GH_REFUSES,
+            crate::gh_shim_paths::WINDOWS_GH_EXE,
+        ] {
+            let entry = entries.join(name);
+            if !entry.is_file() {
+                continue;
+            }
+            if !retained.is_dir() {
+                crate::private_storage::create_dir(retained)?;
+            }
+            let own = identity(&entry).is_some_and(|entry| {
+                identity(&self.directory.join(PIN_IMAGE)) == Some(entry)
+                    || identity(&self.executable) == Some(entry)
+            });
+            if own {
+                self.place_image(&retained.join(name))?;
+            } else {
+                link_or_copy(&entry, &retained.join(name))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Give a program a second name, or copy it where a file can't have one. The
+/// second name must be new.
+pub fn link_or_copy(source: &Path, destination: &Path) -> io::Result<()> {
+    match std::fs::hard_link(source, destination) {
+        Err(error) if error.kind() != io::ErrorKind::AlreadyExists => {
+            std::fs::copy(source, destination).map(drop)
+        }
+        result => result,
     }
 }
 
@@ -480,6 +565,17 @@ pub fn retain_task_environment(
             })
             .collect();
     })
+}
+
+/// Whether `directory` is where some AFT process put its `gh`: in the folder of
+/// a daemon or of a task.
+pub fn is_image_shims_dir(directory: &Path) -> bool {
+    directory.file_name() == Some(std::ffi::OsStr::new("shims"))
+        && directory
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name == TASK_IMAGE_DIR || owner(name).is_some())
 }
 
 pub fn is_dead_pin_path(path: &Path) -> bool {
@@ -789,6 +885,21 @@ pub mod tests {
     }
 
     #[test]
+    fn pinned_executable_shims_dirs_are_known_by_their_place() {
+        for dir in ["/s/run/aft-pinned-7-9/shims", "/t/io/startup-image/shims"] {
+            assert!(is_image_shims_dir(Path::new(dir)), "{dir}");
+        }
+        for dir in [
+            "/scoop/shims",
+            "/t/startup-image",
+            "/aft-pinned-x/shims",
+            "/",
+        ] {
+            assert!(!is_image_shims_dir(Path::new(dir)), "{dir}");
+        }
+    }
+
+    #[test]
     fn pinned_executable_unpinned_shims_use_storage() {
         assert!(PINNED.get().is_none());
         let storage = tempfile::tempdir().unwrap();
@@ -931,24 +1042,51 @@ pub mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn pinned_executable_windows_task_wrapper_outlives_daemon_pin() {
+    fn pinned_executable_windows_gh_outlives_daemon_pin() {
         let storage = tempfile::tempdir().unwrap();
         let task = tempfile::tempdir().unwrap();
         let pin = prepare(storage.path()).unwrap();
-        std::fs::create_dir(pin.directory.join("shims")).unwrap();
-        std::fs::write(
-            pin.directory.join("shims/gh.cmd"),
-            crate::gh_shim_paths::windows_gh_cmd(&pin.executable),
-        )
-        .unwrap();
+        let shims = pin.directory.join("shims");
+        std::fs::create_dir(&shims).unwrap();
+        link_or_copy(&pin.executable, &shims.join("gh.exe")).unwrap();
+        std::fs::write(shims.join("gh.refuses"), b"").unwrap();
         let image = pin.task_image(task.path(), |_| {}).unwrap();
         pin.cleanup_at_exit();
-        assert!(!pin.directory.exists());
-        assert_eq!(
-            std::fs::read(image.join("shims/gh.cmd")).unwrap(),
-            crate::gh_shim_paths::windows_gh_cmd(&image.join("aft.exe"))
-        );
-        assert!(image.join("aft.exe").is_file());
+        for program in [image.join("shims/gh.exe"), image.join("aft.exe")] {
+            let output = std::process::Command::new(&program)
+                .args(["--list", "pinned_executable_cleanup_preserves_live_owner"])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{program:?}: {output:?}");
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 test"));
+        }
+        assert!(image.join("shims/gh.refuses").is_file());
+    }
+
+    /// NTFS allows 1024 names for one file. A copy for each later command would
+    /// fill the disk.
+    #[cfg(windows)]
+    #[test]
+    fn pinned_executable_windows_copies_once_when_links_run_out() {
+        use crate::file_identity;
+        let storage = tempfile::tempdir().unwrap();
+        let pin = prepare(storage.path()).unwrap();
+        let links = tempfile::tempdir_in(storage.path()).unwrap();
+        let image = pin.directory.join(PIN_IMAGE);
+        let mut count = 0;
+        while std::fs::hard_link(&image, links.path().join(count.to_string())).is_ok() {
+            count += 1;
+            assert!(count < 2_000);
+        }
+        let place = |name: &str| {
+            let path = links.path().join(name);
+            pin.place_image(&path).unwrap();
+            file_identity::metadata(&path).unwrap().1
+        };
+        let first = place("first.exe");
+        assert_ne!(first, file_identity::metadata(&image).unwrap().1);
+        assert_eq!(place("second.exe"), first);
+        pin.cleanup_at_exit();
     }
 
     #[cfg(unix)]

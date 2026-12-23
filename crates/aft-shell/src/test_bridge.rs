@@ -44,6 +44,14 @@ pub fn resolve_posix_shell() -> PathBuf {
     registry::resolve_posix_shell()
 }
 
+/// The program the Bash tool is asked to start on Windows. The launch then picks
+/// the shell that is installed.
+#[cfg(windows)]
+pub fn resolve_posix_shell() -> PathBuf {
+    background::resolve_shell_path(false, background::BashShell::Bash)
+        .expect("the Bash tool has a shell on Windows")
+}
+
 pub fn successful_spawn_response(
     request_id: &str,
     session_id: &str,

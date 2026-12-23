@@ -72,6 +72,7 @@ mod origin_remote;
 mod prefrontal_route;
 #[doc(hidden)]
 pub mod read_contract;
+mod real_gh;
 mod rename_guard;
 mod repo_scope;
 mod rung_cache;
@@ -102,11 +103,12 @@ use bypass_audit::{append_bypass_audit, append_bypass_audit_record, append_label
 use captured_dispatch::run_captured_protected;
 #[cfg(test)]
 use captured_dispatch::{captured_plan, captured_rung_refusal};
+use real_gh::{executing_image, executing_image_path_positions, resolve_real_gh};
 use repo_scope::{
     attached_repo_value, canonical_repository_key, explicit_repo, valid_repository_component,
 };
 use rung_cache::{load_rung_record, write_rung_record_silently, RungRecord, RungRecordProvenance};
-#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
 use speech_policy::validate_speech_policy;
 pub(crate) use speech_policy::{
     capture_speech_policy, speech_start_classification, validate_speech_policy_for,
@@ -746,13 +748,11 @@ impl Rung {
     }
 }
 
-/// Return true when the process was invoked through the `gh` symlink or the
+/// Return true when the process was invoked through the `gh` entry or the
 /// explicit `aft gh-shim` development entry point. This is public so the binary
 /// can perform it before its own global `--version` and `--subc` scans.
 pub fn is_shim_invocation(program: &OsStr, args: &[OsString]) -> bool {
-    Path::new(program)
-        .file_name()
-        .is_some_and(|name| name == OsStr::new("gh"))
+    crate::gh_shim_paths::started_as_gh(Some(program))
         || args.first().is_some_and(|arg| arg == OsStr::new("gh-shim"))
 }
 
@@ -768,16 +768,17 @@ pub fn is_shim_invocation_from_env() -> bool {
 /// before logging initialization so delegating invocations cannot add shim bytes
 /// to upstream stderr.
 pub fn run_from_env() -> i32 {
+    if crate::gh_shim_paths::refuses_every_command() {
+        eprintln!("{}", crate::gh_shim_paths::GH_SHIM_VERIFICATION_REFUSAL);
+        return REFUSAL_EXIT_STATUS;
+    }
     crate::reader_floor::register_cache_hooks();
     let mut argv = std::env::args_os();
     let Some(program) = argv.next() else {
         return refuse(RefusalCode::NoRealGh, "the executing image was unavailable");
     };
     let raw_args = argv.collect::<Vec<_>>();
-    let shim_args = if Path::new(&program)
-        .file_name()
-        .is_some_and(|name| name == OsStr::new("gh"))
-    {
+    let shim_args = if crate::gh_shim_paths::started_as_gh(Some(&program)) {
         raw_args
     } else {
         raw_args.into_iter().skip(1).collect()
@@ -3445,7 +3446,7 @@ impl Manifest {
             if let Some(platform) = rule
                 .platform
                 .iter()
-                .find(|platform| !matches!(platform.as_str(), "macos" | "linux"))
+                .find(|platform| !matches!(platform.as_str(), "macos" | "linux" | "windows"))
             {
                 return Err(format!(
                     "api rule {} {} names unknown host platform {platform}",
@@ -7050,92 +7051,6 @@ fn self_report_executing_image() -> Result<PathBuf, String> {
     Ok(path.canonicalize().unwrap_or(path))
 }
 
-fn executing_image() -> PathBuf {
-    std::env::current_exe()
-        .ok()
-        .and_then(|path| path.canonicalize().ok().or(Some(path)))
-        .unwrap_or_else(|| PathBuf::from("unavailable"))
-}
-
-fn executing_image_path_positions(image: &Path) -> Vec<usize> {
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    std::env::split_paths(&path)
-        .enumerate()
-        .filter_map(|(index, directory)| same_image(&directory.join("gh"), image).then_some(index))
-        .collect()
-}
-
-fn resolve_real_gh(executing_image: &Path) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    let shims_dir = crate::environment::non_empty_os_var("AFT_GH_SHIMS_DIR").map(PathBuf::from);
-    resolve_real_gh_in_path(executing_image, &path, shims_dir.as_deref())
-}
-
-fn resolve_real_gh_in_path(
-    executing_image: &Path,
-    path: &OsStr,
-    shims_dir: Option<&Path>,
-) -> Option<PathBuf> {
-    std::env::split_paths(path).find_map(|directory| {
-        if shims_dir.is_some_and(|shims_dir| same_directory(&directory, shims_dir)) {
-            return None;
-        }
-        gh_candidate_names().iter().find_map(|name| {
-            let candidate = directory.join(name);
-            (is_executable_file(&candidate) && !same_image(&candidate, executing_image))
-                .then_some(candidate)
-        })
-    })
-}
-
-#[cfg(windows)]
-fn gh_candidate_names() -> &'static [&'static str] {
-    &["gh.exe", "gh.cmd", "gh.bat", "gh"]
-}
-
-#[cfg(not(windows))]
-fn gh_candidate_names() -> &'static [&'static str] {
-    &["gh"]
-}
-
-fn same_directory(left: &Path, right: &Path) -> bool {
-    left == right
-        || left
-            .canonicalize()
-            .ok()
-            .zip(right.canonicalize().ok())
-            .is_some_and(|(left, right)| left == right)
-}
-
-fn is_executable_file(path: &Path) -> bool {
-    if !path.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        return fs::metadata(path).is_ok_and(|metadata| metadata.permissions().mode() & 0o111 != 0);
-    }
-    #[cfg(not(unix))]
-    true
-}
-
-fn same_image(left: &Path, right: &Path) -> bool {
-    let left_canonical = left.canonicalize().ok();
-    let right_canonical = right.canonicalize().ok();
-    if left_canonical.is_some() && left_canonical == right_canonical {
-        return true;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if let (Ok(left), Ok(right)) = (fs::metadata(left), fs::metadata(right)) {
-            return left.dev() == right.dev() && left.ino() == right.ino();
-        }
-    }
-    false
-}
-
 fn refusal_line(code: RefusalCode, text: &str) -> String {
     let text = text.replace(['\n', '\r'], " ");
     format!("gh-shim: {}: {text}", code.as_str())
@@ -7195,6 +7110,8 @@ fn current_platform() -> &'static str {
         "macos"
     } else if cfg!(target_os = "linux") {
         "linux"
+    } else if cfg!(windows) {
+        "windows"
     } else {
         "unsupported"
     }
@@ -7232,11 +7149,15 @@ mod workflow_approval_tests;
 #[cfg(test)]
 #[path = "gh_shim/bypass_bot_credentials_tests.rs"]
 mod bypass_bot_credentials_tests;
-#[cfg(all(test, debug_assertions, any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(
+    test,
+    debug_assertions,
+    any(target_os = "linux", target_os = "macos", windows)
+))]
 #[path = "gh_shim/review_thread_tests.rs"]
 mod review_thread_tests;
 #[rustfmt::skip]
-#[cfg(all(any(test, feature = "test-support"), debug_assertions, any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(any(test, feature = "test-support"), debug_assertions, any(target_os = "linux", target_os = "macos", windows)))]
 #[path = "gh_shim_speech/dispatch_test_support.rs"]
 pub(crate) mod speech_dispatch_support;
 #[cfg(feature = "test-support")]
@@ -7494,7 +7415,7 @@ pub(crate) mod tests {
         let path = std::env::join_paths([shims.clone(), upstream]).unwrap();
 
         assert_eq!(
-            resolve_real_gh_in_path(&image, &path, Some(&shims)),
+            real_gh::resolve_real_gh_in_path(&image, &path, Some(&shims)),
             Some(real)
         );
     }
@@ -10387,7 +10308,7 @@ pub(crate) mod tests {
         let linked_parent = directory.path().join("linked-bin");
         symlink(&bin, &linked_parent).unwrap();
 
-        assert!(same_image(&linked_parent.join("gh"), &image));
+        assert!(real_gh::same_image(&linked_parent.join("gh"), &image));
     }
 
     #[test]
@@ -14359,7 +14280,8 @@ INHERITED FLAGS
         ));
 
         let mut variant = |name: &str, mutate: fn(&mut Manifest), seed: &[u8; 32], key_id: &str| {
-            let mut manifest = fixture_manifest();
+            let mut manifest: Manifest =
+                serde_json::from_slice(&canonical).expect("canonical manifest");
             mutate(&mut manifest);
             let bytes = serde_json::to_vec(&manifest).expect("variant manifest bytes");
             fixtures.push((

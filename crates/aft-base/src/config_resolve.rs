@@ -4192,11 +4192,6 @@ fn resolve_backup_config(raw: Option<&RawBackup>) -> BackupConfig {
     backup
 }
 
-/// Where AFT uses the `gh` shim without a setting. Bots can't write on Windows
-/// yet: the shim offers no bot command there and would only refuse what works
-/// today. Once they can, this line turns the automatic use on there.
-const SHIM_WITHOUT_A_SETTING: bool = !cfg!(windows);
-
 fn resolve_github_config(
     raw: Option<&RawGithub>,
     warnings: &mut Vec<ConfigWarning>,
@@ -4204,7 +4199,7 @@ fn resolve_github_config(
     let mut github = GithubConfig::default();
     match raw.and_then(|raw| raw.shim) {
         Some(value) => github.shim = value,
-        None => github.shim_automatic = SHIM_WITHOUT_A_SETTING,
+        None => github.shim_automatic = true,
     }
     if let Some(value) = raw.and_then(|raw| raw.read) {
         github.read = value;
@@ -6947,7 +6942,7 @@ mod tests {
             .config
             .github
         };
-        let unset = (false, SHIM_WITHOUT_A_SETTING);
+        let unset = (false, true);
         for (doc, expected) in [
             ("{}", unset),
             (r#"{"github":{"read":true}}"#, unset),
@@ -6974,7 +6969,6 @@ mod tests {
             let github = github(doc);
             assert_eq!((github.shim, github.shim_automatic), expected, "{doc}");
         }
-        assert_eq!(SHIM_WITHOUT_A_SETTING, !cfg!(windows));
         assert_eq!(resolve_config(&[]).config.github.shim_automatic, unset.1);
     }
 
