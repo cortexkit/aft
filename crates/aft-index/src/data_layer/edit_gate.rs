@@ -415,6 +415,16 @@ pub fn run(
     check_every: usize,
     out: &mut dyn std::io::Write,
 ) -> Result<(usize, usize), Box<dyn std::error::Error>> {
+    run_in(&std::env::temp_dir(), pack, threads, check_every, out)
+}
+
+fn run_in(
+    temp_root: &Path,
+    pack: &Path,
+    threads: usize,
+    check_every: usize,
+    out: &mut dyn std::io::Write,
+) -> Result<(usize, usize), Box<dyn std::error::Error>> {
     let reader = std::io::BufReader::new(flate2::read::GzDecoder::new(
         std::fs::File::open(pack).map_err(|error| error.to_string())?,
     ));
@@ -438,10 +448,11 @@ pub fn run(
     let cold_ms = started.elapsed().as_secs_f64() * 1000.0;
 
     // The base segment the overlay is checked over: the cold resolution,
-    // stored once, never republished during the run.
-    let directory = std::env::temp_dir().join(format!("aft-edit-gate-{}", std::process::id()));
-    std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
-    let segment_path = directory.join("1.seg");
+    // stored once, never republished during the run. Kept in its own private
+    // folder, removed here on success and by the folder guard on any `?` below.
+    let directory = aft_base::private_storage::create_temp_dir_in(temp_root, "aft-edit-gate-")
+        .map_err(|error| error.to_string())?;
+    let segment_path = directory.path().join("1.seg");
     let family = FamilyId::from_digest(Digest128::of(b"edit gate"));
     let fragments = write_segment(
         &segment_path,
@@ -627,7 +638,7 @@ pub fn run(
     )
     .map_err(|error| error.to_string())?;
     drop(segment);
-    let _ = std::fs::remove_dir_all(&directory);
+    let _ = directory.close();
     Ok((checked, failures))
 }
 
@@ -864,4 +875,159 @@ pub fn run_reuse(
         .map_err(|error| error.to_string())?;
     }
     Ok((checkouts.len(), failures))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write as _;
+    use std::path::{Path, PathBuf};
+
+    struct FolderSpy {
+        temp_root: PathBuf,
+        legacy: PathBuf,
+        recorded: bool,
+        folders: Vec<(PathBuf, u32)>,
+        bytes: Vec<u8>,
+    }
+
+    impl FolderSpy {
+        fn new(temp_root: &Path, legacy: PathBuf) -> Self {
+            Self {
+                temp_root: temp_root.to_path_buf(),
+                legacy,
+                recorded: false,
+                folders: Vec::new(),
+                bytes: Vec::new(),
+            }
+        }
+    }
+
+    impl std::io::Write for FolderSpy {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if !self.recorded {
+                self.recorded = true;
+                for entry in std::fs::read_dir(&self.temp_root)? {
+                    let path = entry?.path();
+                    if path == self.legacy {
+                        continue;
+                    }
+                    if path
+                        .file_name()
+                        .is_some_and(|name| name.to_string_lossy().starts_with("aft-edit-gate-"))
+                    {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            let mode = std::fs::metadata(&path)?.permissions().mode() & 0o777;
+                            self.folders.push((path, mode));
+                        }
+                        #[cfg(not(unix))]
+                        self.folders.push((path, 0));
+                    }
+                }
+            }
+            self.bytes.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn write_pack(path: &Path, extra_lines: &[serde_json::Value]) {
+        let base = serde_json::json!({
+            "files": {
+                "src/lib.rs": "pub fn alpha() -> u32 { beta() }\npub fn beta() -> u32 { 1 }\n",
+            }
+        });
+        let mut text = format!("{base}\n");
+        for line in extra_lines {
+            text.push_str(&format!("{line}\n"));
+        }
+        let file = std::fs::File::create(path).unwrap();
+        let mut encoder = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+        encoder.write_all(text.as_bytes()).unwrap();
+        encoder.finish().unwrap();
+    }
+
+    #[test]
+    fn edit_gate_private_folder_is_unique_0700_and_ignores_legacy_folder() {
+        let temp = tempfile::tempdir().unwrap();
+        let temp_root = temp.path().join("tmp");
+        std::fs::create_dir(&temp_root).unwrap();
+        let legacy = temp_root.join(format!("aft-edit-gate-{}", std::process::id()));
+        std::fs::create_dir(&legacy).unwrap();
+        std::fs::write(legacy.join("sentinel.txt"), "keep me").unwrap();
+
+        let pack = temp.path().join("pack.jsonl.gz");
+        write_pack(
+            &pack,
+            &[serde_json::json!({
+                "type": "edit",
+                "path": "src/lib.rs",
+                "kind": "modify",
+                "commit": 1,
+                "seq": 1,
+                "text": "pub fn alpha() -> u32 { beta() + 1 }\npub fn beta() -> u32 { 1 }\n",
+            })],
+        );
+
+        let mut first_spy = FolderSpy::new(&temp_root, legacy.clone());
+        let (checked, _failures) =
+            run_in(&temp_root, &pack, 1, 1, &mut first_spy).expect("gate runs");
+        assert_eq!(checked, 1);
+        assert_eq!(first_spy.folders.len(), 1);
+        assert_ne!(first_spy.folders[0].0, legacy);
+        assert!(!first_spy.folders[0].0.exists());
+        assert_eq!(first_spy.folders[0].0.parent(), Some(temp_root.as_path()));
+        #[cfg(unix)]
+        assert_eq!(first_spy.folders[0].1, 0o700);
+        let base_line = String::from_utf8(first_spy.bytes.clone()).unwrap();
+        assert!(base_line.contains("\"segment_bytes\":"));
+
+        let mut second_spy = FolderSpy::new(&temp_root, legacy.clone());
+        let _ = run_in(&temp_root, &pack, 1, 1, &mut second_spy).expect("gate runs again");
+        assert_eq!(second_spy.folders.len(), 1);
+        assert_ne!(first_spy.folders[0].0, second_spy.folders[0].0);
+
+        assert_eq!(
+            std::fs::read_to_string(legacy.join("sentinel.txt")).unwrap(),
+            "keep me"
+        );
+        assert_eq!(std::fs::read_dir(&temp_root).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn edit_gate_private_folder_is_removed_when_run_fails_after_segment_write() {
+        let temp = tempfile::tempdir().unwrap();
+        let temp_root = temp.path().join("tmp");
+        std::fs::create_dir(&temp_root).unwrap();
+        let legacy = temp_root.join(format!("aft-edit-gate-{}", std::process::id()));
+        std::fs::create_dir(&legacy).unwrap();
+
+        let pack = temp.path().join("bad-pack.jsonl.gz");
+        // This edit has no "path": it fails only after the base segment and its
+        // private folder have already been created and opened.
+        write_pack(
+            &pack,
+            &[serde_json::json!({
+                "type": "edit",
+                "kind": "modify",
+                "commit": 1,
+                "seq": 1,
+                "text": "pub fn alpha() -> u32 { 2 }\n",
+            })],
+        );
+
+        let mut spy = FolderSpy::new(&temp_root, legacy.clone());
+        let error = run_in(&temp_root, &pack, 1, 1, &mut spy).expect_err("missing path fails");
+        assert!(error.to_string().contains("edit without path"), "{error}");
+        // Prove the failure happened after the segment was written inside the folder.
+        assert!(spy.recorded, "base record must be written before failing");
+        assert_eq!(spy.folders.len(), 1);
+        assert!(!spy.folders[0].0.exists());
+        assert_eq!(std::fs::read_dir(&temp_root).unwrap().count(), 1);
+    }
 }
