@@ -19,11 +19,11 @@ test.each(["for", "select"])("%s list items are not programs", (keyword: string)
 
 test.each([
   "cd ~/.config/opencode && git status $(echo 1)",
-  "foo /tmp/opencode/x $(echo 1)",
+  "foo /srv/opencode/x $(echo 1)",
   "rg -n x ~/.config/opencode/AGENTS.md $(echo 1)",
 ])("argument paths retain typed suffixes without basenames: %s", (command: string) => {
   const patterns = unreadableShellPatterns(command);
-  const pathStart = command.indexOf(command.includes("/tmp/") ? "/tmp/" : "~/");
+  const pathStart = command.indexOf(command.includes("/srv/") ? "/srv/" : "~/");
   expect(patterns).toContain(command.slice(pathStart));
   expect(patterns.some((pattern) => hostWildcardMatches(pattern, "opencode *"))).toBe(false);
   expect(patterns.some((pattern) => /^(?:x|AGENTS\.md) \$\(/.test(pattern))).toBe(false);

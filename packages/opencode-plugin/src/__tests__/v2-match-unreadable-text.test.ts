@@ -183,8 +183,8 @@ describe("OpenCode 2 with bash.match_unreadable_text", () => {
 
   test.each([
     ["cd ~/.config/opencode && git status $(echo 1)", false],
-    ["foo /tmp/opencode/x $(echo 1)", false],
-    ["/home/x/.opencode/bin/opencode run x $(echo 1)", true],
+    ["foo /srv/opencode/x $(echo 1)", false],
+    ["/opt/x/bin/opencode run x $(echo 1)", true],
     ["timeout 3600 env RUN=1 /x/bin/opencode serve $(echo 1)", true],
     ["BIN=/tmp/bin/opencode RUN=1 bun test $(echo 1)", false],
     ["X=1 /usr/bin/opencode run $(echo 1)", true],
