@@ -548,6 +548,17 @@ fn a_line_with_an_outside_path_never_gives_an_empty_list() {
         ("X=1 rm -rf *", true),
         ("X=1 rm -rf /tmp/aft-other/$name", true),
         ("X=1 rm -rf \"$D/other\"", true),
+        ("X=1 rm -rf \"${D}/other\"", true),
+        ("X=1 rm -rf \"${D%/*}/other\"", true),
+        ("X=1 rm -rf \"${D:-/tmp}/other\"", true),
+        ("X=1 rm -rf \"${D:-/srv}/other\"", false),
+        (
+            "X=1 echo a >\"$(git -C a rev-parse --git-dir)/owner\"",
+            true,
+        ),
+        ("X=1 echo a >`pwd`/owner", true),
+        ("X=1 cat <(ls a/b)", true),
+        ("X=1 rm -rf \"$D\":/srv/other", false),
         ("X=1 ls /srv/other/*", true),
         ("X=1 git commit -m \"see /srv/other $x\"", true),
         ("X=1 strace rm -rf build", true),
@@ -574,6 +585,10 @@ fn unreadable_ask_names_the_folders_of_the_home_folder() {
         "X=1 echo a >~/aft-other",
         "X=1 cd ~/aft-other",
         "X=1 bash -c 'rm -rf ~/aft-other'",
+        "cd ~/aft-other; X=1 true",
+        "cd sub; rm ~/aft-other; X=1 true",
+        "cd sub; X=1 bash -c 'rm -rf ~/aft-other'",
+        "export A=b; X=1 rm -rf ~/aft-other",
     ] {
         let found = directories(command, project.path(), project.path());
         assert_eq!(found, expected, "{command}");
