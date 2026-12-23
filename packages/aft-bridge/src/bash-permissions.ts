@@ -11,6 +11,8 @@ export interface BashPermissionAsk {
    * for unknown commands; matching it does not check individual shell rules.
    */
   unreadable?: boolean;
+  /** The folders outside the project that the scanner knows on an `unreadable` line. */
+  directories?: string[];
 }
 
 export const BASH_PERMISSION_NOT_SETTLED =

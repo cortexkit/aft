@@ -416,3 +416,80 @@ fn readable_pushd_follows_the_end_of_options() {
             if target.path == Path::new("/usr") && target.operation == AccessOperation::Read));
     }
 }
+
+/// The folders that the unreadable ask of `command` gives to the host.
+#[cfg(unix)]
+fn directories(command: &str, project: &Path, cwd: &Path) -> Vec<String> {
+    let asks = scan_with_syntax(command, project, cwd, None, ShellSyntax::Bash);
+    let ask = asks.iter().find(|ask| ask.unreadable);
+    ask.unwrap_or_else(|| panic!("{command}: {asks:?}"))
+        .directories
+        .clone()
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_ask_names_the_outside_folders_it_knows() {
+    let project = tempfile::tempdir().unwrap();
+    let file = Path::new("/etc/hosts").canonicalize().unwrap();
+    let file = file.to_str().unwrap();
+    for (command, expected) in [
+        ("X=1 rm -rf /srv/aft-other", &["/srv/aft-other"][..]),
+        ("X=1 cat /srv/aft-other", &["/srv/aft-other"][..]),
+        ("cat /etc/hosts; $X", &[file][..]),
+        (
+            "X=1 rm /srv/aft-a /srv/aft-b /srv/aft-a",
+            &["/srv/aft-a", "/srv/aft-b"][..],
+        ),
+        // The path of a variable, a project path and a path of the system's
+        // temporary folder are not known outside folders.
+        ("X=1 rm -rf \"$D/other\"", &[][..]),
+        ("X=1 rm -rf build", &[][..]),
+        ("X=1 rm -rf /tmp/aft-other", &[][..]),
+    ] {
+        let found = directories(command, project.path(), project.path());
+        assert_eq!(found, expected, "{command}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_ask_names_an_outside_working_folder_once() {
+    let project = tempfile::tempdir().unwrap();
+    let outside = Path::new("/usr").canonicalize().unwrap();
+    let folder = format!("{}/*", outside.display());
+    assert_eq!(
+        directories("X=1 rm -rf aft-other", project.path(), &outside),
+        [folder.as_str()]
+    );
+    for command in ["touch a; X=1 rm b", "touch a; $X", "cp -r a b; X=1 rm c"] {
+        let asks = scan_with_syntax(command, project.path(), &outside, None, ShellSyntax::Bash);
+        let named = asks
+            .iter()
+            .flat_map(|ask| match ask.kind {
+                PermissionKind::ExternalDirectory => ask.patterns.as_slice(),
+                PermissionKind::Bash => ask.directories.as_deref().unwrap_or_default(),
+            })
+            .filter(|pattern| **pattern == folder)
+            .count();
+        assert_eq!(named, 1, "{command}: {asks:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_readable_ask_has_no_directories_field() {
+    let project = tempfile::tempdir().unwrap();
+    let asks = scan_with_syntax(
+        "rm -rf /srv/aft-other",
+        project.path(),
+        project.path(),
+        None,
+        ShellSyntax::Bash,
+    );
+    assert!(asks.iter().any(|ask| ask.patterns == ["/srv/aft-other"]));
+    for ask in &asks {
+        let json = serde_json::to_value(ask).unwrap();
+        assert!(json.get("directories").is_none(), "{json}");
+    }
+}

@@ -204,6 +204,11 @@ pub struct PermissionAsk {
     /// unknown commands, not a match against each shell permission rule.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unreadable: bool,
+    /// On an unreadable ask, the folders outside the project that the scanner
+    /// still knows: literal paths of the line and its starting folder. A host
+    /// that compares rules with the text of the line asks for them separately.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub directories: Vec<String>,
     /// The only reason for this unreadable ask is the copy-tree scan budget.
     /// Local shells allowed to leave the project can omit budget-only asks.
     #[serde(skip)]
@@ -211,7 +216,8 @@ pub struct PermissionAsk {
     /// Actual command targets, before an optional parent-folder scope is
     /// offered. Retry coverage must not depend on whether that probe succeeded.
     /// On an unreadable Bash ask these are literal absolute paths checked only
-    /// for outside-project refusal, not additional paths to approve.
+    /// for outside-project refusal, not additional paths to approve; the host
+    /// gets their folders in `directories`.
     #[serde(skip)]
     pub targets: Vec<crate::access_policy::AccessGrant>,
 }

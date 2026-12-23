@@ -1453,6 +1453,7 @@ pub(super) fn prepare_bash_elicitation_plan(
             always: Vec::new(),
             reason: None,
             unreadable: false,
+            directories: Vec::new(),
             copy_budget_only: false,
             targets: Vec::new(),
         }]

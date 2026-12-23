@@ -581,9 +581,13 @@ fn rsync_expanded_destination_stays_unreadable_to_the_scanner() {
         (r#"rsync --link-dest /usr/link f "$receiver""#, None),
     ] {
         let asks = scan(line);
+        let mut expected = serde_json::json!({"kind": "bash", "patterns": ["*"], "always": [], "unreadable": true});
+        if let Some(literal) = literal {
+            expected["directories"] = serde_json::json!([literal]);
+        }
         assert_eq!(
             serde_json::to_value(&asks).unwrap(),
-            serde_json::json!([{"kind": "bash", "patterns": ["*"], "always": [], "unreadable": true}]),
+            serde_json::json!([expected]),
             "{line}: {asks:?}"
         );
         let paths: Vec<_> = asks[0]

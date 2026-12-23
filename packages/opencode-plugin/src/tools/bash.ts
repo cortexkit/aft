@@ -280,6 +280,18 @@ async function withPermissionLoop(
         ) {
           throw new Error(permissionRuleDenial(permission));
         }
+        // The question for `*` covered these folders. Rules that match the text of
+        // the command do not, so the folders need their own request.
+        if (matchText && ask.directories?.length) {
+          await runAsk(
+            runtime.ask({
+              permission: "external_directory",
+              patterns: ask.directories,
+              always: ask.directories,
+              metadata: {},
+            }),
+          );
+        }
         // OpenCode 2.4.4 treats metadata.reason as a sign its shell scanner
         // could not analyze the command. AFT's shell scanner still checks
         // deny rules when the working directory is unknown.

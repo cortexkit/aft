@@ -342,6 +342,7 @@ fn refuse_applies_to_shells_that_keep_their_outside_asks() {
         always: vec![pattern],
         reason: None,
         unreadable: false,
+        directories: Vec::new(),
         copy_budget_only: false,
         targets: vec![AccessGrant {
             path: f.target.clone(),

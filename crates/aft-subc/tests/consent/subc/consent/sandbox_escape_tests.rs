@@ -1119,10 +1119,13 @@ async fn sandbox_escape_unreadable_outside_ask_keeps_command_summary() {
         response.data["code"],
         crate::protocol::ERROR_PERMISSION_REQUIRED
     );
+    let mut asks = response.data["asks"].clone();
+    let directories = asks[0].as_object_mut().unwrap().remove("directories");
     assert_eq!(
-        response.data["asks"],
+        asks,
         json!([{"kind": "bash", "patterns": ["*"], "always": [], "unreadable": true}]),
     );
+    assert_eq!(directories.unwrap().as_array().unwrap().len(), 1);
     let message = reply.text_for_test().unwrap();
     assert!(
         message.starts_with("Permission required to run sed -n 'e :' f; cat "),

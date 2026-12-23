@@ -327,6 +327,48 @@ describe("OpenCode 2 with bash.match_unreadable_text", () => {
     expect(calls[0]?.metadata).toEqual({ reason, input });
   });
 
+  describe("the known folders outside the project", () => {
+    const outside = { ...unreadable, directories: ["/srv/other", "/etc/hosts"] };
+    const command = "X=1 rm -rf /srv/other";
+    const denyFolder: V2PermissionRule[] = [
+      ...ALLOW_ALL_BUT_TAG,
+      { action: "external_directory", resource: "*", effect: "deny" },
+    ];
+
+    test("have their own request before the shell request", async () => {
+      const { exit, calls, ran } = await runShell(command, outside, [ALLOW_ALL]);
+      expect(calls).toMatchObject([
+        {
+          action: "external_directory",
+          resources: outside.directories,
+          save: outside.directories,
+        },
+        { action: "shell", save: [] },
+      ]);
+      expect(ran).toBe(1);
+      expect(exit._tag).toBe("Success");
+    });
+
+    test("a refused folder stops the command", async () => {
+      const { exit, calls, prompts, ran } = await runShell(command, outside, denyFolder);
+      expect(calls).toMatchObject([{ action: "external_directory" }]);
+      expect(prompts).toHaveLength(0);
+      expect(ran).toBe(0);
+      expect(exit._tag).toBe("Failure");
+    });
+
+    test("have no request without the setting, for `runon` or above the size limit", async () => {
+      const off = await runShell(command, outside, [ALLOW_ALL], { matchText: false });
+      expect(off.calls).toMatchObject([{ action: "shell", resources: ["*"] }]);
+      const long = `${command}; foo ${"a/file ".repeat(5000)}`;
+      const large = await runShell(long, outside, [ALLOW_ALL]);
+      expect(large.calls).toMatchObject([{ action: "shell", resources: ["*"] }]);
+      if (process.platform === "win32") return;
+      const remote = await runShell(command, outside, [ALLOW_ALL], { runon: "linux" });
+      expect(remote.calls).toMatchObject([{ action: "shell", resources: ["*"] }]);
+    });
+  });
+
   test("a rule that denies all commands still refuses", async () => {
     const { exit, prompts, ran } = await runShell(UNREADABLE, unreadable, [
       ...ALLOW_ALL_BUT_TAG,
