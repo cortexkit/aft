@@ -171,6 +171,23 @@ struct Readers {
     owned_heap: OwnedHeapMemo,
 }
 
+/// The keys one file recorded, hashed as [`Readers`] files them: in ascending
+/// order, each once. A thread that resolves files hands these over in place
+/// of the keys' text, which takes ten times the memory.
+pub(super) struct KeyHashes(Box<[u64]>);
+
+impl KeyHashes {
+    pub(super) fn of(keys: &BTreeSet<String>) -> Self {
+        let mut hashes = keys
+            .iter()
+            .map(|key| Readers::hash(key))
+            .collect::<Vec<_>>();
+        hashes.sort_unstable();
+        hashes.dedup();
+        Self(hashes.into_boxed_slice())
+    }
+}
+
 impl Readers {
     fn new(kind: TermKind) -> Self {
         Self {
@@ -203,21 +220,23 @@ impl Readers {
     }
 
     fn set(&mut self, file: &str, keys: &BTreeSet<String>) {
+        self.set_hashed(file, KeyHashes::of(keys));
+        if let Some(names) = &mut self.names {
+            names.extend(keys.iter().map(|key| (Self::hash(key), key.clone())));
+        }
+    }
+
+    /// [`Self::set`] for keys already hashed, whose text is not listed.
+    fn set_hashed(&mut self, file: &str, KeyHashes(hashes): KeyHashes) {
         self.remove(file);
         let number = self.number(file);
-        let mut hashes = keys.iter().map(|key| Self::hash(key)).collect::<Vec<_>>();
-        hashes.sort_unstable();
-        hashes.dedup();
         for hash in &hashes {
             let files = self.by_key.entry(*hash).or_default();
             if let Err(at) = files.binary_search(&number) {
                 files.insert(at, number);
             }
         }
-        if let Some(names) = &mut self.names {
-            names.extend(keys.iter().map(|key| (Self::hash(key), key.clone())));
-        }
-        self.keys_of.insert(number, hashes.into_boxed_slice());
+        self.keys_of.insert(number, hashes);
     }
 
     fn remove(&mut self, file: &str) {
@@ -1504,7 +1523,7 @@ impl LiveCheckout {
         {
             guard.file()?;
             self.resolved.set_encoded_sites(&path, file.resolution);
-            self.reverse.sites.set(&path, &file.dependencies);
+            self.reverse.sites.set_hashed(&path, file.dependencies);
             if let (Some((_, made)), Some(slice)) = (&mut self.slices, file.slice) {
                 made.insert(path, slice);
             }

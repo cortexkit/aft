@@ -60,7 +60,7 @@ use super::checkout::resume;
 use super::checkout::staged_records::{StagedAt, StagedRecords};
 use super::graph_rows::references_by_key;
 use super::graph_store::StoredSlices;
-use super::incremental::UpdateError;
+use super::incremental::{KeyHashes, UpdateError};
 use super::overlay::{CacheKey, PreparedSlice};
 use super::refresh_memory::{RefreshChecks, RefreshMemory, RefreshStop};
 use super::slice::FileSlice;
@@ -3104,7 +3104,7 @@ impl MethodCallInputs {
                     record_key: file.key.as_str().into(),
                     bytes: bytes.into_boxed_slice(),
                 },
-                dependencies: file.dependencies,
+                dependencies: KeyHashes::of(&file.dependencies),
                 slice,
             })
         })
@@ -3183,7 +3183,7 @@ impl MethodCallInputs {
 pub(super) struct EncodedSites {
     pub(super) resolution: EncodedResolution,
     /// The dependency keys resolving the sites read.
-    pub(super) dependencies: BTreeSet<String>,
+    pub(super) dependencies: KeyHashes,
     pub(super) slice: Option<PreparedSlice>,
 }
 
