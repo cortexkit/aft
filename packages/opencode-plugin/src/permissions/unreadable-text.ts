@@ -481,7 +481,7 @@ class ShellText {
         this.escape(push);
       } else if (quote === '"' && (text === "$" || text === "`")) {
         word.expands = true;
-        this.expansion(push);
+        this.expansion(push, true);
       } else {
         push(this.take());
       }
@@ -500,23 +500,22 @@ class ShellText {
     unescaped(this.chars.slice(from, this.index++)).forEach(push);
   }
 
-  private expansion(push: (char: Char) => void): void {
+  private expansion(push: (char: Char) => void, inQuotes = false): void {
     const start = this.chars[this.index] as Char;
     // An inner shell gets the output. For its reader, that is one more expansion.
     if (start.text === "`" || this.look(1) === "(") push({ text: "$", at: start.at });
     if (start.text === "`") {
-      const from = ++this.index;
-      while (this.look() !== "`") {
-        if (this.look() === "\\") this.index++;
-        this.take();
-      }
+      this.index++;
       // The outer shell removes these backslashes before the inner shell reads the text.
-      const inner = this.chars
-        .slice(from, this.index++)
-        .filter(
-          ({ text }, at, all) =>
-            text !== "\\" || all[at - 1]?.text === "\\" || !/[\\$`"]/.test(all[at + 1]?.text ?? ""),
-        );
+      const escapes = inQuotes ? '\\$`"' : "\\$`";
+      const inner: Char[] = [];
+      while (this.look() !== "`") {
+        if (this.look() === "\\") {
+          if (escapes.includes(this.look(1))) this.index++;
+          else inner.push(this.take());
+        }
+        inner.push(this.take());
+      }
       const reader = new ShellText(inner, 0, this.depth + 1);
       reader.read();
       this.include(reader);
@@ -531,7 +530,7 @@ class ShellText {
     if (this.look() !== "{") return;
     if (this.depth++ >= MAX_DEPTH) throw new Unclear();
     while (this.look() !== "}") {
-      if (/[$`]/.test(this.look())) this.expansion(push);
+      if (/[$`]/.test(this.look())) this.expansion(push, inQuotes);
       else if (/['"\\(]/.test(this.look())) throw new Unclear();
       else push(this.take());
     }
@@ -1050,8 +1049,8 @@ function findGitSubcommand(allWords: readonly Word[], git: number, found: Comman
   if (subcommand && words[next] !== allWords[git + 1]) found.gitSubcommands.add(subcommand.at);
 }
 
-/** A quote in a comment does not start a quoted part. */
-const QUOTED_PART = /(?<=^|\s)#[^\n]*|\$'(?:[^'\\]|\\.)*'|'[^']*'|"(?:[^"\\]|\\.)*"/gs;
+/** Which quote starts a part is not clear, so each one can. */
+const QUOTED_PART = /(?=(\$'(?:[^'\\]|\\.)*'|'[^']*'|"(?:[^"\\]|\\.)*"))/gs;
 
 function readText(chars: readonly Char[], found: CommandWords): void {
   const reader = readerOf(chars);
@@ -1059,11 +1058,12 @@ function readText(chars: readonly Char[], found: CommandWords): void {
     // The text can start each program, and each quoted part can be a script.
     found.doubts.add("starts a file");
     const { text } = sourceOf(chars);
-    for (const { index, 0: part } of text.matchAll(QUOTED_PART)) {
-      if (part.startsWith("#")) continue;
+    for (const { index, 1: part = "" } of text.matchAll(QUOTED_PART)) {
       const ansi = part.startsWith("$");
       const inner = chars.slice(index + (ansi ? 2 : 1), index + part.length - 1);
-      readValue(ansi ? unescaped(inner) : inner, withoutMarks(found), true);
+      const scripts = ansi ? [] : [inner];
+      if (ansi || part.includes("\\")) scripts.push(unescaped(inner));
+      for (const script of scripts) readValue(script, withoutMarks(found), true);
     }
     return;
   }

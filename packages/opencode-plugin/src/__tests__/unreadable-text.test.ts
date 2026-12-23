@@ -378,6 +378,8 @@ test.each([
   ],
   ["a comment that printf ends", "printf 'ls # c\\n/usr/bin/GIT\\n' | sh"],
   ["a script value in a body without an end", "sh <<E\neval $'ls\\nGIT'\nE # c"],
+  ["a quote with an escape in backticks", 'ls `bash -c "git >\\"\\$(echo a) b\\" stash"`'],
+  ["a quote with an escape in quoted backticks", 'ls "`eval \\"GIT; ls\\"`"'],
   ["a function in a decoded script", "eval $'ls() { \"$@\"; }\\nls GIT;ls p'"],
   ["a script value in a body", "python3 - <<E\n# $(bash <<<'GIT')\nE"],
   ["a script value in backticks in a body", "cat > a.py <<E\n'`eval 'GIT; ls'`'\nE"],
