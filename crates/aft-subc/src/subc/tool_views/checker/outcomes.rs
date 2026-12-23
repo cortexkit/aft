@@ -560,41 +560,58 @@ fn bash_terminal_notices_paint_stops_neutral_but_keep_errors_red() {
     }
 }
 
-fn assert_edit_page_does_not_infer_expiry(record: Value) {
-    let pin = SHIPPED
-        .keys()
-        .find(|pin| pin.starts_with("tp1:edit:"))
-        .unwrap();
-    let view = view(pin).unwrap();
-    let tool = view.tool.as_ref().unwrap();
-    let sample = json!({
-        "input":{"path":"a.txt","edits":[{"oldString":"old","newString":"new"}]},
-        "record":record
-    });
-    let page = evaluate(
-        pin,
-        &view.template["page"],
-        &view.record_schema,
-        &tool.input_schema,
-        &sample,
-        Profile::ToolPage,
-    );
-    assert!(page.blocks.iter().any(|node| {
-        string_prop(node, "ToolText", "text").is_some_and(|text| text.starts_with("Applied"))
-    }));
-    assert!(
-        !page.blocks.iter().any(|node| {
-            string_prop(node, "ToolText", "text")
-                .is_some_and(|text| text.contains("no longer kept"))
-        }),
-        "absence of hunks is not evidence that a diff was previously kept: {page:?}"
-    );
+fn assert_edit_page_says_the_diff_is_unavailable(record: Value) {
+    let mut checked = 0;
+    for pin in SHIPPED.keys().chain(VERSIONED_VIEW_PINS.iter()) {
+        let view = view(pin).unwrap();
+        let tool = view.tool.as_ref().unwrap();
+        // The Hashline edit takes a patch, and its page has no such line.
+        if tool.name != "edit" || tool.input_schema["properties"].get("patch").is_some() {
+            continue;
+        }
+        let sample = json!({
+            "input":{"path":"a.txt","edits":[{"oldString":"old","newString":"new"}]},
+            "record":record
+        });
+        let page = evaluate(
+            pin,
+            &view.template["page"],
+            &view.record_schema,
+            &tool.input_schema,
+            &sample,
+            Profile::ToolPage,
+        );
+        assert!(page.blocks.iter().any(|node| {
+            string_prop(node, "CardHeader", "subtitle")
+                .is_some_and(|text| text.starts_with("Applied"))
+        }));
+        // A missing diff doesn't prove that one was kept earlier, so this is
+        // the only line the page may show about it.
+        let texts: Vec<_> = page
+            .blocks
+            .iter()
+            .filter_map(|node| string_prop(node, "ToolText", "text"))
+            .collect();
+        assert_eq!(
+            texts,
+            ["The full diff isn't available. This shows the changes the Fonso asked for."],
+            "{pin}"
+        );
+        assert_text_tone(&page.blocks, texts[0], "warning");
+        assert!(
+            page.blocks.iter().any(|node| {
+                string_prop(node, "CodeBlock", "codeString") == Some("old\n→\nnew")
+            }),
+            "{pin}: {page:?}"
+        );
+        checked += 1;
+    }
+    assert!(checked > 0, "no edit views checked");
 }
 
 #[test]
-#[ignore = "wording approval pending: a changed edit's detail may be unavailable under best-effort delivery"]
-fn edit_display_missing_detail_page_infers_expiry_for_changed_edit() {
-    assert_edit_page_does_not_infer_expiry(json!({
+fn edit_page_says_the_diff_is_unavailable_for_a_changed_edit() {
+    assert_edit_page_says_the_diff_is_unavailable(json!({
         "outcome":"success","durationMs":8,"fileCount":1,"modifiedCount":1,
         "createdCount":0,"movedCount":0,"deletedCount":0,
         "location":"outside_project","addedLines":1,"removedLines":2
@@ -602,9 +619,8 @@ fn edit_display_missing_detail_page_infers_expiry_for_changed_edit() {
 }
 
 #[test]
-#[ignore = "wording approval pending: a successful edit with no net changes has no diff to expire"]
-fn edit_display_missing_detail_page_infers_expiry_without_net_changes() {
-    assert_edit_page_does_not_infer_expiry(json!({
+fn edit_page_says_the_diff_is_unavailable_without_net_changes() {
+    assert_edit_page_says_the_diff_is_unavailable(json!({
         "outcome":"success","durationMs":8,"fileCount":0,"modifiedCount":0,
         "createdCount":0,"movedCount":0,"deletedCount":0
     }));
