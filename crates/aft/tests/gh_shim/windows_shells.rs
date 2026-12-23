@@ -10,6 +10,9 @@ use std::process::Output;
 
 use super::*;
 
+#[path = "bot_writes.rs"]
+mod bot_writes;
+
 const PERSONS_REPOSITORY: &str = "example/other";
 
 /// Build the stand-in once.
@@ -485,6 +488,48 @@ fn a_write_that_the_bot_does_not_send_never_goes_out_as_the_person() {
             assert_eq!(output.status.code(), Some(86), "{shell:?}: {output:?}");
         }
     }
+}
+
+/// Every way to name a repository, with and without the setting.
+#[test]
+fn no_write_to_a_bots_repository_reaches_the_persons_gh() {
+    let mut computer = Computer::new();
+    drop(computer.holder.take());
+    fs::write(
+        computer.at("state/gh-live-owners.json"),
+        json!({"format_version":1,"generation":3,"repositories":{"example/project":"agent-one"}})
+            .to_string(),
+    )
+    .unwrap();
+    fs::create_dir_all(computer.at("config/gh")).unwrap();
+    fs::write(
+        computer.at("config/gh/config.yml"),
+        "aliases:\n    bot-comment-alias: issue comment --repo example/project -b x\n",
+    )
+    .unwrap();
+    let other = write_checkout(computer.root.path(), PERSONS_REPOSITORY);
+    let bots = write_checkout(computer.root.path(), "example/project");
+    let elsewhere = bot_writes::FROM_ELSEWHERE.iter().map(|args| (&other, args));
+    let own = bot_writes::IN_ITS_CHECKOUT.iter().map(|args| (&bots, args));
+    let mut wrong = Vec::new();
+    for (checkout, args) in elsewhere.chain(own) {
+        for by_setting in [false, true] {
+            let mut command = Command::new(computer.shims().join("gh.exe"));
+            computer.set_up(&mut command, true);
+            if by_setting {
+                command
+                    .env_remove("AFT_GH_SHIM_AUTOMATIC")
+                    .env("AFT_GH_SHIM_ENABLED", "1");
+            }
+            let command = command.args(*args).current_dir(checkout);
+            let output = command.stdin(Stdio::null()).output().unwrap();
+            if output.status.code() != Some(86) || computer.persons_arguments().is_some() {
+                wrong.push(format!("by setting {by_setting}: {args:?}: {output:?}"));
+                let _ = fs::remove_file(computer.at("units.json"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// A worker has no reads on Windows yet, and never the person's `gh`.
