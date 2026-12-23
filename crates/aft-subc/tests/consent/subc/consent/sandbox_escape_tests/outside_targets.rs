@@ -360,7 +360,7 @@ async fn sandbox_escape_resent_call_reuses_its_card_only_for_the_same_folder() {
         (true, false, true),
         (true, false, false),
         (true, true, true),
-        // Nothing tells after a restart which folder the card stood for.
+        // After a restart, AFT no longer knows which folder the card stood for.
         (false, true, true),
     ] {
         let case = format!("moved {moved}, restarted {restarted}, id {id_arrived}");
