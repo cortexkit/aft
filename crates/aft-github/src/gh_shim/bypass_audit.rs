@@ -119,9 +119,29 @@ pub(super) fn ancestors() -> Vec<String> {
     name.into_iter().chain(caller).collect()
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(windows)]
 pub(super) fn ancestors() -> Vec<String> {
-    parent_process().1.into_iter().collect()
+    // Windows keeps the number of a parent that has ended and can give it to a
+    // new process. A real parent started before its child.
+    let started = crate::process_identity::process_start_time_ms;
+    let mut child = std::process::id();
+    let mut names = Vec::new();
+    for (pid, name) in started_by(2) {
+        let (Some(parent_start), Some(child_start)) = (started(pid), started(child)) else {
+            break;
+        };
+        let Some(name) = name.filter(|_| parent_start <= child_start) else {
+            break;
+        };
+        names.push(name);
+        child = pid;
+    }
+    names
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+pub(super) fn ancestors() -> Vec<String> {
+    Vec::new()
 }
 
 #[cfg(target_os = "linux")]
@@ -199,6 +219,16 @@ fn executable_name(pid: libc::pid_t) -> Option<String> {
 
 #[cfg(windows)]
 fn parent_process() -> (Option<u32>, Option<String>) {
+    match started_by(1).pop() {
+        Some((pid, name)) => (Some(pid), name),
+        None => (None, None),
+    }
+}
+
+/// The number and the program name of the parent process, then of its parent,
+/// at most `count` of them.
+#[cfg(windows)]
+fn started_by(count: usize) -> Vec<(u32, Option<String>)> {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -226,21 +256,24 @@ fn parent_process() -> (Option<u32>, Option<String>) {
     // SAFETY: A process-only snapshot ignores the PID argument.
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snapshot == INVALID_HANDLE_VALUE {
-        return (None, None);
+        return Vec::new();
     }
     // SAFETY: The successful call returned a new handle that must be closed.
     let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
-    let Some(pid) = find_process(&snapshot, std::process::id())
+    let mut chain = Vec::new();
+    let mut process = find_process(&snapshot, std::process::id());
+    while let Some(pid) = process
         .map(|entry| entry.th32ParentProcessID)
-        .filter(|&pid| pid != 0)
-    else {
-        return (None, None);
-    };
-    let name = find_process(&snapshot, pid).and_then(|entry| {
-        let name = entry.szExeFile.split(|&unit| unit == 0).next()?;
-        (!name.is_empty()).then(|| String::from_utf16_lossy(name))
-    });
-    (Some(pid), name)
+        .filter(|&pid| pid != 0 && chain.len() < count)
+    {
+        process = find_process(&snapshot, pid);
+        let name = process.and_then(|entry| {
+            let name = entry.szExeFile.split(|&unit| unit == 0).next()?;
+            (!name.is_empty()).then(|| String::from_utf16_lossy(name))
+        });
+        chain.push((pid, name));
+    }
+    chain
 }
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]

@@ -532,6 +532,44 @@ fn no_write_to_a_bots_repository_reaches_the_persons_gh() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// `gh auth setup-git` makes git ask `gh` for the person's sign-in. That works
+/// in a bot's checkout too, but only for git.
+#[test]
+fn only_git_gets_its_credentials_in_a_bots_checkout() {
+    let computer = Computer::new();
+    let checkout = write_checkout(computer.root.path(), REPOSITORY);
+    let arguments = ["auth", "git-credential", "get"].map(String::from).to_vec();
+    let mut git = Command::new("git");
+    computer.set_up(&mut git, true);
+    let mut git = git
+        .args(["-c", "credential.helper="])
+        .args(["-c", "credential.helper=!gh auth git-credential"])
+        .args(["credential", "fill"])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .current_dir(&checkout)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = git.stdin.take().unwrap();
+    stdin
+        .write_all(b"protocol=https\nhost=github.com\n\n")
+        .unwrap();
+    drop(stdin);
+    let output = git.wait_with_output().unwrap();
+    assert_eq!(computer.persons_arguments(), Some(arguments), "{output:?}");
+    for shell in SHELLS {
+        let _ = fs::remove_file(computer.at("units.json"));
+        let mut command = shell.command(&computer.at("script"), "gh auth git-credential get");
+        computer.set_up(&mut command, true);
+        let command = command.current_dir(&checkout).stdin(Stdio::null());
+        let output = command.output().unwrap();
+        assert_eq!(output.status.code(), Some(86), "{shell:?}: {output:?}");
+        assert_eq!(computer.persons_arguments(), None, "{shell:?}");
+    }
+}
+
 /// A worker has no reads on Windows yet, and never the person's `gh`.
 #[test]
 fn a_workers_shell_is_refused_as_before() {
