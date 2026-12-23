@@ -105,7 +105,7 @@ Use the version you want. Setup pins the version of the CLI that ran it.
 
 **The `aft` binary.** On first start, the plugin looks for the binary in this order: `AFT_BINARY_PATH`, its cache (`~/.cache/aft/bin/v<version>/`, moved by `XDG_CACHE_HOME` or `AFT_CACHE_DIR`), the npm platform package, `PATH`, and `~/.cargo/bin`. If none is found, it downloads the binary from the GitHub release into the cache. To use your own build (for example from Nix), set `AFT_BINARY_PATH` to it. Its version must match the plugin's; AFT stops with an error for a different version instead of falling back.
 
-**Settings (optional).** AFT reads `~/.config/cortexkit/aft.jsonc` and, per project, `<project>/.cortexkit/aft.jsonc`. Setup adds a `$schema` line and saves your answers to its feature questions there; without setup, AFT uses its defaults. See [Configuration](docs/config.md).
+**Settings (optional).** AFT reads `~/.config/cortexkit/aft.jsonc` (on Windows `%APPDATA%\cortexkit\aft.jsonc`) and, per project, `<project>/.cortexkit/aft.jsonc`. Setup adds a `$schema` line and saves your answers to its feature questions there; without setup, AFT uses its defaults. See [Configuration](docs/config.md).
 
 Run `npx @cortexkit/aft@0.73.3 doctor` afterwards (the same version as the plugin) to check the result.
 
@@ -271,13 +271,13 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the full layer map and the [tool refe
 
 ## Configuration
 
-AFT works out of the box; everything below is optional. Configure it via `aft.jsonc` at the user or project level: tool surface, semantic-search backend, LSP servers, bash compression, and more.
+AFT works out of the box; everything below is optional. Configure it via `aft.jsonc` at the user or project level: disabled tools, semantic-search backend, LSP servers, bash compression, and more.
 
-Set top-level `"enabled": false` in `~/.config/cortexkit/aft.jsonc` to disable AFT globally, or in `<project>/.cortexkit/aft.jsonc` to disable it only for that project; project config can set `enabled: true` to re-enable over a user-level default.
+To take tools away from agents, list them in `disabled_tools`. To keep AFT from indexing a project, set `indexes.trigram`, `indexes.semantic` and `indexes.callgraph` to `false` in `<project>/.cortexkit/aft.jsonc`. The old top-level `"enabled"` key is retired and no longer turns AFT off.
 
 | Key | Purpose |
 | --- | --- |
-| `inspect.duplicates.expected_mirrors` | Array of `[globA, globB]` pairs for intentional mirrored harnesses. Matching duplicate groups are suppressed but counted in `aft_inspect` output. |
+| `inspect.duplicates.expected_mirrors` | Array of `{"source": globA, "mirror": globB}` objects for intentional copies. Matching duplicate groups are suppressed but counted in `aft_inspect` output. |
 
 See the [configuration reference](docs/config.md) for the full schema, and the [CLI reference](docs/cli.md) for `setup`, `doctor`, and cache commands.
 
