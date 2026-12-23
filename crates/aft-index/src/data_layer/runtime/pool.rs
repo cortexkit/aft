@@ -1,0 +1,307 @@
+//! The process-wide pools that run the checkouts' background work, and the
+//! order in which their jobs start.
+//!
+//! In the refresh pool a checkout that a call waits for goes before all
+//! others. Of the refreshes that no call waits for, one runs at a time, and
+//! other work no call waits for (comparing a checkout with its files,
+//! publishing what queries resolved) leaves one place free. So a call finds a
+//! place at once even while every bound checkout has work queued.
+
+use std::sync::Arc;
+
+use crate::data_layer::callgraph::resolver_pool::Waiters;
+
+/// The process-wide pool a kind of background work runs in. Each pool runs
+/// at most `cap` jobs at once, across every checkout, and queues the rest.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::data_layer) enum Pool {
+    /// Builds: CPU- and memory-heavy, so few at once.
+    Build,
+    /// Meaning-search fill rounds, which mostly wait on an embedding backend.
+    Fill,
+    /// Call-graph refreshes and rescans after edits: short, and wanted soon.
+    Refresh,
+}
+
+/// What decides when a queued job starts.
+#[derive(Clone)]
+pub(in crate::data_layer) enum Turn {
+    /// In submission order.
+    InOrder,
+    /// Work of the refresh pool, for the checkout that `waiters` counts the
+    /// calls of.
+    Checkout {
+        waiters: Arc<Waiters>,
+        /// It resolves the call graph again, rather than comparing files or
+        /// publishing.
+        refresh: bool,
+    },
+}
+
+impl Turn {
+    /// Whether a call wants this job's result.
+    fn asked_for(&self) -> bool {
+        match self {
+            Turn::InOrder => false,
+            Turn::Checkout { waiters, .. } => waiters.any(),
+        }
+    }
+}
+
+impl Pool {
+    pub(super) fn cap(self) -> usize {
+        match self {
+            Pool::Build => crate::data_layer::checkout::COLD_BUILD_CAP,
+            Pool::Fill => 2,
+            Pool::Refresh => 4,
+        }
+    }
+
+    fn state(self) -> &'static parking_lot::Mutex<PoolState> {
+        static BUILD: parking_lot::Mutex<PoolState> = parking_lot::Mutex::new(PoolState::new());
+        static FILL: parking_lot::Mutex<PoolState> = parking_lot::Mutex::new(PoolState::new());
+        static REFRESH: parking_lot::Mutex<PoolState> = parking_lot::Mutex::new(PoolState::new());
+        match self {
+            Pool::Build => &BUILD,
+            Pool::Fill => &FILL,
+            Pool::Refresh => &REFRESH,
+        }
+    }
+
+    /// Runs `job` when `turn` allows it and a place in the pool is free.
+    pub(in crate::data_layer) fn submit(self, turn: Turn, job: PoolJob) {
+        self.state().lock().queue.push_back((turn, job));
+        self.start_ready();
+    }
+
+    /// Holds the one place for refreshes that no call waits for, until the
+    /// returned sender drops. Returns once it is held.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn hold_unasked_refreshes_for_test() -> std::sync::mpsc::Sender<()> {
+        let (holding, held) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let turn = Turn::Checkout {
+            waiters: Arc::default(),
+            refresh: true,
+        };
+        Pool::Refresh.submit(
+            turn,
+            Box::new(move || {
+                holding.send(()).unwrap();
+                let _ = released.recv();
+            }),
+        );
+        held.recv_timeout(std::time::Duration::from_secs(60))
+            .expect("the place for unasked refreshes stayed taken");
+        release
+    }
+
+    /// Whether a refresh of the checkout `waiters` belongs to is queued.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn refresh_queued_for_test(asked: &Arc<Waiters>) -> bool {
+        Pool::Refresh.state().lock().queue.iter().any(|(turn, _)| {
+            matches!(turn, Turn::Checkout { waiters, refresh: true } if Arc::ptr_eq(waiters, asked))
+        })
+    }
+
+    /// Starts every queued job that may start now. Whatever changes the turn
+    /// of a job already queued, as a call that begins to wait for its
+    /// checkout does, calls this.
+    pub(in crate::data_layer) fn start_ready(self) {
+        loop {
+            let mut state = self.state().lock();
+            let profile = crate::memory::profile::current_effective().value.profile();
+            let Some(admitted) = state.admit(self.cap()) else {
+                return;
+            };
+            drop(state);
+            self.spawn(admitted, profile);
+        }
+    }
+
+    /// A thread that runs `job`, then whatever queued behind it, until
+    /// nothing queued may start.
+    fn spawn(
+        self,
+        (place, job): (u64, PoolJob),
+        mut profile: crate::memory::profile::MemoryProfile,
+    ) {
+        let spawned = std::thread::Builder::new()
+            .name(format!("aft-data-{self:?}").to_lowercase())
+            .spawn(move || {
+                let mut next = Some((place, job));
+                while let Some((place, job)) = next.take() {
+                    // A job that panics must still give its place back:
+                    // otherwise each panic holds one of the pool's few
+                    // places until the daemon restarts, and every job queued
+                    // behind them never runs.
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        crate::memory::profile::admitted(profile, job)
+                    }));
+                    if let Err(panic) = outcome {
+                        let message = panic
+                            .downcast_ref::<&str>()
+                            .map(|message| (*message).to_string())
+                            .or_else(|| panic.downcast_ref::<String>().cloned())
+                            .unwrap_or_else(|| "non-string panic payload".to_string());
+                        crate::slog_warn!("data layer {self:?} job panicked: {message}");
+                    }
+                    if matches!(self, Pool::Build) {
+                        // A build frees most of what it allocated when it
+                        // ends. Hand those pages back now, as dead code does
+                        // after a run, rather than holding them until the
+                        // daemon's periodic relief comes round.
+                        #[cfg(any(target_os = "linux", target_os = "macos"))]
+                        crate::memory::return_free_pages(
+                            crate::memory::AllocatorReliefSource::BuildPoolJob,
+                        );
+                    }
+                    let mut state = self.state().lock();
+                    state.leave(place);
+                    profile = crate::memory::profile::current();
+                    next = state.admit(self.cap());
+                }
+            });
+        if let Err(error) = spawned {
+            self.state().lock().leave(place);
+            crate::slog_warn!("data layer could not start a {self:?} worker: {error}");
+        }
+    }
+}
+
+pub(in crate::data_layer) type PoolJob = Box<dyn FnOnce() + Send + 'static>;
+
+pub(super) struct PoolState {
+    /// The jobs that hold a place, by the number it was given.
+    running: Vec<(u64, Turn)>,
+    pub(super) queue: std::collections::VecDeque<(Turn, PoolJob)>,
+    next_place: u64,
+}
+
+impl PoolState {
+    pub(super) const fn new() -> Self {
+        Self {
+            running: Vec::new(),
+            queue: std::collections::VecDeque::new(),
+            next_place: 0,
+        }
+    }
+
+    /// The job that starts next, with its place, or `None` while none may.
+    pub(super) fn admit(&mut self, cap: usize) -> Option<(u64, PoolJob)> {
+        if self.running.len() >= cap {
+            return None;
+        }
+        let (turn, job) = self.queue.remove(self.next(cap)?)?;
+        let place = self.next_place;
+        self.next_place += 1;
+        self.running.push((place, turn));
+        Some((place, job))
+    }
+
+    fn leave(&mut self, place: u64) {
+        self.running.retain(|(held, _)| *held != place);
+    }
+
+    /// Where in the queue the next job stands. Asked anew each time, since a
+    /// call can begin or stop waiting for a job in the queue or running.
+    fn next(&self, cap: usize) -> Option<usize> {
+        if let Some(asked_for) = self.queue.iter().position(|(turn, _)| turn.asked_for()) {
+            return Some(asked_for);
+        }
+        let (mut unasked, mut refreshes) = (0, 0);
+        for (_, turn) in &self.running {
+            if let Turn::Checkout { refresh, .. } = turn {
+                if !turn.asked_for() {
+                    unasked += 1;
+                    refreshes += usize::from(*refresh);
+                }
+            }
+        }
+        self.queue.iter().position(|(turn, _)| match turn {
+            Turn::Checkout { refresh, .. } => unasked + 1 < cap && (!refresh || refreshes == 0),
+            Turn::InOrder => true,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CAP: usize = 4;
+
+    fn work(waiters: &Arc<Waiters>, refresh: bool) -> (Turn, PoolJob) {
+        let turn = Turn::Checkout {
+            waiters: Arc::clone(waiters),
+            refresh,
+        };
+        (turn, Box::new(|| {}))
+    }
+
+    /// The checkouts whose jobs run, as positions in `folders`.
+    fn running(state: &PoolState, folders: &[Arc<Waiters>]) -> Vec<usize> {
+        state
+            .running
+            .iter()
+            .map(|(_, turn)| {
+                let Turn::Checkout { waiters, .. } = turn else {
+                    panic!("only checkouts' work is queued here");
+                };
+                folders
+                    .iter()
+                    .position(|folder| Arc::ptr_eq(folder, waiters))
+                    .unwrap()
+            })
+            .collect()
+    }
+
+    fn admit_all(state: &mut PoolState) {
+        while state.admit(CAP).is_some() {}
+    }
+
+    #[test]
+    fn one_unasked_refresh_runs_and_a_waited_for_folder_overtakes_the_rest() {
+        let folders = (0..6)
+            .map(|_| Arc::default())
+            .collect::<Vec<Arc<Waiters>>>();
+        let mut state = PoolState::new();
+        for folder in &folders {
+            state.queue.push_back(work(folder, true));
+        }
+        admit_all(&mut state);
+        assert_eq!(running(&state, &folders), [0]);
+
+        let _fourth = folders[4].enter();
+        let _sixth = folders[5].enter();
+        admit_all(&mut state);
+        assert_eq!(running(&state, &folders), [0, 4, 5]);
+
+        // The running refresh is now waited for, so another may start.
+        let _first = folders[0].enter();
+        admit_all(&mut state);
+        assert_eq!(running(&state, &folders), [0, 4, 5, 1]);
+
+        state.leave(0);
+        assert!(state.admit(CAP).is_none(), "a second unasked refresh began");
+        state.leave(3);
+        admit_all(&mut state);
+        assert_eq!(running(&state, &folders), [4, 5, 2]);
+    }
+
+    #[test]
+    fn folder_checks_pass_queued_refreshes_and_leave_one_place_for_a_call() {
+        let folders = (0..8)
+            .map(|_| Arc::default())
+            .collect::<Vec<Arc<Waiters>>>();
+        let mut state = PoolState::new();
+        for (index, folder) in folders.iter().enumerate() {
+            state.queue.push_back(work(folder, index < 3));
+        }
+        admit_all(&mut state);
+        assert_eq!(running(&state, &folders), [0, 3, 4]);
+        let _waiting = folders[2].enter();
+        admit_all(&mut state);
+        assert_eq!(running(&state, &folders), [0, 3, 4, 2]);
+    }
+}

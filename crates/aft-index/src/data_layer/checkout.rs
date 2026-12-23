@@ -473,7 +473,7 @@ pub struct Checkout {
     /// Wakes readers at publication, including the text-only publication
     /// that precedes the rest of a checkout's first build.
     readiness: (Mutex<u64>, std::sync::Condvar),
-    pub(super) resolver_waiters: super::callgraph::resolver_pool::Waiters,
+    pub(super) resolver_waiters: Arc<super::callgraph::resolver_pool::Waiters>,
     todo_counts: Mutex<TodoCountMemo>,
     used: storage_upkeep::UseMark,
 }

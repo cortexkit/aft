@@ -240,8 +240,13 @@ impl Work {
             request,
             outcome: GapOutcome::Refused,
         };
-        self.runner
-            .run(RESCAN_REQUEST, Pool::Refresh, move || attempt.run());
+        self.runner.run(RESCAN_REQUEST, Pool::Refresh, move || {
+            // A folder closed while this waited for a place is compared when
+            // it is bound again. Dropping the attempt keeps the request.
+            if !crate::executor::current_job_root_unbound() {
+                attempt.run();
+            }
+        });
     }
 
     /// Returns whether a timer now waits for `at`.

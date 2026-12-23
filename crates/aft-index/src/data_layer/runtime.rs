@@ -346,122 +346,6 @@ const REFRESH_REQUEST: &str = "data-layer-refresh";
 const RESCAN_REQUEST: &str = "data-layer-rescan";
 const FILL_REQUEST: &str = "data-layer-meaning-fill";
 
-/// The process-wide pool a kind of background work runs in. Each pool runs
-/// at most `cap` jobs at once, across every checkout, and queues the rest in
-/// submission order.
-#[derive(Clone, Copy, Debug)]
-enum Pool {
-    /// Builds: CPU- and memory-heavy, so few at once.
-    Build,
-    /// Meaning-search fill rounds, which mostly wait on an embedding backend.
-    Fill,
-    /// Call-graph refreshes and rescans after edits: short, and wanted soon.
-    Refresh,
-}
-
-impl Pool {
-    fn cap(self) -> usize {
-        match self {
-            Pool::Build => super::checkout::COLD_BUILD_CAP,
-            Pool::Fill => 2,
-            Pool::Refresh => 4,
-        }
-    }
-
-    fn state(self) -> &'static parking_lot::Mutex<PoolState> {
-        static BUILD: parking_lot::Mutex<PoolState> = parking_lot::Mutex::new(PoolState::new());
-        static FILL: parking_lot::Mutex<PoolState> = parking_lot::Mutex::new(PoolState::new());
-        static REFRESH: parking_lot::Mutex<PoolState> = parking_lot::Mutex::new(PoolState::new());
-        match self {
-            Pool::Build => &BUILD,
-            Pool::Fill => &FILL,
-            Pool::Refresh => &REFRESH,
-        }
-    }
-
-    /// Runs `job` when a place in the pool is free.
-    fn submit(self, job: PoolJob) {
-        let mut state = self.state().lock();
-        state.queue.push_back(job);
-        let profile = crate::memory::profile::current_effective().value.profile();
-        let Some(job) = state.admit(self.cap()) else {
-            return;
-        };
-        drop(state);
-        self.spawn(job, profile);
-    }
-
-    /// A thread that runs `job`, then whatever queued behind it, until the
-    /// queue is empty.
-    fn spawn(self, job: PoolJob, mut profile: crate::memory::profile::MemoryProfile) {
-        let spawned = std::thread::Builder::new()
-            .name(format!("aft-data-{self:?}").to_lowercase())
-            .spawn(move || {
-                let mut next = Some(job);
-                while let Some(job) = next.take() {
-                    // A job that panics must still give its place back:
-                    // otherwise each panic holds one of the pool's few
-                    // places until the daemon restarts, and every job queued
-                    // behind them never runs.
-                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        crate::memory::profile::admitted(profile, job)
-                    }));
-                    if let Err(panic) = outcome {
-                        let message = panic
-                            .downcast_ref::<&str>()
-                            .map(|message| (*message).to_string())
-                            .or_else(|| panic.downcast_ref::<String>().cloned())
-                            .unwrap_or_else(|| "non-string panic payload".to_string());
-                        crate::slog_warn!("data layer {self:?} job panicked: {message}");
-                    }
-                    if matches!(self, Pool::Build) {
-                        // A build frees most of what it allocated when it
-                        // ends. Hand those pages back now, as dead code does
-                        // after a run, rather than holding them until the
-                        // daemon's periodic relief comes round.
-                        #[cfg(any(target_os = "linux", target_os = "macos"))]
-                        crate::memory::return_free_pages(
-                            crate::memory::AllocatorReliefSource::BuildPoolJob,
-                        );
-                    }
-                    let mut state = self.state().lock();
-                    state.running -= 1;
-                    profile = crate::memory::profile::current();
-                    next = state.admit(self.cap());
-                }
-            });
-        if let Err(error) = spawned {
-            self.state().lock().running -= 1;
-            crate::slog_warn!("data layer could not start a {self:?} worker: {error}");
-        }
-    }
-}
-
-type PoolJob = Box<dyn FnOnce() + Send + 'static>;
-
-struct PoolState {
-    running: usize,
-    queue: std::collections::VecDeque<PoolJob>,
-}
-
-impl PoolState {
-    fn admit(&mut self, cap: usize) -> Option<PoolJob> {
-        if self.running >= cap {
-            return None;
-        }
-        let job = self.queue.pop_front()?;
-        self.running += 1;
-        Some(job)
-    }
-
-    const fn new() -> Self {
-        Self {
-            running: 0,
-            queue: std::collections::VecDeque::new(),
-        }
-    }
-}
-
 /// Where a checkout's background work runs. Under the daemon the root's
 /// executor admits it first, so a root that is unbound starts none, and the
 /// work then runs in a [`Pool`], never on an executor worker. A build, a fill
@@ -474,6 +358,9 @@ impl PoolState {
 /// straight to its pool.
 struct Runner {
     root: PathBuf,
+    /// Counts the calls that wait for the checkout's call graph, which puts
+    /// its work before that of checkouts nobody waits for.
+    waiters: Arc<super::callgraph::resolver_pool::Waiters>,
     executor: parking_lot::Mutex<Option<RootMaintenanceExecutor>>,
 }
 
@@ -503,12 +390,20 @@ impl Runner {
         work: impl FnOnce() + Send + 'static,
         defer_admission: bool,
     ) {
+        let turn = match pool {
+            Pool::Refresh => Turn::Checkout {
+                waiters: Arc::clone(&self.waiters),
+                refresh: request_id == REFRESH_REQUEST,
+            },
+            Pool::Build | Pool::Fill => Turn::InOrder,
+        };
         let executor = self.executor.lock().clone();
         let Some(executor) = executor else {
-            pool.submit(Box::new(work));
+            pool.submit(turn, Box::new(work));
             return;
         };
         let cancellation = JobCancellation::new().with_root(&self.root);
+        let admission_turn = turn.clone();
         let admit = move || {
             // The admission job only hands the work to its pool, so it holds
             // the root's maintenance lane for no longer than that.
@@ -521,10 +416,11 @@ impl Runner {
                     // carry it to the pool so the job can see an unbind.
                     let token =
                         crate::executor::current_job_cancellation().map(|token| token.fresh());
-                    pool.submit(Box::new(move || {
+                    let job = move || {
                         let _cancel = token.map(crate::executor::install_job_cancellation);
                         work();
-                    }));
+                    };
+                    pool.submit(turn, Box::new(job));
                     crate::protocol::Response::success(request_id, serde_json::Value::Null)
                 }),
             );
@@ -532,7 +428,7 @@ impl Runner {
         if defer_admission {
             // The executor checks that the root directory exists. Do that
             // in the pool so status can reply without waiting for disk I/O.
-            pool.submit(Box::new(admit));
+            pool.submit(admission_turn, Box::new(admit));
         } else {
             admit();
         }
@@ -997,6 +893,17 @@ impl Work {
         // starting, but this refresh must finish for queries already waiting.
         self.runner.run(REFRESH_REQUEST, Pool::Refresh, move || {
             if work.stopped.load(Ordering::Acquire) {
+                return;
+            }
+            if crate::executor::current_job_root_unbound() {
+                // Its folder was closed while it waited for a place. The next
+                // bind asks again, unless it came before this let go of the
+                // flag and took the refresh for queued.
+                drop(flag);
+                if !crate::executor::current_job_root_unbound() {
+                    let requested = work.refresh_requested.load(Ordering::Acquire);
+                    work.start_refresh(Publish::WhenMany, requested);
+                }
                 return;
             }
             let mut flag = Some(flag);
@@ -2110,6 +2017,7 @@ impl DataCheckout {
             refresh_requested: AtomicBool::new(false),
             runner: Runner {
                 root: checkout.root().to_path_buf(),
+                waiters: Arc::clone(&checkout.resolver_waiters),
                 executor: parking_lot::Mutex::new(executor),
             },
             checkout,
@@ -2415,16 +2323,39 @@ impl DataCheckout {
         })
     }
 
+    /// As [`Self::fresh_view`], for a scan that can come back later: the
+    /// refresh keeps its place in the queue behind the checkouts that calls
+    /// wait for, and resolves with a background refresh's threads.
+    #[doc(hidden)]
+    pub fn fresh_view_in_turn(&self, wait: Duration) -> Fresh {
+        self.await_fresh_view(wait, Instant::now, |generation, wait| {
+            self.work
+                .checkout
+                .wait_for_readiness_change(generation, wait);
+        })
+    }
+
     fn fresh_view_with(
+        &self,
+        wait: Duration,
+        now: impl Fn() -> Instant,
+        wait_for_change: impl FnMut(&mut u64, Duration),
+    ) -> Fresh {
+        // A bind can request the same work without waiting for it. Keep the
+        // resolver demand tied to this read, including while work is queued.
+        let _waiting = self.work.checkout.resolver_waiters.enter();
+        self.await_fresh_view(wait, now, wait_for_change)
+    }
+
+    fn await_fresh_view(
         &self,
         wait: Duration,
         now: impl Fn() -> Instant,
         mut wait_for_change: impl FnMut(&mut u64, Duration),
     ) -> Fresh {
-        // A bind can request the same work without waiting for it. Keep the
-        // resolver demand tied to this read, including while work is queued.
-        let _waiting = self.work.checkout.resolver_waiters.enter();
         self.request_refresh();
+        // Work already queued for the checkout moves up once a call waits.
+        Pool::Refresh.start_ready();
         let deadline = now() + wait;
         let checkout = &self.work.checkout;
         loop {
@@ -3256,8 +3187,10 @@ pub mod publication_fixture;
 
 mod busy_retry;
 mod gap_retry;
+mod pool;
 mod rebind;
 mod resolved_publication;
+use pool::{Pool, Turn};
 pub use rebind::{rebind_configured, root_bound};
 
 #[cfg(test)]
@@ -3870,10 +3803,10 @@ pub(crate) mod tests {
     #[test]
     fn a_panicking_pool_job_frees_its_place_for_the_next_job() {
         for _ in 0..Pool::Fill.cap() {
-            Pool::Fill.submit(Box::new(|| panic!("pool job panics on purpose")));
+            Pool::Fill.submit(Turn::InOrder, Box::new(|| panic!("pool job panics on purpose")));
         }
         let (ran_tx, ran_rx) = std::sync::mpsc::channel();
-        Pool::Fill.submit(Box::new(move || ran_tx.send(()).unwrap()));
+        Pool::Fill.submit(Turn::InOrder, Box::new(move || ran_tx.send(()).unwrap()));
         ran_rx
             .recv_timeout(Duration::from_secs(30))
             .expect("a job queued behind panicking jobs never ran");
@@ -4341,6 +4274,30 @@ pub(crate) mod tests {
             drop(release);
             assert!(matches!(reader.join().unwrap(), Fresh::Ready(_)));
         });
+    }
+
+    /// A call's folder leaves the queue at once, though its refresh was
+    /// queued before anybody waited; a dead-code scan of it does not.
+    #[test]
+    fn a_waiting_call_moves_its_queued_refresh_to_the_front() {
+        let fixture = PublicationFixture::new(QUIET, QUIET);
+        let held = Pool::hold_unasked_refreshes_for_test();
+        fixture.add("queued", 1);
+        fixture.handle.request_refresh();
+        assert!(Pool::refresh_queued_for_test(
+            &fixture.handle.work.checkout.resolver_waiters
+        ));
+        assert!(matches!(
+            fixture
+                .handle
+                .fresh_view_in_turn(Duration::from_millis(300)),
+            Fresh::Building
+        ));
+        assert!(matches!(
+            fixture.handle.fresh_view(Duration::from_secs(60)),
+            Fresh::Ready(_)
+        ));
+        drop(held);
     }
 
     fn callgraph_read_on_paused_clock(
