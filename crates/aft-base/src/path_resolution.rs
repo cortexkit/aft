@@ -313,16 +313,28 @@ pub fn stream_path_in(path: &Path, project: Option<&Path>, windows: bool, fold_c
 /// for it may cover one call but must never be saved: saving resolves the
 /// path in AFT's own process, which finds another folder there than the
 /// command did, and a number under `/proc` is given to a new process once the
-/// old one ends. Windows has no such folders, so `C:\proc\1` is an ordinary
-/// one there. Reads the links on the way, but nothing in the process folder.
+/// old one ends. `/proc` itself counts too: a saved permission for it would
+/// cover the folders of every process. Windows has no such folders, so
+/// `C:\proc\1` is an ordinary one there. Reads the links on the way, but
+/// nothing in the process folder.
 pub fn differs_per_process(path: &Path) -> bool {
-    !cfg!(windows) && reaches_own_process(path)
+    !cfg!(windows)
+        && match resolve(path, false) {
+            Some(resolved) => holds_process_folders(&resolved),
+            None => reaches_own_process(path),
+        }
 }
 
 /// [`differs_per_process`] for a path whose links are already resolved. It
 /// never touches the disk.
 pub fn resolved_differs_per_process(path: &Path) -> bool {
-    !cfg!(windows) && own_process_folder(path)
+    !cfg!(windows) && (own_process_folder(path) || holds_process_folders(path))
+}
+
+/// Whether the physical path `path` is `/proc`, the folder that holds a
+/// folder for each process.
+fn holds_process_folders(path: &Path) -> bool {
+    path == Path::new("/proc")
 }
 
 #[cfg(test)]
@@ -342,9 +354,32 @@ mod tests {
             assert_eq!(differs_per_process(Path::new(path)), differs, "{path}");
             assert_eq!(resolved_differs_per_process(Path::new(path)), differs);
         }
-        for path in ["/proc", "/proc/sys/kernel", "/dev/null", "/usr/proc/self"] {
+        for path in [
+            "/proc/sys/kernel",
+            "/proc/meminfo",
+            "/dev/null",
+            "/usr/proc/self",
+            "/usr/proc",
+        ] {
             assert!(!differs_per_process(Path::new(path)), "{path}");
             assert!(!resolved_differs_per_process(Path::new(path)), "{path}");
+        }
+    }
+
+    /// A saved permission for `/proc` would cover every process folder in it.
+    #[test]
+    fn the_folder_of_all_processes_counts_like_one_of_them() {
+        let counts = !cfg!(windows);
+        for path in ["/proc", "/proc/", "/usr/../proc"] {
+            assert_eq!(differs_per_process(Path::new(path)), counts, "{path}");
+        }
+        assert_eq!(resolved_differs_per_process(Path::new("/proc")), counts);
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let link = dir.path().join("procs");
+            std::os::unix::fs::symlink("/proc", &link).unwrap();
+            assert!(differs_per_process(&link));
         }
     }
 

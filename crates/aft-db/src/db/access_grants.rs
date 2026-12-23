@@ -915,7 +915,14 @@ mod tests {
             link
         };
         let own = format!("/proc/{}/cwd", std::process::id());
-        for path in ["/proc/self/cwd", "/proc/thread-self/cwd", &own, "/dev/fd"] {
+        for path in [
+            "/proc/self/cwd",
+            "/proc/thread-self/cwd",
+            &own,
+            "/dev/fd",
+            // It holds the folders of all processes.
+            "/proc",
+        ] {
             let grant = grant(path.into());
             assert!(insert(&conn, &key, &grant).is_err(), "{path}");
             assert!(
