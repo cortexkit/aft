@@ -3,7 +3,7 @@ description: Build, sign, and upload the macOS x64 release artifacts
 outputs:
   rust_version:
     description: Rust version that built the shipped binary
-    value: ${{ steps.rust-version.outputs.version }}
+    value: ${{ steps.bundle.outputs.rust_version }}
 runs:
   using: composite
   steps:
@@ -11,6 +11,10 @@ runs:
       with:
         node-version: "24"
         package-manager-cache: false
+    - uses: actions/setup-python@v6
+      if: runner.environment == 'github-hosted'
+      with:
+        python-version: "3.14"
 
     - uses: oven-sh/setup-bun@v2
       with:
@@ -51,27 +55,19 @@ runs:
       shell: bash -e {0}
       run: cargo build --release --target x86_64-apple-darwin --features wasm-grammars
 
-    - name: Record shipped Rust version
-      id: rust-version
-      shell: bash
-      run: |
-        version=$(rustc -vV)
-        printf '%s\n' "$version"
-        printf 'version=%s\n' "$(sed -n 's/^release: //p' <<< "$version")" >> "$GITHUB_OUTPUT"
-
     - name: Strip binary
       shell: bash -e {0}
       run: strip target/x86_64-apple-darwin/release/aft
 
-    # Sign after the LAST binary mutation and enforce the same policy as ARM64.
-    # x64 is cross-built on ARM64; executable ONNX/Pulley smokes run against
-    # the native shipped ARM64 binary in e2e-darwin-arm64.
+    # A temporary ad-hoc signature with the same policy as ARM64; the release's
+    # signing job replaces it. x64 is cross-built on ARM64; executable
+    # ONNX/Pulley smokes run against the native ARM64 binary in e2e-darwin-arm64.
     - name: Sign and verify binary
       shell: bash
       run: |
         source scripts/lib/ck-aft-signature.sh
-        ck_aft_sign_npm target/x86_64-apple-darwin/release/aft
-        ck_aft_check_npm_signature target/x86_64-apple-darwin/release/aft release
+        ck_aft_sign_build target/x86_64-apple-darwin/release/aft
+        ck_aft_check_build_signature target/x86_64-apple-darwin/release/aft release
 
     # Package the split debug info (dSYM) as a sibling release asset. The
     # shipped binary is stripped (no symtab), so `sample`/`atos` on a deployed
@@ -85,16 +81,16 @@ runs:
         ditto target/x86_64-apple-darwin/release/aft.dSYM release-dsym/aft.dSYM
         ditto -c -k --keepParent release-dsym/aft.dSYM release-dsym/aft-darwin-x64-dsym.zip
 
+    # The bundle binds the binary to this commit and compiler, so the signing
+    # job can refuse anything else before it signs.
+    - name: Bundle shipped macOS binary and dSYM
+      id: bundle
+      shell: bash -e {0}
+      run: python3 scripts/native-release-artifact.py pack-binary --target x86_64-apple-darwin --archive "$RUNNER_TEMP/release.tar" --dsym release-dsym/aft-darwin-x64-dsym.zip
     - uses: actions/upload-artifact@v4
       with:
-        name: darwin-x64
+        name: shipped-darwin-x64-${{ github.sha }}
         retention-days: ${{ github.event_name == 'schedule' && 2 || 90 }}
-        path: target/x86_64-apple-darwin/release/aft
-        if-no-files-found: error
-
-    - uses: actions/upload-artifact@v4
-      with:
-        name: darwin-x64-dsym
-        retention-days: ${{ github.event_name == 'schedule' && 2 || 90 }}
-        path: release-dsym/aft-darwin-x64-dsym.zip
+        path: ${{ runner.temp }}/release.tar
+        compression-level: 1
         if-no-files-found: error

@@ -4,6 +4,7 @@
 import importlib.util
 from contextlib import contextmanager
 import hashlib
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -175,6 +176,60 @@ class NativeReleaseArtifactTests(unittest.TestCase):
             with patch.object(native, "output", return_value="a" * 40):
                 native.unpack_published(archive, "aarch64-apple-darwin", root / "release-assets/aft", destination)
             self.assertEqual(destination.read_bytes(), debug.read_bytes())
+
+    def pack_signed(self, archive, signed, output, target="aarch64-apple-darwin"):
+        argv = ["native-release-artifact.py", "pack-signed", "--target", target, "--archive", str(archive),
+                "--binary", str(signed), "--output", str(output)]
+        with patch("sys.argv", argv), patch.object(native, "output", return_value="a" * 40):
+            native.main()
+
+    def test_signed_bundle_keeps_the_builds_facts_and_passes_e2e_and_publication(self):
+        for target, explicit in (("aarch64-apple-darwin", False), ("x86_64-apple-darwin", True)):
+            with self.subTest(target=target), handoff("binary", target, explicit) as (root, archive, product, _):
+                debug = root / "producer-dsym.zip"
+                debug.write_bytes(b"debug symbols of the build")
+                argv = ["native-release-artifact.py", "pack-binary", "--archive", str(archive), "--dsym", str(debug)]
+                with patch("sys.argv", argv + (["--target", target] if explicit else [])):
+                    native.main()
+                before = json.loads((root / "native-release-manifest.json").read_text())
+                signed, output = root / "ck-aft", root / "signed/release.tar"
+                signed.write_bytes(product.read_bytes() + b" and a signature")
+                self.pack_signed(archive, signed, output, target)
+                with tarfile.open(output) as bundle:
+                    after = json.load(bundle.extractfile("native-release-manifest.json"))
+                self.assertEqual(after, {**before, "binary_sha256": native.digest(signed),
+                                         "build_binary_sha256": before["binary_sha256"]})
+                self.assertEqual(after["rust_version"], "1.99.0")
+                self.assertEqual(after["git_sha"], "a" * 40)
+                # The E2E job's compiler-aware check and the publication check.
+                with patch("sys.argv", ["native-release-artifact.py", "unpack-binary", "--archive", str(output)]
+                           + (["--target", target] if explicit else [])):
+                    native.main()
+                self.assertEqual(product.read_bytes(), signed.read_bytes())
+                with patch.object(native, "output", return_value="a" * 40):
+                    native.unpack_published(output, target, root / "npm/aft", root / "npm/dsym.zip")
+                self.assertEqual((root / "npm/aft").read_bytes(), signed.read_bytes())
+                self.assertEqual((root / "npm/dsym.zip").read_bytes(), debug.read_bytes())
+
+    def test_signed_bundle_refuses_foreign_unidentified_or_unchanged_builds(self):
+        def edit(root, archive, product, **changes):
+            manifest = root / "native-release-manifest.json"
+            manifest.write_text(json.dumps({**json.loads(manifest.read_text()), **changes}))
+            with tarfile.open(archive, "w") as bundle:
+                bundle.add(manifest, arcname=manifest.name)
+                bundle.add(product, arcname="target/release/aft")
+
+        for changes, error in (({"git_sha": "c" * 40}, "git_sha"), ({"target": "x86_64-apple-darwin"}, "target"),
+                               ({"binary_sha256": "0" * 64}, "binary checksum mismatch"),
+                               ({"rust_version": ""}, "does not record its Rust version"),
+                               ({}, "signing left the release binary unchanged")):
+            with self.subTest(error=error), handoff("binary") as (root, archive, product, _):
+                edit(root, archive, product, **changes)
+                signed = root / "ck-aft"
+                signed.write_bytes(product.read_bytes() + (b" and a signature" if changes else b""))
+                with self.assertRaisesRegex(ValueError, error):
+                    self.pack_signed(archive, signed, root / "signed/release.tar")
+                self.assertFalse((root / "signed/release.tar").exists())
 
     def test_exact_native_release_metadata_is_accepted(self):
         native.validate(facts(), facts())

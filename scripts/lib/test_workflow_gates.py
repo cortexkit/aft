@@ -15,6 +15,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import textwrap
 import unittest
@@ -530,27 +531,41 @@ class InstallerReleaseAssetTests(unittest.TestCase):
 
     def test_release_manifest_records_the_tested_binary_version_before_upload(self) -> None:
         workflow = workflow_gates.parse_workflow(str(self.root / ".github/workflows/release.yml"))
-        steps = workflow["jobs"]["github-release"]["steps"]
+        steps = workflow["jobs"]["installer-assets"]["steps"]
         indexes = {step.get("name"): i for i, step in enumerate(steps)}
         package = indexes["Package alpha distribution zips"]
         assemble = indexes["Assemble and verify installer release assets"]
-        self.assertLess(indexes["Verify tested Linux binary for release"], package)
+        self.assertLess(indexes["Verify tested Linux binary for the installer"], package)
         self.assertLess(package, assemble)
-        self.assertLess(assemble, indexes["Create GitHub Release"])
+        self.assertLess(assemble, indexes["Upload installer assets"])
 
         binary = self.output / "aft-linux-x64"
         self.write_program(binary, {"aft.db": 41, "backup_meta": 6, "bash_task": 7, "search": 4})
         self.stage_assets(linux_x64_payload=binary.read_bytes())
         (self.workdir / "scripts").mkdir()
         shutil.copy(self.script, self.workdir / "scripts")
-        result = subprocess.run(
-            ["bash", "-e", "-c", steps[assemble]["run"]],
-            cwd=self.workdir,
-            env={**os.environ, "GITHUB_REF_NAME": self.TAG},
-            capture_output=True,
-            text=True,
-        )
-        self.assertEqual(result.returncode, 0, result)
+        def assemble_for(event: str, ref: str) -> subprocess.CompletedProcess:
+            return subprocess.run(
+                ["bash", "-e", "-c", steps[assemble]["run"]],
+                cwd=self.workdir,
+                env={**os.environ, "GITHUB_EVENT_NAME": event, "GITHUB_REF_NAME": ref},
+                capture_output=True,
+                text=True,
+            )
+
+        # A tag promises a version. A rehearsal runs from a branch, so its
+        # manifest reports whatever version the program names.
+        result = assemble_for("push", "v99.8.8")
+        self.assertEqual(result.returncode, 1, result)
+        self.assertIn("release binary reports 'aft 99.8.7-rc.1', expected 'aft 99.8.8'", result.stderr)
+        for event, ref in (("push", self.TAG), ("workflow_dispatch", "main"), ("schedule", "main")):
+            with self.subTest(event=event):
+                (self.output / "release-manifest.json").unlink(missing_ok=True)
+                result = assemble_for(event, ref)
+                self.assertEqual(result.returncode, 0, result)
+                self.check_assembled(binary)
+
+    def check_assembled(self, binary: Path) -> None:
         self.assertEqual(
             {path.name for path in self.output.glob("ck-aft-*")},
             {f"ck-aft-{target}.zip{suffix}" for target in self.TARGETS for suffix in ("", ".sha256")},
@@ -576,12 +591,59 @@ class InstallerReleaseAssetTests(unittest.TestCase):
                 self.write_program(binary, stores)
                 self.stage_assets(linux_x64_payload=binary.read_bytes())
                 result = subprocess.run(
-                    [sys.executable, self.script, "assemble", self.stage, self.output, self.TAG],
+                    [sys.executable, self.script, "assemble", self.stage, self.output, "--tag", self.TAG],
                     capture_output=True, text=True,
                 )
                 self.assertEqual(result.returncode, 1, result)
                 self.assertIn(diagnostic, result.stderr)
                 self.assertEqual(list(self.output.glob("ck-aft-*")), [])
+
+    def test_assembly_needs_a_tag_or_an_explicit_rehearsal_with_a_versioned_program(self) -> None:
+        self.stage_assets()
+        command = [sys.executable, self.script, "assemble", self.stage, self.output]
+        result = subprocess.run(command, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 2, result)
+        self.assertIn("one of the arguments --tag --rehearsal is required", result.stderr)
+        binary = self.output / "aft-linux-x64"
+        binary.write_text("#!/bin/sh\necho 'aft unknown'\n")
+        binary.chmod(0o755)
+        result = subprocess.run([*command, "--rehearsal"], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1, result)
+        self.assertIn("release binary reports 'aft unknown', expected 'aft' and a version", result.stderr)
+
+    def test_release_publishes_the_rehearsed_installer_assets_artifact(self) -> None:
+        jobs = workflow_gates.parse_workflow(str(self.root / ".github/workflows/release.yml"))["jobs"]
+        job = jobs["installer-assets"]
+        # No event condition: a rehearsal must build what a release publishes.
+        self.assertEqual(
+            job["if"],
+            "needs.build-macos.outputs.darwin_arm64_hold_granted == 'true' && "
+            "needs.build-macos.outputs.darwin_x64_hold_granted == 'true'",
+        )
+        self.assertNotIn("gate", job["needs"])
+        self.assertEqual(job["permissions"], {"contents": "read"})
+        self.assertNotIn("secrets.", json.dumps(job))
+        upload = job["steps"][-1]
+        self.assertEqual(upload["uses"], "actions/upload-artifact@v4")
+        self.assertEqual(upload["with"]["name"], "installer-assets")
+        self.assertEqual(upload["with"]["path"].split(), ["release-assets/ck-aft-*", "release-assets/release-manifest.json"])
+        self.assertEqual(upload["with"]["retention-days"], "14")
+        self.assertEqual(upload["with"]["if-no-files-found"], "error")
+
+        for name in ("github-release", "publish-crates"):
+            self.assertIn("installer-assets", jobs[name]["needs"])
+        steps = jobs["github-release"]["steps"]
+        names = [step.get("name") for step in steps]
+        download = names.index("Download installer assets")
+        self.assertEqual(steps[download]["with"], {"name": "installer-assets", "path": "release-assets"})
+        self.assertLess(download, names.index("Create GitHub Release"))
+        for name, other in jobs.items():
+            if name == "installer-assets":
+                continue
+            with self.subTest(job=name):
+                text = json.dumps(other)
+                for maker in ("release-installer-assets.py", "ck-aft-$target.zip", self.NOTICE_ACTION):
+                    self.assertNotIn(maker, text)
 
     def write_program(self, path: Path, stores: object) -> None:
         """A stand-in for the shipped program that answers only the two flags the release asks."""
@@ -595,7 +657,7 @@ class InstallerReleaseAssetTests(unittest.TestCase):
         path.chmod(0o755)
 
     def test_notice_steps_use_shipped_targets_and_check_every_packaged_zip(self) -> None:
-        steps = workflow_gates.parse_workflow(str(self.root / ".github/workflows/release.yml"))["jobs"]["github-release"]["steps"]
+        steps = workflow_gates.parse_workflow(str(self.root / ".github/workflows/release.yml"))["jobs"]["installer-assets"]["steps"]
         indexes = {step.get("name"): i for i, step in enumerate(steps)}
         package = indexes["Package alpha distribution zips"]
         assemble = indexes["Assemble and verify installer release assets"]
@@ -644,8 +706,8 @@ class InstallerReleaseAssetTests(unittest.TestCase):
 
     @unittest.skipUnless(all(shutil.which(tool) for tool in ("zip", "shasum", "sha256sum")), "requires release host ZIP and checksum tools")
     def test_release_workflow_publishes_each_windows_launcher_and_checksum(self) -> None:
-        steps = workflow_gates.parse_workflow(str(self.root / ".github/workflows/release.yml"))["jobs"]["github-release"]["steps"]
-        scripts = {step.get("name"): step.get("run") for step in steps}
+        jobs = workflow_gates.parse_workflow(str(self.root / ".github/workflows/release.yml"))["jobs"]
+        scripts = {step.get("name"): step.get("run") for job in ("installer-assets", "github-release") for step in jobs[job]["steps"]}
         for target in self.TARGETS:
             notices = self.workdir / "release-notices" / target
             notices.mkdir(parents=True)
@@ -656,17 +718,14 @@ class InstallerReleaseAssetTests(unittest.TestCase):
                 path.mkdir(parents=True)
                 (path / "aft.exe").write_bytes(f"{target} binary".encode())
                 (path / "aft-mxc-launch.exe").write_bytes(f"{target} launcher".encode())
-            elif target in ("darwin-x64", "linux-arm64"):
+            elif target == "linux-arm64":
                 path = self.workdir / "artifacts" / target
                 path.mkdir(parents=True)
                 (path / "aft").write_bytes(b"fixture binary")
             else:
                 (self.output / f"aft-{target}").write_bytes(b"fixture binary")
-        dsym = self.workdir / "artifacts/darwin-x64-dsym"
-        dsym.mkdir()
-        (dsym / "aft-darwin-x64-dsym.zip").touch()
 
-        for step in ("Prepare release assets", "Package alpha distribution zips", "Generate checksums"):
+        for step in ("Prepare installer binaries", "Package alpha distribution zips", "Prepare release assets", "Generate checksums"):
             result = subprocess.run(["bash", "-e", "-c", scripts[step]], cwd=self.workdir, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
 
@@ -706,7 +765,7 @@ class InstallerReleaseAssetTests(unittest.TestCase):
 
     def assert_assembly_refused(self, diagnostic: str) -> None:
         result = subprocess.run(
-            [sys.executable, self.script, "assemble", self.stage, self.output, self.TAG],
+            [sys.executable, self.script, "assemble", self.stage, self.output, "--tag", self.TAG],
             capture_output=True,
             text=True,
         )
@@ -814,6 +873,373 @@ class InstallerReleaseAssetTests(unittest.TestCase):
         path.write_text('{"requires_core": "1.2.3", "stores": {"db/a.db": 2147483647}, "formats": {"a.b_c-1": 1}}')
         result = subprocess.run([sys.executable, self.script, "check-manifest", path], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result)
+
+
+MAC_SIGNING_SECRETS = (
+    "DEVELOPER_ID_APPLICATION_CERTIFICATE_BASE64", "DEVELOPER_ID_APPLICATION_CERTIFICATE_PASSWORD",
+    "APP_STORE_CONNECT_API_KEY", "APP_STORE_CONNECT_API_KEY_ID", "APP_STORE_CONNECT_API_ISSUER_ID",
+)
+
+
+class ReleaseMacSigningWorkflowTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.root = Path(__file__).resolve().parents[2]
+        self.jobs = workflow_gates.parse_workflow(str(self.root / ".github/workflows/release.yml"))["jobs"]
+        self.job = self.jobs["sign-macos"]
+        self.steps = {step.get("name", step.get("uses")): step for step in self.job["steps"]}
+
+    def test_signing_runs_on_a_discarded_machine_with_only_pinned_actions(self) -> None:
+        self.assertEqual(self.job["runs-on"], "macos-26")
+        self.assertEqual(self.job["needs"], "build-macos")
+        self.assertEqual(self.job["permissions"], {"contents": "read"})
+        self.assertNotIn("continue-on-error", json.dumps(self.job))
+        actions = [step["uses"] for step in self.job["steps"] if "uses" in step]
+        self.assertEqual([action.split("@")[0] for action in actions],
+                         ["actions/checkout", "actions/download-artifact", "actions/upload-artifact"])
+        for action in actions:
+            self.assertRegex(action, r"@[0-9a-f]{40}$")
+        self.assertEqual(self.job["steps"][0]["with"], {"persist-credentials": "false"})
+        built = {entry["arch"]: (entry["target"], entry["built"]) for entry in self.job["strategy"]["matrix"]["include"]}
+        self.assertEqual(built, {
+            arch: (target, f"${{{{ needs.build-macos.outputs.darwin_{arch}_hold_granted }}}}")
+            for arch, target in (("arm64", "aarch64-apple-darwin"), ("x64", "x86_64-apple-darwin"))
+        })
+        for step in self.job["steps"]:
+            cleanup = step.get("name") == "Remove signing credentials"
+            self.assertEqual(step["if"], ("always() && " if cleanup else "") + "matrix.built == 'true'")
+
+    def test_only_the_signing_job_sees_the_apple_secrets_and_it_removes_them_before_the_upload(self) -> None:
+        names = list(self.steps)
+        importing, signing = self.steps["Import signing credentials"], self.steps["Verify, sign and notarize"]
+        self.assertEqual(importing["run"], "bash scripts/release-macos-credentials.sh import")
+        self.assertEqual(importing["env"], {name: f"${{{{ secrets.{name} }}}}" for name in MAC_SIGNING_SECRETS})
+        self.assertEqual(signing["env"], {
+            "APP_STORE_CONNECT_API_KEY_PATH": "${{ runner.temp }}/notary-key.p8",
+            **{name: f"${{{{ secrets.{name} }}}}" for name in MAC_SIGNING_SECRETS[3:]},
+        })
+        self.assertEqual(self.steps["Remove signing credentials"]["run"], "bash scripts/release-macos-credentials.sh remove")
+        self.assertEqual(names[2:], ["Import signing credentials", "Verify, sign and notarize",
+                                     "Remove signing credentials", "Upload the signed bundle"])
+        self.assertNotIn("env", self.job)
+        for name, step in self.steps.items():
+            if step not in (importing, signing):
+                self.assertNotIn("secrets.", json.dumps(step), name)
+        github = self.root / ".github"
+        for path in sorted([*github.rglob("*.yml"), *github.rglob("*.yaml")]):
+            text = path.read_text()
+            if path.name == "release.yml":
+                start = text.index("\n  sign-macos:\n")
+                text = text[:start] + text[text.index("\n  e2e-darwin-arm64:\n", start):]
+            for name in MAC_SIGNING_SECRETS:
+                self.assertNotIn(name, text, path)
+
+    def test_a_hanging_notarization_ends_after_30_minutes(self) -> None:
+        script = (self.root / "scripts/release-sign-macos.sh").read_text()
+        self.assertIn("--wait --timeout 30m", script)
+        step = int(self.steps["Verify, sign and notarize"]["timeout-minutes"])
+        self.assertTrue(30 < step <= 35, step)
+        self.assertGreater(int(self.job["timeout-minutes"]), step)
+
+    def test_every_consumer_gets_the_signed_macos_bytes(self) -> None:
+        sha = "${{ github.sha }}"
+        self.assertEqual(self.steps["Download the build's bundle"]["with"]["name"], "shipped-darwin-${{ matrix.arch }}-" + sha)
+        self.assertEqual(self.steps["Upload the signed bundle"]["with"]["name"], "signed-darwin-${{ matrix.arch }}-" + sha)
+        self.assertEqual(self.steps["Upload the signed bundle"]["with"]["path"], "${{ runner.temp }}/signed/release.tar")
+        self.assertEqual(
+            self.steps["Verify, sign and notarize"]["run"],
+            'bash scripts/release-sign-macos.sh "${{ matrix.target }}" "$RUNNER_TEMP/shipped/release.tar" "$RUNNER_TEMP/signed/release.tar"',
+        )
+        consumers = {}
+        for name, job in self.jobs.items():
+            if name == "sign-macos":
+                continue
+            for step in job.get("steps", []):
+                if step.get("uses", "").startswith("actions/download-artifact@"):
+                    artifact = step["with"].get("name") or step["with"]["pattern"]
+                    if "darwin" in artifact:
+                        consumers.setdefault(name, set()).add(artifact)
+        published = {f"tested-darwin-arm64-{sha}", f"signed-darwin-x64-{sha}"}
+        self.assertEqual(consumers, {
+            "e2e-darwin-arm64": {f"signed-darwin-arm64-{sha}"},
+            **{name: published for name in ("rehearse-publish", "publish-npm", "github-release", "installer-assets")},
+        })
+        for name in (*consumers, "publish-crates"):
+            self.assertIn("sign-macos", self.jobs[name]["needs"], name)
+        # The E2E job is the last macOS machine that can read a signature.
+        checks = "\n".join(step.get("run", "") for step in self.jobs["e2e-darwin-arm64"]["steps"])
+        self.assertIn("ck_aft_check_release_signature target/release/aft release-e2e", checks)
+
+
+# Stand-ins for Apple's tools. codesign keeps its signature as a last line of
+# JSON in the signed file, so signing changes the bytes as the real tool does.
+# FAKE_* variables select one fault at a time.
+MAC_TOOL_STAND_INS = r"""#!%(python)s
+import json, os, pathlib, plistlib, sys, zipfile
+tool, args = pathlib.Path(sys.argv[0]).name, sys.argv[1:]
+env = os.environ
+with open(env["FAKE_CALLS"], "a") as calls:
+    calls.write(json.dumps([tool, *args]) + "\n")
+MARK = b"\nFAKE-SIGNATURE:"
+
+def signature(path):
+    body, mark, data = pathlib.Path(path).read_bytes().rpartition(MARK)
+    return (body, json.loads(data)) if mark else (data, None)
+
+if tool == "codesign":
+    path = args[-1]
+    body, signed = signature(path)
+    if "--sign" in args:
+        value = lambda option: args[args.index(option) + 1]
+        signed = {"identity": value("--sign"), "identifier": value("--identifier"),
+                  "runtime": value("-o") == "runtime", "timestamp": "--timestamp" in args,
+                  "entitlements": pathlib.Path(value("--entitlements")).read_text()}
+        signed.update(json.loads(env.get("FAKE_SIGNATURE", "{}")))
+        pathlib.Path(path).write_bytes(body + MARK + json.dumps(signed).encode())
+    elif signed is None:
+        sys.exit("code object is not signed at all")
+    elif "--entitlements" in args:
+        print(signed["entitlements"])
+    elif "--verify" not in args:
+        team = signed["identity"].rpartition("(")[2].rstrip(")") if "(" in signed["identity"] else "not set"
+        flags = "0x10000(runtime)" if signed["runtime"] else "0x0(none)"
+        lines = ["Identifier=" + signed["identifier"], "CodeDirectory v=20500 size=1 flags=" + flags + " hashes=1",
+                 "TeamIdentifier=" + team]
+        if "--verbose=2" in args:
+            lines.append("Authority=" + signed["identity"])
+            if signed["timestamp"]:
+                lines.append("Timestamp=23 Dec 2026 at 09:00:00")
+        print("\n".join(lines), file=sys.stderr)
+elif tool == "security":
+    if args[0] == env.get("FAKE_SECURITY_FAILS"):
+        sys.exit("security: SecKeychainItemImport: MAC verification failed")
+    if args[0] == "create-keychain":
+        pathlib.Path(args[-1]).touch()
+    elif args[0] == "import":
+        assert pathlib.Path(args[1]).read_bytes() == b"fixture certificate"
+    elif args[0] == "delete-keychain":
+        pathlib.Path(args[-1]).unlink()
+    elif args[0] == "find-identity":
+        print(env["FAKE_IDENTITIES"])
+elif tool == "xcrun" and args[0] == "dwarfdump":
+    path = pathlib.Path(args[-1])
+    if path.is_dir():
+        print("UUID: %%s (arm64) %%s" %% ((path / "uuid").read_text(), path))
+    else:
+        print("UUID: 1111-22 (arm64) %%s" %% path)
+elif tool == "xcrun" and args[:2] == ["notarytool", "submit"]:
+    assert pathlib.Path(args[args.index("--key") + 1]).read_text() == "fixture notary key"
+    with zipfile.ZipFile(args[2]) as submitted:
+        assert submitted.namelist() == ["ck-aft"] and MARK in submitted.read("ck-aft")
+    print(env.get("FAKE_NOTARY_REPLY", '{"id": "sub-1", "status": "Accepted", "message": "done"}'))
+    sys.exit(int(env.get("FAKE_NOTARY_EXIT", "0")))
+elif tool == "xcrun" and args[:2] == ["notarytool", "log"]:
+    print('{"issues": [{"message": "fixture refusal reason for %%s"}]}' %% args[2])
+elif tool == "ditto" and args[0] == "-x":
+    with zipfile.ZipFile(args[2]) as archive:
+        archive.extractall(args[3])
+elif tool == "ditto":
+    source = pathlib.Path(args[-2])
+    with zipfile.ZipFile(args[-1], "w") as archive:
+        archive.write(source, source.name)
+elif tool == "PlistBuddy":
+    plist = plistlib.loads(pathlib.Path(args[2]).read_bytes())
+    command, _, key = args[1].partition(" :")
+    if key:
+        if key not in plist:
+            sys.exit('Print: Entry, ":%%s", Does Not Exist' %% key)
+        print(str(plist[key]).lower())
+    else:
+        print("Dict {\n" + "".join("    %%s = %%s\n" %% (k, str(v).lower()) for k, v in plist.items()) + "}")
+else:
+    sys.exit("unexpected call: %%s %%s" %% (tool, args))
+"""
+
+
+@unittest.skipIf(os.name == "nt", "the release's macOS tools are stood in for by shebang scripts")
+class ReleaseMacSigningScriptTests(unittest.TestCase):
+    TARGET = "aarch64-apple-darwin"
+    IDENTITY = "Developer ID Application: Fixture Org (5R5846NBPW)"
+    SECRETS = {
+        "DEVELOPER_ID_APPLICATION_CERTIFICATE_BASE64": "Zml4dHVyZSBjZXJ0aWZpY2F0ZQ==",
+        "DEVELOPER_ID_APPLICATION_CERTIFICATE_PASSWORD": "fixture-certificate-password",
+        "APP_STORE_CONNECT_API_KEY": "fixture notary key",
+        "APP_STORE_CONNECT_API_KEY_ID": "FIXTUREKEYID",
+        "APP_STORE_CONNECT_API_ISSUER_ID": "fixture-issuer-id",
+    }
+
+    def setUp(self) -> None:
+        self.root = Path(__file__).resolve().parents[2]
+        self.native = runpy.run_path(str(self.root / "scripts/native-release-artifact.py"))
+        scratch = self.root / "target/scratch"
+        scratch.mkdir(parents=True, exist_ok=True)
+        temp = tempfile.TemporaryDirectory(prefix="mac-signing-", dir=scratch)
+        self.addCleanup(temp.cleanup)
+        self.temp = Path(temp.name)
+        tools = self.temp / "bin"
+        tools.mkdir()
+        for name in ("codesign", "security", "xcrun", "ditto", "PlistBuddy"):
+            (tools / name).write_text(MAC_TOOL_STAND_INS % {"python": sys.executable})
+            (tools / name).chmod(0o755)
+        self.calls_path = self.temp / "calls"
+        self.runner = self.temp / "runner"
+        self.runner.mkdir()
+        self.keyfile = self.runner / "notary-key.p8"
+        self.keyfile.write_text("fixture notary key")
+        self.env = {
+            **os.environ, "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}", "RUNNER_TEMP": str(self.runner),
+            "TMPDIR": str(self.temp), "CK_AFT_PLIST_BUDDY": str(tools / "PlistBuddy"), "FAKE_CALLS": str(self.calls_path),
+            "FAKE_IDENTITIES": f'  1) {"A" * 40} "{self.IDENTITY}"\n     1 valid identities found',
+        }
+        self.bundle = self.temp / "shipped/release.tar"
+        self.signed = self.temp / "signed/release.tar"
+        self.pack()
+
+    def pack(self, **changes: object) -> None:
+        """A bundle like the one a macOS build hands to the signing job."""
+        stage = self.temp / "stage"
+        shutil.rmtree(stage, ignore_errors=True)
+        binary = stage / "target/release/aft"
+        binary.parent.mkdir(parents=True)
+        binary.write_bytes(b"compiled program")
+        dsym = stage / "native-release-dsym.zip"
+        with zipfile.ZipFile(dsym, "w") as archive:
+            archive.writestr("aft.dSYM/uuid", str(changes.pop("dsym_uuid", "1111-22")))
+        self.manifest = {
+            "schema": 1, "git_sha": self.native["output"]("git", "rev-parse", "HEAD"), "profile": "release",
+            "target": self.TARGET, "rust_version": "1.99.0", "rust_verbose": "rustc 1.99.0", "package_version": "9.9.9",
+            "profile_manifest_sha256": self.native["manifest_digest"](), "env": {}, "kind": "binary",
+            "binary_sha256": self.native["digest"](binary), "dsym_sha256": self.native["digest"](dsym), **changes,
+        }
+        (stage / "native-release-manifest.json").write_text(json.dumps(self.manifest))
+        self.bundle.parent.mkdir(exist_ok=True)
+        with tarfile.open(self.bundle, "w") as archive:
+            for path in ("native-release-manifest.json", "target/release/aft", "native-release-dsym.zip"):
+                archive.add(stage / path, arcname=path)
+
+    def calls(self) -> list[list[str]]:
+        return [json.loads(line) for line in self.calls_path.read_text().splitlines()] if self.calls_path.exists() else []
+
+    def sign(self, **env: str) -> subprocess.CompletedProcess:
+        self.calls_path.unlink(missing_ok=True)
+        return subprocess.run(
+            ["bash", self.root / "scripts/release-sign-macos.sh", self.TARGET, self.bundle, self.signed],
+            env={**self.env, "APP_STORE_CONNECT_API_KEY_PATH": str(self.keyfile), "APP_STORE_CONNECT_API_KEY_ID": "FIXTUREKEYID",
+                 "APP_STORE_CONNECT_API_ISSUER_ID": "fixture-issuer-id", **env},
+            capture_output=True, text=True,
+        )
+
+    def assert_refused(self, result: subprocess.CompletedProcess, reason: str) -> None:
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn(reason, result.stdout + result.stderr)
+        self.assertFalse(self.signed.exists(), "a refused program must not produce a signed bundle")
+        self.assertEqual(list(self.runner.glob("aft-sign.*")), [])
+
+    def test_signed_bundle_carries_the_developer_id_program_and_the_builds_provenance(self) -> None:
+        result = self.sign()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        signing = next(call for call in self.calls() if call[0] == "codesign" and "--sign" in call)
+        self.assertEqual(signing[1:-1], [
+            "--force", "--sign", self.IDENTITY, "--identifier", "ck-aft", "-o", "runtime",
+            "--entitlements", str(self.root / "scripts/ck-aft.entitlements.plist"), "--timestamp",
+        ])
+        submit = next(call for call in self.calls() if call[1:3] == ["notarytool", "submit"])
+        for option in (["--wait"], ["--timeout", "30m"]):
+            self.assertIn(option[0], submit)
+            self.assertEqual(submit[submit.index(option[0]):][:len(option)], option)
+        with tarfile.open(self.signed) as archive:
+            manifest = json.load(archive.extractfile("native-release-manifest.json"))
+            program = archive.extractfile("target/release/aft").read()
+            mode = archive.getmember("target/release/aft").mode
+        self.assertTrue(program.startswith(b"compiled program\nFAKE-SIGNATURE:"))
+        self.assertEqual(mode & 0o777, 0o755)
+        self.assertEqual(manifest, {
+            **self.manifest, "binary_sha256": hashlib.sha256(program).hexdigest(),
+            "build_binary_sha256": self.manifest["binary_sha256"],
+        })
+        self.assertIn("dSYM matches the signed program: 1111-22 (arm64)", result.stdout)
+        self.assertEqual(list(self.runner.glob("aft-sign.*")), [])
+
+    def test_a_bundle_of_another_commit_target_or_content_is_never_signed(self) -> None:
+        for change, reason in (({"git_sha": "f" * 40}, "mismatch: git_sha"), ({"target": "x86_64-apple-darwin"}, "mismatch: target"),
+                               ({"binary_sha256": "0" * 64}, "binary checksum mismatch"),
+                               ({"dsym_sha256": "0" * 64}, "dSYM checksum mismatch")):
+            with self.subTest(change=change):
+                self.pack(**change)
+                self.assert_refused(self.sign(), reason)
+                self.assertEqual(self.calls(), [])
+
+    def test_only_one_developer_id_identity_of_our_team_can_sign(self) -> None:
+        line = '  1) ' + "A" * 40 + ' "{}"'
+        reason = "exactly one valid Developer ID Application identity of team 5R5846NBPW"
+        for identities in ("     0 valid identities found", line.format("Apple Development: Fixture Org (5R5846NBPW)"),
+                           line.format("Developer ID Application: Another Org (AAAAAAAAAA)"),
+                           line.format(self.IDENTITY) + "\n" + line.format("Developer ID Application: Second Name (5R5846NBPW)")):
+            with self.subTest(identities=identities):
+                self.assert_refused(self.sign(FAKE_IDENTITIES=identities), reason)
+                self.assertNotIn("codesign", [call[0] for call in self.calls()])
+
+    def test_the_signature_is_read_back_before_apple_sees_the_program(self) -> None:
+        for fault, reason in (
+            ({"identifier": "aft"}, "signature identifier is not ck-aft"),
+            ({"identity": "-"}, "signed ad hoc (no TeamIdentifier)"),
+            ({"identity": "Developer ID Application: Another Org (AAAAAAAAAA)"}, "signed by team AAAAAAAAAA, expected 5R5846NBPW"),
+            ({"identity": "Apple Development: Fixture Org (5R5846NBPW)"}, "not signed with a Developer ID Application certificate"),
+            ({"timestamp": False}, "signature has no secure timestamp"),
+            ({"runtime": False}, "hardened runtime missing"),
+            ({"entitlements": '<plist version="1.0"><dict/></plist>'}, "library validation not disabled"),
+        ):
+            with self.subTest(fault=fault):
+                self.assert_refused(self.sign(FAKE_SIGNATURE=json.dumps(fault)), reason)
+                self.assertNotIn("notarytool", [call[1] for call in self.calls()])
+
+    def test_a_dsym_of_another_build_is_refused(self) -> None:
+        self.pack(dsym_uuid="3333-44")
+        self.assert_refused(self.sign(), "the dSYM doesn't match the signed program")
+
+    def test_a_refused_or_unfinished_notarization_fails_and_prints_apples_log(self) -> None:
+        for status, code in (("Invalid", "0"), ("Rejected", "1"), ("In Progress", "0"), ("Accepted", "1")):
+            with self.subTest(status=status, code=code):
+                result = self.sign(FAKE_NOTARY_REPLY=json.dumps({"id": "sub-7", "status": status}), FAKE_NOTARY_EXIT=code)
+                self.assert_refused(result, f"status {status}, notarytool exit {code}")
+                self.assertIn("fixture refusal reason for sub-7", result.stdout)
+        # Without a submission there is no log to fetch.
+        self.assert_refused(self.sign(FAKE_NOTARY_REPLY="", FAKE_NOTARY_EXIT="69"), "status unknown, notarytool exit 69")
+        self.assertNotIn(["notarytool", "log"], [call[1:3] for call in self.calls()])
+
+    def credentials(self, phase: str, **env: str) -> subprocess.CompletedProcess:
+        return subprocess.run(["bash", self.root / "scripts/release-macos-credentials.sh", phase],
+                              env={**self.env, **env}, capture_output=True, text=True)
+
+    def test_missing_secrets_fail_with_a_clear_sentence_and_leave_nothing(self) -> None:
+        self.keyfile.unlink()
+        for name in self.SECRETS:
+            with self.subTest(secret=name):
+                # GitHub passes a secret that doesn't exist as an empty string.
+                result = self.credentials("import", **{**self.SECRETS, name: ""})
+                self.assertEqual(result.returncode, 1, result)
+                self.assertIn(f"::error::macOS release bytes can't be signed: this repository has no secret {name}.", result.stderr)
+                self.assertEqual(self.calls(), [])
+                self.assertEqual(list(self.runner.iterdir()), [])
+
+    def test_credentials_stay_out_of_the_log_and_are_all_removed_even_after_a_failed_import(self) -> None:
+        self.keyfile.unlink()
+        for fault in ("", "import"):
+            with self.subTest(fault=fault):
+                imported = self.credentials("import", FAKE_SECURITY_FAILS=fault, **self.SECRETS)
+                self.assertEqual(imported.returncode == 0, not fault, imported.stderr)
+                self.assertEqual(self.keyfile.read_text(), self.SECRETS["APP_STORE_CONNECT_API_KEY"])
+                for path in self.runner.iterdir():
+                    if path.suffix in (".p8", ".p12"):
+                        self.assertEqual(path.stat().st_mode & 0o077, 0, path)
+                if not fault:
+                    self.assertEqual({path.name for path in self.runner.iterdir()}, {"notary-key.p8", "developer-id.keychain-db"})
+                removed = self.credentials("remove")
+                self.assertEqual(removed.returncode, 0, removed.stderr)
+                self.assertEqual(list(self.runner.iterdir()), [])
+                log = imported.stdout + imported.stderr + removed.stdout + removed.stderr
+                for value in (*self.SECRETS.values(), "fixture certificate"):
+                    self.assertNotIn(value, log)
+        self.assertEqual(self.credentials("remove").returncode, 0, "removing twice must not fail the job")
 
 
 class CacheSaveRefGateTests(unittest.TestCase):

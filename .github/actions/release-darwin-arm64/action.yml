@@ -59,15 +59,16 @@ runs:
       shell: bash -e {0}
       run: strip target/release/aft
 
-    # Keep the daemon's hardened runtime and ONNX exception, but use the npm
-    # identifier aft and an ad-hoc identity. Read back the signed policy, not
-    # just signature validity, before bundling the bytes that E2E will smoke.
+    # This signature is temporary: this machine also runs other jobs, so the
+    # Developer ID certificate never comes here and the release's signing job
+    # replaces it. arm64 macOS runs only signed code, so the smoke test needs
+    # one. Read back the signed policy, not just signature validity.
     - name: Sign, verify, and smoke-test binary
       shell: bash
       run: |
         source scripts/lib/ck-aft-signature.sh
-        ck_aft_sign_npm target/release/aft
-        ck_aft_check_npm_signature target/release/aft release
+        ck_aft_sign_build target/release/aft
+        ck_aft_check_build_signature target/release/aft release
         target/release/aft --version
 
     # Package the split debug info (dSYM) as a sibling release asset, so a

@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # macOS signing, signature checks and the ONNX Runtime smoke for the
-# supervised AFT module (ck-aft) and npm binaries. Staging and placement require
-# a team signature; npm uses an ad-hoc signature with the stable identifier aft.
+# supervised AFT module (ck-aft) and the published binaries. Staging and
+# placement require a team signature. Published bytes additionally require
+# CortexKit's Developer ID. A release build starts out signed ad hoc, with the
+# identifier aft, until the release's signing job replaces that signature.
 #
 # The rule: identifier ck-aft, signed by a team identity (macOS permission
 # grants given to the module, such as Files & Folders access for its own read
@@ -12,12 +14,18 @@
 # AFT needs it to load the ONNX Runtime library downloaded from Microsoft's
 # releases, which is signed without a Team ID and would otherwise be refused.
 #
-# The signing identity comes from CK_AFT_SIGN_IDENTITY, else the first valid
-# "Apple Development:" identity in the login keychain. It is never committed.
+# A local daemon build's (a "card"'s) signing identity comes from CK_AFT_SIGN_IDENTITY, else the first
+# valid "Apple Development:" identity in the login keychain. It is never
+# committed.
 
 CK_AFT_IDENTIFIER="ck-aft"
+# CortexKit's Apple developer team. It is public: every signature names it.
+# shellcheck disable=SC2034 # The release signing script reads it too.
+CK_AFT_TEAM="5R5846NBPW"
 CK_AFT_ENTITLEMENTS="${CK_AFT_ENTITLEMENTS:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/ck-aft.entitlements.plist}"
 CK_AFT_EXCEPTION="com.apple.security.cs.disable-library-validation"
+# Overridable so the release scripts can be tested on Linux.
+CK_AFT_PLIST_BUDDY="${CK_AFT_PLIST_BUDDY:-/usr/libexec/PlistBuddy}"
 
 # Resolve the team signing identity, or fail with the reason.
 ck_aft_sign_identity() {
@@ -35,11 +43,13 @@ ck_aft_sign_identity() {
   printf '%s\n' "$found"
 }
 
-# Both distribution paths use the same hardened runtime and entitlements.
+# Every signature uses the same hardened runtime and entitlements.
+# Usage: ck_aft_sign_binary <binary> <identity> <identifier> [codesign option]...
 ck_aft_sign_binary() {
   local binary="$1" identity="$2" identifier="$3"
+  shift 3
   codesign --force --sign "$identity" --identifier "$identifier" -o runtime \
-    --entitlements "$CK_AFT_ENTITLEMENTS" "$binary"
+    --entitlements "$CK_AFT_ENTITLEMENTS" "$@" "$binary"
 }
 
 # Sign daemon cards with their pinned identifier and team identity.
@@ -49,15 +59,25 @@ ck_aft_sign() {
   ck_aft_sign_binary "$1" "$identity" "$CK_AFT_IDENTIFIER"
 }
 
-# npm has no team identity. Pin aft instead of codesign's content-derived ID.
-ck_aft_sign_npm() {
+# A build machine has no team identity. Pin aft instead of codesign's
+# content-derived ID. The identifier differs from the published ck-aft, so
+# bytes that skipped the signing job can't pass the release check.
+ck_aft_sign_build() {
   ck_aft_sign_binary "$1" - aft
 }
 
+# Sign the bytes that will be published. Notarization requires the secure
+# timestamp, which also keeps the signature valid after the certificate expires.
+# Usage: ck_aft_sign_release <binary> <Developer ID Application identity>
+ck_aft_sign_release() {
+  ck_aft_sign_binary "$1" "$2" "$CK_AFT_IDENTIFIER" --timestamp
+}
+
 # Read back the signed bytes, including all entitlements, before publication.
-# Usage: ck_aft_check_binary_signature <binary> <error-prefix> <identifier> <require-team>
+# <team> is "none" (ad hoc allowed), "any" (some team), or an exact team ID.
+# Usage: ck_aft_check_binary_signature <binary> <error-prefix> <identifier> <team>
 ck_aft_check_binary_signature() {
-  local binary="$1" prefix="$2" identifier="$3" require_team="$4"
+  local binary="$1" prefix="$2" identifier="$3" required_team="$4"
   local details entitlements_xml flags plist keys key team
 
   if ! codesign --verify --strict "$binary" 2>/dev/null; then
@@ -75,8 +95,12 @@ ck_aft_check_binary_signature() {
     return 1
   fi
   team="$(printf '%s\n' "$details" | sed -n 's/^TeamIdentifier=//p')"
-  if [ "$require_team" = true ] && { [ -z "$team" ] || [ "$team" = "not set" ]; }; then
-    echo "$prefix: signed ad hoc (no TeamIdentifier): macOS would ask for the module's permissions again after every card" >&2
+  if [ "$required_team" != none ] && { [ -z "$team" ] || [ "$team" = "not set" ]; }; then
+    echo "$prefix: signed ad hoc (no TeamIdentifier): macOS would ask for the module's permissions again after every update" >&2
+    return 1
+  fi
+  if [ "$required_team" != none ] && [ "$required_team" != any ] && [ "$team" != "$required_team" ]; then
+    echo "$prefix: signed by team $team, expected $required_team" >&2
     return 1
   fi
   flags="$(printf '%s\n' "$details" | sed -n 's/^CodeDirectory .*flags=0x[0-9a-f]*(\([^)]*\)).*/\1/p')"
@@ -94,13 +118,13 @@ ck_aft_check_binary_signature() {
   printf '%s' "$entitlements_xml" > "$plist"
   # PlistBuddy, not plutil: the keys must be read literally, and plutil splits
   # a key on its dots as a key path.
-  keys="$(/usr/libexec/PlistBuddy -c Print "$plist" 2>/dev/null | sed -n 's/^    \([^ ]*\) = .*/\1/p')"
-  if /usr/libexec/PlistBuddy -c "Print :com.apple.security.get-task-allow" "$plist" >/dev/null 2>&1; then
+  keys="$("$CK_AFT_PLIST_BUDDY" -c Print "$plist" 2>/dev/null | sed -n 's/^    \([^ ]*\) = .*/\1/p')"
+  if "$CK_AFT_PLIST_BUDDY" -c "Print :com.apple.security.get-task-allow" "$plist" >/dev/null 2>&1; then
     rm -f "$plist"
     echo "$prefix: get-task-allow present: any same-user process could attach a debugger" >&2
     return 1
   fi
-  if [ "$(/usr/libexec/PlistBuddy -c "Print :$CK_AFT_EXCEPTION" "$plist" 2>/dev/null)" != "true" ]; then
+  if [ "$("$CK_AFT_PLIST_BUDDY" -c "Print :$CK_AFT_EXCEPTION" "$plist" 2>/dev/null)" != "true" ]; then
     rm -f "$plist"
     echo "$prefix: library validation not disabled: $CK_AFT_EXCEPTION is not true, so the ONNX Runtime load would fail" >&2
     return 1
@@ -117,12 +141,32 @@ ck_aft_check_binary_signature() {
 
 # Daemon permissions are keyed to identifier plus team, so ad hoc is forbidden.
 ck_aft_check_signature() {
-  ck_aft_check_binary_signature "$1" "$2" "$CK_AFT_IDENTIFIER" true
+  ck_aft_check_binary_signature "$1" "$2" "$CK_AFT_IDENTIFIER" any
 }
 
-# npm permits ad hoc, but never relaxes the runtime or entitlement checks.
-ck_aft_check_npm_signature() {
-  ck_aft_check_binary_signature "$1" "$2" aft false
+# A build may be ad hoc, but never relaxes the runtime or entitlement checks.
+ck_aft_check_build_signature() {
+  ck_aft_check_binary_signature "$1" "$2" aft none
+}
+
+# Published bytes: CortexKit's team is not enough, because its development
+# certificates carry the same team and Gatekeeper refuses their downloads.
+ck_aft_check_release_signature() {
+  local binary="$1" prefix="$2" details
+  ck_aft_check_binary_signature "$binary" "$prefix" "$CK_AFT_IDENTIFIER" "$CK_AFT_TEAM" || return 1
+  # Authorities and timestamps appear only at this verbosity.
+  details="$(codesign -d --verbose=2 "$binary" 2>&1)" || {
+    echo "$prefix: signature unreadable: codesign -d failed for $binary" >&2
+    return 1
+  }
+  if ! printf '%s\n' "$details" | grep -q '^Authority=Developer ID Application: '; then
+    echo "$prefix: not signed with a Developer ID Application certificate" >&2
+    return 1
+  fi
+  if ! printf '%s\n' "$details" | grep -q '^Timestamp='; then
+    echo "$prefix: signature has no secure timestamp" >&2
+    return 1
+  fi
 }
 
 # Keep the first cleanup failure fatal even if a retry can remove the directory.

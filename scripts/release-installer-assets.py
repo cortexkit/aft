@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Validate and assemble AFT's installer assets for the GitHub release."""
 
+from __future__ import annotations
+
 import argparse
 import hashlib
 import json
@@ -137,12 +139,15 @@ def read_formats(binary: Path) -> dict:
     }
 
 
-def assemble(directory: Path, output: Path, tag: str) -> None:
+def assemble(directory: Path, output: Path, tag: str | None) -> None:
     assets = check_archives(directory)
     # Renaming the packaged executable to ck-aft does not change its version output.
     reports = subprocess.check_output([output / "aft-linux-x64", "--version"], text=True, timeout=15).rstrip("\n")
-    expected = f"aft {tag.removeprefix('v')}"
-    if reports != expected:
+    if tag is None:
+        # A rehearsal has no tag, so the program itself names the version.
+        if not re.fullmatch(r"aft [0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?", reports):
+            raise ValueError(f"release binary reports {reports!r}, expected 'aft' and a version")
+    elif reports != (expected := f"aft {tag.removeprefix('v')}"):
         raise ValueError(f"release binary reports {reports!r}, expected {expected!r}")
 
     versions = read_formats(output / "aft-linux-x64")
@@ -162,7 +167,10 @@ def main() -> None:
     assembly = commands.add_parser("assemble")
     assembly.add_argument("directory", type=Path)
     assembly.add_argument("output", type=Path)
-    assembly.add_argument("tag")
+    # Required choice: a release that lost its tag must not pass as a rehearsal.
+    version = assembly.add_mutually_exclusive_group(required=True)
+    version.add_argument("--tag", help="the release tag the program's version must match")
+    version.add_argument("--rehearsal", action="store_true", help="take the version from the program")
     check = commands.add_parser("check-manifest")
     check.add_argument("manifest", type=Path)
     args = parser.parse_args()
