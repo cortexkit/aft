@@ -2407,6 +2407,9 @@ impl BgTaskRegistry {
             } else {
                 crate::sandbox_spawn::approved_environment_for_plan(&plan, &env)
             };
+        #[cfg(unix)]
+        let shell_environment =
+            crate::agent_child_env::cargo_git_fetch::without_added_value(shell_environment, &env);
         let mut stripped = Vec::new();
         let environment = shell_environment
             .into_iter()
