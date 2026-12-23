@@ -368,6 +368,26 @@ pub fn outside_targets_covered(
     })
 }
 
+/// Whether the grant `fresh` of a call that was sent again needs approval for
+/// exactly the outside targets that the card of its grant `saved` stood for.
+/// Grants live in memory only: after a restart nothing tells what `saved`
+/// covered, so only a call without outside targets matches it.
+#[cfg(any(unix, windows))]
+pub fn same_outside_targets(ctx: &dyn super::SandboxHost, saved: &str, fresh: &str) -> bool {
+    let store = ctx.escalation_grants().inner_lock();
+    let outside = |id: &str| {
+        store
+            .grants
+            .get(id)
+            .map(|grant| grant.escape_card.outside.as_slice())
+    };
+    let fresh = outside(fresh).unwrap_or_default();
+    let saved = outside(saved).unwrap_or_default();
+    saved == fresh
+        || (saved.iter().all(|target| fresh.contains(target))
+            && fresh.iter().all(|target| saved.contains(target)))
+}
+
 /// Allow the worker to spend its one-shot grant after the person answers
 /// "Run once" on the sandbox escape card.
 #[cfg(any(unix, windows))]
