@@ -46,6 +46,8 @@ use crate::callgraph_store::{
 };
 
 mod binding_batch;
+#[cfg(test)]
+pub(crate) mod decode_counts;
 mod js_workspaces;
 mod key_order;
 pub(super) mod resolver_pool;
@@ -157,6 +159,8 @@ impl ParseSlot {
     }
 
     fn decode_only(&self, path: &str) -> (BlobKey, Arc<ParseBlob>) {
+        #[cfg(test)]
+        decode_counts::parse(path);
         if let Some((key, record)) = &self.encoded {
             // The build checked that the record converts before keeping it
             // encoded (see `Parses::encoded`), so a failure here is a defect
@@ -592,6 +596,19 @@ pub(crate) enum ReadOnce<'r> {
     Decoded(Arc<FileResolution>),
 }
 
+impl ReadOnce<'_> {
+    /// Lets go of the method-call sites when they were decoded for the
+    /// caller alone, who is about to resolve them again.
+    fn drop_sites(&mut self) {
+        if let Self::Decoded(resolution) = self {
+            if let Some(resolution) = Arc::get_mut(resolution) {
+                resolution.sites = Vec::new();
+                resolution.site_dependencies = BTreeSet::new();
+            }
+        }
+    }
+}
+
 impl std::ops::Deref for ReadOnce<'_> {
     type Target = FileResolution;
 
@@ -660,6 +677,8 @@ impl ResolutionSlot {
 
     /// The value decoded from its source, without keeping it.
     fn decode(&self, path: &str) -> Option<Arc<FileResolution>> {
+        #[cfg(test)]
+        decode_counts::resolution(path);
         match &self.source {
             // A slot built in memory is made with its value, and never
             // lets it go, so this is never reached.
@@ -3044,8 +3063,8 @@ impl MethodCallInputs {
         resolved: &(dyn ResolutionLookup + Sync),
         paths: &[&String],
     ) -> Result<Vec<(String, Vec<SiteResolution>, BTreeSet<String>)>, ManifestJoinError> {
-        self.resolve_sites_into(inputs, resolved, paths, None, &|_, _, sites, keys| {
-            Ok((sites, keys))
+        self.resolve_sites_into(inputs, resolved, paths, None, false, &|_, file| {
+            Ok((file.sites, file.dependencies))
         })
         .map(|files| {
             files
@@ -3063,41 +3082,35 @@ impl MethodCallInputs {
         paths: &[&String],
         guard: Option<&RefreshMemory>,
     ) -> Result<Vec<(String, (EncodedResolution, BTreeSet<String>))>, UpdateError> {
-        self.resolve_sites_into(
-            inputs,
-            resolved,
-            paths,
-            guard,
-            &|path, key, sites, dependencies| {
-                let file = resolved.read(path).ok_or_else(|| {
-                    ManifestJoinError::Parse(format!(
-                        "stored resolution of {path} could not be read"
-                    ))
-                })?;
-                let bytes =
-                    super::fragment::encode_with_sites(&file, &sites, &dependencies, guard)?;
-                Ok((
-                    EncodedResolution {
-                        record_key: key.as_str().into(),
-                        bytes: bytes.into_boxed_slice(),
-                    },
-                    dependencies,
-                ))
-            },
-        )
+        self.resolve_sites_into(inputs, resolved, paths, guard, true, &|_, file| {
+            let before = file.before.expect("held for each file");
+            let bytes =
+                super::fragment::encode_with_sites(before, &file.sites, &file.dependencies, guard)?;
+            Ok((
+                EncodedResolution {
+                    record_key: file.key.as_str().into(),
+                    bytes: bytes.into_boxed_slice(),
+                },
+                file.dependencies,
+            ))
+        })
     }
 
     /// Hands each resolved file to its consumer before resolving the next.
     /// The refresh consumer keeps the fragment encoding, not the site's
     /// decoded answers. A worker can then free an answer when its memo evicts it.
+    ///
+    /// With `hold`, the consumer also gets the file's resolution from before
+    /// this pass. It is decoded once, for the file's own inputs and for the
+    /// consumer, so each worker holds one while it resolves the file.
     fn resolve_sites_into<T: Send>(
         &mut self,
         inputs: &CheckoutInputs,
         resolved: &(dyn ResolutionLookup + Sync),
         paths: &[&String],
         guard: Option<&RefreshMemory>,
-        finish: &(dyn Fn(&str, &BlobKey, Vec<SiteResolution>, BTreeSet<String>) -> Result<T, UpdateError>
-              + Sync),
+        hold: bool,
+        finish: &(dyn Fn(&str, ResolvedSites<'_>) -> Result<T, UpdateError> + Sync),
     ) -> Result<Vec<(String, T)>, UpdateError> {
         // Most updates reach no method-call site; the source below lists
         // every parsed file, so skip it then.
@@ -3115,6 +3128,7 @@ impl MethodCallInputs {
                 paths,
                 guard,
                 DISPATCH_MEMO_BYTES,
+                hold,
                 finish,
             )
         } else {
@@ -3129,7 +3143,7 @@ impl MethodCallInputs {
                     // The resolver and its memo are single-threaded caches
                     // over the shared source: one per chunk of files.
                     let resolver = Resolver::over(&source).with_csharp_projects(&projects);
-                    resolve_chunk(&source, &resolver, chunk, guard, memo_bytes, finish)
+                    resolve_chunk(&source, &resolver, chunk, guard, memo_bytes, hold, finish)
                 })
                 .collect::<Result<Vec<_>, _>>()
                 .map(|chunks| chunks.into_iter().flatten().collect())
@@ -3149,6 +3163,17 @@ impl MethodCallInputs {
         }
         Ok(results)
     }
+}
+
+/// One file whose method-call sites were just resolved.
+struct ResolvedSites<'f> {
+    key: &'f BlobKey,
+    /// Its resolution from before the pass, when the run holds it. Its sites
+    /// may be missing: `sites` replaces them.
+    before: Option<&'f FileResolution>,
+    sites: Vec<SiteResolution>,
+    /// The dependency keys resolving the sites read.
+    dependencies: BTreeSet<String>,
 }
 
 /// The method-call resolver's view of a checkout's pass-4 inputs during one
@@ -3206,6 +3231,15 @@ impl<'s> SiteSource<'s> {
     }
 
     fn site(&self, path: &str) -> Option<&SiteFile> {
+        self.site_or(path, || self.compute(path))
+    }
+
+    /// [`Self::site`], computed by `compute` when no thread has yet.
+    fn site_or(
+        &self,
+        path: &str,
+        compute: impl FnOnce() -> Option<Arc<SiteFile>>,
+    ) -> Option<&SiteFile> {
         if let Some(file) = self.calls.files.get(path) {
             return Some(file);
         }
@@ -3213,7 +3247,7 @@ impl<'s> SiteSource<'s> {
             .get(path)?
             .get_or_init(|| {
                 self.calls.computed_while_resolving.note(path);
-                self.compute(path)
+                compute()
             })
             .as_deref()
     }
@@ -3389,12 +3423,8 @@ fn resolve_chunk<T>(
     paths: &[&String],
     guard: Option<&RefreshMemory>,
     memo_bytes: usize,
-    finish: &dyn Fn(
-        &str,
-        &BlobKey,
-        Vec<SiteResolution>,
-        BTreeSet<String>,
-    ) -> Result<T, UpdateError>,
+    hold: bool,
+    finish: &dyn Fn(&str, ResolvedSites<'_>) -> Result<T, UpdateError>,
 ) -> Result<Vec<(String, T)>, UpdateError> {
     let memoized = MemoizedResolver::bounded(resolver, memo_bytes);
     #[cfg(all(test, target_os = "linux"))]
@@ -3413,8 +3443,22 @@ fn resolve_chunk<T>(
                 .parses
                 .read(path)
                 .ok_or_else(|| ManifestJoinError::Parse(format!("missing parse for {path}")))?;
+            let mut before = None;
+            if hold {
+                let mut held = source.resolved.read_once(path).ok_or_else(|| {
+                    ManifestJoinError::Parse(format!(
+                        "stored resolution of {path} could not be read"
+                    ))
+                })?;
+                held.drop_sites();
+                before = Some(held);
+            }
+            let before = before.as_deref();
             let calls = &source
-                .site(path)
+                .site_or(path, || match before {
+                    Some(before) => Some(Arc::new(SiteFile::new(&parse, before))),
+                    None => source.compute(path),
+                })
                 .ok_or_else(|| {
                     ManifestJoinError::Parse(format!("missing method-call inputs for {path}"))
                 })?
@@ -3448,7 +3492,13 @@ fn resolve_chunk<T>(
             // reads without recording.
             let mut dependencies = resolver.take_dependencies();
             dependencies.insert(dependency::file(path));
-            Ok(((*path).clone(), finish(path, &key, sites, dependencies)?))
+            let file = ResolvedSites {
+                key: &key,
+                before,
+                sites,
+                dependencies,
+            };
+            Ok(((*path).clone(), finish(path, file)?))
         })
         .collect();
     #[cfg(all(test, target_os = "linux"))]
