@@ -62,7 +62,7 @@ When an agent needs your approval, a card appears in the Alfonso apps on your de
 | --- | --- |
 | Read or change files outside the project | This one call, or the shown file or folder until that agent's session ends. |
 | Run a command that works outside the project, or that AFT can't check | This one command. |
-| Run a command outside the sandbox | This one command. On macOS and Linux, the card can also offer **Always allow these programs for this project**. |
+| Run a command outside the sandbox | This one command, with the folders outside the project that the card shows. On macOS and Linux, the card can also offer **Always allow these programs for this project**. |
 | Use a saved secret | The use that the card describes. |
 | Let a Fonso on another of your computers work in a folder here | What the card shows. |
 
