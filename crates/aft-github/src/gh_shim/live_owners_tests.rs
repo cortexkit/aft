@@ -778,3 +778,31 @@ fn a_shell_start_asks_again_only_after_a_failure_and_once_a_minute() {
     owners.list_read(owners.read_started(), Ok(list(6, &[(LIVE_REPO, AGENT)])));
     assert!(!after(300), "live ownership is known");
 }
+
+/// Between the first description that offers the list and the list itself, a
+/// shell must not take the signed list's word that a repository has no bot.
+#[cfg(unix)]
+#[test]
+fn an_offered_list_ends_the_signed_ownership_before_it_is_read() {
+    let _lock = crate::test_env::process_env_lock();
+    let fixture = RunWithFixture::new(&super::super::tests::fixture_manifest());
+    let owners = for_root(&fixture.paths.root);
+    assert!(owners.described(owners.describe_started(), true));
+    assert_eq!(owners.view(), OwnerView::Live(None));
+
+    for bypass in [None, Some(OsStr::new("operator"))] {
+        let _bypass = Env::set("GH_SHIM_BYPASS", bypass);
+        for repository in [SIGNED_REPO, LIVE_REPO] {
+            assert_eq!(
+                refusals(&comment_on(repository)),
+                [unread_text("issue comment", repository)]
+            );
+        }
+    }
+
+    // A later description that offers it again keeps the list that was read.
+    owners.list_read(owners.read_started(), Ok(list(6, &[(LIVE_REPO, AGENT)])));
+    assert!(owners.described(owners.describe_started(), true));
+    assert!(owners.has_list());
+    forget_for_test(&fixture.paths.root);
+}

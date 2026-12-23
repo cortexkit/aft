@@ -413,6 +413,11 @@ impl LiveOwners {
                 state.settled.clear();
                 self.publish(&state);
             }
+        } else if !state.view.is_live() {
+            // Say so before the first list is read: until then, the owner of a
+            // repository isn't known and must not come from the signed list.
+            state.view = OwnerView::Live(None);
+            self.publish(&state);
         }
         offered
     }
