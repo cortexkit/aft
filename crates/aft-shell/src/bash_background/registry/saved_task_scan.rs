@@ -77,6 +77,9 @@ struct SavedTaskScan {
     changed: Condvar,
     #[cfg(test)]
     records_read: AtomicUsize,
+    /// A task whose record reads fail as on a broken disk.
+    #[cfg(test)]
+    unreadable: Mutex<Option<String>>,
 }
 
 enum Examined {
@@ -146,6 +149,8 @@ impl SavedTaskScan {
                         changed: Condvar::new(),
                         #[cfg(test)]
                         records_read: AtomicUsize::new(0),
+                        #[cfg(test)]
+                        unreadable: Mutex::default(),
                     })
                 }),
         )
@@ -410,7 +415,12 @@ impl SavedTaskScan {
 
     fn read(&self, session_dir: &Path, task_id: &str) -> std::io::Result<PersistedTask> {
         #[cfg(test)]
-        self.records_read.fetch_add(1, Ordering::SeqCst);
+        {
+            self.records_read.fetch_add(1, Ordering::SeqCst);
+            if self.unreadable.lock().unwrap().as_deref() == Some(task_id) {
+                return Err(std::io::Error::other("input/output error"));
+            }
+        }
         resolve_uninitialized_task_layout(session_dir, task_id).and_then(|task| read_task_at(&task))
     }
 

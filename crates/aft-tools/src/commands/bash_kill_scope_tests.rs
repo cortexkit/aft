@@ -439,6 +439,87 @@ fn bash_kill_scope_stops_saved_task_before_its_project_binds() {
     wait_for(|| !crate::process_identity::is_process_alive(other_pid));
 }
 
+/// The previous module instance can still start a command after this one has
+/// checked the saved tasks. A later pause must find it.
+#[test]
+fn bash_kill_scope_stops_a_task_saved_after_an_earlier_call() {
+    let previous = Tasks::new();
+    let stamp = scope("late-worker");
+    let call = || {
+        handle_bash_kill_scope_with_saved_tasks(
+            json!({"scope": stamp}),
+            Some(&stamp.owner),
+            &[],
+            Some(previous.dir.path()),
+        )
+    };
+    previous.start(&scope("other"), "session", "true", true);
+    let reply = call();
+    assert!(reply.success, "{reply:?}");
+    assert_eq!(reply.data["killed"], json!([]));
+
+    let pid_file = previous.dir.path().join("late");
+    let command = format!("sh -c 'sleep 30 & echo $! > {}; wait'", pid_file.display());
+    let task = previous.start(&stamp, "session", &command, true);
+    let pid = read_pid(&pid_file);
+    previous.registry.detach();
+    let reply = call();
+    assert!(reply.success, "{reply:?}");
+    assert_eq!(reply.data["killed"][0]["task_id"], task, "{reply:?}");
+    wait_for(|| !crate::process_identity::is_process_alive(pid));
+}
+
+#[test]
+fn bash_kill_scope_logs_the_steps_of_a_slow_call_only() {
+    let tasks = Tasks::new();
+    let stamp = scope("slow-worker");
+    tasks.start(&stamp, "session", "sleep 30", true);
+    let log_of = |waited: Duration| {
+        let mut steps = KillScopeSteps::since(Instant::now() - waited);
+        steps.mark("queue");
+        let (reply, lines) = crate::logging::capture_log_lines(|| {
+            handle_bash_kill_scope_timed(
+                json!({"scope": stamp}),
+                Some(&stamp.owner),
+                &[tasks.registry.clone()],
+                Some(tasks.dir.path()),
+                steps,
+            )
+        });
+        assert!(reply.success, "{reply:?}");
+        lines
+            .into_iter()
+            .filter(|line| line.contains("slow bash.kill_scope"))
+            .collect::<Vec<_>>()
+    };
+    let lines = log_of(Duration::from_secs(3));
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].starts_with("INFO "), "{lines:?}");
+    for part in [
+        "ref=\"slow-worker\"",
+        "killed=1",
+        " queue_ms=3",
+        " saved_scan_ms=",
+        " saved_records_ms=",
+        " begin_pause_ms=",
+        " stop_local_ms=",
+        " stop_remote_ms=",
+        " remote_replies_ms=",
+        " detach_ms=",
+        " queued_writes_ms=",
+    ] {
+        assert!(lines[0].contains(part), "{part}: {lines:?}");
+    }
+    // Nothing is left to stop, so only an unusually slow machine could make
+    // this call slow by itself.
+    let began = Instant::now();
+    let lines = log_of(Duration::ZERO);
+    assert!(
+        lines.is_empty() || began.elapsed() > Duration::from_secs(2),
+        "{lines:?}"
+    );
+}
+
 #[test]
 fn recovered_harness_scope_cancel_records_revoked_in_the_module_database() {
     use crate::gh_shim_speech::model::LaunchAuthority;
