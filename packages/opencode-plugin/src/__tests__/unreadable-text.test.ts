@@ -407,6 +407,7 @@ test.each([
   "bash -c 'eval \"GIT\"; $x'",
   "ls $(bash <<<'GIT')",
   "builtin eval 'GIT; $x'",
+  "builtin command builtin eval 'GIT; $x'",
   "coproc eval 'GIT; $x'",
   ". /dev/stdin <<<'GIT; $x'",
   "source <(echo 'GIT; $x')",

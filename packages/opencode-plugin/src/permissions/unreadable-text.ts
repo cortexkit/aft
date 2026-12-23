@@ -726,9 +726,12 @@ const REDEFINITION = new RegExp(
 );
 
 /** The index of the program after keywords, assignments and wrappers, or of the word where it is not certain. */
-function programAt(words: readonly Word[]): { index: number; certain: boolean } {
-  const texts = words.map((word) => word.text);
-  let index = 0;
+function programAt(
+  words: readonly Word[],
+  from = 0,
+  texts: readonly string[] = words.map((word) => word.text),
+): { index: number; certain: boolean } {
+  let index = from;
   const skipAssignments = () => {
     while (ASSIGNMENT.test(texts[index] ?? "")) index++;
   };
@@ -782,11 +785,14 @@ const READ_SHELL_OPTION = /^(?:-[bcefhlmnprstuvxBC]+|--(?:login|noprofile|norc|r
  * literal script after `-c`, so it does not know the folders of these scripts.
  */
 function hidesFolders(words: readonly Word[]): boolean {
-  const { index, certain } = programAt(words);
-  const name = basename(words[index]?.text ?? "");
-  const first = words[index + 1]?.text;
+  const texts = words.map((word) => word.text);
+  let { index, certain } = programAt(words, 0, texts);
+  while (basename(texts[index] ?? "") === "builtin") {
+    ({ index, certain } = programAt(words, index + 1, texts));
+  }
+  const name = basename(texts[index] ?? "");
+  const first = texts[index + 1];
   if (/^(?:eval|coproc)$/.test(name)) return true;
-  if (name === "builtin") return hidesFolders(words.slice(index + 1));
   if (name === "trap") return !/^-?$/.test(first ?? "");
   if (/^(?:\.|source)$/.test(name)) return first !== undefined && SHELL_INPUT.test(first);
   // These programs start no shell, such as `command -v bash`.
