@@ -372,18 +372,23 @@ fn copy_keyless_root_restores_history_after_same_key_was_refused() {
 }
 
 #[test]
-fn agent_history_copy_only_noops_for_the_same_registered_agent() {
+fn agent_history_needs_no_copy_unless_another_agent_or_other_history_is_involved() {
     use crate::backup::namespace::{Access, AgentHistory, HeadRoute, Namespace};
 
-    for (source, target) in [
-        (Some("a"), None),
-        (None, Some("a")),
-        (Some("a"), Some("b")),
-        (Some("a"), Some("a")),
+    for (source, target, source_has_history, moves) in [
+        // The new session of a switch is registered at its first edit.
+        (Some("a"), None, false, true),
+        (None, Some("a"), false, true),
+        (None, Some("a"), true, false),
+        (Some("a"), Some("b"), false, false),
+        (Some("a"), Some("a"), false, true),
     ] {
         let mut f = Fixture::new();
+        if source_has_history {
+            f.seed(&f.root.join("edit.txt"));
+        }
         let root = &f.stores.storage_root;
-        fs::create_dir(root).unwrap();
+        fs::create_dir_all(root).unwrap();
         let db = Arc::new(crate::db::DbMutex::new(
             crate::db::open(&root.join("aft.db")).unwrap(),
         ));
@@ -404,8 +409,8 @@ fn agent_history_copy_only_noops_for_the_same_registered_agent() {
             }
         }
         let done = f.copy(&f.root);
-        if source == target {
-            assert!(done.unwrap().already_done);
+        if moves {
+            assert!(done.unwrap().already_done, "{source:?} -> {target:?}");
         } else {
             assert!(
                 matches!(done, Err(Error::AgentBoundary)),
