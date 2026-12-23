@@ -208,6 +208,25 @@ fn unused_since(folder: &Path, cutoff: SystemTime, deadline: Instant) -> bool {
     !empty || fs::symlink_metadata(folder).is_ok_and(|metadata| old(&metadata))
 }
 
+/// Windows refuses to rename a folder while anybody has a file in it open. A
+/// virus scanner or the search indexer often opens a file just after it was
+/// written, so a refusal is tried again for a moment.
+fn rename_folder(from: &Path, to: &Path) -> io::Result<()> {
+    let give_up = Instant::now() + Duration::from_secs(1);
+    loop {
+        match fs::rename(from, to) {
+            Err(error)
+                if cfg!(windows)
+                    && error.kind() == io::ErrorKind::PermissionDenied
+                    && Instant::now() < give_up =>
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            result => return result,
+        }
+    }
+}
+
 /// Remove `scope_dir` unless somebody uses it. Returns whether it was removed.
 fn remove(
     inspect_root: &Path,
@@ -238,7 +257,7 @@ fn remove(
         name.to_string_lossy(),
         unique()
     ));
-    fs::rename(scope_dir, &retired)?;
+    rename_folder(scope_dir, &retired)?;
     drop(lease);
     if let Err(error) = fs::remove_dir_all(&retired) {
         crate::slog_debug!(
