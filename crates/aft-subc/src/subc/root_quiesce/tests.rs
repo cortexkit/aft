@@ -263,19 +263,12 @@ fn rebind_queues_ack_while_watcher_observation_database_is_locked() {
                     )
                     .await
                     .expect("the live watcher rescan closes the gap");
-                    let deadline = Instant::now() + Duration::from_secs(60);
-                    loop {
-                        let aft_engine::data_layer::runtime::Fresh::Ready(refreshed) =
-                            checkout.fresh_view(Duration::from_secs(60))
-                        else {
-                            panic!("call graph did not refresh once watcher coverage recovered");
-                        };
-                        if refreshed.callgraph_has_file("gap_edit.rs") {
-                            break;
-                        }
-                        assert!(Instant::now() < deadline, "the new file never arrived");
-                        tokio::time::sleep(Duration::from_millis(20)).await;
-                    }
+                    let aft_engine::data_layer::runtime::Fresh::Ready(refreshed) =
+                        checkout.fresh_view(Duration::from_secs(60))
+                    else {
+                        panic!("call graph did not refresh once watcher coverage recovered");
+                    };
+                    assert!(refreshed.callgraph_has_file("gap_edit.rs"));
                     attach.close();
                 });
         });
@@ -291,18 +284,9 @@ fn rebind_queues_ack_while_watcher_observation_database_is_locked() {
                 "id": "grep-watcher-gap", "command": "grep", "pattern": "after_bind_before_watch",
             }))
             .unwrap();
-            // The comparison may have passed the file's folder just before the
-            // write. The watcher then reports the file, a moment later.
-            let deadline = Instant::now() + Duration::from_secs(30);
-            loop {
-                let grep = crate::commands::grep::handle_grep(&request, &ctx);
-                assert!(grep.success, "{:?}", grep.data);
-                if grep.data["total_matches"] == 1 {
-                    break;
-                }
-                assert!(Instant::now() < deadline, "{:?}", grep.data);
-                std::thread::sleep(Duration::from_millis(20));
-            }
+            let grep = crate::commands::grep::handle_grep(&request, &ctx);
+            assert!(grep.success, "{:?}", grep.data);
+            assert_eq!(grep.data["total_matches"], 1);
             assert!(aft_tools::tools_test_support::data_callgraph_is_building_for_test(&ctx));
         }
         // Always release the guard before joining, including when the old
