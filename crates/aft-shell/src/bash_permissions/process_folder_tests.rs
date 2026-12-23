@@ -356,39 +356,11 @@ fn a_pattern_walks_no_folder_that_it_reaches_without_a_link() {
     assert!(one <= 3 * plain, "{one} for a pattern, {plain} without");
 }
 
-/// A line with a part that the scan can't read still names its process
-/// paths, as it does its ordinary ones.
-#[test]
-fn an_unreadable_line_keeps_its_process_paths() {
-    let (_temp, project) = linked_project();
-    let scan = |line: &str| super::scan::scan_with_project_root(line, &project, &project);
-    let environ = "/proc/4294967295/environ";
-    let out = "/proc/4294967295/cwd/y";
+/// Each line has a part that the scan can't read, and its unreadable ask
+/// names the place.
+fn assert_unreadable_asks(rows: &[Row<'_>], scan: impl Fn(&str) -> Vec<PermissionAsk>) {
     let mut wrong = Vec::new();
-    for (line, path, kind, operation) in [
-        ("cat /etc/passwd; $X", "/etc/passwd", File, Read),
-        ("cat /proc/4294967295/environ; $X", environ, File, Read),
-        // `$X` can write through a descriptor alias when the line names `/proc`.
-        ("cat < /proc/4294967295/environ; $X", environ, File, Write),
-        ("cp f /proc/4294967295/cwd/y; $X", out, File, Write),
-        ("echo x > /proc/4294967295/cwd/y; $X", out, File, Write),
-        ("cd /proc/4294967295; $X", PID, Subtree, Read),
-        ("cat /proc/mounts; $X", "/proc/self/mounts", File, Read),
-        // `cd` goes through the link here, as with `cd -P`.
-        (
-            "set -P; cd /proc/self/../../etc",
-            "/proc/self",
-            Subtree,
-            Read,
-        ),
-        (
-            "bash -c 'cat /proc/4294967295/environ'; $X",
-            environ,
-            File,
-            Read,
-        ),
-        ("bash -c 'cd /proc/4294967295'; $X", PID, Subtree, Read),
-    ] {
+    for &(line, path, kind, operation) in rows {
         let asks = scan(line);
         let named = asks
             .iter()
@@ -404,6 +376,119 @@ fn an_unreadable_line_keeps_its_process_paths() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A line with a part that the scan can't read still names its process
+/// paths, as it does its ordinary ones.
+#[test]
+fn an_unreadable_line_keeps_its_process_paths() {
+    let (_temp, project) = linked_project();
+    let scan = |line: &str| super::scan::scan_with_project_root(line, &project, &project);
+    let environ = "/proc/4294967295/environ";
+    let out = "/proc/4294967295/cwd/y";
+    assert_unreadable_asks(
+        &[
+            ("cat /etc/passwd; $X", "/etc/passwd", File, Read),
+            ("cat /proc/4294967295/environ; $X", environ, File, Read),
+            // `$X` can write through a descriptor alias when the line names `/proc`.
+            ("cat < /proc/4294967295/environ; $X", environ, File, Write),
+            ("cp f /proc/4294967295/cwd/y; $X", out, File, Write),
+            ("echo x > /proc/4294967295/cwd/y; $X", out, File, Write),
+            ("cd /proc/4294967295; $X", PID, Subtree, Read),
+            ("cat /proc/mounts; $X", "/proc/self/mounts", File, Read),
+            // `cd` goes through the link here, as with `cd -P`.
+            (
+                "set -P; cd /proc/self/../../etc",
+                "/proc/self",
+                Subtree,
+                Read,
+            ),
+            (
+                "bash -c 'cat /proc/4294967295/environ'; $X",
+                environ,
+                File,
+                Read,
+            ),
+            ("bash -c 'cd /proc/4294967295'; $X", PID, Subtree, Read),
+        ],
+        scan,
+    );
+}
+
+/// The file of a script counts as well.
+#[test]
+fn an_unreadable_line_keeps_its_script_file() {
+    let (_temp, project) = project();
+    let scan = |line: &str| super::scan::scan_with_project_root(line, &project, &project);
+    let file = "/proc/4294967295/cwd/x.sh";
+    assert_unreadable_asks(
+        &[
+            ("bash /proc/4294967295/cwd/x.sh; $X", file, File, Read),
+            ("source /proc/4294967295/cwd/x.sh; $X", file, File, Read),
+        ],
+        scan,
+    );
+}
+
+/// A word that the command uses only as a folder asks for all of it.
+#[test]
+fn an_unreadable_line_keeps_the_folders_it_names() {
+    let (_temp, project) = project();
+    let scan = |line: &str| super::scan::scan_with_project_root(line, &project, &project);
+    let folder = "/proc/4294967295/cwd/sub";
+    assert_unreadable_asks(
+        &[
+            ("cd /proc/4294967295/cwd/sub; $X", folder, Subtree, Read),
+            ("pushd /proc/4294967295/cwd/sub; $X", folder, Subtree, Read),
+            (
+                "cp -t /proc/4294967295/cwd/sub f; $X",
+                folder,
+                Subtree,
+                Write,
+            ),
+        ],
+        scan,
+    );
+}
+
+/// Bash shortens the path of a `cd` first, also from one process folder to
+/// another.
+#[test]
+fn a_cd_that_shortens_to_a_process_folder_asks_for_that_folder() {
+    let (_temp, project) = project();
+    let scan = |line: &str| super::scan::scan_with_project_root(line, &project, &project);
+    assert_asks(
+        &[(
+            "cd /proc/self/cwd/../../4294967295 && cat f",
+            PID,
+            Subtree,
+            Read,
+        )],
+        scan,
+    );
+}
+
+/// A listing that passes its limit keeps the process places that are known
+/// by then, and the line still asks for the exact command.
+#[test]
+fn a_listing_over_its_limit_keeps_the_known_process_places() {
+    let fill = |folder: &Path| {
+        for index in 0..2_100 {
+            std::fs::write(folder.join(format!("me{index}")), "").unwrap();
+        }
+    };
+    // The fixed start of the pattern is a link itself.
+    let (_temp, project) = linked_project();
+    fill(&project);
+    let scan = |line: &str| super::scan::scan_with_project_root(line, &project, &project);
+    assert_asks(&[("cat me*/status", "/proc/self", Subtree, Read)], scan);
+    // The second wildcard finds the link, and the third one passes the limit.
+    let (_temp, project) = linked_project();
+    let deep = project.join("d/e");
+    std::fs::create_dir_all(&deep).unwrap();
+    fill(&deep);
+    let scan = |line: &str| super::scan::scan_with_project_root(line, &project, &project);
+    assert_asks(&[("cat */*/*/x", "/proc/self", Subtree, Read)], scan);
 }
 
 /// A pattern for process numbers stands for a process only in `/proc`. In
