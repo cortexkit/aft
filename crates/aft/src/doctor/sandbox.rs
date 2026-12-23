@@ -3,12 +3,9 @@
 
 use cortexkit_doctor::{Evidence, EvidenceValue, Finding, Severity};
 
-/// The commands that make bubblewrap work on Ubuntu 24.04 and newer.
-const UBUNTU_COMMANDS: [&str; 3] = [
-    "sudo apt install bubblewrap apparmor-profiles",
-    "sudo install -m 644 /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/",
-    "sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict",
-];
+/// Makes bubblewrap work on Ubuntu 24.04 and newer. One line for bash, zsh and
+/// fish alike.
+const UBUNTU_COMMAND: &str = r#"sudo sh -c "apt install bubblewrap apparmor-profiles && cd /etc/apparmor.d && cp /usr/share/apparmor/extra-profiles/bwrap-userns-restrict . && apparmor_parser -r bwrap-userns-restrict""#;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Problem {
@@ -62,13 +59,13 @@ fn sandbox_is_off(settings: Option<&str>) -> bool {
 /// is split at its sentences, in reading order. All parts are warnings, because
 /// `ck doctor` only counts findings of a lower severity. It also ends each text
 /// with a full stop, which the backticks keep apart from a command.
-fn describe(problem: Problem, ubuntu_commands: bool) -> Vec<Finding> {
+fn describe(problem: Problem, ubuntu_command: bool) -> Vec<Finding> {
     const WEAKER: &str = "Fonsos' commands are less protected on this computer.";
     let (cause, advice, code) = match problem {
         Problem::Missing => (
             "The program `bubblewrap` is missing.",
             // On such an Ubuntu the package alone doesn't help.
-            (!ubuntu_commands)
+            (!ubuntu_command)
                 .then_some("Install the package `bubblewrap` and run `ck doctor` again."),
             "bubblewrap_missing",
         ),
@@ -103,20 +100,13 @@ fn describe(problem: Problem, ubuntu_commands: bool) -> Vec<Finding> {
             Vec::new(),
         ),
     ];
-    if ubuntu_commands {
-        for (index, command) in UBUNTU_COMMANDS.into_iter().enumerate() {
-            let lead = if index == 0 {
-                "Run these commands, then `ck doctor` again: "
-            } else {
-                ""
-            };
-            findings.push(super::finding(
-                &format!("sandbox.weaker_command_{}", index + 1),
-                Severity::Warning,
-                format!("{lead}`{command}`"),
-                Vec::new(),
-            ));
-        }
+    if ubuntu_command {
+        findings.push(super::finding(
+            "sandbox.weaker_command",
+            Severity::Warning,
+            format!("Run this: `{UBUNTU_COMMAND}`"),
+            Vec::new(),
+        ));
     }
     findings
 }
@@ -192,20 +182,10 @@ mod tests {
             ("sandbox.weaker_effect", EFFECT),
         ];
         if ubuntu {
-            expected.extend([
-                (
-                    "sandbox.weaker_command_1",
-                    "Run these commands, then `ck doctor` again: `sudo apt install bubblewrap apparmor-profiles`",
-                ),
-                (
-                    "sandbox.weaker_command_2",
-                    "`sudo install -m 644 /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/`",
-                ),
-                (
-                    "sandbox.weaker_command_3",
-                    "`sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict`",
-                ),
-            ]);
+            expected.push((
+                "sandbox.weaker_command",
+                "Run this: `sudo sh -c \"apt install bubblewrap apparmor-profiles && cd /etc/apparmor.d && cp /usr/share/apparmor/extra-profiles/bwrap-userns-restrict . && apparmor_parser -r bwrap-userns-restrict\"`",
+            ));
         }
         expected
             .into_iter()
@@ -289,7 +269,7 @@ mod tests {
     }
 
     #[test]
-    fn the_commands_are_only_for_an_ubuntu_with_the_rule() {
+    fn the_command_is_only_for_an_ubuntu_with_the_rule() {
         let ubuntu = "PRETTY_NAME=\"Ubuntu 24.04.1 LTS\"\nID=ubuntu\nID_LIKE=debian\n";
         assert!(restricted_ubuntu(ubuntu, "1\n"));
         assert!(restricted_ubuntu("ID=\"ubuntu\"\n", "1"));
