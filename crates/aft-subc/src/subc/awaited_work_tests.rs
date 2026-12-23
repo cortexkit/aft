@@ -90,6 +90,10 @@ mod bash_background {
         calls: mpsc::UnboundedSender<(Request, Option<SessionScope>)>,
         answer: Answer,
         allow_open: Notify,
+        // Holds an Open as DaemonWire does while its scoped route is opening:
+        // the request is not sent yet, and only the expired grace ends the wait.
+        route_held: AtomicBool,
+        route_reached: Notify,
         listed: parking_lot::Mutex<Vec<String>>,
         cancel_offline: AtomicBool,
         route_refused: AtomicBool,
@@ -120,6 +124,10 @@ mod bash_background {
             scope: Option<&SessionScope>,
             fallback: Option<&CancellationToken>,
         ) -> Result<Vec<u8>, Failure> {
+            if let Some(fallback) = fallback.filter(|_| self.route_held.load(Ordering::SeqCst)) {
+                self.route_reached.notify_one();
+                fallback.cancelled().await;
+            }
             if fallback.is_some_and(CancellationToken::is_cancelled) {
                 return Err(Failure::Transport(
                     "promotion reply sent before Open".into(),
@@ -287,6 +295,8 @@ mod bash_background {
             calls: tx,
             answer,
             allow_open: Notify::new(),
+            route_held: false.into(),
+            route_reached: Notify::new(),
             listed: listed.into(),
             cancel_offline: false.into(),
             route_refused: false.into(),
@@ -735,7 +745,8 @@ mod bash_background {
         // At the reply cutoff there is no grace left to try the provider Open.
         elapsed_ms.store(REPLY_DEADLINE_MS, Ordering::SeqCst);
         timing.reply.fire.notify_one();
-        let promotion = tokio::time::timeout(Duration::from_millis(750), rx.recv()).await;
+        // The state stays locked until this returns, so any reply bypassed it.
+        let promotion = tokio::time::timeout(Duration::from_secs(30), rx.recv()).await;
         drop(unlock_tx);
         holder.await.unwrap();
         let promotion = promotion
@@ -755,6 +766,14 @@ mod bash_background {
         assert!(rx.try_recv().is_err(), "duplicate promotion reply");
     }
 
+    // Reply time that moves only when the test stores a new elapsed value, so a
+    // busy machine cannot use up the promotion grace before a step has run.
+    fn held_reply_budget() -> (&'static AtomicU64, ReplyBudget) {
+        let elapsed_ms = Box::leak(Box::new(AtomicU64::new(0)));
+        let budget = ReplyBudget::new(Instant::now(), None).with_manual_clock(elapsed_ms);
+        (elapsed_ms, budget)
+    }
+
     #[tokio::test]
     async fn subc_bash_worker_promotion_deadline_bypasses_stalled_open() {
         let f = Fixture::new();
@@ -763,25 +782,29 @@ mod bash_background {
         // Drive the deadline explicitly while leaving reply grace for the Open.
         f.ctx
             .update_config(|config| config.foreground_wait_window_ms = 8_000);
-        let (timing, mut rx, mut legacy) =
-            start_deadline_promotion(&f, service.clone(), Instant::now().into());
+        let (elapsed_ms, budget) = held_reply_budget();
+        let (timing, mut rx, mut legacy) = start_deadline_promotion(&f, service.clone(), budget);
         tokio::time::timeout(Duration::from_secs(5), timing.reply.armed.notified())
             .await
             .expect("foreground reply timer did not arm");
         timing.reply.fire.notify_one();
+        // An Open that is not sent within the grace is never sent. Time stands
+        // still until it arrives, however long saving the task state takes.
         let (Request::Open(open), Some(_)) = call(&mut calls).await else {
             panic!("missing scoped Open");
         };
-        let promotion = tokio::time::timeout(Duration::from_millis(750), rx.recv())
-            .await
-            .expect("promotion reply waited for the unanswered Open")
-            .unwrap();
+        elapsed_ms.store(PROMOTION_REPLY_GRACE.as_millis() as u64, Ordering::SeqCst);
+        // Nothing answers the Open, so only the expired grace can release this.
+        let promotion = reply(&mut rx).await;
         let response = promotion.response_for_test();
         assert_eq!(response.data["task_id"], open.key);
         assert_eq!(response.data["status"], "running");
         assert!(
             matches!(call(&mut calls).await, (Request::Open(replay), _) if replay.key == open.key)
         );
+        tokio::time::timeout(Duration::from_secs(5), timing.deadline_detached.notified())
+            .await
+            .expect("background promotion did not finish");
         assert_legacy_promotion_completion(&f, &mut legacy, &open.key).await;
 
         // The original request commits after the reply, with no acknowledgement.
@@ -806,6 +829,39 @@ mod bash_background {
         no_more(&mut calls).await;
         assert!(fake.sealed.lock().contains(&open.key));
         assert_eq!(fake.existing_open_replies.load(Ordering::SeqCst), 1);
+        assert!(legacy.try_recv().is_err(), "duplicate legacy completion");
+        assert!(rx.try_recv().is_err(), "duplicate promotion reply");
+    }
+
+    #[tokio::test]
+    async fn subc_bash_worker_promotion_grace_expiring_before_open_uses_ordinary_completion() {
+        let f = Fixture::new();
+        let (service, fake, mut calls) = fake(Answer::Open, Vec::new());
+        fake.route_held.store(true, Ordering::SeqCst);
+        f.ctx
+            .update_config(|config| config.foreground_wait_window_ms = 8_000);
+        let (elapsed_ms, budget) = held_reply_budget();
+        let (timing, mut rx, mut legacy) = start_deadline_promotion(&f, service, budget);
+        tokio::time::timeout(Duration::from_secs(5), timing.reply.armed.notified())
+            .await
+            .expect("foreground reply timer did not arm");
+        timing.reply.fire.notify_one();
+        tokio::time::timeout(Duration::from_secs(30), fake.route_reached.notified())
+            .await
+            .expect("promotion did not try to open the item");
+        let registry = f.ctx.bash_background();
+        let key = registry.list(0)[0].info.task_id.clone();
+        assert!(registry.has_awaited_open_pending(&key));
+        elapsed_ms.store(PROMOTION_REPLY_GRACE.as_millis() as u64, Ordering::SeqCst);
+        let promotion = reply(&mut rx).await;
+        let response = promotion.response_for_test();
+        assert_eq!(response.data["task_id"], key);
+        assert_eq!(response.data["status"], "running");
+        tokio::time::timeout(Duration::from_secs(5), timing.deadline_detached.notified())
+            .await
+            .expect("background promotion did not finish");
+        assert_legacy_promotion_completion(&f, &mut legacy, &key).await;
+        no_more(&mut calls).await;
         assert!(legacy.try_recv().is_err(), "duplicate legacy completion");
         assert!(rx.try_recv().is_err(), "duplicate promotion reply");
     }
