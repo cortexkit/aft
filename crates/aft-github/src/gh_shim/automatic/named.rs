@@ -62,7 +62,6 @@ const SWITCHES: &[&str] = &[
     "--approve",
     "--auto",
     "--clobber",
-    "--comment",
     "--debug",
     "--delete-branch",
     "--delete-last",
@@ -400,7 +399,8 @@ fn explicit<'a>(words: &[&'a str]) -> Option<(&'a str, bool)> {
 }
 
 /// Whether the flag in front of this word may take it for its value. A single
-/// `-` stands for standard input and is a value itself.
+/// `-` stands for standard input and is a value itself. `--comment` takes one
+/// except in `gh pr review`.
 fn may_be_a_value(words: &[&str], index: usize) -> bool {
     index.checked_sub(1).is_some_and(|before| {
         let before = words[before];
@@ -408,6 +408,7 @@ fn may_be_a_value(words: &[&str], index: usize) -> bool {
             && before != "-"
             && !before.contains('=')
             && !SWITCHES.contains(&before)
+            && !(before == "--comment" && words.contains(&"review"))
     })
 }
 

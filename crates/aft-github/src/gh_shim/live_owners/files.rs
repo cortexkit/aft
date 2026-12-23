@@ -78,8 +78,14 @@ impl LiveOwners {
     /// knows more. The state lock is held, so files are written in the order
     /// the memory changed.
     pub(super) fn publish(&self, state: &mut State) {
-        let _lock = self.path.parent().and_then(lock);
-        self.publish_locked(state);
+        let nothing = !state.view.is_live()
+            && state.known == known::Known::Never
+            && content(&self.path).is_none()
+            && content(&self.path.with_file_name(known::KNOWN_FILE_NAME)).is_none();
+        if !nothing {
+            let _lock = self.path.parent().and_then(lock);
+            self.publish_locked(state);
+        }
         state.disk.fresh = false;
     }
 

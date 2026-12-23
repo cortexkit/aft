@@ -334,8 +334,8 @@ fn decide_command(args: &[OsString], cwd: &Path, bots: &known::Bots, worker: boo
 }
 
 /// Refuse a write to a repository whose bot AFT may not use, where the shim is
-/// on by a setting. No one may write there as the person either, so the operator bypass doesn't
-/// help. A worker's write is refused anyway.
+/// on by a setting. No one may write there as the person either, so the operator
+/// bypass doesn't help. A worker's write is refused anyway.
 fn refuse_unusable(args: &[OsString], paths: &StatePaths) -> Option<i32> {
     let live_owners::OwnerView::Live(Some(list)) = live_owners::view(paths) else {
         return None;

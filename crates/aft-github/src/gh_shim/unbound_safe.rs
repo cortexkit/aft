@@ -62,6 +62,9 @@ pub(super) fn help_requested(args: &[OsString]) -> bool {
     let Some((verb, _, _)) = command_head(args) else {
         return has_exact_flag(args, "--help");
     };
+    if args[0] == "--help" {
+        return true;
+    }
     if !native_commands::built_in(&verb) {
         return false;
     }

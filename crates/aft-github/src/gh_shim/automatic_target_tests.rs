@@ -674,7 +674,6 @@ fn a_read_in_a_bots_checkout_runs_at_once() {
         &["pr", "checkout", "7"],
         &["co", "7"],
         &["co", "--help"],
-        &["land", "--help"],
         &["pr", "create", "--help"],
         &["pr", "merge", "7", "-h"],
         &["api", "--help"],
@@ -694,6 +693,7 @@ fn a_read_in_a_bots_checkout_runs_at_once() {
         &["issue", "comment", "7", "-b", "--help"],
         &["issue", "comment", "7", "--body", "-h"],
         &["pr", "merge", "7", "--squash", "-t", "--help"],
+        &["issue", "close", "7", "--comment", "--help"],
         &["issue", "comment", "7", "-b", "x", "--", "--help"],
         &["some-extension", "--help"],
         &["repo", "set-default", "example/other"],
@@ -758,6 +758,8 @@ fn work_elsewhere_is_possible_from_a_bots_checkout() {
     }
     let unclear: &[&[&str]] = &[
         &["pr", "merge", "7", "--squash", "-d", "-R", "big/x"],
+        // Here, unlike in a review, it takes a value.
+        &["pr", "close", "--comment", "-R", "big/x"],
         &["issue", "comment", "7", "-b", "-Really?"],
         &["issue", "comment", "7", "-b", "-Rbig/x"],
     ];
