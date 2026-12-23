@@ -224,8 +224,9 @@ impl Unfilled {
             .iter()
             .take(SHOWN)
             .map(|entry| match entry {
-                // The refused request is the one that needed the key, so it
-                // speaks for the site when there was one of each.
+                // One key and site get one line. If one request was sent and
+                // another refused, tell about the refused one: it needed the
+                // key, and its line says what to do.
                 Entry::Request {
                     label,
                     host,

@@ -123,7 +123,8 @@ async fn a_name_only_in_the_body_goes_out_with_a_line() {
     );
     let decisions: Vec<_> = vault.audits.lock().iter().map(|r| r.decision).collect();
     assert_eq!(decisions, [secret_rules::audit::Decision::Literal; 2]);
-    // The refused request needed the key, so it speaks for this site now.
+    // After one request that was sent and one that was refused, the one line
+    // for this key and site tells about the refused request.
     assert_eq!(client.request("/outside", bearer(), "")["status"], 403);
     assert_eq!(proxy.saved_key_lines(), [REFUSED]);
 }
@@ -222,7 +223,8 @@ async fn a_refusal_does_not_wait_for_a_person_who_was_asked_about_another_key() 
     client.connect(false);
     let mut headers = bearer();
     headers["x-second"] = json!("{{ck-secret:second}}");
-    // The client gives up after ten seconds, long before the approval clock.
+    // Nobody answers the approval card, which would hold the request for ten
+    // minutes. The client gives up after ten seconds.
     let reply = client.request("/approved", headers, "");
     assert_eq!(reply["status"], 403, "{reply}");
     assert!(server.seen.lock().is_empty());
@@ -379,7 +381,7 @@ fn a_name_or_site_that_spells_a_key_is_scrubbed_in_the_lines_and_the_log() {
         proxy.state.key_unfilled(key, &host, Cause::NoKey, false);
         proxy.state.tunnel_used(&host, 8443);
     });
-    // This name becomes a key only after its line was recorded.
+    // The host in the next line is recorded first and installed as a key later.
     let later = std::str::from_utf8(K2).unwrap();
     proxy.state.key_unfilled("test", later, Cause::NoKey, true);
     proxy.state.install("test", K2).unwrap();

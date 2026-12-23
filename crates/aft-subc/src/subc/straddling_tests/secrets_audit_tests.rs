@@ -932,7 +932,9 @@ fn audit_unfilled_key_is_named_in_every_result_of_the_command() {
                         .collect();
                     let expected: Vec<_> = expected.iter().map(|line| line.as_str()).collect();
                     assert_eq!(lines, expected, "{name} {place}: {text}");
-                    if place != "running" && !expected.is_empty() {
+                    // The notice shortens a command's output, so only the
+                    // full results show the text the line comes after.
+                    if matches!(place, "ended" | "foreground") && !expected.is_empty() {
                         assert!(
                             text.find("done").is_some_and(|done| done < text.find("The saved key").unwrap()),
                             "{name} {place}: {text}"
