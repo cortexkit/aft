@@ -1,0 +1,191 @@
+//! The daemon's two files. Several AFT processes can share a state folder, and
+//! each of them holds the list it read last.
+
+use super::*;
+
+/// What this process knows about the content of the files.
+#[derive(Default)]
+pub(super) struct Disk {
+    /// The bytes it last read or wrote. Others come from another process, or
+    /// from a shell.
+    owners: Option<Vec<u8>>,
+    known: Option<Vec<u8>>,
+    /// Another process's newer list that was left in place, and what this
+    /// process had to write then.
+    left: Option<(Vec<u8>, Option<Vec<u8>>)>,
+}
+
+impl Disk {
+    pub(super) fn load(root: &Path) -> Self {
+        Self {
+            owners: content(&root.join(FILE_NAME)),
+            known: content(&root.join(known::KNOWN_FILE_NAME)),
+            left: None,
+        }
+    }
+}
+
+/// The bytes of a file, or `None` without one. One that can't be read has none
+/// that anyone could have written.
+fn content(path: &Path) -> Option<Vec<u8>> {
+    match fs::read(path) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(_) => Some(Vec::new()),
+    }
+}
+
+fn list_in(bytes: &[u8]) -> Option<Arc<OwnerList>> {
+    match OwnerView::decode(bytes) {
+        OwnerView::Live(list) => list,
+        OwnerView::SignedList => None,
+    }
+}
+
+impl LiveOwners {
+    /// Repair a file that was deleted or changed since the daemon wrote it.
+    /// Shells follow any file they find, also while the signed list decides.
+    pub(crate) fn restore_file(&self) {
+        self.publish(&mut self.state());
+    }
+
+    /// Make the files say what the memory says, except where another process
+    /// knows more. The state lock is held, so files are written in the order
+    /// the memory changed.
+    pub(super) fn publish(&self, state: &mut State) {
+        let known_path = self.path.with_file_name(known::KNOWN_FILE_NAME);
+        let known_there = content(&known_path);
+        if known_there != state.disk.known {
+            let theirs = known_there.as_deref().and_then(list_in);
+            if let Some(theirs) = theirs.filter(|list| newer(list, &state.known)) {
+                state.adopt(&theirs, Instant::now());
+            }
+        }
+        let owners = state.view.encode();
+        if self.leaves_theirs(state, owners.as_ref()) {
+            return;
+        }
+        let known = known::encode(&state.view, &state.known);
+        // What is known must be on disk before the list that said it goes, and
+        // until the list that says it now is there.
+        if known.is_some() {
+            if !Self::store(&known_path, known.as_deref()) {
+                return;
+            }
+            state.disk.known = known.clone();
+        }
+        if !Self::store(&self.path, owners.as_deref()) {
+            return;
+        }
+        state.disk.owners = owners;
+        state.disk.left = None;
+        // Without a list of its own, this process can't say that the file of
+        // another one is out of date.
+        let own = known_there == state.disk.known;
+        if known.is_none() && (own || matches!(state.view, OwnerView::Live(Some(_)))) {
+            Self::store(&known_path, None);
+            state.disk.known = None;
+        }
+    }
+
+    /// Whether the first file is another process's and must stay.
+    fn leaves_theirs(&self, state: &mut State, wanted: Option<&Vec<u8>>) -> bool {
+        let Some(there) = content(&self.path) else {
+            return false;
+        };
+        if state.disk.owners.as_ref() == Some(&there) || wanted == Some(&there) {
+            return false;
+        }
+        let theirs = list_in(&there);
+        if !state.view.is_live() {
+            // Only Service Connections can say that its list no longer counts.
+            // The bots in it stay known then.
+            if let Some(theirs) = &theirs {
+                state.adopt(theirs, Instant::now());
+            }
+            return state.describe_applied == 0;
+        }
+        let ours = match &state.view {
+            OwnerView::Live(Some(list)) => Some(Arc::clone(list)),
+            _ => None,
+        };
+        let Some(theirs) = theirs.filter(|theirs| {
+            ours.as_ref()
+                .is_none_or(|ours| theirs.generation > ours.generation)
+        }) else {
+            return false;
+        };
+        // Since it was left, Service Connections answered with something else,
+        // or confirmed the older list.
+        let confirmed = ours.is_some_and(|ours| state.known == known::Known::List(ours));
+        let answered =
+            state.disk.left.as_ref().is_some_and(|(left, then)| {
+                *left == there && (confirmed || then.as_ref() != wanted)
+            });
+        if answered {
+            return false;
+        }
+        state.adopt(&theirs, Instant::now());
+        state.disk.left = Some((there, wanted.cloned()));
+        true
+    }
+
+    fn store(path: &Path, bytes: Option<&[u8]>) -> bool {
+        let result = match bytes {
+            None => match fs::remove_file(path) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+                _ => Ok(()),
+            },
+            Some(bytes) if bytes.len() as u64 > MAX_FILE_BYTES => {
+                Err(io::Error::other("the list exceeds the file's size limit"))
+            }
+            Some(bytes) => Self::replace_file(path, bytes),
+        };
+        if let Err(error) = &result {
+            crate::slog_warn!("gh_shim: could not update {}: {error}", path.display());
+        }
+        result.is_ok()
+    }
+
+    fn replace_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if fs::read(path).is_ok_and(|current| current == bytes) {
+            return Ok(());
+        }
+        if let Some(root) = path.parent() {
+            crate::private_storage::create_dir_all(root)?;
+        }
+        // Other shells may read the file now, so it appears in one rename.
+        let temporary = path.with_extension(format!(
+            "{}-{}.tmp",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let result = write_new(&temporary, bytes).and_then(|()| fs::rename(&temporary, path));
+        if result.is_err() {
+            let _ = fs::remove_file(&temporary);
+        }
+        result
+    }
+}
+
+fn newer(list: &OwnerList, known: &known::Known) -> bool {
+    match known {
+        known::Known::Never => true,
+        known::Known::List(own) => list.generation > own.generation,
+        known::Known::Lost => false,
+    }
+}
+
+pub(super) fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut options = crate::private_storage::options();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let mut file = options.open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}

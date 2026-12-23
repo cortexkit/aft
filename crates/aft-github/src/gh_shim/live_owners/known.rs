@@ -43,9 +43,38 @@ pub(in crate::gh_shim) struct Bots {
 }
 
 impl Bots {
+    /// AFT gives a shell the mark only while it knows a bot. Without a record
+    /// here, the two contradict each other, and any repository may have one.
     pub(in crate::gh_shim) fn read(root: &Path) -> Self {
         let (view, known) = load(root);
+        let known = match known {
+            Known::Never => Known::Lost,
+            known => known,
+        };
         Self { view, known }
+    }
+
+    pub(in crate::gh_shim) fn has(&self, repository: &str) -> bool {
+        self.of(repository) != Bot::None
+    }
+
+    /// Whether any repository may have a bot.
+    pub(in crate::gh_shim) fn lost(&self) -> bool {
+        self.known == Known::Lost
+    }
+
+    /// Every repository that is known by its name to have a bot.
+    pub(in crate::gh_shim) fn names(&self) -> impl Iterator<Item = &str> {
+        let listed = match &self.view {
+            OwnerView::Live(Some(list)) => Some(list),
+            _ => None,
+        };
+        let known = match &self.known {
+            Known::List(list) => Some(list),
+            _ => None,
+        };
+        let lists = listed.into_iter().chain(known);
+        lists.flat_map(|list| list.owners.keys().map(String::as_str))
     }
 
     pub(in crate::gh_shim) fn any(&self) -> bool {
@@ -60,7 +89,8 @@ impl Bots {
 pub(super) fn bot_of(view: &OwnerView, known: &Known, repository: &str) -> Bot {
     match (view, known) {
         (OwnerView::Live(Some(list)), _) if list.owner(repository).is_some() => Bot::Listed,
-        (_, Known::Lost) => Bot::Unread,
+        // Service Connections decides, but it never answered with a list.
+        (_, Known::Lost) | (OwnerView::Live(None), Known::Never) => Bot::Unread,
         (_, Known::List(list)) if list.owner(repository).is_some() => Bot::Unread,
         _ => Bot::None,
     }
@@ -70,7 +100,7 @@ pub(super) fn any(view: &OwnerView, known: &Known) -> bool {
     let listed = |list: &OwnerList| !list.owners.is_empty();
     matches!(view, OwnerView::Live(Some(list)) if listed(list))
         || match known {
-            Known::Never => false,
+            Known::Never => matches!(view, OwnerView::Live(None)),
             Known::List(list) => listed(list),
             Known::Lost => true,
         }
@@ -85,11 +115,11 @@ pub(super) fn load(root: &Path) -> (OwnerView, Known) {
         (OwnerView::Live(Some(list)), Known::List(known)) if known.generation > list.generation => {
             Known::List(known)
         }
+        // It held more than the first file says, and that can't be read.
+        (OwnerView::Live(Some(_)), Known::Lost) => Known::Lost,
         (OwnerView::Live(Some(list)), _) => Known::List(Arc::clone(list)),
         // A file that is damaged, or in a format this build doesn't know.
-        (_, Known::Never) if path.symlink_metadata().is_ok() && !says_none_was_read(&path) => {
-            Known::Lost
-        }
+        (_, Known::Never) if !is_absent(&path) && !says_none_was_read(&path) => Known::Lost,
         (_, stored) => stored,
     };
     (view, known)
@@ -107,11 +137,17 @@ fn says_none_was_read(path: &Path) -> bool {
         })
 }
 
-fn read(path: &Path) -> Known {
+/// Only a file that surely isn't there says that nothing was recorded.
+fn is_absent(path: &Path) -> bool {
+    path.symlink_metadata()
+        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+}
+
+pub(super) fn read(path: &Path) -> Known {
     match OwnerView::read(path) {
         OwnerView::Live(Some(list)) => Known::List(list),
         // A damaged file, one in a newer format, or the record of a loss.
-        _ if path.symlink_metadata().is_ok() => Known::Lost,
+        _ if !is_absent(path) => Known::Lost,
         _ => Known::Never,
     }
 }
@@ -128,30 +164,57 @@ pub(super) fn encode(view: &OwnerView, known: &Known) -> Option<Vec<u8>> {
     }
 }
 
+/// An older list than the last one, and since when it is the answer.
+pub(super) type Older = (Instant, Arc<OwnerList>);
+
 impl State {
     /// Take over a list that Service Connections just answered with.
     pub(super) fn learn(&mut self, list: &Arc<OwnerList>, now: Instant) {
         if let Known::List(last) = &self.known {
-            let since = *self.older_since.get_or_insert(now);
-            if list.generation < last.generation
-                && now.saturating_duration_since(since) < OLDER_LIST_HOLDS_AFTER
-            {
-                let mut owners = last.owners.clone();
-                owners.extend(list.owners.clone());
-                self.known = Known::List(Arc::new(OwnerList {
-                    generation: last.generation,
-                    owners,
-                }));
-                return;
+            if list.generation < last.generation {
+                // Another answer than before has to be confirmed itself.
+                let since = match &self.older {
+                    Some((since, older)) if older == list => *since,
+                    _ => now,
+                };
+                self.older = Some((since, Arc::clone(list)));
+                if now.saturating_duration_since(since) < OLDER_LIST_HOLDS_AFTER {
+                    self.known = Known::List(Arc::new(joined(last, list)));
+                    return;
+                }
             }
         }
-        self.older_since = None;
+        self.older = None;
         self.known = Known::List(Arc::clone(list));
+    }
+
+    /// Take over what another AFT process recorded. Like every newer list than
+    /// the one in force, it holds until Service Connections confirms that one.
+    pub(super) fn adopt(&mut self, theirs: &Arc<OwnerList>, now: Instant) {
+        match &self.known {
+            Known::Lost => return,
+            Known::Never => self.known = Known::List(Arc::clone(theirs)),
+            Known::List(last) => self.known = Known::List(Arc::new(joined(last, theirs))),
+        }
+        if let (None, OwnerView::Live(Some(list))) = (&self.older, &self.view) {
+            self.older = Some((now, Arc::clone(list)));
+        }
     }
 
     /// Whether an older list has waited long enough to be confirmed.
     pub(super) fn older_list_due(&self, now: Instant) -> bool {
-        self.older_since
-            .is_some_and(|since| now.saturating_duration_since(since) >= OLDER_LIST_HOLDS_AFTER)
+        self.older.as_ref().is_some_and(|(since, _)| {
+            now.saturating_duration_since(*since) >= OLDER_LIST_HOLDS_AFTER
+        })
+    }
+}
+
+/// Every bot of both lists, with the higher generation.
+fn joined(one: &OwnerList, other: &OwnerList) -> OwnerList {
+    let mut owners = one.owners.clone();
+    owners.extend(other.owners.clone());
+    OwnerList {
+        generation: one.generation.max(other.generation),
+        owners,
     }
 }

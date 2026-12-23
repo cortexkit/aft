@@ -162,7 +162,7 @@ pub(super) fn delegate(
     args: &[OsString],
     relay: &relay_client::CommandRelay,
 ) -> i32 {
-    if guard.is_none() && automatic::active() {
+    if guard.is_none() && automatic::active() && !automatic::worker_marked() {
         // Without the shim nothing would check this command either. Asking the
         // daemon about its session could hold it up for no reason.
         return match resolve_real_gh(&executing_image()) {

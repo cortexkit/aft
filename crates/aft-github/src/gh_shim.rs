@@ -410,6 +410,8 @@ const READ_ONLY_ACTION_TUPLES: &[&str] = &[
     "search code",
     "search commits",
     "cache list",
+    "discussion list",
+    "discussion view",
 ];
 /// Commands that may pass through to upstream `gh` even when the repository
 /// they name has no bot binding. The shim allows the tuples listed here,

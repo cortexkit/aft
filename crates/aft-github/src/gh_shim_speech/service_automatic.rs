@@ -39,7 +39,7 @@ pub(super) fn prepare(context: &LaunchContext) -> PreparedLaunch {
     let owners = live_owners::for_daemon();
     let starts_at_a_bot =
         crate::gh_shim::ticket_repository_snapshot(Path::new(&context.seed.project_root))
-            .is_some_and(|repository| owners.knows_bot_of(&repository));
+            .is_some_and(|repository| owners.names_bot_of(&repository));
     let prepared = if starts_at_a_bot {
         context.prepare_now(true)
     } else {

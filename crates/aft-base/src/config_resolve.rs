@@ -2583,11 +2583,11 @@ fn merge_trusted_config(base: &mut RawAftConfig, override_config: RawAftConfig) 
         base.backup = override_config.backup;
     }
     if let Some(mut github) = override_config.github {
-        // The block replaces the base block, but an explicit "off" there must
-        // not turn into "not set", which would switch the shim on.
-        if github.shim.is_none() && base.github.as_ref().and_then(|base| base.shim) == Some(false) {
-            github.shim = Some(false);
-        }
+        // The block replaces the base block, but an explicit setting there must
+        // not turn into "not set", which is a state of its own.
+        github.shim = github
+            .shim
+            .or_else(|| base.github.as_ref().and_then(|base| base.shim));
         base.github = Some(github);
     }
     if override_config.gh_shim.is_some() {
@@ -6957,7 +6957,11 @@ mod tests {
                 r#"{"harnesses":{"opencode":{"github":{"shim":true}}}}"#,
                 (true, false),
             ),
-            // A harness block replaces the base block, but not an explicit "off".
+            // A harness block replaces the base block, but not an explicit setting.
+            (
+                r#"{"github":{"shim":true},"harnesses":{"opencode":{"github":{"read":true}}}}"#,
+                (true, false),
+            ),
             (
                 r#"{"github":{"shim":false},"harnesses":{"opencode":{"github":{"read":true}}}}"#,
                 (false, false),

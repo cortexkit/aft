@@ -112,6 +112,15 @@ pub(in crate::gh_shim) fn other_remote(command: &str, repository: &str) -> Strin
     )
 }
 
+/// The refusal of a write whose repository can't be told while bots are known.
+/// `like` is the bot's repository that a remote's name matches.
+pub(in crate::gh_shim) fn target_unread(command: &str, like: Option<&str>) -> String {
+    let name = like.unwrap_or("owner/name");
+    format!(
+        "AFT can't tell which repository `{command}` would write to, and it may be one with a GitHub bot. Nothing was sent. Name the repository and run it again: GH_REPO={name}."
+    )
+}
+
 /// The refusal of a bot write by another agent than the bot's own. `owner` is
 /// that agent's id: Service Connections lists no name.
 pub(crate) fn belongs_to_another(repository: &str, owner: &str) -> String {

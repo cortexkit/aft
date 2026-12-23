@@ -14,7 +14,7 @@ pub(super) const CONFIG_CHANGES: &str = "gh configuration changes are not availa
 
 // Core commands and built-in help topics registered by gh, not official
 // extension stubs or names resolved by looking up the user's gh config.
-fn built_in(verb: &str) -> bool {
+pub(super) fn built_in(verb: &str) -> bool {
     matches!(
         verb,
         "alias"
@@ -26,6 +26,7 @@ fn built_in(verb: &str) -> bool {
             | "codespace"
             | "completion"
             | "config"
+            | "discussion"
             | "environment"
             | "exit-codes"
             | "extension"

@@ -1,4 +1,4 @@
-//! Which repository `gh` itself would act on.
+//! Which repository `gh` itself would take from the checkout.
 //!
 //! In a checkout with several remotes the governed path reads `origin`, while
 //! `gh` prefers the repository chosen with `gh repo set-default` and then the
@@ -6,62 +6,146 @@
 //! command alone or not, so it must follow `gh`: in a fork's checkout, a
 //! comment goes to the original repository.
 
+use super::super::repo_scope::{address, repository_path_key, Address};
+use super::named::last_two;
 use super::*;
 
-pub(super) enum Target {
-    /// The command, or `GH_REPO`, names it.
-    Named(String),
-    /// Nothing names it, so `gh` takes it from the checkout.
-    Checkout { gh: String, origin: Option<String> },
-    /// Nothing on github.com can be told.
-    Nothing,
+#[derive(Debug, Eq, PartialEq)]
+pub(super) enum Checkout {
+    /// `gh` takes this repository.
+    Of { gh: String, origin: Option<String> },
+    /// `gh` may take this repository, which has a bot: a remote has its name on
+    /// a host that can be an SSH alias for github.com.
+    Maybe(String),
+    /// There is a checkout, but git can't read it.
+    Unreadable,
+    /// No checkout, or none of github.com.
+    None,
 }
 
-pub(super) fn find(args: &[OsString], cwd: &Path, has_bot: &dyn Fn(&str) -> bool) -> Target {
-    let target = TargetRepository::from_invocation(args);
-    // A new repository or a fork isn't the one the command runs in, and its
-    // name says nothing about a bot. Such a command follows the checkout.
-    let on_account =
-        invocation_verb(args).is_some_and(|tuple| ACCOUNT_WRITE_TUPLES.contains(&tuple.as_str()));
-    if let Some(named) = target.named().filter(|_| !on_account) {
-        return canonical_repository_key(named).map_or(Target::Nothing, Target::Named);
+/// A repository as a remote or a stored choice names it.
+#[derive(Clone)]
+enum Named {
+    GitHub(String),
+    /// On an unknown host, with the repository its last two parts would name.
+    OtherHost(Option<String>),
+}
+
+impl Named {
+    /// A stored choice, which is `owner/name` with or without a host.
+    fn choice(value: &str) -> Option<Self> {
+        match address(value) {
+            Address::OtherHost(path) => Some(Self::OtherHost(last_two(path))),
+            _ => canonical_repository_key(value).map(Self::GitHub),
+        }
     }
-    let remotes = remotes(cwd);
-    let origin = remotes
-        .iter()
-        .find(|remote| remote.name == "origin")
-        .map(|remote| remote.repository.clone());
-    // Without any bot among them it doesn't matter which one `gh` takes.
-    if !remotes.iter().any(|remote| has_bot(&remote.repository)) && !has_other_default(cwd) {
-        return Target::Nothing;
-    }
-    match chosen(cwd, &remotes, has_bot) {
-        Some(gh) => Target::Checkout { gh, origin },
-        None => Target::Nothing,
+
+    /// The address of a remote. A folder on this computer is no github.com
+    /// repository, although it can look like `owner/name`.
+    fn remote(url: &str) -> Self {
+        match address(url) {
+            Address::GitHub(path) => {
+                let path = aft_base::percent_decode::percent_decode(path);
+                path.as_deref()
+                    .and_then(repository_path_key)
+                    .map_or(Self::OtherHost(None), Self::GitHub)
+            }
+            Address::OtherHost(path) | Address::Path(path) => Self::OtherHost(last_two(path)),
+        }
     }
 }
 
 struct Remote {
     name: String,
-    repository: String,
+    repository: Named,
 }
 
-/// The github.com remotes in the order `gh` prefers them.
-fn remotes(cwd: &Path) -> Vec<Remote> {
+pub(super) fn checkout(cwd: &Path, has_bot: &dyn Fn(&str) -> bool) -> Checkout {
+    let Some(remotes) = remotes(cwd) else {
+        return if inside_a_checkout(cwd) {
+            Checkout::Unreadable
+        } else {
+            Checkout::None
+        };
+    };
+    let Some(defaults) = defaults(cwd) else {
+        return Checkout::Unreadable;
+    };
+    // The stored choice comes first. `gh` ignores a remote whose host it
+    // doesn't know, so behind such a remote the next one can count.
+    let mut candidates = Vec::new();
+    for remote in &remotes {
+        let Some((_, value)) = defaults.iter().find(|(name, _)| *name == remote.name) else {
+            continue;
+        };
+        let chosen = match value.as_str() {
+            "base" => Some(remote.repository.clone()),
+            named => Named::choice(named),
+        };
+        match (chosen, &remote.repository) {
+            (None, _) => return Checkout::Unreadable,
+            (Some(Named::GitHub(repository)), Named::OtherHost(_)) => {
+                candidates.push(Named::OtherHost(Some(repository)));
+            }
+            (Some(chosen), _) => candidates.push(chosen),
+        }
+    }
+    let chosen = candidates.len();
+    candidates.extend(remotes.iter().map(|remote| remote.repository.clone()));
+    let origin = remotes
+        .iter()
+        .find(|remote| remote.name == "origin")
+        .and_then(|remote| match &remote.repository {
+            Named::GitHub(repository) => Some(repository.clone()),
+            Named::OtherHost(_) => None,
+        });
+    let mut first = None;
+    for (index, candidate) in candidates.into_iter().enumerate() {
+        match candidate {
+            Named::OtherHost(Some(like)) if has_bot(&like) => return Checkout::Maybe(like),
+            Named::OtherHost(_) => {}
+            Named::GitHub(gh) => {
+                // In a terminal `gh` asks which remote to use when none was
+                // chosen, so any of them can be it.
+                let asks = index >= chosen
+                    && std::io::IsTerminal::is_terminal(&std::io::stdin())
+                    && !has_bot(&gh);
+                if !asks {
+                    return Checkout::Of { gh, origin };
+                }
+                first.get_or_insert(gh);
+            }
+        }
+    }
+    first.map_or(Checkout::None, |gh| Checkout::Of { gh, origin })
+}
+
+/// The remotes in the order `gh` prefers them, or `None` when git fails.
+fn remotes(cwd: &Path) -> Option<Vec<Remote>> {
     let mut remotes: Vec<Remote> = Vec::new();
-    for line in git(cwd, &["remote", "-v"]).lines() {
-        let mut parts = line.split_whitespace();
-        let (Some(name), Some(url)) = (parts.next(), parts.next()) else {
+    for line in git(cwd, &["remote", "-v"])?.lines() {
+        let Some((name, url)) = line.split_once('\t') else {
             continue;
         };
-        let Some(repository) = canonical_repository_key(url) else {
+        let url = url.trim_end_matches(" (fetch)").trim_end_matches(" (push)");
+        // An address that is no repository at all can't be one `gh` takes.
+        let Some(repository) = Named::read(url) else {
             continue;
         };
-        if !remotes.iter().any(|remote| remote.name == name) {
-            remotes.push(Remote {
+        match remotes.iter_mut().find(|remote| remote.name == name) {
+            None => remotes.push(Remote {
                 name: name.to_string(),
                 repository,
-            });
+            }),
+            // `gh` uses the push address when the other one isn't github.com.
+            Some(remote) => {
+                if matches!(
+                    (&remote.repository, &repository),
+                    (Named::OtherHost(_), Named::GitHub(_))
+                ) {
+                    remote.repository = repository;
+                }
+            }
         }
     }
     remotes.sort_by_key(|remote| match remote.name.to_ascii_lowercase().as_str() {
@@ -70,53 +154,41 @@ fn remotes(cwd: &Path) -> Vec<Remote> {
         "origin" => 2,
         _ => 3,
     });
-    remotes
+    Some(remotes)
 }
 
 /// `gh repo set-default` stores `base` at the chosen remote, or the name of a
 /// repository that is no remote.
-fn defaults(cwd: &Path) -> Vec<(String, String)> {
-    git(
+fn defaults(cwd: &Path) -> Option<Vec<(String, String)>> {
+    let stored = git(
         cwd,
         &["config", "--get-regexp", r"^remote\..*\.gh-resolved$"],
+    )?;
+    Some(
+        stored
+            .lines()
+            .filter_map(|line| {
+                let (key, value) = line.split_once(".gh-resolved ")?;
+                let name = key.strip_prefix("remote.")?;
+                Some((name.to_string(), value.trim().to_string()))
+            })
+            .collect(),
     )
-    .lines()
-    .filter_map(|line| {
-        let (key, value) = line.split_once(' ')?;
-        let name = key.strip_prefix("remote.")?.strip_suffix(".gh-resolved")?;
-        Some((name.to_string(), value.trim().to_string()))
-    })
-    .collect()
 }
 
-fn has_other_default(cwd: &Path) -> bool {
-    defaults(cwd).iter().any(|(_, value)| value != "base")
+fn inside_a_checkout(cwd: &Path) -> bool {
+    std::env::var_os("GIT_DIR").is_some()
+        || cwd
+            .ancestors()
+            .any(|dir| dir.join(".git").symlink_metadata().is_ok())
 }
 
-fn chosen(cwd: &Path, remotes: &[Remote], has_bot: &dyn Fn(&str) -> bool) -> Option<String> {
-    let defaults = defaults(cwd);
-    for remote in remotes {
-        if let Some((_, value)) = defaults.iter().find(|(name, _)| *name == remote.name) {
-            return match value.as_str() {
-                "base" => Some(remote.repository.clone()),
-                named => canonical_repository_key(named),
-            };
-        }
-    }
-    let first = &remotes.first()?.repository;
-    if !has_bot(first) && std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-        // In a terminal `gh` asks which one to use, so any of them can be it.
-        if let Some(bot) = remotes.iter().find(|remote| has_bot(&remote.repository)) {
-            return Some(bot.repository.clone());
-        }
-    }
-    Some(first.clone())
-}
-
-fn git(cwd: &Path, args: &[&str]) -> String {
+/// What git prints, or `None` when it fails. That a setting doesn't exist (exit
+/// code 1) is an empty answer.
+fn git(cwd: &Path, args: &[&str]) -> Option<String> {
     use crate::process_spawn::CommandExt as _;
     if !crate::developer_tools::git_usable() {
-        return String::new();
+        return None;
     }
     crate::effective_path::new_command("git")
         .build()
@@ -127,7 +199,6 @@ fn git(cwd: &Path, args: &[&str]) -> String {
         .stderr(std::process::Stdio::null())
         .output_locked()
         .ok()
-        .filter(|output| output.status.success())
-        .and_then(|output| String::from_utf8(output.stdout).ok())
-        .unwrap_or_default()
+        .filter(|output| matches!(output.status.code(), Some(0 | 1)))
+        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
 }

@@ -28,6 +28,7 @@ use super::{
 };
 use crate::gh_shim_relay::facade_reply;
 
+mod files;
 pub(super) mod known;
 mod texts;
 mod unread;
@@ -318,8 +319,9 @@ impl Observed {
 struct State {
     view: OwnerView,
     known: known::Known,
-    /// Since when Service Connections answers with an older list than the last.
-    older_since: Option<Instant>,
+    /// The answer of Service Connections while it is older than the last list.
+    older: Option<known::Older>,
+    disk: files::Disk,
     /// `role.describe` calls are numbered when they are sent, so an answer
     /// that arrives after a newer one cannot change the mode back.
     describes_sent: u64,
@@ -353,11 +355,13 @@ static OWNERS: LazyLock<Mutex<HashMap<PathBuf, Arc<LiveOwners>>>> = LazyLock::ne
 pub(crate) fn for_root(root: &Path) -> Arc<LiveOwners> {
     let mut owners = OWNERS.lock().unwrap_or_else(PoisonError::into_inner);
     Arc::clone(owners.entry(root.to_path_buf()).or_insert_with(|| {
+        let disk = files::Disk::load(root);
         let (view, known) = known::load(root);
         Arc::new(LiveOwners {
             state: Mutex::new(State {
                 view,
                 known,
+                disk,
                 ..State::default()
             }),
             path: root.join(FILE_NAME),
@@ -392,7 +396,7 @@ pub fn decide_for_test(root: &Path, file: Option<&Value>) {
     if let OwnerView::Live(Some(list)) = state.view.clone() {
         state.learn(&list, Instant::now());
     }
-    owners.publish(&state);
+    owners.publish(&mut state);
 }
 
 /// Make the newest description of a state directory a failed one.
@@ -430,6 +434,14 @@ impl LiveOwners {
         known::bot_of(&state.view, &state.known, repository) != known::Bot::None
     }
 
+    /// The same, where it is known by its name.
+    pub(crate) fn names_bot_of(&self, repository: &str) -> bool {
+        let state = self.state();
+        let names = |list: &OwnerList| list.owner(repository).is_some();
+        matches!(&state.view, OwnerView::Live(Some(list)) if names(list))
+            || matches!(&state.known, known::Known::List(list) if names(list))
+    }
+
     pub(crate) fn has_list(&self) -> bool {
         matches!(self.state().view, OwnerView::Live(Some(_)))
     }
@@ -457,13 +469,13 @@ impl LiveOwners {
                 );
                 state.view = OwnerView::SignedList;
                 state.settled.clear();
-                self.publish(&state);
+                self.publish(&mut state);
             }
         } else if !state.view.is_live() {
             // Say so before the first list is read: until then, the owner of a
             // repository isn't known and must not come from the signed list.
             state.view = OwnerView::Live(None);
-            self.publish(&state);
+            self.publish(&mut state);
         }
         offered
     }
@@ -513,7 +525,8 @@ impl LiveOwners {
             OwnerView::SignedList => false,
             OwnerView::Live(None) => true,
             OwnerView::Live(Some(list)) => {
-                state.older_list_due(now)
+                state.known == known::Known::Lost
+                    || state.older_list_due(now)
                     || list.generation != observed.generation
                     || (list.rows_of(&observed.agent) != observed.rows
                         && !state
@@ -578,81 +591,8 @@ impl LiveOwners {
                 }
             }
         }
-        self.publish(&state);
+        self.publish(&mut state);
     }
-
-    /// Repair a file that was deleted or changed since the daemon wrote it, and
-    /// remove one that it never wrote. Shells follow any file they find, also
-    /// while the signed list decides.
-    pub(crate) fn restore_file(&self) {
-        self.publish(&self.state());
-    }
-
-    /// Make the file say what the memory says. The state lock is held, so files
-    /// are written in the order the memory changed.
-    fn publish(&self, state: &State) {
-        let known = known::encode(&state.view, &state.known);
-        // What is known must be on disk before the list that said it goes, and
-        // until the list that says it now is there.
-        let known_path = self.path.with_file_name(known::KNOWN_FILE_NAME);
-        if known.is_some() {
-            Self::store(&known_path, known.as_deref());
-            Self::store(&self.path, state.view.encode().as_deref());
-        } else if Self::store(&self.path, state.view.encode().as_deref()) {
-            Self::store(&known_path, None);
-        }
-    }
-
-    fn store(path: &Path, bytes: Option<&[u8]>) -> bool {
-        let result = match bytes {
-            None => match fs::remove_file(path) {
-                Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-                _ => Ok(()),
-            },
-            Some(bytes) if bytes.len() as u64 > MAX_FILE_BYTES => {
-                Err(io::Error::other("the list exceeds the file's size limit"))
-            }
-            Some(bytes) => Self::replace_file(path, bytes),
-        };
-        if let Err(error) = &result {
-            crate::slog_warn!("gh_shim: could not update {}: {error}", path.display());
-        }
-        result.is_ok()
-    }
-
-    fn replace_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        if fs::read(path).is_ok_and(|current| current == bytes) {
-            return Ok(());
-        }
-        if let Some(root) = path.parent() {
-            crate::private_storage::create_dir_all(root)?;
-        }
-        // Other shells may read the file now, so it appears in one rename.
-        let temporary = path.with_extension(format!(
-            "{}-{}.tmp",
-            std::process::id(),
-            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        let result = write_new(&temporary, bytes).and_then(|()| fs::rename(&temporary, path));
-        if result.is_err() {
-            let _ = fs::remove_file(&temporary);
-        }
-        result
-    }
-}
-
-fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut options = crate::private_storage::options();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
-    }
-    let mut file = options.open(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()
 }
 
 /// Give a worker's shell its own copy, written from the daemon's memory. When
@@ -660,7 +600,7 @@ fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
 #[cfg(unix)]
 pub(super) fn seed_worker(source: &Path, worker: &Path) -> io::Result<()> {
     match for_root(source).view().encode() {
-        Some(bytes) => write_new(&worker.join(FILE_NAME), &bytes),
+        Some(bytes) => files::write_new(&worker.join(FILE_NAME), &bytes),
         None => Ok(()),
     }
 }

@@ -30,7 +30,9 @@ impl StatePaths {
 
     pub(super) fn process_root() -> PathBuf {
         gh_shim_state_dir_from(
-            crate::environment::non_empty_os_var(GH_SHIM_STATE_DIR_ENV).as_deref(),
+            crate::environment::non_empty_os_var(GH_SHIM_STATE_DIR_ENV)
+                .or_else(|| super::automatic::state_dir().map(Into::into))
+                .as_deref(),
             crate::environment::non_empty_os_var("XDG_STATE_HOME").as_deref(),
             crate::environment::non_empty_os_var("HOME").as_deref(),
         )

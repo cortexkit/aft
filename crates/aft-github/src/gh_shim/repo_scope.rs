@@ -1,28 +1,84 @@
 use super::{gh_repo_env, Path, TargetRepository};
 
-pub(super) fn canonical_repository_key(value: &str) -> Option<String> {
-    let remote = value.trim().trim_end_matches('/');
-    let path = if let Some(path) = [
-        "https://github.com/",
-        "http://github.com/",
-        "ssh://git@github.com/",
-        "git://github.com/",
-        "git@github.com:",
-        "github.com/",
-    ]
-    .iter()
-    .find_map(|prefix| remote.strip_prefix(prefix))
+/// Where a repository address points, read as upstream `gh` reads it.
+#[derive(Debug, Eq, PartialEq)]
+pub(super) enum Address<'a> {
+    /// The path behind a spelling of github.com.
+    GitHub(&'a str),
+    /// The path on any other host. That host can still be github.com under a
+    /// name from the user's SSH configuration.
+    OtherHost(&'a str),
+    /// No host is named.
+    Path(&'a str),
+}
+
+pub(super) fn address(value: &str) -> Address<'_> {
+    let value = value.trim();
+    let (authority, path) = if let Some((scheme, rest)) = value.split_once("://") {
+        let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+        let known = ["https", "http", "ssh", "git", "git+ssh", "git+https"]
+            .iter()
+            .any(|known| scheme.eq_ignore_ascii_case(known));
+        if !known {
+            return Address::OtherHost(path);
+        }
+        (authority, path)
+    } else if let Some((host, path)) = value
+        .split_once(':')
+        .filter(|(host, _)| !host.contains('/'))
     {
-        path
-    } else if remote.contains("://") || remote.contains('@') || remote.contains(':') {
-        // Repository bindings identify GitHub repositories. A foreign remote is
-        // intentionally unmapped rather than treated as an owner/name string.
-        return None;
+        (host, path)
     } else {
-        remote
+        // `HOST/OWNER/REPO`, as `--repo` and `GH_REPO` accept it.
+        return match value.split_once('/') {
+            Some((host, path)) if is_github(host) => Address::GitHub(path),
+            Some((_, path))
+                if path.trim_matches('/').split('/').count() == 2 && !value.starts_with('/') =>
+            {
+                Address::OtherHost(path)
+            }
+            _ => Address::Path(value),
+        };
+    };
+    if is_github(authority) {
+        Address::GitHub(path)
+    } else {
+        Address::OtherHost(path)
     }
-    .trim_end_matches(".git")
-    .trim_matches('/');
+}
+
+/// Upstream ignores the user, the port, letter case and `www.`, and takes
+/// GitHub's SSH host for port 443 as github.com.
+fn is_github(authority: &str) -> bool {
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    let host = match host.split_once(':') {
+        Some((host, port)) if port.bytes().all(|byte| byte.is_ascii_digit()) => host,
+        Some(_) => return false,
+        None => host,
+    };
+    let host = host.trim_end_matches('.');
+    ["github.com", "www.github.com", "ssh.github.com"]
+        .iter()
+        .any(|known| host.eq_ignore_ascii_case(known))
+}
+
+/// Canonical `owner/name` of a github.com repository, or `None` for another
+/// host or anything that is no repository.
+pub(super) fn canonical_repository_key(value: &str) -> Option<String> {
+    match address(value) {
+        Address::GitHub(path) | Address::Path(path) => repository_path_key(path),
+        // Bindings identify GitHub repositories. A foreign remote is
+        // intentionally unmapped rather than treated as an owner/name string.
+        Address::OtherHost(_) => None,
+    }
+}
+
+/// Canonical `owner/name` of a path that consists of just these two parts.
+pub(super) fn repository_path_key(path: &str) -> Option<String> {
+    let path = path
+        .trim_matches('/')
+        .trim_end_matches(".git")
+        .trim_matches('/');
     let mut parts = path.split('/');
     let owner = parts.next()?;
     let repository = parts.next()?;
