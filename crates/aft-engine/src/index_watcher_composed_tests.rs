@@ -132,6 +132,9 @@ mod folder_errors {
         assert!(!ctx.watcher_runtime_active());
     }
 
+    #[cfg(target_os = "linux")]
+    mod closed_mount_tests;
+
     // Windows has no permission bits that make a folder unreadable.
     #[cfg(unix)]
     mod unreadable {

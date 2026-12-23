@@ -1143,7 +1143,8 @@ fn watch_new_tree(
         // While a directory was on the list, a watched one below it can have got
         // a child that nobody saw. So a retry walks the full tree.
         let retried = below_retried || uncovered.borrow().contains(&directory);
-        if watched.get(&directory) == Some(&identity) && !retried {
+        let unchanged = watched.get(&directory) == Some(&identity);
+        if unchanged && !retried {
             continue;
         }
         install_watch(&directory, identity, watched, &mut watch)?;
@@ -1163,7 +1164,8 @@ fn watch_new_tree(
                 stack.push((path, retried));
                 continue;
             }
-            let Some(files) = files.as_mut() else {
+            // The watch has already reported the files of an unchanged directory.
+            let Some(files) = files.as_mut().filter(|_| !unchanged) else {
                 continue;
             };
             if scan == NewDirectoryScan::Bounded {
