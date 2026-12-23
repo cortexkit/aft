@@ -612,7 +612,6 @@ fn a_joined_body_file_leaves_the_next_argument_alone() {
             &["issue", "create"][..],
             &["pr", "edit", "7"],
             &["issue", "edit", "7"],
-            &["pr", "create", "-B", "main", "-H", "b"],
         ] {
             let body = with(before, &["--title", "t"]).body;
             assert_eq!(
@@ -623,7 +622,20 @@ fn a_joined_body_file_leaves_the_next_argument_alone() {
     }
     // Other joined values are refused, so nothing is dropped behind them.
     for args in [
-        &["issue", "comment", "7", "-R", REPO, "-bText", "--edit-last"][..],
+        &[
+            "pr",
+            "create",
+            "-B",
+            "main",
+            "-H",
+            "b",
+            "-R",
+            REPO,
+            &files[2][0],
+            "-t",
+            "t",
+        ][..],
+        &["issue", "comment", "7", "-R", REPO, "-bText", "--edit-last"],
         &["pr", "review", "7", "-R", REPO, "-bText", "--approve"],
         &[
             "issue",
@@ -894,4 +906,73 @@ fn an_empty_last_repository_flag_names_nothing() {
             assert_eq!(route(), expected, "{command:?}");
         }
     }
+}
+
+/// These flags take a repository without its owner, which another flag names.
+#[test]
+fn a_bots_repository_without_its_owner_is_noticed() {
+    let _lock = crate::test_env::process_env_lock();
+    let computer = Automatic::new();
+    computer.answers(list(1, &[REPO]));
+    let other = checkout("git@github.com:example/other.git");
+    let route = |args: &[&str]| computer.route(&os(args), other.path());
+    for args in [
+        &[
+            "project", "link", "1", "--owner", "example", "--repo", "project",
+        ][..],
+        &[
+            "project",
+            "unlink",
+            "1",
+            "--owner",
+            "example",
+            "--repo=Project",
+        ],
+        &["project", "link", "1", "--owner", "example", "-Rproject"],
+        &[
+            "secret",
+            "set",
+            "K",
+            "--org",
+            "example",
+            "--repos",
+            "a,project",
+            "-b",
+            "v",
+        ],
+        &[
+            "secret", "set", "K", "--org", "example", "-r", "project", "-b", "v",
+        ],
+        &[
+            "variable",
+            "set",
+            "K",
+            "--org",
+            "example",
+            "--repos=project",
+            "-b",
+            "v",
+        ],
+    ] {
+        assert_ne!(route(args), "plain", "{args:?}");
+    }
+    for args in [
+        &[
+            "project", "link", "1", "--owner", "example", "--repo", "other",
+        ][..],
+        &["project", "create", "--title", "project"],
+        &["secret", "set", "project", "-b", "v"],
+        &[
+            "secret", "set", "K", "--org", "example", "--repos", "a,b", "-b", "v",
+        ],
+        &["issue", "create", "-t", "project", "-b", "project"],
+    ] {
+        assert_eq!(route(args), "plain", "{args:?}");
+    }
+    let _repo = Env::set("GH_REPO", Some(OsStr::new(REPO)));
+    assert_ne!(
+        route(&["project", "link", "1", "--owner", "example"]),
+        "plain"
+    );
+    assert_eq!(route(&["project", "create", "--title", "x"]), "plain");
 }

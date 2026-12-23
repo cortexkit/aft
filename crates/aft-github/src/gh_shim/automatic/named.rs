@@ -147,13 +147,14 @@ pub(super) fn bot(args: &[OsString], bots: &known::Bots) -> Option<String> {
         // Without an owner, `gh repo` means the person's own account, and
         // whether that is the owner here isn't known.
         Some(("repo", rest)) if !matches!(rest.first(), Some(&("create" | "fork" | "rename"))) => {
-            rest.iter().skip(1).find_map(|word| {
-                let name = word.trim_end_matches(".git").to_ascii_lowercase();
-                bots.names()
-                    .find(|known| known.split_once('/').is_some_and(|(_, own)| own == name))
-                    .map(str::to_string)
-            })
+            rest.iter()
+                .skip(1)
+                .find_map(|word| without_owner(word, bots))
         }
+        Some(("project" | "secret" | "variable", rest)) => repository_values(rest)
+            .into_iter()
+            .flat_map(|value| value.split(','))
+            .find_map(|name| without_owner(name, bots)),
         _ => None,
     };
     if found.is_some() || acts_on_no_repository(&words) {
@@ -164,6 +165,28 @@ pub(super) fn bot(args: &[OsString], bots: &known::Bots) -> Option<String> {
         Some(Named::Repository(repository)) => known(repository),
         _ => None,
     }
+}
+
+/// The bot's repository with this name, whoever owns it.
+fn without_owner(name: &str, bots: &known::Bots) -> Option<String> {
+    let name = name.trim().trim_end_matches(".git").to_ascii_lowercase();
+    bots.names()
+        .find(|known| known.split_once('/').is_some_and(|(_, own)| own == name))
+        .map(str::to_string)
+}
+
+/// The values of the flags that name repositories.
+fn repository_values<'a>(words: &[&'a str]) -> Vec<&'a str> {
+    let flags = ["--repos", "--repo", "-R", "-r"];
+    let mut values = Vec::new();
+    for (index, word) in words.iter().enumerate() {
+        if flags.contains(word) {
+            values.extend(words.get(index + 1));
+        } else if let Some(value) = flags.iter().find_map(|flag| word.strip_prefix(flag)) {
+            values.push(value.strip_prefix('=').unwrap_or(value));
+        }
+    }
+    values
 }
 
 /// What `-R` or `GH_REPO` says about a write that names no known bot.
@@ -299,6 +322,9 @@ fn acts_on_no_repository(words: &[&str]) -> bool {
         }
         Some((verb, rest)) => {
             let tuple = format!("{verb} {}", rest.first().unwrap_or(&""));
+            if matches!(tuple.as_str(), "project link" | "project unlink") {
+                return false;
+            }
             OTHER_VERBS.contains(&verb) || ACCOUNT_WRITE_TUPLES.contains(&tuple.as_str())
         }
         None => false,
