@@ -251,3 +251,25 @@ pub fn channel_adopted() {
 pub fn minter_installed() {
     REGISTRATION.get_or_init(IdentityReady::default).install();
 }
+
+/// The connection file holds the address and key AFT trusts, so one that
+/// another account owns must be refused before anything is dialed, even at a
+/// path the user's own config names. The client library does the check; every
+/// AFT consumer reaches it through [`connect_consumer`].
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn a_connection_file_of_another_account_is_refused() {
+    // SAFETY: geteuid has no arguments and cannot fail.
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("skipped: root owns the file that stands in for another account's");
+        return;
+    }
+    let error = connect_consumer("test", Path::new("/etc/passwd"), ConsumerOptions::default())
+        .await
+        .err()
+        .expect("root's file was accepted");
+    let ConsumerError::ConnectionFile { source, .. } = &error else {
+        panic!("refused for another reason: {error}");
+    };
+    assert!(source.to_string().contains("is owned by uid 0"), "{source}");
+}

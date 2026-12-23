@@ -89,16 +89,17 @@ pub(crate) fn roots_for(own: Option<PathBuf>, macos: bool) -> Vec<PathBuf> {
 /// Folders whose contents are task scratch, wherever a temp folder may be.
 /// Another account's scratch is not listed: its own permissions protect it.
 pub fn managed_roots() -> Vec<PathBuf> {
-    let mut bases = vec![std::env::temp_dir()];
+    let bases = std::iter::once(std::env::temp_dir());
     #[cfg(unix)]
-    bases.extend(["/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp"].map(PathBuf::from));
-    managed_roots_below(&bases)
+    let bases =
+        bases.chain(["/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp"].map(PathBuf::from));
+    managed_roots_below(bases)
 }
 
-fn managed_roots_below(bases: &[PathBuf]) -> Vec<PathBuf> {
+fn managed_roots_below(bases: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
     bases
-        .iter()
-        .flat_map(|base| crate::task_temp_reads::scratch_parents_below(base))
+        .into_iter()
+        .flat_map(|base| crate::task_temp_reads::scratch_parents_below(&base))
         .map(|root| super::policy_path(&root))
         .collect()
 }
@@ -283,7 +284,7 @@ mod tests {
         // SAFETY: geteuid has no arguments and cannot fail.
         let own = base.join(format!("aft-w-{}", unsafe { libc::geteuid() }));
         let old = base.join("aft-w");
-        let roots = || managed_roots_below(std::slice::from_ref(&base));
+        let roots = || managed_roots_below([base.clone()]);
         assert_eq!(roots(), [own.clone()]);
         std::fs::create_dir(&old).unwrap();
         assert_eq!(roots(), [own.clone(), old.clone()]);
