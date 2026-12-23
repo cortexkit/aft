@@ -209,8 +209,8 @@ pub struct PermissionAsk {
     /// that compares rules with the text of the line asks for them separately.
     /// Set, also when empty, only when the scanner read the line as a POSIX
     /// shell does. Such a comparison is not correct for another shell.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub directories: Option<Vec<String>>,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub directories: Option<Directories>,
     /// The only reason for this unreadable ask is the copy-tree scan budget.
     /// Local shells allowed to leave the project can omit budget-only asks.
     #[serde(skip)]
@@ -223,6 +223,16 @@ pub struct PermissionAsk {
     /// `directories`.
     #[serde(skip)]
     pub targets: Vec<crate::access_policy::AccessGrant>,
+}
+
+/// The folders of [`PermissionAsk::directories`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Directories {
+    pub directories: Vec<String>,
+    /// The part of `directories` that a saved rule can name. In a process
+    /// folder such as `/proc/self/cwd`, each process finds another folder.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub savable_directories: Vec<String>,
 }
 
 impl PermissionAsk {

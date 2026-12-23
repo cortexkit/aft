@@ -2110,7 +2110,10 @@ mod tests {
         assert_eq!(target.operation, AccessOperation::Read);
         assert_eq!(
             unreadable[0].directories,
-            Some(vec![source_pattern.clone()])
+            Some(crate::bash_permissions::Directories {
+                directories: vec![source_pattern.clone()],
+                savable_directories: vec![source_pattern.clone()],
+            })
         );
         assert!(!permissions_granted_cover(
             &unreadable,
@@ -2223,7 +2226,9 @@ mod tests {
             crate::bash_permissions::permission_required(context, context, asks.to_vec());
         // The folders have their own field. They must not change the ask for the command.
         for ask in response.data["asks"].as_array_mut().unwrap() {
-            ask.as_object_mut().unwrap().remove("directories");
+            let ask = ask.as_object_mut().unwrap();
+            ask.remove("directories");
+            ask.remove("savable_directories");
         }
         assert_eq!(
             response.data["asks"],

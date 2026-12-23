@@ -50,7 +50,8 @@ fn elicitation_leaves_out_the_folders_of_an_unreadable_ask() {
         project.path(),
         project.path(),
     );
-    assert_eq!(asks[0].directories, Some(vec!["/srv/aft-other".into()]));
+    let known = asks[0].directories.as_ref().unwrap();
+    assert_eq!(known.directories, ["/srv/aft-other"]);
     let body = bash_elicitation_request_body(command, &asks);
     assert_eq!(
         body["params"]["_meta"]["aft"]["asks"],

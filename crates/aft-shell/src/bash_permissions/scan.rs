@@ -9,7 +9,7 @@ use crate::access_policy::{AccessGrant, AccessOperation, GrantKind};
 use super::executable_case::{basename, host_patterns, program_name, ExecutableNames};
 use super::{indirect::ShellSyntax, PermissionScanHost};
 
-use super::{arity, PermissionAsk, PermissionKind};
+use super::{arity, Directories, PermissionAsk, PermissionKind};
 
 type OmittedTargets = Vec<AccessGrant>;
 
@@ -538,15 +538,20 @@ fn name_directories(
                 .retain(|target| !same_external_target(target, start));
             ask.targets.insert(0, start.clone());
         }
-        let mut directories = Vec::new();
-        for pattern in ask.targets.iter().map(external_pattern) {
-            if !external.iter().any(|ask| ask.patterns.contains(&pattern))
-                && !directories.contains(&pattern)
+        let mut known = Directories::default();
+        for target in &ask.targets {
+            let pattern = external_pattern(target);
+            if external.iter().any(|ask| ask.patterns.contains(&pattern))
+                || known.directories.contains(&pattern)
             {
-                directories.push(pattern);
+                continue;
             }
+            if !super::path_resolution::own_process_folder(&target.path) {
+                known.savable_directories.push(pattern.clone());
+            }
+            known.directories.push(pattern);
         }
-        ask.directories = Some(directories);
+        ask.directories = Some(known);
     }
     asks
 }

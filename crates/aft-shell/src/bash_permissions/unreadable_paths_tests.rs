@@ -427,12 +427,34 @@ fn readable_pushd_follows_the_end_of_options() {
 /// The folders that the unreadable ask of `command` gives to the host.
 #[cfg(unix)]
 fn directories(command: &str, project: &Path, cwd: &Path) -> Vec<String> {
+    let known = known_directories(command, project, cwd).expect("the scanner read this line");
+    assert_eq!(known.savable_directories, known.directories, "{command}");
+    known.directories
+}
+
+#[cfg(unix)]
+fn known_directories(command: &str, project: &Path, cwd: &Path) -> Option<super::Directories> {
     let asks = scan_with_syntax(command, project, cwd, None, ShellSyntax::Bash);
     let ask = asks.iter().find(|ask| ask.unreadable);
     ask.unwrap_or_else(|| panic!("{command}: {asks:?}"))
         .directories
         .clone()
-        .expect("the scanner read this line as Bash")
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_process_folder_is_known_but_not_savable() {
+    let project = tempfile::tempdir().unwrap();
+    let process = std::path::PathBuf::from(format!("/proc/{}", std::process::id()));
+    let known = known_directories("X=1 cat status /usr/aft-other", project.path(), &process);
+    let folder = format!("{}/*", process.display());
+    assert_eq!(
+        known,
+        Some(super::Directories {
+            directories: vec![folder, "/usr/aft-other".into()],
+            savable_directories: vec!["/usr/aft-other".into()],
+        })
+    );
 }
 
 #[cfg(unix)]
@@ -489,7 +511,10 @@ fn unreadable_ask_names_an_outside_working_folder_once() {
             .iter()
             .flat_map(|ask| match ask.kind {
                 PermissionKind::ExternalDirectory => ask.patterns.as_slice(),
-                PermissionKind::Bash => ask.directories.as_deref().unwrap_or_default(),
+                PermissionKind::Bash => ask
+                    .directories
+                    .as_ref()
+                    .map_or(&[][..], |known| known.directories.as_slice()),
             })
             .filter(|pattern| **pattern == folder)
             .count();
