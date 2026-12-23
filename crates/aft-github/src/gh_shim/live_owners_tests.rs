@@ -298,7 +298,7 @@ fn auth_status_names_service_connections_as_the_source() {
         (
             vec![
                 "X Governed writes: none (AFT has not read the list of bots from Service Connections)".to_string(),
-                "Governed writes unavailable: AFT could not read from Service Connections which bot belongs to cortexkit/aft, so writes there are refused unless the operator approves them with GH_SHIM_BYPASS=operator".to_string(),
+                "Governed writes unavailable: AFT could not read from Service Connections which bot belongs to cortexkit/aft, so bot writes there are refused until it can".to_string(),
             ],
             1
         )

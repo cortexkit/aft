@@ -47,7 +47,7 @@ pub(in crate::gh_shim) fn auth_status_unbound(
             "X Governed writes: none (AFT has not read the list of bots from Service Connections)"
                 .to_string(),
             format!(
-                "Governed writes unavailable: AFT could not read from Service Connections which bot belongs to {repository}, so writes there are refused unless the operator approves them with GH_SHIM_BYPASS=operator"
+                "Governed writes unavailable: AFT could not read from Service Connections which bot belongs to {repository}, so bot writes there are refused until it can"
             ),
         ),
     }
