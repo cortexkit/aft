@@ -12,7 +12,12 @@
 //! only as body bytes arrive. Limits refuse new work rather than weaken scrub.
 //! On an approved target, a header placeholder whose label was not granted at
 //! launch refuses by label and host without fetching material. It is not added
-//! to the command's substitution set. Other destinations remain literal.
+//! to the command's substitution set.
+//! If the vault has no key for a granted label, a placeholder in a header or
+//! the request target refuses the request. One that stands only in an inspected
+//! JSON body goes out as plain text. Both are named in the command's result.
+//! Requests to other ports than 443 never pass here: tunnels are passed on
+//! unread, and plain HTTP is refused.
 //!
 //! # Memory boundary
 //!
@@ -61,6 +66,7 @@ mod local;
 mod peer;
 mod request;
 mod response;
+pub(crate) mod unfilled;
 mod websocket;
 #[cfg(windows)]
 pub mod windows_roots;
@@ -204,6 +210,7 @@ pub(crate) struct State {
     // Retain these zeroizing patterns until the command ends solely to scrub
     // echoed keys; they never authorize or supply another upstream request.
     patterns: Mutex<Vec<(String, Zeroizing<Vec<u8>>)>>,
+    unfilled: Mutex<unfilled::Unfilled>,
     #[cfg(any(test, feature = "test-support"))]
     headers_sensitive: AtomicBool,
     #[cfg(any(test, feature = "test-support"))]
@@ -534,6 +541,7 @@ impl SecretProxy {
             connections: Arc::new(tokio::sync::Semaphore::new(limits::CONNECTIONS)),
             requests: Arc::new(tokio::sync::Semaphore::new(limits::REQUESTS)),
             patterns: Mutex::new(Vec::new()),
+            unfilled: Mutex::default(),
             #[cfg(any(test, feature = "test-support"))]
             headers_sensitive: AtomicBool::new(false),
             #[cfg(any(test, feature = "test-support"))]
@@ -570,7 +578,7 @@ impl SecretProxy {
                 runtime.block_on(serve(listener, shared.clone(), receiver));
                 shared.mark_stopped();
                 runtime.shutdown_timeout(Duration::from_secs(1));
-                shared.patterns.lock().clear();
+                shared.forget_keys();
                 if let Some(local) = &shared.local {
                     if let Ok(mut operations) = local.operations.try_lock() {
                         operations.clear();
@@ -612,6 +620,12 @@ impl SecretProxy {
             status.extend(local.status());
         }
         status
+    }
+
+    /// AFT's lines about saved keys that this command's requests named and
+    /// didn't get, for the end of its result. They stay available after `stop`.
+    pub fn saved_key_lines(&self) -> Vec<String> {
+        self.state.unfilled_lines()
     }
 
     /// Exec-time only: never persist the returned credential with a task request.
@@ -689,7 +703,7 @@ impl SecretProxy {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
-        self.state.patterns.lock().clear();
+        self.state.forget_keys();
         self.state.ca_key.lock().take();
     }
 
@@ -820,9 +834,6 @@ async fn connect(
             ))))
         }
     };
-    if state.local.is_none() && request.method() != Method::CONNECT {
-        return refused(Reason::ConnectMethod);
-    }
     if state.stopped.load(Ordering::Acquire) {
         return refused(Reason::Stopped);
     }
@@ -837,8 +848,19 @@ async fn connect(
         }
         Some(_) => None,
     };
+    // A wrong login on a plain request keeps the refusal of such requests.
+    if state.local.is_none()
+        && auth_refusal != Some(Reason::ProxyAuthMissing)
+        && request.method() != Method::CONNECT
+    {
+        if let Some(response) = unfilled::refuse_plain_http(&request, &state) {
+            return Ok(response);
+        }
+        return refused(Reason::ConnectMethod);
+    }
     if let Some(reason) = auth_refusal {
-        if state.local.is_none() {
+        // Git sends its login only after the proxy has asked for it.
+        if state.local.is_none() && reason != Reason::ProxyAuthMissing {
             return refused(Reason::ProxyAuth);
         }
         diagnostics::log_refusal(&state, reason, "", "");
@@ -907,7 +929,10 @@ async fn connect(
             return;
         };
         let mut io = TokioIo::new(upgraded);
-        if let Some(mut upstream) = upstream {
+        if let Some(upstream) = upstream {
+            let mut upstream = unfilled::OnFirstWrite::new(upstream, || {
+                state.tunnel_used(&authority.host, authority.port)
+            });
             let _ = tokio::io::copy_bidirectional(&mut io, &mut upstream).await;
         } else if let Some(tls) = tls {
             let Ok(tls) = tokio_rustls::TlsAcceptor::from(Arc::new(tls))

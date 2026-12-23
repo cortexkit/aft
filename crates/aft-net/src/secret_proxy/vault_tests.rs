@@ -566,7 +566,7 @@ async fn live_vault_concurrent_requests_share_one_card_and_once_queues_cards_ser
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn live_vault_wrong_host_is_literal_and_never_files_a_card() {
+async fn live_vault_wrong_host_is_refused_and_never_files_a_card() {
     let daemon = FakeClaustrum::start();
     let mut other = record("authorization_bearer");
     other.host = "other.test".into();
@@ -587,12 +587,9 @@ async fn live_vault_wrong_host_is_literal_and_never_files_a_card() {
             json!({"authorization":format!("Bearer {MARKER}")}),
             ""
         )["status"],
-        200
+        403
     );
-    assert_eq!(
-        server.seen.lock()[0]["headers"]["authorization"],
-        format!("Bearer {MARKER}")
-    );
+    assert!(server.seen.lock().is_empty());
     assert_eq!(daemon.state.lock().unwrap().calls, 1);
     assert!(phone.phone.state.lock().unwrap().requests.is_empty());
 }
@@ -630,11 +627,8 @@ async fn live_vault_redirect_to_another_host_asks_again_and_sends_no_key() {
         true
     );
     let second = client.command(json!({"op":"request", "authority":format!("other.test:{}", server.address.port()), "path":location.path(), "headers":{"authorization":format!("Bearer {MARKER}")}}));
-    assert_eq!(second["status"], 200);
-    assert_eq!(
-        server.seen.lock()[1]["headers"]["authorization"],
-        format!("Bearer {MARKER}")
-    );
+    assert_eq!(second["status"], 403);
+    assert_eq!(server.seen.lock().len(), 1);
     assert_eq!(daemon.state.lock().unwrap().calls, 3);
     assert_eq!(phone.phone.state.lock().unwrap().requests.len(), 1);
 }

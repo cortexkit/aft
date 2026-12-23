@@ -656,7 +656,9 @@ impl BgTaskRegistry {
         if snapshot.info.status.is_terminal() {
             snapshot.changed_files = self.changed_files_report(&task.task_id);
         }
+        let mut saved_key_lines = Vec::new();
         if let Ok(state) = task.lock_state() {
+            saved_key_lines.clone_from(&state.metadata.saved_key_lines);
             if let Some(note) = rendered_execution_note(&state.metadata) {
                 snapshot.output_preview = format!("{note}\n{}", snapshot.output_preview);
             }
@@ -680,6 +682,7 @@ impl BgTaskRegistry {
                 snapshot.output_preview.push_str(&line);
             }
         }
+        self.append_saved_key_lines(&mut snapshot, &saved_key_lines);
         snapshot
     }
 

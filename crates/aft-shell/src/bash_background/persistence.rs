@@ -412,6 +412,10 @@ pub struct PersistedTask {
     /// to start a program. Decided once, when the command ends.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub app_launch_blocked: bool,
+    /// AFT's lines about saved keys that the command's requests named and didn't
+    /// get. The proxy that counted them stops with the command.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub saved_key_lines: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub output_withheld: bool,
     pub schema_version: u32,
@@ -783,6 +787,7 @@ impl PersistedTask {
             sudo_refusal: None,
             app_launch_denied: false,
             app_launch_blocked: false,
+            saved_key_lines: Vec::new(),
             sandbox_temp_dir: None,
             sandbox_temp_delete_at: None,
             status_reason: None,
@@ -987,6 +992,7 @@ impl From<BashTaskRow> for PersistedTask {
             sudo_refusal: None,
             app_launch_denied: false,
             app_launch_blocked: false,
+            saved_key_lines: Vec::new(),
             sandbox_temp_dir: None,
             sandbox_temp_delete_at: None,
             status_reason: None,

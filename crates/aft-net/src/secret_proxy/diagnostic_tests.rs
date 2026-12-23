@@ -34,6 +34,8 @@ fn refusal_lines_match_the_exact_user_facing_copy() {
         (Reason::ApprovalWithdrawn, "The approval request was withdrawn."),
         (Reason::ApprovalNotGranted, "The approval was not granted."),
         (Reason::ApprovalPendingAtDeadline, "No answer to the approval arrived in time."),
+        (Reason::KeyNotFilled, "The vault has no key with this name that you may use there."),
+        (Reason::HttpsPortOnly, "AFT fills keys in only on HTTPS port 443."),
     ];
     for (reason, explanation) in cases {
         let line = refusal_line(reason, "models-import", "models.example");

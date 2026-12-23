@@ -38,6 +38,8 @@ pub(super) enum Reason {
     ApprovalWithdrawn,
     ApprovalNotGranted,
     ApprovalPendingAtDeadline,
+    KeyNotFilled,
+    HttpsPortOnly,
 }
 
 impl Reason {
@@ -75,6 +77,8 @@ impl Reason {
             Self::ApprovalWithdrawn => "approval_withdrawn",
             Self::ApprovalNotGranted => "approval_not_granted",
             Self::ApprovalPendingAtDeadline => "approval_pending_at_deadline",
+            Self::KeyNotFilled => "key_not_filled",
+            Self::HttpsPortOnly => "https_port_only",
         }
     }
 }
@@ -110,6 +114,8 @@ pub(super) fn refusal_line(reason: Reason, label: &str, host: &str) -> String {
         Reason::ApprovalWithdrawn => "The approval request was withdrawn.",
         Reason::ApprovalNotGranted => "The approval was not granted.",
         Reason::ApprovalPendingAtDeadline => "No answer to the approval arrived in time.",
+        Reason::KeyNotFilled => "The vault has no key with this name that you may use there.",
+        Reason::HttpsPortOnly => "AFT fills keys in only on HTTPS port 443.",
     };
     format!("AFT's secret proxy refused the request: {label} ({host}). {explanation}")
 }
@@ -130,6 +136,8 @@ pub(super) struct Refusal {
     pub(super) label: String,
     pub(super) approval: Option<crate::secret::requests::ApprovalMetadata>,
     pub(super) outcome: Option<&'static str>,
+    /// Every key of the request that wasn't filled in, when that is the reason.
+    pub(super) unfilled: Vec<String>,
 }
 
 impl Refusal {
@@ -143,6 +151,7 @@ impl Refusal {
             label: label.to_owned(),
             approval: None,
             outcome: None,
+            unfilled: Vec::new(),
         }
     }
 }
@@ -161,13 +170,7 @@ pub(super) fn log_approval_refusal(
 ) {
     // Even a syntactically valid label or host can spell an installed key.
     // Scrub permitted metadata fields and quote them to keep one line.
-    let safe = |value: &str| {
-        state
-            .scrub(value.as_bytes())
-            .ok()
-            .and_then(|bytes| String::from_utf8(bytes).ok())
-            .unwrap_or_else(|| "[redacted]".into())
-    };
+    let safe = |value: &str| state.safe_text(value);
     let mut line = format!(
         "secret proxy refused reason={} label={:?} host={:?}",
         reason.code(),

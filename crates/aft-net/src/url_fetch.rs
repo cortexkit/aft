@@ -10,6 +10,7 @@ use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::secret_proxy::unfilled::{self, Cause};
 use htmd::{
     element_handler::{HandlerResult, Handlers},
     Element, HtmlToMarkdown,
@@ -1148,6 +1149,30 @@ fn secret_fetch_refused(reason: &str, url: &str) -> UrlFetchError {
     )
 }
 
+/// Refuse a hop whose URL names keys that weren't filled in, with the line that
+/// the proxy gives for the same request, and log each key.
+fn unfilled_refusal<'a>(
+    labels: impl IntoIterator<Item = &'a String>,
+    host: &str,
+    cause: Cause,
+    held: &HeldKeys,
+) -> UrlFetchError {
+    // A name or a redirect's host can spell a key that this call holds.
+    let host = held.sanitize_detail(host);
+    let lines: Vec<_> = labels
+        .into_iter()
+        .map(|label| {
+            let label = held.sanitize_detail(label);
+            aft_base::slog_warn!(
+                "{}",
+                unfilled::log_line("secret fetch", &label, &host, cause, Some(false))
+            );
+            unfilled::line(&label, &host, cause, false)
+        })
+        .collect();
+    UrlFetchError::secret(crate::secret::SECRET_REFUSED, lines.join("\n"))
+}
+
 fn scrub_refusal(url: &str) -> impl Fn(ScrubError) -> UrlFetchError + '_ {
     move |_| secret_fetch_refused("scrubber_unavailable", url)
 }
@@ -1673,7 +1698,9 @@ aft_base::test_support_visibility! {
 /// evaluated as a new request.
 ///
 /// Returns the URL to send when a rule substitutes a key into this hop, or
-/// `None` to send `current` itself, whose placeholders then go out literally.
+/// `None` to send `current` itself. A hop whose placeholder gets no key, from
+/// the vault or because of its port, is refused. A released key whose location
+/// is elsewhere in the query leaves the placeholder as it is.
 /// Only `query` rules substitute; another location refuses before any card or
 /// releasing retry. Each scanned label gets one audit record for the hop,
 /// and a hop whose records cannot be written is not sent.
@@ -1698,7 +1725,20 @@ fn secret_hop(
                 .ok()
                 .map(|host| ConnectAuthority { host, port })
         });
+    let present = secret_labels_in_url(logical).unwrap_or_default();
+    let named = |label: &&String| present.contains(label);
     let Some(authority) = authority else {
+        let mut missing = secrets.labels.iter().filter(named).peekable();
+        if missing.peek().is_some() {
+            let _ = emit_hop_audit(secrets, held, hop, None, &[], |_| {
+                (Decision::Refused, AuditReason::Refused)
+            });
+            let site = current.host_str().zip(current.port_or_known_default());
+            return Err(match site.filter(|_| current.scheme() != "https") {
+                Some((host, port)) => unfilled_refusal(missing, host, Cause::Port(port), held),
+                None => secret_fetch_refused("malformed_host", logical),
+            });
+        }
         emit_hop_audit(secrets, held, hop, None, &[], |_| {
             (Decision::Literal, AuditReason::OutOfScope)
         })
@@ -1714,7 +1754,6 @@ fn secret_hop(
 
     let mut rules = Vec::new();
     let mut materials = Vec::new();
-    let present = secret_labels_in_url(logical).unwrap_or_default();
     let normalized = normalize_request_target(path).map_err(|_| refused(held, "malformed_path"))?;
     let addressed = crate::secret::ApiKeyTarget {
         scheme: "https".into(),
@@ -1722,15 +1761,14 @@ fn secret_hop(
         port: Some(443),
         path: String::from_utf8(normalized.wire).map_err(|_| refused(held, "malformed_path"))?,
     };
-    let mut eligible = Vec::new();
-    for label in &secrets.labels {
-        let https_port = authority.port == 443;
-        #[cfg(any(test, feature = "test-support"))]
-        let https_port = https_port || secrets.test_https_port == Some(authority.port);
-        if !https_port || !present.contains(label) {
-            continue;
-        }
-        eligible.push(label.clone());
+    let eligible: Vec<String> = secrets.labels.iter().filter(named).cloned().collect();
+    let https_port = authority.port == 443;
+    #[cfg(any(test, feature = "test-support"))]
+    let https_port = https_port || secrets.test_https_port == Some(authority.port);
+    if !https_port && !eligible.is_empty() {
+        let _ = refused(held, "port");
+        let cause = Cause::Port(authority.port);
+        return Err(unfilled_refusal(&eligible, &authority.host, cause, held));
     }
     let answers = crate::secret::fetch::use_current_secret_labels(
         secrets.vault.clone(),
@@ -1739,6 +1777,21 @@ fn secret_hop(
         &target,
         &secrets.cancellation,
     );
+    let missing: Vec<&String> = eligible
+        .iter()
+        .zip(&answers)
+        .filter(|(_, answer)| {
+            matches!(
+                answer,
+                crate::secret::fetch::FetchDecision::Proceed(crate::secret::UseAnswer::NotFound)
+            )
+        })
+        .map(|(label, _)| label)
+        .collect();
+    if !missing.is_empty() {
+        let _ = refused(held, "not_filled");
+        return Err(unfilled_refusal(missing, &authority.host, Cause::NoKey, held));
+    }
     for (label, answer) in eligible.iter().zip(answers) {
         let answer = match answer {
             crate::secret::fetch::FetchDecision::InvalidPlan(reason) => {

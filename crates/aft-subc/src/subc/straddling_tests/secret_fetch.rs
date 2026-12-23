@@ -209,19 +209,20 @@ fn released_fetch_is_not_replayed_after_peer_receives_credential_and_resets() {
 }
 
 #[test]
-fn literal_not_found_fetch_keeps_ordinary_transport_retries_without_a_release() {
+fn a_hop_without_a_placeholder_keeps_ordinary_transport_retries() {
     let fixture = fixture(Default::default());
     let count = Arc::new(AtomicUsize::new(0));
     let seen = count.clone();
-    let server = serve(&fixture.tls, move |_| {
-        if seen.fetch_add(1, Ordering::SeqCst) == 0 {
+    let server = serve(&fixture.tls, move |target| {
+        if target.starts_with("/document.md") {
+            Some(http("302 Found", &[("Location", "/next.md")], b""))
+        } else if seen.fetch_add(1, Ordering::SeqCst) == 0 {
             None
         } else {
-            Some(markdown(b"# Literal\n"))
+            Some(markdown(b"# Next\n"))
         }
     });
-    let vault = FakeVault::new();
-    vault.set_answer("test", FakeReply::NotFound);
+    let vault = granted_vault(rule("api.secret.test", 443, "/"));
     let req = request(
         "outline",
         &format!("https://api.secret.test/document.md?key={PLACEHOLDER}"),
@@ -235,12 +236,64 @@ fn literal_not_found_fetch_keeps_ordinary_transport_retries_without_a_release() 
         true,
     );
     assert!(result.response.success, "{}", result.text());
-    assert_eq!(server.heads().len(), 2);
-    assert_eq!(vault.material_calls(), 0);
-    assert!(server
-        .targets()
-        .iter()
-        .all(|target| target.contains("ck-secret:test")));
+    assert_eq!(server.targets()[1..], ["/next.md", "/next.md"]);
+    assert_eq!(vault.material_calls(), 1);
+}
+
+/// The text of a fetch that the vault has no key for.
+fn unfilled(host: &str) -> String {
+    format!("The saved key `test` wasn't filled in for {host}: the vault has no key with this name that you may use there. The request wasn't sent. Ask the person to check the name and the sites the key is allowed for.")
+}
+
+#[test]
+fn a_placeholder_that_gets_no_key_is_never_sent_and_the_call_says_why() {
+    let fixture = fixture(Default::default());
+    let server = serve(&fixture.tls, |_| Some(markdown(b"# Page\n")));
+    let port = server.addr.port();
+    let routes = [("api.secret.test", server.addr)];
+    let port_reason = |site: &str| {
+        format!("The saved key `test` wasn't filled in for {site}: AFT fills keys in only on HTTPS port 443. The request wasn't sent.")
+    };
+    for (url, vault_calls, expected) in [
+        (
+            format!("https://api.secret.test:{port}/v1/doc.md?key={PLACEHOLDER}"),
+            1,
+            unfilled("api.secret.test"),
+        ),
+        (
+            format!("https://api.secret.test/{PLACEHOLDER}/doc.md"),
+            1,
+            unfilled("api.secret.test"),
+        ),
+        (
+            format!("http://api.secret.test/doc.md?key={PLACEHOLDER}"),
+            0,
+            port_reason("api.secret.test:80"),
+        ),
+    ] {
+        for command in ["outline", "zoom"] {
+            let vault = FakeVault::new();
+            vault.set_answer("test", FakeReply::NotFound);
+            let req = request(command, &url, serde_json::json!({"symbol": "Page"}));
+            let (run, lines) =
+                aft_base::logging::capture_log_lines(|| run(&fixture, &vault, &routes, &req, true));
+            assert_eq!(run.code(), Some(crate::secret::SECRET_REFUSED), "{url}");
+            assert!(run.text().contains(&expected), "{url}: {}", run.text());
+            assert_eq!(vault.use_calls(), vault_calls, "{url}");
+            let logged: Vec<_> = lines
+                .iter()
+                .filter(|line| line.contains("secret fetch refused reason="))
+                .collect();
+            assert_eq!(logged.len(), 1, "{lines:?}");
+            assert!(logged[0].contains(r#"label="test" host="api.secret.test""#));
+            assert!(logged[0].contains("sent=false"), "{logged:?}");
+            assert_eq!(
+                vault.audit_summary(),
+                [("test".to_string(), secret_rules::audit::Decision::Refused)]
+            );
+        }
+    }
+    assert_eq!(server.heads().len(), 0);
 }
 
 fn stamp() -> subc_protocol::scope::ScopeStamp {
@@ -528,40 +581,40 @@ fn redirects_off_the_rule_and_bad_locations_never_carry_the_key() {
         let run = run(&fixture, &vault, &routes, &req, true);
         let text = run.text();
         assert_no_key(&text);
+        assert!(!run.response.success);
         match case {
             "bad" => {
-                assert!(!run.response.success);
                 assert!(text.contains("Invalid redirect Location"), "{text}");
                 assert!(text.contains(PLACEHOLDER), "{text}");
             }
-            _ => assert!(run.response.success, "{case}: {text}"),
+            "out" => assert!(text.contains(&unfilled("api.secret.test")), "{text}"),
+            _ => assert!(
+                text.contains(&format!("other.secret.test:{other_port}: AFT fills keys in only on HTTPS port 443. The request wasn't sent.")),
+                "{text}"
+            ),
         }
     }
     // Only the first hop of each fetch, on the approved prefix, got
-    // the key; the off-rule hops got the placeholder.
+    // the key; the off-rule hops were never sent.
     let mut api_targets = api.targets();
     api_targets.sort();
     assert_eq!(
         api_targets,
         vec![
-            format!("/admin/doc.md?key={PLACEHOLDER}"),
             format!("/v1/bad.md?key={ENCODED_KEY}"),
             format!("/v1/cross.md?key={ENCODED_KEY}"),
             format!("/v1/out.md?key={ENCODED_KEY}"),
         ]
     );
-    assert_eq!(
-        other.targets(),
-        vec![format!("/v1/doc.md?key={PLACEHOLDER}&k={PLACEHOLDER}")]
-    );
+    assert!(other.targets().is_empty());
     for head in api.heads().iter().chain(other.heads().iter()) {
         let raw = String::from_utf8_lossy(KEY);
         assert!(!head.contains(raw.as_ref()), "{head}");
     }
     // Every hop of every fetch is audited: each covered first hop as a
-    // substitution, each off-rule second hop as literal, and the bad
+    // substitution, each off-rule second hop as refused, and the bad
     // redirect has no second hop at all.
-    use secret_rules::audit::Decision::{Literal, Substituted};
+    use secret_rules::audit::Decision::{Refused, Substituted};
     let records = vault.audit_records();
     let summary: Vec<(&str, secret_rules::audit::Decision, Option<&str>)> = records
         .iter()
@@ -577,9 +630,9 @@ fn redirects_off_the_rule_and_bad_locations_never_carry_the_key() {
         summary,
         vec![
             ("secret-outline#0", Substituted, Some("api.secret.test")),
-            ("secret-outline#1", Literal, Some("other.secret.test")),
+            ("secret-outline#1", Refused, Some("other.secret.test")),
             ("secret-outline#0", Substituted, Some("api.secret.test")),
-            ("secret-outline#1", Literal, Some("api.secret.test")),
+            ("secret-outline#1", Refused, Some("api.secret.test")),
             ("secret-outline#0", Substituted, Some("api.secret.test")),
         ]
     );
@@ -633,7 +686,32 @@ fn web_view_urls_with_a_placeholder_are_fetched_unrewritten() {
         ("raw.githubusercontent.com", server.addr),
     ];
     let github = format!("https://github.com:{port}/o/r/blob/main/doc.md?key={PLACEHOLDER}");
-    let vault = granted_vault(rule("raw.githubusercontent.com", port, "/o"));
+    // A rule for the raw page's host or path doesn't cover the page that was
+    // asked for, so nothing is sent.
+    for (url, host, raw) in [
+        (
+            &github,
+            "github.com",
+            rule("raw.githubusercontent.com", port, "/o"),
+        ),
+        (
+            &format!("https://gitlab.com:{port}/g/p/-/blob/main/doc.md?key={PLACEHOLDER}"),
+            "gitlab.com",
+            rule("gitlab.com", port, "/g/p/-/raw"),
+        ),
+    ] {
+        let vault = granted_vault(raw);
+        let req = request("outline", url, serde_json::json!({}));
+        let refused = run(&fixture, &vault, &routes, &req, true);
+        assert!(
+            refused.text().contains(&unfilled(host)),
+            "{}",
+            refused.text()
+        );
+        assert_eq!(vault.material_calls(), 0);
+    }
+    assert!(server.targets().is_empty());
+    let vault = granted_vault(rule("github.com", port, "/o/r/blob"));
     let run_github = run(
         &fixture,
         &vault,
@@ -647,7 +725,7 @@ fn web_view_urls_with_a_placeholder_are_fetched_unrewritten() {
         run_github.response.data
     );
     let gitlab = format!("https://gitlab.com:{port}/g/p/-/blob/main/doc.md?key={PLACEHOLDER}");
-    let vault_gitlab = granted_vault(rule("gitlab.com", port, "/g/p/-/raw"));
+    let vault_gitlab = granted_vault(rule("gitlab.com", port, "/g/p/-/blob"));
     let run_gitlab = run(
         &fixture,
         &vault_gitlab,
@@ -663,8 +741,8 @@ fn web_view_urls_with_a_placeholder_are_fetched_unrewritten() {
     assert_eq!(
         server.targets(),
         vec![
-            format!("/o/r/blob/main/doc.md?key={PLACEHOLDER}"),
-            format!("/g/p/-/blob/main/doc.md?key={PLACEHOLDER}"),
+            format!("/o/r/blob/main/doc.md?key={ENCODED_KEY}"),
+            format!("/g/p/-/blob/main/doc.md?key={ENCODED_KEY}"),
         ]
     );
     let hosts: Vec<String> = server
@@ -680,12 +758,6 @@ fn web_view_urls_with_a_placeholder_are_fetched_unrewritten() {
         hosts[0].contains("github.com") && !hosts[0].contains("raw."),
         "{hosts:?}"
     );
-    assert_eq!(
-        vault.material_calls(),
-        0,
-        "the raw host's rule never received the key"
-    );
-    assert_eq!(vault_gitlab.material_calls(), 0);
 }
 
 #[test]
@@ -783,7 +855,7 @@ fn the_private_address_ceiling_holds_for_placeholder_fetches() {
 }
 
 #[test]
-fn ineligible_and_unavailable_fetch_nothing_but_not_found_is_literal() {
+fn ineligible_unavailable_and_not_found_fetch_nothing() {
     let fixture = fixture(Default::default());
     let server = serve(&fixture.tls, |_| Some(markdown(&echo_document())));
     let port = server.addr.port();
@@ -799,11 +871,11 @@ fn ineligible_and_unavailable_fetch_nothing_but_not_found_is_literal() {
     let denied = FakeVault::new();
     denied.set_answer("test", FakeReply::NotFound);
     let run_denied = run(&fixture, &denied, &routes, &req, true);
-    assert!(run_denied.response.success);
+    assert_eq!(run_denied.code(), Some(crate::secret::SECRET_REFUSED));
     assert_eq!(denied.material_calls(), 0);
     assert_eq!(
         denied.audit_summary(),
-        vec![("test".into(), secret_rules::audit::Decision::Literal)]
+        vec![("test".into(), secret_rules::audit::Decision::Refused)]
     );
 
     let unavailable = FakeVault::new();
@@ -814,7 +886,7 @@ fn ineligible_and_unavailable_fetch_nothing_but_not_found_is_literal() {
     );
     assert_eq!(unavailable.use_calls(), 1);
 
-    assert_eq!(server.connections.load(Ordering::SeqCst), 1);
+    assert_eq!(server.connections.load(Ordering::SeqCst), 0);
     for vault in [&vault, &unavailable] {
         let summary = vault.audit_summary();
         assert_eq!(

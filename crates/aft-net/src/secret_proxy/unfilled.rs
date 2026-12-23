@@ -1,0 +1,403 @@
+//! What the agent and AFT's log are told about a saved key that wasn't filled in.
+//!
+//! The lines carry the key's name and the site, never a key, a value or an
+//! approval detail. The name and the site are scrubbed like every other text of
+//! the proxy, because either can spell a key that this command received.
+
+use std::collections::BTreeSet;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+use hyper::{Request, Response};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+use super::diagnostics::{scrubbed_refusal_body, Reason};
+use super::{Body, State};
+
+/// Most lines that one command's result shows.
+pub(super) const SHOWN: usize = 10;
+/// Most sites and keys that AFT remembers for one command.
+const REMEMBERED: usize = 256;
+/// Most keys that the line about one tunnel names.
+const NAMED: usize = 5;
+/// Longer names can't be resolved, so no request can have reached them.
+const HOST_BYTES: usize = 255;
+
+/// Why a key wasn't filled in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Cause {
+    /// The vault answered `not_found`. That is its one answer for every "no".
+    NoKey,
+    /// The request went to another port than the HTTPS port, so AFT never asked.
+    Port(u16),
+}
+
+impl Cause {
+    fn reason(self) -> Reason {
+        match self {
+            Self::NoKey => Reason::KeyNotFilled,
+            Self::Port(_) => Reason::HttpsPortOnly,
+        }
+    }
+}
+
+/// The agent's line about one key and one site.
+pub(crate) fn line(label: &str, host: &str, cause: Cause, sent: bool) -> String {
+    let (site, why) = match cause {
+        Cause::NoKey => (
+            host.to_owned(),
+            "the vault has no key with this name that you may use there.",
+        ),
+        Cause::Port(port) => (
+            format!("{host}:{port}"),
+            "AFT fills keys in only on HTTPS port 443.",
+        ),
+    };
+    let ending = match (sent, cause) {
+        (true, _) => "The request went out with the key's name as plain text.",
+        (false, Cause::NoKey) => {
+            "The request wasn't sent. Ask the person to check the name and the sites the key is allowed for."
+        }
+        (false, Cause::Port(_)) => "The request wasn't sent.",
+    };
+    format!("The saved key `{label}` wasn't filled in for {site}: {why} {ending}")
+}
+
+/// The line about a tunnel to another port. AFT only passes its bytes on, so the
+/// line can't say whether a request in it named a key.
+fn tunnel_line(labels: &[String], host: &str, port: u16) -> String {
+    let named: Vec<_> = labels
+        .iter()
+        .take(NAMED)
+        .map(|label| format!("`{label}`"))
+        .collect();
+    let (keys, one) = match (named.as_slice(), labels.len() - named.len()) {
+        ([key], _) => (format!("key {key}"), "the key"),
+        ([first @ .., last], 0) => (
+            format!("keys {} and {last}", first.join(", ")),
+            "one of the keys",
+        ),
+        (_, more) => (
+            format!("keys {} and {more} more", named.join(", ")),
+            "one of the keys",
+        ),
+    };
+    format!("The saved {keys} can't be filled in for {host}:{port}: AFT fills keys in only on HTTPS port 443. AFT can't see this connection: if the request named {one}, it went out with the key's name as plain text.")
+}
+
+/// The log's line about the same event. The caller scrubs `label` and `host`;
+/// quoting keeps them on one line. `sent` is `None` for a tunnel.
+pub(crate) fn log_line(
+    source: &str,
+    label: &str,
+    host: &str,
+    cause: Cause,
+    sent: Option<bool>,
+) -> String {
+    let verb = if sent == Some(false) {
+        "refused"
+    } else {
+        "passed on"
+    };
+    let port = match cause {
+        Cause::NoKey => String::new(),
+        Cause::Port(port) => format!(" port={port}"),
+    };
+    let sent = sent.map_or("unknown".to_owned(), |sent| sent.to_string());
+    format!(
+        "{source} {verb} reason={} label={label:?} host={host:?}{port} sent={sent}",
+        cause.reason().code()
+    )
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Entry {
+    Request {
+        label: String,
+        host: String,
+        cause: Cause,
+        /// A request with the name in its body went out.
+        sent: bool,
+        /// A request with the name in a header or the target was refused.
+        refused: bool,
+    },
+    Tunnel {
+        host: String,
+        port: u16,
+    },
+}
+
+/// The keys that one command's requests named and didn't get.
+#[derive(Default)]
+pub(super) struct Unfilled {
+    entries: Vec<Entry>,
+    /// There were more sites or keys than AFT remembers.
+    more: bool,
+    /// Keys that were filled in for some site.
+    filled: BTreeSet<String>,
+    /// The final lines, made while the command's keys could still be scrubbed.
+    closed: Option<Vec<String>>,
+}
+
+impl Unfilled {
+    /// Remember a request. Returns whether the log should name it: every event
+    /// once, or each time if there is no room to remember it.
+    fn request(&mut self, label: &str, host: &str, cause: Cause, was_sent: bool) -> bool {
+        let known = self.entries.iter_mut().find_map(|entry| match entry {
+            Entry::Request {
+                label: l,
+                host: h,
+                cause: c,
+                sent,
+                refused,
+            } if l == label && h == host && *c == cause => Some((sent, refused)),
+            _ => None,
+        });
+        if let Some((sent, refused)) = known {
+            let seen = if was_sent { sent } else { refused };
+            return !std::mem::replace(seen, true);
+        }
+        self.add(Entry::Request {
+            label: label.to_owned(),
+            host: host.to_owned(),
+            cause,
+            sent: was_sent,
+            refused: !was_sent,
+        });
+        true
+    }
+
+    fn tunnel(&mut self, host: &str, port: u16) -> bool {
+        let entry = Entry::Tunnel {
+            host: host.to_owned(),
+            port,
+        };
+        if self.entries.contains(&entry) {
+            return false;
+        }
+        self.add(entry);
+        true
+    }
+
+    fn add(&mut self, entry: Entry) {
+        if self.closed.is_some() {
+            return;
+        }
+        if self.entries.len() < REMEMBERED {
+            self.entries.push(entry);
+        } else {
+            self.more = true;
+        }
+    }
+
+    /// A request got this key, so an earlier try without it no longer matters.
+    fn filled(&mut self, filled_label: &str, filled_host: &str) {
+        self.filled.insert(filled_label.to_owned());
+        self.entries.retain(|entry| {
+            !matches!(entry, Entry::Request { label, host, .. }
+                if label == filled_label && host == filled_host)
+        });
+    }
+
+    #[cfg(test)]
+    pub(super) fn remembered(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn missing<'a>(&'a self, labels: &'a [String]) -> impl Iterator<Item = &'a String> {
+        labels
+            .iter()
+            .filter(|label| !self.filled.contains(label.as_str()))
+    }
+
+    fn lines(&self, labels: &[String], scrub: impl Fn(&str) -> String) -> Vec<String> {
+        if let Some(lines) = &self.closed {
+            return lines.clone();
+        }
+        let missing: Vec<_> = self.missing(labels).map(|label| scrub(label)).collect();
+        let all: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|entry| matches!(entry, Entry::Request { .. }) || !missing.is_empty())
+            .collect();
+        let mut lines: Vec<_> = all
+            .iter()
+            .take(SHOWN)
+            .map(|entry| match entry {
+                // One key and site get one line. If one request was sent and
+                // another refused, tell about the refused one: it needed the
+                // key, and its line says what to do.
+                Entry::Request {
+                    label,
+                    host,
+                    cause,
+                    refused,
+                    ..
+                } => line(&scrub(label), &scrub(host), *cause, !refused),
+                Entry::Tunnel { host, port } => tunnel_line(&missing, &scrub(host), *port),
+            })
+            .collect();
+        let rest = all.len() - lines.len();
+        if self.more {
+            lines.push(format!(
+                "AFT left out at least {} more lines like these.",
+                rest.max(1)
+            ));
+        } else if rest > 0 {
+            lines.push(format!("AFT left out {rest} more lines like these."));
+        }
+        lines
+    }
+}
+
+impl State {
+    /// Text from the request, safe for the log and the agent.
+    pub(super) fn safe_text(&self, value: &str) -> String {
+        self.scrub(value.as_bytes())
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .unwrap_or_else(|| "[redacted]".into())
+    }
+
+    fn log_unfilled(&self, label: &str, host: &str, cause: Cause, sent: Option<bool>) {
+        let line = log_line(
+            "secret proxy",
+            &self.safe_text(label),
+            &self.safe_text(host),
+            cause,
+            sent,
+        );
+        #[cfg(any(test, feature = "test-support"))]
+        self.test_refusals.lock().push(line.clone());
+        aft_base::slog_warn!("{line}");
+    }
+
+    /// A request named this key and didn't get it. `sent` says whether the
+    /// request reached the site.
+    pub(super) fn key_unfilled(&self, label: &str, host: &str, cause: Cause, sent: bool) {
+        if self.unfilled.lock().request(label, host, cause, sent) {
+            self.log_unfilled(label, host, cause, Some(sent));
+        }
+    }
+
+    pub(super) fn key_filled(&self, label: &str, host: &str) {
+        self.unfilled.lock().filled(label, host);
+    }
+
+    /// The command sent bytes through a tunnel that AFT can't look into.
+    pub(super) fn tunnel_used(&self, host: &str, port: u16) {
+        let label = {
+            let mut unfilled = self.unfilled.lock();
+            let missing: Vec<_> = unfilled
+                .missing(&self.config.scanned_labels)
+                .take(NAMED)
+                .cloned()
+                .collect();
+            if missing.is_empty() || !unfilled.tunnel(host, port) {
+                return;
+            }
+            missing.join(",")
+        };
+        self.log_unfilled(&label, host, Cause::Port(port), None);
+    }
+
+    pub(super) fn unfilled_lines(&self) -> Vec<String> {
+        self.unfilled
+            .lock()
+            .lines(&self.config.scanned_labels, |text| self.safe_text(text))
+    }
+
+    /// Drop the command's keys. The lines outlive them, so they are finished
+    /// first, while a name that spells a key can still be recognized.
+    pub(super) fn forget_keys(&self) {
+        let lines = self.unfilled_lines();
+        self.unfilled.lock().closed = Some(lines);
+        self.patterns.lock().clear();
+    }
+}
+
+/// A plain-HTTP request never goes through this proxy. If it names a saved key
+/// in a header or its target, say why the key can't be filled in there, instead
+/// of the general refusal of such requests.
+pub(super) fn refuse_plain_http<B>(request: &Request<B>, state: &State) -> Option<Response<Body>> {
+    let uri = request.uri();
+    if uri.scheme_str() != Some("http") {
+        return None;
+    }
+    let authority = uri.authority()?;
+    let host = secret_rules::target::canonical_host(authority.host())
+        .ok()
+        .filter(|host| host.len() <= HOST_BYTES)?;
+    let port = authority.port_u16().unwrap_or(80);
+    let target = uri.path_and_query().map_or("/", |target| target.as_str());
+    let named: Vec<_> = state
+        .config
+        .scanned_labels
+        .iter()
+        .filter(|label| named_in_head(target, request.headers(), label))
+        .collect();
+    let first = named.first()?;
+    for label in &named {
+        state.key_unfilled(label, &host, Cause::Port(port), false);
+    }
+    let body = scrubbed_refusal_body(state, Reason::HttpsPortOnly, first, &host).ok()?;
+    Some(super::refusal(body))
+}
+
+/// Whether a header value or the request target names the key.
+pub(super) fn named_in_head(target: &str, headers: &hyper::HeaderMap, label: &str) -> bool {
+    super::audit::mentions(target.as_bytes(), label)
+        || headers
+            .values()
+            .any(|value| super::audit::mentions(value.as_bytes(), label))
+}
+
+/// Calls `used` once, when the first bytes are written to the wrapped stream.
+pub(super) struct OnFirstWrite<S, F> {
+    inner: S,
+    used: Option<F>,
+}
+
+impl<S, F> OnFirstWrite<S, F> {
+    pub(super) fn new(inner: S, used: F) -> Self {
+        Self {
+            inner,
+            used: Some(used),
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin, F: Unpin> AsyncRead for OnFirstWrite<S, F> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_read(context, buffer)
+    }
+}
+
+impl<S: AsyncWrite + Unpin, F: FnOnce() + Unpin> AsyncWrite for OnFirstWrite<S, F> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        let written = Pin::new(&mut this.inner).poll_write(context, bytes);
+        if matches!(written, Poll::Ready(Ok(1..))) {
+            if let Some(used) = this.used.take() {
+                used();
+            }
+        }
+        written
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(context)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(context)
+    }
+}

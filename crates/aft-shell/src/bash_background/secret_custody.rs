@@ -191,7 +191,7 @@ impl BgTaskRegistry {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
             let mut stopped = Vec::new();
-            proxies.retain(|_, runtime| {
+            proxies.retain(|task_id, runtime| {
                 let proxy = runtime.lock().unwrap_or_else(|p| p.into_inner());
                 if [proxy.lifetime.stamp(), proxy.authorization.stamp()]
                     .iter()
@@ -201,7 +201,7 @@ impl BgTaskRegistry {
                             && stamp.scope_epoch == scope.scope_epoch
                     })
                 {
-                    stopped.push(runtime.clone());
+                    stopped.push((task_id.clone(), runtime.clone()));
                     false
                 } else {
                     true
@@ -209,8 +209,8 @@ impl BgTaskRegistry {
             });
             drop(proxies);
             let removed_proxy = !stopped.is_empty();
-            for runtime in stopped {
-                runtime.lock().unwrap_or_else(|p| p.into_inner()).stop();
+            for (task_id, runtime) in stopped {
+                self.stop_removed_proxy(&task_id, &runtime);
             }
             if removed_proxy {
                 aft_base::scope_watch_events::changed(aft_base::scope_watch_events::Source::Shell);
@@ -245,22 +245,22 @@ impl BgTaskRegistry {
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         let mut stopped = Vec::new();
-        proxies.retain(|_, runtime| {
+        proxies.retain(|task_id, runtime| {
             let proxy = runtime.lock().unwrap_or_else(|p| p.into_inner());
             let auth = proxy.authorization.stamp();
             if auth.owner == scope.owner
                 && auth.scope_ref == scope.scope_ref
                 && auth.scope_epoch == scope.scope_epoch
             {
-                stopped.push(runtime.clone());
+                stopped.push((task_id.clone(), runtime.clone()));
                 false
             } else {
                 true
             }
         });
         drop(proxies);
-        for runtime in stopped {
-            runtime.lock().unwrap_or_else(|p| p.into_inner()).stop();
+        for (task_id, runtime) in stopped {
+            self.stop_removed_proxy(&task_id, &runtime);
         }
         aft_base::scope_watch_events::changed(aft_base::scope_watch_events::Source::Shell);
     }
@@ -332,6 +332,12 @@ impl BgTaskRegistry {
     }
 
     pub(crate) fn stop_secret_proxy(&self, task_id: &str) {
+        // Save the lines before the proxy leaves the registry, so a reader that
+        // already sees the ended command never misses them.
+        let lines = self.live_saved_key_lines(task_id);
+        if !lines.is_empty() {
+            self.save_saved_key_lines(task_id, lines);
+        }
         let runtime = self
             .inner
             .secret_proxies
@@ -339,9 +345,73 @@ impl BgTaskRegistry {
             .unwrap_or_else(|p| p.into_inner())
             .remove(task_id);
         if let Some(runtime) = runtime {
-            runtime.lock().unwrap_or_else(|p| p.into_inner()).stop();
+            self.stop_removed_proxy(task_id, &runtime);
             aft_base::scope_watch_events::changed(aft_base::scope_watch_events::Source::Shell);
         }
+    }
+
+    /// Stop a proxy that has left the registry and keep its lines with the task.
+    /// Stopping waits for the last requests, which can still add a line.
+    fn stop_removed_proxy(
+        &self,
+        task_id: &str,
+        runtime: &crate::bash_background::secrets::SharedRuntime,
+    ) {
+        let (before, lines) = {
+            let mut runtime = runtime.lock().unwrap_or_else(|p| p.into_inner());
+            let before = runtime.saved_key_lines();
+            runtime.stop();
+            (before, runtime.saved_key_lines())
+        };
+        if !(before.is_empty() && lines.is_empty()) {
+            self.save_saved_key_lines(task_id, lines);
+        }
+    }
+
+    fn live_saved_key_lines(&self, task_id: &str) -> Vec<String> {
+        let runtime = self
+            .inner
+            .secret_proxies
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(task_id)
+            .cloned();
+        runtime.map_or_else(Vec::new, |runtime| {
+            runtime
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .saved_key_lines()
+        })
+    }
+
+    fn save_saved_key_lines(&self, task_id: &str, lines: Vec<String>) {
+        let Some(task) = self.task(task_id) else {
+            return;
+        };
+        let mut db = DeferredDbWrites::new(self, &task);
+        let Ok(mut state) = task.lock_state() else {
+            return;
+        };
+        if state.metadata.saved_key_lines == lines {
+            return;
+        }
+        state.metadata.saved_key_lines = lines;
+        if let Err(error) = self.persist_task_locked(&task, &state.metadata, &mut db) {
+            crate::slog_warn!("failed to save the saved-key lines of {task_id}: {error}");
+        }
+    }
+
+    /// Add AFT's lines about saved keys that weren't filled in below a command's
+    /// output and above its list trailer. A running command's lines come from
+    /// its proxy, an ended one's from its task.
+    pub(super) fn append_saved_key_lines(&self, snapshot: &mut BgTaskSnapshot, saved: &[String]) {
+        let live = self.live_saved_key_lines(&snapshot.info.task_id);
+        let lines = if live.is_empty() { saved } else { &live };
+        append_lines(
+            &mut snapshot.output_preview,
+            lines,
+            snapshot.bash_output_list_envelope.as_ref(),
+        );
     }
 
     /// The live call's proxy, helper pipe and trust bundle, for tests that
@@ -373,6 +443,13 @@ impl BgTaskRegistry {
             .unwrap()
             .get(task_id)
             .map(|runtime| runtime.lock().unwrap().address())
+    }
+}
+
+pub(super) fn append_lines(output: &mut String, lines: &[String], envelope: Option<&ListEnvelope>) {
+    let trailer = envelope.map(crate::list_surfaces::bash::envelope_trailer);
+    for line in lines {
+        crate::local_secret::refusal::append_ending_line(output, line, trailer.as_deref());
     }
 }
 

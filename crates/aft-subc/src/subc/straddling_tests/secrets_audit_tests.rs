@@ -118,6 +118,16 @@ impl Fixture {
                     }
                     bytes.push(byte[0]);
                     if bytes.ends_with(b"\r\n\r\n") {
+                        // Take the body too: closing with unread bytes would
+                        // reset the connection and lose the answer.
+                        let length = String::from_utf8_lossy(&bytes)
+                            .to_ascii_lowercase()
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length: ")?.parse().ok())
+                            .unwrap_or(0);
+                        let mut body = vec![0; length];
+                        let _ = stream.read_exact(&mut body);
+                        bytes.extend_from_slice(&body);
                         seen_server
                             .lock()
                             .unwrap()
@@ -824,6 +834,114 @@ fn audit_live_vault_key_never_reaches_task_logs_previews_or_status() {
                 "one approval ask and one release per real request"
             );
             assert_eq!(daemon.state.lock().unwrap().connections, 1);
+        },
+    );
+}
+
+#[test]
+fn audit_unfilled_key_is_named_in_every_result_of_the_command() {
+    isolated(
+        "audit_unfilled_key_is_named_in_every_result_of_the_command",
+        || {
+            let f = Fixture::new();
+            let port = f.vault.port;
+            let reason = "the vault has no key with this name that you may use there.";
+            let refused = format!("The saved key `test` wasn't filled in for localhost: {reason} The request wasn't sent. Ask the person to check the name and the sites the key is allowed for.");
+            let sent = format!("The saved key `test` wasn't filled in for localhost: {reason} The request went out with the key's name as plain text.");
+            let header = "Authorization: Bearer {{ck-secret:test}}";
+            let curl = "curl --http1.1 --silent --show-error --max-time 10";
+            let git = "GIT_TERMINAL_PROMPT=0 git";
+            for (name, command, expected, reaches) in [
+                (
+                    "curl",
+                    format!("{curl} -H '{header}' https://localhost:{port}/other"),
+                    Some(&refused),
+                    0,
+                ),
+                (
+                    "git",
+                    format!("{git} -c http.extraHeader='{header}' ls-remote https://localhost:{port}/other.git"),
+                    Some(&refused),
+                    0,
+                ),
+                (
+                    "body",
+                    format!("{curl} -H 'Content-Type: application/json' -d '{{\"key\":\"{{{{ck-secret:test}}}}\"}}' https://localhost:{port}/other"),
+                    Some(&sent),
+                    1,
+                ),
+                // The second try gets the key.
+                (
+                    "retry",
+                    format!("{curl} -H '{header}' https://localhost:{port}/other; {}", f.curl()),
+                    None,
+                    1,
+                ),
+            ] {
+                f.seen.lock().unwrap().clear();
+                // While the command runs, bash_status names the key already.
+                let gate = format!("finish-{name}");
+                let ready = format!("ready-{name}");
+                let command = format!(
+                    "{command}; printf 'done\\n'; : > {ready}; {}",
+                    crate::test_gate::gate(&gate, "sleep 0.05")
+                );
+                let id = f.task(&f.launch(&command, false, json!({})));
+                f.wait_file(&ready);
+                let status = || {
+                    let request: RawRequest = serde_json::from_value(json!({"id":"unfilled-status", "command":"bash_status", "session_id":"secret-bash", "params":{"task_id":id}})).unwrap();
+                    let reply = crate::commands::bash_status::handle(&request, &f.ctx);
+                    assert!(reply.success, "{reply:?}");
+                    reply.data["output_preview"].as_str().unwrap().to_owned()
+                };
+                let running = status();
+                std::fs::write(f.root.path().join(&gate), b"go").unwrap();
+                f.wait_terminal(&id);
+                let ended = status();
+                let registry = f.ctx.bash_background();
+                let snapshot = registry
+                    .status(&id, "secret-bash", Some(f.root.path()), Some(f._storage.path()), 8192)
+                    .unwrap();
+                let foreground =
+                    crate::commands::bash_orchestrate::foreground_result_response("fg", snapshot)
+                        .data["output"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned();
+                let mut notice = String::new();
+                wait(|| {
+                    let found = registry
+                        .drain_completions_for_session(Some("secret-bash"))
+                        .into_iter()
+                        .find(|completion| completion.task_id == id);
+                    found.is_some_and(|completion| {
+                        notice = completion.output_preview;
+                        true
+                    })
+                });
+                assert_eq!(f.seen.lock().unwrap().len(), reaches, "{name}");
+                for (place, text) in [
+                    ("running", &running),
+                    ("ended", &ended),
+                    ("foreground", &foreground),
+                    ("notice", &notice),
+                ] {
+                    let lines: Vec<_> = text
+                        .lines()
+                        .filter(|line| line.starts_with("The saved key"))
+                        .collect();
+                    let expected: Vec<_> = expected.iter().map(|line| line.as_str()).collect();
+                    assert_eq!(lines, expected, "{name} {place}: {text}\n{}", f.diagnostics());
+                    // The notice shortens a command's output, so only the
+                    // full results show the text the line comes after.
+                    if matches!(place, "ended" | "foreground") && !expected.is_empty() {
+                        assert!(
+                            text.find("done").is_some_and(|done| done < text.find("The saved key").unwrap()),
+                            "{name} {place}: {text}"
+                        );
+                    }
+                }
+            }
         },
     );
 }

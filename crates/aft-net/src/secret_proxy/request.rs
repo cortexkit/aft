@@ -17,6 +17,7 @@ use zeroize::Zeroizing;
 use super::diagnostics::{
     log_approval_refusal, log_refusal, refusal_line, scrubbed_refusal_body, Reason, Refusal,
 };
+use super::unfilled::{named_in_head, Cause};
 use super::{full, refusal, Body, State};
 
 pub(super) async fn forward(
@@ -67,7 +68,12 @@ pub(super) async fn forward(
         } else {
             &error.label
         };
-        if let Some(outcome) = error.outcome {
+        if !error.unfilled.is_empty() {
+            let cause = unfilled_cause(&state, &authority);
+            for label in &error.unfilled {
+                state.key_unfilled(label, &authority.host, cause, false);
+            }
+        } else if let Some(outcome) = error.outcome {
             log_approval_refusal(
                 &state,
                 error.reason,
@@ -234,11 +240,7 @@ async fn prepare_and_send(
         .scanned_labels
         .iter()
         .filter(|label| {
-            super::audit::mentions(target.as_bytes(), label)
-                || parts
-                    .headers
-                    .values()
-                    .any(|value| super::audit::mentions(value.as_bytes(), label))
+            named_in_head(&target, &parts.headers, label)
                 || (inspect_json && super::audit::mentions(&body, label))
         })
         .cloned()
@@ -266,12 +268,15 @@ async fn prepare_and_send(
     let initial = connect_upstream(authority, state, ws).await?;
     let reconnected = tokio::sync::Mutex::new(Vec::new());
     let approval_metadata = std::sync::Mutex::new(std::collections::HashMap::new());
+    // Set once a key that a header or the target needs can't be filled in.
+    let refusing = AtomicBool::new(false);
     let mut pending = futures_util::stream::FuturesUnordered::new();
     for label in &labels {
         audit.mention(label);
         let addressed = &addressed;
         let reconnected = &reconnected;
         let approval_metadata = &approval_metadata;
+        let refusing = &refusing;
         let (target, headers) = (&target, &parts.headers);
         pending.push(async move {
             let answer = if state.is_https_port(authority.port) {
@@ -281,6 +286,11 @@ async fn prepare_and_send(
                         label,
                         addressed,
                         |location| {
+                            // Don't ask a person about a request that is
+                            // refused anyway.
+                            if refusing.load(Ordering::Acquire) {
+                                return Err(crate::secret::requests::UseError::Cancelled);
+                            }
                             plan_location(
                                 label,
                                 location,
@@ -325,17 +335,44 @@ async fn prepare_and_send(
     let mut rules = Vec::new();
     let mut materials = Vec::new();
     let mut unsettled = labels.clone();
+    let mut unfilled = Vec::new();
     while !pending.is_empty() {
+        // The refusal names every key that the vault can't fill in, so it waits
+        // for the vault's answers, but never for a person's.
+        if refusing.load(Ordering::Acquire) {
+            let waiting = approval_metadata
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if unsettled.iter().all(|label| waiting.contains_key(label)) {
+                break;
+            }
+        }
         let (label, answer) = tokio::select! {
             biased;
             () = budget.expired() => {
+                if refusing.load(Ordering::Acquire) {
+                    break;
+                }
                 let metadata = approval_metadata.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 let label = unsettled.first().map(String::as_str).unwrap_or("");
                 return Ok(not_approved(label, &authority.host, state, Reason::ApprovalPendingAtDeadline, "pending_at_deadline", metadata.get(label)));
             },
             result = pending.next() => result.ok_or_else(fail)?,
+            // Look again whether the rest now waits for a person.
+            () = tokio::time::sleep(std::time::Duration::from_millis(20)),
+                if refusing.load(Ordering::Acquire) => continue,
         };
         unsettled.retain(|name| name != label);
+        if matches!(answer, Ok(crate::secret::UseAnswer::NotFound)) {
+            unfilled.push(label.clone());
+            if named_in_head(&target, &parts.headers, label) {
+                refusing.store(true, Ordering::Release);
+            }
+            continue;
+        }
+        if refusing.load(Ordering::Acquire) {
+            continue;
+        }
         let answer = match answer {
             Ok(answer) => answer,
             Err(
@@ -387,7 +424,6 @@ async fn prepare_and_send(
             }
         };
         match answer {
-            crate::secret::UseAnswer::NotFound => continue,
             crate::secret::UseAnswer::Released(released) => {
                 let (location, material) = released.into_parts();
                 let location = secret_rules::location::parse_vault_location(&location)
@@ -433,6 +469,16 @@ async fn prepare_and_send(
             }
             _ => return Err(Refusal::for_label(Reason::VaultUnavailable, label)),
         }
+    }
+    if refusing.load(Ordering::Acquire) {
+        unfilled.sort_by_key(|label| labels.iter().position(|known| known == label));
+        let reason = match unfilled_cause(state, authority) {
+            Cause::NoKey => Reason::KeyNotFilled,
+            Cause::Port(_) => Reason::HttpsPortOnly,
+        };
+        let mut refusal = Refusal::for_label(reason, &unfilled[0]);
+        refusal.unfilled = unfilled;
+        return Err(refusal);
     }
     let headers = parts
         .headers
@@ -594,9 +640,28 @@ async fn prepare_and_send(
     let response = response
         .await
         .map_err(|_| Refusal::new(Reason::UpstreamSend))?;
+    // The site answered, so the request reached it. Record this before the
+    // command can see the answer and end.
+    for (rule, outcome) in rules.iter().zip(&plan.labels) {
+        if matches!(outcome, LabelOutcome::Substituted { .. }) {
+            state.key_filled(&rule.label, &authority.host);
+        }
+    }
+    let cause = unfilled_cause(state, authority);
+    for label in &unfilled {
+        state.key_unfilled(label, &authority.host, cause, true);
+    }
     super::response::forward(response, state.clone(), client_upgrade, lease)
         .await
         .map_err(|_| Refusal::new(Reason::ResponseInvalid))
+}
+
+fn unfilled_cause(state: &State, authority: &ConnectAuthority) -> Cause {
+    if state.is_https_port(authority.port) {
+        Cause::NoKey
+    } else {
+        Cause::Port(authority.port)
+    }
 }
 
 fn not_approved(
