@@ -1,0 +1,524 @@
+//! Gives back the disk space of checkouts nobody uses any more.
+//!
+//! A publication retires the family's checkouts whose folder is gone, and
+//! reclaims what no generation in use names. A family that nobody publishes
+//! to gets neither, and a checkout whose folder still exists is never
+//! retired by one. A daemon runs [`StorageUpkeep::run`] now and then for
+//! both: it goes over the families in its storage folder, retires the
+//! checkouts whose folder is gone or that nobody used for a while, reclaims
+//! what nobody can read, and removes a family with no checkout left.
+//!
+//! A retired checkout loses nothing but time: its next use finds no
+//! publication and builds one, from a sibling checkout when there is one.
+
+use std::time::{Duration, SystemTime};
+
+use aft_store::family::{StateRef, MARK_EVERY};
+
+use super::*;
+use crate::data_layer::bound_checkouts::{newest_bound_checkouts, root_kind, RootKind};
+use crate::data_layer::refresh_memory::GROWTH_FILE;
+use crate::path_identity::{canonicalize_normalized, normalize_path};
+
+/// How many families one pass looks at. A pass an hour goes over a hundred
+/// families in less than a day, against days until a checkout counts as
+/// unused.
+const FAMILIES_PER_PASS: usize = 16;
+
+/// How long one pass runs before it leaves the rest to the next.
+const PASS_TIME: Duration = Duration::from_secs(30);
+
+/// The block cache a pass reads segments through. The one the checkouts
+/// share would lose the blocks their queries read to segments nobody asked
+/// about.
+const PASS_CACHE: usize = 16 << 20;
+
+/// How old a folder with no generation is before a pass removes it: a
+/// checkout's first build makes the folder long before it publishes.
+const NEVER_PUBLISHED_AGE: Duration = Duration::from_secs(60 * 60);
+
+/// What a pass must know from the daemon.
+pub struct UpkeepRequest<'a> {
+    /// The storage folder, whose `data` folder holds the families.
+    pub storage: &'a Path,
+    /// Folders with an open session, and standing index roots. Their
+    /// checkouts count as used now and are never retired. Checkouts bound in
+    /// this process are added to them.
+    pub in_use: &'a [PathBuf],
+    /// How long a checkout stays without being used.
+    pub keep_for: Duration,
+    /// The same as the settings of the project in a folder have it, where
+    /// they differ from `keep_for`.
+    pub project_keep_for: &'a dyn Fn(&Path) -> Option<Duration>,
+    pub now: SystemTime,
+}
+
+/// What a pass did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UpkeepReport {
+    pub families: usize,
+    /// Families another writer held, or changed while the pass looked at
+    /// them. The next pass that comes to them tries again.
+    pub busy: usize,
+    /// Checkouts retired because their folder is gone.
+    pub gone: usize,
+    /// Checkouts retired because nobody used them.
+    pub unused: usize,
+    pub removed_families: usize,
+    pub freed_bytes: u64,
+}
+
+impl UpkeepReport {
+    /// Whether the pass gave anything back.
+    #[must_use]
+    pub fn changed(&self) -> bool {
+        self.gone + self.unused + self.removed_families > 0 || self.freed_bytes > 0
+    }
+}
+
+/// Runs the passes, each going on where the one before stopped.
+#[derive(Debug, Default)]
+pub struct StorageUpkeep {
+    /// The name of the family the next pass starts at.
+    resume_at: Option<String>,
+}
+
+/// How a pass left one family.
+enum Visit {
+    Done,
+    Busy,
+    /// The pass ran out of time before it knew what to do.
+    Stopped,
+}
+
+/// Checkouts no pass may retire.
+struct InUse {
+    ids: HashSet<CheckoutId>,
+    /// Folders of repositories with an open session: every checkout in one
+    /// is that session's.
+    folders: Vec<PathBuf>,
+}
+
+impl InUse {
+    fn new(roots: &[PathBuf]) -> Self {
+        let bound = newest_bound_checkouts()
+            .iter()
+            .map(|checkout| checkout.root().to_path_buf())
+            .collect::<Vec<_>>();
+        let mut ids = HashSet::new();
+        let mut folders = Vec::new();
+        for root in roots.iter().chain(&bound) {
+            let canonical = canonicalize_normalized(root);
+            for spelling in [root, &normalize_path(root), &canonical] {
+                ids.insert(checkout_id(spelling));
+            }
+            if root_kind(&canonical) == RootKind::Repositories {
+                folders.push(canonical);
+            }
+        }
+        Self { ids, folders }
+    }
+
+    fn holds(&self, root: Option<&Path>) -> bool {
+        root.is_some_and(|root| self.folders.iter().any(|folder| root.starts_with(folder)))
+    }
+}
+
+/// A checkout a pass is about to retire.
+struct Retiring {
+    state: StateRef,
+    root: Option<PathBuf>,
+    /// Whether its folder is gone; it is unused otherwise.
+    gone: bool,
+}
+
+impl StorageUpkeep {
+    /// Runs one pass, unless the job it runs in is cancelled, and logs what
+    /// it gave back. Never waits for another writer.
+    pub fn run(&mut self, request: &UpkeepRequest<'_>) -> UpkeepReport {
+        let deadline = Instant::now() + PASS_TIME;
+        let report = self.run_on(&crate::data_layer::runtime::layer(), request, deadline);
+        if report.changed() {
+            crate::slog_info!(
+                "index storage upkeep retired {} checkouts ({} with their folder gone, {} unused) and removed {} empty families, freeing {} bytes; looked at {} families, {} busy",
+                report.gone + report.unused,
+                report.gone,
+                report.unused,
+                report.removed_families,
+                report.freed_bytes,
+                report.families,
+                report.busy
+            );
+        }
+        report
+    }
+
+    fn run_on(
+        &mut self,
+        layer: &DataLayer,
+        request: &UpkeepRequest<'_>,
+        deadline: Instant,
+    ) -> UpkeepReport {
+        let mut report = UpkeepReport::default();
+        let data = request.storage.join("data");
+        let families = families_in(&data);
+        if families.is_empty() {
+            return report;
+        }
+        let in_use = InUse::new(request.in_use);
+        let stop = || Instant::now() >= deadline || checkpoint().is_err();
+        let mut place = match &self.resume_at {
+            Some(name) => families.partition_point(|(family, _)| family < name),
+            // A daemon that is restarted often still comes to every family.
+            None => hours_since_epoch(request.now),
+        } % families.len();
+        while report.families < families.len().min(FAMILIES_PER_PASS) && !stop() {
+            let (name, id) = &families[place];
+            let next = (place + 1) % families.len();
+            let visit = visit(
+                layer,
+                &data.join(name),
+                *id,
+                request,
+                &in_use,
+                &stop,
+                &mut report,
+            );
+            match visit {
+                Ok(Visit::Done) => {}
+                Ok(Visit::Busy) => report.busy += 1,
+                Ok(Visit::Stopped) => {
+                    // One that takes a whole pass by itself must not keep
+                    // the passes from the others.
+                    let from = if report.families == 0 { next } else { place };
+                    self.resume_at = Some(families[from].0.clone());
+                    break;
+                }
+                // Such as a family a newer build wrote, which is refused
+                // whole and left as it is.
+                Err(error) => {
+                    crate::slog_debug!("index storage upkeep left {name} as it is: {error}");
+                }
+            }
+            report.families += 1;
+            place = next;
+            self.resume_at = Some(families[place].0.clone());
+        }
+        report
+    }
+}
+
+fn hours_since_epoch(now: SystemTime) -> usize {
+    now.duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |since| {
+            usize::try_from(since.as_secs() / 3600).unwrap_or(0)
+        })
+}
+
+/// The families in the folder `data`, by name.
+fn families_in(data: &Path) -> Vec<(String, FamilyId)> {
+    let mut families = std::fs::read_dir(data)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let id = FamilyId::from_digest(Digest128::from_hex(&name)?);
+            Some((name, id))
+        })
+        .collect::<Vec<_>>();
+    families.sort();
+    families
+}
+
+/// Looks at one family and gives back what it can. Everything that takes
+/// long happens before the writer's lock is taken, and holds only if no
+/// other writer published meanwhile.
+fn visit(
+    layer: &DataLayer,
+    dir: &Path,
+    id: FamilyId,
+    request: &UpkeepRequest<'_>,
+    in_use: &InUse,
+    stop: &dyn Fn() -> bool,
+    report: &mut UpkeepReport,
+) -> Result<Visit, DataError> {
+    let changed_at = std::fs::metadata(dir).and_then(|dir| dir.modified());
+    let family = Family::open(dir, id).map_err(DataError::store)?;
+    family.check_formats().map_err(DataError::store)?;
+    let snapshot = family.snapshot().map_err(DataError::store)?;
+    let newest = snapshot.manifest();
+    if snapshot.generation() == aft_store::ids::Generation::EMPTY {
+        let settled = changed_at.is_ok_and(|at| {
+            request
+                .now
+                .duration_since(at)
+                .is_ok_and(|age| age >= NEVER_PUBLISHED_AGE)
+        });
+        // With a manifest nobody can read, the family is damaged, not empty.
+        if snapshot.skipped_manifests() != 0 || !settled {
+            return Ok(Visit::Done);
+        }
+    }
+    let Some(retiring) = to_retire(&family, &snapshot, request, in_use, stop)? else {
+        return Ok(Visit::Stopped);
+    };
+    family.forget_unnamed_used(newest, request.keep_for, request.now);
+    let empty = newest.checkouts().is_empty();
+    let publishes = !retiring.is_empty() || (empty && !newest.segments().is_empty());
+    let older = family
+        .holds_older_generations(newest)
+        .map_err(DataError::store)?;
+    if !publishes && !older && !empty {
+        return Ok(Visit::Done);
+    }
+    let remove_segments = if publishes {
+        unread_segments(layer, &snapshot, dir, &retiring)?
+    } else {
+        Vec::new()
+    };
+    checkpoint()?;
+
+    let Some(mut session) = family.try_write().map_err(DataError::store)? else {
+        return Ok(Visit::Busy);
+    };
+    let mut generation = session.base().generation();
+    if publishes {
+        // A checkout used since is marked, so ask again now that nothing
+        // else can publish.
+        if generation != snapshot.generation()
+            || !retiring
+                .iter()
+                .all(|checkout| still_retires(&family, checkout, request))
+        {
+            return Ok(Visit::Busy);
+        }
+        if !retiring.is_empty() || !remove_segments.is_empty() {
+            let outcome = session
+                .publish(&Publication {
+                    remove_segments,
+                    retire_checkouts: retiring.iter().map(|gone| gone.state.checkout).collect(),
+                    ..Publication::default()
+                })
+                .map_err(DataError::store)?;
+            generation = outcome.generation;
+        }
+        for checkout in &retiring {
+            kept_graph::remove_checkout(&family, checkout.state.checkout);
+            family.forget_used(checkout.state.checkout);
+            if checkout.gone {
+                report.gone += 1;
+            } else {
+                report.unused += 1;
+            }
+        }
+    }
+    // This pass's lease and those of idle checkouts bound here would keep
+    // everything the older generations name.
+    drop(snapshot);
+    crate::data_layer::runtime::release_older_generations(dir, generation);
+    let reclaimed = session.reclaim().map_err(DataError::store)?;
+    report.freed_bytes += reclaimed.freed_bytes;
+    if session.base().checkouts().is_empty() && layer.bound_in(dir).is_empty() {
+        if let Some(bytes) = session
+            .remove_family(&[GROWTH_FILE])
+            .map_err(DataError::store)?
+        {
+            report.freed_bytes += bytes;
+            report.removed_families += 1;
+        }
+    }
+    Ok(Visit::Done)
+}
+
+/// The checkouts of `snapshot` whose folder is gone or that nobody used for
+/// long enough; `None` when the pass was stopped. A checkout with no mark
+/// gets one: it was published by a build that made none, and counts as used
+/// now.
+fn to_retire(
+    family: &Family,
+    snapshot: &Snapshot,
+    request: &UpkeepRequest<'_>,
+    in_use: &InUse,
+    stop: &dyn Fn() -> bool,
+) -> Result<Option<Vec<Retiring>>, DataError> {
+    let mut retiring = Vec::new();
+    let mut unreadable = false;
+    for state in snapshot.manifest().checkouts() {
+        if stop() {
+            return Ok(None);
+        }
+        // A mark that cannot be written is missing the next time, too, and
+        // then the checkout counts as used again.
+        let note_used = || {
+            let _ = family.note_used(state.checkout, request.now);
+        };
+        if in_use.ids.contains(&state.checkout) {
+            note_used();
+            continue;
+        }
+        // Its root is all a pass needs from a state, so no two are held.
+        let root = match snapshot.checkout_state(state.checkout) {
+            Ok(Some(state)) => state.root().map(Path::to_path_buf),
+            Ok(None) => continue,
+            // An older layout or damaged. It names no root, and nothing
+            // says which segments it reads.
+            Err(error) if error.is_unusable_file() => {
+                unreadable = true;
+                continue;
+            }
+            Err(error) => return Err(DataError::store(error)),
+        };
+        if in_use.holds(root.as_deref()) {
+            note_used();
+            continue;
+        }
+        let checkout = Retiring {
+            state: *state,
+            gone: root.as_deref().is_some_and(folder_is_gone),
+            root,
+        };
+        if !checkout.gone
+            && family
+                .last_used(state)
+                .is_none_or(|at| request.now.duration_since(at).is_err())
+        {
+            note_used();
+        } else if still_retires(family, &checkout, request) {
+            retiring.push(checkout);
+        }
+    }
+    if unreadable {
+        // Every segment stays for the state nobody can read, so an unused
+        // checkout would lose its publication and free nothing.
+        retiring.retain(|checkout| checkout.gone);
+    }
+    Ok(Some(retiring))
+}
+
+fn still_retires(family: &Family, checkout: &Retiring, request: &UpkeepRequest<'_>) -> bool {
+    if checkout.gone {
+        return checkout.root.as_deref().is_some_and(folder_is_gone);
+    }
+    let Some(age) = family
+        .last_used(&checkout.state)
+        .and_then(|at| request.now.duration_since(at).ok())
+    else {
+        return false;
+    };
+    // The last use may be this much younger than the mark it found.
+    if age <= MARK_EVERY {
+        return false;
+    }
+    let keep_for = checkout
+        .root
+        .as_deref()
+        .and_then(request.project_keep_for)
+        .unwrap_or(request.keep_for);
+    age - MARK_EVERY > keep_for
+}
+
+/// The segments of `snapshot` nobody reads once `retiring` left it, by the
+/// rules a publication retires segments by (see [`Checkout::unneeded`]).
+fn unread_segments(
+    layer: &DataLayer,
+    snapshot: &Snapshot,
+    dir: &Path,
+    retiring: &[Retiring],
+) -> Result<Vec<SegmentId>, DataError> {
+    let mut states = Vec::new();
+    for state in snapshot.manifest().checkouts() {
+        if retiring
+            .iter()
+            .any(|gone| gone.state.checkout == state.checkout)
+        {
+            continue;
+        }
+        match snapshot.checkout_state(state.checkout) {
+            Ok(Some(state)) => states.push(state),
+            Ok(None) => {}
+            Err(error) if error.is_unusable_file() => return Ok(Vec::new()),
+            Err(error) => return Err(DataError::store(error)),
+        }
+    }
+    let bound = layer.bound_states(dir);
+    let mut readers = states.iter().collect::<Vec<_>>();
+    let read = segments_read::read_noting(
+        snapshot,
+        &Arc::new(BlockCache::new(PASS_CACHE)),
+        layer.policy.max_indexed_len,
+        &readers,
+        |_, _, _| {},
+    )?;
+    readers.extend(&bound);
+    Ok(Checkout::retired(read, &readers, Vec::new())?.segments)
+}
+
+/// When a checkout's mark was last renewed, so that a use looks at the file
+/// at most once in [`MARK_EVERY`].
+#[derive(Debug, Default)]
+pub(super) struct UseMark(std::sync::atomic::AtomicU64);
+
+impl UseMark {
+    /// Marks `checkout` as used now unless its mark is recent. Best effort:
+    /// a checkout whose mark cannot be written is retired early at worst,
+    /// and built again.
+    pub(super) fn note(&self, family: &Family, checkout: CheckoutId) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let seconds = |at: SystemTime| {
+            at.duration_since(SystemTime::UNIX_EPOCH)
+                .map_or(0, |since| since.as_secs())
+        };
+        let now = SystemTime::now();
+        let marked = self.0.load(Relaxed);
+        if seconds(now).abs_diff(marked) < MARK_EVERY.as_secs()
+            // Of several uses at once, one renews the mark.
+            || self
+                .0
+                .compare_exchange(marked, seconds(now), Relaxed, Relaxed)
+                .is_err()
+        {
+            return;
+        }
+        if let Ok(at) = family.note_used(checkout, now) {
+            self.0.store(seconds(at), Relaxed);
+        }
+    }
+}
+
+impl Checkout {
+    /// Records that this checkout is used now.
+    pub(super) fn note_used(&self) {
+        self.used.note(&self.family, self.checkout);
+    }
+
+    /// Whether a publication of this checkout is served.
+    pub(super) fn serves(&self) -> bool {
+        self.live
+            .read()
+            .expect("no panics while holding it")
+            .published
+            .is_some()
+    }
+
+    /// Whether the newest generation no longer names this checkout while it
+    /// serves an older one that does: an upkeep pass retired it. Its changes
+    /// cannot be published then, only built.
+    pub(crate) fn was_retired(&self) -> bool {
+        self.serves()
+            && self
+                .family
+                .newest_generation()
+                .is_ok_and(|newest| self.generations_behind(newest) > 0)
+            && !self.family.has_publication(self.checkout)
+    }
+}
+
+/// A checkout's id: its root folder as the platform spells it.
+pub(super) fn checkout_id(root: &Path) -> CheckoutId {
+    CheckoutId::from_digest(Digest128::of(root.as_os_str().as_encoded_bytes()))
+}
+
+#[cfg(test)]
+mod tests;

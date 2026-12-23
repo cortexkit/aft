@@ -42,7 +42,7 @@ use crate::write_intent::{resolve_paths, WriteIntentListener, WriteNotification,
 static LAYER: OnceLock<Arc<DataLayer>> = OnceLock::new();
 
 /// The process's data layer: one block cache for every checkout's reads.
-fn layer() -> Arc<DataLayer> {
+pub(super) fn layer() -> Arc<DataLayer> {
     Arc::clone(LAYER.get_or_init(|| {
         let threads = std::thread::available_parallelism().map_or(4, usize::from);
         let layer = DataLayer::with_memory_profile(threads);
@@ -80,6 +80,24 @@ pub(super) fn family_published(publisher: &Checkout, generation: Generation) {
         let follows = !std::ptr::eq(publisher, checkout) && work.maintains_folds() && !filling;
         if !work.running() && (follows || checkout.generations_behind(generation) >= FAR_BEHIND) {
             let _ = checkout.advance_idle_publication(generation);
+        }
+    }
+}
+
+/// Moves every idle reader this process has in the family in `family_dir` to
+/// `newest`, its newest generation, however few generations behind it is.
+/// Publications let idle readers stay behind, and reclaim before the readers
+/// they do move have moved, so once publishing stops the last generations
+/// would keep their files for as long as those readers live.
+pub(super) fn release_older_generations(family_dir: &Path, newest: Generation) {
+    for bound in super::bound_checkouts::newest_bound_checkouts() {
+        let (work, checkout) = (&bound.work, bound.checkout());
+        if checkout.family_dir() != family_dir || work.filling.load(Ordering::Acquire) {
+            continue;
+        }
+        work.meaning.catch_up(newest, 1);
+        if !work.running() && checkout.generations_behind(newest) > 0 {
+            let _ = checkout.advance_idle_publication(newest);
         }
     }
 }
@@ -1159,6 +1177,9 @@ impl Work {
                 if pending(&self.checkout) {
                     let mut requested = self.publish_requested.lock();
                     *requested = (*requested).max(publish);
+                } else if self.checkout.was_retired() {
+                    // Nothing in the store holds what the changes build on.
+                    self.start_build(requested);
                 }
             }
             Err(DataError::Cancelled) => {}

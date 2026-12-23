@@ -38,7 +38,7 @@ fn publish(family: &Family, names: &[&str], retire: &[&str]) -> Manifest {
 fn remove(family: &Family) -> Option<u64> {
     let mut session = family.try_write().unwrap().unwrap();
     session.reclaim().unwrap();
-    session.remove_family().unwrap()
+    session.remove_family(&["callers-file"]).unwrap()
 }
 
 #[test]
@@ -155,6 +155,7 @@ fn an_empty_family_someone_works_in_stays() {
     assert_eq!(remove(&family), None, "it holds a file nobody here knows");
     std::fs::remove_file(unknown).unwrap();
 
+    std::fs::write(family.dir().join("callers-file"), b"goes with it").unwrap();
     let fill = family.dir().join("vector-fill.lock");
     let fill = std::fs::File::create(fill).unwrap();
     fill.lock().unwrap();

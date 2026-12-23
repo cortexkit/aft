@@ -14,15 +14,16 @@ const DISPOSABLE: [&str; 4] = ["builds", "kept", "inspect-facts", "used"];
 impl WriteSession<'_> {
     /// Removes the family's folder when its newest generation names no
     /// checkout and no segment, no process reads the family or builds in it,
-    /// and the folder holds nothing this build does not know. Returns the
-    /// bytes that gave back, or `None` when the family stays, in which case
-    /// at most files of ended processes were removed.
+    /// and the folder holds nothing this build does not know. `callers` names
+    /// files the caller itself keeps in the folder, which go with it. Returns
+    /// the bytes that gave back, or `None` when the family stays, in which
+    /// case at most files of ended processes were removed.
     ///
     /// # Errors
     ///
     /// When a file cannot be read or removed. What is left then is a family
     /// that never published, which a later call removes.
-    pub fn remove_family(self) -> Result<Option<u64>, FamilyError> {
+    pub fn remove_family(self, callers: &[&str]) -> Result<Option<u64>, FamilyError> {
         let layout = &self.family.layout;
         if self.poisoned
             || !self.base.checkouts().is_empty()
@@ -78,6 +79,7 @@ impl WriteSession<'_> {
                 || name.starts_with(MANIFEST_PREFIX)
                 || name.starts_with(HORIZON_PREFIX)
                 || DISPOSABLE.contains(&name)
+                || callers.contains(&name)
                 || layout.folders().contains(&path)
             {
                 continue;

@@ -23,7 +23,7 @@ use std::time::Duration;
 use crate::alloc_trace::{Meter, MeterGuard};
 use footprint::bytes;
 
-const GROWTH_FILE: &str = "callgraph-cold-growth-bytes";
+pub(super) const GROWTH_FILE: &str = "callgraph-cold-growth-bytes";
 const CHECK_INTERVAL: usize = 256;
 
 #[derive(Clone, Copy, Debug)]

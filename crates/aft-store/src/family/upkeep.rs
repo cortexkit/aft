@@ -88,6 +88,12 @@ impl Family {
         Ok(now)
     }
 
+    /// Whether `checkout` has a mark, of any age.
+    #[must_use]
+    pub fn is_marked(&self, checkout: CheckoutId) -> bool {
+        self.layout.used(checkout).is_file()
+    }
+
     /// When the checkout of `state` was last used: the later of its mark and
     /// its last publication, which a build older than the marks also makes.
     /// `None` without a mark, when nothing says how long it has been unused.
