@@ -850,7 +850,9 @@ fn audit_unfilled_key_is_named_in_every_result_of_the_command() {
             let sent = format!("The saved key `test` wasn't filled in for localhost: {reason} The request went out with the key's name as plain text.");
             let header = "Authorization: Bearer {{ck-secret:test}}";
             let curl = "curl --http1.1 --silent --show-error --max-time 10";
-            let git = "GIT_TERMINAL_PROMPT=0 git";
+            // Without a method, Git asks the proxy first without its login and
+            // waits for a challenge, which this proxy answers with a refusal.
+            let git = "GIT_HTTP_PROXY_AUTHMETHOD=basic GIT_TERMINAL_PROMPT=0 git";
             for (name, command, expected, reaches) in [
                 (
                     "curl",
@@ -931,7 +933,7 @@ fn audit_unfilled_key_is_named_in_every_result_of_the_command() {
                         .filter(|line| line.starts_with("The saved key"))
                         .collect();
                     let expected: Vec<_> = expected.iter().map(|line| line.as_str()).collect();
-                    assert_eq!(lines, expected, "{name} {place}: {text}");
+                    assert_eq!(lines, expected, "{name} {place}: {text}\n{}", f.diagnostics());
                     // The notice shortens a command's output, so only the
                     // full results show the text the line comes after.
                     if matches!(place, "ended" | "foreground") && !expected.is_empty() {
