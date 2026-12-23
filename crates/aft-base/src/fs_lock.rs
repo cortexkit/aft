@@ -403,15 +403,13 @@ impl LockGuard {
             Err(ReadLockError::Malformed(_)) => Ok(false),
         }
     }
-    #[rustfmt::skip]
-    test_support_visibility! {
     /// Stop and join the heartbeat, closing its kept descriptor without
     /// unlinking the lease. Retention uses this immediately before moving or
     /// removing a cache tree: Windows cannot rename a directory containing an
     /// open lease file. The lease remains on disk and excludes other writers
     /// during the move; the guard must be dropped after the operation, even on
     /// error. Do not stop it early: remote hosts still rely on heartbeat age.
-    pub(crate) fn stop_heartbeat_for_removal(&mut self) {
+    pub fn stop_heartbeat_for_removal(&mut self) {
         // Signal shutdown then unconditionally join the heartbeat thread
         // BEFORE removing the lockfile. The earlier `recv_timeout(100ms)`
         // implementation could let `remove_lock_if_owned` race with a
@@ -458,8 +456,6 @@ impl LockGuard {
         // waits on this guard's closed handle.
         unregister_lease_slot(self.pump.slot, &self.path);
         self.pump.visible.store(false, Ordering::Release);
-    }
-
     }
 }
 

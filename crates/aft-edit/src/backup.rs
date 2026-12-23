@@ -33,7 +33,7 @@ mod ordinary_format_tests;
 pub(crate) mod portable;
 mod post_state;
 pub mod purge;
-mod retention;
+pub mod retention;
 mod skipped_undo;
 mod status_inventory;
 #[cfg(test)]

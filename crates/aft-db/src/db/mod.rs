@@ -19,6 +19,7 @@ pub mod access_asks;
 pub mod access_grant_rows;
 pub mod access_grants;
 pub mod access_scope_ends;
+pub mod backup_rows;
 pub mod backups;
 pub mod bash_tasks;
 pub mod bash_watches;
@@ -42,6 +43,8 @@ pub mod remote_audit_rows;
 pub mod remote_exec;
 pub mod remote_grant_rows;
 pub mod removal;
+#[cfg(test)]
+mod retention_page_tests;
 pub mod rich_ui;
 pub mod runner_harness_keys;
 pub mod sandbox_escape_records;
@@ -676,11 +679,11 @@ pub(crate) fn maintenance_busy_budget(default: Duration) -> Duration {
 }
 
 /// Minimum spacing between runs of the once-a-minute storage maintenance
-/// (write-ledger fold, bash task retention).
+/// (write-ledger fold, bash task retention, stale storage cleanup).
 ///
 /// `AFT_TEST_MAINTENANCE_INTERVAL_MS` shortens it so integration tests can
 /// observe several runs; production always uses one minute.
-pub(crate) fn maintenance_interval() -> Duration {
+pub fn maintenance_interval() -> Duration {
     static INTERVAL: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
     *INTERVAL.get_or_init(|| {
         std::env::var("AFT_TEST_MAINTENANCE_INTERVAL_MS")

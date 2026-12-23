@@ -715,6 +715,12 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
         reason: "Bounds how many scope-end tombstones one maintenance pass stamps, examines or prunes; later passes continue with the rest from a saved position, and no tool returns this list.",
     },
     ExclusionEntry {
+        file: "db/backup_rows.rs",
+        enclosing_item: "sweep, row_ids, next_session",
+        location_or_primitive: "PAGE (500), STEP (50), Limits, SQL LIMIT",
+        reason: "Bounds how many rows of vanished backup sessions one maintenance run finds and deletes; later runs continue from a saved position, and no tool returns this list.",
+    },
+    ExclusionEntry {
         file: "db/codemode_owners.rs",
         enclosing_item: "save",
         location_or_primitive: "MAX_ROWS (4,096), SQL LIMIT/OFFSET",

@@ -80,6 +80,7 @@ pub mod executor;
 pub mod feature_config;
 pub mod file_identity;
 pub mod file_kind;
+pub mod folder_pass;
 pub mod fs_lock;
 pub mod gh_shim_paths;
 pub mod git_head;
