@@ -219,11 +219,12 @@ On the phone, you answer cards and remove permissions. AFT itself runs on your c
 AFT runs in your user account, so AFT itself can open every file that you can open. It limits what it does for an agent:
 
 - **File tools** work in the project and in the temporary folder. For any other place, AFT asks you. A Fonso can read the other checkouts of its own Git project without a question. Workers can't.
-- **Saved logins are closed.** File tools and sandboxed commands can't open the usual places for passwords and keys. Examples are SSH and GPG keys, and the logins of the GitHub, cloud, Docker, npm, Python, Kubernetes and Cargo tools.
-- **The most sensitive CortexKit data is closed to file tools:** databases, keys, connection files, saved state and AFT's own storage. Agents can't change the Message Bus's files. For other files of a module, AFT asks you, as for any place outside the project. To close the whole CortexKit data folder, turn on `/sandbox/close_cortexkit_data`.
+- **Saved logins are closed to sandboxed commands.** They can't open the usual places for passwords and keys. Examples are SSH and GPG keys, and the logins of the GitHub, cloud, Docker, npm, Python, Kubernetes and Cargo tools.
+- **File tools always refuse some saved logins:** the SSH, GPG, AWS, Google Cloud and Azure folders. For the others, such as the GitHub, Docker, npm, Python, Kubernetes and Cargo logins, they ask you, as for any place outside the project. If you chose `allow` for `/file_access/outside_project`, they open them without a question. To close such a file always, add it to `/sandbox/read_deny`.
+- **The most sensitive CortexKit data is closed to file tools:** databases, keys, connection files, saved state and AFT's own storage. They can't change the Message Bus's files. For other files of a module, AFT asks you, as for any place outside the project. To close almost all of the CortexKit data folder, turn on `/sandbox/close_cortexkit_data`.
 - **The CortexKit settings folder is open.** Agents may read and change settings there. If you turned on approval for settings, a change waits for you. Never keep a secret there; use Credential Vault.
 - **Secrets inside a project are not protected.** An agent can read a file such as `.env` in its own project. To close such a file, add it to `/sandbox/read_deny`. File tools then always refuse it. Commands can't read it either, except at the level Off.
-- **Apps that you connect with MCP Gateway get less.** They stay inside the project, have no GitHub tools and no build server, and can never leave the sandbox. They can run a command only if the app itself can ask you and you agree.
+- **Apps that you connect with MCP Gateway get less.** Their file tools stay inside the project. They have no GitHub tools and no build server, and can never leave the sandbox. They can run a command only if the app itself can ask you and you agree. On macOS, such a command can still read most of your files, but not your saved logins.
 
 ### The command sandbox
 
@@ -277,7 +278,7 @@ The Windows sandbox needs Windows 11 build 26100.9278, 26200.9278 or later. It a
 On every system:
 
 - **The sandbox isn't a network filter.** Commands can use the internet. On Windows, they can't reach other computers in your local network.
-- **A command in a sandbox can't open apps, files or links on your desktop.** On Linux, this needs bubblewrap.
+- **On macOS, and on Linux with bubblewrap, a command in a sandbox can't open apps, files or links on your desktop.**
 - **On macOS, `ps` and `top` don't work in a sandbox.** `pgrep` does.
 - **A project can choose a stricter level than you, never a looser one.**
 - **A command that leaves the sandbox can do everything that you can do.** The same is true for each program that you allow always, and for every program that it starts. Don't allow a shell, or a tool that runs scripts from the project, unless you trust everything it may run.
@@ -287,7 +288,7 @@ On every system:
 With `/github/shim` on, AFT checks each `gh` command that an agent runs:
 
 - **Reading** passes, with your own GitHub login.
-- **Posting** goes out as the GitHub bot of the repository. Examples are a comment, a review, a new issue or a pull request. If the repository has no bot, AFT refuses.
+- **Posting** goes out as the GitHub bot of the repository. Examples are a comment, a review, a new issue or a pull request. If the repository has no bot, AFT refuses, unless the agent says `GH_SHIM_BYPASS=operator`. Then it posts with your login, and AFT writes it to a list.
 - **Managing** is refused at first. Examples are a merge, a release and repository settings. An agent can run such a command under your login only if it says `GH_SHIM_BYPASS=operator`. AFT writes each of these to a list. The words are only a statement by the agent; they don't prove that you agreed.
 - **Commands that AFT doesn't know** are refused, and so are changes to your GitHub login.
 - **Workers** can only read.
@@ -298,13 +299,13 @@ This keeps an agent from posting as you by accident. It isn't a wall:
 - It doesn't cover `git push`, or other programs that talk to GitHub.
 - For workers, the ban on writing is strongest at `standard` and `strict` on macOS and on Linux with bubblewrap. At other levels and on Windows, a worker that tries can get around it.
 
-With `/github/shim` off, a Fonso uses `gh` with your own login. A worker's `gh` doesn't get your login at `standard` and `strict`.
+With `/github/shim` off, a Fonso uses `gh` with your own login. A worker's `gh` doesn't get your login at `standard` and `strict` on macOS and on Linux with bubblewrap.
 
 ### Secrets
 
 - **API keys for AFT** stay in Credential Vault. AFT's settings hold only their names.
 - **Placeholders in commands:** the agent sees the placeholder, not the secret. AFT sends the real value only to the address that Credential Vault has for it. If that website sends the secret back, it can appear in the output.
-- **Build servers:** AFT doesn't send environment variables with names that look like secrets, such as those with `TOKEN`, `SECRET` or `PASSWORD` in them. Placeholders don't work there.
+- **Build servers:** AFT doesn't send environment variables with names that look like secrets, such as those with `TOKEN`, `SECRET` or `PASSWORD` in them. The command itself and the files in the copy aren't filtered. Placeholders don't work there.
 
 ### What AFT stores
 
@@ -317,11 +318,13 @@ With `/github/shim` off, a Fonso uses `gh` with your own login. A worker's `gh` 
 
 ### What leaves your computer
 
-AFT sends something only in these cases:
+AFT itself connects to other computers mainly in these cases:
 
 - **Search:** if you choose an online provider, it gets pieces of your code and your search text. The default provider under CortexKit runs on your computer.
 - **Web pages:** when an agent opens an address, AFT gets the page. It refuses addresses in your own network unless you turn on `/url_fetch_allow_private`.
-- **Downloads:** language servers come from npm and GitHub, and add-ons for some languages from GitHub. A local search model can be downloaded, too. AFT waits seven days before it uses a new language server version.
+- **Downloads:** language servers come from npm and GitHub, and add-ons for some languages from GitHub. A local search model can be downloaded, too. AFT waits seven days before it uses a new language server version, unless you pin a version in `/lsp/versions`.
+- **Updates:** if you use AFT as a plugin for OpenCode, the plugin checks for a newer version.
+- **Saved secrets:** a web request with a placeholder goes to the address that the secret is meant for.
 - **GitHub:** what agents read and write there.
 - **Build servers:** the build computer gets a copy of the project, with changes that aren't committed yet. An approval that you remove on your computer doesn't stop a command there.
 - **Problem reports:** `doctor --issue` sends a report only after you have read it and agreed.
