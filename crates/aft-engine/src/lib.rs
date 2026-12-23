@@ -269,6 +269,7 @@ pub mod setup_plan;
 pub use aft_base::shell_format;
 #[doc(hidden)]
 pub mod shell_env_provider;
+pub mod stale_storage;
 pub mod standing_roots;
 #[doc(hidden)]
 pub mod status_push;

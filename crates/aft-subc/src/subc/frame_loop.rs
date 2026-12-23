@@ -1857,10 +1857,15 @@ pub(super) async fn run_module_loop_with_task_scopes(
                         .map(|(_, context)| context.bash_background().clone())
                         .collect()
                 });
-                // A busy database slot skips these chores for one tick; both
+                // A busy database slot skips these chores for one tick; all
                 // only spawn their work, and only when it is due.
                 if let Some(db) = shared_app.try_db() {
                     crate::db::write_ledger::maybe_spawn_fold(db.clone());
+                    crate::stale_storage::maybe_spawn(db.clone(), || {
+                        shared_app.try_memory_contexts().map(|contexts| {
+                            contexts.iter().map(|(_, context)| context.config()).collect()
+                        })
+                    });
                     crate::bash_background::persistence::retention::maybe_spawn_retention(
                         db,
                         retention_registries,
