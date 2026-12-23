@@ -327,6 +327,7 @@ impl ProjectWatcher {
                                     &exclusion_paths,
                                     &root,
                                     work.repair_sequence.is_some(),
+                                    &mut uncovered.borrow_mut(),
                                 );
                                 desired.extend(
                                     concurrent_watches
@@ -348,8 +349,7 @@ impl ProjectWatcher {
                                     // Forget those the rules leave out now, and
                                     // those whose removal was lost.
                                     uncovered.retain(|directory| {
-                                        (DirectoryIdentity::read(directory).is_some()
-                                            || is_unsearchable(directory))
+                                        !matches!(DirectoryIdentity::look(directory), Ok(None))
                                             && !watcher_directory_is_ignored_by_matcher(
                                                 &matcher, directory, &root,
                                             )
@@ -580,7 +580,7 @@ impl ProjectWatcher {
                         message
                     };
                     match message {
-                        Ok(Message::Events(Ok(mut event))) => {
+                        Ok(Message::Events(Ok(event))) => {
                             if event.need_rescan() {
                                 native_loss_after_request = Some(repair.pending().unwrap_or(0));
                                 repair.note_loss(
@@ -599,8 +599,7 @@ impl ProjectWatcher {
                                 } else {
                                     Vec::new()
                                 };
-                            let directory_arrival =
-                                is_directory_arrival(&event) || !retries.is_empty();
+                            let directory_arrival = is_directory_arrival(&event);
                             if event.paths.iter().any(|path| {
                                 super::cookie::is_cookie_path(path)
                                     || (counters.bash_changes.get().is_some()
@@ -659,13 +658,14 @@ impl ProjectWatcher {
                                 thread_count.store(watched_directories.len(), Ordering::Release);
                             }
                             let mut scan_paths = new_tree_event_paths(&event, &changed_paths);
-                            scan_paths.extend(retries);
+                            let new_trees = !scan_paths.is_empty();
+                            scan_paths.extend(retries.iter().cloned());
+                            let mut scan = NewDirectoryScan::Complete;
                             if let Some(boundary) = exclusion_state
                                 .boundary()
                                 .filter(|_| !scan_paths.is_empty())
                             {
                                 let deadline = Instant::now() + NEW_DIRECTORY_SCAN_BUDGET;
-                                let mut scan = NewDirectoryScan::Complete;
                                 for path in &scan_paths {
                                     match watch_new_tree(
                                         path,
@@ -710,21 +710,22 @@ impl ProjectWatcher {
                                 }
                                 thread_count.store(watched_directories.len(), Ordering::Release);
                                 new_directory_files.forget_uncovered(&uncovered.borrow());
-                                // After a rebuild only for what it recovered: the
-                                // rescan starts the next rebuild.
-                                let recovered = !after_rebuild
-                                    || event
-                                        .paths
-                                        .iter()
-                                        .any(|path| !uncovered.borrow().contains(path));
-                                if scan == NewDirectoryScan::Bounded && recovered {
-                                    // Too many files or too slow: ask for a
-                                    // rescan rather than report part of them.
-                                    let rescan =
-                                        Event::new(EventKind::Other).set_flag(Flag::Rescan);
-                                    if tx.send(Ok(rescan)).is_err() {
-                                        return;
-                                    }
+                            }
+                            // The filter can answer an arrival with a rescan, and a
+                            // rescan starts the next rebuild. So report only the
+                            // retried directories that are covered now, and not the
+                            // ones below another one of them.
+                            let mut recovered = retries;
+                            recovered.retain(|path| !uncovered.borrow().contains(path));
+                            recovered.dedup_by(|path, above| path.starts_with(above));
+                            if scan == NewDirectoryScan::Bounded
+                                && (new_trees || !recovered.is_empty())
+                            {
+                                // Too many files or too slow: ask for a
+                                // rescan rather than report part of them.
+                                let rescan = Event::new(EventKind::Other).set_flag(Flag::Rescan);
+                                if tx.send(Ok(rescan)).is_err() {
+                                    return;
                                 }
                             }
                             // A rebuild that is still needed completes the reports itself.
@@ -734,14 +735,16 @@ impl ProjectWatcher {
                                 counters.note_reporting_break();
                                 counters.set_reporting_incomplete(unwatched);
                             }
-                            if after_rebuild {
-                                // The filter can answer the others with a rescan.
-                                event
-                                    .paths
-                                    .retain(|path| !uncovered.borrow().contains(path));
-                                if event.paths.is_empty() {
-                                    continue;
+                            if !recovered.is_empty() {
+                                let mut arrival = Event::new(event.kind)
+                                    .set_info(crate::watcher_filter::DIRECTORY_ARRIVAL_INFO);
+                                arrival.paths = recovered;
+                                if tx.send(Ok(arrival)).is_err() {
+                                    return;
                                 }
+                            }
+                            if after_rebuild {
+                                continue; // The system did not send this event.
                             }
                             // The kernel reports this path itself, so the
                             // enumeration need not.
@@ -918,8 +921,8 @@ where
     }
 }
 
-/// Directories below the root whose tree the watches do not fully cover: the
-/// system refused the watch, the listing, or a look at the children. One
+/// Directories whose tree the watches do not fully cover: the system refused
+/// the watch, the listing, or a look at the children. The root can be one. One
 /// leaves the set when [`watch_new_tree`] has watched and listed it, or when it
 /// is gone. A child that cannot be looked at puts its parent back.
 type Uncovered = RefCell<BTreeSet<PathBuf>>;
@@ -939,12 +942,6 @@ fn directory_to_retry(gap: &super::CoverageGap) -> Option<&Path> {
     }
 }
 
-/// Whether the parent of `path` does not let us look at it.
-fn is_unsearchable(path: &Path) -> bool {
-    std::fs::symlink_metadata(path)
-        .is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied)
-}
-
 /// The members of `set` that are one of `paths` or below one.
 fn at_or_below(set: &BTreeSet<PathBuf>, paths: &[PathBuf]) -> Vec<PathBuf> {
     // Paths sort by component, so a directory's descendants follow it.
@@ -959,7 +956,7 @@ fn at_or_below(set: &BTreeSet<PathBuf>, paths: &[PathBuf]) -> Vec<PathBuf> {
 }
 
 /// Keeps the other watches when the system refuses one directory below `root`.
-/// The filter hears of each refused directory once, until it is watched or gone.
+/// The filter hears of the refusal only when `directory` is new in `uncovered`.
 fn skip_refused_directory(
     result: notify::Result<bool>,
     directory: &Path,
@@ -968,6 +965,15 @@ fn skip_refused_directory(
     counters: &crate::watcher_backend::counters::WatcherCounters,
     tx: &crate::watcher_filter::RawEventSender,
 ) -> notify::Result<bool> {
+    // `notify` can accept a watch and then fail to look at the directory. That
+    // error has no path.
+    let result = result.map_err(|error| {
+        if error.paths.is_empty() {
+            error.add_path(directory.to_path_buf())
+        } else {
+            error
+        }
+    });
     match result {
         Err(error) if watch_error::is_local(&error, root) => {
             if uncovered.borrow_mut().insert(directory.to_path_buf()) {
@@ -1111,21 +1117,33 @@ fn watch_new_tree(
                 watcher_path_is_ignored_by_matcher(matcher, path, project_root)
             }
     };
-    let mut stack = vec![root.to_path_buf()];
+    let mut stack = vec![(root.to_path_buf(), false)];
     let mut found = 0usize;
     let mut scan = NewDirectoryScan::Complete;
-    while let Some(directory) = stack.pop() {
+    while let Some((directory, below_retried)) = stack.pop() {
         if excluded(&directory, true) {
             continue;
         }
-        let identity = boundary
-            .allows_directory(&directory)
-            .then(|| DirectoryIdentity::read(&directory));
-        let Some(identity) = identity.flatten() else {
-            note_unsearchable_parent(&directory, project_root, &mut uncovered.borrow_mut());
-            continue;
+        // The boundary check comes first: it does not tell why it refuses, but
+        // the lookup after it does when a parent is closed.
+        let allowed = boundary.allows_directory(&directory);
+        let identity = match DirectoryIdentity::look(&directory) {
+            Ok(Some(identity)) if allowed => identity,
+            Ok(Some(_)) => continue,
+            Ok(None) => {
+                uncovered.borrow_mut().remove(&directory);
+                continue;
+            }
+            Err(error) => {
+                let mut uncovered = uncovered.borrow_mut();
+                note_closed_parent(&directory, project_root, &error, &mut uncovered);
+                continue;
+            }
         };
-        if watched.get(&directory) == Some(&identity) && !uncovered.borrow().contains(&directory) {
+        // While a directory was on the list, a watched one below it can have got
+        // a child that nobody saw. So a retry walks the full tree.
+        let retried = below_retried || uncovered.borrow().contains(&directory);
+        if watched.get(&directory) == Some(&identity) && !retried {
             continue;
         }
         install_watch(&directory, identity, watched, &mut watch)?;
@@ -1142,7 +1160,7 @@ fn watch_new_tree(
             let path = entry.path();
             let kind = entry.file_type();
             if entry_is_directory(&directory, kind, &mut uncovered.borrow_mut()) {
-                stack.push(path);
+                stack.push((path, retried));
                 continue;
             }
             let Some(files) = files.as_mut() else {
@@ -1219,10 +1237,16 @@ fn entry_is_directory(
     }
 }
 
-/// Puts the parent of `directory` in `uncovered` when it does not let us look
-/// at `directory`.
-fn note_unsearchable_parent(directory: &Path, root: &Path, uncovered: &mut BTreeSet<PathBuf>) {
-    if directory != root && is_unsearchable(directory) {
+/// Puts the parent of `directory` in `uncovered` when `error` says that the
+/// parent does not let us look at `directory`. Take the error of the lookup that
+/// made the caller skip `directory`: the parent can be open again by now.
+fn note_closed_parent(
+    directory: &Path,
+    root: &Path,
+    error: &std::io::Error,
+    uncovered: &mut BTreeSet<PathBuf>,
+) {
+    if directory != root && error.kind() == std::io::ErrorKind::PermissionDenied {
         uncovered.extend(directory.parent().map(Path::to_path_buf));
     }
 }
@@ -1285,19 +1309,29 @@ fn reconcile_watch_directories(
         }
         // A replaced parent invalidates its children's paths. A changed
         // entry in the same parent does not invalidate its watch.
-        if directory != root
-            && !directory.parent().is_some_and(|parent| {
-                watched.get(parent).is_some_and(|installed| {
-                    DirectoryIdentity::read(parent)
-                        .is_some_and(|current| installed.same_inode(&current))
-                })
-            })
-        {
-            continue;
+        if let Some(parent) = directory.parent().filter(|_| directory != root) {
+            match DirectoryIdentity::look(parent) {
+                Ok(Some(current))
+                    if watched
+                        .get(parent)
+                        .is_some_and(|installed| installed.same_inode(&current)) => {}
+                Ok(_) => continue,
+                // A directory above can have closed since the parent's turn.
+                Err(error) => {
+                    note_closed_parent(parent, root, &error, &mut uncovered.borrow_mut());
+                    continue;
+                }
+            }
         }
-        let Some(identity) = DirectoryIdentity::read(&directory) else {
-            watched.remove(&directory);
-            continue;
+        let identity = match DirectoryIdentity::look(&directory) {
+            Ok(Some(identity)) => identity,
+            looked => {
+                if let Err(error) = looked {
+                    note_closed_parent(&directory, root, &error, &mut uncovered.borrow_mut());
+                }
+                watched.remove(&directory);
+                continue;
+            }
         };
         let changed = watched.get(&directory) != Some(&identity);
         if let Some((boundary, matcher, exclusions)) = repair.filter(|_| changed) {
@@ -1342,9 +1376,19 @@ struct DirectoryIdentity {
 }
 
 impl DirectoryIdentity {
+    /// `None` when `path` is gone or is not a directory.
+    fn look(path: &Path) -> std::io::Result<Option<Self>> {
+        use std::io::ErrorKind::{NotADirectory, NotFound};
+        match std::fs::symlink_metadata(path) {
+            Ok(metadata) => Ok(metadata.is_dir().then(|| Self::from_metadata(&metadata))),
+            Err(error) if matches!(error.kind(), NotFound | NotADirectory) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    #[cfg(test)]
     fn read(path: &Path) -> Option<Self> {
-        let metadata = std::fs::symlink_metadata(path).ok()?;
-        metadata.is_dir().then(|| Self::from_metadata(&metadata))
+        Self::look(path).ok().flatten()
     }
 
     fn from_metadata(metadata: &std::fs::Metadata) -> Self {
@@ -1509,12 +1553,14 @@ fn collect_watch_directories_until(
         {
             continue;
         }
-        let identity = boundary
-            .allows_directory(&directory)
-            .then(|| DirectoryIdentity::read(&directory));
-        let Some(identity) = identity.flatten() else {
-            note_unsearchable_parent(&directory, &root, &mut unread);
-            continue;
+        let allowed = boundary.allows_directory(&directory);
+        let identity = match DirectoryIdentity::look(&directory) {
+            Ok(Some(identity)) if allowed => identity,
+            Ok(_) => continue,
+            Err(error) => {
+                note_closed_parent(&directory, &root, &error, &mut unread);
+                continue;
+            }
         };
         directories.insert(directory.clone(), identity);
         #[cfg(test)]
@@ -1547,22 +1593,28 @@ fn desired_watch_directories(
     exclusions: &[PathBuf],
     root: &Path,
     repairing: bool,
+    uncovered: &mut BTreeSet<PathBuf>,
 ) -> BTreeSet<PathBuf> {
     let mut desired = BTreeSet::new();
     let mut stale = Vec::new();
     // Parents sort before descendants. Recheck each parent before lstat of its
     // children, since even lstat follows symlinks in ancestor components.
     for (directory, identity) in walked {
-        if (directory == root
+        let below_desired = directory == root
             || directory
                 .parent()
-                .is_some_and(|path| desired.contains(path)))
-            && DirectoryIdentity::read(&directory)
-                .is_some_and(|current| repairing || current.same_inode(&identity))
-        {
-            desired.insert(directory);
-        } else {
-            stale.push(directory);
+                .is_some_and(|path| desired.contains(path));
+        match below_desired.then(|| DirectoryIdentity::look(&directory)) {
+            Some(Ok(Some(current))) if repairing || current.same_inode(&identity) => {
+                desired.insert(directory);
+            }
+            looked => {
+                // It is not gone when its parent has closed since the walk.
+                if let Some(Err(error)) = looked {
+                    note_closed_parent(&directory, root, &error, uncovered);
+                }
+                stale.push(directory);
+            }
         }
     }
     // A previously watched path is not proof of a replacement's identity.
@@ -2067,7 +2119,15 @@ pub(super) mod tests {
             std::fs::remove_file(dir.join("timestamp-tick")).unwrap();
             thread::sleep(Duration::from_millis(2));
         }
-        let desired = desired_watch_directories(walked, &installed, &matcher, &[], &root, true);
+        let desired = desired_watch_directories(
+            walked,
+            &installed,
+            &matcher,
+            &[],
+            &root,
+            true,
+            &mut BTreeSet::new(),
+        );
         reconcile_watch_directories(
             &root,
             &mut installed,
@@ -2624,6 +2684,7 @@ pub(super) mod tests {
             &[],
             &root,
             false,
+            &mut BTreeSet::new(),
         );
         let mut installed = DirectoryWatches::new();
         reconcile_watch_directories(
@@ -2675,7 +2736,8 @@ pub(super) mod tests {
                 &matcher,
                 &[],
                 &root,
-                false
+                false,
+                &mut BTreeSet::new()
             ),
             BTreeSet::from([root]),
             "a replacement directory must be planned from its own create event"
@@ -3209,9 +3271,13 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn a_rebuild_that_can_watch_a_refused_directory_covers_its_tree() {
-        for ignored_at_start in [false, true] {
-            let Some(tree) = HiddenTree::new(0o000) else {
+    fn permissions_that_change_during_a_rebuild_leave_no_gap() {
+        // The directory opens while the rebuild applies its result, or closes
+        // then and opens later.
+        for (closes, ignored_at_start) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let Some(tree) = HiddenTree::new(if closes { 0o700 } else { 0o000 }) else {
                 return;
             };
             let mut builder = GitignoreBuilder::new(&tree.root);
@@ -3243,7 +3309,7 @@ pub(super) mod tests {
                 },
             )
             .unwrap();
-            assert_eq!(tree.complete(), ignored_at_start);
+            assert_eq!(tree.complete(), closes || ignored_at_start);
 
             *matcher.write().unwrap() = Some(Arc::new(
                 GitignoreBuilder::new(&tree.root).build().unwrap().into(),
@@ -3253,8 +3319,16 @@ pub(super) mod tests {
             // The rebuild has walked the tree and applies its result, so it
             // meets the new permissions before their event is read.
             entered.recv_timeout(Duration::from_secs(30)).unwrap();
-            tree.set_mode(0o700);
+            tree.set_mode(if closes { 0o400 } else { 0o700 });
             release.send(()).unwrap();
+            if closes {
+                let deadline = Instant::now() + Duration::from_secs(30);
+                while watcher.watched_directory_count() != 2 {
+                    assert!(Instant::now() < deadline, "the rebuild was not applied");
+                    thread::sleep(Duration::from_millis(5));
+                }
+                tree.set_mode(0o700);
+            }
 
             wait_for_path(&tree.nested.join("seed.rs"), &rx);
             tree.wait_until_complete();
@@ -3307,6 +3381,277 @@ pub(super) mod tests {
                 }
             }
             assert!(!tree.complete());
+        }
+    }
+
+    #[test]
+    fn a_refusal_that_names_no_path_concerns_only_its_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let refused = root.join("refused");
+        let (tx, rx) = mpsc::channel();
+        let mut refuse = true;
+        let watcher = ProjectWatcher::create_with_watch(
+            root.clone(),
+            Vec::new(),
+            tx,
+            Arc::new(RwLock::new(None)),
+            Arc::new(AtomicU64::new(1)),
+            move |watcher, path| {
+                watcher.watch(path, RecursiveMode::NonRecursive)?;
+                // `notify` looks at the directory after the system accepted the
+                // watch, and its error for that look has no path.
+                if path.ends_with("refused") && std::mem::take(&mut refuse) {
+                    return Err(notify::Error::io(std::io::Error::from_raw_os_error(
+                        libc::EACCES,
+                    )));
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        std::fs::create_dir(&refused).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let error = loop {
+            let event = rx.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+            if let Err(error) = event.expect("the refusal was not reported") {
+                break error;
+            }
+        };
+        assert_eq!(error.paths, std::slice::from_ref(&refused));
+
+        let marker = root.join("marker");
+        std::fs::write(&marker, "").unwrap();
+        wait_for_path(&marker, &rx);
+        touch(&refused);
+        let later = refused.join("later.rs");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while watcher.watched_directory_count() != 2 {
+            assert!(Instant::now() < deadline, "the directory was not watched");
+            thread::sleep(Duration::from_millis(5));
+        }
+        std::fs::write(&later, "").unwrap();
+        wait_for_path(&later, &rx);
+    }
+
+    /// Sets both times. The system reports a new modification time alone as
+    /// changed contents, not as changed metadata.
+    fn touch(directory: &Path) {
+        let now = std::time::SystemTime::now();
+        let times = std::fs::FileTimes::new();
+        std::fs::File::open(directory)
+            .unwrap()
+            .set_times(times.set_accessed(now).set_modified(now))
+            .unwrap();
+    }
+
+    /// The events up to the one that names `last`.
+    fn events_before(last: &Path, rx: &mpsc::Receiver<notify::Result<Event>>) -> Vec<Event> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut events = Vec::new();
+        loop {
+            let event = rx
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap()
+                .unwrap();
+            if event.paths.iter().any(|path| path == last) {
+                return events;
+            }
+            events.push(event);
+        }
+    }
+
+    #[test]
+    fn a_directory_that_stays_uncovered_asks_for_no_rescan() {
+        for mode in [0o000, 0o400] {
+            let Some(tree) = HiddenTree::new(0o700) else {
+                return;
+            };
+            // More files than one arrival lists.
+            for i in 0..=NEW_DIRECTORY_FILE_CAP {
+                std::fs::write(tree.hidden.join(format!("{i}.rs")), "").unwrap();
+            }
+            tree.set_mode(mode);
+            let (tx, rx) = mpsc::channel();
+            let watcher = ProjectWatcher::create(
+                tree.root.clone(),
+                Vec::new(),
+                tx,
+                Arc::new(RwLock::new(None)),
+                Arc::new(AtomicU64::new(1)),
+            )
+            .unwrap();
+            let no_rescan = |step: &str, marker: &str| {
+                let marker = tree.root.join(marker);
+                std::fs::write(&marker, "").unwrap();
+                for event in events_before(&marker, &rx) {
+                    let arrival =
+                        event.info() == Some(crate::watcher_filter::DIRECTORY_ARRIVAL_INFO);
+                    assert!(
+                        !event.need_rescan() && !arrival,
+                        "{step}, {mode:o}: {event:?}"
+                    );
+                }
+            };
+            touch(&tree.root);
+            no_rescan("a new time on the root", "first");
+
+            let repair = watcher.request_watch_repair();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !repair.is_complete() {
+                assert!(Instant::now() < deadline, "repair never acknowledged");
+                thread::sleep(Duration::from_millis(5));
+            }
+            no_rescan("a rebuild", "second");
+            assert!(!tree.complete());
+
+            // Only the recovered directory arrives, not the root.
+            tree.set_mode(0o700);
+            tree.wait_until_complete();
+            let marker = tree.root.join("third");
+            std::fs::write(&marker, "").unwrap();
+            let arrivals = events_before(&marker, &rx)
+                .into_iter()
+                .filter(|event| event.info() == Some(crate::watcher_filter::DIRECTORY_ARRIVAL_INFO))
+                .flat_map(|event| event.paths)
+                .collect::<Vec<_>>();
+            assert_eq!(arrivals, std::slice::from_ref(&tree.hidden), "{mode:o}");
+        }
+    }
+
+    #[test]
+    fn a_refused_directory_that_becomes_ignored_no_longer_counts() {
+        let Some(tree) = HiddenTree::new(0o000) else {
+            return;
+        };
+        let matcher = Arc::new(RwLock::new(None));
+        let generation = Arc::new(AtomicU64::new(1));
+        let (tx, _rx) = mpsc::channel();
+        let _watcher = ProjectWatcher::create(
+            tree.root.clone(),
+            Vec::new(),
+            tx,
+            matcher.clone(),
+            generation.clone(),
+        )
+        .unwrap();
+        assert!(!tree.complete());
+        let mut builder = GitignoreBuilder::new(&tree.root);
+        builder.add_line(None, "hidden/").unwrap();
+        *matcher.write().unwrap() = Some(Arc::new(builder.build().unwrap().into()));
+        generation.fetch_add(1, Ordering::Release);
+        tree.counters.wake_for_matcher(&generation);
+        tree.wait_until_complete();
+    }
+
+    #[test]
+    fn a_directory_that_closes_during_a_rebuild_goes_on_the_list() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Closes {
+            BeforeTheCheck,
+            BeforeTheApply,
+            /// Then the parent of `deep` was in reach at its own turn, but is
+            /// not at the turn of `deep`.
+            DuringTheApply,
+        }
+        use Closes::*;
+        for closes in [BeforeTheCheck, BeforeTheApply, DuringTheApply] {
+            for repairing in [false, true] {
+                let Some(tree) = HiddenTree::new(0o700) else {
+                    return;
+                };
+                let deep = tree.nested.join("deep");
+                std::fs::create_dir(&deep).unwrap();
+                let matcher: SharedGitignore = Arc::new(RwLock::new(None));
+                let boundary =
+                    crate::watcher_filter::WatcherWalkBoundary::for_root(&tree.root).unwrap();
+                let walked = collect_watch_directories(&boundary, &matcher, &[]);
+                // `deep` is new for the watcher. The others are watched.
+                let mut watched = collect_watch_directories(&boundary, &matcher, &[]);
+                watched.remove(&deep);
+                let uncovered = Uncovered::default();
+                if closes == BeforeTheCheck {
+                    tree.set_mode(0o400);
+                }
+                let desired = desired_watch_directories(
+                    walked,
+                    &watched,
+                    &matcher,
+                    &[],
+                    &tree.root,
+                    repairing,
+                    &mut uncovered.borrow_mut(),
+                );
+                if closes == BeforeTheApply {
+                    tree.set_mode(0o400);
+                }
+                reconcile_watch_directories(
+                    &tree.root,
+                    &mut watched,
+                    desired,
+                    &BTreeSet::new(),
+                    &uncovered,
+                    repairing.then_some((&boundary, &matcher, &[])),
+                    |directory, install| {
+                        if closes == DuringTheApply && directory == tree.nested {
+                            tree.set_mode(0o400);
+                        }
+                        Ok(install)
+                    },
+                )
+                .unwrap();
+                let case = format!("{closes:?} repairing={repairing}");
+                assert!(!watched.contains_key(&deep), "{case}");
+                // An event for `hidden` starts the retry.
+                assert_eq!(
+                    *uncovered.borrow(),
+                    BTreeSet::from([tree.hidden.clone()]),
+                    "{case}"
+                );
+                tree.set_mode(0o700);
+                watch_new_tree(
+                    &tree.hidden,
+                    &boundary,
+                    &matcher,
+                    &[],
+                    &mut watched,
+                    &uncovered,
+                    None,
+                    |_| Ok(true),
+                )
+                .unwrap();
+                assert!(watched.contains_key(&deep), "{case}");
+                assert_eq!(uncovered.into_inner(), BTreeSet::new(), "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_listed_directory_that_is_gone_or_replaced_leaves_the_list() {
+        for replaced in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let listed = root.join("listed");
+            if replaced {
+                std::fs::write(&listed, "").unwrap();
+            }
+            // The second one was below the first one.
+            let paths = [listed.clone(), listed.join("nested")];
+            let uncovered = Uncovered::new(paths.iter().cloned().collect());
+            for path in &paths {
+                watch_new_tree(
+                    path,
+                    &crate::watcher_filter::WatcherWalkBoundary::for_root(&root).unwrap(),
+                    &Arc::new(RwLock::new(None)),
+                    &[],
+                    &mut DirectoryWatches::new(),
+                    &uncovered,
+                    None,
+                    |_| panic!("watched a path that is not a directory"),
+                )
+                .unwrap();
+            }
+            assert_eq!(uncovered.into_inner(), BTreeSet::new(), "{replaced}");
         }
     }
 
