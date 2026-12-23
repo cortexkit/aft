@@ -572,7 +572,7 @@ test.each([
 });
 
 test("a script gives the text of a command with a quoted line end up to its end", () => {
-  const command = `$x; bash -c 'git commit -m "a\nb" --no-verify; ls'`;
+  const command = `$x; run-it 'git commit -m "a\nb" --no-verify; ls'; bash ./a.sh`;
   const patterns = unreadableShellPatterns(command);
   expect(patterns.some((text) => hostWildcardMatches(text, "git commit *--no-verify"))).toBe(true);
 });
