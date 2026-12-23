@@ -43,6 +43,7 @@ use super::refresh_budget::{RefreshBudget, RefreshLimit, Stage};
 use super::refresh_memory::{ColdGrowth, MemoryLimit, RefreshChecks, RefreshMemory, RefreshStop};
 use super::slice::FileSlice;
 use crate::callgraph_store::join::ParseBlob;
+use crate::path_identity::folder_is_gone;
 use build_report::{BuildCause, ColdBuildLog};
 use conversion::{extract_recorded, parse_record, staged_failure, warn_conversion_failure};
 use staged_records::StagedKind;
@@ -4030,21 +4031,6 @@ pub struct SharedUnits {
     pub text_units: usize,
     pub records: usize,
     pub fragments: usize,
-}
-
-/// Whether the checkout folder `root` is confirmed gone: it is not found
-/// while its parent folder can be listed. Any other answer is "can't tell"
-/// and keeps the checkout: a volume that is not mounted (its parent is
-/// missing too), a folder that cannot be read, or one that exists. Worker
-/// worktrees are created and deleted all day, and a deleted one's state
-/// would otherwise keep every segment it read for good.
-fn folder_is_gone(root: &Path) -> bool {
-    match std::fs::symlink_metadata(root) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        _ => return false,
-    }
-    root.parent()
-        .is_some_and(|parent| std::fs::read_dir(parent).is_ok())
 }
 
 /// What a build's scan collects from the files it reads.
