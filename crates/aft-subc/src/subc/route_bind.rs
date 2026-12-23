@@ -1244,7 +1244,7 @@ pub(super) async fn handle_control_request(
                 &shared_app.route_delivery_sessions,
                 routes,
                 root_channels,
-                &bind_root_id,
+                &route_identity,
                 metrics,
             );
             let configure_request_id = configure_req.id.clone();

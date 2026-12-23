@@ -1,6 +1,10 @@
 //! A checkout's one earlier graph, projected or linked from the family
 //! while its source snapshot is leased. Queries only read graphs installed in the
 //! family, where the normal snapshot lease protects them.
+//!
+//! The copy helps a checkout that goes back to its previous state, as a
+//! branch switched back does. A checkout that only workers use moves forward,
+//! so none is kept for it.
 
 use super::fold::GraphProjection;
 use super::refresh::RefreshWork;
@@ -200,6 +204,12 @@ pub(super) fn evict(family: &Family) {
 }
 
 impl Checkout {
+    /// Notes whether only workers use the checkout from now on.
+    pub(in crate::data_layer) fn set_only_workers(&self, only_workers: bool) {
+        self.only_workers
+            .store(only_workers, std::sync::atomic::Ordering::Release);
+    }
+
     pub(super) fn adopt_at_bind(&self) -> Result<(), DataError> {
         self.adopt_newest()?;
         self.clean_kept_at_bind();
@@ -246,10 +256,16 @@ impl Checkout {
         let dir = self.family.dir().to_path_buf();
         let id = self.family.id();
         let root = self.root.clone();
+        let only_workers = self.only_workers.load(std::sync::atomic::Ordering::Acquire);
         let queued = super::super::owner_memory::track_detached_drop(Some(previous.owner.bytes()));
         let task = move || {
             let result = (|| {
                 let family = Family::open(&dir, id).map_err(DataError::store)?;
+                if only_workers {
+                    // One kept while another session used the checkout.
+                    remove_checkout(&family, installed.checkout);
+                    return Ok(());
+                }
                 let parent = keep_root(&family);
                 fs::create_dir_all(&parent).map_err(DataError::store)?;
                 let Some(slot) = Slot::lock(&parent, &installed.checkout.to_string())
@@ -376,7 +392,8 @@ impl Checkout {
         // A missing parse is an extraction outcome, not a different key.
         // The kept graph already records that outcome for unchanged inputs.
         let paths: Vec<_> = differing(&kept, &state).map(<[u8]>::to_vec).collect();
-        if paths.len() >= differing(&served.state, &state).count()
+        let from_published = differing(&served.state, &state).count();
+        if paths.len() >= from_published
             || !state.skipped_directories().is_empty()
             || !kept.skipped_directories().is_empty()
         {
@@ -551,6 +568,11 @@ impl Checkout {
         Ok(match result {
             KeptCommit::Skipped => Restore::Skipped,
             KeptCommit::Published(installed) => {
+                crate::slog_info!(
+                    "kept call graph used: root={} changed_from_kept={} changed_from_published={from_published}",
+                    self.root.display(),
+                    work.stats.changed_paths
+                );
                 self.keep_after_publication(Arc::clone(served), installed);
                 Restore::Applied(work.stats)
             }

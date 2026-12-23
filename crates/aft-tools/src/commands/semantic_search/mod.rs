@@ -135,7 +135,7 @@ use crate::commands::symbol_render::{
 };
 use crate::config::IndexKind;
 use crate::context::{AppContext, SemanticIndexStatus};
-use crate::data_layer::status::MeaningOff;
+use crate::data_layer::{outline::fill_owed, status::MeaningOff};
 use crate::feature_status::{
     cause as feature_cause, observed_index_status, IndexEffective, IndexObservation, IndexPlane,
 };
@@ -362,7 +362,7 @@ impl extensions::ReadinessSource for RuntimeReadinessSource<'_> {
 
         let symbol_cache = self.ctx.symbol_cache();
         let symbol = match try_read_with_budget(&symbol_cache, INTERACTIVE_ARTIFACT_READ_BUDGET) {
-            Some(cache) if cache.len() > 0 => SymbolReadiness {
+            Some(cache) if cache.len() > 0 && !fill_owed(&symbol_cache) => SymbolReadiness {
                 status: SymbolIndexStatus::Ready,
                 snapshot: Some(Arc::new(cache.clone())),
                 evicted: false,
@@ -15816,6 +15816,92 @@ mod tests {
         );
         outside.source = "semantic";
         assert!(blast_radius_annotation_for_result(&view.callgraph(), &view, &outside).is_none());
+    }
+
+    /// Until a root's symbols are all loaded, search does not rank by the
+    /// few tables that single outlines left in the cache.
+    #[test]
+    fn a_symbol_cache_that_is_still_to_be_filled_is_not_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::write(root.join("one.rs"), "pub fn one() {}\n").unwrap();
+        std::fs::write(root.join("two.rs"), "pub fn two() {}\n").unwrap();
+        let ctx = test_context(&root);
+        ctx.set_canonical_cache_root(root.clone());
+        ctx.set_worker_only_routes(true);
+        crate::data_layer::outline::root_bound(&ctx, ctx.subc_lifecycle_admission());
+        let extensions = crate::commands::semantic_search::planner::install_defaults();
+        let source = RuntimeReadinessSource { ctx: &ctx };
+        let ready = || {
+            extensions
+                .sample_readiness(&extensions::Root::new(
+                    &root,
+                    &source as &dyn extensions::ReadinessSource,
+                ))
+                .symbol_index
+        };
+        ctx.provider().list_symbols(&root.join("one.rs")).unwrap();
+        assert_eq!(ctx.symbol_cache().read().unwrap().len(), 1);
+        assert!(!ready(), "one outlined file passed for the whole root");
+
+        ctx.note_tool_call();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !ready() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(ctx.symbol_cache().read().unwrap().len(), 2);
+    }
+
+    /// After a restart a worker checkout's waiting changes are resolved by
+    /// its first call-graph call. A search before that starts no refresh and
+    /// shows no caller count, which could be out of date.
+    #[test]
+    fn a_search_in_an_unused_worker_checkout_shows_no_callers_and_starts_no_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let text = "pub mod callers;\npub fn target() {}\n";
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        std::fs::write(root.join("src/lib.rs"), text).unwrap();
+        let callers = root.join("src/callers.rs");
+        std::fs::write(&callers, "fn a() { crate::target(); }\n").unwrap();
+        let mut hit = snippet_hit(
+            root.join("src/lib.rs"),
+            "target",
+            SymbolKind::Function,
+            1,
+            1,
+            0.5,
+        );
+        hit.source = "semantic";
+        let results = vec![hit];
+        let ctx = test_context(&root);
+        let outcome = crate::data_layer::surfaces::index_root(
+            &root,
+            &ctx.storage_dir(),
+            crate::data_layer::checkout::Planes::ALL,
+        )
+        .unwrap();
+        assert!(outcome.published);
+        let text = "fn a() { crate::target(); }\nfn b() { crate::target(); }\n";
+        std::fs::write(&callers, text).unwrap();
+
+        ctx.set_canonical_cache_root(root.clone());
+        ctx.set_worker_only_routes(true);
+        crate::data_layer::runtime::root_bound(&ctx);
+        let checkout = ctx.data_checkout().expect("the checkout binds");
+        let search = || format_semantic_text(&results, &root, false, false, Some(&ctx));
+        let text = search();
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!text.contains('↩') && !search().contains('↩'), "{text}");
+        assert_eq!(checkout.checkout().status().callgraph_pending, 1);
+
+        assert!(matches!(
+            checkout.fresh_view(Duration::from_secs(60)),
+            crate::data_layer::runtime::Fresh::Ready(_)
+        ));
+        let text = search();
+        assert!(text.contains("↩2"), "{text}");
     }
 
     #[test]

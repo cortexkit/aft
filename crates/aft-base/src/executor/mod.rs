@@ -1054,6 +1054,15 @@ pub fn current_job_cancelled() -> bool {
     })
 }
 
+/// Whether the root of the job running on this thread has no route now.
+/// Unlike [`current_job_cancelled`] this gives no grace: work that has not
+/// begun loses nothing by waiting for the root's next bind.
+pub fn current_job_root_unbound() -> bool {
+    current_job_cancellation()
+        .and_then(|token| token.lifecycle)
+        .is_some_and(|lifecycle| lifecycle.is_unbound())
+}
+
 pub struct JobCancellationContextGuard {
     previous: Option<JobCancellation>,
 }

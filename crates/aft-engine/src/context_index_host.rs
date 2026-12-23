@@ -218,6 +218,9 @@ impl IndexHost for AppContext {
     fn symbol_cache(&self) -> SharedSymbolCache {
         self.symbol_cache()
     }
+    fn symbol_prewarm(&self) -> &Arc<crate::data_layer::outline::SymbolPrewarm> {
+        &self.symbol_prewarm
+    }
 }
 
 impl ReadPolicy for AppContext {

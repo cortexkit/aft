@@ -20,20 +20,18 @@ pub(super) fn prepare_bind(
     delivery: &Arc<RouteDeliverySessions>,
     routes: &HashMap<RouteChannel, RouteIdentity>,
     root_channels: &HashMap<ProjectRootId, HashSet<RouteChannel>>,
-    root: &ProjectRootId,
+    binding: &RouteIdentity,
     metrics: &DispatchPathMetrics,
 ) {
     // Configure replay needs the current fleet snapshot, even though this
     // route will not be installed until after its acknowledgment is written.
+    let root = &binding.root;
     let ctx = actor_context(executor, root, Some(metrics));
-    sync_bound_root(
-        ctx.as_deref(),
-        delivery,
-        routes,
-        root_channels,
-        root,
-        metrics,
-    );
+    // The bind itself opens the checkout, which must know by then that only a
+    // worker asks for it. A session that joins workers is seen once installed.
+    let worker_only =
+        indexed_worker_only(routes, root_channels, root).unwrap_or_else(|| is_worker(binding));
+    sync_bound_root(ctx.as_deref(), delivery, worker_only, root, metrics);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -58,14 +56,8 @@ pub fn install_route(
         ctx.as_deref(),
     );
     publish_sessions(delivery, routes);
-    sync_bound_root(
-        ctx.as_deref(),
-        delivery,
-        routes,
-        root_channels,
-        &root,
-        metrics,
-    );
+    let worker_only = indexed_worker_only(routes, root_channels, &root).unwrap_or(false);
+    sync_bound_root(ctx.as_deref(), delivery, worker_only, &root, metrics);
     if additional_root != &root {
         sync_policy(executor, routes, root_channels, additional_root, metrics);
     }
@@ -78,13 +70,12 @@ pub fn install_route(
 fn sync_bound_root(
     ctx: Option<&AppContext>,
     delivery: &Arc<RouteDeliverySessions>,
-    routes: &HashMap<RouteChannel, RouteIdentity>,
-    root_channels: &HashMap<ProjectRootId, HashSet<RouteChannel>>,
+    worker_only: bool,
     root: &ProjectRootId,
     metrics: &DispatchPathMetrics,
 ) {
     if let Some(ctx) = ctx {
-        apply_policy(ctx, root, indexed_worker_only(routes, root_channels, root));
+        apply_policy(ctx, root, worker_only);
         metrics.mark_frame_loop_wait_for_root(
             "bash.live_delivery_sessions",
             root,
@@ -114,21 +105,25 @@ fn sync_policy(
     metrics: &DispatchPathMetrics,
 ) {
     if let Some(ctx) = actor_context(executor, root, Some(metrics)) {
-        apply_policy(&ctx, root, indexed_worker_only(routes, root_channels, root));
+        let worker_only = indexed_worker_only(routes, root_channels, root).unwrap_or(false);
+        apply_policy(&ctx, root, worker_only);
     }
 }
 
+/// Whether only workers' routes are installed on `root`; `None` when none is.
 fn indexed_worker_only(
     routes: &HashMap<RouteChannel, RouteIdentity>,
     root_channels: &HashMap<ProjectRootId, HashSet<RouteChannel>>,
     root: &ProjectRootId,
-) -> bool {
-    root_channels.get(root).is_some_and(|channels| {
-        !channels.is_empty()
-            && channels
-                .iter()
-                .all(|channel| routes.get(channel).is_some_and(is_worker))
-    })
+) -> Option<bool> {
+    let channels = root_channels
+        .get(root)
+        .filter(|channels| !channels.is_empty())?;
+    Some(
+        channels
+            .iter()
+            .all(|channel| routes.get(channel).is_some_and(is_worker)),
+    )
 }
 
 fn is_worker(route: &RouteIdentity) -> bool {

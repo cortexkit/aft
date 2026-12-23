@@ -5,7 +5,7 @@ mod tests {
 
     use crate::context::AppContext;
     use crate::data_layer::content;
-    use crate::data_layer::outline::{root_bound, warm_file};
+    use crate::data_layer::outline::{fill_owed, root_bound, warm_file};
     use crate::parser::work_counters;
     use crate::parser::{SharedSymbolCache, SymbolCache};
     use crate::protocol::{RawRequest, Response};
@@ -508,6 +508,54 @@ pub fn separator() -> char {
         root_bound(&ctx, ctx.subc_lifecycle_admission());
         let deadline = Instant::now() + Duration::from_secs(60);
         while cache.read().unwrap().len() < sources.len() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(cache.read().unwrap().len(), sources.len());
+    }
+
+    /// A root only workers use is filled from its first tool call on. Until
+    /// that fill ends, the table of a file that was outlined by itself does
+    /// not make the cache one a search can find definitions in.
+    #[test]
+    fn a_worker_root_is_prewarmed_by_its_first_tool_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let sources = fixture(&root);
+        let (ctx, _storage) = published_then_restarted(&root);
+        ctx.set_worker_only_routes(true);
+        let cache = ctx.symbol_cache();
+        let filled = || cache.read().unwrap().len();
+        root_bound(&ctx, ctx.subc_lifecycle_admission());
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(filled(), 0, "a bind filled a worker's cache");
+
+        let view = ctx.data_checkout().unwrap().view().unwrap();
+        assert!(warm_file(&view, &cache, &root.join(&sources[0])));
+        assert_eq!(filled(), 1);
+        assert!(fill_owed(&cache));
+
+        ctx.note_tool_call();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while fill_owed(&cache) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(filled(), sources.len());
+        assert!(!fill_owed(&cache));
+    }
+
+    /// A session other than a worker's that joins has the fill start at once.
+    #[test]
+    fn a_session_joining_workers_starts_the_prewarm_they_left_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let sources = fixture(&root);
+        let (ctx, _storage) = published_then_restarted(&root);
+        ctx.set_worker_only_routes(true);
+        let cache = ctx.symbol_cache();
+        root_bound(&ctx, ctx.subc_lifecycle_admission());
+        ctx.set_worker_only_routes(false);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while fill_owed(&cache) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(cache.read().unwrap().len(), sources.len());
