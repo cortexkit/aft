@@ -94,7 +94,26 @@ export interface AftProjectTransport {
   ): Promise<ToolCallResult>;
   getCwd(): string;
   getCachedStatus(): StatusSnapshot | null;
-  cacheStatusSnapshot(snapshot: StatusSnapshot): void;
+  cacheStatusSnapshot(snapshot: StatusSnapshot, expectedToken?: unknown): void;
+  /**
+   * Optional opaque identity token representing the current concrete
+   * transport + connection/process/root generation for guarding status-cache
+   * writes against late replies across reconnects or transport replacements.
+   */
+  getStatusCacheToken?(): unknown;
+  /**
+   * Optional startup readiness hint for standalone bridges:
+   * - `"not_started"` — child is not live, or an idle crash-respawned child is
+   *   sitting unconfigured with no configure work in flight;
+   * - `"starting"` — initial configure is actively in flight;
+   * - `"ready"` — transport is configured / connected and ready to serve status.
+   */
+  getStartupState?(): "not_started" | "starting" | "ready";
+  /**
+   * Optional startup readiness hint: true while a standalone child process is
+   * actively executing its initial configure handshake.
+   */
+  isStarting?(): boolean;
 }
 
 // The pool of project transports (today: BridgePool).
@@ -119,6 +138,12 @@ export interface AftTransportPool {
     options?: ToolCallOptions,
   ): Promise<ToolCallResult>;
   getActiveBridgeForRoot(projectRoot: string): AftProjectTransport | null;
+  /**
+   * Observe concrete bridge activation/readiness for a canonical root without
+   * creating a bridge (e.g. standalone spawn, subc client connect/reconnect, or
+   * revivable pool revival).
+   */
+  subscribeBridgeActivations?(listener: (canonicalRoot: string) => void): () => void;
   /** Observe concrete eviction without creating a replacement bridge. */
   subscribeBridgeEvictions?(listener: (canonicalRoot: string) => void): () => void;
   /**
