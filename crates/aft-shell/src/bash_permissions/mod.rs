@@ -55,6 +55,8 @@ mod path_lookup;
 mod powershell;
 #[cfg(all(test, unix))]
 mod process_folder_answers_tests;
+#[cfg(all(test, target_os = "linux"))]
+mod process_folder_tests;
 mod readability;
 #[cfg(test)]
 mod readability_tests;
