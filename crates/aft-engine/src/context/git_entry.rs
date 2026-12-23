@@ -19,6 +19,10 @@ pub(super) struct GitEntrySignature {
     /// its `config` file: every commit creates and removes files directly in
     /// the folder, which changes the folder's own time but not the layout.
     modified: Option<SystemTime>,
+    /// When `commondir` in a `.git` folder last changed, if it's there. Git
+    /// reads it in a plain `.git` folder, too: it names another repository
+    /// that holds the shared part, and `config` stays as it was.
+    commondir: Option<SystemTime>,
     /// A `.git` entry replaced within one tick of the filesystem clock keeps
     /// its kind and modification time; only its identity shows that it is a
     /// different entry.
@@ -27,15 +31,17 @@ pub(super) struct GitEntrySignature {
 
 /// What tells whether the remembered layout of `project_root` still holds.
 pub(super) fn git_entry_signature(project_root: &Path) -> GitEntrySignature {
-    match crate::file_identity::symlink_metadata(&project_root.join(".git")) {
+    let entry = project_root.join(".git");
+    let changed = |name: &str| {
+        std::fs::symlink_metadata(entry.join(name)).and_then(|metadata| metadata.modified())
+    };
+    match crate::file_identity::symlink_metadata(&entry) {
         Ok((metadata, identity)) if metadata.file_type().is_dir() => GitEntrySignature {
             kind: GitEntryKind::Directory,
             // A repository deleted and made again can get the same folder
             // identity, but not the same `config` time.
-            modified: std::fs::symlink_metadata(project_root.join(".git").join("config"))
-                .and_then(|config| config.modified())
-                .or_else(|_| metadata.modified())
-                .ok(),
+            modified: changed("config").or_else(|_| metadata.modified()).ok(),
+            commondir: changed("commondir").ok(),
             identity,
         },
         Ok((metadata, identity)) => GitEntrySignature {
@@ -45,16 +51,19 @@ pub(super) fn git_entry_signature(project_root: &Path) -> GitEntrySignature {
                 GitEntryKind::Other
             },
             modified: metadata.modified().ok(),
+            commondir: None,
             identity,
         },
         Err(error) if error.kind() == io::ErrorKind::NotFound => GitEntrySignature {
             kind: GitEntryKind::Missing,
             modified: None,
+            commondir: None,
             identity: crate::file_identity::FileIdentity::Unavailable,
         },
         Err(_) => GitEntrySignature {
             kind: GitEntryKind::Other,
             modified: None,
+            commondir: None,
             identity: crate::file_identity::FileIdentity::Unavailable,
         },
     }
@@ -92,6 +101,28 @@ mod tests {
         assert_ne!(git_entry_signature(root.path()), configured);
         std::fs::write(&git, "gitdir: elsewhere\n").unwrap();
         assert_ne!(git_entry_signature(root.path()), configured);
+    }
+
+    #[test]
+    fn a_link_to_another_repository_changes_the_signature() {
+        let root = tempfile::tempdir().unwrap();
+        let git = root.path().join(".git");
+        std::fs::create_dir(&git).unwrap();
+        std::fs::write(git.join("config"), "[core]\n\tbare = false\n").unwrap();
+        let before = git_entry_signature(root.path());
+
+        let commondir = git.join("commondir");
+        std::fs::write(&commondir, "../../peer/.git\n").unwrap();
+        set_modified(&commondir, 1_000);
+        let linked = git_entry_signature(root.path());
+        assert_ne!(linked, before);
+
+        std::fs::write(&commondir, "../../other/.git\n").unwrap();
+        set_modified(&commondir, 2_000);
+        assert_ne!(git_entry_signature(root.path()), linked);
+
+        std::fs::remove_file(&commondir).unwrap();
+        assert_eq!(git_entry_signature(root.path()), before);
     }
 
     #[test]
