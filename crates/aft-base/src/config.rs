@@ -1167,10 +1167,6 @@ pub struct Config {
     pub project_root: Option<PathBuf>,
     /// Legacy serialized setting (default: 1); validation does not consume it.
     pub validation_depth: u32,
-    /// Hours before legacy backup-session maintenance may collect inactive history
-    /// (default: 24). Named checkpoint retention is intentionally fixed at fourteen
-    /// days and is not controlled by configuration.
-    pub checkpoint_ttl_hours: u32,
     /// Legacy serialized setting (default: 10); symbol resolution does not consume it.
     pub max_symbol_depth: u32,
     /// Seconds before killing a formatter subprocess (default: 10).
@@ -1335,7 +1331,6 @@ impl Default for Config {
             storage_lease: None,
             project_root: None,
             validation_depth: 1,
-            checkpoint_ttl_hours: 24,
             max_symbol_depth: 10,
             formatter_timeout_secs: 10,
             type_checker_timeout_secs: 30,

@@ -4289,7 +4289,7 @@ mod tests {
         let path = storage.path().join("tracked.txt");
         fs::write(&path, b"restore me").unwrap();
         let mut backup = BackupStore::new();
-        backup.set_storage_dir(storage.path().join("backup"), 72);
+        backup.set_storage_dir(storage.path().join("backup"));
         backup
             .snapshot(DEFAULT_SESSION_ID, &path, "before edit")
             .unwrap();
@@ -4341,14 +4341,14 @@ mod tests {
             fs::write(&path, bytes).unwrap();
             let backup_storage = storage.path().join("backup");
             let mut backup = BackupStore::new();
-            backup.set_storage_dir(backup_storage.clone(), 72);
+            backup.set_storage_dir(backup_storage.clone());
             backup
                 .snapshot(DEFAULT_SESSION_ID, &path, "tracked")
                 .unwrap();
             backup.release_memory();
             if restart {
                 backup = BackupStore::new();
-                backup.set_storage_dir(backup_storage, 72);
+                backup.set_storage_dir(backup_storage);
             }
             let checkpoint_storage = storage.path().join(format!("checkpoint-{restart}"));
             let mut checkpoints = fresh_checkpoint_store(&checkpoint_storage);

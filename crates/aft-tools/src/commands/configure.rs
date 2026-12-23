@@ -3826,11 +3826,7 @@ fn handle_configure_inner(
         // snapshots in memory only, and after a restart undo cannot find
         // them. Selecting the directory does no disk I/O.
         if let Some(storage_dir) = next_config.storage_dir.clone() {
-            backup.set_storage_dir_for_harness(
-                storage_dir,
-                harness.clone(),
-                next_config.checkpoint_ttl_hours,
-            );
+            backup.set_storage_dir_for_harness(storage_dir, harness.clone());
         }
     }
     // Named checkpoints need the same treatment. Before configure, the
@@ -5027,11 +5023,9 @@ fn run_configure_maintenance_unit_inner(
                 } else {
                     aft_engine::interrupted_storage::schedule_sweeps(&storage_dir);
                 }
-                ctx.backup().lock().set_storage_dir_for_harness(
-                    storage_dir.clone(),
-                    job.harness.clone(),
-                    ctx.config().checkpoint_ttl_hours,
-                );
+                ctx.backup()
+                    .lock()
+                    .set_storage_dir_for_harness(storage_dir.clone(), job.harness.clone());
                 ctx.checkpoint()
                     .lock()
                     .set_storage_dir_for_harness(storage_dir, job.harness.clone());

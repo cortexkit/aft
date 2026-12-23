@@ -10740,7 +10740,7 @@ mod callgraph_store_for_ops_tests {
         std::fs::write(&path, "fn edited() {}\n".repeat(4096)).unwrap();
         ctx.backup()
             .lock()
-            .set_storage_dir(root.path().join("storage"), 72);
+            .set_storage_dir(root.path().join("storage"));
         ctx.backup()
             .lock()
             .snapshot("session", &path, "before edit")

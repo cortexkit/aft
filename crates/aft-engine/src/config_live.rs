@@ -1259,7 +1259,6 @@ fn classification_is_exhaustive(config: &Config) {
         // Process state, carried over and never compared.
         project_root: _,
         validation_depth: _,
-        checkpoint_ttl_hours: _,
         max_symbol_depth: _,
         max_background_bash_tasks: _,
         bash_permissions: _,

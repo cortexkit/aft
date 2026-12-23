@@ -113,7 +113,7 @@ impl Computer {
         if history {
             std::fs::write(&file, "old bytes").unwrap();
             let mut backups = BackupStore::new();
-            backups.set_storage_dir_for_harness(storage.clone(), Harness::Pi, 0);
+            backups.set_storage_dir_for_harness(storage.clone(), Harness::Pi);
             backups
                 .snapshot_with_op("session", &file, "edit", Some("one"))
                 .unwrap();
@@ -138,7 +138,7 @@ impl Computer {
         let file = root.join("file.txt");
         std::fs::write(&file, "old bytes").unwrap();
         let mut backups = BackupStore::new();
-        backups.set_storage_dir_for_harness(storage.clone(), Harness::Pi, 0);
+        backups.set_storage_dir_for_harness(storage.clone(), Harness::Pi);
         backups
             .snapshot_hard_link_with_op("session", &file, &root.join("link.txt"), "link", "zero")
             .unwrap()
@@ -221,7 +221,7 @@ impl Computer {
     /// Undoes the newest edit to `file.txt` and returns the file's bytes.
     fn undo_latest(&self) -> Vec<u8> {
         let mut backups = BackupStore::new();
-        backups.set_storage_dir_for_harness(self.storage.clone(), Harness::Pi, 0);
+        backups.set_storage_dir_for_harness(self.storage.clone(), Harness::Pi);
         backups.set_portable_registry(self.registry.clone());
         backups.restore_latest("session", &self.file).unwrap();
         std::fs::read(&self.file).unwrap()
@@ -230,7 +230,7 @@ impl Computer {
     /// How many undo entries the stores hold for `path`.
     fn undo_depth(&self, path: &Path) -> usize {
         let mut backups = BackupStore::new();
-        backups.set_storage_dir_for_harness(self.storage.clone(), Harness::Pi, 0);
+        backups.set_storage_dir_for_harness(self.storage.clone(), Harness::Pi);
         backups.history("session", path).len()
     }
 

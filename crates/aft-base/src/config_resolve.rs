@@ -1573,7 +1573,6 @@ fn carry_process_state(base: &Config, resolved: &mut Config) {
     resolved.project_root = base.project_root.clone();
     resolved.harness = base.harness.clone();
     resolved.validation_depth = base.validation_depth;
-    resolved.checkpoint_ttl_hours = base.checkpoint_ttl_hours;
     resolved.max_symbol_depth = base.max_symbol_depth;
     resolved.diagnostic_cache_size = base.diagnostic_cache_size;
     resolved.max_background_bash_tasks = base.max_background_bash_tasks;

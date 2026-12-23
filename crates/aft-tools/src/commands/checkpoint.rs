@@ -136,7 +136,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        ctx.backup().lock().set_storage_dir(root.join("backup"), 72);
+        ctx.backup().lock().set_storage_dir(root.join("backup"));
         ctx.checkpoint().lock().set_storage_dir_for_harness(
             root.join("checkpoints"),
             crate::harness::Harness::Opencode,
@@ -162,7 +162,7 @@ mod tests {
                 );
                 ctx.backup()
                     .lock()
-                    .set_storage_dir(root.path().join("backup"), 72);
+                    .set_storage_dir(root.path().join("backup"));
                 ctx.checkpoint().lock().set_storage_dir_for_harness(
                     root.path().join("checkpoints"),
                     crate::harness::Harness::Opencode,

@@ -1520,7 +1520,7 @@ mod tests {
         let ctx = crate::test_context(Box::new(StubProvider), Config::default());
         ctx.backup()
             .lock()
-            .set_storage_dir(root.path().join("backup"), 72);
+            .set_storage_dir(root.path().join("backup"));
         let req: RawRequest = serde_json::from_value(serde_json::json!({
             "id": "append", "command": "edit_match", "file": file, "append_content": "more",
         }))
@@ -1580,7 +1580,7 @@ mod tests {
         let ctx = crate::test_context(Box::new(StubProvider), Config::default());
         {
             let mut backup = ctx.backup().lock();
-            backup.set_storage_dir(storage.path().to_path_buf(), 72);
+            backup.set_storage_dir(storage.path().to_path_buf());
             backup.set_db_pool(Arc::clone(&pool));
             backup.set_db_harness(crate::harness::Harness::Opencode);
             backup.set_db_project_key("checkpoint-probe".to_owned());

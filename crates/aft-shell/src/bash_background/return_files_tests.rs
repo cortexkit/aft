@@ -323,9 +323,7 @@ mod receiving {
                 Some(_) => {}
             }
             let store = Arc::new(parking_lot::Mutex::new(BackupStore::new_for_unit_test()));
-            store
-                .lock()
-                .set_storage_dir(storage.path().to_path_buf(), 72);
+            store.lock().set_storage_dir(storage.path().to_path_buf());
             let (_dir, private) = private_folder();
             let mut receiver = receiver(vector, &root, &private).keep_local_edits(LocalEdits {
                 submitted: stamps,
@@ -386,7 +384,7 @@ mod receiving {
             let storage = tempfile::tempdir().unwrap();
             fs::write(storage.path().join("blocked"), "").unwrap();
             let mut store = BackupStore::new_for_unit_test();
-            store.set_storage_dir(storage.path().join(undo_folder), 72);
+            store.set_storage_dir(storage.path().join(undo_folder));
             let (_dir, private) = private_folder();
             let mut receiver = receiver(vector, &root, &private).keep_local_edits(LocalEdits {
                 submitted,

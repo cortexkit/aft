@@ -62,7 +62,7 @@ fn ordinary_undo_snapshot_matches_origin_main_format() {
             .as_ref()
     );
     let mut store = BackupStore::new();
-    store.set_storage_dir_for_harness(storage, crate::harness::Harness::Pi, 0);
+    store.set_storage_dir_for_harness(storage, crate::harness::Harness::Pi);
     store
         .snapshot_with_op(SESSION, &path, "ordinary snapshot", Some("compat-op"))
         .unwrap();
@@ -168,7 +168,7 @@ fn imported_undo_alone_opts_into_guarded_format_and_floor() {
         || -> Value { serde_json::from_slice(&std::fs::read(&format_floor).unwrap()).unwrap() };
     assert_eq!(floors()["floors"]["backup_meta"], 5);
     let mut store = BackupStore::new();
-    store.set_storage_dir_for_harness(storage.clone(), crate::harness::Harness::Pi, 0);
+    store.set_storage_dir_for_harness(storage.clone(), crate::harness::Harness::Pi);
     let key = crate::agent_data::registry::PortablePath {
         project_id: "fixture-project".into(),
         root_key: cortexkit_project_identity::RootKey::new(

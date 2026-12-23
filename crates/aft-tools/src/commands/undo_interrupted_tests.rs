@@ -20,7 +20,7 @@ fn start(root: &Path) -> AppContext {
     );
     {
         let mut backup = ctx.backup().lock();
-        backup.set_storage_dir(root.join("backup"), 72);
+        backup.set_storage_dir(root.join("backup"));
         backup.permit_temp_path_snapshots_for_test();
     }
     ctx.checkpoint()
