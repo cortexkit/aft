@@ -801,6 +801,33 @@ fn a_shell_start_asks_again_only_after_a_failure_and_once_a_minute() {
     assert!(!after(300), "live ownership is known");
 }
 
+/// An earlier process recorded that the list never came, or an old list. In a
+/// session without an agent, nothing but this question finds out more.
+#[test]
+fn a_restart_asks_for_what_an_earlier_process_recorded() {
+    for file in [
+        r#"{"format_version":1}"#,
+        r#"{"format_version":1,"generation":5,"repositories":{"live/only":"agent"}}"#,
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join(FILE_NAME), file).unwrap();
+        let owners = for_root(temp.path());
+        let now = Instant::now();
+        let asks = |seconds| owners.describe_first(now + Duration::from_secs(seconds));
+        assert!(asks(0), "{file}");
+        assert!(!asks(59));
+        owners.describe_failed(owners.describe_started());
+        assert!(asks(60), "a failure is no answer");
+        // It answers, but its list fails again.
+        owners.described(owners.describe_started(), true);
+        owners.list_read(owners.read_started(), Err("no answer in time".into()));
+        assert_eq!(asks(120), file.len() < 30, "only a list that never came");
+        owners.list_read(owners.read_started(), Ok(list(6, &[])));
+        assert!(!asks(900), "the list is known");
+        assert!(!owners.knows_a_bot());
+    }
+}
+
 /// Between the first description that offers the list and the list itself, a
 /// shell must not take the signed list's word that a repository has no bot.
 #[cfg(unix)]

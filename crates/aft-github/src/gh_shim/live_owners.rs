@@ -488,17 +488,22 @@ impl LiveOwners {
         self.describe_due(now, false)
     }
 
-    /// The same when nothing else asks: without a signed list, a shell start is
-    /// the first to need an answer, so none at all counts as unknown, too.
+    /// The same where nothing else asks: without a signed list, or in a session
+    /// that has no agent and so never reads that agent's bots. There, no answer
+    /// since this process started counts as unknown, too, whatever the file of
+    /// an earlier one says. So does a list that never came.
     pub(crate) fn describe_first(&self, now: Instant) -> bool {
         self.describe_due(now, true)
     }
 
     fn describe_due(&self, now: Instant, first: bool) -> bool {
         let mut state = self.state();
-        let unknown = !state.view.is_live()
-            && (state.describe_failed > state.describe_applied
-                || (first && state.describe_applied == 0));
+        let failed = state.describe_failed > state.describe_applied;
+        let unknown = if first {
+            failed || state.describe_applied == 0 || state.view == OwnerView::Live(None)
+        } else {
+            failed && !state.view.is_live()
+        };
         let waited = state
             .described_again
             .is_none_or(|last| now.saturating_duration_since(last) >= DESCRIBE_AGAIN_AFTER);

@@ -5,7 +5,8 @@
 //! capability appears, when Service Connections comes back or its catalog entry
 //! changes, and when a binding read before a shell start or a write contradicts
 //! the last list. A shell start also asks for a description again when the last
-//! one failed. There is no timer.
+//! one failed, or when nothing is known since this process started. There is no
+//! timer.
 
 use super::*;
 use crate::gh_shim::live_owners::{LiveOwners, Observed, OwnerList, OwnerView, CAPABILITY};
@@ -241,8 +242,8 @@ impl GhRelay {
         self.describe_if(budget, LiveOwners::describe_again).await;
     }
 
-    /// The same where nothing else has asked yet, because no signed list made
-    /// AFT connect to Service Connections.
+    /// The same where nothing else asks: no signed list made AFT connect to
+    /// Service Connections, or the session has no agent.
     pub(crate) async fn describe_first(&self, budget: tokio::time::Instant) {
         self.describe_if(budget, LiveOwners::describe_first).await;
     }

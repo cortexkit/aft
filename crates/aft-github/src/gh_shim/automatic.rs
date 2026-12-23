@@ -59,6 +59,15 @@ pub fn serves_workers(config: &GithubConfig) -> bool {
     config.shim || (in_the_way(config) && live_owners::for_daemon().has_list())
 }
 
+/// Ask Service Connections again if its last word is missing. Every start of a
+/// command calls this, because only sessions with an agent ask by themselves.
+/// Returns at once.
+pub fn ask_again(config: &GithubConfig, storage: &Path) {
+    if !config.shim && config.shim_automatic {
+        crate::gh_shim_speech::service::learn_in_background(storage);
+    }
+}
+
 /// The variables of a main agent's shell that got the shim automatically.
 pub fn shell_environment() -> Vec<(&'static str, String)> {
     let state = StatePaths::process_root();

@@ -1386,6 +1386,7 @@ pub fn spawn_with_secrets(
         project_root.as_deref(),
     );
     drop(shim_launch);
+    crate::gh_shim::automatic::ask_again(&config.github, &child_storage_root);
     let _speech_ticket = crate::gh_shim_ticket::spawn_ticket_guard(gh_shim_ticket.value());
     crate::gh_shim_ticket::mark_spawn_background(require_background_flag || pty);
     let mut start_view = None;

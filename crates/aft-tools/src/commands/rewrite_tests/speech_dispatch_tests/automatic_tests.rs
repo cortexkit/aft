@@ -87,6 +87,30 @@ async fn a_bot_connected_since_the_last_command_counts_at_the_next_start() {
     soon("the new bot is known", || mode::interposed(&unset())).await;
 }
 
+/// The first read of the list failed on a computer without any agent. A plain
+/// command there must end that, or every write to GitHub stays refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_command_of_a_session_without_an_agent_asks_for_the_missing_list() {
+    let _lock = crate::test_env::process_env_lock();
+    let mut options = customer();
+    options.automatic = false;
+    options.owner_list = Some(json!({"result":{"generation":0,"bindings":[]}}));
+    let fixture = Fixture::new_with_options(false, options).await;
+    let state = fixture._dir.path().join("shim");
+    let missing = json!({"format_version":1});
+    aft_engine::gh_shim::live_owners::decide_for_test(&state, Some(&missing));
+    assert!(mode::interposed(&unset()), "any repository may have a bot");
+    let ctx = Arc::clone(&fixture.ctx);
+    ctx.update_config(|config| config.github = unset());
+    let request: crate::protocol::RawRequest =
+        serde_json::from_value(json!({"id":"plain","command":"bash","params":{"command":"true"}}))
+            .unwrap();
+    tokio::task::spawn_blocking(move || crate::commands::bash::handle(&request, &ctx))
+        .await
+        .unwrap();
+    soon("the list arrives", || !mode::interposed(&unset())).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_silent_service_connections_holds_no_command_up() {
     let _lock = crate::test_env::process_env_lock();
