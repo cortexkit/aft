@@ -115,7 +115,7 @@ impl ReservedBotRequest {
     #[cfg(all(
         any(test, feature = "test-support"),
         debug_assertions,
-        any(target_os = "linux", target_os = "macos")
+        any(target_os = "linux", target_os = "macos", windows)
     ))]
     pub(crate) fn for_test(
         commit: impl FnOnce() -> Result<QueuedBotResponse, Refusal> + Send + 'static,
@@ -141,7 +141,7 @@ impl QueuedBotResponse {
     #[cfg(all(
         any(test, feature = "test-support"),
         debug_assertions,
-        any(target_os = "linux", target_os = "macos")
+        any(target_os = "linux", target_os = "macos", windows)
     ))]
     pub(crate) fn for_test(reply: Value) -> Self {
         Self {

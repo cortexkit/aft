@@ -1,5 +1,5 @@
 use super::*;
-use crate::gh_shim::tests::{write_signed_manifest, ScopedTestEnvVar as Env};
+use crate::gh_shim::tests::{on_this_system, write_signed_manifest, ScopedTestEnvVar as Env};
 
 struct Fixture {
     paths: StatePaths,
@@ -53,7 +53,11 @@ impl Fixture {
             env.push(Env::set(key, None));
         }
         let paths = StatePaths::from_process();
-        write_signed_manifest(&paths, manifest(version, declared), unix_seconds());
+        write_signed_manifest(
+            &paths,
+            on_this_system(manifest(version, declared)),
+            unix_seconds(),
+        );
         Self {
             paths,
             _env: env,
@@ -82,7 +86,6 @@ impl Fixture {
 }
 
 #[test]
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn repo_secret_list_is_scoped_and_audited_before_native_read() {
     let fixture = Fixture::new(30, true);
     for (index, (args, repo, expected_flags)) in [
@@ -144,7 +147,6 @@ fn repo_secret_list_is_scoped_and_audited_before_native_read() {
 }
 
 #[test]
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn other_scopes_apps_and_json_fields_refuse_before_audit_and_native_read() {
     let fixture = Fixture::new(30, true);
     for scope in [
@@ -186,7 +188,6 @@ fn old_and_undeclared_manifests_name_the_read_with_or_without_bypass() {
 }
 
 #[test]
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn v30_secret_list_is_operator_only_and_leaves_other_secret_verbs_unclassified() {
     let fixture = Fixture::new(30, true);
     let args = ["secret", "list"];

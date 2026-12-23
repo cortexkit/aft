@@ -4,6 +4,8 @@ use super::*;
 use std::process::Stdio;
 
 pub(super) mod gh_config;
+#[cfg(windows)]
+mod windows_child;
 
 pub(super) fn check_host() -> Result<(), &'static str> {
     if std::env::var_os("GH_HOST").is_some_and(|host| !host.to_str().is_some_and(bare_hostname)) {
@@ -252,7 +254,11 @@ fn wait_with_snapshot(
 ) -> std::io::Result<std::process::ExitStatus> {
     // Keep gh in the foreground process group with the same stdio and TTY.
     // Waiting instead of exec lets the shim remove the snapshot after gh exits.
+    #[cfg(windows)]
+    windows_child::leave_ctrl_c_to_the_child();
     let mut child = snapshot.spawn(command)?;
+    #[cfg(windows)]
+    let _tie = windows_child::end_with_this_process(&child);
     loop {
         snapshot.forward_signals(&child, false);
         match child.try_wait() {
@@ -291,7 +297,14 @@ fn exec_real_gh(mut command: Command) -> i32 {
     )
 }
 
-#[cfg(not(unix))]
+/// Windows can't replace a running program with another, so the shim stays and
+/// passes the exit code on.
+#[cfg(windows)]
+fn exec_real_gh(mut command: Command) -> i32 {
+    render_exit_status(windows_child::status(&mut command))
+}
+
+#[cfg(not(any(unix, windows)))]
 fn exec_real_gh(mut command: Command) -> i32 {
     use crate::process_spawn::CommandExt as _;
     render_exit_status(command.status_locked())

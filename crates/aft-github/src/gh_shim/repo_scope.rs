@@ -136,9 +136,22 @@ pub(super) fn redirected_stdin() -> bool {
     )
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
 pub(super) fn redirected_stdin() -> bool {
-    // The signed rows that use redirected stdin support macOS and Linux only.
+    use std::io::IsTerminal as _;
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_DISK, FILE_TYPE_PIPE};
+
+    let stdin = std::io::stdin();
+    // SAFETY: the call reads no memory, and an invalid handle only makes it
+    // answer FILE_TYPE_UNKNOWN.
+    let kind = unsafe { GetFileType(stdin.as_raw_handle()) };
+    // The terminal of Git Bash is a pipe too, and `is_terminal` recognises it.
+    matches!(kind, FILE_TYPE_DISK | FILE_TYPE_PIPE) && !stdin.is_terminal()
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(super) fn redirected_stdin() -> bool {
     false
 }
 

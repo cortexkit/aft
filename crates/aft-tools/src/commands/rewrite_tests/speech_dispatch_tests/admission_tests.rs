@@ -602,6 +602,7 @@ async fn production_relay_requires_the_captured_binding_after_policy_mapping() {
     assert_eq!(fixture.plex.state.lock().unwrap().sends, 0);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn existing_storage_and_project_aliases_keep_capture_and_path_spellings() {
     let _lock = crate::test_env::process_env_lock();

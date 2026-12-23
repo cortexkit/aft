@@ -94,7 +94,7 @@ fn the_classifier_admits_every_listed_command_in_its_class() {
         ),
         (21, 17, 18)
     );
-    for platform in ["macos", "linux"] {
+    for platform in ["macos", "linux", "windows"] {
         for (tier, rows) in &list.tiers {
             for row in rows {
                 let class = class_of(&invocation(row.tuple()), platform);
@@ -116,21 +116,38 @@ fn the_classifier_admits_every_listed_command_in_its_class() {
     }
 }
 
-/// Nothing in the list is offered on Windows, whatever a shell calls its system
-/// there. A command must be refused then and not become the person's own.
+/// The list names its systems. On another one a command must be refused and not
+/// become the person's own.
 #[test]
 fn on_other_systems_every_bot_and_administration_command_is_refused() {
     let list = built_in();
-    for platform in ["windows", "unsupported"] {
-        for tier in [Tier::Governed, Tier::Admin] {
-            for row in &list.tiers[&tier] {
-                assert_eq!(class_of(&invocation(row.tuple()), platform), None);
-            }
-            for rule in list.api_rules.iter().filter(|rule| rule.tier == tier) {
-                assert_eq!(class_of(&api_invocation(rule), platform), None);
-            }
+    for tier in [Tier::Governed, Tier::Admin] {
+        for row in &list.tiers[&tier] {
+            assert_eq!(class_of(&invocation(row.tuple()), "unsupported"), None);
+        }
+        for rule in list.api_rules.iter().filter(|rule| rule.tier == tier) {
+            assert_eq!(class_of(&api_invocation(rule), "unsupported"), None);
         }
     }
+}
+
+/// A worker reads through a Unix socket. Windows has none, so the list offers
+/// no such read there.
+#[test]
+fn no_read_of_a_worker_is_offered_on_windows() {
+    let list = built_in();
+    for row in &list.worker_reads {
+        let args = invocation(row.tuple());
+        for (platform, offered) in [("macos", true), ("linux", true), ("windows", false)] {
+            let platforms = row.platform().iter().any(|name| name == platform);
+            assert_eq!(platforms, offered, "{}", row.tuple());
+            assert!(offered || !worker_reads::candidate(&args, &list, platform));
+        }
+    }
+}
+
+#[test]
+fn without_a_daemon_a_write_is_refused_and_a_read_runs() {
     let _lock = crate::test_env::process_env_lock();
     let fixture = empty_computer();
     owners(&fixture.paths, Some(&[(REPO, BOT)]));
@@ -139,7 +156,7 @@ fn on_other_systems_every_bot_and_administration_command_is_refused() {
         for repository in [REPO, OTHER_REPO] {
             let (status, native, lines) = run_command(&comment_on(repository));
             assert_eq!((status, native), (REFUSAL_EXIT_STATUS, false));
-            println!("{}: {lines:?}", current_platform());
+            assert_eq!(lines.len(), 1);
         }
         let read = os(&["issue", "list", "--repo", REPO]);
         assert_eq!(run_command(&read), (0, true, Vec::new()));
@@ -311,9 +328,7 @@ fn run_command(args: &[OsString]) -> (i32, bool, Vec<String>) {
     (status, native.get(), lines)
 }
 
-/// Why the bot's way refuses a command, or `None` where the shim is not
-/// supported and never offers it.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+/// The text with which the shim refuses to send this command as the bot.
 fn bot_way(paths: &StatePaths, args: &[OsString]) -> String {
     captured_plan(
         args,
@@ -328,7 +343,6 @@ fn bot_way(paths: &StatePaths, args: &[OsString]) -> String {
     .reason
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn an_empty_computer_follows_the_built_in_list_with_the_live_owners() {
     let _lock = crate::test_env::process_env_lock();
@@ -379,7 +393,6 @@ fn an_empty_computer_follows_the_built_in_list_with_the_live_owners() {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_command_that_only_the_signed_list_allows_is_refused_once_the_built_in_one_decides() {
     let _lock = crate::test_env::process_env_lock();
@@ -541,11 +554,7 @@ fn the_texts_of_both_lists_are_exact() {
     signed.manifest_version = 41;
     let own = built_in();
     let args = os(&["issue", "transfer", "7"]);
-    let place = if current_platform() == "unsupported" {
-        "AFT's list of GitHub commands for bots on this system"
-    } else {
-        "AFT's list of GitHub commands for bots"
-    };
+    let place = "AFT's list of GitHub commands for bots";
     assert_eq!(texts::undeclared(&args, &signed), "verb \"issue transfer\" is not declared in manifest 41 (output flags such as --json/-q are not the reason); GH_SHIM_BYPASS does not apply to undeclared invocations - this verb needs a manifest declaration");
     assert_eq!(texts::undeclared(&args, &own), format!("verb \"issue transfer\" is not in {place} (output flags such as --json/-q are not the reason); GH_SHIM_BYPASS does not apply to commands that are not in the list"));
     assert_eq!(texts::undeclared_read("secret list", &signed), "read verb \"secret list\" is not declared in manifest 41; ask the operator to update the manifest.");
@@ -577,7 +586,6 @@ fn the_texts_of_both_lists_are_exact() {
 }
 
 /// Freeze a comment as the shim sends it to the daemon.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn frozen_comment() -> (Value, crate::gh_shim_speech::invocation::Invocation) {
     let list = super::super::tests::fixture_manifest();
     let args = comment_on(REPO);
@@ -596,7 +604,6 @@ fn frozen_comment() -> (Value, crate::gh_shim_speech::invocation::Invocation) {
     (governed_wire_request(&rung, BOT, request), invocation)
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_saved_list_counts_by_its_commands_and_never_by_a_number() {
     let _lock = crate::test_env::process_env_lock();

@@ -1,9 +1,12 @@
 use super::*;
+#[cfg(unix)]
 use crate::gh_shim_speech::start_view::inject;
 use aft_engine::test_bridge::bash_remote::SpawnPlanTestExt as _;
+#[cfg(unix)]
 use aft_engine::test_bridge::bash_remote::START_VIEW_ENV;
 use std::path::PathBuf;
 
+#[cfg(unix)]
 #[tokio::test]
 async fn provisioned_start_view_never_lists_root_and_same_ticket_views_are_independent() {
     let _lock = crate::test_env::process_env_lock();

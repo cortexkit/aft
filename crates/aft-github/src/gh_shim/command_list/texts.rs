@@ -4,9 +4,9 @@
 use super::super::manifest_guard::undeclared_subject;
 use super::super::*;
 
-/// The built-in list, as a refusal names it. Its commands are declared for macOS
-/// and Linux only, so elsewhere even a listed command is refused.
-const LIST: &str = if cfg!(any(target_os = "macos", target_os = "linux")) {
+/// The built-in list, as a refusal names it. Its commands are declared for macOS,
+/// Linux and Windows, so elsewhere even a listed command is refused.
+const LIST: &str = if cfg!(any(target_os = "macos", target_os = "linux", windows)) {
     "AFT's list of GitHub commands for bots"
 } else {
     "AFT's list of GitHub commands for bots on this system"

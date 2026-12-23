@@ -94,9 +94,6 @@ A shell or tool that AFT marks as a worker's never runs `gh` under your login. I
 reads and writes only as the bot. `gh auth git-credential` works when git calls
 it.
 
-On Windows an unset `github.shim` leaves the shim off, because bots cannot write
-there yet.
-
 ## The built-in list
 
 The list is `crates/aft-github/src/gh_shim/command_list.json`. It has the
@@ -364,6 +361,30 @@ its `shims` directory first on `PATH` for the bash and PTY children it spawns fo
 agents. It never edits shell startup files or the terminal's `PATH`, so a `gh`
 the operator types reaches upstream `gh` directly.
 
+## `gh` on Windows
+
+In the `shims` directory `gh` is AFT's own program under the name `gh.exe`: a
+hard link to `aft.exe`, or a copy where a link is not possible, for example on
+another drive. It is not a script, because `cmd.exe` reads the arguments of a
+`.cmd` file a second time and would damage a comment with quotes, `%`, `^`, `&`
+or line breaks. What the calling shell does to its own arguments stays: Windows
+PowerShell 5 loses quotes inside an argument for every program, so write such a
+comment with `--body-file`.
+
+- Before each shell AFT checks the entry and replaces a missing, damaged or older
+  one in one step. A `gh.cmd` or a script `gh` of an earlier version is removed.
+- Each shell of the daemon keeps its own link to the version it started with. A
+  running `gh.exe` goes on through an update of AFT. Windows does not replace a
+  program that is running, so without the daemon, where all shells share one
+  entry, new shells use the old one until it is idle.
+- If AFT cannot verify its program, a file `gh.refuses` beside `gh.exe` makes it
+  refuse every command with exit 86.
+- When a command goes on to the real `gh`, the shim waits for it and passes the
+  exit code on. If the shim is killed, `gh` ends too.
+
+Workers cannot read GitHub on Windows: their reads need a Unix socket. A worker's
+`gh` refuses every GitHub command and never uses the person's login.
+
 ## Rows
 
 The **Since** column names the minimum signed manifest version unless noted. The
@@ -539,12 +560,13 @@ The `variable set` audit records the repository, optional environment, and
 variable name, not the value. These commands are available in the main session,
 not in shells launched for delegated workers.
 
-Every row is declared for `macos` and `linux`: the schema requires a non-empty
-`platform` list on tuples and API rules alike, so no row is OS-neutral. The
-built-in list declares the same two. On Windows no row applies, so with a list in
-force the shim refuses every bot and administration command as unclassified or
-unbound and sends nothing. Only the safe commands above run, under the person's
-login.
+The schema requires a non-empty `platform` list on tuples and API rules alike, so
+no row is OS-neutral. The built-in list declares every row for `macos`, `linux`
+and `windows`, except the reads of workers, which exist on `macos` and `linux`
+only. The signed lists declare `macos` and `linux`. Where a list declares no row
+for a system, the shim refuses every bot and administration command there as
+unclassified or unbound and sends nothing. Only the safe commands above run,
+under the person's login.
 
 ## The v14 rows
 

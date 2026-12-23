@@ -51,8 +51,9 @@ fn launch_marker() -> Option<std::ffi::OsString> {
 }
 
 pub(super) fn launched_enabled() -> bool {
+    let program = std::env::args_os().next();
     governed_launch(
-        std::env::args_os().next().as_deref(),
+        crate::gh_shim_paths::started_as_gh(program.as_deref()),
         launch_marker().as_deref(),
     ) || super::automatic::active()
 }
@@ -72,12 +73,9 @@ pub(super) fn automatic_marker() -> bool {
 #[cfg(test)]
 pub(super) const TEST_HONOUR_MARKER_ENV: &str = "AFT_TEST_HONOUR_GH_SHIM_ENABLED";
 
-fn governed_launch(program: Option<&OsStr>, marker: Option<&OsStr>) -> bool {
-    // On Unix a shell may pass just `gh` as argv[0], and current_exe resolves
-    // the symlink away from the shims directory. Windows wrappers set the
-    // marker themselves before invoking the explicit AFT subcommand.
-    marker == Some(OsStr::new("1"))
-        || program.and_then(|path| std::path::Path::new(path).file_name()) == Some(OsStr::new("gh"))
+/// `as_gh` is whether the program was started through the installed `gh` entry.
+fn governed_launch(as_gh: bool, marker: Option<&OsStr>) -> bool {
+    as_gh || marker == Some(OsStr::new("1"))
 }
 
 /// Read the shim gate from user config, preserving the legacy master switch
@@ -114,15 +112,15 @@ mod tests {
         r#"{"github":{"shim":false},"harnesses":{"opencode":{"github":{"shim":true}}}}"#;
 
     fn switched_off(config: Option<&str>, marker: Option<&OsStr>) -> bool {
-        !governed_launch(Some(OsStr::new("aft")), marker)
-            && !config.is_some_and(gh_shim_enabled_from_config_doc)
+        !governed_launch(false, marker) && !config.is_some_and(gh_shim_enabled_from_config_doc)
     }
 
     #[test]
     fn managed_entry_does_not_need_the_inherited_marker_or_user_file() {
         for program in ["gh", "/path/to/shims/gh", "shims/worker/gh"] {
             for marker in [None, Some(OsStr::new("0")), Some(OsStr::new("invalid"))] {
-                assert!(governed_launch(Some(OsStr::new(program)), marker));
+                let as_gh = crate::gh_shim_paths::is_gh_entry(OsStr::new(program));
+                assert!(governed_launch(as_gh, marker));
             }
         }
         assert!(switched_off(Some("{broken"), None));

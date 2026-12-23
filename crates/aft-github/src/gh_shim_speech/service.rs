@@ -1352,7 +1352,7 @@ impl Service {
     #[cfg(all(
         any(test, feature = "test-support"),
         debug_assertions,
-        any(target_os = "linux", target_os = "macos")
+        any(target_os = "linux", target_os = "macos", windows)
     ))]
     pub(crate) fn install_test_partners(&self, partners: Arc<TestPartners>) {
         *self
@@ -1372,7 +1372,7 @@ impl Service {
     #[cfg(all(
         any(test, feature = "test-support"),
         debug_assertions,
-        any(target_os = "linux", target_os = "macos")
+        any(target_os = "linux", target_os = "macos", windows)
     ))]
     pub(crate) fn expire_test_scope_cache(&self) {
         for cached in self

@@ -495,7 +495,10 @@ pub(super) async fn fake_daemon(script: DaemonScript) -> FakeDaemon {
     }
 }
 
-#[cfg(all(debug_assertions, any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(
+    debug_assertions,
+    any(target_os = "linux", target_os = "macos", windows)
+))]
 pub async fn fake_daemon_with_reply(
     reply: Arc<dyn Fn(&Value, Option<&Value>) -> Value + Send + Sync>,
 ) -> FakeDaemon {

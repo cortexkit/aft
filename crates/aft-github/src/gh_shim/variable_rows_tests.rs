@@ -1,5 +1,5 @@
 use super::*;
-use crate::gh_shim::tests::{write_signed_manifest, ScopedTestEnvVar as Env};
+use crate::gh_shim::tests::{on_this_system, write_signed_manifest, ScopedTestEnvVar as Env};
 
 const REPO: &str = "test-org/unbound";
 const BODY: &str = "0.24.8";
@@ -59,6 +59,7 @@ impl Fixture {
                 );
             }
         }
+        let manifest = on_this_system(manifest);
         write_signed_manifest(&paths, manifest.clone(), unix_seconds());
         Self {
             paths,
@@ -89,7 +90,6 @@ impl Fixture {
         assert!(!self.paths.bypass_audit.exists());
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn assert_last_audit(&self, repo: &str, environment: Option<&str>) {
         let (audit, error) = read_bypass_audit(&self.paths);
         assert!(error.is_none());
@@ -110,7 +110,6 @@ fn argv(raw: &[&str]) -> Vec<OsString> {
 }
 
 #[test]
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn variable_set_body_and_stdin_forms_use_operator_identity_and_audit_target_only() {
     let fixture = Fixture::new(30, true);
     let _bypass = Env::set("GH_SHIM_BYPASS", Some("operator"));
@@ -185,7 +184,6 @@ fn variable_set_body_and_stdin_forms_use_operator_identity_and_audit_target_only
 }
 
 #[test]
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn variable_list_is_a_repo_or_environment_read_without_operator_audit() {
     let fixture = Fixture::new(30, true);
     for bypass in [None, Some("operator")] {
@@ -228,7 +226,6 @@ fn variable_list_is_a_repo_or_environment_read_without_operator_audit() {
 }
 
 #[test]
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn variable_set_refuses_unreviewed_flags_without_recording_the_value() {
     let fixture = Fixture::new(30, true);
     let _bypass = Env::set("GH_SHIM_BYPASS", Some("operator"));
@@ -272,7 +269,6 @@ fn variable_set_refuses_unreviewed_flags_without_recording_the_value() {
 }
 
 #[test]
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn variable_list_refuses_non_repository_scopes_and_native_worker_access() {
     let fixture = Fixture::new(30, true);
     for (raw, message) in [
@@ -333,7 +329,6 @@ fn variable_rows_require_the_signed_manifest_version_and_declarations() {
 }
 
 #[test]
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn variable_set_refuses_without_operator_bypass_or_with_bot_credentials() {
     let fixture = Fixture::new(30, true);
     fixture.refuses(SET, "gh_shim_admin_tier");

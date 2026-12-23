@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use super::relay_client::tests::FakeRelayDaemon;
 use super::tests::ScopedTestEnvVar as Env;
-use super::v22_tests::{binding, manifest, rung, EnvGuard};
+use super::v22_tests::{binding, rung, EnvGuard};
 use super::*;
 use crate::gh_shim_relay::{BINDINGS_READ_OPERATION, BOT_REQUEST_OPERATION};
 use sha2::Digest;
@@ -21,6 +21,10 @@ use sha2::Digest;
 /// The exact argv an agent ran from a bound checkout when every resolve was
 /// refused with `task_gh_policy_denied (classification_changed)`.
 const LIVE_RESOLVE_QUERY: &str = r#"query=mutation{resolveReviewThread(input:{threadId:"PRRT_kwDORnpyls63n5PF"}){thread{isResolved}}}"#;
+
+fn manifest() -> Manifest {
+    super::tests::on_this_system(super::v22_tests::manifest())
+}
 
 fn live_resolve_args() -> Vec<OsString> {
     ["api", "graphql", "-f", LIVE_RESOLVE_QUERY]

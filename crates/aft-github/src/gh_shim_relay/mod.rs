@@ -1808,7 +1808,7 @@ struct RouteLeases {
     all(
         feature = "test-support",
         debug_assertions,
-        any(target_os = "linux", target_os = "macos")
+        any(target_os = "linux", target_os = "macos", windows)
     )
 ))]
 #[derive(Default)]
@@ -2259,7 +2259,7 @@ impl SubcRelayTransport {
         all(
             feature = "test-support",
             debug_assertions,
-            any(target_os = "linux", target_os = "macos")
+            any(target_os = "linux", target_os = "macos", windows)
         )
     ))]
     fn with_consumer(
@@ -2439,7 +2439,7 @@ pub mod composed_test_driver;
     all(
         feature = "test-support",
         debug_assertions,
-        any(target_os = "linux", target_os = "macos")
+        any(target_os = "linux", target_os = "macos", windows)
     )
 ))]
 #[doc(hidden)]

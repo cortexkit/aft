@@ -300,7 +300,7 @@ This keeps an agent from posting as you by accident. It isn't a wall:
 - It doesn't cover `git push`, or other programs that talk to GitHub.
 - For workers, the ban on writing is strongest at `standard` and `strict` on macOS and on Linux with bubblewrap. At other levels and on Windows, a worker that tries can get around it.
 
-Without this setting, the same rules apply only to repositories that have a bot. Everywhere else, a Fonso uses `gh` with your own login. If AFT can't tell whether a command writes to a repository with a bot, it refuses. On Windows, no setting means off, because bots can't write there yet.
+Without this setting, the same rules apply only to repositories that have a bot. Everywhere else, a Fonso uses `gh` with your own login. If AFT can't tell whether a command writes to a repository with a bot, it refuses.
 
 With `/github/shim` off, a Fonso uses `gh` with your own login. A worker's `gh` doesn't get your login at `standard` and `strict` on macOS and on Linux with bubblewrap.
 
@@ -819,7 +819,7 @@ A CortexKit safety level sets these AFT settings:
 **Managed gh command.** Give agent shell commands AFT's managed gh command, so GitHub commands follow your GitHub rules. See "GitHub commands" under Security for what this can and can't stop.
 
 - **Values:** `true` or `false`
-- **Default:** not set: only repositories with a bot follow these rules; on Windows, none do
+- **Default:** not set: only repositories with a bot follow these rules
 - **Set in:** your user settings only
 - **Applies:** at once
 

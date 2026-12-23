@@ -192,7 +192,7 @@ impl BgTaskRegistry {
     #[cfg(all(
         any(test, feature = "test-support"),
         debug_assertions,
-        any(target_os = "linux", target_os = "macos")
+        any(target_os = "linux", target_os = "macos", windows)
     ))]
     pub(crate) fn install_pty_seal_pause_for_test(
         &self,
@@ -1261,7 +1261,7 @@ impl BgTaskRegistry {
                     error.to_string(),
                 ));
             }
-            #[cfg(all(unix, any(test, feature = "test-support")))]
+            #[cfg(any(test, feature = "test-support"))]
             self.wait_before_bootstrap_release_for_test(&task_id);
         }
 

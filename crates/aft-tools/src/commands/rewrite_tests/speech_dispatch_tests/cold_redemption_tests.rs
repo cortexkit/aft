@@ -312,6 +312,8 @@ async fn full_cold_redemption_rejects_killing_terminal_and_remote_rows() {
         "outer-terminal",
         "inner-killing",
         "inner-terminal",
+        // Only Unix hosts start commands on another computer.
+        #[cfg(unix)]
         "remote",
     ])
     .await;

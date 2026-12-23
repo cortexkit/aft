@@ -71,7 +71,10 @@ pub trait BgTaskRegistryTestExt: Sized {
 
     fn is_task_terminal(&self, task_id: &str) -> bool;
 
-    #[cfg(all(debug_assertions, any(target_os = "linux", target_os = "macos")))]
+    #[cfg(all(
+        debug_assertions,
+        any(target_os = "linux", target_os = "macos", windows)
+    ))]
     fn install_pty_seal_pause_for_test(
         &self,
         arrived: std::sync::mpsc::Sender<String>,
@@ -274,7 +277,10 @@ impl BgTaskRegistryTestExt for BgTaskRegistry {
         BgTaskRegistry::is_task_terminal(self, task_id)
     }
 
-    #[cfg(all(debug_assertions, any(target_os = "linux", target_os = "macos")))]
+    #[cfg(all(
+        debug_assertions,
+        any(target_os = "linux", target_os = "macos", windows)
+    ))]
     fn install_pty_seal_pause_for_test(
         &self,
         arrived: std::sync::mpsc::Sender<String>,

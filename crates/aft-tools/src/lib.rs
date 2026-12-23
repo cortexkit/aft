@@ -144,7 +144,7 @@ pub(crate) use aft_engine::format;
 #[cfg(test)]
 pub(crate) use aft_engine::fs_lock;
 pub(crate) use aft_engine::gh_shim;
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub(crate) use aft_engine::gh_shim_relay;
 pub(crate) use aft_engine::gh_shim_speech;
 pub(crate) use aft_engine::gh_shim_ticket;
@@ -177,7 +177,7 @@ pub(crate) use aft_base::pinned_dir;
 pub(crate) use aft_base::policy_path;
 pub(crate) use aft_base::privacy_spawn;
 pub(crate) use aft_base::private_storage;
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub(crate) use aft_base::process_identity;
 pub(crate) use aft_base::process_io;
 pub(crate) use aft_base::process_spawn;
@@ -264,7 +264,7 @@ mod daemon_heap_probe;
 pub(crate) mod search_hot_path_measurements;
 #[cfg(test)]
 pub(crate) use aft_base::test_allocations;
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub(crate) use aft_base::test_gate;
 #[cfg(test)]
 pub(crate) use aft_base::test_support;
