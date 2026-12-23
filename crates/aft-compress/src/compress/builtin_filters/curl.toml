@@ -12,6 +12,3 @@ patterns = [
   '^\* SSL connection.*$' ,
   '^\* using HTTP.*$'
 ]
-
-[truncate]
-line_max = 1000

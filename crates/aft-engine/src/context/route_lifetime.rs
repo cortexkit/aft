@@ -1,4 +1,5 @@
 use super::{App, AppContext};
+use aft_index::data_layer::checkout::SupersededOverlay;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -55,6 +56,75 @@ impl AppContext {
         if let Some(checkout) = self.data_checkout.lock().as_ref() {
             checkout.set_background_refresh(self.background_callgraph_refresh_allowed());
         }
+    }
+
+    /// Publishes the call-graph files queries resolved since the last
+    /// publication, now that no route is left to ask for them.
+    pub fn publish_resolved_callgraph(&self) {
+        if let Some(checkout) = self.data_checkout.lock().as_ref() {
+            checkout.publish_resolved();
+        }
+    }
+
+    /// Lets go of resolved call-graph files that no refresh can use any more
+    /// (see [`Checkout::overlay_superseded`]), if no route is bound: readers
+    /// of a bound root would see more edits pending until its next call-graph
+    /// query. The check waits for nothing, since the idle reaper calls this
+    /// for every unbound root on each sweep; the release runs on its own
+    /// thread. True when one was started.
+    ///
+    /// [`Checkout::overlay_superseded`]: aft_index::data_layer::checkout::Checkout::overlay_superseded
+    pub fn release_superseded_overlay_in_background(self: &Arc<Self>) -> bool {
+        let superseded = self.subc_unbound_quiesced()
+            && self.data_checkout.try_lock().is_some_and(|checkout| {
+                checkout
+                    .as_ref()
+                    .is_some_and(|checkout| checkout.checkout().overlay_superseded())
+            });
+        if !superseded {
+            return false;
+        }
+        let ctx = Arc::clone(self);
+        std::thread::spawn(move || drop(ctx.take_superseded_overlay(|| {})));
+        true
+    }
+
+    /// Takes the overlay out of the checkout while a rebind waits, so a bound
+    /// root never loses one. The caller frees it, after the rebind can go on.
+    /// `before_taking` runs between the check and the change; tests use it to
+    /// rebind there.
+    pub(crate) fn take_superseded_overlay(
+        &self,
+        before_taking: impl FnOnce(),
+    ) -> Option<SupersededOverlay> {
+        let checkout = self.data_checkout.lock().clone()?;
+        self.subc_lifecycle
+            .run_if_unbound(|| {
+                before_taking();
+                checkout.checkout().take_superseded_overlay()
+            })
+            .flatten()
+    }
+
+    /// Run the idle release again for an evicted root whose filters were kept
+    /// because it still held background task records, once the last record
+    /// is gone. The idle reaper calls this on every sweep for evicted,
+    /// unbound roots: an evicted root is not reaped again, so nothing else
+    /// would retry. Returns whether a release was started. Waits on nothing;
+    /// a locked task map means "not yet".
+    pub fn retry_deferred_idle_release(self: &Arc<Self>) -> bool {
+        if !self.filter_release_deferred.load(Ordering::Acquire)
+            || self.bash_background.try_has_task_records() != Some(false)
+        {
+            return false;
+        }
+        // Cleared before the release starts, so the next sweep does not start
+        // a second one; the release sets it again if records came back.
+        if !self.filter_release_deferred.swap(false, Ordering::AcqRel) {
+            return false;
+        }
+        self.release_idle_reopenable_resources_in_background();
+        true
     }
 
     #[doc(hidden)]

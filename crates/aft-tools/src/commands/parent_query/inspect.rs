@@ -152,6 +152,7 @@ pub(super) fn answer(req: &RawRequest, ctx: &AppContext, session: &ParentSession
             },
         );
     }
+    let coverage = session.coverage();
     let children = session
         .children()
         .into_iter()
@@ -258,7 +259,7 @@ pub(super) fn answer(req: &RawRequest, ctx: &AppContext, session: &ParentSession
         }
     }
     for scope in &scopes {
-        gaps.scope(session, scope);
+        gaps.scope(&coverage, scope);
     }
     if !complexity_cutoffs.is_empty() {
         summary.get_mut("complexity").unwrap()["threshold"] = if complexity_cutoffs.len() == 1 {

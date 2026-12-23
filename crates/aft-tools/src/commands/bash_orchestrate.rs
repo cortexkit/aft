@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 
 use crate::bash_background::registry::remote::{RemotePhase, RemoteProgress};
 use crate::bash_background::registry::{BgTaskSnapshot, HardKillDeadline, HardKillSource};
-use crate::bash_background::BashHintNames;
+use crate::bash_background::{app_launch_block, BashHintNames};
 use crate::bash_rewrite::bash_hints::split_reply_tail;
 use crate::context::AppContext;
 use crate::protocol::BgTaskStatus;
@@ -52,6 +52,9 @@ pub fn format_foreground_result(snapshot: &BgTaskSnapshot) -> String {
     let terminal_status = match snapshot.info.status {
         BgTaskStatus::Failed if snapshot.exit_code.is_none_or(|code| code == 0) => Some("failed"),
         BgTaskStatus::Killed if kill_label.is_none() => Some("killed"),
+        BgTaskStatus::FateUnknown if !preview_says_outcome_unknown(snapshot) => {
+            Some("fate_unknown")
+        }
         _ => None,
     };
     let mut rendered = if let Some(status) = terminal_status {
@@ -70,15 +73,20 @@ pub fn format_foreground_result(snapshot: &BgTaskSnapshot) -> String {
     } else {
         snapshot.output_preview.clone()
     };
+    let unknown = snapshot.info.status == BgTaskStatus::FateUnknown;
     if snapshot.info.status == BgTaskStatus::Failed
-        || (snapshot.info.status == BgTaskStatus::Killed && terminal_status.is_some())
+        || (matches!(
+            snapshot.info.status,
+            BgTaskStatus::Killed | BgTaskStatus::FateUnknown
+        ) && terminal_status.is_some())
     {
-        if let Some(reason) = snapshot
-            .info
-            .status_reason
-            .as_deref()
-            .filter(|reason| !reason.is_empty())
-        {
+        // For an unknown outcome a person's stop has its own words, and the
+        // status line already says why a PTY's exit status is missing.
+        let reason = kill_label.filter(|_| unknown).or(reason);
+        if let Some(reason) = reason.filter(|reason| {
+            !reason.is_empty()
+                && !(unknown && *reason == crate::bash_background::PTY_EXIT_STATUS_UNKNOWN_REASON)
+        }) {
             push_line(&mut rendered, &format!("[{reason}]"));
         }
     }
@@ -110,6 +118,12 @@ pub fn format_foreground_result(snapshot: &BgTaskSnapshot) -> String {
         rendered.push_str(&format!("\n[exit code: {exit}]"));
     }
     rendered
+}
+
+/// A remote task's output ends with a sentence about its unknown outcome.
+fn preview_says_outcome_unknown(snapshot: &BgTaskSnapshot) -> bool {
+    let remote = snapshot.remote_job_id.is_some() || snapshot.remote_inputs_captured.is_some();
+    remote && snapshot.output_preview.contains("outcome unknown")
 }
 
 pub use crate::shell_format::format_seconds;
@@ -289,6 +303,47 @@ pub fn format_worker_wait_limit_message(
     task_id: &str,
     limit_ms: u64,
     ran_ms: u64,
+    tail: Option<&str>,
+    caller: WaitLimitCaller,
+    bash_watch_available: bool,
+    hints: BashHintNames,
+) -> String {
+    wait_limit_message(
+        task_id,
+        limit_ms,
+        Some(ran_ms),
+        tail,
+        caller,
+        bash_watch_available,
+        hints,
+    )
+}
+
+/// The same reply for a remote job whose command AFT has not seen start.
+pub fn format_not_started_wait_limit_message(
+    task_id: &str,
+    limit_ms: u64,
+    tail: Option<&str>,
+    caller: WaitLimitCaller,
+    bash_watch_available: bool,
+    hints: BashHintNames,
+) -> String {
+    wait_limit_message(
+        task_id,
+        limit_ms,
+        None,
+        tail,
+        caller,
+        bash_watch_available,
+        hints,
+    )
+}
+
+/// `ran_ms` is `None` when the command has not started.
+fn wait_limit_message(
+    task_id: &str,
+    limit_ms: u64,
+    ran_ms: Option<u64>,
     // `None` when the reply was built without reading the task's output (a
     // reply prepared ahead of time so it needs no task lock). Saying "No output
     // yet" there would be a false claim about a command that may have printed.
@@ -299,7 +354,20 @@ pub fn format_worker_wait_limit_message(
 ) -> String {
     let task_arg = hints.task_id;
     let limit = format_wait_limit(limit_ms);
-    let ran = format_seconds(ran_ms);
+    let ran = ran_ms.map_or_else(String::new, |ms| {
+        format!(" It has run for {}.", format_seconds(ms))
+    });
+    // A job still waiting for its machine must not be described as running.
+    let opening = match (caller, ran_ms) {
+        (WaitLimitCaller::Primary, Some(_)) => {
+            format!("The wait ended; the command is still running in the background as {task_id}.")
+        }
+        (WaitLimitCaller::Primary, None) => {
+            format!("The wait ended; the command hasn't started yet, after {limit}. It keeps waiting in the background as {task_id}.")
+        }
+        (_, Some(_)) => format!("The command is still running after {limit}, so it now runs in the background as {task_id}; it was not killed."),
+        (_, None) => format!("The command hasn't started yet, after {limit}; it keeps waiting in the background as {task_id} and was not killed."),
+    };
     let output = match tail.map(str::trim_end) {
         None => format!(
             "Its output was not read for this reply; use bash_status({{ {task_arg}: \"{task_id}\" }}) to see it."
@@ -320,13 +388,13 @@ pub fn format_worker_wait_limit_message(
     };
     match caller {
         WaitLimitCaller::RunnerWorker => format!(
-            "The command is still running after {limit}, so it now runs in the background as {task_id}; it was not killed. Its result reaches you when it ends, even after you end your turn. It has run for {ran}. {next_step}, or stop it with bash_kill({{ {task_arg}: \"{task_id}\" }}) if it should have finished by now. Don't report a result until it finishes.\n{output}"
+            "{opening} Its result reaches you when it ends, even after you end your turn.{ran} {next_step}, or stop it with bash_kill({{ {task_arg}: \"{task_id}\" }}) if it should have finished by now. Don't report a result until it finishes.\n{output}"
         ),
         WaitLimitCaller::PluginWorker => format!(
-            "The command is still running after {limit}, so it now runs in the background as {task_id}; it was not killed. It has run for {ran}. It won't wake you when it finishes. {next_step}, or stop it with bash_kill({{ {task_arg}: \"{task_id}\" }}) if it should have finished by now. Don't report a result until it finishes.\n{output}"
+            "{opening}{ran} It won't wake you when it finishes. {next_step}, or stop it with bash_kill({{ {task_arg}: \"{task_id}\" }}) if it should have finished by now. Don't report a result until it finishes.\n{output}"
         ),
         WaitLimitCaller::Primary => format!(
-            "The wait ended; the command is still running in the background as {task_id}. A completion notice will bring the result. It has run for {ran}. Don't poll bash_status. {next_step}, or stop it with bash_kill({{ {task_arg}: \"{task_id}\" }}) if it should have finished by now. Don't report a result until it finishes.\n{output}"
+            "{opening} A completion notice will bring the result.{ran} Don't poll bash_status. {next_step}, or stop it with bash_kill({{ {task_arg}: \"{task_id}\" }}) if it should have finished by now. Don't report a result until it finishes.\n{output}"
         ),
     }
 }
@@ -924,21 +992,22 @@ pub fn promote_bash(
                 .as_ref()
                 .map(|snapshot| snapshot.output_preview.as_str())
                 .unwrap_or_default();
+            let not_started = snapshot
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.remote_not_started);
+            let message = wait_limit_message(
+                task_id,
+                wait_window_ms,
+                (!not_started).then_some(ran_ms),
+                Some(tail),
+                wait_limit_caller,
+                bash_watch_available,
+                hints,
+            );
             Response::success(
                 request_id,
                 json!({
-                    "output": format!(
-                        "{}{deadline_note}",
-                        format_worker_wait_limit_message(
-                            task_id,
-                            wait_window_ms,
-                            ran_ms,
-                            Some(tail),
-                            wait_limit_caller,
-                            bash_watch_available,
-                            hints,
-                        )
-                    ),
+                    "output": format!("{message}{deadline_note}"),
                     "duration_ms": ran_ms,
                     "task_id": task_id,
                     "status": "running",
@@ -1104,17 +1173,86 @@ pub fn handback_remote_bash(
     with_runon_capture_state(ctx.bash_background(), task_id, session_id, response)
 }
 
-/// Warning shown while a remote runner has not confirmed that it captured the inputs.
-pub const REMOTE_INPUT_CAPTURE_WARNING: &str = "The runner hasn't confirmed the inputs were copied yet. Do not change or delete input files until bash_status shows the job queued or running.";
+/// Shown until the runner accepts a job or says it copied the files (see
+/// [`REMOTE_INPUTS_COPIED_NOTE`]). It names itself as the sign to wait for,
+/// because no status does: a job can be shown as running, or as waiting for a
+/// build host, before any file is copied.
+pub const REMOTE_INPUT_CAPTURE_WARNING: &str = "The build server may still need your files. Don't edit them or remove the folder while bash_status shows this line.";
+
+/// Replaces [`REMOTE_INPUT_CAPTURE_WARNING`] once the build server says it has
+/// copied the files. A server that never says so keeps the warning.
+pub const REMOTE_INPUTS_COPIED_NOTE: &str =
+    "The build server has its copy of your files. You can edit them or remove the folder.";
+
+/// What a reply about an unaccepted job says about its files.
+pub fn remote_input_advice(copied: bool) -> &'static str {
+    if copied {
+        REMOTE_INPUTS_COPIED_NOTE
+    } else {
+        REMOTE_INPUT_CAPTURE_WARNING
+    }
+}
+
+/// The advice about the job's files that this reply's output ends with.
+fn ending_input_advice(response: &Response) -> Option<&'static str> {
+    let output = ["output", "output_preview"]
+        .iter()
+        .find_map(|field| response.data[*field].as_str())?;
+    [REMOTE_INPUTS_COPIED_NOTE, REMOTE_INPUT_CAPTURE_WARNING]
+        .into_iter()
+        .find(|advice| output.ends_with(advice))
+}
+
+/// The field of a live task's reply that holds the text shown to the caller.
+fn live_output_field(response: &Response) -> &'static str {
+    if response.data.get("output").is_none() && response.data.get("output_preview").is_some() {
+        "output_preview"
+    } else {
+        "output"
+    }
+}
+
+/// Give rendered text the advice its reply ends with, replacing older advice
+/// that the text was rendered with.
+pub fn sync_input_advice(text: &mut String, response: &Response) {
+    let Some(advice) = ending_input_advice(response) else {
+        return;
+    };
+    if text.contains(advice) {
+        return;
+    }
+    let older = remote_input_advice(advice != REMOTE_INPUTS_COPIED_NOTE);
+    if text.contains(older) {
+        *text = text.replace(older, advice);
+    } else {
+        text.push('\n');
+        text.push_str(advice);
+    }
+}
+
+/// Add a status reply's advice about the job's files to its rendered text.
+pub(crate) fn append_input_advice(text: &mut String, data: &serde_json::Value) {
+    let advice = data["remote_input_advice"].as_str();
+    if let Some(advice) = advice.filter(|advice| !text.contains(advice)) {
+        text.push_str(&format!("\n{advice}"));
+    }
+}
+
+/// Add the advice about the job's files, keeping the copied note if this reply
+/// already has it.
+pub fn with_capture_warning(response: &Response) -> Response {
+    let copied = ending_input_advice(response) == Some(REMOTE_INPUTS_COPIED_NOTE);
+    with_input_advice(response, copied)
+}
 
 /// Keep launch, detach and recovered status replies consistent until the runner's
-/// Accepted stream record confirms input capture. The warning tells the caller to
-/// wait for the job to be queued or running, which is true only for a task still
-/// in flight; a reply that already carries a finished status is returned as is.
+/// Accepted stream record confirms input capture. The warning tells the caller
+/// what to wait for, which makes sense only for a task still in flight; a reply
+/// that already carries a finished status is returned as is.
 /// A live reply always names the phase, even when the reply it wraps carries
 /// no phase of its own (the worker-limit and drain-detach replies only carry
 /// `status`), so an agent waiting on acceptance never sees a phaseless task.
-pub fn with_capture_warning(response: &Response) -> Response {
+pub fn with_input_advice(response: &Response, copied: bool) -> Response {
     let mut response = Response {
         id: response.id.clone(),
         success: response.success,
@@ -1134,14 +1272,12 @@ pub fn with_capture_warning(response: &Response) -> Response {
         response.data["phase"] = json!("submitting");
         response.data["remote_phase"] = json!("submitting");
     }
-    let field =
-        if response.data.get("output").is_none() && response.data.get("output_preview").is_some() {
-            "output_preview"
-        } else {
-            "output"
-        };
+    let field = live_output_field(&response);
     let mut output = response.data[field].as_str().unwrap_or("").to_owned();
-    if let Some(prefix) = output.strip_suffix(REMOTE_INPUT_CAPTURE_WARNING) {
+    if let Some(prefix) = output
+        .strip_suffix(REMOTE_INPUT_CAPTURE_WARNING)
+        .or_else(|| output.strip_suffix(REMOTE_INPUTS_COPIED_NOTE))
+    {
         output = prefix.trim_end_matches('\n').to_owned();
     }
     if let Some(note) = response.data["remote_admission_note"].as_str() {
@@ -1151,7 +1287,7 @@ pub fn with_capture_warning(response: &Response) -> Response {
         }
     }
     output.push('\n');
-    output.push_str(REMOTE_INPUT_CAPTURE_WARNING);
+    output.push_str(remote_input_advice(copied));
     response.data[field] = json!(output);
     response
 }
@@ -1162,7 +1298,7 @@ pub fn with_capture_warning(response: &Response) -> Response {
 /// (refused, failed, outcome unknown, killed or completed) before `Accepted`
 /// shows that saved outcome, rendered as a finished command's reply with its
 /// advice and without the capture warning, so the caller is never told to wait
-/// for queued or running states the task will not reach. A task still in
+/// for an acceptance that will not come. A task still in
 /// flight gets the `starting` reply with the capture warning.
 pub fn runon_uncaptured_reply(
     registry: &crate::bash_background::BgTaskRegistry,
@@ -1194,7 +1330,7 @@ pub fn runon_uncaptured_reply(
     {
         response.data["remote_admission_note"] = json!(note);
     }
-    with_capture_warning(&response)
+    with_input_advice(&response, registry.runon_inputs_copied(task_id, session))
 }
 
 /// Whether this reply describes a task still in flight (`running`, `starting`,
@@ -1206,7 +1342,28 @@ pub fn reply_announces_live_task(response: &Response) -> bool {
     )
 }
 
-/// Annotate a live remote task reply with its input-capture state.
+/// Add the line that says what an accepted job waits for before its command
+/// starts. A finished task's reply and an error stay as they are.
+pub fn with_waiting_line(mut response: Response, line: Option<String>) -> Response {
+    let Some(line) = line.filter(|_| response.success && reply_announces_live_task(&response))
+    else {
+        return response;
+    };
+    let field = live_output_field(&response);
+    let mut output = response.data[field].as_str().unwrap_or("").to_owned();
+    if !output.contains(&line) {
+        if !output.is_empty() {
+            output.push('\n');
+        }
+        output.push_str(&line);
+        response.data[field] = json!(output);
+    }
+    response.data["remote_admission_note"] = json!(line);
+    response
+}
+
+/// Annotate a live remote task reply with its input-capture state, or with what
+/// the job waits for once the runner has accepted it.
 pub fn with_runon_capture_state(
     registry: &crate::bash_background::BgTaskRegistry,
     task_id: &str,
@@ -1216,13 +1373,16 @@ pub fn with_runon_capture_state(
     if registry.runon_inputs_captured(task_id, session) == Some(false) {
         runon_uncaptured_reply(registry, task_id, session, &response)
     } else {
-        response
+        let line = registry
+            .runon_launch_state(task_id, session)
+            .and_then(|launch| launch.admission_note);
+        with_waiting_line(response, line)
     }
 }
 
 /// A finished task's reply. It never carries the input-capture warning: that
-/// warning asks the caller to wait for queued or running states a finished task
-/// will not reach, even when the runner never confirmed capture.
+/// warning asks the caller to wait for an acceptance that a finished task will
+/// not get, even when the runner never confirmed capture.
 pub fn foreground_result_response(request_id: &str, snapshot: BgTaskSnapshot) -> Response {
     let task_line = foreground_task_line(&snapshot);
     let (mut output, foreground_envelope) =
@@ -1242,6 +1402,9 @@ pub fn foreground_result_response(request_id: &str, snapshot: BgTaskSnapshot) ->
             if let Some(refusal) = &snapshot.sudo_refusal {
                 refusal.append_notice(&mut output, None);
             }
+            if snapshot.app_launch_blocked {
+                app_launch_block::append_notice(&mut output, None);
+            }
             push_line(&mut output, &task_line);
             // Formatting may add exit diagnostics, which are not command output lines.
             if !output.is_empty() && !output.ends_with('\n') {
@@ -1253,6 +1416,9 @@ pub fn foreground_result_response(request_id: &str, snapshot: BgTaskSnapshot) ->
             let mut output = format_foreground_result(&snapshot);
             if let Some(refusal) = &snapshot.sudo_refusal {
                 refusal.append_notice(&mut output, None);
+            }
+            if snapshot.app_launch_blocked {
+                app_launch_block::append_notice(&mut output, None);
             }
             push_line(&mut output, &task_line);
             (output, None)
@@ -1756,6 +1922,7 @@ mod tests {
         BgTaskSnapshot {
             execution_mode: None,
             sudo_refusal: None,
+            app_launch_blocked: false,
             changed_files: None,
             exit_marker_unavailable: None,
             info: BgTaskInfo {
@@ -1789,6 +1956,7 @@ mod tests {
             remote_refusal: None,
             remote_oom_kill: None,
             remote_inputs_captured: None,
+            remote_inputs_copied: false,
             phase: None,
             live_descendants: Some(Vec::new()),
             live_descendants_omitted: 0,
@@ -1803,6 +1971,7 @@ mod tests {
             elapsed_ms: None,
             remote_job_id: None,
             remote_phase_note: None,
+            remote_not_started: false,
         }
     }
 
@@ -1818,8 +1987,24 @@ mod tests {
         let output = foreground.data["output"].as_str().unwrap();
         assert_eq!(output.matches(&line).count(), 1);
         assert!(output.contains(&format!("{line}\n[task bash-test]")));
-        crate::commands::bash_status::append_sudo_notice(&mut snapshot);
+        crate::commands::bash_status::append_ending_notices(&mut snapshot);
         assert_eq!(snapshot.output_preview.matches(&line).count(), 1);
+    }
+
+    #[test]
+    fn app_launch_notice_renders_once_in_foreground_and_status_below_the_output() {
+        use crate::bash_background::app_launch_block::NOTICE;
+        assert_eq!(NOTICE, "AFT's sandbox blocks opening apps, files and links from this shell. If you need it, run the command again with escape_sandbox.");
+        let mut snapshot = snapshot("command output", false, None, BgTaskStatus::Failed, Some(1));
+        let plain = foreground_result_response("plain", snapshot.clone());
+        assert!(!plain.data["output"].as_str().unwrap().contains(NOTICE));
+        snapshot.app_launch_blocked = true;
+        let foreground = foreground_result_response("blocked", snapshot.clone());
+        let output = foreground.data["output"].as_str().unwrap();
+        assert_eq!(output.matches(NOTICE).count(), 1);
+        assert!(output.contains(&format!("{NOTICE}\n[task bash-test]")));
+        crate::commands::bash_status::append_ending_notices(&mut snapshot);
+        assert_eq!(snapshot.output_preview, format!("command output\n{NOTICE}"));
     }
 
     #[test]
@@ -1840,6 +2025,26 @@ mod tests {
             .as_str()
             .unwrap()
             .ends_with(REMOTE_INPUT_CAPTURE_WARNING));
+    }
+
+    #[test]
+    fn copied_inputs_replace_the_capture_warning_in_replies_and_rendered_text() {
+        let base = Response::success(
+            "copied",
+            json!({"task_id": "task", "status": "running", "output": "launch"}),
+        );
+        let waiting = with_capture_warning(&base);
+        let mut text = waiting.data["output"].as_str().unwrap().to_owned();
+        let copied = with_input_advice(&waiting, true);
+        let expected = "launch\nThe build server has its copy of your files. You can edit them or remove the folder.";
+        assert_eq!(copied.data["output"], expected);
+        // A later wrapper that doesn't know the state keeps the note.
+        assert_eq!(with_capture_warning(&copied).data["output"], expected);
+        sync_input_advice(&mut text, &copied);
+        assert_eq!(text, expected);
+        sync_input_advice(&mut text, &copied);
+        assert_eq!(text, expected, "the note is added once");
+        assert!(copied.data.get("remote_inputs_copied").is_none());
     }
 
     #[test]
@@ -1865,6 +2070,43 @@ mod tests {
             "ordinary command exit is not a remote refusal: {response:?}"
         );
         assert_eq!(response.data["exit_code"], 1);
+    }
+
+    /// Without a status line, a command AFT lost track of reads like a success.
+    #[test]
+    fn foreground_reply_says_when_the_outcome_is_unknown() {
+        let unknown = |preview: &str, reason: &str| {
+            let mut snapshot = snapshot(preview, false, None, BgTaskStatus::FateUnknown, None);
+            snapshot.info.status_reason = Some(reason.into());
+            snapshot
+        };
+        assert_eq!(
+            format_foreground_result(&unknown("partial", "the stop could not be confirmed")),
+            "Task bash-test: fate_unknown\npartial\n[the stop could not be confirmed]"
+        );
+        assert_eq!(
+            format_foreground_result(&unknown(
+                "",
+                crate::bash_background::PTY_EXIT_STATUS_UNKNOWN_REASON
+            )),
+            "Task bash-test: exit status unknown (AFT could not read how it ended)"
+        );
+        let label = crate::bash_background::registry::person_stop_label(Some(
+            crate::bash_background::registry::STOPPED_BY_PERSON_REASON,
+        ))
+        .unwrap();
+        assert_eq!(
+            format_foreground_result(&unknown(
+                "",
+                crate::bash_background::registry::STOPPED_BY_PERSON_REASON
+            )),
+            format!("Task bash-test: fate_unknown\n[{label}]")
+        );
+        // A remote task's output already ends with its own sentence.
+        let sentence = "remote outcome unknown; not resubmitted: connection lost";
+        let mut remote = unknown(sentence, sentence);
+        remote.remote_inputs_captured = Some(false);
+        assert_eq!(format_foreground_result(&remote), sentence);
     }
 
     #[test]
@@ -2478,6 +2720,42 @@ mod tests {
         ];
         for text in &primary {
             assert!(text.contains("completion reminder"), "{text}");
+        }
+    }
+
+    #[test]
+    fn wait_limit_reply_for_a_job_that_has_not_started_changes_only_what_says_it_runs() {
+        for (caller, started, not_started) in [
+            (
+                WaitLimitCaller::RunnerWorker,
+                "The command is still running after 10 minutes, so it now runs in the background as bash-1; it was not killed.",
+                "The command hasn't started yet, after 10 minutes; it keeps waiting in the background as bash-1 and was not killed.",
+            ),
+            (
+                WaitLimitCaller::PluginWorker,
+                "The command is still running after 10 minutes, so it now runs in the background as bash-1; it was not killed.",
+                "The command hasn't started yet, after 10 minutes; it keeps waiting in the background as bash-1 and was not killed.",
+            ),
+            (
+                WaitLimitCaller::Primary,
+                "The wait ended; the command is still running in the background as bash-1. A completion notice will bring the result.",
+                "The wait ended; the command hasn't started yet, after 10 minutes. It keeps waiting in the background as bash-1. A completion notice will bring the result.",
+            ),
+        ] {
+            let running = format_worker_wait_limit_message(
+                "bash-1", 600_000, 600_000, Some(""), caller, true, CATALOG,
+            );
+            let waiting = format_not_started_wait_limit_message(
+                "bash-1", 600_000, Some(""), caller, true, CATALOG,
+            );
+            assert!(waiting.starts_with(not_started), "{waiting}");
+            assert!(running.contains(" It has run for 600s."), "{running}");
+            assert_eq!(
+                waiting,
+                running
+                    .replace(started, not_started)
+                    .replace(" It has run for 600s.", "")
+            );
         }
     }
 

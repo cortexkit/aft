@@ -719,94 +719,6 @@ struct HealthMemoryWalks {
     symbols: Option<IndexMemoryWalk<[u64; 5]>>,
 }
 
-/// Progress of the background walks that record which language servers apply
-/// to the project (see `AppContext::refresh_project_applicability`), so a
-/// caller that reports diagnostics state can wait for the current walk instead
-/// of reporting "pending" while it runs.
-#[derive(Default)]
-struct ProjectApplicabilityProgress {
-    /// Identifies the newest request so the worker can skip superseded walks.
-    requested: AtomicU64,
-    /// The highest walk epoch that has finished, however it ended.
-    settled: AtomicU64,
-    gate: parking_lot::Mutex<ApplicabilityWalkGate>,
-    /// Signalled when a walk settles or a test hold is released.
-    changed: parking_lot::Condvar,
-    refresh: parking_lot::Mutex<ApplicabilityRefreshState>,
-    #[cfg(test)]
-    refresh_spawns: std::sync::atomic::AtomicUsize,
-    #[cfg(test)]
-    scans: parking_lot::Mutex<ApplicabilityScanGate>,
-    #[cfg(test)]
-    scan_changed: parking_lot::Condvar,
-}
-
-#[derive(Default)]
-struct ApplicabilityRefreshState {
-    running: bool,
-    pending: Option<ApplicabilityRefresh>,
-}
-
-struct ApplicabilityRefresh {
-    config: Arc<Config>,
-    epoch: u64,
-    root_changed: bool,
-}
-
-#[cfg(test)]
-#[derive(Default)]
-struct ApplicabilityScanGate {
-    held: bool,
-    started: usize,
-}
-
-#[derive(Default)]
-struct ApplicabilityWalkGate {
-    /// Set by a test hold: walks pause before walking until it is released.
-    held: bool,
-    /// Callers currently inside `wait_for_project_applicability`.
-    waiters: usize,
-}
-
-impl ProjectApplicabilityProgress {
-    fn settle(&self, epoch: u64) {
-        self.settled.fetch_max(epoch, Ordering::SeqCst);
-        // Taking the lock after the store means a waiter that read the old
-        // value under the lock is already parked on the condvar.
-        let _gate = self.gate.lock();
-        self.changed.notify_all();
-    }
-
-    fn pause_while_held(&self) {
-        let mut gate = self.gate.lock();
-        while gate.held {
-            self.changed.wait(&mut gate);
-        }
-    }
-
-    #[cfg(test)]
-    fn note_scan_for_test(&self) {
-        let mut scans = self.scans.lock();
-        scans.started += 1;
-        self.scan_changed.notify_all();
-        while scans.held {
-            self.scan_changed.wait(&mut scans);
-        }
-    }
-}
-
-/// Test hook: while this guard lives, every language-server applicability walk
-/// of its context pauses before walking. Dropping it releases them.
-#[doc(hidden)]
-pub struct ProjectApplicabilityHold(Arc<ProjectApplicabilityProgress>);
-
-impl Drop for ProjectApplicabilityHold {
-    fn drop(&mut self) {
-        self.0.gate.lock().held = false;
-        self.0.changed.notify_all();
-    }
-}
-
 #[cfg(any(test, feature = "test-support"))]
 thread_local! {
     /// Memory estimates on this thread that walked at least one of a root's
@@ -916,7 +828,7 @@ enum DeletedRootCleanup {
 
 pub(crate) struct PreparedGitignoreRebuild {
     inputs: gitignore_state::IgnoreInputSnapshot,
-    matcher: Option<Arc<ignore::gitignore::Gitignore>>,
+    matcher: Option<Arc<gitignore_state::IgnoreMatcher>>,
     change: IgnoreRuleChange,
 }
 
@@ -2105,7 +2017,7 @@ struct WatcherRuntimeIdentity {
 pub struct AppContext {
     app: Arc<App>,
     provider: Box<dyn LanguageProvider>,
-    backup: parking_lot::Mutex<BackupStore>,
+    backup: Arc<parking_lot::Mutex<BackupStore>>,
     checkpoint: parking_lot::Mutex<CheckpointStore>,
     /// Lets configure select the checkpoint store's durable namespace without
     /// taking `checkpoint`, which a command can hold while it waits on the
@@ -2195,7 +2107,7 @@ pub struct AppContext {
     /// The configure generation a standalone AFT last bound the data
     /// layer's checkout after (see
     /// [`crate::runtime_drain::follow_configure_with_data_layer`]).
-    data_layer_followed_configure: AtomicU64,
+    data_layer_configures: index_host::DataLayerConfigures,
     /// Why the last attempt to bind `data_checkout` failed, until one
     /// succeeds; status and health report it. Kept typed, so a store file a
     /// newer build wrote is reported as that refusal.
@@ -2437,6 +2349,7 @@ impl Drop for ForceRestrictGuard<'_> {
 impl Drop for AppContext {
     fn drop(&mut self) {
         drop(self.installer_applicability_observer.take());
+        self.project_applicability.stop_waiting();
         self.subc_lifecycle
             .mark_unbound(self.configure_generation.as_ref());
         if let Some(runtime) = self.watcher_thread.get_mut().take() {
@@ -2543,6 +2456,7 @@ pub fn callgraph_cold_build_spawn_count_for_test() -> usize {
 
 mod lsp_access;
 mod lsp_applicability;
+pub use lsp_applicability::{ProjectApplicabilityHold, ProjectWatcherStart};
 mod post_edit_diagnostics;
 mod revoke_policy;
 mod route_lifetime;
@@ -2688,7 +2602,7 @@ impl AppContext {
         let context = AppContext {
             app: Arc::clone(&app),
             provider,
-            backup: parking_lot::Mutex::new(backup),
+            backup: runtime_handles::shared_backups(&bash_background, backup),
             checkpoint: parking_lot::Mutex::new(checkpoint_store),
             checkpoint_namespace_request,
             config,
@@ -2728,7 +2642,7 @@ impl AppContext {
             data_checkout: parking_lot::Mutex::new(None),
             data_checkout_pinned: AtomicBool::new(false),
             watcher_gap: Arc::default(),
-            data_layer_followed_configure: AtomicU64::new(0),
+            data_layer_configures: Default::default(),
             data_bind_failure: parking_lot::Mutex::new(None),
             data_children: Default::default(),
             data_external: Default::default(),
@@ -3293,7 +3207,7 @@ impl AppContext {
 
     /// Borrow the cached project gitignore matcher. Returns `None` when no
     /// project_root is configured or when the project has no gitignore files.
-    pub fn gitignore(&self) -> Option<Arc<ignore::gitignore::Gitignore>> {
+    pub fn gitignore(&self) -> Option<Arc<gitignore_state::IgnoreMatcher>> {
         self.gitignore
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -3305,7 +3219,7 @@ impl AppContext {
         Arc::clone(&self.gitignore)
     }
 
-    fn set_gitignore(&self, matcher: Option<Arc<ignore::gitignore::Gitignore>>) {
+    fn set_gitignore(&self, matcher: Option<Arc<gitignore_state::IgnoreMatcher>>) {
         *self
             .gitignore
             .write()
@@ -5178,57 +5092,8 @@ impl AppContext {
         let _ = self.publish_config(|_| Some(config), true);
         let config = self.config();
         let root_changed = previous_root.as_deref() != config.project_root.as_deref();
-        self.refresh_project_applicability(config, root_changed);
+        self.refresh_applicability_for_config(config, root_changed);
         self.note_request();
-    }
-
-    fn refresh_project_applicability(&self, config: Arc<Config>, root_changed: bool) {
-        self.project_applicability.refresh(config, root_changed);
-    }
-
-    /// Whether the latest applicability refresh is still running.
-    pub fn project_applicability_walk_running(&self) -> bool {
-        let progress = &self.project_applicability.progress;
-        let latest = progress.requested.load(Ordering::SeqCst);
-        progress.settled.load(Ordering::SeqCst) < latest
-    }
-
-    /// Waits, at most `timeout`, until the latest language-server applicability
-    /// refresh has finished. Returns
-    /// whether it finished. Callers that turn applicability into a reported
-    /// diagnostics state (blocking inspect, tests reading the status bar right
-    /// after configure) use it so a walk still running is not reported as
-    /// "pending" diagnostics.
-    pub fn wait_for_project_applicability(&self, timeout: Duration) -> bool {
-        let deadline = Instant::now() + timeout;
-        let progress = &self.project_applicability.progress;
-        let mut gate = progress.gate.lock();
-        gate.waiters += 1;
-        let finished = loop {
-            if !self.project_applicability_walk_running() {
-                break true;
-            }
-            if progress.changed.wait_until(&mut gate, deadline).timed_out() {
-                break !self.project_applicability_walk_running();
-            }
-        };
-        gate.waiters -= 1;
-        finished
-    }
-
-    /// Test hook: pause this context's applicability walks before they walk
-    /// until the returned guard is dropped. A walk that clears the previous
-    /// root's result does so before pausing.
-    #[doc(hidden)]
-    pub fn hold_project_applicability_walks_for_test(&self) -> ProjectApplicabilityHold {
-        self.project_applicability.progress.gate.lock().held = true;
-        ProjectApplicabilityHold(Arc::clone(&self.project_applicability.progress))
-    }
-
-    /// Test hook: how many callers are inside `wait_for_project_applicability`.
-    #[doc(hidden)]
-    pub fn project_applicability_waiters_for_test(&self) -> usize {
-        self.project_applicability.progress.gate.lock().waiters
     }
 
     /// Publish `config` only if the published snapshot is still `expected`.
@@ -5736,9 +5601,7 @@ impl AppContext {
             return false;
         }
         let generation = self.configure_generation();
-        self.data_layer_followed_configure
-            .swap(generation, Ordering::AcqRel)
-            != generation
+        self.data_layer_configures.follow(generation)
     }
 
     /// Whether the data layer's meaning plane serves this root's semantic
@@ -5786,27 +5649,6 @@ impl AppContext {
         &self,
     ) -> parking_lot::MutexGuard<'_, Option<Arc<crate::data_layer::runtime::DataCheckout>>> {
         self.data_checkout.lock()
-    }
-
-    /// Passes the watcher's changed paths to the data layer, if this root
-    /// has a bound checkout there.
-    pub(crate) fn data_note_paths(&self, paths: &[PathBuf]) {
-        let checkout = self.data_checkout.lock().clone();
-        if let Some(checkout) = checkout {
-            checkout.note_paths(paths);
-        }
-        self.data_children.note_paths(paths);
-    }
-
-    /// Tells the data layer the watcher lost events: each bound checkout,
-    /// this root's and its child repositories', compares its files with its
-    /// state again.
-    pub fn data_rescan(&self) {
-        let checkout = self.data_checkout.lock().clone();
-        if let Some(checkout) = checkout {
-            checkout.rescan();
-        }
-        self.data_children.rescan();
     }
 
     /// The data-layer checkouts of this parent folder's child repositories
@@ -6108,10 +5950,6 @@ impl AppContext {
     /// True only after explicit per-checkout activation, never from defaults.
     pub fn checkout_query_runtime_active(&self) -> bool {
         false
-    }
-
-    pub(crate) fn record_checkout_pending_watcher_gap(&self) {
-        self.watcher_counters().take_checkout_watcher_gap();
     }
 
     pub(crate) fn install_callgraph_executor(
@@ -6420,14 +6258,6 @@ impl AppContext {
     /// Access the shared symbol cache.
     pub fn symbol_cache(&self) -> SharedSymbolCache {
         Arc::clone(&self.symbol_cache)
-    }
-
-    /// Clear the shared symbol cache and return the new active generation.
-    pub fn reset_symbol_cache(&self) -> u64 {
-        self.symbol_cache
-            .write()
-            .map(|mut cache| cache.reset())
-            .unwrap_or(0)
     }
 
     /// Access the semantic search index.
@@ -7218,6 +7048,7 @@ impl AppContext {
         *self.semantic_embedding_model.lock() = None;
         self.inspect_manager.evict_idle_caches();
         self.reset_symbol_cache();
+        self.clear_callgraph_admission();
         self.clear_tsconfig_membership_cache();
         self.backup.lock().release_memory();
         true
@@ -7410,6 +7241,7 @@ impl AppContext {
                 }
                 lsp.shutdown_all();
             }
+            drop(ctx.take_idle_applicability_walks(|| {}));
             let released = ctx.subc_lifecycle.run_if_unbound(|| {
                 ctx.bash_background.clear_db_pool();
                 ctx.backup.lock().clear_db_pool();
@@ -7440,38 +7272,6 @@ impl AppContext {
             // never holds up a rebind.
             drop(released);
         })
-    }
-
-    /// Run the idle release again for an evicted root whose filters were kept
-    /// because it still held background task records, once the last record
-    /// is gone. The idle reaper calls this on every sweep for evicted,
-    /// unbound roots: an evicted root is not reaped again, so nothing else
-    /// would retry. Returns whether a release was started. Waits on nothing;
-    /// a locked task map means "not yet".
-    pub fn retry_deferred_idle_release(self: &Arc<Self>) -> bool {
-        if !self.filter_release_deferred.load(Ordering::Acquire)
-            || self.bash_background.try_has_task_records() != Some(false)
-        {
-            return false;
-        }
-        // Cleared before the release starts, so the next sweep does not start
-        // a second one; the release sets it again if records came back.
-        if !self.filter_release_deferred.swap(false, Ordering::AcqRel) {
-            return false;
-        }
-        self.release_idle_reopenable_resources_in_background();
-        true
-    }
-
-    /// Final cleanup for an actor whose project directory no longer exists.
-    /// The executor invokes this only after proving the actor has no queued or
-    /// running jobs, and always from a detached teardown thread.
-    pub(crate) fn teardown_deleted_root(&self) {
-        self.inspect_manager.cancel_root_work();
-        self.bash_background.detach();
-        self.bash_background.clear_db_pool();
-        self.backup.lock().clear_db_pool();
-        self.shutdown_deleted_root_lsp();
     }
 
     /// Make a running rust-analyzer reload its workspace when its Cargo
@@ -7550,7 +7350,7 @@ impl AppContext {
                 trigger_path,
                 paths.len(),
             );
-            self.refresh_project_applicability(config, false);
+            self.refresh_applicability_after_change(config);
         }
     }
 
@@ -7571,7 +7371,7 @@ impl AppContext {
         let config = self.config();
         if let Some(root) = &config.project_root {
             crate::lsp::manager::invalidate_applicability_walk(root, cause);
-            self.refresh_project_applicability(config, false);
+            self.refresh_applicability_after_change(config);
         }
     }
 
@@ -9045,8 +8845,7 @@ impl AppContext {
             .insert("worker_index_bytes".into(), worker_bytes);
         #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
         timer.mark("memory / live semantic overlay");
-        let callgraph =
-            crate::memory::MemoryEstimate::estimated(0).count("open_generation_handles", 0);
+        let callgraph = self.side_callgraphs.admission_memory();
         let callgraph_projection = self.inspect_manager.callgraph_projection_estimated_memory();
         #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
         timer.mark("memory / callgraph");
@@ -11712,7 +11511,7 @@ mod configure_applicability_tests {
             config.clone(),
         );
         let _held_walk = ctx.hold_project_applicability_walks_for_test();
-        ctx.refresh_project_applicability(Arc::new(config), false);
+        ctx.refresh_applicability_after_change(Arc::new(config));
 
         #[cfg(target_os = "linux")]
         let open_under_storage = || {
@@ -11800,7 +11599,7 @@ mod configure_applicability_tests {
             Box::new(crate::parser::TreeSitterProvider::new()),
             config.clone(),
         ));
-        ctx.refresh_project_applicability(Arc::new(config.clone()), false);
+        ctx.refresh_applicability_after_change(Arc::new(config.clone()));
         assert!(ctx.wait_for_project_applicability(Duration::from_secs(10)));
         let spawns = ctx
             .project_applicability
@@ -11850,7 +11649,7 @@ mod configure_applicability_tests {
         );
         let progress = &ctx.project_applicability.progress;
         progress.scans.lock().held = true;
-        ctx.refresh_project_applicability(Arc::new(config), false);
+        ctx.refresh_applicability_after_change(Arc::new(config));
         let deadline = Instant::now() + Duration::from_secs(15);
         let mut scans = progress.scans.lock();
         while scans.started == 0 {

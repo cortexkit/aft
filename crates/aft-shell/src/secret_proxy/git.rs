@@ -51,6 +51,30 @@ impl Sources {
         })
     }
 
+    /// The production construction with a test's approval route, vault and
+    /// credential helper. The Git installation is still the verified one.
+    #[cfg(all(windows, any(test, feature = "test-support")))]
+    pub(crate) fn for_windows_test(
+        context: approval::Context,
+        db: CardDb,
+        lifetime: &subc_protocol::scope::ScopeStamp,
+        git: TrustedBinary,
+        plan: crate::sandbox_spawn::SpawnPlan,
+        setup: &crate::bash_background::secrets::windows_test_support::TestSources,
+    ) -> Option<Self> {
+        Some(Self {
+            authorization: crate::local_secret::authorization::for_call(&context.stamp, lifetime)?,
+            context,
+            db,
+            consent: setup.consent.clone(),
+            vault: setup.vault.clone(),
+            lost: setup.lost.clone(),
+            git,
+            plan,
+            helper: Some(setup.helper.clone()),
+        })
+    }
+
     pub(super) fn live(&self) -> bool {
         self.authorization.hold(&self.context.stamp).is_some() && !*self.lost.borrow()
     }

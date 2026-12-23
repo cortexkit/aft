@@ -1,0 +1,9 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "crates/aft/tests/integration/tool_call_parity_test.rs"
+  ],
+  "note": "Batch of #2134, #2248, #2253, #2254, #2257, #2259, #2260, #2262, #2263, #2265, #2266, #2268, #2271, #2273, #2276, #2278, the app-launch block for sandboxed shells, cheaper health reports, runon edits of temporary copies, and pattern scans of other projects without an index; strictest member class, from #2263."
+}

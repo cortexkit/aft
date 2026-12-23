@@ -139,7 +139,7 @@ impl ScopedFixture {
         let checkout = checkout.as_ref().unwrap();
         Stamp {
             reader: Arc::clone(&checkout.reader),
-            version: checkout.version,
+            version: checkout.version.unwrap(),
         }
     }
 }

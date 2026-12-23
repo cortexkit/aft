@@ -24,7 +24,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::bash_background::persistence::{BgMode, TaskArtifact};
-use crate::bash_background::registry::BgTaskSnapshot;
+use crate::bash_background::registry::{BgTaskSnapshot, WaitCaptureStamp};
 use crate::bash_background::{BgTaskRegistry, BgTaskStatus};
 use crate::commands::bash_orchestrate::{
     format_wait_limit, kill_deadline_sentence, worker_kill_deadline_within_handoff_margin,
@@ -430,6 +430,7 @@ pub struct YieldSignal {
     requested: AtomicBool,
     waiter: std::sync::Mutex<YieldWaiter>,
     restart: std::sync::Mutex<restart::WatchRestart>,
+    route: restart::RouteHold,
     stop_state: std::sync::atomic::AtomicU8,
     finished: tokio::sync::Notify,
 }
@@ -900,6 +901,9 @@ impl WatchJob {
             .cap(started + Duration::from_millis(self.limit_ms));
         let mut stdout = StreamScan::default();
         let mut stderr = StreamScan::default();
+        // The captures as they were just before the scan that last read them
+        // to their end.
+        let mut scanned: Option<WaitCaptureStamp> = None;
         let waited = |reason, matched| Waited {
             reason,
             elapsed_ms: self.budget.elapsed().as_millis() as u64,
@@ -947,19 +951,34 @@ impl WatchJob {
                 cancellation.report_progress();
             }
             if let (Some(pattern), Some(snapshot)) = (&self.pattern, &snapshot) {
-                let mut masked_match = None;
-                if let Some(found) = measure(&mut timing.scan, || {
-                    self.scan_with_capture(
-                        pattern,
-                        snapshot,
-                        &mut stdout,
-                        &mut stderr,
-                        capture_match.then_some(&mut masked_match),
-                    )
-                }) {
-                    let mut result = waited(WaitReason::Matched, Some(found));
-                    result.masked_match = masked_match;
-                    return Some(result);
+                // Opening and validating the captures is most of a look's
+                // cost, so a look at a running task skips it while nothing was
+                // written. The look that sees the task's end always scans.
+                let stamp = if terminal {
+                    None
+                } else {
+                    measure(&mut timing.scan, || {
+                        self.capture_stamp(snapshot, &mut stdout, &stderr)
+                    })
+                };
+                let unchanged = stamp.is_some() && stamp == scanned;
+                if !unchanged && !stdout.read_timed_out {
+                    let mut masked_match = None;
+                    if let Some(found) = measure(&mut timing.scan, || {
+                        self.scan_with_capture(
+                            pattern,
+                            snapshot,
+                            &mut stdout,
+                            &mut stderr,
+                            capture_match.then_some(&mut masked_match),
+                        )
+                    }) {
+                        let mut result = waited(WaitReason::Matched, Some(found));
+                        result.masked_match = masked_match;
+                        return Some(result);
+                    }
+                    // A read that failed has not seen what the stamp shows.
+                    scanned = stamp.filter(|stamp| stamp.read_to_end(stdout.next, stderr.next));
                 }
                 // Task exit is not the end of a paged scan. Check unread
                 // captured bytes before reporting a terminal non-match.
@@ -1068,6 +1087,33 @@ impl WatchJob {
         }
     }
 
+    /// The state of a running task's captures before a scan, or `None` when
+    /// the scan is due anyway: pages are left to read, the reply is due, or
+    /// the files can't be judged without opening them.
+    fn capture_stamp(
+        &self,
+        snapshot: &BgTaskSnapshot,
+        stdout: &mut StreamScan,
+        stderr: &StreamScan,
+    ) -> Option<WaitCaptureStamp> {
+        if stdout.has_more || stderr.has_more || self.budget.now() >= self.budget.deadline {
+            return None;
+        }
+        self.registry
+            .wait_capture_stamp_until(
+                &self.task_id,
+                &self.session,
+                &snapshot.info.mode,
+                self.budget.io_deadline(self.budget.deadline),
+            )
+            .unwrap_or_else(|error| {
+                // Reading the pages would wait for the same stalled disk
+                // again. End the wait as a page read that timed out does.
+                stdout.read_timed_out = error.kind() == std::io::ErrorKind::TimedOut;
+                None
+            })
+    }
+
     #[cfg(test)]
     fn scan(
         &self,
@@ -1090,6 +1136,8 @@ impl WatchJob {
         stderr: &mut StreamScan,
         masked_match: Option<&mut Option<String>>,
     ) -> Option<(String, u64, Option<&'static str>)> {
+        #[cfg(all(test, unix))]
+        poll_tests::count_scan();
         let pty = snapshot.info.mode == BgMode::Pty;
         let streams: [(&mut StreamScan, TaskArtifact, Option<&'static str>); 2] = if pty {
             [
@@ -1303,12 +1351,17 @@ impl WatchJob {
                 if snapshot.phase == Some("submitting") {
                     text.push_str(&format!("\nStill submitting after {elapsed}ms of waiting (limit {limit}ms{cap_note}); the runner has not confirmed input capture."));
                 } else {
+                    let state = if snapshot.remote_not_started {
+                        "Not started yet"
+                    } else {
+                        "Still running"
+                    };
                     text.push_str(&format!(
-                        "\nStill running after {elapsed}ms of waiting (limit {limit}ms{cap_note})."
+                        "\n{state} after {elapsed}ms of waiting (limit {limit}ms{cap_note})."
                     ));
                 }
                 if self.worker {
-                    if let Some(ms) = snapshot.info.duration_ms {
+                    if let Some(ms) = time_run(snapshot) {
                         text.push_str(&format!(" It has run for {}.", format_wait_limit(ms)));
                     }
                     text.push_str(" Call bash_watch again to keep waiting; don't report a result until the command finishes.\n");
@@ -1340,8 +1393,13 @@ impl WatchJob {
                 ));
             }
             WaitReason::Timeout => {
+                let state = if snapshot.remote_not_started {
+                    "hasn't started yet"
+                } else {
+                    "is still running"
+                };
                 text.push_str(&format!(
-                    "\n{waited_text}; timeout reached without match. The command is still running; this is not a failure. Watch again, do other work, or end your turn: the completion reminder wakes you."
+                    "\n{waited_text}; timeout reached without match. The command {state}; this is not a failure. Watch again, do other work, or end your turn: the completion reminder wakes you."
                 ));
             }
             WaitReason::Exited => {
@@ -1380,14 +1438,17 @@ impl WatchJob {
         let task_id = &self.task_id;
         let task_arg = self.hints.task_id;
         let timeout_arg = self.hints.timeout_ms;
-        let ran = snapshot
-            .info
-            .duration_ms
+        let ran = time_run(snapshot)
             .map(|ms| format!(" It has run for {}.", format_wait_limit(ms)))
             .unwrap_or_default();
+        let state = if snapshot.remote_not_started {
+            "hasn't started yet,"
+        } else {
+            "is still running"
+        };
         let output = worker_output(snapshot);
         format!(
-            "The command is still running after {} of watching; this is not a failure.{ran} Call bash_watch({{ {task_arg}: \"{task_id}\" }}) again to keep waiting (without {timeout_arg} a watch waits up to the worker wait limit, then reports it is still running), or bash_kill({{ {task_arg}: \"{task_id}\" }}) if it should have finished by now. Don't report a result until it finishes.\n{output}",
+            "The command {state} after {} of watching; this is not a failure.{ran} Call bash_watch({{ {task_arg}: \"{task_id}\" }}) again to keep waiting (without {timeout_arg} a watch waits up to the worker wait limit, then reports it is still running), or bash_kill({{ {task_arg}: \"{task_id}\" }}) if it should have finished by now. Don't report a result until it finishes.\n{output}",
             format_wait_limit(waited_ms)
         )
     }
@@ -1433,6 +1494,14 @@ fn remote_phase_sentence(note: &str) -> String {
     }
 }
 
+/// How long the command has run, or `None` while a remote job still waits.
+fn time_run(snapshot: &BgTaskSnapshot) -> Option<u64> {
+    snapshot
+        .info
+        .duration_ms
+        .filter(|_| !snapshot.remote_not_started)
+}
+
 fn status_name(status: &BgTaskStatus) -> String {
     serde_json::to_value(status)
         .ok()
@@ -1471,6 +1540,14 @@ mod keepalive_tests;
 #[cfg(all(test, unix))]
 #[path = "bash_watch_poll_tests.rs"]
 mod poll_tests;
+
+#[cfg(all(test, unix))]
+#[path = "bash_watch_scan_tests.rs"]
+mod scan_tests;
+
+#[cfg(all(test, unix))]
+#[path = "bash_watch_cost_tests.rs"]
+mod cost_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1750,6 +1827,46 @@ mod tests {
         );
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn watch_of_a_remote_job_that_has_not_started_does_not_say_it_runs() {
+        let (_dir, mut job, mut snapshot) = approved_terminal_watch_fixture();
+        snapshot.info.status = BgTaskStatus::Running;
+        snapshot.info.duration_ms = Some(600_000);
+        snapshot.exit_code = None;
+        snapshot.output_preview.clear();
+        snapshot.remote_phase_note = Some("queued on the runner (600 s)".into());
+        let waited = Waited {
+            reason: WaitReason::Timeout,
+            elapsed_ms: 8_451,
+            limit_ms: 8_400,
+            matched: None,
+            masked_match: None,
+            scan_incomplete: false,
+            output_skipped: false,
+        };
+        let pattern = || {
+            let never = regex::bytes::Regex::new("NEVER").unwrap();
+            Some(WaitPattern::Substring(never, 5))
+        };
+        for (worker, pattern, not_started, started) in [
+            (false, None, "Not started yet after 8451ms of waiting (limit 8400ms).", "Still running after 8451ms of waiting (limit 8400ms)."),
+            (true, None, "Not started yet after 8451ms of waiting (limit 8400ms). Call bash_watch again", "Still running after 8451ms of waiting (limit 8400ms). It has run for 10 minutes. Call bash_watch again"),
+            (true, pattern(), "The command hasn't started yet, after 8.5s of watching; this is not a failure. Call bash_watch(", "The command is still running after 8.5s of watching; this is not a failure. It has run for 10 minutes. Call bash_watch("),
+            (false, pattern(), "timeout reached without match. The command hasn't started yet; this is not a failure. Watch again", "timeout reached without match. The command is still running; this is not a failure. Watch again"),
+        ] {
+            job.worker = worker;
+            job.pattern = pattern;
+            snapshot.remote_not_started = true;
+            let waiting = job.render(&snapshot, &waited);
+            assert!(waiting.contains(not_started), "{waiting}");
+            assert!(waiting.ends_with("Queued on the runner (600 s)."), "{waiting}");
+            snapshot.remote_not_started = false;
+            let running = job.render(&snapshot, &waited);
+            assert!(running.contains(started), "{running}");
+            assert_eq!(waiting, running.replace(started, not_started));
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test(start_paused = true)]
     async fn remote_timeout_metadata_cannot_extend_the_worker_watch_limit() {
@@ -1901,6 +2018,53 @@ mod tests {
             )
             .unwrap()
         })
+    }
+
+    /// An agent paging through output can hold an offset from before the front
+    /// of the capture was removed. It gets the bytes it hasn't read that are
+    /// still there, and every page says how many are gone.
+    #[test]
+    fn status_pages_after_a_cut_name_the_removed_bytes_and_continue() {
+        let output: Vec<u8> = (0..3 * PAGE).map(|at| b'a' + (at / 7 % 26) as u8).collect();
+        let (dir, _job) = terminal_watch_with_stdout(&output);
+        cut_fixture_stdout(&dir, 1024);
+        let ctx = context(dir.path(), dir.path());
+        let removed = output.len() - 1024;
+        for (offset, first) in [
+            (0, removed),
+            (24, removed + 24),
+            (100_000, removed),
+            (removed + 1000, removed + 1000),
+            (output.len(), output.len()),
+        ] {
+            let reply = with_authenticated_principal(principal(dir.path()), || {
+                crate::commands::bash_status::handle(
+                    &RawRequest {
+                        id: "page".into(),
+                        command: "bash_status".into(),
+                        lsp_hints: None,
+                        session_id: Some(SESSION.into()),
+                        params: json!({"task_id": TASK, "output_offset": offset}),
+                    },
+                    &ctx,
+                )
+            });
+            let expected = std::str::from_utf8(&output[first..]).unwrap();
+            assert_eq!(reply.data["output_page_text"], expected, "offset {offset}");
+            assert_eq!(reply.data["output_next_offset"], 1024);
+            assert_eq!(reply.data["output_has_more"], false);
+            let rendered = crate::subc_format::format_response_with_context(
+                "bash_status",
+                &reply,
+                &crate::subc_format::FormatContext::default(),
+            );
+            assert!(
+                rendered.contains(&format!(
+                    "\n[The first {removed} bytes of output were removed to limit its size; offsets count from what is left.]\noutput page (next "
+                )),
+                "offset {offset}: {rendered}"
+            );
+        }
     }
 
     /// Scan `job`'s output page by page until it matches or runs out.

@@ -386,7 +386,12 @@ fn ticket_bound_repository(
     let agent_id = manifest
         .bindings
         .get(repository)
-        .ok_or("the ticket's immutable repository snapshot has no signed bot binding")?
+        .ok_or_else(|| {
+            live_owners::no_bot_for_ticket(
+                manifest,
+                "the ticket's immutable repository snapshot has no signed bot binding",
+            )
+        })?
         .clone();
     let binding = AgentBinding {
         repo: repository.to_string(),
@@ -818,11 +823,20 @@ fn api_plan(plan: &Plan) -> Result<ReadRequest, String> {
             }
         }
     }
-    let suffix = path
-        .split('?')
-        .next()
-        .unwrap_or(&path)
-        .trim_start_matches('/');
+    if has_encoded_slash(endpoint_of(&path)) {
+        let request = ReadRequest::Get {
+            path: path.clone(),
+            accept: accept.clone(),
+        };
+        if let WireRequest::Get { args, .. } =
+            executor::unchecked_wire_request(&plan.repository, &request)?
+        {
+            if read_contract::validate_path(&args.path).is_err() {
+                return Err(executor::uncovered_read_text(&plan.repository, &args));
+            }
+        }
+    }
+    let suffix = endpoint_of(&path).trim_start_matches('/');
     let prefix = format!("repos/{}/actions/jobs/", plan.repository);
     if let Some(id) = suffix
         .strip_prefix(&prefix)
@@ -842,7 +856,7 @@ fn api_plan(plan: &Plan) -> Result<ReadRequest, String> {
 fn validate_api_path<'a>(raw: &'a str, repository: &str) -> Result<&'a str, String> {
     // Match the repository literally before allowing any encoded name segment.
     let path = raw.strip_prefix('/').unwrap_or(raw);
-    let endpoint = path.split('?').next().unwrap_or(path);
+    let endpoint = endpoint_of(path);
     let prefix = format!("repos/{repository}/");
     if !(endpoint == format!("repos/{repository}") || endpoint.starts_with(&prefix))
         || endpoint.len() == prefix.len()
@@ -857,8 +871,20 @@ fn validate_api_path<'a>(raw: &'a str, repository: &str) -> Result<&'a str, Stri
         return Err("worker API endpoint contains an unsafe path segment".into());
     }
     let relative = endpoint.strip_prefix(&prefix).unwrap_or("");
-    read_contract::validate_path(relative)?;
+    // The caller checks a path with an encoded slash once it knows the whole
+    // request, because the refusal says whether a plain slash would work.
+    if !has_encoded_slash(relative) {
+        read_contract::validate_path(relative)?;
+    }
     Ok(raw)
+}
+
+fn endpoint_of(path: &str) -> &str {
+    path.split('?').next().unwrap_or(path)
+}
+
+fn has_encoded_slash(path: &str) -> bool {
+    path.contains("%2F") || path.contains("%2f")
 }
 
 fn query(path: &str, pairs: &[(&str, &str)]) -> String {

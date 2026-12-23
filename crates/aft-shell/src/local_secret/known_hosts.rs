@@ -1,5 +1,6 @@
 //! Host trust is read by AFT, never delegated to the connecting client's config.
 
+use crate::sandbox_spawn::SpawnPlan;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use ring::{hmac, signature};
 use std::path::{Path, PathBuf};
@@ -24,41 +25,200 @@ pub fn paths(home: &Path) -> Vec<PathBuf> {
     paths
 }
 
-/// A writable trust file is not evidence of trust, even if its current contents
-/// happen to match. Canonicalization also rejects symlinks into writable roots.
-pub fn trusted(
-    host: &str,
-    port: u16,
-    key: &[u8],
-    home: &Path,
-    roots: &[PathBuf],
-    now: u64,
-) -> bool {
-    let text = paths(home)
-        .into_iter()
-        .filter_map(|path| read_protected(&path, roots))
-        .collect::<Vec<_>>()
-        .join("\n");
-    trust_text(&text, host, port, key, now)
+/// Larger files are not read. It is room for tens of thousands of servers.
+const MAX_FILE_BYTES: usize = 4 * 1024 * 1024;
+
+/// The servers this computer knew before a call's command could start.
+///
+/// The command must not vouch for a server itself: it could add one to the files
+/// and then ask for a signature. So AFT checks every login of the call against this
+/// copy and never reads the files again for it. A server that a command adds is
+/// known only to later calls. There, the approval card names the server, and the
+/// person's answer is the check.
+pub struct KnownHosts(String);
+
+impl KnownHosts {
+    /// Call this before the call's command starts.
+    pub fn read(home: &Path, plan: &SpawnPlan) -> Self {
+        Self::read_with(home, plan.local_secret_strict_write_roots().as_deref())
+    }
+
+    /// `strict_roots` are the folders a strict sandbox lets the call write. There, a
+    /// file in one of them doesn't count at all, nor does a link into one.
+    fn read_with(home: &Path, strict_roots: Option<&[PathBuf]>) -> Self {
+        let texts = paths(home)
+            .into_iter()
+            // An unknown home folder would make these paths relative to the
+            // daemon's working folder, where a project could supply them.
+            .filter(|path| path.is_absolute())
+            .filter_map(|path| read_file(&path, strict_roots))
+            .collect::<Vec<_>>();
+        Self(texts.join("\n"))
+    }
+
+    pub fn trusts(&self, host: &str, port: u16, key: &[u8], now: u64) -> bool {
+        trust_text(&self.0, host, port, key, now)
+    }
+
+    /// The same servers in a form that a sandboxed command may read: it can't
+    /// learn from it which servers the person uses. Also returns how many lines
+    /// were left out, completely or in part.
+    ///
+    /// ssh can't hash a pattern, so a pattern would name the servers in plain text.
+    #[cfg(unix)]
+    pub(crate) fn scrambled_copy(&self) -> std::io::Result<(String, usize)> {
+        let mut copy = String::new();
+        let mut left_out = 0;
+        for entry in entries(&self.0) {
+            let Some(entry) = entry else {
+                left_out += 1;
+                continue;
+            };
+            let (hosts, complete) = entry.scrambled_hosts()?;
+            left_out += usize::from(!complete);
+            for host in hosts {
+                if !entry.marker.is_empty() {
+                    copy.push_str(entry.marker);
+                    copy.push(' ');
+                }
+                copy.push_str(&format!(
+                    "{host} {} {}\n",
+                    entry.algorithm,
+                    STANDARD.encode(&entry.key)
+                ));
+            }
+        }
+        Ok((copy, left_out))
+    }
 }
 
-fn read_protected(path: &Path, roots: &[PathBuf]) -> Option<String> {
-    let path = path.canonicalize().ok()?;
-    if !path.is_file() {
+/// One known-hosts line without its comment.
+struct Entry<'a> {
+    marker: &'a str,
+    hosts: &'a str,
+    #[cfg_attr(not(unix), allow(dead_code))] // Only the Unix copy writes it.
+    algorithm: &'a str,
+    key: Vec<u8>,
+}
+
+/// The entry of every line that isn't empty or a comment. `None` stands for a line
+/// that AFT can't use.
+fn entries(text: &str) -> impl Iterator<Item = Option<Entry<'_>>> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(Entry::parse)
+}
+
+impl<'a> Entry<'a> {
+    fn parse(line: &'a str) -> Option<Self> {
+        let mut fields = line.split_whitespace();
+        let first = fields.next()?;
+        let (marker, hosts) = if first.starts_with('@') {
+            (first, fields.next()?)
+        } else {
+            ("", first)
+        };
+        if !matches!(marker, "" | "@revoked" | "@cert-authority") {
+            return None;
+        }
+        let algorithm = fields.next()?;
+        let key = STANDARD.decode(fields.next()?).ok()?;
+        (Reader::new(&key).string() == Some(algorithm.as_bytes())).then_some(Self {
+            marker,
+            hosts,
+            algorithm,
+            key,
+        })
+    }
+
+    /// The host fields for the scrambled copy, and whether they cover this entry
+    /// completely.
+    #[cfg(unix)]
+    fn scrambled_hosts(&self) -> std::io::Result<(Vec<String>, bool)> {
+        // Refuse the key everywhere. Leaving out the line, for example because its
+        // host is a pattern, would make ssh accept a key that the person revoked.
+        if self.marker == "@revoked" {
+            return Ok((vec!["*".into()], true));
+        }
+        // Without its exception, the rest of the field would match too many servers.
+        if self.hosts.contains('!') {
+            return Ok((Vec::new(), false));
+        }
+        let mut hosts = Vec::new();
+        let mut complete = true;
+        for host in self.hosts.split(',').filter(|host| !host.is_empty()) {
+            if host == "*" || is_hashed_host(host) {
+                hosts.push(host.to_owned());
+            } else if host.starts_with('|') || host.contains(['*', '?']) {
+                complete = false;
+            } else {
+                hosts.push(hashed_host(host)?);
+            }
+        }
+        Ok((hosts, complete))
+    }
+}
+
+/// OpenSSH hashes a name with HMAC-SHA1 and a salt of the same length.
+#[cfg(unix)]
+const HOST_HASH_BYTES: usize = 20;
+
+#[cfg(unix)]
+fn is_hashed_host(host: &str) -> bool {
+    let is_hash = |text| {
+        STANDARD
+            .decode(text)
+            .is_ok_and(|bytes| bytes.len() == HOST_HASH_BYTES)
+    };
+    host.strip_prefix("|1|")
+        .and_then(|hash| hash.split_once('|'))
+        .is_some_and(|(salt, hash)| is_hash(salt) && is_hash(hash))
+}
+
+/// Writes a name or `[host]:port` the way `ssh-keygen -H` does. Each call uses a new
+/// salt, so equal names can't be recognized by equal hashes.
+#[cfg(unix)]
+fn hashed_host(host: &str) -> std::io::Result<String> {
+    let mut salt = [0; HOST_HASH_BYTES];
+    getrandom::fill(&mut salt).map_err(std::io::Error::other)?;
+    let hash = hmac::sign(
+        &hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, &salt),
+        host.to_ascii_lowercase().as_bytes(),
+    );
+    Ok(format!(
+        "|1|{}|{}",
+        STANDARD.encode(salt),
+        STANDARD.encode(hash)
+    ))
+}
+
+/// `None` means that this file vouches for no server.
+fn read_file(path: &Path, strict_roots: Option<&[PathBuf]>) -> Option<String> {
+    let skipped = |error: std::io::Error| {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            crate::slog_debug!("known hosts in {} are not used: {error}", path.display());
+        }
+    };
+    let file = path.canonicalize().map_err(skipped).ok()?;
+    if !file.is_file() {
         return None;
     }
-    for root in roots {
+    for root in strict_roots.unwrap_or_default() {
         if !root.is_absolute() {
             return None;
         }
         match root.canonicalize() {
-            Ok(root) if path.starts_with(&root) => return None,
+            Ok(root) if file.starts_with(&root) => return None,
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => return None,
         }
     }
-    std::fs::read_to_string(path).ok()
+    std::fs::File::open(&file)
+        .and_then(|file| aft_base::subc_config::read_bounded_config(file, MAX_FILE_BYTES))
+        .map_err(skipped)
+        .ok()
 }
 
 fn trust_text(text: &str, host: &str, port: u16, key: &[u8], now: u64) -> bool {
@@ -69,30 +229,14 @@ fn trust_text(text: &str, host: &str, port: u16, key: &[u8], now: u64) -> bool {
     };
     let certificate = certificate(key);
     let mut accepted = false;
-    for line in text.lines() {
-        let mut fields = line.split_whitespace();
-        let Some(first) = fields.next() else { continue };
-        if first.starts_with('#') {
-            continue;
-        }
-        let (marker, hosts) = if first.starts_with('@') {
-            (first, fields.next().unwrap_or(""))
-        } else {
-            ("", first)
-        };
+    for Entry {
+        marker,
+        hosts,
+        key: listed,
+        ..
+    } in entries(text).flatten()
+    {
         if !matches_host(hosts, &lookup) {
-            continue;
-        }
-        let Some(algorithm) = fields.next() else {
-            continue;
-        };
-        let Some(encoded) = fields.next() else {
-            continue;
-        };
-        let Ok(listed) = STANDARD.decode(encoded) else {
-            continue;
-        };
-        if Reader::new(&listed).string() != Some(algorithm.as_bytes()) {
             continue;
         }
         if marker == "@revoked"
@@ -564,23 +708,29 @@ mod tests {
         assert!(!trust_text(&trusted, "host", 22, &damaged, 100));
     }
 
-    #[test]
-    fn writable_known_hosts_files_and_symlinks_do_not_count() {
+    fn home_that_knows(key: &[u8]) -> tempfile::TempDir {
         let scratch = crate::test_support::manifest_dir().join("../../target/scratch");
         std::fs::create_dir_all(&scratch).unwrap();
-        let home = tempfile::tempdir_in(scratch).unwrap();
+        let home = tempfile::tempdir_in(scratch.canonicalize().unwrap()).unwrap();
         std::fs::create_dir(home.path().join(".ssh")).unwrap();
+        std::fs::write(home.path().join(".ssh/known_hosts"), line("", "host", key)).unwrap();
+        home
+    }
+
+    #[test]
+    fn writable_known_hosts_files_and_symlinks_do_not_count_in_a_strict_sandbox() {
         let (_, key) = test_key(1);
-        std::fs::write(home.path().join(".ssh/known_hosts"), line("", "host", &key)).unwrap();
-        assert!(trusted("host", 22, &key, home.path(), &[], 100));
-        assert!(!trusted(
-            "host",
-            22,
-            &key,
-            home.path(),
-            &[home.path().to_path_buf()],
-            100
-        ));
+        let home = home_that_knows(&key);
+        let known = |roots: Option<&[PathBuf]>| {
+            KnownHosts::read_with(home.path(), roots).trusts("host", 22, &key, 100)
+        };
+        let writable = [home.path().to_path_buf()];
+        assert!(known(Some(&[])));
+        assert!(!known(Some(&writable)));
+        assert!(!known(Some(&[PathBuf::from("relative")])));
+        // Without a strict sandbox the call can write anywhere, so only the time
+        // of the copy protects it.
+        assert!(known(None));
         #[cfg(unix)]
         {
             let real = home.path().join("writable");
@@ -588,7 +738,204 @@ mod tests {
             std::fs::rename(home.path().join(".ssh/known_hosts"), real.join("planted")).unwrap();
             std::os::unix::fs::symlink(real.join("planted"), home.path().join(".ssh/known_hosts"))
                 .unwrap();
-            assert!(!trusted("host", 22, &key, home.path(), &[real], 100));
+            assert!(!known(Some(&[real])));
+            assert!(known(None));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_a_strict_plan_limits_which_known_hosts_files_count() {
+        use crate::config::SandboxMode;
+        use crate::local_secret::trusted_binary::plan_for_test;
+        let (_, key) = test_key(1);
+        let home = home_that_knows(&key);
+        for (plan, counts) in [
+            (SpawnPlan::Unsandboxed, true),
+            (plan_for_test(SandboxMode::Off, home.path()), true),
+            (plan_for_test(SandboxMode::Standard, home.path()), true),
+            (plan_for_test(SandboxMode::Strict, home.path()), false),
+        ] {
+            let known = KnownHosts::read(home.path(), &plan);
+            assert_eq!(known.trusts("host", 22, &key, 100), counts, "{plan:?}");
+        }
+    }
+
+    /// Tests run in the crate's folder, which stands in for a project here.
+    #[test]
+    fn a_relative_home_cannot_name_a_projects_known_hosts() {
+        let (_, key) = test_key(1);
+        let home = home_that_knows(&key);
+        let relative = Path::new("../../target/scratch").join(home.path().file_name().unwrap());
+        assert!(relative.join(".ssh/known_hosts").is_file());
+        assert!(!KnownHosts::read_with(&relative, None).trusts("host", 22, &key, 100));
+        assert!(KnownHosts::read_with(home.path(), None).trusts("host", 22, &key, 100));
+    }
+
+    #[test]
+    fn oversized_and_unreadable_known_hosts_files_name_no_server() {
+        let (_, key) = test_key(1);
+        let home = home_that_knows(&key);
+        let file = home.path().join(".ssh/known_hosts");
+        let known = || KnownHosts::read_with(home.path(), None).trusts("host", 22, &key, 100);
+        let entry = line("", "host", &key);
+        let padded = |size: usize| format!("{entry}#{}\n", "x".repeat(size - entry.len() - 2));
+        std::fs::write(&file, padded(MAX_FILE_BYTES)).unwrap();
+        assert!(known());
+        std::fs::write(&file, padded(MAX_FILE_BYTES + 1)).unwrap();
+        assert!(!known());
+        std::fs::write(&file, [entry.as_bytes(), b"\xff"].concat()).unwrap();
+        assert!(!known());
+        // The other files still count.
+        std::fs::write(home.path().join(".ssh/known_hosts2"), &entry).unwrap();
+        assert!(known());
+    }
+
+    /// One line for each kind of host field, with what a copy must not repeat.
+    #[cfg(unix)]
+    fn servers(key: &[u8], revoked: &[u8]) -> String {
+        let salt = [7; HOST_HASH_BYTES];
+        let hash = hmac::sign(
+            &hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, &salt),
+            b"hashed.test",
+        );
+        let hashed = format!("|1|{}|{}", STANDARD.encode(salt), STANDARD.encode(hash));
+        let line = |marker: &str, hosts: &str, key: &[u8]| {
+            format!("{} alice@laptop\n", line(marker, hosts, key).trim_end())
+        };
+        [
+            line("", "Plain.test,10.0.0.5,[port.test]:2222", key),
+            line("", &hashed, key),
+            line("", "*", key),
+            line("", "*.wild.test,beside.test", key),
+            line("", "host-?.test", key),
+            line("", "*,!except.test", key),
+            line("@revoked", "*.old.test,!kept.test", revoked),
+            line("@cert-authority", "ca.test", key),
+            line("@cert-authority", "*.ca-wild.test", key),
+            "# note.test is my own server\n".into(),
+            "broken.test ssh-ed25519 not-a-key\n".into(),
+            format!("|1|smuggled.test ssh-ed25519 {}\n", STANDARD.encode(key)),
+            line("@unknown", "marked.test", key),
+        ]
+        .concat()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_scrambled_copy_has_no_name_pattern_or_comment() {
+        let ((_, key), (_, revoked)) = (test_key(1), test_key(2));
+        let source = servers(&key, &revoked);
+        let (copy, left_out) = KnownHosts(source.clone()).scrambled_copy().unwrap();
+        // Base64 has none of these characters, so a random hash can't hold a match.
+        for name in [
+            "Plain.test",
+            ".test",
+            "10.0.0.5",
+            "]:2222",
+            "wild.",
+            "alice@",
+            "@laptop",
+            "!",
+            "?",
+            "#",
+        ] {
+            assert!(source.contains(name), "{name}");
+            assert!(!copy.contains(name), "{name}: {copy}");
+        }
+        let mut hashes = Vec::new();
+        let mut kept = Vec::new();
+        for line in copy.lines() {
+            let mut fields = line.split(' ').collect::<Vec<_>>();
+            let marker = if fields[0].starts_with('@') {
+                fields.remove(0)
+            } else {
+                ""
+            };
+            let [host, algorithm, encoded] = fields[..] else {
+                panic!("{line}");
+            };
+            assert_eq!(algorithm, "ssh-ed25519");
+            let listed = STANDARD.decode(encoded).unwrap();
+            if host == "*" {
+                kept.push((marker, listed));
+            } else {
+                assert!(is_hashed_host(host), "{line}");
+                hashes.push(host.to_owned());
+            }
+        }
+        assert_eq!(kept, [("", key), ("@revoked", revoked)]);
+        // Plain.test, 10.0.0.5, [port.test]:2222, hashed.test, beside.test, ca.test
+        assert_eq!(hashes.len(), 6, "{copy}");
+        // Two patterns, half a line, an exception, a CA pattern and three bad lines.
+        assert_eq!(left_out, 7);
+
+        // Every name has a salt of its own, and every call has new ones.
+        let (again, _) = KnownHosts(source.clone()).scrambled_copy().unwrap();
+        let known = hashes.iter().filter(|hash| again.contains(*hash));
+        assert_eq!(known.count(), 1, "only the hash of the source stays");
+        let salts = hashes.iter().map(|hash| hash.split('|').nth(2).unwrap());
+        assert_eq!(salts.collect::<std::collections::BTreeSet<_>>().len(), 6);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn openssh_and_aft_find_the_same_servers_in_a_scrambled_copy() {
+        let ((_, key), (_, revoked)) = (test_key(1), test_key(2));
+        let source = servers(&key, &revoked);
+        // This line is for every server, so it would hide what the others do.
+        let any = line("", "*", &key);
+        let source = source.replace(&format!("{} alice@laptop\n", any.trim_end()), "");
+        let (copy, _) = KnownHosts(source).scrambled_copy().unwrap();
+        let home = home_that_knows(&key);
+        let file = home.path().join("copy");
+        std::fs::write(&file, &copy).unwrap();
+        let find = |name: &str| {
+            let output = std::process::Command::new("ssh-keygen")
+                .args(["-F", name, "-f"])
+                .arg(&file)
+                .output()
+                .unwrap();
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .lines()
+                .filter(|line| !line.starts_with('#') && !line.starts_with("@revoked"))
+                .count()
+        };
+        let copy = KnownHosts(copy);
+        for (host, port) in [
+            ("plain.test", 22),
+            ("10.0.0.5", 22),
+            ("port.test", 2222),
+            ("hashed.test", 22),
+            ("beside.test", 22),
+        ] {
+            let name = if port == 22 {
+                host.to_owned()
+            } else {
+                format!("[{host}]:{port}")
+            };
+            assert_eq!(find(&name), 1, "{name}");
+            assert!(copy.trusts(host, port, &key, 100), "{name}");
+            assert!(!copy.trusts(host, port, &revoked, 100), "{name}");
+        }
+        assert_eq!(find("ca.test"), 1);
+        for left_out in ["a.wild.test", "host-1.test", "other.test", "a.ca-wild.test"] {
+            assert_eq!(find(left_out), 0, "{left_out}");
+            assert!(!copy.trusts(left_out, 22, &key, 100), "{left_out}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_revoked_key_is_refused_for_every_server_of_a_scrambled_copy() {
+        let (_, key) = test_key(1);
+        for hosts in ["host", "elsewhere", "*.elsewhere", "*,!host", "a,!b"] {
+            let source = line("", "host", &key) + &line("@revoked", hosts, &key);
+            let (copy, left_out) = KnownHosts(source).scrambled_copy().unwrap();
+            assert!(!trust_text(&copy, "host", 22, &key, 100), "{hosts}");
+            assert!(copy.contains("@revoked * ssh-ed25519 "), "{hosts}");
+            assert_eq!(left_out, 0, "{hosts}");
         }
     }
 

@@ -8,7 +8,7 @@ pub struct LsCompressor;
 
 impl Compressor for LsCompressor {
     fn matches(&self, command: &str) -> bool {
-        command_tokens(command).any(|token| token == "ls")
+        super::runs_program(command, "ls")
     }
 
     fn compress_with_exit_code(
@@ -27,26 +27,6 @@ impl Compressor for LsCompressor {
         let folded = compress_ls_listing(command, &stripped);
         CompressionResult::new(folded)
     }
-}
-
-fn command_tokens(command: &str) -> impl Iterator<Item = String> + '_ {
-    command
-        .split_whitespace()
-        .map(|token| token.trim_matches(|ch| matches!(ch, '\'' | '"')))
-        .filter(|token| {
-            !matches!(
-                *token,
-                "npx" | "pnpm" | "yarn" | "bun" | "bunx" | "exec" | "-m"
-            )
-        })
-        .map(|token| {
-            token
-                .rsplit(['/', '\\'])
-                .next()
-                .unwrap_or(token)
-                .trim_end_matches(".cmd")
-                .to_string()
-        })
 }
 
 fn is_ls_recursive(output: &str) -> bool {
@@ -153,6 +133,7 @@ mod tests {
         assert!(c.matches("ls -la src/generated/client"));
         assert!(c.matches("cd /tmp && ls"));
         assert!(!c.matches("gsl"));
+        assert!(!c.matches("rg ls src"));
     }
 
     #[test]

@@ -3035,6 +3035,30 @@ fn modes_full_access_head_holds_outside_allow_paths_except_denied_floor() {
     }
 }
 
+/// The head may pass on any folder here, so only the spelling can refuse these.
+#[cfg(unix)]
+#[test]
+fn grants_allow_paths_refuse_folders_that_differ_per_process() {
+    let (dir, ctx, head, worker) = default_fixture();
+    let me = dir.path().join("me");
+    std::os::unix::fs::symlink("/proc/self", &me).unwrap();
+    for path in [
+        PathBuf::from("/proc/self/cwd"),
+        PathBuf::from("/dev/fd"),
+        me.join("cwd"),
+    ] {
+        let raw = json!([{"path":path,"mode":"read"}]);
+        for caller in [&head, &worker] {
+            let refused =
+                remote_policy::catalog(catalog_request(raw.clone()), caller, &ctx).unwrap_err();
+            assert_eq!(refused.detail.unwrap()["reason"], "malformed", "{path:?}");
+        }
+    }
+    let db = ctx.db().unwrap();
+    let saved = store::list(&db.lock().unwrap(), &scope_key(&worker)).unwrap();
+    assert_eq!(saved, []);
+}
+
 #[cfg(windows)]
 #[test]
 fn grants_launch_fixture_roots_do_not_contain_windows_verbatim_glob_prefix() {

@@ -8,8 +8,8 @@ use crate::process_spawn::CommandExt as _;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
-use std::time::Instant;
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailureKind {
@@ -56,11 +56,26 @@ pub fn command() -> Command {
 /// Preserve the probes' ordinary output and unbounded wait, while observing the
 /// child on the calling thread. No new timeout or cancellation policy is added.
 pub fn supervised_output(command: &mut Command) -> io::Result<Output> {
-    let mut child = command
+    let child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn_locked()?;
+    supervise(child, None)
+}
+
+/// Collect the output of a Git child with piped output. One that runs longer
+/// than `limit` is killed, and the error has the kind `TimedOut`.
+///
+/// Opening a folder can block for as long as macOS shows a permission question
+/// or a disk doesn't answer. Without a limit, that also blocks everything that
+/// waits behind the caller.
+pub fn output_within(child: Child, limit: Duration) -> io::Result<Output> {
+    supervise(child, Some(limit))
+}
+
+fn supervise(mut child: Child, limit: Option<Duration>) -> io::Result<Output> {
+    let deadline = limit.map(|limit| (limit, Instant::now() + limit));
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
     let (closed, events) = std::sync::mpsc::channel();
@@ -79,6 +94,17 @@ pub fn supervised_output(command: &mut Command) -> io::Result<Output> {
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
+        }
+        if let Some((limit, _)) = deadline.filter(|(_, end)| Instant::now() >= *end) {
+            let _ = child.kill();
+            // A process that the kernel holds dies only when it's released, so
+            // it's collected on a thread of its own. The output readers end
+            // with it.
+            std::thread::spawn(move || child.wait());
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("Git didn't answer within {} seconds", limit.as_secs()),
+            ));
         }
         // tool-provider CONTRACT.md §4.4: supervision is work even when Git
         // is silent. A stuck try_wait cannot emit from a separate timer.
@@ -1132,6 +1158,37 @@ mod tests {
 
     /// Ceiling entries follow Git: relative entries are ignored, entries are
     /// resolved through symlinks, and entries after an empty one are literal.
+    #[cfg(unix)]
+    #[test]
+    fn a_child_that_never_answers_is_ended_at_the_limit() {
+        let piped = |script: &str| {
+            let mut command = Command::new("/bin/sh");
+            command
+                .args(["-c", script])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            command.spawn_locked().unwrap()
+        };
+        let quick = output_within(piped("printf answer; exit 3"), Duration::from_secs(60));
+        let quick = quick.unwrap();
+        assert_eq!(
+            (quick.stdout.as_slice(), quick.status.code()),
+            (&b"answer"[..], Some(3))
+        );
+
+        let silent = piped("exec sleep 600");
+        let pid = silent.id() as libc::pid_t;
+        let error = output_within(silent, Duration::from_millis(200)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        // Signal 0 finds the process until it's ended and collected.
+        let gone = Instant::now() + Duration::from_secs(30);
+        while unsafe { libc::kill(pid, 0) } == 0 {
+            assert!(Instant::now() < gone, "the silent child still runs");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn ceiling_entries_follow_git_parsing_rules() {

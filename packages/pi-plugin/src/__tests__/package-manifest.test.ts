@@ -42,18 +42,15 @@ describe("package manifest", () => {
     }
   });
 
-  test("bundles Pi TUI as a dev dependency and ships its license notice", () => {
+  test("bundles Pi TUI as a dev dependency and lists its license while building", () => {
     const name = "@earendil-works/pi-tui";
     const version = manifest.devDependencies?.[name];
     expect(manifest.peerDependencies?.[name]).toBeUndefined();
     expect(manifest.scripts?.build).not.toContain(`--external ${name}`);
     expect(manifest.scripts?.build).toContain("scripts/check-bundle.mjs");
     expect(version).toMatch(/^\d+\.\d+\.\d+$/);
-    expect(manifest.files).toContain("THIRD-PARTY-NOTICES.txt");
-    const notices = readFileSync(join(import.meta.dir, "../../THIRD-PARTY-NOTICES.txt"), "utf8");
-    expect(notices).toContain(`${name} ${version}`);
-    expect(notices).toContain("Copyright (c) 2026 Earendil Inc.");
-    expect(notices).toContain("Copyright (c) 2025 Mario Zechner");
+    // The build lists its license; third-party-notices.test.ts reads that list.
+    expect(manifest.scripts?.build).toContain("scripts/bundled-notices.mjs");
   });
 
   test.each([

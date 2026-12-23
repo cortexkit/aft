@@ -184,7 +184,7 @@ impl Tables {
     pub(super) fn share(
         &self,
         key: RecordKey,
-        symbols: Vec<Symbol>,
+        mut symbols: Vec<Symbol>,
         content_hash: blake3::Hash,
     ) -> (Arc<Vec<Symbol>>, bool) {
         #[cfg(any(test, all(unix, feature = "test-support")))]
@@ -202,6 +202,10 @@ impl Tables {
             state.keep(Some(previous), now, key, &symbols, bytes, self.budget);
             return (symbols, true);
         }
+        // A decoded table was collected without knowing its length, so it can
+        // have room for nearly twice its symbols, and it is held for as long
+        // as any checkout with this content is bound.
+        symbols.shrink_to_fit();
         let symbols = Arc::new(symbols);
         let bytes = crate::parser::symbols_estimated_bytes(&symbols);
         state.slots.insert(
@@ -328,6 +332,16 @@ mod tests {
         let stats = tables.stats().unwrap();
         assert_eq!(stats.tables, 2);
         assert_eq!(stats.keep_set_payload_bytes, 2 * one);
+    }
+
+    #[test]
+    fn a_shared_table_keeps_no_spare_capacity() {
+        let tables = Tables::new(u64::MAX);
+        let mut symbols = Vec::with_capacity(64);
+        symbols.extend(table(0));
+        symbols.extend(table(1));
+        let (held, _) = tables.share(key(0), symbols, blake3::hash(b"bytes"));
+        assert_eq!((held.len(), held.capacity()), (2, 2));
     }
 
     #[test]

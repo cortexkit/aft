@@ -16,6 +16,8 @@ use crate::callgraph_store::join::{CallgraphBlob, ResolutionStatus};
 
 #[path = "incremental_rust_scope_tests.rs"]
 mod rust_scope;
+#[path = "incremental_use_tests.rs"]
+mod rust_use;
 
 #[test]
 fn refresh_memory_guard_checks_inside_one_large_site_batch() {
@@ -365,6 +367,7 @@ fn module_name_keys_keep_whole_surface_fallback_for_other_changes() {
             .remove("src/lib.rs")
             .unwrap()
             .binding
+            .unwrap()
     };
     let before = bound("pub fn existing() {}");
     let modules = bound("pub fn existing() {} pub mod x;");

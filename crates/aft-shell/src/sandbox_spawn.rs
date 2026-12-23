@@ -145,6 +145,8 @@ mod settings_grants;
 
 #[cfg(unix)]
 mod task_temp;
+#[cfg(unix)]
+mod worker_private_temp;
 
 #[cfg(all(target_os = "linux", feature = "test-hooks"))]
 pub use remote::run_for_test as run_remote_shell_for_test;
@@ -535,38 +537,8 @@ impl PreparedTask {
     }
 }
 
-/// Complete process-launch decision consumed by a spawn primitive.
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SpawnPlan {
-    Unsandboxed,
-    /// Windows Credentials and Standard install no OS policy.
-    Unenforced {
-        mode: SandboxMode,
-        worker_gh_fence: bool,
-    },
-    Host {
-        shell_path: PathBuf,
-        environment: ChildEnvironment,
-    },
-    #[cfg(windows)]
-    WindowsHost(windows_host::VerifiedInvocation),
-    Launcher {
-        profile: SandboxProfile,
-        launcher_path: PathBuf,
-        task_launcher: Option<PathBuf>,
-    },
-    #[cfg(unix)]
-    Prepared {
-        plan: Box<SpawnPlan>,
-        task: PreparedTask,
-    },
-    Refused {
-        code: &'static str,
-        message: String,
-        mismatch_class: Option<&'static str>,
-    },
-}
+mod plan;
+pub use plan::SpawnPlan;
 
 #[cfg(unix)]
 #[path = "sandbox_spawn/launcher_argv.rs"]
@@ -797,6 +769,7 @@ impl SpawnPlan {
             profile,
             launcher_path,
             task_launcher: None,
+            test_trust_anchor: None,
         }
     }
 
@@ -2049,7 +2022,7 @@ fn protect_worker_credential_services(
 ) -> Result<(), String> {
     profile.worker_jail = worker_jail_active();
     if profile.worker_jail {
-        protect_worker_private_temp(profile)?;
+        worker_private_temp::protect(profile)?;
     }
     #[cfg(target_os = "macos")]
     if profile.worker_jail {
@@ -2060,49 +2033,6 @@ fn protect_worker_credential_services(
             macos_account_home()?.join("Library/Keychains"),
             PathBuf::from("/Library/Keychains"),
         ];
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-fn protect_worker_private_temp(profile: &mut SandboxProfile) -> Result<(), String> {
-    let root = task_temp::root();
-    let own = &profile.temp_dir;
-    let keep = |paths: &mut Vec<PathBuf>| -> Result<(), String> {
-        let mut retained = Vec::with_capacity(paths.len());
-        for path in paths.drain(..) {
-            let resolved = crate::sandbox_profile::resolve_env_deny_paths(
-                path.clone(),
-                "worker scratch exception",
-            )
-            .map_err(|error| error.to_string())?;
-            if !resolved
-                .iter()
-                .any(|path| path.starts_with(root) && !path.starts_with(own))
-            {
-                retained.push(path);
-            }
-        }
-        *paths = retained;
-        Ok(())
-    };
-    keep(&mut profile.data_policy.read_allow)?;
-    keep(&mut profile.data_policy.read_files)?;
-    keep(&mut profile.data_policy.write_allow)?;
-    keep(&mut profile.data_policy.read_metadata_allow)?;
-    profile.data_policy.deny.push(root.to_owned());
-    profile.data_policy.read_allow.push(own.clone());
-    profile.data_policy.write_allow.push(own.clone());
-    #[cfg(target_os = "macos")]
-    {
-        let name = own
-            .file_name()
-            .ok_or("worker temp has no name")?
-            .to_string_lossy();
-        profile
-            .data_policy
-            .read_metadata_allow
-            .push(own.with_file_name(format!("{name}.gh-read.sock")));
     }
     Ok(())
 }
@@ -4751,7 +4681,7 @@ pub(crate) fn create_task_temp_dir(task_bundle_dir: &Path) -> Result<PathBuf, St
 /// Host-owned namespace for command-private scratch and broker endpoints.
 #[cfg(unix)]
 pub fn managed_task_temp_root() -> &'static Path {
-    task_temp::root()
+    crate::task_temp_reads::managed_temp_root()
 }
 
 #[cfg(unix)]
@@ -5018,7 +4948,7 @@ pub(crate) fn spawn_detached_for_plan(
     command.spawn_locked().map(Into::into)
 }
 
-fn isolated_environment_for_plan(
+pub(crate) fn isolated_environment_for_plan(
     plan: &SpawnPlan,
     request_environment: &HashMap<String, String>,
 ) -> Option<ChildEnvironment> {
@@ -5036,6 +4966,7 @@ fn isolated_environment_for_plan(
             profile,
             launcher_path,
             task_launcher,
+            ..
         } => {
             let mut environment =
                 crate::agent_child_env::launcher_environment(request_environment, profile);
@@ -5236,8 +5167,8 @@ pub(crate) fn sandboxed_child_environment(
         // dynamic-loader or shell/interpreter startup hook here would execute
         // code OUTSIDE confinement, so those keys are dropped even though they
         // arrived through the (otherwise honored) request environment.
-        // Workers also drop session-bus discovery; Linux still reports that
-        // direct connections to a known bus path are not isolated by Landlock.
+        // Workers also drop session-bus discovery. Bubblewrap hides the bus
+        // itself; the Landlock fallback can't and reports that.
         if crate::bash_env::is_preexec_hijack_env_key(key.as_str())
             || key == crate::bash_background::registry::LINUX_SCOPE_ENV
             || key == crate::privacy_spawn::CONTROL_ENV
@@ -5258,12 +5189,10 @@ pub(crate) fn sandboxed_child_environment(
     environment
 }
 
-fn sandbox_base_environment_key(key: &OsStr) -> bool {
+pub(crate) fn sandbox_base_environment_key(key: &OsStr) -> bool {
     key.to_str().is_some_and(|key| {
         #[cfg(windows)]
-        let key = key.to_ascii_uppercase();
-        #[cfg(windows)]
-        let key = key.as_str();
+        let key = &*key.to_ascii_uppercase();
         #[cfg(windows)]
         if matches!(
             key,
@@ -5276,6 +5205,7 @@ fn sandbox_base_environment_key(key: &OsStr) -> bool {
                 | "HOMEPATH"
                 | "APPDATA"
                 | "LOCALAPPDATA"
+                | "PROGRAMDATA" // Without it, the ssh.exe in Windows exits silently.
         ) {
             return true;
         }
@@ -5973,6 +5903,7 @@ pub(crate) mod environment_tests {
             "PATHEXT",
             "APPDATA",
             "LOCALAPPDATA",
+            "PROGRAMDATA",
         ] {
             if let Some((_, value)) = std::env::vars().find(|(k, _)| k.eq_ignore_ascii_case(key)) {
                 if through_shell && key == "PATHEXT" {
@@ -9742,11 +9673,7 @@ mod worker_broker_floor_tests {
             dir.path().to_owned(),
         )
         .unwrap();
-        let root = if cfg!(target_os = "macos") {
-            PathBuf::from("/private/tmp/aft-w")
-        } else {
-            PathBuf::from("/tmp/aft-w")
-        };
+        let root = managed_task_temp_root().to_path_buf();
         profile.temp_dir = root.join("000000000001");
         profile
             .data_policy

@@ -185,7 +185,7 @@ export const NO_FORMATTER_PRESET: FormatPreset = {
 export interface FakeFormatterShim {
   /** Binary name as resolved through `node_modules/.bin/<name>`. */
   name: string;
-  /** Shell script body. Receives the file path as `$1`. */
+  /** Shell script body. Reads the text on stdin and prints the formatted text. */
   script: string;
 }
 
@@ -371,13 +371,11 @@ sleep 60
 export function tsCollapseSpacesShim(name = "biome"): FakeFormatterShim {
   return {
     name,
-    // Args: "format" "--write" "<file>". The file path is the LAST arg.
-    // Use POSIX-compatible last-arg extraction (${@: -1} is bash-only, not
-    // supported by dash which is /bin/sh on Ubuntu/Debian CI runners).
+    // Command substitution also drops the blank lines at the end of the text,
+    // as every real formatter does.
     script: `#!/bin/sh
-for file; do :; done
-sed -E 's/  +/ /g' "$file" > "$file.tmp" && mv "$file.tmp" "$file"
-exit 0
+text=$(sed -E 's/  +/ /g')
+printf '%s\\n' "$text"
 `,
   };
 }

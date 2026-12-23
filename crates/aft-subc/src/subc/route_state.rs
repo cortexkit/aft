@@ -220,6 +220,7 @@ pub(super) async fn teardown_installed_route(
         cancel.token.cancel();
     }
     metrics.held_bash_calls.clear_progress_for_route(channel);
+    pending_responses.end_route_watches(channel, active_tool_calls, metrics, ledger);
     for resolved in pending_responses.drain_route(channel, executor) {
         pending_responses
             .replies
@@ -307,6 +308,11 @@ pub(super) async fn teardown_installed_route(
             // Publish the route removal without enabling extra background
             // refresh for a root whose only routes were workers.
             route_delivery::publish_sessions(delivery, routes);
+            // What its queries already resolved is written to the store while
+            // the root can still run maintenance, not held until it is evicted.
+            if let Some(ctx) = executor.actor_context(&identity.root) {
+                ctx.publish_resolved_callgraph();
+            }
         } else {
             route_delivery::sync_route_change(
                 executor,

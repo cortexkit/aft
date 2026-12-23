@@ -2,6 +2,8 @@
 
 #[cfg(windows)]
 pub use aft_net::local_secret::trusted_binary::windows_file_identity;
+#[cfg(all(unix, any(test, feature = "test-support")))]
+use aft_net::local_secret::trusted_binary::{verify_path_with_test_trust_anchor, TestTrustAnchor};
 pub use aft_net::local_secret::trusted_binary::{FileIdentity, TrustedBinary};
 use aft_net::local_secret::{
     refusal::{Program, Refusal},
@@ -35,11 +37,10 @@ pub(crate) fn verify_path_for_plan(
         && path.canonicalize().ok().is_some_and(|path| {
             homebrew_exception(&path, plan, trust_user_owned_homebrew_without_sandbox())
         });
-    let roots = if strict {
-        plan.local_secret_writable_roots()
-    } else {
-        Vec::new()
-    };
+    let roots = plan
+        .local_secret_strict_write_roots()
+        .filter(|_| strict)
+        .unwrap_or_default();
     let prefix = if homebrew && !strict {
         Some(Path::new(if cfg!(target_os = "macos") {
             "/opt/homebrew"
@@ -49,6 +50,22 @@ pub(crate) fn verify_path_for_plan(
     } else {
         None
     };
+    #[cfg(all(unix, any(test, feature = "test-support")))]
+    if let crate::sandbox_spawn::SpawnPlan::Launcher {
+        test_trust_anchor: Some(anchor),
+        ..
+    } = plan.policy()
+    {
+        return verify_path_with_test_trust_anchor(
+            path,
+            invoking_uid,
+            &roots,
+            program,
+            strict || homebrew,
+            prefix,
+            anchor,
+        );
+    }
     verify_path_with_policy(
         path,
         invoking_uid,
@@ -79,18 +96,56 @@ pub(crate) fn resolve_for_plan(
     )
 }
 
+/// Whether AFT trusts this installation for a sandboxed Windows call.
+#[cfg(all(windows, any(test, feature = "test-support")))]
+#[doc(hidden)]
+pub fn verify_path_for_plan_for_test(path: &Path) -> Result<TrustedBinary, Refusal<'static>> {
+    verify_path_for_plan(
+        path,
+        0,
+        &crate::sandbox_spawn::SpawnPlan::Unsandboxed,
+        Program::Git,
+    )
+}
+
 #[cfg(all(unix, any(test, feature = "test-support")))]
-pub(crate) fn readonly_test_plan() -> crate::sandbox_spawn::SpawnPlan {
+pub(crate) fn readonly_test_plan(private_directory: &Path) -> crate::sandbox_spawn::SpawnPlan {
+    use crate::sandbox_spawn::SpawnPlan;
+
     let temp =
         aft_base::test_support::manifest_dir().join("../../target/scratch/read-only-trust-writes");
     std::fs::create_dir_all(&temp).unwrap();
+    let mut plan = plan_for_test(crate::config::SandboxMode::Strict, &temp);
+    if let SpawnPlan::Launcher {
+        test_trust_anchor, ..
+    } = &mut plan
+    {
+        *test_trust_anchor = Some(TestTrustAnchor::new(private_directory).unwrap());
+    }
+    plan
+}
+
+/// A sandbox plan of this mode whose only writable folder is `temp`.
+#[cfg(all(unix, any(test, feature = "test-support")))]
+#[doc(hidden)]
+pub fn plan_for_test(
+    mode: crate::config::SandboxMode,
+    temp: &Path,
+) -> crate::sandbox_spawn::SpawnPlan {
+    use crate::sandbox_spawn::SpawnPlan;
+
     let profile = serde_json::from_value(serde_json::json!({
-        "v":crate::sandbox_profile::SANDBOX_PROFILE_VERSION,"mode":"strict","worker_jail":false,
+        "v":crate::sandbox_profile::SANDBOX_PROFILE_VERSION,"mode":mode,"worker_jail":false,
         "data_policy":{"deny":[],"read_allow":[],"write_allow":[]},
         "writable_roots":[],"write_deny":[],"write_deny_nested":[],"read_allow":[],"read_deny":[],"socket_deny":[],
         "cache_roots":[],"temp_dir":temp.canonicalize().unwrap(),
     })).unwrap();
-    crate::sandbox_spawn::SpawnPlan::launcher_for_test(profile, PathBuf::from("/aft-test-launcher"))
+    SpawnPlan::Launcher {
+        profile,
+        launcher_path: PathBuf::from("/aft-test-launcher"),
+        task_launcher: None,
+        test_trust_anchor: None,
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -103,11 +158,9 @@ mod tests {
     fn fixture() -> tempfile::TempDir {
         let scratch = crate::test_support::manifest_dir().join("../../target/scratch");
         std::fs::create_dir_all(&scratch).unwrap();
-        for directory in [scratch.parent().unwrap(), &scratch] {
-            std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
         tempfile::Builder::new()
             .prefix("trusted-binary-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir_in(scratch)
             .unwrap()
     }
@@ -133,7 +186,7 @@ mod tests {
         let directory = fixture();
         let path = binary(directory.path());
         assert!(verify_path(&path, uid(), &[], PROGRAM).is_err());
-        let strict = readonly_test_plan();
+        let strict = readonly_test_plan(directory.path());
         assert!(verify_path_for_plan(&path, uid(), &strict, PROGRAM).is_ok());
         let mut relaxed = strict.clone();
         let SpawnPlan::Launcher { profile, .. } = &mut relaxed else {
@@ -179,6 +232,7 @@ mod tests {
     #[test]
     fn homebrew_without_sandbox_decision_tests_both_values_and_exact_prefixes() {
         use crate::sandbox_spawn::SpawnPlan;
+        let directory = fixture();
         let prefix = if cfg!(target_os = "macos") {
             "/opt/homebrew/bin/git"
         } else {
@@ -210,7 +264,7 @@ mod tests {
                 &SpawnPlan::Unsandboxed,
                 enabled
             ));
-            let mut plan = readonly_test_plan();
+            let mut plan = readonly_test_plan(directory.path());
             assert!(!homebrew_exception(Path::new(prefix), &plan, enabled));
             let SpawnPlan::Launcher { profile, .. } = &mut plan else {
                 unreachable!()

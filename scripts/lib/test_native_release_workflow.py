@@ -19,6 +19,7 @@ import time
 import tomllib
 import unittest
 from unittest import mock
+from zipfile import ZipFile
 
 from release_retry import VERSION_FILE_NAMES
 
@@ -414,7 +415,7 @@ class OnnxSmokeCleanupTests(unittest.TestCase):
 
 
 class NativeReleaseWorkflowTests(unittest.TestCase):
-    def test_macos_npm_signing_uses_shared_hardened_policy_after_strip(self):
+    def test_macos_build_signing_uses_shared_hardened_policy_after_strip(self):
         jobs = self.workflow("_release-macos.yml")["jobs"]
         for job_name, binary in (
             ("build-darwin-arm64", "target/release/aft"),
@@ -423,19 +424,26 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
             with self.subTest(job=job_name):
                 steps = release_steps(jobs[job_name])
                 strip = next(i for i, step in enumerate(steps) if step.get("name") == "Strip binary")
-                sign = next(i for i, step in enumerate(steps) if f"ck_aft_sign_npm {binary}" in step.get("run", ""))
+                sign = next(i for i, step in enumerate(steps) if f"ck_aft_sign_build {binary}" in step.get("run", ""))
                 self.assertLess(strip, sign)
                 self.assertIn("source scripts/lib/ck-aft-signature.sh", steps[sign]["run"])
-                self.assertIn(f"ck_aft_check_npm_signature {binary} release", steps[sign]["run"])
+                self.assertIn(f"ck_aft_check_build_signature {binary} release", steps[sign]["run"])
                 self.assertNotIn("codesign -f -s -", commands(jobs[job_name]))
 
-    def test_arm64_release_composite_forwards_bundle_rust_version(self):
-        job = self.workflow("_release-macos.yml")["jobs"]["build-darwin-arm64"]
-        wrapper = next(step for step in job["steps"] if step.get("uses") == "./.github/actions/release-darwin-arm64")
-        self.assertEqual(job["outputs"]["rust_version"], f"${{{{ steps.{wrapper['id']}.outputs.rust_version }}}}")
-        action = parser.parse_workflow(str(ROOT / wrapper["uses"] / "action.yml"))
-        bundle = next(step for step in action["runs"]["steps"] if "pack-binary" in step.get("run", ""))
-        self.assertEqual(action["outputs"]["rust_version"]["value"], f"${{{{ steps.{bundle['id']}.outputs.rust_version }}}}")
+    def test_macos_release_composites_hand_over_only_a_bundle_and_its_rust_version(self):
+        for arch, target in (("arm64", ""), ("x64", "--target x86_64-apple-darwin ")):
+            with self.subTest(arch=arch):
+                job = self.workflow("_release-macos.yml")["jobs"][f"build-darwin-{arch}"]
+                wrapper = next(step for step in job["steps"] if step.get("uses") == f"./.github/actions/release-darwin-{arch}")
+                self.assertEqual(job["outputs"]["rust_version"], f"${{{{ steps.{wrapper['id']}.outputs.rust_version }}}}")
+                action = parser.parse_workflow(str(ROOT / wrapper["uses"] / "action.yml"))
+                bundle = next(step for step in action["runs"]["steps"] if "pack-binary" in step.get("run", ""))
+                self.assertEqual(bundle["run"], f'python3 scripts/native-release-artifact.py pack-binary {target}'
+                                                f'--archive "$RUNNER_TEMP/release.tar" --dsym release-dsym/aft-darwin-{arch}-dsym.zip')
+                self.assertEqual(action["outputs"]["rust_version"]["value"], f"${{{{ steps.{bundle['id']}.outputs.rust_version }}}}")
+                # A raw binary would let ad-hoc bytes reach publication around the signing job.
+                uploads = [step["with"]["name"] for step in action["runs"]["steps"] if step.get("uses") == "actions/upload-artifact@v4"]
+                self.assertEqual(uploads, [f"shipped-darwin-{arch}-${{{{ github.sha }}}}"])
 
     def test_macos_npm_smokes_share_card_checks_on_unchanged_shipped_bytes(self):
         job = self.workflow("release.yml")["jobs"]["e2e-darwin-arm64"]
@@ -444,7 +452,7 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
         before = "\n".join(step.get("run", "") for step in steps[:smoke])
         after = "\n".join(step.get("run", "") for step in steps[smoke + 1:])
         self.assertIn("unpack-binary", before)
-        self.assertIn("ck_aft_check_npm_signature target/release/aft", before)
+        self.assertIn("ck_aft_check_release_signature target/release/aft", before)
         self.assertIn("bun run --cwd packages/aft-bridge build", before)
         self.assertIn("verify-binary", after)
         run = steps[smoke]["run"]
@@ -726,7 +734,7 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
                 self.assertIn("pack-binary", commands(build))
                 e2e = jobs[f"e2e-{platform}"]
                 if is_macos:
-                    self.assertEqual(e2e["needs"], "build-macos")
+                    self.assertEqual(e2e["needs"], ["build-macos", "sign-macos"])
                     self.assertEqual(e2e["if"], "needs.build-macos.outputs.darwin_arm64_hold_granted == 'true'")
                     rust = next(step for step in e2e["steps"] if step.get("uses") == "dtolnay/rust-toolchain@stable")
                     self.assertEqual(rust["with"]["toolchain"], "${{ needs.build-macos.outputs.rust_version }}")
@@ -737,7 +745,8 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
                 self.assertNotIn("cargo build", commands(e2e))
                 self.assertIn(harness, commands(e2e))
                 download = next(step for step in e2e["steps"] if step.get("uses") == "actions/download-artifact@v4")
-                self.assertEqual(download["with"]["name"], f"shipped-{platform}-${{{{ github.sha }}}}")
+                stage = "signed" if is_macos else "shipped"
+                self.assertEqual(download["with"]["name"], f"{stage}-{platform}-${{{{ github.sha }}}}")
                 self.assertNotIn("run-id", download["with"])
                 self.assertIn("unpack-binary", commands(e2e))
                 if platform != "darwin-arm64":
@@ -768,10 +777,11 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
                 self.assertNotIn("if", steps[upload_index])
                 self.assertNotIn("continue-on-error", steps[verify_index])
                 self.assertEqual(steps[upload_index]["with"]["name"], f"tested-{platform}-${{{{ github.sha }}}}")
-                self.assertEqual(steps[upload_index]["with"]["path"], "${{ runner.temp }}/shipped-" + platform + "/release.tar")
+                stage = "signed" if platform == "darwin-arm64" else "shipped"
+                self.assertEqual(steps[upload_index]["with"]["path"], f"${{{{ runner.temp }}}}/{stage}-{platform}/release.tar")
                 download = next(step for step in steps if step.get("uses") == "actions/download-artifact@v4")
                 self.assertEqual(download["with"]["path"] + "/release.tar", steps[upload_index]["with"]["path"])
-                for publish in ("publish-npm", "github-release"):
+                for publish in ("publish-npm", "github-release", "installer-assets"):
                     job = jobs[publish]
                     tested_download = next(step for step in job["steps"] if step.get("uses") == "actions/download-artifact@v4" and step.get("with", {}).get("name") == f"tested-{platform}-${{{{ github.sha }}}}")
                     self.assertNotIn("run-id", tested_download["with"])
@@ -779,42 +789,81 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
                     self.assertNotIn("if", verification)
                     self.assertNotIn("continue-on-error", verification)
                     expected_destination = f"packages/npm/{platform}/bin/aft" if publish == "publish-npm" else f"release-assets/aft-{platform}"
-                    if publish == "github-release" and platform == "win32-x64":
+                    if publish != "publish-npm" and platform == "win32-x64":
                         expected_destination = "artifacts/win32-x64/aft.exe"
                     self.assertIn(expected_destination, verification["run"])
                     self.assertNotIn("cargo build", commands(job))
 
     @unittest.skipUnless(shutil.which("npm") and os.name != "nt", "requires release host npm")
-    def test_windows_npm_gate_requires_both_executables_in_each_pack(self):
+    def test_npm_gate_requires_binaries_notices_and_license_in_each_platform_pack(self):
         jobs = self.workflow("release.yml")["jobs"]
-        validate = "node scripts/validate-packages.mjs --check-windows-packs"
+        validate = "node scripts/validate-packages.mjs --check-platform-packs"
         for job in ("rehearse-publish", "publish-npm"):
             self.assertIn(validate, commands(jobs[job]))
 
         scratch = ROOT / "target/scratch"
         scratch.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix="windows-npm-pack-", dir=scratch) as temp:
+        with tempfile.TemporaryDirectory(prefix="platform-npm-pack-", dir=scratch) as temp:
             root = Path(temp)
             manifests = [ROOT / "packages/npm" / platform / "package.json" for platform in PLATFORMS]
             manifests.extend(ROOT / "packages" / package / "package.json" for package in (
                 "aft-bridge", "aft-cli", "opencode-plugin", "pi-plugin",
             ))
-            for source in [ROOT / "scripts/validate-packages.mjs", *manifests]:
+            for source in [ROOT / "LICENSE", *(ROOT / "scripts" / name for name in ("validate-packages.mjs", "stage-npm-notices.py")), *manifests]:
                 destination = root / source.relative_to(ROOT)
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(source, destination)
-            for platform in ("win32-x64", "win32-arm64"):
+            (root / "assets").mkdir()
+            for platform in PLATFORMS:
                 bin_dir = root / "packages/npm" / platform / "bin"
                 bin_dir.mkdir()
-                (bin_dir / "aft.exe").write_bytes(b"fixture binary")
-                (bin_dir / "aft-mxc-launch.exe").write_bytes(b"fixture launcher")
+                windows = platform.startswith("win32-")
+                (bin_dir / ("aft.exe" if windows else "aft")).write_bytes(b"fixture binary")
+                if windows:
+                    (bin_dir / "aft-mxc-launch.exe").write_bytes(b"fixture launcher")
+                with ZipFile(root / "assets" / f"ck-aft-{platform.replace('win32', 'windows')}.zip", "w") as archive:
+                    archive.writestr("THIRD-PARTY-NOTICES.md", f"notices for {platform}")
 
+            result = subprocess.run(validate.split(), cwd=root, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1, result)
+            for platform in PLATFORMS:
+                for name in ("LICENSE", "THIRD-PARTY-NOTICES.md"):
+                    self.assertIn(f"[@cortexkit/aft-{platform}] npm pack is missing nonempty {name}", result.stderr)
+
+            subprocess.run([sys.executable, "scripts/stage-npm-notices.py", "assets"], cwd=root, check=True, capture_output=True)
+            for platform in PLATFORMS:
+                package = root / "packages/npm" / platform
+                self.assertEqual((package / "THIRD-PARTY-NOTICES.md").read_text(), f"notices for {platform}")
+                self.assertEqual((package / "LICENSE").read_bytes(), (ROOT / "LICENSE").read_bytes())
             result = subprocess.run(validate.split(), cwd=root, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             (root / "packages/npm/win32-arm64/bin/aft-mxc-launch.exe").unlink()
             result = subprocess.run(validate.split(), cwd=root, capture_output=True, text=True)
             self.assertEqual(result.returncode, 1, result)
             self.assertIn("[@cortexkit/aft-win32-arm64] npm pack is missing nonempty bin/aft-mxc-launch.exe", result.stderr)
+
+            with ZipFile(root / "assets/ck-aft-linux-x64.zip", "w") as archive:
+                archive.writestr("ck-aft", "a ZIP without notices")
+            result = subprocess.run([sys.executable, "scripts/stage-npm-notices.py", "assets"], cwd=root, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1, result)
+            self.assertIn("ck-aft-linux-x64.zip has no THIRD-PARTY-NOTICES.md", result.stderr)
+
+    def test_npm_jobs_add_the_installer_notices_before_validating_the_packages(self):
+        jobs = self.workflow("release.yml")["jobs"]
+        for job in ("rehearse-publish", "publish-npm"):
+            with self.subTest(job=job):
+                steps = jobs[job]["steps"]
+                names = [step.get("name") for step in steps]
+                download = steps[names.index("Download installer assets for their notices")]
+                self.assertEqual(download["with"], {"name": "installer-assets", "path": "${{ runner.temp }}/installer-assets"})
+                stage = names.index("Add notices and license to the platform packages")
+                self.assertEqual(steps[stage]["run"], 'python3 scripts/stage-npm-notices.py "$RUNNER_TEMP/installer-assets"')
+                validate = next(i for i, step in enumerate(steps) if "--check-platform-packs" in step.get("run", ""))
+                self.assertLess(names.index("Download installer assets for their notices"), stage)
+                self.assertLess(stage, validate)
+                for step in (steps[stage], steps[validate]):
+                    self.assertNotIn("if", step)
+                    self.assertNotIn("continue-on-error", step)
 
     def test_every_path_dependency_of_a_published_crate_is_published_first(self):
         # crates.io refuses a crate whose dependencies it can't resolve, and it
@@ -954,8 +1003,9 @@ class ReleaseRehearsalWorkflowTests(unittest.TestCase):
             "needs.build-macos.outputs.darwin_arm64_hold_granted == 'true' && "
             "needs.build-macos.outputs.darwin_x64_hold_granted == 'true'",
         )
-        required = {name for name in self.jobs if name.startswith(("build-", "e2e-"))}
-        self.assertEqual(set(self.rehearsal["needs"]), required)
+        required = {name for name in self.jobs if name.startswith(("build-", "e2e-", "sign-"))}
+        # The rehearsal packs the notices that the installer ZIPs carry.
+        self.assertEqual(set(self.rehearsal["needs"]), required | {"installer-assets"})
         self.assertNotIn("gate", self.rehearsal["needs"])
         windows_jobs = {"build-win32-arm64", "build-win32-x64", "e2e-win32-x64"}
         self.assertTrue(windows_jobs <= required)
@@ -963,7 +1013,7 @@ class ReleaseRehearsalWorkflowTests(unittest.TestCase):
         for name in required:
             with self.subTest(job=name):
                 job = self.jobs[name]
-                if name not in ("e2e-darwin-arm64", "build-macos"):
+                if name not in ("e2e-darwin-arm64", "build-macos", "sign-macos"):
                     self.assertNotIn("if", job)
                 if name != "build-macos":
                     self.assertNotIn("mac-mini-window", job.get("needs", ()))
@@ -993,10 +1043,11 @@ class ReleaseRehearsalWorkflowTests(unittest.TestCase):
                 self.assertEqual(names.count("Record build provenance"), 1)
                 self.assertLess(names.index("Record build provenance"), names.index("Sync versions from tag"))
 
-    def test_reusable_macos_builds_forward_the_toolchain_and_both_holds(self):
+    def test_reusable_macos_builds_forward_both_toolchains_and_holds(self):
         outputs = self.macos["on"]["workflow_call"]["outputs"]
         self.assertEqual({name: output["value"] for name, output in outputs.items()}, {
             "rust_version": "${{ jobs.build-darwin-arm64.outputs.rust_version }}",
+            "darwin_x64_rust_version": "${{ jobs.build-darwin-x64.outputs.rust_version }}",
             "darwin_arm64_hold_granted": "${{ jobs.build-darwin-arm64.outputs.hold_granted }}",
             "darwin_x64_hold_granted": "${{ jobs.build-darwin-x64.outputs.hold_granted }}",
         })
@@ -1086,11 +1137,13 @@ class ReleaseRehearsalWorkflowTests(unittest.TestCase):
         for name, job in self.runner_jobs.items():
             if name not in self.macos["jobs"] and "github.event_name == 'push'" in job.get("if", ""):
                 continue
-            uploads.extend(step for step in release_steps(job) if step.get("uses") == "actions/upload-artifact@v4")
+            uploads.extend(step for step in release_steps(job) if step.get("uses", "").startswith("actions/upload-artifact@"))
         self.assertGreater(len(uploads), 0)
         for step in uploads:
             with self.subTest(artifact=step["with"]["name"]):
-                self.assertEqual(step["with"]["retention-days"], "${{ github.event_name == 'schedule' && 2 || 90 }}")
+                # People install a rehearsal's finished package, so it outlives the transfers.
+                expected = "14" if step["with"]["name"] == "installer-assets" else "${{ github.event_name == 'schedule' && 2 || 90 }}"
+                self.assertEqual(step["with"]["retention-days"], expected)
 
     def test_crates_dry_run_selects_all_siblings_together_and_verifies_them(self):
         steps = self.rehearsal["steps"]
@@ -1120,16 +1173,15 @@ class ReleaseRehearsalWorkflowTests(unittest.TestCase):
         def transfers(job):
             return [step["with"] for step in job["steps"] if step.get("uses") == "actions/download-artifact@v4"]
         self.assertEqual(transfers(self.rehearsal), transfers(published))
-        for platform in COVERED:
-            name = {"darwin-arm64": "macOS", "win32-x64": "Windows", "linux-x64": "Linux"}[platform]
-            step_name = f"Verify tested {name} binary for npm"
+        for step_name in ("Verify tested macOS binary for npm", "Verify signed macOS x64 binary for npm",
+                          "Verify tested Windows binary for npm", "Verify tested Linux binary for npm"):
             real = next(step["run"] for step in published["steps"] if step.get("name") == step_name)
             dry = next(step["run"] for step in self.rehearsal["steps"] if step.get("name") == step_name)
             self.assertEqual(dry, real)
         run = commands(self.rehearsal)
         self.assertIn("bun run --cwd packages/aft-bridge build", run)
         self.assertIn("bun run --filter '*' build", run)
-        self.assertIn("node scripts/validate-packages.mjs --check-windows-packs", run)
+        self.assertIn("node scripts/validate-packages.mjs --check-platform-packs", run)
         self.assertIn("--candidate --require-platform-artifacts", run)
         pack = next(step["run"] for step in self.rehearsal["steps"] if step.get("name") == "Rehearse every npm package")
         expected = [f"./packages/npm/{platform}" for platform in PLATFORMS if not platform.startswith("win32-")]

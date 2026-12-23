@@ -69,6 +69,9 @@ packages/opencode-plugin/src/__tests__/e2e/fixtures/aft-bin
 # bin/.gitkeep files are tracked so the directory layout stays explicit.
 packages/npm/*/bin/aft
 packages/npm/*/bin/aft.exe
+# scripts/stage-npm-notices.py puts these next to the binary for a release.
+packages/npm/*/LICENSE
+packages/npm/*/THIRD-PARTY-NOTICES.md
 # Ignore everything in .alfonso/ EXCEPT release-notes/ (CI reads from there).
 # Must use `.alfonso/*` rather than `.alfonso/` so git descends into the
 # directory and can re-include nested paths.

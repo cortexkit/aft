@@ -108,7 +108,7 @@ fn issue_if_condition_keeps_the_branch_visible() {
 #[test]
 fn real_redirects_are_checked_without_eating_bracket_arguments() {
     let cwd = Path::new("/workspace/project");
-    // A redirect before a word also gives the argv without it, as written.
+    // A redirect also gives the argv without it, as written.
     for (line, raw, canonical, argv, writes) in [
         (
             "[ a > /outside/output ]",
@@ -121,8 +121,7 @@ fn real_redirects_are_checked_without_eating_bracket_arguments() {
             "[ a ] > /outside/output",
             &["[ a ] > /outside/output"][..],
             "[ a ']'",
-            // The raw text already starts with the whole argv.
-            "",
+            "[ a ]",
             true,
         ),
         (
@@ -150,8 +149,7 @@ fn real_redirects_are_checked_without_eating_bracket_arguments() {
     ] {
         let asks = scan(line, cwd);
         let mut expected = raw.to_vec();
-        expected.push(canonical);
-        expected.extend(Some(argv).filter(|argv| !argv.is_empty()));
+        expected.extend([canonical, argv]);
         assert_bash_patterns(&asks, &expected);
         let paths: Vec<_> = asks
             .iter()

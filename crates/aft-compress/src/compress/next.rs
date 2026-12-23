@@ -1,4 +1,4 @@
-use crate::compress::generic::{dedup_consecutive, middle_truncate, strip_ansi, GenericCompressor};
+use crate::compress::generic::{dedup_consecutive, middle_truncate, strip_ansi};
 use crate::compress::{CompressionResult, Compressor};
 
 const MAX_LINES: usize = 500;
@@ -17,22 +17,19 @@ impl Compressor for NextCompressor {
         output: &str,
         _exit_code: Option<i64>,
     ) -> CompressionResult {
-        compress_next(output).into()
+        compress_next(output)
     }
 }
 
-fn compress_next(output: &str) -> String {
+fn compress_next(output: &str) -> CompressionResult {
     let stripped = strip_ansi(output);
     if has_build_error(&stripped) {
         return finish(&error_block(&stripped));
     }
 
-    let extracted = extract_route_table(&stripped);
-    if extracted.trim().is_empty() {
-        return GenericCompressor::compress_output(&drop_noise(&stripped));
-    }
-
-    finish(&extracted)
+    // Drop only the lines known to be progress. Warnings are printed among
+    // them, before the route table, and a build that exits 0 can have some.
+    finish(&drop_noise(&stripped))
 }
 
 fn command_tokens(command: &str) -> impl Iterator<Item = String> + '_ {
@@ -74,96 +71,49 @@ fn is_error_line(trimmed: &str) -> bool {
         || trimmed.starts_with("SyntaxError:")
 }
 
-fn extract_route_table(output: &str) -> String {
-    let mut kept = Vec::new();
-    let mut in_table = false;
-    let mut saw_table = false;
-
+/// `output` without progress lines and the telemetry notice, and without the
+/// runs of blank lines they leave behind.
+fn drop_noise(output: &str) -> String {
+    let mut kept: Vec<&str> = Vec::new();
     for line in output.lines() {
-        let trimmed = line.trim_start();
-        if !in_table {
-            if trimmed.starts_with("Route (") {
-                in_table = true;
-                saw_table = true;
-                kept.push(line.to_string());
-            }
-            continue;
-        }
-
-        if should_preserve_route_line(trimmed) {
-            kept.push(line.to_string());
-        } else if saw_table && !trimmed.is_empty() {
-            break;
-        } else if trimmed.is_empty() {
-            kept.push(line.to_string());
+        let blank = line.trim().is_empty();
+        let after_blank = kept.last().is_none_or(|last| last.trim().is_empty());
+        if !is_noise_line(line.trim()) && !(blank && after_blank) {
+            kept.push(line);
         }
     }
-
-    trim_blank_edges(kept).join("\n")
-}
-
-fn should_preserve_route_line(trimmed: &str) -> bool {
-    trimmed.starts_with("Route (")
-        || trimmed.starts_with('┌')
-        || trimmed.starts_with('├')
-        || trimmed.starts_with('└')
-        || trimmed.starts_with("+ First Load JS shared by all")
-        || trimmed.starts_with("○  (")
-        || trimmed.starts_with("ƒ  (")
-        || trimmed.starts_with("●  (")
-        || trimmed.starts_with("◐  (")
-        || trimmed.starts_with("λ  (")
-        || trimmed.starts_with("ƒ")
-        || trimmed.starts_with("○")
-        || trimmed.starts_with("●")
-        || trimmed.starts_with("◐")
-        || trimmed.starts_with("λ")
-        || trimmed.starts_with('┬')
-        || trimmed.starts_with('│')
-        || trimmed.starts_with("└ ")
-        || trimmed.starts_with("┌ ")
-        || trimmed.starts_with("├ ")
-        || trimmed.starts_with("└ other shared chunks")
-        || trimmed.starts_with("├ chunks/")
-        || trimmed.starts_with("└ chunks/")
-        || trimmed.starts_with("├ ")
-        || trimmed.starts_with("└ ")
-}
-
-fn drop_noise(output: &str) -> String {
-    output
-        .lines()
-        .filter(|line| !is_noise_line(line.trim()))
-        .collect::<Vec<_>>()
-        .join("\n")
+    kept.join("\n").trim_end().to_string()
 }
 
 fn is_noise_line(trimmed: &str) -> bool {
-    trimmed.starts_with("Attention: Next.js now collects")
-        || trimmed.starts_with("Learn more:")
-        || trimmed.starts_with("▲ Next.js")
-        || trimmed.starts_with("Creating an optimized production build")
-        || trimmed.starts_with("✓ ")
+    [
+        "Attention: Next.js now collects",
+        "This information is used to shape Next.js",
+        "You can learn more, including how to opt-out",
+        "https://nextjs.org/telemetry",
+        "Learn more:",
+        "▲ Next.js",
+        "✓ ",
+    ]
+    .iter()
+    .any(|prefix| trimmed.starts_with(prefix))
+        || (trimmed.ends_with("...")
+            && [
+                "Creating an optimized production build",
+                "Linting and checking validity of types",
+                "Collecting page data",
+                "Collecting build traces",
+                "Generating static pages",
+                "Finalizing page optimization",
+            ]
+            .iter()
+            .any(|prefix| trimmed.starts_with(prefix)))
 }
 
-fn trim_blank_edges(lines: Vec<String>) -> Vec<String> {
-    let start = lines
-        .iter()
-        .position(|line| !line.trim().is_empty())
-        .unwrap_or(lines.len());
-    let end = lines
-        .iter()
-        .rposition(|line| !line.trim().is_empty())
-        .map_or(start, |index| index + 1);
-    lines[start..end].to_vec()
-}
-
-fn finish(input: &str) -> String {
+fn finish(input: &str) -> CompressionResult {
     let deduped = dedup_consecutive(input);
-    crate::compress::line_cut::cap_text_head_tail(
-        &middle_truncate(&deduped, 64 * 1024, 32 * 1024, 32 * 1024),
-        MAX_LINES,
-    )
+    middle_truncate(&deduped, 64 * 1024, 32 * 1024, 32 * 1024)
+        .map_text(|text| crate::compress::line_cut::cap_text_head_tail(text, MAX_LINES))
 }
 
 #[cfg(test)]
@@ -223,6 +173,28 @@ Route (app)                              Size     First Load JS
         assert!(!compressed.contains("telemetry"));
         assert!(!compressed.contains("Next.js 15.2.0"));
         assert!(!compressed.contains("Compiled successfully"));
+    }
+
+    #[test]
+    fn warnings_and_unknown_lines_stay_beside_the_route_table() {
+        let output = sample_success_output()
+            .replace(
+                " ✓ Compiled successfully\n",
+                " ⚠ Compiled with warnings\n\n./src/a.ts\nAttempted import error: 'x' is not exported from './b'.\n\n   Linting and checking validity of types ...\n",
+            )
+            + "\nsitemap: 12 pages\n";
+        let compressed = compress_next(&output);
+
+        assert!(
+            compressed.starts_with(
+                " ⚠ Compiled with warnings\n\n./src/a.ts\nAttempted import error: 'x' is not exported from './b'.\n\nRoute (app)"
+            ),
+            "{compressed}"
+        );
+        assert!(
+            compressed.ends_with("server-rendered on demand\n\nsitemap: 12 pages"),
+            "{compressed}"
+        );
     }
 
     #[test]

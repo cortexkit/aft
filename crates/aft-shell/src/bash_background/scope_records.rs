@@ -26,7 +26,7 @@ pub(crate) fn reread_storage_task_record(record: &TaskRecordRef) -> io::Result<P
     if metadata.task_id != record.task_id {
         return Err(io::Error::other("task record identity changed"));
     }
-    Ok(metadata)
+    Ok(*metadata)
 }
 
 #[cfg(target_os = "linux")]
@@ -198,10 +198,13 @@ pub(crate) fn discover_storage_task_records(
 }
 
 pub fn read_task_at(task: &ResolvedTask) -> io::Result<PersistedTask> {
-    read_task_at_limited(task, None)
+    read_task_at_limited(task, None).map(|metadata| *metadata)
 }
 
-fn read_task_at_limited(task: &ResolvedTask, limit: Option<u64>) -> io::Result<PersistedTask> {
+pub(super) fn read_task_at_limited(
+    task: &ResolvedTask,
+    limit: Option<u64>,
+) -> io::Result<Box<PersistedTask>> {
     let name = match task.paths.layout {
         TaskLayout::Directory => OsString::from(METADATA_FILE),
         TaskLayout::Flat => OsString::from(format!("{}.json", task.paths.task_id)),
@@ -218,14 +221,14 @@ fn read_task_at_limited(task: &ResolvedTask, limit: Option<u64>) -> io::Result<P
 }
 
 pub(super) fn read_task_file(file: &mut File, path: &Path) -> io::Result<PersistedTask> {
-    read_task_file_limited(file, path, None)
+    read_task_file_limited(file, path, None).map(|metadata| *metadata)
 }
 
 fn read_task_file_limited(
     file: &mut File,
     path: &Path,
     limit: Option<u64>,
-) -> io::Result<PersistedTask> {
+) -> io::Result<Box<PersistedTask>> {
     if let Some(limit) = limit {
         if file.metadata()?.len() > limit {
             return Err(io::Error::new(

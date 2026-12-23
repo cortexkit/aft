@@ -8,6 +8,11 @@ use super::GIT_POLICY_COUNTERS;
 #[cfg(any(test, feature = "test-support"))]
 use super::{with_git_policy_test_state, GIT_POLICY_SPAWNS};
 
+/// A shell start holds its checkout's writer lane while it asks Git. Every
+/// caller refuses the start or skips a cache when Git gives no answer, so the
+/// limit ends the wait without loosening the policy.
+const GIT_POLICY_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
 pub(super) fn git_policy_output(
     project_root: &Path,
     args: &[&str],
@@ -66,7 +71,7 @@ pub(super) fn git_policy_output(
     if let Some(checkpoint) = NEXT_GIT_SPAWN_CHECKPOINT.take() {
         checkpoint();
     }
-    child.wait_with_output()
+    aft_base::git_probe::output_within(child, GIT_POLICY_LIMIT)
 }
 
 #[cfg(feature = "test-support")]

@@ -14,6 +14,7 @@ use super::scope::{validate_scope_identity, Answer, ValidatedEnd};
 use super::store::{Store, WriteWait};
 use super::{Code, Refusal, ScopeRole};
 use crate::db::access_grants::ScopeKey;
+use crate::gh_shim::live_owners::{Observed, OwnerList, OwnerView};
 use crate::gh_shim_relay::{facade_reply, GhRelay};
 use crate::gh_shim_ticket::spawn_metadata::{ColdTaskDecoder, ColdTaskMetadata};
 
@@ -695,10 +696,9 @@ impl LaunchContext {
             tokio::time::timeout(
                 Duration::from_secs(6).saturating_sub(started.elapsed()),
                 async {
-                    let mut retry = crate::gh_shim_relay::PreSendRetry::new(
-                        tokio::time::Instant::now()
-                            + Duration::from_secs(6).saturating_sub(started.elapsed()),
-                    );
+                    let deadline = tokio::time::Instant::now()
+                        + Duration::from_secs(6).saturating_sub(started.elapsed());
+                    let mut retry = crate::gh_shim_relay::PreSendRetry::new(deadline);
                     let reply = retry
                         .run(|| {
                             self.service.read_bindings(
@@ -708,7 +708,19 @@ impl LaunchContext {
                             )
                         })
                         .await?;
-                    parse_bindings(&desired, &facade_reply(&reply), agent, &self.seed.session)
+                    if let Some(relay) = self.service.relay() {
+                        relay.describe_again(deadline).await;
+                    }
+                    self.service.refresh_owners(&reply, agent, deadline).await;
+                    let reply = facade_reply(&reply);
+                    match crate::gh_shim::live_owners::for_daemon().view() {
+                        OwnerView::SignedList => {
+                            parse_bindings(&desired, &reply, agent, &self.seed.session)
+                        }
+                        OwnerView::Live(list) => {
+                            parse_live_bindings(list.as_deref(), &reply, agent)
+                        }
+                    }
                 },
             )
             .await
@@ -754,6 +766,45 @@ pub(crate) fn parse_bindings(
     agent: &str,
     _session: &str,
 ) -> Result<BTreeMap<String, Binding>, Refusal> {
+    parse_owned_bindings(desired, true, reply, agent)
+}
+
+/// Read a binding reply while Service Connections decides who owns a
+/// repository. Its rows need no second opinion from the signed list, but they
+/// must all belong to the asking agent. Without a valid list nothing is known
+/// about ownership, so no bot write may start.
+pub(crate) fn parse_live_bindings(
+    list: Option<&OwnerList>,
+    reply: &Value,
+    agent: &str,
+) -> Result<BTreeMap<String, Binding>, Refusal> {
+    let list = list.ok_or_else(|| binding_unverifiable("live_owner_list_unread"))?;
+    parse_owned_bindings(list.owners(), false, reply, agent)
+}
+
+/// Compare the agent a write names with the owner Service Connections lists.
+pub(crate) fn require_live_owner(
+    list: Option<&OwnerList>,
+    repo: &str,
+    requested: Option<&str>,
+) -> Result<(), Refusal> {
+    let owner = list.and_then(|list| list.owner(repo));
+    if owner.is_some() && owner == requested {
+        return Ok(());
+    }
+    Err(binding_refusal(
+        Code::IdentityConflict,
+        "binding_changed",
+        format!("live_owner_mismatch: repository={repo:?} live_agent={owner:?} requested_agent={requested:?}"),
+    ))
+}
+
+fn parse_owned_bindings(
+    desired: &BTreeMap<String, String>,
+    signed_owners: bool,
+    reply: &Value,
+    agent: &str,
+) -> Result<BTreeMap<String, Binding>, Refusal> {
     let invalid = || binding_unverifiable("invalid_binding");
     let reply = reply
         .get("result")
@@ -783,9 +834,13 @@ pub(crate) fn parse_bindings(
             .iter()
             .find(|(key, _)| key.eq_ignore_ascii_case(&repo))
             .map(|(_, value)| value.as_str());
-        if !seen.insert(repo.clone()) || signed != Some(current) || current != agent {
+        if !seen.insert(repo.clone())
+            || (signed_owners && signed != Some(current))
+            || current != agent
+        {
+            let source = if signed_owners { "signed" } else { "live" };
             return Err(binding_refusal(Code::IdentityConflict, "binding_changed", format!(
-                "binding_identity_mismatch: repository={repo:?} signed_agent={signed:?} returned_agent={current:?} launch_agent={agent:?}"
+                "binding_identity_mismatch: repository={repo:?} {source}_agent={signed:?} returned_agent={current:?} launch_agent={agent:?}"
             )));
         }
         if current == agent {
@@ -1023,6 +1078,28 @@ impl Service {
             refusal
         })
     }
+
+    fn relay(&self) -> Option<Arc<crate::gh_shim_relay::GhRelay>> {
+        let runtime = self
+            .runtime
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        runtime.as_ref().and_then(|runtime| runtime.relay.upgrade())
+    }
+
+    /// Read the list of owners again when this binding reply contradicts it.
+    /// A failed read leaves the last known owners in place.
+    pub(crate) async fn refresh_owners(
+        &self,
+        reply: &Value,
+        agent: &str,
+        budget: tokio::time::Instant,
+    ) {
+        if let (Some(relay), Some(observed)) = (self.relay(), Observed::from_reply(reply, agent)) {
+            relay.refresh_owners(&observed, budget).await;
+        }
+    }
+
     pub(crate) async fn reserve(
         &self,
         project: &str,

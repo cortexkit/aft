@@ -5,7 +5,6 @@ import { type ToolDefinition, tool } from "@opencode-ai/plugin";
 import { Effect } from "effect";
 
 import type { AftConfig } from "../../src/config.js";
-import { normalizeToolArgSchemas } from "../../src/normalize-schemas.js";
 import {
   buildAftToolDefinitions,
   registerAftTools,
@@ -180,10 +179,14 @@ describe("OpenCode V2 tool surface", () => {
       aft_inspect: "df2669d92c1bbf5374f93f883c32503ab2c523a031a0fa6b2de6928aeb7e3eb9",
       aft_search: "1c16d12600c7f01d53d239f56b0793504ff09db3a987a723d77444a4f4a2491d",
       aft_conflicts: "3ece160b5ff9deb3348ba49db83947d783422ebd45af048acf06aa977439ae99",
+      bash_status: "bc43da34ca27e32752428c861c265ea904509c8dd72b3dab8630fb7c2212c6a1",
       aft_safety: "fb216b0b379bdc10a59160ecc19c8e4c20877a5941d81619f8754dc80766acdc",
       ast_grep_replace: "5d955a3c9141e89a731506f92df3b871af5e41ccfc3fb1b99b58bcb13f690aa6",
       ast_grep_search: "a42377def7ba5db5c47528aeed0c19f313d88b5f64472460c4cacc683220e67a",
-      bash_watch: "bf6ed9829b462290bf0cceebc5d6fa1fc32682b415dd91e264ad0bb5a4e3b24c",
+      bash_watch: "46a1b962c19591cecce6f6171a9023776fff65796baecd3106eba4dd09e73b27",
+      bash_write: "59e629aac7c0c46fd7638ea7b7797d1100568c945fd1af6370aa81c3f51dd908",
+      edit: "a011e75fdddd5d89679cc9973fa906636913a9f9882323c135acaa76a1051fa8",
+      aft_zoom: "3605f04d538af4f6d16a44c91eabd908eb907bfa4443ccca44d1edf9f64ae86d",
       glob: "098f21a9e94659652e72a51dd8d900c886aeb4ca48d3b641bf5934b69d89d836",
       grep: "4cf3e1b4f5a4dc6e494857e5c5eb613117e35e717b5b24c340e79206ebf272e4",
       patch: "690476f9e9c552b04a4ebb778f137710990b8f87ce996bc74557680abf990f1c",
@@ -309,7 +312,7 @@ describe("OpenCode V2 tool surface", () => {
   });
 
   test("exposes described V2 arguments through Standard JSON Schema without changing validation", async () => {
-    const definition: ToolDefinition = normalizeToolArgSchemas({
+    const definition: ToolDefinition = {
       description: "Read a filePath",
       args: {
         filePath: tool.schema
@@ -322,7 +325,7 @@ describe("OpenCode V2 tool surface", () => {
         limit: tool.schema.number().int().positive().optional().describe("Maximum lines"),
       },
       execute: async () => "ok",
-    });
+    };
     const projected = projectV2Tool("read", definition, LOCATION);
     const input = projected.input;
     const standard = input["~standard"];

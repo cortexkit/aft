@@ -5,6 +5,33 @@ use terminal_proof::{cancel_once, follow, read_proof, saved_proof};
 const QUEUE_WAIT_WRITE_INTERVAL: Duration = Duration::from_secs(1);
 
 impl TaskSink {
+    /// Keep the first reported time for the job. It changes only what replies
+    /// and the copy warning say.
+    pub(super) fn save_inputs_captured(&mut self, at_ms: u64) {
+        let mut db = DeferredDbWrites::new(&self.registry, &self.task);
+        let Ok(mut state) = self.task.lock_state() else {
+            return;
+        };
+        let Some(remote) = state.metadata.remote.as_mut() else {
+            return;
+        };
+        if remote.inputs_copied() {
+            return;
+        }
+        remote.capture_notes.inputs_captured_at_ms = Some(at_ms);
+        if remote.accepted {
+            // Acceptance already noted overlapping commands without this time.
+            runon_capture::store_warning(&self.task, remote);
+        }
+        if let Err(error) = self
+            .registry
+            .persist_task_locked(&self.task, &state.metadata, &mut db)
+        {
+            log::warn!("could not persist the remote input copy time: {error}");
+        }
+        self.task.publish_runon_launch_state(&state);
+    }
+
     pub(super) fn update_admission_progress(&mut self, progress: &Progress) {
         let received_at_ms = admission_now_ms(Some(&self.task.project_root));
         let queue_wait_ms = queue_wait_progress_ms(progress);
@@ -59,13 +86,30 @@ impl TaskSink {
                 log::warn!("could not persist remote admission progress: {error}");
             }
         }
-        if let Some(admission) = admission.filter(|_| {
-            !state.metadata.is_terminal()
-                && state.metadata.remote.as_ref().is_some_and(|r| !r.accepted)
-        }) {
-            // Pre-acceptance progress is neither output nor execution evidence.
-            state.remote_admission_progress = Some(admission);
-            self.task.publish_runon_launch_state(&state);
+        if let Some(admission) = admission {
+            self.show_waiting_line(&mut state, admission);
+        }
+    }
+
+    /// Progress of an accepted job changes only the line that replies show.
+    /// Nothing is saved, so retries, cancellation and time limits, which read
+    /// the saved record, cannot depend on it.
+    pub(super) fn update_accepted_progress(&mut self, progress: &Progress) {
+        let received_at_ms = admission_now_ms(Some(&self.task.project_root));
+        let Some(line) = RemoteAdmissionProgress::from_frame(progress, received_at_ms) else {
+            return;
+        };
+        if let Ok(mut state) = self.task.lock_state() {
+            self.show_waiting_line(&mut state, line);
+        }
+    }
+
+    /// Progress is neither output nor evidence that the command started.
+    fn show_waiting_line(&self, state: &mut BgTaskState, line: RemoteAdmissionProgress) {
+        let line_shown = state.remote_admission_progress.is_some();
+        if line.is_current(&state.metadata, line_shown) {
+            state.remote_admission_progress = Some(line);
+            self.task.publish_runon_launch_state(state);
         }
     }
 }
@@ -112,48 +156,88 @@ pub(super) const ADMISSION_UNCONFIRMED_NOTE: &str =
 /// are no longer admitted that way.
 const QUEUE_WAIT_LIMIT_CAP_S: u64 = 21_600;
 
-/// Windows has one build machine and its queue often takes several hours.
-const WINDOWS_DEFAULT_QUEUE_WAIT_S: u64 = 14_400;
+/// How long a job without an explicit timeout waits for a build machine. The
+/// machines are few on every platform, so a queue can take several hours, and
+/// a job that gives up early starts again at the end of it.
+const DEFAULT_QUEUE_WAIT_S: u64 = 14_400;
 
-/// Bound the default queue wait without duplicating the runner's routing decisions.
-pub(super) fn recovery_queue_wait_allowance(run_timeout: Duration) -> Duration {
-    RUNNER_QUEUE_WAIT_LIMIT.max(run_timeout)
+/// The shortest wait for a job with an explicit timeout. That timeout limits
+/// how long the command runs; a caller who gives a short job a short limit
+/// doesn't mean that it should give up its place in the queue as quickly.
+const MIN_QUEUE_WAIT_S: u64 = 3_600;
+
+/// When the runner's limits for a task's latest submission pass.
+pub(super) struct JobLimits {
+    pub(super) submitted_at_ms: u64,
+    /// The command started by now, or can start until then.
+    pub(super) latest_start_ms: u64,
+    /// AFT saw the command start, so no queue wait is left.
+    pub(super) started: bool,
 }
 
-/// Persisted tasks do not distinguish default from explicit timeouts, so allow
-/// the Windows default even when an explicit timeout may have set a lower limit.
-pub(super) fn task_recovery_queue_wait_allowance(
-    metadata: &PersistedTask,
-    run_timeout: Duration,
-) -> Duration {
-    let allowance = recovery_queue_wait_allowance(run_timeout);
-    if metadata
-        .remote
-        .as_ref()
-        .is_some_and(|remote| remote.requested_platform == Some(Platform::Windows))
-    {
-        allowance.max(Duration::from_secs(WINDOWS_DEFAULT_QUEUE_WAIT_S))
-    } else {
-        allowance
+impl JobLimits {
+    pub(super) fn of(metadata: &PersistedTask, run_timeout: Duration) -> Self {
+        let remote = metadata.remote.as_ref();
+        let submitted_at_ms = remote
+            .and_then(|remote| remote.retry.as_ref())
+            .and_then(|retry| retry.resubmitted_at_ms)
+            .unwrap_or(metadata.started_at);
+        // The saved deadline is the limit AFT sent, plus the grace that callers
+        // add themselves. Without one, the record comes from an AFT that saved
+        // none or from a submission still being sent. Nothing then says which
+        // limit applies, so allow the longest that this timeout can have.
+        let queue_end_ms = remote
+            .and_then(|remote| remote.admission_deadline_ms)
+            .map_or_else(
+                || {
+                    let explicit = run_timeout.as_secs().min(QUEUE_WAIT_LIMIT_CAP_S);
+                    submitted_at_ms.saturating_add(DEFAULT_QUEUE_WAIT_S.max(explicit) * 1000)
+                },
+                |deadline| deadline.saturating_sub(duration_ms(REMOTE_REATTACH_GRACE)),
+            );
+        // AFT can see the start late, after an outage. The queue limit still
+        // bounds the real one.
+        let started_at_ms = remote
+            .and_then(|remote| remote.execution_observed_at_ms)
+            .map(|at| at.min(queue_end_ms.saturating_add(duration_ms(REMOTE_REATTACH_GRACE))));
+        Self {
+            submitted_at_ms,
+            latest_start_ms: started_at_ms.unwrap_or(queue_end_ms),
+            started: started_at_ms.is_some(),
+        }
     }
+
+    /// The queue part of these limits as shown to a reader. For a waiting job
+    /// it is the limit AFT sent, without the moments spent sending it.
+    pub(super) fn queue_wait_ms(&self) -> u64 {
+        let wait_ms = self.latest_start_ms.saturating_sub(self.submitted_at_ms);
+        if self.started {
+            wait_ms
+        } else {
+            wait_ms.saturating_add(30_000) / 60_000 * 60_000
+        }
+    }
+}
+
+/// The queue wait limit of a request. A retry request saved by an older AFT can
+/// name none; the runner then applies its own, which is no longer than this.
+pub(super) fn queue_wait_limit(request: &RunRequest) -> Duration {
+    Duration::from_secs(request.queue_wait_limit_s.unwrap_or(DEFAULT_QUEUE_WAIT_S))
 }
 
 pub(super) fn request_queue_wait_limit_s(
     hard_kill: super::super::super::HardKill,
-    platform: Option<Platform>,
     timeout_seconds: u64,
-) -> Option<u64> {
+) -> u64 {
     match hard_kill {
-        super::super::super::HardKill::After(_) => Some(queue_wait_limit_s(timeout_seconds)),
-        _ if platform == Some(Platform::Windows) => Some(WINDOWS_DEFAULT_QUEUE_WAIT_S),
-        _ => None,
+        super::super::super::HardKill::After(_) => queue_wait_limit_s(timeout_seconds),
+        _ => DEFAULT_QUEUE_WAIT_S,
     }
 }
 
-/// A short runtime should still get the usual chance to find an available
-/// runner. Longer calls wait at most six hours.
+/// The queue wait for a job with this explicit timeout.
 pub(super) fn queue_wait_limit_s(timeout_seconds: u64) -> u64 {
-    timeout_seconds.clamp(RUNNER_QUEUE_WAIT_LIMIT.as_secs(), QUEUE_WAIT_LIMIT_CAP_S)
+    timeout_seconds.clamp(MIN_QUEUE_WAIT_S, QUEUE_WAIT_LIMIT_CAP_S)
 }
 
 impl BgTaskRegistry {
@@ -165,13 +249,6 @@ impl BgTaskRegistry {
         if state.metadata.is_terminal() {
             return;
         }
-        let run_timeout = request
-            .timeout
-            .map_or(DEFAULT_BG_TIMEOUT, Duration::from_secs);
-        let queue_wait = request.queue_wait_limit_s.map_or_else(
-            || recovery_queue_wait_allowance(run_timeout),
-            Duration::from_secs,
-        );
         let now = runner_wall_now_ms(state.metadata.project_root.as_deref());
         let Some(remote) = state.metadata.remote.as_mut() else {
             return;
@@ -182,7 +259,7 @@ impl BgTaskRegistry {
         // Reconnecting to the same job keeps its original window. Fresh
         // dispatches clear the previous deadline with the previous job ID.
         remote.admission_deadline_ms = Some(now.saturating_add(duration_ms(
-            queue_wait.saturating_add(REMOTE_REATTACH_GRACE),
+            queue_wait_limit(request).saturating_add(REMOTE_REATTACH_GRACE),
         )));
         if let Err(error) = self.persist_task_locked(task, &state.metadata, &mut db) {
             crate::slog_warn!(

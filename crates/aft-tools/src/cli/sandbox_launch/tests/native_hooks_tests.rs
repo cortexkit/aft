@@ -97,6 +97,7 @@ fn fallback_hooks_report_permissive_worker_lines_for_both_causes() {
                 format!("write:{r}/home/.ssh"),
                 format!("prefix:{r}/home/cargo/credentials*"),
                 "unix_socket_connect".to_string(),
+                "app_launch".to_string(),
                 "proc_same_uid_exposure".to_string(),
             ];
             hooks.report(&LaunchEvent::LandlockReport {
@@ -113,7 +114,7 @@ fn fallback_hooks_report_permissive_worker_lines_for_both_causes() {
                     ),
                     "sandbox-launch: signal_scope=not_enforced".to_string(),
                     format!(
-                        "sandbox-launch: profile={mode} backend=landlock unenforced=[session_dbus_keyring,read:{r}/home/.ssh,write:{r}/home/.ssh,read:{r}/home/cargo/credentials*,write:{r}/home/cargo/credentials*,operator gh fence: unenforced ({mode} profile)]{SESSION_REASON}"
+                        "sandbox-launch: profile={mode} backend=landlock unenforced=[session_dbus_keyring,read:{r}/home/.ssh,write:{r}/home/.ssh,read:{r}/home/cargo/credentials*,write:{r}/home/cargo/credentials*,app_launch,operator gh fence: unenforced ({mode} profile)]{SESSION_REASON}"
                     ),
                 ],
                 "{mode} {token}"
@@ -177,13 +178,16 @@ fn fallback_hooks_report_strict_lines_for_both_causes() {
             profile: &shared,
             effective_abi: 6,
             required_abi: 3,
-            unenforced: &["proc_same_uid_exposure".to_string()],
+            unenforced: &[
+                "app_launch".to_string(),
+                "proc_same_uid_exposure".to_string(),
+            ],
         });
         assert_eq!(
             hooks.captured.unwrap(),
             [
                 format!("sandbox-launch: profile=strict unenforced=[{token},mask:{r}/outside,read_only_bind:{r}/home/.zshenv] (bubblewrap unavailable; using direct Landlock)"),
-                format!("sandbox-launch: unenforced=[nested_write_deny,socket_deny,sccache_server_unblockable_on_landlock,worktree_git_config_mutable_on_landlock] nested_write_deny_paths=[write:{r}/checkout/.mcp.json,write:{r}/checkout/.git/config] proc_same_uid_exposure=[environ,maps,mem] yama_ptrace_scope=zero_or_unknown"),
+                format!("sandbox-launch: unenforced=[app_launch,nested_write_deny,socket_deny,sccache_server_unblockable_on_landlock,worktree_git_config_mutable_on_landlock] nested_write_deny_paths=[write:{r}/checkout/.mcp.json,write:{r}/checkout/.git/config] proc_same_uid_exposure=[environ,maps,mem] yama_ptrace_scope=zero_or_unknown"),
             ]
         );
     }
@@ -268,7 +272,7 @@ fn inner_failure_hooks_distinguish_a_refusal_from_an_early_exit() {
 }
 
 #[test]
-fn bwrap_core_reports_unenforced_worker_session_bus() {
+fn bwrap_core_reports_only_the_missing_parts_of_the_app_launch_rule() {
     let root = tempfile::tempdir().unwrap();
     for mode in [SandboxMode::Credentials, SandboxMode::Standard] {
         let mut aft = profile(root.path(), mode, false);
@@ -286,17 +290,34 @@ fn bwrap_core_reports_unenforced_worker_session_bus() {
         }
         let worker = reports::mount_line(&translated(&aft), &[]);
         let fence = if mode == SandboxMode::Credentials {
-            "operator gh fence: unenforced (credentials profile),"
+            "operator gh fence: unenforced (credentials profile)"
         } else {
             ""
         };
+        // The mounts hide the session bus, so a worker's line does not name it.
         assert_eq!(
             worker,
-            format!(
-                "sandbox-launch: profile={mode} backend=bwrap unenforced=[{fence}session_dbus_keyring] session_dbus_keyring_reason=Landlock_does_not_mediate_AF_UNIX_connect"
-            )
+            format!("sandbox-launch: profile={mode} backend=bwrap unenforced=[{fence}]")
+        );
+        let missing = ["app_launch", "app_launch_abstract_sockets"].map(String::from);
+        let partial = reports::mount_line(&translated(&aft), &missing);
+        let separator = if fence.is_empty() { "" } else { "," };
+        assert_eq!(
+            partial,
+            format!("sandbox-launch: profile={mode} backend=bwrap unenforced=[app_launch,app_launch_abstract_sockets{separator}{fence}]")
         );
     }
+    let mut strict = profile(root.path(), SandboxMode::Strict, true);
+    strict.linux_mounts = Some(Default::default());
+    let shared = translated(&strict);
+    assert_eq!(
+        reports::inner_landlock_line(&shared, &[]).unwrap(),
+        "sandbox-launch: unenforced=[] nested_write_deny_paths=[]"
+    );
+    assert_eq!(
+        reports::direct_landlock_line(SandboxMode::Strict, false, &shared, &["app_launch".into()]),
+        format!("sandbox-launch: unenforced=[session_dbus_keyring,app_launch] nested_write_deny_paths=[]{SESSION_REASON}")
+    );
 }
 
 #[test]
@@ -341,4 +362,18 @@ fn bubblewrap_refuses_a_gh_fence_the_inner_launcher_would_misreport() {
         aft.worker_gh_fence = fence;
         reports::check_gh_fence_carries(&aft).unwrap();
     }
+}
+
+#[test]
+fn hooks_print_nothing_for_files_that_stay_as_they_are() {
+    let root = tempfile::tempdir().unwrap();
+    let aft = profile(root.path(), SandboxMode::Strict, false);
+    let skipped = ["user_owned_file_masked:/etc/ssh/a.conf".to_string()];
+    let event = LaunchEvent::UserOwnedFilesSkipped { skipped: &skipped };
+    let mut outer = hooks(&aft, Vec::new());
+    outer.report(&event);
+    assert!(outer.captured.unwrap().is_empty());
+    let mut inner = InnerHooks::default();
+    inner.report(&event);
+    assert!(inner.staged.is_empty());
 }

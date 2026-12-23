@@ -294,9 +294,10 @@ fn append_tool_reports_written_bytes_when_post_format_read_fails() {
         &formatter,
         br##"#!/bin/sh
 if [ "$1" = "--version" ]; then echo "biome 2.0.0"; exit 0; fi
-for file in "$@"; do :; done
-cp "$file" "$file.observed"
-rm "$file"
+for file in "$@"; do file="${file#--stdin-file-path=}"; done
+sed '/^$/d' > "$file.observed"
+printf '\377' > "$file"
+cat "$file.observed"
 "##,
     )
     .unwrap();
@@ -335,7 +336,8 @@ rm "$file"
         )),
         content
     );
-    assert!(!target.exists());
+    // Someone replaced the file with bytes that can't be read back as text.
+    assert_eq!(fs::read(&target).unwrap(), b"\xff");
     assert_eq!(response["success"], true, "{response:#}");
     assert_eq!(response["bytes_written"], content.len(), "{response:#}");
     assert!(response["syntax_valid"].is_null(), "{response:#}");

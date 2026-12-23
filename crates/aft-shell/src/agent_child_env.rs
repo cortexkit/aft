@@ -15,6 +15,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::config::Config;
 
+#[cfg(unix)]
+pub(crate) mod cargo_git_fetch;
 pub(crate) mod gradle_home;
 pub(crate) use gradle_home::launcher_environment;
 mod launch_names;
@@ -733,12 +735,25 @@ const SECRET_PROXY_GIT_KEYS: [&str; 5] = [
     "http.proxyAuthMethod",
 ];
 
+/// Added for a verified Git for Windows, which by default uses the Windows TLS
+/// library (Schannel). Unless Git's configuration names that backend, Schannel
+/// requires a revocation answer, which the per-call CA can't give. Once it is named,
+/// Git ignores the CA bundle unless told to use it. `best-effort` is Git's own
+/// default for the named backend: it accepts a missing revocation answer and still
+/// rejects a certificate known to be revoked.
+const SCHANNEL_GIT_SETTINGS: [(&str, &str); 3] = [
+    ("http.sslBackend", "schannel"),
+    ("http.schannelUseSSLCAInfo", "true"),
+    ("http.schannelCheckRevoke", "best-effort"),
+];
+
 /// Append per-call Git transport settings after existing Git configuration entries.
 /// These values are injected at exec only, never into the persisted task payload.
 pub(crate) fn append_secret_proxy_git_config(
     environment: &mut HashMap<String, String>,
     proxy: &str,
     bundle: &Path,
+    schannel: bool,
 ) {
     environment.retain(|name, _| {
         !name.eq_ignore_ascii_case("GIT_ASKPASS") && !name.eq_ignore_ascii_case("SSH_ASKPASS")
@@ -747,15 +762,21 @@ pub(crate) fn append_secret_proxy_git_config(
     let count = git_config_count(environment).unwrap_or(0);
     // Git's default waits for a challenge. The call already has its proxy
     // credentials, so send Basic on the first CONNECT instead of retrying.
-    let values = [proxy, &bundle.to_string_lossy(), "", "", "basic"];
-    for (offset, (key, value)) in SECRET_PROXY_GIT_KEYS.into_iter().zip(values).enumerate() {
+    let bundle = bundle.to_string_lossy();
+    let values = [proxy, &bundle, "", "", "basic"];
+    let settings = SECRET_PROXY_GIT_KEYS
+        .into_iter()
+        .zip(values)
+        .chain(SCHANNEL_GIT_SETTINGS.into_iter().filter(|_| schannel))
+        .collect::<Vec<_>>();
+    for (offset, &(key, value)) in settings.iter().enumerate() {
         let index = count + offset;
         environment.insert(format!("GIT_CONFIG_KEY_{index}"), key.into());
         environment.insert(format!("GIT_CONFIG_VALUE_{index}"), value.into());
     }
     environment.insert(
         "GIT_CONFIG_COUNT".into(),
-        (count + SECRET_PROXY_GIT_KEYS.len()).to_string(),
+        (count + settings.len()).to_string(),
     );
     environment.insert("AFT_MANAGED_GIT_PROXY".into(), count.to_string());
 }
@@ -789,6 +810,24 @@ fn remove_managed_git_config<V: AsRef<std::ffi::OsStr> + From<String> + Clone>(
     if managed_proxy.is_some() {
         environment.remove("GIT_TERMINAL_PROMPT");
     }
+    let schannel = managed_proxy
+        .map(|start| start + proxy_len)
+        .is_some_and(|start| {
+            SCHANNEL_GIT_SETTINGS
+                .iter()
+                .enumerate()
+                .all(|(offset, (key, _))| {
+                    environment
+                        .get(&format!("GIT_CONFIG_KEY_{}", start + offset))
+                        .is_some_and(|name| name.as_ref() == std::ffi::OsStr::new(key))
+                })
+        });
+    let proxy_len = proxy_len
+        + if schannel {
+            SCHANNEL_GIT_SETTINGS.len()
+        } else {
+            0
+        };
     let mut entries = Vec::new();
     for index in 0..count {
         if managed_proxy.is_some_and(|start| (start..start + proxy_len).contains(&index)) {
@@ -2822,6 +2861,7 @@ mod tests {
             "recovery.rs",
             "replay_memo.rs",
             "saved_delivery.rs",
+            "saved_task_scan.rs",
             "scope_control.rs",
             "session_cleanup.rs",
             "session_stop.rs",
@@ -3779,7 +3819,7 @@ mod tests {
 
     #[test]
     fn local_proxy_git_config_appends_with_or_without_co_author() {
-        for co_author in [false, true] {
+        for (co_author, schannel) in [(false, false), (true, false), (false, true), (true, true)] {
             let storage = tempfile::tempdir().unwrap();
             let mut environment = HashMap::from([
                 ("GIT_CONFIG_COUNT".into(), "1".into()),
@@ -3797,19 +3837,26 @@ mod tests {
                 &mut environment,
                 "http://per-call-proxy",
                 Path::new("/public/ca.pem"),
+                schannel,
             );
-            assert_eq!(environment["GIT_CONFIG_COUNT"], (offset + 5).to_string());
-            assert_eq!(environment["GIT_CONFIG_VALUE_0"], "Original");
-            for (index, (key, value)) in [
+            let mut expected = vec![
                 ("http.proxy", "http://per-call-proxy"),
                 ("http.sslCAInfo", "/public/ca.pem"),
                 ("credential.helper", ""),
                 ("core.askPass", ""),
                 ("http.proxyAuthMethod", "basic"),
-            ]
-            .into_iter()
-            .enumerate()
-            {
+            ];
+            if schannel {
+                expected.push(("http.sslBackend", "schannel"));
+                expected.push(("http.schannelUseSSLCAInfo", "true"));
+                expected.push(("http.schannelCheckRevoke", "best-effort"));
+            }
+            assert_eq!(
+                environment["GIT_CONFIG_COUNT"],
+                (offset + expected.len()).to_string()
+            );
+            assert_eq!(environment["GIT_CONFIG_VALUE_0"], "Original");
+            for (index, &(key, value)) in expected.iter().enumerate() {
                 assert_eq!(
                     environment[&format!("GIT_CONFIG_KEY_{}", offset + index)],
                     key
@@ -3827,7 +3874,7 @@ mod tests {
                     .keys()
                     .filter(|key| key.starts_with("GIT_CONFIG_KEY_"))
                     .count(),
-                offset + 5
+                offset + expected.len()
             );
         }
     }
@@ -3840,14 +3887,17 @@ mod tests {
             ("GIT_CONFIG_KEY_0".into(), "http.proxy".into()),
             ("GIT_CONFIG_VALUE_0".into(), "user-proxy".into()),
         ]);
-        let mut inherited = original.clone();
-        append_secret_proxy_git_config(
-            &mut inherited,
-            "http://per-call-token@127.0.0.1:1",
-            Path::new("/call/git-trust.pem"),
-        );
-        remove_managed_git_config(&mut inherited, storage.path());
-        assert_eq!(inherited, original);
+        for schannel in [false, true] {
+            let mut inherited = original.clone();
+            append_secret_proxy_git_config(
+                &mut inherited,
+                "http://per-call-token@127.0.0.1:1",
+                Path::new("/call/git-trust.pem"),
+                schannel,
+            );
+            remove_managed_git_config(&mut inherited, storage.path());
+            assert_eq!(inherited, original);
+        }
     }
 
     #[test]

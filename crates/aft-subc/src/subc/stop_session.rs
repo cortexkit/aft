@@ -1044,22 +1044,27 @@ pub(super) fn spawn_bash_kill_scope(
     let frame = frame.clone();
     let executor = Arc::clone(executor);
     let metrics = Arc::clone(metrics);
+    let mut steps =
+        crate::commands::bash_kill_scope::KillScopeSteps::since(std::time::Instant::now());
     // Signal grace periods and remote cancellation must not hold the frame loop.
     tokio::spawn(async move {
         let _response_task = ResponseTaskGuard::new(&metrics);
         let result = tokio::task::spawn_blocking(move || {
+            steps.mark("queue");
             let registries = executor
                 .actor_contexts()
                 .iter()
                 .map(|ctx| ctx.bash_background().clone())
                 .collect::<Vec<_>>();
+            steps.mark("registries");
             // Projects not bound since the module started hold their saved
             // tasks only on disk, under the module's storage root.
-            crate::commands::bash_kill_scope::handle_bash_kill_scope_with_saved_tasks(
+            crate::commands::bash_kill_scope::handle_bash_kill_scope_timed(
                 params,
                 principal.as_ref(),
                 &registries,
                 Some(&storage_dir),
+                steps,
             )
         })
         .await

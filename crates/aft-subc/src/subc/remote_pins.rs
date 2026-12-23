@@ -114,9 +114,12 @@ pub(in crate::subc) fn validate(
         .unwrap()
         .entry(matched.schema_digest.clone())
         .or_insert_with(|| {
-            Arc::new(
-                jsonschema::validator_for(&matched.input_schema).expect("embedded schema is valid"),
-            )
+            crate::subc::memory_owners::schema_memory::measured(|| {
+                Arc::new(
+                    jsonschema::validator_for(&matched.input_schema)
+                        .expect("embedded schema is valid"),
+                )
+            })
         })
         .clone();
     if let Some(error) = validator.iter_errors(&call.arguments).next() {

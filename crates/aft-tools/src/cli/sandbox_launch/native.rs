@@ -20,6 +20,8 @@ use std::process::ExitCode;
 
 #[cfg(target_os = "linux")]
 mod reports;
+#[cfg(target_os = "linux")]
+mod session_env;
 
 /// The shared launcher re-executes this binary inside bubblewrap with this
 /// subcommand, followed by its own `--bwrap-inner` arguments.
@@ -37,7 +39,7 @@ pub(super) fn launch(
     let backend = NativeBackend::current();
     let translated = native_profile::native_profile(profile, backend)
         .map_err(SandboxLaunchError::unavailable)?;
-    let rules = native_profile::local_secret_rules(profile, backend)
+    let rules = native_profile::optional_rules(profile, backend)
         .map_err(SandboxLaunchError::unavailable)?;
     let keep = PASSED_DESCRIPTORS
         .into_iter()
@@ -50,7 +52,7 @@ pub(super) fn launch(
         .filter(|&fd| fd >= 3 && descriptor_open(fd))
         .into_iter()
         .collect::<Vec<_>>();
-    let profile_fd = stage_profile(&translated, rules.as_ref()).map_err(|error| {
+    let profile_fd = stage_profile(&translated, &rules).map_err(|error| {
         SandboxLaunchError::unavailable(format!("cannot stage the sandbox profile: {error}"))
     })?;
     let mut argv: Vec<OsString> = vec!["--profile-fd".into(), profile_fd.to_string().into()];
@@ -61,6 +63,8 @@ pub(super) fn launch(
     argv.push("--".into());
     argv.extend(args.command.iter().cloned());
     let mut hooks = OuterHooks::new(profile, &translated);
+    #[cfg(target_os = "linux")]
+    session_env::set_for_planning(profile);
     // SAFETY: `aft sandbox-launch` runs before logging, threads or any other
     // startup, and owns every inherited descriptor. The staged profile and
     // the failure channel are raw descriptors that no Rust object owns.
@@ -138,15 +142,12 @@ fn descriptor_open(fd: RawFd) -> bool {
 /// file, so it never appears in a process listing or on a stable path.
 fn stage_profile(
     profile: &native::SandboxProfile,
-    rules: Option<&native::SandboxOptionalRules>,
+    rules: &native::SandboxOptionalRules,
 ) -> std::io::Result<RawFd> {
     use std::io::{Seek, Write};
     use std::os::fd::IntoRawFd;
     let mut file = anonymous_file()?;
-    match rules {
-        Some(rules) => serde_json::to_writer(&mut file, &rules.with_profile(profile))?,
-        None => serde_json::to_writer(&mut file, profile)?,
-    }
+    serde_json::to_writer(&mut file, &rules.with_profile(profile))?;
     file.flush()?;
     file.rewind()?;
     Ok(file.into_raw_fd())
@@ -351,12 +352,15 @@ impl LaunchHooks for OuterHooks<'_> {
             verify_canaries(native_profile::canary_paths(self.profile))
         }
         #[cfg(target_os = "linux")]
-        verify_canaries(
-            checks
-                .must_be_denied
-                .iter()
-                .chain(checks.denied_when_mounts_apply.into_iter().flatten()),
-        )
+        {
+            session_env::restore_for_target();
+            verify_canaries(
+                checks
+                    .must_be_denied
+                    .iter()
+                    .chain(checks.denied_when_mounts_apply.into_iter().flatten()),
+            )
+        }
     }
 
     fn on_failure(&mut self, error: &LaunchError) -> ExitCode {
@@ -428,6 +432,7 @@ impl LaunchHooks for InnerHooks {
     }
 
     fn after_apply(&mut self, checks: &AppliedChecks<'_>) -> Result<(), HookError> {
+        session_env::restore_for_target();
         verify_canaries(
             checks
                 .must_be_denied

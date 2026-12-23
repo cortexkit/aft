@@ -2,7 +2,7 @@ use super::{native_profile, render_profile, NativeBackend, SandboxProfile};
 use aft::config::SandboxMode;
 use aft::local_secret::{helper::Listener, refusal::Program};
 use aft::sandbox_profile::{LocalSecretProfile, LocalSecretProxy};
-use aft::sandbox_spawn::native_profile::local_secret_rules;
+use aft::sandbox_spawn::native_profile::optional_rules;
 use cortexkit_sandbox::test_support::render_seatbelt_v2;
 use std::path::Path;
 use std::sync::Arc;
@@ -30,17 +30,35 @@ fn listener(parent: &Path) -> Listener {
 }
 
 #[test]
-fn local_secret_ordinary_profiles_keep_their_v1_seatbelt_bytes() {
+fn ordinary_profiles_add_only_the_app_launch_rule_to_their_seatbelt_bytes() {
     let legacy = r#"{"v":7,"mode":"strict","worker_jail":false,"deny_prefixes":[],"data_policy":{"deny":[],"read_allow":[],"write_allow":[]},"writable_roots":[],"write_deny":[],"write_deny_nested":[],"read_allow":[],"read_allow_listed":[],"read_deny":[],"socket_deny":[],"cache_roots":[],"temp_dir":"/policy"}"#;
     let mut profile: SandboxProfile = serde_json::from_str(legacy).unwrap();
+    let ordinary = |profile: &SandboxProfile| {
+        let rules = optional_rules(profile, NativeBackend::Seatbelt).unwrap();
+        let native = native_profile(profile, NativeBackend::Seatbelt).unwrap();
+        (render_seatbelt_v2(&native, &rules, &[]).unwrap(), rules)
+    };
+    let mut expected = cortexkit_sandbox::SandboxOptionalRules::default();
+    expected.deny_app_launch = true;
+    profile.temp_dir = std::env::temp_dir().canonicalize().unwrap();
+    let base = render_profile(&profile).unwrap();
+    assert_eq!(
+        ordinary(&profile),
+        (
+            format!("{base}(deny lsopen)\n(deny appleevent-send)\n"),
+            expected.clone()
+        )
+    );
+    profile.temp_dir = "/policy".into();
     assert_eq!(render_profile(&profile).unwrap(), "(version 1)\n(allow default)\n(deny file-write*)\n(allow file-write* (literal \"/dev/null\"))\n(allow file-write* (subpath \"/policy\"))\n(deny mach-lookup (global-name \"com.apple.SecurityServer\"))\n(deny mach-lookup (global-name \"com.apple.securityd.xpc\"))\n(deny mach-lookup (global-name \"com.apple.securityd.systemkeychain\"))\n");
     profile.socket_deny.push("/protected.sock".into());
     profile.loopback_tcp_connect_deny.push(45679);
     for mode in [SandboxMode::Standard, SandboxMode::Credentials] {
         profile.mode = mode;
-        assert!(local_secret_rules(&profile, NativeBackend::Seatbelt)
-            .unwrap()
-            .is_none());
+        assert_eq!(
+            optional_rules(&profile, NativeBackend::Seatbelt).unwrap(),
+            expected
+        );
         assert_eq!(
             render_profile(&profile).unwrap(),
             "(version 1)\n(allow default)\n(deny network-outbound (path \"/protected.sock\"))\n(deny mach-lookup (global-name \"com.apple.SecurityServer\"))\n(deny mach-lookup (global-name \"com.apple.securityd.xpc\"))\n(deny mach-lookup (global-name \"com.apple.securityd.systemkeychain\"))\n",
@@ -104,14 +122,13 @@ fn local_secret_seatbelt_v2_pins_ssh_and_git_rules() {
             profile.local_secret = Some(LocalSecretProfile {
                 helper_socket,
                 proxy,
+                ..Default::default()
             });
             let mut native = native_profile(&profile, NativeBackend::Seatbelt).unwrap();
             if git {
                 native.network = NetworkPolicy::Off;
             }
-            let rules = local_secret_rules(&profile, NativeBackend::Seatbelt)
-                .unwrap()
-                .unwrap();
+            let rules = optional_rules(&profile, NativeBackend::Seatbelt).unwrap();
             let rendered = render_seatbelt_v2(&native, &rules, &[]).unwrap();
             assert_eq!(rendered.contains(&nested_deny), ssh, "{mode}: {rendered}");
             assert!(rendered.contains(&socket_deny), "{mode}: {rendered}");
@@ -131,6 +148,10 @@ fn local_secret_seatbelt_v2_pins_ssh_and_git_rules() {
                 "{mode}: {rendered}"
             );
             assert_eq!(rendered.ends_with(&ca_rules), git, "{mode}: {rendered}");
+            assert!(
+                rendered.contains("(deny lsopen)\n(deny appleevent-send)\n"),
+                "{mode}: {rendered}"
+            );
         }
     }
 }
@@ -159,6 +180,7 @@ fn local_secret_linux_does_not_drop_a_declared_loopback_deny() {
             port: 45678,
             ca_bundle: bundle,
         }),
+        ..Default::default()
     });
     assert_eq!(
         native_profile(&profile, NativeBackend::Linux).unwrap_err(),
@@ -166,9 +188,12 @@ fn local_secret_linux_does_not_drop_a_declared_loopback_deny() {
     );
     profile.loopback_tcp_connect_deny.clear();
     assert!(native_profile(&profile, NativeBackend::Linux).is_ok());
-    assert!(local_secret_rules(&profile, NativeBackend::Linux)
-        .unwrap()
-        .is_none());
+    let mut expected = cortexkit_sandbox::SandboxOptionalRules::default();
+    expected.deny_app_launch = true;
+    assert_eq!(
+        optional_rules(&profile, NativeBackend::Linux).unwrap(),
+        expected
+    );
 }
 
 #[cfg(target_os = "macos")]
@@ -256,6 +281,7 @@ fn native_seatbelt_local_secret_enforces_socket_proxy_and_ca_policy() {
             port: proxy.local_addr().unwrap().port(),
             ca_bundle: ca.clone(),
         }),
+        ..Default::default()
     });
     let run = |cmd: &mut Command, case| {
         let alias = Path::new("/").join(other.endpoint().strip_prefix("/private").unwrap());
@@ -304,9 +330,7 @@ fn native_seatbelt_local_secret_enforces_socket_proxy_and_ca_policy() {
         let mut native = native_profile(&profile, NativeBackend::Seatbelt).unwrap();
         native.network = cortexkit_sandbox::NetworkPolicy::Off;
         native.loopback_tcp_connect_deny.clear();
-        let rules = local_secret_rules(&profile, NativeBackend::Seatbelt)
-            .unwrap()
-            .unwrap();
+        let rules = optional_rules(&profile, NativeBackend::Seatbelt).unwrap();
         let rendered = root.path().join("network-off.sb");
         fs::write(&rendered, render_seatbelt_v2(&native, &rules, &[]).unwrap()).unwrap();
         run(
@@ -354,6 +378,7 @@ fn native_seatbelt_local_secret_unavailable_resources_refuse_before_exec() {
             LocalSecretProfile {
                 helper_socket: Some(root.join("aft-secret-missing/agent.sock")),
                 proxy: None,
+                ..Default::default()
             },
         ),
         (
@@ -364,6 +389,7 @@ fn native_seatbelt_local_secret_unavailable_resources_refuse_before_exec() {
                     port: 45678,
                     ca_bundle: root.join("missing.pem"),
                 }),
+                ..Default::default()
             },
         ),
         (
@@ -371,6 +397,7 @@ fn native_seatbelt_local_secret_unavailable_resources_refuse_before_exec() {
             LocalSecretProfile {
                 helper_socket: Some(wrong_shape),
                 proxy: None,
+                ..Default::default()
             },
         ),
     ] {

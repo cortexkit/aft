@@ -19,7 +19,7 @@ from "ran but partial":
   - `scope_warnings`, `no_files_matched_scope` — paths/globs that resolved to zero files
 - **Side-effect skips** — when the main work succeeded but a non-essential post-step was
   skipped, the response carries a `<step>_skipped_reason`. Approved values:
-  - `format_skipped_reason`: `unsupported_language` | `no_formatter_configured` | `formatter_not_installed` | `formatter_excluded_path` | `timeout` | `error`
+  - `format_skipped_reason`: `unsupported_language` | `no_formatter_configured` | `formatter_not_installed` | `formatter_excluded_path` | `file_changed` | `file_deleted` | `timeout` | `error`
   - `validate_skipped_reason`: `unsupported_language` | `no_checker_configured` | `checker_not_installed` | `timeout` | `error`
 
 ### When an index is off or still building
@@ -202,7 +202,7 @@ The main editing tool. Mode is determined by which parameters you pass:
 
 Matching uses a 4-pass fuzzy fallback: exact match first, then trailing-whitespace trim, then
 both-ends trim, then Unicode normalization. Returns an error if multiple matches exist — use
-`occurrence: N` (0-indexed) to pick one, or `replaceAll: true` to replace all.
+`occurrence: N` (1-based) to pick one, or `replaceAll: true` to replace all.
 
 **Symbol replace** — pass `path` + `symbol` + `content`:
 
@@ -237,6 +237,11 @@ To edit multiple files, make parallel `edit` calls in one response.
 ```json
 { "path": "src/**/*.ts", "oldString": "oldName", "newString": "newName", "replaceAll": true }
 ```
+
+A glob replaces every match in every file, so `occurrence` isn't accepted with one.
+
+Matching files in `.git`, and files your ignore rules cover, are left out. The reply says how many;
+name an exact path to edit one of them.
 
 **Append to file** — pass `path` + `appendContent`:
 
@@ -274,7 +279,9 @@ abort). A move hunk never deletes the source unless the destination write succee
 *** End Patch
 ```
 
-Context anchors (`@@`) use fuzzy matching to handle whitespace and Unicode differences.
+Context anchors (`@@`) and hunk lines use fuzzy matching to handle whitespace and Unicode
+differences. When a hunk matches only that way, context lines keep the file's own text, added
+lines move to the file's indentation if it differs by one clear prefix, and the reply says so.
 Diagnostics surface through the AFT status bar and `aft_inspect` (or inline on every edit with `lsp.diagnostics_on_edit: true`).
 
 With `validate_on_edit: "full"` (or a binary request's `validate: "full"` override),
@@ -317,6 +324,8 @@ recommended tool surface; experimental flags gate advanced behavior, not the too
 | `runon` | string | Run on a remote build server: `linux` (2 vCPUs), or `linux,Nc` for N vCPUs such as `linux,8c`; add ",net" for outbound internet (offline by default). `windows` runs the command in Git Bash on a Windows build machine (no vCPU or network options). `macos` sends the command to a macOS machine for builds and tests that need macOS (no vCPU or network options). |
 
 Runner heads and daemon-stamped workers are offered `escape_sandbox` on macOS and Linux when their shell uses a sandbox. The tool list reflects the sandbox level when the session fetches it; a call is still refused if the sandbox has since been turned off. The plugins register their schema using the head's sandbox level; plugin-hosted subagents cannot file approval cards.
+
+On macOS and Linux, `bash` refuses `pkill`, `killall` and `kill` commands that would end far more programs than meant, before anything runs, with code `unsafe_kill_refused`: a pattern with fewer than three literal characters, every program of the user, or, on macOS, a `pkill` option after the first pattern. The check applies to every session and to `escape_sandbox`, but not to `runon` jobs or PowerShell.
 
 For calls admitted under the `worker` catalog preset, AFT sets `NEXTEST_TEST_THREADS` and `RUST_TEST_THREADS` for local bash children only when the private budget file `../.cargo/alfonso-test-threads` exists and contains a decimal integer from 1 through 256 followed by a newline. If the file is missing, unreadable, or invalid, AFT injects neither variable. Existing inherited or per-call values take precedence, and shell command prefixes still override them; head sessions and unscoped plugin worker flags receive no injected budget, and exec-remote requests never carry these variables.
 

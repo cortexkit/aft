@@ -7,6 +7,11 @@ use std::path::{Path, PathBuf};
 #[cfg(target_os = "macos")]
 mod macos_acl;
 
+#[cfg(all(unix, any(test, feature = "test-support")))]
+mod test_trust_anchor;
+#[cfg(all(unix, any(test, feature = "test-support")))]
+pub use test_trust_anchor::{verify_path_with_test_trust_anchor, TestTrustAnchor};
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FileIdentity {
     pub device: u64,
@@ -52,6 +57,7 @@ impl TrustedBinary {
                     let image = super::caller::copy_fixture_image(
                         &source,
                         &directory.path().join("trusted-image"),
+                        directory.path(),
                     );
                     (directory, image)
                 })
@@ -163,6 +169,29 @@ pub fn verify_path_with_policy(
     allow_user_owned: bool,
     user_owned_prefix: Option<&Path>,
 ) -> Result<TrustedBinary, Refusal<'static>> {
+    verify_path_impl(
+        original,
+        invoking_uid,
+        writable_roots,
+        program,
+        allow_user_owned,
+        user_owned_prefix,
+        #[cfg(all(unix, any(test, feature = "test-support")))]
+        None,
+    )
+}
+
+fn verify_path_impl(
+    original: &Path,
+    invoking_uid: u32,
+    writable_roots: &[PathBuf],
+    program: Program,
+    allow_user_owned: bool,
+    user_owned_prefix: Option<&Path>,
+    #[cfg(all(unix, any(test, feature = "test-support")))] test_trust_anchor: Option<
+        &TestTrustAnchor,
+    >,
+) -> Result<TrustedBinary, Refusal<'static>> {
     let path = original;
     #[cfg(unix)]
     {
@@ -171,6 +200,12 @@ pub fn verify_path_with_policy(
             return Err(unverified(program));
         }
         let path = path.canonicalize().map_err(|_| unverified(program))?;
+        #[cfg(all(unix, any(test, feature = "test-support")))]
+        if let Some(anchor) = test_trust_anchor {
+            if !anchor.admits(original, &path, invoking_uid) {
+                return Err(unverified(program));
+            }
+        }
         let mut roots = Vec::new();
         for root in writable_roots {
             if !root.is_absolute() {
@@ -188,6 +223,10 @@ pub fn verify_path_with_policy(
             return Err(unverified(program));
         }
         for ancestor in original.ancestors().chain(path.ancestors()) {
+            #[cfg(all(unix, any(test, feature = "test-support")))]
+            if test_trust_anchor.is_some_and(|anchor| anchor.is_above(ancestor)) {
+                continue;
+            }
             #[cfg(target_os = "macos")]
             if !macos_acl::is_safe(ancestor) {
                 return Err(unverified(program));
@@ -239,8 +278,9 @@ pub(super) fn verify_readonly_for_test(
     path: &Path,
     uid: u32,
     program: Program,
+    anchor: Option<&TestTrustAnchor>,
 ) -> Result<TrustedBinary, Refusal<'static>> {
-    verify_path_with_policy(path, uid, &[], program, true, None)
+    verify_path_impl(path, uid, &[], program, true, None, anchor)
 }
 
 #[cfg(all(test, unix))]
@@ -284,11 +324,9 @@ mod tests {
     fn fixture() -> tempfile::TempDir {
         let scratch = aft_base::test_support::manifest_dir().join("../../target/scratch");
         std::fs::create_dir_all(&scratch).unwrap();
-        for directory in [scratch.parent().unwrap(), &scratch] {
-            std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
         tempfile::Builder::new()
             .prefix("trusted-binary-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir_in(scratch)
             .unwrap()
     }
@@ -313,11 +351,12 @@ mod tests {
     fn trusted_binary_accepts_user_owned_homebrew_layout_and_records_identity() {
         let root = fixture();
         let path = binary(root.path());
+        let anchor = TestTrustAnchor::new(root.path()).unwrap();
         let trusted = resolve_with(
             OsStr::new("ssh"),
             path.parent().unwrap().as_os_str(),
             &std::env::current_dir().unwrap(),
-            |candidate| verify_readonly_for_test(candidate, uid(), PROGRAM),
+            |candidate| verify_readonly_for_test(candidate, uid(), PROGRAM, Some(&anchor)),
             PROGRAM,
         )
         .unwrap();
@@ -333,9 +372,33 @@ mod tests {
     }
 
     #[test]
+    fn trusted_binary_test_anchor_ignores_only_ancestors_above_it() {
+        let parent = tempfile::tempdir().unwrap();
+        let private = parent.path().join("private");
+        std::fs::create_dir(&private).unwrap();
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(parent.path(), std::fs::Permissions::from_mode(0o770)).unwrap();
+        let path = binary(&private);
+
+        assert!(verify_path_with_policy(&path, uid(), &[], PROGRAM, true, None).is_err());
+        let anchor = TestTrustAnchor::new(&private).unwrap();
+        assert!(verify_readonly_for_test(&path, uid(), PROGRAM, Some(&anchor)).is_ok());
+
+        let outside = binary(parent.path());
+        let link = private.join("outside");
+        symlink(outside, &link).unwrap();
+        let link = private.canonicalize().unwrap().join("outside");
+        assert!(verify_readonly_for_test(&link, uid(), PROGRAM, Some(&anchor)).is_err());
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o750)).unwrap();
+        assert!(verify_readonly_for_test(&path, uid(), PROGRAM, Some(&anchor)).is_err());
+    }
+
+    #[test]
     fn trusted_binary_refuses_group_and_other_writable_files_and_ancestors() {
         let root = fixture();
         let path = binary(root.path());
+        let anchor = TestTrustAnchor::new(root.path()).unwrap();
+        assert!(verify_readonly_for_test(&path, uid(), PROGRAM, Some(&anchor)).is_ok());
         for component in [
             &path,
             path.parent().unwrap(),
@@ -345,7 +408,7 @@ mod tests {
             for mode in [0o775, 0o757] {
                 std::fs::set_permissions(component, std::fs::Permissions::from_mode(mode)).unwrap();
                 assert_eq!(
-                    verify_readonly_for_test(&path, uid(), PROGRAM),
+                    verify_readonly_for_test(&path, uid(), PROGRAM, Some(&anchor)),
                     Err(unverified(PROGRAM)),
                     "writable component: {component:?} with mode {mode:o}"
                 );
@@ -379,37 +442,35 @@ mod tests {
     fn trusted_binary_refuses_each_writable_root_and_relaxed_root() {
         let root = fixture();
         let path = binary(root.path());
+        let anchor = TestTrustAnchor::new(root.path()).unwrap();
+        let verify = |writable_roots: &[PathBuf]| {
+            verify_path_with_test_trust_anchor(
+                &path,
+                uid(),
+                writable_roots,
+                PROGRAM,
+                true,
+                None,
+                &anchor,
+            )
+        };
         for writable in [
             path.clone(),
             path.parent().unwrap().to_owned(),
             PathBuf::from("/"),
         ] {
-            assert_eq!(
-                verify_path(&path, uid(), &[writable], PROGRAM),
-                Err(unverified(PROGRAM))
-            );
+            assert_eq!(verify(&[writable]), Err(unverified(PROGRAM)));
         }
         let alias = root.path().join("writable-alias");
         symlink(path.parent().unwrap(), &alias).unwrap();
-        assert!(verify_path(
-            &path,
-            uid(),
-            &[std::env::current_dir().unwrap().join(alias)],
-            PROGRAM
-        )
-        .is_err());
-        let admitted = verify_readonly_for_test(&path, uid(), PROGRAM).unwrap();
+        assert!(verify(&[std::env::current_dir().unwrap().join(alias)]).is_err());
+        let admitted = verify(&[]).unwrap();
         assert_eq!(admitted.path(), path);
         assert_eq!(
-            verify_path(
-                &path,
-                uid(),
-                &[
-                    path.with_file_name("missing"),
-                    path.parent().unwrap().to_owned()
-                ],
-                PROGRAM
-            ),
+            verify(&[
+                path.with_file_name("missing"),
+                path.parent().unwrap().to_owned()
+            ]),
             Err(unverified(PROGRAM))
         );
     }
@@ -466,6 +527,7 @@ mod tests {
     fn trusted_binary_resolves_relative_path_and_symlinks_but_not_nonexecutables() {
         let root = fixture();
         let path = binary(root.path());
+        let anchor = TestTrustAnchor::new(root.path()).unwrap();
         let cwd = root.path().canonicalize().unwrap();
         let link = cwd.join("ssh-link");
         symlink(&path, &link).unwrap();
@@ -473,7 +535,7 @@ mod tests {
             OsStr::new("ssh-link"),
             OsStr::new(""),
             &cwd,
-            |path| verify_readonly_for_test(path, uid(), PROGRAM),
+            |path| verify_readonly_for_test(path, uid(), PROGRAM, Some(&anchor)),
             PROGRAM,
         )
         .unwrap();

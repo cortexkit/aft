@@ -224,3 +224,41 @@ async fn debug_and_serialization_never_print_credential_material() {
     }
     assert!(header.is_sensitive());
 }
+
+/// Right after a start, the vault can refuse a key that AFT may read a moment
+/// later. The key has to arrive then, and not with the next five-minute read.
+#[tokio::test(start_paused = true)]
+async fn a_refusal_right_after_the_start_is_asked_again_soon() {
+    for refusal in [
+        ReadError::NotFound,
+        ReadError::NotGranted,
+        ReadError::Refused,
+    ] {
+        let stub = Arc::new(Stub::default());
+        stub.replies
+            .lock()
+            .extend([Err(refusal), Err(refusal), Ok(3)]);
+        let vault = ProviderVault::new(stub.clone(), Handle::current());
+        let key = vault.hold("apikey:provider");
+        tokio::task::yield_now().await;
+        assert_eq!(key.cached_failure(), Some(ReadError::Unavailable));
+        for seconds in [1, 2] {
+            tokio::time::advance(Duration::from_secs(seconds)).await;
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(key.current().unwrap().version(), 3, "{refusal:?}");
+    }
+
+    // A key that stays refused is reported as refused, and read less often.
+    let stub = Arc::new(Stub::default());
+    stub.replies.lock().extend([Err(ReadError::NotFound); 12]);
+    let vault = ProviderVault::new(stub.clone(), Handle::current());
+    let key = vault.hold("apikey:absent");
+    tokio::task::yield_now().await;
+    for _ in 0..60 {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(key.cached_failure(), Some(ReadError::NotFound));
+    assert_eq!(stub.reads.lock().len(), 6);
+}

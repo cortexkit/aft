@@ -1,7 +1,7 @@
 //! Standalone workloads for Windows MXC. This binary must
 //! not link the MXC SDK or depend on a shell to perform the checks.
 
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
 use std::process::Command;
@@ -95,7 +95,7 @@ fn main() -> io::Result<()> {
         "wait" => {
             let name = &args[1];
             std::fs::write(format!("{name}.ready"), std::process::id().to_string())?;
-            let deadline = Instant::now() + Duration::from_secs(45);
+            let deadline = Instant::now() + Duration::from_secs(140);
             while !Path::new(&format!("{name}.release")).exists() {
                 assert!(Instant::now() < deadline, "host release timed out");
                 std::thread::sleep(Duration::from_millis(25));
@@ -103,10 +103,179 @@ fn main() -> io::Result<()> {
             std::fs::write(format!("{name}.done"), "guest wrote after host release")?;
             0
         },
+        // Publish the per-call routes AFT put in this process's environment, then
+        // stay alive so the host can check them while the call is running.
+        "secret-hold" => {
+            let mut routes = String::new();
+            for name in ["SSH_AUTH_SOCK", "GIT_CONFIG_COUNT", "GIT_ASKPASS", "SSH_ASKPASS"] {
+                routes.push_str(&format!("{name}={}\n", std::env::var(name).unwrap_or_default()));
+            }
+            let count = std::env::var("GIT_CONFIG_COUNT").ok().and_then(|n| n.parse().ok()).unwrap_or(0u32);
+            for index in 0..count {
+                let get = |part: &str| std::env::var(format!("GIT_CONFIG_{part}_{index}")).unwrap_or_default();
+                routes.push_str(&format!("{}={}\n", get("KEY"), get("VALUE")));
+            }
+            // The host polls for the final name, so it never reads half a file.
+            std::fs::write("routes.partial", routes)?;
+            std::fs::rename("routes.partial", "routes.txt")?;
+            let mut child = Command::new(std::env::current_exe()?).args(["wait", &args[1]]).spawn()?;
+            assert!(child.wait()?.success());
+            0
+        }
+        "agent-request" => agent_request(args.get(1).map_or_else(
+            || std::env::var("SSH_AUTH_SOCK").expect("the call has no agent pipe"),
+            String::clone,
+        ))?,
+        "proxy-request" => proxy_request(&args[1])?,
+        "pipe-serve" => pipe_serve(&args[1], &args[2])?,
+        "ssh-startup" => ssh_startup(),
         _ => panic!("unknown MXC guest test mode"),
     };
     std::process::exit(code);
 }
+
+/// Ask an ssh agent pipe to list keys and report what came back.
+fn agent_request(pipe: String) -> io::Result<i32> {
+    let mut agent = match std::fs::OpenOptions::new().read(true).write(true).open(pipe) {
+        Ok(agent) => agent,
+        Err(error) => {
+            println!("PIPE_REFUSED {}", error.raw_os_error().unwrap_or(-1));
+            return Ok(34);
+        }
+    };
+    let request = [0, 0, 0, 1, 11];
+    let mut reply = [0; 5];
+    match agent.write_all(&request).and_then(|()| agent.read_exact(&mut reply)) {
+        Ok(()) => println!("AGENT_REPLIED {}", reply[4]),
+        Err(_) => println!("AGENT_CLOSED"),
+    }
+    Ok(0)
+}
+
+/// Send a CONNECT without credentials. Only an admitted caller gets a reply.
+fn proxy_request(address: &str) -> io::Result<i32> {
+    let mut proxy = TcpStream::connect(address)?;
+    proxy.set_read_timeout(Some(Duration::from_secs(10)))?;
+    let request = b"CONNECT localhost:443 HTTP/1.1\r\nHost: localhost:443\r\n\r\n";
+    let mut reply = [0; 12];
+    match proxy.write_all(request).and_then(|()| proxy.read_exact(&mut reply)) {
+        Ok(()) => println!("PROXY_REPLIED {}", String::from_utf8_lossy(&reply)),
+        Err(error) if matches!(error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => return Err(error),
+        Err(_) => println!("PROXY_CLOSED"),
+    }
+    Ok(0)
+}
+
+/// Try to serve the name of an existing pipe. If Windows allows it, answer every
+/// client with [`IMPOSTER`] until the host releases this process, then ask the
+/// same name for keys from inside this container.
+fn pipe_serve(pipe: &str, name: &str) -> io::Result<i32> {
+    use std::ffi::c_void;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateNamedPipeW(
+            name: *const u16, open: u32, mode: u32, instances: u32, output: u32, input: u32,
+            timeout: u32, security: *const c_void,
+        ) -> *mut c_void;
+        fn ConnectNamedPipe(pipe: *mut c_void, overlapped: *mut c_void) -> i32;
+        fn DisconnectNamedPipe(pipe: *mut c_void) -> i32;
+        fn FlushFileBuffers(pipe: *mut c_void) -> i32;
+    }
+    let wide = pipe.encode_utf16().chain([0]).collect::<Vec<_>>();
+    // Duplex access and the same instance limit AFT uses. A different limit
+    // would fail for a reason unrelated to access.
+    let raw = unsafe { CreateNamedPipeW(wide.as_ptr(), 3, 0, 2, 4096, 4096, 0, std::ptr::null()) };
+    if raw as isize == -1 {
+        let code = io::Error::last_os_error().raw_os_error().unwrap_or(-1);
+        println!("SERVE_REFUSED {code}");
+        std::fs::write(format!("{name}.serving"), format!("refused {code}"))?;
+        return Ok(35);
+    }
+    let server = std::fs::File::from(unsafe { OwnedHandle::from_raw_handle(raw) });
+    std::thread::spawn(move || loop {
+        let mut server = &server;
+        unsafe { ConnectNamedPipe(server.as_raw_handle(), std::ptr::null_mut()) };
+        let mut request = [0; 5];
+        let _ = server.read_exact(&mut request);
+        let _ = server.write_all(&[0, 0, 0, 1, IMPOSTER]);
+        unsafe {
+            FlushFileBuffers(server.as_raw_handle());
+            DisconnectNamedPipe(server.as_raw_handle());
+        }
+    });
+    std::fs::write(format!("{name}.serving"), "serving")?;
+    let deadline = Instant::now() + Duration::from_secs(140);
+    while !Path::new(&format!("{name}.release")).exists() {
+        assert!(Instant::now() < deadline, "host release timed out");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    println!("SERVED");
+    let inside = Command::new(std::env::current_exe()?).args(["agent-request", pipe]).output()?;
+    print!("FROM_INSIDE {}", String::from_utf8_lossy(&inside.stdout));
+    Ok(0)
+}
+
+/// Repeat what the ssh client in Windows does before it reads its options, and
+/// open the agent pipe the way it does. It can't report an early failure itself.
+fn ssh_startup() -> i32 {
+    use std::ffi::c_void;
+    use std::os::windows::fs::OpenOptionsExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThreadId() -> u32;
+        fn OpenThread(access: u32, inherit: i32, thread: u32) -> *mut c_void;
+        fn GetCurrentProcess() -> *mut c_void;
+    }
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn OpenProcessToken(process: *mut c_void, access: u32, token: *mut *mut c_void) -> i32;
+        fn GetTokenInformation(token: *mut c_void, class: u32, data: *mut c_void, size: u32, used: *mut u32) -> i32;
+        fn LookupAccountSidW(
+            system: *const u16, sid: *mut c_void, name: *mut u16, name_size: *mut u32,
+            domain: *mut u16, domain_size: *mut u32, kind: *mut u32,
+        ) -> i32;
+    }
+    let report = |step: &str, worked: bool| {
+        let error = io::Error::last_os_error();
+        if worked { println!("{step}: ok") } else { println!("{step}: {error}") }
+    };
+    println!("ProgramData: {:?}", std::env::var_os("ProgramData"));
+    // THREAD_SET_CONTEXT and SYNCHRONIZE.
+    let thread = unsafe { OpenThread(0x0010_0010, 0, GetCurrentThreadId()) };
+    report("open own thread", !thread.is_null());
+    let mut token = std::ptr::null_mut();
+    // TOKEN_QUERY, then the TokenUser class.
+    report("open own token", unsafe { OpenProcessToken(GetCurrentProcess(), 8, &mut token) } != 0);
+    let mut user = [0u64; 32];
+    let mut used = 0;
+    let read = unsafe { GetTokenInformation(token, 1, user.as_mut_ptr().cast(), 256, &mut used) } != 0;
+    report("read token user", read);
+    if read {
+        let (mut name, mut domain) = ([0u16; 257], [0u16; 257]);
+        let (mut name_size, mut domain_size, mut kind) = (257, 257, 0);
+        // TOKEN_USER starts with the pointer to the user's SID.
+        let found = unsafe {
+            LookupAccountSidW(
+                std::ptr::null(), user[0] as *mut c_void, name.as_mut_ptr(), &mut name_size,
+                domain.as_mut_ptr(), &mut domain_size, &mut kind,
+            )
+        } != 0;
+        report("look up the user's account", found);
+        println!("account type: {kind}");
+    }
+    println!("open NUL: {:?}", std::fs::OpenOptions::new().read(true).write(true).open("NUL").map(drop));
+    if let Some(pipe) = std::env::var_os("SSH_AUTH_SOCK") {
+        // No sharing, overlapped, and identification-level impersonation.
+        let opened = std::fs::OpenOptions::new().read(true).write(true).share_mode(0)
+            .custom_flags(0x4000_0000).security_qos_flags(0x0001_0000).open(pipe);
+        println!("open agent pipe: {:?}", opened.map(drop));
+    }
+    0
+}
+
+/// A reply type no ssh agent uses.
+const IMPOSTER: u8 = 99;
 
 fn allocate() -> io::Result<i32> {
     use std::ffi::c_void;

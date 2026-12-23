@@ -118,15 +118,14 @@ if [ "$1" = "--version" ]; then
   exit 0
 fi
 file=""
-for arg in "$@"; do file="$arg"; done
+for arg in "$@"; do file="\${arg#--stdin-file-path=}"; done
 echo "$file" >> "$(dirname "$file")/formatter-count.log"
-python3 - "$file" <<'PY'
+python3 -c '
 import re, sys
-p=sys.argv[1]
-s=open(p).read()
+s=sys.stdin.read().rstrip("\\n")+"\\n"
 s=re.sub(r"export\\s+const\\s+(\\w+)\\s*=\\s*([^;\\n]+);?", r"export const \\1 = \\2;", s)
-open(p,"w").write(s)
-PY
+sys.stdout.write(s)
+'
 exit 0
 `,
   };

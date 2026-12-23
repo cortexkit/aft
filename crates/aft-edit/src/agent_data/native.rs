@@ -68,26 +68,25 @@ impl NativeStores {
 
     pub(super) fn resolve(&self, session: &ResolvedSession) -> Result<Namespace, String> {
         let native = Namespace::native(&session.storage_harness, &session.session);
-        let aliased = self.resolve_native(native.clone())?;
         let Some(agent) = session.agent_id.as_deref().filter(|id| !id.is_empty()) else {
-            return Ok(aliased);
+            return self.resolve_native(native);
         };
-        let attested = Namespace::agent(agent);
-        if aliased != native && aliased != attested {
-            return Err("native session belongs to another agent".into());
-        }
-        Ok(attested)
+        namespace::attested(self.bound_agent(&native)?.as_deref(), agent)
+            .ok_or_else(|| "native session belongs to another agent".into())
+    }
+
+    fn bound_agent(&self, native: &Namespace) -> Result<Option<String>, String> {
+        let Some(db) = &self.database else {
+            return Ok(None);
+        };
+        let conn = db.lock().map_err(|error| error.to_string())?;
+        namespace::bound_agent(&conn, native)
     }
 
     pub(super) fn resolve_native(&self, native: Namespace) -> Result<Namespace, String> {
-        let Some(db) = &self.database else {
-            return Ok(native);
-        };
-        let conn = db.lock().map_err(|error| error.to_string())?;
-        Ok(
-            namespace::bound_agent(&conn, &native)?
-                .map_or(native, |agent| Namespace::agent(&agent)),
-        )
+        Ok(self
+            .bound_agent(&native)?
+            .map_or(native, |agent| Namespace::agent(&agent)))
     }
 
     fn stores(&self, session: &ResolvedSession, ns: &Namespace) -> (BackupStore, CheckpointStore) {

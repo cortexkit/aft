@@ -79,6 +79,7 @@ fn slices() -> Vec<Slice> {
                 FenceRule::Exact("crates/aft-tools/src/commands/semantic_search/first_text_wait.rs"),
                 FenceRule::Exact("crates/aft-index/src/search_state/generation_token.rs"),
                 FenceRule::Exact("crates/aft-tools/src/commands/semantic_search/kind_priors.rs"),
+                FenceRule::Exact("crates/aft-tools/src/commands/semantic_search/matching_source_cache.rs"),
                 FenceRule::Exact("crates/aft-tools/src/commands/semantic_search/mod.rs"),
                 FenceRule::Exact("crates/aft-tools/src/commands/semantic_search/entry.rs"),
                 FenceRule::Exact("crates/aft-tools/src/commands/semantic_search/entry/capture.rs"),
@@ -115,6 +116,7 @@ fn slices() -> Vec<Slice> {
                 "crates/aft-tools/src/commands/semantic_search/first_text_wait.rs",
                 "crates/aft-index/src/search_state/generation_token.rs",
                 "crates/aft-tools/src/commands/semantic_search/kind_priors.rs",
+                "crates/aft-tools/src/commands/semantic_search/matching_source_cache.rs",
                 "crates/aft-tools/src/commands/semantic_search/mod.rs",
                 "crates/aft-tools/src/commands/semantic_search/entry.rs",
                 "crates/aft-tools/src/commands/semantic_search/entry/capture.rs",
@@ -343,6 +345,7 @@ fn slices() -> Vec<Slice> {
                 FenceRule::Exact("crates/aft-index/src/grep_executor/multi_path.rs"),
                 FenceRule::Exact("crates/aft-index/src/grep_executor/git_exclude.rs"),
                 FenceRule::Exact("crates/aft-index/src/grep_executor/walk_coverage.rs"),
+                FenceRule::Exact("crates/aft-index/src/search_index/file_scan.rs"),
                 FenceRule::Exact("crates/aft-index/src/search_index/indexed_glob.rs"),
                 FenceRule::Exact("crates/aft-db/src/path_filters.rs"),
                 FenceRule::Exact("crates/aft-parse/src/parser/file_language.rs"),
@@ -364,6 +367,7 @@ fn slices() -> Vec<Slice> {
                 "crates/aft-index/src/grep_executor/multi_path.rs",
                 "crates/aft-index/src/grep_executor/git_exclude.rs",
                 "crates/aft-index/src/grep_executor/walk_coverage.rs",
+                "crates/aft-index/src/search_index/file_scan.rs",
                 "crates/aft-index/src/search_index/indexed_glob.rs",
                 "crates/aft-db/src/path_filters.rs",
                 "crates/aft-parse/src/parser/file_language.rs",
@@ -425,6 +429,7 @@ fn constraint_paths(root: &Path) -> BTreeSet<String> {
         "crates/aft-tools/src/commands/semantic_search.rs".to_string(),
         "crates/aft-index/src/search_index.rs".to_string(),
         "crates/aft-index/src/search_index/exact_lane.rs".to_string(),
+        "crates/aft-index/src/search_index/file_scan.rs".to_string(),
         "crates/aft-index/src/search_index/indexed_glob.rs".to_string(),
         "crates/aft-index/src/search_index/path_order_held_rows_for_test.rs".to_string(),
         "crates/aft-db/src/path_filters.rs".to_string(),
@@ -585,7 +590,7 @@ fn semantic_stage_modules_have_one_owner_and_the_first_slice_owns_the_seam() {
         .collect::<BTreeSet<_>>();
     assert_eq!(
         modules.len(),
-        55,
+        56,
         "every semantic lane/stage module is inventoried"
     );
     for module in modules {

@@ -110,7 +110,7 @@ impl BgTaskRegistry {
                 let mut compressed =
                     self.compress_output(&metadata.command, body.to_owned(), metadata.exit_code);
                 // Restore the last lines from stdout and stderr before capping the preview.
-                let final_lines = restore_stream_endings(&mut compressed.text, &endings);
+                let final_lines = restore_stream_endings(&mut compressed, &endings);
                 compressed.text.insert_str(0, header);
                 compressed.input_line_count += usize::from(header_len > 0);
                 if header_len > 0 {

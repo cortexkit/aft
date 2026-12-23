@@ -1,32 +1,64 @@
 use serde_json::Value;
 
+/// The ID of the read kind that covers this repository read. The fallback kind
+/// is considered only when no other read kind fits both path and query.
 pub(super) fn selected_kind<'a>(kinds: &'a [Value], arguments: &Value) -> Option<&'a str> {
     let (owner, repo) = arguments["repository"].as_str()?.split_once('/')?;
     let suffix = arguments["args"]["path"].as_str()?;
     let path = format!("repos/{owner}/{repo}/{suffix}");
     let segments = path.split('/').map(decode).collect::<Option<Vec<_>>>()?;
     let query = &arguments["args"]["query"];
-    let mut matched = kinds.iter().filter(|kind| {
+    let fits = |kind: &Value| {
         kind["class"] == "read"
-            && kind["requests"].as_array().is_some_and(|requests| {
-                requests.iter().any(|request| {
-                    let rest = &request["rest"];
-                    rest["host"] == "api.github.com"
-                        && rest["method"] == "GET"
-                        && rest.get("body").is_none()
-                        && rest["path"]
-                            .as_str()
-                            .is_some_and(|template| path_matches(template, &segments))
-                        && query_matches(
-                            kind["class"].as_str().unwrap_or_default(),
-                            rest.get("query"),
-                            query,
-                        )
-                })
+            && get_rules(kind, &segments).any(|rest| {
+                rest.get("body").is_none()
+                    && query_matches(
+                        kind["class"].as_str().unwrap_or_default(),
+                        rest.get("query"),
+                        query,
+                    )
             })
+    };
+    let mut matched = kinds.iter().filter(|kind| !is_fallback(kind) && fits(kind));
+    if let Some(kind) = matched.next() {
+        let id = kind["kind"].as_str()?;
+        // Two fitting rules mean the vocabulary is ambiguous. The fallback must
+        // not hide that by answering in their place.
+        return matched.next().is_none().then_some(id);
+    }
+    // A kind that is denied or needs approval keeps its path to itself.
+    // Otherwise adding an unknown query parameter would turn a restricted read
+    // into an unrestricted one.
+    let restricted = kinds.iter().any(|kind| {
+        !is_fallback(kind)
+            && kind["approval"] != "none"
+            && get_rules(kind, &segments).next().is_some()
     });
-    let id = matched.next()?["kind"].as_str()?;
-    matched.next().is_none().then_some(id)
+    if restricted {
+        return None;
+    }
+    kinds.iter().find(|kind| is_fallback(kind) && fits(kind))?["kind"].as_str()
+}
+
+fn is_fallback(kind: &Value) -> bool {
+    kind["fallback"] == true
+}
+
+/// The kind's GET rules on the REST host whose path fits, whatever its class
+/// and whatever the rule says about the query.
+fn get_rules<'a>(kind: &'a Value, segments: &'a [String]) -> impl Iterator<Item = &'a Value> {
+    kind["requests"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|request| &request["rest"])
+        .filter(move |rest| {
+            rest["host"] == "api.github.com"
+                && rest["method"] == "GET"
+                && rest["path"]
+                    .as_str()
+                    .is_some_and(|template| path_matches(template, segments))
+        })
 }
 
 fn decode(segment: &str) -> Option<String> {

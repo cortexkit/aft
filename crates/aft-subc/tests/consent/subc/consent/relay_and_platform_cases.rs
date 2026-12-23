@@ -1466,6 +1466,8 @@ async fn macos_permission_cards_deduplicate_and_withdraw_on_readable_probe() {
     assert_eq!(requests[0]["kind"], "macos_permission");
     assert_eq!(requests[0]["folder"], json!(folder));
     assert_eq!(requests[0]["program"], "ck-aft");
+    let steps = requests[0]["steps"].as_str().unwrap();
+    assert!(!steps.to_lowercase().contains("agent"), "{steps}");
     assert!(f.fake.calls("consent.await").is_empty());
     assert!(f.fake.calls("consent.withdraw").is_empty());
     // A readable-again observation withdraws the existing card, even when a

@@ -157,7 +157,7 @@ fn copy_sources(source: &Path, root: &Path) {
     copy_sources_matching(source, root, |_| true);
 }
 
-fn copy_sources_matching(source: &Path, root: &Path, include: impl Fn(&Path) -> bool) {
+pub(super) fn copy_sources_matching(source: &Path, root: &Path, include: impl Fn(&Path) -> bool) {
     let source = std::fs::canonicalize(source).unwrap();
     let tracked = crate::git_test_support::git_command()
         .args(["-c", &format!("safe.directory={}", source.display())])

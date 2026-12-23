@@ -15,7 +15,7 @@ pub(super) fn completed_shell_output(jail: &Jail, session: &str, reply: &Value) 
     format!("{stdout}\n{stderr}")
 }
 
-async fn bash_with_launcher_report(jail: &mut Jail, command: &str) -> String {
+pub(super) async fn bash_with_launcher_report(jail: &mut Jail, command: &str) -> String {
     let reply = jail
         .tool_reply(
             "bash",

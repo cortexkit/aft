@@ -2382,3 +2382,80 @@ fn restart_replay_of_many_registries_runs_one_batched_persisted_gc() {
         "the sweep must ask aft.db once per session"
     );
 }
+
+/// Run `action` while every open of task metadata on this thread fails the way
+/// it does when the process has no file descriptors left.
+#[cfg(unix)]
+fn with_unreadable_task_records<T>(action: impl FnOnce() -> T) -> T {
+    crate::pinned_dir::with_openat_file_hook(
+        Box::new(|_, name, _| {
+            name.as_encoded_bytes()
+                .ends_with(b".json")
+                .then(|| Err(std::io::Error::from_raw_os_error(libc::EMFILE)))
+        }),
+        action,
+    )
+}
+
+/// One read of a finished task's record fails while AFT restarts. The record
+/// is intact, so the next replay must still find the task and its completion.
+#[cfg(unix)]
+#[test]
+fn replay_keeps_a_finished_task_whose_record_could_not_be_read_once() {
+    for known_to_database in [false, true] {
+        let storage = tempfile::tempdir().unwrap();
+        let (owner, db, _) = registry_with_db_and_frames(storage.path());
+        let (task_id, task) = if known_to_database {
+            insert_terminal_piped_task(&owner, &storage, "true", "done\n", "", false)
+        } else {
+            let unindexed = BgTaskRegistry::default();
+            insert_terminal_piped_task(&unindexed, &storage, "true", "done\n", "", false)
+        };
+        drop(task);
+        drop(owner);
+        let restart = || {
+            let registry = BgTaskRegistry::default();
+            registry.set_harness(Harness::Opencode);
+            if known_to_database {
+                registry.set_db_pool(Arc::clone(&db));
+            }
+            registry
+                .inner
+                .persisted_gc_started
+                .store(true, Ordering::SeqCst);
+            registry.replay_session(storage.path(), "session").unwrap();
+            registry
+        };
+        with_unreadable_task_records(|| assert!(restart().task(&task_id).is_none()));
+        let completions = restart().drain_completions_for_session(Some("session"));
+        assert_eq!(
+            completions.len(),
+            1,
+            "known to the database: {known_to_database}"
+        );
+        assert_eq!(completions[0].task_id, task_id);
+        assert!(!storage.path().join("bash-tasks-quarantine").exists());
+    }
+}
+
+/// The sweep must not undo what replay kept. Only a record that has stayed
+/// unreadable for the whole undelivered-result retention is set aside.
+#[cfg(unix)]
+#[test]
+fn gc_quarantines_an_unreadable_record_only_after_the_undelivered_retention() {
+    let storage = tempfile::tempdir().unwrap();
+    let registry = BgTaskRegistry::default();
+    let (_, task) =
+        insert_terminal_piped_task(&registry, &storage, "true", "done\n", "", false);
+    let record = &task.paths.json;
+    let age = |days: u64| {
+        let at = SystemTime::now() - Duration::from_secs(days * 24 * 60 * 60);
+        filetime::set_file_mtime(record, filetime::FileTime::from_system_time(at)).unwrap();
+    };
+    age(6);
+    with_unreadable_task_records(|| registry.maybe_gc_persisted(storage.path()).unwrap());
+    assert!(record.exists());
+    age(8);
+    with_unreadable_task_records(|| registry.maybe_gc_persisted(storage.path()).unwrap());
+    assert!(!record.exists());
+}

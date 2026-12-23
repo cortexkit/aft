@@ -1,3 +1,4 @@
+use super::saved_task_scan::saved_storage_dirs;
 use super::*;
 use crate::bash_background::TaskIdentity;
 
@@ -205,49 +206,6 @@ fn local_fate_unknown(metadata: &PersistedTask) -> bool {
 }
 
 impl BgTaskRegistry {
-    /// Recover this scope's unfinished saved tasks from projects that have not
-    /// replayed them. The caller saves the scope's pause on each task before
-    /// starting any recovered remote workers, then detaches the private registries.
-    pub fn recover_saved_scope_tasks(
-        storage_root: &Path,
-        scope: &subc_protocol::scope::ScopeStamp,
-        live: &[BgTaskRegistry],
-    ) -> (Vec<BgTaskRegistry>, Vec<String>) {
-        let (recovered, errors) = Self::recover_saved_stop_tasks(
-            storage_root,
-            live,
-            |dir| {
-                let Ok(entries) = fs::read_dir(dir.join("bash-tasks")) else {
-                    return Vec::new();
-                };
-                let mut session_dirs: Vec<_> = entries
-                    .flatten()
-                    .map(|entry| entry.path())
-                    .filter(|path| path.is_dir())
-                    .collect();
-                session_dirs.sort();
-                saved_task_records(session_dirs, |metadata| {
-                    !metadata.is_terminal()
-                        && metadata.lifecycle_scope().is_some_and(|stamp| {
-                            stamp.owner == scope.owner
-                                && stamp.scope_ref == scope.scope_ref
-                                && stamp.scope_epoch == scope.scope_epoch
-                        })
-                })
-            },
-            |_| false,
-        );
-        (
-            recovered,
-            errors
-                .into_iter()
-                .map(|(entry, error)| {
-                    format!("{}: saved task could not be recovered: {error}", entry.id)
-                })
-                .collect(),
-        )
-    }
-
     pub fn session_stop_tasks(
         &self,
         owner: &TaskIdentity,
@@ -303,6 +261,7 @@ impl BgTaskRegistry {
         let mut uncertain = Vec::new();
         let (recovered, errors) = Self::recover_saved_stop_tasks(
             storage_root,
+            saved_storage_dirs(storage_root).0,
             live,
             |dir| {
                 saved_task_records([session_tasks_dir(dir, &owner.session)], |metadata| {
@@ -339,22 +298,13 @@ impl BgTaskRegistry {
         (recovered, errors, uncertain, claimed)
     }
 
-    fn recover_saved_stop_tasks(
+    pub(super) fn recover_saved_stop_tasks(
         storage_root: &Path,
+        storage_dirs: Vec<PathBuf>,
         live: &[BgTaskRegistry],
-        select: impl Fn(&Path) -> Vec<PersistedTask>,
+        mut select: impl FnMut(&Path) -> Vec<PersistedTask>,
         mut report_only: impl FnMut(&PersistedTask) -> bool,
     ) -> (Vec<BgTaskRegistry>, Vec<(SessionStopEntry, String)>) {
-        let mut storage_dirs = vec![storage_root.to_path_buf()];
-        if let Ok(entries) = fs::read_dir(storage_root) {
-            let mut harness_dirs: Vec<_> = entries
-                .flatten()
-                .map(|entry| entry.path())
-                .filter(|path| path.join("bash-tasks").is_dir())
-                .collect();
-            harness_dirs.sort();
-            storage_dirs.extend(harness_dirs);
-        }
         let mut recovered = Vec::new();
         let mut errors = Vec::new();
         for storage_dir in storage_dirs {

@@ -21,7 +21,7 @@ use cortexkit_role_tool_provider::{
 use serde_json::{json, Value};
 use subc_protocol::ErrorBody;
 
-use super::manifest;
+use super::{manifest, memory_owners::schema_memory};
 use crate::hashline::integration::RegistrationRequest;
 
 pub(super) mod admission_close;
@@ -481,9 +481,10 @@ static ADMISSION_READY: LazyLock<()> = LazyLock::new(|| {
                             let (catalogs, validators) = count.get();
                             count.set((catalogs, validators + 1));
                         });
-                        let validator =
+                        let validator = schema_memory::measured(|| {
                             jsonschema::validator_for(&versions::validator_schema(tool))
-                                .expect("embedded schemas are valid JSON schemas");
+                                .expect("embedded schemas are valid JSON schemas")
+                        });
                         #[cfg(test)]
                         VALIDATORS_COMPILED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         validator
@@ -517,7 +518,7 @@ fn served_tools(preset: CatalogPreset) -> &'static [ServedTool] {
         CatalogPreset::Worker => 1,
         CatalogPreset::Reader => 2,
     }]
-    .get_or_init(|| build_served_tools(preset))
+    .get_or_init(|| schema_memory::measured(|| build_served_tools(preset)))
 }
 
 type ServedVariants = (
@@ -2033,9 +2034,6 @@ pub struct LedgerEdge {
     waiting: std::sync::Mutex<std::collections::HashMap<(super::RouteChannel, u64), LedgerWait>>,
     authorizing: std::sync::Mutex<std::collections::HashSet<super::ReverseCorrKey>>,
     ready: tokio::sync::mpsc::UnboundedSender<super::DecodedFrame>,
-    recent_sweeps: std::sync::Mutex<
-        std::collections::HashMap<crate::path_identity::ProjectRootId, std::time::Instant>,
-    >,
     // How long a yield waits for its call's admission before it is answered.
     yield_admission_wait: Duration,
     attachers: attach::Attachers,
@@ -2572,7 +2570,6 @@ impl LedgerEdge {
                 call_log: Default::default(),
                 received: Default::default(),
                 waiting: Default::default(),
-                recent_sweeps: Default::default(),
                 authorizing: Default::default(),
                 ready,
                 yield_admission_wait,
@@ -2596,21 +2593,6 @@ impl LedgerEdge {
         tokio::sync::mpsc::UnboundedReceiver<super::DecodedFrame>,
     ) {
         Self::with_yield_admission_wait(yield_admission_wait)
-    }
-
-    // Checking a stepped call's key and later admitting it share this per-root 250 ms throttle.
-    fn sweep_due(
-        &self,
-        root: &crate::path_identity::ProjectRootId,
-        now: std::time::Instant,
-    ) -> bool {
-        let mut recent = self.recent_sweeps.lock().unwrap();
-        recent.retain(|_, last| now.saturating_duration_since(*last) < super::DRAIN_TICK_PERIOD);
-        if recent.contains_key(root) {
-            return false;
-        }
-        recent.insert(root.clone(), now);
-        true
     }
 
     pub fn key(identity: &super::RouteIdentity, call_key: &str) -> crate::db::call_ledger::Key {
@@ -2944,7 +2926,9 @@ impl LedgerEdge {
         decoded.phase_trace.begin_pre_dispatch_wait("call_ledger");
         let rx = if let Some(replay) = replay {
             // A probe that found a row already selected the replay under the
-            // durable admission transaction. Do not retry it as a new call.
+            // durable admission transaction. Do not retry it as a new call:
+            // it skipped the step gate, and storage maintenance can have
+            // removed the row since, so a retry would run it out of order.
             let _ = result_tx.send((
                 replay.map(|admission| (admission, None)),
                 Default::default(),
@@ -2952,7 +2936,6 @@ impl LedgerEdge {
             None
         } else {
             let submitted = Instant::now();
-            let sweep_due = self.sweep_due(&root, submitted);
             // The ledger lane cannot wait behind the tool's dependency wait.
             Some(executor.submit_async(
                 root.clone(),
@@ -2971,7 +2954,6 @@ impl LedgerEdge {
                             candidate,
                             Some(state),
                             include_tool_result_body,
-                            sweep_due,
                         )
                         .map(|result| result.expect("fresh admission permits creating a row"))
                     });
@@ -5028,7 +5010,7 @@ mod tests {
             (
                 json!({"compressed":false, "outputOffset":0, "taskId":"bash-dcad1ef2841853fa"}),
                 "compressed",
-                "Argument \"compressed\" is not in the served schema. Served arguments: outputMode, outputOffset, stderrOffset, taskId.",
+                "Argument \"compressed\" is not in the served schema. Served arguments: extend_timeout, outputMode, outputOffset, stderrOffset, taskId.",
             ),
         ] {
             let error =
@@ -13199,16 +13181,6 @@ mod ledger_terminal_tests {
         assert!(ready.try_recv().is_err());
         assert!(receiver.try_recv().is_err());
         assert!(edge.calls.lock().unwrap().is_empty());
-    }
-
-    #[test]
-    fn keyed_admission_sweeps_are_coalesced_per_root() {
-        let (_dir, root) = crate::subc::test_support::test_root("sweep-rate");
-        let (edge, _) = LedgerEdge::new();
-        let now = std::time::Instant::now();
-        assert!(edge.sweep_due(&root, now));
-        assert!(!edge.sweep_due(&root, now));
-        assert!(edge.sweep_due(&root, now + crate::subc::DRAIN_TICK_PERIOD));
     }
 
     #[test]

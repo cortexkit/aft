@@ -21,7 +21,7 @@ impl BgTaskRegistry {
             state.buffer.clone()
         };
         // The terminal render records how much of each capture the disk cap
-        // removed; a capture it never cut has no recovery record.
+        // removed.
         let dropped_prefix_bytes = self
             .ensure_terminal_output_cache(&task)
             .and_then(|cache| cache.recovery)

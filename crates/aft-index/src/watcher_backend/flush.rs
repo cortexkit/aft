@@ -104,11 +104,22 @@ impl FlushControl {
                 .is_ok()
     }
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    pub(super) fn set_marker_directory(&self, path: PathBuf) {
+    pub(crate) fn set_marker_directory(&self, path: PathBuf) {
         *self
             .marker_directory
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(path);
+    }
+    /// The folder a backend confirmed its markers are seen in, if it has.
+    pub(crate) fn marker_directory(&self) -> Option<PathBuf> {
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        return self
+            .marker_directory
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        None
     }
     #[cfg(target_os = "macos")]
     pub(super) fn register_native(

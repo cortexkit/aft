@@ -139,11 +139,9 @@ fn ssh_g_match_exec_stays_confined_and_has_no_helpers() {
         allowed.clone(),
     )
     .unwrap();
-    let plan = SpawnPlan::Launcher {
-        profile,
-        launcher_path: super::test_helpers::aft_binary::source_binary(),
-        task_launcher: None,
-    };
+    use aft_engine::test_bridge::bash_remote::SpawnPlanTestExt as _;
+    let plan =
+        SpawnPlan::launcher_for_test(profile, super::test_helpers::aft_binary::source_binary());
     let environment = HashMap::from([
         ("PATH".into(), "/usr/bin:/bin".into()),
         ("SSH_AUTH_SOCK".into(), "must-not-reach-helper".into()),

@@ -22,7 +22,7 @@ impl Compressor for PrettierCompressor {
         {
             GenericCompressor::compress_output(output).into()
         } else {
-            compressed.into()
+            compressed
         }
     }
 
@@ -45,7 +45,7 @@ fn looks_like_prettier_check_output(output: &str) -> bool {
     has_checking && has_warn
 }
 
-fn compress_prettier(output: &str) -> String {
+fn compress_prettier(output: &str) -> CompressionResult {
     let mut kept = Vec::new();
     let mut formatted = 0usize;
     let mut saw_diagnostic = false;
@@ -85,15 +85,15 @@ fn compress_prettier(output: &str) -> String {
     }
 
     if kept.is_empty() && (formatted > 0 || output.trim().is_empty()) {
-        return format!("prettier: formatted {formatted} files");
+        return format!("prettier: formatted {formatted} files").into();
     }
 
     if !saw_diagnostic && formatted > 0 && kept.is_empty() {
-        return format!("prettier: formatted {formatted} files");
+        return format!("prettier: formatted {formatted} files").into();
     }
 
     if kept.is_empty() {
-        return format!("prettier: formatted {formatted} files");
+        return format!("prettier: formatted {formatted} files").into();
     }
 
     finish(&kept.join("\n"))
@@ -136,13 +136,11 @@ fn is_success_duration_line(trimmed: &str) -> bool {
             .unwrap_or(false)
 }
 
-fn finish(input: &str) -> String {
+fn finish(input: &str) -> CompressionResult {
     let stripped = strip_ansi(input);
     let deduped = dedup_consecutive(&stripped);
-    crate::compress::line_cut::cap_text_head_tail(
-        &middle_truncate(&deduped, 32 * 1024, 16 * 1024, 16 * 1024),
-        MAX_LINES,
-    )
+    middle_truncate(&deduped, 32 * 1024, 16 * 1024, 16 * 1024)
+        .map_text(|text| crate::compress::line_cut::cap_text_head_tail(text, MAX_LINES))
 }
 
 #[cfg(test)]

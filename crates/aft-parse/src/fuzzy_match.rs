@@ -1,4 +1,4 @@
-//! Fuzzy string matching for edit_match, inspired by opencode's 4-pass approach.
+//! Fuzzy string matching for edit_match; passes 1-4 are adapted from OpenCode.
 //!
 //! When exact matching fails, progressively relaxes comparison:
 //!   Pass 1: Exact match (str::find / match_indices)
@@ -54,6 +54,7 @@ pub fn find_all_fuzzy(haystack: &str, needle: &str) -> Vec<FuzzyMatch> {
     let haystack_lines: Vec<&str> = haystack.lines().collect();
     let line_byte_offsets = compute_line_offsets(haystack);
 
+    // The comparisons of passes 2-4 are adapted from OpenCode's patch module (MIT, licenses/opencode.txt).
     // Pass 2: rstrip (trim trailing whitespace)
     let rstrip_matches = find_line_matches(
         &haystack_lines,
@@ -490,17 +491,22 @@ pub fn replacement_detail(source: &str, needle: &str, matches: &[FuzzyMatch]) ->
 /// to the file's indentation. This is the only place the wording lives; the
 /// reply formatters render the `notice` field as given.
 pub fn loose_match_notice(pass: u8, reindented: bool) -> Option<String> {
-    let ignored = match pass {
+    let ignored = ignored_by_pass(pass)?;
+    Some(if reindented {
+        format!("oldString matched only after ignoring {ignored}; newString was re-indented to match the file.")
+    } else {
+        format!("oldString matched only after ignoring {ignored}.")
+    })
+}
+
+/// What a loose pass ignored, for the reply; `None` for an exact match.
+pub fn ignored_by_pass(pass: u8) -> Option<&'static str> {
+    Some(match pass {
         2 => "trailing whitespace",
         3 => "indentation and trailing whitespace",
         4 => "indentation, trailing whitespace and Unicode punctuation (curly quotes, dashes, ellipses, non-breaking spaces)",
         5 => "line breaks and spacing",
         _ => return None,
-    };
-    Some(if reindented {
-        format!("oldString matched only after ignoring {ignored}; newString was re-indented to match the file.")
-    } else {
-        format!("oldString matched only after ignoring {ignored}.")
     })
 }
 
@@ -540,36 +546,138 @@ fn file_line(source: &str, line_start: usize, offset: usize) -> usize {
     source[..line_start].matches('\n').count() + 1 + offset
 }
 
+/// A line of the file and the `oldString` line whose text it holds.
+struct LinePair<'a> {
+    /// Line offset from the first line of the match.
+    offset: usize,
+    file: &'a str,
+    needle: &'a str,
+}
+
+/// Where the text of one non-blank line sits in its window, counted in
+/// characters that are not whitespace. Text and window equal each other once
+/// whitespace is normalized, so equal counts mean the same place in both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContentSpan {
+    pub line: usize,
+    pub start: usize,
+    pub end: usize,
+}
+
+/// The [`ContentSpan`] of every non-blank line, in order.
+pub fn content_spans<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<ContentSpan> {
+    let mut start = 0;
+    let mut spans = Vec::new();
+    for (line, text) in lines.enumerate() {
+        let count = text.chars().filter(|ch| !ch.is_whitespace()).count();
+        if count > 0 {
+            spans.push(ContentSpan {
+                line,
+                start,
+                end: start + count,
+            });
+            start += count;
+        }
+    }
+    spans
+}
+
+/// Pairs for a reflowed match, where lines were wrapped or joined: only a
+/// line that starts at the same text on both sides has comparable
+/// indentation. A line inside round or square brackets is left out, because
+/// formatters lay those out in their own way; it says nothing about the block
+/// the match sits in.
+fn reflowed_line_pairs<'a>(window: &'a str, needle: &'a str) -> Vec<LinePair<'a>> {
+    let file_lines: Vec<&str> = window.lines().collect();
+    let needle_lines: Vec<&str> = needle.lines().collect();
+    let file_spans = content_spans(file_lines.iter().copied());
+    let mut file_spans = file_spans.iter().peekable();
+    let mut pairs = Vec::new();
+    let mut depth = 0usize;
+    let mut next_line = 0;
+    for span in content_spans(needle_lines.iter().copied()) {
+        for line in &needle_lines[next_line..span.line] {
+            depth = bracket_depth_after(line, depth);
+        }
+        next_line = span.line;
+        while file_spans.next_if(|file| file.start < span.start).is_some() {}
+        if depth > 0 {
+            continue;
+        }
+        if let Some(file) = file_spans.next_if(|file| file.start == span.start) {
+            pairs.push(LinePair {
+                offset: file.line,
+                file: file_lines[file.line],
+                needle: needle_lines[span.line],
+            });
+        }
+    }
+    pairs
+}
+
+/// Nesting depth of `(` and `[` after `line`. Brackets inside strings count
+/// too; at worst a later line is left out of the comparison.
+fn bracket_depth_after(line: &str, depth: usize) -> usize {
+    line.chars().fold(depth, |depth, ch| match ch {
+        '(' | '[' => depth + 1,
+        ')' | ']' => depth.saturating_sub(1),
+        _ => depth,
+    })
+}
+
 /// The indentation shift for a match found by a pass that ignores leading
-/// whitespace (3: trimmed lines, 4: trimmed lines with Unicode punctuation
-/// normalised). Those passes pair each `oldString` line with one file line,
-/// so the difference in their leading whitespace is measurable. Other passes
-/// either keep leading whitespace exact (1, 2) or have no line pairing (5),
-/// and never shift.
+/// whitespace. Passes 3 (trimmed lines) and 4 (trimmed lines with Unicode
+/// punctuation normalised) pair each `oldString` line with one file line, so
+/// the difference in their leading whitespace is measurable. Pass 5 (line
+/// breaks ignored) pairs only the lines that start at the same text, and
+/// shifts only when the first line is off: a line further in may be wrapped
+/// differently without the match sitting in another block. Passes 1 and 2
+/// keep leading whitespace exact and never shift.
 ///
 /// Whitespace is compared as text, never converted between tabs and spaces:
 /// one leading-whitespace string must be the other plus an outer prefix, and
-/// that prefix must be the same on every non-blank line. Anything else is
+/// that prefix must be the same on every paired line. Anything else is
 /// refused with `ambiguous_indentation`, because any shift would be a guess.
 pub fn indentation_shift(
     source: &str,
     needle: &str,
     matched: &FuzzyMatch,
 ) -> Result<IndentShift, crate::error::AftError> {
-    if !matches!(matched.pass, 3 | 4) {
-        return Ok(IndentShift::None);
-    }
     let line_start = source[..matched.byte_start]
         .rfind('\n')
         .map_or(0, |at| at + 1);
-    let needle_lines: Vec<&str> = needle.lines().collect();
-    let source_lines = source[line_start..].lines().take(needle_lines.len());
-    let mut shift: Option<IndentShift> = None;
-    for (offset, (file_text, needle_text)) in source_lines.zip(&needle_lines).enumerate() {
-        // Lines matched after trimming are either both blank or both not.
-        if file_text.trim().is_empty() || needle_text.trim().is_empty() {
-            continue;
+    let pairs: Vec<LinePair<'_>> = match matched.pass {
+        3 | 4 => source[line_start..]
+            .lines()
+            .zip(needle.lines())
+            .enumerate()
+            // Lines matched after trimming are either both blank or both not.
+            .filter(|(_, (file, needle))| !file.trim().is_empty() && !needle.trim().is_empty())
+            .map(|(offset, (file, needle))| LinePair {
+                offset,
+                file,
+                needle,
+            })
+            .collect(),
+        5 => {
+            let window = &source[line_start..matched.byte_start + matched.byte_len];
+            let pairs = reflowed_line_pairs(window, needle);
+            if pairs.first().is_none_or(|first| {
+                leading_whitespace(first.file) == leading_whitespace(first.needle)
+            }) {
+                return Ok(IndentShift::None);
+            }
+            pairs
         }
+        _ => return Ok(IndentShift::None),
+    };
+    let mut shift: Option<IndentShift> = None;
+    for LinePair {
+        offset,
+        file: file_text,
+        needle: needle_text,
+    } in pairs
+    {
         let (file_lead, needle_lead) = (
             leading_whitespace(file_text),
             leading_whitespace(needle_text),
@@ -939,49 +1047,82 @@ impl<'a> ReindentPlan<'a> {
         if shift == IndentShift::None {
             return Ok(std::borrow::Cow::Borrowed(self.replacement));
         }
+        if matched.pass == 5
+            && matches!(shift, IndentShift::Add(_))
+            && !self.replacement.contains('\n')
+        {
+            // The file's indentation stays in front of the first line, so a
+            // one-line replacement has no line to move.
+            return Ok(std::borrow::Cow::Borrowed(self.replacement));
+        }
         let in_string = self.lines_inside_new_strings(index)?;
         let line_start = self.source[..matched.byte_start]
             .rfind('\n')
             .map_or(0, |at| at + 1);
         let before_match = &self.source[line_start..matched.byte_start];
+        // `boundary_match` trims the file's extra leading indentation from the
+        // match's start, leaving it in the file just before the match, so the
+        // first replacement line already follows it and only the later lines
+        // need it. That holds only when exactly the prefix precedes the match,
+        // which a blank first line can break. A deeper oldString makes the
+        // match start at the beginning of its first line, so every replacement
+        // line loses the prefix.
+        let expected_before = match &shift {
+            IndentShift::Add(prefix) => prefix.as_str(),
+            _ => "",
+        };
+        if before_match != expected_before {
+            return Err(ambiguous_indentation(
+                "its first line is blank, so the indentation of newString's first line is unclear"
+                    .to_string(),
+            ));
+        }
+        self.shift_lines(&shift, &in_string, 1)
+            .map(std::borrow::Cow::Owned)
+    }
+
+    /// The replacement for a match that covers whole lines, first line
+    /// included, and whether it moved. A patch hunk replaces whole lines, so
+    /// unlike [`Self::replacement_for`] nothing of the first line stays in
+    /// the file.
+    pub fn whole_line_replacement(
+        &self,
+        index: usize,
+    ) -> Result<(std::borrow::Cow<'a, str>, bool), crate::error::AftError> {
+        let shift = indentation_shift(self.source, self.needle, &self.matches[index])?;
+        if shift == IndentShift::None {
+            return Ok((std::borrow::Cow::Borrowed(self.replacement), false));
+        }
+        let in_string = self.lines_inside_new_strings(index)?;
+        let shifted = self.shift_lines(&shift, &in_string, 0)?;
+        Ok((std::borrow::Cow::Owned(shifted), true))
+    }
+
+    /// Move every replacement line by `shift`, except blank lines and lines
+    /// marked in `in_string`. The first `already_added` lines have an added
+    /// prefix in front of them in the file already.
+    fn shift_lines(
+        &self,
+        shift: &IndentShift,
+        in_string: &[bool],
+        already_added: usize,
+    ) -> Result<String, crate::error::AftError> {
         let mut shifted =
             String::with_capacity(self.replacement.len() + self.replacement.len() / 4);
-        match shift {
-            IndentShift::None => unreachable!("handled above"),
-            IndentShift::Add(prefix) => {
-                // `boundary_match` trims the file's extra leading indentation
-                // from the match's start, leaving it in the file just before
-                // the match, so the first replacement line already follows it
-                // and only the later lines need it. That holds only when
-                // exactly the prefix precedes the match, which a blank first
-                // line can break.
-                if before_match != prefix {
-                    return Err(ambiguous_indentation(
-                        "its first line is blank, so the indentation of newString's first line is unclear"
-                            .to_string(),
-                    ));
-                }
-                for (line, piece) in self.replacement.split_inclusive('\n').enumerate() {
-                    if line > 0 && !piece.trim().is_empty() && !in_string[line] {
-                        shifted.push_str(&prefix);
+        for (line, piece) in self.replacement.split_inclusive('\n').enumerate() {
+            if piece.trim().is_empty() || in_string[line] {
+                shifted.push_str(piece);
+                continue;
+            }
+            match shift {
+                IndentShift::None => shifted.push_str(piece),
+                IndentShift::Add(prefix) => {
+                    if line >= already_added {
+                        shifted.push_str(prefix);
                     }
                     shifted.push_str(piece);
                 }
-            }
-            IndentShift::Remove(prefix) => {
-                // A deeper oldString makes the match start at the beginning of
-                // its first line, so every replacement line loses the prefix.
-                if !before_match.is_empty() {
-                    return Err(ambiguous_indentation(
-                        "its first line is blank, so the indentation of newString's first line is unclear"
-                            .to_string(),
-                    ));
-                }
-                for (line, piece) in self.replacement.split_inclusive('\n').enumerate() {
-                    if piece.trim().is_empty() || in_string[line] {
-                        shifted.push_str(piece);
-                        continue;
-                    }
+                IndentShift::Remove(prefix) => {
                     let Some(rest) = piece.strip_prefix(prefix.as_str()) else {
                         return Err(ambiguous_indentation(format!(
                             "oldString is indented deeper than the file, and line {} of newString does not start with that extra indentation",
@@ -992,7 +1133,7 @@ impl<'a> ReindentPlan<'a> {
                 }
             }
         }
-        Ok(std::borrow::Cow::Owned(shifted))
+        Ok(shifted)
     }
 }
 
@@ -1069,6 +1210,7 @@ fn strip_reflow_whitespace(s: &str) -> String {
 }
 
 /// Normalize Unicode punctuation to ASCII equivalents.
+// Ported from OpenCode's patch module (MIT, licenses/opencode.txt).
 fn normalize_unicode(s: &str) -> String {
     s.chars()
         .map(|c| match c {
@@ -1729,6 +1871,7 @@ mod indentation_shift_tests {
             (4, false, "oldString matched only after ignoring indentation, trailing whitespace and Unicode punctuation (curly quotes, dashes, ellipses, non-breaking spaces)."),
             (4, true, "oldString matched only after ignoring indentation, trailing whitespace and Unicode punctuation (curly quotes, dashes, ellipses, non-breaking spaces); newString was re-indented to match the file."),
             (5, false, "oldString matched only after ignoring line breaks and spacing."),
+            (5, true, "oldString matched only after ignoring line breaks and spacing; newString was re-indented to match the file."),
         ];
         for (pass, reindented, notice) in expected {
             assert_eq!(
@@ -1847,17 +1990,90 @@ mod indentation_shift_tests {
     }
 
     #[test]
-    fn passes_that_keep_or_lose_line_pairing_never_shift() {
+    fn a_pass_that_keeps_leading_whitespace_exact_never_shifts() {
         // Pass 2 compares leading whitespace exactly.
         assert_eq!(
             reindent("    a = 1   \n", "    a = 1\t", "    a = 2\nb", 2).unwrap(),
             "    a = 2\nb"
         );
-        // Pass 5 has no line pairing to measure.
-        let reflow = "    call(a,\n         b)\n";
+    }
+
+    const PY_WRAPPED: &str = "def f():\n    if x:\n        a = call(1,\n                 2)\n        log(a)\n    return a\n";
+
+    #[test]
+    fn a_reflowed_match_shifts_by_the_lines_that_start_at_the_same_text() {
+        // Too shallow, too deep, and wrapped differently inside brackets.
         assert_eq!(
-            reindent(reflow, "call(a, b)", "call(a,\nb)", 5).unwrap(),
-            "call(a,\nb)"
+            reindent(
+                PY_WRAPPED,
+                "    a = call(1, 2)\n    log(a)",
+                "    a = call(1, 3)\n    log(a)",
+                5
+            )
+            .unwrap(),
+            "    a = call(1, 3)\n        log(a)"
+        );
+        assert_eq!(
+            reindent(
+                PY_WRAPPED,
+                "            a = call(1, 2)\n            log(a)",
+                "            a = call(1, 3)\n            log(a)",
+                5
+            )
+            .unwrap(),
+            "        a = call(1, 3)\n        log(a)"
+        );
+        assert_eq!(
+            reindent(
+                "  call(a, b,\n    c)\n  log()\n",
+                "call(a,\n b,\n c)\nlog()",
+                "call(a)\nlog(1)",
+                5
+            )
+            .unwrap(),
+            "call(a)\n  log(1)"
+        );
+    }
+
+    #[test]
+    fn a_reflowed_match_with_a_right_first_line_keeps_the_text_as_written() {
+        assert_eq!(
+            reindent(
+                PY_WRAPPED,
+                "        a = call(1, 2)\n    log(a)",
+                "        a = call(1, 3)\n    log(a)",
+                5
+            )
+            .unwrap(),
+            "        a = call(1, 3)\n    log(a)"
+        );
+    }
+
+    #[test]
+    fn a_reflowed_match_with_unclear_indentation_is_refused() {
+        // One line needs no shift beyond the file's own indentation, so an
+        // open quote in a file type without a parser does not matter.
+        assert_eq!(
+            reindent_in(
+                Some("t.unknownext"),
+                "  it is  5\" wide\n",
+                "it is 5\" wide",
+                "it is 6\" wide",
+                5
+            )
+            .unwrap(),
+            "it is 6\" wide"
+        );
+        let error =
+            reindent(PY_WRAPPED, "a = call(1, 2)\n log(a)", "a = 1\n log(a)", 5).unwrap_err();
+        assert!(
+            error.contains("different amounts on different lines (first at line 5)"),
+            "{error}"
+        );
+        let error = reindent(PY_WRAPPED, "\ta = call(1, 2)", "\ta = 1", 5).unwrap_err();
+        assert!(
+            error.contains("line 3 of the file is indented with different whitespace"),
+            "{error}"
         );
     }
 
