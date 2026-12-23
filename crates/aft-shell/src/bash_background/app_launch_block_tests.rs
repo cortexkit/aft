@@ -3,8 +3,6 @@
 
 use super::*;
 
-const BWRAP: &str = "sandbox-launch: signal_scope=same_command\nsandbox-launch: profile=standard backend=bwrap unenforced=[]\n";
-
 fn bus(session: &[&str], system: bool) -> SessionBus {
     SessionBus {
         session: session.iter().map(Into::into).collect(),
@@ -13,7 +11,7 @@ fn bus(session: &[&str], system: bool) -> SessionBus {
 }
 
 fn linux(message: &str, bus: SessionBus) -> bool {
-    shown_on_linux(&format!("{BWRAP}{message}\n"), || bus)
+    shown_on_linux(&format!("{message}\n"), || bus)
 }
 
 #[test]
@@ -31,10 +29,6 @@ fn a_hidden_session_bus_is_recognized_only_where_one_exists() {
         assert!(!linux(message, bus(&[], true)), "{message}");
         // The text is part of another message.
         assert!(!linux(&format!("note: {message}"), here()), "{message}");
-        // Without bubblewrap nothing is hidden.
-        let fallback = format!("sandbox-launch: profile=standard backend=landlock unenforced=[app_launch]\n{message}\n");
-        assert!(!shown_on_linux(&fallback, here), "{message}");
-        assert!(!shown_on_linux(message, here), "{message}");
     }
 }
 

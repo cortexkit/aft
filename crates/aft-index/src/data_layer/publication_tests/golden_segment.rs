@@ -74,7 +74,8 @@ fn a_graph_segment_keeps_the_bytes_an_older_build_wrote() {
         write_golden(Path::new(&folder));
         return;
     }
-    let golden = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/graph_segment");
+    let golden = Path::new(&std::env::var_os("CARGO_MANIFEST_DIR").unwrap())
+        .join("tests/fixtures/graph_segment");
     let segment = Arc::new(
         Segment::open(
             &golden.join(FILES[0]),

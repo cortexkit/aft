@@ -27,6 +27,7 @@ fn pinned_executable_refuses_legacy_local_fallback_to_task_launcher() {
             )
             .unwrap(),
             launcher_path,
+            report_file: true,
             launcher_identity: None,
         },
         root: storage.path().to_owned(),

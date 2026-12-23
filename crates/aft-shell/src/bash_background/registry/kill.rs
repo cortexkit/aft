@@ -756,7 +756,14 @@ impl BgTaskRegistry {
                             marker,
                             terminal_reason,
                         );
-                        app_launch_block::record(&mut metadata, &state.buffer);
+                        app_launch_block::record(
+                            &mut metadata,
+                            &state.buffer,
+                            state
+                                .io_handles
+                                .as_ref()
+                                .and_then(TaskIoHandles::mounts_applied),
+                        );
                         metadata
                     };
                     if resource_kill {
@@ -1094,7 +1101,14 @@ impl BgTaskRegistry {
                             marker,
                             gap.map(str::to_owned),
                         );
-                        app_launch_block::record(&mut metadata, &state.buffer);
+                        app_launch_block::record(
+                            &mut metadata,
+                            &state.buffer,
+                            state
+                                .io_handles
+                                .as_ref()
+                                .and_then(TaskIoHandles::mounts_applied),
+                        );
                         state.metadata = metadata;
                         state.metadata.output_incomplete |= gap.is_some();
                     } else {

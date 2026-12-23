@@ -51,7 +51,8 @@ fn hooks<'a>(profile: &'a SandboxProfile, no_search_dirs: Vec<PathBuf>) -> Outer
         no_search_dirs,
         fell_back: false,
         error: None,
-        captured: Some(Vec::new()),
+        reports: ReportSink::default(),
+        inner_report_fd: None,
     }
 }
 
@@ -108,7 +109,7 @@ fn fallback_hooks_report_permissive_worker_lines_for_both_causes() {
                 unenforced: &unenforced,
             });
             assert_eq!(
-                hooks.captured.unwrap(),
+                hooks.reports.lines(),
                 [
                     format!(
                         "sandbox-launch: profile={mode} unenforced=[{token},mask:{r}/home/cargo/credentials*,mask:{r}/private,mask:{r}/read,read_only_bind:{r}/write,sccache_server_unblockable_on_landlock,socket_deny:{r}/ssh.sock] (bubblewrap unavailable; using direct Landlock)"
@@ -144,7 +145,7 @@ fn fallback_hooks_report_a_head_landlock_line_without_entries() {
                 unenforced: &[],
             });
             assert_eq!(
-                hooks.captured.unwrap(),
+                hooks.reports.lines(),
                 [
                     format!("sandbox-launch: profile={mode} unenforced=[{token}] (bubblewrap unavailable; using direct Landlock)"),
                     format!("sandbox-launch: profile={mode} backend=landlock unenforced=[]"),
@@ -185,7 +186,7 @@ fn fallback_hooks_report_strict_lines_for_both_causes() {
             ],
         });
         assert_eq!(
-            hooks.captured.unwrap(),
+            hooks.reports.lines(),
             [
                 format!("sandbox-launch: profile=strict unenforced=[{token},mask:{r}/outside,read_only_bind:{r}/home/.zshenv] (bubblewrap unavailable; using direct Landlock)"),
                 format!("sandbox-launch: unenforced=[app_launch,nested_write_deny,socket_deny,sccache_server_unblockable_on_landlock,worktree_git_config_mutable_on_landlock] nested_write_deny_paths=[write:{r}/checkout/.mcp.json,write:{r}/checkout/.git/config] proc_same_uid_exposure=[environ,maps,mem] yama_ptrace_scope=zero_or_unknown"),
@@ -373,8 +374,8 @@ fn hooks_print_nothing_for_files_that_stay_as_they_are() {
     let event = LaunchEvent::UserOwnedFilesSkipped { skipped: &skipped };
     let mut outer = hooks(&aft, Vec::new());
     outer.report(&event);
-    assert!(outer.captured.unwrap().is_empty());
+    assert!(outer.reports.lines().is_empty());
     let mut inner = InnerHooks::default();
     inner.report(&event);
-    assert!(inner.staged.is_empty());
+    assert!(inner.reports.lines().is_empty());
 }

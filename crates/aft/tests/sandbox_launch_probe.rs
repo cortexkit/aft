@@ -750,12 +750,22 @@ fn launcher_support_reports_first_party_backend() {
     assert!(output.status.success());
     let support: serde_json::Value =
         serde_json::from_slice(&output.stdout).expect("parse support JSON");
-    assert_eq!(support["supported"], true);
     #[cfg(target_os = "macos")]
-    assert_eq!(support["backend"], "seatbelt");
+    {
+        assert_eq!(support["supported"], true);
+        assert_eq!(support["backend"], "seatbelt");
+    }
     #[cfg(target_os = "linux")]
     {
-        assert_eq!(support["backend"], "landlock");
+        // The backend is the one that a launch would use on this computer.
+        let backend = match support["bubblewrap"].as_str() {
+            Some("usable") => serde_json::json!("bwrap"),
+            Some("missing" | "blocked") => serde_json::json!("landlock"),
+            Some("too_old" | "failed") => serde_json::Value::Null,
+            other => panic!("unexpected bubblewrap state {other:?}: {support}"),
+        };
+        assert_eq!(support["backend"], backend);
+        assert_eq!(support["supported"], !backend.is_null());
         assert!(support["landlock_abi"].as_str().is_some());
     }
     eprintln!("sandbox support: {support}");
@@ -1826,10 +1836,12 @@ fn linux_support_reports_sccache_server_unblockable_on_landlock() {
         String::from_utf8_lossy(&output.stderr)
     );
     let support: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(support["backend"], "landlock");
     // Kernels before Landlock ABI 6 cannot scope signals, so the worker signal
     // limit is listed as unenforced there and nowhere else.
-    let mut expected = vec!["sccache_server_unblockable_on_landlock"];
+    let mut expected = Vec::new();
+    if support["backend"] != "bwrap" {
+        expected.push("sccache_server_unblockable_on_landlock");
+    }
     match support["signal_scope"].as_str() {
         Some("same_command") => {}
         Some("not_enforced") => expected.push("signal_scope"),
@@ -2105,4 +2117,217 @@ fn login_session_values_plan_the_mounts_without_reaching_the_command() {
             "{report}"
         );
     }
+}
+
+fn report_test_profile(root: &Path, mode: aft::config::SandboxMode) -> SandboxProfile {
+    #[cfg(target_os = "linux")]
+    let read_allow = linux_system_read_allow();
+    #[cfg(target_os = "macos")]
+    let read_allow = Vec::new();
+    let mut profile = SandboxProfile::build(
+        vec![root.to_path_buf()],
+        Vec::new(),
+        Vec::new(),
+        read_allow,
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        root.to_path_buf(),
+    )
+    .unwrap();
+    profile.mode = mode;
+    profile
+}
+
+/// Launch with a report file that this test opened first, as AFT does.
+/// The command gets the file's inode number as its last argument.
+fn launch_with_report(root: &Path, profile: &SandboxProfile, command: &[&str]) -> (Output, String) {
+    let path = root.join("launch-report");
+    let mut held = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .unwrap();
+    let inode = {
+        use std::os::unix::fs::MetadataExt as _;
+        held.metadata().unwrap().ino().to_string()
+    };
+    let output = Command::new(aft_binary::source_binary())
+        .args(["sandbox-launch", "--profile-json"])
+        .arg(serde_json::to_string(profile).unwrap())
+        .arg("--report-file")
+        .arg(&path)
+        .arg("--")
+        .args(command)
+        .arg(inode)
+        .output()
+        .unwrap();
+    assert!(!path.exists(), "the launcher left the report's name behind");
+    let mut report = String::new();
+    held.read_to_string(&mut report).unwrap();
+    (output, report)
+}
+
+#[test]
+fn the_report_file_gets_the_report_and_the_command_never_sees_it() {
+    use aft::config::SandboxMode;
+    skip_if_landlock_absent!();
+    // Looks for the report as an own descriptor, and as one of another process.
+    let search = r#"
+import glob, os, sys
+report = int(sys.argv[2])
+found = []
+for fd in range(0, 1024):
+    try:
+        if os.fstat(fd).st_ino == report:
+            found.append(fd)
+    except OSError:
+        pass
+# Without a sandbox, a command can look into every process of the same user.
+for link in glob.glob("/proc/[0-9]*/fd/*") if sys.argv[1] == "confined" else []:
+    try:
+        if "launch-report" in os.readlink(link):
+            os.close(os.open(link, os.O_RDWR))
+            found.append(link)
+    except OSError:
+        pass
+print("FOUND", found)
+"#;
+    let mut modes = vec![SandboxMode::Off, SandboxMode::Credentials];
+    if cfg!(target_os = "linux") {
+        modes.extend([SandboxMode::Standard, SandboxMode::Strict]);
+    }
+    for mode in modes {
+        for mounts in [false, true] {
+            if mounts && !cfg!(target_os = "linux") {
+                continue;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let root = root.path().canonicalize().unwrap();
+            let mut profile = report_test_profile(&root, mode);
+            if matches!(mode, SandboxMode::Off | SandboxMode::Credentials) {
+                profile.worker_jail = true;
+                profile.worker_gh_fence = Some(aft::sandbox_profile::WorkerGhFence::Unenforced);
+            }
+            if mounts {
+                profile.linux_mounts = Some(Default::default());
+            }
+            let label = format!("{mode} mounts={mounts}");
+            let reach = if mode == SandboxMode::Off {
+                "unconfined"
+            } else {
+                "confined"
+            };
+            let (output, report) = launch_with_report(
+                &root,
+                &profile,
+                &["/usr/bin/python3", "-B", "-c", search, reach],
+            );
+            assert!(output.status.success(), "{label}: {output:?}");
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout),
+                "FOUND []\n",
+                "{label}"
+            );
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(!stderr.contains("sandbox-launch"), "{label}: {stderr}");
+            assert!(
+                report.starts_with("sandbox-launch: ") && report.contains("unenforced=["),
+                "{label}: {report:?}"
+            );
+            eprintln!("{label}: {report}");
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_refused_launch_prints_its_report_next_to_the_refusal() {
+    skip_if_landlock_absent!();
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    // The marker must be unreadable in a worker's sandbox, but this one is in a
+    // folder that the command may read.
+    let canary = root.join("canary");
+    fs::write(&canary, "marker").unwrap();
+    let mut profile = report_test_profile(&root, aft::config::SandboxMode::Strict);
+    profile.read_allow.push(root.clone());
+    profile.worker_jail = true;
+    profile.worker_gh_fence = Some(aft::sandbox_profile::WorkerGhFence::Canary {
+        paths: vec![canary],
+    });
+    let (output, report) = launch_with_report(&root, &profile, &["/bin/echo", "started"]);
+    assert_eq!(output.status.code(), Some(78), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert_eq!(report, "");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let position = |text: &str| {
+        stderr
+            .find(text)
+            .unwrap_or_else(|| panic!("missing {text}: {stderr}"))
+    };
+    assert!(
+        position("sandbox-launch: unenforced=[") < position("sandbox_unavailable:"),
+        "{stderr}"
+    );
+}
+
+/// The launcher that bubblewrap starts gets the report as a descriptor. This
+/// starts it without bubblewrap, as it only reads what it is given.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_launcher_inside_bubblewrap_writes_to_the_inherited_report() {
+    use aft::sandbox_spawn::native_profile::{native_profile, NativeBackend};
+    use std::os::unix::process::CommandExt as _;
+    skip_if_landlock_absent!();
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let profile = report_test_profile(&root, aft::config::SandboxMode::Standard);
+    let envelope = serde_json::json!({
+        "profile": native_profile(&profile, NativeBackend::Linux).unwrap(),
+        "unenforced": ["example"],
+        "signals": {"ignore_int": false, "ignore_quit": false},
+    });
+    let mut input = tempfile::tempfile_in(&root).unwrap();
+    input.write_all(envelope.to_string().as_bytes()).unwrap();
+    input.rewind().unwrap();
+    let setup = tempfile::tempfile_in(&root).unwrap();
+    let mut report = tempfile::tempfile_in(&root).unwrap();
+    let passed = [
+        (input.as_raw_fd(), 60),
+        (setup.as_raw_fd(), 61),
+        (report.as_raw_fd(), 65),
+    ];
+    let mut command = Command::new(aft_binary::source_binary());
+    command
+        .args(["sandbox-launch", "--report-fd", "65", "--bwrap-inner"])
+        .args(["--profile-fd", "60", "--setup-fd", "61", "--"])
+        .args([
+            "/bin/sh",
+            "-c",
+            "for fd in 60 61 65; do if [ -e /proc/self/fd/$fd ]; then echo open $fd; fi; done; echo ran",
+        ]);
+    // SAFETY: dup2 is async-signal-safe, and the numbers are free in the child.
+    unsafe {
+        command.pre_exec(move || {
+            for (from, to) in passed {
+                if libc::dup2(from, to) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+    let output = command.output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "ran\n");
+    assert_eq!(String::from_utf8_lossy(&output.stderr), "");
+    let mut text = String::new();
+    report.rewind().unwrap();
+    report.read_to_string(&mut text).unwrap();
+    assert_eq!(
+        text,
+        "sandbox-launch: profile=standard backend=bwrap unenforced=[example]\n"
+    );
 }

@@ -22,15 +22,19 @@ pub fn append_notice(output: &mut String, trailer: Option<&str>) {
     crate::local_secret::refusal::append_ending_line(output, NOTICE, trailer);
 }
 
-/// Record the outcome on a task that has just ended.
-pub(super) fn record(metadata: &mut PersistedTask, buffer: &BgBuffer) {
+/// Record the outcome on a task that has just ended. `mounts` is as for
+/// [`blocked`].
+pub(super) fn record(metadata: &mut PersistedTask, buffer: &BgBuffer, mounts: Option<bool>) {
     metadata.app_launch_blocked =
-        metadata.exit_code.is_some_and(|code| code != 0) && blocked(metadata, buffer);
+        metadata.exit_code.is_some_and(|code| code != 0) && blocked(metadata, buffer, mounts);
 }
 
 /// Whether the output of a command that exited with an error shows that the
 /// sandbox refused to open something. The caller checks the exit code.
-pub(super) fn blocked(metadata: &PersistedTask, buffer: &BgBuffer) -> bool {
+///
+/// `mounts` says whether the sandbox launcher used bubblewrap, which hides the
+/// session services on Linux. It is `None` when AFT restarted since the launch.
+pub(super) fn blocked(metadata: &PersistedTask, buffer: &BgBuffer, mounts: Option<bool>) -> bool {
     if !metadata.app_launch_denied
         || metadata.remote.is_some()
         || !cfg!(any(target_os = "macos", target_os = "linux"))
@@ -43,7 +47,10 @@ pub(super) fn blocked(metadata: &PersistedTask, buffer: &BgBuffer) -> bool {
     if cfg!(target_os = "macos") {
         shown_on_macos(&output)
     } else {
-        shown_on_linux(&output, SessionBus::on_this_computer)
+        // Without bubblewrap the sandbox can't hide the sockets, so any
+        // failure has another cause. If AFT doesn't know, the message decides:
+        // the socket it calls missing must exist on this computer.
+        mounts != Some(false) && shown_on_linux(&output, SessionBus::on_this_computer)
     }
 }
 
@@ -107,14 +114,6 @@ fn shown_on_linux(output: &str, bus: impl FnOnce() -> SessionBus) -> bool {
     const MISSING: &str = "No such file or directory";
     const REFUSED: &str = "Operation not permitted";
     let lines = lines(output);
-    // Without bubblewrap the sandbox can't hide the sockets, and the launcher
-    // says so. Any failure then has another cause.
-    if !lines
-        .iter()
-        .any(|line| line.starts_with("sandbox-launch: profile=") && line.contains(" backend=bwrap"))
-    {
-        return false;
-    }
     let bus = std::cell::LazyCell::new(bus);
     lines.iter().any(|line| {
         // gdbus
@@ -181,7 +180,7 @@ fn ends_with_position(text: &str) -> bool {
 
 /// What a refused command printed, for tests that need one example.
 #[cfg(all(test, target_os = "linux"))]
-pub(super) const SAMPLE: &str = "sandbox-launch: profile=standard backend=bwrap unenforced=[]\nError connecting: Could not connect: Operation not permitted\n";
+pub(super) const SAMPLE: &str = "Error connecting: Could not connect: Operation not permitted\n";
 
 #[cfg(all(test, target_os = "macos"))]
 pub(super) const SAMPLE: &str = "_LSOpenURLsWithCompletionHandler() failed with error -54.\n";

@@ -334,7 +334,10 @@ pub fn handle_with_task_scopes(
                 Response::error_with_data(
                     &req.id,
                     "sandbox_unavailable",
-                    "The command did not run because sandbox setup failed. Ask the person to repair sandboxing or authorize a safe alternative.",
+                    &crate::sandbox_spawn::start_failure::message(
+                        &snapshot.output_preview,
+                        ctx.is_daemon_mode(),
+                    ),
                     json!({
                         "task_id": snapshot.info.task_id,
                         "exit_code": snapshot.exit_code,

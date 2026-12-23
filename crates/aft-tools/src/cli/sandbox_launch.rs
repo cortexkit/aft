@@ -17,6 +17,8 @@ use std::path::{Path, PathBuf};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::process::Command;
 
+#[cfg(target_os = "linux")]
+mod bubblewrap_probe;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "sandbox_launch/tests/bwrap/tests.rs"]
 mod bwrap_tests;
@@ -29,6 +31,8 @@ mod native;
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 #[path = "sandbox_launch/tests/policy_goldens.rs"]
 mod policy_goldens;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod report_sink;
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 #[path = "sandbox_launch/tests/seatbelt_tests.rs"]
 mod seatbelt;
@@ -136,6 +140,7 @@ pub fn run(args: Vec<OsString>) -> Result<(), SandboxLaunchError> {
             )));
         }
 
+        let mut reports = report_sink::ReportSink::open(args.report_file.as_deref());
         let source_count = usize::from(args.profile_fd.is_some())
             + usize::from(args.profile_file.is_some())
             + usize::from(args.profile_json.is_some());
@@ -183,12 +188,13 @@ pub fn run(args: Vec<OsString>) -> Result<(), SandboxLaunchError> {
                 return apply_remote_sandbox(&profile).map(|()| true);
             }
             if profile.mode == aft::config::SandboxMode::Off {
-                emit_off_worker_gh_warning(&profile);
+                add_off_worker_gh_warning(&profile, &mut reports);
+                reports.publish();
                 return Ok(true);
             }
             // The shared launcher applies the backend and execs the target
             // itself; it returns only with a refusal or a failed exec.
-            native::launch(&args, &profile).map(|()| false)
+            native::launch(&args, &profile, reports).map(|()| false)
         });
         if report_failure(&args, applied)? {
             exec_target(&args.command)?;
@@ -220,6 +226,12 @@ struct LaunchArgs {
     /// it to tell a launcher failure from a target that exits with the same
     /// status after a successful launch.
     failure_fd: Option<i32>,
+    /// File for the report of a launch that wasn't refused. The launcher
+    /// deletes it by name before the target starts.
+    report_file: Option<PathBuf>,
+    /// The open report file, for the launcher re-entered inside bubblewrap.
+    #[cfg(target_os = "linux")]
+    report_fd: Option<i32>,
     command: Vec<OsString>,
     help: bool,
     support: bool,
@@ -234,6 +246,8 @@ enum LaunchOption {
     SetupFd,
     #[cfg(target_os = "linux")]
     KeepFd,
+    #[cfg(target_os = "linux")]
+    ReportFd,
     #[cfg(feature = "test-timing-hooks")]
     StartGate,
     Help,
@@ -244,6 +258,7 @@ enum LaunchOption {
     ProfileJson,
     FailureFd,
     FailureMarker,
+    ReportFile,
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -266,6 +281,8 @@ const LAUNCH_OPTIONS: &[(LaunchOption, &str, ValueSyntax)] = {
         (SetupFd, "--setup-fd", Separate("an integer value")),
         #[cfg(target_os = "linux")]
         (KeepFd, "--keep-fd", Separate("an integer value")),
+        #[cfg(target_os = "linux")]
+        (ReportFd, "--report-fd", Separate("an integer value")),
         #[cfg(feature = "test-timing-hooks")]
         (StartGate, "--test-start-gate", Separate("a path")),
         (Help, "--help", Flag),
@@ -289,6 +306,7 @@ const LAUNCH_OPTIONS: &[(LaunchOption, &str, ValueSyntax)] = {
             "--failure-marker",
             SeparateOrInline("a path value"),
         ),
+        (ReportFile, "--report-file", Separate("a path")),
     ]
 };
 
@@ -341,6 +359,8 @@ impl LaunchArgs {
                 LaunchOption::SetupFd => parsed.setup_fd = Some(parse_fd(name, &value()?)?),
                 #[cfg(target_os = "linux")]
                 LaunchOption::KeepFd => parsed.keep_fds.push(parse_fd(name, &value()?)?),
+                #[cfg(target_os = "linux")]
+                LaunchOption::ReportFd => parsed.report_fd = Some(parse_fd(name, &value()?)?),
                 #[cfg(feature = "test-timing-hooks")]
                 LaunchOption::StartGate => parsed.start_gate = Some(PathBuf::from(value()?)),
                 LaunchOption::Help => parsed.help = true,
@@ -358,6 +378,7 @@ impl LaunchArgs {
                 LaunchOption::FailureMarker => {
                     parsed.failure_marker = Some(PathBuf::from(value()?))
                 }
+                LaunchOption::ReportFile => parsed.report_file = Some(PathBuf::from(value()?)),
             }
         }
         Ok(parsed)
@@ -370,6 +391,8 @@ impl LaunchArgs {
             Some("--setup-fd")
         } else if !self.keep_fds.is_empty() {
             Some("--keep-fd")
+        } else if self.report_fd.is_some() {
+            Some("--report-fd")
         } else {
             None
         }
@@ -527,9 +550,9 @@ fn apply_remote_sandbox(_: &SandboxProfile) -> Result<(), SandboxLaunchError> {
 use linux_host::apply_remote_sandbox;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn emit_off_worker_gh_warning(profile: &SandboxProfile) {
+fn add_off_worker_gh_warning(profile: &SandboxProfile, reports: &mut report_sink::ReportSink) {
     if profile.worker_gh_fence == Some(aft::sandbox_profile::WorkerGhFence::Unenforced) {
-        eprintln!("sandbox-launch: profile=off unenforced=[operator gh fence: unenforced (no OS sandbox)]");
+        reports.add("sandbox-launch: profile=off unenforced=[operator gh fence: unenforced (no OS sandbox)]".to_string());
     }
 }
 
@@ -567,10 +590,12 @@ fn print_support() -> Result<(), SandboxLaunchError> {
 
 #[cfg(target_os = "linux")]
 fn print_support() -> Result<(), SandboxLaunchError> {
+    // First, because the Landlock probe confines this process.
+    let bubblewrap = bubblewrap_probe::probe();
     let applied = linux_host::probe_landlock().map_err(|error| {
         SandboxLaunchError::unavailable(format!("failed to probe Landlock: {error}"))
     })?;
-    print_json(landlock_support_status(applied))
+    print_json(linux_support_status(&bubblewrap, applied))
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -583,18 +608,24 @@ fn signal_scope_label(enforced: bool) -> &'static str {
 }
 
 #[cfg(target_os = "linux")]
-fn landlock_support_status(
+fn linux_support_status(
+    bubblewrap: &bubblewrap_probe::Bubblewrap,
     applied: cortexkit_sandbox::landlock::AppliedLandlock,
 ) -> serde_json::Value {
     use cortexkit_sandbox::landlock as landlock_backend;
-    let mut unenforced = vec!["sccache_server_unblockable_on_landlock"];
+    let backend = bubblewrap.backend();
+    let mut unenforced = Vec::new();
+    if backend != Some("bwrap") {
+        unenforced.push("sccache_server_unblockable_on_landlock");
+    }
     if !applied.signal_scope_enforced {
         unenforced.push("signal_scope");
     }
-    serde_json::json!({
+    let mut status = serde_json::json!({
         "platform": "linux",
-        "supported": true,
-        "backend": "landlock",
+        "supported": backend.is_some(),
+        "backend": backend,
+        "bubblewrap": bubblewrap.label(),
         "landlock_abi": landlock_backend::abi_label(applied.effective_abi),
         "target_abi": landlock_backend::abi_label(landlock_backend::TARGET_ABI),
         "required_refer_abi": landlock_backend::abi_label(landlock_backend::REQUIRED_REFER_ABI),
@@ -603,7 +634,11 @@ fn landlock_support_status(
         "signal_scope": signal_scope_label(applied.signal_scope_enforced),
         "signal_scope_profile": "worker",
         "unenforced": unenforced
-    })
+    });
+    if let bubblewrap_probe::Bubblewrap::Failed(detail) = bubblewrap {
+        status["bubblewrap_error"] = detail.as_str().into();
+    }
+    status
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
@@ -671,13 +706,18 @@ mod tests {
     #[test]
     fn older_landlock_signal_scope_is_reported_not_enforced() {
         for effective_abi in [landlock::ABI::V3, landlock::ABI::V4, landlock::ABI::V5] {
-            let status = landlock_support_status(cortexkit_sandbox::landlock::AppliedLandlock {
-                effective_abi,
-                partially_enforced: false,
-                yama_same_uid_exposed: false,
-                signal_scope_enforced: false,
-                unenforced_reads: Vec::new(),
-            });
+            let status = linux_support_status(
+                &bubblewrap_probe::Bubblewrap::Missing,
+                cortexkit_sandbox::landlock::AppliedLandlock {
+                    effective_abi,
+                    partially_enforced: false,
+                    yama_same_uid_exposed: false,
+                    signal_scope_enforced: false,
+                    unenforced_reads: Vec::new(),
+                },
+            );
+            assert_eq!(status["backend"], "landlock");
+            assert_eq!(status["bubblewrap"], "missing");
             assert_eq!(status["signal_scope"], "not_enforced");
             assert_eq!(status["signal_scope_profile"], "worker");
             assert!(status["unenforced"]

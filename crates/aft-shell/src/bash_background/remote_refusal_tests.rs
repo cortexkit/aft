@@ -85,7 +85,7 @@ async fn bwrap_composition_remote_refusal_keeps_local_sandbox() {
         "{}",
         done.output_preview
     );
-    Fixture::assert_report(&done.output_preview);
+    fixture.assert_report(&done.output_preview);
     assert!(daemon
         .log
         .lock()

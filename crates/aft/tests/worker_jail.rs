@@ -33,6 +33,8 @@ mod aft_binary;
 mod executable_cache;
 #[path = "helpers/gh_shim_attached.rs"]
 mod gh_shim_attached;
+#[path = "helpers/launch_report.rs"]
+mod launch_report;
 #[path = "helpers/subc_fake.rs"]
 mod subc_fake;
 #[cfg(all(target_os = "linux", feature = "test-hooks"))]
@@ -1013,6 +1015,11 @@ impl Jail {
         .paths
     }
 
+    /// What the sandbox launcher reported, which only AFT's log has.
+    fn launch_reports(&self) -> String {
+        launch_report::logged(&self.data.join("cortexkit/aft/cache/aft"))
+    }
+
     // Runner replies intentionally contain no status or exit fields.
     // The fixture owns the isolated storage, so check those facts on AFT's record.
     fn task_record(
@@ -1526,9 +1533,11 @@ async fn off_worker_keeps_private_temp_and_governance_without_os_confinement() {
     // SAFETY: geteuid has no arguments and cannot fail.
     let own_root = format!("/tmp/aft-w-{}/", unsafe { libc::geteuid() });
     assert!(reply.contains(&own_root), "{reply}");
+    assert!(!reply.contains("sandbox-launch:"), "{reply}");
+    let report = jail.launch_reports();
     assert!(
-        reply.contains("profile=off unenforced=[operator gh fence: unenforced"),
-        "{reply}"
+        report.contains("profile=off unenforced=[operator gh fence: unenforced"),
+        "{report}"
     );
     assert_eq!(
         std::fs::read_to_string(jail.base.join("sibling/off-write")).unwrap(),

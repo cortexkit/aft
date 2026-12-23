@@ -3155,6 +3155,9 @@ pub struct TaskIoHandles {
     pty: Option<File>,
     pipeline_status: Option<File>,
     sandbox_unavailable: File,
+    /// What the sandbox launcher reported about the task's latest launch.
+    #[cfg(unix)]
+    pub(crate) launch_report: Option<crate::sandbox_spawn::launch_report::LaunchReport>,
     write_counter: crate::write_ledger::Counter,
 }
 
@@ -3176,6 +3179,7 @@ impl TaskIoHandles {
             pipeline_status: Some(open(TaskArtifact::PipelineStatus)?),
             pty: None,
             sandbox_unavailable: open(TaskArtifact::SandboxUnavailable)?,
+            launch_report: None,
             write_counter: crate::write_ledger::register(
                 crate::write_ledger::Domain::BashTaskIo,
                 task.paths.dir.display().to_string(),
@@ -3248,11 +3252,22 @@ impl TaskIoHandles {
                 .dirs
                 .io
                 .open_new_file(OsStr::new(TaskArtifact::SandboxUnavailable.file_name()))?,
+            #[cfg(unix)]
+            launch_report: None,
             write_counter: crate::write_ledger::register(
                 crate::write_ledger::Domain::BashTaskIo,
                 task.paths.dir.display().to_string(),
             ),
         })
+    }
+
+    /// Whether bubblewrap hid files and sockets from the task's command.
+    /// `None` when the launcher hasn't reported or can't.
+    pub(crate) fn mounts_applied(&self) -> Option<bool> {
+        #[cfg(unix)]
+        return self.launch_report.as_ref()?.mounts_applied();
+        #[cfg(not(unix))]
+        None
     }
 
     pub fn clone_file(&self, artifact: TaskArtifact) -> io::Result<File> {

@@ -226,6 +226,13 @@ impl Fixture {
         } else {
             self.finish(&start())
         };
+        assert!(!output.contains("sandbox-launch:"), "{output}");
+        let report = if mode == SandboxMode::Off {
+            String::new()
+        } else {
+            crate::sandbox_spawn::launch_reports_for_test(None)
+        };
+        let output = format!("{output}\n{report}");
         println!("--- {mode} secrets={secrets} admitted={admitted}\n{command}\n{output}");
         // Direct Landlock limits less, so a run that must prove bubblewrap can't use it.
         if std::env::var_os("AFT_TEST_REQUIRE_BWRAP").is_some() && mode != SandboxMode::Off {

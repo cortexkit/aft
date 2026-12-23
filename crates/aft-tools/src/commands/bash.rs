@@ -4695,8 +4695,9 @@ mv -f "$BASHENV_TEST_LAUNCH_ARGS.tmp" "$BASHENV_TEST_LAUNCH_ARGS"
 [ "$1" = "--profile-json" ] || exit 92
 [ -n "$2" ] || exit 93
 [ "$3" = "--failure-fd" ] || exit 95
-[ "$5" = "--" ] || exit 94
-shift 5
+[ "$5" = "--report-file" ] || exit 96
+[ "$7" = "--" ] || exit 94
+shift 7
 exec "$@"
 "#,
             0o700,
@@ -4756,8 +4757,10 @@ exec "$@"
             lines[4],
             aft_engine::test_bridge::bash_remote::CHILD_FAILURE_FD.to_string()
         );
-        assert_eq!(lines[5], "--");
-        assert!(lines.len() >= 8, "wrapped argv missing target: {lines:?}");
+        assert_eq!(lines[5], "--report-file");
+        assert!(Path::new(lines[6]).starts_with(storage.path().canonicalize().unwrap()));
+        assert_eq!(lines[7], "--");
+        assert!(lines.len() >= 10, "wrapped argv missing target: {lines:?}");
 
         stop_spawned_test_task(&ctx, &response);
     }

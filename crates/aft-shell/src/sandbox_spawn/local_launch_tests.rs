@@ -156,6 +156,7 @@ fn legacy_relaxed_local_launch_runs_with_its_saved_launcher() {
             output.status
         );
         assert!(stderr.contains("old launcher accepted relaxed"));
+        assert!(!args.contains(&"--report-file".into()), "{args:?}");
         assert_eq!(output.stdout, b"legacy-fallback");
         let launched_profile: serde_json::Value =
             serde_json::from_str(profile_arg.to_str().unwrap()).unwrap();
@@ -164,4 +165,35 @@ fn legacy_relaxed_local_launch_runs_with_its_saved_launcher() {
 
     let saved = std::fs::read(saved_path).unwrap();
     assert_eq!(saved, bytes);
+}
+
+#[test]
+fn a_snapshot_from_before_the_report_file_never_passes_that_option() {
+    let folder = tempfile::tempdir().unwrap();
+    let policy = SavedSpawnPolicy::Launcher {
+        profile: SandboxProfile::build(
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            folder.path().to_owned(),
+        )
+        .unwrap(),
+        launcher_path: "/aft".into(),
+        #[cfg(target_os = "linux")]
+        launcher_identity: None,
+        report_file: true,
+    };
+    assert!(wire_mode(&policy) == LauncherWireMode::Current);
+    let mut saved = serde_json::to_value(policy).unwrap();
+    saved["Launcher"]
+        .as_object_mut()
+        .unwrap()
+        .remove("report_file")
+        .unwrap();
+    let older: SavedSpawnPolicy = serde_json::from_value(saved).unwrap();
+    assert!(wire_mode(&older) == LauncherWireMode::WithoutReportFile);
 }

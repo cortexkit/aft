@@ -21,8 +21,9 @@ pub fn pty_command_for_plan(
     task_marker: &Path,
     workdir: &Path,
     env: &std::collections::HashMap<String, String>,
-) -> Result<(portable_pty::CommandBuilder, Option<std::fs::File>), String> {
+) -> Result<portable_pty::CommandBuilder, String> {
     sandbox_spawn::pty_command_for_plan(plan, program, args, task_marker, workdir, env)
+        .map(|(command, _)| command)
 }
 
 pub fn resolve_command_sandbox_spawn(
