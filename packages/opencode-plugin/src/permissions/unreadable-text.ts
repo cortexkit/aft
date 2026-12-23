@@ -859,7 +859,7 @@ function hidesFolders(words: readonly Word[]): boolean {
   }
   const name = basename(texts[index] ?? "");
   const first = texts[index + 1];
-  if (/^(?:eval|coproc|su)$/.test(name)) return true;
+  if (/^(?:eval|coproc|su|script)$/.test(name)) return true;
   // `sudo -s` and `sudo -i` start a shell. Their options stand before the program.
   const sudo = texts.findIndex((text) => /^(?:sudo|doas)$/.test(basename(text)));
   if (
@@ -1409,12 +1409,11 @@ function edit(source: Source, pattern: RegExp, replacement: (part: string) => st
     copy(last, match.index);
     const replaced = replacement(match[0]);
     text += replaced;
-    let from = match.index;
+    let from = 0;
     for (let index = 0; index < replaced.length; index++) {
-      const found = source.text.indexOf(replaced.charAt(index), from);
-      const inMatch = found >= 0 && found < match.index + match[0].length;
-      at.push(source.at[inMatch ? found : match.index] as number);
-      if (inMatch) from = found + 1;
+      const found = match[0].indexOf(replaced.charAt(index), from);
+      at.push(source.at[match.index + Math.max(found, 0)] as number);
+      if (found >= 0) from = found + 1;
     }
     last = match.index + match[0].length;
   }

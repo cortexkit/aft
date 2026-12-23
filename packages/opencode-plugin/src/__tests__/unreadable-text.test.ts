@@ -581,6 +581,7 @@ test.each([
   "su root <<'E'\nrm -rf /srv/a\nE\nls $x",
   "su -c 'rm -rf /srv/a'; ls $x",
   "X=1 timeout 9 su -c 'rm -rf /srv/a'",
+  "script -c 'rm -rf /srv/a'; ls $x",
 ])("a shell whose script the module does not read keeps the question: %s", (command: string) => {
   expect(unreadableShellPatterns(command)).toEqual([]);
 });
