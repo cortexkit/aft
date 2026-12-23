@@ -47,7 +47,7 @@ impl BgTaskRegistry {
         scope: &subc_protocol::scope::ScopeStamp,
     ) -> Result<HashSet<String>, String> {
         let mut members = HashSet::new();
-        for task in self.task_arcs() {
+        for task in self.scope_task_arcs(scope) {
             let in_scope = task
                 .lock_state()
                 .ok()
@@ -65,6 +65,17 @@ impl BgTaskRegistry {
             members.insert(task.task_id.clone());
         }
         Ok(members)
+    }
+
+    /// The tasks that can belong to `scope`. A stop of one task holds its
+    /// state lock for as long as its processes take to end, so tasks started
+    /// under another scope are left out by the key fixed at their start,
+    /// without waiting for that lock.
+    fn scope_task_arcs(&self, scope: &subc_protocol::scope::ScopeStamp) -> Vec<Arc<BgTask>> {
+        let key = task_records::ScopeKey::from_stamp(scope);
+        let mut tasks = self.task_arcs();
+        tasks.retain(|task| task.scope_key.as_ref().is_none_or(|own| *own == key));
+        tasks
     }
 
     /// The members of an owner's pause (see [`Self::begin_scope_pause`])
@@ -457,7 +468,7 @@ impl BgTaskRegistry {
         let mut report = ScopeKillReport::default();
         let mut errors = Vec::new();
         let mut targets = Vec::new();
-        for task in self.task_arcs() {
+        for task in self.scope_task_arcs(scope) {
             let stamp = task
                 .lock_state()
                 .ok()

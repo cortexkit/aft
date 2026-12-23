@@ -31,7 +31,8 @@ The daemon may call the tools; the tools do not depend on the daemon. This inven
 | `commands::bash_orchestrate::worker_wait_max_ms` | function | Public API | Tools and daemon resolve the same worker wait limit, including the test override. |
 | `commands::bash_kill_scope` | module | Public API | Names the existing scope-stop operation and shared recovered-task implementation. |
 | `commands::bash_kill_scope::BASH_KILL_SCOPE_OPERATION` | const | Public API | The daemon dispatches the operation and the tools' tests pin its reply name. |
-| `commands::bash_kill_scope::handle_bash_kill_scope_with_saved_tasks` | function | Public API | The tools and daemon apply the same scope ownership checks to live and saved tasks. |
+| `commands::bash_kill_scope::handle_bash_kill_scope_timed` | function | Public API | The tools and daemon apply the same scope ownership checks to live and saved tasks. |
+| `commands::bash_kill_scope::KillScopeSteps` | struct | Public API | The daemon starts the clock of a stop call when it arrives and the tools log its steps. |
 | `commands::bash_status::format_unknown_task_message` | function | Public API | Status and the daemon drain reply must give the same missing-task explanation. |
 | `commands::bash_status::handle_with_observation_only` | function | Public API | The tools support the normal status call and the daemon supplies the route's observation policy. |
 | `commands::bash_watch::DEFAULT_PRIMARY_WATCH_TIMEOUT_MS` | const | Public API | Both the handler and daemon plan primary-session watch waits. |
