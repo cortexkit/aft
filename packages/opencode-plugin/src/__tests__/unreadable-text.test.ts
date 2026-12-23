@@ -507,6 +507,29 @@ test("the work of the reader has a limit", () => {
   expect(unreadableShellPatterns(command(110_000))).toEqual([]);
 });
 
+test.each([
+  ["a message", 'git commit -m "Fix it\n\nLong text" --no-verify $x'],
+  ["a wrapper", 'cd a && X=1 timeout 9 git commit -m "Fix it\n\nLong text" --no-verify $x'],
+  ["a folder option", 'git -C "a b" commit -m "Fix it\n\nLong text" --no-verify $x'],
+  ["single quotes", "git commit -m 'Fix it\r\n\r\nLong text' --no-verify $x"],
+  ["two messages", 'git commit -m "a\nb" -m "c\nd" --no-verify $x'],
+  ["a quoted script", "run-it 'ls a; git commit -m \"a\nb\" --no-verify'"],
+  ["a printed script", "printf 'git commit -m \"a\\nb\" --no-verify\\n' | run-it; bash ./a.sh"],
+])("a rule can match both sides of a quoted line end: %s", (_label: string, command: string) => {
+  const patterns = unreadableShellPatterns(command);
+  const both = patterns.filter((text) => hostWildcardMatches(text, "git commit *--no-verify*"));
+  expect(both.length).toBeGreaterThan(0);
+});
+
+test("a quoted line end does not join two commands", () => {
+  const patterns = unreadableShellPatterns('git commit -m "a\nb" $x; foo --no-verify');
+  const command = patterns.filter((text) => !text.includes(";") && text.includes("--no-verify"));
+  expect(command.every((text) => !text.startsWith("git"))).toBe(true);
+  // The words of the message do not each give one more text.
+  const long = unreadableShellPatterns(`git commit -m "a\n${"word ".repeat(400)}" $x`);
+  expect(long.length).toBeLessThan(900);
+});
+
 test("a here-string of one word is a command", () => {
   const patterns = unreadableShellPatterns("$sh <<<'gitk'");
   expect(patterns.some((pattern) => hostWildcardMatches(pattern, "gitk *"))).toBe(true);

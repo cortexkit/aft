@@ -248,6 +248,10 @@ type CommandWords = {
   gitSubcommands: Set<number>;
   /** The last character of the command of each word. */
   commandEnds: Map<number, number>;
+  /** The line ends in quoted words. */
+  quotedLineEnds: Set<number>;
+  /** The first character of each word of such a command, up to the first word with a line end. */
+  beforeLineEnds: Set<number>;
   /** The scripts as the inner shell gets them, each with the command ends of its reading. */
   sources: Script[];
   /** Quoted values that are scripts only when a program of the line can run them. */
@@ -1125,6 +1129,12 @@ function readText(chars: readonly Char[], found: CommandWords): void {
     addDoubts(withoutRedirects(words), found);
     if (hidesFolders(withoutRedirects(words))) found.doubts.add("unread");
     const end = words.flatMap((word) => word.chars).at(-1)?.at;
+    const long = words.findIndex((word) => word.text.includes("\n"));
+    for (const [at, word] of words.entries()) {
+      if (long < 0) break;
+      for (const char of word.chars) if (char.text === "\n") found.quotedLineEnds.add(char.at);
+      if (at <= long && word.chars[0]) found.beforeLineEnds.add(word.chars[0].at);
+    }
     for (const [at, word] of words.entries()) {
       const start = word.chars[0]?.at;
       if (start === undefined || end === undefined) continue;
@@ -1147,6 +1157,8 @@ export function commandWords(command: string): CommandWords {
     scripts: new Set(),
     gitSubcommands: new Set(),
     commandEnds: new Map(),
+    quotedLineEnds: new Set(),
+    beforeLineEnds: new Set(),
     sources: [],
     values: [],
   };
@@ -1329,13 +1341,19 @@ class Texts extends Set<string> {
   }
 }
 
-function addLineVariants(patterns: Texts, source: Source, words: CommandWords): void {
+/** With `only`, these words give their texts, but not the full line. */
+function addLineVariants(
+  patterns: Texts,
+  source: Source,
+  words: CommandWords,
+  only?: ReadonlySet<number>,
+): void {
   const normalized = source.text;
-  if (normalized) patterns.add(normalized);
+  if (normalized && !only) patterns.add(normalized);
   const hereDoc = normalized.includes("<<");
   for (const token of normalized.matchAll(TOKEN)) {
     const offset = source.at[token.index] as number;
-    if (words.text.has(offset)) continue;
+    if (words.text.has(offset) || (only && !only.has(offset))) continue;
     const programPosition = !words.arguments.has(offset);
     const gitSubcommand = words.gitSubcommands.has(offset);
     const texts = [normalized.slice(token.index)];
@@ -1372,19 +1390,30 @@ export function unreadableShellPatterns(command: string): string[] {
 function textsOf(command: string): string[] {
   const words = commandWords(command);
   if (words.doubts.has("unread")) return [];
-  const lines = joinedLinesOf({
-    text: command,
-    at: Array.from({ length: command.length }, (_, i) => i),
-  });
+  const whole: Source = { text: command, at: Array.from({ length: command.length }, (_, i) => i) };
+  const lines = joinedLinesOf(whole);
   const isText = (line: Source) =>
     line.at.every((at, index) => words.text.has(at) || /[\s'"\\]/.test(line.text.charAt(index)));
   const patterns = new Texts();
   const quotedVariants: Source[] = [];
   const bare = (line: Source) => compactSource(edit(line, /\$(?=["'])|['"\\]/g, () => ""));
+  // A quoted line end does not end a command, but a rule compares one line. So
+  // a command with such a line end also gives a text with a blank in its place.
+  const addLongCommands = ({ text, at }: Source, found: CommandWords) => {
+    if (!words.quotedLineEnds.size) return;
+    const joined = Array.from(at, (offset, index) =>
+      text[index] === "\n" && words.quotedLineEnds.has(offset) ? " " : text.charAt(index),
+    );
+    for (const line of joinedLinesOf({ text: joined.join(""), at })) {
+      addLineVariants(patterns, bare(line), found, words.beforeLineEnds);
+    }
+  };
   for (const { source, commandEnds } of words.sources) {
     const inner = { ...words, commandEnds };
     for (const line of joinedLinesOf(source)) addLineVariants(patterns, bare(line), inner);
+    addLongCommands(source, inner);
   }
+  addLongCommands(whole, words);
   for (const line of lines) {
     const normalized = bare(line);
     if (isText(line)) {
