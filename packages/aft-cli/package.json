@@ -13,10 +13,11 @@
   },
   "files": [
     "dist",
-    "README.md"
+    "README.md",
+    "THIRD-PARTY-NOTICES.txt"
   ],
   "scripts": {
-    "build": "bun build src/index.ts --outfile dist/index.js --target node --format esm && tsc --emitDeclarationOnly",
+    "build": "bun build src/index.ts --outfile dist/index.js --target node --format esm --metafile=dist/meta.json && bun ../../scripts/bundled-notices.mjs dist && tsc --emitDeclarationOnly",
     "typecheck": "tsc --noEmit",
     "test": "bun test",
     "prepublishOnly": "bun run build",

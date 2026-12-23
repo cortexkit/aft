@@ -51,6 +51,7 @@ pub fn apply_repair_layers(edits: &[LineEdit], file_lines: &[String]) -> RepairO
 /// Restore a uniformly omitted base indent only when the payload would escape
 /// a surviving `{` opener immediately above the replacement and matching
 /// unchanged rows prove the uniform shift.
+// Ported from oh-my-pi's repairReplacementIndentation (MIT, licenses/oh-my-pi.txt).
 fn repair_replacement_indentation(edits: &mut [LineEdit], file_lines: &[String]) -> Vec<String> {
     let mut warnings = Vec::new();
     let mut start = 0;
@@ -129,6 +130,7 @@ fn repair_replacement_indentation(edits: &mut [LineEdit], file_lines: &[String])
 }
 
 /// Drop payload lines that exactly restate surviving lines outside the range.
+// Ported from oh-my-pi's repairReplacementBoundaries (MIT, licenses/oh-my-pi.txt).
 fn repair_boundary_echoes(edits: &mut Vec<LineEdit>, file_lines: &[String]) -> Vec<String> {
     let mut warnings = Vec::new();
     let mut rebuilt = Vec::with_capacity(edits.len());
@@ -222,6 +224,7 @@ enum EchoSide {
     Trailing,
 }
 
+// Ported from oh-my-pi's findBoundaryEcho (MIT, licenses/oh-my-pi.txt).
 fn find_boundary_echo(group: &ReplacementGroup, file_lines: &[String]) -> Option<BoundaryEcho> {
     let leading = count_duplicate_leading(group, file_lines);
     if leading == 0 {
@@ -237,6 +240,7 @@ fn find_boundary_echo(group: &ReplacementGroup, file_lines: &[String]) -> Option
     Some(BoundaryEcho { leading, trailing })
 }
 
+// Ported from oh-my-pi's findOneSidedBoundaryEcho (MIT, licenses/oh-my-pi.txt).
 fn find_one_sided_boundary_echo(
     group: &ReplacementGroup,
     file_lines: &[String],
@@ -267,6 +271,7 @@ fn find_one_sided_boundary_echo(
     Some((side, count))
 }
 
+// Ported from oh-my-pi's countDuplicateLeadingBoundaryLines (MIT, licenses/oh-my-pi.txt).
 fn count_duplicate_leading(group: &ReplacementGroup, file_lines: &[String]) -> usize {
     let max = group.payload.len().min(group.start_line.saturating_sub(1));
     for count in (1..=max).rev() {
@@ -288,6 +293,7 @@ fn count_duplicate_leading(group: &ReplacementGroup, file_lines: &[String]) -> u
     0
 }
 
+// Ported from oh-my-pi's countDuplicateTrailingBoundaryLines (MIT, licenses/oh-my-pi.txt).
 fn count_duplicate_trailing(group: &ReplacementGroup, file_lines: &[String]) -> usize {
     let max = group
         .payload
@@ -312,6 +318,7 @@ fn count_duplicate_trailing(group: &ReplacementGroup, file_lines: &[String]) -> 
     0
 }
 
+// Ported from oh-my-pi's leadingIndent (MIT, licenses/oh-my-pi.txt).
 fn leading_indent(line: &str) -> &str {
     let end = line
         .bytes()
@@ -320,15 +327,18 @@ fn leading_indent(line: &str) -> &str {
     &line[..end]
 }
 
+// Ported from oh-my-pi's isIndentDeeper (MIT, licenses/oh-my-pi.txt).
 fn is_indent_deeper(deeper: &str, shallower: &str) -> bool {
     deeper.len() > shallower.len() && deeper.starts_with(shallower)
 }
 
+// Ported from oh-my-pi's hasNonWhitespace (MIT, licenses/oh-my-pi.txt).
 fn has_non_whitespace(text: &str) -> bool {
     text.bytes()
         .any(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
 }
 
+// Ported from oh-my-pi's isStructuralCloserLine (MIT, licenses/oh-my-pi.txt).
 fn is_structural_closer(line: &str) -> bool {
     let trimmed = line.trim();
     if trimmed.is_empty() {

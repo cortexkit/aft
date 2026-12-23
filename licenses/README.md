@@ -20,6 +20,7 @@ components that only ship on some targets.
 | ai-tokenizer | [`aft-tokenizer`](../crates/aft-tokenizer/README.md) compiles `claude_data.rs`, generated from the npm package's Claude encoding. The source version is recorded in [`benchmarks/compression-tokens/bun.lock`](../benchmarks/compression-tokens/bun.lock) and the crate's [component list](../crates/aft-tokenizer/licenses/components.json). No Node modules are needed to build or run the binary. |
 | Public Suffix List | [`psl.rs`](../crates/secret-rules/src/scope/psl.rs) pins the original dataset and includes it with `include_str!`. The crate's [component list](../crates/secret-rules/licenses/components.json) links to the exact MPL source. |
 | OpenCode PowerShell scanner | [`aft-shell`](../crates/aft-shell/src/bash_permissions/powershell/lex.rs) compiles a Rust port of OpenCode's scanner. The action reads its upstream MIT notice from [`aft-shell`'s component list](../crates/aft-shell/licenses/components.json). |
+| Other ported code | `aft-edit` (OpenCode, oh-my-pi), `aft-inspect` (fallow), `aft-parse` (ast-grep, codegraph, OpenCode) and `aft-subc` (Codex, oh-my-opencode) each have a component list whose entries name what the port covers. The lists are published with their crates, and the action reads them for the ZIPs. |
 
 The release links ONNX Rust bindings with `load-dynamic`. The ONNX Runtime
 shared library and embedding/reranking model and tokenizer snapshots are
@@ -32,3 +33,15 @@ schemas and templates are not third-party components.
 
 In particular, `aft-subc/src/subc/rich_ui/notices/` contains AFT's notification
 UI, not licensing notices. Its empty component list records that distinction.
+
+## npm packages
+
+The six platform packages hold the same binaries as the ZIPs. Before publishing,
+[`stage-npm-notices.py`](../scripts/stage-npm-notices.py) copies the notices out of
+the ZIPs and adds AFT's license, and `validate-packages.mjs --check-platform-packs`
+refuses a package without either.
+
+The JavaScript packages have a `THIRD-PARTY-NOTICES.txt` that is written by hand
+for code we took from other projects. Dependencies that `bun build` copies into
+`dist` are listed by [`bundled-notices.mjs`](../scripts/bundled-notices.mjs) in
+`dist/THIRD-PARTY-NOTICES.txt` during each build.

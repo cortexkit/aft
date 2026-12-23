@@ -38,6 +38,39 @@ interface SWEBenchTask {
   PASS_TO_PASS: string;
 }
 
+/** A task list that names the tasks but leaves out their texts. */
+interface SWEBenchTaskIds {
+  dataset: string;
+  split: string;
+  instance_ids: string[];
+}
+
+/**
+ * Read a dataset file. The Django file holds only task ids: SWE-bench quotes
+ * Django's tickets and states no license for them, so the texts are fetched from
+ * Hugging Face for each run instead of being kept in this repository.
+ */
+async function loadTasks(path: string): Promise<SWEBenchTask[]> {
+  const data: SWEBenchTask[] | SWEBenchTaskIds = JSON.parse(readFileSync(path, "utf-8"));
+  if (Array.isArray(data)) return data;
+  const query = new URLSearchParams({
+    dataset: data.dataset,
+    config: "default",
+    split: data.split,
+    where: data.instance_ids.map((id) => `"instance_id"='${id}'`).join(" OR "),
+  });
+  const response = await fetch(`https://datasets-server.huggingface.co/filter?${query}`);
+  if (!response.ok) {
+    throw new Error(`Loading ${data.dataset} failed: ${response.status} ${await response.text()}`);
+  }
+  const { rows } = (await response.json()) as { rows: { row: SWEBenchTask }[] };
+  return data.instance_ids.map((id) => {
+    const found = rows.find(({ row }) => row.instance_id === id);
+    if (!found) throw new Error(`${data.dataset} has no task ${id}`);
+    return found.row;
+  });
+}
+
 /** Run a command with timeout. */
 async function exec(
   cmd: string[],
@@ -365,7 +398,7 @@ Options:
   // Load tasks
   const datasetFile = values.dataset ?? "swe-bench-django-10.json";
   const tasksPath = resolve(import.meta.dir, "..", datasetFile);
-  const allTasks: SWEBenchTask[] = JSON.parse(readFileSync(tasksPath, "utf-8"));
+  const allTasks = await loadTasks(tasksPath);
   const taskFilter = values.task as string[] | undefined;
   const langFilter = values.language as string | undefined;
   let tasks = taskFilter?.length

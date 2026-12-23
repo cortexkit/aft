@@ -535,7 +535,7 @@ fn pre_process_pattern_with_expando<'q>(query: &'q str, expando: char) -> Cow<'q
     }
     // Python, Rust, PHP, and other grammars that reject `$` identifiers:
     // replace $ with µ in meta-variable positions. Logic from ast-grep's
-    // official pre_process_pattern.
+    // official pre_process_pattern (MIT, licenses/ast-grep.txt).
     let mut ret = Vec::with_capacity(query.len());
     let mut dollar_count = 0;
     for c in query.chars() {

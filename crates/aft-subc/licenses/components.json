@@ -1,6 +1,6 @@
 [
   {
-    "name": "OpenAI Codex patch format description",
+    "name": "OpenAI Codex patch format description, and the model for the patch parser in aft-edit",
     "version": "2025",
     "license": "Apache-2.0",
     "source": "https://github.com/openai/codex",

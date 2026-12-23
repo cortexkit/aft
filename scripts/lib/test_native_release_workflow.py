@@ -19,6 +19,7 @@ import time
 import tomllib
 import unittest
 from unittest import mock
+from zipfile import ZipFile
 
 from release_retry import VERSION_FILE_NAMES
 
@@ -794,36 +795,75 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
                     self.assertNotIn("cargo build", commands(job))
 
     @unittest.skipUnless(shutil.which("npm") and os.name != "nt", "requires release host npm")
-    def test_windows_npm_gate_requires_both_executables_in_each_pack(self):
+    def test_npm_gate_requires_binaries_notices_and_license_in_each_platform_pack(self):
         jobs = self.workflow("release.yml")["jobs"]
-        validate = "node scripts/validate-packages.mjs --check-windows-packs"
+        validate = "node scripts/validate-packages.mjs --check-platform-packs"
         for job in ("rehearse-publish", "publish-npm"):
             self.assertIn(validate, commands(jobs[job]))
 
         scratch = ROOT / "target/scratch"
         scratch.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix="windows-npm-pack-", dir=scratch) as temp:
+        with tempfile.TemporaryDirectory(prefix="platform-npm-pack-", dir=scratch) as temp:
             root = Path(temp)
             manifests = [ROOT / "packages/npm" / platform / "package.json" for platform in PLATFORMS]
             manifests.extend(ROOT / "packages" / package / "package.json" for package in (
                 "aft-bridge", "aft-cli", "opencode-plugin", "pi-plugin",
             ))
-            for source in [ROOT / "scripts/validate-packages.mjs", *manifests]:
+            for source in [ROOT / "LICENSE", *(ROOT / "scripts" / name for name in ("validate-packages.mjs", "stage-npm-notices.py")), *manifests]:
                 destination = root / source.relative_to(ROOT)
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(source, destination)
-            for platform in ("win32-x64", "win32-arm64"):
+            (root / "assets").mkdir()
+            for platform in PLATFORMS:
                 bin_dir = root / "packages/npm" / platform / "bin"
                 bin_dir.mkdir()
-                (bin_dir / "aft.exe").write_bytes(b"fixture binary")
-                (bin_dir / "aft-mxc-launch.exe").write_bytes(b"fixture launcher")
+                windows = platform.startswith("win32-")
+                (bin_dir / ("aft.exe" if windows else "aft")).write_bytes(b"fixture binary")
+                if windows:
+                    (bin_dir / "aft-mxc-launch.exe").write_bytes(b"fixture launcher")
+                with ZipFile(root / "assets" / f"ck-aft-{platform.replace('win32', 'windows')}.zip", "w") as archive:
+                    archive.writestr("THIRD-PARTY-NOTICES.md", f"notices for {platform}")
 
+            result = subprocess.run(validate.split(), cwd=root, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1, result)
+            for platform in PLATFORMS:
+                for name in ("LICENSE", "THIRD-PARTY-NOTICES.md"):
+                    self.assertIn(f"[@cortexkit/aft-{platform}] npm pack is missing nonempty {name}", result.stderr)
+
+            subprocess.run([sys.executable, "scripts/stage-npm-notices.py", "assets"], cwd=root, check=True, capture_output=True)
+            for platform in PLATFORMS:
+                package = root / "packages/npm" / platform
+                self.assertEqual((package / "THIRD-PARTY-NOTICES.md").read_text(), f"notices for {platform}")
+                self.assertEqual((package / "LICENSE").read_bytes(), (ROOT / "LICENSE").read_bytes())
             result = subprocess.run(validate.split(), cwd=root, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             (root / "packages/npm/win32-arm64/bin/aft-mxc-launch.exe").unlink()
             result = subprocess.run(validate.split(), cwd=root, capture_output=True, text=True)
             self.assertEqual(result.returncode, 1, result)
             self.assertIn("[@cortexkit/aft-win32-arm64] npm pack is missing nonempty bin/aft-mxc-launch.exe", result.stderr)
+
+            with ZipFile(root / "assets/ck-aft-linux-x64.zip", "w") as archive:
+                archive.writestr("ck-aft", "a ZIP without notices")
+            result = subprocess.run([sys.executable, "scripts/stage-npm-notices.py", "assets"], cwd=root, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1, result)
+            self.assertIn("ck-aft-linux-x64.zip has no THIRD-PARTY-NOTICES.md", result.stderr)
+
+    def test_npm_jobs_add_the_installer_notices_before_validating_the_packages(self):
+        jobs = self.workflow("release.yml")["jobs"]
+        for job in ("rehearse-publish", "publish-npm"):
+            with self.subTest(job=job):
+                steps = jobs[job]["steps"]
+                names = [step.get("name") for step in steps]
+                download = steps[names.index("Download installer assets for their notices")]
+                self.assertEqual(download["with"], {"name": "installer-assets", "path": "${{ runner.temp }}/installer-assets"})
+                stage = names.index("Add notices and license to the platform packages")
+                self.assertEqual(steps[stage]["run"], 'python3 scripts/stage-npm-notices.py "$RUNNER_TEMP/installer-assets"')
+                validate = next(i for i, step in enumerate(steps) if "--check-platform-packs" in step.get("run", ""))
+                self.assertLess(names.index("Download installer assets for their notices"), stage)
+                self.assertLess(stage, validate)
+                for step in (steps[stage], steps[validate]):
+                    self.assertNotIn("if", step)
+                    self.assertNotIn("continue-on-error", step)
 
     def test_every_path_dependency_of_a_published_crate_is_published_first(self):
         # crates.io refuses a crate whose dependencies it can't resolve, and it
@@ -964,7 +1004,8 @@ class ReleaseRehearsalWorkflowTests(unittest.TestCase):
             "needs.build-macos.outputs.darwin_x64_hold_granted == 'true'",
         )
         required = {name for name in self.jobs if name.startswith(("build-", "e2e-", "sign-"))}
-        self.assertEqual(set(self.rehearsal["needs"]), required)
+        # The rehearsal packs the notices that the installer ZIPs carry.
+        self.assertEqual(set(self.rehearsal["needs"]), required | {"installer-assets"})
         self.assertNotIn("gate", self.rehearsal["needs"])
         windows_jobs = {"build-win32-arm64", "build-win32-x64", "e2e-win32-x64"}
         self.assertTrue(windows_jobs <= required)
@@ -1140,7 +1181,7 @@ class ReleaseRehearsalWorkflowTests(unittest.TestCase):
         run = commands(self.rehearsal)
         self.assertIn("bun run --cwd packages/aft-bridge build", run)
         self.assertIn("bun run --filter '*' build", run)
-        self.assertIn("node scripts/validate-packages.mjs --check-windows-packs", run)
+        self.assertIn("node scripts/validate-packages.mjs --check-platform-packs", run)
         self.assertIn("--candidate --require-platform-artifacts", run)
         pack = next(step["run"] for step in self.rehearsal["steps"] if step.get("name") == "Rehearse every npm package")
         expected = [f"./packages/npm/{platform}" for platform in PLATFORMS if not platform.startswith("win32-")]

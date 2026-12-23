@@ -13,6 +13,7 @@ import { callBridge, expandTilde, projectRootFor, type ToolRuntime } from "./_sh
 const UNSUPPORTED_ASK_HOST =
   "AFT requires OpenCode 1.15.5 or newer for permission asks; please upgrade OpenCode";
 
+// OpenCode's own wording (MIT, THIRD-PARTY-NOTICES.txt), used to recognize its errors.
 const RULE_DENIAL_MESSAGE_PREFIX =
   "The user has specified a rule which prevents you from using this specific tool call. Here are some of the relevant rules ";
 const USER_REJECTION_MESSAGE_PREFIX =
