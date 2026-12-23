@@ -738,7 +738,7 @@ fn client_child() {
                 if value["op"] == "plain" {
                     let proxy = url::Url::parse(&std::env::var("AFT_PROXY").unwrap()).unwrap();
                     let mut socket = TcpStream::connect((proxy.host_str().unwrap(), proxy.port().unwrap())).await.map_err(|_| ())?;
-                    let login = base64::engine::general_purpose::STANDARD.encode(format!("{}:", proxy.username()));
+                    let login = base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", proxy.username(), proxy.password().unwrap()));
                     let wire = value["wire"].as_str().ok_or(())?.replace("<login>", &login);
                     socket.write_all(wire.as_bytes()).await.map_err(|_| ())?;
                     let mut response = Vec::new();
@@ -753,7 +753,7 @@ fn client_child() {
                 if value["op"] == "cap_connections" {
                     let proxy = url::Url::parse(&std::env::var("AFT_PROXY").unwrap()).unwrap();
                     let authority = std::env::var("AFT_UPSTREAM").unwrap();
-                    let credentials = base64::engine::general_purpose::STANDARD.encode(format!("{}:",proxy.username()));
+                    let credentials = base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", proxy.username(), proxy.password().unwrap()));
                     let mut held = Vec::new();
                     for _ in 0..18 {
                         let mut socket = TcpStream::connect((proxy.host_str().unwrap(),proxy.port().unwrap())).await.map_err(|_| ())?;
@@ -782,7 +782,7 @@ fn client_child() {
                         let mut socket = TcpStream::connect((proxy.host_str().unwrap(), proxy.port().unwrap())).await.map_err(child_connect_error("TCP connect"))?;
                         let token = if value["wrong_token"] == true { "wrong-token" } else { proxy.username() };
                         let host = value["connect_host"].as_str().unwrap_or(&authority);
-                        let credentials = base64::engine::general_purpose::STANDARD.encode(format!("{token}:"));
+                        let credentials = base64::engine::general_purpose::STANDARD.encode(format!("{token}:{}", proxy.password().unwrap()));
                         socket.write_all(format!("CONNECT {authority} HTTP/1.1\r\nHost: {host}\r\nProxy-Authorization: Basic {credentials}\r\n\r\n").as_bytes()).await.map_err(child_connect_error("write CONNECT"))?;
                         let mut header = Vec::new();
                         while !header.ends_with(b"\r\n\r\n") { header.push(socket.read_u8().await.map_err(child_connect_error("read CONNECT response"))?); }
@@ -1663,7 +1663,7 @@ async fn proxy_peer_identity_rejects_outside_process_other_session_and_setsid_de
     // An outside process has the right second factor but not the command SID.
     let mut socket = TcpStream::connect(proxy.address()).await.unwrap();
     let credentials = base64::engine::general_purpose::STANDARD
-        .encode(format!("{}:", proxy.state.token.as_str()));
+        .encode(format!("{}:{LOGIN_PASSWORD}", proxy.state.token.as_str()));
     socket.write_all(format!("CONNECT localhost:{} HTTP/1.1\r\nHost: localhost:{}\r\nProxy-Authorization: Basic {credentials}\r\n\r\n",server.address.port(),server.address.port()).as_bytes()).await.unwrap_or(());
     assert!(
         tokio::time::timeout(Duration::from_secs(30), socket.read_u8())
@@ -1958,12 +1958,12 @@ async fn assert_post_stop_connect_is_not_served(
 ) {
     if let Ok(mut stray) = TcpStream::connect(proxy.address()).await {
         let url = proxy.proxy_url();
-        let token = url
+        let login = url
             .strip_prefix("http://")
-            .and_then(|rest| rest.split_once(":@"))
-            .map(|(token, _)| token.to_owned());
-        if let Some(token) = token {
-            let credentials = base64::engine::general_purpose::STANDARD.encode(format!("{token}:"));
+            .and_then(|rest| rest.split_once('@'))
+            .map(|(login, _)| login.to_owned());
+        if let Some(login) = login {
+            let credentials = base64::engine::general_purpose::STANDARD.encode(login);
             let _ = stray
                 .write_all(
                     format!(
@@ -1982,4 +1982,31 @@ async fn assert_post_stop_connect_is_not_served(
             String::from_utf8_lossy(&reply)
         );
     }
+}
+
+/// Node's fetch and Python's urllib leave the login out when one half is empty.
+#[tokio::test]
+async fn the_proxy_url_carries_both_halves_of_its_login() {
+    let server = Server::new("plain").await;
+    let proxy = SecretProxy::start_with_tls(
+        config(
+            Vault::new(),
+            server.address.port(),
+            &[("test", Location::Bearer)],
+        ),
+        server.client_tls.clone(),
+    )
+    .unwrap();
+    let url = url::Url::parse(&proxy.proxy_url()).unwrap();
+    let password = url.password().expect("a password");
+    assert!(!url.username().is_empty() && !password.is_empty());
+    let login = format!("{}:{password}", url.username());
+    assert_eq!(
+        proxy.state.expected_auth.as_slice(),
+        format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(login)
+        )
+        .as_bytes()
+    );
 }

@@ -443,8 +443,7 @@ async fn local_proxy_git_and_curl_authentication() {
                         .args(["--proxy-basic", "--write-out", "%{http_connect}"])
                         .env(
                             "https_proxy",
-                            Zeroizing::new(proxy_url.replacen(":@", ":wrong-password@", 1))
-                                .as_str(),
+                            Zeroizing::new(proxy_url.replacen('@', "-wrong@", 1)).as_str(),
                         );
                 }
             }

@@ -632,11 +632,13 @@ impl SecretProxy {
     pub fn proxy_url(&self) -> Zeroizing<String> {
         let address = self.address.to_string();
         let mut url = Zeroizing::new(String::with_capacity(
-            9 + self.state.token.len() + address.len(),
+            9 + self.state.token.len() + LOGIN_PASSWORD.len() + address.len(),
         ));
         url.push_str("http://");
         url.push_str(&self.state.token);
-        url.push_str(":@");
+        url.push(':');
+        url.push_str(LOGIN_PASSWORD);
+        url.push('@');
         url.push_str(&address);
         url
     }
@@ -990,10 +992,15 @@ fn local_target_allowed(ip: std::net::IpAddr) -> bool {
     }
 }
 
+/// The token alone is the credential. Node's fetch and Python's urllib send no
+/// login at all when the proxy URL has an empty password.
+const LOGIN_PASSWORD: &str = "aft";
+
 fn basic_credentials(token: &str) -> Result<Zeroizing<Vec<u8>>, ProxyError> {
-    let mut userinfo = Zeroizing::new(Vec::with_capacity(token.len() + 1));
+    let mut userinfo = Zeroizing::new(Vec::with_capacity(token.len() + 1 + LOGIN_PASSWORD.len()));
     userinfo.extend_from_slice(token.as_bytes());
     userinfo.push(b':');
+    userinfo.extend_from_slice(LOGIN_PASSWORD.as_bytes());
     let encoded = base64::encoded_len(userinfo.len(), true).ok_or(ProxyError::Initialization)?;
     let mut header = Zeroizing::new(vec![0u8; 6 + encoded]);
     header[..6].copy_from_slice(b"Basic ");
