@@ -732,6 +732,12 @@ fn state_is_settled(state: &BgTaskState) -> bool {
         && !state.descendant_sample_pending
         && state.io_handles.is_none()
         && runtime_released
+        // How much the disk cap cut is known only to the render that cut it.
+        && state
+            .terminal_output_cache
+            .as_ref()
+            .and_then(|cache| cache.recovery.as_ref())
+            .is_none_or(|recovery| recovery.disk_truncated_prefix_bytes == 0)
         && metadata
             .remote
             .as_ref()
