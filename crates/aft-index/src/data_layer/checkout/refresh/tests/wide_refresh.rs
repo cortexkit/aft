@@ -135,3 +135,38 @@ fn a_wide_refresh_leaves_readers_alone_and_stops_when_cancelled() {
     assert!(!stats.cold_build, "{stats:?}");
     assert_matches_cold(&checkout, root.path(), CALLERS + 2_302);
 }
+
+/// Each file whose sites are resolved again is decoded once, for its inputs,
+/// its new fragment and its slice.
+#[test]
+fn a_refresh_decodes_each_file_whose_sites_it_resolves_once() {
+    use crate::data_layer::callgraph::decode_counts::{self, COUNTED};
+
+    let root = tempfile::tempdir().unwrap();
+    let store = tempfile::tempdir().unwrap();
+    let write = |path: &str, text: String| std::fs::write(root.path().join(path), text).unwrap();
+    std::fs::create_dir(root.path().join(COUNTED)).unwrap();
+    let callers = 100;
+    let mut expected = BTreeMap::new();
+    for i in 0..callers {
+        let path = format!("{COUNTED}c{i}.ts");
+        write(
+            &path,
+            format!("export function c{i}(x) {{ return x.get(); }}\n"),
+        );
+        expected.insert(path, (1, 1));
+    }
+    let checkout = bind(root.path(), store.path());
+    checkout.build().unwrap();
+    write(
+        "extra.ts",
+        "export class Extra { get(): number { return 2; } }\n".into(),
+    );
+    checkout.record_paths(&[b"extra.ts".to_vec()]).unwrap();
+    checkout.drop_engine_for_test();
+    decode_counts::take();
+    let stats = checkout.refresh_callgraph().unwrap().unwrap();
+    assert_eq!(stats.sites_resolved, callers + 1);
+    assert_eq!(decode_counts::take(), expected);
+    assert_matches_cold(&checkout, root.path(), callers + 1);
+}

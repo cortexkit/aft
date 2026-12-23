@@ -110,24 +110,20 @@ fn a_graph_segment_keeps_the_bytes_an_older_build_wrote() {
         }
     }
     // Only the keys are read from these parses.
-    let keys = CheckoutInputs {
-        state: state.clone(),
-        parses: files
+    let keys = CheckoutInputs::new(
+        state.clone(),
+        files
             .iter()
             .map(|(path, key)| {
                 let any = fixture().inputs.parses.get("src/lib.rs").unwrap().1.clone();
                 (path.clone(), (key.clone(), any))
             })
             .collect(),
-        configs: configs.clone(),
-    };
+        configs.clone(),
+    );
     let stored =
         Arc::new(StoredSlices::open(vec![Arc::clone(&segment)], &keys, &fragments).unwrap());
-    let inputs = CheckoutInputs {
-        state,
-        parses: Parses::stored(&stored),
-        configs,
-    };
+    let inputs = CheckoutInputs::new(state, Parses::stored(&stored), configs);
     let resolved = files
         .iter()
         .map(|(path, _)| (path.clone(), stored.resolution_of(path).unwrap()))

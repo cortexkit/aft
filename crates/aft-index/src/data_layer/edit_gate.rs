@@ -189,11 +189,8 @@ impl Files {
             .collect();
         let state = CheckoutState::new(Vec::new(), Digest128::of(b""), records)
             .expect("paths are unique and short");
-        let mut inputs = CheckoutInputs {
-            state,
-            parses: super::callgraph::Parses::default(),
-            configs: HashMap::new(),
-        };
+        let mut inputs =
+            CheckoutInputs::new(state, super::callgraph::Parses::default(), HashMap::new());
         for (path, (_, _, parsed)) in &self.entries {
             match parsed {
                 Some(Parsed::Parse(key, parse)) => {

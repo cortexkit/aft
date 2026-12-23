@@ -2860,11 +2860,7 @@ impl Checkout {
             .configs(&published.state)
             .map_err(DataError::Store)?;
         timings.push(("configs", started.elapsed().as_secs_f64() * 1000.0));
-        let inputs = CheckoutInputs {
-            state: published.state.clone(),
-            parses,
-            configs,
-        };
+        let inputs = CheckoutInputs::new(published.state.clone(), parses, configs);
         let live = LiveCheckout::from_resolved(inputs, resolved, Arc::clone(&published.graph));
         Ok(GraphEngine {
             measure_after_publication: false,
@@ -3736,14 +3732,14 @@ fn next_inputs(
             | None => {}
         }
     }
-    Ok(CheckoutInputs {
-        state: state
+    Ok(CheckoutInputs::new(
+        state
             .clone()
             .with_skipped_parses(gaps)
             .expect("typed gaps name current members"),
         parses,
         configs,
-    })
+    ))
 }
 
 /// A scan's sink that keeps nothing: the scan records each file's content
@@ -4213,11 +4209,11 @@ impl Collected {
             parses.push((path.to_string(), parse_key, Arc::clone(stored)));
         }
         (
-            CheckoutInputs {
-                state: state.clone(),
-                parses: super::callgraph::Parses::encoded(parses),
+            CheckoutInputs::new(
+                state.clone(),
+                super::callgraph::Parses::encoded(parses),
                 configs,
-            },
+            ),
             InputsContent::Built(encoded),
         )
     }
@@ -4278,11 +4274,11 @@ impl Collected {
             .map(|entry| (entry.key, entry.at))
             .collect();
         (
-            CheckoutInputs {
-                state: state.clone(),
-                parses: super::callgraph::Parses::staged(parses),
+            CheckoutInputs::new(
+                state.clone(),
+                super::callgraph::Parses::staged(parses),
                 configs,
-            },
+            ),
             InputsContent::Staged(super::graph_store::StagedContent { records, units }),
         )
     }
@@ -5951,11 +5947,7 @@ pub fn other() { callee(); }
             }
             records.insert(key.digest().to_string(), (key, Arc::new(record)));
         }
-        let inputs = CheckoutInputs {
-            state,
-            parses: parses.into(),
-            configs,
-        };
+        let inputs = CheckoutInputs::new(state, parses.into(), configs);
         let resolved = super::super::callgraph::resolve_checkout(&inputs, 2).unwrap();
         super::super::graph_store::LEGACY_FRAGMENTS.with(|legacy| legacy.set(true));
         let mut sections = super::super::graph_store::SectionsWriter::new(

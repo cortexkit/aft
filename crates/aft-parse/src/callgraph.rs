@@ -10,7 +10,7 @@ use serde_json::Value;
 use tree_sitter::Node;
 
 use crate::callgraph_store::disk_facts::DiskFacts;
-use crate::callgraph_store::facts::{byte_path, EntryKind, FactPaths};
+use crate::callgraph_store::facts::{byte_path, EntryKind, FactPaths, JsPackages};
 use crate::callgraph_store::join::syntax_index::{Direct, Nav, SyntaxIndex};
 #[cfg(any(test, feature = "test-support"))]
 use crate::calls::{call_node_kinds, extract_callee_name, extract_full_callee};
@@ -2776,15 +2776,7 @@ fn resolve_workspace_package(
                     root: facts.root,
                     facts: &observed,
                 };
-                let mut members = HashMap::new();
-                for dir in workspace_member_dirs(&workspace_root, None, &paths) {
-                    if let Some(name) = package_json_name(&dir, None, &paths) {
-                        members
-                            .entry(name)
-                            .or_insert_with(|| paths.canonical(&dir).unwrap_or(dir));
-                    }
-                }
-                members
+                js_workspace_packages(&workspace_root, &paths)
             });
         let resolved = members.get(package_name).cloned();
         if let Some(memo) = memo {
@@ -2819,7 +2811,13 @@ fn resolve_workspace_package(
             ));
         facts.facts.pause_recording();
     }
-    let resolved = workspace_package_member(&workspace_root, package_name, memo, facts);
+    let packages = keyed
+        .then(|| facts.facts.js_packages(&workspace_root))
+        .flatten();
+    let resolved = match packages {
+        Some(packages) => packages.get(package_name).cloned(),
+        None => workspace_package_member(&workspace_root, package_name, memo, facts),
+    };
     if keyed {
         facts.facts.resume_recording();
     }
@@ -2853,6 +2851,21 @@ fn workspace_package_member(
         .map(|dir| facts.canonical(dir).unwrap_or_else(|| dir.clone()))
 }
 
+/// Each package of the workspace at `workspace_root`, which is canonical,
+/// with its resolved member folder: the member [`workspace_package_member`]
+/// finds for that name. Reads through `facts` without a memo.
+pub fn js_workspace_packages(workspace_root: &Path, facts: &FactPaths<'_>) -> JsPackages {
+    let mut packages = JsPackages::new();
+    for dir in workspace_member_dirs(workspace_root, None, facts) {
+        if let Some(name) = package_json_name(&dir, None, facts) {
+            packages
+                .entry(name)
+                .or_insert_with(|| facts.canonical(&dir).unwrap_or(dir));
+        }
+    }
+    packages
+}
+
 /// `path` relative to the checkout root of `facts`, with `/` separators.
 fn checkout_relative(facts: &FactPaths<'_>, path: &Path) -> String {
     path.strip_prefix(facts.root)
@@ -2882,15 +2895,14 @@ pub fn js_workspace_package_map(
             .canonical(&candidate)
             .unwrap_or_else(|| candidate.clone());
         let relative = checkout_relative(facts, &root);
-        for dir in workspace_member_dirs(&root, None, facts) {
-            let Some(name) = package_json_name(&dir, None, facts) else {
-                continue;
-            };
-            let key = crate::callgraph_store::join::js_package_key(&relative, &name);
-            map.entry(key).or_insert_with(|| {
-                let resolved = facts.canonical(&dir).unwrap_or(dir);
-                resolved.to_string_lossy().into_owned()
-            });
+        let packages = facts
+            .facts
+            .js_packages(&root)
+            .unwrap_or_else(|| Arc::new(js_workspace_packages(&root, facts)));
+        for (name, resolved) in packages.iter() {
+            let key = crate::callgraph_store::join::js_package_key(&relative, name);
+            map.entry(key)
+                .or_insert_with(|| resolved.to_string_lossy().into_owned());
         }
     }
     map

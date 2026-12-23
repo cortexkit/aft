@@ -146,11 +146,11 @@ fn checkout(files: &[(&str, &str)], links: &[(&str, &str)]) -> Fixture {
     }
     records.sort_by(|a, b| a.path.cmp(&b.path));
     Fixture {
-        inputs: CheckoutInputs {
-            state: CheckoutState::new(Vec::new(), Digest128::of(b""), records).unwrap(),
-            parses: parses.into(),
+        inputs: CheckoutInputs::new(
+            CheckoutState::new(Vec::new(), Digest128::of(b""), records).unwrap(),
+            parses.into(),
             configs,
-        },
+        ),
         records: stored,
     }
 }
@@ -356,11 +356,11 @@ impl Engine {
         fragments: &Fragments,
     ) -> Self {
         let stored = Arc::new(StoredSlices::open(segments, &fixture.inputs, fragments).unwrap());
-        let inputs = CheckoutInputs {
-            state: fixture.inputs.state.clone(),
-            parses: Parses::stored(&stored),
-            configs: fixture.inputs.configs.clone(),
-        };
+        let inputs = CheckoutInputs::new(
+            fixture.inputs.state.clone(),
+            Parses::stored(&stored),
+            fixture.inputs.configs.clone(),
+        );
         let live =
             LiveCheckout::from_resolved(inputs, Resolutions::stored(&stored), Arc::clone(&stored));
         Self {
@@ -416,11 +416,7 @@ fn next(previous: &CheckoutInputs, after: &Fixture, changed: &BTreeSet<String>) 
             configs.insert(path.as_bytes().to_vec(), Arc::clone(bytes));
         }
     }
-    CheckoutInputs {
-        state: after.inputs.state.clone(),
-        parses,
-        configs,
-    }
+    CheckoutInputs::new(after.inputs.state.clone(), parses, configs)
 }
 
 /// Every way `live` differs from `cold`, a cold resolution of the same

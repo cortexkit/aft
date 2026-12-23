@@ -86,11 +86,11 @@ pub fn build(root: &Path, threads: usize) -> Result<Built, String> {
     }
     let by_key = records.by_key.into_inner().expect("no panics");
     let by_path = records.by_path.into_inner().expect("no panics");
-    let mut inputs = CheckoutInputs {
-        state: scanned.state,
-        parses: super::callgraph::Parses::default(),
-        configs: HashMap::new(),
-    };
+    let mut inputs = CheckoutInputs::new(
+        scanned.state,
+        super::callgraph::Parses::default(),
+        HashMap::new(),
+    );
     for (path, key) in by_path {
         let full_key = key.digest().to_string();
         let record = &by_key[&key];
