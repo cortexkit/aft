@@ -47,6 +47,8 @@ pub mod registry;
 pub use registry::awaited_work::{AwaitedSpawn, OpenOutcome};
 #[doc(hidden)]
 pub mod runner_notice_scheduler;
+#[cfg(unix)]
+mod scope_start;
 #[doc(hidden)]
 pub mod scoped_tasks;
 #[doc(hidden)]

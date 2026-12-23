@@ -4989,7 +4989,7 @@ pub(crate) fn spawn_detached_for_plan(
     command.spawn_locked().map(Into::into)
 }
 
-fn isolated_environment_for_plan(
+pub(crate) fn isolated_environment_for_plan(
     plan: &SpawnPlan,
     request_environment: &HashMap<String, String>,
 ) -> Option<ChildEnvironment> {
