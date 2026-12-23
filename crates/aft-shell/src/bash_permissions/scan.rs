@@ -31,6 +31,7 @@ pub fn capture_omitted_targets<T>(scan: impl FnOnce() -> T) -> (T, OmittedTarget
     (result, OMITTED_TARGETS.replace(None).unwrap_or_default())
 }
 
+mod cd_fallback;
 pub(super) mod escape_arguments;
 #[cfg(unix)]
 mod list_arguments;
@@ -883,6 +884,7 @@ fn scan_at_depth(
     // What the command before may have changed, noted once the scan has
     // read it (and before the next command is checked).
     let mut changed_by_previous = Vec::new();
+    let mut rights_changed = false;
     // Links made while bash expands a command's words apply from that
     // command on (see `created_links::Order::From`), so tell the links
     // which command's paths are being checked. Nested code runs as part of
@@ -999,6 +1001,7 @@ fn scan_at_depth(
             // A program the name doesn't tell may change any name.
             let named = if known { head } else { "" };
             changed_by_previous = changed_names(named, &parts, &tracked.bases());
+            rights_changed |= cd_fallback::changes_rights(head, &parts);
         }
         if cwd_builtin {
             if let Some(project_root) = local_project {
@@ -1023,6 +1026,14 @@ fn scan_at_depth(
                         && head == "pushd"
                         && cd_words(&parts).is_none();
                     tracked.change(outcome, |cwd, stack| {
+                        let entry = cd_fallback::Entry {
+                            parts: &parts,
+                            before: cwd.clone(),
+                            cdpath,
+                            rights_changed,
+                            project_root,
+                            operation: cwd_operation,
+                        };
                         track_cwd_change(
                             head,
                             &parts,
@@ -1032,24 +1043,7 @@ fn scan_at_depth(
                             cwd,
                             stack,
                         );
-                        if let Some(path) = cwd.as_deref().and_then(resolve_physical) {
-                            push_external_path(
-                                &mut asks,
-                                &mut seen,
-                                project_root,
-                                &path,
-                                cwd_operation,
-                                None,
-                            );
-                        } else {
-                            // A folder the scan can't place, such as one
-                            // through `/proc/self/cwd`, is unknown.
-                            if let Some(path) = cwd.as_deref().and_then(ProcessPath::of) {
-                                unknown_cwd = true;
-                                path.push(&mut asks, &mut seen, cwd_operation, GrantKind::Subtree);
-                            }
-                            *cwd = None;
-                        }
+                        entry.ask(cwd, &mut asks, &mut seen, &mut unknown_cwd);
                         if computed_stack {
                             stack.forget();
                             *cwd = None;
@@ -1386,23 +1380,16 @@ fn scan_at_depth(
             let home = std::env::var_os("HOME").map(PathBuf::from);
             let outcome = super::tracked_cwd::outcome(node, &exits);
             tracked.change(outcome, |cwd, stack| {
+                let entry = cd_fallback::Entry {
+                    parts: &parts,
+                    before: cwd.clone(),
+                    cdpath,
+                    rights_changed,
+                    project_root,
+                    operation: cwd_operation,
+                };
                 track_command_cwd_change(&parts, home.as_deref(), cdpath, &settled, cwd, stack);
-                if let Some(path) = cwd.as_deref().and_then(resolve_physical) {
-                    push_external_path(
-                        &mut asks,
-                        &mut seen,
-                        project_root,
-                        &path,
-                        cwd_operation,
-                        None,
-                    );
-                } else {
-                    if let Some(path) = cwd.as_deref().and_then(ProcessPath::of) {
-                        unknown_cwd = true;
-                        path.push(&mut asks, &mut seen, cwd_operation, GrantKind::Subtree);
-                    }
-                    *cwd = None;
-                }
+                entry.ask(cwd, &mut asks, &mut seen, &mut unknown_cwd);
             });
         }
         if (escape_placements.is_some() && matches!(decoded, "source" | "."))
@@ -2387,7 +2374,7 @@ fn walk_shell_commands_with_tracking(
         // now and nothing before the change can have removed it.
         let follows_fold = physical
             || path == crate::system_temp::resolve_with_existing_ancestors(&joined)
-            || (settled && next_cwd.is_dir());
+            || (settled && cd_fallback::can_enter(&next_cwd));
         Some(CdTarget::Folder(
             DirectoryTarget {
                 path,
@@ -3928,6 +3915,12 @@ fn cd_text_destination(
     physical: bool,
     settled: super::created_links::Settled<'_>,
 ) -> Option<PathBuf> {
+    cd_destination(cd_joined(text, cwd)?, physical, settled)
+}
+
+/// The `cd` operand `text`, after quote removal and expansion, as an
+/// absolute path that still has its `..`.
+fn cd_joined(text: &str, cwd: Option<&Path>) -> Option<PathBuf> {
     let text = match super::msys_path::to_native(text) {
         super::msys_path::Native::Same => text.to_owned(),
         super::msys_path::Native::Mapped(native) => native,
@@ -3937,10 +3930,7 @@ fn cd_text_destination(
         return None;
     }
     let joined = joined_path(&text, cwd)?;
-    if super::msys_path::leaves_root(&joined) {
-        return None;
-    }
-    cd_destination(joined, physical, settled)
+    (!super::msys_path::leaves_root(&joined)).then_some(joined)
 }
 
 /// `$PWD` after `cd` to `joined`, the operand joined to the old `$PWD`.
@@ -3964,11 +3954,11 @@ fn cd_pwd(
 /// The directory, as `$PWD` spells it, that `cd` enters for `joined` (see
 /// [`cd_pwd`]), also when that leads through a per-process folder; `None`
 /// when the scan can't tell. When the folded path can't be entered (it
-/// doesn't exist, or the line removed, renamed or locked it first), bash
-/// passes the operand to `chdir` unchanged, which follows links as the
-/// kernel does. So where the two readings differ, the folded one counts
-/// only when that folder exists now and `settled` tells that nothing in
-/// the line can change it before the `cd` runs.
+/// doesn't exist, its permissions refuse it, or the line removed, renamed
+/// or locked it first), bash passes the operand to `chdir` unchanged, which
+/// follows links as the kernel does. So where the two readings differ, the
+/// folded one counts only when that folder can be entered now and `settled`
+/// tells that nothing in the line can change it before the `cd` runs.
 fn cd_destination(
     joined: PathBuf,
     physical: bool,
@@ -3978,7 +3968,7 @@ fn cd_destination(
         let folded = super::normalize_path(&joined);
         let entered = !physical
             && match resolve_physical(&folded) {
-                Some(place) => folded.is_dir() && settled(&[&folded, &place]),
+                Some(place) => cd_fallback::can_enter(&folded) && settled(&[&folded, &place]),
                 None => ProcessPath::of(&folded).is_some(),
             };
         return Some(if entered { folded } else { joined });
@@ -3988,7 +3978,9 @@ fn cd_destination(
         return Some(pwd);
     }
     let folded = resolve_physical(&pwd)?;
-    if folded == resolve_physical(&joined)? || (pwd.is_dir() && settled(&[&pwd, &folded])) {
+    if folded == resolve_physical(&joined)?
+        || (cd_fallback::can_enter(&pwd) && settled(&[&pwd, &folded]))
+    {
         Some(pwd)
     } else {
         None
