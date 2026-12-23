@@ -284,6 +284,11 @@ fn decide_command(args: &[OsString], cwd: &Path, bots: &known::Bots, worker: boo
     }
     match target::checkout(cwd, &has_bot) {
         target::Checkout::Of { gh, origin } if has_bot(&gh) => {
+            if let Some(target) = named::own_target(args) {
+                // Only the variable proves it, because the shim may take the
+                // value of a flag it doesn't know for the target.
+                return Decision::unsure(args, Some(&target));
+            }
             if origin.as_ref() == Some(&gh) {
                 return Decision::by(bots.of(&gh));
             }

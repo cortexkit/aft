@@ -11,7 +11,17 @@ use super::*;
 
 /// Commands that take `-R` and `GH_REPO` for the repository they act on.
 const REPOSITORY_VERBS: &[&str] = &[
-    "issue", "pr", "release", "run", "workflow", "cache", "label", "secret", "variable", "ruleset",
+    "cache",
+    "discussion",
+    "issue",
+    "label",
+    "pr",
+    "release",
+    "ruleset",
+    "run",
+    "secret",
+    "variable",
+    "workflow",
 ];
 /// Commands that act on an account or on this computer.
 const OTHER_VERBS: &[&str] = &[
@@ -42,22 +52,35 @@ const OTHER_ENDPOINTS: &[&str] = &[
     "markdown",
 ];
 /// Flags without a value. Behind any other flag, `-R` may be that flag's value.
+///
+/// A short flag is only here if it takes no value in any command.
 const SWITCHES: &[&str] = &[
     "--admin",
+    "--all",
     "--approve",
     "--auto",
     "--clobber",
+    "--comment",
+    "--debug",
     "--delete-branch",
+    "--delete-last",
+    "--disable-auto",
     "--draft",
+    "--edit-last",
+    "--failed",
     "--fill",
+    "--fill-first",
+    "--fill-verbose",
     "--force",
     "--generate-notes",
+    "--latest",
     "--merge",
     "--prerelease",
     "--rebase",
     "--request-changes",
     "--squash",
     "--undo",
+    "--verify-tag",
     "--web",
     "--yes",
     "-w",
@@ -163,16 +186,21 @@ pub(super) fn elsewhere(args: &[OsString], bots: &known::Bots) -> Elsewhere {
         Named::OtherHost(_) => Elsewhere::Yes,
         Named::Unreadable => Elsewhere::Unreadable(None),
     };
+    let mut without_variable = Elsewhere::No;
     if REPOSITORY_VERBS.contains(&verb) || verb == "repo" {
         if let Some((value, sure)) = explicit(&words) {
             match verdict(value) {
-                Elsewhere::Yes if !sure => return Elsewhere::No,
+                Elsewhere::Unreadable(None) if !sure => {
+                    without_variable = Elsewhere::Unreadable(None);
+                }
+                // It may be the value of another flag. Then the variable counts.
+                Elsewhere::Yes if !sure => {}
                 verdict => return verdict,
             }
         }
     }
     let Some(value) = gh_repo() else {
-        return Elsewhere::No;
+        return without_variable;
     };
     if REPOSITORY_VERBS.contains(&verb) || verb == "api" {
         return verdict(&value);
@@ -314,20 +342,65 @@ fn explicit<'a>(words: &[&'a str]) -> Option<(&'a str, bool)> {
     let mut found = None;
     let mut index = 0;
     while index < words.len() && words[index] != "--" {
-        let sure = index == 0 || {
-            let before = words[index - 1];
-            !before.starts_with('-') || before.contains('=') || SWITCHES.contains(&before)
-        };
+        let sure = !may_be_a_value(words, index);
         let word = words[index];
         if matches!(word, "-R" | "--repo") {
             found = Some((words.get(index + 1).copied().unwrap_or(""), sure));
             index += 1;
         } else if let Some(value) = attached_repo_value(word) {
             found = Some((value, sure));
+        } else if let Some(value) = word.strip_prefix("-R").filter(|_| sure) {
+            // Behind another flag it is rather a text such as `-Really?`.
+            found = Some((value, sure));
         }
         index += 1;
     }
     found
+}
+
+/// Whether the flag in front of this word may take it for its value. A single
+/// `-` stands for standard input and is a value itself.
+fn may_be_a_value(words: &[&str], index: usize) -> bool {
+    index.checked_sub(1).is_some_and(|before| {
+        let before = words[before];
+        before.starts_with('-')
+            && before != "-"
+            && !before.contains('=')
+            && !SWITCHES.contains(&before)
+    })
+}
+
+/// The repository that the command itself surely acts on, wherever it runs: by
+/// the link to its thread or by its API endpoint.
+pub(super) fn own_target(args: &[OsString]) -> Option<String> {
+    let args: Vec<_> = args.iter().map(|arg| arg.to_string_lossy()).collect();
+    let words: Vec<&str> = args.iter().map(AsRef::as_ref).collect();
+    let (verb, rest) = head(&words)?;
+    match verb {
+        "api" => {
+            let endpoint = api_path(api_endpoint(&words)?);
+            with_path_segments(endpoint, |segments| match segments {
+                ["repos", owner, name, ..] => repository_path_key(&format!("{owner}/{name}")),
+                _ => None,
+            })?
+        }
+        "discussion" | "issue" | "pr" => {
+            let link = first_argument(rest)?;
+            let Address::GitHub(path) = address(link) else {
+                return None;
+            };
+            let kind = path.trim_matches('/').split('/').nth(2)?;
+            matches!(kind, "discussions" | "issues" | "pull").then(|| repository_in(link))?
+        }
+        _ => None,
+    }
+}
+
+/// The first argument behind the subcommand that can't be a flag's value.
+fn first_argument<'a>(rest: &[&'a str]) -> Option<&'a str> {
+    (1..rest.len())
+        .find(|&index| !rest[index].starts_with('-') && !may_be_a_value(rest, index))
+        .map(|index| rest[index])
 }
 
 /// Every part of an argument that can be a value of its own: the argument, what

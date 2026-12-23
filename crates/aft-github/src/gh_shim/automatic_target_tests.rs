@@ -697,3 +697,128 @@ fn a_read_in_a_bots_checkout_runs_at_once() {
         "a worker reads as the bot"
     );
 }
+
+#[test]
+fn work_elsewhere_is_possible_from_a_bots_checkout() {
+    let _lock = crate::test_env::process_env_lock();
+    let computer = Automatic::new();
+    computer.answers(list(1, &[REPO]));
+    let own = checkout("git@github.com:example/project.git");
+    let route = |args: &[&str]| computer.route(&os(args), own.path());
+    for args in [
+        &["issue", "create", "-t", "t", "-F", "-", "-R", "big/x"][..],
+        &[
+            "issue",
+            "create",
+            "-t",
+            "t",
+            "--body-file",
+            "-",
+            "--repo",
+            "big/x",
+        ],
+        &["run", "rerun", "1", "--failed", "-R", "big/x"],
+        &["run", "rerun", "1", "--debug", "-R", "big/x"],
+        &[
+            "pr",
+            "comment",
+            "7",
+            "-b",
+            "x",
+            "--edit-last",
+            "-R",
+            "big/x",
+        ],
+        &["pr", "review", "7", "-b", "x", "--comment", "-R", "big/x"],
+        &["pr", "merge", "7", "--disable-auto", "-R", "big/x"],
+        &["release", "create", "v1", "--latest", "-R", "big/x"],
+        &["release", "create", "v1", "--verify-tag", "-R", "big/x"],
+        &["pr", "create", "--fill-first", "-R", "big/x"],
+        &["cache", "delete", "--all", "-R", "big/x"],
+        &["issue", "comment", "7", "-Rbig/x", "-b", "x"],
+        &["discussion", "create", "-R", "big/x", "-t", "t", "-b", "b"],
+    ] {
+        assert_eq!(route(args), "plain", "{args:?}");
+    }
+    let unclear: &[&[&str]] = &[
+        &["pr", "merge", "7", "--squash", "-d", "-R", "big/x"],
+        &["issue", "comment", "7", "-b", "-Really?"],
+        &["issue", "comment", "7", "-b", "-Rbig/x"],
+    ];
+    for args in unclear {
+        assert_eq!(route(args), "governed", "{args:?}");
+    }
+    // The approved words name the repository, and following them works.
+    let links: &[(&[&str], &str)] = &[
+        (
+            &[
+                "issue",
+                "comment",
+                "https://github.com/big/x/issues/7",
+                "-b",
+                "x",
+            ],
+            "issue comment",
+        ),
+        (
+            &[
+                "pr",
+                "comment",
+                "-w",
+                "https://github.com/big/x/pull/7",
+                "-b",
+                "x",
+            ],
+            "pr comment",
+        ),
+        (
+            &["api", "repos/big/x/issues/7/comments", "-f", "body=x"],
+            "api:POST:/repos/big/x/issues/7/comments",
+        ),
+    ];
+    for (args, command) in links {
+        let Some(Route::Refused(text)) =
+            super::route(&os(args), &computer.fixture.paths, own.path())
+        else {
+            panic!("{args:?}");
+        };
+        assert_eq!(text, format!("AFT can't tell which repository `{command}` would write to, and it may be one with a GitHub bot. Nothing was sent. Name the repository and run it again: GH_REPO=big/x."));
+    }
+    // A link that can be the value of a flag is no target: following such
+    // advice would write to #7 of the wrong repository.
+    for args in [
+        &[
+            "issue",
+            "close",
+            "7",
+            "--duplicate-of",
+            "https://github.com/big/x/issues/9",
+        ][..],
+        &[
+            "issue",
+            "create",
+            "-t",
+            "t",
+            "--parent",
+            "https://github.com/big/x/issues/9",
+        ],
+        &[
+            "pr",
+            "merge",
+            "7",
+            "-m",
+            "-t",
+            "https://github.com/big/x/pull/9",
+        ],
+    ] {
+        assert_eq!(route(args), "governed", "{args:?}");
+    }
+    let _repo = Env::set("GH_REPO", Some(OsStr::new("big/x")));
+    for args in unclear.iter().chain(links.iter().map(|(args, _)| args)) {
+        assert_eq!(route(args), "plain", "{args:?}");
+    }
+    assert_eq!(
+        route(&["discussion", "create", "-t", "t", "-b", "b"]),
+        "plain"
+    );
+}
