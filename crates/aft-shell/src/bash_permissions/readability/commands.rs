@@ -293,7 +293,7 @@ impl Checker<'_> {
                     {
                         return None;
                     }
-                    self.launcher(node, &head, &args, false)?;
+                    self.launcher(node, &head, &args, false, &mode)?;
                 }
             }
             "source" | "." => {
@@ -365,7 +365,7 @@ impl Checker<'_> {
                 if target.as_deref().is_none_or(|target| target == "trap") {
                     self.signal_trap();
                 }
-                self.launcher(node, &head, &args, false)?;
+                self.launcher(node, &head, &args, false, &mode)?;
             }
             "test" | "[" => self.test_words(&args, head == "[")?,
             "unset" => self.unset(args.iter().copied())?,
@@ -412,7 +412,7 @@ impl Checker<'_> {
                     "wait" => wait_names(&args, self.source, |_| false)?,
                     _ => {}
                 }
-                self.launcher(node, &head, &args, time_keyword)?
+                self.launcher(node, &head, &args, time_keyword, &mode)?
             }
         }
 
@@ -483,6 +483,7 @@ impl Checker<'_> {
         head: &str,
         args: &[Node<'_>],
         time_keyword: bool,
+        mode: &CommandCheck,
     ) -> Option<()> {
         let head = indirect::quote(head);
         let raw: Vec<_> = std::iter::once(head)
@@ -505,6 +506,7 @@ impl Checker<'_> {
             self.names,
             time_keyword,
             self.check_escape_argv,
+            matches!(mode, CommandCheck::RecoverPaths),
         );
         if result.unreadable {
             return None;

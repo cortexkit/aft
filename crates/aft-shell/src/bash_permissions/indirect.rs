@@ -30,6 +30,9 @@ pub(super) struct Delegation {
     /// Whether programs read environment names regardless of letter case,
     /// which decides how a launcher's `NAME=value` words are judged.
     environment_ignores_case: bool,
+    /// Only the paths of a line that is unreadable already are read, so a
+    /// `NAME=value` word that would make it unreadable is no reason to stop.
+    recover_paths: bool,
 }
 
 pub(super) struct CodeFile {
@@ -339,6 +342,7 @@ fn launcher_name(name: &str) -> Option<&str> {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn inspect(
     raw: &[String],
     scalar: impl Iterator<Item = bool>,
@@ -347,10 +351,12 @@ pub(super) fn inspect(
     names: ExecutableNames,
     time_keyword: bool,
     check_escape_argv: bool,
+    recover_paths: bool,
 ) -> Delegation {
     let mut result = Delegation {
         environment_ignores_case: names.environment_ignores_case(),
         check_escape_argv,
+        recover_paths,
         ..Delegation::default()
     };
     let Some(head) = raw.first().and_then(|word| decode_literal_word(word)) else {
@@ -983,6 +989,14 @@ fn scalar_assignment(arg: &Word) -> bool {
 }
 
 fn environment_assignment(arg: &Word, result: &mut Delegation, relative: bool) -> Known<()> {
+    let known = checked_assignment(arg, result, relative);
+    if result.recover_paths {
+        return Ok(());
+    }
+    known
+}
+
+fn checked_assignment(arg: &Word, result: &mut Delegation, relative: bool) -> Known<()> {
     let (name, _) = arg
         .as_deref()
         .or_else(|| arg.scalar_prefix())
