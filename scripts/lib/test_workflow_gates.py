@@ -570,6 +570,12 @@ class InstallerReleaseAssetTests(unittest.TestCase):
             {path.name for path in self.output.glob("ck-aft-*")},
             {f"ck-aft-{target}.zip{suffix}" for target in self.TARGETS for suffix in ("", ".sha256")},
         )
+        # One notice file for each bare binary, with that binary's platform name.
+        platforms = {target: target.replace("windows-", "win32-") for target in self.TARGETS}
+        self.assertEqual(
+            {path.name: path.read_text() for path in self.output.glob("THIRD-PARTY-NOTICES*")},
+            {f"THIRD-PARTY-NOTICES-{platform}.md": f"{target} legal notices" for target, platform in platforms.items()},
+        )
         manifest = json.loads((self.output / "release-manifest.json").read_text())
         self.assertRegex(manifest["requires_core"], r"^[0-9]+\.[0-9]+\.[0-9]+$")
         expected = subprocess.check_output([binary, "--version"], text=True).rstrip("\n")
@@ -626,7 +632,9 @@ class InstallerReleaseAssetTests(unittest.TestCase):
         upload = job["steps"][-1]
         self.assertEqual(upload["uses"], "actions/upload-artifact@v4")
         self.assertEqual(upload["with"]["name"], "installer-assets")
-        self.assertEqual(upload["with"]["path"].split(), ["release-assets/ck-aft-*", "release-assets/release-manifest.json"])
+        self.assertEqual(upload["with"]["path"].split(), [
+            "release-assets/ck-aft-*", "release-assets/release-manifest.json", "release-assets/THIRD-PARTY-NOTICES-*.md",
+        ])
         self.assertEqual(upload["with"]["retention-days"], "14")
         self.assertEqual(upload["with"]["if-no-files-found"], "error")
 
@@ -756,7 +764,7 @@ class InstallerReleaseAssetTests(unittest.TestCase):
             member = zipfile.ZipInfo("ck-aft.exe" if target.startswith("windows-") else "ck-aft")
             member.external_attr = 0o100755 << 16
             with zipfile.ZipFile(path, "w") as archive:
-                archive.writestr(self.NOTICE, b"fixture legal notices")
+                archive.writestr(self.NOTICE, f"{target} legal notices")
                 archive.writestr(member, linux_x64_payload if target == "linux-x64" else b"fixture binary bytes")
                 if target.startswith("windows-"):
                     archive.writestr("aft-mxc-launch.exe", b"fixture launcher bytes")

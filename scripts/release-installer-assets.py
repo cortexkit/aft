@@ -139,6 +139,15 @@ def read_formats(binary: Path) -> dict:
     }
 
 
+def write_notices(directory: Path, output: Path) -> None:
+    """Put each ZIP's notices beside the bare aft-<platform> binary, which can't contain them."""
+    for target in TARGETS:
+        # The bare binaries and npm packages say win32 where the ZIPs say windows.
+        platform = target.replace("windows-", "win32-")
+        with ZipFile(directory / f"{BINARIES[0]}-{target}.zip") as archive:
+            (output / f"THIRD-PARTY-NOTICES-{platform}.md").write_bytes(archive.read(NOTICE))
+
+
 def assemble(directory: Path, output: Path, tag: str | None) -> None:
     assets = check_archives(directory)
     # Renaming the packaged executable to ck-aft does not change its version output.
@@ -158,6 +167,7 @@ def assemble(directory: Path, output: Path, tag: str | None) -> None:
     check_manifest(path)
     for asset in assets:
         shutil.copyfile(asset, output / asset.name)
+    write_notices(directory, output)
     print(f"Verified {len(assets) // 2} installer ZIPs and their sidecars; wrote {path}")
 
 

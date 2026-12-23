@@ -39,9 +39,11 @@ UI, not licensing notices. Its empty component list records that distinction.
 The six platform packages hold the same binaries as the ZIPs. Before publishing,
 [`stage-npm-notices.py`](../scripts/stage-npm-notices.py) copies the notices out of
 the ZIPs and adds AFT's license, and `validate-packages.mjs --check-platform-packs`
-refuses a package without either.
+refuses a package without either. The GitHub release has the same notices beside its
+bare binaries, as `THIRD-PARTY-NOTICES-<platform>.md`.
 
 The JavaScript packages have a `THIRD-PARTY-NOTICES.txt` that is written by hand
 for code we took from other projects. Dependencies that `bun build` copies into
 `dist` are listed by [`bundled-notices.mjs`](../scripts/bundled-notices.mjs) in
-`dist/THIRD-PARTY-NOTICES.txt` during each build.
+`dist/THIRD-PARTY-NOTICES.txt` during each build. Each package also has a copy of
+AFT's [`LICENSE`](../LICENSE), which npm publishes with it.

@@ -1787,6 +1787,7 @@ jobs:
           path: |
             release-assets/ck-aft-*
             release-assets/release-manifest.json
+            release-assets/THIRD-PARTY-NOTICES-*.md
           compression-level: 0
           if-no-files-found: error
 
@@ -1888,8 +1889,9 @@ jobs:
           sha256sum aft-* > checksums.sha256
           cat checksums.sha256
 
-      # The ZIPs, their checksums and release-manifest.json. No other step may
-      # make them: a rehearsal checks this artifact, so it is what gets published.
+      # The ZIPs, their checksums, release-manifest.json and the notices for the
+      # bare binaries. No other step may make them: a rehearsal checks this
+      # artifact, so it is what gets published.
       - name: Download installer assets
         uses: actions/download-artifact@v4
         with:
