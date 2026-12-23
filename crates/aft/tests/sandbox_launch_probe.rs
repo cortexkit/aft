@@ -2176,7 +2176,7 @@ fn the_report_file_gets_the_report_and_the_command_never_sees_it() {
     // Looks for the report as an own descriptor, and as one of another process.
     let search = r#"
 import glob, os, sys
-report = int(sys.argv[1])
+report = int(sys.argv[2])
 found = []
 for fd in range(0, 1024):
     try:
@@ -2184,7 +2184,8 @@ for fd in range(0, 1024):
             found.append(fd)
     except OSError:
         pass
-for link in glob.glob("/proc/[0-9]*/fd/*"):
+# Without a sandbox, a command can look into every process of the same user.
+for link in glob.glob("/proc/[0-9]*/fd/*") if sys.argv[1] == "confined" else []:
     try:
         if "launch-report" in os.readlink(link):
             os.close(os.open(link, os.O_RDWR))
@@ -2213,8 +2214,16 @@ print("FOUND", found)
                 profile.linux_mounts = Some(Default::default());
             }
             let label = format!("{mode} mounts={mounts}");
-            let (output, report) =
-                launch_with_report(&root, &profile, &["/usr/bin/python3", "-B", "-c", search]);
+            let reach = if mode == SandboxMode::Off {
+                "unconfined"
+            } else {
+                "confined"
+            };
+            let (output, report) = launch_with_report(
+                &root,
+                &profile,
+                &["/usr/bin/python3", "-B", "-c", search, reach],
+            );
             assert!(output.status.success(), "{label}: {output:?}");
             assert_eq!(
                 String::from_utf8_lossy(&output.stdout),
@@ -2243,6 +2252,7 @@ fn a_refused_launch_prints_its_report_next_to_the_refusal() {
     let canary = root.join("canary");
     fs::write(&canary, "marker").unwrap();
     let mut profile = report_test_profile(&root, aft::config::SandboxMode::Strict);
+    profile.read_allow.push(root.clone());
     profile.worker_jail = true;
     profile.worker_gh_fence = Some(aft::sandbox_profile::WorkerGhFence::Canary {
         paths: vec![canary],

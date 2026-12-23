@@ -1017,7 +1017,7 @@ impl Jail {
 
     /// What the sandbox launcher reported, which only AFT's log has.
     fn launch_reports(&self) -> String {
-        launch_report::logged(&self.data.join("cortexkit/aft/cache"))
+        launch_report::logged(&self.data.join("cortexkit/aft/cache/aft"))
     }
 
     // Runner replies intentionally contain no status or exit fields.

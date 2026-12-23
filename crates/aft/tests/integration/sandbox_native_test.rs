@@ -30,8 +30,8 @@ fn landlock_available() -> bool {
 
 /// Each different report line is in AFT's log once.
 #[cfg(target_os = "linux")]
-fn assert_logged_once(aft: &AftProcess) {
-    let report = launch_report::logged(aft.cache_dir());
+fn assert_logged_once(storage: &Path) {
+    let report = launch_report::logged(storage);
     let mut lines: Vec<_> = report.lines().collect();
     let all = lines.len();
     lines.sort_unstable();
@@ -705,7 +705,7 @@ fn native_sandbox_enforces_writes_temp_cache_and_reports_scanner_findings() {
     );
 
     #[cfg(target_os = "linux")]
-    assert_logged_once(&aft);
+    assert_logged_once(&storage);
 
     let disabled = configure_native(&mut aft, &project, &storage, false);
     assert_eq!(
@@ -1408,7 +1408,7 @@ fn native_sandbox_pty_denies_outside_write_and_renders_screen() {
         );
     }
     #[cfg(target_os = "linux")]
-    assert_logged_once(&aft);
+    assert_logged_once(&storage);
 
     assert!(aft.shutdown().success());
 }
