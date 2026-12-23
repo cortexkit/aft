@@ -93,14 +93,19 @@ fn waits(name: &str, subject: &Subject, count: usize, pattern: bool) {
         process_cpu() - before
     };
     let looks = Arc::new(AtomicU64::new(0));
+    let reads = Arc::new(AtomicU64::new(0));
     let token = crate::executor::JobCancellation::new();
     let threads: Vec<_> = (0..count)
         .map(|_| {
             let job = cost_job(subject, pattern);
-            let (token, looks) = (token.clone(), looks.clone());
+            let (token, looks, reads) = (token.clone(), looks.clone(), reads.clone());
             std::thread::spawn(move || {
+                let mut seen = poll_tests::scans();
                 let _hook = poll_tests::on_park(move |_, _| {
                     looks.fetch_add(1, Ordering::Relaxed);
+                    let scans = poll_tests::scans();
+                    reads.fetch_add((scans - seen) as u64, Ordering::Relaxed);
+                    seen = scans;
                     false
                 });
                 assert!(job.wait(&token).is_none());
@@ -110,15 +115,17 @@ fn waits(name: &str, subject: &Subject, count: usize, pattern: bool) {
     // The first looks page through output that is already there.
     std::thread::sleep(Duration::from_secs(if pattern { 10 } else { 2 }));
     let (cpu_before, looks_before) = (process_cpu(), looks.load(Ordering::Relaxed));
+    let reads_before = reads.load(Ordering::Relaxed);
     std::thread::sleep(sample);
     let cpu = (process_cpu() - cpu_before).saturating_sub(idle);
     let looks = looks.load(Ordering::Relaxed) - looks_before;
+    let reads = reads.load(Ordering::Relaxed) - reads_before;
     token.request_cancel();
     for thread in threads {
         thread.join().unwrap();
     }
     println!(
-        "WAITS {:<12} {count:>3} waits pattern={pattern:<5} looks {looks:>6}  cpu {:>9.2} ms in 10 s ({:>6.3} % of a core)  {:>8.2} us/look",
+        "WAITS {:<12} {count:>3} waits pattern={pattern:<5} looks {looks:>6} reads {reads:>6}  cpu {:>9.2} ms in 10 s ({:>6.3} % of a core)  {:>8.2} us/look",
         name,
         cpu.as_secs_f64() * 1e3,
         cpu.as_secs_f64() * 100.0 / sample.as_secs_f64(),
