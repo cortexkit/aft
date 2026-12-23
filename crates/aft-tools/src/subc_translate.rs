@@ -2214,7 +2214,7 @@ fn translate_grep(args: Value, project_root: &Path) -> Result<Translated, Transl
             let include_arg = include.as_str().ok_or_else(|| {
                 invalid_request("grep: 'include' must be a comma-separated string")
             })?;
-            let includes = split_include_arg(include_arg)
+            let includes = crate::grep_executor::split_brace_aware(include_arg)
                 .into_iter()
                 .map(|pattern| Value::String(normalize_glob(&pattern)))
                 .collect::<Vec<_>>();
@@ -2586,43 +2586,18 @@ fn translate_glob(args: Value, project_root: &Path) -> Result<Translated, Transl
     })
 }
 
+/// A pattern without a slash names files at any depth. An exclusion keeps its
+/// `!` in front: behind an added `**/` it would be a part of the file name.
 fn normalize_glob(pattern: &str) -> String {
-    if !pattern.contains('/') && !pattern.starts_with("**/") {
-        format!("**/{pattern}")
-    } else {
+    let (exclusion, glob) = match pattern.strip_prefix('!') {
+        Some(glob) => ("!", glob),
+        None => ("", pattern),
+    };
+    if glob.is_empty() || glob.contains('/') {
         pattern.to_string()
+    } else {
+        format!("{exclusion}**/{glob}")
     }
-}
-
-fn split_include_arg(raw: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut depth = 0usize;
-    let mut buf = String::new();
-    for ch in raw.chars() {
-        match ch {
-            '{' => {
-                depth += 1;
-                buf.push(ch);
-            }
-            '}' => {
-                depth = depth.saturating_sub(1);
-                buf.push(ch);
-            }
-            ',' if depth == 0 => {
-                let trimmed = buf.trim();
-                if !trimmed.is_empty() {
-                    out.push(trimmed.to_string());
-                }
-                buf.clear();
-            }
-            _ => buf.push(ch),
-        }
-    }
-    let trimmed = buf.trim();
-    if !trimmed.is_empty() {
-        out.push(trimmed.to_string());
-    }
-    out
 }
 
 fn search_path_exists(project_root: &Path, raw: &str) -> bool {
@@ -3984,6 +3959,31 @@ mod tests {
                 "{tool} non-string path message: {}",
                 error.message
             );
+        }
+    }
+
+    #[test]
+    fn grep_include_reads_an_exclusion_like_an_inclusion() {
+        let root = tempfile::tempdir().unwrap();
+        for (include, expected) in [
+            (
+                "*.ts,!*.test.ts",
+                serde_json::json!(["**/*.ts", "!**/*.test.ts"]),
+            ),
+            ("!*.test.ts", serde_json::json!(["!**/*.test.ts"])),
+            (
+                "src/*.ts, !src/a.ts",
+                serde_json::json!(["src/*.ts", "!src/a.ts"]),
+            ),
+            (
+                "*.{ts,tsx},![a,b].ts",
+                serde_json::json!(["**/*.{ts,tsx}", "!**/[a,b].ts"]),
+            ),
+            ("!", serde_json::json!(["!"])),
+        ] {
+            let args = serde_json::json!({ "pattern": "needle", "include": include });
+            let translated = subc_translate_owned("grep", args, root.path()).unwrap();
+            assert_eq!(translated.args.get("include"), Some(&expected), "{include}");
         }
     }
 
