@@ -899,6 +899,15 @@ impl Resolutions {
             .count()
     }
 
+    /// How many entries are held decoded, those not encoded yet included.
+    #[cfg(test)]
+    pub(crate) fn held_for_test(&self) -> usize {
+        self.map
+            .values()
+            .filter(|slot| slot.value.get().is_some())
+            .count()
+    }
+
     /// Lets go of every decoded resolution that can be decoded again, from
     /// the publication or its encoding; the next read decodes it again. An
     /// entry built in memory, or changed and not encoded yet, stays.
