@@ -1,6 +1,6 @@
 //! Bots that AFT may not use, with the replies that Service Connections sends.
 
-use sha2::{Digest as _, Sha256};
+use sha2::Sha256;
 
 use super::super::live_owners::{for_root, forget_for_test, Observed, OwnerList, FILE_NAME};
 use super::super::speech_policy_tests::Env;
