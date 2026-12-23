@@ -826,21 +826,24 @@ Some shell commands contain a part that AFT cannot read, for example a variable 
 
 An agent that works alone can stop on many of these questions. `bash.match_unreadable_text: true` makes AFT compare the text of the command with your rules instead:
 
-- A rule is compared with each line of the command and with the text from each position where a program can start: after a separator such as `;` or `&&`, in a substitution, after a wrapper such as `env`, `timeout` or `sudo`, and in a quoted script such as the text of `bash -c` or `eval`. AFT also compares forms without the folder of a program, without Git options before the subcommand, and without redirects.
+- A rule is compared with each line of the command and with the text from each position where a program can start: after a separator such as `;` or `&&`, in a substitution, after a wrapper such as `env`, `timeout` or `sudo`, and in a quoted script such as the text of `bash -c`. AFT also compares forms without the folder of a program, without Git options before the subcommand, and without redirects.
 - For each text, the last rule that matches decides, as for all commands. Of these results, the strictest counts: `deny` refuses the command, and `ask` gives the question. A text that no rule matches also gives the question.
 - The request also contains `*`, which only a rule for all commands matches. An agent that has only narrow `allow` rules, such as `git status *`, thus still gets the question. If its rules deny all other commands, the command is refused.
 - For the command, AFT gives OpenCode nothing to save, so the answer is for this command only.
-- If AFT knows a folder outside the project that the command uses, it first sends an `external_directory` request for it. If your rules refuse the folder, the command does not run. You can save the answer to this question, as for other commands.
+- If AFT knows a folder outside the project that the command uses, it first sends an `external_directory` request for it. If your rules refuse the folder, the command does not run. You can save the answer to this question, but not for a folder of a process such as `/proc/self/cwd`, because each process finds another folder there.
 - From a line that it cannot read, AFT knows only absolute paths and the working folder. `X=1 cat ../other/a` and `rm -rf "$DIR"` thus give no question for a folder.
-- A command with thousands of words can give too much text to compare. AFT then asks you, as without the setting.
+- AFT asks you, as without the setting, when it cannot tell what a part of the command is or which folders it uses. Examples are quotes that it cannot follow, `eval`, `trap`, a shell that reads its script from a here-document or a pipe, `bash -c` with a variable in its script, and a function that replaces a program such as `ls`.
+- A command with thousands of words, or with many scripts in scripts, can give too much text to compare. AFT then also asks you.
 
 **What you give up:** this is a comparison of text. **A denied command that is built from variables, or read from a file, can run without a question.** With a rule that denies `git stash *` and allows all other commands, `x=stash; git $x` and `bash "$script"` run, although they can start `git stash`. Leave the setting off if you rely on a `deny` rule to stop such commands.
 
-Some other commands can also start `git stash` without a question:
+Some other commands can also start `git stash` without a question, for example:
 
 - a program in a variable that a different program reads: `EDITOR='git stash' git commit $x`
 - a program with its folder after a program that AFT does not know: `strace /usr/bin/git stash $x`. The text keeps `/usr/bin/git`, so a rule for `git stash *` does not match it.
-- a script in more than one part: `eval git 'stash; ls' $x`
+- a program without its folder after a program that AFT does not know, when a `;` touches the command: `strace git stash; ls $x`, or a function such as `run git stash; run ls`
+- a script that touches its option: `git rebase --exec='git stash' $x`
+- words that another program puts together: `echo stash | xargs git $x`
 
 AFT leaves out text that no program in the command runs, such as a comment, the words of a `grep` search, or a Python script in a here-document. A Python script can start a denied command itself. This comparison does not find that.
 
