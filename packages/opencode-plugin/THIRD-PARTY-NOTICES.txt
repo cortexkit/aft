@@ -1,8 +1,14 @@
+The files in dist also contain copies of npm packages. The build lists those
+packages and their licenses in dist/THIRD-PARTY-NOTICES.txt.
+
+===============================================================================
+
 OpenAI Codex
 Copyright 2025 OpenAI
 https://github.com/openai/codex
 
 AFT's description of the patch tool uses Codex's text for its patch format, shortened and extended by AFT.
+AFT's patch parser follows Codex's parser for the same format, in part by way of OpenCode's version of it.
 
                                  Apache License
                            Version 2.0, January 2004
@@ -208,11 +214,71 @@ limitations under the License.
 
 ===============================================================================
 
+OpenCode
+https://github.com/anomalyco/opencode
+
+AFT's permission requests use OpenCode's conversion of Windows paths and path
+patterns, and the wording of its refusals.
+
+MIT License
+
+Copyright (c) 2025 opencode
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+===============================================================================
+
+oh-my-opencode-slim (version of 14 April 2026)
+https://github.com/alvinunreal/oh-my-opencode-slim
+
+AFT's check for plugin updates is adapted from this project's update checker.
+
+MIT License
+
+Copyright (c) 2025
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+===============================================================================
+
 oh-my-opencode (version of 24 December 2025)
 https://github.com/code-yeongyu/oh-my-opencode
 
 AFT's descriptions of the tools that search and replace code patterns started from
-this project's text.
+this project's text. The check for plugin updates contains parts of its
+update checker, by way of oh-my-opencode-slim.
 
 MIT License
 

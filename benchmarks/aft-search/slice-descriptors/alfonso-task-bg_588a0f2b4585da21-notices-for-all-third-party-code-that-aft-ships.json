@@ -1,0 +1,9 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "note": "Adds third-party notices, comments that name the origin of ported functions, and packaging checks; no routing, candidate, scoring or rendering change."
+}

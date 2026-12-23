@@ -254,6 +254,7 @@ impl Extractor {
         }
     }
 
+    // Ported from fallow's resolve_pending_local_export_specifiers (MIT, licenses/fallow.txt).
     fn resolve_pending_local_export_specifiers(&mut self) {
         let pending = std::mem::take(&mut self.pending_local_export_specifiers);
         for spec in pending {
@@ -311,6 +312,7 @@ impl Extractor {
             .collect()
     }
 
+    // Ported from fallow's extract_declaration_exports (MIT, licenses/fallow.txt).
     fn extract_declaration_exports(&mut self, decl: &Declaration<'_>, is_type_only: bool) {
         match decl {
             Declaration::VariableDeclaration(var) => {
@@ -399,6 +401,7 @@ impl Extractor {
         }
     }
 
+    // Ported from fallow's extract_binding_pattern_names (MIT, licenses/fallow.txt).
     fn extract_binding_pattern_names(
         &mut self,
         pattern: &BindingPattern<'_>,
@@ -634,6 +637,7 @@ impl<'a> Visit<'a> for Extractor {
         walk::walk_identifier_reference(self, ident);
     }
 
+    // Partly ported from fallow's visit_import_declaration (MIT, licenses/fallow.txt).
     fn visit_import_declaration(&mut self, decl: &ImportDeclaration<'a>) {
         let source = decl.source.value.to_string();
         let is_type_only = decl.import_kind.is_type();
@@ -690,6 +694,7 @@ impl<'a> Visit<'a> for Extractor {
         }
     }
 
+    // Partly ported from fallow's visit_export_named_declaration (MIT, licenses/fallow.txt).
     fn visit_export_named_declaration(&mut self, decl: &ExportNamedDeclaration<'a>) {
         let is_type_only = decl.export_kind.is_type();
         if let Some(source) = &decl.source {
@@ -720,6 +725,7 @@ impl<'a> Visit<'a> for Extractor {
         walk::walk_export_named_declaration(self, decl);
     }
 
+    // Partly ported from fallow's visit_export_default_declaration (MIT, licenses/fallow.txt).
     fn visit_export_default_declaration(&mut self, decl: &ExportDefaultDeclaration<'a>) {
         let (local_name, kind, decorators) = match &decl.declaration {
             ExportDefaultDeclarationKind::ClassDeclaration(class) => (
@@ -746,6 +752,7 @@ impl<'a> Visit<'a> for Extractor {
         walk::walk_export_default_declaration(self, decl);
     }
 
+    // Partly ported from fallow's visit_export_all_declaration (MIT, licenses/fallow.txt).
     fn visit_export_all_declaration(&mut self, decl: &ExportAllDeclaration<'a>) {
         if let Some(exported) = &decl.exported {
             self.re_exports.push(ReExportFact {
