@@ -369,7 +369,9 @@ another drive. It is not a script, because `cmd.exe` reads the arguments of a
 `.cmd` file a second time and would damage a comment with quotes, `%`, `^`, `&`
 or line breaks. What the calling shell does to its own arguments stays: Windows
 PowerShell 5 loses quotes inside an argument for every program, so write such a
-comment with `--body-file`.
+comment with `--body-file`. Do the same with a very long one: Windows allows
+32,767 characters for a whole command line, including the path of `gh.exe`, which
+is often longer in the `shims` directory.
 
 - Before each shell AFT checks the entry and replaces a missing, damaged or older
   one in one step. A `gh.cmd` or a script `gh` of an earlier version is removed.

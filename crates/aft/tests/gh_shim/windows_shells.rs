@@ -252,7 +252,10 @@ fn bodies() -> Vec<(&'static str, String)> {
         ("emoji", "🎉 ünï 漢字".into()),
         ("plain", "plain".into()),
     ];
-    bodies.push(("long", r#"x "y" %z% "#.repeat(3_000)));
+    // Windows allows 32,767 characters for a whole command line, and each quote
+    // takes one more there, so a text of this length can have only some.
+    let hundred = format!("{}{}", r#""q" %z% ^ & "#, "letters ".repeat(11));
+    bodies.push(("long", hundred.repeat(300)));
     assert_eq!(bodies.last().unwrap().1.len(), 30_000);
     bodies
 }
@@ -346,6 +349,37 @@ fn a_comment_arrives_at_the_bot_as_the_shell_gave_it() {
         };
         for name in must_be_exact {
             assert!(exact.contains(name), "{shell:?} changes {name} itself");
+        }
+    }
+}
+
+/// The longest text that a shell can pass to the shim arrives whole. With a
+/// longer one Windows starts no program at all, with or without the shim.
+#[test]
+fn a_comment_up_to_the_limit_of_windows_arrives_and_a_longer_one_goes_nowhere() {
+    const COMMAND_LINE: usize = 32_767;
+    let computer = Computer::new();
+    for repository in [REPOSITORY, PERSONS_REPOSITORY] {
+        let line = |body: &str| comment(Shell::PowerShell, repository, body, "").unwrap();
+        // Some room is left for how PowerShell writes the program's path.
+        let program = computer.shims().join("gh.exe").as_os_str().len();
+        let longest = "a".repeat(COMMAND_LINE - 64 - program - line("").len());
+        let (output, persons) = computer.run(Shell::PowerShell, &line(&longest), true);
+        let posted = computer.posted();
+        if repository == REPOSITORY {
+            assert_eq!(output.status.code(), Some(0), "{output:?}");
+            assert_eq!((persons, posted.len()), (None, 1));
+            assert_eq!(posted[0]["body"]["body"], json!(longest));
+        } else {
+            assert_eq!(output.status.code(), Some(73), "{output:?}");
+            assert_eq!(body_of(&persons.unwrap()), Some(&longest[..]));
+            assert!(posted.is_empty());
+        }
+        let too_long = line(&"a".repeat(COMMAND_LINE));
+        for with_aft in [false, true] {
+            let (_, persons) = computer.run(Shell::PowerShell, &too_long, with_aft);
+            assert_eq!(persons, None, "with AFT: {with_aft}");
+            assert!(computer.posted().is_empty(), "with AFT: {with_aft}");
         }
     }
 }
