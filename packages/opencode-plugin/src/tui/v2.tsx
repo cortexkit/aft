@@ -1,14 +1,14 @@
 /** @jsxImportSource @opentui/solid */
 // @ts-nocheck
 
-import { createEffect, createSignal, onCleanup } from "solid-js";
+import { createEffect, createMemo, createSignal, on, onCleanup } from "solid-js";
 import { version as packageVersion } from "../../package.json";
 import {
   type AftStatusSnapshot,
   coerceAftStatus,
   formatStatusDialogMessage,
 } from "../shared/status";
-import { AftRpc } from "./aft-rpc";
+import { type AftGetStatusInput, AftRpc } from "./aft-rpc";
 import {
   type BackgroundTasksDialog,
   type BackgroundTasksRpc,
@@ -25,7 +25,7 @@ import { formatAftStatusSegment } from "./v2-status";
 
 type AftRpcClient = {
   getStatus(
-    input: { sessionID?: string },
+    input: AftGetStatusInput,
     options?: { location?: unknown; signal?: AbortSignal },
   ): Promise<Record<string, unknown>>;
   events: {
@@ -88,7 +88,7 @@ type GaResolvedTheme = {
 const BADGE_ACCENT_STEP: GaHueStep = "200";
 
 type V2TuiContext = {
-  location?: unknown;
+  location?: { directory: string; workspaceID?: string };
   client: { rpc(definition: typeof AftRpc): AftRpcClient & BackgroundTasksRpc };
   /** Resolved for the active theme mode by the host; see GaResolvedTheme. */
   theme?: GaResolvedTheme;
@@ -186,15 +186,19 @@ function eventMatchesSession(
 }
 
 async function fetchStatus(
-  context: V2TuiContext,
+  context: Pick<V2TuiContext, "location">,
   rpc: AftRpcClient,
   sessionID: string | undefined,
-  signal?: AbortSignal,
+  passive?: { signal: AbortSignal },
 ): Promise<AftStatusSnapshot> {
-  const response = await rpc.getStatus(sessionID ? { sessionID } : {}, {
+  const input = sessionID ? { sessionID } : {};
+  const response = await rpc.getStatus(passive ? { ...input, passive: true } : input, {
     ...(context.location ? { location: context.location } : {}),
-    ...(signal ? { signal } : {}),
+    ...passive,
   });
+  // Transport failures can resolve instead of rejecting. Startup and config
+  // error snapshots are successful responses and must still reach both slots.
+  if (passive && response.success === false) throw new Error("Passive status read failed");
   return coerceAftStatus(response);
 }
 
@@ -216,49 +220,81 @@ export function subscribeV2StatusRefresh(
   };
 }
 
-function useAftStatus(
-  context: V2TuiContext,
-  rpc: AftRpcClient,
-  sessionID: () => string | undefined,
-): () => AftStatusSnapshot | null {
-  const [entry, setEntry] = createSignal<{
-    sessionID: string | undefined;
-    snapshot: AftStatusSnapshot;
-  } | null>(null);
-  let refreshGeneration = 0;
-  let refreshController: AbortController | undefined;
+type StatusScope = Pick<V2TuiContext, "location"> & { sessionID?: string };
+
+function createSessionStatus(scope: StatusScope, rpc: AftRpcClient) {
+  const [snapshot, setSnapshot] = createSignal<AftStatusSnapshot | null>(null);
+  let controller: AbortController | undefined;
+  let pending = false;
+  let disposed = false;
 
   const refresh = async (): Promise<void> => {
-    const requestedSessionID = sessionID();
-    const generation = ++refreshGeneration;
-    refreshController?.abort();
-    const controller = new AbortController();
-    refreshController = controller;
-    try {
-      const next = await fetchStatus(context, rpc, requestedSessionID, controller.signal);
-      if (controller.signal.aborted || generation !== refreshGeneration) return;
-      if (sessionID() !== requestedSessionID) return;
-      setEntry({ sessionID: requestedSessionID, snapshot: next });
-    } catch {
-      // Status is best-effort UI data; the next typed invalidation retries it.
-    }
+    do {
+      pending = false;
+      controller = new AbortController();
+      try {
+        const next = await fetchStatus(scope, rpc, scope.sessionID, { signal: controller.signal });
+        // Publish even when another read is due: progress events can be continuous.
+        if (!disposed) setSnapshot(next);
+      } catch {
+        // Keep the last snapshot. A queued invalidation still gets its turn.
+      }
+      controller = undefined;
+    } while (pending && !disposed);
   };
 
-  createEffect(() => {
-    sessionID();
-    void refresh();
+  const invalidate = () => {
+    if (disposed) return;
+    if (controller) pending = true;
+    else void refresh();
+  };
+  const unsubscribe = subscribeV2StatusRefresh(rpc, () => scope.sessionID, invalidate);
+  if (!controller) void refresh();
+  return {
+    snapshot,
+    readers: 0,
+    dispose() {
+      disposed = true;
+      unsubscribe();
+      controller?.abort();
+    },
+  };
+}
+
+// Each setup owns its own RPC stream. Share the signal and subscriptions only
+// while a slot is reading this Location and session, never across TUI setups.
+function createStatusReader(context: V2TuiContext, rpc: AftRpcClient, signal: AbortSignal) {
+  type Entry = ReturnType<typeof createSessionStatus>;
+  const entries = new Map<string, Entry>();
+  signal.addEventListener("abort", () => {
+    for (const entry of entries.values()) entry.dispose();
+    entries.clear();
   });
-  const unsubscribe = subscribeV2StatusRefresh(rpc, sessionID, () => {
-    void refresh();
-  });
-  onCleanup(() => {
-    refreshGeneration += 1;
-    refreshController?.abort();
-    unsubscribe();
-  });
-  return () => {
-    const current = entry();
-    return current && current.sessionID === sessionID() ? current.snapshot : null;
+
+  return function useAftStatus(sessionID: () => string | undefined) {
+    const [active, setActive] = createSignal<Entry>();
+    const scope = createMemo(() => ({ location: context.location, sessionID: sessionID() }));
+    // The host can return a fresh LocationRef for the same workspace.
+    const key = createMemo(() => {
+      const { location, sessionID } = scope();
+      return JSON.stringify([location?.directory, location?.workspaceID, sessionID]);
+    });
+    createEffect(
+      on(key, (current) => {
+        if (signal.aborted) return;
+        const entry = entries.get(current) ?? createSessionStatus(scope(), rpc);
+        entries.set(current, entry);
+        entry.readers++;
+        setActive(entry);
+        onCleanup(() => {
+          if (--entry.readers === 0 && entries.delete(current)) entry.dispose();
+        });
+      }),
+    );
+    return () => {
+      const entry = active();
+      return entry && entries.get(key()) === entry ? entry.snapshot() : null;
+    };
   };
 }
 
@@ -293,8 +329,10 @@ function createFooterVisibility(): () => boolean {
   return visible;
 }
 
-function FooterSegment(props: { context: V2TuiContext; rpc: AftRpcClient; sessionID?: string }) {
-  const status = useAftStatus(props.context, props.rpc, () => props.sessionID);
+type StatusProps = { useStatus: ReturnType<typeof createStatusReader>; sessionID?: string };
+
+function FooterSegment(props: StatusProps) {
+  const status = props.useStatus(() => props.sessionID);
   const segment = () => formatAftStatusSegment(status());
   return <>{segment() ? <text>{segment()}</text> : null}</>;
 }
@@ -304,19 +342,17 @@ function FooterSegment(props: { context: V2TuiContext; rpc: AftRpcClient; sessio
  * so the line takes no space, and the status subscription behind it is torn
  * down until the switch is turned back on.
  */
-function FooterStatus(props: { context: V2TuiContext; rpc: AftRpcClient; sessionID?: string }) {
+function FooterStatus(props: StatusProps) {
   const visible = createFooterVisibility();
   return (
     <>
-      {visible() ? (
-        <FooterSegment context={props.context} rpc={props.rpc} sessionID={props.sessionID} />
-      ) : null}
+      {visible() ? <FooterSegment useStatus={props.useStatus} sessionID={props.sessionID} /> : null}
     </>
   );
 }
 
-function SidebarStatus(props: { context: V2TuiContext; rpc: AftRpcClient; sessionID: string }) {
-  const status = useAftStatus(props.context, props.rpc, () => props.sessionID);
+function SidebarStatus(props: StatusProps & { context: V2TuiContext }) {
+  const status = props.useStatus(() => props.sessionID);
   const preferences = createSidebarPreferences();
   return (
     <AftSidebarPanel
@@ -440,6 +476,7 @@ export function subscribeV2HostToolOverlapToast(
 export async function setupV2Tui(context: V2TuiContext): Promise<() => void> {
   const rpc = context.client.rpc(AftRpc);
   const controller = new AbortController();
+  const useStatus = createStatusReader(context, rpc, controller.signal);
   const slotCleanups = [
     // `app` is the one slot the host keeps mounted for the whole TUI session,
     // independent of the current route, so a command owned by a component
@@ -451,11 +488,13 @@ export async function setupV2Tui(context: V2TuiContext): Promise<() => void> {
     }),
     context.ui.slot({
       append: "prompt.footer.status",
-      render: (input) => <FooterStatus context={context} rpc={rpc} sessionID={input.sessionID} />,
+      render: (input) => <FooterStatus useStatus={useStatus} sessionID={input.sessionID} />,
     }),
     context.ui.slot({
       append: "sidebar.content",
-      render: (input) => <SidebarStatus context={context} rpc={rpc} sessionID={input.sessionID!} />,
+      render: (input) => (
+        <SidebarStatus context={context} useStatus={useStatus} sessionID={input.sessionID!} />
+      ),
     }),
   ];
 

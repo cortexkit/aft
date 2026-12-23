@@ -14,7 +14,7 @@ import {
 } from "@cortexkit/aft-bridge";
 import { SocketClosedError } from "@cortexkit/subc-client";
 import { Effect } from "effect";
-import { AftRpc } from "../../src/rpc/contract.js";
+import { type AftGetStatusInput, AftRpc } from "../../src/rpc/contract.js";
 import {
   __resetRegisteredRpcLocationsForTest,
   type AftRpcContext,
@@ -34,7 +34,7 @@ import { formatAftStatusSegment } from "../../src/tui/v2-status.js";
 
 type RpcEvent = { name: string; payload: Record<string, unknown> };
 type GetStatus = (
-  input: { sessionID?: string },
+  input: AftGetStatusInput,
   context?: { signal?: AbortSignal },
 ) => Promise<Record<string, unknown>>;
 
@@ -322,6 +322,7 @@ describe("registerAftRpc", () => {
       let connectCount = 0;
       let closedClients = 0;
       let statusRequestCount = 0;
+      let lastStatusArgs: unknown;
       let failNextRequestWithSocketClosed = false;
       let failNextStatusRead = false;
 
@@ -336,6 +337,7 @@ describe("registerAftRpc", () => {
             const body = rawBody as { name?: string; arguments?: { session_id?: string } };
             if (body?.name === "status") {
               statusRequestCount += 1;
+              lastStatusArgs = body.arguments;
               if (failNextStatusRead) {
                 failNextStatusRead = false;
                 throw new Error("transient status read failure");
@@ -519,6 +521,15 @@ describe("registerAftRpc", () => {
         expect(statusRequestCount).toBe(4);
         expect(formatAftStatusSegment(coerceAftStatus(afterReconnect))).toBe("AFT E2 W2 | T3");
 
+        // The Subc facade can keep a same-session full snapshot indefinitely.
+        // A passive invalidation must read through it, without replacing it.
+        const full = retainedFacade.getCachedStatus();
+        expect(full).not.toBeNull();
+        await host.getStatus()({ sessionID: "ses_live", passive: true });
+        expect(statusRequestCount).toBe(5);
+        expect(lastStatusArgs).toEqual({ session_id: "ses_live", passive: true });
+        expect(retainedFacade.getCachedStatus()).toBe(full);
+
         // A further successful call after the invalidation was sent must not keep re-invalidating.
         await retainedFacade.toolCall("ses_live", "aft_zoom", {});
         await settleEmits();
@@ -532,7 +543,12 @@ describe("registerAftRpc", () => {
     });
   }
 
-  test("discards a late status response held across a concrete pool/bridge replacement and returns fresh status", async () => {
+  for (const passive of [false, true]) {
+    test(`discards a late reply across pool replacement and retries with the same status view (passive=${passive})`, () =>
+      verifyStatusReplacement(passive));
+  }
+
+  async function verifyStatusReplacement(passive: boolean) {
     const projectRoot = mkdtempSync(join(tmpdir(), "aft-late-status-replace-"));
     const envelope = (flat: Record<string, unknown>) => ({
       content: [{ type: "text", text: flat.text ?? "" }],
@@ -547,6 +563,7 @@ describe("registerAftRpc", () => {
     });
     let poolIndex = 0;
     const statusRequestsByPool = new Map<number, number>();
+    const statusViews: Array<boolean | undefined> = [];
 
     const buildPool = (id: number) =>
       new SubcTransportPool({
@@ -562,8 +579,9 @@ describe("registerAftRpc", () => {
               return { channel: ch, epoch: ch };
             },
             async request(_route: unknown, rawBody: unknown) {
-              const body = rawBody as { name?: string };
+              const body = rawBody as { name?: string; arguments?: { passive?: boolean } };
               if (body?.name === "status") {
+                statusViews.push(body.arguments?.passive);
                 statusRequestsByPool.set(id, (statusRequestsByPool.get(id) ?? 0) + 1);
                 if (id === 1) {
                   oldStatusInflight();
@@ -616,7 +634,7 @@ describe("registerAftRpc", () => {
       await settleEmits();
 
       // Start a status read on pool #1 (clientConnectionEpoch = 1) and hold it in flight.
-      const staleStatusPromise = host.getStatus()({ sessionID: "ses_replace" });
+      const staleStatusPromise = host.getStatus()({ sessionID: "ses_replace", passive });
       await oldStatusReached;
 
       // Shut down pool #1 and revive pool #2 (whose fresh clientConnectionEpoch is ALSO 1).
@@ -632,17 +650,21 @@ describe("registerAftRpc", () => {
       releaseOldStatus();
       const resolvedReply = await staleStatusPromise;
       expect(statusRequestsByPool.get(2)).toBe(1);
+      expect(statusViews).toEqual(passive ? [true, true] : [undefined, undefined]);
       expect(formatAftStatusSegment(coerceAftStatus(resolvedReply))).toBe("AFT E20 W0 | T0");
 
-      const cachedReply = await host.getStatus()({ sessionID: "ses_replace" });
-      expect(statusRequestsByPool.get(2)).toBe(1);
-      expect(formatAftStatusSegment(coerceAftStatus(cachedReply))).toBe("AFT E20 W0 | T0");
+      // An explicit read after a passive retry must still fetch full details.
+      if (passive) expect(facade.getCachedStatus()).toBeNull();
+      const full = await host.getStatus()({ sessionID: "ses_replace" });
+      expect(statusRequestsByPool.get(2)).toBe(passive ? 2 : 1);
+      expect(statusViews.at(-1)).toBeUndefined();
+      expect(formatAftStatusSegment(coerceAftStatus(full))).toBe("AFT E20 W0 | T0");
     } finally {
       await registered.dispose();
       await releaseBridge(lease);
       rmSync(projectRoot, { recursive: true, force: true });
     }
-  });
+  }
 
   test.skipIf(process.platform === "win32")(
     "real BinaryBridge over RevivableTransportPool + LocationBridgeLease handles cold omission, configure timeout/failure, crash respawn, child death invalidation, and late status across replacement",
@@ -702,7 +724,7 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
         success: true,
         version: "0.99.0",
         cache_role: "main",
-        session: { id: req.session_id || "rpc" },
+        session: { id: req.session_id || "rpc", tracked_files: req.passive === true ? null : 7 },
         search_index: { status: "ready", files: 1 },
         semantic_index: { status: "ready", stage: null, entries_done: 1, entries_total: 1 },
         status_bar: { errors: boot, warnings: 0, todos: 0 },
@@ -826,6 +848,9 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
         expect(host.clients.tui.length).toBe(beforeExplicit + 2);
         const ready = await host.getStatus()({ sessionID: "ses_bin" });
         expect(formatAftStatusSegment(coerceAftStatus(ready))).toBe("AFT E1 W0 | T0");
+        const passive = await host.getStatus()({ sessionID: "ses_bin", passive: true });
+        expect(passive.session).toEqual({ id: "ses_bin", tracked_files: null });
+        expect(bridge.getCachedStatus()?.session).toEqual({ id: "ses_bin", tracked_files: 7 });
 
         // 4. Crash with NO wrapped call in flight (external SIGUSR1 -> exit(1) ->
         // auto-respawn of an unconfigured idle child). Loss must immediately
@@ -974,6 +999,65 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
       },
     ]);
     await registered.dispose();
+  });
+
+  test("incomplete passive data retries on the next tool success, not another status read", async () => {
+    const bridge = new StatusBridge(null);
+    const pool = poolHarness(bridge);
+    const host = hostHarness();
+    const registered = await Effect.runPromise(
+      Effect.scoped(registerAftRpc(host.context, { directory: bridge.getCwd() }, pool)),
+    );
+    const input = { sessionID: "ses_1", passive: true };
+    for (const busy of [{ compression: { stale: true } }, { lsp_servers: null }]) {
+      const before = host.clients.tui.length;
+      bridge.send = async () => ({ ...statusSnapshot(), ...busy });
+      await host.getStatus()(input);
+      bridge.send = async () => statusSnapshot();
+      await host.getStatus()(input);
+      expect(host.clients.tui).toHaveLength(before);
+      await pool.toolCall(bridge.getCwd(), "ses_1", "aft_outline", {});
+      await pool.toolCall(bridge.getCwd(), "ses_1", "aft_outline", {});
+      await settleEmits();
+      expect(host.clients.tui.slice(before)).toEqual([{ name: "statusInvalidated", payload: {} }]);
+    }
+    // The slots don't show history counts. A large checkpoint directory can
+    // exceed the observation budget indefinitely; don't retry on every tool.
+    const before = host.clients.tui.length;
+    bridge.send = async () => ({
+      ...statusSnapshot(),
+      checkpoints_total: null,
+      session: { id: input.sessionID, checkpoints: null, tracked_files: null },
+    });
+    await host.getStatus()(input);
+    await pool.toolCall(bridge.getCwd(), input.sessionID, "aft_outline", {});
+    await settleEmits();
+    expect(host.clients.tui).toHaveLength(before);
+    await registered.dispose();
+  });
+
+  test("a late passive read from a disposed registration cannot republish stale counts", async () => {
+    const bridge = new StatusBridge(null);
+    const host = hostHarness();
+    const registered = await Effect.runPromise(
+      Effect.scoped(
+        registerAftRpc(host.context, { directory: bridge.getCwd() }, poolHarness(bridge)),
+      ),
+    );
+    let finish!: () => void;
+    const started = new Promise<void>((resolve) => {
+      bridge.send = () =>
+        new Promise((reply) => {
+          finish = () => reply(statusSnapshot());
+          resolve();
+        });
+    });
+    const read = host.getStatus()({ sessionID: "ses_1", passive: true });
+    await started;
+    await registered.dispose();
+    finish();
+    await expect(read).rejects.toThrow("Location disposed");
+    expect(bridge.getCachedStatus()).toBeNull();
   });
 
   test("fans index progress to TUI, Desktop, and headless SDK clients", async () => {

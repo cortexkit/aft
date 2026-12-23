@@ -14,7 +14,12 @@ pub fn handle_status(req: &RawRequest, ctx: &AppContext) -> Response {
     // (status is polled and must never wait on the network); until its first
     // result arrives the stage says the backend is being checked.
     let backend_check = crate::semantic_index::check_remote_backend_while_building(ctx);
-    let mut snapshot = ctx.build_status_snapshot_for_session(req.session());
+    let passive = req.params.get("passive") == Some(&serde_json::Value::Bool(true));
+    let mut snapshot = if passive {
+        ctx.build_passive_status_snapshot_for_session(req.session())
+    } else {
+        ctx.build_status_snapshot_for_session(req.session())
+    };
     if matches!(
         backend_check,
         crate::semantic_index::RemoteBackendCheck::Checking { .. }
@@ -118,6 +123,41 @@ mod tests {
             })
             .collect();
         (dir, contexts)
+    }
+
+    #[test]
+    fn only_boolean_true_opts_into_passive_session_status() {
+        use aft_engine::test_bridge::display_data::StatusEmitterTestExt as _;
+        use std::sync::atomic::Ordering;
+
+        let (_dir, contexts) = registered_status_contexts(1);
+        let ctx = &contexts[0];
+        ctx.update_status_bar_todos(Some(5));
+        let mut req: RawRequest = serde_json::from_value(json!({
+            "id": "refresh", "command": "status", "session_id": "active", "passive": true,
+        }))
+        .unwrap();
+        let census_builds = ctx.status_emitter().memory_census_builds();
+        let passive = handle_status(&req, ctx).data;
+        assert_eq!(census_builds.load(Ordering::Relaxed), 0);
+        assert!(passive.get("memory").is_none());
+        assert_eq!(passive["session"]["id"], "active");
+        assert_eq!(passive["session"]["tracked_files"], 0);
+        assert_eq!(passive["session"]["checkpoints"], 0);
+        assert!(passive["compression"].get("session").is_some());
+        assert_eq!(passive["status_bar_values"]["todos"], 5);
+
+        for params in [
+            json!({}),
+            json!({"passive": false}),
+            json!({"passive": "true"}),
+        ] {
+            req.params = params;
+            let explicit = handle_status(&req, ctx).data;
+            assert!(explicit["memory"].is_object());
+            assert_eq!(explicit["session"]["id"], "active");
+        }
+        assert_eq!(census_builds.load(Ordering::Relaxed), 3);
     }
 
     #[test]

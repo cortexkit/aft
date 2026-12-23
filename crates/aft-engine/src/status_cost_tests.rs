@@ -4,6 +4,7 @@ use super::*;
 use crate::clock::ThreadCpuSample;
 use crate::data_layer::runtime::{DataCheckout, Fresh};
 use crate::data_layer::vectors::{FillBudget, Producer, VectorPlane};
+use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -200,6 +201,123 @@ impl Fixture {
 }
 
 #[test]
+fn passive_status_and_push_skip_backup_discovery_until_explicit_status() {
+    use crate::backup::hash_session;
+
+    const SESSION: &str = "sidebar";
+    const CONTROL: &str = "small";
+    let fixture = Fixture::new(1);
+    let ctx = &fixture.ctx;
+    let storage = fixture._dir.path().join("storage");
+    let root = fixture.checkout.root();
+    // Only the durable store knows about this session's checkpoint.
+    crate::checkpoint::CheckpointStore::unbound_in_for_test(&storage)
+        .create_for_files(SESSION, "external", vec![root.join("file_0.rs")])
+        .unwrap();
+
+    // Discovery needs only the legacy path/count metadata, not snapshot blobs.
+    let harness = crate::harness::Harness::Opencode;
+    let backups = storage.join(harness.storage_segment()).join("backups");
+    for (session, count) in [(SESSION, 1024), (DEFAULT_SESSION_ID, 1024), (CONTROL, 2)] {
+        let dir = backups.join(hash_session(session));
+        for file in 0..count {
+            let path = root.join(format!("file_{file}.rs"));
+            let stack = dir.join(hash_session(&path.to_string_lossy()));
+            std::fs::create_dir_all(&stack).unwrap();
+            let meta = serde_json::json!({"path": path, "count": 1});
+            std::fs::write(stack.join("meta.json"), meta.to_string()).unwrap();
+        }
+    }
+    ctx.backup()
+        .lock()
+        .set_storage_dir_for_harness(storage, harness, 0);
+    let examined = || ctx.backup().lock().status_discovery_entries_for_test();
+    let before = examined();
+
+    crate::checkpoint::status_read_counters_for_test();
+    crate::data_layer::surfaces::status_disk_walks_for_test();
+    for _ in 0..2 {
+        let passive = ctx.build_passive_status_snapshot_for_session(SESSION);
+        assert_eq!(passive["session"]["id"], SESSION);
+        assert_eq!(passive["session"]["checkpoints"], 1);
+        assert_eq!(passive["checkpoints_total"], 21);
+        assert_eq!(passive["session"].get("tracked_files"), Some(&Value::Null));
+        let push = ctx.try_build_status_push_snapshot().unwrap();
+        assert_eq!(push["session"]["checkpoints"], 20);
+        assert_eq!(push["session"].get("tracked_files"), Some(&Value::Null));
+    }
+    assert_eq!(examined(), before);
+    assert_eq!(crate::checkpoint::status_read_counters_for_test().0, 0);
+    assert_eq!(ctx.checkpoint().lock().resident_session_count(SESSION), 0);
+    assert_eq!(crate::data_layer::surfaces::status_disk_walks_for_test(), 0);
+
+    // Exercise discovery without racing its five-second deadline on slow disks.
+    ctx.backup().lock().set_discovery_entry_limit_for_tests(4);
+    for session in [SESSION, DEFAULT_SESSION_ID] {
+        let before = examined();
+        let _ = ctx.build_status_snapshot_for_session(session);
+        assert!(examined() > before);
+    }
+    assert_eq!(ctx.checkpoint().lock().resident_session_count(SESSION), 1);
+    let passive = ctx.build_passive_status_snapshot_for_session(CONTROL);
+    assert_eq!(passive["session"].get("tracked_files"), Some(&Value::Null));
+    let explicit = ctx.build_status_snapshot_for_session(CONTROL);
+    assert_eq!(explicit["session"]["tracked_files"], 2);
+}
+
+#[test]
+fn passive_status_uses_only_the_requested_sessions_cached_counts_when_busy() {
+    let fixture = Fixture::new(1);
+    let ctx = &fixture.ctx;
+    ctx.update_config(|config| config.inspect.categories.cycles = false);
+    ctx.update_status_bar_todos(Some(7));
+    let explicit = ctx.build_status_snapshot();
+    assert_eq!(explicit["compression"]["session"]["events"], 10_000);
+    let db = ctx.db().unwrap();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let (warm, cold) = std::thread::scope(|scope| {
+        let connection = db.lock().unwrap();
+        let manager = ctx.lsp();
+        let checkpoints = ctx.checkpoint().lock();
+        let backups = ctx.backup().lock();
+        scope.spawn(move || {
+            assert!(ctx.try_build_status_push_snapshot().is_none());
+            let warm = ctx.build_passive_status_snapshot_for_session(DEFAULT_SESSION_ID);
+            let cold = ctx.build_passive_status_snapshot_for_session("other-session");
+            tx.send((warm, cold)).unwrap();
+        });
+        let reply = rx.recv_timeout(Duration::from_secs(30));
+        drop(backups);
+        drop(checkpoints);
+        drop(manager);
+        drop(connection);
+        reply.expect("passive status waited for a busy store or diagnostics manager")
+    });
+    assert_eq!(warm.get("checkpoints_total"), Some(&Value::Null));
+    assert_eq!(warm["session"].get("checkpoints"), Some(&Value::Null));
+    assert_eq!(warm["session"].get("tracked_files"), Some(&Value::Null));
+    assert_eq!(warm["compression"]["stale"], true);
+    assert_eq!(warm["compression"]["session"]["events"], 10_000);
+    assert_eq!(cold["compression"]["stale"], true);
+    assert_eq!(cold["compression"].get("session"), Some(&Value::Null));
+    assert_eq!(cold["compression"].get("project"), Some(&Value::Null));
+    assert_eq!(cold.get("status_bar"), Some(&Value::Null));
+    assert_eq!(cold.get("lsp_servers"), Some(&Value::Null));
+    assert_eq!(cold["status_bar_values"]["todos"], 7);
+    assert_eq!(
+        cold["status_bar_values"]["disabled_categories"],
+        serde_json::json!(["cycles"])
+    );
+    for field in ["errors", "warnings"] {
+        assert_eq!(cold["status_bar_values"].get(field), Some(&Value::Null));
+    }
+    let retry = ctx.build_passive_status_snapshot_for_session(DEFAULT_SESSION_ID);
+    assert_eq!(retry["session"]["checkpoints"], 20);
+    assert_eq!(retry["checkpoints_total"], 20);
+    assert_eq!(retry["lsp_servers"], 0);
+}
+
+#[test]
 fn status_does_not_wait_for_checkout_publication() {
     let fixture = Fixture::new(1);
     let checkout = fixture.checkout.checkout();
@@ -350,12 +468,16 @@ fn status_push_matches_legacy_after_fill_refresh_checkpoint_create_and_delete_wi
             .as_object_mut()
             .unwrap()
             .remove("data_store_bytes_stale");
-        let old = crate::status_push::project(
+        let mut old = crate::status_push::project(
             &fixture.ctx,
             fixture
                 .ctx
                 .build_status_snapshot_for_session(DEFAULT_SESSION_ID),
         );
+        // Push skips backup discovery for a field the broadcast strips.
+        if old["features"]["backup"] == true {
+            old["session"]["tracked_files"] = Value::Null;
+        }
         assert_eq!(push, old);
     };
     assert_parity();
@@ -555,7 +677,7 @@ fn status_push_backup_inventory_cost_probe() {
             );
         }
         let cpu = ThreadCpuSample::elapsed(start, ThreadCpuSample::now()).unwrap();
-        eprintln!("backup inventory (unchanged push call): paths=256, resident={resident}, calls=50, CPU/call={:?}, directory entries/call={}", cpu/50, (backup.status_discovery_entries_for_test() - before)/50);
+        eprintln!("backup inventory (explicit tracked_files): paths=256, resident={resident}, calls=50, CPU/call={:?}, directory entries/call={}", cpu/50, (backup.status_discovery_entries_for_test() - before)/50);
     }
 }
 
@@ -677,7 +799,7 @@ fn status_push_backup_listing_cost_probe() {
         backup
             .status_inventory(DEFAULT_SESSION_ID)
             .tracked_file_count();
-        measure("status_inventory push count (warm cache)", &|| {
+        measure("status_inventory count (warm cache)", &|| {
             backup
                 .status_inventory(DEFAULT_SESSION_ID)
                 .tracked_file_count()

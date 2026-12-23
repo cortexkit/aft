@@ -147,7 +147,7 @@ export interface AftStatusSnapshot {
     trigram_disk_bytes: number;
     semantic_disk_bytes: number;
   };
-  lsp_servers: number;
+  lsp_servers: number | null;
   runtime: {
     live_watchers: number;
     live_actor_roots: number;
@@ -163,7 +163,8 @@ export interface AftStatusSnapshot {
   /** Current session's own slice of undo/checkpoint state. */
   session: {
     id: string;
-    tracked_files: number;
+    /** Passive reads do not enumerate the undo directory. */
+    tracked_files: number | null;
     checkpoints: number | null;
   };
   /** Compression aggregate passthrough; rendering is added separately. */
@@ -239,6 +240,8 @@ function readCompressionAggregate(value: unknown): StatusCompressionAggregate {
 function readCompression(value: unknown): StatusCompression | undefined {
   if (typeof value !== "object" || value === null) return undefined;
   const compression = asRecord(value);
+  // No previously validated totals were available while the database was busy.
+  if (compression.project === null && compression.session === null) return undefined;
   return {
     project: readCompressionAggregate(compression.project),
     session: readCompressionAggregate(compression.session),
@@ -425,7 +428,7 @@ export function coerceAftStatus(response: Record<string, unknown>): AftStatusSna
       trigram_disk_bytes: readNumber(disk.trigram_disk_bytes),
       semantic_disk_bytes: readNumber(disk.semantic_disk_bytes),
     },
-    lsp_servers: readNumber(response.lsp_servers),
+    lsp_servers: readOptionalNumber(response.lsp_servers),
     runtime: {
       live_watchers: readNumber(runtime.live_watchers),
       live_actor_roots: readNumber(runtime.live_actor_roots),
@@ -439,7 +442,7 @@ export function coerceAftStatus(response: Record<string, unknown>): AftStatusSna
     checkpoints_total: readOptionalNumber(response.checkpoints_total),
     session: {
       id: readString(session.id, "__default__"),
-      tracked_files: readNumber(session.tracked_files),
+      tracked_files: readOptionalNumber(session.tracked_files),
       checkpoints: readOptionalNumber(session.checkpoints),
     },
     compression: readCompression(response.compression),

@@ -72,12 +72,27 @@ impl AppContext {
 
     pub(crate) fn try_build_status_push_snapshot(&self) -> Option<StatusPayload> {
         let counts = self.try_status_bar_count_values()?;
-        let snapshot = self.build_status_snapshot_with_counts(
-            DEFAULT_SESSION_ID,
-            counts,
-            StatusSnapshotKind::Push,
-        );
-        Some(crate::status_push::project(self, snapshot))
+        Some(self.build_status_push_snapshot(DEFAULT_SESSION_ID, counts))
+    }
+
+    /// Passive requests need a reply even when a publisher would skip this
+    /// update. Keep the session fields that only a broadcast frame removes.
+    #[doc(hidden)]
+    pub fn build_passive_status_snapshot_for_session(&self, session_id: &str) -> StatusPayload {
+        let counts = self
+            .try_status_bar_count_values()
+            .unwrap_or_else(|| self.status_bar_values_without_diagnostics());
+        self.build_status_push_snapshot(session_id, counts)
+    }
+
+    fn build_status_push_snapshot(
+        &self,
+        session_id: &str,
+        counts: crate::context::StatusBarCountValues,
+    ) -> StatusPayload {
+        let snapshot =
+            self.build_status_snapshot_with_counts(session_id, counts, StatusSnapshotKind::Push);
+        crate::status_push::project(self, snapshot)
     }
 
     /// Operator status still reports index readiness when language-server
@@ -305,8 +320,13 @@ impl AppContext {
             }),
         };
 
-        // LSP servers
-        let lsp_count = self.lsp_server_count();
+        // Only explicit and operator reads require the legacy numeric fallback.
+        let available_lsp_count = self.lsp_server_count_if_available();
+        let lsp_count = if kind == StatusSnapshotKind::Push {
+            available_lsp_count
+        } else {
+            Some(available_lsp_count.unwrap_or(0))
+        };
 
         // Symbol cache stats
         let symbol_cache_stats = self.symbol_cache_stats();
@@ -318,39 +338,38 @@ impl AppContext {
         // session's own slice so `/aft-status` can split them in the UI).
         let backups_enabled =
             kind != StatusSnapshotKind::Operator && config.backup.enabled.unwrap_or(true);
-        let (checkpoint_total, session_checkpoints) = if backups_enabled {
-            let mut store = self.checkpoint().lock();
-            let resident_total = store.total_count();
-            if kind == StatusSnapshotKind::Push {
+        let (checkpoint_total, session_checkpoints) = if !backups_enabled {
+            (Some(0), Some(0))
+        } else if kind == StatusSnapshotKind::Push {
+            self.checkpoint().try_lock().map_or((None, None), |store| {
                 let session = store.status_count(session_id);
                 // Refresh this session's slice without hydrating blobs. Other
                 // sessions retain their resident, in-memory freshness as before.
-                let total = session
-                    .map(|count| resident_total - store.resident_session_count(session_id) + count);
+                let total = session.map(|count| {
+                    store.total_count() - store.resident_session_count(session_id) + count
+                });
                 (total, session)
-            } else {
-                let session = store
-                    .list(session_id)
-                    .map(|checkpoints| checkpoints.len())
-                    .unwrap_or_else(|error| {
-                        crate::slog_warn!("status checkpoint hydration failed: {}", error);
-                        0
-                    });
-                (Some(resident_total), Some(session))
-            }
+            })
         } else {
-            (Some(0), Some(0))
+            let mut store = self.checkpoint().lock();
+            let resident_total = store.total_count();
+            let session = store
+                .list(session_id)
+                .map(|checkpoints| checkpoints.len())
+                .unwrap_or_else(|error| {
+                    crate::slog_warn!("status checkpoint hydration failed: {}", error);
+                    0
+                });
+            (Some(resident_total), Some(session))
         };
         let session_tracked_files = if !backups_enabled {
-            0
+            Some(0)
         } else if kind == StatusSnapshotKind::Push {
-            // Copy the inputs under the store mutex and scan the session's
-            // backup directory after releasing it, so edits never wait on a
-            // push. Unchanged metadata files are not re-read.
-            let inventory = self.backup().lock().status_inventory(session_id);
-            inventory.tracked_file_count()
+            // Exact counts require backup discovery. Passive reads report
+            // unknown; broadcasts discard the entire session on the wire.
+            None
         } else {
-            self.backup().lock().tracked_files(session_id).len()
+            Some(self.backup().lock().tracked_files(session_id).len())
         };
         #[cfg(test)]
         cost.mark("checkpoints_and_backup");
@@ -476,7 +495,7 @@ impl AppContext {
             serde_json::json!(state)
         } else if status_bar_values.errors.is_none()
             && status_bar_values.warnings.is_none()
-            && self.lsp_server_count_if_available() == Some(0)
+            && available_lsp_count == Some(0)
         {
             serde_json::json!("no_language_server")
         } else {

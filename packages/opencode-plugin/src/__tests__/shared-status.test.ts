@@ -56,7 +56,7 @@ describe("coerceAftStatus", () => {
     expect(features.file_access.outside_project).toBe("ask");
     expect(features).not.toHaveProperty("restrict_to_project_root");
   });
-  test("preserves known checkpoint counts and keeps null or missing counts unknown", () => {
+  test("preserves known history counts and keeps null or missing counts unknown", () => {
     for (const [input, expected] of [
       [7, 7],
       [0, 0],
@@ -66,23 +66,28 @@ describe("coerceAftStatus", () => {
       const status = coerceAftStatus({
         ...baseResponse,
         checkpoints_total: input,
-        session: { checkpoints: input },
+        session: { checkpoints: input, tracked_files: input },
       });
       expect(status.checkpoints_total).toBe(expected);
       expect(status.session.checkpoints).toBe(expected);
+      expect(status.session.tracked_files).toBe(expected);
     }
     const missing = coerceAftStatus(baseResponse);
     expect(missing.checkpoints_total).toBeNull();
     expect(missing.session.checkpoints).toBeNull();
+    expect(missing.session.tracked_files).toBeNull();
   });
 
-  test("renders unknown checkpoint counts in the text dialog", () => {
+  test("renders unknown history and LSP counts in the text dialog", () => {
     const status = coerceAftStatus({
       ...baseResponse,
+      lsp_servers: null,
       checkpoints_total: null,
       session: { checkpoints: null },
     });
     const dialog = formatStatusDialogMessage(status);
+    expect(dialog).toContain("- LSP servers: —");
+    expect(dialog).toContain("- tracked files: —");
     expect(dialog).toContain("- checkpoints: —");
     expect(dialog).toContain("- project checkpoints (all sessions): —");
   });
@@ -147,6 +152,9 @@ describe("coerceAftStatus", () => {
 
     expect(status.compression?.project.events).toBe(3);
     expect(status.compression?.session.savings_tokens).toBe(30);
+    expect(
+      coerceAftStatus({ compression: { project: null, session: null, stale: true } }).compression,
+    ).toBeUndefined();
   });
 
   test("parses status_bar when present", () => {
