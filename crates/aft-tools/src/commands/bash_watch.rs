@@ -24,7 +24,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::bash_background::persistence::{BgMode, TaskArtifact};
-use crate::bash_background::registry::BgTaskSnapshot;
+use crate::bash_background::registry::{BgTaskSnapshot, WaitCaptureStamp};
 use crate::bash_background::{BgTaskRegistry, BgTaskStatus};
 use crate::commands::bash_orchestrate::{
     format_wait_limit, kill_deadline_sentence, worker_kill_deadline_within_handoff_margin,
@@ -901,6 +901,9 @@ impl WatchJob {
             .cap(started + Duration::from_millis(self.limit_ms));
         let mut stdout = StreamScan::default();
         let mut stderr = StreamScan::default();
+        // The captures as they were just before the scan that last read them
+        // to their end.
+        let mut scanned: Option<WaitCaptureStamp> = None;
         let waited = |reason, matched| Waited {
             reason,
             elapsed_ms: self.budget.elapsed().as_millis() as u64,
@@ -948,19 +951,34 @@ impl WatchJob {
                 cancellation.report_progress();
             }
             if let (Some(pattern), Some(snapshot)) = (&self.pattern, &snapshot) {
-                let mut masked_match = None;
-                if let Some(found) = measure(&mut timing.scan, || {
-                    self.scan_with_capture(
-                        pattern,
-                        snapshot,
-                        &mut stdout,
-                        &mut stderr,
-                        capture_match.then_some(&mut masked_match),
-                    )
-                }) {
-                    let mut result = waited(WaitReason::Matched, Some(found));
-                    result.masked_match = masked_match;
-                    return Some(result);
+                // Opening and validating the captures is most of a look's
+                // cost, so a look at a running task skips it while nothing was
+                // written. The look that sees the task's end always scans.
+                let stamp = if terminal {
+                    None
+                } else {
+                    measure(&mut timing.scan, || {
+                        self.capture_stamp(snapshot, &mut stdout, &stderr)
+                    })
+                };
+                let unchanged = stamp.is_some() && stamp == scanned;
+                if !unchanged && !stdout.read_timed_out {
+                    let mut masked_match = None;
+                    if let Some(found) = measure(&mut timing.scan, || {
+                        self.scan_with_capture(
+                            pattern,
+                            snapshot,
+                            &mut stdout,
+                            &mut stderr,
+                            capture_match.then_some(&mut masked_match),
+                        )
+                    }) {
+                        let mut result = waited(WaitReason::Matched, Some(found));
+                        result.masked_match = masked_match;
+                        return Some(result);
+                    }
+                    // A read that failed has not seen what the stamp shows.
+                    scanned = stamp.filter(|stamp| stamp.read_to_end(stdout.next, stderr.next));
                 }
                 // Task exit is not the end of a paged scan. Check unread
                 // captured bytes before reporting a terminal non-match.
@@ -1069,6 +1087,33 @@ impl WatchJob {
         }
     }
 
+    /// The state of a running task's captures before a scan, or `None` when
+    /// the scan is due anyway: pages are left to read, the reply is due, or
+    /// the files can't be judged without opening them.
+    fn capture_stamp(
+        &self,
+        snapshot: &BgTaskSnapshot,
+        stdout: &mut StreamScan,
+        stderr: &StreamScan,
+    ) -> Option<WaitCaptureStamp> {
+        if stdout.has_more || stderr.has_more || self.budget.now() >= self.budget.deadline {
+            return None;
+        }
+        self.registry
+            .wait_capture_stamp_until(
+                &self.task_id,
+                &self.session,
+                &snapshot.info.mode,
+                self.budget.io_deadline(self.budget.deadline),
+            )
+            .unwrap_or_else(|error| {
+                // Reading the pages would wait for the same stalled disk
+                // again. End the wait as a page read that timed out does.
+                stdout.read_timed_out = error.kind() == std::io::ErrorKind::TimedOut;
+                None
+            })
+    }
+
     #[cfg(test)]
     fn scan(
         &self,
@@ -1091,6 +1136,8 @@ impl WatchJob {
         stderr: &mut StreamScan,
         masked_match: Option<&mut Option<String>>,
     ) -> Option<(String, u64, Option<&'static str>)> {
+        #[cfg(all(test, unix))]
+        poll_tests::count_scan();
         let pty = snapshot.info.mode == BgMode::Pty;
         let streams: [(&mut StreamScan, TaskArtifact, Option<&'static str>); 2] = if pty {
             [
@@ -1493,6 +1540,14 @@ mod keepalive_tests;
 #[cfg(all(test, unix))]
 #[path = "bash_watch_poll_tests.rs"]
 mod poll_tests;
+
+#[cfg(all(test, unix))]
+#[path = "bash_watch_scan_tests.rs"]
+mod scan_tests;
+
+#[cfg(all(test, unix))]
+#[path = "bash_watch_cost_tests.rs"]
+mod cost_tests;
 
 #[cfg(test)]
 mod tests {

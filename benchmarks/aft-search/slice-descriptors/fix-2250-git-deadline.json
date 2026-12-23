@@ -1,0 +1,12 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "crates/aft/tests/integration/tool_call_parity_test.rs"
+  ],
+  "fenced_files": [
+    "crates/aft-tools/src/lib.rs"
+  ],
+  "note": "The only change in aft-tools/src/lib.rs makes the effective_path import test-only. Git identity recovery affects when a checkout is ready for search, not how queries are ranked."
+}

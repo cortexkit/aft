@@ -12,7 +12,8 @@ test-support = []
 [dependencies]
 blake3 = "1"
 content_inspector = "0.2.4"
-flate2 = "1.1"
+# zlib-rs unpacks about twice as fast as the default miniz_oxide.
+flate2 = { version = "1.1", features = ["zlib-rs"] }
 ignore = "0.4"
 log = { version = "0.4", features = ["std"] }
 regex-syntax = "0.8"

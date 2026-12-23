@@ -249,6 +249,7 @@ mv "$TMP" "$STAGING/$CARD"
 if [ "$SKIP_BUILD" -eq 0 ]; then
   git rev-parse HEAD > "$STAGING/$CARD.source"
 fi
+ck_aft_write_format_versions "$STAGING" "$CARD" "${CARD_REVISION:-HEAD}" || exit 2
 # Owner declaration of the current card, so the placement gate reads it as
 # declared rather than inferring the newest card from mtimes. One shasum-shaped
 # line plus a UTC stamp; the gate treats it as inert if absent.

@@ -304,8 +304,8 @@ mod tests {
 
     #[test]
     fn h_header_pathological_objc_fallback_keeps_original_c_tree() {
-        let source = include_str!("../../../../aft/tests/fixtures/header-fallback/is_valid.h");
-        let path = Path::new("is_valid.h");
+        let source = include_str!("../../../../aft/tests/fixtures/header-fallback/sample_units.h");
+        let path = Path::new("sample_units.h");
         let c_tree = parse_source_with_parser(path, source, LangId::C).unwrap();
         assert!(c_tree.root_node().has_error());
         let start = std::time::Instant::now();

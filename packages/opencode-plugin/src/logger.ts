@@ -1,72 +1,8 @@
-import { type LogMeta, RotatingLogSink, resolvePluginLogPath } from "@cortexkit/aft-bridge";
+import { createPluginLog, type LogMeta } from "@cortexkit/aft-bridge";
 
-const TAG = "[aft-plugin]";
+const pluginLog = createPluginLog("[aft-plugin]");
+const write = pluginLog.write;
 
-// Test runs log to aft-plugin-test.log under the system temp directory, so
-// `bun test` never writes into the live log directory users read to diagnose
-// problems.
-const logFile = resolvePluginLogPath();
-const fileSink = new RotatingLogSink(logFile);
-
-/**
- * When AFT_LOG_STDERR=1, logs go to stderr (useful for subprocess tests that
- * capture stderr output). Otherwise logs go to the durable AFT log directory.
- */
-const useStderr = process.env.AFT_LOG_STDERR === "1";
-
-let buffer: string[] = [];
-let flushTimer: ReturnType<typeof setTimeout> | null = null;
-const FLUSH_INTERVAL_MS = 500;
-const BUFFER_SIZE_LIMIT = 50;
-
-function flush(): void {
-  if (buffer.length === 0) return;
-  const data = buffer.join("");
-  buffer = [];
-  try {
-    if (useStderr) {
-      process.stderr.write(data);
-    } else {
-      fileSink.append(data);
-    }
-  } catch {
-    // Intentional: logging must never throw
-  }
-}
-
-function scheduleFlush(): void {
-  if (flushTimer) return;
-  flushTimer = setTimeout(() => {
-    flushTimer = null;
-    flush();
-  }, FLUSH_INTERVAL_MS);
-  // Don't prevent Node from exiting
-  if (flushTimer && typeof flushTimer === "object" && "unref" in flushTimer) {
-    flushTimer.unref();
-  }
-}
-
-function write(level: string, message: string, data?: unknown, sessionId?: string): void {
-  try {
-    const timestamp = new Date().toISOString();
-    const serialized = data === undefined ? "" : ` ${JSON.stringify(data)}`;
-    const sessionPrefix = sessionId ? ` [${sessionId}]` : "";
-    const line = `[${timestamp}] ${level} ${TAG}${sessionPrefix} ${message}${serialized}\n`;
-    if (useStderr) {
-      // Write immediately in stderr mode (subprocess tests need it before exit)
-      process.stderr.write(line);
-      return;
-    }
-    buffer.push(line);
-    if (buffer.length >= BUFFER_SIZE_LIMIT) {
-      flush();
-    } else {
-      scheduleFlush();
-    }
-  } catch {
-    // Intentional: logging must never throw
-  }
-}
 export function log(message: string, data?: unknown): void {
   write("INFO", message, data);
 }
@@ -106,21 +42,15 @@ export function sessionError(sessionId: string | undefined, message: string, dat
 }
 
 export function getLogFilePath(): string {
-  return logFile;
+  return pluginLog.path;
 }
 
 /**
- * Write out buffered lines and wait until the file sink has persisted them.
- * Lines are normally flushed by an unref'd timer, so a line logged while the
- * host may be about to exit must be awaited through this to reach the file.
+ * Resolves once every line logged so far is in the file. A host that is about
+ * to exit has to await this, or it loses its last lines.
  */
-export async function flushLog(): Promise<void> {
-  if (flushTimer) {
-    clearTimeout(flushTimer);
-    flushTimer = null;
-  }
-  flush();
-  await fileSink.drain();
+export function flushLog(): Promise<void> {
+  return pluginLog.flush();
 }
 
 /**
@@ -146,5 +76,5 @@ export const bridgeLogger = {
     if (meta?.engineRecord) return;
     sessionError(meta?.sessionId, message);
   },
-  getLogFilePath: () => logFile,
+  getLogFilePath,
 };

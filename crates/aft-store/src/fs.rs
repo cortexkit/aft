@@ -85,6 +85,19 @@ pub(crate) fn remove_file(path: &Path) -> io::Result<()> {
     }
 }
 
+/// How many bytes removing one name of a file gives back: none while another
+/// name, such as a kept graph's link to a segment, still holds the file.
+pub(crate) fn bytes_freed_by_removing(metadata: &std::fs::Metadata) -> u64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.nlink() > 1 {
+            return 0;
+        }
+    }
+    metadata.len()
+}
+
 /// Renames `from` to `to`, which must not exist, and makes the change durable.
 ///
 /// Every name the store renames to is new, so the rename never replaces a

@@ -243,7 +243,10 @@ fn report(
     };
     match target {
         PathArgTarget::Path(path) => record(&path),
-        PathArgTarget::Paths(paths) => paths.iter().try_for_each(|path| record(path)),
+        PathArgTarget::Paths(paths, process) => {
+            paths.iter().try_for_each(|path| record(path))?;
+            process.is_empty().then_some(()).ok_or(Unknown::Folder)
+        }
         PathArgTarget::RelativeToUnknown => Err(Unknown::Folder),
         PathArgTarget::Dynamic => Err(Unknown::Tree),
         PathArgTarget::None => Ok(()),
@@ -263,6 +266,23 @@ mod tests {
     use super::*;
     use crate::bash_permissions::scan::{capture_omitted_targets, scan_with_project_root};
     use AccessOperation::{Read, Write};
+
+    /// The shell reads another folder there than the scan would, so no root
+    /// can be recorded and the line asks for the exact command.
+    #[test]
+    fn a_recursive_read_through_a_process_folder_asks_for_the_exact_command() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        std::os::unix::fs::symlink("/proc/self", root.join("me")).unwrap();
+        let line = "grep -r x m*/cwd";
+        let (asks, targets) =
+            capture_omitted_targets(|| scan_with_project_root(line, &root, &root));
+        assert!(
+            asks.iter()
+                .any(|ask| ask.reason.is_some() && ask.patterns == [line]),
+            "{asks:?} {targets:?}"
+        );
+    }
 
     #[test]
     fn recursive_operand_capture_retains_tree_roots_and_operations() {

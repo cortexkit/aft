@@ -63,11 +63,11 @@ pub enum Created {
 /// folder itself, when it may become a link), where links the scan can't
 /// see may appear, is unknown.
 pub fn resolve_with_created(path: &Path, created: &[CreatedLink], regions: &[Region]) -> Created {
-    let mut unknown = false;
-    match resolve_walk(path, None, created, regions, &mut unknown) {
+    let mut stop = Stop::Failed;
+    match resolve_walk(path, None, created, regions, &mut stop) {
         Some(resolved) => Created::Resolved(resolved),
-        None if unknown => Created::Unknown,
-        None => Created::Failed,
+        None if matches!(stop, Stop::Failed) => Created::Failed,
+        None => Created::Unknown,
     }
 }
 
@@ -78,13 +78,24 @@ pub fn resolve_with_created(path: &Path, created: &[CreatedLink], regions: &[Reg
 /// resolving the path here would read the scanner's, so such a path has no
 /// place the scan can name.
 pub fn reaches_own_process(path: &Path) -> bool {
-    let mut stopped = false;
-    resolve_walk(path, None, &[], &[], &mut stopped).is_none() && stopped
+    process_place(path, &[]).is_some()
+}
+
+/// The per-process folder (see [`reaches_own_process`]) where the walk of
+/// `path` stops when the `created` links exist as well, and the part of the
+/// path, with the links before it followed, that is left there.
+pub fn process_place(path: &Path, created: &[CreatedLink]) -> Option<(PathBuf, PathBuf)> {
+    let mut stop = Stop::Failed;
+    resolve_walk(path, None, created, &[], &mut stop);
+    match stop {
+        Stop::Process(folder, rest) => Some((folder, rest)),
+        Stop::Failed | Stop::Unknown => None,
+    }
 }
 
 /// Whether the physical path `path` is one of the per-process folders
 /// [`reaches_own_process`] lists, or below one.
-fn own_process_folder(path: &Path) -> bool {
+pub fn own_process_folder(path: &Path) -> bool {
     let mut names = path.components().filter_map(|component| match component {
         Component::Normal(name) => Some(name),
         _ => None,
@@ -106,31 +117,56 @@ fn own_process_folder(path: &Path) -> bool {
     }
 }
 
+/// Why [`resolve_walk`] gave no path.
+enum Stop {
+    /// The path can't be followed.
+    Failed,
+    /// At a created link with no known target, or below a region.
+    Unknown,
+    /// At this per-process folder (see [`reaches_own_process`]), which the
+    /// walk never follows, with this part of the path left.
+    Process(PathBuf, PathBuf),
+}
+
 /// `streams` is `None` when stream folders are allowed, and otherwise holds
 /// the project folder for [`stream_path_in`].
 fn resolve_with(path: &Path, streams: Option<Option<&Path>>) -> Option<PathBuf> {
-    resolve_walk(path, streams, &[], &[], &mut false)
+    resolve_walk(path, streams, &[], &[], &mut Stop::Failed)
 }
 
-/// `unknown` is set when the walk stops at a created link with no known
-/// target, below a region, or at a per-process folder (see
-/// [`reaches_own_process`]), which it never follows.
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    /// The names that walks on this thread have looked up.
+    pub static LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// `stop` keeps its value unless the walk stops for one of the other
+/// reasons of [`Stop`].
 fn resolve_walk(
     path: &Path,
     streams: Option<Option<&Path>>,
     created: &[CreatedLink],
     regions: &[Region],
-    unknown: &mut bool,
+    stop: &mut Stop,
 ) -> Option<PathBuf> {
     struct Walk<'a> {
         links: usize,
         streams: Option<Option<&'a Path>>,
         created: &'a [CreatedLink],
         regions: &'a [Region],
-        unknown: &'a mut bool,
+        stop: &'a mut Stop,
     }
     fn walk(path: &Path, resolved: &mut PathBuf, state: &mut Walk<'_>) -> Option<()> {
-        for component in path.components() {
+        // The names after a link are left as well when its target stops.
+        let follow = |target: &Path, resolved: &mut PathBuf, state: &mut Walk<'_>, rest: &Path| {
+            let followed = walk(target, resolved, state);
+            if let (None, Stop::Process(_, left)) = (followed, &mut *state.stop) {
+                left.extend(rest);
+            }
+            followed
+        };
+        let mut components = path.components();
+        while let Some(component) = components.next() {
             match component {
                 Component::CurDir => continue,
                 Component::ParentDir => {
@@ -144,7 +180,8 @@ fn resolve_walk(
                 Component::Normal(name) => resolved.push(name),
             }
             if own_process_folder(resolved) {
-                *state.unknown = true;
+                let rest = components.as_path().to_owned();
+                *state.stop = Stop::Process(resolved.clone(), rest);
                 return None;
             }
             if let Some(project) = state.streams {
@@ -156,7 +193,7 @@ fn resolve_walk(
                 path_starts_with(resolved, root, FOLD_CASE)
                     && (*itself || !same_path(resolved, root))
             }) {
-                *state.unknown = true;
+                *state.stop = Stop::Unknown;
                 return None;
             }
             // Two different links made at one place: which one is there
@@ -170,20 +207,22 @@ fn resolve_walk(
             if let Some((_, target)) = first {
                 let contested = created.any(|(_, other)| other != target);
                 let Some(target) = target.as_ref().filter(|_| !contested) else {
-                    *state.unknown = true;
+                    *state.stop = Stop::Unknown;
                     return None;
                 };
                 state.links = state.links.checked_sub(1)?;
                 resolved.pop();
-                walk(target, resolved, state)?;
+                follow(target, resolved, state, components.as_path())?;
                 continue;
             }
+            #[cfg(any(test, feature = "test-support"))]
+            LOOKUPS.set(LOOKUPS.get() + 1);
             match std::fs::symlink_metadata(&resolved) {
                 Ok(metadata) if metadata.is_symlink() => {
                     state.links = state.links.checked_sub(1)?;
                     let target = std::fs::read_link(&resolved).ok()?;
                     resolved.pop();
-                    walk(&target, resolved, state)?;
+                    follow(&target, resolved, state, components.as_path())?;
                 }
                 Ok(_) => {}
                 Err(error) if error.kind() == ErrorKind::NotFound => {}
@@ -202,7 +241,7 @@ fn resolve_walk(
         streams,
         created,
         regions,
-        unknown,
+        stop,
     };
     walk(path, &mut resolved, &mut state)?;
     Some(resolved)
@@ -274,16 +313,28 @@ pub fn stream_path_in(path: &Path, project: Option<&Path>, windows: bool, fold_c
 /// for it may cover one call but must never be saved: saving resolves the
 /// path in AFT's own process, which finds another folder there than the
 /// command did, and a number under `/proc` is given to a new process once the
-/// old one ends. Windows has no such folders, so `C:\proc\1` is an ordinary
-/// one there. Reads the links on the way, but nothing in the process folder.
+/// old one ends. `/proc` itself counts too: a saved permission for it would
+/// cover the folders of every process. Windows has no such folders, so
+/// `C:\proc\1` is an ordinary one there. Reads the links on the way, but
+/// nothing in the process folder.
 pub fn differs_per_process(path: &Path) -> bool {
-    !cfg!(windows) && reaches_own_process(path)
+    !cfg!(windows)
+        && match resolve(path, false) {
+            Some(resolved) => holds_process_folders(&resolved),
+            None => reaches_own_process(path),
+        }
 }
 
 /// [`differs_per_process`] for a path whose links are already resolved. It
 /// never touches the disk.
 pub fn resolved_differs_per_process(path: &Path) -> bool {
-    !cfg!(windows) && own_process_folder(path)
+    !cfg!(windows) && (own_process_folder(path) || holds_process_folders(path))
+}
+
+/// Whether the physical path `path` is `/proc`, the folder that holds a
+/// folder for each process.
+fn holds_process_folders(path: &Path) -> bool {
+    path == Path::new("/proc")
 }
 
 #[cfg(test)]
@@ -303,9 +354,32 @@ mod tests {
             assert_eq!(differs_per_process(Path::new(path)), differs, "{path}");
             assert_eq!(resolved_differs_per_process(Path::new(path)), differs);
         }
-        for path in ["/proc", "/proc/sys/kernel", "/dev/null", "/usr/proc/self"] {
+        for path in [
+            "/proc/sys/kernel",
+            "/proc/meminfo",
+            "/dev/null",
+            "/usr/proc/self",
+            "/usr/proc",
+        ] {
             assert!(!differs_per_process(Path::new(path)), "{path}");
             assert!(!resolved_differs_per_process(Path::new(path)), "{path}");
+        }
+    }
+
+    /// A saved permission for `/proc` would cover every process folder in it.
+    #[test]
+    fn the_folder_of_all_processes_counts_like_one_of_them() {
+        let counts = !cfg!(windows);
+        for path in ["/proc", "/proc/", "/usr/../proc"] {
+            assert_eq!(differs_per_process(Path::new(path)), counts, "{path}");
+        }
+        assert_eq!(resolved_differs_per_process(Path::new("/proc")), counts);
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let link = dir.path().join("procs");
+            std::os::unix::fs::symlink("/proc", &link).unwrap();
+            assert!(differs_per_process(&link));
         }
     }
 

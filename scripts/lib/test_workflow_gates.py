@@ -573,6 +573,12 @@ class InstallerReleaseAssetTests(unittest.TestCase):
             {path.name for path in self.output.glob("ck-aft-*")},
             {f"ck-aft-{target}.zip{suffix}" for target in self.TARGETS for suffix in ("", ".sha256")},
         )
+        # One notice file for each bare binary, with that binary's platform name.
+        platforms = {target: target.replace("windows-", "win32-") for target in self.TARGETS}
+        self.assertEqual(
+            {path.name: path.read_text() for path in self.output.glob("THIRD-PARTY-NOTICES*")},
+            {f"THIRD-PARTY-NOTICES-{platform}.md": f"{target} legal notices" for target, platform in platforms.items()},
+        )
         manifest = json.loads((self.output / "release-manifest.json").read_text())
         self.assertRegex(manifest["requires_core"], r"^[0-9]+\.[0-9]+\.[0-9]+$")
         expected = subprocess.check_output([binary, "--version"], text=True).rstrip("\n")
@@ -643,6 +649,7 @@ class InstallerReleaseAssetTests(unittest.TestCase):
             "release-assets/module-aft.md",
             "release-assets/module-aft.md.sha256",
             "release-assets/release-manifest.json",
+            "release-assets/THIRD-PARTY-NOTICES-*.md",
         ])
         self.assertEqual(upload["with"]["retention-days"], "14")
         self.assertEqual(upload["with"]["if-no-files-found"], "error")
@@ -773,7 +780,7 @@ class InstallerReleaseAssetTests(unittest.TestCase):
             member = zipfile.ZipInfo("ck-aft.exe" if target.startswith("windows-") else "ck-aft")
             member.external_attr = 0o100755 << 16
             with zipfile.ZipFile(path, "w") as archive:
-                archive.writestr(self.NOTICE, b"fixture legal notices")
+                archive.writestr(self.NOTICE, f"{target} legal notices")
                 archive.writestr(member, linux_x64_payload if target == "linux-x64" else b"fixture binary bytes")
                 if target.startswith("windows-"):
                     archive.writestr("aft-mxc-launch.exe", b"fixture launcher bytes")
@@ -2482,9 +2489,8 @@ class WindowsArm64WorkflowTests(unittest.TestCase):
     def setUp(self) -> None:
         self.suite = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/workflows/_unit-suite.yml"))
 
-    def test_watcher_has_extra_time_only_on_arm64(self) -> None:
-        self.assertEqual(self.suite["jobs"]["unit-windows-watcher"]["timeout-minutes"],
-                         "${{ inputs.windows_arm64_only && 40 || 25 }}")
+    def test_watcher_has_time_for_a_build_without_stored_results(self) -> None:
+        self.assertEqual(self.suite["jobs"]["unit-windows-watcher"]["timeout-minutes"], "40")
 
     def test_tests_calls_arm64_without_masking_failures_or_duplicating_main_runs(self) -> None:
         self.assertFalse((REPO_ROOT / ".github/workflows/windows-arm64.yml").exists())

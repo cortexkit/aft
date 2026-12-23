@@ -218,9 +218,11 @@ fn semantic_keeps_permanent_vault_refusals_as_gaps() {
         }
     }
 
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
+    // Refusals count as temporary for the first 30 seconds, so the clock is
+    // paused: it jumps ahead whenever every task only waits for a timer.
+    let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
+        .start_paused(true)
         .build()
         .unwrap();
     let root = tempfile::tempdir().unwrap();
@@ -239,11 +241,16 @@ fn semantic_keeps_permanent_vault_refusals_as_gaps() {
             .unwrap()
             .upgrade()
             .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(15);
-        while key.cached_failure() != Some(refusal) {
-            assert!(Instant::now() < deadline, "vault refusal never arrived");
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        runtime.block_on(async {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
+            while key.cached_failure() != Some(refusal) {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "vault refusal never arrived"
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        });
         let plane = worker::open_semantic(root.path(), &config.semantic, None);
         let Plane::Gap(reason) = plane else {
             panic!("a vault refusal must leave a meaning gap: {refusal:?}");

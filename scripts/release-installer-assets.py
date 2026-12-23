@@ -21,11 +21,12 @@ NOTICE = "THIRD-PARTY-NOTICES.md"
 PAGE = Path(__file__).resolve().parents[1] / "docs/module/aft.md"
 PAGE_ASSET = "module-aft.md"
 PAGE_MARKER = "[//]: # (settings:"
-# The oldest public CortexKit core release whose daemon accepts this build.
-# AFT's settings declaration carries safety marks that older daemons refuse;
-# core 0.25.12 is the first public core release whose daemon accepts them
-# (issue #2031).
-REQUIRES_CORE = "0.25.12"
+# The oldest CortexKit core whose daemon runs this build as it should.
+# Daemons before 0.25.12 refuse the safety marks in AFT's settings declaration
+# (issue #2031). Before 0.25.19, a daemon on a new computer doesn't recognise
+# AFT as CortexKit's own, so AFT gets none of the vault permissions in its
+# manifest: no bots and no saved keys.
+REQUIRES_CORE = "0.25.19"
 # What `ck upgrade --undo` needs to know about AFT's data. Stores are databases
 # that it copies before an upgrade and puts back; the key is the file's path in
 # AFT's data folder. Formats are files that it leaves as they are, so it must
@@ -152,6 +153,15 @@ def read_page(path: Path) -> bytes:
     return page.encode("utf-8")
 
 
+def write_notices(directory: Path, output: Path) -> None:
+    """Put each ZIP's notices beside the bare aft-<platform> binary, which can't contain them."""
+    for target in TARGETS:
+        # The bare binaries and npm packages say win32 where the ZIPs say windows.
+        platform = target.replace("windows-", "win32-")
+        with ZipFile(directory / f"{BINARIES[0]}-{target}.zip") as archive:
+            (output / f"THIRD-PARTY-NOTICES-{platform}.md").write_bytes(archive.read(NOTICE))
+
+
 def assemble(directory: Path, output: Path, tag: str | None) -> None:
     assets = check_archives(directory)
     page = read_page(PAGE)
@@ -172,6 +182,7 @@ def assemble(directory: Path, output: Path, tag: str | None) -> None:
     check_manifest(path)
     for asset in assets:
         shutil.copyfile(asset, output / asset.name)
+    write_notices(directory, output)
     (output / PAGE_ASSET).write_bytes(page)
     (output / f"{PAGE_ASSET}.sha256").write_bytes(
         f"{hashlib.sha256(page).hexdigest()}  {PAGE_ASSET}\n".encode("ascii")

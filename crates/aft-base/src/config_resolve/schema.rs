@@ -297,6 +297,10 @@ mod tests {
             {
                 continue;
             }
+            // The index of an idle checkout leaves the disk now, too.
+            if key.1 == "description" && key.0.ends_with(".checkout_hours") {
+                continue;
+            }
             if key.1 == "description" && key.0.ends_with(".api_key") {
                 assert!(actual
                     .get(&key)

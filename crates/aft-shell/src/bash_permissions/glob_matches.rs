@@ -14,6 +14,8 @@ use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use super::scan::ProcessPath;
+
 /// Folder entries read for one pattern.
 const MAX_ENTRIES: usize = 20_000;
 /// Paths kept while walking one pattern.
@@ -26,13 +28,18 @@ const SCAN_ENTRIES: usize = 40_000;
 /// Wall time for listing all the patterns of one scan.
 const SCAN_DEADLINE: Duration = Duration::from_millis(500);
 
+/// The matches of a pattern that may lead through a symlink, or `None` when
+/// the listing stops before its end, and the process folders found by then
+/// that the pattern goes on in.
+type Matches = (Option<Vec<PathBuf>>, Vec<ProcessPath>);
+
 /// What is left for listing patterns in the scan running on this thread.
 struct Budget {
     entries: usize,
     deadline: Instant,
     /// Each pattern's result, so a pattern written many times, or checked
     /// from several working folders that give the same path, is listed once.
-    listed: HashMap<PathBuf, Option<Vec<PathBuf>>>,
+    listed: HashMap<PathBuf, Matches>,
 }
 
 thread_local! {
@@ -91,11 +98,12 @@ pub(super) fn with_scan_budget<T>(scan: impl FnOnce() -> T) -> T {
     scan()
 }
 
-/// The matches of the absolute pattern `pattern` that may lead through a
-/// symlink, or `None` when the listing passes its bounds (its own, or what
-/// is left of the scan's budget) or a folder can't be read for a reason
-/// other than not existing.
-pub(super) fn linked_matches(pattern: &Path) -> Option<Vec<PathBuf>> {
+/// The matches of `pattern` in the physical path `folder` that may lead
+/// through a symlink, or `None` when the listing passes its bounds (its own,
+/// or what is left of the scan's budget) or a folder can't be read for a
+/// reason other than not existing.
+pub(super) fn linked_matches(folder: &Path, pattern: &str) -> Matches {
+    let place = folder.join(pattern);
     let started = now();
     let mut scan_left = usize::MAX;
     let mut deadline = started + DEADLINE;
@@ -103,35 +111,44 @@ pub(super) fn linked_matches(pattern: &Path) -> Option<Vec<PathBuf>> {
         let budget = budget.borrow();
         let budget = budget.as_ref()?;
         Some((
-            budget.listed.get(pattern).cloned(),
+            budget.listed.get(&place).cloned(),
             budget.entries,
             budget.deadline,
         ))
     });
     if let Some((listed, entries, scan_deadline)) = budgeted {
-        if let Some(listed) = listed {
+        if let Some((links, process)) = listed {
             // The caller resolves every match again for this word, which
             // counts against the budget as on the first listing.
-            let count = listed.as_ref().map_or(0, Vec::len);
+            let count = links.as_ref().map_or(0, Vec::len);
             if count > entries || now() > scan_deadline {
-                return None;
+                return (None, process);
             }
             BUDGET.with(|budget| {
                 if let Some(budget) = budget.borrow_mut().as_mut() {
                     budget.entries -= count;
                 }
             });
-            return listed;
+            return (links, process);
         }
         scan_left = entries;
         deadline = deadline.min(scan_deadline);
     }
     let mut used = 0;
-    let result = list(pattern, scan_left, deadline, &mut used);
+    let mut process = Vec::new();
+    let links = list(
+        folder,
+        pattern,
+        scan_left,
+        deadline,
+        &mut used,
+        &mut process,
+    );
+    let result = (links, process);
     BUDGET.with(|budget| {
         if let Some(budget) = budget.borrow_mut().as_mut() {
             budget.entries = budget.entries.saturating_sub(used);
-            budget.listed.insert(pattern.to_path_buf(), result.clone());
+            budget.listed.insert(place, result.clone());
         }
     });
     result
@@ -141,10 +158,12 @@ pub(super) fn linked_matches(pattern: &Path) -> Option<Vec<PathBuf>> {
 /// `scan_left` of the scan's budget (folders opened, entries read and
 /// matches returned, counted in `used`) and `deadline`.
 fn list(
-    pattern: &Path,
+    folder: &Path,
+    pattern: &str,
     scan_left: usize,
     deadline: Instant,
     used: &mut usize,
+    process: &mut Vec<ProcessPath>,
 ) -> Option<Vec<PathBuf>> {
     let mut entries = 0;
     let mut spend = |count: usize, entry: bool| {
@@ -158,9 +177,9 @@ fn list(
         return None;
     }
     // Each path with whether a symlink or an unchecked name led to it.
-    let mut paths = vec![(PathBuf::new(), false)];
+    let mut paths = vec![(folder.to_owned(), false)];
     let mut globbed = false;
-    let components: Vec<Component<'_>> = pattern.components().collect();
+    let components: Vec<Component<'_>> = Path::new(pattern).components().collect();
     for (index, component) in components.iter().enumerate() {
         let last = index + 1 == components.len();
         let text = match component {
@@ -187,6 +206,22 @@ fn list(
             // Opening a folder counts against the scan's budget.
             if !spend(1, false) {
                 return None;
+            }
+            // The shell finds other files in a process folder, so nothing is
+            // listed there. Only a link leads to one: the other folders are
+            // physical paths, as the one the pattern starts in is.
+            let place = if linked {
+                match super::scan::resolve_physical(&folder) {
+                    Some(folder) => ProcessPath::in_proc(&folder, text),
+                    // The final `/` stands for everything in the folder.
+                    None => ProcessPath::of(&folder.join("")),
+                }
+            } else {
+                ProcessPath::in_proc(&folder, text)
+            };
+            if let Some(place) = place {
+                process.push(place);
+                continue;
             }
             // A match of the components so far that isn't a folder (or
             // doesn't exist) has no names below it.
@@ -306,6 +341,18 @@ fn bracket_len(chars: &[char]) -> Option<usize> {
         }
     }
     None
+}
+
+/// Whether the pattern `component` can match the name of a process folder in
+/// `/proc`: a number, `self` or `thread-self`.
+pub(super) fn matches_process(component: &str) -> bool {
+    let number = tokens(component)
+        .iter()
+        .all(|token| !matches!(token, Token::Char(ch) if !ch.is_ascii_digit()));
+    number
+        || ["self", "thread-self"]
+            .iter()
+            .any(|name| component_matches(component, name))
 }
 
 /// Whether the glob pattern `component` can match the name `..`, which

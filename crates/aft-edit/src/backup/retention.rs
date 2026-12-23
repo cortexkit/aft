@@ -1,4 +1,5 @@
-//! Inactivity cleanup only. Layout repair, migration and permission tightening
+//! Inactivity cleanup only: of session folders here, and in `stale_rows` of
+//! database rows whose session folder is already gone. Layout repair, migration and permission tightening
 //! must run on the caller before it reads or writes history.
 
 use super::*;
@@ -7,6 +8,7 @@ use std::io;
 use std::sync::atomic::AtomicBool;
 use std::thread::JoinHandle;
 
+pub mod stale_rows;
 #[cfg(test)]
 mod tests;
 
@@ -81,6 +83,7 @@ impl BackupStore {
             backups: self.backups_dir().unwrap(),
             ttl_hours: self.maintenance_ttl_hours,
             protected: session.map(hash_session),
+            rows: self.db_pool_and_harness(),
             cancelled: self.retention.cancelled.clone(),
         };
         match std::thread::Builder::new()
@@ -102,24 +105,37 @@ impl BackupStore {
             backups: self.backups_dir().unwrap(),
             ttl_hours,
             protected: None,
+            rows: self.db_pool_and_harness(),
             cancelled: Arc::default(),
         }
         .run();
     }
 
     pub(super) fn read_session_last_accessed(session_dir: &Path) -> Option<u64> {
-        let marker = session_dir.join("session.json");
-        if !fs::symlink_metadata(&marker).ok()?.is_file() {
-            return None;
-        }
-        refuse_live_history_file(&marker).ok()?;
-        let file = aft_base::no_follow_file::open_no_follow(session_dir, &marker).ok()?;
-        if !file.metadata().ok()?.is_file() {
-            return None;
-        }
-        let parsed: serde_json::Value = serde_json::from_reader(io::BufReader::new(&*file)).ok()?;
-        parsed.get("last_accessed")?.as_u64()
+        read_marker(session_dir)?.get("last_accessed")?.as_u64()
     }
+}
+
+fn read_marker(session_dir: &Path) -> Option<serde_json::Value> {
+    let marker = session_dir.join("session.json");
+    if !fs::symlink_metadata(&marker).ok()?.is_file() {
+        return None;
+    }
+    refuse_live_history_file(&marker).ok()?;
+    let file = aft_base::no_follow_file::open_no_follow(session_dir, &marker).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    serde_json::from_reader(io::BufReader::new(&*file)).ok()
+}
+
+/// The session a folder belongs to, if its marker names one that fits.
+fn marker_session(session_dir: &Path) -> Option<String> {
+    let session = read_marker(session_dir)?
+        .get("session_id")?
+        .as_str()?
+        .to_owned();
+    (session_dir.file_name()? == hash_session(&session).as_str()).then_some(session)
 }
 
 struct Sweep {
@@ -127,12 +143,17 @@ struct Sweep {
     backups: PathBuf,
     ttl_hours: u32,
     protected: Option<String>,
+    /// The database that mirrors these sessions, and their harness in it.
+    rows: Option<(Arc<DbMutex>, String)>,
     cancelled: Arc<AtomicBool>,
 }
 
 // Root repair leaves .session-gc-*.lock coordination entries in place. A
 // retired sibling cannot be a session hash, a flat stack or a numbered gate.
 const RETIRED_PREFIX: &str = ".session-gc-retired-";
+
+/// How long the sweep spends on the rows of one removed session.
+const ROWS_BUDGET: Duration = Duration::from_secs(5);
 
 fn retired_name() -> io::Result<String> {
     let mut bytes = [0; 16];
@@ -300,6 +321,7 @@ impl Sweep {
         if self.cancelled.load(Ordering::Relaxed) {
             return Ok(Outcome::Deferred);
         }
+        let session = marker_session(dir);
         // Only the same-filesystem rename is on the shared stripe. Never
         // fall back to copying or deleting the live path, even on EXDEV.
         if let Some(error) = crate::cross_volume::publish_no_replace(dir, &retired)? {
@@ -313,12 +335,30 @@ impl Sweep {
             return Ok(Outcome::Deferred);
         }
         self.remove_retired(&retired)?;
+        self.remove_rows(session.as_deref());
         crate::slog_debug!(
             "removed stale backup session {} (last_accessed={})",
             dir.display(),
             last_accessed
         );
         Ok(Outcome::Removed)
+    }
+
+    /// Delete the database rows of a session whose folder was just removed.
+    /// What is left after a busy database or a cancellation goes with
+    /// [`stale_rows`].
+    fn remove_rows(&self, session: Option<&str>) {
+        let (Some(session), Some((db, harness))) = (session, &self.rows) else {
+            return;
+        };
+        let removed =
+            crate::db::backup_rows::remove_session(db, harness, session, ROWS_BUDGET, || {
+                !self.cancelled.load(Ordering::Relaxed)
+                    && stale_rows::session_folder_is_gone(&self.storage, harness, session)
+            });
+        if let Err(error) = removed {
+            crate::slog_warn!("could not remove the rows of a stale backup session: {error}");
+        }
     }
 
     fn remove_retired(&self, retired: &Path) -> io::Result<()> {

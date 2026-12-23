@@ -26,3 +26,20 @@ ck_aft_declare_card() {
     echo "stage-card: card has no build revision; no aft.current revision declaration written" >&2
   fi
 }
+
+# Writes $staging/$card.format-versions.json: the highest version of each of
+# AFT's own file formats that the card reads, from the source it was built
+# from. The placement gate compares it with aft/format-floor.json and refuses
+# a card without it.
+ck_aft_write_format_versions() {
+  local staging="$1" card="$2" revision="$3" source backup task
+  source="$(git show "$revision:crates/aft-db/src/persisted_format.rs")" || return 1
+  backup="$(printf '%s\n' "$source" | sed -nE 's/^pub const BACKUP_SCHEMA_VERSION: u32 = ([0-9]+);$/\1/p')"
+  task="$(printf '%s\n' "$source" | sed -nE 's/^pub const BASH_TASK_SCHEMA_VERSION: u32 = ([0-9]+);$/\1/p')"
+  if [ -z "$backup" ] || [ -z "$task" ]; then
+    echo "stage-card: can't read the file format versions of $revision" >&2
+    return 1
+  fi
+  printf '{"backup_meta": %s, "bash_task": %s}\n' "$backup" "$task" \
+    > "$staging/$card.format-versions.json"
+}

@@ -171,6 +171,7 @@ mod shared_db_contention_test;
 mod shared_index_scope_test;
 mod shell_env_provider_test;
 mod stage_card_floor_test;
+mod stale_storage_test;
 mod standalone_search_deferred_test;
 mod state_commands_test;
 mod status_bar_text_test;

@@ -170,6 +170,7 @@ pub(crate) use aft_engine::scoped_key;
 pub(crate) use aft_engine::search_index;
 pub(crate) use aft_engine::semantic_admission;
 pub(crate) use aft_engine::semantic_index;
+pub(crate) use aft_engine::stale_storage;
 pub(crate) use aft_engine::standing_roots;
 pub(crate) use aft_engine::status_push;
 pub(crate) use aft_engine::synapse_embed;

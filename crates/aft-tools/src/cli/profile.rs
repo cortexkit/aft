@@ -1224,17 +1224,35 @@ fn normalize_debug_id(value: impl AsRef<str>) -> String {
 }
 
 /// Write a captured-but-unsymbolicated sample where the operator can find it.
-/// The path carries the pid and a timestamp so repeated attempts never overwrite
-/// each other.
+/// The file stays on disk inside a new private directory (mode 0700 on Unix)
+/// so other local accounts cannot read it and no existing path is overwritten.
 fn preserve_raw_sample(pid: u32, raw: &str) -> Result<PathBuf, ProfileError> {
+    preserve_raw_sample_in(&std::env::temp_dir(), pid, raw)
+}
+
+fn preserve_raw_sample_in(temp_root: &Path, pid: u32, raw: &str) -> Result<PathBuf, ProfileError> {
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()
         .map(|duration| duration.as_secs());
-    let path = raw_sample_path(&std::env::temp_dir(), pid, stamp)?;
-    aft::private_storage::write(&path, raw).map_err(|error| {
-        ProfileError::runtime(format!("could not write {}: {error}", path.display()))
-    })?;
+    let directory =
+        aft::private_storage::create_temp_dir_in(temp_root, "aft-profile-").map_err(|error| {
+            ProfileError::runtime(format!(
+                "could not create profile temporary directory: {error}"
+            ))
+        })?;
+    let path = raw_sample_path(directory.path(), pid, stamp)?;
+    {
+        let mut file = aft::private_storage::create_new_file(&path).map_err(|error| {
+            ProfileError::runtime(format!("could not write {}: {error}", path.display()))
+        })?;
+        file.write_all(raw.as_bytes()).map_err(|error| {
+            ProfileError::runtime(format!("could not write {}: {error}", path.display()))
+        })?;
+    }
+    // Keep the folder only after the sample is fully written. On any error
+    // above, dropping the guard removes the folder and any partial file.
+    let _ = directory.keep();
     Ok(path)
 }
 
@@ -1395,46 +1413,8 @@ struct CapturedSample {
 fn capture_sample(pid: u32, seconds: u64) -> Result<CapturedSample, ProfileError> {
     #[cfg(target_os = "macos")]
     {
-        let path =
-            std::env::temp_dir().join(format!("aft-profile-{pid}-{}.txt", std::process::id()));
-        aft::private_storage::create(&path)
-            .map_err(|error| ProfileError::runtime(error.to_string()))?;
-        let output = profile_command_output(
-            Command::new("sample").args([
-                pid.to_string(),
-                seconds.to_string(),
-                "-file".to_string(),
-                path.display().to_string(),
-            ]),
-            Vec::new(),
-            Duration::from_secs(seconds) + SAMPLE_GRACE,
-        );
-        let output = match output {
-            Ok(output) => output,
-            Err(error) => {
-                let _ = fs::remove_file(&path);
-                return Err(error);
-            }
-        };
-        if !output.status.success() {
-            let _ = fs::remove_file(&path);
-            return Err(ProfileError::runtime(format!(
-                "macOS sample exited with {}; no profile was produced: {}",
-                output.status,
-                String::from_utf8_lossy(&output.stderr).trim()
-            )));
-        }
-        let raw = fs::read_to_string(&path).map_err(|error| {
-            ProfileError::runtime(format!(
-                "could not read sample output {}: {error}",
-                path.display()
-            ))
-        })?;
-        let _ = fs::remove_file(path);
-        return Ok(CapturedSample {
-            sampler: "macos-sample".to_string(),
-            threads: parse_macos_sample(&raw),
-            raw,
+        return capture_sample_in(&std::env::temp_dir(), |path| {
+            run_macos_sample(pid, seconds, path)
         });
     }
     #[cfg(target_os = "linux")]
@@ -1450,60 +1430,141 @@ fn capture_sample(pid: u32, seconds: u64) -> Result<CapturedSample, ProfileError
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn run_macos_sample(pid: u32, seconds: u64, path: &Path) -> Result<(), ProfileError> {
+    let output = profile_command_output(
+        Command::new("sample").args([
+            pid.to_string(),
+            seconds.to_string(),
+            "-file".to_string(),
+            path.display().to_string(),
+        ]),
+        Vec::new(),
+        Duration::from_secs(seconds) + SAMPLE_GRACE,
+    )?;
+    if !output.status.success() {
+        return Err(ProfileError::runtime(format!(
+            "macOS sample exited with {}; no profile was produced: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(())
+}
+
+/// Run the macOS sampler into a fresh private directory and read its output.
+/// The directory and the sample file are removed on every return path; only
+/// samples explicitly kept through `preserve_raw_sample` stay on disk.
+#[cfg(any(target_os = "macos", test))]
+fn capture_sample_in(
+    temp_root: &Path,
+    run_sample: impl FnOnce(&Path) -> Result<(), ProfileError>,
+) -> Result<CapturedSample, ProfileError> {
+    let directory =
+        aft::private_storage::create_temp_dir_in(temp_root, "aft-profile-").map_err(|error| {
+            ProfileError::runtime(format!(
+                "could not create sample temporary directory: {error}"
+            ))
+        })?;
+    let path = directory.path().join("sample.txt");
+    aft::private_storage::create_new_file(&path)
+        .map_err(|error| ProfileError::runtime(error.to_string()))?;
+    run_sample(&path)?;
+    let raw = fs::read_to_string(&path).map_err(|error| {
+        ProfileError::runtime(format!(
+            "could not read sample output {}: {error}",
+            path.display()
+        ))
+    })?;
+    let sample = CapturedSample {
+        sampler: "macos-sample".to_string(),
+        threads: parse_macos_sample(&raw),
+        raw,
+    };
+    drop(directory);
+    Ok(sample)
+}
+
 #[cfg(target_os = "linux")]
 fn capture_linux_sample(pid: u32, seconds: u64) -> Result<CapturedSample, ProfileError> {
     if which::which("perf").is_ok() {
-        let directory =
-            std::env::temp_dir().join(format!("aft-profile-{pid}-{}", std::process::id()));
-        aft::private_storage::create_dir_all(&directory).map_err(|error| {
+        if let Some(captured) = capture_perf_sample_in(&std::env::temp_dir(), |perf_data| {
+            run_perf_script(pid, seconds, perf_data)
+        })? {
+            return Ok(captured);
+        }
+    }
+    capture_proc_stacks(pid, seconds)
+}
+
+/// Run `perf record` into `perf_data` and render it with `perf script`,
+/// returning `None` when either step fails so the caller can fall back.
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn run_perf_script(pid: u32, seconds: u64, perf_data: &Path) -> Option<String> {
+    let pid_text = pid.to_string();
+    let seconds_text = seconds.to_string();
+    let perf_data_text = perf_data.display().to_string();
+    let record = profile_command_output(
+        Command::new("perf").args([
+            "record",
+            "-g",
+            "-p",
+            &pid_text,
+            "-o",
+            &perf_data_text,
+            "--",
+            "sleep",
+            &seconds_text,
+        ]),
+        Vec::new(),
+        Duration::from_secs(seconds) + COMMAND_TIMEOUT,
+    );
+    let Ok(record) = record else {
+        return None;
+    };
+    if !record.status.success() {
+        return None;
+    }
+    let script = profile_command_output(
+        Command::new("perf").args(["script", "-i", &perf_data_text]),
+        Vec::new(),
+        COMMAND_TIMEOUT,
+    );
+    let Ok(script) = script else {
+        return None;
+    };
+    if !script.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&script.stdout).into_owned())
+}
+
+/// Run perf against a `perf.data` inside a fresh private directory. The
+/// directory and `perf.data` are removed before this returns, on success and
+/// on failure (before any fallback sampler runs).
+#[cfg(any(target_os = "linux", test))]
+fn capture_perf_sample_in(
+    temp_root: &Path,
+    run_perf: impl FnOnce(&Path) -> Option<String>,
+) -> Result<Option<CapturedSample>, ProfileError> {
+    let directory =
+        aft::private_storage::create_temp_dir_in(temp_root, "aft-profile-").map_err(|error| {
             ProfileError::runtime(format!(
                 "could not create perf temporary directory: {error}"
             ))
         })?;
-        let perf_data = directory.join("perf.data");
-        aft::private_storage::create(&perf_data)
-            .map_err(|error| ProfileError::runtime(error.to_string()))?;
-        let pid_text = pid.to_string();
-        let seconds_text = seconds.to_string();
-        let perf_data_text = perf_data.display().to_string();
-        let record = profile_command_output(
-            Command::new("perf").args([
-                "record",
-                "-g",
-                "-p",
-                &pid_text,
-                "-o",
-                &perf_data_text,
-                "--",
-                "sleep",
-                &seconds_text,
-            ]),
-            Vec::new(),
-            Duration::from_secs(seconds) + COMMAND_TIMEOUT,
-        );
-        if let Ok(record) = record {
-            if record.status.success() {
-                let script = profile_command_output(
-                    Command::new("perf").args(["script", "-i", &perf_data_text]),
-                    Vec::new(),
-                    COMMAND_TIMEOUT,
-                );
-                if let Ok(script) = script {
-                    if script.status.success() {
-                        let raw = String::from_utf8_lossy(&script.stdout).into_owned();
-                        let _ = fs::remove_dir_all(&directory);
-                        return Ok(CapturedSample {
-                            sampler: "linux-perf".to_string(),
-                            threads: parse_perf_script(&raw),
-                            raw,
-                        });
-                    }
-                }
-            }
-        }
-        let _ = fs::remove_dir_all(&directory);
-    }
-    capture_proc_stacks(pid, seconds)
+    let perf_data = directory.path().join("perf.data");
+    aft::private_storage::create_new_file(&perf_data)
+        .map_err(|error| ProfileError::runtime(error.to_string()))?;
+    let captured = run_perf(&perf_data).map(|raw| CapturedSample {
+        sampler: "linux-perf".to_string(),
+        threads: parse_perf_script(&raw),
+        raw,
+    });
+    drop(directory);
+    Ok(captured)
 }
 
 #[cfg(target_os = "linux")]
@@ -3115,15 +3176,234 @@ mod tests {
 
     #[test]
     fn unsymbolicated_sample_is_kept_on_disk_and_named() {
+        let temp = tempfile::tempdir().unwrap();
         let raw = "Sampling process 1 for 1 seconds\nThread_1\n  1 main\n";
-        let path = preserve_raw_sample(424242, raw).expect("keep sample");
-        assert!(path
+        let path = preserve_raw_sample_in(temp.path(), 424242, raw).expect("keep sample");
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        assert!(name.starts_with("aft-profile-424242-"));
+        assert!(name.ends_with(".unsymbolicated.txt"));
+        assert_eq!(fs::read_to_string(&path).expect("read kept sample"), raw);
+        let folder = path.parent().unwrap();
+        assert_ne!(folder, temp.path());
+        assert!(folder
             .file_name()
             .unwrap()
             .to_string_lossy()
-            .starts_with("aft-profile-424242-"));
-        assert_eq!(fs::read_to_string(&path).expect("read kept sample"), raw);
-        let _ = fs::remove_file(path);
+            .starts_with("aft-profile-"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(folder).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
+        }
+        fs::remove_dir_all(folder).unwrap();
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn preserved_samples_ignore_prepared_entries_at_legacy_names() {
+        let temp = tempfile::tempdir().unwrap();
+        let victim = temp.path().join("victim.txt");
+        fs::write(&victim, "victim contents").unwrap();
+
+        // The legacy folder for `perf` was `<temp>/aft-profile-<pid>-<own pid>`
+        // and was opened with create_dir_all, adopting whatever was there.
+        let legacy_perf_dir = temp
+            .path()
+            .join(format!("aft-profile-424242-{}", std::process::id()));
+        fs::create_dir(&legacy_perf_dir).unwrap();
+        fs::write(legacy_perf_dir.join("perf.data"), "legacy perf data").unwrap();
+
+        // Legacy `sample` and kept-sample names were directly in the temp root.
+        let legacy_txt = temp
+            .path()
+            .join(format!("aft-profile-424242-{}.txt", std::process::id()));
+        #[cfg(unix)]
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        #[cfg(unix)]
+        let legacy_kept: Vec<PathBuf> = (now.saturating_sub(2)..=now + 5)
+            .map(|seconds| {
+                temp.path()
+                    .join(format!("aft-profile-424242-{seconds}.unsymbolicated.txt"))
+            })
+            .collect();
+        #[cfg(unix)]
+        {
+            for link in std::iter::once(&legacy_txt).chain(legacy_kept.iter()) {
+                std::os::unix::fs::symlink(&victim, link).unwrap();
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            fs::write(&legacy_txt, "legacy txt").unwrap();
+        }
+
+        let first = preserve_raw_sample_in(temp.path(), 424242, "one").unwrap();
+        let second = preserve_raw_sample_in(temp.path(), 424242, "two").unwrap();
+        assert_ne!(first.parent(), second.parent());
+        assert_ne!(first.parent(), Some(legacy_perf_dir.as_path()));
+        assert_eq!(fs::read_to_string(&first).unwrap(), "one");
+        assert_eq!(fs::read_to_string(&second).unwrap(), "two");
+
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "victim contents");
+        assert_eq!(
+            fs::read_to_string(legacy_perf_dir.join("perf.data")).unwrap(),
+            "legacy perf data"
+        );
+        #[cfg(unix)]
+        {
+            for link in std::iter::once(&legacy_txt).chain(legacy_kept.iter()) {
+                assert!(fs::symlink_metadata(link).unwrap().is_symlink());
+            }
+        }
+
+        fs::remove_dir_all(first.parent().unwrap()).unwrap();
+        fs::remove_dir_all(second.parent().unwrap()).unwrap();
+    }
+
+    const SAMPLE_FIXTURE_TEXT: &str = "Call graph:\n    12 Thread_9: aft-fs-lock-heartbeat\n      12 thread_start\n        12 std::thread::functions::park_timeout (functions.rs:600)\n";
+
+    #[test]
+    fn sample_capture_uses_private_unique_folder_and_cleans_up() {
+        let temp = tempfile::tempdir().unwrap();
+        let victim = temp.path().join("victim.txt");
+        fs::write(&victim, "victim contents").unwrap();
+        let legacy_sample = temp
+            .path()
+            .join(format!("aft-profile-777-{}.txt", std::process::id()));
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&victim, &legacy_sample).unwrap();
+        #[cfg(not(unix))]
+        fs::write(&legacy_sample, "legacy sample").unwrap();
+
+        let mut parents = Vec::new();
+        let captured = capture_sample_in(temp.path(), |path| {
+            let folder = path.parent().unwrap();
+            assert_eq!(folder.parent(), Some(temp.path()));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(
+                    fs::metadata(folder).unwrap().permissions().mode() & 0o777,
+                    0o700
+                );
+            }
+            parents.push(folder.to_path_buf());
+            fs::write(path, SAMPLE_FIXTURE_TEXT).unwrap();
+            Ok(())
+        })
+        .expect("sample succeeds");
+        assert_eq!(captured.raw, SAMPLE_FIXTURE_TEXT);
+        assert_eq!(captured.threads.len(), 1);
+        assert!(!parents[0].exists());
+
+        let error = capture_sample_in(temp.path(), |path| {
+            parents.push(path.parent().unwrap().to_path_buf());
+            fs::write(path, "partial sample output").unwrap();
+            Err(ProfileError::runtime("simulated sample failure"))
+        })
+        .expect_err("sampler failure propagates");
+        assert!(error.to_string().contains("simulated sample failure"));
+        assert!(!parents[1].exists());
+
+        // Even a failure reading what the external program was to write cleans up.
+        let error = capture_sample_in(temp.path(), |path| {
+            parents.push(path.parent().unwrap().to_path_buf());
+            fs::remove_file(path).unwrap();
+            Ok(())
+        })
+        .expect_err("missing sample output is an error");
+        assert!(error.to_string().contains("could not read sample output"));
+        assert!(!parents[2].exists());
+
+        assert_ne!(parents[0], parents[1]);
+        assert_ne!(parents[1], parents[2]);
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "victim contents");
+        #[cfg(unix)]
+        assert!(fs::symlink_metadata(&legacy_sample).unwrap().is_symlink());
+        #[cfg(not(unix))]
+        assert_eq!(fs::read_to_string(&legacy_sample).unwrap(), "legacy sample");
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn perf_capture_uses_private_unique_folder_and_cleans_up() {
+        let temp = tempfile::tempdir().unwrap();
+        let legacy_perf_dir = temp
+            .path()
+            .join(format!("aft-profile-888-{}", std::process::id()));
+        fs::create_dir(&legacy_perf_dir).unwrap();
+        fs::write(legacy_perf_dir.join("perf.data"), "legacy perf data").unwrap();
+
+        let victim_dir = temp.path().join("victim-dir");
+        fs::create_dir(&victim_dir).unwrap();
+        fs::write(victim_dir.join("perf.data"), "victim perf data").unwrap();
+        #[cfg(unix)]
+        let legacy_link = temp
+            .path()
+            .join(format!("aft-profile-999-{}", std::process::id()));
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&victim_dir, &legacy_link).unwrap();
+
+        let mut folders = Vec::new();
+        let captured = capture_perf_sample_in(temp.path(), |perf_data| {
+            assert_eq!(perf_data.file_name().unwrap(), "perf.data");
+            let folder = perf_data.parent().unwrap();
+            assert_ne!(folder, legacy_perf_dir.as_path());
+            assert_ne!(folder, victim_dir.as_path());
+            assert_eq!(folder.parent(), Some(temp.path()));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(
+                    fs::metadata(folder).unwrap().permissions().mode() & 0o777,
+                    0o700
+                );
+            }
+            assert!(fs::read(perf_data).unwrap().is_empty());
+            fs::write(perf_data, b"recorded bytes").unwrap();
+            folders.push(folder.to_path_buf());
+            Some("perf script text".to_string())
+        })
+        .expect("perf setup succeeds");
+        let captured = captured.expect("perf succeeded");
+        assert_eq!(captured.sampler, "linux-perf");
+        assert_eq!(captured.raw, "perf script text");
+        assert!(!folders[0].exists());
+
+        // `perf` failing returns None so the caller falls back to /proc stacks;
+        // the private folder must already be gone before that fallback runs.
+        let fallback = capture_perf_sample_in(temp.path(), |perf_data| {
+            folders.push(perf_data.parent().unwrap().to_path_buf());
+            fs::write(perf_data, b"partial perf data").unwrap();
+            None
+        })
+        .expect("perf setup succeeds");
+        assert!(fallback.is_none());
+        assert!(!folders[1].exists());
+
+        assert_ne!(folders[0], folders[1]);
+        assert_eq!(
+            fs::read_to_string(legacy_perf_dir.join("perf.data")).unwrap(),
+            "legacy perf data"
+        );
+        assert_eq!(
+            fs::read_to_string(victim_dir.join("perf.data")).unwrap(),
+            "victim perf data"
+        );
+        #[cfg(unix)]
+        assert!(fs::symlink_metadata(&legacy_link).unwrap().is_symlink());
+        #[cfg(unix)]
+        let expected_left = 3;
+        #[cfg(not(unix))]
+        let expected_left = 2;
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), expected_left);
     }
 
     #[test]

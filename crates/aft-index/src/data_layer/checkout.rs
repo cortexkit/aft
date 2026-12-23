@@ -43,6 +43,7 @@ use super::refresh_budget::{RefreshBudget, RefreshLimit, Stage};
 use super::refresh_memory::{ColdGrowth, MemoryLimit, RefreshChecks, RefreshMemory, RefreshStop};
 use super::slice::FileSlice;
 use crate::callgraph_store::join::ParseBlob;
+use crate::path_identity::folder_is_gone;
 use build_report::{BuildCause, ColdBuildLog};
 use conversion::{extract_recorded, parse_record, staged_failure, warn_conversion_failure};
 use staged_records::StagedKind;
@@ -79,8 +80,12 @@ mod refresh;
 mod refresh_test_access;
 pub use refresh::{RefreshCounts, SupersededOverlay};
 pub(crate) mod resume;
+mod segments_read;
 pub(crate) mod staged_records;
 mod status_view;
+use segments_read::SegmentsRead;
+mod storage_upkeep;
+pub use storage_upkeep::{StorageUpkeep, UpkeepReport, UpkeepRequest};
 mod stored_records;
 use stored_records::StoredRecords;
 mod text_build;
@@ -379,6 +384,32 @@ impl DataLayer {
     pub fn set_engine_budget(&self, bytes: u64) {
         self.engines.set_budget(bytes);
     }
+
+    /// The live data of every checkout of the family in `family_dir` bound
+    /// through this data layer.
+    fn bound_in(&self, family_dir: &Path) -> Vec<Arc<RwLock<Live>>> {
+        self.bound
+            .lock()
+            .expect("no panics while holding it")
+            .iter()
+            .filter(|(dir, _)| dir.as_path() == family_dir)
+            .filter_map(|(_, live)| live.upgrade())
+            .collect()
+    }
+
+    /// The current state of every checkout of the family in `family_dir`
+    /// bound through this data layer: its publication's state with the
+    /// changes recorded since, which its views read whether published or
+    /// not. Taken before the store's writer, never under it.
+    fn bound_states(&self, family_dir: &Path) -> Vec<CheckoutState> {
+        self.bound_in(family_dir)
+            .iter()
+            .filter_map(|live| {
+                let live = live.read().expect("no panics while holding it");
+                live.current().cloned()
+            })
+            .collect()
+    }
 }
 
 impl Drop for DataLayer {
@@ -442,6 +473,7 @@ pub struct Checkout {
     readiness: (Mutex<u64>, std::sync::Condvar),
     pub(super) resolver_waiters: super::callgraph::resolver_pool::Waiters,
     todo_counts: Mutex<TodoCountMemo>,
+    used: storage_upkeep::UseMark,
 }
 
 /// A checkout's call graph kept up to date between publications.
@@ -973,7 +1005,7 @@ impl Checkout {
         root: &Path,
         planes: Planes,
     ) -> Result<Self, DataError> {
-        let checkout = CheckoutId::from_digest(Digest128::of(root.as_os_str().as_encoded_bytes()));
+        let checkout = storage_upkeep::checkout_id(root);
         let family = Family::open(family_dir, family).map_err(DataError::store)?;
         let live = Arc::new(RwLock::new(Live::default()));
         {
@@ -1000,8 +1032,18 @@ impl Checkout {
             readiness: (Mutex::new(0), std::sync::Condvar::new()),
             resolver_waiters: Default::default(),
             todo_counts: Mutex::new(TodoCountMemo::default()),
+            used: storage_upkeep::UseMark::default(),
         };
+        // Renewed before its publication is read: comparing the files with it
+        // can take seconds, in which an upkeep pass could retire a checkout
+        // that was unused until now. One without a mark is not retired.
+        if handle.family.is_marked(handle.checkout) {
+            handle.note_used();
+        }
         handle.adopt_at_bind()?;
+        if handle.serves() {
+            handle.note_used();
+        }
         Ok(handle)
     }
 
@@ -2126,186 +2168,10 @@ impl Checkout {
         Ok(published)
     }
 
-    /// For each segment of `snapshot`, in manifest order, whether a member
-    /// of `states` reads a text unit, content record or call-graph fragment
-    /// from it. For each one a member needs, readers take the newest
-    /// segment that holds it, so only that segment is marked. A member that
-    /// needs something no usable segment holds may find it in one this
-    /// build cannot read (an older format version, or damaged), so then
-    /// every such segment is marked too. A segment a newer build wrote fails
-    /// the call with its refusal instead: none is ever left unmarked.
-    fn segments_read_by(
-        &self,
-        snapshot: &Snapshot,
-        states: &[&CheckoutState],
-    ) -> Result<SegmentsRead, DataError> {
-        self.segments_read_noting(snapshot, states, |_, _, _| {})
-    }
-
-    /// [`Self::segments_read_by`], also calling `note` with each unit a
-    /// member of `states` reads: the member's place in `states`, the unit,
-    /// and the place in the manifest of the segment it reads it from.
-    fn segments_read_noting(
-        &self,
-        snapshot: &Snapshot,
-        states: &[&CheckoutState],
-        mut note: impl FnMut(usize, ReadUnit, usize),
-    ) -> Result<SegmentsRead, DataError> {
-        let known = known_sections();
-        let entries = snapshot.manifest().segments().to_vec();
-        // Each segment this build can use, by its place in the manifest;
-        // `None` for one it cannot.
-        let mut opened = Vec::with_capacity(entries.len());
-        for entry in &entries {
-            match snapshot.open_shared_segment(entry.id, &known, &self.layer.cache) {
-                Ok(segment) => opened.push(Some(segment)),
-                Err(error) if error.is_unusable_file() => opened.push(None),
-                Err(error) => return Err(DataError::store(error)),
-            }
-        }
-        let usable = (0..opened.len())
-            .filter(|&index| opened[index].is_some())
-            .collect::<Vec<_>>();
-        let mut needed = vec![false; entries.len()];
-        let mut unheld = HashSet::new();
-        {
-            let segment = |index: usize| opened[index].as_ref().expect("usable segments are open");
-            // TextLocator numbers only the segments that have a text
-            // section, so keep each one's place in the manifest beside it.
-            let mut text_index = Vec::new();
-            let mut texts = Vec::new();
-            for &index in &usable {
-                if let Some(text) = TextSegment::open(segment(index)).map_err(DataError::store)? {
-                    text_index.push(index);
-                    texts.push(text);
-                }
-            }
-            let contents = usable
-                .iter()
-                .map(|&index| ContentSegment::open(segment(index)).map_err(DataError::store))
-                .collect::<Result<Vec<_>, _>>()?;
-            let graphs = usable
-                .iter()
-                .map(|&index| GraphSegment::open(segment(index)).map_err(DataError::store))
-                .collect::<Result<Vec<_>, _>>()?;
-            let locator = TextLocator::build(&texts).map_err(DataError::store)?;
-            // Sibling worktrees usually name the same units. Their newest
-            // holders depend only on this snapshot, not on the member asking.
-            // Cache misses too, so absent units keep the same unusable-segment
-            // fallback without searching every table again for every sibling.
-            let mut record_holders = HashMap::new();
-            let mut fragment_holders = HashMap::new();
-            let reuse = states.len() > 1;
-            #[cfg(test)]
-            let reuse = reuse && publication_tests::reuse_lookups();
-            let mut needs_unusable = false;
-            for (member, state) in states.iter().enumerate() {
-                for (position, record) in state.paths().iter().enumerate() {
-                    match locator.get(record.content) {
-                        Some(Located::Indexed { segment, .. }) => {
-                            let holder = text_index[segment as usize];
-                            needed[holder] = true;
-                            note(member, ReadUnit::Text(record.content), holder);
-                        }
-                        located => {
-                            unheld.insert(ReadUnit::Text(record.content));
-                            needs_unusable |= located.is_none()
-                                && record.kind == PathKind::Text
-                                && record.stat.size <= self.layer.policy.max_indexed_len;
-                        }
-                    }
-                    if !record.language.is_empty() {
-                        let key = crate::data_layer::content::record_key(
-                            record.content,
-                            &record.language,
-                        );
-                        let holder = if reuse {
-                            *match record_holders.entry(key) {
-                                std::collections::hash_map::Entry::Occupied(entry) => {
-                                    entry.into_mut()
-                                }
-                                std::collections::hash_map::Entry::Vacant(entry) => entry
-                                    .insert(newest_holder(&contents, |content| content.find(key))?),
-                            }
-                        } else {
-                            newest_holder(&contents, |content| content.find(key))?
-                        };
-                        match holder {
-                            Some(holder) => {
-                                needed[usable[holder]] = true;
-                                note(member, ReadUnit::Record(key), usable[holder]);
-                            }
-                            None => {
-                                unheld.insert(ReadUnit::Record(key));
-                                needs_unusable = true;
-                            }
-                        }
-                    }
-                    if let Some(fragment) = state.fragment(position) {
-                        let key = FragmentKey::from_digest(fragment);
-                        let holder = if reuse {
-                            *match fragment_holders.entry(key) {
-                                std::collections::hash_map::Entry::Occupied(entry) => {
-                                    entry.into_mut()
-                                }
-                                std::collections::hash_map::Entry::Vacant(entry) => {
-                                    entry.insert(newest_holder(&graphs, |graph| graph.find(key))?)
-                                }
-                            }
-                        } else {
-                            newest_holder(&graphs, |graph| graph.find(key))?
-                        };
-                        match holder {
-                            Some(holder) => {
-                                needed[usable[holder]] = true;
-                                note(member, ReadUnit::Fragment(key), usable[holder]);
-                            }
-                            None => {
-                                unheld.insert(ReadUnit::Fragment(key));
-                                needs_unusable = true;
-                            }
-                        }
-                    }
-                }
-            }
-            if needs_unusable {
-                for (index, segment) in opened.iter().enumerate() {
-                    if segment.is_none() {
-                        needed[index] = true;
-                    }
-                }
-            }
-        }
-        Ok(SegmentsRead {
-            entries,
-            opened,
-            usable,
-            needed,
-            unheld,
-        })
-    }
-
-    /// The current state of every checkout of this family bound through
-    /// this data layer, this one included: its publication's state with
-    /// the changes recorded since, which its views read whether published
-    /// or not. Taken before the store's writer, never under it.
+    /// [`DataLayer::bound_states`] of this checkout's family, this checkout
+    /// included.
     pub(crate) fn bound_states(&self) -> Vec<CheckoutState> {
-        let lives = self
-            .layer
-            .bound
-            .lock()
-            .expect("no panics while holding it")
-            .iter()
-            .filter(|(dir, _)| dir == self.family.dir())
-            .filter_map(|(_, live)| live.upgrade())
-            .collect::<Vec<_>>();
-        lives
-            .iter()
-            .filter_map(|live| {
-                let live = live.read().expect("no panics while holding it");
-                live.current().cloned()
-            })
-            .collect()
+        self.layer.bound_states(self.family.dir())
     }
 
     /// Leaves out of a build's new segment the text units, content records
@@ -3898,22 +3764,6 @@ fn is_unparsed(record: &PathRecord) -> bool {
         && super::content::is_parsed_language(&record.language)
 }
 
-/// The index of the newest segment `find` locates a key in.
-/// What [`Checkout::segments_read_by`] found in one generation.
-struct SegmentsRead {
-    entries: Vec<aft_store::family::SegmentEntry>,
-    /// Each segment by its place in the manifest; `None` when this build
-    /// cannot use it.
-    opened: Vec<Option<Arc<Segment>>>,
-    /// The places of the segments in `opened` that are open.
-    usable: Vec<usize>,
-    /// By place in the manifest: some given state reads from it.
-    needed: Vec<bool>,
-    /// Units the given states name that no segment in `opened` holds. A text
-    /// that is stored without an index counts as one.
-    unheld: HashSet<ReadUnit>,
-}
-
 /// A unit a checkout's state reads from a segment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum ReadUnit {
@@ -3969,23 +3819,6 @@ impl ReadByOthers {
     }
 }
 
-fn newest_holder<T>(
-    segments: &[Option<T>],
-    find: impl Fn(&T) -> Result<Option<u32>, aft_store::segment::SegmentError>,
-) -> Result<Option<usize>, DataError> {
-    for (index, segment) in segments.iter().enumerate().rev() {
-        let Some(segment) = segment else {
-            continue;
-        };
-        #[cfg(test)]
-        publication_tests::note_holder_probe();
-        if find(segment).map_err(DataError::store)?.is_some() {
-            return Ok(Some(index));
-        }
-    }
-    Ok(None)
-}
-
 /// Keeps the bytes of every text file a change scan reads, for the text
 /// overlay and the call graph.
 #[derive(Default)]
@@ -4030,21 +3863,6 @@ pub struct SharedUnits {
     pub text_units: usize,
     pub records: usize,
     pub fragments: usize,
-}
-
-/// Whether the checkout folder `root` is confirmed gone: it is not found
-/// while its parent folder can be listed. Any other answer is "can't tell"
-/// and keeps the checkout: a volume that is not mounted (its parent is
-/// missing too), a folder that cannot be read, or one that exists. Worker
-/// worktrees are created and deleted all day, and a deleted one's state
-/// would otherwise keep every segment it read for good.
-fn folder_is_gone(root: &Path) -> bool {
-    match std::fs::symlink_metadata(root) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        _ => return false,
-    }
-    root.parent()
-        .is_some_and(|parent| std::fs::read_dir(parent).is_ok())
 }
 
 /// What a build's scan collects from the files it reads.
@@ -8703,7 +8521,7 @@ pub fn other() { callee(); }
     /// Rewrites the segment format version of every segment the newest
     /// generation in `store` names, keeping the length the manifest
     /// published, and returns each path with its new bytes.
-    fn set_segment_versions(store: &Path, version: u16) -> Vec<(PathBuf, Vec<u8>)> {
+    pub(super) fn set_segment_versions(store: &Path, version: u16) -> Vec<(PathBuf, Vec<u8>)> {
         let snapshot = Family::open(store, family()).unwrap().snapshot().unwrap();
         snapshot
             .manifest()

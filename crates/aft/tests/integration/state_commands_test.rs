@@ -599,6 +599,101 @@ fn assert_no_artifact_state(storage: &Path) {
     assert!(!storage.join("cache-keys.json").exists());
 }
 
+/// The first history walk cannot finish; the second is gated until the
+/// dispatcher proves that it can serve requests alongside the retry.
+#[cfg(unix)]
+#[test]
+fn standalone_git_timeout_retries_off_dispatch_without_a_second_configure() {
+    run_gated_git_retry(false);
+}
+
+#[cfg(unix)]
+#[test]
+fn standalone_shutdown_reaps_an_inflight_git_retry() {
+    run_gated_git_retry(true);
+}
+
+#[cfg(unix)]
+fn run_gated_git_retry(shutdown_early: bool) {
+    let fixture = provisional_fixture(false);
+    fixture.lock.execute_batch("ROLLBACK").unwrap();
+    drop(fixture.lock);
+    let storage = fixture.storage.path();
+    let tools = tempfile::tempdir().unwrap();
+    let gate = tools.path();
+    let real_git = which::which("git").unwrap();
+    crate::test_helpers::executable_cache::write_executable(
+        &gate.join("git"),
+        br#"#!/bin/sh
+if [ "$2" = "$TEST_ROOT" ] && [ "$3" = rev-list ] && [ "$4" = --max-parents=0 ]; then
+    echo "$$" >> "$GATE/walks"
+    if mkdir "$GATE/first" 2>/dev/null; then exec sleep 60; fi
+    : > "$GATE/retrying"
+    tries=0
+    while [ ! -f "$GATE/release" ]; do
+        [ -d "$GATE" ] && [ "$tries" -lt 600 ] || exit 1
+        sleep 0.1
+        tries=$((tries + 1))
+    done
+fi
+exec "$REAL_GIT" "$@"
+"#,
+    )
+    .unwrap();
+    let path = crate::test_helpers::prepend_path(&[gate.to_owned()]);
+    let mut aft = AftProcess::spawn_with_env(&[
+        ("PATH", &path),
+        ("TEST_ROOT", fixture.root.as_os_str()),
+        ("GATE", gate.as_os_str()),
+        ("REAL_GIT", real_git.as_os_str()),
+        ("AFT_TEST_DISABLE_FILE_WATCHER", std::ffi::OsStr::new("0")),
+    ]);
+    let response = aft.send_with_timeout(
+        &json!({"id": "cfg", "command": "configure", "harness": "opencode",
+            "project_root": fixture.root, "storage_dir": storage})
+        .to_string(),
+        RETRY_HANG_GUARD,
+    );
+    assert_eq!(response["success"], true, "{response}");
+    assert_eq!(response["project_root"], json!(fixture.root));
+    assert!(response["warnings"].is_array());
+    assert!(response["warnings_pending"].is_boolean());
+    assert!(response["config_dropped_keys"].is_array());
+    let deadline = std::time::Instant::now() + RETRY_HANG_GUARD;
+    while !gate.join("retrying").exists() {
+        assert!(std::time::Instant::now() < deadline, "no background walk");
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert!(degraded_reasons(&mut aft)
+        .iter()
+        .any(|r| r == aft::root_identity::key::bind_git::TIMED_OUT));
+    for request in [
+        json!({"id": "ping", "command": "ping"}),
+        json!({"id": "read", "command": "read", "file": fixture.root.join("marker.rs")}),
+    ] {
+        let response = aft.send_with_timeout(&request.to_string(), RETRY_HANG_GUARD);
+        assert_eq!(response["success"], true, "{response}");
+    }
+    assert_no_artifact_state(storage);
+    assert!(entry_names(storage, "data").is_empty());
+    if !shutdown_early {
+        fs::write(gate.join("release"), "").unwrap();
+        assert_eq!(wait_for_single_built_family(&mut aft, storage), "git");
+        assert!(!degraded_reasons(&mut aft)
+            .iter()
+            .any(|r| r.starts_with("identity provisional")));
+    }
+    assert!(aft.shutdown().success());
+    let walks = fs::read_to_string(gate.join("walks")).unwrap();
+    assert_eq!(walks.lines().count(), 2, "a bind or checkout walked again");
+    for pid in walks.lines() {
+        assert!(
+            !aft_inspect::process::is_process_alive(pid.parse().unwrap()),
+            "Git child {pid} still running"
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn unreadable_git_bind_serves_tools_without_saving_an_identity_and_retries() {

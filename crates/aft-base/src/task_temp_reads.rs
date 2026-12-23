@@ -4,6 +4,9 @@ use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 
+mod parents;
+pub use parents::*;
+
 pub(crate) struct OpenCheck {
     root: PathBuf,
     expected: PathBuf,
@@ -20,13 +23,14 @@ pub(crate) fn check_path(path: &Path) -> io::Result<Option<OpenCheck>> {
     let absolute_path = std::path::absolute(path)?;
     // The trusted root must be the task-temp directory the task registry
     // records, never a directory the task itself created. Registry roots are
-    // either /private/tmp/aft-w/<12 hex> (/tmp/aft-w/<12 hex> on Linux), which
-    // only matches when its parent is exactly that fixed daemon-owned folder,
-    // or a legacy .sandbox-tmp-* folder the daemon made inside the task's IO
-    // bundle. A sandboxed task can only write inside its root, so any other
-    // matching name it creates sits BELOW the registry root, while nothing
-    // above the root is task-created. Taking the outermost match therefore
-    // always lands on the registry root for registry-authorized paths.
+    // either `managed_temp_root()`/<12 hex>, which only matches when its parent
+    // is exactly that daemon-owned folder (or the one earlier versions used,
+    // while this account owns it), or a legacy .sandbox-tmp-* folder the daemon
+    // made inside the task's IO bundle. A sandboxed task can only write inside
+    // its root, so any other matching name it creates sits BELOW the registry
+    // root, while nothing above the root is task-created. Taking the outermost
+    // match therefore always lands on the registry root for registry-authorized
+    // paths.
     let Some(absolute_root) = absolute_path
         .ancestors()
         .filter(|path| is_managed_task_temp_dir(path))
@@ -227,10 +231,10 @@ mod task_path_tests {
         #[cfg(unix)]
         {
             assert!(is_managed_task_temp_dir(
-                &Path::new(MANAGED_TEMP_ROOT).join("012345abcdef")
+                &managed_temp_root().join("012345abcdef")
             ));
             for path in [
-                Path::new(MANAGED_TEMP_ROOT).join("012345ABCDEF"),
+                managed_temp_root().join("012345ABCDEF"),
                 Path::new("/other").join("012345abcdef"),
             ] {
                 assert!(!is_managed_task_temp_dir(&path), "{}", path.display());
@@ -348,40 +352,6 @@ pub fn opened_location(file: &File) -> io::Result<PathBuf> {
         // Too small: `len` is the size needed, including the terminator.
         buffer.resize(len, 0);
     }
-}
-
-#[cfg(target_os = "macos")]
-pub const MANAGED_TEMP_ROOT: &str = "/private/tmp/aft-w";
-#[cfg(all(unix, not(target_os = "macos")))]
-pub const MANAGED_TEMP_ROOT: &str = "/tmp/aft-w";
-
-#[cfg(unix)]
-pub fn task_name(name: &str) -> bool {
-    name.len() == 12
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-}
-
-#[cfg(unix)]
-pub fn provider_root() -> std::path::PathBuf {
-    Path::new(MANAGED_TEMP_ROOT).join("env-provider")
-}
-
-#[cfg(unix)]
-pub fn is_managed(path: &Path) -> bool {
-    let provider_parent = path.parent().is_some_and(|parent| {
-        parent.parent() == Some(provider_root().as_path())
-            && parent
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(task_name)
-    });
-    (path.parent() == Some(Path::new(MANAGED_TEMP_ROOT)) || provider_parent)
-        && path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(task_name)
 }
 
 #[cfg(all(

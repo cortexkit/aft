@@ -1,10 +1,10 @@
 //! Keep a finished command's scratch directory for a while after it exits.
 //!
-//! Each sandboxed command gets its own `$TMPDIR` (`/private/tmp/aft-w/<id>` on
-//! macOS, `/tmp/aft-w/<id>` on Linux). Agents often write a file there in one
-//! shell call and read it with AFT's read tools in the next step, so deleting
-//! the directory the moment the command exits made that read fail. The
-//! directory now stays for [`SCRATCH_RETENTION`] after the command exits.
+//! Each sandboxed command gets its own `$TMPDIR`, a folder below
+//! `managed_temp_root()`. Agents often write a file there in one shell call
+//! and read it with AFT's read tools in the next step, so deleting the
+//! directory the moment the command exits made that read fail. The directory
+//! now stays for [`SCRATCH_RETENTION`] after the command exits.
 //!
 //! The delete time is stored in the task record (`sandbox_temp_delete_at`), so
 //! a restarted daemon that replays the record keeps the same deadline: it

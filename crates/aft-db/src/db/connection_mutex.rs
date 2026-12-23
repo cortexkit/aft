@@ -36,6 +36,8 @@ pub struct DbMutex {
     /// Uses of saved policies that storage maintenance still has to write.
     /// They sit beside the connection so that noting one never waits for it.
     policy_uses: super::remote_exec::PendingPolicyUses,
+    /// How far this process has swept the database's call ledger.
+    ledger_swept: super::call_ledger::SweptThrough,
 }
 
 impl DbMutex {
@@ -43,7 +45,12 @@ impl DbMutex {
         Self {
             inner: Mutex::new(connection),
             policy_uses: Default::default(),
+            ledger_swept: Default::default(),
         }
+    }
+
+    pub(super) fn ledger_swept(&self) -> &super::call_ledger::SweptThrough {
+        &self.ledger_swept
     }
 
     pub fn policy_uses(&self) -> &super::remote_exec::PendingPolicyUses {

@@ -132,6 +132,7 @@ pub use aft_engine::search_state;
 pub use aft_engine::semantic_admission;
 pub use aft_engine::semantic_index;
 pub use aft_engine::setup_plan;
+pub use aft_engine::stale_storage;
 pub use aft_engine::standing_roots;
 pub use aft_engine::symbol_diff;
 pub use aft_engine::synapse_embed;

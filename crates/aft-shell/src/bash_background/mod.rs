@@ -1559,7 +1559,12 @@ pub fn spawn_with_secrets(
                 config.github.shim,
             );
             enter_bash_startup_step(BashStartupStep::Environment);
-            let environment = crate::sandbox_spawn::approved_environment_for_plan(&plan, &env);
+            let mut environment = crate::sandbox_spawn::approved_environment_for_plan(&plan, &env);
+            crate::agent_child_env::cargo_git_fetch::use_git_command(
+                &plan,
+                &workdir,
+                &mut environment,
+            );
             enter_bash_startup_step(BashStartupStep::ControlFiles);
             match crate::sandbox_spawn::prepare_task_payload(
                 &task,

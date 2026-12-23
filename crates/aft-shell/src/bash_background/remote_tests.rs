@@ -6183,7 +6183,7 @@ async fn concurrent_stop_and_registration_of_a_shared_task_never_deadlock() {
         let scope = owner_scope(&format!("stop-registration-race-{round}"));
         let (_daemon, _clock, task_id, _json) =
             saved_due_draining_retry(dir.path(), &scope, u32::MAX).await;
-        let (recovered, errors) =
+        let (recovered, errors, _) =
             BgTaskRegistry::recover_saved_scope_tasks(dir.path(), &scope, &[]);
         assert!(errors.is_empty(), "round {round}: {errors:?}");
         let recovery = recovered.into_iter().next().unwrap();
@@ -6287,7 +6287,7 @@ async fn a_stop_racing_every_replay_metadata_open_still_delivers_one_completion(
         ));
         let (_daemon, _clock, task_id, json) =
             saved_due_draining_retry(dir.path(), &scope, u32::MAX).await;
-        let (recovered, errors) =
+        let (recovered, errors, _) =
             BgTaskRegistry::recover_saved_scope_tasks(dir.path(), &scope, &[]);
         assert!(errors.is_empty(), "{errors:?}");
         let recovery = recovered.into_iter().next().unwrap();
@@ -6375,7 +6375,7 @@ async fn an_unpaused_held_task_is_handed_to_the_project_that_registered_it() {
     let dir = tempfile::tempdir().unwrap();
     let scope = owner_scope("held-handoff");
     let (daemon, _clock, task_id, _json) = saved_due_draining_retry(dir.path(), &scope, 1).await;
-    let (recovered, errors) = BgTaskRegistry::recover_saved_scope_tasks(dir.path(), &scope, &[]);
+    let (recovered, errors, _) = BgTaskRegistry::recover_saved_scope_tasks(dir.path(), &scope, &[]);
     assert!(errors.is_empty(), "{errors:?}");
     assert_eq!(recovered.len(), 1);
     let project = registry();

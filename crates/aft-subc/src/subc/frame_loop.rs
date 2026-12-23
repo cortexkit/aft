@@ -227,6 +227,12 @@ pub(super) async fn run_module_loop_with_task_scopes(
         standing_for_worker.tick();
     });
     let mut next_standing_pass_at = tokio::time::Instant::now();
+    let mut index_upkeep = index_upkeep::IndexUpkeep::start(
+        storage_dir,
+        Arc::clone(&standing_actor),
+        Arc::clone(&executor),
+        startup_ctx.clone(),
+    );
     let (maintenance_tx, mut maintenance_rx) = mpsc::channel::<MaintenanceCompletion>(256);
     // Completions of binds replayed by the identity retry; see
     // `finish_identity_replay`.
@@ -362,6 +368,9 @@ pub(super) async fn run_module_loop_with_task_scopes(
         storage_dir.to_path_buf(),
         connection_file_path.to_path_buf(),
     );
+    // Lets a later `bash.kill_scope` find commands an earlier AFT process
+    // started, without reading every saved record during the call.
+    crate::bash_background::registry::BgTaskRegistry::start_saved_task_scan(storage_dir);
     let mut shell_detaches = tool_provider::ShellDetaches::default();
     let loop_result: Result<ModuleLoopExit, SubcError> = 'module_loop: loop {
         database_waits.prune_stop_fences(|| step_order.oldest_unresolved_owner());
@@ -1854,10 +1863,15 @@ pub(super) async fn run_module_loop_with_task_scopes(
                         .map(|(_, context)| context.bash_background().clone())
                         .collect()
                 });
-                // A busy database slot skips these chores for one tick; both
+                // A busy database slot skips these chores for one tick; all
                 // only spawn their work, and only when it is due.
                 if let Some(db) = shared_app.try_db() {
                     crate::db::write_ledger::maybe_spawn_fold(db.clone());
+                    crate::stale_storage::maybe_spawn(db.clone(), || {
+                        shared_app.try_memory_contexts().map(|contexts| {
+                            contexts.iter().map(|(_, context)| context.config()).collect()
+                        })
+                    });
                     crate::bash_background::persistence::retention::maybe_spawn_retention(
                         db,
                         retention_registries,
@@ -1959,6 +1973,8 @@ pub(super) async fn run_module_loop_with_task_scopes(
                     next_standing_pass_at = tokio::time::Instant::now()
                         + standing::STANDING_MAINTENANCE_INTERVAL;
                 }
+                dispatch_path_metrics.mark_frame_loop_step("IndexUpkeep::request_if_due", "", 0);
+                index_upkeep.request_if_due(now, &live_roots, &pending_binds, &root_channels);
                 if tokio::time::Instant::now() >= next_checkpoint_sweep_at {
                     next_checkpoint_sweep_at = tokio::time::Instant::now() + checkpoint_sweep_interval;
                     if checkpoint_sweep.as_ref().is_none_or(|task| task.is_finished()) {

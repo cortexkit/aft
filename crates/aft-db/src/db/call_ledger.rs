@@ -1308,18 +1308,26 @@ fn reduce_expired_row(conn: &Connection, row: &mut Row, now: i64) -> rusqlite::R
 
 /// A SQL LIMIT bounds the work before collecting any rows.
 pub fn sweep(conn: &Connection, now: i64) -> rusqlite::Result<usize> {
+    sweep_after(conn, now, i64::MIN)
+}
+
+/// [`sweep`] over rows settled after `after` only.
+fn sweep_after(conn: &Connection, now: i64, after: i64) -> rusqlite::Result<usize> {
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
-    let mut stmt = tx.prepare("SELECT carrier,call_key,custodian FROM call_ledger WHERE state='Settled' AND settled_at<=?1 AND (owner IS NULL OR json_extract(late_entry,'$.kind')!='expired') ORDER BY settled_at,carrier,call_key LIMIT ?2")?;
+    let mut stmt = tx.prepare("SELECT carrier,call_key,custodian FROM call_ledger WHERE state='Settled' AND settled_at>?3 AND settled_at<=?1 AND (owner IS NULL OR json_extract(late_entry,'$.kind')!='expired') ORDER BY settled_at,carrier,call_key LIMIT ?2")?;
     let keys = stmt
-        .query_map(params![now - RETENTION_MS, bind_usize(SWEEP_BATCH)?], |r| {
-            Ok((
-                Key {
-                    carrier: r.get(0)?,
-                    call_key: r.get(1)?,
-                },
-                r.get::<_, Option<String>>(2)?,
-            ))
-        })?
+        .query_map(
+            params![now - RETENTION_MS, bind_usize(SWEEP_BATCH)?, after],
+            |r| {
+                Ok((
+                    Key {
+                        carrier: r.get(0)?,
+                        call_key: r.get(1)?,
+                    },
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            },
+        )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     drop(stmt);
     let mut delete =
@@ -1341,6 +1349,39 @@ pub fn sweep(conn: &Connection, now: i64) -> rusqlite::Result<usize> {
     Ok(keys.len())
 }
 
+/// How often the sweep looks at every expired row again (see [`SweptThrough`]).
+const FULL_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// The settle time up to which this process has swept a database.
+///
+/// Reduced entries stay in the ledger until their runner acknowledges them, a
+/// thousand per custodian, and only the row says that it was reduced. Without
+/// this position every sweep would read all of those rows again to find nothing.
+/// A row settles at the current time and expires a day later, so new expired
+/// rows are always after the position. The hourly full sweep covers a clock
+/// that was set back in between.
+#[derive(Debug, Default)]
+pub(crate) struct SweptThrough(parking_lot::Mutex<Option<(i64, std::time::Instant)>>);
+
+impl SweptThrough {
+    /// Where a sweep of rows settled up to `cutoff` starts.
+    fn start(&self, cutoff: i64) -> i64 {
+        self.0
+            .lock()
+            .filter(|(through, full)| *through <= cutoff && full.elapsed() < FULL_SWEEP_INTERVAL)
+            .map_or(i64::MIN, |(through, _)| through)
+    }
+
+    /// Every row settled after `start` and up to `cutoff` is swept.
+    fn finish(&self, start: i64, cutoff: i64) {
+        let mut position = self.0.lock();
+        let full = position
+            .filter(|_| start != i64::MIN)
+            .map_or_else(std::time::Instant::now, |(_, full)| full);
+        *position = Some((cutoff, full));
+    }
+}
+
 /// Remove every expired row, [`SWEEP_BATCH`] at a time, so the ledger stays
 /// bounded however long maintenance didn't run and however many calls were
 /// admitted meanwhile. The shared connection is free between two batches.
@@ -1352,9 +1393,13 @@ pub(crate) fn sweep_backlog(
     wait: std::time::Duration,
 ) -> Result<bool, super::MaintenanceWriteError> {
     let deadline = std::time::Instant::now() + budget;
+    let cutoff = now - RETENTION_MS;
+    let start = db.ledger_swept().start(cutoff);
     loop {
-        let swept = super::patient_maintenance_write(db, wait, |conn| sweep(conn, now))?;
+        let swept =
+            super::patient_maintenance_write(db, wait, |conn| sweep_after(conn, now, start))?;
         if swept < SWEEP_BATCH {
+            db.ledger_swept().finish(start, cutoff);
             return Ok(true);
         }
         if std::time::Instant::now() >= deadline {
@@ -2613,6 +2658,11 @@ pub mod tests {
             epoch: scope.scope_epoch,
         };
         crate::db::access_grants::end_scope_grants(&conn, &origin).unwrap();
+        assert!(!begin_approved(&conn, &key).unwrap());
+        assert_eq!(get(&conn, &key).unwrap().unwrap().state, State::Prepared);
+        // The answer is still refused after retention deleted the scope's row.
+        use crate::db::access_scope_ends::{sweep_on, RETENTION_MS};
+        assert_eq!(sweep_on(&conn, now_ms() + 2 * RETENTION_MS).unwrap(), 1);
         assert!(!begin_approved(&conn, &key).unwrap());
         assert_eq!(get(&conn, &key).unwrap().unwrap().state, State::Prepared);
         let live_scope = ScopeIdentity {

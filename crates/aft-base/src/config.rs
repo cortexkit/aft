@@ -67,8 +67,8 @@ pub const MIN_BASH_WORKER_WAIT_MAX_MS: u64 = 60_000;
 pub const DEFAULT_IDLE_ROOT_TTL_MINUTES: u32 = 30;
 pub const MIN_IDLE_ROOT_TTL_MINUTES: u32 = 5;
 pub const MAX_IDLE_ROOT_TTL_MINUTES: u32 = 30;
-/// Hours without use after which a checkout's in-memory index state is
-/// dropped (`idle.checkout_hours`).
+/// Hours without use after which a checkout's index leaves memory and disk
+/// (`idle.checkout_hours`).
 pub const DEFAULT_IDLE_CHECKOUT_HOURS: u32 = 168;
 pub const MIN_IDLE_CHECKOUT_HOURS: u32 = 1;
 pub const MAX_IDLE_CHECKOUT_HOURS: u32 = 24 * 365;
@@ -136,7 +136,7 @@ pub fn open_config_file(path: &std::path::Path) -> std::io::Result<std::fs::File
 /// `root_ttl_minutes` controls when an unbound root's indexes are evicted.
 /// Reclaimed indexes rebuild on the next request. `checkout_hours` controls
 /// when a checkout that has not been used for that long counts as idle and
-/// drops its in-memory index state; it replaces `views.idle_checkout_hours`.
+/// its index leaves memory and disk; it replaces `views.idle_checkout_hours`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct IdleConfig {

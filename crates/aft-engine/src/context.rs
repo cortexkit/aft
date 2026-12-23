@@ -36,6 +36,7 @@ mod status_bar_todos;
 mod watcher_changes;
 mod watcher_drain_phase;
 mod watcher_slice;
+use git_entry::{git_entry_signature, GitEntrySignature};
 use status_bar_todos::StatusBarTodos;
 #[doc(hidden)]
 pub use watcher_changes::{BashChanges, WatcherCountersHandle};
@@ -84,6 +85,7 @@ mod edit_diagnostics;
 #[path = "context_executor.rs"]
 mod executor_adapter;
 pub mod external_checkouts;
+mod git_entry;
 #[path = "context_index_host.rs"]
 mod index_host;
 mod status_debounce;
@@ -1982,24 +1984,6 @@ const _: fn() = || {
     assert_send::<crate::semantic_index::EmbeddingModel>();
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum GitEntryKind {
-    Missing,
-    File,
-    Directory,
-    Other,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct GitEntrySignature {
-    kind: GitEntryKind,
-    modified: Option<SystemTime>,
-    /// A `.git` entry replaced within one tick of the filesystem clock keeps
-    /// its kind and modification time; only its identity shows that it is a
-    /// different entry.
-    identity: crate::file_identity::FileIdentity,
-}
-
 #[derive(Clone, Debug)]
 struct WorktreeBridgeCacheEntry {
     git_entry: GitEntrySignature,
@@ -2010,32 +1994,6 @@ struct WorktreeBridgeCacheEntry {
 struct ReadonlyArtifactCacheKey {
     record: Option<crate::root_identity::RecordStamp>,
     key: String,
-}
-
-fn git_entry_signature(project_root: &Path) -> GitEntrySignature {
-    match crate::file_identity::symlink_metadata(&project_root.join(".git")) {
-        Ok((metadata, identity)) => GitEntrySignature {
-            kind: if metadata.file_type().is_file() {
-                GitEntryKind::File
-            } else if metadata.file_type().is_dir() {
-                GitEntryKind::Directory
-            } else {
-                GitEntryKind::Other
-            },
-            modified: metadata.modified().ok(),
-            identity,
-        },
-        Err(error) if error.kind() == io::ErrorKind::NotFound => GitEntrySignature {
-            kind: GitEntryKind::Missing,
-            modified: None,
-            identity: crate::file_identity::FileIdentity::Unavailable,
-        },
-        Err(_) => GitEntrySignature {
-            kind: GitEntryKind::Other,
-            modified: None,
-            identity: crate::file_identity::FileIdentity::Unavailable,
-        },
-    }
 }
 
 struct WatcherRuntimeIdentity {
@@ -4324,7 +4282,8 @@ impl AppContext {
         git_common_dir: Option<&Path>,
         timings: &mut crate::root_identity::key::ArtifactCacheKeyTimings,
     ) -> Result<Option<String>, crate::root_identity::key::ArtifactCacheKeyProbeError> {
-        {
+        use crate::root_identity::key::bind_git;
+        if bind_git::can_reuse_key(&self.degraded_reasons.lock()) {
             let waiting = Instant::now();
             let keys = self.configure_artifact_cache_keys.lock();
             timings.context_memo_wait += waiting.elapsed();
@@ -4362,18 +4321,18 @@ impl AppContext {
             .fetch_add(1, Ordering::SeqCst);
         let waiting = Instant::now();
         let mut verified = self.configure_artifact_cache_keys.lock();
-        verified.insert(
-            (storage_root.to_path_buf(), canonical_root.to_path_buf()),
-            key.clone(),
-        );
-        verified.insert(
-            (storage_root.to_path_buf(), raw_root.to_path_buf()),
-            key.clone(),
-        );
         let mut keys = self.artifact_cache_keys.lock();
         timings.context_memo_wait += waiting.elapsed();
-        keys.insert(canonical_root.to_path_buf(), key.clone());
-        keys.insert(raw_root.to_path_buf(), key.clone());
+        // A saved key can serve reads but cannot certify the next configure.
+        for root in [canonical_root, raw_root] {
+            keys.insert(root.to_path_buf(), key.clone());
+            let slot = (storage_root.to_path_buf(), root.to_path_buf());
+            if timings.retained_after_timeout {
+                verified.remove(&slot);
+            } else {
+                verified.insert(slot, key.clone());
+            }
+        }
         Ok(Some(key))
     }
 
@@ -5945,9 +5904,8 @@ impl AppContext {
 
     /// The bound root's artifact identity was provisional at its last bind
     /// (aft.db was busy or Git was unreadable), so its indexes cannot serve.
-    /// A busy aft.db is retried in the background
-    /// ([`crate::provisional_identity_retry`]); an unreadable Git identity
-    /// waits for the next bind.
+    /// A busy aft.db or a Git timeout is retried in the background. Other
+    /// Git failures wait for the next bind.
     pub fn artifact_identity_provisional(&self) -> bool {
         self.artifact_identity_provisional_reason().is_some()
     }
@@ -9571,9 +9529,6 @@ mod readonly_artifact_cache_key_tests {
         );
     }
 }
-
-#[cfg(test)]
-mod git_entry_signature_tests {}
 
 #[cfg(test)]
 mod subc_lifecycle_admission_tests {

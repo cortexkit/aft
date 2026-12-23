@@ -212,3 +212,71 @@ fn a_checkout_that_only_publishes_vectors_moves_its_own_index_forward() {
         assert!(checkout.generations_behind(newest) < FAR_BEHIND);
     }
 }
+
+#[test]
+fn upkeep_moves_idle_readers_and_reclaims_what_they_kept_after_the_last_publication() {
+    use crate::data_layer::checkout::{StorageUpkeep, UpkeepRequest};
+
+    let family = worktrees();
+    let (busy, idle) = (&family.busy, &family.idle);
+    // Neither a checkout only workers bind nor a meaning search follows
+    // publications until it is far behind.
+    idle.set_background_refresh(false);
+    let plane = read_meaning(busy);
+    for revision in 0..3 {
+        publish_and_fold(busy, revision);
+    }
+    let (named, on_disk) = segments_after_reclaim(busy.checkout());
+    assert!(on_disk > named, "the idle readers keep {on_disk} segments");
+
+    StorageUpkeep::default().run(&UpkeepRequest {
+        storage: &family._sandbox.path().join("store"),
+        in_use: &[],
+        keep_for: Duration::from_secs(3600),
+        project_keep_for: &|_| None,
+        now: std::time::SystemTime::now(),
+    });
+    let dir = busy.checkout().family_dir().join("segments");
+    let left = std::fs::read_dir(dir).unwrap().count();
+    assert_eq!(left, named);
+    let newest = busy
+        .checkout()
+        .vector_parts()
+        .family
+        .newest_generation()
+        .unwrap();
+    assert_eq!(plane.generations_behind(newest), 0);
+    let view = idle.view().unwrap();
+    let query = aft_store::text::plan_pattern("original", false).unwrap();
+    let found = view
+        .text_candidates(&query, aft_store::text::Scope::All)
+        .unwrap();
+    assert_eq!(found, [b"lib.rs".to_vec()]);
+}
+
+#[test]
+fn changes_of_a_checkout_retired_while_bound_are_built_and_published() {
+    let family = worktrees();
+    let busy = &family.busy;
+    let store = busy.checkout().vector_parts().family;
+    let id = aft_store::ids::CheckoutId::from_digest(Digest128::of(
+        busy.root().as_os_str().as_encoded_bytes(),
+    ));
+    assert!(store.has_publication(id));
+    let _ = store
+        .try_write()
+        .unwrap()
+        .unwrap()
+        .publish(&aft_store::family::Publication {
+            retire_checkouts: vec![id],
+            ..Default::default()
+        })
+        .unwrap();
+    std::fs::write(busy.root().join("lib.rs"), "pub fn edited() {}\n").unwrap();
+    busy.checkout().record_paths(&[b"lib.rs".to_vec()]).unwrap();
+    busy.checkout().refresh_callgraph().unwrap();
+    assert!(busy.work.maybe_publish(Publish::Always, true));
+    wait_until(|| !busy.work.running());
+    assert!(store.has_publication(id));
+    assert_eq!(busy.checkout().changed_paths(), 0);
+}

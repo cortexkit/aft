@@ -1,9 +1,16 @@
 [
   {
-    "name": "OpenAI Codex patch format description",
+    "name": "OpenAI Codex patch format description, and the model for the patch parser in aft-edit",
     "version": "2025",
     "license": "Apache-2.0",
     "source": "https://github.com/openai/codex",
     "text_file": "codex.txt"
+  },
+  {
+    "name": "oh-my-opencode descriptions of the two code pattern tools",
+    "version": "2025-12-24",
+    "license": "MIT",
+    "source": "https://github.com/code-yeongyu/oh-my-opencode",
+    "text_file": "oh-my-opencode.txt"
   }
 ]

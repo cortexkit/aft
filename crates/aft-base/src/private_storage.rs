@@ -62,6 +62,55 @@ pub fn create_dir(path: &Path) -> io::Result<()> {
     builder.create(path)
 }
 
+/// A newly created temporary directory with an unpredictable name and
+/// owner-only permissions, removed on drop unless [`PrivateTempDir::keep`]
+/// is called first.
+///
+/// Each instance owns a folder nobody else created: creation never adopts an
+/// existing directory and never follows a link left at a chosen name.
+#[derive(Debug)]
+pub struct PrivateTempDir {
+    inner: tempfile::TempDir,
+}
+
+impl PrivateTempDir {
+    pub fn path(&self) -> &Path {
+        self.inner.path()
+    }
+
+    /// Leave the directory and its contents on disk, returning its path.
+    pub fn keep(self) -> PathBuf {
+        self.inner.keep()
+    }
+
+    /// Remove the directory and everything inside it now.
+    pub fn close(self) -> io::Result<()> {
+        self.inner.close()
+    }
+}
+
+/// Create a private temporary directory inside `parent` with a random suffix
+/// on `prefix` and mode 0700 on Unix independent of umask.
+pub fn create_temp_dir_in(parent: &Path, prefix: &str) -> io::Result<PrivateTempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(prefix);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(DIR_MODE));
+    }
+    let inner = builder.tempdir_in(parent)?;
+    #[cfg(unix)]
+    {
+        // `mkdir` applies umask to the requested mode, which can narrow 0700
+        // but never widen it, so setting exact 0700 afterwards never exposes
+        // the directory to other accounts.
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(inner.path(), fs::Permissions::from_mode(DIR_MODE))?;
+    }
+    Ok(PrivateTempDir { inner })
+}
+
 pub fn options() -> OpenOptions {
     #[allow(unused_mut)]
     let mut options = OpenOptions::new();
@@ -114,6 +163,12 @@ pub fn create(path: impl AsRef<Path>) -> io::Result<File> {
 
 pub fn write(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> io::Result<()> {
     create(path)?.write_all(contents.as_ref())
+}
+
+/// Create a new file for writing with mode 0600 on Unix, failing rather than
+/// truncating or following an existing file or symlink at `path`.
+pub fn create_new_file(path: impl AsRef<Path>) -> io::Result<File> {
+    options().write(true).create_new(true).open(path)
 }
 
 /// Open a storage root and protect its immediate domains, without traversing
@@ -683,5 +738,125 @@ mod sqlite_uri_tests {
                 r"\\server\share\db.sqlite"
             )))
         );
+    }
+}
+
+#[cfg(test)]
+mod temp_dir_tests {
+    use super::*;
+
+    fn entries(path: &Path) -> Vec<PathBuf> {
+        fs::read_dir(path)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect()
+    }
+
+    #[test]
+    fn temp_dirs_have_expected_mode_and_names() {
+        let parent = tempfile::tempdir().unwrap();
+        let first = create_temp_dir_in(parent.path(), "aft-private-unit-").unwrap();
+        let second = create_temp_dir_in(parent.path(), "aft-private-unit-").unwrap();
+        assert_ne!(first.path(), second.path());
+        for dir in [&first, &second] {
+            assert_eq!(dir.path().parent(), Some(parent.path()));
+            assert!(dir
+                .path()
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("aft-private-unit-"));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(
+                    fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777,
+                    0o700
+                );
+            }
+        }
+        fs::create_dir(first.path().join("nested")).unwrap();
+        fs::write(first.path().join("nested/out.bin"), b"bytes").unwrap();
+        let first_path = first.path().to_path_buf();
+        let second_path = second.path().to_path_buf();
+        drop(first);
+        assert!(!first_path.exists());
+        drop(second);
+        assert!(!second_path.exists());
+        assert!(entries(parent.path()).is_empty());
+    }
+
+    #[test]
+    fn temp_dir_drop_removes_files_on_error_return_and_keep_preserves_them() {
+        let parent = tempfile::tempdir().unwrap();
+        let mut failed_path = PathBuf::new();
+        let result: io::Result<()> = (|| {
+            let dir = create_temp_dir_in(parent.path(), "aft-err-unit-")?;
+            failed_path = dir.path().to_path_buf();
+            fs::write(dir.path().join("partial.txt"), b"partial")?;
+            Err(io::Error::other("simulated failure"))
+        })();
+        assert!(result.is_err());
+        assert!(!failed_path.as_os_str().is_empty());
+        assert!(!failed_path.exists());
+        assert!(entries(parent.path()).is_empty());
+
+        let dir = create_temp_dir_in(parent.path(), "aft-keep-unit-").unwrap();
+        fs::write(dir.path().join("kept.txt"), b"kept").unwrap();
+        let kept_dir = dir.path().to_path_buf();
+        let returned = dir.keep();
+        assert_eq!(returned, kept_dir);
+        assert_eq!(
+            fs::read_to_string(kept_dir.join("kept.txt")).unwrap(),
+            "kept"
+        );
+
+        let closing = create_temp_dir_in(parent.path(), "aft-close-unit-").unwrap();
+        let closing_path = closing.path().to_path_buf();
+        closing.close().unwrap();
+        assert!(!closing_path.exists());
+
+        fs::remove_dir_all(kept_dir).unwrap();
+        assert!(entries(parent.path()).is_empty());
+    }
+
+    #[test]
+    fn create_new_file_refuses_existing_targets() {
+        let parent = tempfile::tempdir().unwrap();
+        let path = parent.path().join("fresh.txt");
+        {
+            let mut file = create_new_file(&path).unwrap();
+            file.write_all(b"first").unwrap();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        let error = create_new_file(&path).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "first");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link = parent.path().join("link.txt");
+            symlink(&path, &link).unwrap();
+            let error = create_new_file(&link).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+            assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+            assert_eq!(fs::read_to_string(&path).unwrap(), "first");
+
+            let missing_target = parent.path().join("never-created.txt");
+            let dangling = parent.path().join("dangling.txt");
+            symlink(&missing_target, &dangling).unwrap();
+            let error = create_new_file(&dangling).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+            assert!(!missing_target.exists());
+            assert!(fs::symlink_metadata(&dangling).unwrap().is_symlink());
+        }
     }
 }

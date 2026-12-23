@@ -2,7 +2,7 @@ import { bashToolDescription, unknownDisabledTools } from "@cortexkit/aft-bridge
 import type { ToolDefinition } from "@opencode-ai/plugin";
 
 import { type AftConfig, resolveBashConfig, resolvedDisabledTools } from "./config.js";
-import { normalizeToolMap } from "./normalize-schemas.js";
+import { prepareToolMap } from "./normalize-schemas.js";
 import { astTools } from "./tools/ast.js";
 import { conflictTools } from "./tools/conflicts.js";
 import {
@@ -151,7 +151,7 @@ export function buildAftToolDefinitions(
   onUnknownDisabled?: (names: readonly string[]) => void,
 ): Record<string, ToolDefinition> {
   const disabled = resolvedDisabledTools(config);
-  const allTools = normalizeToolMap(
+  const allTools = prepareToolMap(
     {
       ...hoistedTools(ctx),
       ...readingTools(ctx),
