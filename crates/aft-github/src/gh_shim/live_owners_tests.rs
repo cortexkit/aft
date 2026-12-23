@@ -720,7 +720,7 @@ fn a_list_in_flight_when_the_capability_goes_away_does_not_turn_live_mode_on() {
 }
 
 #[test]
-fn a_file_the_daemon_never_wrote_is_removed_while_the_signed_list_decides() {
+fn a_file_the_daemon_never_wrote_goes_once_service_connections_says_so() {
     let temp = tempfile::tempdir().unwrap();
     let owners = for_root(temp.path());
     let path = temp.path().join(FILE_NAME);
@@ -729,6 +729,10 @@ fn a_file_the_daemon_never_wrote_is_removed_while_the_signed_list_decides() {
         r#"{"format_version":1,"generation":1,"repositories":{}}"#,
     )
     .unwrap();
+    // Another AFT process can have learned it from Service Connections.
+    owners.restore_file();
+    assert!(path.exists());
+    owners.described(owners.describe_started(), false);
     owners.restore_file();
     assert!(!path.exists());
 }

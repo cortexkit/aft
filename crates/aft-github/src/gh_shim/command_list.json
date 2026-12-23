@@ -44,15 +44,7 @@
       {"tuple": "variable set", "platform": ["macos", "linux"], "rationale": "Changes a setting that workflows read."},
       {"tuple": "extension install", "platform": ["macos", "linux"], "rationale": "Installs a program that later runs with the person's own login."},
       {"tuple": "extension upgrade", "platform": ["macos", "linux"], "rationale": "Replaces a program that runs with the person's own login."},
-      {"tuple": "extension remove", "platform": ["macos", "linux"], "rationale": "Removes a program from the person's computer."},
-      {"tuple": "stack merge", "platform": ["macos", "linux"], "rationale": "Merges a whole stack of pull requests, like merging a single one."},
-      {"tuple": "stack submit", "platform": ["macos", "linux"], "rationale": "The gh-stack extension writes to GitHub with the person's own login and not as the bot, so the person must ask for it."},
-      {"tuple": "stack sync", "platform": ["macos", "linux"], "rationale": "The gh-stack extension writes to GitHub with the person's own login and not as the bot, so the person must ask for it."},
-      {"tuple": "stack link", "platform": ["macos", "linux"], "rationale": "The gh-stack extension writes to GitHub with the person's own login and not as the bot, so the person must ask for it."},
-      {"tuple": "stack unstack", "platform": ["macos", "linux"], "rationale": "The gh-stack extension writes to GitHub with the person's own login and not as the bot, so the person must ask for it."},
-      {"tuple": "stack delete", "platform": ["macos", "linux"], "rationale": "The gh-stack extension writes to GitHub with the person's own login and not as the bot, so the person must ask for it."},
-      {"tuple": "stack checkout", "platform": ["macos", "linux"], "rationale": "The gh-stack extension writes to GitHub with the person's own login and not as the bot, so the person must ask for it."},
-      {"tuple": "stack push", "platform": ["macos", "linux"], "rationale": "The gh-stack extension writes to GitHub with the person's own login and not as the bot, so the person must ask for it."}
+      {"tuple": "extension remove", "platform": ["macos", "linux"], "rationale": "Removes a program from the person's computer."}
     ],
     "mechanical": [
       {"tuple": "issue view", "platform": ["macos", "linux"], "rationale": "Only reads."},
@@ -66,18 +58,7 @@
       {"tuple": "repo clone", "platform": ["macos", "linux"], "rationale": "Reads from GitHub and writes only to the local disk."},
       {"tuple": "repo view", "platform": ["macos", "linux"], "rationale": "Only reads."},
       {"tuple": "variable list", "platform": ["macos", "linux"], "rationale": "Only reads."},
-      {"tuple": "extension list", "platform": ["macos", "linux"], "rationale": "Lists the programs that are installed on this computer."},
-      {"tuple": "stack view", "platform": ["macos", "linux"], "rationale": "Works on the local copy and reads from GitHub, without writing to GitHub."},
-      {"tuple": "stack switch", "platform": ["macos", "linux"], "rationale": "Works on the local copy and reads from GitHub, without writing to GitHub."},
-      {"tuple": "stack up", "platform": ["macos", "linux"], "rationale": "Works on the local copy and reads from GitHub, without writing to GitHub."},
-      {"tuple": "stack down", "platform": ["macos", "linux"], "rationale": "Works on the local copy and reads from GitHub, without writing to GitHub."},
-      {"tuple": "stack top", "platform": ["macos", "linux"], "rationale": "Works on the local copy and reads from GitHub, without writing to GitHub."},
-      {"tuple": "stack bottom", "platform": ["macos", "linux"], "rationale": "Works on the local copy and reads from GitHub, without writing to GitHub."},
-      {"tuple": "stack trunk", "platform": ["macos", "linux"], "rationale": "Works on the local copy and reads from GitHub, without writing to GitHub."},
-      {"tuple": "stack rebase", "platform": ["macos", "linux"], "rationale": "Works on the local copy and reads from GitHub, without writing to GitHub."},
-      {"tuple": "stack modify", "platform": ["macos", "linux"], "rationale": "Works on the local copy and reads from GitHub, without writing to GitHub."},
-      {"tuple": "stack init", "platform": ["macos", "linux"], "rationale": "Works on the local copy and reads from GitHub, without writing to GitHub."},
-      {"tuple": "stack add", "platform": ["macos", "linux"], "rationale": "Works on the local copy and reads from GitHub, without writing to GitHub."}
+      {"tuple": "extension list", "platform": ["macos", "linux"], "rationale": "Lists the programs that are installed on this computer."}
     ]
   },
   "api_rules": [

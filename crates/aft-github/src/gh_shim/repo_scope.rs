@@ -1,4 +1,4 @@
-use super::{gh_repo_env, Path, TargetRepository};
+use super::{gh_repo_env, OsString, Path, TargetRepository};
 
 /// Where a repository address points, read as upstream `gh` reads it.
 #[derive(Debug, Eq, PartialEq)]
@@ -140,4 +140,28 @@ pub(super) fn redirected_stdin() -> bool {
 pub(super) fn redirected_stdin() -> bool {
     // The signed rows that use redirected stdin support macOS and Linux only.
     false
+}
+
+pub(super) fn explicit_repo(args: &[OsString]) -> Option<String> {
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let value = arg.to_str()?;
+        if value == "--repo" || value == "-R" {
+            return args.next()?.to_str().map(str::to_string);
+        }
+        if let Some(repository) = attached_repo_value(value) {
+            return Some(repository.to_string());
+        }
+    }
+    None
+}
+
+/// The value of `--repo=<r>`, or of the shorthand spelling upstream `gh`
+/// also accepts, `-R=<r>`. The glued `-R<r>` form is not read: a comment body
+/// such as `-Really?` would otherwise be taken for a repository.
+pub(super) fn attached_repo_value(value: &str) -> Option<&str> {
+    value
+        .strip_prefix("--repo=")
+        .or_else(|| value.strip_prefix("-R="))
+        .filter(|repository| !repository.is_empty())
 }

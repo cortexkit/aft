@@ -127,11 +127,11 @@ fn remotes(cwd: &Path) -> Option<Vec<Remote>> {
         let Some((name, url)) = line.split_once('\t') else {
             continue;
         };
-        let url = url.trim_end_matches(" (fetch)").trim_end_matches(" (push)");
-        // An address that is no repository at all can't be one `gh` takes.
-        let Some(repository) = Named::read(url) else {
-            continue;
-        };
+        // A partial clone adds its filter behind the kind.
+        let end = [" (fetch)", " (push)"]
+            .iter()
+            .find_map(|kind| url.rfind(kind));
+        let repository = Named::remote(&url[..end.unwrap_or(url.len())]);
         match remotes.iter_mut().find(|remote| remote.name == name) {
             None => remotes.push(Remote {
                 name: name.to_string(),

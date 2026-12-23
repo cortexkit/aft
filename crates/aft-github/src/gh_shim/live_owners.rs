@@ -428,13 +428,7 @@ impl LiveOwners {
         known::any(&state.view, &state.known)
     }
 
-    /// Whether this repository is known to have a bot, or may have one.
-    pub(crate) fn knows_bot_of(&self, repository: &str) -> bool {
-        let state = self.state();
-        known::bot_of(&state.view, &state.known, repository) != known::Bot::None
-    }
-
-    /// The same, where it is known by its name.
+    /// Whether this repository is known by its name to have a bot.
     pub(crate) fn names_bot_of(&self, repository: &str) -> bool {
         let state = self.state();
         let names = |list: &OwnerList| list.owner(repository).is_some();

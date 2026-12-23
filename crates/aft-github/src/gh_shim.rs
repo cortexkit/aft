@@ -102,7 +102,9 @@ use bypass_audit::{append_bypass_audit, append_bypass_audit_record, append_label
 use captured_dispatch::run_captured_protected;
 #[cfg(test)]
 use captured_dispatch::{captured_plan, captured_rung_refusal};
-use repo_scope::{canonical_repository_key, valid_repository_component};
+use repo_scope::{
+    attached_repo_value, canonical_repository_key, explicit_repo, valid_repository_component,
+};
 use rung_cache::{load_rung_record, write_rung_record_silently, RungRecord, RungRecordProvenance};
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 use speech_policy::validate_speech_policy;
@@ -5577,30 +5579,6 @@ fn declared_review_event(value: &str) -> Option<&'static str> {
         "--request-changes" => Some("REQUEST_CHANGES"),
         _ => None,
     }
-}
-
-fn explicit_repo(args: &[OsString]) -> Option<String> {
-    let mut args = args.iter();
-    while let Some(arg) = args.next() {
-        let value = arg.to_str()?;
-        if value == "--repo" || value == "-R" {
-            return args.next()?.to_str().map(str::to_string);
-        }
-        if let Some(repository) = attached_repo_value(value) {
-            return Some(repository.to_string());
-        }
-    }
-    None
-}
-
-/// The value of `--repo=<r>`, or of the shorthand spelling upstream `gh`
-/// also accepts, `-R=<r>`. The glued `-R<r>` form is not read: a comment body
-/// such as `-Really?` would otherwise be taken for a repository.
-fn attached_repo_value(value: &str) -> Option<&str> {
-    value
-        .strip_prefix("--repo=")
-        .or_else(|| value.strip_prefix("-R="))
-        .filter(|repository| !repository.is_empty())
 }
 
 /// The repository when the command names none itself: `GH_REPO`, else the

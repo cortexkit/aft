@@ -40,6 +40,13 @@ the checkout (the choice of `gh repo set-default`, then the remotes `upstream`,
 `github` and `origin`). A command that acts on an account, such as `repo create`,
 follows the checkout.
 
+A write counts as aimed at a repository with a bot when any of its arguments
+names one: a link, `owner/name`, an API path or the value of any flag. In a
+checkout of such a repository only `-R` or `GH_REPO` can aim a write elsewhere.
+A link or an API path to another repository doesn't. `gh repo` ignores `GH_REPO`,
+so there it counts only together with the same repository as an argument. An alias
+counts as the command it stands for, and the shim runs no alias where a bot is.
+
 - **The repository has a bot:** everything below applies as with `true`. This
   also holds when the bot belongs to another agent: reads work, writes are
   refused.
@@ -48,14 +55,22 @@ follows the checkout.
 - **`gh` would take a repository with a bot, but the checkout's `origin` is
   another one:** a write is refused and names the `GH_REPO` to use, because the
   governed path reads `origin`.
+- **The shim can't tell which repository a write is for:** it is refused, and
+  the refusal says to name the repository with `GH_REPO`. If that one has no bot,
+  the command then runs as usual. This happens for a GraphQL mutation or a
+  `repositories/<id>` endpoint outside a checkout with a bot, for a `-R` that is
+  no `owner/name`, and for a remote whose SSH host alias hides github.com while
+  its path is that of a repository with a bot.
 
 A repository is **known to have a bot** when the last complete list from Service
 Connections names it. AFT keeps that list on disk, in `gh-live-owners.json`, so
 it holds right after a restart of either side. A missing or refused answer
 changes nothing. If Service Connections stops offering the list, the last one
 moves to `gh-known-bots.json`; writes to its repositories are refused until a
-list arrives. If the record is damaged, writes are refused everywhere until
-then. If there never was a list, every command runs as usual.
+list arrives. If the record is missing in such a shell, damaged or can't be read,
+writes are refused everywhere until then. They are also refused while Service
+Connections offers the list but hasn't delivered one. If it never offered one,
+AFT leaves the shim off and every command runs as usual.
 
 Only a newer list disconnects a bot. Service Connections can be behind for some
 seconds after it starts, so a list older than the last one must come again after
@@ -64,8 +79,20 @@ a minute before it takes a repository out.
 Every start of a command asks for changes. Outside a repository with a bot it
 waits at most 250 ms for the answer; a later answer counts for the next command.
 
-A `gh` call that names no repository the shim can read, such as a GraphQL
-mutation by node ID, counts as aimed at the checkout it runs in.
+Four limits remain:
+
+- Until AFT has its first answer from Service Connections, commands run under
+  your own GitHub login.
+- A shell that started before the first bot was connected has no shim until it
+  ends.
+- A repository that was renamed or transferred is known only by its current name,
+  so a write that uses the old one runs under your own login.
+- The shim sees only the command line. What an extension sends to GitHub by
+  itself outside a checkout with a bot goes out under your own login.
+
+A shell or tool that AFT marks as a worker's never runs `gh` under your login. It
+reads and writes only as the bot. `gh auth git-credential` works when git calls
+it.
 
 On Windows an unset `github.shim` leaves the shim off, because bots cannot write
 there yet.
@@ -369,7 +396,7 @@ built-in list has every row, except those refused as destructive.
 | `api` PUT and DELETE `/repos/*/*/private-vulnerability-reporting` | ADMINISTRATION-AS-OPERATOR | v19 |
 | `release edit`, `release upload` | ADMINISTRATION | v13 |
 | `cache delete` | ADMINISTRATION | v32 |
-| `extension install`, `extension upgrade`, `extension remove`, `stack merge` and the `gh stack` commands that write | ADMINISTRATION | v22 |
+| `extension install`, `extension upgrade`, `extension remove` | ADMINISTRATION | v22 |
 | `api` POST `/repos/*/*/rulesets`, PUT `/repos/*/*/rulesets/*` | ADMINISTRATION | v1 (any administration rule) |
 | `api` PUT `/repos/*/*/actions/permissions` and its `workflow`, `fork-pr-contributor-approval` and `fork-pr-workflows-private-repos` settings | listed as ADMINISTRATION, but refused (see below) | — |
 | `api` PUT and DELETE `/repos/*/*/branches/*/protection` | ADMINISTRATION | v13 |

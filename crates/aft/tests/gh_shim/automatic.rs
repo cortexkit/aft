@@ -6,6 +6,9 @@ use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::process::{Output, Stdio};
 
+#[path = "automatic_targets.rs"]
+mod targets;
+
 struct Shell {
     root: tempfile::TempDir,
     /// A daemon that accepts a connection and never answers.

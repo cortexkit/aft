@@ -305,5 +305,11 @@ pub(super) fn gh_not_found() -> i32 {
 }
 
 #[cfg(test)]
+#[path = "automatic_record_tests.rs"]
+mod record_tests;
+#[cfg(test)]
+#[path = "automatic_target_tests.rs"]
+mod target_tests;
+#[cfg(test)]
 #[path = "automatic_tests.rs"]
 mod tests;

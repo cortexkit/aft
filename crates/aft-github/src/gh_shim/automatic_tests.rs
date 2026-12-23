@@ -4,20 +4,20 @@ use super::super::live_owners::{for_root, forget_for_test, OwnerList, OwnerView,
 use super::super::speech_policy_tests::{Env, RunWithFixture};
 use super::*;
 
-const REPO: &str = "example/project";
-const OTHER_REPO: &str = "example/other";
+pub(super) const REPO: &str = "example/project";
+pub(super) const OTHER_REPO: &str = "example/other";
 const BOT: &str = "agent-one";
 const KNOWN_FILE: &str = "gh-known-bots.json";
 
-fn os(args: &[&str]) -> Vec<OsString> {
+pub(super) fn os(args: &[&str]) -> Vec<OsString> {
     args.iter().map(OsString::from).collect()
 }
 
-fn comment_on(repository: &str) -> Vec<OsString> {
+pub(super) fn comment_on(repository: &str) -> Vec<OsString> {
     os(&["issue", "comment", "7", "--repo", repository, "--body", "x"])
 }
 
-fn list(generation: u64, repositories: &[&str]) -> OwnerList {
+pub(super) fn list(generation: u64, repositories: &[&str]) -> OwnerList {
     let rows: Vec<_> = repositories
         .iter()
         .map(|repository| json!({"repository":repository,"agent_id":BOT,"app_handle_id":"app"}))
@@ -27,13 +27,13 @@ fn list(generation: u64, repositories: &[&str]) -> OwnerList {
 
 /// A computer without a signed list and with an empty configuration, in a shell
 /// that got the shim because a bot is connected.
-struct Automatic {
-    fixture: RunWithFixture,
+pub(super) struct Automatic {
+    pub(super) fixture: RunWithFixture,
     _env: [Env; 3],
 }
 
 impl Automatic {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let fixture = RunWithFixture::new(&super::super::tests::fixture_manifest());
         let root = &fixture.paths.root;
         fs::remove_dir_all(root).unwrap();
@@ -52,24 +52,24 @@ impl Automatic {
         Self { fixture, _env: env }
     }
 
-    fn root(&self) -> &Path {
+    pub(super) fn root(&self) -> &Path {
         &self.fixture.paths.root
     }
 
     /// Service Connections answers with this list.
-    fn answers(&self, list: OwnerList) {
+    pub(super) fn answers(&self, list: OwnerList) {
         let owners = for_root(self.root());
         owners.described(owners.describe_started(), true);
         owners.list_read(owners.read_started(), Ok(list));
     }
 
     /// AFT starts again and has only its files.
-    fn restart(&self) {
+    pub(super) fn restart(&self) {
         forget_for_test(self.root());
         for_root(self.root()).restore_file();
     }
 
-    fn route(&self, args: &[OsString], cwd: &Path) -> &'static str {
+    pub(super) fn route(&self, args: &[OsString], cwd: &Path) -> &'static str {
         match route(args, &self.fixture.paths, cwd) {
             None => "setting",
             Some(Route::Plain) => "plain",
@@ -82,7 +82,7 @@ impl Automatic {
 
 /// Run a command as the shim does: its exit code, whether it reached the real
 /// `gh`, and what the shim itself wrote.
-fn run_command(args: &[OsString]) -> (i32, bool, Vec<String>) {
+pub(super) fn run_command(args: &[OsString]) -> (i32, bool, Vec<String>) {
     let (_capture, lines) = capture_refusals_for_test();
     let native = Cell::new(false);
     let status = run_with(
@@ -97,17 +97,17 @@ fn run_command(args: &[OsString]) -> (i32, bool, Vec<String>) {
     (status, native.get(), lines)
 }
 
-fn untouched() -> (i32, bool, Vec<String>) {
+pub(super) fn untouched() -> (i32, bool, Vec<String>) {
     (0, true, Vec::new())
 }
 
-fn refused(args: &[OsString]) -> String {
+pub(super) fn refused(args: &[OsString]) -> String {
     let (status, native, lines) = run_command(args);
     assert_eq!((status, native), (REFUSAL_EXIT_STATUS, false), "{args:?}");
     lines.concat()
 }
 
-fn unread_text(repository: &str) -> String {
+pub(super) fn unread_text(repository: &str) -> String {
     format!("gh-shim: gh_shim_unbound_target: AFT could not read from Service Connections which bot belongs to {repository}, so `issue comment` is refused, also with GH_SHIM_BYPASS=operator. Start the command again, and tell the operator if it repeats.")
 }
 
@@ -115,7 +115,9 @@ fn unread_text(repository: &str) -> String {
 fn without_a_setting_only_a_repository_with_a_bot_is_governed() {
     let _lock = crate::test_env::process_env_lock();
     let computer = Automatic::new();
-    assert_eq!(run_command(&comment_on(REPO)), untouched(), "nothing known");
+    // AFT marks a shell only when it knows a bot, so a missing record means that
+    // this shell doesn't find it.
+    assert_eq!(refused(&comment_on(REPO)), unread_text(REPO));
     computer.answers(list(0, &[]));
     assert_eq!(run_command(&comment_on(REPO)), untouched(), "no bot at all");
 
@@ -238,12 +240,19 @@ fn a_damaged_record_is_no_proof_that_there_was_no_bot() {
         computer.answers(list(1, &[OTHER_REPO]));
         assert_eq!(run_command(&comment_on(REPO)), untouched());
     }
-    // Service Connections decides, but AFT never got a list from it.
+    // Service Connections decides, but AFT never got a list from it. New shells
+    // get the shim then, because any repository may have a bot.
     let computer = Automatic::new();
     let owners = for_root(computer.root());
     owners.described(owners.describe_started(), true);
-    computer.restart();
-    assert_eq!(owners.view(), OwnerView::Live(None));
+    for restarted in [false, true] {
+        if restarted {
+            computer.restart();
+        }
+        assert!(for_root(computer.root()).knows_a_bot());
+        assert_eq!(refused(&comment_on(REPO)), unread_text(REPO));
+    }
+    computer.answers(list(0, &[]));
     assert_eq!(run_command(&comment_on(REPO)), untouched());
 }
 
@@ -342,19 +351,41 @@ fn git(cwd: &Path, args: &[&str]) {
     assert!(status.success(), "{args:?}");
 }
 
-/// A worker without a jail runs the real `gh` today when nobody set the shim.
-/// That stays, except where a bot is connected.
+/// A worker writes and reads only as the bot, also where none is connected.
 #[test]
-fn a_marked_worker_changes_only_where_a_bot_is_connected() {
+fn a_marked_worker_never_reaches_the_persons_gh() {
     let _lock = crate::test_env::process_env_lock();
     let computer = Automatic::new();
-    computer.answers(list(1, &[REPO]));
     let _worker = Env::set(
         crate::gh_shim_paths::GH_SHIM_WORKER_ENV,
         Some(OsStr::new("1")),
     );
-    assert_eq!(run_command(&comment_on(OTHER_REPO)), untouched());
-    assert!(refused(&comment_on(REPO)).contains("gh_shim_worker_write_refused"));
+    for bots in [&[REPO][..], &[]] {
+        computer.answers(list(1, bots));
+        for repository in [REPO, OTHER_REPO] {
+            for command in [
+                comment_on(repository),
+                os(&["issue", "list", "--repo", repository]),
+            ] {
+                let status = run_with_native(
+                    &command,
+                    |guard, args, relay| {
+                        assert!(guard.is_some(), "the short way: {args:?}");
+                        // What the real start of `gh` would check.
+                        native_guard::dispatch_with(
+                            args,
+                            &relay.relay,
+                            native_guard::ShellSignals::from_process(),
+                            |_| Ok(None),
+                            |_| panic!("the person's gh ran: {args:?}"),
+                        )
+                    },
+                    &mut |_, _, _, _| Ok(None),
+                );
+                assert_eq!(status, REFUSAL_EXIT_STATUS, "{command:?}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -381,10 +412,13 @@ fn an_older_list_counts_after_a_minute() {
     computer.answers(list(6, &[REPO]));
     let owners = for_root(computer.root());
     let now = Instant::now();
-    let older = || Arc::new(list(2, &[]));
-    owners.answered_at(&older(), now);
-    owners.answered_at(&older(), now + Duration::from_secs(59));
+    let at = |seconds| now + Duration::from_secs(seconds);
+    let older = |generation| Arc::new(list(generation, &[]));
+    // An answer that nobody asked for again says nothing about another one.
+    owners.answered_at(&older(5), at(0));
+    owners.answered_at(&older(2), at(600));
+    owners.answered_at(&older(2), at(659));
     assert!(owners.knows_a_bot());
-    owners.answered_at(&older(), now + Duration::from_secs(60));
+    owners.answered_at(&older(2), at(660));
     assert!(!owners.knows_a_bot(), "Service Connections was set up anew");
 }

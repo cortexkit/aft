@@ -84,7 +84,7 @@ fn the_classifier_admits_every_listed_command_in_its_class() {
             count(Tier::Admin),
             count(Tier::Mechanical)
         ),
-        (17, 29, 23)
+        (17, 21, 12)
     );
     assert_eq!(
         (
@@ -172,7 +172,6 @@ fn no_command_the_classifier_knows_is_missing_from_the_list() {
         V15_ADMIN_TUPLES,
         V19_ADMIN_TUPLES,
         V22_ADMIN_TUPLES,
-        V22_STACK_WRITE_TUPLES,
         &[
             cache_delete::TUPLE,
             secret_list::TUPLE,
@@ -184,7 +183,11 @@ fn no_command_the_classifier_knows_is_missing_from_the_list() {
     for tuple in &governed {
         assert_eq!(tier(tuple), Some(Tier::Governed), "{tuple}");
     }
-    for tuple in admin.iter().filter(|tuple| !governed.contains(tuple)) {
+    // The shim runs no extension, so rows for `gh stack` could never apply.
+    let extension = |tuple: &str| tuple.starts_with("stack ");
+    assert!(!super::super::native_commands::built_in("stack"));
+    let admin = admin.iter().filter(|tuple| !extension(tuple));
+    for tuple in admin.filter(|tuple| !governed.contains(tuple)) {
         assert_eq!(tier(tuple), Some(Tier::Admin), "{tuple}");
     }
     assert_eq!(
@@ -197,7 +200,7 @@ fn no_command_the_classifier_knows_is_missing_from_the_list() {
 
     let newest = super::super::v23_tests::manifest();
     for (class, rows) in &newest.tiers {
-        for row in rows {
+        for row in rows.iter().filter(|row| !extension(row.tuple())) {
             assert_eq!(tier(row.tuple()), Some(*class), "{}", row.tuple());
         }
     }
