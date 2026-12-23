@@ -1,0 +1,9 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "note": "Release workflow only: macOS programs are signed with CortexKit's Developer ID and notarized, and a rehearsal builds the installer ZIPs. No search code."
+}

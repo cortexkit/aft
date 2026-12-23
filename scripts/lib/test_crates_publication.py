@@ -32,10 +32,11 @@ class CratesPublicationTests(unittest.TestCase):
         prerequisites = {"gate", "build-js-packages", "build-macos"} | {
             f"build-{platform}" for platform in
             ("linux-arm64", "linux-x64", "win32-arm64", "win32-x64")
-        } | {"e2e-darwin-arm64", "e2e-win32-x64", "e2e-linux-x64"}
+        } | {"sign-macos", "e2e-darwin-arm64", "e2e-win32-x64", "e2e-linux-x64"}
         for name in ("publish-crates", "github-release", "publish-npm"):
             with self.subTest(job=name):
-                expected = prerequisites | ({"github-release"} if name == "publish-npm" else set())
+                # npm reaches the installer assets through the GitHub release.
+                expected = prerequisites | {"github-release" if name == "publish-npm" else "installer-assets"}
                 self.assertEqual(set(jobs[name]["needs"]), expected)
                 self.assertEqual(jobs[name]["if"], "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')")
                 self.assertNotIn("continue-on-error", jobs[name])
