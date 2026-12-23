@@ -41,9 +41,10 @@ const NEVER_PUBLISHED_AGE: Duration = Duration::from_secs(60 * 60);
 pub struct UpkeepRequest<'a> {
     /// The storage folder, whose `data` folder holds the families.
     pub storage: &'a Path,
-    /// Folders with an open session, and standing index roots. Their
-    /// checkouts count as used now and are never retired. Checkouts bound in
-    /// this process are added to them.
+    /// Folders with an open session, and those the user's `index.roots`
+    /// setting keeps indexed without one. Their checkouts count as used now
+    /// and are never retired. Checkouts bound in this process are added to
+    /// them.
     pub in_use: &'a [PathBuf],
     /// How long a checkout stays without being used.
     pub keep_for: Duration,

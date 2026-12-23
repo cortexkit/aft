@@ -95,7 +95,7 @@ impl Family {
     }
 
     /// When the checkout of `state` was last used: the later of its mark and
-    /// its last publication, which a build older than the marks also makes.
+    /// its last publication, which counts for a build that writes no marks.
     /// `None` without a mark, when nothing says how long it has been unused.
     #[must_use]
     pub fn last_used(&self, state: &StateRef) -> Option<SystemTime> {

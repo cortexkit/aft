@@ -342,8 +342,8 @@ impl StandingActor {
         if !self.startup.is_completed() {
             return None;
         }
-        let home = crate::environment::non_empty_os_var("HOME")
-            .or_else(|| crate::environment::non_empty_os_var("USERPROFILE"))
+        let home = aft_base::environment::non_empty_os_var("HOME")
+            .or_else(|| aft_base::environment::non_empty_os_var("USERPROFILE"))
             .map(PathBuf::from);
         let configured = self
             .observe_config_snapshot()
