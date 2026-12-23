@@ -19,6 +19,7 @@ mod held;
 mod intake;
 mod permissions;
 pub mod raw_inbox;
+pub(crate) mod watch_error;
 
 pub use raw_inbox::{
     raw_event_channel, RawEventReceiver, RawEventSender, RawInboxWaker, RAW_INBOX_CAPACITY,
@@ -2736,6 +2737,7 @@ struct WatcherFilterThread {
     content_only_paths: BTreeSet<PathBuf>,
     removed_paths: BTreeSet<PathBuf>,
     recent_paths: VecDeque<(PathBuf, Instant)>,
+    folder_warnings: watch_error::Warnings,
     flush_deadline: Option<Instant>,
     next_root_check: Instant,
     /// Events the dispatch channel had no room for, oldest first. Changed
@@ -2780,6 +2782,7 @@ impl WatcherFilterThread {
             content_only_paths: BTreeSet::new(),
             removed_paths: BTreeSet::new(),
             recent_paths: VecDeque::with_capacity(WATCHER_ATTRIBUTION_RING_CAPACITY),
+            folder_warnings: watch_error::Warnings::default(),
             flush_deadline: None,
             next_root_check: Instant::now(),
             backlog: VecDeque::new(),
@@ -2988,6 +2991,19 @@ impl WatcherFilterThread {
                     }
                     if let Some(journal) = self.config.counters.bash_changes().get() {
                         journal.gap();
+                    }
+                    // The root as the backend names it in its paths.
+                    let root = self.intake.attachment_root.as_deref();
+                    let root = root.unwrap_or(&self.config.project_root);
+                    if watch_error::is_local(&error, root) {
+                        self.folder_warnings.report(root, &error);
+                        self.config.counters.note_reporting_break();
+                        // The index reads the named folders again and drops
+                        // the records of files it can no longer reach.
+                        if !self.push_raw_paths_with_removals(error.paths, false, 0) {
+                            return;
+                        }
+                        continue;
                     }
                     let _ =
                         self.send_dispatch_final(WatcherDispatchEvent::Error(error.to_string()));

@@ -151,7 +151,13 @@ fn scan(
         }
         let mut entries = match exclusion_read_dir(&directory) {
             Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // A rescan of the whole root could not read a refused directory either.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                ) =>
+            {
                 changes.push(directory);
                 continue;
             }
@@ -343,6 +349,32 @@ mod tests {
         );
         let counts = config.counters.snapshot();
         assert_eq!(counts.directory_subtree_walks_total, 0);
+        assert_eq!(counts.directory_walk_fallbacks_total, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_arrival_that_cannot_be_read_is_a_normal_changed_path() {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+        // SAFETY: geteuid has no arguments and does not access caller memory.
+        if unsafe { libc::geteuid() } == 0 {
+            return; // Root can list a mode-000 directory.
+        }
+        let (_temp, config, matcher) = fixture();
+        let hidden = config.project_root.join("hidden");
+        fs::DirBuilder::new().mode(0o000).create(&hidden).unwrap();
+        let result = expand_with_limits(
+            &config,
+            &matcher,
+            std::slice::from_ref(&hidden),
+            &mut intake::Intake::default(),
+            ENTRY_LIMIT,
+            None,
+        );
+        fs::set_permissions(&hidden, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(result.unwrap(), vec![hidden]);
+        let counts = config.counters.snapshot();
         assert_eq!(counts.directory_walk_fallbacks_total, 0);
     }
 
