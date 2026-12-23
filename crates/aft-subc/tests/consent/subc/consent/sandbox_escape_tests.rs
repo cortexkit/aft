@@ -21,6 +21,9 @@ mod desktop;
 #[path = "sandbox_escape_tests/head_route.rs"]
 mod head_route;
 #[cfg(unix)]
+#[path = "sandbox_escape_tests/outside_folder.rs"]
+mod outside_folder;
+#[cfg(unix)]
 #[path = "sandbox_escape_tests/written_paths.rs"]
 mod written_paths;
 
@@ -1008,15 +1011,8 @@ async fn sandbox_escape_broca_classic_head_files_one_card_and_preserves_refusals
 
     f.ctx
         .update_config(|cfg| cfg.file_access.outside_project = crate::config::OutsideProject::Ask);
-    let ask = escape_reply(invoke(&outside_cmd, true)).await;
-    assert_eq!(
-        ask.response_for_test().data["code"],
-        crate::protocol::ERROR_PERMISSION_REQUIRED
-    );
-    assert_eq!(
-        ask.text_for_test().unwrap(),
-         format!("Permission required to read {}. This session cannot approve shell permissions. The command was not run.", policy_path(&outside).display()),
-    );
+    // The card stands for the outside read too.
+    decline_escape(&f, 1, invoke(&outside_cmd, true)).await;
 
     let denied = root.join("private.txt");
     std::fs::write(&denied, "fixture denied by policy").unwrap();
@@ -1044,7 +1040,7 @@ async fn sandbox_escape_broca_classic_head_files_one_card_and_preserves_refusals
     assert_eq!(configured.text_for_test().unwrap(),
         "Permission required to run echo requires-approval. This session cannot approve shell permissions. The command was not run.");
 
-    assert_eq!(f.fake.calls("consent.request").len(), 1);
+    assert_eq!(f.fake.calls("consent.request").len(), 2);
     let db = db.lock().unwrap();
     let entry = records::get(&db, card_key).unwrap().unwrap();
     assert_eq!(entry.decision, "run_once");
@@ -1054,7 +1050,7 @@ async fn sandbox_escape_broca_classic_head_files_one_card_and_preserves_refusals
             row.get(0)
         })
         .unwrap();
-    assert_eq!(count, 1);
+    assert_eq!(count, 2);
 }
 
 /// Submit one head's bash call with the ask route that tool dispatch installs
@@ -2178,12 +2174,14 @@ async fn sandbox_escape_broca_reads_option_values_before_the_card() {
 }
 
 /// Every head's sandbox escape keeps the shell scanner, whether or not its
-/// route can answer shell questions. So the outside-project policy refuses, or
-/// asks about, a named write outside the project before any escape card is
-/// filed, with the sandbox not strict and `bash_permissions` off.
+/// route can answer shell questions, with the sandbox not strict and
+/// `bash_permissions` off. `outside_project: refuse` refuses a named write
+/// outside the project before any escape card is filed. Under `ask`, a head
+/// whose host answers folder questions is asked before the card, and for a
+/// head without one the card itself is the question.
 #[cfg(unix)]
 #[tokio::test]
-async fn sandbox_escape_outside_write_is_asked_or_refused_for_every_head() {
+async fn sandbox_escape_outside_write_is_refused_asked_or_carded_for_every_head() {
     use crate::config::OutsideProject;
 
     let _lock = CONSENT_TEST_LOCK.lock().await;
@@ -2212,6 +2210,17 @@ async fn sandbox_escape_outside_write_is_asked_or_refused_for_every_head() {
 
         f.ctx
             .update_config(|cfg| cfg.file_access.outside_project = OutsideProject::Ask);
+        if name == "broca" {
+            assert!(f.fake.calls("consent.request").is_empty());
+            let completed = {
+                let _route = crate::access_policy::ask_route_guard(Some(
+                    access_grants::ask_route_for_call(&identity, "bash", &arguments),
+                ));
+                submit_scoped_bash(&f, &identity, "broca-outside-ask", arguments.clone()).0
+            };
+            decline_escape(&f, 0, completed).await;
+            continue;
+        }
         let asked = head_bash_reply(
             &f,
             &identity,
@@ -2243,18 +2252,8 @@ async fn sandbox_escape_outside_write_is_asked_or_refused_for_every_head() {
             }),
             "{name}: {asks:?}"
         );
-        if name == "broca" {
-            let text = asked.text_for_test().unwrap();
-            assert!(
-                text.starts_with("Permission required to ")
-                    && text.ends_with(
-                        ". This session cannot approve shell permissions. The command was not run."
-                    ),
-                "{text}"
-            );
-        }
     }
-    assert!(f.fake.calls("consent.request").is_empty());
+    assert_eq!(f.fake.calls("consent.request").len(), 1);
     assert!(!outside.exists());
 }
 

@@ -285,6 +285,54 @@ impl super::AppContext {
         Ok(())
     }
 
+    /// Remove the questions about folders outside the project that the
+    /// approval card of a sandbox escape stands for, and return their targets.
+    /// The card shows the exact command and says that it gets full access, so
+    /// a session with nobody to answer a separate folder question needs only
+    /// that one approval.
+    ///
+    /// Nothing is removed on a route that cannot show the card or when
+    /// `outside_project` is not `ask`. An ask with a target that the access
+    /// policy denies, or with no known target, stays and refuses the call.
+    pub fn take_outside_asks_for_escape_card(
+        &self,
+        req_id: &str,
+        asks: &mut Vec<crate::bash_permissions::PermissionAsk>,
+    ) -> Result<Vec<access_policy::AccessGrant>, Response> {
+        use crate::access_policy::AskRoute;
+        use crate::bash_permissions::PermissionKind::ExternalDirectory;
+
+        if self.request_outside_roots(req_id) != OutsideRoots::Ask
+            || !matches!(access_policy::current_ask_route(), AskRoute::Consent { .. })
+            || !asks.iter().any(|ask| ask.kind == ExternalDirectory)
+        {
+            return Ok(Vec::new());
+        }
+        let policy = self.access_policy(req_id)?;
+        let mut taken = Vec::new();
+        asks.retain(|ask| {
+            let covered = ask.kind == ExternalDirectory
+                && !ask.unreadable
+                && ask.reason.is_none()
+                && !ask.targets.is_empty()
+                && ask.targets.iter().all(|target| {
+                    matches!(
+                        policy.decide_capability(
+                            target.operation,
+                            target.kind,
+                            &shell_policy_path(&target.path),
+                        ),
+                        AccessDecision::Allow | AccessDecision::Ask
+                    )
+                });
+            if covered {
+                taken.extend(ask.targets.iter().cloned());
+            }
+            !covered
+        });
+        Ok(taken)
+    }
+
     /// Escape approval is not file access approval. Refuse known policy denials
     /// even when the ordinary shell permission scan omits a project or temp path.
     pub fn check_shell_escape_targets(

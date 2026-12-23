@@ -364,6 +364,7 @@ impl Escape<'_> {
         request_id: &str,
         params: &BashParams,
         prepared: Prepared,
+        outside: Vec<crate::access_policy::AccessGrant>,
     ) -> Response {
         let grant_id = match self.mint_card(&prepared) {
             Ok(id) => id,
@@ -389,12 +390,7 @@ impl Escape<'_> {
                 .clone()
                 .expect("only a fresh escape files a card"),
         };
-        Response::error_with_data(
-            request_id,
-            sandbox_escape::REQUIRED_CODE,
-            sandbox_escape::APPROVAL_REQUIRED,
-            serde_json::json!({"sandbox_escape": plan}),
-        )
+        super::escape_card_required(self.ctx, request_id, plan, outside)
     }
 
     /// The card offers to save the command's programs only while the proof
