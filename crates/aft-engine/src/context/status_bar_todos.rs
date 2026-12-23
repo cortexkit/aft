@@ -34,6 +34,8 @@ impl AppContext {
             .todos;
         StatusBarCountValues {
             todos,
+            diagnostics: Some("pending"),
+            diagnostics_reason: Some("lsp_manager_busy"),
             ..Default::default()
         }
         .mask_disabled(&self.config().inspect)

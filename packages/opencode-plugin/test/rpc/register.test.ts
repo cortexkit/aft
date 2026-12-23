@@ -325,6 +325,7 @@ describe("registerAftRpc", () => {
       let lastStatusArgs: unknown;
       let failNextRequestWithSocketClosed = false;
       let failNextStatusRead = false;
+      let skipNextDiagnostics = false;
 
       const makeFakeClient = (generation: number) => {
         let nextChannel = 1;
@@ -341,6 +342,21 @@ describe("registerAftRpc", () => {
               if (failNextStatusRead) {
                 failNextStatusRead = false;
                 throw new Error("transient status read failure");
+              }
+              if (skipNextDiagnostics) {
+                skipNextDiagnostics = false;
+                return envelope({
+                  ...statusSnapshot(body.arguments?.session_id),
+                  cache_role: "main",
+                  lsp_servers: 1,
+                  status_bar_values: {
+                    diagnostics: "pending",
+                    diagnostics_reason: "lsp_manager_busy",
+                    errors: null,
+                    warnings: null,
+                    todos: 3,
+                  },
+                });
               }
               return envelope({
                 ...statusSnapshot(body.arguments?.session_id ?? "ses_live"),
@@ -534,6 +550,25 @@ describe("registerAftRpc", () => {
         await retainedFacade.toolCall("ses_live", "aft_zoom", {});
         await settleEmits();
         expect(host.clients.tui).toHaveLength(4);
+
+        // The manager was busy for diagnostics but free for the later server
+        // count. Subc has no push to recover the missing counts.
+        skipNextDiagnostics = true;
+        const input = { sessionID: "ses_live", passive: true };
+        const busy = await host.getStatus()(input);
+        expect(busy.lsp_servers).toBe(1);
+        expect(formatAftStatusSegment(coerceAftStatus(busy))).toBe("AFT E? W? | T3");
+        expect(host.clients.tui).toHaveLength(4);
+        await retainedFacade.toolCall("ses_live", "aft_zoom", {});
+        await settleEmits();
+        expect(host.clients.tui.slice(4)).toEqual([{ name: "statusInvalidated", payload: {} }]);
+        const recovered = await host.getStatus()(input);
+        expect(statusRequestCount).toBe(7);
+        expect(formatAftStatusSegment(coerceAftStatus(recovered))).toBe("AFT E2 W2 | T3");
+        await retainedFacade.toolCall("ses_live", "aft_zoom", {});
+        await settleEmits();
+        expect(host.clients.tui).toHaveLength(5);
+        expect(retainedFacade.getCachedStatus()).toBe(full);
       } finally {
         unsubThrowing?.();
         await registered.dispose();
@@ -1009,7 +1044,16 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
       Effect.scoped(registerAftRpc(host.context, { directory: bridge.getCwd() }, pool)),
     );
     const input = { sessionID: "ses_1", passive: true };
-    for (const busy of [{ compression: { stale: true } }, { lsp_servers: null }]) {
+    const disabled = {
+      diagnostics: "pending",
+      diagnostics_reason: "lsp_manager_busy",
+      disabled_categories: ["diagnostics"],
+    };
+    for (const busy of [
+      { compression: { stale: true } },
+      { compression: { stale: true }, status_bar_values: disabled },
+      { lsp_servers: null },
+    ]) {
       const before = host.clients.tui.length;
       bridge.send = async () => ({ ...statusSnapshot(), ...busy });
       await host.getStatus()(input);
@@ -1021,11 +1065,27 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
       await settleEmits();
       expect(host.clients.tui.slice(before)).toEqual([{ name: "statusInvalidated", payload: {} }]);
     }
-    // The slots don't show history counts. A large checkpoint directory can
-    // exceed the observation budget indefinitely; don't retry on every tool.
+    // Neither passive slot needs a diagnostics retry for a disabled category.
+    for (const lsp_servers of [1, null]) {
+      const before = host.clients.tui.length;
+      bridge.send = async () => ({ ...statusSnapshot(), lsp_servers, status_bar_values: disabled });
+      await host.getStatus()(input);
+      await pool.toolCall(bridge.getCwd(), input.sessionID, "aft_outline", {});
+      await settleEmits();
+      expect(host.clients.tui).toHaveLength(before);
+    }
+    // Missing applicability evidence and over-budget checkpoint counts can
+    // persist indefinitely; neither is a reason to retry on every tool.
     const before = host.clients.tui.length;
     bridge.send = async () => ({
       ...statusSnapshot(),
+      lsp_servers: 1,
+      status_bar_values: {
+        diagnostics: "pending",
+        diagnostics_reason: "applicability_unknown",
+        errors: null,
+        warnings: null,
+      },
       checkpoints_total: null,
       session: { id: input.sessionID, checkpoints: null, tracked_files: null },
     });

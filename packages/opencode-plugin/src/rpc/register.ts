@@ -92,6 +92,15 @@ function sessionFromSnapshot(snapshot: Record<string, unknown>): string | undefi
   return nonEmptyString(asRecord(snapshot.session)?.id);
 }
 
+function passiveStatusNeedsRefresh(snapshot: Record<string, unknown>): boolean {
+  if (asRecord(snapshot.compression)?.stale === true) return true;
+  const bar = asRecord(snapshot.status_bar_values);
+  const disabled = bar?.disabled_categories;
+  if (Array.isArray(disabled) && disabled.includes("diagnostics")) return false;
+  // The manager can become available between sampling diagnostics and counting servers.
+  return bar?.diagnostics_reason === "lsp_manager_busy" || snapshot.lsp_servers === null;
+}
+
 export function indexProgressFromStatus(snapshot: Record<string, unknown>): AftIndexProgress[] {
   const sessionID = sessionFromSnapshot(snapshot);
   const progress: AftIndexProgress[] = [];
@@ -436,13 +445,8 @@ export function registerAftRpc(
                   placeholderStatus(currentState === "starting" ? "starting" : "not_started"),
                 );
               }
-              // Subc has no status push for a background aggregate refresh.
-              // Reuse the next successful tool call, not a polling timer.
-              if (
-                response.success === false ||
-                (passive &&
-                  (response.lsp_servers === null || asRecord(response.compression)?.stale === true))
-              ) {
+              // Subc has no status push. Retry on the next successful tool call, not a timer.
+              if (response.success === false || (passive && passiveStatusNeedsRefresh(response))) {
                 statusReadNeedsRefresh = true;
               } else if (!passive) {
                 currentBridge.cacheStatusSnapshot(response, requestToken);

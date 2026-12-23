@@ -275,7 +275,7 @@ fn passive_status_uses_only_the_requested_sessions_cached_counts_when_busy() {
     assert_eq!(explicit["compression"]["session"]["events"], 10_000);
     let db = ctx.db().unwrap();
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    let (warm, cold) = std::thread::scope(|scope| {
+    let (warm, cold, skipped) = std::thread::scope(|scope| {
         let connection = db.lock().unwrap();
         let manager = ctx.lsp();
         let checkpoints = ctx.checkpoint().lock();
@@ -284,7 +284,8 @@ fn passive_status_uses_only_the_requested_sessions_cached_counts_when_busy() {
             assert!(ctx.try_build_status_push_snapshot().is_none());
             let warm = ctx.build_passive_status_snapshot_for_session(DEFAULT_SESSION_ID);
             let cold = ctx.build_passive_status_snapshot_for_session("other-session");
-            tx.send((warm, cold)).unwrap();
+            let skipped = ctx.status_bar_values_without_diagnostics();
+            tx.send((warm, cold, skipped)).unwrap();
         });
         let reply = rx.recv_timeout(Duration::from_secs(30));
         drop(backups);
@@ -311,7 +312,18 @@ fn passive_status_uses_only_the_requested_sessions_cached_counts_when_busy() {
     for field in ["errors", "warnings"] {
         assert_eq!(cold["status_bar_values"].get(field), Some(&Value::Null));
     }
+    // The manager can become available between sampling diagnostics and counting servers.
+    let gap = ctx.build_status_push_snapshot(DEFAULT_SESSION_ID, skipped);
+    assert_eq!(gap["lsp_servers"], 0);
+    for values in [&cold["status_bar_values"], &gap["status_bar_values"]] {
+        assert_eq!(values["diagnostics"], "pending");
+        assert_eq!(values["diagnostics_reason"], "lsp_manager_busy");
+    }
     let retry = ctx.build_passive_status_snapshot_for_session(DEFAULT_SESSION_ID);
+    assert_ne!(
+        retry["status_bar_values"]["diagnostics_reason"],
+        "lsp_manager_busy"
+    );
     assert_eq!(retry["session"]["checkpoints"], 20);
     assert_eq!(retry["checkpoints_total"], 20);
     assert_eq!(retry["lsp_servers"], 0);
