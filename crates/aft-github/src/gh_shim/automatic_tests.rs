@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use super::super::live_owners::{for_root, forget_for_test, OwnerList, OwnerView, FILE_NAME};
+use super::super::live_owners::{for_root, forget_for_test, OwnerList, FILE_NAME};
 use super::super::speech_policy_tests::{Env, RunWithFixture};
 use super::*;
 
