@@ -11,6 +11,9 @@
 //! built, once [`QUIET`] after the last recorded change unless only worker
 //! routes bind the root, and whenever a
 //! reader that needs exact answers waits for it ([`DataCheckout::fresh_view`]).
+//! On a root that only worker routes bind, a bind refreshes a published call
+//! graph only after the first such reader: many of those folders are bound
+//! again after every restart and never asked for their call graph.
 //! A refresh resolves every change recorded since the last one in one pass,
 //! so a burst of edits costs one update.
 //!
@@ -573,8 +576,14 @@ struct Work {
     runner: Runner,
     missing_sources: parking_lot::Mutex<MissingSources>,
     stopped: AtomicBool,
-    /// Worker-only routes leave changes pending until a bind or exact read.
+    /// Worker-only routes leave changes pending until an exact read, or a
+    /// bind after the first one.
     background_refresh: AtomicBool,
+    /// A reader has asked this checkout for an exact call graph.
+    graph_used: AtomicBool,
+    /// A bind left its refresh out, since only workers bind the root and
+    /// nobody has used its call graph.
+    bind_left_out: AtomicBool,
     /// An exact reader can join a refresh already queued by maintenance.
     refresh_requested: AtomicBool,
     /// A build is queued or running.
@@ -762,7 +771,7 @@ impl Work {
                         } else {
                             Publish::WhenMany
                         },
-                        true,
+                        work.bind_refreshes(),
                     );
                     // Meaning search fills what the published files need.
                     work.start_fill();
@@ -843,7 +852,8 @@ impl Work {
     /// while it runs is picked up by its next pass, or, if it was just
     /// ending, by the check after it lets go of the flag. A refresh that
     /// finds the stored call graph damaged starts a build, which replaces it.
-    /// `requested` keeps binds and exact reads eligible on worker-only roots.
+    /// `requested` keeps an exact read, and what [`Self::bind_refreshes`]
+    /// allows a bind, eligible on worker-only roots.
     fn start_refresh(self: &Arc<Self>, publish: Publish, requested: bool) {
         if self.stopped.load(Ordering::Acquire)
             || (!requested && !self.background_refresh.load(Ordering::Acquire))
@@ -1419,6 +1429,30 @@ impl Work {
         .ok();
     }
 
+    /// Whether a bind may bring the call graph up to date. A root that only
+    /// workers bind keeps its changes pending until somebody uses its call
+    /// graph; one without a published index, or without a call graph, catches
+    /// up at every bind. A refresh left out here runs once a session other
+    /// than a worker's joins.
+    fn bind_refreshes(&self) -> bool {
+        let refreshes = || {
+            self.background_refresh.load(Ordering::SeqCst) || self.graph_used.load(Ordering::SeqCst)
+        };
+        if refreshes() || !self.checkout.planes().callgraph || self.checkout.needs_build() {
+            return true;
+        }
+        // Looked at again after the note, so a session that joins meanwhile
+        // either finds the note or is seen here.
+        self.bind_left_out.store(true, Ordering::SeqCst);
+        refreshes()
+    }
+
+    /// Catches up after a bind.
+    fn catch_up_after_bind(self: &Arc<Self>) {
+        self.ensure_grammar_driver();
+        self.catch_up(Publish::WhenMany, self.bind_refreshes());
+    }
+
     /// Builds the checkout if it needs it, and refreshes its call graph
     /// otherwise.
     fn catch_up(self: &Arc<Self>, publish: Publish, requested: bool) {
@@ -1834,6 +1868,7 @@ pub struct DataCheckout {
 
 enum OpenMode {
     Normal {
+        background_refresh: bool,
         quiet_period: Duration,
         settle_period: Duration,
     },
@@ -1905,13 +1940,32 @@ impl DataCheckout {
         executor: Option<RootMaintenanceExecutor>,
         planes: Planes,
     ) -> Result<Arc<Self>, DataError> {
-        Self::open_with_periods(
+        Self::open_bound(root, storage, executor, planes, true)
+    }
+
+    /// [`Self::open_planes`] for a root whose routes are known:
+    /// `background_refresh` as [`Self::set_background_refresh`] takes it. It
+    /// decides whether opening the checkout refreshes its call graph, which
+    /// setting it afterwards would come too late for.
+    #[doc(hidden)]
+    pub fn open_bound(
+        root: &Path,
+        storage: &Path,
+        executor: Option<RootMaintenanceExecutor>,
+        planes: Planes,
+        background_refresh: bool,
+    ) -> Result<Arc<Self>, DataError> {
+        Self::open_on_layer(
             root,
             storage,
             executor,
             planes,
-            quiet_period(),
-            settle_period(),
+            OpenMode::Normal {
+                background_refresh,
+                quiet_period: quiet_period(),
+                settle_period: settle_period(),
+            },
+            layer(),
         )
     }
 
@@ -1936,6 +1990,7 @@ impl DataCheckout {
         )
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     fn open_with_periods(
         root: &Path,
         storage: &Path,
@@ -1950,6 +2005,7 @@ impl DataCheckout {
             executor,
             planes,
             OpenMode::Normal {
+                background_refresh: true,
                 quiet_period,
                 settle_period,
             },
@@ -1975,12 +2031,17 @@ impl DataCheckout {
                 }
             }
         }
-        let (family, timers) = match mode {
+        let (family, timers, background_refresh) = match mode {
             OpenMode::Normal {
+                background_refresh,
                 quiet_period,
                 settle_period,
-            } => (family_of(root), Some((quiet_period, settle_period))),
-            OpenMode::SideCopy(family) => (Ok(family), None),
+            } => (
+                family_of(root),
+                Some((quiet_period, settle_period)),
+                background_refresh,
+            ),
+            OpenMode::SideCopy(family) => (Ok(family), None, false),
         };
         let bound = family.and_then(|family| {
             let family_dir = storage.join("data").join(family.digest().to_string());
@@ -2013,7 +2074,9 @@ impl DataCheckout {
         };
         let work = Arc::new_cyclic(|weak: &Weak<Work>| Work {
             stopped: AtomicBool::new(false),
-            background_refresh: AtomicBool::new(timers.is_some()),
+            background_refresh: AtomicBool::new(background_refresh),
+            graph_used: AtomicBool::new(false),
+            bind_left_out: AtomicBool::new(false),
             refresh_requested: AtomicBool::new(false),
             runner: Runner {
                 root: checkout.root().to_path_buf(),
@@ -2095,8 +2158,10 @@ impl DataCheckout {
                     settle: Arc::clone(settle),
                 });
                 crate::write_intent::register_listener(&listener);
+                quiet.set_enabled(background_refresh);
+                settle.set_enabled(background_refresh);
                 // A bind may have recorded what changed while nothing watched.
-                work.catch_up(Publish::WhenMany, true);
+                work.catch_up_after_bind();
                 listener
             });
         let checkout = Arc::new(Self {
@@ -2214,7 +2279,7 @@ impl DataCheckout {
         let Some((quiet, settle)) = self.quiet.as_ref().zip(self.work.settle.as_ref()) else {
             return;
         };
-        if self.work.background_refresh.swap(allowed, Ordering::AcqRel) == allowed {
+        if self.work.background_refresh.swap(allowed, Ordering::SeqCst) == allowed {
             return;
         }
         quiet.set_enabled(allowed);
@@ -2249,6 +2314,10 @@ impl DataCheckout {
             if self.checkout().changed_paths() > 0 || pending(self.checkout()) {
                 quiet.changed();
             }
+            // The session that joins is served as its own bind would have.
+            if self.work.bind_left_out.swap(false, Ordering::SeqCst) {
+                self.work.catch_up(Publish::WhenMany, true);
+            }
         }
     }
 
@@ -2271,8 +2340,8 @@ impl DataCheckout {
     }
 
     /// Builds the checkout if it needs it, and otherwise makes sure a
-    /// call-graph refresh runs if any change is pending: when the root is
-    /// bound, and for a query about to wait for the call graph.
+    /// call-graph refresh runs if any change is pending, for a query about to
+    /// wait for the call graph.
     #[doc(hidden)]
     pub fn request_refresh(&self) {
         self.work.catch_up(Publish::WhenMany, true);
@@ -2353,6 +2422,7 @@ impl DataCheckout {
         now: impl Fn() -> Instant,
         mut wait_for_change: impl FnMut(&mut u64, Duration),
     ) -> Fresh {
+        self.work.graph_used.store(true, Ordering::SeqCst);
         self.request_refresh();
         // Work already queued for the checkout moves up once a call waits.
         Pool::Refresh.start_ready();
@@ -3195,6 +3265,8 @@ pub use rebind::{rebind_configured, root_bound};
 
 #[cfg(test)]
 mod idle_readers;
+#[cfg(test)]
+mod unused_graph_tests;
 
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
@@ -3803,7 +3875,10 @@ pub(crate) mod tests {
     #[test]
     fn a_panicking_pool_job_frees_its_place_for_the_next_job() {
         for _ in 0..Pool::Fill.cap() {
-            Pool::Fill.submit(Turn::InOrder, Box::new(|| panic!("pool job panics on purpose")));
+            Pool::Fill.submit(
+                Turn::InOrder,
+                Box::new(|| panic!("pool job panics on purpose")),
+            );
         }
         let (ran_tx, ran_rx) = std::sync::mpsc::channel();
         Pool::Fill.submit(Turn::InOrder, Box::new(move || ran_tx.send(()).unwrap()));
@@ -4387,6 +4462,7 @@ pub(crate) mod tests {
             None,
             Planes::ALL,
             OpenMode::Normal {
+                background_refresh: true,
                 quiet_period: Duration::from_millis(100),
                 settle_period: Duration::from_secs(60),
             },

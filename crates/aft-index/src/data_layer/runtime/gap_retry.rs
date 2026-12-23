@@ -37,8 +37,8 @@ pub(super) struct GapRetry {
     running: bool,
     /// The newest request when a comparison was left to the end of a build.
     waiting_for_build: Option<u64>,
-    /// A request came from a bind, whose follow-up refresh runs even when
-    /// only worker routes bind the root.
+    /// A request came from a bind, whose follow-up refresh can run even when
+    /// only worker routes bind the root (see [`Work::bind_refreshes`]).
     requested: bool,
     /// The newest request that only a comparison of every file covers. The
     /// watcher may cover a request made by a bind (see [`rebind`]).
@@ -173,6 +173,16 @@ impl Work {
             self.stop_waiting_for_cookie();
         }
         self.resume_comparison();
+    }
+
+    /// Resolves what a comparison found, as a bind does when one `requested`
+    /// it.
+    pub(super) fn catch_up_after_comparing(self: &Arc<Self>, requested: bool) {
+        if requested {
+            self.catch_up_after_bind();
+        } else {
+            self.catch_up(Publish::WhenMany, false);
+        }
     }
 
     fn begin_comparing(&self) {
@@ -472,7 +482,7 @@ impl GapAttempt {
             settle.note_change();
         }
         let requested = work.gap_retry.lock().requested;
-        work.catch_up(Publish::WhenMany, requested);
+        work.catch_up_after_comparing(requested);
     }
 }
 

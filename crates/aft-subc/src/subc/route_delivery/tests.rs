@@ -51,14 +51,28 @@ fn one_bind_updates_only_its_root_and_publishes_one_shared_snapshot() {
     }
     publish_sessions(delivery, &routes);
     for (root, _) in &roots {
-        prepare_bind(&executor, delivery, &routes, &root_channels, root, &metrics);
+        prepare_bind(
+            &executor,
+            delivery,
+            &routes,
+            &root_channels,
+            &observing(root, "binding"),
+            &metrics,
+        );
     }
     let (root, ctx) = &roots[0];
     assert!(!ctx.background_callgraph_refresh_allowed());
     let previous = ctx.bash_background().route_delivery_snapshot();
     POLICY_VISITS.with_borrow_mut(Vec::clear);
 
-    prepare_bind(&executor, delivery, &routes, &root_channels, root, &metrics);
+    prepare_bind(
+        &executor,
+        delivery,
+        &routes,
+        &root_channels,
+        &observing(root, "binding"),
+        &metrics,
+    );
     let after_prepare = ctx.bash_background().route_delivery_snapshot();
     assert!(Arc::ptr_eq(&previous, &after_prepare));
     let channel = route_key(251, 1);
@@ -132,6 +146,53 @@ fn one_bind_updates_only_its_root_and_publishes_one_shared_snapshot() {
         .contains("new-session"));
 }
 
+/// The bind opens the checkout before its route is installed, so what kind of
+/// session binds must be known by then: a bind of a worker alone refreshes
+/// no call graph.
+#[test]
+fn a_bind_knows_its_own_session_before_the_route_is_installed() {
+    let (_dir, root) = test_support::test_root("route-delivery-first-bind");
+    let ctx = test_support::test_ctx();
+    let app = ctx.app();
+    let delivery = &app.route_delivery_sessions;
+    let executor = Executor::new();
+    assert!(executor.register_actor(root.clone(), Arc::clone(&ctx)));
+    let metrics = DispatchPathMetrics::new();
+    let session = |kind: &str| {
+        let mut identity = test_support::route_identity(&root, kind);
+        Arc::get_mut(&mut identity.0).unwrap().scope = Some(
+            serde_json::from_value(json!({
+                "owner": {"kind": "reserved", "module_id": "prefrontal-core"},
+                "ref": kind, "scope_epoch": 1, "kind": kind, "owner_authorized": true
+            }))
+            .unwrap(),
+        );
+        identity
+    };
+    let mut routes = HashMap::new();
+    let mut root_channels = HashMap::new();
+    let prepare = |routes: &_, root_channels: &_, binding: RouteIdentity| {
+        prepare_bind(
+            &executor,
+            delivery,
+            routes,
+            root_channels,
+            &binding,
+            &metrics,
+        );
+        ctx.background_callgraph_refresh_allowed()
+    };
+    assert!(!prepare(&routes, &root_channels, session("worker")));
+    assert!(prepare(&routes, &root_channels, session("head")));
+
+    let head = route_key(1, 1);
+    insert_route_channel(&mut routes, &mut root_channels, head, session("head"));
+    assert!(
+        prepare(&routes, &root_channels, session("worker")),
+        "a worker joining a head's root takes nothing from the head"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn bound_legacy_spawn_pushes_completion_without_another_route_sync() {
@@ -151,7 +212,7 @@ fn bound_legacy_spawn_pushes_completion_without_another_route_sync() {
         delivery,
         &routes,
         &root_channels,
-        &root,
+        &test_support::route_identity(&root, "legacy-completion"),
         &metrics,
     );
     let session = "legacy-completion";
