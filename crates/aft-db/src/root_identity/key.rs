@@ -4511,7 +4511,10 @@ pub(crate) mod tests {
             )]));
             artifact_cache_key_with_memo(&root, &root, &storage, None).unwrap()
         };
-        let record = crate::root_identity::record_path(&root, &storage);
+        let record = crate::root_identity::record_path(
+            &crate::root_identity::canonical_root(&root),
+            &storage,
+        );
         let before = fs::read(&record).unwrap();
         bind_git::expired_for_test(|| {
             let mut timings = ArtifactCacheKeyTimings::default();
