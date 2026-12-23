@@ -437,6 +437,10 @@ fn unreadable_ask_names_the_outside_folders_it_knows() {
     for (command, expected) in [
         ("X=1 rm -rf /srv/aft-other", &["/srv/aft-other"][..]),
         ("X=1 cat /srv/aft-other", &["/srv/aft-other"][..]),
+        (
+            "X=1 timeout 5 rm -rf /srv/aft-other",
+            &["/srv/aft-other"][..],
+        ),
         ("cat /etc/hosts; $X", &[file][..]),
         (
             "X=1 rm /srv/aft-a /srv/aft-b /srv/aft-a",
