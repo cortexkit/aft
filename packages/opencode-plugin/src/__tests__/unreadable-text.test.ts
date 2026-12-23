@@ -514,6 +514,11 @@ test.each([
   ["a wrapper", 'cd a && X=1 timeout 9 git commit -m "Fix it\n\nLong text" --no-verify $x'],
   ["a folder option", 'git -C "a b" commit -m "Fix it\n\nLong text" --no-verify $x'],
   ["single quotes", "git commit -m 'Fix it\r\n\r\nLong text' --no-verify $x"],
+  [
+    "a message from a here-document",
+    "git commit -m \"$(cat <<'EOF'\nFix it\n\nLong text\nEOF\n)\" --no-verify",
+  ],
+  ["backticks", "git commit -m `echo a\necho b` --no-verify"],
   ["two messages", 'git commit -m "a\nb" -m "c\nd" --no-verify $x'],
   ["a quoted script", "run-it 'ls a; git commit -m \"a\nb\" --no-verify'"],
   ["a printed script", "printf 'git commit -m \"a\\nb\" --no-verify\\n' | run-it; bash ./a.sh"],
@@ -521,6 +526,15 @@ test.each([
   const patterns = unreadableShellPatterns(command);
   const both = patterns.filter((text) => hostWildcardMatches(text, "git commit *--no-verify*"));
   expect(both.length).toBeGreaterThan(0);
+});
+
+test.each([
+  'git() { "$@"; }; git /usr/bin/git stash; $X',
+  'function find { "$@"; }; find /usr/bin/git stash; $X',
+  'sed() { "$@"; }; sed /usr/bin/git stash; $X',
+  'tar() { "$@"; }; tar /usr/bin/git stash; $X',
+])("a function with the name of a known program keeps the question: %s", (command: string) => {
+  expect(unreadableShellPatterns(command)).toEqual([]);
 });
 
 test("a script gives the text of a command with a quoted line end up to its end", () => {

@@ -224,6 +224,8 @@ type Word = {
   chars: Char[];
   quoted: boolean;
   expands: boolean;
+  /** The line ends in the word, also in a substitution. */
+  lineEnds: number[];
   /** A character code gives a letter. The texts have the code, so a rule does not match the word. */
   decoded?: boolean;
   /** The operator, for the word that stands for a redirect. */
@@ -259,8 +261,8 @@ type CommandWords = {
   commandEnds: Map<number, number>;
   /** The reading is in a quoted value, which is often a pattern for a search and not a script. */
   inValue?: boolean;
-  /** The line ends in quoted words. */
-  quotedLineEnds: Set<number>;
+  /** The line ends in words. */
+  lineEnds: Set<number>;
   /** The first character of each word of such a command, up to the first word with a line end. */
   beforeLineEnds: Set<number>;
   /** The scripts as the inner shell gets them, each with the command ends of its reading. */
@@ -271,7 +273,7 @@ type CommandWords = {
 type Script = { source: Source } & Pick<CommandWords, "commandEnds">;
 
 function redirectWord(redirect: string): Word {
-  return { text: ">", chars: [], quoted: false, expands: false, redirect };
+  return { text: ">", chars: [], quoted: false, expands: false, lineEnds: [], redirect };
 }
 
 function withoutRedirects(words: readonly Word[]): Word[] {
@@ -356,11 +358,13 @@ class ShellText {
     let words: Word[] = [];
     let word: Word | undefined;
     let commandsBefore = 0;
+    let wordStart = 0;
     let hasProgram = false;
     let inTest = false;
     const open = () => {
       if (!word) {
-        word = { text: "", chars: [], quoted: false, expands: false };
+        word = { text: "", chars: [], quoted: false, expands: false, lineEnds: [] };
+        wordStart = this.index;
         words.push(word);
         commandsBefore = this.commands.length;
       }
@@ -371,6 +375,12 @@ class ShellText {
       open().chars.push(char);
     };
     const endWord = () => {
+      if (word) {
+        spend(this.index - wordStart);
+        for (const char of this.chars.slice(wordStart, this.index)) {
+          if (char.text === "\n") word.lineEnds.push(char.at);
+        }
+      }
       if (word?.text === "[[") {
         inTest = words.slice(0, -1).every(({ text }) => BEFORE_TEST.test(text));
       } else if (word?.text === "]]") inTest = false;
@@ -640,6 +650,7 @@ class ShellText {
 
   private hereDocBodies(): void {
     for (const { delimiter, stripTabs, quoted, words } of this.hereDocs.splice(0)) {
+      spend(words.length * READ_COST);
       const lines: Char[][] = [];
       for (;;) {
         if (this.index >= this.chars.length) {
@@ -733,7 +744,9 @@ const FILE_PROGRAM =
 const KNOWN_NAME = [
   "rm|rmdir|cp|mv|ln|ls|cat|mkdir|touch|chmod|chown|stat|du|test|head|tail|wc|cut|grep|rg|diff|cmp",
   "readlink|realpath|basename|dirname|sha256sum|python[0-9.]*|node|bun|perl|ruby",
-  "env|command|exec|nohup|xargs",
+  "env|command|exec|nohup|xargs|find|git|sed|sort|tar|tee|echo|printf|read|export|local|set",
+  "df|uniq|tr|jq|date|sleep|cd|pwd|umask|true|false|exit|return|break|continue|wait",
+  "trap|watch|builtin|eval|source|(?:r?ba|da|a|z|k|mk|ya|c|tc|fi|pw)?sh",
   ...WRAPPERS.keys(),
   String.raw`\$\w+|\$\{[^{}]*\}`,
 ].join("|");
@@ -874,7 +887,7 @@ function gitRunsNoFile(operands: readonly Word[]): boolean {
 
 /** The shell expands these words to names that this reader does not know. An array element is no such word. */
 function isPattern(word: Word): boolean {
-  const text = word.text.replace(/\$(?:\{[^}]*\}|[*?@])/g, "");
+  const text = word.text.replace(/\$(?:\{[^{}]*\}|[*?@])/g, "");
   return (
     /[*?]|\[.*\]|\{[^{}]*(?:,|\.\.)[^{}]*\}/s.test(text) &&
     !/^(?:\[\[?$|\w+\[[^\]]*\]\+?=)/.test(text)
@@ -1192,10 +1205,10 @@ function readText(chars: readonly Char[], found: CommandWords): void {
     const inValue = found.inValue === true || looseBody === true;
     if (!label && (decoded || hasPatternName(plain, inValue))) found.doubts.add("pattern");
     const end = words.flatMap((word) => word.chars).at(-1)?.at;
-    const long = words.findIndex((word) => word.text.includes("\n"));
+    const long = words.findIndex((word) => word.lineEnds.length);
     for (const [at, word] of words.entries()) {
       if (long < 0) break;
-      for (const char of word.chars) if (char.text === "\n") found.quotedLineEnds.add(char.at);
+      for (const lineEnd of word.lineEnds) found.lineEnds.add(lineEnd);
       if (at <= long && word.chars[0]) found.beforeLineEnds.add(word.chars[0].at);
     }
     for (const [at, word] of words.entries()) {
@@ -1220,11 +1233,21 @@ export function commandWords(command: string): CommandWords {
     scripts: new Set(),
     gitSubcommands: new Set(),
     commandEnds: new Map(),
-    quotedLineEnds: new Set(),
+    lineEnds: new Set(),
     beforeLineEnds: new Set(),
     sources: [],
     values: [],
   };
+  try {
+    readLine(command, found);
+  } catch (error) {
+    if (!(error instanceof TooMuchWork)) throw error;
+    found.doubts.add("unread");
+  }
+  return found;
+}
+
+function readLine(command: string, found: CommandWords): void {
   const chars = Array.from({ length: command.length }, (_, at) => ({
     text: command.charAt(at),
     at,
@@ -1256,7 +1279,6 @@ export function commandWords(command: string): CommandWords {
   const unseen = found.doubts.has("redefines a program") || /\b(?:eval|source)\b/.test(shellText);
   if (replacesProgram || unseen) found.text.clear();
   if (runsText) for (const at of found.fileText) found.text.delete(at);
-  return found;
 }
 
 const TOKEN = /[^ ;&|()`]+/g;
@@ -1464,12 +1486,12 @@ function textsOf(command: string): string[] {
   const patterns = new Texts();
   const quotedVariants: Source[] = [];
   const bare = (line: Source) => compactSource(edit(line, /\$(?=["'])|['"\\]/g, () => ""));
-  // A quoted line end does not end a command, but a rule compares one line. So
+  // A line end in a word does not end a command, but a rule compares one line. So
   // a command with such a line end also gives a text with a blank in its place.
   const addLongCommands = ({ text, at }: Source, found: CommandWords) => {
-    if (!words.quotedLineEnds.size) return;
+    if (!words.lineEnds.size) return;
     const joined = Array.from(at, (offset, index) =>
-      text[index] === "\n" && words.quotedLineEnds.has(offset) ? " " : text.charAt(index),
+      text[index] === "\n" && words.lineEnds.has(offset) ? " " : text.charAt(index),
     );
     for (const line of joinedLinesOf({ text: joined.join(""), at })) {
       addLineVariants(patterns, bare(line), found, words.beforeLineEnds);
