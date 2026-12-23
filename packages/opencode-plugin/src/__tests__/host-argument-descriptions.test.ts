@@ -34,7 +34,12 @@ async function loadHostZod(): Promise<{ hostZod: Zod; remove: () => void }> {
   const fromPlugin = createRequire(Bun.resolveSync("@opencode-ai/plugin", import.meta.dir));
   const source = path.dirname(fs.realpathSync(fromPlugin.resolve("zod/package.json")));
   const copy = fs.mkdtempSync(path.join(os.tmpdir(), "aft-host-zod-"));
-  fs.cpSync(source, copy, { recursive: true });
+  // Only zod 4's ES modules are loaded; the rest is most of the package.
+  for (const file of fs.readdirSync(source, { recursive: true, encoding: "utf8" })) {
+    if (file !== "index.js" && file !== "package.json" && !/^v4[\\/].*\.js$/.test(file)) continue;
+    fs.mkdirSync(path.dirname(path.join(copy, file)), { recursive: true });
+    fs.copyFileSync(path.join(source, file), path.join(copy, file));
+  }
   const loaded = await import(pathToFileURL(path.join(copy, "index.js")).href);
   return {
     hostZod: loaded.z as Zod,
