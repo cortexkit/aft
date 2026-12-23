@@ -101,13 +101,13 @@ use captured_dispatch::run_captured_protected;
 use captured_dispatch::{captured_plan, captured_rung_refusal};
 use repo_scope::{canonical_repository_key, valid_repository_component};
 use rung_cache::{load_rung_record, write_rung_record_silently, RungRecord, RungRecordProvenance};
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+use speech_policy::validate_speech_policy;
 pub(crate) use speech_policy::{
     capture_speech_policy, speech_start_classification, validate_speech_policy_for,
 };
 #[cfg(test)]
-use speech_policy::{
-    capture_speech_policy_at, validate_speech_policy, verified_speech_manifest_at,
-};
+use speech_policy::{capture_speech_policy_at, verified_speech_manifest_at};
 
 use prefrontal_route::select_route_holder;
 use thread_target::{governed_thread_target, invalid_thread_target, thread_url_repository};

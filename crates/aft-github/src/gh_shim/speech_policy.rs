@@ -161,7 +161,7 @@ pub(crate) fn speech_start_classification(
         || operator_credential_use(args).is_some())
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn validate_speech_policy(
     start: &PolicySnapshot,
     current: &PolicySnapshot,
