@@ -14,6 +14,8 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 const SESSION: &str = "sandbox-acceptance";
+/// Names the task's own temporary folder to a sandboxed script.
+pub(super) const TASK_TEMP: &str = "AFT_ACCEPTANCE_TASK_TEMP";
 
 pub(super) struct Shell {
     ctx: AppContext,
@@ -114,6 +116,14 @@ impl Shell {
             .update_config(|config| config.sandbox.read_deny.push(path));
     }
 
+    /// Replace the folders that commands may not change, and those they may.
+    pub(super) fn protect(&self, deny: Vec<PathBuf>, allow: Vec<PathBuf>) {
+        self.ctx.update_config(|config| {
+            config.sandbox.write_deny = deny;
+            config.sandbox.write_allow = allow;
+        });
+    }
+
     /// Let commands at the `strict` level use a folder outside the project.
     pub(super) fn allow_in_strict(&self, path: PathBuf) {
         self.ctx
@@ -208,6 +218,14 @@ impl Shell {
                     self.worker
                 ),
             }
+            // Production hands the task's temporary folder over as TMPDIR.
+            let env = match &plan {
+                SpawnPlan::Launcher { profile, .. } => std::collections::HashMap::from([(
+                    TASK_TEMP.to_owned(),
+                    profile.temp_dir.display().to_string(),
+                )]),
+                _ => Default::default(),
+            };
             let mut script = script.to_owned();
             let call = check_call_socket.then(|| {
                 let SpawnPlan::Launcher { profile, .. } = &plan else {
@@ -223,7 +241,7 @@ impl Shell {
                     &script,
                     SESSION.into(),
                     self.project.clone(),
-                    Default::default(),
+                    env,
                     HardKill::After(self.limit),
                     None,
                     self.storage.clone(),

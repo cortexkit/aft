@@ -112,6 +112,7 @@ fn worker_scope_grants_reach_both_shell_profiles_without_widening() {
             storage_dir: Some(store.clone()),
             sandbox: crate::config::SandboxConfig {
                 read_deny: vec![credential.clone(), private.clone()],
+                write_deny: vec![home.join("Work")],
                 ..Default::default()
             },
             ..Default::default()

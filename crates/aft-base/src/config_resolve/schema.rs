@@ -297,8 +297,19 @@ mod tests {
             {
                 continue;
             }
-            // The index of an idle checkout leaves the disk now, too.
-            if key.1 == "description" && key.0.ends_with(".checkout_hours") {
+            // The index of an idle checkout leaves the disk now, too. The others
+            // said less, or something else, than the program does.
+            if key.1 == "description"
+                && [
+                    ".checkout_hours",
+                    ".remote_exec.enabled",
+                    ".sandbox.read_deny",
+                    ".bash<object>.memory_limit_mib",
+                    ".bash.memory_limit_mib",
+                ]
+                .iter()
+                .any(|suffix| key.0.ends_with(suffix))
+            {
                 continue;
             }
             if key.1 == "description" && key.0.ends_with(".api_key") {

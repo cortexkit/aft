@@ -165,7 +165,7 @@ and `kill` forms that provably hit unrelated programs are refused. The native la
 enforces the sandbox with Seatbelt on macOS. On Linux it uses bubblewrap mount
 isolation, layering Landlock in `strict` mode and falling back to direct
 Landlock when bubblewrap or user namespaces are unavailable. A required
-sandbox that cannot be enforced fails closed. Head agents in subc mode can pass
+sandbox that cannot be enforced fails closed. Head agents and workers in subc mode can pass
 `escape_sandbox` to ask, through Cingulate, to run one command outside the
 sandbox (`crates/aft-subc/src/subc/sandbox_escape.rs`,
 `crates/aft-db/src/db/sandbox_escape_records.rs`). The child environment strips

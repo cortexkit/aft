@@ -13,6 +13,7 @@ mod macos;
 #[cfg(target_os = "linux")]
 mod proc_metadata;
 mod project_controls;
+mod protected_folders;
 #[cfg(target_os = "linux")]
 mod root_listing;
 mod socket;
@@ -117,6 +118,22 @@ fn role_matrix_project_control_links() {
     );
 }
 
+#[test]
+#[ignore = "run in the native sandbox acceptance CI lanes"]
+fn role_matrix_protected_folders_head() {
+    isolated("role_matrix_protected_folders_head", false, |root| {
+        protected_folders::check(root, false);
+    });
+}
+
+#[test]
+#[ignore = "run in the native sandbox acceptance CI lanes"]
+fn role_matrix_protected_folders_worker() {
+    isolated("role_matrix_protected_folders_worker", false, |root| {
+        protected_folders::check(root, true);
+    });
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "run only where the stock bubblewrap namespace probe fails"]
@@ -181,7 +198,7 @@ fn stock_landlock_fallback() {
 
 fn linked_worktree_controls(root: &Path, expect_fallback: bool) {
     let common = root.join("main-checkout");
-    // The usual broad ~/Work deny equals this checkout's writable root.
+    // A protected folder can be the checkout itself, which stays writable.
     let project = root.join("home/Work");
     std::fs::create_dir(&common).unwrap();
     let git = |cwd: &Path, args: &[&str]| {

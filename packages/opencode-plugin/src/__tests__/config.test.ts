@@ -882,6 +882,7 @@ describe("loadAftConfig", () => {
         sandbox: {
           profile: { worker: "strict", head: "strict" },
           write_allow: ["/tmp/user-write"],
+          write_deny: ["~/code"],
         },
       }),
     );
@@ -901,6 +902,7 @@ describe("loadAftConfig", () => {
             sandbox: {
               profile: { worker: "off", head: "off" },
               write_allow: ["/tmp/project-write"],
+              write_deny: [],
             },
           },
         },
@@ -923,9 +925,10 @@ describe("loadAftConfig", () => {
     expect(config.sandbox).toEqual({
       profile: { worker: "strict", head: "strict" },
       write_allow: ["/tmp/user-write"],
+      write_deny: ["~/code"],
     });
     expect(result.stderr).toContain(
-      "Ignoring sandbox.profile.worker, sandbox.profile.head, sandbox.write_allow, subc",
+      "Ignoring sandbox.profile.worker, sandbox.profile.head, sandbox.write_allow, sandbox.write_deny, subc",
     );
     expect(result.stderr).toContain(
       "Ignoring harnesses.opencode.file_access.outside_project (security: this setting only honors user-level config and project values are ignored)",

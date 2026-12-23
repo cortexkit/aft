@@ -138,6 +138,8 @@
 /sandbox/worker_escape_route: raise_only ["head","person"]
 /sandbox/write_allow: user
 /sandbox/write_allow/*: user
+/sandbox/write_deny: user
+/sandbox/write_deny/*: user
 /search: all
 /search/rerank: all
 /search/rerank/api_key: user

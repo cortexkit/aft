@@ -35,7 +35,7 @@
   "pi": {"tool_presentation": "top_level", "external_access_ask": true},
   "sandbox": {
     "profile": {"worker": "standard", "head": "credentials"},
-    "write_allow": ["/mock/write"], "read_deny": ["/mock/private"], "escape": "ask",
+    "write_allow": ["/mock/write"], "write_deny": ["/mock/protected"], "read_deny": ["/mock/private"], "escape": "ask",
     "worker_escape_route": "head"
   },
   "approvals": {"card_check": "tap_and_check"},
@@ -120,7 +120,7 @@
         }
       },
       "github": {"read": true, "write": false},
-      "sandbox": {"write_allow": ["/mock/write"], "read_deny": ["/mock/private"]},
+      "sandbox": {"write_allow": ["/mock/write"], "write_deny": ["/mock/protected"], "read_deny": ["/mock/private"]},
       "lsp": {"diagnostics_on_edit": true},
       "semantic": {"query_timeout_ms": 1000, "query_instruction": "Example query"}
     }

@@ -17,6 +17,10 @@ from zipfile import BadZipFile, ZipFile
 BINARIES = ("ck-aft",)
 TARGETS = ("darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64", "windows-arm64", "windows-x64")
 NOTICE = "THIRD-PARTY-NOTICES.md"
+# The page about AFT on docs.cortexkit.io. The site takes it from the release.
+PAGE = Path(__file__).resolve().parents[1] / "docs/module/aft.md"
+PAGE_ASSET = "module-aft.md"
+PAGE_MARKER = "[//]: # (settings:"
 # The oldest CortexKit core whose daemon runs this build as it should.
 # Daemons before 0.25.12 refuse the safety marks in AFT's settings declaration
 # (issue #2031). Before 0.25.19, a daemon on a new computer doesn't recognise
@@ -140,6 +144,15 @@ def read_formats(binary: Path) -> dict:
     }
 
 
+def read_page(path: Path) -> bytes:
+    """The page without the marker lines that only its generator needs."""
+    lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+    page = "".join(line for line in lines if not line.startswith(PAGE_MARKER))
+    if not page.startswith("# ") or page.count("\n## Settings\n") != 1:
+        raise ValueError(f"{path}: expected a title on the first line and one '## Settings' part")
+    return page.encode("utf-8")
+
+
 def write_notices(directory: Path, output: Path) -> None:
     """Put each ZIP's notices beside the bare aft-<platform> binary, which can't contain them."""
     for target in TARGETS:
@@ -151,6 +164,7 @@ def write_notices(directory: Path, output: Path) -> None:
 
 def assemble(directory: Path, output: Path, tag: str | None) -> None:
     assets = check_archives(directory)
+    page = read_page(PAGE)
     # Renaming the packaged executable to ck-aft does not change its version output.
     reports = subprocess.check_output([output / "aft-linux-x64", "--version"], text=True, timeout=15).rstrip("\n")
     if tag is None:
@@ -169,7 +183,11 @@ def assemble(directory: Path, output: Path, tag: str | None) -> None:
     for asset in assets:
         shutil.copyfile(asset, output / asset.name)
     write_notices(directory, output)
-    print(f"Verified {len(assets) // 2} installer ZIPs and their sidecars; wrote {path}")
+    (output / PAGE_ASSET).write_bytes(page)
+    (output / f"{PAGE_ASSET}.sha256").write_bytes(
+        f"{hashlib.sha256(page).hexdigest()}  {PAGE_ASSET}\n".encode("ascii")
+    )
+    print(f"Verified {len(assets) // 2} installer ZIPs and their sidecars; wrote {path} and {PAGE_ASSET}")
 
 
 def main() -> None:

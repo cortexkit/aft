@@ -892,6 +892,17 @@ fn hold_project_loosening(candidate: &mut Config, floor: &Config) -> Vec<&'stati
         candidate.sandbox.read_deny.extend(missing_denies);
         held.push("sandbox.read_deny");
     }
+    let missing_denies: Vec<PathBuf> = floor
+        .sandbox
+        .write_deny
+        .iter()
+        .filter(|path| !candidate.sandbox.write_deny.contains(path))
+        .cloned()
+        .collect();
+    if !missing_denies.is_empty() {
+        candidate.sandbox.write_deny.extend(missing_denies);
+        held.push("sandbox.write_deny");
+    }
     let before = candidate.sandbox.write_allow.len();
     candidate
         .sandbox
@@ -1169,6 +1180,7 @@ pub fn apply_live_config(published: &Config, candidate: &Config, connected: &Con
     sandbox_role!(worker);
     sandbox_role!(head);
     live!("sandbox.write_allow", sandbox.write_allow);
+    live!("sandbox.write_deny", sandbox.write_deny);
     live!("sandbox.read_deny", sandbox.read_deny);
     live!("sandbox.close_cortexkit_data", sandbox.close_cortexkit_data);
     live!("sandbox.escape", sandbox.escape);
@@ -1363,6 +1375,7 @@ fn classification_is_exhaustive(config: &Config) {
         profile: _,
         profile_explicit: _,
         write_allow: _,
+        write_deny: _,
         read_deny: _,
         close_cortexkit_data: _,
         escape: _,

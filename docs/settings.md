@@ -202,11 +202,15 @@ User-selected sandbox profiles by role. Projects may only select a stricter prof
 
 ## sandbox.write_allow
 
-Additional absolute writable directories. User-scoped only; project config cannot add write access.
+Additional absolute writable directories at the `strict` profile. At `credentials` and `standard`, they stay writable inside a `sandbox.write_deny` folder. User-scoped only; project config cannot add write access.
+
+## sandbox.write_deny
+
+**Extra protected folders.** Additional absolute folders that sandboxed commands may not change, at the `credentials` and `standard` profiles. `~` means your home folder. The project itself and folders you approved stay writable inside a protected folder; when `sandbox.write_allow` names the same folder, it is protected. At most 64 folders. Default: none. User-scoped only; project config can neither set nor shorten the list. Changes apply to new commands. See docs/config.md, "Protected folders".
 
 ## sandbox.read_deny
 
-Additional absolute paths sandboxed commands may not read. Project config may add deny entries but cannot remove user or built-in entries.
+Additional absolute paths sandboxed commands may not read. AFT's file tools refuse these paths too, at every sandbox level. When AFT reads the settings files itself, as in standalone mode, project config may add deny entries but cannot remove user or built-in entries. When CortexKit supplies the settings, it takes these paths only from the user's settings.
 
 ## sandbox.escape
 
@@ -250,7 +254,7 @@ Compress bash output via per-tool compressors (git, cargo, npm, bun, pnpm, pytes
 
 ## bash.background
 
-Allow agents to launch bash with `{ background: true }` for long-running tasks. Foreground bash always auto-promotes to background after the foreground wait window (default 8s) regardless of this flag. Applies to sessions that start after the change.
+Allow agents to launch bash with `{ background: true }` for long-running tasks. Foreground bash always auto-promotes to background after the foreground wait window (default 15s) regardless of this flag. Applies to sessions that start after the change.
 
 ## bash.host_fallback
 
@@ -358,7 +362,7 @@ Maximum rust-analyzer processes for worker sessions. Defaults to 2. A project ma
 
 ## lsp.disabled
 
-Built-in LSP server ids to disable (e.g. ['python', 'biome']). See README for the full list.
+Built-in LSP server ids to disable (e.g. ['python', 'biome']). The table under "Built-in servers" in docs/config.md lists every id.
 
 ## lsp.diagnostics_on_edit
 
@@ -478,11 +482,11 @@ Remote runs requested per bash call with runon. See docs/tools.md (bash: running
 
 ## remote_exec.enabled
 
-Offer bash's runon argument, which runs a command line on the remote Linux build server (subc mode only). User-scoped: a project config may set false to turn remote runs off for itself, never true.
+Offer bash's runon argument, which runs a command line on a remote Linux, Windows or macOS build machine (subc mode only). User-scoped: a project config may set false to turn remote runs off for itself, never true.
 
 ## remote_exec.default_demand
 
-The runner demand a runon call without specifics runs under (today only "linux"). Never makes a call remote by itself. User-scoped only.
+The runner demand a runon call without specifics runs under: "linux", "windows" or "macos", with the same options as runon. Never makes a call remote by itself. User-scoped only.
 
 ## harnesses
 

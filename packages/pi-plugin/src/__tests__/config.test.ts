@@ -850,6 +850,24 @@ describe("loadAftConfig", () => {
     expect(JSON.parse(result.stdout).sandbox.read_deny).toEqual(["/tmp/project-secret"]);
   });
 
+  test("only the user file can protect folders from commands", () => {
+    const fixture = createConfigFixture();
+    writeFileSync(fixture.userConfigPath, JSON.stringify({ sandbox: { write_deny: ["~/code"] } }));
+    writeFileSync(
+      fixture.projectConfigPath,
+      JSON.stringify({
+        sandbox: { write_deny: [] },
+        harnesses: { pi: { sandbox: { write_deny: ["/tmp/project"] } } },
+      }),
+    );
+    const result = runConfigLoader(fixture.projectDirectory, {
+      HOME: fixture.home,
+      XDG_CONFIG_HOME: fixture.xdgConfigHome,
+    });
+    expect(JSON.parse(result.stdout).sandbox.write_deny).toEqual(["~/code"]);
+    expect(result.stderr).toContain("sandbox.write_deny");
+  });
+
   test("sandbox project relaxed translates before hardening only the worker", () => {
     const fixture = createConfigFixture();
     writeFileSync(

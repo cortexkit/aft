@@ -632,7 +632,7 @@ impl Jail {
         std::fs::create_dir_all(xdg.join("config/cortexkit")).unwrap();
         std::fs::write(
             xdg.join("config/cortexkit/aft.jsonc"),
-            format!(r#"{{"sandbox":{{"profile":{{"worker":"{profile}"}}}},"git":{{"co_author":"Jail Bot <jail@example.com>"}}}}"#),
+            format!(r#"{{"sandbox":{{"profile":{{"worker":"{profile}"}},"write_deny":["~/Work"]}},"git":{{"co_author":"Jail Bot <jail@example.com>"}}}}"#),
         )
         .unwrap();
 
