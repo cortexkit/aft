@@ -255,9 +255,10 @@ async fn sandbox_escape_card_does_not_cover_a_login_file() {
         format!("printf x > '{home}/.git-credentials'"),
         format!("cat '{dir}/login'"),
         format!("cat '{dir}/home/.docker/config.json'"),
-        // A folder that holds a login file.
+        // A folder that holds a login file. (Not `.config`: where it also holds
+        // the Google Cloud login, file tools refuse the whole folder.)
         format!("cp -r '{home}/.cargo' copy"),
-        format!("cp x '{home}/.config'"),
+        format!("cp x '{home}/.docker'"),
         // An ordinary folder beside the login file changes nothing.
         format!("cp x '{}/copy'; cat '{home}/.netrc'", notes.display()),
     ];

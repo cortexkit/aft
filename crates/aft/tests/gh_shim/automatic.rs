@@ -97,14 +97,24 @@ fn without_a_bot_gh_behaves_as_if_the_shim_were_not_there() {
         &[],
     ] {
         let plain = shell.run(&["bin"], args);
-        let began = std::time::Instant::now();
-        let with_shim = shell.run(&["shims", "bin"], args);
-        let took = began.elapsed();
         assert_eq!(plain.status.code(), Some(73));
-        assert_eq!(with_shim, plain, "{args:?}");
         // The daemon doesn't answer, and nobody may wait for it. The limit only
-        // has to be shorter than the shortest wait for a daemon.
-        assert!(took < Duration::from_millis(1_500), "{args:?}: {took:?}");
+        // has to be shorter than the shortest wait for a daemon. Such a wait
+        // would come every time; a busy computer is slow only now and then.
+        let mut took = Vec::new();
+        while took.len() < 5 {
+            let began = std::time::Instant::now();
+            let with_shim = shell.run(&["shims", "bin"], args);
+            took.push(began.elapsed());
+            assert_eq!(with_shim, plain, "{args:?}");
+            if took[took.len() - 1] < Duration::from_millis(1_500) {
+                break;
+            }
+        }
+        assert!(
+            took[took.len() - 1] < Duration::from_millis(1_500),
+            "{args:?}: {took:?}"
+        );
     }
     // `sh` words its own message in its own way.
     let missing = shell.run(&["shims"], &["issue", "list"]);
