@@ -594,7 +594,7 @@ fn assert_edit_page_says_the_diff_is_unavailable(record: Value) {
             .collect();
         assert_eq!(
             texts,
-            ["The full diff isn't available. This shows the changes the Fonso asked for."],
+            ["The full diff isn’t available. This shows the changes the Fonso asked for."],
             "{pin}"
         );
         assert_text_tone(&page.blocks, texts[0], "warning");

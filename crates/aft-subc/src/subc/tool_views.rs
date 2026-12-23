@@ -591,7 +591,7 @@ mod tests {
                     unavailable.template["page"]["source"],
                     kept.template["page"]["source"].as_str().unwrap().replace(
                         "The full diff is no longer kept. This shows the changes the agent asked for.",
-                        "The full diff isn't available. This shows the changes the Fonso asked for.",
+                        "The full diff isn’t available. This shows the changes the Fonso asked for.",
                     )
                 );
                 history = previous;

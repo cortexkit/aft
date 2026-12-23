@@ -30,7 +30,7 @@ export const applied = outcome == "success" && reason != "no_match" && !invalidS
 {Count(view.detail.hunks ?? []) > 0 ? <Diff hunks={view.detail.hunks} /> : null}
 
 {view.call.phase == "answered" && view.call.isError != true && view.detail.truncated != true && Count(view.detail.hunks ?? []) == 0
- ? <ToolText text="The full diff isn't available. This shows the changes the Fonso asked for." tone="warning" /> : null}
+ ? <ToolText text="The full diff isn’t available. This shows the changes the Fonso asked for." tone="warning" /> : null}
 
 {view.call.phase == "answered" && view.call.isError != true && view.detail.truncated != true && Count(view.detail.hunks ?? []) == 0
  ? Each(input.edits ?? [], "edit", <CodeBlock codeString={(edit.oldString ?? "") + "\n→\n" + (edit.newString ?? edit.content ?? "")} />)
