@@ -123,6 +123,12 @@ async fn sandbox_escape_outside_folder_keeps_every_floor_before_the_card() {
         .update_config(|cfg| cfg.sandbox.read_deny = vec![key.clone(), denied_folder.clone()]);
     let database = f.ctx.config().storage_dir.clone().unwrap().join("aft.db");
     let ssh = test_home().join(".ssh/id_fixture");
+    std::os::unix::fs::symlink(&denied_folder, dir.join("link")).unwrap();
+    // An outside folder that holds nothing protected.
+    let open = dir.join("open");
+    std::fs::create_dir(&open).unwrap();
+    let open = open.display();
+    let folder = dir.file_name().unwrap().to_str().unwrap();
     let notes = notes.display();
     let plain = format!("cp x '{notes}/copy'");
 
@@ -146,7 +152,27 @@ async fn sandbox_escape_outside_folder_keeps_every_floor_before_the_card() {
             "path_access_denied",
         ),
         (format!("cp -r '{notes}' ."), "path_access_denied"),
+        // The same through `~/`, which is checked like the full path.
+        ("cp -r ~/.ssh x".into(), "path_access_denied"),
+        ("cp x ~/.ssh/config".into(), "path_access_denied"),
+        ("rsync -a ~/ x".into(), "path_access_denied"),
+        (
+            "zip r.zip ~/.config/gh/hosts.yml".into(),
+            "path_access_denied",
+        ),
+        (
+            format!("cp x ~/{folder}/link/copy"),
+            "path_access_denied",
+        ),
+        (
+            format!("cp ~/{folder}/notes/key copy"),
+            "path_access_denied",
+        ),
         // A command the scan can't read keeps its question.
+        (
+            format!("HOME=/other; cp x ~/{folder}/open/"),
+            crate::protocol::ERROR_PERMISSION_REQUIRED,
+        ),
         (
             format!("{plain}; echo '"),
             crate::protocol::ERROR_PERMISSION_REQUIRED,
@@ -164,8 +190,9 @@ async fn sandbox_escape_outside_folder_keeps_every_floor_before_the_card() {
             format!("cat '{}/elsewhere.txt'", dir.display()),
             "path_outside_root",
         ),
-        (format!("cd '{notes}' && touch copy"), "path_outside_root"),
-        (format!("printf x > '{notes}/copy'"), "path_outside_root"),
+        (format!("cd '{open}' && touch copy"), "path_outside_root"),
+        (format!("printf x > '{open}/copy'"), "path_outside_root"),
+        (format!("cp x ~/{folder}/open/"), "path_outside_root"),
         (
             format!("sed -n 'e :' f; cat '{}/elsewhere.txt'", dir.display()),
             "path_outside_root",
