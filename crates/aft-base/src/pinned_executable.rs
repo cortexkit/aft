@@ -167,8 +167,8 @@ fn prepare(storage: &Path) -> io::Result<PinnedExecutable> {
         // placement cannot replace a running .exe at its deployment pathname.
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let executable = std::env::current_exe()?;
-        // It can rename it and put another program there. The commands this
-        // daemon starts keep the program it runs itself.
+        // An update can still rename the running program and put a new one in
+        // its place. The commands this daemon starts keep the old one.
         #[cfg(windows)]
         link_or_copy(&executable, &directory.join(PIN_IMAGE))?;
         std::fs::metadata(&executable)?;
