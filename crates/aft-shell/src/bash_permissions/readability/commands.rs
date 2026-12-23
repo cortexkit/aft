@@ -345,6 +345,7 @@ impl Checker<'_> {
                         quoted_argv_time: false,
                         runs_file: false,
                         folder: None,
+                        changes_directory_vars: false,
                     }],
                 );
                 // A trap runs in this shell and may source a file between commands.

@@ -33,6 +33,8 @@ pub(super) struct Delegation {
     /// Only the paths of a line that is unreadable already are read, so a
     /// `NAME=value` word that would make it unreadable is no reason to stop.
     recover_paths: bool,
+    /// Whether an assignment of the launcher gives `HOME` or `PWD` a value.
+    changes_directory_vars: bool,
 }
 
 pub(super) struct CodeFile {
@@ -93,6 +95,9 @@ pub(super) struct Script {
     /// `sudo -D`, `chroot`), when it names one. `same_directory` is false
     /// then.
     pub folder: Option<Folder>,
+    /// Whether the launcher gives the code another `HOME` or `PWD`, so a path
+    /// that starts with one of them can be on another host.
+    pub changes_directory_vars: bool,
 }
 
 /// A folder a launcher runs its code in.
@@ -195,6 +200,7 @@ impl Delegation {
                 quoted_argv_time: false,
                 runs_file: false,
                 folder: None,
+                changes_directory_vars: self.changes_directory_vars,
             });
         }
     }
@@ -252,6 +258,7 @@ impl Delegation {
                 quoted_argv_time,
                 runs_file,
                 folder: None,
+                changes_directory_vars: self.changes_directory_vars,
             });
         }
         Ok(())
@@ -989,6 +996,12 @@ fn scalar_assignment(arg: &Word) -> bool {
 }
 
 fn environment_assignment(arg: &Word, result: &mut Delegation, relative: bool) -> Known<()> {
+    let name = arg.as_deref().or_else(|| arg.scalar_prefix());
+    if let Some((name, _)) = name.and_then(|word| word.split_once('=')) {
+        result.changes_directory_vars |= ["HOME", "PWD"].iter().any(|var| {
+            name == *var || result.environment_ignores_case && name.eq_ignore_ascii_case(var)
+        });
+    }
     let known = checked_assignment(arg, result, relative);
     if result.recover_paths {
         return Ok(());

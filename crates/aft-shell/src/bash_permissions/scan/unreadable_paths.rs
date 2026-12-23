@@ -232,6 +232,8 @@ impl Recovery<'_> {
                             None,
                         );
                     }
+                    let trust_directory_vars =
+                        trust_directory_vars && !script.changes_directory_vars;
                     for target in
                         self.delegated_targets(script, syntax, depth + 1, trust_directory_vars)
                     {
