@@ -516,6 +516,7 @@ class ShellText {
         }
         inner.push(this.take());
       }
+      this.index++;
       const reader = new ShellText(inner, 0, this.depth + 1);
       reader.read();
       this.include(reader);
