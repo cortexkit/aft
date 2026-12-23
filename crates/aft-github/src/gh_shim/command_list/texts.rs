@@ -14,8 +14,17 @@ const LIST: &str = if cfg!(any(target_os = "macos", target_os = "linux")) {
 
 /// The refusal of a command that no list names, or not for this system.
 pub(in crate::gh_shim) fn undeclared(args: &[OsString], manifest: &Manifest) -> String {
-    if !manifest.is_built_in() {
-        return unclassified_refusal_text(args, manifest.manifest_version);
+    undeclared_in(args, manifest.is_built_in(), manifest.manifest_version)
+}
+
+/// The same where only the kind of the list and a signed one's number are left.
+pub(in crate::gh_shim) fn undeclared_in(
+    args: &[OsString],
+    built_in: bool,
+    manifest_version: u64,
+) -> String {
+    if !built_in {
+        return unclassified_refusal_text(args, manifest_version);
     }
     format!(
         "{} is not in {LIST} (output flags such as --json/-q are not the reason); GH_SHIM_BYPASS does not apply to commands that are not in the list",

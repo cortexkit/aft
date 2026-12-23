@@ -28,6 +28,8 @@ use subc_protocol::scope::{ScopeAttributes, ScopeKind, ScopeStamp, ScopeStatus};
 mod admission;
 #[path = "audit_proof_tests.rs"]
 mod audit_proofs;
+#[path = "built_in_list_tests.rs"]
+mod built_in_list;
 #[cfg(unix)]
 #[path = "cold_redemption_tests.rs"]
 mod cold;
@@ -355,9 +357,13 @@ struct LaunchOptions {
     initial_binding_outages: usize,
     /// Leave `repository` out of the signed list.
     unsigned: bool,
+    /// No signed list and no signing key, as on a customer's computer.
+    no_signed_list: bool,
     /// The owners file an earlier daemon left behind.
     owner_file: Option<Value>,
     owner_list: Option<Value>,
+    /// What Service Connections answers to `role.describe` from the start.
+    description: Option<Value>,
     pause: Option<(
         std::sync::mpsc::Sender<String>,
         std::sync::mpsc::Receiver<()>,
@@ -403,7 +409,7 @@ impl Fixture {
         if let Some(repo) = &options.repository {
             manifest.insert_binding(repo.clone(), options.agent.clone().unwrap());
         }
-        if !options.unsigned {
+        if !options.unsigned && !options.no_signed_list {
             manifest.sign_and_load(state_dir);
         }
         let (repo, agent) = options
@@ -468,7 +474,10 @@ impl Fixture {
                 fingerprints: HashMap::new(),
                 nonces: HashMap::new(),
                 owner_list: options.owner_list.take(),
-                description: json!({"error":{"code":"unavailable"}}),
+                description: options
+                    .description
+                    .take()
+                    .unwrap_or_else(|| json!({"error":{"code":"unavailable"}})),
             })),
         };
         let sdk = if options.sdk_daemon {

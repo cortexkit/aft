@@ -654,6 +654,21 @@ pub(crate) fn shim_switched_on() -> bool {
         .is_some_and(|worker| worker.is_active())
 }
 
+/// Make `shim_switched_on` true while the returned worker lives.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn switch_on_for_test() -> Arc<Worker> {
+    let worker = Arc::new(Worker {
+        _stop: tokio::sync::oneshot::channel().0,
+        ready: Arc::default(),
+        activated: AtomicBool::new(true),
+    });
+    *ATTACHED_WORKER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::downgrade(&worker);
+    worker
+}
+
 #[doc(hidden)]
 pub fn activate_for_launch() {
     let worker = ATTACHED_WORKER

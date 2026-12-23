@@ -11,8 +11,6 @@
 
 use std::sync::{Arc, LazyLock};
 
-use sha2::{Digest as _, Sha256};
-
 use super::live_owners::{OwnerSource, OwnerView};
 use super::*;
 use crate::gh_shim_speech::model::PolicySnapshot;

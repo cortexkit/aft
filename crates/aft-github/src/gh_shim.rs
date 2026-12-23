@@ -1030,14 +1030,17 @@ fn run_with_native(
     }
     let determination = determine_rung(&paths, &target, &cwd, now);
     if determination.record.rung != Rung::R3 {
-        let disposition = match manifest_guard.observe(now) {
-            ManifestResolution::Active(manifest) => non_r3_governance_disposition(
-                &cwd,
-                &target,
-                &determination,
-                args,
-                &manifest,
-                current_platform(),
+        let (disposition, built_in) = match manifest_guard.observe(now) {
+            ManifestResolution::Active(manifest) => (
+                non_r3_governance_disposition(
+                    &cwd,
+                    &target,
+                    &determination,
+                    args,
+                    &manifest,
+                    current_platform(),
+                ),
+                manifest.is_built_in(),
             ),
             ManifestResolution::Regressed { manifest, problem } => {
                 if let Some(status) = captured_now() {
@@ -1069,9 +1072,10 @@ fn run_with_native(
                     .unwrap_or(GOVERNANCE_UNAVAILABLE_TEXT);
                 refuse_governance_unavailable(&paths, &agent_binding, now, refusal_text)
             }
-            GovernanceDisposition::Unclassified { text } => {
-                refuse(RefusalCode::Unclassified, &text)
-            }
+            GovernanceDisposition::Unclassified { manifest_version } => refuse(
+                RefusalCode::Unclassified,
+                &command_list::texts::undeclared_in(args, built_in, manifest_version),
+            ),
             GovernanceDisposition::Destructive => refuse_destructive(),
             GovernanceDisposition::Delegate | GovernanceDisposition::Ready => {
                 if let Some(status) = captured_now() {
@@ -2619,7 +2623,7 @@ enum GovernanceDisposition {
     Delegate,
     Ready,
     Unavailable(AgentBinding),
-    Unclassified { text: String },
+    Unclassified { manifest_version: u64 },
     Destructive,
 }
 
@@ -2627,7 +2631,7 @@ fn structural_governance_disposition(
     determination: &RungDetermination,
     classification: &Classification,
     agent_binding: Option<AgentBinding>,
-    undeclared_text: impl FnOnce() -> String,
+    manifest_version: u64,
 ) -> GovernanceDisposition {
     if determination.operator_disabled || matches!(classification, Classification::Mechanical) {
         return GovernanceDisposition::Delegate;
@@ -2643,9 +2647,7 @@ fn structural_governance_disposition(
         Classification::Governed { .. } | Classification::Admin { .. } => {
             GovernanceDisposition::Unavailable(agent_binding)
         }
-        Classification::Unclassified => GovernanceDisposition::Unclassified {
-            text: undeclared_text(),
-        },
+        Classification::Unclassified => GovernanceDisposition::Unclassified { manifest_version },
         Classification::Destructive => GovernanceDisposition::Destructive,
         Classification::Mechanical => GovernanceDisposition::Delegate,
     }
@@ -2693,9 +2695,12 @@ fn non_r3_governance_disposition(
     // unmanifested public repositories keep the R1 fast path for mechanical
     // reads; only a verb that could refuse pays the subprocess latency.
     let agent_binding = governing_binding(&classification, manifest, target, cwd);
-    structural_governance_disposition(determination, &classification, agent_binding, || {
-        command_list::texts::undeclared(args, manifest)
-    })
+    structural_governance_disposition(
+        determination,
+        &classification,
+        agent_binding,
+        manifest.manifest_version,
+    )
 }
 
 fn determine_rung(
