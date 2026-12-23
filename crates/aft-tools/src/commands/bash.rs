@@ -726,11 +726,13 @@ fn handle_with_preflight(
                 }
                 asks
             };
+            let scanned_omitted = std::cell::RefCell::new(Vec::new());
             let scan_for_escape = || {
                 if no_responder {
                     let (asks, omitted) =
                         crate::bash_permissions::scan::capture_omitted_targets(scan);
                     ctx.check_shell_escape_targets(&req.id, &asks, &omitted)?;
+                    scanned_omitted.replace(omitted);
                     Ok(asks)
                 } else {
                     Ok(scan())
@@ -787,6 +789,7 @@ fn handle_with_preflight(
                     &req.id,
                     host_grant_id.map(String::as_str),
                     &mut asks,
+                    &scanned_omitted.borrow(),
                 ) {
                     Ok(targets) => targets,
                     Err(response) => return response,
@@ -1002,6 +1005,8 @@ fn handle_with_preflight(
             &req.id,
             Some(&escalation.grant_id),
             &mut permission_asks,
+            // The escape branch above compared these targets already.
+            &[],
         ) {
             return response;
         }
@@ -1515,18 +1520,20 @@ fn scanner_permission_asks(
 /// Questions about folders outside the project are dropped too when the card
 /// can stand for them, and their targets returned. `grant_id` names the
 /// approval of a rerun: its card stands only for the targets found when it
-/// was filed, so a new one keeps its question.
+/// was filed, so a new one keeps its question. `omitted` holds the targets
+/// the scan asks nothing about.
 #[cfg(any(unix, windows))]
 fn retain_escape_safety_asks(
     ctx: &AppContext,
     req_id: &str,
     grant_id: Option<&str>,
     asks: &mut Vec<crate::bash_permissions::PermissionAsk>,
+    omitted: &[crate::access_policy::AccessGrant],
 ) -> Result<Vec<crate::access_policy::AccessGrant>, Response> {
     use aft_engine::sandbox_spawn::sandbox_escape::outside_targets_covered;
 
     let mut remaining = asks.clone();
-    let mut outside = ctx.take_outside_asks_for_escape_card(req_id, &mut remaining)?;
+    let mut outside = ctx.take_outside_asks_for_escape_card(req_id, &mut remaining, omitted)?;
     if grant_id.is_none_or(|id| outside_targets_covered(ctx, id, &outside)) {
         *asks = remaining;
     } else {

@@ -3,6 +3,7 @@
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
+use crate::path_aliases::fold;
 use crate::path_identity::normalize_path;
 
 /// Canonicalize a path that may no longer exist (pending callgraph paths
@@ -243,7 +244,7 @@ fn resolve_link_components(
 pub fn try_policy_path(path: &Path) -> io::Result<PathBuf> {
     record_resolution(path);
     resolve_through_links(&absolute_policy_path(path), &mut |_| {})
-        .map(|(target, _)| normalize_path(&target))
+        .map(|(target, _)| fold(normalize_path(&target)))
 }
 
 fn record_resolution(_path: &Path) {
@@ -268,10 +269,10 @@ pub fn resolve_read_path(path: &Path) -> io::Result<ReadPathResolution> {
     let mut links = Vec::new();
     let (target, canonical) =
         resolve_through_links(&absolute_policy_path(path), &mut |location| {
-            links.push(normalize_path(location));
+            links.push(fold(normalize_path(location)));
         })?;
     Ok(ReadPathResolution {
-        target,
+        target: fold(target),
         canonical,
         links,
     })

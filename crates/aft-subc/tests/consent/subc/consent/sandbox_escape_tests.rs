@@ -24,6 +24,9 @@ mod head_route;
 #[path = "sandbox_escape_tests/outside_folder.rs"]
 mod outside_folder;
 #[cfg(unix)]
+#[path = "sandbox_escape_tests/outside_targets.rs"]
+mod outside_targets;
+#[cfg(unix)]
 #[path = "sandbox_escape_tests/written_paths.rs"]
 mod written_paths;
 

@@ -6,10 +6,10 @@
 use super::*;
 use crate::config::OutsideProject;
 
-const REASON: &str = "Copy the notes to the person's folder.";
+pub(super) const REASON: &str = "Copy the notes to the person's folder.";
 
 /// A project with `x`, and an existing `notes` folder outside it.
-fn notes_fixture() -> (Fixture, RouteIdentity, PathBuf) {
+pub(super) fn notes_fixture() -> (Fixture, RouteIdentity, PathBuf) {
     let f = fixture(FakeCingulate::up());
     let identity = broca_head(&f);
     f.ctx.update_config(|cfg| {
@@ -22,7 +22,7 @@ fn notes_fixture() -> (Fixture, RouteIdentity, PathBuf) {
     (f, identity, notes)
 }
 
-fn submit(
+pub(super) fn submit(
     f: &Fixture,
     identity: &RouteIdentity,
     command: &str,
@@ -37,7 +37,7 @@ fn submit(
 
 /// Wait for the call's card, check what it shows, run `waiting` while it is
 /// open, answer it and return the call's reply.
-async fn answer_card(
+pub(super) async fn answer_card(
     f: &Fixture,
     index: usize,
     command: &str,
@@ -237,7 +237,9 @@ async fn sandbox_escape_outside_folder_keeps_every_floor_before_the_card() {
 }
 
 /// The sandbox protects more login files than the file tools refuse. Their
-/// folder question stays, so a session without anyone to answer it is refused.
+/// folder question stays, so a command that raises one is refused when nobody
+/// can answer it. Only programs whose file operands the scan knows (`cat`,
+/// `cp`, `zip`) raise it; `head ~/.netrc` still gets the card.
 #[tokio::test]
 async fn sandbox_escape_card_does_not_cover_a_login_file() {
     let _lock = CONSENT_TEST_LOCK.lock().await;

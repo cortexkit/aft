@@ -1924,6 +1924,8 @@ pub struct Prepared {
     pub selector: ScopeSelector,
     pub grant: Permission,
     head_request: Option<sandbox_escape::head_route::RequestOrigin>,
+    /// The open card of an earlier try of this call that this ask replaces.
+    replaces: Option<sandbox_escape::ReplacedCard>,
 }
 
 pub enum Prep {
@@ -2122,6 +2124,7 @@ fn prepare_locked(
                 selector,
                 grant: pending,
                 head_request: None,
+                replaces: None,
             }));
         }
         if record.holder_is_live() && record.holder.as_deref() != own_holder {
@@ -2182,6 +2185,7 @@ fn prepare_locked(
         selector,
         grant: Permission::File(grant.clone()),
         head_request: None,
+        replaces: None,
     }))
 }
 
@@ -2220,6 +2224,7 @@ fn prepare_shell(
                 selector,
                 grant,
                 head_request: None,
+                replaces: None,
             }));
         }
         if record.holder_is_live() && record.holder.as_deref() != own_holder {
@@ -2262,6 +2267,7 @@ fn prepare_shell(
         selector,
         grant: permission.clone(),
         head_request: None,
+        replaces: None,
     }))
 }
 
@@ -2891,6 +2897,9 @@ pub async fn hold(
     };
     if let Some(waiting) = waiting.as_mut() {
         waiting.remember(call, &prep);
+    }
+    if let Some(replaced) = &prep.replaces {
+        sandbox_escape::withdraw_replaced(call, &prep, replaced).await;
     }
     sandbox_escape::track(call, &prep);
     // A worker's escape may go to its head before the person's card.
@@ -3649,6 +3658,7 @@ pub fn open_prepared(record: asks::AskRecord) -> Option<(Prepared, Option<String
             selector: serde_json::from_value(record.selector).ok()?,
             grant: record.pending?,
             head_request: None,
+            replaces: None,
         },
         record.elicitation_id,
     ))

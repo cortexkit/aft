@@ -4438,7 +4438,12 @@ fn home(text: &str, cwd: Option<&Path>) -> String {
     }
     if let Some(rest) = text.strip_prefix("~/") {
         if let Ok(home) = std::env::var("HOME") {
-            return Path::new(&home).join(rest).to_string_lossy().into_owned();
+            // Bash reads `~//x` as `$HOME//x`, but joining `/x` to a path
+            // here would leave only `/x`.
+            return Path::new(&home)
+                .join(rest.trim_start_matches('/'))
+                .to_string_lossy()
+                .into_owned();
         }
     }
     let home = std::env::var("HOME").unwrap_or_default();
@@ -4580,10 +4585,14 @@ fn on_disk(path: &Path) -> Option<PathBuf> {
     if super::path_resolution::reaches_own_process(path) {
         return None;
     }
-    Some(std::fs::canonicalize(path).unwrap_or_else(|_| {
-        let resolved = super::path_resolution::resolve(path, false);
-        super::normalize_path(resolved.as_deref().unwrap_or(path))
-    }))
+    Some(
+        std::fs::canonicalize(path)
+            .map(aft_base::path_aliases::fold)
+            .unwrap_or_else(|_| {
+                let resolved = super::path_resolution::resolve(path, false);
+                super::normalize_path(resolved.as_deref().unwrap_or(path))
+            }),
+    )
 }
 
 /// [`resolve_existing`]: `path` as the folders on disk lead now, without

@@ -104,6 +104,9 @@ pub(super) fn credential_floor_paths(
             ]
             .map(|path| home.join(path)),
         );
+        // curl and Git's HTTP transport read this name on Windows.
+        #[cfg(windows)]
+        denies.push(home.join("_netrc"));
         #[cfg(windows)]
         if let Some(appdata) = getenv("APPDATA")
             .map(PathBuf::from)
@@ -243,15 +246,30 @@ impl CredentialList {
     }
 }
 
-/// Letter case is ignored on every system: macOS and Windows find the same
-/// file under any case, and elsewhere an extra match only keeps a question.
+/// `path` as both sides of a comparison spell it: with its usual name where
+/// macOS has two for it, and without the `\\?\` prefix that Windows gives a
+/// resolved path. Letter case is ignored on every system: macOS and Windows
+/// find the same file under any case, and elsewhere an extra match only keeps
+/// a question.
 fn folded(path: &Path) -> PathBuf {
+    let path = aft_base::path_aliases::fold(path.to_path_buf());
+    #[cfg(windows)]
+    let path = crate::windows_path::normalize_windows_path(&path);
     PathBuf::from(path.to_string_lossy().to_lowercase())
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(unix, windows)))]
 mod credential_list_tests {
     use super::*;
+
+    /// Fails, rather than skipping the case unseen, on a Windows host that
+    /// can't create links (they need Developer Mode or an administrator).
+    fn link(target: PathBuf, link: PathBuf) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(target, link).unwrap();
+    }
 
     #[test]
     fn a_target_matches_the_sandbox_credential_list_through_links_and_folders() {
@@ -262,13 +280,11 @@ mod credential_list_tests {
         for name in ["netrc", "cargo-token"] {
             std::fs::write(home.join("dotfiles").join(name), "fixture").unwrap();
         }
-        let link = std::os::unix::fs::symlink::<PathBuf, PathBuf>;
-        link(home.join("dotfiles/netrc"), home.join(".netrc")).unwrap();
+        link(home.join("dotfiles/netrc"), home.join(".netrc"));
         link(
             home.join("dotfiles/cargo-token"),
             home.join(".cargo/credentials.toml"),
-        )
-        .unwrap();
+        );
         let custom = home.join("custom-gh");
         let list = CredentialList::with_environment(&home, None, &[], |key| {
             (key == "GH_CONFIG_DIR").then(|| custom.clone().into_os_string())
@@ -295,6 +311,21 @@ mod credential_list_tests {
             "",
         ] {
             assert!(list.touches(&home.join(name)), "{name}");
+            // Callers on Windows may leave out the prefix of a resolved path.
+            #[cfg(windows)]
+            assert!(
+                list.touches(&crate::windows_path::normalize_windows_path(
+                    &home.join(name)
+                )),
+                "{name}"
+            );
+        }
+        assert_eq!(list.touches(&home.join("_netrc")), cfg!(windows));
+        #[cfg(target_os = "macos")]
+        for name in [".npmrc", ".config/gh/new", "dotfiles/netrc"] {
+            let below = home.strip_prefix("/").unwrap().join(name);
+            let through = Path::new("/System/Volumes/Data").join(below);
+            assert!(list.touches(&through), "{}", through.display());
         }
         for name in [
             "notes",

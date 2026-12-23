@@ -678,7 +678,10 @@ impl AccessPolicy {
         let mut floor_rules = Vec::new();
         let roots = roots
             .into_iter()
-            .map(|root| crate::path_identity::normalize_path(&root))
+            .map(|root| {
+                // The paths compared with these are folded the same way.
+                aft_base::path_aliases::fold(crate::path_identity::normalize_path(&root))
+            })
             .collect::<Vec<_>>();
         let shell_write_floor = [
             (".ssh", FloorRule::CredentialPath),
