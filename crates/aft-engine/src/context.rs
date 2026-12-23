@@ -4324,7 +4324,8 @@ impl AppContext {
         git_common_dir: Option<&Path>,
         timings: &mut crate::root_identity::key::ArtifactCacheKeyTimings,
     ) -> Result<Option<String>, crate::root_identity::key::ArtifactCacheKeyProbeError> {
-        {
+        use crate::root_identity::key::bind_git;
+        if bind_git::can_reuse_key(&self.degraded_reasons.lock()) {
             let waiting = Instant::now();
             let keys = self.configure_artifact_cache_keys.lock();
             timings.context_memo_wait += waiting.elapsed();
@@ -4362,18 +4363,18 @@ impl AppContext {
             .fetch_add(1, Ordering::SeqCst);
         let waiting = Instant::now();
         let mut verified = self.configure_artifact_cache_keys.lock();
-        verified.insert(
-            (storage_root.to_path_buf(), canonical_root.to_path_buf()),
-            key.clone(),
-        );
-        verified.insert(
-            (storage_root.to_path_buf(), raw_root.to_path_buf()),
-            key.clone(),
-        );
         let mut keys = self.artifact_cache_keys.lock();
         timings.context_memo_wait += waiting.elapsed();
-        keys.insert(canonical_root.to_path_buf(), key.clone());
-        keys.insert(raw_root.to_path_buf(), key.clone());
+        // A saved key can serve reads but cannot certify the next configure.
+        for root in [canonical_root, raw_root] {
+            keys.insert(root.to_path_buf(), key.clone());
+            let slot = (storage_root.to_path_buf(), root.to_path_buf());
+            if timings.retained_after_timeout {
+                verified.remove(&slot);
+            } else {
+                verified.insert(slot, key.clone());
+            }
+        }
         Ok(Some(key))
     }
 
@@ -5945,9 +5946,8 @@ impl AppContext {
 
     /// The bound root's artifact identity was provisional at its last bind
     /// (aft.db was busy or Git was unreadable), so its indexes cannot serve.
-    /// A busy aft.db is retried in the background
-    /// ([`crate::provisional_identity_retry`]); an unreadable Git identity
-    /// waits for the next bind.
+    /// A busy aft.db or a Git timeout is retried in the background. Other
+    /// Git failures wait for the next bind.
     pub fn artifact_identity_provisional(&self) -> bool {
         self.artifact_identity_provisional_reason().is_some()
     }

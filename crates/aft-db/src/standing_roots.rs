@@ -21,6 +21,8 @@ use crate::config::{Config, IndexKind};
 
 use crate::db::standing_roots::{self, StandingRootRecord};
 
+use crate::root_identity::key::bind_git::PreparedGit;
+
 use crate::scoped_key::{reject_duplicate_artifact_keys, ResolvedStandingRoot};
 
 /// Configuration snapshots are observed only at standing maintenance-pass
@@ -348,7 +350,19 @@ impl StandingRoots {
         &self,
         config: &Config,
     ) -> Result<StandingReconcileReport, StandingRootsError> {
-        self.reconcile_with_recheck(config, false)
+        self.reconcile_with_recheck(config, false, None, &|_| false)
+    }
+
+    /// Replay only the root that timed out. Roots cooling down after a failed
+    /// walk are refused, not removed: retain their rows and fence old builds.
+    #[doc(hidden)]
+    pub fn reconcile_background_with_git(
+        &self,
+        config: &Config,
+        prepared: Option<(&str, &Arc<PreparedGit>)>,
+        deferred: &dyn Fn(&str) -> bool,
+    ) -> Result<StandingReconcileReport, StandingRootsError> {
+        self.reconcile_with_recheck(config, false, prepared, deferred)
     }
 
     /// Reconcile one validated user-tier configuration snapshot. A configuration
@@ -358,13 +372,15 @@ impl StandingRoots {
         &self,
         config: &Config,
     ) -> Result<StandingReconcileReport, StandingRootsError> {
-        self.reconcile_with_recheck(config, true)
+        self.reconcile_with_recheck(config, true, None, &|_| false)
     }
 
     fn reconcile_with_recheck(
         &self,
         config: &Config,
         force: bool,
+        prepared: Option<(&str, &Arc<PreparedGit>)>,
+        deferred: &dyn Fn(&str) -> bool,
     ) -> Result<StandingReconcileReport, StandingRootsError> {
         let configured_db_path =
             crate::storage_path::storage_dir(config.storage_dir.as_deref()).join("aft.db");
@@ -418,7 +434,8 @@ impl StandingRoots {
         };
         // Validate the storage namespace before persisting first-bind identities.
         // A failed namespace switch must not inherit an earlier empty fast path.
-        let entries = resolve_entries(config, force)?;
+        let mut refused = Vec::new();
+        let entries = resolve_entries(config, force, prepared, deferred, &mut refused)?;
         #[cfg(any(test, feature = "test-support"))]
         conn.trace_v2(
             rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
@@ -440,7 +457,6 @@ impl StandingRoots {
         // The map and the lifecycle transitions change only after them, so a
         // root that is refused (for example its symlink now points elsewhere)
         // or a failed database step never drops the other roots' entries.
-        let mut refused = Vec::new();
         let mut accepted = Vec::new();
         for entry in entries {
             // resolve_entries already captured this live identity. Resolving
@@ -660,6 +676,16 @@ impl StandingRoots {
         })
     }
 
+    /// A newly resolved or replaced entry can appear after the owning
+    /// session's bind. Fence it once, not again on every idle tick.
+    #[doc(hidden)]
+    pub fn pause_for_bound_session(&self, literal_path: &str) -> Result<(), StandingRootsError> {
+        if !self.lifecycle(literal_path)?.bind_pending() {
+            self.begin_case_a_bind(literal_path)?;
+        }
+        Ok(())
+    }
+
     /// Bind may wait for one checkpoint acknowledgement but never indefinitely.
     pub fn wait_for_case_a_checkpoint(
         &self,
@@ -824,22 +850,45 @@ fn counted_resolve_standing_root(
 fn resolve_entries(
     config: &Config,
     force: bool,
+    prepared: Option<(&str, &Arc<PreparedGit>)>,
+    deferred: &dyn Fn(&str) -> bool,
+    refused: &mut Vec<StandingRootRefusal>,
 ) -> Result<Vec<StandingRootEntry>, StandingRootsError> {
     let storage = crate::storage_path::storage_dir(config.storage_dir.as_deref());
-    let resolved = config
-        .index
-        .roots
-        .iter()
-        .map(|root| counted_resolve_standing_root(&root.path, &storage, force))
-        .collect::<Result<Vec<ResolvedStandingRoot>, _>>()?;
+    let mut selected = Vec::new();
+    let mut resolved = Vec::new();
+    for (order, root) in config.index.roots.iter().enumerate() {
+        if deferred(&root.path) {
+            refused.push(StandingRootRefusal {
+                literal_path: root.path.clone(),
+                error: format!("Git identity retry deferred for {}", root.path),
+            });
+            continue;
+        }
+        let resolve = || counted_resolve_standing_root(&root.path, &storage, force);
+        let identity = match prepared {
+            Some((path, git)) if path == root.path => match git.replay(resolve) {
+                Ok(identity) => identity,
+                Err(error) => {
+                    // A retargeted path or stale stamp invalidates only this
+                    // answer. Don't put every other root into backoff.
+                    refused.push(StandingRootRefusal {
+                        literal_path: root.path.clone(),
+                        error: error.to_string(),
+                    });
+                    continue;
+                }
+            },
+            _ => resolve()?,
+        };
+        selected.push((order, root));
+        resolved.push(identity);
+    }
     reject_duplicate_artifact_keys(&resolved)?;
-    Ok(config
-        .index
-        .roots
-        .iter()
+    Ok(selected
+        .into_iter()
         .zip(resolved)
-        .enumerate()
-        .map(|(config_order, (root, resolved))| StandingRootEntry {
+        .map(|((config_order, root), resolved)| StandingRootEntry {
             literal_path: root.path.clone(),
             resolved_target: PathBuf::from(resolved.resolved_target),
             resolved_git_toplevel: resolved.resolved_git_toplevel.map(PathBuf::from),

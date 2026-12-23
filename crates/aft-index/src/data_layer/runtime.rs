@@ -171,6 +171,21 @@ fn bind_failures() -> &'static std::sync::Mutex<std::collections::HashMap<PathBu
     FAILURES.get_or_init(Default::default)
 }
 
+/// A committed Git recovery makes a failed family lookup retryable immediately.
+/// Keep the backoff for unrelated failures, in particular a refused store.
+#[doc(hidden)]
+pub fn retry_identity_bind(root: &Path) {
+    let mut failures = bind_failures()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if failures
+        .get(root)
+        .is_some_and(|failure| matches!(failure.error, DataError::Identity(_)))
+    {
+        failures.remove(root);
+    }
+}
+
 struct BindFailure {
     retry_at: Instant,
     in_a_row: u32,
@@ -4992,5 +5007,35 @@ pub(crate) mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(fired.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn identity_recovery_keeps_the_backoff_of_store_failures_and_other_folders() {
+        let base = tempfile::tempdir().unwrap();
+        let fail = |name: &str, error: DataError| {
+            let root = base.path().join(name);
+            bind_failures().lock().unwrap().insert(
+                root.clone(),
+                BindFailure {
+                    retry_at: Instant::now() + BIND_RETRY_MAX,
+                    in_a_row: 4,
+                    error,
+                },
+            );
+            root
+        };
+        let git = fail("git", DataError::Identity("timed out".into()));
+        let store = fail("store", DataError::Store("refused".into()));
+        let busy = fail("busy", DataError::Busy("held".into()));
+        let full = fail("full", DataError::DiskFull);
+        let other = fail("other", DataError::Identity("timed out".into()));
+        for root in [&git, &store, &busy, &full] {
+            retry_identity_bind(root);
+        }
+        let mut failures = bind_failures().lock().unwrap();
+        assert!(!failures.contains_key(&git));
+        for root in [&store, &busy, &full, &other] {
+            assert!(failures.remove(root).is_some(), "{}", root.display());
+        }
     }
 }

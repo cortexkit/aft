@@ -601,13 +601,15 @@ impl Projects {
                     Ok(request) => request,
                     Err(cause) => return error(cause.to_string()),
                 };
-                let response = crate::semantic_admission::with_daemon_bind_scope(Some(ScopeKind::Head), || {
-                    crate::subc_config::with_prepared_bind_config(prepared, || dispatch(request, ctx))
-                });
-                if response.success {
-                    standing.begin_session_bind(ctx);
-                }
-                response
+                crate::root_identity::key::bind_git::foreground(|| {
+                    let response = crate::semantic_admission::with_daemon_bind_scope(Some(ScopeKind::Head), || {
+                        crate::subc_config::with_prepared_bind_config(prepared, || dispatch(request, ctx))
+                    });
+                    if response.success {
+                        standing.begin_session_bind(ctx);
+                    }
+                    response
+                })
             }),
         );
         meta.project_bind = Some(Bind {

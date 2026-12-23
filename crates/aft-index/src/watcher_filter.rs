@@ -2458,11 +2458,19 @@ const WATCHER_OBSERVATION_STATE_PREFIX: &str = "watcher.observed_exclusion_prefi
 /// linked worktree starts with evidence learned by existing checkouts. We keep
 /// one repository ranking rather than a per-root override; the most recently
 /// persisted observation becomes the next bind's ranking for every sibling.
-fn watcher_observation_state_key(root: &Path) -> String {
-    let repository_key = crate::root_identity::configured_artifact_key(root)
-        .or_else(|| crate::root_identity::key::artifact_cache_key_memoized_only(root))
-        .unwrap_or_else(|| crate::root_identity::key::artifact_cache_key_for_build(root));
-    format!("{WATCHER_OBSERVATION_STATE_PREFIX}:{repository_key}")
+fn watcher_observation_state_key(root: &Path) -> Option<String> {
+    let canonical = aft_db::cache_location::canonical_root(root);
+    let repository_key = match crate::root_identity::artifact_access(&canonical) {
+        // The bind either needed no key or couldn't settle one. Neither case
+        // should reuse an old memo or start Git for optional observations.
+        Some(access) if access.shared_key.is_empty() => return None,
+        Some(access) => access.shared_key,
+        None => crate::root_identity::key::artifact_cache_key_memoized_only(root)
+            .unwrap_or_else(|| crate::root_identity::key::artifact_cache_key_for_build(root)),
+    };
+    Some(format!(
+        "{WATCHER_OBSERVATION_STATE_PREFIX}:{repository_key}"
+    ))
 }
 
 fn valid_observed_exclusion_prefix(
@@ -2484,10 +2492,11 @@ pub fn load_watcher_observations(
     let Some(db) = db else {
         return;
     };
+    let Some(key) = watcher_observation_state_key(root) else {
+        return;
+    };
     let conn = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Ok(Some(raw)) =
-        crate::db::state::get_host_state(&conn, &watcher_observation_state_key(root))
-    else {
+    let Ok(Some(raw)) = crate::db::state::get_host_state(&conn, &key) else {
         return;
     };
     let Ok(mut prefixes) =
@@ -2509,6 +2518,9 @@ pub fn persist_watcher_observations(
     let Some(db) = db else {
         return;
     };
+    let Some(key) = watcher_observation_state_key(root) else {
+        return;
+    };
     let prefixes = counters.observed_exclusion_prefixes();
     let Ok(value) = serde_json::to_string(&prefixes) else {
         return;
@@ -2519,12 +2531,7 @@ pub fn persist_watcher_observations(
         .as_millis()
         .min(i64::MAX as u128) as i64;
     let conn = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Err(error) = crate::db::state::set_host_state(
-        &conn,
-        &watcher_observation_state_key(root),
-        &value,
-        now_ms,
-    ) {
+    if let Err(error) = crate::db::state::set_host_state(&conn, &key, &value, now_ms) {
         crate::slog_warn!(
             "failed to persist watcher overflow prefixes for {}: {}",
             root.display(),
@@ -6014,6 +6021,50 @@ mod tests {
         assert!(exclusions[2..]
             .iter()
             .all(|exclusion| exclusion.source() != WatcherExclusionSource::Observed));
+    }
+
+    #[test]
+    fn provisional_watcher_observations_skip_git_stale_memo_and_database() {
+        use crate::db::connection_mutex::test_support::record_holds;
+        use crate::root_identity::{configure_artifact_access, key};
+        use std::sync::atomic::AtomicUsize;
+
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("child")).unwrap();
+        let alias = temp.path().join("child/..");
+        let db = Arc::new(crate::db::DbMutex::new(
+            crate::db::open(&root.join("aft.db")).unwrap(),
+        ));
+        let counters = crate::watcher_backend::counters::watcher_counters_for_root(&root);
+        let _lock = key::git_root_commit_probe_override_lock_for_test();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let (release, rx) = std::sync::mpsc::channel();
+        drop(release);
+        let _probe = key::force_git_root_commit_probe_held_transient_for_paths_for_test(
+            vec![root.clone(), alias.clone()],
+            Arc::clone(&attempts),
+            rx,
+        );
+
+        // An unregistered lookup seeds a memo only for the original spelling.
+        assert!(watcher_observation_state_key(&root).is_some());
+        assert!(attempts.swap(0, Ordering::SeqCst) > 0);
+        configure_artifact_access(&root, "", false);
+        let ((), holds) = record_holds(|| {
+            for path in [&root, &alias] {
+                load_watcher_observations(path, &counters, Some(&db));
+                persist_watcher_observations(path, &counters, Some(&db));
+            }
+        });
+        assert!(holds.is_empty());
+        assert_eq!(attempts.load(Ordering::SeqCst), 0);
+
+        configure_artifact_access(&root, "settled", false);
+        assert_eq!(
+            watcher_observation_state_key(&root),
+            Some(format!("{WATCHER_OBSERVATION_STATE_PREFIX}:settled"))
+        );
     }
 
     #[test]

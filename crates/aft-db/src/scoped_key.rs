@@ -32,6 +32,10 @@ pub enum ScopedKeyError {
         path: PathBuf,
         detail: String,
     },
+    GitTimedOut {
+        literal_path: String,
+        target: PathBuf,
+    },
     DuplicateArtifactKey {
         artifact_key: String,
         first_path: String,
@@ -69,6 +73,9 @@ impl fmt::Display for ScopedKeyError {
             }
             Self::GitProbe { path, detail } => {
                 write!(f, "failed to determine git toplevel for {}: {detail}", path.display())
+            }
+            Self::GitTimedOut { target, .. } => {
+                write!(f, "Git identity probe timed out for {}", target.display())
             }
             Self::DuplicateArtifactKey {
                 artifact_key,
@@ -285,7 +292,19 @@ pub(crate) fn resolve_standing_root_with_recheck(
         path: expanded,
         detail: error.to_string(),
     })?;
+    // A prepared worker answer must still describe this literal's checkout,
+    // even if a saved identity would avoid consulting the prepared roots.
+    if !force && !crate::root_identity::key::bind_git::replay_target_matches(Some(&target)) {
+        return Err(ScopedKeyError::GitProbe {
+            path: target,
+            detail: "standing root changed during Git probe".into(),
+        });
+    }
     let mut timings = crate::root_identity::key::ArtifactCacheKeyTimings::default();
+    let timeout = || ScopedKeyError::GitTimedOut {
+        literal_path: literal_path.to_owned(),
+        target: target.clone(),
+    };
     let identity = crate::root_identity::key::resolve_root_identity_with_recheck(
         &target,
         &target,
@@ -296,10 +315,21 @@ pub(crate) fn resolve_standing_root_with_recheck(
         force,
         reader,
     )
-    .map_err(|error| ScopedKeyError::GitProbe {
-        path: target.clone(),
-        detail: error.to_string(),
+    .map_err(|error| {
+        if error.is_git_timeout() {
+            timeout()
+        } else {
+            ScopedKeyError::GitProbe {
+                path: target.clone(),
+                detail: error.to_string(),
+            }
+        }
     })?;
+    // A bind can still fence the saved family. Idle reconciliation must
+    // verify the changed history rather than silently keeping an old stamp.
+    if !force && timings.retained_after_timeout {
+        return Err(timeout());
+    }
     let (toplevel, relative) = identity.topology();
     Ok(ResolvedStandingRoot {
         literal_path: literal_path.to_string(),

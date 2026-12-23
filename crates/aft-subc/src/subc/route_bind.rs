@@ -1273,7 +1273,7 @@ pub(super) async fn handle_control_request(
                     let standing_actor = Arc::clone(standing_actor);
                     let output_identity = route_identity.clone();
                     Arc::new(move |ctx| {
-                        log_ctx::with_session(Some(configure_session.clone()), || {
+                        let configure = || {
                             let bind_started = Instant::now();
                             job_snapshot.store(0, Ordering::Release);
                             let response = installed_routes::configure_for_bind(
@@ -1312,6 +1312,9 @@ pub(super) async fn handle_control_request(
                                 log::debug!("subc attach: bind configure finished: {timings}");
                             }
                             response
+                        };
+                        log_ctx::with_session(Some(configure_session.clone()), || {
+                            crate::root_identity::key::bind_git::foreground(configure)
                         })
                     })
                 },
