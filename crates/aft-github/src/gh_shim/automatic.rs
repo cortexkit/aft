@@ -59,7 +59,8 @@ pub fn serves_workers(config: &GithubConfig) -> bool {
     config.shim || (in_the_way(config) && live_owners::for_daemon().has_list())
 }
 
-/// Ask Service Connections again if its last word is missing. Every start of a
+/// Ask Service Connections again who decides, and for its list, if either is
+/// unknown. Every start of a
 /// command calls this, because only sessions with an agent ask by themselves.
 /// Returns at once.
 pub fn ask_again(config: &GithubConfig, storage: &Path) {
@@ -232,7 +233,8 @@ fn decide(
         aliases::Alias::Command(command) if depth < 8 => {
             decide(&command, cwd, bots, worker, depth + 1)
         }
-        // What it runs isn't known, but a bot's repository would stand there.
+        // What the alias runs isn't known, but its text can still be searched
+        // for a bot's repository.
         aliases::Alias::Text(text) if !bots.lost() && !named::in_text(&text, bots) => {
             decide_command(args, cwd, bots, worker)
         }
@@ -298,8 +300,8 @@ fn decide_command(args: &[OsString], cwd: &Path, bots: &known::Bots, worker: boo
     match target::checkout(cwd, &has_bot) {
         target::Checkout::Of { gh, origin } if has_bot(&gh) => {
             if let Some(target) = named::own_target(args) {
-                // Only the variable proves it, because the shim may take the
-                // value of a flag it doesn't know for the target.
+                // The shim may take the value of a flag it doesn't know for the
+                // target, so only `GH_REPO` with the same repository proves it.
                 return Decision::unsure(args, Some(&target));
             }
             let unusable = bots.of(&gh) == known::Bot::Unusable;

@@ -47,7 +47,7 @@ pub(super) fn address(value: &str) -> Address<'_> {
     }
 }
 
-/// Upstream ignores the user, the port and letter case, and takes every host
+/// `gh` ignores the user, the port and letter case, and takes every host
 /// below github.com for github.com, as the one for SSH through port 443.
 fn is_github(authority: &str) -> bool {
     let host = authority.rsplit('@').next().unwrap_or(authority);

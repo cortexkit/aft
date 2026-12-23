@@ -196,7 +196,7 @@ fn two_lists_with_one_number_count_together_until_one_is_read_again() {
         two.restore_file();
         assert!(has(REPO));
     }
-    // The next answer of either one counts at once, and both agree on it.
+    // The next list that either one reads replaces both, and both agree on it.
     for (reader, other, bots) in [(&one, &two, &[REPO][..]), (&two, &one, &[])] {
         reads(reader, 5, bots);
         assert_eq!(has(REPO), !bots.is_empty());
@@ -232,4 +232,42 @@ fn a_bot_survives_two_processes_that_write_at_the_same_moment() {
         });
         assert!(known::Bots::read(root).has(REPO), "round {round}");
     }
+}
+
+/// A permission is given back, and only one of two processes knows it yet.
+#[test]
+fn a_bot_that_can_be_used_again_is_not_refused_for_good() {
+    let _lock = crate::test_env::process_env_lock();
+    let computer = Automatic::new();
+    let root = computer.root();
+    let answer = |usable: bool| {
+        let row = json!([{"repository":REPO,"agent_id":"agent-one","app_handle_id":"app","reason":"no_permission"}]);
+        let (bindings, unusable) = if usable {
+            (row, json!([]))
+        } else {
+            (json!([]), row)
+        };
+        let reply = json!({"result":{"generation":5,"bindings":bindings,"unusable":unusable}});
+        super::super::live_owners::OwnerList::from_reply(&reply).unwrap()
+    };
+    let reads = |owners: &super::super::live_owners::LiveOwners, usable| {
+        owners.list_read(owners.read_started(), Ok(answer(usable)));
+    };
+    let refused = || known::Bots::read(root).unusable(REPO).is_some();
+    let (one, two) = (process(root), process(root));
+    reads(&one, false);
+    reads(&two, false);
+    assert!(refused());
+    reads(&one, true);
+    assert!(!refused(), "the answer that just came counts");
+    two.restore_file();
+    assert!(known::Bots::read(root).has(REPO));
+    assert!(
+        two.describe_first(std::time::Instant::now()),
+        "it asks again"
+    );
+    reads(&two, true);
+    one.restore_file();
+    assert!(!refused());
+    assert!(!root.join(KNOWN_FILE).exists(), "both agree again");
 }

@@ -217,7 +217,7 @@ pub(super) fn elsewhere(args: &[OsString], bots: &known::Bots) -> Elsewhere {
     if REPOSITORY_VERBS.contains(&verb) || verb == "repo" {
         if let Some((value, sure)) = explicit(&words) {
             match verdict(value) {
-                // `gh` ignores an empty value and asks the variable, too.
+                // `gh` ignores an empty value and then reads `GH_REPO`, too.
                 Elsewhere::Unreadable(None) if !sure || value.is_empty() => {
                     without_variable = Elsewhere::Unreadable(None);
                 }

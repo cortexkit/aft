@@ -2,7 +2,7 @@
 
 use sha2::{Digest as _, Sha256};
 
-use super::super::live_owners::{for_root, forget_for_test, OwnerList, FILE_NAME};
+use super::super::live_owners::{for_root, forget_for_test, Observed, OwnerList, FILE_NAME};
 use super::super::speech_policy_tests::Env;
 use super::tests::*;
 use super::*;
@@ -88,8 +88,8 @@ fn a_bot_that_cant_be_used_is_no_missing_bot() {
     }
 }
 
-/// The same with `github.shim: true`, where the bypass would run a write as the
-/// person.
+/// The same with `github.shim: true`. There, the operator bypass would otherwise
+/// run a write with the login of the person at this computer.
 #[test]
 fn an_explicit_setting_refuses_such_a_write_too() {
     let _lock = crate::test_env::process_env_lock();
@@ -135,7 +135,8 @@ fn both_files_keep_a_bot_that_cant_be_used() {
             "the list is gone"
         );
     }
-    // A list from before the member existed says nothing about such bots.
+    // An older Service Connections sends no `unusable` rows. Its list says that
+    // there is no such bot.
     computer.answers(list(10, &["o/x"]));
     assert_eq!(run_command(&comment_on("o/a")), untouched());
 }
@@ -153,7 +154,7 @@ fn an_older_aft_finds_the_repository_in_the_file() {
         file,
         json!({
             "format_version": 1,
-            "generation": 9,
+            "generation": 8,
             "repositories": {"o/a": "agent-y", "o/x": "agent-x", "o/z": "agent-y"},
             "unusable": {"o/a": "no_permission", "o/z": "no_permission"},
         })
@@ -164,4 +165,34 @@ fn an_older_aft_finds_the_repository_in_the_file() {
         computer.route(&comment_on("o/a"), Path::new("/")),
         "governed"
     );
+}
+
+/// Taking a permission away and giving it back leaves the number as it is. Only
+/// the rows of the agent's next command show it.
+#[test]
+fn a_permission_that_changes_is_noticed_under_the_same_number() {
+    let _lock = crate::test_env::process_env_lock();
+    let computer = Automatic::new();
+    computer.answers(sample("list-before.reply.json"));
+    let owners = for_root(computer.root());
+    let read = |name: &str, agent: &str| {
+        let (_, text) = SAMPLES.iter().find(|(own, _)| *own == name).unwrap();
+        Observed::from_reply(&serde_json::from_str(text).unwrap(), agent).unwrap()
+    };
+    let route = |repository: &str| computer.route(&comment_on(repository), Path::new("/"));
+    let before = read("agent-before.reply.json", "agent-y");
+    let after = read("agent-after.reply.json", "agent-y");
+    let other = read("other-agent-after.reply.json", "agent-x");
+    for _ in 0..2 {
+        assert!(!owners.needs_list(&before));
+        assert!(!owners.needs_list(&other));
+        assert!(owners.needs_list(&after), "the permission is gone");
+        computer.answers(sample("list-after.reply.json"));
+        assert!(!owners.needs_list(&after));
+        assert!(!owners.needs_list(&other));
+        assert_eq!(route("o/a"), "refused");
+        assert!(owners.needs_list(&before), "the permission is back");
+        computer.answers(sample("list-before.reply.json"));
+        assert_eq!(route("o/a"), "governed");
+    }
 }

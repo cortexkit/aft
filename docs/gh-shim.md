@@ -48,10 +48,10 @@ so there it counts only together with the same repository as an argument. An ali
 counts as the command it stands for, and the shim runs none that writes to a
 repository with a bot.
 
-- **The repository has a bot:** for writes, everything below applies as with
-  `true`. This also holds when the bot belongs to another agent: its writes are
-  refused. Reads, help and commands that only change the local computer run as
-  usual and ask no daemon.
+- **The repository has a bot:** its writes follow the same rules as with
+  `github.shim: true`. This also holds when the bot belongs to another agent:
+  writes are refused then. Reads, help and commands that only change the local
+  computer run as usual and ask no daemon.
 - **It has a bot that AFT may not use:** every write is refused, also with the
   operator bypass and for the agent the bot belongs to. Reads work. This applies
   with `github.shim: true`, too.
@@ -77,10 +77,10 @@ writes are refused everywhere until then. They are also refused while Service
 Connections offers the list but hasn't delivered one. If it never offered one,
 AFT leaves the shim off and every command runs as usual.
 
-Only a newer list disconnects a bot. Service Connections can be behind for some
+Only a list from Service Connections disconnects a bot. Service Connections can be behind for some
 seconds after it starts, so a list older than the last one must come again after
 a minute before it takes a repository out. If Service Connections is gone for
-good, its last list stays in force: `github.shim: false` ends it.
+good, its last list stays in force, and `github.shim: false` turns the shim off.
 
 Every start of a command asks for changes. Outside a repository with a bot it
 waits at most 250 ms for the answer; a later answer counts for the next command.

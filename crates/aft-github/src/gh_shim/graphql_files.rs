@@ -4,8 +4,6 @@
 //! The file is read here as `gh` reads it a moment later. Whoever can swap it in
 //! between can call the API without the shim, too.
 
-use std::io::Read as _;
-
 use super::*;
 
 /// No document that only reads is this long.
@@ -13,8 +11,8 @@ const LONGEST_FILE: u64 = 1_048_576;
 
 /// Admit only documents consisting entirely of query operations, in the command
 /// line or in a file. Standard input and unknown argv forms cannot establish
-/// that the actual document sent by gh is the one inspected here, so they fail
-/// closed.
+/// that the actual document sent by gh is the one inspected here, so those calls
+/// count as writes.
 pub(super) fn graphql_query_is_read_only(args: &[OsString]) -> bool {
     match api_rules::inline_graphql_queries(args) {
         Some(queries) => queries.into_iter().all(graphql_document_is_read_only),

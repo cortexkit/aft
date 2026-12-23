@@ -16,7 +16,7 @@ The replies were recorded from the real handlers by the test
 | File | Read | What it shows |
 |---|---|---|
 | `list-before.reply.json` | `github.bindings.list` | every bot can be used, `unusable` is `[]` |
-| `list-after.reply.json` | `github.bindings.list` | `o/a` and `o/z` moved to `unusable`, and the generation moved |
+| `list-after.reply.json` | `github.bindings.list` | `o/a` and `o/z` moved to `unusable`, under the same generation |
 | `agent-before.reply.json` | `bindings.read_for_agent` for `agent-y` | the same bot before |
 | `agent-after.reply.json` | `bindings.read_for_agent` for `agent-y` | no usable repository, two unusable ones |
 | `other-agent-after.reply.json` | `bindings.read_for_agent` for `agent-x` | another Fonso's lost bot isn't named here |
@@ -29,8 +29,12 @@ The replies were recorded from the real handlers by the test
   versions may add reasons. Every row means: don't write there, with the bot or
   as the person.
 - A retired Fonso's bot is in neither list. Nobody posts as that bot any more.
-- The generation moves when such a permission is given, taken away, or gets
-  another end date. It doesn't move when a permission reaches its end date.
+- The generation stays the same when such a permission is given, taken away or
+  runs out. Every bot write pins it, so a move would stop the writes of all
+  other bots in flight. A reader that keeps the list must therefore take a new
+  reply as it is, also under a generation it already knows. Until then nothing
+  is posted under the wrong name: a bot that lost its permission is still in the
+  old list, and its write is refused.
 
 `SHA256SUMS` covers every JSON file. To record the replies again, run the test
 with `PLEXUS_REGENERATE_GITHUB_BINDINGS_UNUSABLE=1` and update the checksums.

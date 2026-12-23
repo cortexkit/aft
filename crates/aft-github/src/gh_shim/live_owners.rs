@@ -153,11 +153,13 @@ impl OwnerList {
         &self.owners
     }
 
-    fn rows_of(&self, agent: &str) -> BTreeSet<(String, String)> {
-        self.owners
-            .iter()
-            .filter(|(_, owner)| owner.as_str() == agent)
-            .map(|(repository, owner)| (repository.clone(), owner.clone()))
+    fn rows_of(&self, agent: &str) -> AgentRows {
+        let own = |owner: &str| owner == agent;
+        let usable = self.owners.iter().filter(|(_, owner)| own(owner));
+        let unusable = self.unusable.iter().filter(|(_, row)| own(&row.agent));
+        usable
+            .map(|(repository, owner)| (repository.clone(), owner.clone(), true))
+            .chain(unusable.map(|(name, row)| (name.clone(), row.agent.clone(), false)))
             .collect()
     }
 }
@@ -360,11 +362,15 @@ pub(super) fn cached_rung_holds(
     bound == (record.rung == Rung::R3)
 }
 
+/// The repositories of one agent's bots: name, agent, and whether AFT may use the
+/// bot. The generation doesn't move when only the last one changes.
+type AgentRows = BTreeSet<(String, String, bool)>;
+
 /// What a reply to `bindings.read_for_agent` says about one agent.
 pub(crate) struct Observed {
     agent: String,
     generation: u64,
-    rows: BTreeSet<(String, String)>,
+    rows: AgentRows,
 }
 
 impl Observed {
@@ -374,16 +380,22 @@ impl Observed {
             .get("result")
             .filter(|result| result.get("repo_binding_generation").is_some())
             .unwrap_or(&reply);
-        let rows = result["bindings"]
-            .as_array()?
-            .iter()
-            .map(|row| {
-                Some((
-                    row["repository"].as_str()?.to_ascii_lowercase(),
-                    row["agent_id"].as_str()?.to_string(),
-                ))
+        let read = |rows: &Value, usable: bool| {
+            let rows = rows.as_array()?.iter();
+            rows.map(|row| {
+                let repository = row["repository"].as_str()?.to_ascii_lowercase();
+                Some((repository, row["agent_id"].as_str()?.to_string(), usable))
             })
-            .collect::<Option<_>>()?;
+            .collect::<Option<AgentRows>>()
+        };
+        let mut rows = read(&result["bindings"], true)?;
+        if let Some(unusable) = result.get("unusable") {
+            for row in read(unusable, false)? {
+                // Like the list, a repository in both counts as unusable.
+                rows.remove(&(row.0.clone(), row.1.clone(), true));
+                rows.insert(row);
+            }
+        }
         Some(Self {
             agent: agent.to_string(),
             generation: result["repo_binding_generation"].as_u64()?,
@@ -416,7 +428,7 @@ struct State {
     /// re-read, and when that was. Service Connections keeps a disabled bot in
     /// one answer and leaves it out of the other, and that must not cost every
     /// shell start a second call. A new list, other rows or `SETTLED_FOR` end it.
-    settled: HashMap<String, (BTreeSet<(String, String)>, Instant)>,
+    settled: HashMap<String, (AgentRows, Instant)>,
 }
 
 /// The daemon's copy of the owners for one state directory.
@@ -568,9 +580,10 @@ impl LiveOwners {
     }
 
     /// The same where nothing else asks: without a signed list, or in a session
-    /// that has no agent and so never reads that agent's bots. There, no answer
-    /// since this process started counts as unknown, too, whatever the file of
-    /// an earlier one says. So does a list that never came.
+    /// that has no agent and so never reads that agent's bots. There, the state
+    /// also counts as unknown while nothing was answered since this process
+    /// started, whatever the stored list of an earlier process says, and while
+    /// the list never came.
     pub(crate) fn describe_first(&self, now: Instant) -> bool {
         self.describe_due(now, true)
     }
