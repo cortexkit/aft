@@ -301,7 +301,13 @@ pub(super) fn inline_graphql_queries(args: &[OsString]) -> Option<Vec<&str>> {
             index += 1;
         } else if matches!(
             value,
-            "--paginate" | "--slurp" | "--silent" | "--include" | "-i" | "--verbose"
+            "--paginate"
+                | "--slurp"
+                | "--silent"
+                | "--include"
+                | "-i"
+                | "--verbose"
+                | "--allow-escape-sequences"
         ) || [
             "--method=",
             "-X",

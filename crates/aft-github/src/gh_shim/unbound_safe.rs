@@ -65,7 +65,10 @@ pub(super) fn help_requested(args: &[OsString]) -> bool {
     if !native_commands::built_in(&verb) {
         return false;
     }
-    let read = args.iter().position(|arg| arg == "--").unwrap_or(args.len());
+    let read = args
+        .iter()
+        .position(|arg| arg == "--")
+        .unwrap_or(args.len());
     (0..read).any(|index| {
         let word = &args[index];
         let help = word == "--help" || (word == "-h" && index + 1 == args.len() && verb != "auth");

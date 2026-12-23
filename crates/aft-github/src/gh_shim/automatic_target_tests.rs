@@ -65,6 +65,7 @@ fn addresses(repository: &str) -> Vec<String> {
         "www.github.com",
         "ssh.github.com",
         "github.com.",
+        "foo.github.com",
         "work",
     ] {
         for user in ["", "git@", "org-12@", "x-access-token:abc@"] {
@@ -978,4 +979,43 @@ fn a_bots_repository_without_its_owner_is_noticed() {
         "plain"
     );
     assert_eq!(route(&["project", "create", "--title", "x"]), "plain");
+}
+
+#[test]
+fn a_long_address_is_read_at_its_beginning() {
+    let _lock = crate::test_env::process_env_lock();
+    let computer = Automatic::new();
+    computer.answers(list(1, &[REPO]));
+    let other = checkout("git@github.com:example/other.git");
+    let route = |args: &[&str]| computer.route(&os(args), other.path());
+    let long = "x".repeat(2_100);
+    let escapes = "%20".repeat(900);
+    for tail in [
+        format!("?a={long}"),
+        format!("/{long}"),
+        format!("/{escapes}"),
+    ] {
+        let link = format!("https://github.com/example/project/issues/7{tail}");
+        let joined = format!("-b{link}");
+        let endpoint = format!("repos/example/project/contents/a{tail}");
+        let free = format!("repos/example/other/contents/a{tail}");
+        assert_ne!(route(&["issue", "comment", &link, "-b", "x"]), "plain");
+        assert_ne!(route(&["issue", "comment", "7", &joined]), "plain");
+        assert_ne!(route(&["api", "-X", "PUT", &endpoint]), "plain");
+        assert_eq!(route(&["api", "-X", "PUT", &free]), "plain");
+    }
+    let text = "word ".repeat(1_000);
+    assert_eq!(route(&["issue", "comment", "7", "-b", &text]), "plain");
+    let switch = "--allow-escape-sequences";
+    let write = ["api", switch, "repos/example/other/issues", "-f", "title=x"];
+    assert_eq!(route(&write), "plain");
+}
+
+/// The audit line of the operator bypass names what `gh` acts on.
+#[test]
+fn the_last_repository_flag_counts() {
+    let last = |args: &[&str]| repo_scope::explicit_repo(&os(args));
+    assert_eq!(last(&["-R", "a/a", "x", "-R", "b/b"]).unwrap(), "b/b");
+    assert_eq!(last(&["--repo=a/a", "-R=b/b"]).unwrap(), "b/b");
+    assert_eq!(last(&["x"]), None);
 }

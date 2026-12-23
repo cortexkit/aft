@@ -32,8 +32,8 @@ use subc_protocol::manifest::ProviderRole;
 
 use crate::db::github_read_cache::{invalidate_github_read_cache_resource, GithubReadResourceKind};
 
-#[path = "gh_shim/user_config.rs"]
 mod unbound_safe;
+#[path = "gh_shim/user_config.rs"]
 mod user_config;
 use subc_protocol::{BindIdentity, RouteTarget};
 pub use user_config::configured_connection_file;

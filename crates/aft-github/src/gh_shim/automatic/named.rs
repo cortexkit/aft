@@ -108,6 +108,7 @@ const API_VALUE_FLAGS: &[&str] = &[
     "-t",
 ];
 const API_SWITCHES: &[&str] = &[
+    "--allow-escape-sequences",
     "--include",
     "--paginate",
     "--silent",
@@ -115,8 +116,10 @@ const API_SWITCHES: &[&str] = &[
     "--verbose",
     "-i",
 ];
-/// Longer arguments without a space are data and not an address.
+/// Only the beginning of a longer argument is looked at for an address.
 const LONGEST_ADDRESS: usize = 2_048;
+/// So many short flags can share one dash before the value of the last one.
+const MOST_JOINED_FLAGS: usize = 16;
 
 /// The first repository with a bot that the command or `GH_REPO` names.
 pub(super) fn bot(args: &[OsString], bots: &known::Bots) -> Option<String> {
@@ -451,17 +454,17 @@ fn spellings(word: &str) -> Vec<&str> {
     if let Some((_, value)) = word.split_once('=') {
         parts.push(value);
     }
-    let address = word.len() <= LONGEST_ADDRESS && !word.contains(char::is_whitespace);
-    if address && word.starts_with('-') && !word.starts_with("--") {
-        parts.extend(word.char_indices().skip(2).map(|(index, _)| &word[index..]));
+    if word.starts_with('-') && !word.starts_with("--") {
+        let values = word.char_indices().skip(2).take(MOST_JOINED_FLAGS);
+        parts.extend(values.map(|(index, _)| &word[index..]));
     }
     parts.into_iter().flat_map(|part| part.split(',')).collect()
 }
 
 /// The repository at the start of an `owner/name` or a github.com address.
 fn repository_in(word: &str) -> Option<String> {
-    let word = word.trim();
-    if word.contains(char::is_whitespace) || word.len() > LONGEST_ADDRESS {
+    let word = beginning(word.trim());
+    if word.contains(char::is_whitespace) {
         return None;
     }
     let path = match address(word) {
@@ -477,12 +480,29 @@ fn repository_in(word: &str) -> Option<String> {
     repository_path_key(&format!("{}/{}", parts.next()?, parts.next()?))
 }
 
+/// The part of an argument that can hold an address, cut before an escape that
+/// would be broken.
+fn beginning(word: &str) -> &str {
+    if word.len() <= LONGEST_ADDRESS {
+        return word;
+    }
+    let end = (0..=LONGEST_ADDRESS)
+        .rev()
+        .find(|&end| word.is_char_boundary(end));
+    let word = &word[..end.unwrap_or(0)];
+    match word.rfind('%') {
+        Some(escape) if word.len() - escape < 3 => &word[..escape],
+        _ => word,
+    }
+}
+
 /// A bot's repository anywhere in an API path, such as
 /// `/orgs/<org>/teams/<team>/repos/<owner>/<name>`.
 fn in_api_word(word: &str, bots: &known::Bots) -> Option<String> {
     let value = word.split_once('=').map_or(word, |(_, value)| value);
     [word, value].into_iter().find_map(|word| {
-        if word.contains(char::is_whitespace) || word.len() > LONGEST_ADDRESS {
+        let word = beginning(word);
+        if word.contains(char::is_whitespace) {
             return None;
         }
         with_path_segments(api_path(word), |segments| {
