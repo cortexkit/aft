@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(unix)]
+use crate::bash_background::scope_start::ManagerSession;
 #[cfg(windows)]
 use crate::process_spawn::CommandExt as _;
 #[cfg(windows)]
@@ -122,10 +124,13 @@ pub(super) fn spawn_detached_child(
             super::super::process::oom_priority_marker(spawn_plan.temp_dir(), &paths.io_dir)
                 .into_os_string(),
         ]);
-        let (executable, args) = if let Some(scope) = scope {
-            scope.argv(&base_executable, &base_args)
-        } else {
-            (base_executable, base_args)
+        let manager_session = scope.map(|_| ManagerSession::for_plan(spawn_plan, env));
+        let (executable, args) = match (scope, &manager_session) {
+            (Some(scope), Some(session)) => {
+                let (program, args) = session.with_command_environment(&base_executable, base_args);
+                scope.argv(&program, &args)
+            }
+            _ => (base_executable, base_args),
         };
         let (mut child_command, profile_handle) = crate::sandbox_spawn::detached_command_for_plan(
             spawn_plan,
@@ -138,6 +143,12 @@ pub(super) fn spawn_detached_child(
         child_command.current_dir(workdir);
         crate::agent_child_env::apply_to_command(&mut child_command, env);
         crate::sandbox_spawn::apply_sandbox_environment(spawn_plan, &mut child_command, env);
+        for (name, value) in manager_session.iter().flat_map(|s| s.launcher_variables()) {
+            match value {
+                Some(value) => child_command.env(name, value),
+                None => child_command.env_remove(name),
+            };
+        }
         // After the plan's environment, which may clear everything set before.
         child_command.env(
             super::super::process::PAYLOAD_WRAPPER_ENV,

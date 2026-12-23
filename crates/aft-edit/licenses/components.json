@@ -1,0 +1,16 @@
+[
+  {
+    "name": "OpenCode patch parser port",
+    "version": "2026-03",
+    "license": "MIT",
+    "source": "https://github.com/anomalyco/opencode",
+    "text_file": "opencode.txt"
+  },
+  {
+    "name": "oh-my-pi repair of hashline edits, port in src/hashline/apply",
+    "version": "2026-07-31 (5ea583e413)",
+    "license": "MIT",
+    "source": "https://github.com/can1357/oh-my-pi/blob/5ea583e413d6cb212d57e76278952d063dec188a/packages/hashline/src/apply.ts",
+    "text_file": "oh-my-pi.txt"
+  }
+]

@@ -10,6 +10,9 @@ mod expiry_tests;
 #[path = "consent_label_tests.rs"]
 mod labels;
 #[cfg(unix)]
+#[path = "consent_process_folder_tests.rs"]
+mod process_folders;
+#[cfg(unix)]
 #[path = "consent_scope_sweep_tests.rs"]
 mod scope_sweep;
 use labels::assert_read_tree_scope_label;

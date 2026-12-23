@@ -105,6 +105,9 @@ const WRITTEN: EventKind = EventKind::Modify(ModifyKind::Data(DataChange::Conten
 #[test]
 fn every_reported_path_is_noted_before_a_later_cookie_arrives() {
     let fixture = Fixture::new(&["ignored/"]);
+    // The filter's start counts as a break, so it has to be over before the
+    // count is read below.
+    fixture.up_to_a_cookie();
     for path in [
         "src/a.rs",
         ".alfonso/plan.md",

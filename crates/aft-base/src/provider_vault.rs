@@ -16,6 +16,10 @@ use zeroize::Zeroizing;
 const REFRESH: Duration = Duration::from_secs(5 * 60);
 const FIRST_RETRY: Duration = Duration::from_secs(1);
 const MAX_RETRY: Duration = Duration::from_secs(60);
+/// The vault refuses AFT's first reads after a start: the daemon hasn't
+/// recognised the module yet, so its declared grants don't count. A refusal
+/// this early is retried like an outage and not believed.
+const RECOGNITION: Duration = Duration::from_secs(30);
 
 type VaultResult<T> = Result<T, ReadError>;
 pub type VaultFuture<'a, T> = Pin<Box<dyn Future<Output = VaultResult<T>> + Send + 'a>>;
@@ -314,10 +318,19 @@ async fn refresh_key(
     retry_soon: Arc<tokio::sync::Notify>,
 ) {
     let mut retry = FIRST_RETRY;
+    let started = tokio::time::Instant::now();
     loop {
         let delay = {
             let _reading = reading.lock().await;
-            let result = source.read_key(&id).await;
+            let mut result = source.read_key(&id).await;
+            if started.elapsed() < RECOGNITION
+                && matches!(
+                    result,
+                    Err(ReadError::NotFound | ReadError::NotGranted | ReadError::Refused)
+                )
+            {
+                result = Err(ReadError::Unavailable);
+            }
             let unavailable = matches!(result, Err(ReadError::Unavailable));
             let Some(key) = key.upgrade() else { return };
             key.keep(result);

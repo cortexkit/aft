@@ -32,6 +32,8 @@ fn registered_floor_hook_preserves_newer_reader_refusal() {
     }))
     .unwrap();
     fs::write(&floor, &saved).unwrap();
+    // An empty file has no schema number that could overrule the floor.
+    fs::write(storage.join("aft.db"), b"").unwrap();
     let mut config = crate::config::Config {
         storage_dir: Some(storage.clone()),
         ..Default::default()

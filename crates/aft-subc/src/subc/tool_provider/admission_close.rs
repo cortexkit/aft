@@ -238,6 +238,12 @@ impl LedgerEdge {
         }
     }
 
+    /// Stop tracking a call that already got its held reply and whose result
+    /// goes straight to its ledger row, so no terminal frame would remove it.
+    pub(in crate::subc) fn forget_call(&self, route: RouteChannel, corr: u64) {
+        self.calls.lock().unwrap().remove(&(route, corr));
+    }
+
     pub(in crate::subc) fn has_waiting(&self, request: &subc_protocol::Frame) -> bool {
         self.waiting.lock().unwrap().contains_key(&(
             crate::subc::route_key(request.header.channel, request.header.epoch),

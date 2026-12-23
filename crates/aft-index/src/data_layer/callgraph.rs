@@ -1910,12 +1910,13 @@ pub(crate) fn resolve_checkout_bounded(
     let mut resolved = BTreeMap::new();
     // With no store to build into, the spool's workspace goes in the
     // system's temporary folder. Nothing sweeps it there, so it is deleted
-    // whether or not resolution succeeds.
+    // whether or not resolution succeeds. The workspace makes its own uniquely
+    // named private folder; a fixed one around it would belong to the first
+    // account on the computer that made it and refuse all others.
     let workspace = Arc::new(
-        aft_store::family::BuildScratch::create_unattached(
-            &std::env::temp_dir().join("aft-callgraph-builds"),
-            |_| Ok::<_, super::checkout::DataError>(()),
-        )
+        aft_store::family::BuildScratch::create_unattached(&std::env::temp_dir(), |_| {
+            Ok::<_, super::checkout::DataError>(())
+        })
         .map_err(|error| super::checkout::DataError::store(error).join())?,
     );
     let result = resolve_checkout_into(

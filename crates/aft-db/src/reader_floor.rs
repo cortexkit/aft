@@ -1,4 +1,4 @@
-//! The storage root's monotonic reader floor.
+//! The storage root's reader floor.
 //!
 //! `<storage root>/reader-floor.json` records, for every versioned store AFT
 //! persists, the lowest format version a reader must understand to read what
@@ -21,8 +21,19 @@
 //!   is too high (rollback conservatively blocked), never one that is too low.
 //! * It is written through a temporary file, fsynced, renamed over the old
 //!   file and the directory fsynced, under a cross-process lock.
-//! * It is never lowered: raising takes the per-store maximum, and store names
-//!   this build does not know are preserved untouched.
+//! * Raising takes the per-store maximum, and store names this build does not
+//!   know are preserved untouched. An entry is lowered in one case only: it
+//!   asks for a newer `aft.db` than this build reads, but the database itself
+//!   is at a schema this build reads, or is gone. `ck upgrade --undo` leaves
+//!   the storage root in that state, because it restores the database and not
+//!   this file. The database's own number then wins ([`restored_database`]).
+//!   If the database is newer, or its number can't be read, the entry stands.
+//!   No other store has a restored file or one number that speaks for all its
+//!   files, so no other entry is ever lowered.
+//! * The entries for files an upgrade undo does not restore are repeated in
+//!   `format-floor.json`, in the form `ck` reads ([`format_floor`]). That file
+//!   is raised before this one, under the same lock, so an entry never stands
+//!   here without `ck` being able to see it.
 //! * A floor this build cannot interpret (a newer `floor_schema`, or a file
 //!   that does not parse) is never overwritten; every store is refused.
 //!
@@ -44,6 +55,12 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use crate::persisted_format::{self, PersistedStore, UnsupportedPersistedFormat};
+
+mod format_floor;
+mod restored_database;
+
+pub use format_floor::{format_floor_path, FORMAT_FLOOR_FILE};
+use restored_database::Database;
 
 /// File name of the floor inside the storage root.
 pub const FLOOR_FILE: &str = "reader-floor.json";
@@ -197,7 +214,9 @@ pub fn parse(path: &Path, bytes: &[u8]) -> Result<ReaderFloor, FloorError> {
 /// the per-store maximum. Never lowers any store and never drops a store name
 /// this build does not know. Writes nothing when the floor already covers the
 /// requirements. Refuses (without writing) when the existing floor cannot be
-/// interpreted. A covered v3 request re-syncs only when this process has not
+/// interpreted. A requirement for a store that `format-floor.json` also covers
+/// raises that file too, and is refused when that file can't be interpreted. A
+/// covered v3 request re-syncs only when this process has not
 /// proved the current floor entry durable: a previous raise in another process
 /// may have renamed it but failed to sync that rename. Covered legacy requests
 /// keep their existing no-sync behavior.
@@ -217,7 +236,10 @@ pub fn raise(
             PersistedStore::ViewsV3Registry | PersistedStore::ViewsV3Store
         )
     });
-    if strict {
+    let mirrored = requirements
+        .iter()
+        .any(|(store, _)| format_floor::covers(*store));
+    if strict && !mirrored {
         let proven = durable_floors()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -255,6 +277,11 @@ pub fn raise(
         let entry = next.stores.entry(store.name().to_string()).or_insert(0);
         *entry = (*entry).max(u64::from(*version));
     }
+    if mirrored {
+        // Checked even when this floor already covers the request: a build that
+        // did not know the second file may have raised this one alone.
+        format_floor::raise_to(storage_root, &next)?;
+    }
     if current.as_ref() == Some(&next) {
         if strict {
             sync_dir(storage_root, strict).map_err(|error| FloorError::Io {
@@ -265,7 +292,7 @@ pub fn raise(
         }
         return Ok(next);
     }
-    write_atomic(&path, &next, strict)?;
+    write_atomic(&path, &next.to_json(), strict)?;
     if strict {
         remember_durable(storage_root);
     }
@@ -356,7 +383,7 @@ pub fn publish_v3_with_floor<T>(
     Ok(write())
 }
 
-fn write_atomic(path: &Path, floor: &ReaderFloor, strict: bool) -> Result<(), FloorError> {
+fn write_atomic(path: &Path, document: &serde_json::Value, strict: bool) -> Result<(), FloorError> {
     let io_error = |error: io::Error| FloorError::Io {
         path: path.to_path_buf(),
         error,
@@ -366,13 +393,14 @@ fn write_atomic(path: &Path, floor: &ReaderFloor, strict: bool) -> Result<(), Fl
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_nanos())
         .unwrap_or_default();
-    let tmp = dir.join(format!(".{FLOOR_FILE}.tmp.{}.{nanos}", std::process::id()));
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = dir.join(format!(".{name}.tmp.{}.{nanos}", std::process::id()));
     let result = (|| -> io::Result<()> {
         let mut file = crate::private_storage::options()
             .write(true)
             .create_new(true)
             .open(&tmp)?;
-        let mut text = serde_json::to_vec_pretty(&floor.to_json()).map_err(io::Error::other)?;
+        let mut text = serde_json::to_vec_pretty(document).map_err(io::Error::other)?;
         text.push(b'\n');
         file.write_all(&text)?;
         crate::durability::sync_file(&file, path)?;
@@ -398,6 +426,86 @@ fn sync_dir(dir: &Path, strict: bool) -> io::Result<()> {
     } else {
         Ok(())
     }
+}
+
+/// Refusals that stand once the database has been asked for its own number.
+/// Changes nothing, for callers that only report on a storage root.
+#[doc(hidden)]
+pub fn standing_refusals(
+    storage_root: &Path,
+    floor: &ReaderFloor,
+) -> Vec<UnsupportedPersistedFormat> {
+    let mut refusals = floor.refusals(&floor_path(storage_root));
+    if asks_for_newer_database(floor) && restored_database::readable(storage_root).is_some() {
+        refusals.retain(|refusal| refusal.store != PersistedStore::AftDb);
+    }
+    refusals
+}
+
+fn asks_for_newer_database(floor: &ReaderFloor) -> bool {
+    floor
+        .get(PersistedStore::AftDb)
+        .is_some_and(|required| required > u64::from(PersistedStore::AftDb.supported()))
+}
+
+/// Lower an out-of-date `aft.db` entry and say whether it was lowered. The
+/// caller holds the floor lock and read `floor` under it.
+///
+/// The new value is the version this build writes, not the database's own
+/// number when that is lower still: opening the database migrates it to the
+/// version this build writes, and the floor has to cover that before it starts.
+fn accept_restored_database(storage_root: &Path, floor: &mut ReaderFloor) -> bool {
+    if !asks_for_newer_database(floor) {
+        return false;
+    }
+    let Some(database) = restored_database::readable(storage_root) else {
+        return false;
+    };
+    let path = floor_path(storage_root);
+    let store = PersistedStore::AftDb;
+    let mut next = floor.clone();
+    let required = next
+        .stores
+        .insert(store.name().to_string(), u64::from(store.written()))
+        .unwrap_or_default();
+    let written = crate::production_storage::refuse_write(storage_root)
+        .map_err(|error| FloorError::Io {
+            path: storage_root.to_path_buf(),
+            error,
+        })
+        .and_then(|()| write_atomic(&path, &next.to_json(), false));
+    if let Err(error) = written {
+        crate::slog_warn!("could not lower the out-of-date {store} entry: {error}");
+        return false;
+    }
+    let found = match database {
+        Database::Missing => "there is no database".to_string(),
+        Database::Schema(version) => format!("the database is at format version {version}"),
+    };
+    crate::slog_info!(
+        "reader floor {} required {store} format version {required}, but {found}; lowered it to {}",
+        path.display(),
+        store.written()
+    );
+    *floor = next;
+    true
+}
+
+/// [`accept_restored_database`] for a caller that does not hold the lock.
+/// Returns the floor as it stands under the lock.
+fn recheck_restored_database(storage_root: &Path) -> Result<Option<ReaderFloor>, FloorError> {
+    let lock_path = storage_root.join(LOCK_FILE);
+    let _lock = crate::fs_lock::try_acquire(&lock_path, LOCK_TIMEOUT).map_err(|error| {
+        FloorError::Lock {
+            path: lock_path,
+            detail: error.to_string(),
+        }
+    })?;
+    let mut floor = read(storage_root)?;
+    if let Some(floor) = &mut floor {
+        accept_restored_database(storage_root, floor);
+    }
+    Ok(floor)
 }
 
 #[cfg(not(test))]
@@ -485,14 +593,19 @@ fn read_snapshot(path: &Path) -> io::Result<(Option<FloorStamp>, Option<Vec<u8>>
 #[doc(hidden)]
 pub fn refresh_refused(storage_root: &Path) -> Result<(), FloorError> {
     let path = floor_path(storage_root);
-    if !persisted_format::refusals_under(storage_root)
-        .iter()
-        .any(|refusal| {
+    let standing = persisted_format::refusals_under(storage_root)
+        .into_iter()
+        .filter(|refusal| {
             refusal.source != persisted_format::RefusalSource::Artifact && refusal.path == path
         })
-    {
+        .collect::<Vec<_>>();
+    if standing.is_empty() {
         return Ok(());
     }
+    let database_refused = standing.iter().any(|refusal| {
+        refusal.store == PersistedStore::AftDb
+            && refusal.source == persisted_format::RefusalSource::Floor
+    });
     let mut stamps = floor_stamps()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -507,14 +620,25 @@ pub fn refresh_refused(storage_root: &Path) -> Result<(), FloorError> {
         path: path.clone(),
         error,
     })?;
-    if stamps.get(storage_root) == Some(&stamp) {
+    // The database can be restored while the floor file stays as it was, so an
+    // unchanged floor settles nothing for a refused database.
+    let database_restored = database_refused && restored_database::readable(storage_root).is_some();
+    if stamps.get(storage_root) == Some(&stamp) && !database_restored {
         return Ok(());
     }
-    let (stamp, bytes) = read_snapshot(&path).map_err(|error| FloorError::Io {
+    let (mut stamp, bytes) = read_snapshot(&path).map_err(|error| FloorError::Io {
         path: path.clone(),
         error,
     })?;
-    let floor = bytes.map_or(Ok(None), |bytes| parse(&path, &bytes).map(Some));
+    let mut floor = bytes.map_or(Ok(None), |bytes| parse(&path, &bytes).map(Some));
+    if let Ok(Some(floor)) = &mut floor {
+        if accept_restored_database(storage_root, floor) {
+            stamp = stat_floor(&path).map_err(|error| FloorError::Io {
+                path: path.clone(),
+                error,
+            })?;
+        }
+    }
     let refusals = floor_refusals(&path, floor)?;
     persisted_format::replace_floor_refusals(storage_root, &refusals);
     stamps.insert(storage_root.to_path_buf(), stamp);
@@ -526,8 +650,10 @@ pub fn refresh_refused(storage_root: &Path) -> Result<(), FloorError> {
 ///
 /// Records a floor refusal for every store whose floor is above what this
 /// build reads (or for every store when the floor cannot be interpreted), so
-/// the owning components refuse by name. Then writes today's formats into the
-/// floor as its baseline, so the next format change has a floor to raise.
+/// the owning components refuse by name. A database that is older than its
+/// floor entry is not refused; the entry is lowered instead. Then writes
+/// today's formats into the floor as its baseline, so the next format change
+/// has a floor to raise.
 /// Returns the refusals it recorded.
 pub fn prepare(storage_root: &Path) -> Vec<UnsupportedPersistedFormat> {
     crate::persisted_format::register_storage_root(storage_root);
@@ -569,7 +695,7 @@ pub fn prepare_artifact_root(storage: &Path, _artifacts: &Path) {
 fn prepare_uncached(storage_root: &Path) -> Vec<UnsupportedPersistedFormat> {
     let path = floor_path(storage_root);
     let observed = read_snapshot(&path);
-    let floor = match observed {
+    let mut floor = match observed {
         Ok((stamp, bytes)) => {
             floor_stamps()
                 .lock()
@@ -582,6 +708,14 @@ fn prepare_uncached(storage_root: &Path) -> Vec<UnsupportedPersistedFormat> {
             error,
         }),
     };
+    if matches!(&floor, Ok(Some(floor)) if asks_for_newer_database(floor)) {
+        match recheck_restored_database(storage_root) {
+            Ok(current) => floor = Ok(current),
+            Err(error) => {
+                crate::slog_warn!("could not check aft.db against the reader floor: {error}");
+            }
+        }
+    }
     let refusals = match floor_refusals(&path, floor) {
         Ok(refusals) => refusals,
         Err(error) => {
@@ -613,6 +747,17 @@ fn prepare_uncached(storage_root: &Path) -> Vec<UnsupportedPersistedFormat> {
             .collect::<Vec<_>>();
         if let Err(error) = raise(storage_root, &baseline) {
             crate::slog_warn!("failed to write the reader floor baseline: {error}");
+            if format_floor::caused(&error, storage_root) {
+                // The other stores don't depend on that file, and opening
+                // `aft.db` may migrate it, so their entries must still be there.
+                let rest = baseline
+                    .into_iter()
+                    .filter(|(store, _)| !format_floor::covers(*store))
+                    .collect::<Vec<_>>();
+                if let Err(error) = raise(storage_root, &rest) {
+                    crate::slog_warn!("failed to write the reader floor baseline: {error}");
+                }
+            }
         }
     }
     refusals
@@ -653,6 +798,9 @@ fn floor_refusals(
         Err(error) => return Err(error),
     })
 }
+
+#[cfg(test)]
+mod upgrade_undo_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -1222,6 +1370,8 @@ pub(crate) mod tests {
 
     fn prepared_refused_root() -> tempfile::TempDir {
         let root = tempfile::tempdir().unwrap();
+        // An empty file has no schema number, so the floor entry stands.
+        fs::write(root.path().join("aft.db"), b"").unwrap();
         let mut stores = current_versions();
         stores.insert(
             "aft.db".into(),

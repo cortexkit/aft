@@ -203,6 +203,7 @@ mod trace_to_symbol_test;
 #[cfg(unix)]
 mod typescript_native_lsp_test;
 mod undo_path_lifecycle_test;
+mod upgrade_undo_test;
 mod url_fetch_test;
 mod vue_test;
 #[cfg(windows)]

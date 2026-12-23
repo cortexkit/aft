@@ -86,13 +86,30 @@ impl TaskSink {
                 log::warn!("could not persist remote admission progress: {error}");
             }
         }
-        if let Some(admission) = admission.filter(|_| {
-            !state.metadata.is_terminal()
-                && state.metadata.remote.as_ref().is_some_and(|r| !r.accepted)
-        }) {
-            // Pre-acceptance progress is neither output nor execution evidence.
-            state.remote_admission_progress = Some(admission);
-            self.task.publish_runon_launch_state(&state);
+        if let Some(admission) = admission {
+            self.show_waiting_line(&mut state, admission);
+        }
+    }
+
+    /// Progress of an accepted job changes only the line that replies show.
+    /// Nothing is saved, so retries, cancellation and time limits, which read
+    /// the saved record, cannot depend on it.
+    pub(super) fn update_accepted_progress(&mut self, progress: &Progress) {
+        let received_at_ms = admission_now_ms(Some(&self.task.project_root));
+        let Some(line) = RemoteAdmissionProgress::from_frame(progress, received_at_ms) else {
+            return;
+        };
+        if let Ok(mut state) = self.task.lock_state() {
+            self.show_waiting_line(&mut state, line);
+        }
+    }
+
+    /// Progress is neither output nor evidence that the command started.
+    fn show_waiting_line(&self, state: &mut BgTaskState, line: RemoteAdmissionProgress) {
+        let line_shown = state.remote_admission_progress.is_some();
+        if line.is_current(&state.metadata, line_shown) {
+            state.remote_admission_progress = Some(line);
+            self.task.publish_runon_launch_state(state);
         }
     }
 }

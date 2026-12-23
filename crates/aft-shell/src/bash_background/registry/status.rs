@@ -176,6 +176,7 @@ pub(super) fn terminal_metadata_snapshot(metadata: PersistedTask) -> BgTaskSnaps
         elapsed_ms: None,
         remote_job_id,
         remote_phase_note: None,
+        remote_not_started: false,
     }
 }
 
@@ -280,6 +281,15 @@ impl BgTaskRegistry {
                 progress.render(remote::admission_now_ms(Some(&task.project_root)))
             }),
             terminal: launch.terminal,
+        })
+    }
+
+    /// Whether the last published state of a `runon` task shows no sign that its
+    /// command started. Reads no task state, so a deadline reply can ask.
+    pub fn runon_not_started(&self, task_id: &str, session: &str) -> bool {
+        self.task_for_session(task_id, session).is_some_and(|task| {
+            let launch = task.runon_launch_state.lock();
+            launch.is_ok_and(|launch| launch.as_ref().is_some_and(|launch| launch.not_started))
         })
     }
 

@@ -160,6 +160,7 @@ mod composition;
 mod git_blob;
 mod recovered_output;
 mod saved_delivery;
+mod saved_task_scan;
 mod session_stop;
 use session_stop::scope_remote_cancel;
 pub use session_stop::{SessionStopEntry, SessionStopKind, SessionStopOutcome, SessionStopTask};
@@ -678,6 +679,7 @@ struct CachedRunonLaunchState {
     inputs_copied: bool,
     progress: remote::RemoteProgress,
     admission_progress: Option<remote::RemoteAdmissionProgress>,
+    not_started: bool,
     terminal: Option<BgTaskSnapshot>,
 }
 
@@ -786,6 +788,10 @@ pub struct BgTaskSnapshot {
     /// or running with the runner's stop deadline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_phase_note: Option<String>,
+    /// AFT has seen no sign that a live remote task's command started, so no
+    /// text may say that it runs. False also when an old record can't tell.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub remote_not_started: bool,
 }
 
 impl BgTaskSnapshot {
@@ -1086,6 +1092,7 @@ mod promotion;
 pub use completion_listener::BgCompletion;
 #[path = "../poll_artifacts.rs"]
 mod poll_artifacts;
+pub use poll_artifacts::WaitCaptureStamp;
 #[path = "../scratch_retention.rs"]
 mod scratch_retention;
 #[path = "../shell_registry.rs"]
@@ -2103,6 +2110,9 @@ use read_only_status::{push_read_only_note, source_read_only_note_for};
 #[path = "../spawn_tests.rs"]
 mod spawn_tests;
 
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../scope_start_tests.rs"]
+mod scope_start_tests;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "../task_scope_tests.rs"]
 mod task_scope_tests;

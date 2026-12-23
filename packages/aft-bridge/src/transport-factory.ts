@@ -84,6 +84,8 @@ export interface AftTransportFactoryOptions {
 // SUBC_CONNECTION_FILE (exclusive); non-empty XDG_RUNTIME_DIR plus
 // `subc-connection.json`; non-empty HOME plus
 // `.local/share/cortexkit/run/subc-connection.json`; user-scoped temp file.
+// Keep the explicit path: on its own the search also looks in the temp folder,
+// where another account can put a file first.
 // Last re-derived 2026-09-06 against subconscious
 // d5e09914b0791a66f2a5a00a9bb3422860ade95e: compare ordered guards with
 // `subc-transport/src/connection_file.rs::discovery_candidates_with_environment`

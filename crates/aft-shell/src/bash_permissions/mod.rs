@@ -9,6 +9,8 @@ pub mod host_lane_analyzer;
 pub mod scan;
 #[doc(hidden)]
 pub mod synthetic_load;
+#[doc(hidden)]
+pub mod unsafe_kill;
 #[cfg(unix)]
 pub(crate) mod writes;
 
@@ -50,8 +52,9 @@ mod option_paths;
 mod outside_access_tests;
 mod parse_coverage;
 mod path_lookup;
-mod path_resolution;
 mod powershell;
+#[cfg(all(test, unix))]
+mod process_folder_answers_tests;
 mod readability;
 #[cfg(test)]
 mod readability_tests;
@@ -118,6 +121,7 @@ mod tracked_cwd;
 #[cfg(all(test, unix))]
 mod unreadable_paths_tests;
 mod working_directory;
+use aft_base::path_resolution;
 pub use host::PermissionScanHost;
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
@@ -220,6 +224,21 @@ impl PermissionAsk {
     /// These recovered paths are only used by the outside-project refusal check.
     pub fn has_refusal_only_targets(&self) -> bool {
         self.kind == PermissionKind::Bash && self.unreadable && !self.targets.is_empty()
+    }
+
+    /// Let an answer for a folder reached through `/proc/self` or its kin
+    /// cover this call only. The next command is another process and finds
+    /// another folder there. An empty `always` is what a host reads as
+    /// "nothing to save".
+    fn keep_process_folders_unsaved(&mut self) {
+        if self.kind == PermissionKind::ExternalDirectory
+            && self
+                .targets
+                .iter()
+                .any(|target| path_resolution::differs_per_process(&target.path))
+        {
+            self.always.clear();
+        }
     }
 }
 

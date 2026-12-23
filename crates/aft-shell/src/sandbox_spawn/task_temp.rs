@@ -10,20 +10,17 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 pub(super) use crate::task_temp_reads::is_managed;
-use crate::task_temp_reads::MANAGED_TEMP_ROOT as ROOT;
-use crate::task_temp_reads::{provider_root, task_name};
+use crate::task_temp_reads::{
+    managed_temp_root, provider_root, provider_root_in, scratch_parents, task_name, ScratchParents,
+};
 const SWEEP_BUDGET: usize = 128;
 const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 const STALE_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 
-pub(super) fn root() -> &'static Path {
-    Path::new(ROOT)
-}
-
 /// Provider preflights have their own namespace so restart cleanup can inspect
 /// process identities without changing ordinary task scratch retention.
 pub(crate) fn create_provider_layout() -> io::Result<PathBuf> {
-    Parent::open(root())?;
+    Parent::open(managed_temp_root())?;
     let parent = Parent::open(&provider_root())?;
     let identity = crate::bash_background::process::ProcessIdentity::of(std::process::id())
         .ok_or_else(|| io::Error::other("process start time unavailable"))?;
@@ -58,10 +55,39 @@ pub(crate) fn remove_provider_layout(path: &Path) -> io::Result<()> {
 }
 
 pub(crate) fn sweep_provider_layouts() -> io::Result<()> {
-    if !provider_root().exists() {
-        return Ok(());
+    sweep_provider_layouts_in(scratch_parents())
+}
+
+/// Clean the layouts in every scratch parent of this account, then drop the
+/// parent of earlier versions if that emptied it. This also runs at startup,
+/// so an old parent with nothing left in it goes without waiting for a command.
+fn sweep_provider_layouts_in(parents: &ScratchParents) -> io::Result<()> {
+    let mut result = Ok(());
+    for root in parents.all() {
+        let swept = match Parent::open_existing(&provider_root_in(&root), parents) {
+            Ok(parent) => sweep_provider_layouts_at(&parent),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        };
+        result = result.and(swept);
     }
-    sweep_provider_layouts_at(&Parent::open(&provider_root())?)
+    retire_previous(parents);
+    result
+}
+
+/// Remove the parent of earlier versions once no command uses it. Anything
+/// still inside keeps it for a later call. Failing to clean it up must never
+/// stop a command, so nothing is reported.
+fn retire_previous(parents: &ScratchParents) {
+    let Some(path) = parents.previous() else {
+        return;
+    };
+    if Parent::open_existing(&path, parents).is_ok() {
+        let _ = crate::gh_shim_worker_endpoints::retire_namespace(&path);
+        let _ = fs::remove_dir(provider_root_in(&path));
+    }
+    // Refused by the kernel unless the folder is empty.
+    let _ = fs::remove_dir(&path);
 }
 
 fn sweep_provider_layouts_at(parent: &Parent) -> io::Result<()> {
@@ -104,7 +130,12 @@ struct Parent {
 }
 
 impl Parent {
+    /// Open a parent this version allocates in, making it if it is missing.
     fn open(path: &Path) -> io::Result<Self> {
+        Self::open_for(path, scratch_parents())
+    }
+
+    fn open_for(path: &Path, account: &ScratchParents) -> io::Result<Self> {
         let base = open_dir(path.parent().unwrap())?;
         let name = CString::new(path.file_name().unwrap().as_encoded_bytes())?;
         if unsafe { libc::mkdirat(base.as_raw_fd(), name.as_ptr(), 0o700) } != 0 {
@@ -113,9 +144,42 @@ impl Parent {
                 return Err(error);
             }
         }
+        Self::open_existing(path, account).map_err(|error| {
+            // Anyone may make a folder in the shared temp folder, so this name
+            // can be taken or be a trap. Say who holds it, and never fall back
+            // to another name, which could be prepared just as well.
+            let Ok(found) = fs::symlink_metadata(path) else {
+                return error;
+            };
+            let owner = account.owner_of(path, &found);
+            if check_private_dir(&found, owner, account.uid()).is_ok() {
+                return error;
+            }
+            crate::slog_warn!(
+                "task temp parent {} can't be used: it is a {} owned by uid {owner} with mode {:04o}, and AFT needs a real folder owned by uid {} with mode 0700",
+                path.display(),
+                if found.is_dir() {
+                    "folder"
+                } else if found.file_type().is_symlink() {
+                    "link"
+                } else {
+                    "file"
+                },
+                found.mode() & 0o7777,
+                account.uid()
+            );
+            not_private()
+        })
+    }
+
+    /// Open a parent only if it is there already.
+    fn open_existing(path: &Path, account: &ScratchParents) -> io::Result<Self> {
+        let base = open_dir(path.parent().unwrap())?;
+        let name = CString::new(path.file_name().unwrap().as_encoded_bytes())?;
         // O_NOFOLLOW plus fstat checks the opened object, not a racy path stat.
         let file = open_dir_at(&base, &name)?;
-        validate_private_dir(&file, unsafe { libc::geteuid() })?;
+        let metadata = file.metadata()?;
+        check_private_dir(&metadata, account.owner_of(path, &metadata), account.uid())?;
         Ok(Self {
             file,
             path: path.to_owned(),
@@ -223,13 +287,21 @@ fn open_dir_at(parent: &File, name: &CString) -> io::Result<File> {
 
 fn validate_private_dir(file: &File, uid: u32) -> io::Result<()> {
     let metadata = file.metadata()?;
-    if !metadata.is_dir() || metadata.uid() != uid || metadata.mode() & 0o777 != 0o700 {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "task temp directory must be owned by the current user with mode 0700",
-        ));
+    check_private_dir(&metadata, metadata.uid(), uid)
+}
+
+fn check_private_dir(metadata: &fs::Metadata, owner: u32, uid: u32) -> io::Result<()> {
+    if !metadata.is_dir() || owner != uid || metadata.mode() & 0o777 != 0o700 {
+        return Err(not_private());
     }
     Ok(())
+}
+
+fn not_private() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "task temp directory must be owned by the current user with mode 0700",
+    )
 }
 
 fn remove_if_present(path: &Path) -> io::Result<()> {
@@ -242,46 +314,90 @@ fn remove_if_present(path: &Path) -> io::Result<()> {
 #[derive(Default)]
 struct LaunchSweep {
     cursor: Option<ReadDir>,
+    previous: Option<ReadDir>,
     next: Option<Instant>,
 }
 
 impl LaunchSweep {
-    fn run(&mut self, parent: &Parent, now: SystemTime, tick: Instant) -> io::Result<usize> {
+    fn run(
+        &mut self,
+        parent: &Parent,
+        account: &ScratchParents,
+        now: SystemTime,
+        tick: Instant,
+    ) -> io::Result<usize> {
         if self.next.is_some_and(|next| tick < next) {
             return Ok(0);
         }
         // Scratch must be a day old before it can be stale. Rechecking active
         // directories on every command adds launch work without freeing space.
         self.next = tick.checked_add(SWEEP_INTERVAL);
+        let previous = account
+            .previous()
+            .and_then(|path| Parent::open_existing(&path, account).ok());
+        if let Some(previous) = previous {
+            let _ = sweep_stale(&previous, &mut self.previous, now);
+        } else {
+            self.previous = None;
+        }
+        retire_previous(account);
         sweep_stale(parent, &mut self.cursor, now)
     }
 }
 
 pub(super) fn create(task_io: &Path) -> io::Result<PathBuf> {
-    if let Ok(relative) = task_io.strip_prefix(provider_root()) {
+    static SWEEP: OnceLock<Mutex<LaunchSweep>> = OnceLock::new();
+    create_in(
+        scratch_parents(),
+        SWEEP.get_or_init(Default::default),
+        task_io,
+    )
+}
+
+fn create_in(
+    account: &ScratchParents,
+    sweep: &Mutex<LaunchSweep>,
+    task_io: &Path,
+) -> io::Result<PathBuf> {
+    let root = account.current();
+    let providers = provider_root_in(&root);
+    if let Ok(relative) = task_io.strip_prefix(&providers) {
         if let Some(name) = relative
             .components()
             .next()
             .and_then(|name| name.as_os_str().to_str())
             .filter(|name| task_name(name))
         {
-            return Parent::open(&provider_root().join(name))?.allocate(task_io);
+            return Parent::open_for(&providers.join(name), account)?.allocate(task_io);
         }
     }
-    static SWEEP: OnceLock<Mutex<LaunchSweep>> = OnceLock::new();
-    let parent = Parent::open(Path::new(ROOT))?;
-    if let Ok(mut sweep) = SWEEP.get_or_init(Default::default).lock() {
+    let parent = Parent::open_for(&root, account)?;
+    if let Ok(mut sweep) = sweep.lock() {
         // A failed maintenance pass must not prevent a fresh task from starting.
-        let _ = sweep.run(&parent, SystemTime::now(), Instant::now());
+        let _ = sweep.run(&parent, account, SystemTime::now(), Instant::now());
     }
     parent.allocate(task_io)
 }
 
 pub(super) fn remove(path: &Path) -> io::Result<()> {
-    if !is_managed(path) {
+    remove_in(scratch_parents(), path)
+}
+
+fn remove_in(account: &ScratchParents, path: &Path) -> io::Result<()> {
+    if !account.is_task_dir(path) {
         return Ok(());
     }
-    Parent::open(path.parent().unwrap())?.remove(path.file_name().unwrap().to_str().unwrap())
+    let parent = match Parent::open_existing(path.parent().unwrap(), account) {
+        Ok(parent) => parent,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    parent.remove(path.file_name().unwrap().to_str().unwrap())?;
+    if path.starts_with(account.current()) {
+        return Ok(());
+    }
+    retire_previous(account);
+    Ok(())
 }
 
 fn sweep_stale(
@@ -391,10 +507,13 @@ fn shell_cpu_task_temp_measurement() {
         let mut allocate_wall = Duration::ZERO;
         let mut entries = 0;
         const CALLS: u32 = 200;
+        let account = ScratchParents::below(fixture.path());
         for _ in 0..CALLS {
             let start = Instant::now();
             let parent = Parent::open(&root).unwrap();
-            entries += sweep.run(&parent, SystemTime::now(), start).unwrap();
+            entries += sweep
+                .run(&parent, &account, SystemTime::now(), start)
+                .unwrap();
             sweep_wall += start.elapsed();
             let start = Instant::now();
             let temp = parent.allocate(&io).unwrap();
@@ -413,13 +532,14 @@ fn shell_cpu_task_temp_measurement() {
 fn task_temp_resumes_stale_sweep_only_after_one_minute() {
     let fixture = tempfile::tempdir().unwrap();
     let parent = Parent::open(&fixture.path().join("scratch")).unwrap();
+    let account = ScratchParents::below(fixture.path());
     let mut sweep = LaunchSweep::default();
     let now = SystemTime::now() + STALE_AFTER * 2;
     let tick = Instant::now();
     let first = parent
         .allocate(&fixture.path().join("missing-first-io"))
         .unwrap();
-    assert!(sweep.run(&parent, now, tick).unwrap() > 0);
+    assert!(sweep.run(&parent, &account, now, tick).unwrap() > 0);
     assert!(!first.exists());
 
     let second = parent
@@ -428,7 +548,7 @@ fn task_temp_resumes_stale_sweep_only_after_one_minute() {
     let second_pass = Duration::from_secs(59);
     assert_eq!(
         sweep
-            .run(&parent, now + second_pass, tick + second_pass)
+            .run(&parent, &account, now + second_pass, tick + second_pass)
             .unwrap(),
         0
     );
@@ -437,12 +557,16 @@ fn task_temp_resumes_stale_sweep_only_after_one_minute() {
     let next_minute = Duration::from_secs(60);
     assert!(
         sweep
-            .run(&parent, now + next_minute, tick + next_minute)
+            .run(&parent, &account, now + next_minute, tick + next_minute)
             .unwrap()
             > 0
     );
     assert!(!second.exists());
 }
+
+#[cfg(test)]
+#[path = "task_temp_account_tests.rs"]
+mod account_tests;
 
 #[cfg(test)]
 mod tests {

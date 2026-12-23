@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 fn pinned_vocabulary_matches_all_definition_digests() {
     assert_eq!(
         format!("{:x}", Sha256::digest(BYTES)),
-        "28969cee3d732f0eb54e6c015199489d8c12bac4a060d756130b4a17c0056b7e"
+        "59fdba177984d491abb04f9218ac8c6e9e2f0ee7472b1cc21a189180b467c3c1"
     );
     assert!(available());
     let mut broken: Value = serde_json::from_slice(BYTES).unwrap();

@@ -220,7 +220,11 @@ pub(super) fn spawn_pty_for_command(
         // `systemd-run --scope` places itself in the task scope, then runs the
         // command, which waits at the launch gate until placement is confirmed.
         #[cfg(target_os = "linux")]
-        let scoped = scope.map(|(scope, _)| scope.argv(Path::new(program), &args));
+        let scoped = scope.map(|(scope, _)| {
+            let (program, args) = super::scope_start::ManagerSession::for_plan(spawn_plan, env)
+                .with_command_environment(Path::new(program), args.clone());
+            scope.argv(&program, &args)
+        });
         #[cfg(target_os = "linux")]
         let (program, args) = match &scoped {
             Some((launcher, wrapped)) => (launcher.as_os_str(), wrapped.clone()),
@@ -471,6 +475,16 @@ fn try_spawn_pty(
         if let Some(token) = launch_token {
             command.env(super::pty_launch_gate::TOKEN_ENV, token);
         }
+        #[cfg(target_os = "linux")]
+        if scope.is_some() {
+            let session = super::scope_start::ManagerSession::for_plan(spawn_plan, env);
+            for (name, value) in session.launcher_variables() {
+                match value {
+                    Some(value) => command.env(name, value),
+                    None => command.env_remove(name),
+                }
+            }
+        }
         command
     };
     let spawn_program = command
@@ -548,7 +562,13 @@ fn try_spawn_pty(
             reaped.set(exited);
             exited
         };
-        match registry.place_pty_task_scope(scope, pid, exited, memory_mib) {
+        let terminal = child.master.as_ref().and_then(|master| master.as_raw_fd());
+        let launcher_output = || {
+            terminal
+                .map(super::scope_start::unread_terminal_output)
+                .unwrap_or_default()
+        };
+        match registry.place_pty_task_scope(scope, pid, exited, launcher_output, memory_mib) {
             Ok(monitor) => *memory_monitor = monitor,
             Err(error) => {
                 if reaped.get() {

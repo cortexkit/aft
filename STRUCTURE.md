@@ -18,7 +18,7 @@ crates/aft-github/     GitHub reads, the gh shim, worker-jail canary and worker 
 crates/aft-shell/      Shell tasks, sandbox spawning, remote execution and worker broker provisioning
 crates/aft-base/       Shared foundation: protocol, config, executor and locks
 crates/aft-compress/   Shell output compression and declarative filters
-crates/aft-net/        URL fetching (`url_fetch.rs`), secret consent (`secret/`) and the secret proxy (`secret_proxy/`)
+crates/aft-net/        URL fetching (`url_fetch.rs`), secret consent (`secret/`), the secret proxy (`secret_proxy/`) and local-secret policy (`local_secret/`)
 crates/aft-db/         SQLite stores (`aft.db`), access policy, sandbox profile, write ledger
 crates/aft-parse/      Syntax parsing, grammars, imports, fuzzy/line matchers, call-graph resolution
 crates/aft-store/      Index store formats: segments, family lifecycle, text, content records, call graph, vectors
@@ -32,6 +32,7 @@ grammars/              Pinned tree-sitter grammar builds (Luau, SystemVerilog, H
 benchmarks/            Search, retrieval, and compression benchmarks
 scripts/               Release, card staging, validation, governed-doc alignment, telemetry
 docs/                  User and design documentation (tools, config, CLI, design notes, investigations)
+licenses/              Third-party license texts and component list for release notices
 spec/                  Feature-config specification material
 spikes/                Throwaway prototypes kept for reference
 assets/                Repository images
@@ -107,7 +108,7 @@ Area implementations and their unit tests live below the engine, in:
 | `crates/aft-inspect/src/` | `inspect/` for scanners and cross-file analysis; `lsp/` and `lsp_hints.rs` for language servers; `alert_state.rs` for accepted diagnostic snapshots; `process.rs` and `process/` for process-group supervision |
 | `crates/aft-lsp-install/src/` | `tables.rs` and `relevance.rs` for server discovery, `version.rs` for release selection, `cache_paths.rs` and `digest.rs` for installed artifacts |
 | `crates/aft-github/src/` | `github_read/`, `gh_shim/`, `gh_shim_relay/`, `gh_shim_speech/`, `gh_shim_ticket.rs`, `worker_jail_canary.rs` and the broker client in `gh_shim_worker_broker.rs` |
-| `crates/aft-shell/src/` | `bash_background/`, `bash_rewrite/`, `bash_permissions/`, `bash_db_hints/`, `bash_changed_files/`, `agent_child_env.rs`, `sandbox_spawn/`, `exec_remote/`, `output_store/`, `late_result_bus/` and broker provisioning in `gh_shim_worker_broker.rs`. `secret_proxy/` re-exports the proxy from `aft-net` |
+| `crates/aft-shell/src/` | `bash_background/`, `bash_rewrite/`, `bash_permissions/`, `bash_db_hints/`, `bash_changed_files/`, `agent_child_env.rs`, `sandbox_spawn/`, `exec_remote/`, `local_secret/`, `output_store/`, `late_result_bus/` and broker provisioning in `gh_shim_worker_broker.rs`. `secret_proxy/` re-exports the proxy from `aft-net` and adds the git adapter |
 
 ## `packages/`
 

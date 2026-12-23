@@ -843,6 +843,7 @@ fn vault_signed_sshd_login_and_nested_ssh_targets() {
             plan,
             environment: std::env::vars().collect::<HashMap<_, _>>(),
             home,
+            starter: None,
             invoking_uid: unsafe { libc::getuid() },
         },
         Arc::new(f.sources),

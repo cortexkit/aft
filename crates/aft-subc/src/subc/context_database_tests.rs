@@ -356,6 +356,8 @@ mod shared_db_tests {
         crate::commands::configure::register_runtime_hooks();
         let storage = tempdir().unwrap();
         let root = tempdir().unwrap();
+        // An empty file has no schema number that could overrule the floor.
+        std::fs::write(storage.path().join("aft.db"), b"").unwrap();
         std::fs::write(
             storage.path().join(crate::reader_floor::FLOOR_FILE),
             serde_json::to_vec(&serde_json::json!({
@@ -390,7 +392,13 @@ mod shared_db_tests {
             .as_str()
             .unwrap()
             .contains("reader floor"));
-        assert!(!storage.path().join("aft.db").exists());
+        assert_eq!(
+            std::fs::metadata(storage.path().join("aft.db"))
+                .unwrap()
+                .len(),
+            0,
+            "a refused database must not be written"
+        );
         (storage, root, ctx)
     }
 
@@ -453,7 +461,12 @@ mod shared_db_tests {
                 "{refusal}"
             );
             assert_eq!(std::fs::read(&path).unwrap(), b"not a reader floor");
-            assert!(!storage.path().join("aft.db").exists());
+            assert_eq!(
+                std::fs::metadata(storage.path().join("aft.db"))
+                    .unwrap()
+                    .len(),
+                0
+            );
             assert_eq!(
                 crate::persisted_format::refusals_under(storage.path()).len(),
                 crate::persisted_format::PersistedStore::ALL.len()

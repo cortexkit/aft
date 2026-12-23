@@ -303,6 +303,216 @@ pub(super) fn read_preflight_gh(
     read_gh(real_gh, args, deadline, cap)
 }
 
+pub(super) struct BatchFailure {
+    pub index: usize,
+    pub timed_out: bool,
+}
+
+/// Reads several GitHub replies with at most `parallel` gh processes at a time.
+///
+/// `request_limit` starts when a request's own process starts, and `deadline`
+/// ends all of them. The first failure stops every process that still runs.
+pub(super) fn read_preflight_gh_batch(
+    real_gh: &Path,
+    requests: &[Vec<String>],
+    parallel: usize,
+    request_limit: Duration,
+    deadline: Instant,
+    cap: u64,
+) -> Result<Vec<String>, BatchFailure> {
+    let failed = |index| BatchFailure {
+        index,
+        timed_out: false,
+    };
+    if requests.is_empty() {
+        return Ok(Vec::new());
+    }
+    super::native_guard::check_host().map_err(|_| failed(0))?;
+    #[cfg(test)]
+    if TEST_PREFLIGHT_RUNNER.with(std::cell::Cell::get).is_some() {
+        let mut replies = Vec::new();
+        for (index, args) in requests.iter().enumerate() {
+            let limit = deadline.min(Instant::now() + request_limit);
+            let reply = read_preflight_gh(real_gh, args, limit, cap);
+            if Instant::now() >= limit {
+                return Err(BatchFailure {
+                    index,
+                    timed_out: true,
+                });
+            }
+            replies.push(reply.map_err(|_| failed(index))?);
+        }
+        return Ok(replies);
+    }
+    read_gh_batch(real_gh, requests, parallel, request_limit, deadline, cap)
+}
+
+struct BatchRead {
+    index: usize,
+    slot: usize,
+    child: std::process::Child,
+    output: std::sync::mpsc::Receiver<Captured>,
+    stdout: Option<String>,
+    pipes_open: usize,
+    deadline: Instant,
+}
+
+impl BatchRead {
+    /// Returns the reply once the process has ended and both pipes are closed.
+    fn poll(&mut self) -> Result<Option<String>, ()> {
+        while self.pipes_open > 0 {
+            match self.output.try_recv() {
+                Ok((is_stdout, text)) => {
+                    let text = text.map_err(|_| ())?;
+                    if is_stdout {
+                        self.stdout = Some(text);
+                    }
+                    self.pipes_open -= 1;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => return Ok(None),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => return Err(()),
+            }
+        }
+        match self.child.try_wait().map_err(|_| ())? {
+            Some(status) if status.success() => self.stdout.take().map(Some).ok_or(()),
+            Some(_) => Err(()),
+            None => Ok(None),
+        }
+    }
+}
+
+fn read_gh_batch(
+    real_gh: &Path,
+    requests: &[Vec<String>],
+    parallel: usize,
+    request_limit: Duration,
+    deadline: Instant,
+    cap: u64,
+) -> Result<Vec<String>, BatchFailure> {
+    let failed = |index| BatchFailure {
+        index,
+        timed_out: false,
+    };
+    let timed_out = |index| BatchFailure {
+        index,
+        timed_out: true,
+    };
+    if Instant::now() >= deadline {
+        return Err(timed_out(0));
+    }
+    // Only one snapshot can exist at a time because it owns the signal state, so
+    // the processes share it. Each slot has its own configuration directory: gh
+    // can rewrite its files at startup, and another gh could read half a file.
+    let snapshot = super::native_guard::gh_config::Snapshot::new().map_err(|_| failed(0))?;
+    let slots = snapshot
+        .slots(parallel.clamp(1, requests.len()))
+        .map_err(|_| failed(0))?;
+    let mut free: Vec<usize> = (0..slots.len()).collect();
+    let mut replies: Vec<Option<String>> = requests.iter().map(|_| None).collect();
+    let mut running: Vec<BatchRead> = Vec::new();
+    let mut waiting = requests.iter().enumerate();
+    let result = loop {
+        let mut failure = None;
+        while let Some(slot) = free.pop() {
+            let Some((index, args)) = waiting.next() else {
+                break;
+            };
+            let mut command = Command::new(real_gh);
+            command
+                .env("GH_CONFIG_DIR", &slots[slot])
+                .args(args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            crate::format::isolate_in_process_group(&mut command);
+            match snapshot.spawn(&mut command) {
+                Ok(mut child) => running.push(BatchRead {
+                    index,
+                    slot,
+                    output: capture(&mut child, cap),
+                    child,
+                    stdout: None,
+                    pipes_open: 2,
+                    deadline: deadline.min(Instant::now() + request_limit),
+                }),
+                Err(_) => {
+                    failure = Some(failed(index));
+                    break;
+                }
+            }
+        }
+        if let Some(failure) = failure {
+            break Err(failure);
+        }
+        if running.is_empty() {
+            break Ok(());
+        }
+        snapshot.forward_signals_to(running.iter().map(|read| &read.child), true);
+        let mut position = 0;
+        while position < running.len() {
+            let read = &mut running[position];
+            if Instant::now() >= read.deadline {
+                failure = Some(timed_out(read.index));
+                break;
+            }
+            match read.poll() {
+                Ok(Some(reply)) => {
+                    replies[read.index] = Some(reply);
+                    free.push(read.slot);
+                    running.swap_remove(position);
+                }
+                Ok(None) => position += 1,
+                Err(()) => {
+                    failure = Some(failed(read.index));
+                    break;
+                }
+            }
+        }
+        if let Some(failure) = failure {
+            break Err(failure);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    // A descendant may still hold a pipe open, so don't wait for the readers.
+    for read in &mut running {
+        crate::format::kill_process_tree(&mut read.child);
+        let _ = read.child.wait();
+    }
+    result?;
+    replies
+        .into_iter()
+        .enumerate()
+        .map(|(index, reply)| reply.ok_or(failed(index)))
+        .collect()
+}
+
+type Captured = (bool, Result<String, String>);
+
+fn capture(child: &mut std::process::Child, cap: u64) -> std::sync::mpsc::Receiver<Captured> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    for (is_stdout, pipe, cap) in [
+        (true, Box::new(stdout) as Box<dyn Read + Send>, cap),
+        (false, Box::new(stderr) as Box<dyn Read + Send>, 8192),
+    ] {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let read = pipe.take(cap + 1).read_to_end(&mut bytes);
+            let result = read.map_err(|e| e.to_string()).and_then(|_| {
+                if bytes.len() as u64 > cap {
+                    Err("gh response exceeded capture limit".into())
+                } else {
+                    String::from_utf8(bytes).map_err(|e| e.to_string())
+                }
+            });
+            let _ = tx.send((is_stdout, result));
+        });
+    }
+    rx
+}
+
 fn read_gh(real_gh: &Path, args: &[String], deadline: Instant, cap: u64) -> Result<String, String> {
     ensure_time(deadline)?;
     read_gh_after_spawn(real_gh, args, cap, || Ok(()), || deadline)
@@ -335,27 +545,7 @@ fn read_gh_after_spawn(
         after_spawn()?;
         let deadline = deadline();
         ensure_time(deadline)?;
-        let (tx, rx) = std::sync::mpsc::channel();
-        let stdout = child.stdout.take().unwrap();
-        let stderr = child.stderr.take().unwrap();
-        for (is_stdout, pipe, cap) in [
-            (true, Box::new(stdout) as Box<dyn Read + Send>, cap),
-            (false, Box::new(stderr) as Box<dyn Read + Send>, 8192),
-        ] {
-            let tx = tx.clone();
-            std::thread::spawn(move || {
-                let mut bytes = Vec::new();
-                let read = pipe.take(cap + 1).read_to_end(&mut bytes);
-                let result = read.map_err(|e| e.to_string()).and_then(|_| {
-                    if bytes.len() as u64 > cap {
-                        Err("gh response exceeded capture limit".into())
-                    } else {
-                        String::from_utf8(bytes).map_err(|e| e.to_string())
-                    }
-                });
-                let _ = tx.send((is_stdout, result));
-            });
-        }
+        let rx = capture(&mut child, cap);
         let mut stdout = String::new();
         let mut stderr = String::new();
         for _ in 0..2 {
@@ -538,10 +728,91 @@ mod tests {
         let result = read_gh(
             Path::new("/bin/sh"),
             &["-c".into(), "printf 123456789".into()],
-            Instant::now() + Duration::from_secs(2),
+            // Only the capture limit may end this read, also on a busy runner.
+            Instant::now() + Duration::from_secs(30),
             8,
         );
         assert!(result.unwrap_err().contains("capture limit"));
+    }
+
+    #[cfg(unix)]
+    fn shell_batch(
+        scripts: &[String],
+        parallel: usize,
+        request_limit: Duration,
+    ) -> Result<Vec<String>, BatchFailure> {
+        let requests: Vec<_> = scripts
+            .iter()
+            .map(|script| vec!["-c".to_owned(), script.clone()])
+            .collect();
+        read_gh_batch(
+            Path::new("/bin/sh"),
+            &requests,
+            parallel,
+            request_limit,
+            Instant::now() + Duration::from_secs(60),
+            1024,
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn batch_reads_run_side_by_side_and_keep_their_order() {
+        let _guard = crate::test_env::gh_shim_state_guard();
+        let directory = tempfile::tempdir().unwrap();
+        // Each process waits until all three have started, so this can finish
+        // only if they run at the same time.
+        let scripts: Vec<_> = (0..3)
+            .map(|index| {
+                format!(
+                    "cd '{}'; echo \"$GH_CONFIG_DIR\" > {index}; until [ -s 0 ] && [ -s 1 ] && [ -s 2 ]; do sleep 0.05; done; printf {index}",
+                    directory.path().display()
+                )
+            })
+            .collect();
+        let replies = shell_batch(&scripts, 3, Duration::from_secs(30))
+            .unwrap_or_else(|failure| panic!("request {} failed", failure.index));
+        assert_eq!(replies, ["0", "1", "2"]);
+        let configs: std::collections::BTreeSet<_> = (0..3)
+            .map(|index| std::fs::read(directory.path().join(index.to_string())).unwrap())
+            .collect();
+        assert_eq!(configs.len(), 3, "gh processes shared a configuration");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn batch_reads_never_exceed_the_parallel_limit() {
+        let _guard = crate::test_env::gh_shim_state_guard();
+        let directory = tempfile::tempdir().unwrap();
+        // mkdir succeeds for one process at a time. Two running together fail.
+        let script = format!(
+            "cd '{}'; mkdir running || exit 1; sleep 0.05; rmdir running; printf ok",
+            directory.path().display()
+        );
+        let replies = shell_batch(&vec![script; 5], 1, Duration::from_secs(30))
+            .unwrap_or_else(|failure| panic!("request {} failed", failure.index));
+        assert_eq!(replies, ["ok"; 5]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_or_slow_batch_read_stops_the_batch() {
+        let _guard = crate::test_env::gh_shim_state_guard();
+        let scripts = |second: &str| ["sleep 30".to_owned(), second.to_owned()];
+        for second in ["exit 1", "head -c 2000 /dev/zero"] {
+            let start = Instant::now();
+            let failure = shell_batch(&scripts(second), 2, Duration::from_secs(25))
+                .err()
+                .unwrap();
+            assert_eq!((failure.index, failure.timed_out), (1, false), "{second}");
+            assert!(start.elapsed() < Duration::from_secs(20));
+        }
+        let start = Instant::now();
+        let failure = shell_batch(&scripts("printf ok"), 2, Duration::from_millis(500))
+            .err()
+            .unwrap();
+        assert_eq!((failure.index, failure.timed_out), (0, true));
+        assert!(start.elapsed() < Duration::from_secs(20));
     }
 
     #[cfg(unix)]
