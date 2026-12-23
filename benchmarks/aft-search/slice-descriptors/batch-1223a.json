@@ -1,9 +1,12 @@
 {
-  "slice_class": "non_ranking",
+  "slice_class": "engine_unwired",
   "targeted_mechanism": "none",
   "kind": "harness",
   "fixtures": [
-    "harness-goldens"
+    "crates/aft/tests/integration/tool_call_parity_test.rs"
   ],
-  "note": "Fifth batch: bot ownership from Service Connections, one fallback rule for workers' GitHub reads, store-types 0.2.4, security page, a test fix. No search code."
+  "fenced_files": [
+    "crates/aft-base/src/lib.rs"
+  ],
+  "note": "Fifth batch: bot ownership from Service Connections, one fallback rule for workers' GitHub reads, call-only permissions for process folders, macOS signing. The ranking fence hit is one new module line in crates/aft-base/src/lib.rs (path_resolution, moved from aft-shell). No search code changes; ranked rows must stay byte-identical to the committed reference."
 }
