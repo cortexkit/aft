@@ -52,8 +52,10 @@ pub mod command_list;
 mod enable_gate;
 mod environment_admin;
 pub(crate) mod governed_state;
+mod graphql_files;
 mod manifest_acceptance;
 mod native_commands;
+use graphql_files::graphql_query_is_read_only;
 use manifest_acceptance::{load_verified_manifest, manifest_acceptance_lock, resolve_manifest};
 mod manifest_guard;
 #[cfg(test)]
@@ -2099,14 +2101,6 @@ fn auth_status_routing_problem(
             "Governed writes unavailable: governed routing is unavailable: the last rung recorded was {rung} ({causes}), not R3"
         ),
     ))
-}
-
-/// Admit only inline documents consisting entirely of query operations.
-/// External payloads and unknown argv forms cannot establish that the actual
-/// document sent by gh is the one inspected here, so they fail closed.
-fn graphql_query_is_read_only(args: &[OsString]) -> bool {
-    api_rules::inline_graphql_queries(args)
-        .is_some_and(|queries| queries.into_iter().all(graphql_document_is_read_only))
 }
 
 fn graphql_document_is_read_only(document: &str) -> bool {
