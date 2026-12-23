@@ -2394,10 +2394,8 @@ mod tests {
                 });
             }
         });
-        assert_eq!(
-            probes,
-            [root.clone(), fixture.standing_root.as_path().to_owned()]
-        );
+        let peer_target = fixture.standing_root.as_path().canonicalize().unwrap();
+        assert_eq!(probes, [root.clone(), peer_target]);
         let entries = actor.roots.entries();
         assert_eq!(entries.len(), 2);
         assert!(entries.iter().any(|entry| entry.artifact_key == key));
@@ -2450,6 +2448,7 @@ mod tests {
         let actor = &fixture.actor;
         let slow = fixture.standing_root.as_path();
         init_standing_repo(slow, "slow");
+        let slow_target = slow.canonicalize().unwrap();
         let peer = tempfile::tempdir().unwrap();
         fixture.session.update_config(|config| {
             config.index.roots.push(crate::config::IndexRootConfig {
@@ -2461,7 +2460,7 @@ mod tests {
         let mut walks = 0;
         bind_git::expired_for_test(|| {
             let mut walk = |target: PathBuf| {
-                assert_eq!(target, slow);
+                assert_eq!(target, slow_target);
                 walks += 1;
                 if walks == 1 {
                     // No bind updates the locked basis. Only re-reading the

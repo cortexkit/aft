@@ -3384,10 +3384,21 @@ fn handle_configure_inner(
     // A shared pass may have to run again on another worker. Only consume
     // the Git budget on the final pass, never once per admission.
     let (is_worktree_bridge, git_common_dir) = if crate::executor::current_bind_gate_is_shared() {
-        let Some(cached) = ctx.cached_worktree_bridge(&canonical_cache_root) else {
-            return defer_to_exclusive_configure(&req.id).expect("shared bind gate");
-        };
-        cached
+        match ctx.cached_worktree_bridge(&canonical_cache_root) {
+            Some(cached) => cached,
+            // Plain folders have no successful Git probe to cache. Confirm the
+            // same topology without Git, then run the usual equivalence checks.
+            None if !project_root_changed
+                && !root_too_broad
+                && !needs_identity_bind
+                && !ctx.is_worktree_bridge()
+                && ctx.git_common_dir().is_none()
+                && crate::git_probe::repository_absence_confirmed(&canonical_cache_root) =>
+            {
+                (false, None)
+            }
+            None => return defer_to_exclusive_configure(&req.id).expect("shared bind gate"),
+        }
     } else {
         detect_worktree_bridge(ctx, &canonical_cache_root)
     };
@@ -7953,18 +7964,22 @@ mod tests {
             "an equivalent configure must reuse the successful git topology probe"
         );
 
-        filetime::set_file_mtime(
-            root.join(".git"),
-            filetime::FileTime::from_system_time(
-                std::time::SystemTime::now() + Duration::from_secs(5),
-            ),
-        )
-        .expect("advance root git marker mtime");
+        let later = filetime::FileTime::from_system_time(
+            std::time::SystemTime::now() + Duration::from_secs(5),
+        );
+        filetime::set_file_mtime(root.join(".git"), later).expect("advance .git mtime");
+        assert!(handle_configure_for_test(&request(), &ctx).success);
+        assert_eq!(
+            ctx.worktree_bridge_probe_spawns_for_test(),
+            1,
+            "a commit changes the time of .git, not the topology"
+        );
+        filetime::set_file_mtime(root.join(".git/config"), later).expect("advance config mtime");
         assert!(handle_configure_for_test(&request(), &ctx).success);
         assert_eq!(
             ctx.worktree_bridge_probe_spawns_for_test(),
             2,
-            "a changed root .git marker must invalidate the cached topology"
+            "a changed repository config must invalidate the cached topology"
         );
 
         ctx.force_worktree_bridge_reprobe_for_test(true);

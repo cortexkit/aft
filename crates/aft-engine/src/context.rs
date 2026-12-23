@@ -36,6 +36,7 @@ mod status_bar_todos;
 mod watcher_changes;
 mod watcher_drain_phase;
 mod watcher_slice;
+use git_entry::{git_entry_signature, GitEntrySignature};
 use status_bar_todos::StatusBarTodos;
 #[doc(hidden)]
 pub use watcher_changes::{BashChanges, WatcherCountersHandle};
@@ -84,6 +85,7 @@ mod edit_diagnostics;
 #[path = "context_executor.rs"]
 mod executor_adapter;
 pub mod external_checkouts;
+mod git_entry;
 #[path = "context_index_host.rs"]
 mod index_host;
 mod status_debounce;
@@ -1982,24 +1984,6 @@ const _: fn() = || {
     assert_send::<crate::semantic_index::EmbeddingModel>();
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum GitEntryKind {
-    Missing,
-    File,
-    Directory,
-    Other,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct GitEntrySignature {
-    kind: GitEntryKind,
-    modified: Option<SystemTime>,
-    /// A `.git` entry replaced within one tick of the filesystem clock keeps
-    /// its kind and modification time; only its identity shows that it is a
-    /// different entry.
-    identity: crate::file_identity::FileIdentity,
-}
-
 #[derive(Clone, Debug)]
 struct WorktreeBridgeCacheEntry {
     git_entry: GitEntrySignature,
@@ -2010,32 +1994,6 @@ struct WorktreeBridgeCacheEntry {
 struct ReadonlyArtifactCacheKey {
     record: Option<crate::root_identity::RecordStamp>,
     key: String,
-}
-
-fn git_entry_signature(project_root: &Path) -> GitEntrySignature {
-    match crate::file_identity::symlink_metadata(&project_root.join(".git")) {
-        Ok((metadata, identity)) => GitEntrySignature {
-            kind: if metadata.file_type().is_file() {
-                GitEntryKind::File
-            } else if metadata.file_type().is_dir() {
-                GitEntryKind::Directory
-            } else {
-                GitEntryKind::Other
-            },
-            modified: metadata.modified().ok(),
-            identity,
-        },
-        Err(error) if error.kind() == io::ErrorKind::NotFound => GitEntrySignature {
-            kind: GitEntryKind::Missing,
-            modified: None,
-            identity: crate::file_identity::FileIdentity::Unavailable,
-        },
-        Err(_) => GitEntrySignature {
-            kind: GitEntryKind::Other,
-            modified: None,
-            identity: crate::file_identity::FileIdentity::Unavailable,
-        },
-    }
 }
 
 struct WatcherRuntimeIdentity {
@@ -9571,9 +9529,6 @@ mod readonly_artifact_cache_key_tests {
         );
     }
 }
-
-#[cfg(test)]
-mod git_entry_signature_tests {}
 
 #[cfg(test)]
 mod subc_lifecycle_admission_tests {
