@@ -719,6 +719,14 @@ fn client_child() {
                     }
                     return Ok(json!({"wire":String::from_utf8_lossy(&response)}));
                 }
+                if value["op"] == "plain" {
+                    let proxy = url::Url::parse(&std::env::var("AFT_PROXY").unwrap()).unwrap();
+                    let mut socket = TcpStream::connect((proxy.host_str().unwrap(), proxy.port().unwrap())).await.map_err(|_| ())?;
+                    socket.write_all(value["wire"].as_str().ok_or(())?.as_bytes()).await.map_err(|_| ())?;
+                    let mut response = Vec::new();
+                    socket.read_to_end(&mut response).await.map_err(|_| ())?;
+                    return Ok(json!({"wire":String::from_utf8_lossy(&response)}));
+                }
                 if value["op"] == "idle" {
                     let socket = raw_sockets.last_mut().ok_or(())?;
                     let closed = matches!(tokio::time::timeout(Duration::from_secs(30), socket.read_u8()).await, Ok(Err(_)));
@@ -892,6 +900,10 @@ pub mod vault_tests;
 #[path = "diagnostic_tests.rs"]
 mod diagnostic_tests;
 
+#[cfg(test)]
+#[path = "unfilled_tests.rs"]
+mod unfilled_tests;
+
 fn child_reply(line: &str) -> Option<Value> {
     // With a single test thread, libtest prefixes uncaptured output with the
     // test name on the same line. Only the following JSON is our IPC reply.
@@ -953,16 +965,15 @@ async fn proxy_h1_h2_locations_keepalive_authority_and_scanned_set() {
             .to_string()
             .contains(std::str::from_utf8(K1).unwrap()));
         // Reuse the connection: approval belongs to each request, not a socket.
+        // A name in a header would refuse this target, one in the body goes out.
+        let body = format!(r#"{{"note":"{MARKER}"}}"#);
         let response = client.request(
             "/outside",
-            json!({"authorization":format!("Bearer {MARKER}")}),
-            "",
+            json!({"content-type":"application/json"}),
+            &body,
         );
         assert_eq!(response["status"], 200, "{response}");
-        assert_eq!(
-            server.seen.lock().last().unwrap()["headers"]["authorization"],
-            format!("Bearer {MARKER}")
-        );
+        assert_eq!(server.seen.lock().last().unwrap()["body"], body);
         assert!(
             !proxy.state.headers_sensitive.load(Ordering::Acquire),
             "an empty edit list must not report a sensitive-header substitution"
@@ -1789,7 +1800,7 @@ async fn proxy_unavailable_release_refuses_and_tunnel_closes_on_stop() {
         client.command(json!({"op":"connect","authority":server.address.to_string()}))["ok"],
         true
     );
-    assert_eq!(client.command(json!({"op":"request", "authority":server.address.to_string(), "path":"/approved", "headers":{"authorization":format!("Bearer {MARKER}")}}))["status"], 200);
+    assert_eq!(client.command(json!({"op":"request", "authority":server.address.to_string(), "path":"/approved", "headers":{}}))["status"], 200);
     proxy.process_tree_ended();
     assert_post_stop_connect_is_not_served(&proxy, server.address).await;
     assert_eq!(client.request("/approved", json!({}), "")["error"], true);

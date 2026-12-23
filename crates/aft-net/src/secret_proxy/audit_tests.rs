@@ -197,15 +197,15 @@ async fn audit_request_decisions() {
     let vault = Vault::new();
     let (_proxy, mut client) = launch(&server, vault.clone());
     client.connect(false);
-    for path in ["/approved", "/outside"] {
-        assert_eq!(
-            client.request(
-                path,
-                json!({"authorization":format!("Bearer {MARKER}")}),
-                ""
-            )["status"],
-            200
-        );
+    let bearer = json!({"authorization":format!("Bearer {MARKER}")});
+    let note = format!(r#"{{"note":"{MARKER}"}}"#);
+    let json_body = json!({"content-type":"application/json"});
+    for (path, headers, body, status) in [
+        ("/approved", bearer.clone(), "", 200),
+        ("/outside", json_body, note.as_str(), 200),
+        ("/outside", bearer, "", 403),
+    ] {
+        assert_eq!(client.request(path, headers, body)["status"], status);
     }
     vault.denied.store(true, Ordering::SeqCst);
     assert_eq!(
@@ -219,10 +219,13 @@ async fn audit_request_decisions() {
     let records = vault.audits.lock();
     assert_eq!(
         records.len(),
-        3,
+        4,
         "each request must emit exactly one decision"
     );
-    for (record, decision) in records.iter().zip(["substituted", "literal", "refused"]) {
+    for (record, decision) in records
+        .iter()
+        .zip(["substituted", "literal", "refused", "refused"])
+    {
         let line = record.to_json_line_with_keys(&[K1]).unwrap();
         let value: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(value["decision"], decision);

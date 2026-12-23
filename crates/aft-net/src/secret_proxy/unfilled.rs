@@ -199,6 +199,11 @@ impl Unfilled {
         });
     }
 
+    #[cfg(test)]
+    pub(super) fn remembered(&self) -> usize {
+        self.entries.len()
+    }
+
     fn missing<'a>(&'a self, labels: &'a [String]) -> impl Iterator<Item = &'a String> {
         labels
             .iter()
