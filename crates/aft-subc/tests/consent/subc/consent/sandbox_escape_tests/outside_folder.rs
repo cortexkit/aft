@@ -155,7 +155,12 @@ async fn sandbox_escape_outside_folder_keeps_every_floor_before_the_card() {
         // The same through `~/`, which is checked like the full path.
         ("cp -r ~/.ssh x".into(), "path_access_denied"),
         ("cp x ~/.ssh/config".into(), "path_access_denied"),
-        ("rsync -a ~/ x".into(), "path_access_denied"),
+        ("rsync -a ~/.ssh/ x".into(), "path_access_denied"),
+        // The scan doesn't read a bare `~/`, so it can't clear the folder.
+        (
+            "rsync -a ~/ x".into(),
+            crate::protocol::ERROR_PERMISSION_REQUIRED,
+        ),
         (
             "zip r.zip ~/.gnupg/pubring.kbx".into(),
             "path_access_denied",
@@ -229,6 +234,63 @@ async fn sandbox_escape_outside_folder_keeps_every_floor_before_the_card() {
     let done = submit(&f, &identity, &plain);
     let declined = answer_card(&f, 0, &plain, "decline", done, || {}).await;
     assert_eq!(declined.data["code"], "sandbox_escape_declined");
+}
+
+/// The sandbox protects more login files than the file tools refuse. Their
+/// folder question stays, so a head without anyone to answer it is refused.
+#[tokio::test]
+async fn sandbox_escape_card_does_not_cover_a_login_file() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let (f, identity, notes) = notes_fixture();
+    let dir = notes.parent().unwrap();
+    let home = test_home();
+    std::os::unix::fs::symlink(home.join(".netrc"), dir.join("login")).unwrap();
+    std::os::unix::fs::symlink(&home, dir.join("home")).unwrap();
+    let dir = dir.display();
+    let home = home.display();
+    let mut commands = vec![
+        "zip r.zip ~/.config/gh/hosts.yml".to_owned(),
+        "cp ~/.npmrc x".into(),
+        "cp x ~/.netrc".into(),
+        format!("printf x > '{home}/.git-credentials'"),
+        format!("cat '{dir}/login'"),
+        format!("cat '{dir}/home/.docker/config.json'"),
+        // A folder that holds a login file.
+        format!("cp -r '{home}/.cargo' copy"),
+        format!("cp x '{home}/.config'"),
+        // An ordinary folder beside the login file changes nothing.
+        format!("cp x '{}/copy'; cat '{home}/.netrc'", notes.display()),
+    ];
+    for name in [
+        ".config/gh/hosts.yml",
+        ".netrc",
+        ".npmrc",
+        ".docker/config.json",
+        ".kube/config",
+        ".git-credentials",
+        ".cargo/credentials.toml",
+    ] {
+        commands.push(format!("cat '{home}/{name}'"));
+        commands.push(format!("cp '{home}/{name}' copy"));
+    }
+    for command in commands {
+        // Fails if a card is filed.
+        let reply = head_bash_reply(
+            &f,
+            &identity,
+            &command,
+            json!({"command": command, "escape_sandbox": REASON}),
+        )
+        .await;
+        let response = reply.response_for_test();
+        assert_eq!(
+            response.data["code"],
+            crate::protocol::ERROR_PERMISSION_REQUIRED,
+            "{command}: {response:?}"
+        );
+        assert!(!notes.join("copy").exists(), "{command}");
+    }
+    assert!(f.fake.calls("consent.request").is_empty());
 }
 
 /// The command stays the same, but a link in it leads somewhere else by the

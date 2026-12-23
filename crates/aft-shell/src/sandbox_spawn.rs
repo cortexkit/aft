@@ -109,7 +109,7 @@ use checkout_controls::checkout_control_denies;
 
 pub use checkout_controls::remote_control_denies;
 #[cfg(any(unix, windows))]
-mod credential_floor;
+pub mod credential_floor;
 #[cfg(any(unix, windows))]
 use credential_floor::add_credential_floor;
 #[cfg(target_os = "linux")]

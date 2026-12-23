@@ -126,8 +126,22 @@ pub(super) fn add_relaxed_cargo_credential_denies(
     profile: &mut SandboxProfile,
     cargo_homes: Vec<PathBuf>,
 ) -> Result<(), String> {
+    let (prefixes, paths) = cargo_credential_denies(cargo_homes)?;
+    profile.deny_prefixes.extend(prefixes);
+    profile.read_deny.extend(paths.iter().cloned());
+    profile.write_deny.extend(paths);
+    Ok(())
+}
+
+/// The path prefixes of the credential files in each Cargo home, and the
+/// credential files there now with the files they link to.
+fn cargo_credential_denies(
+    cargo_homes: Vec<PathBuf>,
+) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
+    let mut prefixes = Vec::new();
+    let mut denies = Vec::new();
     for cargo_home in cargo_homes {
-        profile.deny_prefixes.extend(
+        prefixes.extend(
             crate::sandbox_profile::resolve_env_deny_paths(
                 cargo_home.join("credentials"),
                 "CARGO_HOME",
@@ -155,11 +169,10 @@ pub(super) fn add_relaxed_cargo_credential_denies(
                     {
                         continue;
                     }
-                    let paths =
+                    denies.extend(
                         crate::sandbox_profile::resolve_env_deny_paths(entry.path(), "CARGO_HOME")
-                            .map_err(|error| error.to_string())?;
-                    profile.read_deny.extend(paths.iter().cloned());
-                    profile.write_deny.extend(paths);
+                            .map_err(|error| error.to_string())?,
+                    );
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -171,7 +184,130 @@ pub(super) fn add_relaxed_cargo_credential_denies(
             }
         }
     }
-    Ok(())
+    Ok((prefixes, denies))
+}
+
+/// The credential files and folders that every sandbox level protects, for
+/// callers that compare a command's targets with them. This list is longer
+/// than the one the file tools refuse.
+pub struct CredentialList {
+    paths: Vec<PathBuf>,
+    prefixes: Vec<String>,
+}
+
+impl CredentialList {
+    /// Read the list for `home`, the account's own home and the credential
+    /// settings in the environment. `roots` are the folders that relative
+    /// settings start from. Fails when any location can't be resolved.
+    pub fn load(home: &Path, roots: &[PathBuf]) -> Result<Self, String> {
+        let account = credential_account_home().map_err(|error| error.to_string())?;
+        Self::with_environment(home, Some(&account), roots, |key| std::env::var_os(key))
+    }
+
+    fn with_environment(
+        home: &Path,
+        account: Option<&Path>,
+        roots: &[PathBuf],
+        getenv: impl Fn(&str) -> Option<OsString>,
+    ) -> Result<Self, String> {
+        let (denies, cargo_homes) = credential_floor_paths(home, account, roots, getenv)?;
+        let (prefixes, cargo) = cargo_credential_denies(cargo_homes)?;
+        let mut paths = Vec::new();
+        for path in denies.into_iter().chain(cargo) {
+            // A link and the file it leads to are both protected.
+            paths.extend(
+                crate::sandbox_profile::resolve_env_deny_paths(path, "credential location")
+                    .map_err(|error| error.to_string())?,
+            );
+        }
+        Ok(Self {
+            paths: paths.iter().map(|path| folded(path)).collect(),
+            prefixes: prefixes
+                .iter()
+                .map(|path| folded(path).to_string_lossy().into_owned())
+                .collect(),
+        })
+    }
+
+    /// Whether `target`, with its links resolved, is on the list, lies in a
+    /// listed folder, or is a folder that holds a listed location.
+    pub fn touches(&self, target: &Path) -> bool {
+        let target = folded(target);
+        self.paths
+            .iter()
+            .any(|path| target.starts_with(path) || path.starts_with(&target))
+            || self.prefixes.iter().any(|prefix| {
+                target.to_string_lossy().starts_with(prefix.as_str())
+                    || Path::new(prefix).starts_with(&target)
+            })
+    }
+}
+
+/// Letter case is ignored on every system: macOS and Windows find the same
+/// file under any case, and elsewhere an extra match only keeps a question.
+fn folded(path: &Path) -> PathBuf {
+    PathBuf::from(path.to_string_lossy().to_lowercase())
+}
+
+#[cfg(all(test, unix))]
+mod credential_list_tests {
+    use super::*;
+
+    #[test]
+    fn a_target_matches_the_sandbox_credential_list_through_links_and_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap().join("home");
+        std::fs::create_dir_all(home.join("dotfiles")).unwrap();
+        std::fs::create_dir_all(home.join(".cargo")).unwrap();
+        for name in ["netrc", "cargo-token"] {
+            std::fs::write(home.join("dotfiles").join(name), "fixture").unwrap();
+        }
+        let link = std::os::unix::fs::symlink::<PathBuf, PathBuf>;
+        link(home.join("dotfiles/netrc"), home.join(".netrc")).unwrap();
+        link(
+            home.join("dotfiles/cargo-token"),
+            home.join(".cargo/credentials.toml"),
+        )
+        .unwrap();
+        let custom = home.join("custom-gh");
+        let list = CredentialList::with_environment(&home, None, &[], |key| {
+            (key == "GH_CONFIG_DIR").then(|| custom.clone().into_os_string())
+        })
+        .unwrap();
+        for name in [
+            ".config/gh/hosts.yml",
+            ".Config/GH/hosts.yml",
+            ".config",
+            ".netrc",
+            "dotfiles/netrc",
+            "dotfiles",
+            ".npmrc",
+            ".docker/config.json",
+            ".docker",
+            ".kube/config",
+            ".git-credentials",
+            ".cargo/credentials",
+            ".cargo/credentials.toml",
+            ".cargo/credentials.toml.new",
+            ".cargo",
+            "dotfiles/cargo-token",
+            "custom-gh/hosts.yml",
+            "",
+        ] {
+            assert!(list.touches(&home.join(name)), "{name}");
+        }
+        for name in [
+            "notes",
+            "notes/copy",
+            "dotfiles/vimrc",
+            ".config/nvim",
+            ".cargo/config.toml",
+            ".docker/config.json.d",
+            ".netrc-notes",
+        ] {
+            assert!(!list.touches(&home.join(name)), "{name}");
+        }
+    }
 }
 
 pub(super) fn relaxed_credential_paths(
