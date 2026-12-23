@@ -204,7 +204,9 @@ impl Decision {
     /// and gets the refusal that fits it. So does the operator bypass, which is
     /// refused there or leaves an audit line.
     fn unsure(args: &[OsString], like: Option<&str>) -> Self {
-        if native_guard::operator_bypass_requested() || !named::reads_gh_repo(args) {
+        // `gh repo` ignores it, too, but the variable confirms its argument.
+        let helps = named::reads_gh_repo(args) || named::own_target(args).is_some();
+        if native_guard::operator_bypass_requested() || !helps {
             Self::Governed { unread: false }
         } else {
             Self::Refused(live_owners::target_unread(&write_command(args), like))
@@ -291,6 +293,9 @@ fn decide_command(args: &[OsString], cwd: &Path, bots: &known::Bots, worker: boo
             }
             if origin.as_ref() == Some(&gh) {
                 return Decision::by(bots.of(&gh));
+            }
+            if named::needs_no_checkout(args) || !named::takes_the_checkout(args) {
+                return Decision::Governed { unread: false };
             }
             // The governed path would take `origin`, not this repository.
             return Decision::Refused(live_owners::other_remote(&write_command(args), &gh));

@@ -822,3 +822,52 @@ fn work_elsewhere_is_possible_from_a_bots_checkout() {
         "plain"
     );
 }
+
+/// `gh` takes the original repository there, but these commands don't act on it.
+#[test]
+fn a_forks_checkout_names_the_repository_that_a_command_acts_on() {
+    let _lock = crate::test_env::process_env_lock();
+    let computer = Automatic::new();
+    computer.answers(list(1, &[REPO]));
+    let fork = checkout("git@github.com:me/project.git");
+    let remotes = "[remote \"origin\"]\n\turl = git@github.com:me/project.git\n[remote \"upstream\"]\n\turl = git@github.com:example/project.git\n";
+    fs::write(fork.path().join(".git/config"), remotes).unwrap();
+    let text = |args: &[&str]| match route(&os(args), &computer.fixture.paths, fork.path()) {
+        Some(Route::Refused(text)) => text,
+        Some(Route::Governed(_)) => "governed".to_string(),
+        _ => "plain".to_string(),
+    };
+    for args in [
+        &["gist", "create", "a"][..],
+        &["repo", "create", "me/new", "--private"],
+        &["api", "user/repos", "-f", "name=x"],
+        &["auth", "refresh"],
+        &["some-extension"],
+    ] {
+        assert_eq!(text(args), "governed", "{args:?}");
+    }
+    let own: &[&[&str]] = &[
+        &["repo", "sync", "me/project"],
+        &["repo", "edit", "me/project", "--homepage", "x"],
+        &["repo", "delete", "--yes", "me/project"],
+        &["api", "repos/me/project/issues", "-f", "title=x"],
+    ];
+    for args in own {
+        let text = text(args);
+        assert!(
+            text.ends_with("run it again: GH_REPO=me/project."),
+            "{args:?}: {text}"
+        );
+    }
+    for args in [&["issue", "comment", "7", "-b", "x"][..], &["repo", "sync"]] {
+        let text = text(args);
+        assert!(
+            text.contains("would act on example/project, which has a bot"),
+            "{args:?}: {text}"
+        );
+    }
+    let _repo = Env::set("GH_REPO", Some(OsStr::new("me/project")));
+    for args in own {
+        assert_eq!(text(args), "plain", "{args:?}");
+    }
+}

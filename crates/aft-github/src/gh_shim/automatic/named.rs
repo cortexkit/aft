@@ -23,6 +23,8 @@ const REPOSITORY_VERBS: &[&str] = &[
     "variable",
     "workflow",
 ];
+/// Subcommands of `gh repo` whose argument is the repository they change.
+const REPOSITORY_ARGUMENT: &[&str] = &["archive", "delete", "edit", "sync", "unarchive"];
 /// Commands that act on an account or on this computer.
 const OTHER_VERBS: &[&str] = &[
     "alias",
@@ -266,6 +268,12 @@ pub(super) fn reads_gh_repo(args: &[OsString]) -> bool {
         .is_some_and(|(verb, _, _)| verb == "api" || REPOSITORY_VERBS.contains(&verb.as_str()))
 }
 
+/// Whether the command acts on the repository of the checkout if nothing names
+/// another one. An extension does what it wants.
+pub(super) fn takes_the_checkout(args: &[OsString]) -> bool {
+    reads_gh_repo(args) || command_head(args).is_some_and(|(verb, _, _)| verb == "repo")
+}
+
 /// Whether the checkout has no say in what the command writes to: it needs no
 /// repository, or it is an API call whose endpoint names one.
 pub(super) fn needs_no_checkout(args: &[OsString]) -> bool {
@@ -371,7 +379,7 @@ fn may_be_a_value(words: &[&str], index: usize) -> bool {
 }
 
 /// The repository that the command itself surely acts on, wherever it runs: by
-/// the link to its thread or by its API endpoint.
+/// the link to its thread, by its API endpoint, or as the argument of `gh repo`.
 pub(super) fn own_target(args: &[OsString]) -> Option<String> {
     let args: Vec<_> = args.iter().map(|arg| arg.to_string_lossy()).collect();
     let words: Vec<&str> = args.iter().map(AsRef::as_ref).collect();
@@ -383,6 +391,9 @@ pub(super) fn own_target(args: &[OsString]) -> Option<String> {
                 ["repos", owner, name, ..] => repository_path_key(&format!("{owner}/{name}")),
                 _ => None,
             })?
+        }
+        "repo" if REPOSITORY_ARGUMENT.contains(rest.first()?) => {
+            repository_in(first_argument(rest)?)
         }
         "discussion" | "issue" | "pr" => {
             let link = first_argument(rest)?;
