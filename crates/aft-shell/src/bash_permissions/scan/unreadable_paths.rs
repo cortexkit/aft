@@ -235,7 +235,12 @@ impl Recovery<'_> {
             let mut follows = is_file_command(&program) || CWD_COMMANDS.contains(&program.as_ref());
             if follows {
                 let exemption = (program == "cat").then_some(self.read_exemption).flatten();
-                for word in &words {
+                let named = if program == "ln" {
+                    created_links::checked_ln_words(&words)
+                } else {
+                    words.iter().map(|&word| word.to_owned()).collect()
+                };
+                for word in &named {
                     self.name_expanded(word, known_vars, exemption, &mut folders);
                 }
             }
