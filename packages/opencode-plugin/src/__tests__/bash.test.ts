@@ -249,7 +249,7 @@ describe("OpenCode bash adapter", () => {
         },
       } as never;
       const execute = tool.execute(
-        { command: "eval 'git status'" },
+        { command: "X=1 git status" },
         createMockSdkContext({
           ask: async (request) => {
             nativeAsks.push(request);

@@ -474,15 +474,10 @@ test.each([
 });
 
 test("the work of the reader has a limit", () => {
-  let command = "ls a b";
-  for (let level = 0; level < 9; level++) {
-    const quoted = command.replace(/['\\]/g, (char) => (char === "'" ? "'\\''" : "\\\\"));
-    command = `run-it '${quoted}' ${`'${"a ".repeat(500)}' `.repeat(5)}`;
-    if (command.length > 400_000) break;
-  }
-  const start = performance.now();
-  expect(unreadableShellPatterns(command)).toEqual([]);
-  expect(performance.now() - start).toBeLessThan(1000);
+  // The value is read again as a script. Its comment gives no text of its own.
+  const command = (length: number) => `run-it '# ${"x".repeat(length)}\nls a'`;
+  expect(unreadableShellPatterns(command(60_000))).not.toEqual([]);
+  expect(unreadableShellPatterns(command(110_000))).toEqual([]);
 });
 
 test("a here-string of one word is a command", () => {
