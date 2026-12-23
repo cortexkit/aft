@@ -68,9 +68,11 @@ const PLAIN_SYNTAX: &[&str] = &[
     "comment",
 ];
 
-/// Whether a copy program's `~/` words may be spelled out.
+/// Whether a copy program's `~/` words may be spelled out. `rsync` and `scp`
+/// need every word as a literal earlier, to find options that run a program,
+/// so a `~/` word leaves those lines unreadable.
 pub(super) fn is_copy_program(head: &str) -> bool {
-    matches!(head, "cp" | "rsync" | "scp" | "zip")
+    matches!(head, "cp" | "zip")
 }
 
 /// Whether `HOME` certainly keeps its starting value through the whole line.
@@ -101,7 +103,7 @@ fn plain(node: Node<'_>, source: &str) -> bool {
 /// The full path bash makes of `raw`, quoted as one shell word, when `raw`
 /// is an unquoted `~/` followed only by plain characters.
 pub(super) fn spelled_out(raw: &str) -> Option<String> {
-    let rest = raw.strip_prefix("~/")?;
+    let rest = raw.strip_prefix("~/").filter(|rest| !rest.is_empty())?;
     if !rest
         .chars()
         .all(|c| c.is_alphanumeric() || "/._-+,@%:=".contains(c))
@@ -153,20 +155,14 @@ mod tests {
             "cp -r ~/aft-fixture x",
             "cp -rL ~/aft-fixture x",
             "cp -t ~/aft-fixture x",
-            "rsync -a ~/ x",
-            "rsync -a x ~/aft-fixture/",
-            "scp -r ~/aft-fixture x",
+            "zip r.zip ~/aft-fixture/key",
             "zip -r r.zip ~/aft-fixture",
             "cd . && cp x ~/aft-fixture/copy; echo done > log",
         ] {
             let (asks, targets) = escape_scan(command);
             let full = command.replace("~/", &format!("{home}/"));
             let (full_asks, full_targets) = escape_scan(&full);
-            // The whole home folder can hold links the scan can't follow.
-            if command != "rsync -a ~/ x" {
-                assert!(!unreadable(&asks), "{command}: {asks:?}");
-            }
-            assert_eq!(unreadable(&asks), unreadable(&full_asks), "{command}");
+            assert!(!unreadable(&asks), "{command}: {asks:?}");
             let paths = |asks: &[PermissionAsk]| {
                 asks.iter()
                     .flat_map(|ask| ask.targets.clone())
@@ -197,6 +193,10 @@ mod tests {
         for command in [
             // Another spelling of the word.
             "cp x ~",
+            "cp x ~/",
+            "rsync -a ~/ x",
+            "rsync -a x ~/aft-fixture/",
+            "scp -r ~/aft-fixture x",
             "cp x ~root/copy",
             "cp x ~+/copy",
             "cp x ~/*",
