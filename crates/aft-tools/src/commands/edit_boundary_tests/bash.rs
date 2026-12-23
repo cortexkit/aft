@@ -59,7 +59,7 @@ mod tests {
         let env_log = root.path().join("environment");
         let launcher = root.path().join("launcher");
         crate::executable_cache::write_executable(&launcher, format!(
-            "#!/bin/sh\nif [ \"$1\" = --warm-up ]; then exit 0; fi\nprintf '%s\\n' \"$@\" > '{}'\nenv > '{}'\nshift 4\nexec \"$@\"\n",
+            "#!/bin/sh\nif [ \"$1\" = --warm-up ]; then exit 0; fi\nprintf '%s\\n' \"$@\" > '{}'\nenv > '{}'\nshift 6\nexec \"$@\"\n",
             argv_log.display(), env_log.display()
         ).as_bytes()).unwrap();
         assert!(Command::new(&launcher)
