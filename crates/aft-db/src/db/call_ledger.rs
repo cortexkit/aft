@@ -2615,6 +2615,11 @@ pub mod tests {
         crate::db::access_grants::end_scope_grants(&conn, &origin).unwrap();
         assert!(!begin_approved(&conn, &key).unwrap());
         assert_eq!(get(&conn, &key).unwrap().unwrap().state, State::Prepared);
+        // The answer is still refused after retention deleted the scope's row.
+        use crate::db::access_scope_ends::{sweep_on, RETENTION_MS};
+        assert_eq!(sweep_on(&conn, now_ms() + 2 * RETENTION_MS).unwrap(), 1);
+        assert!(!begin_approved(&conn, &key).unwrap());
+        assert_eq!(get(&conn, &key).unwrap().unwrap().state, State::Prepared);
         let live_scope = ScopeIdentity {
             scope_ref: "run:live".into(),
             ..scope
