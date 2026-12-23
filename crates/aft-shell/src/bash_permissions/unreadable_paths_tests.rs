@@ -441,6 +441,15 @@ fn unreadable_ask_names_the_outside_folders_it_knows() {
             "X=1 timeout 5 rm -rf /srv/aft-other",
             &["/srv/aft-other"][..],
         ),
+        ("X=1 env A=b rm -rf /srv/aft-other", &["/srv/aft-other"][..]),
+        (
+            "X=1 sudo A=b rm -rf /srv/aft-other",
+            &["/srv/aft-other"][..],
+        ),
+        (
+            "$X; env GIT_PAGER=x timeout 5 rm -rf /srv/aft-other",
+            &["/srv/aft-other"][..],
+        ),
         ("cat /etc/hosts; $X", &[file][..]),
         (
             "X=1 rm /srv/aft-a /srv/aft-b /srv/aft-a",
