@@ -34,6 +34,8 @@ pub(in crate::gh_shim) enum Bot {
     Listed,
     /// It has a bot, or may have one, but the list in force doesn't say so.
     Unread,
+    /// The list in force says that AFT may not use its bot.
+    Unusable,
 }
 
 /// What a shell finds on disk.
@@ -74,7 +76,27 @@ impl Bots {
             _ => None,
         };
         let lists = listed.into_iter().chain(known);
-        lists.flat_map(|list| list.owners.keys().map(String::as_str))
+        lists.flat_map(|list| list.names())
+    }
+
+    /// Why the bot of this repository can't be used, if the list says so.
+    pub(in crate::gh_shim) fn unusable(&self, repository: &str) -> Option<&str> {
+        match &self.view {
+            OwnerView::Live(Some(list)) => list.unusable(repository),
+            _ => None,
+        }
+    }
+
+    /// Only the repositories whose bot can't be used.
+    pub(in crate::gh_shim) fn of_unusable(list: &OwnerList) -> Self {
+        Self {
+            view: OwnerView::Live(Some(Arc::new(OwnerList {
+                generation: list.generation,
+                owners: BTreeMap::new(),
+                unusable: list.unusable.clone(),
+            }))),
+            known: Known::Never,
+        }
     }
 
     pub(in crate::gh_shim) fn any(&self) -> bool {
@@ -88,16 +110,17 @@ impl Bots {
 
 pub(super) fn bot_of(view: &OwnerView, known: &Known, repository: &str) -> Bot {
     match (view, known) {
+        (OwnerView::Live(Some(list)), _) if list.unusable(repository).is_some() => Bot::Unusable,
         (OwnerView::Live(Some(list)), _) if list.owner(repository).is_some() => Bot::Listed,
         // Service Connections decides, but it never answered with a list.
         (_, Known::Lost) | (OwnerView::Live(None), Known::Never) => Bot::Unread,
-        (_, Known::List(list)) if list.owner(repository).is_some() => Bot::Unread,
+        (_, Known::List(list)) if list.has_bot(repository) => Bot::Unread,
         _ => Bot::None,
     }
 }
 
 pub(super) fn any(view: &OwnerView, known: &Known) -> bool {
-    let listed = |list: &OwnerList| !list.owners.is_empty();
+    let listed = |list: &OwnerList| list.names().next().is_some();
     matches!(view, OwnerView::Live(Some(list)) if listed(list))
         || match known {
             Known::Never => matches!(view, OwnerView::Live(None)),
@@ -218,8 +241,12 @@ impl State {
 fn joined(one: &OwnerList, other: &OwnerList) -> OwnerList {
     let mut owners = one.owners.clone();
     owners.extend(other.owners.clone());
+    let mut unusable = one.unusable.clone();
+    unusable.extend(other.unusable.clone());
+    owners.retain(|repository, _| !unusable.contains_key(repository));
     OwnerList {
         generation: one.generation.max(other.generation),
         owners,
+        unusable,
     }
 }

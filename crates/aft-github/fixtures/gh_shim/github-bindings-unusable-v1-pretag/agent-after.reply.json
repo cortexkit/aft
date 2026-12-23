@@ -1,0 +1,18 @@
+{
+  "result": {
+    "bindings": [],
+    "repo_binding_generation": 9,
+    "unusable": [
+      {
+        "agent_id": "agent-y",
+        "reason": "no_permission",
+        "repository": "o/a"
+      },
+      {
+        "agent_id": "agent-y",
+        "reason": "no_permission",
+        "repository": "o/z"
+      }
+    ]
+  }
+}

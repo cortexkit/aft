@@ -1,0 +1,24 @@
+{
+  "result": {
+    "bindings": [
+      {
+        "agent_id": "agent-x",
+        "app_handle_id": "app-x",
+        "repository": "o/x"
+      }
+    ],
+    "generation": 9,
+    "unusable": [
+      {
+        "agent_id": "agent-y",
+        "reason": "no_permission",
+        "repository": "o/a"
+      },
+      {
+        "agent_id": "agent-y",
+        "reason": "no_permission",
+        "repository": "o/z"
+      }
+    ]
+  }
+}

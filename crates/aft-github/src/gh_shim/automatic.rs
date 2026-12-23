@@ -191,11 +191,15 @@ enum Decision {
 }
 
 impl Decision {
-    fn by(bot: known::Bot) -> Self {
-        match bot {
+    fn by(bots: &known::Bots, repository: &str) -> Self {
+        match bots.of(repository) {
             known::Bot::None => Self::Plain,
             known::Bot::Listed => Self::Governed { unread: false },
             known::Bot::Unread => Self::Governed { unread: true },
+            known::Bot::Unusable => {
+                let reason = bots.unusable(repository).unwrap_or_default();
+                Self::Refused(live_owners::unusable_bot(reason).to_string())
+            }
         }
     }
 
@@ -241,7 +245,7 @@ fn decide(
         aliases::Alias::Shell(text) => {
             let words: Vec<_> = text.split_whitespace().map(OsString::from).collect();
             named::bot(&words, bots).map_or(Decision::Plain, |repository| {
-                Decision::by(bots.of(&repository))
+                Decision::by(bots, &repository)
             })
         }
     }
@@ -265,12 +269,14 @@ fn decide_command(args: &[OsString], cwd: &Path, bots: &known::Bots, worker: boo
                 _ => None,
             },
         };
-        return repository.map_or(Decision::Plain, |repository| {
-            Decision::by(bots.of(&repository))
-        });
+        return match repository.map(|repository| Decision::by(bots, &repository)) {
+            // Only a write needs the bot.
+            Some(Decision::Refused(_)) => Decision::Governed { unread: false },
+            decision => decision.unwrap_or(Decision::Plain),
+        };
     }
     if let Some(repository) = named::bot(args, bots) {
-        return Decision::by(bots.of(&repository));
+        return Decision::by(bots, &repository);
     }
     if api_rules::command_is_hidden(args) {
         // The words don't show what `gh` runs, so they don't show its target.
@@ -296,11 +302,16 @@ fn decide_command(args: &[OsString], cwd: &Path, bots: &known::Bots, worker: boo
                 // value of a flag it doesn't know for the target.
                 return Decision::unsure(args, Some(&target));
             }
-            if origin.as_ref() == Some(&gh) {
-                return Decision::by(bots.of(&gh));
+            let unusable = bots.of(&gh) == known::Bot::Unusable;
+            let own = origin.as_ref() == Some(&gh);
+            if own && !unusable {
+                return Decision::by(bots, &gh);
             }
             if named::needs_no_checkout(args) || !named::takes_the_checkout(args) {
                 return Decision::Governed { unread: false };
+            }
+            if unusable {
+                return Decision::by(bots, &gh);
             }
             // The governed path would take `origin`, not this repository.
             return Decision::Refused(live_owners::other_remote(&write_command(args), &gh));
@@ -322,6 +333,27 @@ fn decide_command(args: &[OsString], cwd: &Path, bots: &known::Bots, worker: boo
     Decision::Plain
 }
 
+/// Refuse a write to a repository whose bot AFT may not use, where the shim is
+/// on by a setting. No one may write there as the person either, so the operator bypass doesn't
+/// help. A worker's write is refused anyway.
+fn refuse_unusable(args: &[OsString], paths: &StatePaths) -> Option<i32> {
+    let live_owners::OwnerView::Live(Some(list)) = live_owners::view(paths) else {
+        return None;
+    };
+    if !list.has_unusable() || worker_marked() || is_unbound_safe(args) {
+        return None;
+    }
+    let bots = known::Bots::of_unusable(&list);
+    let of_checkout = || {
+        let takes = named::takes_the_checkout(args) && !named::needs_no_checkout(args);
+        let cwd = std::env::current_dir().ok().filter(|_| takes)?;
+        TargetRepository::from_invocation(args).repository_key(&cwd)
+    };
+    let repository = named::bot(args, &bots).or_else(of_checkout)?;
+    let text = live_owners::unusable_bot(list.unusable(&repository)?);
+    Some(refuse(RefusalCode::UnboundTarget, text))
+}
+
 type NativeDispatch<'a> = dyn FnMut(
         Option<&manifest_guard::ManifestGuard<'_>>,
         &[OsString],
@@ -338,7 +370,8 @@ pub(super) fn enter(
 ) -> Result<Option<Switched>, i32> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     match route(args, paths, &cwd) {
-        None => Ok(None),
+        None if enable_gate::operator_disabled() => Ok(None),
+        None => refuse_unusable(args, paths).map_or(Ok(None), Err),
         Some(Route::Governed(owner)) => Ok(Some(owner)),
         Some(Route::Refused(text)) => Err(refuse(RefusalCode::UnboundTarget, &text)),
         Some(Route::Plain) => Err(native(
@@ -364,3 +397,6 @@ mod target_tests;
 #[cfg(test)]
 #[path = "automatic_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "automatic_unusable_tests.rs"]
+mod unusable_tests;

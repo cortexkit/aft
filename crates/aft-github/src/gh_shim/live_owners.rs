@@ -32,11 +32,11 @@ mod files;
 pub(super) mod known;
 mod texts;
 mod unread;
-pub(crate) use texts::belongs_to_another;
 pub(super) use texts::{
     auth_status_bound, auth_status_unbound, no_bot_for_ticket, no_possible_bot, not_bot_bound,
-    other_remote, owner_unread, target_unread,
+    other_remote, owner_unread, target_unread, unusable_bot,
 };
+pub(crate) use texts::{belongs_to_another, unusable_bot as unusable_bot_text};
 pub(super) use unread::owner_required;
 
 /// Service Connections names this in `role.describe` when its list of bots is
@@ -70,6 +70,15 @@ pub(super) enum OwnerSource {
 pub(crate) struct OwnerList {
     generation: u64,
     owners: BTreeMap<String, String>,
+    /// Repositories with a bot that AFT may not use. They are in no other field.
+    unusable: BTreeMap<String, Unusable>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Unusable {
+    agent: String,
+    /// A word that this build may not know. It counts the same then.
+    reason: String,
 }
 
 impl OwnerList {
@@ -89,23 +98,51 @@ impl OwnerList {
             .ok_or("the list has no rows")?;
         let mut owners = BTreeMap::new();
         for row in rows {
-            let repository = row["repository"]
-                .as_str()
-                .map(str::to_ascii_lowercase)
-                .filter(|name| canonical_repository_key(name).as_deref() == Some(name.as_str()))
-                .ok_or("a row has no valid repository")?;
-            let agent = row["agent_id"]
-                .as_str()
-                .filter(|agent| valid_agent(agent))
-                .ok_or("a row has no valid agent id")?;
+            let (repository, agent) = repository_and_agent(row)?;
             if row["app_handle_id"].as_str().is_none_or(str::is_empty) {
                 return Err("a row has no app handle");
             }
-            if owners.insert(repository, agent.to_string()).is_some() {
+            if owners.insert(repository, agent).is_some() {
                 return Err("the list names a repository twice");
             }
         }
-        Ok(Self { generation, owners })
+        // An older Service Connections says nothing about such bots.
+        let mut unusable = BTreeMap::new();
+        if let Some(rows) = result.get("unusable") {
+            for row in rows.as_array().ok_or("the unusable bots are no list")? {
+                let (repository, agent) = repository_and_agent(row)?;
+                let reason = row["reason"].as_str().unwrap_or_default().to_string();
+                owners.remove(&repository);
+                unusable.insert(repository, Unusable { agent, reason });
+            }
+        }
+        Ok(Self {
+            generation,
+            owners,
+            unusable,
+        })
+    }
+
+    /// Why AFT may not use the bot of this repository, in a word of Service
+    /// Connections.
+    pub(crate) fn unusable(&self, repository: &str) -> Option<&str> {
+        self.unusable.get(repository).map(|row| row.reason.as_str())
+    }
+
+    pub(super) fn has_unusable(&self) -> bool {
+        !self.unusable.is_empty()
+    }
+
+    /// Every repository that has a bot, usable or not.
+    fn names(&self) -> impl Iterator<Item = &str> {
+        self.owners
+            .keys()
+            .chain(self.unusable.keys())
+            .map(String::as_str)
+    }
+
+    fn has_bot(&self, repository: &str) -> bool {
+        self.owners.contains_key(repository) || self.unusable.contains_key(repository)
     }
 
     pub(crate) fn owner(&self, repository: &str) -> Option<&str> {
@@ -123,6 +160,19 @@ impl OwnerList {
             .map(|(repository, owner)| (repository.clone(), owner.clone()))
             .collect()
     }
+}
+
+fn repository_and_agent(row: &Value) -> Result<(String, String), &'static str> {
+    let repository = row["repository"]
+        .as_str()
+        .map(str::to_ascii_lowercase)
+        .filter(|name| canonical_repository_key(name).as_deref() == Some(name.as_str()))
+        .ok_or("a row has no valid repository")?;
+    let agent = row["agent_id"]
+        .as_str()
+        .filter(|agent| valid_agent(agent))
+        .ok_or("a row has no valid agent id")?;
+    Ok((repository, agent.to_string()))
 }
 
 fn valid_agent(agent: &str) -> bool {
@@ -178,10 +228,24 @@ impl OwnerView {
 
     fn encode(&self) -> Option<Vec<u8>> {
         let Self::Live(list) = self else { return None };
+        let repositories = list.as_ref().map(|list| {
+            let unusable = list.unusable.iter();
+            let unusable = unusable.map(|(name, row)| (name.clone(), row.agent.clone()));
+            list.owners.clone().into_iter().chain(unusable).collect()
+        });
+        let reasons = |list: &Arc<OwnerList>| {
+            let rows = list.unusable.iter();
+            rows.map(|(name, row)| (name.clone(), row.reason.clone()))
+                .collect()
+        };
         serde_json::to_vec(&FileRecord {
             format_version: FORMAT_VERSION,
             generation: list.as_ref().map(|list| list.generation),
-            repositories: list.as_ref().map(|list| list.owners.clone()),
+            repositories,
+            unusable: list
+                .as_ref()
+                .filter(|list| list.has_unusable())
+                .map(reasons),
         })
         .ok()
     }
@@ -200,15 +264,22 @@ impl OwnerView {
         let list = serde_json::from_value::<FileRecord>(value)
             .ok()
             .and_then(|record| {
-                Some(OwnerList {
-                    generation: record.generation?,
-                    owners: record.repositories?,
-                })
-            })
-            .filter(|list| {
-                list.owners.iter().all(|(repository, agent)| {
+                let mut owners = record.repositories?;
+                let valid = owners.iter().all(|(repository, agent)| {
                     canonical_repository_key(repository).as_deref() == Some(repository.as_str())
                         && valid_agent(agent)
+                });
+                let unusable = record.unusable.unwrap_or_default().into_iter();
+                let unusable = unusable
+                    .map(|(repository, reason)| {
+                        let agent = owners.remove(&repository)?;
+                        Some((repository, Unusable { agent, reason }))
+                    })
+                    .collect::<Option<_>>()?;
+                valid.then_some(OwnerList {
+                    generation: record.generation?,
+                    owners,
+                    unusable,
                 })
             });
         Self::Live(list.map(Arc::new))
@@ -235,8 +306,14 @@ struct FileRecord {
     format_version: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     generation: Option<u64>,
+    /// Also those whose bot can't be used, with its agent. An AFT that doesn't
+    /// know the next field takes them for usual ones: it never runs a write
+    /// there as the person, and the daemon finds no binding and refuses it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     repositories: Option<BTreeMap<String, String>>,
+    /// The reason for each repository above whose bot can't be used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unusable: Option<BTreeMap<String, String>>,
 }
 
 /// The owners for whoever resolves the signed list under `paths`. The daemon
@@ -433,7 +510,7 @@ impl LiveOwners {
     /// Whether this repository is known by its name to have a bot.
     pub(crate) fn names_bot_of(&self, repository: &str) -> bool {
         let state = self.state();
-        let names = |list: &OwnerList| list.owner(repository).is_some();
+        let names = |list: &OwnerList| list.has_bot(repository);
         matches!(&state.view, OwnerView::Live(Some(list)) if names(list))
             || matches!(&state.known, known::Known::List(list) if names(list))
     }

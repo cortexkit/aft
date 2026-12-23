@@ -52,6 +52,9 @@ repository with a bot.
   `true`. This also holds when the bot belongs to another agent: its writes are
   refused. Reads, help and commands that only change the local computer run as
   usual and ask no daemon.
+- **It has a bot that AFT may not use:** every write is refused, also with the
+  operator bypass and for the agent the bot belongs to. Reads work. This applies
+  with `github.shim: true`, too.
 - **It has none:** the shim replaces itself with the real `gh` at once. It asks
   no daemon and prints nothing.
 - **`gh` would take a repository with a bot, but the checkout's `origin` is

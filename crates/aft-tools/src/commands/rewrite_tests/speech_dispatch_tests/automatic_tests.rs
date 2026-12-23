@@ -147,3 +147,25 @@ async fn a_repository_with_another_agents_bot_refuses_a_write_and_says_whose_it_
         assert_eq!(fixture.plex.state.lock().unwrap().sends, 0);
     }
 }
+
+/// The bot belongs to this very agent, but AFT may not use it any more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bot_that_aft_may_not_use_writes_for_nobody() {
+    let _lock = crate::test_env::process_env_lock();
+    for (reason, expected) in [
+        ("no_permission", "This repository's GitHub bot can't be used: AFT's permission for it was removed with `ck plexus-admin revoke-grant`. `ck plexus-admin handle-grant` gives it back. Nothing was sent."),
+        ("new", "This repository's GitHub bot can't be used right now. Nothing was sent."),
+    ] {
+        let mut options = customer();
+        options.owner_list = Some(json!({"result":{"generation":4,"bindings":[],"unusable":[
+            {"repository":REPO,"agent_id":AGENT,"reason":reason}]}}));
+        options.owner_file = Some(
+            json!({"format_version":1,"generation":3,"repositories":{REPO:AGENT}}),
+        );
+        let fixture = Fixture::new_with_options(false, options).await;
+        let answer = fixture.post(true, "unusable-bot").await;
+        assert!(!answer.ok);
+        assert_eq!(answer.data["message"], expected);
+        assert_eq!(fixture.plex.state.lock().unwrap().sends, 0);
+    }
+}

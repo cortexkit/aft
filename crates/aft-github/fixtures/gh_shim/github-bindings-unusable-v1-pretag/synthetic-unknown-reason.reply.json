@@ -1,0 +1,19 @@
+{
+  "result": {
+    "generation": 9,
+    "bindings": [
+      {
+        "repository": "o/x",
+        "agent_id": "agent-x",
+        "app_handle_id": "app-x"
+      }
+    ],
+    "unusable": [
+      {
+        "agent_id": "agent-y",
+        "reason": "a_reason_of_a_newer_version",
+        "repository": "o/a"
+      }
+    ]
+  }
+}
