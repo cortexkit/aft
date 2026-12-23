@@ -28,7 +28,9 @@ use std::sync::{Arc, Mutex};
 use aft_store::checkout::{CheckoutState, PathKind};
 use rayon::prelude::*;
 
-use crate::callgraph_store::facts::{BlobKey, DirEntry, EntryKind, ProjectFacts};
+use crate::callgraph_store::facts::{
+    BlobKey, DirEntry, EntryKind, FactPaths, JsPackages, ProjectFacts,
+};
 use crate::callgraph_store::join::dispatch::{
     associated_reference, dependency, DispatchFiles, MemoizedResolver, Resolution, Resolver,
     SiteHint,
@@ -44,6 +46,7 @@ use crate::callgraph_store::{
 };
 
 mod binding_batch;
+mod js_workspaces;
 mod key_order;
 pub(super) mod resolver_pool;
 mod site_records;
@@ -69,9 +72,24 @@ pub struct CheckoutInputs {
     /// The raw bytes of every resolver configuration file (`package.json`,
     /// `Cargo.toml`, `go.mod`, `tsconfig*.json`, `.gitignore`), by path.
     pub(crate) configs: HashMap<Vec<u8>, Arc<[u8]>>,
+    /// The packages of each JavaScript workspace, found on first use.
+    pub(super) js_workspaces: js_workspaces::JsWorkspaces,
 }
 
 impl CheckoutInputs {
+    pub(crate) fn new(
+        state: CheckoutState,
+        parses: Parses,
+        configs: HashMap<Vec<u8>, Arc<[u8]>>,
+    ) -> Self {
+        Self {
+            state,
+            parses,
+            configs,
+            js_workspaces: Default::default(),
+        }
+    }
+
     fn csharp_projects(&self) -> crate::callgraph_store::join::dispatch::CSharpProjects {
         crate::callgraph_store::join::dispatch::CSharpProjects::new(
             self.state.directory_records(b"").map(|record| {
@@ -3616,7 +3634,23 @@ impl ProjectFacts for CheckoutFacts<'_> {
         )
     }
 
+    fn js_packages(&self, root: &std::path::Path) -> Option<Arc<JsPackages>> {
+        Some(self.inputs.js_workspaces.packages(root, || {
+            let paths = FactPaths {
+                root: std::path::Path::new("/"),
+                facts: self,
+            };
+            crate::callgraph::js_workspace_packages(root, &paths)
+        }))
+    }
+
     fn list_dir(&self, rel: &[u8]) -> Vec<DirEntry> {
+        #[cfg(test)]
+        {
+            let folder = String::from_utf8_lossy(rel).into_owned();
+            let listings = &self.inputs.js_workspaces.listings;
+            *listings.lock().unwrap().entry(folder).or_default() += 1;
+        }
         let mut prefix = rel.to_vec();
         if !prefix.is_empty() {
             prefix.push(b'/');
@@ -3659,6 +3693,7 @@ aft_store::heap_bytes_of_fields!(CheckoutInputs {
     state,
     parses,
     configs,
+    js_workspaces,
 });
 aft_store::heap_bytes_of_fields!(Parses { map });
 impl aft_store::heap::HeapBytes for StagedParse {

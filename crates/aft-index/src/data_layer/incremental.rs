@@ -833,6 +833,7 @@ impl LiveCheckout {
                 state,
                 parses,
                 configs: self.inputs.configs,
+                js_workspaces: self.inputs.js_workspaces,
             },
             bound: self.bound,
             resolved,
@@ -851,6 +852,16 @@ impl LiveCheckout {
             self.bound.take_bound_on_first_use(),
             self.calls.take_computed_while_resolving(),
         )
+    }
+
+    /// Lets go of what earlier work bound and found, as an engine started
+    /// from a publication after a restart has none of it.
+    #[cfg(test)]
+    pub(crate) fn forget_bound_for_test(&mut self) {
+        let listings = Arc::clone(&self.inputs.js_workspaces.listings);
+        self.inputs.js_workspaces = Default::default();
+        self.inputs.js_workspaces.listings = listings;
+        self.bound = BindCache::surfaces();
     }
 
     /// The files held bound, and those held with their binding.
@@ -985,6 +996,17 @@ impl LiveCheckout {
         // key; a Rust reader records the key of each crate name it looked
         // up, so only the names whose entry changed are set.
         let is_named = |path: &String, name: &str| is_config_named(path, name);
+        // Which folders are JavaScript workspace members, and their names,
+        // follow from the manifests and symlinks alone: when none changed,
+        // the packages found for the old checkout hold for the new one.
+        let workspaces_changed = !links.is_empty()
+            || configs.iter().any(|path| {
+                is_named(path, "package.json") || is_named(path, "pnpm-workspace.yaml")
+            });
+        if !workspaces_changed {
+            self.inputs.js_workspaces.reuse(&old.js_workspaces);
+        }
+        let inputs = &self.inputs;
         let maps = |build: &dyn Fn(&FactPaths<'_>) -> HashMap<String, String>| {
             let root = std::path::Path::new("/");
             let before = build(&FactPaths {
@@ -1001,11 +1023,7 @@ impl LiveCheckout {
         // manifest added, removed or edited (its name, or a root's member
         // list) or a symlink changed. Every folder holding a manifest before
         // or after is a candidate workspace root.
-        let changed_packages = if !links.is_empty()
-            || configs
-                .iter()
-                .any(|path| is_named(path, "package.json") || is_named(path, "pnpm-workspace.yaml"))
-        {
+        let changed_packages = if workspaces_changed {
             let candidates = old
                 .configs
                 .keys()
@@ -1544,6 +1562,7 @@ impl LiveCheckout {
                     state,
                     parses,
                     configs,
+                    js_workspaces,
                 },
             bound,
             resolved,
@@ -1564,6 +1583,7 @@ impl LiveCheckout {
         let state = part!(state, "engine / state");
         let rest = part!(parses, "engine / parses")
             + part!(configs, "engine / configs")
+            + part!(js_workspaces, "engine / JavaScript workspaces")
             + part!(bound, "engine / bound")
             + part!(resolved, "engine / resolutions")
             + part!(calls, "engine / method calls")
@@ -1586,6 +1606,7 @@ impl LiveCheckout {
                     state,
                     parses,
                     configs,
+                    js_workspaces,
                 },
             bound,
             resolved,
@@ -1597,6 +1618,7 @@ impl LiveCheckout {
             ("engine_state", state.heap_bytes(seen)),
             ("engine_parses", parses.heap_bytes(seen)),
             ("engine_configs", configs.heap_bytes(seen)),
+            ("engine_js_workspaces", js_workspaces.heap_bytes(seen)),
             ("engine_bound", bound.heap_bytes(seen)),
             ("engine_resolutions", resolved.heap_bytes(seen)),
             ("engine_method_calls", calls.heap_bytes(seen)),

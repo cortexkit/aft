@@ -166,11 +166,11 @@ mod tests {
     }
 
     fn inputs(records: Vec<PathRecord>) -> CheckoutInputs {
-        CheckoutInputs {
-            state: CheckoutState::new(Vec::new(), Digest128::of(b""), records).unwrap(),
-            parses: crate::data_layer::callgraph::Parses::default(),
-            configs: HashMap::new(),
-        }
+        CheckoutInputs::new(
+            CheckoutState::new(Vec::new(), Digest128::of(b""), records).unwrap(),
+            crate::data_layer::callgraph::Parses::default(),
+            HashMap::new(),
+        )
     }
 
     /// Whether the change to `changed` reaches a subject of `question`, by
