@@ -592,6 +592,9 @@ impl BgTaskRegistry {
 
     /// Check reminder freshness without polling the process or reading its output.
     pub fn reminder_task_is_terminal(&self, session_id: &str, task_id: &str) -> bool {
+        if self.compact_task_for_session(task_id, session_id).is_some() {
+            return true;
+        }
         if let Some(task) = self.task_for_session(task_id, session_id) {
             // Tasks that opted out of completion notices start with the metadata
             // delivery bit set, even while the command is still running.
@@ -892,7 +895,7 @@ impl BgTaskRegistry {
         crate::db::bash_watches::list_bash_pattern_watches_for_session(&conn, &harness, session_id)
             .unwrap_or_default()
             .into_iter()
-            .filter(|row| row.pending_match && self.task(&row.task_id).is_some())
+            .filter(|row| row.pending_match && self.holds_registered_task(&row.task_id))
             .filter_map(|row| {
                 let created_at = u64::try_from(row.created_at).ok()?;
                 let age_ms = now.saturating_sub(created_at);
@@ -904,6 +907,10 @@ impl BgTaskRegistry {
     /// Consume a terminal result returned directly to its originating session,
     /// without treating a running-status poll or a foreign observation as ack.
     pub fn ack_terminal_result_for_session(&self, task_id: &str, session_id: &str) {
+        // Only an already acknowledged result is ever compacted.
+        if self.compact_task_for_session(task_id, session_id).is_some() {
+            return;
+        }
         if self.ack_awaited_terminal_reply(task_id, session_id) {
             return;
         }
@@ -980,6 +987,19 @@ impl BgTaskRegistry {
                 // Retain the process-local erased marker so later status calls still
                 // distinguish this task from an ID that never existed.
                 let _ = self.remove_pending_completion(task_id);
+                delivered.push(task_id.clone());
+                continue;
+            }
+            let compacted = self
+                .compact_task(task_id)
+                .filter(|entry| session_id.is_none_or(|session_id| entry.visible_to(session_id)));
+            if let Some(entry) = compacted {
+                // The saved record already carries the delivered mark. Repeat
+                // only the cleanup an acknowledgement does besides setting it.
+                self.ack_persisted_watches_for_task(&entry.origin.session_id, task_id, true);
+                self.clear_task_watch_state(task_id);
+                let _ = self.remove_pending_completion(task_id);
+                self.notify_completion_delivered(task_id);
                 delivered.push(task_id.clone());
                 continue;
             }
@@ -1087,7 +1107,20 @@ impl BgTaskRegistry {
             .ok_or_else(|| "runner completion delivery cutover is not initialized".into())
     }
 
+    /// Whether the task's result was acknowledged; `None` for an unknown task.
+    /// Unlike [`Self::runner_completion_state`] this never reads a file, so the
+    /// frame loop may ask it for any task.
+    pub fn completion_is_delivered(&self, task_id: &str) -> Option<bool> {
+        if self.compact_task(task_id).is_some() {
+            return Some(true);
+        }
+        Some(self.runner_completion_state(task_id)?.completion_delivered)
+    }
+
     pub fn completion_finished_at(&self, task_id: &str) -> Option<u64> {
+        if let Some(entry) = self.compact_task(task_id) {
+            return entry.finished_at;
+        }
         self.runner_completion_state(task_id)?
             .completion_finished_at
     }

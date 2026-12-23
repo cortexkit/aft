@@ -591,8 +591,10 @@ impl BgTaskRegistry {
 
     /// Check an already-queued reminder without reading task state or artifacts.
     pub fn task_has_published_terminal(&self, task_id: &str) -> bool {
-        self.task(task_id)
-            .is_some_and(|task| task.terminal_published.load(Ordering::Acquire))
+        self.compact_task(task_id).is_some()
+            || self
+                .task(task_id)
+                .is_some_and(|task| task.terminal_published.load(Ordering::Acquire))
     }
 }
 
@@ -777,7 +779,7 @@ impl BgTaskRegistry {
         };
         let gone = waiting
             .into_iter()
-            .filter(|task_id| self.task(task_id).is_none())
+            .filter(|task_id| !self.holds_registered_task(task_id))
             .collect::<HashSet<_>>();
         if gone.is_empty() {
             return;

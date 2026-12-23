@@ -338,7 +338,14 @@ impl SavedTaskScan {
             for task_id in std::mem::take(&mut folder.open) {
                 // A finished task stays registered until its files are
                 // deleted, so this process's own tasks are never read here.
-                let examined = match live.iter().find_map(|registry| registry.task(&task_id)) {
+                let settled = live
+                    .iter()
+                    .any(|registry| registry.compact_task(&task_id).is_some());
+                let live_task = (!settled)
+                    .then(|| live.iter().find_map(|registry| registry.task(&task_id)))
+                    .flatten();
+                let examined = match live_task {
+                    _ if settled => Examined::Settled,
                     Some(task) if task.terminal_published.load(Ordering::Acquire) => {
                         Examined::Settled
                     }

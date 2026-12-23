@@ -216,6 +216,12 @@ impl BgTaskRegistry {
                 }
             }
         }
+        let compacted = self.compact_tasks_where(|entry| {
+            entry.remote_job_id == Some(job_id) && entry.visible_to(session)
+        });
+        if let Some(entry) = compacted.first() {
+            return entry.task_id.clone();
+        }
         // Stored task files can be newer than the database or not loaded yet.
         // Read only this session; resolving an alias must not start recovery.
         let dir = session_tasks_dir(storage_dir, session);
@@ -294,6 +300,31 @@ impl BgTaskRegistry {
     }
 
     pub fn drain_reply_cache(&self, task_id: &str, session: &str) -> BashDrainReplyCache {
+        // The published values of a compact task come back with its record,
+        // which must live until the caller holds the slot it publishes to.
+        let _loaded = self
+            .compact_task(task_id)
+            .and_then(|entry| self.load_compact_task(&entry));
+        self.drain_reply_slot(task_id, session)
+    }
+
+    /// Drop the slot of a task that is no longer held in full, unless a caller
+    /// still holds its cache.
+    pub(super) fn forget_unused_drain_reply_slot(&self, task_id: &str, session: &str) {
+        let mut slots = self
+            .inner
+            .drain_reply_slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = (task_id.to_owned(), session.to_owned());
+        if slots.get(&key).is_some_and(|slot| slot.strong_count() == 0) {
+            slots.remove(&key);
+        }
+    }
+
+    /// The reply cache shared by everything that names this task, without
+    /// loading the task.
+    pub(super) fn drain_reply_slot(&self, task_id: &str, session: &str) -> BashDrainReplyCache {
         // Startup can hand back an ID before inserting the task. Keep that
         // target and the eventual task on the same slot, without retaining
         // cache values after both have gone away.
@@ -317,7 +348,7 @@ impl BgTaskRegistry {
         metadata: &PersistedTask,
         renewable: bool,
     ) -> BashDrainReplyCache {
-        let cache = self.drain_reply_cache(&metadata.task_id, &metadata.session_id);
+        let cache = self.drain_reply_slot(&metadata.task_id, &metadata.session_id);
         cache.publish_metadata(metadata, renewable);
         cache
     }
@@ -419,6 +450,9 @@ impl BgTaskRegistry {
                     state.buffer.read_tail(preview_bytes);
             }
             return Some((snapshot, task.paths.clone()));
+        }
+        if let Some(entry) = self.compact_task_for_session(task_id, session_id) {
+            return Some((self.snapshot_without_saved_files(&entry), entry.paths()));
         }
         let resolved =
             resolve_task_layout(&session_tasks_dir(storage_dir, session_id), task_id).ok()?;
@@ -668,6 +702,10 @@ impl BgTaskRegistry {
             .is_some_and(|storage_dir| task_bundle_is_absent(storage_dir, session_id, task_id));
         let mut task = self.task_for_session(task_id, session_id);
         if task.is_none() {
+            // The task finished here, so recovery has nothing to add.
+            if let Some(entry) = self.compact_task_for_session(task_id, session_id) {
+                return Some(self.snapshot_without_saved_files(&entry));
+            }
             if let Some(storage_dir) = storage_dir {
                 // Project replay skips delivered bundles and may stop at its
                 // scan budget. An explicit status request can recover its one
@@ -999,20 +1037,27 @@ impl BgTaskRegistry {
             .then(|| terminal_db_row_snapshot(row, metadata))
     }
 
+    /// Full snapshots of every task, output included. This opens files for each
+    /// task; the daemon's own lists use the scope listing, health and census.
     pub fn list(&self, preview_bytes: usize) -> Vec<BgTaskSnapshot> {
-        let tasks = self
-            .inner
-            .tasks
-            .lock()
-            .map(|tasks| tasks.values().cloned().collect::<Vec<_>>())
-            .unwrap_or_default();
-        tasks
+        let compacted = self.compact_tasks_where(|_| true);
+        let mut snapshots: Vec<_> = self
+            .task_arcs()
             .into_iter()
             .map(|task| {
                 let _ = self.poll_task(&task);
                 self.snapshot_with_terminal_cache(&task, preview_bytes)
             })
-            .collect()
+            .collect();
+        snapshots.extend(
+            compacted
+                .into_iter()
+                .map(|entry| match self.load_compact_task(&entry) {
+                    Some(task) => self.snapshot_with_terminal_cache(&task, preview_bytes),
+                    None => self.snapshot_without_saved_files(&entry),
+                }),
+        );
+        snapshots
     }
 
     /// Enumerate active persisted records for the caller's exact session and

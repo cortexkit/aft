@@ -29,7 +29,22 @@ impl BgTaskRegistry {
         requested: &Path,
     ) -> bool {
         let registered = self.inner.tasks.lock().is_ok_and(|tasks| {
-            tasks.values().any(|task| {
+            tasks.compacted().any(|entry| {
+                entry.origin.session_id == session_id
+                    && entry
+                        .artifact_at(
+                            requested,
+                            [
+                                TaskArtifact::Stdout,
+                                TaskArtifact::Stderr,
+                                TaskArtifact::Exit,
+                                TaskArtifact::Pty,
+                                TaskArtifact::Combined,
+                            ]
+                            .into_iter(),
+                        )
+                        .is_some()
+            }) || tasks.values().any(|task| {
                 task.session_id == session_id
                     && [
                         &task.paths.stdout,
@@ -133,22 +148,33 @@ impl BgTaskRegistry {
     ) -> Option<Result<Vec<u8>, String>> {
         let requested = fs::canonicalize(path).ok()?;
         let tasks = self.inner.tasks.lock().ok()?;
-        let (task, artifact) = tasks.values().find_map(|task| {
-            if task.session_id != session_id {
-                return None;
-            }
-            TaskArtifact::ALL.into_iter().find_map(|artifact| {
-                let expected = task
-                    .paths
-                    .artifact_path(artifact)
-                    .file_name()
-                    .map(|name| task.artifact_root.join(name));
-                (expected.as_deref() == Some(requested.as_path()))
-                    .then(|| (Arc::clone(task), artifact))
+        let compacted = tasks
+            .compacted()
+            .filter(|entry| entry.origin.session_id == session_id)
+            .find_map(|entry| {
+                entry
+                    .artifact_at(&requested, TaskArtifact::ALL.into_iter())
+                    .map(|artifact| (entry.task_id.clone(), artifact))
+            });
+        let full = || {
+            tasks.values().find_map(|task| {
+                if task.session_id != session_id {
+                    return None;
+                }
+                TaskArtifact::ALL.into_iter().find_map(|artifact| {
+                    let expected = task
+                        .paths
+                        .artifact_path(artifact)
+                        .file_name()
+                        .map(|name| task.artifact_root.join(name));
+                    (expected.as_deref() == Some(requested.as_path()))
+                        .then(|| (task.task_id.clone(), artifact))
+                })
             })
-        })?;
+        };
+        let (task_id, artifact) = compacted.or_else(full)?;
         drop(tasks);
-        Some(self.read_artifact(&task.task_id, session_id, artifact))
+        Some(self.read_artifact(&task_id, session_id, artifact))
     }
 
     /// Read one bounded raw page. Continue at the returned byte offset; it is
@@ -174,15 +200,15 @@ impl BgTaskRegistry {
         offset: u64,
         deadline: Instant,
     ) -> std::io::Result<ArtifactPage> {
-        let task = self
-            .task_for_session(task_id, session_id)
+        let paths = self
+            .task_paths_for_session(task_id, session_id)
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "task_not_found"))?;
         let registry = self.clone();
         let task_id = task_id.to_owned();
         let session_id = session_id.to_owned();
         #[cfg(any(test, feature = "test-support"))]
         let delay = ARTIFACT_PAGE_DELAY.with(std::cell::Cell::get);
-        crate::bounded_io::run(&task.paths.dir, Some(deadline), move |_| {
+        crate::bounded_io::run(&paths.dir, Some(deadline), move |_| {
             #[cfg(any(test, feature = "test-support"))]
             let previous = ARTIFACT_PAGE_DELAY.with(|value| value.replace(delay));
             let result = registry
@@ -202,14 +228,14 @@ impl BgTaskRegistry {
         offset: u64,
     ) -> Result<ArtifactPage, String> {
         validate_task_id(task_id).map_err(|error| error.to_string())?;
-        let task = self
-            .task_for_session(task_id, session_id)
+        let paths = self
+            .task_paths_for_session(task_id, session_id)
             .ok_or_else(|| "task_not_found".to_string())?;
-        super::super::capture_cut::read_page_with(&task.paths, artifact, offset, || {
+        super::super::capture_cut::read_page_with(&paths, artifact, offset, || {
             #[cfg(test)]
             ARTIFACT_RANGE_AFTER_STAT.with(|hook| {
                 if let Some(run) = hook.borrow_mut().take() {
-                    run(&task.paths);
+                    run(&paths);
                 }
             });
             #[cfg(any(test, feature = "test-support"))]
@@ -227,10 +253,10 @@ impl BgTaskRegistry {
         artifact: TaskArtifact,
     ) -> Result<Vec<u8>, String> {
         validate_task_id(task_id).map_err(|error| error.to_string())?;
-        let task = self
-            .task_for_session(task_id, session_id)
+        let paths = self
+            .task_paths_for_session(task_id, session_id)
             .ok_or_else(|| "task_not_found".to_string())?;
-        let mut file = open_task_artifact(&task.paths, artifact)
+        let mut file = open_task_artifact(&paths, artifact)
             .map_err(|error| format!("artifact_refused: {error}"))?;
         #[cfg(any(test, feature = "test-support"))]
         ARTIFACT_READ_ALL_CALLS.with(|calls| calls.set(calls.get() + 1));

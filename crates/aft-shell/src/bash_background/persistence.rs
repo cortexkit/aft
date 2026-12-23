@@ -197,7 +197,25 @@ pub struct TaskPaths {
     pub sandbox_profile: PathBuf,
 }
 
+impl TaskLayout {
+    /// The file name this layout gives a task's artifact.
+    pub(super) fn artifact_name(self, task_id: &str, artifact: TaskArtifact) -> OsString {
+        match self {
+            Self::Directory => OsString::from(artifact.file_name()),
+            Self::Flat => OsString::from(format!("{task_id}.{}", artifact.flat_extension())),
+        }
+    }
+}
+
 impl TaskPaths {
+    /// The paths of a task whose layout is already known, without reading disk.
+    pub(super) fn for_layout(layout: TaskLayout, session_dir: PathBuf, task_id: &str) -> Self {
+        match layout {
+            TaskLayout::Directory => Self::directory(session_dir, task_id),
+            TaskLayout::Flat => Self::flat(session_dir, task_id),
+        }
+    }
+
     fn directory(session_dir: PathBuf, task_id: &str) -> Self {
         let dir = session_dir.join(task_id);
         let control_dir = dir.join(CONTROL_DIR);
@@ -274,12 +292,7 @@ impl TaskPaths {
     }
 
     fn artifact_name(&self, artifact: TaskArtifact) -> OsString {
-        match self.layout {
-            TaskLayout::Directory => OsString::from(artifact.file_name()),
-            TaskLayout::Flat => {
-                OsString::from(format!("{}.{}", self.task_id, artifact.flat_extension()))
-            }
-        }
+        self.layout.artifact_name(&self.task_id, artifact)
     }
 }
 

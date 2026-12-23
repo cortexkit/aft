@@ -82,9 +82,10 @@ impl BgTaskRegistry {
     /// not. Reads no task state, so it never waits for a running stop.
     pub fn holds_scope_tasks(&self, scope: &subc_protocol::scope::ScopeStamp) -> bool {
         let key = task_records::ScopeKey::from_stamp(scope);
-        self.task_arcs()
-            .iter()
-            .any(|task| task.scope_key.as_ref() == Some(&key))
+        self.inner
+            .tasks
+            .lock()
+            .is_ok_and(|tasks| tasks.holds_scope(&key))
     }
 
     /// The members of an owner's pause (see [`Self::begin_scope_pause`])
@@ -92,7 +93,7 @@ impl BgTaskRegistry {
     pub fn unstopped_pause_members(&self, members: &HashSet<String>) -> Vec<String> {
         let mut running = members
             .iter()
-            .filter(|task_id| self.task(task_id).is_some_and(|task| !task.is_terminal()))
+            .filter(|task_id| !self.is_task_terminal(task_id))
             .cloned()
             .collect::<Vec<_>>();
         running.sort();
@@ -167,7 +168,8 @@ impl BgTaskRegistry {
                         .filter_map(std::sync::Weak::upgrade)
                         .map(|inner| BgTaskRegistry { inner })
                         .find(|registry| {
-                            registry.task(&task_id).is_some() && !registry.holds_remote_workers()
+                            registry.holds_registered_task(&task_id)
+                                && !registry.holds_remote_workers()
                         })
                 });
                 match adopter {
@@ -230,7 +232,7 @@ impl BgTaskRegistry {
                 .find(|registry| {
                     !registry.inner.detached.load(Ordering::Acquire)
                         && !registry.holds_remote_workers()
-                        && registry.task(&task.task_id).is_some()
+                        && registry.holds_registered_task(&task.task_id)
                 })
         });
         if let Some(adopter) = adopter {
@@ -358,7 +360,7 @@ impl BgTaskRegistry {
                 .tasks
                 .lock()
                 .map_err(|_| "background task registry lock poisoned".to_string())?;
-            if tasks.contains_key(&task.task_id) {
+            if tasks.holds(&task.task_id) {
                 return Ok(false);
             }
             tasks.insert(task.task_id.clone(), Arc::clone(task));
@@ -477,6 +479,17 @@ impl BgTaskRegistry {
         let mut report = ScopeKillReport::default();
         let mut errors = Vec::new();
         let mut targets = Vec::new();
+        // A compact task finished long before this stop and left nothing alive.
+        report.already_finished += self
+            .compact_tasks_where(|entry| {
+                remote.is_none_or(|remote| remote == entry.remote)
+                    && entry.origin.lifecycle_scope().is_some_and(|stamp| {
+                        stamp.owner == scope.owner
+                            && stamp.scope_ref == scope.scope_ref
+                            && stamp.scope_epoch == scope.scope_epoch
+                    })
+            })
+            .len();
         for task in self.scope_task_arcs(scope) {
             let stamp = task
                 .lock_state()

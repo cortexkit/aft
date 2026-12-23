@@ -1047,9 +1047,13 @@ impl BgTaskRegistry {
             (0..budget).filter_map(|_| queue.pop_front()).collect()
         };
         super::super::watchdog::record_cleanup_work(|work| work.queue_entries += candidates.len());
+        if let Some(cutoff) = cutoff {
+            self.delete_expired_compact_tasks(cutoff, &delete_bundle);
+        }
         let mut image_cleanup = task_image_cleanup::ImageCleanupPass::default();
         for task_id in candidates {
-            let Some(task) = self.task(&task_id) else {
+            // A task compacted since it was queued has its own age index.
+            let Some(compact_tasks::Registered::Full(task)) = self.registered_task(&task_id) else {
                 continue;
             };
             {
@@ -1082,6 +1086,11 @@ impl BgTaskRegistry {
                     self.cleanup_terminal_task_temp(&task).unwrap_or(false)
                 };
             if !ready {
+                if delivered_terminal
+                    && self.compact_finished_task(task, now, compact_tasks::COMPACT_AFTER)
+                {
+                    continue;
+                }
                 self.inner
                     .cleanup_queue
                     .lock()
@@ -1089,108 +1098,152 @@ impl BgTaskRegistry {
                     .push_back(task_id);
                 continue;
             }
-            // Release the task's owned child and pre-opened IO handles before
-            // removing its bundle, including on Windows where open handles
-            // would prevent safe directory deletion.
-            if let Ok(mut tasks) = self.inner.tasks.lock() {
-                tasks.remove(&task_id);
-            }
-            self.forget_task_read_record(&task.paths.dir);
-            let handles_released = release_terminal_io_handles(&task);
-            let paths = task.paths.clone();
-            if self.finished_delete_attempt_count(&task_id) >= FINISHED_DELETE_MAX_ATTEMPTS {
-                self.retire_watchdog_task(&task_id);
+            self.delete_finished_task(task, None, &delete_bundle);
+        }
+        image_cleanup.report();
+    }
+
+    /// Delete a bounded number of compact tasks whose retention has ended. They
+    /// were compacted only after their processes and scratch were gone, so
+    /// nothing but the saved bundle is left to remove.
+    fn delete_expired_compact_tasks(
+        &self,
+        cutoff: Instant,
+        delete_bundle: &impl Fn(&BgTask) -> std::io::Result<()>,
+    ) {
+        let expired = self
+            .inner
+            .tasks
+            .lock()
+            .map(|mut tasks| {
+                tasks.expired_compacted(cutoff, super::super::gc_cursor::GC_ENTRY_BUDGET)
+            })
+            .unwrap_or_default();
+        super::super::watchdog::record_cleanup_work(|work| work.queue_entries += expired.len());
+        for entry in expired {
+            let task = self.deletion_record(&entry);
+            self.delete_finished_task(task, Some(Arc::clone(&entry)), delete_bundle);
+            DbWriteOrder::forget_if_unused(&entry.origin.session_id, &entry.task_id);
+            self.forget_unused_drain_reply_slot(&entry.task_id, &entry.origin.session_id);
+        }
+    }
+
+    /// Unregister a finished task and delete its saved bundle. A failed
+    /// deletion registers it again for a bounded number of retries: as
+    /// `compact` when the task was held in that form, else as `task`.
+    fn delete_finished_task(
+        &self,
+        task: Arc<BgTask>,
+        compact: Option<Arc<compact_tasks::CompactTask>>,
+        delete_bundle: &impl Fn(&BgTask) -> std::io::Result<()>,
+    ) {
+        let task_id = task.task_id.clone();
+        // Release the task's owned child and pre-opened IO handles before
+        // removing its bundle, including on Windows where open handles
+        // would prevent safe directory deletion.
+        if let Ok(mut tasks) = self.inner.tasks.lock() {
+            tasks.remove(&task_id);
+        }
+        self.forget_task_read_record(&task.paths.dir);
+        let handles_released = release_terminal_io_handles(&task);
+        let paths = task.paths.clone();
+        if self.finished_delete_attempt_count(&task_id) >= FINISHED_DELETE_MAX_ATTEMPTS {
+            self.retire_watchdog_task(&task_id);
+            self.remove_cleanup_task(&task);
+            return;
+        }
+        let delete_result = if handles_released {
+            self.retire_watchdog_task(&task_id);
+            #[cfg(any(debug_assertions, feature = "test-timing-hooks"))]
+            wait_on_finished_delete_gate_for_test(&task_id);
+            delete_bundle(&task)
+        } else {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "terminal task runtime still owns a child or PTY handle",
+            ))
+        };
+        match delete_result {
+            Ok(()) => {
+                self.forget_finished_delete_attempts(&task_id);
                 self.remove_cleanup_task(&task);
-                continue;
-            }
-            let delete_result = if handles_released {
-                self.retire_watchdog_task(&task_id);
-                #[cfg(any(debug_assertions, feature = "test-timing-hooks"))]
-                wait_on_finished_delete_gate_for_test(&task_id);
-                delete_bundle(&task)
-            } else {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::WouldBlock,
-                    "terminal task runtime still owns a child or PTY handle",
-                ))
-            };
-            match delete_result {
-                Ok(()) => {
-                    self.forget_finished_delete_attempts(&task_id);
-                    self.remove_cleanup_task(&task);
-                    let related_task_sessions = [paths.session_dir.clone()];
-                    if let Err(error) = self.remove_empty_session_directory_if_unused(
-                        &paths.session_dir,
-                        &related_task_sessions,
-                    ) {
-                        crate::slog_warn!(
-                            "failed to remove empty background task session directory {}: {error}",
-                            paths.session_dir.display()
-                        );
-                    }
-                    log::debug!("deleted persisted background task bundle {task_id}");
-                }
-                Err(error) if is_task_layout_not_found(&error) => {
-                    self.forget_finished_delete_attempts(&task_id);
-                    self.remove_cleanup_task(&task);
-                    let related_task_sessions = [paths.session_dir.clone()];
-                    if let Err(error) = self.remove_empty_session_directory_if_unused(
-                        &paths.session_dir,
-                        &related_task_sessions,
-                    ) {
-                        crate::slog_warn!(
-                            "failed to remove empty background task session directory {}: {error}",
-                            paths.session_dir.display()
-                        );
-                    }
-                    log::debug!(
-                        "skipping persisted background task bundle {task_id}: no recognized layout at {}",
-                        paths.dir.display()
+                let related_task_sessions = [paths.session_dir.clone()];
+                if let Err(error) = self.remove_empty_session_directory_if_unused(
+                    &paths.session_dir,
+                    &related_task_sessions,
+                ) {
+                    crate::slog_warn!(
+                        "failed to remove empty background task session directory {}: {error}",
+                        paths.session_dir.display()
                     );
                 }
-                Err(error) => {
-                    let attempts = self.note_finished_delete_attempt(&task_id);
-                    if attempts == 1 {
-                        crate::slog_warn!(
-                            "failed to delete persisted background task bundle {task_id}; retrying up to {FINISHED_DELETE_MAX_ATTEMPTS} attempts: {error}"
-                        );
+                log::debug!("deleted persisted background task bundle {task_id}");
+            }
+            Err(error) if is_task_layout_not_found(&error) => {
+                self.forget_finished_delete_attempts(&task_id);
+                self.remove_cleanup_task(&task);
+                let related_task_sessions = [paths.session_dir.clone()];
+                if let Err(error) = self.remove_empty_session_directory_if_unused(
+                    &paths.session_dir,
+                    &related_task_sessions,
+                ) {
+                    crate::slog_warn!(
+                        "failed to remove empty background task session directory {}: {error}",
+                        paths.session_dir.display()
+                    );
+                }
+                log::debug!(
+                    "skipping persisted background task bundle {task_id}: no recognized layout at {}",
+                    paths.dir.display()
+                );
+            }
+            Err(error) => {
+                let attempts = self.note_finished_delete_attempt(&task_id);
+                if attempts == 1 {
+                    crate::slog_warn!(
+                        "failed to delete persisted background task bundle {task_id}; retrying up to {FINISHED_DELETE_MAX_ATTEMPTS} attempts: {error}"
+                    );
+                }
+                if attempts >= FINISHED_DELETE_MAX_ATTEMPTS {
+                    self.retire_watchdog_task(&task_id);
+                    self.remove_cleanup_task(&task);
+                    crate::slog_warn!(
+                        "giving up deleting background task bundle {task_id} after {attempts} attempts; leftover path {} will be eligible for persisted-task GC on a later replay after its grace period: {error}",
+                        paths.dir.display()
+                    );
+                    return;
+                }
+                match self.inner.tasks.lock() {
+                    Ok(mut tasks) => {
+                        if let Some(entry) = compact {
+                            if !tasks.holds(&task_id) {
+                                tasks.insert_compact(entry);
+                            }
+                            return;
+                        }
+                        if !tasks.holds(&task_id) {
+                            tasks.insert(task_id.clone(), task);
+                        }
+                        self.inner
+                            .cleanup_queue
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .push_back(task_id);
                     }
-                    if attempts >= FINISHED_DELETE_MAX_ATTEMPTS {
+                    Err(lock_error) => {
+                        let lock_message = lock_error.to_string();
+                        drop(lock_error);
                         self.retire_watchdog_task(&task_id);
                         self.remove_cleanup_task(&task);
+                        self.note_finished_delete_abandoned(&task_id);
                         crate::slog_warn!(
-                            "giving up deleting background task bundle {task_id} after {attempts} attempts; leftover path {} will be eligible for persisted-task GC on a later replay after its grace period: {error}",
+                            "giving up deleting background task bundle {task_id}; leftover path {} could not be retained for retry because the registry lock failed: {error}; {lock_message}. Persisted-task GC can reclaim it on a later replay after its grace period",
                             paths.dir.display()
                         );
-                        continue;
-                    }
-                    match self.inner.tasks.lock() {
-                        Ok(mut tasks) => {
-                            if !tasks.contains_key(&task_id) {
-                                tasks.insert(task_id.clone(), task);
-                            }
-                            self.inner
-                                .cleanup_queue
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .push_back(task_id);
-                        }
-                        Err(lock_error) => {
-                            let lock_message = lock_error.to_string();
-                            drop(lock_error);
-                            self.retire_watchdog_task(&task_id);
-                            self.remove_cleanup_task(&task);
-                            self.note_finished_delete_abandoned(&task_id);
-                            crate::slog_warn!(
-                                "giving up deleting background task bundle {task_id}; leftover path {} could not be retained for retry because the registry lock failed: {error}; {lock_message}. Persisted-task GC can reclaim it on a later replay after its grace period",
-                                paths.dir.display()
-                            );
-                        }
                     }
                 }
             }
         }
-        image_cleanup.report();
     }
 
     pub(super) fn remove_cleanup_task(&self, task: &BgTask) {
