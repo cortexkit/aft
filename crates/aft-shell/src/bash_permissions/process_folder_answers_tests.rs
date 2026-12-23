@@ -1,8 +1,8 @@
 //! Asks for a folder the kernel gives each process for itself, such as
 //! `/proc/self/cwd`, can be answered for the call but offer nothing to save.
 
-use super::scan::{push_ask, scan_with_project_root};
-use super::{PermissionAsk, PermissionKind};
+use super::scan::{name_directories, push_ask, scan_with_project_root};
+use super::{Directories, PermissionAsk, PermissionKind};
 use crate::access_policy::{AccessGrant, AccessOperation, GrantKind};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -66,4 +66,21 @@ fn a_link_into_a_process_folder_has_nothing_to_save() {
     assert!(!ask.patterns.is_empty() && !ask.targets.is_empty());
     let ask = pushed(link("/usr", "usr"));
     assert_eq!(ask.always, ask.patterns);
+}
+
+#[test]
+fn an_unreadable_line_does_not_offer_to_save_a_link_into_a_process_folder() {
+    let project = tempfile::tempdir().unwrap();
+    let link = project.path().join("me");
+    std::os::unix::fs::symlink("/proc/self", &link).unwrap();
+    let ask = PermissionAsk {
+        kind: PermissionKind::Bash,
+        unreadable: true,
+        directories: Some(Directories::default()),
+        ..folder_ask(link.join("cwd"))
+    };
+    let asks = name_directories("X=1 cat notes", vec![ask], project.path(), project.path());
+    let known = asks[0].directories.as_ref().unwrap();
+    assert_eq!(known.directories.len(), 1, "{known:?}");
+    assert!(known.savable_directories.is_empty(), "{known:?}");
 }

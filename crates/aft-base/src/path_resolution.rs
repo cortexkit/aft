@@ -84,7 +84,7 @@ pub fn reaches_own_process(path: &Path) -> bool {
 
 /// Whether the physical path `path` is one of the per-process folders
 /// [`reaches_own_process`] lists, or below one.
-pub fn own_process_folder(path: &Path) -> bool {
+fn own_process_folder(path: &Path) -> bool {
     let mut names = path.components().filter_map(|component| match component {
         Component::Normal(name) => Some(name),
         _ => None,

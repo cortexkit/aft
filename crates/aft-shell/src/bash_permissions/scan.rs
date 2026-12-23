@@ -518,7 +518,7 @@ fn scan_with_cdpath(
 /// folders of these targets. A folder that has its own ask is not added again.
 /// An ask without the field stands for a text that was not read. It gets no
 /// list if the text can name an outside path, because the list would not have it.
-fn name_directories(
+pub(super) fn name_directories(
     command: &str,
     mut asks: Vec<PermissionAsk>,
     project_root: &Path,
@@ -552,7 +552,7 @@ fn name_directories(
             {
                 continue;
             }
-            if !super::path_resolution::own_process_folder(&target.path) {
+            if !super::path_resolution::differs_per_process(&target.path) {
                 known.savable_directories.push(pattern.clone());
             }
             known.directories.push(pattern);
