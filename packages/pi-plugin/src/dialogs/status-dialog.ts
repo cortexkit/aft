@@ -384,6 +384,7 @@ function colorStatus(status: string, theme: Theme, label = status): string {
     case "error":
       return theme.fg("error", label);
     case "disabled":
+    case "off":
       return theme.fg("muted", label);
     default:
       return label;

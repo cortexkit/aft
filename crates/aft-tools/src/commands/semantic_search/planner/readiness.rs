@@ -113,6 +113,7 @@ fn semantic_reason(state: &SemanticReadiness<'_>) -> String {
     match &state.status {
         SemanticIndexStatus::Disabled => "disabled".to_string(),
         SemanticIndexStatus::Failed(code) => format!("failed:{code}"),
+        SemanticIndexStatus::Off(off) => format!("off:{}", off.code()),
         _ if state.evicted
             || (matches!(state.status, SemanticIndexStatus::Ready { .. })
                 && state.snapshot.is_none()

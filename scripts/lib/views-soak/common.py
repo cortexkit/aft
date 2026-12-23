@@ -615,7 +615,7 @@ def wait_indexes_ready(
         search_state = search.get("status") if isinstance(search, Mapping) else None
         semantic_state = semantic.get("status") if isinstance(semantic, Mapping) else None
         callgraph_state = callgraph.get("status") if isinstance(callgraph, Mapping) else None
-        if search_state == "failed" or semantic_state == "failed" or callgraph_state == "failed":
+        if search_state == "failed" or semantic_state in {"failed", "off"} or callgraph_state == "failed":
             raise SoakError(
                 "index failed while waiting for full readiness: "
                 + json.dumps(last_status, sort_keys=True)

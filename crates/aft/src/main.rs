@@ -2571,6 +2571,7 @@ fn wait_for_semantic_index_before_search(req: &RawRequest, ctx: &AppContext) -> 
         {
             SemanticIndexStatus::Ready { .. }
             | SemanticIndexStatus::Disabled
+            | SemanticIndexStatus::Off(_)
             | SemanticIndexStatus::Failed(_) => return None,
             SemanticIndexStatus::Building { stage, .. } => {
                 if Instant::now() >= deadline {

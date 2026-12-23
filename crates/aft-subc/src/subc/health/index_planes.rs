@@ -3,6 +3,7 @@
 use super::HealthStatus;
 use crate::config::IndexesConfig;
 use crate::context::{RootHealthSnapshot, RootHealthState};
+use crate::data_layer::status::MeaningOff;
 use crate::semantic_index::EmbeddingBackendBuildHealth;
 use aft_engine::feature_status::cause;
 use serde::Serialize;
@@ -96,15 +97,21 @@ impl IndexPlaneCounts {
             unmeasured,
             || blocked_reason(root, "callgraph", graph_status, provisional_identity),
         );
-        // Without an installed route that can start semantic indexing, a
-        // missing index is not an outage. Still include it in the status totals.
+        // Without an installed route that can start semantic indexing, or on a
+        // computer with no model it can use, a missing index is not an outage.
+        // Still include it in the status totals.
         self.semantic_index.add(
             semantic_status,
-            semantic_enabled && has_meaning_opener,
+            semantic_enabled && has_meaning_opener && meaning_off(root).is_none(),
             unmeasured,
             || blocked_reason(root, "semantic", semantic_status, provisional_identity),
         );
     }
+}
+
+/// Why this computer cannot search by meaning, when `root` reports that.
+pub(super) fn meaning_off(root: &RootHealthSnapshot) -> Option<MeaningOff> {
+    root.semantic_index.as_ref()?.meaning_off_reason()
 }
 
 pub(super) fn disk_full_detail(root: &RootHealthSnapshot) -> Option<&str> {

@@ -18,13 +18,15 @@
 //! A round that fails is told apart as today's semantic build tells its
 //! failures apart ([`FillFailure`]), so aft_search words each as it does
 //! today: an embedding backend that cannot be reached for now, ONNX Runtime
-//! still being downloaded, or a failure waiting will not fix.
+//! still being downloaded, a computer without a usable model
+//! ([`MeaningOff`]), or a failure waiting will not fix.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::checkout::{Checkout, CheckoutView, DataError};
 use super::old_index::OldIndex;
+use super::status::MeaningOff;
 use super::vectors::{Coverage, FillBudget, FillProgress, MeaningSnapshot, Producer, VectorPlane};
 use crate::config::SemanticBackendConfig;
 use crate::semantic_index::SemanticEmbeddingModel;
@@ -65,6 +67,9 @@ pub enum FillFailure {
     WaitingForRuntime,
     /// A write exhausted the shared index family's available space.
     DiskFull,
+    /// This computer cannot search by meaning, and nothing is broken. Retried
+    /// like a failure, so a model that arrives is found.
+    Off(MeaningOff),
     /// Anything else, with the message today's index status would carry.
     Failed(String),
 }
@@ -76,6 +81,7 @@ impl FillFailure {
             Self::Unreachable(reason) | Self::Failed(reason) => reason,
             Self::WaitingForRuntime => "waiting for the ONNX Runtime download to finish",
             Self::DiskFull => crate::view_disk_full::MESSAGE,
+            Self::Off(off) => off.reason(),
         }
     }
 }
@@ -84,7 +90,7 @@ impl aft_store::heap::HeapBytes for FillFailure {
     fn heap_bytes(&self, seen: &mut aft_store::heap::Seen) -> usize {
         match self {
             Self::Unreachable(reason) | Self::Failed(reason) => reason.heap_bytes(seen),
-            Self::WaitingForRuntime | Self::DiskFull => 0,
+            Self::WaitingForRuntime | Self::DiskFull | Self::Off(_) => 0,
         }
     }
 }
@@ -737,6 +743,11 @@ impl Meaning {
             )
         {
             return FillFailure::WaitingForRuntime;
+        }
+        if let Some(off) = MeaningOff::from_text(&error) {
+            // An outage recorded by an earlier round is over: the daemon answered.
+            crate::semantic_index::clear_embedding_backend_retry_status(root);
+            return FillFailure::Off(off);
         }
         let clean = crate::semantic_index::strip_transient_embedding_marker(&error);
         // A paused model lane is recorded by the client that met it.
