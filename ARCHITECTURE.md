@@ -57,8 +57,8 @@ Areas can use shared foundation, database, parsing and index-format code from
 `aft-base`, `aft-compress`, `aft-db`, `aft-net`, `aft-parse` and `aft-store`, and the standalone
 `aft-tokenizer` and `aft-secret-rules` libraries. `aft-compress` sits above
 `aft-base` and below the area crates, and owns bash output compression and
-the filter registry. `aft-net` also sits below the area crates, above `aft-base`
-and `aft-compress`; it owns URL fetching, secret consent, and the secret proxy.
+the filter registry. `aft-net` also sits below the area crates, above `aft-base`;
+it owns URL fetching, secret consent, the secret proxy and local-secret policy.
 Areas do not import
 `AppContext`; the engine supplies the narrow interfaces they need. The
 [engine boundary table](crates/aft-engine/BOUNDARY.md) records the owners and
@@ -142,8 +142,9 @@ and clones with the same root commits share segments but keep separate checkout
 state; leases protect generations in use. `crates/aft-index/src/data_layer/`
 builds, refreshes, and queries that state, reusing a close sibling checkout when
 possible. Text publishes first and updates on edits; `grep` and `glob` walk
-the folder until it is ready. The call graph refreshes after two quiet minutes
-or on demand, using the shared resolver in `aft-parse`; readers wait up to 30
+the folder until it is ready. The call graph refreshes when a checkout is bound
+or built, after two quiet minutes (except on roots only workers bind), or on
+demand, using the shared resolver in `aft-parse`; readers wait up to 30
 seconds and report building rather than serving an old graph. `aft_search`
 blends lexical and meaning results, with embeddings from fastembed, an
 OpenAI-compatible endpoint, Ollama, or Synapse. Parent-folder sessions query
@@ -159,7 +160,8 @@ those tags as a two-phase transaction.
 
 **Bash.** `aft-shell` owns rewrite rules, permission scans, spawn policy, and
 foreground, background, and PTY execution. The engine dispatches accepted
-rewrites to AFT tools without falling back to native bash. The native launcher
+rewrites to AFT tools without falling back to native bash. `pkill`, `killall`
+and `kill` forms that provably hit unrelated programs are refused. The native launcher
 enforces the sandbox with Seatbelt on macOS. On Linux it uses bubblewrap mount
 isolation, layering Landlock in `strict` mode and falling back to direct
 Landlock when bubblewrap or user namespaces are unavailable. A required
@@ -178,6 +180,14 @@ a copy of the checkout; only output, exit status, and files in `return_paths`
 come back. AFT refuses commands that would edit tracked files before submitting
 them. Secret resolution and the proxy live in `aft-net`; the daemon consent
 adapter lives in `aft-subc`.
+
+**Local secrets.** With user-tier `secrets.local.enabled` (off by default), a
+local command can use SSH keys, git credentials or a sudo password without
+seeing them. Each use needs a daemon approval or saved rule. `aft-shell` holds
+the material (per-call ssh agent, git proxy route, direct sudo outside the
+sandbox) and masks output. Remote and PTY commands are ineligible, and sudo
+must run in the foreground. `aft-net` holds policy and wire codecs, `aft-subc`
+the consent flow, `aft-db` pending cards and rules.
 
 **Inspect.** `crates/aft-inspect/src/inspect/` reports diagnostics, metrics,
 and TODOs, plus cross-file results such as dead code, unused exports, duplicates,
@@ -205,7 +215,8 @@ a host grant. See [docs/config.md](docs/config.md).
 
 **`gh` shim and GitHub reads.** `aft-github` owns the shim that the binary runs
 as `gh` or `aft gh-shim`. Governed commands use a signed routing manifest;
-other commands pass through to the real `gh`. The shim exits 86 if governance
+other commands pass through to the real `gh`. When Service Connections offers its
+list of bots, that list decides which bot owns a repository. The shim exits 86 if governance
 cannot be established. Bot writes use a per-command relay ticket bound to the
 launching session, not daemon credentials in the child. With `github.read`, the
 read and navigation tools fetch issues and pull requests, number discussion
@@ -220,7 +231,8 @@ private snapshot under the agent's read policy.
 
 **Backups and checkpoints.** `aft-edit` records bounded undo snapshots per
 session and path; `aft_safety undo` pops them. Named checkpoints are scoped to
-the session, with count and retention limits. The same crate's
+the session, with count and retention limits. For a managed head chat, both
+belong to its agent rather than the chat (`backup/namespace.rs`). The same crate's
 `crates/aft-edit/src/agent_data/` carries both kinds of session data through
 engram's session door.
 
@@ -268,6 +280,7 @@ in `aft.db` under `~/.local/share/cortexkit/aft/` by default; set
 | Edit, patch, hashline | `crates/aft-edit/src/` (`edit.rs`, `format.rs`, `patch/`, `hashline/`), `crates/aft-parse/src/fuzzy_match.rs` |
 | Bash | `crates/aft-shell/src/` (`bash_rewrite/`, `bash_permissions/`, `bash_background/`, `bash_db_hints/`, `sandbox_spawn.rs`, `agent_child_env.rs`), `crates/aft-engine/src/bash_rewrite/` (context wiring), `crates/aft-db/src/sandbox_profile.rs`, `crates/aft-tools/src/cli/sandbox_launch/`, `crates/aft-base/src/pty_render.rs` |
 | Remote execution, secrets | `crates/aft-shell/src/` (`exec_remote/`, `bash_background/remote.rs`), `crates/aft-net/src/` (`secret/`, `secret_proxy/`), `crates/aft-subc/src/subc/secret_consent.rs` |
+| Local secrets | `local_secret/` under `crates/aft-shell/src/`, `crates/aft-net/src/`, `crates/aft-subc/src/` and `crates/aft-db/src/` |
 | URL fetching | `crates/aft-net/src/url_fetch.rs` |
 | Output compression | `crates/aft-compress/src/compress/` |
 | Inspect | `crates/aft-inspect/src/inspect/`, `crates/aft-tools/src/commands/inspect.rs` |

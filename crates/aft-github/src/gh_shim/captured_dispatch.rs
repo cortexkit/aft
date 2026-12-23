@@ -120,16 +120,24 @@ pub(super) fn captured_plan(
         .map_err(|_| Refusal::new(Code::AuthorityUnavailable, "current_manifest_unverifiable"))?;
     let (snapshot, _, _) = capture_speech_policy_at(paths)?
         .ok_or_else(|| Refusal::new(Code::AuthorityUnavailable, "current_manifest_unverifiable"))?;
-    let manifest = verified_speech_manifest_at(&snapshot.signed_envelope, paths)
+    let mut manifest = verified_speech_manifest_at(&snapshot.signed_envelope, paths)
         .map_err(|_| Refusal::new(Code::AuthorityUnavailable, "current_manifest_unverifiable"))?;
+    live_owners::view(paths).apply(&mut manifest);
     let classification = classify(args, &manifest, current_platform());
     match classification {
         Classification::Governed { .. } => {}
         Classification::Unclassified => return Err(PlanError::Undeclared),
         _ => return Err(Refusal::new(Code::PolicyDenied, "not_governed").into()),
     }
-    let binding = governing_binding(&classification, &manifest, target, cwd)
-        .ok_or_else(|| Refusal::new(Code::PolicyDenied, "repository_denied"))?;
+    let binding =
+        governing_binding(&classification, &manifest, target, cwd).ok_or_else(|| match manifest
+            .owner_source
+        {
+            live_owners::OwnerSource::Unreadable => {
+                Refusal::new(Code::AuthorityUnavailable, "binding_unverifiable")
+            }
+            _ => Refusal::new(Code::PolicyDenied, "repository_denied"),
+        })?;
     let determination = determine_rung(paths, target, cwd, now);
     if determination.record.rung != Rung::R3 {
         return Err(captured_rung_refusal(&determination.record).into());

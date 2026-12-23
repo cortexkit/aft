@@ -362,6 +362,9 @@ pub(super) async fn run_module_loop_with_task_scopes(
         storage_dir.to_path_buf(),
         connection_file_path.to_path_buf(),
     );
+    // Lets a later `bash.kill_scope` find commands an earlier AFT process
+    // started, without reading every saved record during the call.
+    crate::bash_background::registry::BgTaskRegistry::start_saved_task_scan(storage_dir);
     let mut shell_detaches = tool_provider::ShellDetaches::default();
     let loop_result: Result<ModuleLoopExit, SubcError> = 'module_loop: loop {
         database_waits.prune_stop_fences(|| step_order.oldest_unresolved_owner());
@@ -1582,7 +1585,10 @@ pub(super) async fn run_module_loop_with_task_scopes(
             }
             Some(pending) = deferred_response_rx.recv() => {
                 dispatch_path_metrics.mark_frame_loop_step("PendingSubcResponses::register", "", pending.corr);
-                if (routes.contains_key(&pending.route) || pending.custody_identity.is_some())
+                let route = pending.route;
+                let route_ended =
+                    !routes.contains_key(&route) && pending.custody_identity.is_none();
+                if (!route_ended || pending.watch.is_some())
                     && active_tool_call_is_registered(
                         &active_tool_calls,
                         pending.route,
@@ -1590,6 +1596,15 @@ pub(super) async fn run_module_loop_with_task_scopes(
                     )
                 {
                     pending_responses.register(pending);
+                    if route_ended {
+                        // The route closed before this turn saw its watch.
+                        pending_responses.end_route_watches(
+                            route,
+                            &active_tool_calls,
+                            &dispatch_path_metrics,
+                            Some(&ledger_edge),
+                        );
+                    }
                     // A deferred response that starts during a drain would hold
                     // it open for up to its own two-minute deadline.
                     if module_drain.is_active() {

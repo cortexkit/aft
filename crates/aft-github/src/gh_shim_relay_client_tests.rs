@@ -3512,3 +3512,38 @@ fn a_late_known_refusal_declines_retry_before_dispatch_with_the_approved_not_run
     assert_eq!(super::super::governance_probe_timeout_text(elapsed_ms, stage),
         "governance probe timed out after 45000 ms at request (daemon may be busy; host load?) - this repository's actions are identity-governed, so the command was not run; retry");
 }
+
+#[test]
+fn a_live_binding_read_must_name_only_this_agent_once_with_a_handle() {
+    let row = |repository: &str, agent: &str, handle: &str| json!({"repository":repository,"agent_id":agent,"app_handle_id":handle});
+    let check = |rows: Vec<Value>| {
+        check_live_bindings(
+            "agent-x",
+            &json!({"result":{"repo_binding_generation":6,"bindings":rows}}),
+        )
+        .map_err(|outcome| match outcome {
+            RouteOutcome::RelayRefusal { code, text } => (code, text),
+            other => panic!("unexpected outcome {other:?}"),
+        })
+    };
+    // No signed list is consulted: these repositories are in none.
+    assert_eq!(check(vec![row("o/x", "agent-x", "h")]), Ok(6));
+    assert_eq!(check(vec![]), Ok(6));
+    let (code, text) = check(vec![row("o/a", "agent-y", "h")]).unwrap_err();
+    assert_eq!(code, "agent_identity_conflict");
+    assert!(
+        text.contains("The repository is bound to another agent's bot."),
+        "{text}"
+    );
+    let (code, text) =
+        check(vec![row("o/x", "agent-x", "h"), row("O/X", "agent-x", "h")]).unwrap_err();
+    assert_eq!(code, "binding_view_mismatch");
+    assert_eq!(
+        text,
+        "plexus's bindings read named O/X twice; governed writes stay refused until Service Connections lists it once"
+    );
+    assert_eq!(
+        check(vec![row("o/x", "agent-x", "")]).unwrap_err().0,
+        "binding_view_mismatch"
+    );
+}

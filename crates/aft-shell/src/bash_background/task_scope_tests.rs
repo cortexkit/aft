@@ -110,7 +110,7 @@ fn task_scope_placement_never_retries_a_released_gate() {
     let root = tempfile::tempdir().unwrap();
     let launch = super::super::task_scope::launch_for_test(&random_slug());
     let marker = root.path().join("payload-count");
-    let mut child = std::process::Command::new("/bin/sh")
+    let child = std::process::Command::new("/bin/sh")
         .args([
             "-c",
             &format!("read ready; printf x >> '{}'; exit 0", marker.display()),
@@ -118,12 +118,17 @@ fn task_scope_placement_never_retries_a_released_gate() {
         .stdin(std::process::Stdio::piped())
         .spawn()
         .unwrap();
+    // Wait through AFT's own handle, which remembers the exit. A child reaped
+    // before that would fail the placement with ECHILD, whatever the gate did.
+    let mut child = Child::from(child);
     child.stdin.take().unwrap().write_all(b"run\n").unwrap();
     child.wait().unwrap();
-    let mut child = Child::from(child);
     let r = BgTaskRegistry::default();
-    let result = r.place_task_scope(&mut child, &launch);
-    assert!(result.is_err(), "released gate allowed a payload retry");
+    let result = r.place_task_scope(&mut child, &launch, &Default::default());
+    assert!(
+        result.unwrap_err().contains("exited before placement"),
+        "released gate allowed a payload retry"
+    );
     assert_eq!(std::fs::read_to_string(marker).unwrap(), "x");
 }
 
@@ -141,7 +146,7 @@ fn task_scope_placement_refuses_a_live_unplaced_child() {
     let observed = stopped.clone();
     let result = super::super::task_scope::with_stop_observer_for_test(
         move |unit| observed.borrow_mut().push(unit.to_owned()),
-        || BgTaskRegistry::default().place_task_scope(&mut child, &launch),
+        || BgTaskRegistry::default().place_task_scope(&mut child, &launch, &Default::default()),
     );
     assert!(result
         .as_ref()

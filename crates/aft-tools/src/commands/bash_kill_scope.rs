@@ -7,21 +7,59 @@ use subc_protocol::Principal;
 use crate::bash_background::registry::BgTaskRegistry;
 use crate::protocol::Response;
 
+const ID: &str = "management-bash-kill-scope";
+
 /// The operation name for stopping shell tasks owned by a scope.
 pub const BASH_KILL_SCOPE_OPERATION: &str = "bash.kill_scope";
 
-/// Stop a cancelled worker's bash tasks without revoking its scope.
-///
-/// Only the tasks held by `registries` are stopped. The module's frame loop
-/// uses [`handle_bash_kill_scope_with_saved_tasks`] so tasks saved by an
-/// earlier module instance are stopped as well.
-#[cfg(all(test, unix))]
-pub(crate) fn handle_bash_kill_scope(
-    params: Value,
-    principal: Option<&Principal>,
-    registries: &[BgTaskRegistry],
-) -> Response {
-    handle_bash_kill_scope_with_saved_tasks(params, principal, registries, None)
+/// A call that takes longer than this is logged with the time of each step.
+const SLOW_CALL: Duration = Duration::from_secs(2);
+
+/// How long each step of one `bash.kill_scope` call took. The caller gives up
+/// on a slow call, and then only the log can say what it was waiting for.
+pub struct KillScopeSteps {
+    began: Instant,
+    marked: Instant,
+    steps: Vec<(&'static str, Duration)>,
+}
+
+impl KillScopeSteps {
+    /// Starts the clock of a call that arrived at `began`.
+    pub fn since(began: Instant) -> Self {
+        Self {
+            began,
+            marked: began,
+            steps: Vec::new(),
+        }
+    }
+
+    /// Ends the step that ran since the previous mark.
+    pub fn mark(&mut self, step: &'static str) {
+        let now = Instant::now();
+        self.steps
+            .push((step, now.saturating_duration_since(self.marked)));
+        self.marked = now;
+    }
+
+    fn log_if_slow(&self, scope: &subc_protocol::scope::ScopeStamp, response: &Response) {
+        let total = self.began.elapsed();
+        if total <= SLOW_CALL {
+            return;
+        }
+        let steps = self
+            .steps
+            .iter()
+            .map(|(step, took)| format!(" {step}_ms={}", took.as_millis()))
+            .collect::<String>();
+        crate::slog_info!(
+            "slow bash.kill_scope: total_ms={} ref={:?} epoch={} success={} killed={}{steps}",
+            total.as_millis(),
+            scope.scope_ref,
+            scope.scope_epoch,
+            response.success,
+            response.data["killed"].as_array().map_or(0, Vec::len),
+        );
+    }
 }
 
 /// Stop a cancelled worker's bash tasks without revoking its scope, including
@@ -34,14 +72,18 @@ pub(crate) fn handle_bash_kill_scope(
 /// a later replay: a project may never bind again, and until it does nothing
 /// would enforce even the task's own time limit. Each such task is marked
 /// `from_saved_record` in the reply. If a saved task of this scope cannot be
-/// recovered, the reply is an error naming it, never a completed stop.
-pub fn handle_bash_kill_scope_with_saved_tasks(
+/// recovered, the reply is an error naming it, never a completed stop. The
+/// same error code answers a call that came before the saved records were
+/// checked: it stops what is already known, and can be repeated.
+///
+/// `steps` holds the clock of the call, which runs since the call arrived.
+pub fn handle_bash_kill_scope_timed(
     params: Value,
     principal: Option<&Principal>,
     registries: &[BgTaskRegistry],
     saved_storage_root: Option<&Path>,
+    mut steps: KillScopeSteps,
 ) -> Response {
-    const ID: &str = "management-bash-kill-scope";
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Params {
@@ -58,10 +100,28 @@ pub fn handle_bash_kill_scope_with_saved_tasks(
             "bash.kill_scope requires the scope's owner",
         );
     }
+    let response = stop_scope(&params.scope, registries, saved_storage_root, &mut steps);
+    steps.log_if_slow(&params.scope, &response);
+    response
+}
+
+fn stop_scope(
+    scope: &subc_protocol::scope::ScopeStamp,
+    registries: &[BgTaskRegistry],
+    saved_storage_root: Option<&Path>,
+    steps: &mut KillScopeSteps,
+) -> Response {
     let (recovered, recovery_errors) = match saved_storage_root {
-        Some(root) => BgTaskRegistry::recover_saved_scope_tasks(root, &params.scope, registries),
+        Some(root) => {
+            let (recovered, errors, scan) =
+                BgTaskRegistry::recover_saved_scope_tasks(root, scope, registries);
+            steps.steps.push(("saved_scan", scan));
+            steps.marked += scan;
+            (recovered, errors)
+        }
         None => (Vec::new(), Vec::new()),
     };
+    steps.mark("saved_records");
     #[cfg(all(test, unix))]
     if let Some(root) = saved_storage_root {
         saved_recovery_gate::pass(root, saved_recovery_gate::Point::AfterRecovery);
@@ -83,7 +143,7 @@ pub fn handle_bash_kill_scope_with_saved_tasks(
     // and be skipped by both.
     let mut members = Vec::with_capacity(all_registries.len());
     for (registry, _) in &all_registries {
-        match registry.begin_scope_pause(&params.scope) {
+        match registry.begin_scope_pause(scope) {
             Ok(set) => members.push(set),
             Err(error) => {
                 kill_error.get_or_insert(error);
@@ -91,6 +151,7 @@ pub fn handle_bash_kill_scope_with_saved_tasks(
             }
         }
     }
+    steps.mark("begin_pause");
     'passes: for remote in [false, true] {
         if kill_error.is_some() {
             break;
@@ -104,13 +165,19 @@ pub fn handle_bash_kill_scope_with_saved_tasks(
             #[cfg(all(test, unix))]
             observe_remote_pause(RemotePauseEvent::Deadline(deadline));
         }
+        // Each registry is stopped on a thread of its own. Most of a hundred
+        // open projects hold nothing of this scope, and starting a thread
+        // for each of them took longer than the rest of the call.
         let stopped = crate::bash_background::registry::stop_tasks_in_parallel(
-            all_registries.iter().zip(&members),
+            all_registries
+                .iter()
+                .zip(&members)
+                .filter(|((registry, _), _)| registry.holds_scope_tasks(scope)),
             |((registry, from_saved_record), members)| {
                 (
                     registry,
                     from_saved_record,
-                    registry.pause_scope(&params.scope, remote, members),
+                    registry.pause_scope(scope, remote, members),
                 )
             },
         );
@@ -132,6 +199,7 @@ pub fn handle_bash_kill_scope_with_saved_tasks(
                 }
             }
         }
+        steps.mark(if remote { "stop_remote" } else { "stop_local" });
     }
     // Remote tasks these registries restored themselves have no worker yet.
     // (A task a project's replay restored first keeps that project's worker,
@@ -151,6 +219,7 @@ pub fn handle_bash_kill_scope_with_saved_tasks(
                 Some(registry.wait_owner_pause_cancel(&task.task_id, &task.session_id, deadline));
         }
     }
+    steps.mark("remote_replies");
     // Never report the pause done while a task it covers could still run.
     if kill_error.is_none() {
         let running = all_registries
@@ -174,6 +243,7 @@ pub fn handle_bash_kill_scope_with_saved_tasks(
     for registry in &recovered {
         registry.detach();
     }
+    steps.mark("detach");
     let mut speech_databases = all_registries
         .iter()
         .filter_map(|(registry, _)| registry.speech_database_path())
@@ -186,10 +256,11 @@ pub fn handle_bash_kill_scope_with_saved_tasks(
     }
     let queued = speech_databases.into_iter().try_fold(0_u64, |total, path| {
         crate::gh_shim_speech::store::Store::new(path)
-            .pending_legacy_for_scope(&params.scope)
+            .pending_legacy_for_scope(scope)
             .ok()
             .map(|count| total.saturating_add(count))
     });
+    steps.mark("queued_writes");
     let warning = match queued {
         Some(count) if count > 0 => Some(super::bash_kill::queued_writes_warning(count)),
         None => Some("bot_writes_already_queued: writes already queued for this scope may still post; the pending count could not be read.".to_string()),
@@ -223,6 +294,33 @@ pub fn handle_bash_kill_scope_with_saved_tasks(
         data["bot_writes_already_queued"] = json!(queued.unwrap());
     }
     Response::success(ID, data)
+}
+
+/// Stop only the tasks held by `registries`.
+#[cfg(all(test, unix))]
+pub(crate) fn handle_bash_kill_scope(
+    params: Value,
+    principal: Option<&Principal>,
+    registries: &[BgTaskRegistry],
+) -> Response {
+    handle_bash_kill_scope_with_saved_tasks(params, principal, registries, None)
+}
+
+/// [`handle_bash_kill_scope_timed`] for a call that arrives now.
+#[cfg(all(test, unix))]
+pub(crate) fn handle_bash_kill_scope_with_saved_tasks(
+    params: Value,
+    principal: Option<&Principal>,
+    registries: &[BgTaskRegistry],
+    saved_storage_root: Option<&Path>,
+) -> Response {
+    handle_bash_kill_scope_timed(
+        params,
+        principal,
+        registries,
+        saved_storage_root,
+        KillScopeSteps::since(Instant::now()),
+    )
 }
 
 #[cfg(all(test, unix))]

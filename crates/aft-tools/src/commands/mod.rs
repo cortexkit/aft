@@ -1,4 +1,6 @@
 pub mod apply_patch;
+#[cfg(test)]
+mod ast_meta_variable_tests;
 pub mod ast_replace;
 pub mod ast_scope;
 pub mod ast_search;

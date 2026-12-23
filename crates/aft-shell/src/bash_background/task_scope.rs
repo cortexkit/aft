@@ -550,7 +550,7 @@ mod linux {
         let mut command = Command::new(executable);
         // Use only the session endpoint for the user manager, not daemon credentials.
         command.env_clear().env("PATH", "/usr/bin:/bin");
-        for key in ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"] {
+        for key in super::super::scope_start::SESSION_KEYS {
             if let Some(value) = std::env::var_os(key) {
                 command.env(key, value);
             }

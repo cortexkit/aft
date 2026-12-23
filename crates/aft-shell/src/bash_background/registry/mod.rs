@@ -160,6 +160,7 @@ mod composition;
 mod git_blob;
 mod recovered_output;
 mod saved_delivery;
+mod saved_task_scan;
 mod session_stop;
 use session_stop::scope_remote_cancel;
 pub use session_stop::{SessionStopEntry, SessionStopKind, SessionStopOutcome, SessionStopTask};
@@ -1091,6 +1092,7 @@ mod promotion;
 pub use completion_listener::BgCompletion;
 #[path = "../poll_artifacts.rs"]
 mod poll_artifacts;
+pub use poll_artifacts::WaitCaptureStamp;
 #[path = "../scratch_retention.rs"]
 mod scratch_retention;
 #[path = "../shell_registry.rs"]
@@ -2108,6 +2110,9 @@ use read_only_status::{push_read_only_note, source_read_only_note_for};
 #[path = "../spawn_tests.rs"]
 mod spawn_tests;
 
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../scope_start_tests.rs"]
+mod scope_start_tests;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "../task_scope_tests.rs"]
 mod task_scope_tests;

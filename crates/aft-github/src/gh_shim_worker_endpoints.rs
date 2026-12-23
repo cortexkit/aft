@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 
 const PREFIX: &str = ".gh-broker-generation-";
+const NAMESPACE_LOCK: &str = ".gh-broker-namespace.lock";
 
 struct NamespaceLock(File);
 impl Drop for NamespaceLock {
@@ -29,7 +30,7 @@ fn lock_namespace(root: &Path) -> io::Result<NamespaceLock> {
         .create(true)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(root.join(".gh-broker-namespace.lock"))?;
+        .open(root.join(NAMESPACE_LOCK))?;
     if file.metadata()?.uid() != unsafe { libc::geteuid() } {
         return Err(io::Error::other("broker namespace lock owner mismatch"));
     }
@@ -299,6 +300,49 @@ fn unlink_registration(root: &Path, registration: &Registration) -> io::Result<(
         fs::remove_file(path)?;
     }
     Ok(())
+}
+
+/// Clear the records of dead generations out of a namespace that this version
+/// makes no new endpoints in, and the lock file with the last of them, so its
+/// folder can be removed. Never creates anything and never waits: a namespace
+/// that is busy or still has a live generation is left for a later call.
+#[doc(hidden)]
+pub fn retire_namespace(root: &Path) -> io::Result<()> {
+    let _root = private_dir(root)?;
+    let path = root.join(NAMESPACE_LOCK);
+    let file = match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if file.metadata()?.uid() != unsafe { libc::geteuid() } {
+        return Err(io::Error::other("broker namespace lock owner mismatch"));
+    }
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let error = io::Error::last_os_error();
+        return if error.kind() == io::ErrorKind::WouldBlock {
+            Ok(())
+        } else {
+            Err(error)
+        };
+    }
+    let _namespace = NamespaceLock(file);
+    reclaim_dead(root)?;
+    for entry in fs::read_dir(root)? {
+        if entry?
+            .file_name()
+            .as_encoded_bytes()
+            .starts_with(PREFIX.as_bytes())
+        {
+            return Ok(());
+        }
+    }
+    fs::remove_file(path)
 }
 
 fn reclaim_dead(root: &Path) -> io::Result<()> {

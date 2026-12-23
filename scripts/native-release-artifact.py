@@ -39,6 +39,13 @@ def manifest_digest() -> str:
     return hashlib.sha256(blob).hexdigest()
 
 
+def target_rustflags(target: str) -> list[str]:
+    """The release's extra compiler flags, without the build machine's folder names."""
+    flags = os.environ.get(f"CARGO_TARGET_{target.upper().replace('-', '_')}_RUSTFLAGS", "").split()
+    remap = "--remap-path-prefix="
+    return [f"{remap}*={flag.rpartition('=')[2]}" if flag.startswith(remap) else flag for flag in flags]
+
+
 def facts(target: str) -> dict:
     rust = output("rustc", "--version", "--verbose")
     version = rust.splitlines()[0].split()[1]
@@ -48,7 +55,8 @@ def facts(target: str) -> dict:
     return {"schema": 1, "git_sha": output("git", "rev-parse", "HEAD"), "profile": "release",
             "target": target or host, "rust_version": version, "rust_verbose": rust,
             "package_version": package["version"], "profile_manifest_sha256": manifest_digest(),
-            "env": {name: os.environ.get(name, "") for name in ENV_KEYS}}
+            "env": {name: os.environ.get(name, "") for name in ENV_KEYS},
+            "target_rustflags": target_rustflags(target or host)}
 
 
 def release_dir(target: str) -> Path:
@@ -117,25 +125,57 @@ def verify_binary(data: dict, executable: Path, dsym: Path | None = None) -> Non
             raise ValueError("native release MXC launcher checksum mismatch")
 
 
-def unpack_published(archive: Path, target: str, executable: Path, dsym: Path | None) -> None:
-    # Publication runs on Linux even for macOS and Windows artifacts. It checks
-    # release identity and bytes without requiring the producer's Rust compiler.
-    with tempfile.TemporaryDirectory(prefix="aft-release-") as temp:
+def extract_verified(archive: Path, target: str, root: Path, want_dsym: bool = False) -> tuple[dict, Path, Path | None]:
+    """Extract a binary bundle and check release identity and bytes without the producer's Rust compiler."""
+    safe_extract(archive, root, ("target", "native-release-manifest.json", "native-release-dsym.zip"))
+    data = json.loads((root / "native-release-manifest.json").read_text())
+    expected = {"schema": 1, "git_sha": output("git", "rev-parse", "HEAD"),
+                "profile": "release", "target": target,
+                "profile_manifest_sha256": manifest_digest()}
+    for name, value in expected.items():
+        if data.get(name) != value:
+            raise ValueError(f"release artifact mismatch: {name}")
+    filename = "aft.exe" if target.endswith("windows-msvc") else "aft"
+    source = root / "target" / target / "release" / filename
+    if not source.exists():
+        source = root / "target/release" / filename
+    debug = root / "native-release-dsym.zip" if data.get("dsym_sha256") or want_dsym else None
+    verify_binary(data, source, debug)
+    return data, source, debug
+
+
+def pack_signed(archive: Path, target: str, signed: Path, destination: Path) -> None:
+    """Replace the binary in a build's bundle with its signed copy.
+
+    Signing changes only the signature, so everything the build recorded about
+    itself (commit, compiler, profile, dSYM) still holds and is kept as it was.
+    """
+    with tempfile.TemporaryDirectory(prefix="aft-signed-") as temp:
         root = Path(temp)
-        safe_extract(archive, root, ("target", "native-release-manifest.json", "native-release-dsym.zip"))
-        data = json.loads((root / "native-release-manifest.json").read_text())
-        expected = {"schema": 1, "git_sha": output("git", "rev-parse", "HEAD"),
-                    "profile": "release", "target": target,
-                    "profile_manifest_sha256": manifest_digest()}
-        for name, value in expected.items():
-            if data.get(name) != value:
-                raise ValueError(f"release artifact mismatch: {name}")
-        filename = "aft.exe" if target.endswith("windows-msvc") else "aft"
-        source = root / "target" / target / "release" / filename
-        if not source.exists():
-            source = root / "target/release" / filename
-        debug = root / "native-release-dsym.zip" if data.get("dsym_sha256") or dsym else None
-        verify_binary(data, source, debug)
+        data, source, debug = extract_verified(archive, target, root)
+        if not data.get("rust_version") or not data.get("rust_verbose"):
+            raise ValueError("release artifact does not record its Rust version")
+        unsigned = data["binary_sha256"]
+        shutil.copyfile(signed, source)
+        source.chmod(0o755)
+        data["binary_sha256"] = digest(source)
+        if data["binary_sha256"] == unsigned:
+            raise ValueError("signing left the release binary unchanged")
+        # Lets anyone trace the published bytes back to the build's output.
+        data["build_binary_sha256"] = unsigned
+        manifest = root / "native-release-manifest.json"
+        manifest.write_text(json.dumps(data, indent=2) + "\n")
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        with tarfile.open(destination, "w") as bundle:
+            for path in (manifest, source, *([debug] if debug else [])):
+                bundle.add(path, arcname=path.relative_to(root).as_posix())
+    print(f"Signed release binary SHA256 {data['binary_sha256']} replaces {unsigned} from {data['git_sha']} / {target} / Rust {data['rust_version']}")
+
+
+def unpack_published(archive: Path, target: str, executable: Path, dsym: Path | None) -> None:
+    # Signing and publication run on machines without the producer's compiler.
+    with tempfile.TemporaryDirectory(prefix="aft-release-") as temp:
+        data, source, debug = extract_verified(archive, target, Path(temp), dsym is not None)
         executable.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source, executable)
         if target.endswith("windows-msvc"):
@@ -150,12 +190,18 @@ def unpack_published(archive: Path, target: str, executable: Path, dsym: Path | 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("pack-library", "unpack-library", "pack-binary", "unpack-binary", "verify-binary", "unpack-published"))
+    parser.add_argument("mode", choices=("pack-library", "unpack-library", "pack-binary", "unpack-binary", "verify-binary", "unpack-published", "pack-signed"))
     parser.add_argument("--archive", type=Path, required=True)
     parser.add_argument("--target", default="")
     parser.add_argument("--dsym", type=Path)
     parser.add_argument("--binary", type=Path)
+    parser.add_argument("--output", type=Path, help="where pack-signed writes the new bundle")
     args = parser.parse_args()
+    if args.mode == "pack-signed":
+        if not args.target or args.binary is None or args.output is None:
+            parser.error("pack-signed requires --target, --binary and --output")
+        pack_signed(args.archive, args.target, args.binary, args.output)
+        return
     if args.mode == "unpack-published":
         if not args.target or args.binary is None:
             parser.error("unpack-published requires --target and --binary")
@@ -216,6 +262,9 @@ def main() -> None:
         if data.get("kind") != expected_kind:
             raise ValueError("native release artifact has the wrong build stage")
         if expected_kind == "library":
+            # Only another build cares; a job that tests a program sets no flags.
+            if data.get("target_rustflags", []) != target_rustflags(data["target"]):
+                raise ValueError("release artifact mismatch: target_rustflags")
             if not data.get("library_outputs"):
                 raise ValueError("native release library artifact has no compiled output")
             for name, checksum in data["library_outputs"].items():

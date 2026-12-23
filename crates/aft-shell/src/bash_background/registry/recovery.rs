@@ -90,7 +90,7 @@ pub(super) fn skip_refused_task(task_id: &str, operation: &str, error: &std::io:
 /// The record's bytes were never seen: a permission, I/O or descriptor error
 /// says nothing about whether the task is damaged. The other kinds mean the
 /// record is absent, was read and is wrong, or has the wrong file type.
-fn record_read_failed(error: &std::io::Error) -> bool {
+pub(super) fn record_read_failed(error: &std::io::Error) -> bool {
     use std::io::ErrorKind;
     #[cfg(unix)]
     if error.kind() == std::io::Error::from_raw_os_error(libc::ELOOP).kind() {

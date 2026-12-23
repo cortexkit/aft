@@ -361,7 +361,9 @@ describe("loadAftConfig", () => {
       XDG_CONFIG_HOME: fixture.xdgConfigHome,
     });
     expect(JSON.parse(loaded.stdout).format_on_edit).toBe(true);
-    expect(loaded.stderr).toContain("Discarded invalid configuration section: inspect");
+    expect(loaded.stderr).toContain(
+      "Ignored the setting inspect (inspect.categories.diagnostics: ",
+    );
   });
 
   test("unrelated unknown user keys retain warning and partial-load behavior", () => {
@@ -1228,7 +1230,9 @@ describe("loadAftConfig", () => {
       formatter: { typescript: "biome" },
     });
     expect(result.stderr).toContain("Config validation error in");
-    expect(result.stderr).toContain("Partial config loaded — invalid sections skipped");
+    expect(result.stderr).toContain("Ignored the setting format_on_edit (format_on_edit: ");
+    expect(result.stderr).toContain("Ignored the setting checker (checker.typescript: ");
+    expect(result.stderr).toContain("The rest of the config file still applies.");
   });
 
   test("bash.env keeps the user map and carries the project map separately", () => {
@@ -2454,7 +2458,8 @@ describe("loadAftConfig", () => {
     const config = JSON.parse(result.stdout) as Record<string, unknown>;
     expect(config.bridge).toBeUndefined();
     expect(config.format_on_edit).toBe(true);
-    expect(result.stderr).toContain("Partial config loaded");
+    expect(result.stderr).toContain("Ignored the setting bridge (bridge.request_timeout_ms: ");
+    expect(result.stderr).toContain("The rest of the config file still applies.");
   });
 });
 
@@ -2509,7 +2514,7 @@ test("harness block keeps its rest when a formatter pair is refused", () => {
   expect(loaded.stderr).toContain("formatter.rust");
 });
 
-test("non-object formatter value keeps the section-drop notice", () => {
+test("non-object formatter value is ignored whole and named", () => {
   const fixture = createConfigFixture();
   writeFileSync(fixture.userConfigPath, JSON.stringify({ formatter: 42, checker: { go: "go" } }));
   const loaded = runConfigLoader(fixture.projectDirectory, {
@@ -2519,7 +2524,7 @@ test("non-object formatter value keeps the section-drop notice", () => {
   const config = JSON.parse(loaded.stdout);
   expect(config.formatter).toBeUndefined();
   expect(config.checker).toEqual({ go: "go" });
-  expect(loaded.stderr).toContain("Discarded invalid configuration section: formatter");
+  expect(loaded.stderr).toContain("Ignored the setting formatter (formatter: ");
 });
 
 test("harness block emptied by refusal does not clear the file's formatters", () => {
@@ -2538,8 +2543,9 @@ test("harness block emptied by refusal does not clear the file's formatters", ()
   const config = JSON.parse(loaded.stdout);
   expect(config.formatter).toEqual({ rust: "none", python: "ruff" });
   expect(config.validate_on_edit).toBe("syntax");
-  expect(loaded.stderr).toContain("formatter.rust");
-  expect(loaded.stderr).toContain("Recovered harness blocks");
+  // The block survives, so the warning names the pair and not the block.
+  expect(loaded.stderr).toContain('Ignored harnesses.opencode.formatter.rust = "nixfmt": ');
+  expect(loaded.stderr).not.toContain("Ignored the setting harnesses");
 });
 
 test("explicitly empty harness formatter block still clears", () => {
@@ -2580,19 +2586,17 @@ test("harness block with a non-refusal invalid formatter value is dropped whole"
   const config = JSON.parse(loaded.stdout);
   expect(config.formatter).toEqual({ go: "gofmt" });
   expect(config.validate_on_edit).toBeUndefined();
-  // The dropped block must still say why, like the generic branch does. The
-  // summary line itself must carry the issue, not just the earlier file-level
-  // validation warning.
-  expect(loaded.stderr).toContain("Discarded invalid configuration section: harnesses");
-  expect(loaded.stderr).toMatch(
-    /invalid sections skipped: harnesses: dropped opencode — refused or invalid block \(opencode: harnesses\.opencode\.formatter\.rust: /,
+  // The line about the ignored block must say why by itself, not only the
+  // earlier validation warning about the whole file.
+  expect(loaded.stderr).toContain(
+    "Ignored the setting harnesses.opencode (harnesses.opencode.formatter.rust: ",
   );
 });
 
-test("top-level formatter map with a non-refusal invalid value keeps the whole-section drop", () => {
+test("top-level formatter map with a non-refusal invalid value is ignored whole", () => {
   // Parity with the Rust resolver: recovery is only for refused nixfmt pairs.
   // A refused pair plus an enum-invalid value (or garbage alone) drops the
-  // whole section with the standard notice instead of rescuing valid entries.
+  // whole map with the usual warning instead of rescuing valid entries.
   for (const formatter of [
     { rust: "nixfmt", go: "not-a-tool" },
     { go: "gofmt", other: "garbage" },
@@ -2605,8 +2609,7 @@ test("top-level formatter map with a non-refusal invalid value keeps the whole-s
     });
     const config = JSON.parse(loaded.stdout);
     expect(config.formatter).toBeUndefined();
-    expect(loaded.stderr).toContain("Discarded invalid configuration section: formatter");
-    // The summary must name the offending keys, like the generic branch does.
-    expect(loaded.stderr).toContain("formatter: formatter.");
+    // The warning must name the offending keys.
+    expect(loaded.stderr).toContain("Ignored the setting formatter (formatter.");
   }
 });

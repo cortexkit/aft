@@ -44,6 +44,7 @@ fn deferred_poll_interval_cache_tracks_registration_and_removal() {
         root,
         session_id: "session".into(),
         bare_name: "inspect".into(),
+        watch: None,
         format_context: crate::subc_format::FormatContext::default(),
         bind_trust: BindTrust::FirstParty,
         pending: PendingResponse::polling(

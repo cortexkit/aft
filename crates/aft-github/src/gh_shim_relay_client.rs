@@ -20,6 +20,7 @@ use subc_client_rs::{CallError, CallOptions, CloseRouteOptions, ConsumerOptions,
 use subc_protocol::manifest::ProviderRole;
 use subc_protocol::{BindIdentity, RouteTarget};
 
+use super::live_owners::OwnerSource;
 use super::{
     gh_session_id, governed_seam_state, governed_wire_request, render_applied_state,
     render_governed_response, seam_state, write_last_probe_silently, write_seam_state,
@@ -825,27 +826,7 @@ pub(super) fn compare_bindings(
     manifest: &BTreeMap<String, String>,
     reply: &Value,
 ) -> Result<u64, String> {
-    // plexus answers bindings.read as `{"result": {...}}` or `{"error": {"code"}}`;
-    // accept the bare body too, so a reply without the wrapper still parses.
-    if let Some(code) = reply
-        .get("error")
-        .and_then(|error| error.get("code"))
-        .and_then(Value::as_str)
-    {
-        return Err(format!("plexus refused the bindings read: {code}"));
-    }
-    let reply = reply
-        .get("result")
-        .filter(|result| result.get("repo_binding_generation").is_some())
-        .unwrap_or(reply);
-    let generation = reply
-        .get("repo_binding_generation")
-        .and_then(Value::as_u64)
-        .ok_or_else(|| "plexus's bindings read had no repo_binding_generation".to_string())?;
-    let rows = reply
-        .get("bindings")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "plexus's bindings read had no bindings list".to_string())?;
+    let (generation, rows) = bindings_read_rows(reply)?;
     let mut plexus = BTreeMap::new();
     for row in rows {
         let (Some(repository), Some(agent)) = (
@@ -881,6 +862,75 @@ pub(super) fn compare_bindings(
         render_bindings(&manifest_view),
         render_bindings(&plexus),
     ))
+}
+
+/// The generation and rows of a bindings read.
+fn bindings_read_rows(reply: &Value) -> Result<(u64, &Vec<Value>), String> {
+    // plexus answers bindings.read as `{"result": {...}}` or `{"error": {"code"}}`;
+    // accept the bare body too, so a reply without the wrapper still parses.
+    if let Some(code) = reply
+        .get("error")
+        .and_then(|error| error.get("code"))
+        .and_then(Value::as_str)
+    {
+        return Err(format!("plexus refused the bindings read: {code}"));
+    }
+    let reply = reply
+        .get("result")
+        .filter(|result| result.get("repo_binding_generation").is_some())
+        .unwrap_or(reply);
+    let generation = reply
+        .get("repo_binding_generation")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "plexus's bindings read had no repo_binding_generation".to_string())?;
+    let rows = reply
+        .get("bindings")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "plexus's bindings read had no bindings list".to_string())?;
+    Ok((generation, rows))
+}
+
+/// Check a bindings read while Service Connections decides who owns a
+/// repository. The daemon asked for the agent of this command's session, so
+/// rows of another agent mean the target belongs to a bot this session is not.
+pub(super) fn check_live_bindings(agent_id: &str, reply: &Value) -> Result<u64, RouteOutcome> {
+    let mismatch = |text: String| RouteOutcome::RelayRefusal {
+        code: "binding_view_mismatch".to_string(),
+        text,
+    };
+    let (generation, rows) = bindings_read_rows(reply).map_err(mismatch)?;
+    let mut seen = std::collections::BTreeSet::new();
+    let field = |row: &Value, name: &str| {
+        row.get(name)
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    };
+    for row in rows {
+        let (Some(repository), Some(agent), Some(_)) = (
+            field(row, "repository"),
+            field(row, "agent_id"),
+            field(row, "app_handle_id"),
+        ) else {
+            return Err(mismatch(
+                "plexus's bindings read had a malformed row".to_string(),
+            ));
+        };
+        if agent != agent_id {
+            return Err(daemon_refusal(
+                "agent_identity_conflict",
+                "scope",
+                "",
+                &RefusalFacts::default(),
+            ));
+        }
+        if !seen.insert(repository.to_ascii_lowercase()) {
+            return Err(mismatch(format!(
+                "plexus's bindings read named {repository} twice; governed writes stay refused until Service Connections lists it once"
+            )));
+        }
+    }
+    Ok(generation)
 }
 
 fn new_nonce() -> String {
@@ -1209,12 +1259,19 @@ impl<Io: ExchangeIo> Exchange<'_, Io> {
                 ),
             });
         }
-        let generation = compare_bindings(&manifest.bindings, &reply).map_err(|text| {
-            RouteOutcome::RelayRefusal {
-                code: "binding_view_mismatch".to_string(),
-                text,
+        let generation = match manifest.owner_source {
+            OwnerSource::SignedList => {
+                compare_bindings(&manifest.bindings, &reply).map_err(|text| {
+                    RouteOutcome::RelayRefusal {
+                        code: "binding_view_mismatch".to_string(),
+                        text,
+                    }
+                })?
             }
-        })?;
+            OwnerSource::ServiceConnections | OwnerSource::Unreadable => {
+                check_live_bindings(agent_id, &reply)?
+            }
+        };
         Ok(BindingsCheck {
             manifest_version: manifest.manifest_version,
             repo_binding_generation: generation,

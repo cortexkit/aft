@@ -1,5 +1,5 @@
 {
-  "attribution": "Task definitions vendored from Vera (https://github.com/microsoft/Vera) eval/tasks at the local checkout used for this benchmark. Metric formulas in metrics.py mirror Vera/eval/src/metrics.rs and are implemented independently for AFT.",
+  "attribution": "Task definitions vendored from Vera (https://github.com/VeraTools/vera, MIT, Copyright (c) 2026 lemon07r; see ../THIRD-PARTY-NOTICES.txt) eval/tasks at commit 82e92c34a6. Metric formulas in metrics.py mirror Vera/eval/src/metrics.rs and are implemented independently for AFT.",
   "source": "Vera/eval/tasks/*.json",
   "task_count": 21,
   "tasks": [
