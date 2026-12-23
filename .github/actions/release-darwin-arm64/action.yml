@@ -17,6 +17,10 @@ runs:
         python-version: "3.14"
 
     - uses: dtolnay/rust-toolchain@stable
+    # Before the caches, whose keys depend on these compiler flags.
+    - name: Hide build machine paths
+      shell: bash
+      run: python3 scripts/release-build-paths.py configure --target aarch64-apple-darwin
 
     - name: Check CMake for wasm-grammars
       shell: bash
@@ -58,6 +62,9 @@ runs:
     - name: Strip binary
       shell: bash -e {0}
       run: strip target/release/aft
+    - name: Check for build machine paths
+      shell: bash
+      run: python3 scripts/release-build-paths.py check target/release/aft
 
     # This signature is temporary: this machine also runs other jobs, so the
     # Developer ID certificate never comes here and the release's signing job

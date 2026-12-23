@@ -39,6 +39,13 @@ def manifest_digest() -> str:
     return hashlib.sha256(blob).hexdigest()
 
 
+def target_rustflags(target: str) -> list[str]:
+    """The release's extra compiler flags, without the build machine's folder names."""
+    flags = os.environ.get(f"CARGO_TARGET_{target.upper().replace('-', '_')}_RUSTFLAGS", "").split()
+    remap = "--remap-path-prefix="
+    return [f"{remap}*={flag.rpartition('=')[2]}" if flag.startswith(remap) else flag for flag in flags]
+
+
 def facts(target: str) -> dict:
     rust = output("rustc", "--version", "--verbose")
     version = rust.splitlines()[0].split()[1]
@@ -48,7 +55,8 @@ def facts(target: str) -> dict:
     return {"schema": 1, "git_sha": output("git", "rev-parse", "HEAD"), "profile": "release",
             "target": target or host, "rust_version": version, "rust_verbose": rust,
             "package_version": package["version"], "profile_manifest_sha256": manifest_digest(),
-            "env": {name: os.environ.get(name, "") for name in ENV_KEYS}}
+            "env": {name: os.environ.get(name, "") for name in ENV_KEYS},
+            "target_rustflags": target_rustflags(target or host)}
 
 
 def release_dir(target: str) -> Path:
@@ -254,6 +262,9 @@ def main() -> None:
         if data.get("kind") != expected_kind:
             raise ValueError("native release artifact has the wrong build stage")
         if expected_kind == "library":
+            # Only another build cares; a job that tests a program sets no flags.
+            if data.get("target_rustflags", []) != target_rustflags(data["target"]):
+                raise ValueError("release artifact mismatch: target_rustflags")
             if not data.get("library_outputs"):
                 raise ValueError("native release library artifact has no compiled output")
             for name, checksum in data["library_outputs"].items():

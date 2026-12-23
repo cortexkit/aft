@@ -249,6 +249,11 @@ jobs:
     runs-on: ubuntu-latest
     # v0.62.0/v0.63.3/v0.63.4: 19.9/19.9/27.2 min; over twice the peak.
     timeout-minutes: 60
+    env:
+      # The build container's fixed folders. Its Cargo home and toolchain are
+      # already /cargo and /rust, the names that the other platforms' builds
+      # get from release-build-paths.py. cross hands CARGO_* variables over.
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: --remap-path-prefix=/project=/aft --remap-path-prefix=/target=/aft/out
     outputs:
       rust_version: ${{ steps.rust-version.outputs.version }}
     steps:
@@ -318,6 +323,8 @@ jobs:
           sudo apt-get install --no-install-recommends -y -o Acquire::Retries=5 binutils-aarch64-linux-gnu
       - name: Split and verify Linux debug symbols
         run: python3 scripts/release-debug-symbols.py linux --binary target/aarch64-unknown-linux-gnu/release/aft --objcopy aarch64-linux-gnu-objcopy --archive release-debug/aft-linux-arm64-debug.zip
+      - name: Check for build machine paths
+        run: python3 scripts/release-build-paths.py check target/aarch64-unknown-linux-gnu/release/aft --also /target/aarch64-unknown-linux-gnu --also /project/crates
       - name: Record shipped Rust version
         id: rust-version
         shell: bash
@@ -344,6 +351,11 @@ jobs:
     runs-on: ubuntu-latest
     # v0.62.0/v0.63.3/v0.63.4: 16.0/25.4/22.1 min; over twice the peak.
     timeout-minutes: 60
+    env:
+      # The build container's fixed folders. Its Cargo home and toolchain are
+      # already /cargo and /rust, the names that the other platforms' builds
+      # get from release-build-paths.py. cross hands CARGO_* variables over.
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: --remap-path-prefix=/project=/aft --remap-path-prefix=/target=/aft/out
     outputs:
       rust_version: ${{ steps.bundle.outputs.rust_version }}
     steps:
@@ -398,6 +410,8 @@ jobs:
 
       - name: Split and verify Linux debug symbols
         run: python3 scripts/release-debug-symbols.py linux --binary target/x86_64-unknown-linux-gnu/release/aft --archive release-debug/aft-linux-x64-debug.zip
+      - name: Check for build machine paths
+        run: python3 scripts/release-build-paths.py check target/x86_64-unknown-linux-gnu/release/aft --also /target/x86_64-unknown-linux-gnu --also /project/crates
       - uses: actions/upload-artifact@v4
         with:
           name: linux-x64-debug
@@ -455,6 +469,11 @@ jobs:
           toolchain: stable-aarch64-pc-windows-msvc
           targets: aarch64-pc-windows-msvc
           components: llvm-tools
+
+      # Before the caches, whose keys depend on these compiler flags.
+      - name: Hide build machine paths
+        shell: pwsh
+        run: python scripts/release-build-paths.py configure --target aarch64-pc-windows-msvc
 
       - name: Check CMake for wasm-grammars
         shell: bash
@@ -565,6 +584,10 @@ jobs:
         shell: pwsh
         run: python scripts/check-windows-crt.py target/aarch64-pc-windows-msvc/release/aft.exe target/aarch64-pc-windows-msvc/release/aft-mxc-launch.exe
 
+      - name: Check for build machine paths
+        shell: pwsh
+        run: python scripts/release-build-paths.py check target/aarch64-pc-windows-msvc/release/aft.exe target/aarch64-pc-windows-msvc/release/aft-mxc-launch.exe
+
       - name: Record shipped Rust version
         id: rust-version
         shell: bash
@@ -634,6 +657,11 @@ jobs:
         with:
           targets: x86_64-pc-windows-msvc
           components: llvm-tools
+
+      # Before the caches, whose keys depend on these compiler flags.
+      - name: Hide build machine paths
+        shell: pwsh
+        run: python scripts/release-build-paths.py configure --target x86_64-pc-windows-msvc
 
       - name: Check CMake for wasm-grammars
         shell: bash
@@ -709,6 +737,10 @@ jobs:
       - name: Check shipped Windows binaries for Visual C++ Redistributable imports
         shell: pwsh
         run: python scripts/check-windows-crt.py target/x86_64-pc-windows-msvc/release/aft.exe target/x86_64-pc-windows-msvc/release/aft-mxc-launch.exe
+
+      - name: Check for build machine paths
+        shell: pwsh
+        run: python scripts/release-build-paths.py check target/x86_64-pc-windows-msvc/release/aft.exe target/x86_64-pc-windows-msvc/release/aft-mxc-launch.exe
 
       - name: Bundle shipped Windows binary
         id: bundle

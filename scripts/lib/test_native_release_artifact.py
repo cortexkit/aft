@@ -231,6 +231,19 @@ class NativeReleaseArtifactTests(unittest.TestCase):
                     self.pack_signed(archive, signed, root / "signed/release.tar")
                 self.assertFalse((root / "signed/release.tar").exists())
 
+    def test_build_facts_record_the_extra_compiler_flags_without_machine_folders(self):
+        variable = "CARGO_TARGET_X86_64_APPLE_DARWIN_RUSTFLAGS"
+        flags = "--remap-path-prefix=/Users/someone/.cargo=/cargo -C target-cpu=native"
+        with patch.dict(os.environ, {variable: flags}):
+            self.assertEqual(native.target_rustflags("x86_64-apple-darwin"),
+                             ["--remap-path-prefix=*=/cargo", "-C", "target-cpu=native"])
+            self.assertEqual(native.target_rustflags("aarch64-apple-darwin"), [])
+        # A library compiled with other flags must not be linked into this build.
+        with handoff() as (_, archive, _, _), \
+                patch.dict(os.environ, {"CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS": flags}):
+            with self.assertRaisesRegex(ValueError, "target_rustflags"):
+                unpack(archive)
+
     def test_exact_native_release_metadata_is_accepted(self):
         native.validate(facts(), facts())
 

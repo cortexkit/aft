@@ -1242,6 +1242,116 @@ class ReleaseMacSigningScriptTests(unittest.TestCase):
         self.assertEqual(self.credentials("remove").returncode, 0, "removing twice must not fail the job")
 
 
+class ReleaseBuildPathTests(unittest.TestCase):
+    """Shipped programs must not name the build machine's folders."""
+
+    FLAG = "--remap-path-prefix="
+    BUILDS = {
+        "build-linux-arm64": "aarch64-unknown-linux-gnu", "build-linux-x64": "x86_64-unknown-linux-gnu",
+        "build-win32-arm64": "aarch64-pc-windows-msvc", "build-win32-x64": "x86_64-pc-windows-msvc",
+        "release-darwin-arm64": "aarch64-apple-darwin", "release-darwin-x64": "x86_64-apple-darwin",
+    }
+
+    def setUp(self) -> None:
+        self.root = Path(__file__).resolve().parents[2]
+        self.script = self.root / "scripts/release-build-paths.py"
+        self.jobs = workflow_gates.parse_workflow(str(self.root / ".github/workflows/release.yml"))["jobs"]
+
+    def test_every_release_build_sets_the_names_before_compiling_and_checks_what_it_ships(self) -> None:
+        for name, target in self.BUILDS.items():
+            with self.subTest(build=name):
+                if name.startswith("release-"):
+                    steps = workflow_gates.parse_workflow(str(self.root / f".github/actions/{name}/action.yml"))["runs"]["steps"]
+                else:
+                    steps = self.jobs[name]["steps"]
+                runs = [step.get("run", "") for step in steps]
+                builds = [i for i, run in enumerate(runs) if re.search(r"\b(?:cargo|cross) (?:build|rustc)\b", run)]
+                self.assertTrue(builds)
+                variable = f"CARGO_TARGET_{target.upper().replace('-', '_')}_RUSTFLAGS"
+                if "linux" in target:
+                    env = self.jobs[name]["env"]
+                    self.assertEqual(env[variable], "--remap-path-prefix=/project=/aft --remap-path-prefix=/target=/aft/out")
+                else:
+                    configure = next(i for i, run in enumerate(runs) if run.endswith(f"release-build-paths.py configure --target {target}"))
+                    cache = next(i for i, step in enumerate(steps) if step.get("uses", "").startswith("Swatinem/rust-cache@"))
+                    self.assertLess(configure, cache, "the cache key must include the flags")
+                    self.assertLess(cache, builds[0])
+                check = next(i for i, run in enumerate(runs) if "release-build-paths.py check " in run)
+                self.assertGreater(check, builds[-1])
+                self.assertNotIn("if", steps[check])
+                programs = ["target/release/aft"] if name == "release-darwin-arm64" else [f"target/{target}/release/aft"]
+                if "windows" in target:
+                    programs = [f"target/{target}/release/aft.exe", f"target/{target}/release/aft-mxc-launch.exe"]
+                else:
+                    changed = [i for i, run in enumerate(runs) if run.startswith("strip ") or "release-debug-symbols.py" in run]
+                    self.assertGreater(check, max(changed))
+                self.assertEqual(runs[check].split(" check ")[1].split(" --also ")[0].split(), programs)
+                shipped = [i for i, step in enumerate(steps) if "pack-binary" in step.get("run", "")
+                           or step.get("with", {}).get("name") in ("linux-arm64", "win32-arm64")]
+                self.assertLess(check, min(shipped))
+
+    def test_only_release_builds_change_the_compiler_flags(self) -> None:
+        # The flags are part of every compiler-cache key.
+        for path in [*(self.root / ".github").rglob("*.y*ml"), self.root / ".cargo/config.toml", self.root / "Cargo.toml"]:
+            relative = path.relative_to(self.root).as_posix()
+            if relative == ".github/workflows/release.yml" or "/release-darwin-" in relative:
+                continue
+            text = path.read_text()
+            self.assertNotIn("release-build-paths", text, relative)
+            self.assertNotIn("remap-path-prefix", text, relative)
+
+    def run_script(self, home: Path, *args: str, **env: str) -> subprocess.CompletedProcess:
+        rustc = home / "bin/rustc"
+        rustc.parent.mkdir(parents=True, exist_ok=True)
+        rustc.write_text(f'#!/bin/sh\n[ "$*" = "--print sysroot" ] && echo "{home}/.rustup/toolchains/stable"\n')
+        rustc.chmod(0o755)
+        clean = {name: value for name, value in os.environ.items() if name not in ("CARGO_HOME", "AFT_CI_TARGET_DIR", "RUNNER_TEMP")}
+        return subprocess.run(
+            [sys.executable, self.script, *args], capture_output=True, text=True,
+            env={**clean, "HOME": str(home), "PATH": f"{home}/bin{os.pathsep}{os.environ['PATH']}", **env},
+        )
+
+    @unittest.skipIf(os.name == "nt", "uses a shebang stand-in for rustc")
+    def test_specific_folders_get_their_own_neutral_name(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            github_env = home / "github-env"
+            result = self.run_script(home, "configure", "--target", "aarch64-apple-darwin", GITHUB_ENV=str(github_env))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            name, _, value = github_env.read_text().strip().partition("=")
+            self.assertEqual(name, "CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS")
+            # rustc uses the last match, so the home folder must come first.
+            self.assertEqual(value.split(), [
+                f"{self.FLAG}{home}=/build", f"{self.FLAG}{self.root}=/aft",
+                f"{self.FLAG}{home}/.cargo=/cargo", f"{self.FLAG}{home}/.rustup/toolchains/stable=/rust",
+            ])
+            spaced = home / "with space"
+            spaced.mkdir()
+            result = self.run_script(spaced, "configure", "--target", "aarch64-apple-darwin", GITHUB_ENV=str(github_env))
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("no folder may contain one", result.stderr)
+
+    @unittest.skipIf(os.name == "nt", "uses a shebang stand-in for rustc")
+    def test_a_program_that_names_a_build_folder_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            clean, leaking = home / "clean", home / "leaking"
+            clean.write_bytes(b"\x00/cargo/registry/src/x/lib.rs\x00/rust/lib/rustlib/src\x00/aft/out/gen.rs\x00")
+            also = ("--also", "/target/x86_64-unknown-linux-gnu")
+            result = self.run_script(home, "check", str(clean), *also)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("no trace of", result.stdout)
+            for folder in (f"{home}/.cargo/registry/src/x/lib.rs", f"{home}/.rustup/toolchains/stable/lib",
+                           f"{self.root}/crates/aft/src/main.rs", "/target/x86_64-unknown-linux-gnu/release/build/gen.rs"):
+                with self.subTest(folder=folder):
+                    # No separator before the path: Rust stores strings back to back.
+                    leaking.write_bytes(clean.read_bytes() + b"message" + folder.encode() + b"\x00")
+                    result = self.run_script(home, "check", str(clean), str(leaking), *also)
+                    self.assertEqual(result.returncode, 1, result.stdout)
+                    self.assertIn(f"{leaking} names the build machine's folder", result.stderr)
+                    self.assertIn(folder, result.stderr)
+
+
 class CacheSaveRefGateTests(unittest.TestCase):
     """A main-only cache write is policy; a main-only check or job is dead code."""
 

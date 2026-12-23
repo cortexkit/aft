@@ -24,6 +24,10 @@ runs:
     - uses: dtolnay/rust-toolchain@stable
       with:
         targets: x86_64-apple-darwin
+    # Before the caches, whose keys depend on these compiler flags.
+    - name: Hide build machine paths
+      shell: bash
+      run: python3 scripts/release-build-paths.py configure --target x86_64-apple-darwin
 
     - name: Check CMake for wasm-grammars
       shell: bash
@@ -58,6 +62,9 @@ runs:
     - name: Strip binary
       shell: bash -e {0}
       run: strip target/x86_64-apple-darwin/release/aft
+    - name: Check for build machine paths
+      shell: bash
+      run: python3 scripts/release-build-paths.py check target/x86_64-apple-darwin/release/aft
 
     # A temporary ad-hoc signature with the same policy as ARM64; the release's
     # signing job replaces it. x64 is cross-built on ARM64; executable
