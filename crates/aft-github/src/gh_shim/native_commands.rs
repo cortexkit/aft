@@ -1,5 +1,6 @@
 //! Commands that upstream gh may dispatch to user-configured code.
 
+use super::api_rules::command_is_hidden;
 use super::{
     command_head, operator_bypass_requested, operator_credential_use, refuse, rename_guard,
     CredentialUse, RefusalCode,
@@ -63,10 +64,12 @@ pub(super) fn refuse_direct(args: &[OsString]) -> Option<i32> {
     refuse_head(args, first)
 }
 
-// Leading flags can make the shim and Cobra find different command words.
+// Flags before the command words can make the shim and Cobra find different ones.
 // Only exact root help/version forms can be forwarded without a known verb.
 pub(super) fn refuse_native(args: &[OsString]) -> Option<i32> {
-    refuse_direct(args).or_else(|| refuse_leading_options(args))
+    refuse_direct(args)
+        .or_else(|| refuse_leading_options(args))
+        .or_else(|| command_is_hidden(args).then(external_refusal))
 }
 
 fn refuse_leading_options(args: &[OsString]) -> Option<i32> {

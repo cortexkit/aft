@@ -244,6 +244,10 @@ fn decide_command(args: &[OsString], cwd: &Path, bots: &known::Bots) -> Decision
     if let Some(repository) = named::bot(args, bots) {
         return Decision::by(bots.of(&repository));
     }
+    if api_rules::command_is_hidden(args) {
+        // The words don't show what `gh` runs, so they don't show its target.
+        return Decision::Governed { unread: false };
+    }
     if bots.lost() {
         // Any repository may have a bot, and this command names none.
         return match target::checkout(cwd, &has_bot) {

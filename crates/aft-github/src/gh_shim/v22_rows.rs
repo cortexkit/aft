@@ -98,7 +98,7 @@ pub(super) fn canonicalize_pr_edit_from<R: Read>(
                     "the pull request {field} may be given only once"
                 )));
             }
-            if !spelled.contains('=') && !is_attached_short_body_file(spelled) {
+            if takes_next_argument(spelled) {
                 index += 1;
             }
             index += 1;
@@ -150,9 +150,10 @@ pub(super) fn canonicalize_pr_edit_from<R: Read>(
     })
 }
 
-/// `-F<path>` carries its value in the same argument, like `--body=<text>`.
-fn is_attached_short_body_file(value: &str) -> bool {
-    value.len() > 2 && value.starts_with("-F")
+/// Whether the value of this body flag is the next argument. `--body=<text>`
+/// and `-F<path>` carry it themselves.
+pub(super) fn takes_next_argument(flag: &str) -> bool {
+    !flag.contains('=') && (flag.starts_with("--") || flag.len() == 2)
 }
 
 /// The repository a governed request names, through the same resolver the

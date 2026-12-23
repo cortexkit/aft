@@ -97,7 +97,7 @@ pub(crate) use worker_state::verified_worker_read_repository;
 
 use api_rules::{
     api_invocation_writes, api_request_shape, api_rule_matches_path, api_tuple, command_head,
-    is_api_tuple, ApiRequestShape,
+    is_api_tuple, nested_action, ApiRequestShape,
 };
 use bypass_audit::{append_bypass_audit, append_bypass_audit_record, append_label_bypass_audit};
 use captured_dispatch::run_captured_protected;
@@ -123,7 +123,7 @@ use thread_target::{governed_thread_target, invalid_thread_target, thread_url_re
 use v22_rows::{
     canonicalize_pr_edit_from, canonicalize_review_thread, canonicalize_v22_api_from,
     classify_review_thread_mutation, is_review_thread_tuple, review_reply_tuple,
-    review_thread_mutation,
+    review_thread_mutation, takes_next_argument,
 };
 
 #[cfg(test)]
@@ -2141,25 +2141,6 @@ fn auth_status_routing_problem(
             "Governed writes unavailable: governed routing is unavailable: the last rung recorded was {rung} ({causes}), not R3"
         ),
     ))
-}
-
-/// The third positional word (`add` in `gh repo deploy-key add key.pub`).
-fn nested_action(args: &[OsString]) -> Option<String> {
-    let mut skip_next = false;
-    args.iter()
-        .filter_map(|arg| arg.to_str())
-        .filter(|value| {
-            if std::mem::take(&mut skip_next) {
-                return false;
-            }
-            if matches!(*value, "--repo" | "-R" | "--hostname" | "--config-dir") {
-                skip_next = true;
-                return false;
-            }
-            !value.starts_with('-')
-        })
-        .nth(2)
-        .map(str::to_ascii_lowercase)
 }
 
 /// Admit only inline documents consisting entirely of query operations.
@@ -4275,6 +4256,9 @@ fn classify(args: &[OsString], manifest: &Manifest, platform: &str) -> Classific
         // the active user or account. Therefore this invocation is mechanical.
         return Classification::Mechanical;
     };
+    if api_rules::command_is_hidden(args) {
+        return Classification::Unclassified;
+    }
     if verb == "help" {
         // `gh help <command>` only renders upstream CLI help and has no GitHub-side effects.
         return Classification::Mechanical;
@@ -4878,7 +4862,7 @@ fn canonicalize_governed_from<R: Read>(
                 declared_body_value(value, canonical, args.get(index + 1), stdin)?
             {
                 body.insert(field, Value::String(supplied));
-                if !value.contains('=') {
+                if takes_next_argument(value) {
                     index += 1;
                 }
             } else if value.starts_with('-') {
@@ -4909,7 +4893,7 @@ fn canonicalize_governed_from<R: Read>(
                 declared_body_value(value, canonical, args.get(index + 1), stdin)?
             {
                 body.insert(field, Value::String(supplied));
-                if !value.contains('=') {
+                if takes_next_argument(value) {
                     index += 1;
                 }
             } else if value.starts_with('-') {
@@ -4923,11 +4907,7 @@ fn canonicalize_governed_from<R: Read>(
             declared_body_value(value, canonical, args.get(index + 1), stdin)?
         {
             body.insert(field, Value::String(supplied));
-            if !value.contains('=') && !value.starts_with('-') {
-                // Kept for completeness; declared_body_value only returns flags.
-                positional.push(value.to_string());
-            }
-            if !value.contains('=') {
+            if takes_next_argument(value) {
                 index += 1;
             }
         } else if value.starts_with('-') {
@@ -5727,7 +5707,10 @@ fn positional_target_repository(args: &[OsString]) -> Option<String> {
     if verb == "repo" {
         return subcommand
             .as_deref()
-            .filter(|subcommand| REPO_POSITIONAL_TARGET_SUBCOMMANDS.contains(subcommand))
+            .filter(|subcommand| {
+                REPO_POSITIONAL_TARGET_SUBCOMMANDS.contains(subcommand)
+                    || subcommand.starts_with('-')
+            })
             .and_then(|_| repo_positional_repository(&args[head_index + 1..]));
     }
     // `pr review --comment` is a switch selecting the review event, not a

@@ -37,6 +37,18 @@ pub(super) fn of(args: &[OsString]) -> Alias {
             Alias::Unreadable
         };
     };
+    if api_rules::command_is_hidden(args) {
+        // `gh` finds an alias behind the flag, too.
+        let given = |word: &String| args.iter().any(|arg| arg == word.as_str());
+        let named = aliases
+            .iter()
+            .any(|(name, _)| split(name).is_none_or(|name| name.last().is_some_and(given)));
+        return if named {
+            Alias::Unreadable
+        } else {
+            Alias::None
+        };
+    }
     let (before, words) = args.split_at(index);
     let matched = aliases
         .into_iter()

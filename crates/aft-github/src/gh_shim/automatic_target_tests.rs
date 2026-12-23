@@ -415,4 +415,229 @@ fn an_endpoint_with_one_placeholder_shows_no_target() {
     }
     let command = os(&["api", "repos/{owner}/{repo}/issues", "-f", "title=x"]);
     assert_eq!(computer.route(&command, sibling.path()), "plain");
+    // `GH_REPO` fills it, too, so it doesn't prove another target.
+    let _repo = Env::set("GH_REPO", Some(OsStr::new(OTHER_REPO)));
+    let route = |endpoint: &str| {
+        let command = os(&["api", endpoint, "-f", "title=x"]);
+        computer.route(&command, Path::new("/"))
+    };
+    assert_eq!(route("repos/{owner}/project/issues"), "governed");
+    assert_eq!(route("repos/:owner/project/issues"), "governed");
+    assert_eq!(route("repos/{owner}/third/issues"), "plain");
+    assert_eq!(route("repos/{owner}/{repo}/issues"), "plain");
+}
+
+/// Reads whose name can be the value of a flag, and the write behind it.
+const HIDDEN: &[&[&str]] = &[
+    &["issue", "-b", "view", "comment", "7"],
+    &["issue", "--body", "list", "comment", "7"],
+    &["pr", "-b", "list", "merge", "7", "--squash"],
+    &["pr", "-t", "view", "create", "-b", "x"],
+    &["release", "-n", "view", "create", "v1"],
+    &["repo", "-d", "view", "edit", REPO],
+    &["label", "-d", "list", "create", "x"],
+    &["workflow", "-f", "list", "run", "ci.yml"],
+    &["run", "-j", "view", "rerun", "1"],
+    &["variable", "-b", "list", "set", "NAME"],
+    &["cache", "-k", "list", "delete", "1"],
+    &["extension", "-x", "list", "install", "a/gh-b"],
+    &["project", "--title", "list", "create"],
+    &["repo", "deploy-key", "-t", "list", "delete", "7"],
+    &["repo", "autolink", "-x", "view", "create", "A", "b"],
+    &["auth", "-u", "status", "token"],
+    &["config", "-h", "get", "set", "pager", "cat"],
+    &["issue", "--", "view", "comment", "7"],
+];
+
+/// The list built into AFT, as a command finds it.
+fn built_in(computer: &Automatic) -> Manifest {
+    let resolution = resolve_manifest(&computer.fixture.paths, unix_seconds());
+    resolution.manifest().unwrap().clone()
+}
+
+#[test]
+fn a_flag_in_front_of_the_subcommand_never_makes_a_read() {
+    let _lock = crate::test_env::process_env_lock();
+    let computer = Automatic::new();
+    computer.answers(list(1, &[REPO]));
+    let manifest = built_in(&computer);
+    let refused = |args: &[OsString]| {
+        matches!(
+            classify(args, &manifest, "linux"),
+            Classification::Unclassified
+        )
+    };
+    for words in HIDDEN {
+        let nested = matches!(words[1], "deploy-key" | "autolink");
+        let mut spellings = vec![os(words)];
+        for flag in [
+            &["-R", REPO][..],
+            &["--repo=example/project"],
+            &["--hostname", "github.com"],
+        ] {
+            spellings.push(os(&[words, flag].concat()));
+            spellings.push(os(&[&words[..1], flag, &words[1..]].concat()));
+        }
+        for command in spellings {
+            assert!(!is_unbound_safe(&command), "{command:?}");
+            assert!(refused(&command), "{command:?}");
+            // A nested command is refused by its group alone.
+            let native = native_commands::refuse_native(&command);
+            assert!(nested || native.is_some(), "{command:?}");
+        }
+    }
+    let endpoint = "repos/example/project/issues";
+    assert!(refused(&os(&["-b", "help", "issue", "comment", "7"])));
+    assert!(refused(&os(&[
+        "-q", "issue", "api", endpoint, "-f", "title=x"
+    ])));
+}
+
+#[test]
+fn a_flag_in_front_of_the_subcommand_never_reaches_the_persons_gh() {
+    let _lock = crate::test_env::process_env_lock();
+    let computer = Automatic::new();
+    computer.answers(list(1, &[REPO]));
+    let own = checkout("git@github.com:example/project.git");
+    let config = tempfile::tempdir().unwrap();
+    let _config = Env::set("GH_CONFIG_DIR", Some(config.path().as_os_str()));
+    let aliases = "aliases:\n    say: issue comment -R example/project\n    \"issue say\": issue comment -R example/project\n";
+    fs::write(config.path().join("config.yml"), aliases).unwrap();
+    for words in HIDDEN {
+        assert_ne!(computer.route(&os(words), own.path()), "plain", "{words:?}");
+        let named = os(&[words, &["-R", REPO][..]].concat());
+        let route = computer.route(&named, Path::new("/"));
+        assert_ne!(route, "plain", "{named:?}");
+    }
+    let endpoint = "repos/example/project/issues";
+    for command in [
+        &["-q", "issue", "api", endpoint, "-f", "title=x"][..],
+        &["issue", "-x", "y", "say", "7"],
+        &["-x", "y", "say", "7"],
+    ] {
+        let route = computer.route(&os(command), Path::new("/"));
+        assert_ne!(route, "plain", "{command:?}");
+    }
+}
+
+/// The usual places of a flag stay what they were.
+#[test]
+fn a_flag_behind_the_subcommand_changes_nothing() {
+    let _lock = crate::test_env::process_env_lock();
+    let computer = Automatic::new();
+    computer.answers(list(1, &[REPO]));
+    let manifest = built_in(&computer);
+    let class = |args: &[&str]| match classify(&os(args), &manifest, "linux") {
+        Classification::Mechanical => "read",
+        Classification::Governed { .. } => "bot",
+        Classification::Admin { .. } => "person",
+        Classification::Unclassified | Classification::Destructive => "refused",
+    };
+    for (args, expected, safe) in [
+        (&["issue", "view", "-b", "comment", "7"][..], "read", true),
+        (&["issue", "-R", REPO, "view", "7"], "read", true),
+        (
+            &["issue", "--repo", REPO, "comment", "7", "-b", "view"],
+            "bot",
+            false,
+        ),
+        (
+            &["issue", "--repo=example/project", "list", "--web"],
+            "read",
+            true,
+        ),
+        (&["issue", "comment", "7", "-b", "view"], "bot", false),
+        (
+            &["pr", "merge", "7", "-b", "list", "--squash"],
+            "person",
+            false,
+        ),
+        (&["run", "-R", REPO, "rerun", "1"], "person", false),
+        (&["cache", "--ref=refs/heads/main", "list"], "read", true),
+        (&["completion", "-s", "zsh"], "refused", true),
+        (&["browse", "--no-browser", "7"], "refused", true),
+        (&["repo", "deploy-key", "list", "-w"], "refused", true),
+        (&["repo", "deploy-key", "-R", REPO, "list"], "refused", true),
+        (
+            &["repo", "deploy-key", "add", "-t", "list", "a"],
+            "refused",
+            false,
+        ),
+    ] {
+        let found = (class(args), is_unbound_safe(&os(args)));
+        assert_eq!(found, (expected, safe), "{args:?}");
+    }
+}
+
+/// `gh` accepts `-F` with the file joined to it. What follows is an argument of
+/// its own.
+#[test]
+fn a_joined_body_file_leaves_the_next_argument_alone() {
+    let _lock = crate::test_env::process_env_lock();
+    let computer = Automatic::new();
+    computer.answers(list(1, &[REPO]));
+    let manifest = built_in(&computer);
+    let note = computer.root().join("a=note.md");
+    fs::write(&note, "text").unwrap();
+    let plain = computer.root().join("note.md");
+    fs::write(&plain, "text").unwrap();
+    let (note, plain) = (note.to_str().unwrap(), plain.to_str().unwrap());
+    let joined = [
+        format!("-F{plain}"),
+        format!("-F{note}"),
+        format!("-F={plain}"),
+        format!("--body-file={note}"),
+    ];
+    let request = |args: &[&str]| {
+        let args = os(args);
+        let class = classify(&args, &manifest, "linux");
+        let Classification::Governed { tuple, canonical } = class else {
+            panic!("{args:?}");
+        };
+        canonicalize_governed(&args, &tuple, &canonical, manifest.manifest_version)
+    };
+    let mut files = vec![vec!["-F", plain], vec!["--body-file", note]];
+    files.extend(joined.iter().map(|file| vec![file.as_str()]));
+    for file in &files {
+        let with = |before: &[&str], after: &[&str]| {
+            let args = [before, &["-R", REPO], file, after].concat();
+            request(&args).unwrap_or_else(|error| panic!("{args:?}: {error:?}"))
+        };
+        let review = with(&["pr", "review", "7"], &["--approve"]);
+        assert_eq!(review.body["event"], "APPROVE", "{file:?}");
+        assert_eq!(review.body["body"], "text");
+        let comment = with(&["issue", "comment", "7"], &["--edit-last"]);
+        assert!(comment.edit_last, "{file:?}");
+        for before in [
+            &["issue", "create"][..],
+            &["pr", "edit", "7"],
+            &["issue", "edit", "7"],
+            &["pr", "create", "-B", "main", "-H", "b"],
+        ] {
+            let body = with(before, &["--title", "t"]).body;
+            assert_eq!(
+                (&body["title"], &body["body"]),
+                (&json!("t"), &json!("text"))
+            );
+        }
+    }
+    // Other joined values are refused, so nothing is dropped behind them.
+    for args in [
+        &["issue", "comment", "7", "-R", REPO, "-bText", "--edit-last"][..],
+        &["pr", "review", "7", "-R", REPO, "-bText", "--approve"],
+        &[
+            "issue",
+            "close",
+            "7",
+            "-R",
+            REPO,
+            "-cText",
+            "--reason",
+            "completed",
+        ],
+        &["issue", "create", "-R", REPO, "-tTitle", "--body", "x"],
+        &["pr", "edit", "7", "-R", REPO, "-tTitle", "--body", "x"],
+    ] {
+        assert!(request(args).is_err(), "{args:?}");
+    }
 }
