@@ -1,5 +1,6 @@
 //! The daemon's two files. Several AFT processes can share a state folder, and
-//! each of them holds the list it read last.
+//! each of them holds the list it read last. A lock file keeps them from
+//! writing between each other's look at the files and its own write.
 
 use super::*;
 
@@ -13,7 +14,14 @@ pub(super) struct Disk {
     /// Another process's newer list that was left in place, and what this
     /// process had to write then.
     left: Option<(Vec<u8>, Option<Vec<u8>>)>,
+    /// The list in force is an answer that just arrived.
+    pub(super) fresh: bool,
 }
+
+const LOCK_FILE_NAME: &str = "gh-live-owners.lock";
+/// Another process holds the lock for a few milliseconds. If one hangs there,
+/// writing without the lock is better than not writing.
+const LONGEST_LOCK_WAIT: Duration = Duration::from_millis(500);
 
 impl Disk {
     pub(super) fn load(root: &Path) -> Self {
@@ -21,8 +29,25 @@ impl Disk {
             owners: content(&root.join(FILE_NAME)),
             known: content(&root.join(known::KNOWN_FILE_NAME)),
             left: None,
+            fresh: false,
         }
     }
+}
+
+/// Hold the lock of a state folder until the result is dropped.
+fn lock(root: &Path) -> Option<fs::File> {
+    let mut options = crate::private_storage::options();
+    options.write(true).create(true);
+    let file = options.open(root.join(LOCK_FILE_NAME)).ok()?;
+    let deadline = Instant::now() + LONGEST_LOCK_WAIT;
+    while file.try_lock().is_err() {
+        if Instant::now() >= deadline {
+            crate::slog_warn!("gh_shim: the list of bots is written without its lock");
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    Some(file)
 }
 
 /// The bytes of a file, or `None` without one. One that can't be read has none
@@ -53,11 +78,18 @@ impl LiveOwners {
     /// knows more. The state lock is held, so files are written in the order
     /// the memory changed.
     pub(super) fn publish(&self, state: &mut State) {
+        let _lock = self.path.parent().and_then(lock);
+        self.publish_locked(state);
+        state.disk.fresh = false;
+    }
+
+    fn publish_locked(&self, state: &mut State) {
         let known_path = self.path.with_file_name(known::KNOWN_FILE_NAME);
         let known_there = content(&known_path);
         if known_there != state.disk.known {
             let theirs = known_there.as_deref().and_then(list_in);
-            if let Some(theirs) = theirs.filter(|list| newer(list, &state.known)) {
+            let news = |list: &Arc<OwnerList>| !state.disk.fresh && newer(list, &state.known);
+            if let Some(theirs) = theirs.filter(news) {
                 state.adopt(&theirs, Instant::now());
             }
         }
@@ -109,6 +141,16 @@ impl LiveOwners {
             OwnerView::Live(Some(list)) => Some(Arc::clone(list)),
             _ => None,
         };
+        if let (Some(ours), Some(theirs)) = (&ours, &theirs) {
+            if theirs.generation == ours.generation && theirs != ours {
+                // The number doesn't move with everything, so it doesn't tell
+                // which list is newer. An answer that just came is.
+                if !state.disk.fresh {
+                    state.adopt(theirs, Instant::now());
+                }
+                return false;
+            }
+        }
         let Some(theirs) = theirs.filter(|theirs| {
             ours.as_ref()
                 .is_none_or(|ours| theirs.generation > ours.generation)
@@ -169,10 +211,14 @@ impl LiveOwners {
     }
 }
 
+/// Whether a list may hold a bot that isn't known here.
 fn newer(list: &OwnerList, known: &known::Known) -> bool {
     match known {
         known::Known::Never => true,
-        known::Known::List(own) => list.generation > own.generation,
+        known::Known::List(own) => {
+            list.generation > own.generation
+                || (list.generation == own.generation && list != own.as_ref())
+        }
         known::Known::Lost => false,
     }
 }

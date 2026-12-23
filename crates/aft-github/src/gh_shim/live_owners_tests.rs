@@ -346,8 +346,8 @@ fn shells_that_read_while_the_daemon_writes_always_see_a_whole_list() {
     });
     assert_eq!(
         fs::read_dir(&root).unwrap().count(),
-        1,
-        "no temporary file stays behind"
+        2,
+        "the list and the lock; no temporary file stays behind"
     );
     {
         use std::os::unix::fs::PermissionsExt as _;

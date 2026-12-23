@@ -321,6 +321,8 @@ struct State {
     known: known::Known,
     /// The answer of Service Connections while it is older than the last list.
     older: Option<known::Older>,
+    /// Another process recorded something else, so the list must be read again.
+    read_again: bool,
     disk: files::Disk,
     /// `role.describe` calls are numbered when they are sent, so an answer
     /// that arrives after a newer one cannot change the mode back.
@@ -500,7 +502,10 @@ impl LiveOwners {
         let mut state = self.state();
         let failed = state.describe_failed > state.describe_applied;
         let unknown = if first {
-            failed || state.describe_applied == 0 || state.view == OwnerView::Live(None)
+            failed
+                || state.describe_applied == 0
+                || state.read_again
+                || state.view == OwnerView::Live(None)
         } else {
             failed && !state.view.is_live()
         };
@@ -525,6 +530,7 @@ impl LiveOwners {
             OwnerView::Live(None) => true,
             OwnerView::Live(Some(list)) => {
                 state.known == known::Known::Lost
+                    || state.read_again
                     || state.older_list_due(now)
                     || list.generation != observed.generation
                     || (list.rows_of(&observed.agent) != observed.rows
@@ -569,6 +575,7 @@ impl LiveOwners {
             Ok(list) => {
                 let list = Arc::new(list);
                 state.learn(&list, Instant::now());
+                state.disk.fresh = true;
                 if !matches!(&state.view, OwnerView::Live(Some(current)) if *current == list) {
                     crate::slog_info!(
                         "gh_shim: Service Connections decides who owns a repository: {} repositories, generation {}",

@@ -165,3 +165,71 @@ fn the_shell_reads_the_folder_of_the_aft_that_marked_it() {
     let _by_setting = Env::set(AUTOMATIC_ENV, None);
     assert_ne!(StatePaths::process_root(), computer.root());
 }
+
+/// Each process starts from the files as they are.
+fn process(root: &Path) -> std::sync::Arc<super::super::live_owners::LiveOwners> {
+    forget_for_test(root);
+    let owners = for_root(root);
+    forget_for_test(root);
+    owners.described(owners.describe_started(), true);
+    owners
+}
+
+fn reads(owners: &super::super::live_owners::LiveOwners, generation: u64, bots: &[&str]) {
+    owners.list_read(owners.read_started(), Ok(list(generation, bots)));
+}
+
+/// Giving a permission back doesn't always move the number.
+#[test]
+fn two_lists_with_one_number_count_together_until_one_is_read_again() {
+    let _lock = crate::test_env::process_env_lock();
+    let computer = Automatic::new();
+    let root = computer.root();
+    let has = |repository: &str| known::Bots::read(root).has(repository);
+    let (one, two) = (process(root), process(root));
+    reads(&one, 5, &[]);
+    reads(&two, 5, &[REPO]);
+    for _ in 0..2 {
+        one.restore_file();
+        assert!(has(REPO), "the first process must not forget it");
+        assert!(process(root).knows_a_bot(), "nor a restart");
+        two.restore_file();
+        assert!(has(REPO));
+    }
+    // The next answer of either one counts at once, and both agree on it.
+    for (reader, other, bots) in [(&one, &two, &[REPO][..]), (&two, &one, &[])] {
+        reads(reader, 5, bots);
+        assert_eq!(has(REPO), !bots.is_empty());
+        other.restore_file();
+        reads(other, 5, bots);
+        reader.restore_file();
+        assert_eq!(has(REPO), !bots.is_empty(), "both read the same");
+        assert!(!root.join(KNOWN_FILE).exists());
+    }
+}
+
+#[test]
+fn a_bot_survives_two_processes_that_write_at_the_same_moment() {
+    let _lock = crate::test_env::process_env_lock();
+    let computer = Automatic::new();
+    let root = computer.root();
+    for round in 0..300 {
+        for name in [FILE_NAME, KNOWN_FILE] {
+            let _ = fs::remove_file(root.join(name));
+        }
+        let (one, two) = (process(root), process(root));
+        reads(&one, 3, &[]);
+        reads(&two, 3, &[]);
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for (owners, generation, bots) in [(&one, 5, &[REPO][..]), (&two, 4, &[])] {
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    reads(owners, generation, bots);
+                });
+            }
+        });
+        assert!(known::Bots::read(root).has(REPO), "round {round}");
+    }
+}

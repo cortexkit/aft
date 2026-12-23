@@ -112,7 +112,10 @@ pub(super) fn load(root: &Path) -> (OwnerView, Known) {
     let view = OwnerView::read(&path);
     let stored = read(&root.join(KNOWN_FILE_NAME));
     let known = match (&view, stored) {
-        (OwnerView::Live(Some(list)), Known::List(known)) if known.generation > list.generation => {
+        // The second file exists only while it holds more than the first.
+        (OwnerView::Live(Some(list)), Known::List(known))
+            if known.generation >= list.generation =>
+        {
             Known::List(known)
         }
         // It held more than the first file says, and that can't be read.
@@ -185,12 +188,14 @@ impl State {
             }
         }
         self.older = None;
+        self.read_again = false;
         self.known = Known::List(Arc::clone(list));
     }
 
     /// Take over what another AFT process recorded. Like every newer list than
     /// the one in force, it holds until Service Connections confirms that one.
     pub(super) fn adopt(&mut self, theirs: &Arc<OwnerList>, now: Instant) {
+        self.read_again = true;
         match &self.known {
             Known::Lost => return,
             Known::Never => self.known = Known::List(Arc::clone(theirs)),
