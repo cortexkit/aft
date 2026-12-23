@@ -264,7 +264,11 @@ export function makeServerEffect(overrides = {}) {
       if (!runtime) return;
 
       if (runtime.configError !== undefined) {
-        const rpc = yield* dependencies.registerConfigErrorRpc(context, runtime.configError);
+        const rpc = yield* dependencies.registerConfigErrorRpc(
+          context,
+          runtime.configError,
+          location,
+        );
         yield* Effect.addFinalizer(() => Effect.promise(() => rpc.dispose()));
         yield* dependencies.registerTools(context, location, runtime.tools, runtime.consumers);
         return;

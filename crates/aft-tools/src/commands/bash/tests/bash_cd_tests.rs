@@ -364,6 +364,67 @@ fn outside_workdir_uses_saved_read_and_write_grants() {
     assert_eq!(std::fs::read_to_string(marker).unwrap(), "fixture");
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_process_folder_can_not_be_saved_and_stays_refused() {
+    use crate::access_policy::{scope_guard, AccessGrant, AccessOperation, GrantKind};
+    use crate::config::OutsideProject;
+    use crate::db::access_grants::{self, ScopeKey};
+    use std::sync::Arc;
+
+    let project = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let ctx = local_context(project.path(), storage.path());
+    ctx.update_config(|config| {
+        config.bash_permissions = true;
+        config.file_access.outside_project = OutsideProject::Refuse;
+    });
+    let db = Arc::new(crate::db::DbMutex::new(
+        crate::db::open(&storage.path().join("aft.db")).unwrap(),
+    ));
+    ctx.set_db(db.clone());
+    let scope = ScopeKey {
+        owner: "test-owner".into(),
+        scope_ref: "process-folder".into(),
+        epoch: 1,
+    };
+    access_grants::register_scope(&db.lock().unwrap(), &scope, None, &ctx.config()).unwrap();
+    let _scope = scope_guard(Some(scope.clone()));
+
+    // The exact command always has its approval; only the folder can stop it.
+    let request = |id: &str, command: &str| {
+        let mut req = spawn_test_request(id, command, false);
+        req.params["params"]["permissions_granted"] = json!([command]);
+        req
+    };
+    let folder = std::path::PathBuf::from(format!("/proc/{}", std::process::id()));
+    let marker = project.path().join("marker");
+    let read = format!("printf approved < {}/status", folder.display());
+    let write = format!(
+        "printf fixture > {}/root{}",
+        folder.display(),
+        marker.display()
+    );
+    let response = handle(&request("process-read-refused", &read), &ctx);
+    assert_eq!(response.data["code"], "path_outside_root", "{response:?}");
+
+    // Neither a read nor a write there can be saved, so both commands stay
+    // refused: the folder belongs to another process later.
+    for operation in [AccessOperation::Read, AccessOperation::Write] {
+        let grant = AccessGrant {
+            path: folder.clone(),
+            kind: GrantKind::Subtree,
+            operation,
+        };
+        assert!(access_grants::insert(&db.lock().unwrap(), &scope, &grant).is_err());
+        for command in [&read, &write] {
+            let response = handle(&request("process-still-refused", command), &ctx);
+            assert_eq!(response.data["code"], "path_outside_root", "{response:?}");
+        }
+    }
+    assert!(!marker.exists());
+}
+
 #[test]
 fn leading_cd_declines_nonliteral_words_and_cdpath_lookups() {
     let project = tempfile::tempdir().unwrap();

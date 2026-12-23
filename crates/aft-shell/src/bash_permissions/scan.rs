@@ -31,10 +31,12 @@ pub fn capture_omitted_targets<T>(scan: impl FnOnce() -> T) -> (T, OmittedTarget
     (result, OMITTED_TARGETS.replace(None).unwrap_or_default())
 }
 
+mod cd_fallback;
 pub(super) mod escape_arguments;
 #[cfg(unix)]
 mod list_arguments;
 mod operands;
+mod process_path;
 mod written_paths;
 pub use escape_arguments::{
     capture_escape_argument_check, capture_escape_argument_report, capture_escape_argument_targets,
@@ -46,6 +48,7 @@ pub use written_paths::{assigned_credential_env_name, written_path_targets};
 pub(super) mod recursive_operands;
 mod unreadable_paths;
 use operands::{copy_path, copy_tar_reader, file_operands, symbolic_link_path};
+pub(super) use process_path::ProcessPath;
 
 pub(super) const FILE_COMMANDS: &[&str] = &[
     "rm", "cp", "mv", "mkdir", "touch", "chmod", "chown", "chgrp", "cat", "cd", "source", ".",
@@ -622,6 +625,15 @@ fn scan_at_depth(
     if depth > super::indirect::MAX_DEPTH {
         return vec![parse_failed_ask(true)];
     }
+    // Code a launcher starts in a per-process folder has no folder the scan
+    // can place.
+    let process_cwd = scan_cwd
+        .as_deref()
+        .filter(|_| depth > 0)
+        .and_then(ProcessPath::of);
+    if process_cwd.is_some() {
+        scan_cwd = None;
+    }
     // The folder the line starts in, for arguments of a command whose folder
     // the scan loses (see `escape_arguments::Placements`).
     let escape_start = scan_cwd.clone();
@@ -735,6 +747,9 @@ fn scan_at_depth(
         // The starting folder is never an exempt read of a task artifact.
         push_external_path(&mut asks, &mut seen, project_root, cwd, cwd_operation, None);
     }
+    if let (Some(_), Some(cwd)) = (local_project, process_cwd) {
+        cwd.push(&mut asks, &mut seen, cwd_operation, GrantKind::Subtree);
+    }
 
     // A signal trap's handler may `cd` between any two commands, so no
     // relative path in the line has a known base. Any path that needs one
@@ -823,20 +838,26 @@ fn scan_at_depth(
     if command_nodes.is_empty() && builtins.is_empty() && !command.trim().is_empty() {
         // Bash still opens the line's redirects (`> w`, `(( 1 )) > w`), so
         // their targets are checked like any command's. A target the scan
-        // can't place makes the line unreadable.
+        // can't place makes the line unreadable, but one through a
+        // per-process folder has its own ask and needs the exact command.
+        let mut exact = false;
         if let Some(project_root) = local_project {
             for (statement, _) in super::redirect_args::compound_statements(root) {
                 collect_statement_redirects(source, statement, scan_cwd.as_deref(), |target| {
+                    let process = matches!(target, RedirectTarget::Process { .. });
                     push_redirect_target(
                         &mut asks,
                         &mut seen,
                         project_root,
                         read_exemption,
-                        &mut unreadable,
+                        if process { &mut exact } else { &mut unreadable },
                         target,
                     )
                 });
             }
+        }
+        if exact {
+            asks.push(exact_command_ask(command, input_tail, quoted_argv_time));
         }
         let mut ask = parse_failed_ask(unreadable);
         ask.directories = unreadable.then(Directories::default);
@@ -953,6 +974,7 @@ fn scan_at_depth(
     // What the command before may have changed, noted once the scan has
     // read it (and before the next command is checked).
     let mut changed_by_previous = Vec::new();
+    let mut rights_changed = false;
     // Links made while bash expands a command's words apply from that
     // command on (see `created_links::Order::From`), so tell the links
     // which command's paths are being checked. Nested code runs as part of
@@ -1069,6 +1091,7 @@ fn scan_at_depth(
             // A program the name doesn't tell may change any name.
             let named = if known { head } else { "" };
             changed_by_previous = changed_names(named, &parts, &tracked.bases());
+            rights_changed |= cd_fallback::changes_rights(head, &parts);
         }
         if cwd_builtin {
             if let Some(project_root) = local_project {
@@ -1093,6 +1116,14 @@ fn scan_at_depth(
                         && head == "pushd"
                         && cd_words(&parts).is_none();
                     tracked.change(outcome, |cwd, stack| {
+                        let entry = cd_fallback::Entry {
+                            parts: &parts,
+                            before: cwd.clone(),
+                            cdpath,
+                            rights_changed,
+                            project_root,
+                            operation: cwd_operation,
+                        };
                         track_cwd_change(
                             head,
                             &parts,
@@ -1102,20 +1133,7 @@ fn scan_at_depth(
                             cwd,
                             stack,
                         );
-                        if let Some(path) = cwd.as_deref().and_then(resolve_physical) {
-                            push_external_path(
-                                &mut asks,
-                                &mut seen,
-                                project_root,
-                                &path,
-                                cwd_operation,
-                                None,
-                            );
-                        } else {
-                            // A folder the scan can't place, such as one
-                            // through `/proc/self/cwd`, is unknown.
-                            *cwd = None;
-                        }
+                        entry.ask(cwd, &mut asks, &mut seen, &mut unknown_cwd);
                         if computed_stack {
                             stack.forget();
                             *cwd = None;
@@ -1162,11 +1180,23 @@ fn scan_at_depth(
                         AccessOperation::Read,
                         None,
                     );
+                    continue;
+                }
+                let (path, cwd) = file.written(code_cwd);
+                if let PathArgTarget::Paths(_, process) = literal_path_target(path, cwd) {
+                    unknown_cwd |= ProcessPath::push_all(
+                        process,
+                        &mut asks,
+                        &mut seen,
+                        AccessOperation::Read,
+                        GrantKind::File,
+                    );
                 }
             }
             if head == "git" && !function_call {
                 for cwd in tracked.bases() {
-                    unknown_cwd |= super::git_repository::targets(&words, cwd, |path| {
+                    let mut process = Vec::new();
+                    if super::git_repository::targets(&words, cwd, &mut process, |path| {
                         push_external_path(
                             &mut asks,
                             &mut seen,
@@ -1175,7 +1205,17 @@ fn scan_at_depth(
                             AccessOperation::Write,
                             None,
                         );
-                    });
+                    }) {
+                        unknown_cwd = true;
+                        for path in process {
+                            path.push(
+                                &mut asks,
+                                &mut seen,
+                                AccessOperation::Write,
+                                GrantKind::Subtree,
+                            );
+                        }
+                    }
                 }
             }
             // A link maker's folder check: where each link goes, and the
@@ -1209,8 +1249,15 @@ fn scan_at_depth(
                                 };
                                 match literal_path_target(&read, cwd) {
                                     PathArgTarget::Path(path) => report(&path),
-                                    PathArgTarget::Paths(paths) => {
-                                        paths.iter().for_each(|path| report(path))
+                                    PathArgTarget::Paths(paths, process) => {
+                                        paths.iter().for_each(|path| report(path));
+                                        unknown_cwd |= ProcessPath::push_all(
+                                            process,
+                                            &mut asks,
+                                            &mut seen,
+                                            AccessOperation::Write,
+                                            GrantKind::File,
+                                        );
                                     }
                                     PathArgTarget::RelativeToUnknown | PathArgTarget::Dynamic => {
                                         unknown_cwd = true
@@ -1242,8 +1289,11 @@ fn scan_at_depth(
                         };
                         match word.target(cwd) {
                             PathArgTarget::Path(path) => report(&path),
-                            PathArgTarget::Paths(paths) => {
-                                paths.iter().for_each(|path| report(path))
+                            PathArgTarget::Paths(paths, process) => {
+                                paths.iter().for_each(|path| report(path));
+                                unknown_cwd |= ProcessPath::push_all(
+                                    process, &mut asks, &mut seen, operation, kind,
+                                );
                             }
                             PathArgTarget::RelativeToUnknown => unknown_cwd = true,
                             // A path the scan can't spell out may be
@@ -1301,8 +1351,16 @@ fn scan_at_depth(
                         };
                         match super::folder_options::target(&folder, cwd) {
                             PathArgTarget::Path(path) => report(&path),
-                            PathArgTarget::Paths(paths) => {
+                            PathArgTarget::Paths(paths, process) => {
                                 paths.iter().for_each(|path| report(path));
+                                // The options don't tell a file from a folder.
+                                unknown_cwd |= ProcessPath::push_all(
+                                    process,
+                                    &mut asks,
+                                    &mut seen,
+                                    AccessOperation::Write,
+                                    GrantKind::Subtree,
+                                );
                             }
                             PathArgTarget::RelativeToUnknown | PathArgTarget::Dynamic => {
                                 unknown_cwd = true;
@@ -1412,19 +1470,16 @@ fn scan_at_depth(
             let home = std::env::var_os("HOME").map(PathBuf::from);
             let outcome = super::tracked_cwd::outcome(node, &exits);
             tracked.change(outcome, |cwd, stack| {
+                let entry = cd_fallback::Entry {
+                    parts: &parts,
+                    before: cwd.clone(),
+                    cdpath,
+                    rights_changed,
+                    project_root,
+                    operation: cwd_operation,
+                };
                 track_command_cwd_change(&parts, home.as_deref(), cdpath, &settled, cwd, stack);
-                if let Some(path) = cwd.as_deref().and_then(resolve_physical) {
-                    push_external_path(
-                        &mut asks,
-                        &mut seen,
-                        project_root,
-                        &path,
-                        cwd_operation,
-                        None,
-                    );
-                } else {
-                    *cwd = None;
-                }
+                entry.ask(cwd, &mut asks, &mut seen, &mut unknown_cwd);
             });
         }
         if (escape_placements.is_some() && matches!(decoded, "source" | "."))
@@ -1561,17 +1616,21 @@ fn scan_at_depth(
                 Some(folder) => {
                     let place = match folder {
                         super::indirect::Folder::Literal(text) => {
-                            match literal_path_target(text, code_cwd) {
-                                PathArgTarget::Path(path) => Some(path),
-                                _ => None,
-                            }
+                            literal_path_target(text, code_cwd)
                         }
-                        super::indirect::Folder::Unknown => None,
+                        super::indirect::Folder::Unknown => PathArgTarget::RelativeToUnknown,
                     };
-                    if place.is_none() && local_project.is_some() {
-                        unknown_cwd = true;
+                    unknown_cwd |=
+                        local_project.is_some() && !matches!(place, PathArgTarget::Path(_));
+                    match place {
+                        PathArgTarget::Path(path) => Some(path),
+                        // The nested scan asks for a per-process folder, as
+                        // it knows whether the code can write there.
+                        PathArgTarget::Paths(_, process) => {
+                            process.into_iter().next().map(|path| path.path)
+                        }
+                        _ => None,
                     }
-                    place
                 }
             };
             let nested_syntax = script.syntax.unwrap_or(syntax);
@@ -1672,26 +1731,10 @@ fn scan_at_depth(
     if signal_trap && (unknown_cwd || asks.iter().any(|ask| ask.reason.is_some())) {
         unreadable = true;
     } else if unknown_cwd {
-        // Even an exact approval must omit the word added for launcher analysis.
-        let visible_command = if input_tail {
-            super::indirect::without_input_word(command)
-        } else {
-            command
-        };
         // A relative folder approval has no stable identity after a dynamic cd.
         // Add exact-command approval without replacing the individual command
         // resources that the host checks against its allow and deny rules.
-        asks.push(PermissionAsk {
-            kind: PermissionKind::Bash,
-            patterns: vec![without_argv_time_quotes(visible_command, quoted_argv_time)
-                .unwrap_or_else(|| visible_command.to_owned())],
-            always: Vec::new(),
-            reason: Some(UNKNOWN_CWD_PERMISSION_REASON.into()),
-            unreadable: false,
-            directories: None,
-            copy_budget_only: false,
-            targets: Vec::new(),
-        });
+        asks.push(exact_command_ask(command, input_tail, quoted_argv_time));
     }
     if let Some(ask) = argv_permission_ask {
         return vec![ask];
@@ -1704,6 +1747,27 @@ fn scan_at_depth(
         asks.push(ask);
     }
     asks
+}
+
+/// The ask for exactly `command`, with nothing to allow always.
+fn exact_command_ask(command: &str, input_tail: bool, quoted_argv_time: bool) -> PermissionAsk {
+    // Even an exact approval must omit the word added for launcher analysis.
+    let visible_command = if input_tail {
+        super::indirect::without_input_word(command)
+    } else {
+        command
+    };
+    PermissionAsk {
+        kind: PermissionKind::Bash,
+        patterns: vec![without_argv_time_quotes(visible_command, quoted_argv_time)
+            .unwrap_or_else(|| visible_command.to_owned())],
+        always: Vec::new(),
+        reason: Some(UNKNOWN_CWD_PERMISSION_REASON.into()),
+        unreadable: false,
+        directories: None,
+        copy_budget_only: false,
+        targets: Vec::new(),
+    }
 }
 
 /// The fail-closed ask: one bash ask for `*`. `unreadable` marks a command
@@ -2404,7 +2468,7 @@ fn walk_shell_commands_with_tracking(
         // now and nothing before the change can have removed it.
         let follows_fold = physical
             || path == crate::system_temp::resolve_with_existing_ancestors(&joined)
-            || (settled && next_cwd.is_dir());
+            || (settled && cd_fallback::can_enter(&next_cwd));
         Some(CdTarget::Folder(
             DirectoryTarget {
                 path,
@@ -3324,6 +3388,13 @@ enum RedirectTarget {
         input_only: bool,
         descriptor: Option<u32>,
     },
+    /// A target through a per-process folder; `input_only` and `descriptor`
+    /// as for `Path`.
+    Process {
+        path: ProcessPath,
+        input_only: bool,
+        descriptor: Option<u32>,
+    },
     RelativeToUnknown,
     /// A target the scan can't spell out; `input_only` and `descriptor` as
     /// for `Path`.
@@ -3335,11 +3406,19 @@ enum RedirectTarget {
 
 pub(super) enum PathArgTarget {
     Path(PathBuf),
-    /// A pattern's fixed part and the matches that lead through a symlink.
-    Paths(Vec<PathBuf>),
+    /// A pattern's fixed part and the matches that lead through a symlink,
+    /// and the places through a per-process folder that a word names. A line
+    /// with one of those also asks for the exact command.
+    Paths(Vec<PathBuf>, Vec<ProcessPath>),
     RelativeToUnknown,
     Dynamic,
     None,
+}
+
+impl PathArgTarget {
+    fn process(path: ProcessPath) -> Self {
+        Self::Paths(Vec::new(), vec![path])
+    }
 }
 
 /// Report one redirect target as an external-directory ask, or note that its
@@ -3366,6 +3445,15 @@ fn push_redirect_target(
             let operation = redirect_operation(reads_only(input_only, descriptor));
             escape_arguments::collect_redirect(&path, operation);
             push_external_path(asks, seen, project_root, &path, operation, read_exemption);
+        }
+        RedirectTarget::Process {
+            path,
+            input_only,
+            descriptor,
+        } => {
+            *unknown_cwd = true;
+            let operation = redirect_operation(reads_only(input_only, descriptor));
+            path.push(asks, seen, operation, GrantKind::File);
         }
         RedirectTarget::RelativeToUnknown => *unknown_cwd = true,
         // A target the scan can't spell out (`echo hi > "$FOO/bar"`) may be
@@ -3563,9 +3651,16 @@ fn collect_redirect_targets_with(
                         input_only,
                         descriptor,
                     }),
-                    PathArgTarget::Paths(paths) => {
+                    PathArgTarget::Paths(paths, process) => {
                         for path in paths {
                             on_target(RedirectTarget::Path {
+                                path,
+                                input_only,
+                                descriptor,
+                            })
+                        }
+                        for path in process {
+                            on_target(RedirectTarget::Process {
                                 path,
                                 input_only,
                                 descriptor,
@@ -3611,6 +3706,8 @@ fn pushd_directory_word(word: &str, options_ended: bool) -> bool {
 
 /// Follow directory changes, marking an unknowable destination as unknown
 /// until an absolute literal change (or bare `cd` to HOME) restores the base.
+/// A destination through a per-process folder is kept, so that the caller can
+/// ask for it; the caller then marks it as unknown.
 /// `cdpath` tells whether the shell may search `CDPATH` for a relative
 /// operand. `settled` tells whether a folder is on disk when the change
 /// runs as it is now (see [`cd_destination`]).
@@ -3686,14 +3783,16 @@ fn track_cwd_change(
             let next = if rotates {
                 None
             } else {
-                target(scan_cwd, options_ended).filter(|path| path.is_dir())
+                target(scan_cwd, options_ended)
             };
-            if next.is_none() {
+            let process = next.as_deref().and_then(ProcessPath::of).is_some();
+            let next = next.filter(|path| process || path.is_dir());
+            if process || next.is_none() {
                 // Rotation reorders the stack rather than pushing the old cwd.
                 // Unmodeled forms cannot leave saved entries that a later popd
                 // might mistake for a known directory.
                 directory_stack.forget();
-                *scan_cwd = None;
+                *scan_cwd = next;
             } else {
                 directory_stack.push(std::mem::replace(scan_cwd, next));
             }
@@ -3910,6 +4009,12 @@ fn cd_text_destination(
     physical: bool,
     settled: super::created_links::Settled<'_>,
 ) -> Option<PathBuf> {
+    cd_destination(cd_joined(text, cwd)?, physical, settled)
+}
+
+/// The `cd` operand `text`, after quote removal and expansion, as an
+/// absolute path that still has its `..`.
+fn cd_joined(text: &str, cwd: Option<&Path>) -> Option<PathBuf> {
     let text = match super::msys_path::to_native(text) {
         super::msys_path::Native::Same => text.to_owned(),
         super::msys_path::Native::Mapped(native) => native,
@@ -3919,10 +4024,7 @@ fn cd_text_destination(
         return None;
     }
     let joined = joined_path(&text, cwd)?;
-    if super::msys_path::leaves_root(&joined) {
-        return None;
-    }
-    cd_destination(joined, physical, settled)
+    (!super::msys_path::leaves_root(&joined)).then_some(joined)
 }
 
 /// `$PWD` after `cd` to `joined`, the operand joined to the old `$PWD`.
@@ -3944,23 +4046,35 @@ fn cd_pwd(
 }
 
 /// The directory, as `$PWD` spells it, that `cd` enters for `joined` (see
-/// [`cd_pwd`]); `None` when the scan can't tell. When the folded path
-/// can't be entered (it doesn't exist, or the line removed, renamed or
-/// locked it first), bash passes the operand to `chdir` unchanged, which
-/// follows links as the kernel does. So where the two readings differ,
-/// the folded one counts only when that folder exists now and `settled`
+/// [`cd_pwd`]), also when that leads through a per-process folder; `None`
+/// when the scan can't tell. When the folded path can't be entered (it
+/// doesn't exist, its permissions refuse it, or the line removed, renamed
+/// or locked it first), bash passes the operand to `chdir` unchanged, which
+/// follows links as the kernel does. So where the two readings differ, the
+/// folded one counts only when that folder can be entered now and `settled`
 /// tells that nothing in the line can change it before the `cd` runs.
 fn cd_destination(
     joined: PathBuf,
     physical: bool,
     settled: super::created_links::Settled<'_>,
 ) -> Option<PathBuf> {
+    if ProcessPath::of(&joined).is_some() {
+        let folded = super::normalize_path(&joined);
+        let entered = !physical
+            && match resolve_physical(&folded) {
+                Some(place) => cd_fallback::can_enter(&folded) && settled(&[&folded, &place]),
+                None => ProcessPath::of(&folded).is_some(),
+            };
+        return Some(if entered { folded } else { joined });
+    }
     let pwd = cd_pwd(&joined, physical, resolve_physical)?;
     if physical {
         return Some(pwd);
     }
     let folded = resolve_physical(&pwd)?;
-    if folded == resolve_physical(&joined)? || (pwd.is_dir() && settled(&[&pwd, &folded])) {
+    if folded == resolve_physical(&joined)?
+        || (cd_fallback::can_enter(&pwd) && settled(&[&pwd, &folded]))
+    {
         Some(pwd)
     } else {
         None
@@ -4073,7 +4187,7 @@ fn chmod_mode(word: &str) -> bool {
 fn arg_path(arg: &str, cwd: Option<&Path>) -> Option<PathBuf> {
     match path_arg_target(arg, cwd) {
         PathArgTarget::Path(path) => Some(path),
-        PathArgTarget::Paths(_)
+        PathArgTarget::Paths(..)
         | PathArgTarget::RelativeToUnknown
         | PathArgTarget::Dynamic
         | PathArgTarget::None => None,
@@ -4253,33 +4367,60 @@ fn path_text_target(text: &str, cwd: Option<&Path>, pattern: bool) -> PathArgTar
     if super::msys_path::leaves_root(&joined) {
         return PathArgTarget::RelativeToUnknown;
     }
-    let Some(prefix) = resolve_physical(&joined) else {
-        return PathArgTarget::RelativeToUnknown;
+    let through = |path: &Path| {
+        ProcessPath::of(path).map_or(PathArgTarget::RelativeToUnknown, PathArgTarget::process)
     };
+    let resolved = resolve_physical(&joined);
     if !has_glob {
-        return PathArgTarget::Path(prefix);
+        return resolved.map_or_else(|| through(&joined), PathArgTarget::Path);
+    }
+    // The folder whose names the pattern matches first. Its final `/` stands
+    // for everything in it.
+    let start = fixed.rfind('/').map_or(0, |slash| slash + 1);
+    let Some(folder) = joined_path(&fixed[..start], cwd) else {
+        return PathArgTarget::None;
+    };
+    let Some(folder) = resolve_physical(&folder) else {
+        return through(&folder);
+    };
+    let name = text[start..].split('/').next().unwrap_or_default();
+    if let Some(path) = ProcessPath::in_proc(&folder, name) {
+        return PathArgTarget::process(path);
     }
     // The pattern's matches can't be listed while a link the line creates
-    // may be among them.
-    if super::created_links::active() {
-        return PathArgTarget::RelativeToUnknown;
+    // may be among them. The fixed start of a name, such as `lnk*`, can
+    // itself be a link into a process folder, but no other unknown place.
+    if super::created_links::active() || (resolved.is_none() && ProcessPath::of(&joined).is_none())
+    {
+        return through(&joined);
     }
     // A match that is a symlink leads wherever the link points, so check
     // the names the pattern matches now as well as its fixed part.
-    let Some(pattern) = joined_path(text, cwd) else {
-        return PathArgTarget::None;
-    };
-    let Some(matches) = super::glob_matches::linked_matches(&pattern) else {
-        return PathArgTarget::RelativeToUnknown;
-    };
-    let mut paths = vec![prefix];
-    for path in matches {
-        let Some(resolved) = resolve_physical(&path) else {
-            return PathArgTarget::RelativeToUnknown;
+    let (matches, mut process) = super::glob_matches::linked_matches(&folder, &text[start..]);
+    let Some(matches) = matches else {
+        // The process places known without the rest of the listing stay.
+        process.extend(ProcessPath::of(&joined));
+        return if process.is_empty() {
+            PathArgTarget::RelativeToUnknown
+        } else {
+            PathArgTarget::Paths(Vec::new(), process)
         };
-        paths.push(resolved);
+    };
+    let mut paths = Vec::from_iter(resolved);
+    let mut unknown = false;
+    for path in matches {
+        if let Some(resolved) = resolve_physical(&path) {
+            paths.push(resolved);
+        } else if let Some(path) = ProcessPath::of(&path) {
+            process.push(path);
+        } else {
+            unknown = true;
+        }
     }
-    PathArgTarget::Paths(paths)
+    if process.is_empty() && (unknown || paths.is_empty()) {
+        return PathArgTarget::RelativeToUnknown;
+    }
+    PathArgTarget::Paths(paths, process)
 }
 
 /// `text` as an absolute path, read from `cwd`; `None` when it is relative
@@ -4665,7 +4806,18 @@ fn push_scoped_external_path(
     let Some(grant) = external_target(project_root, path, operation, read_exemption) else {
         return;
     };
-    let pattern = external_pattern(&grant);
+    let scope = crate::access_policy::directory_scope(&grant);
+    push_external_grant(asks, seen, &scope, grant);
+}
+
+/// Asks for `grant`, shown to the user as `scope`.
+fn push_external_grant(
+    asks: &mut Vec<PermissionAsk>,
+    seen: &mut HashSet<String>,
+    scope: &AccessGrant,
+    grant: AccessGrant,
+) {
+    let pattern = scope_pattern(scope);
     push_ask(
         asks,
         seen,
@@ -4682,8 +4834,16 @@ fn push_scoped_external_path(
     );
 }
 
+/// The pattern of the ask for `grant`. As in [`ProcessPath::push`], a place in
+/// a process folder is shown as it is.
 fn external_pattern(grant: &AccessGrant) -> String {
-    let scope = crate::access_policy::directory_scope(grant);
+    if ProcessPath::granted(grant).is_some() {
+        return scope_pattern(grant);
+    }
+    scope_pattern(&crate::access_policy::directory_scope(grant))
+}
+
+fn scope_pattern(scope: &AccessGrant) -> String {
     match scope.kind {
         GrantKind::File => display_path(&scope.path),
         GrantKind::Subtree => format!("{}/*", display_path(&scope.path)),
@@ -6142,15 +6302,23 @@ mod tests {
         }
         // Every other path below `/dev/fd` leads through this process's own
         // descriptors, which the shell running the command does not share,
-        // so the scan can't place it and asks for the exact command.
-        for arg in ["/dev/fd/../sda", "/dev/fd/", "/dev/fd/2x", "/dev/fd/2/x"] {
-            assert!(
-                matches!(
-                    path_arg_target(arg, Some(Path::new("/tmp"))),
-                    PathArgTarget::RelativeToUnknown
-                ),
-                "expected {arg} to be unknown (fail closed)"
-            );
+        // so the scan can't place it and asks for the folder and the exact
+        // command.
+        for (arg, expected) in [
+            ("/dev/fd/../sda", "/dev/fd"),
+            ("/dev/fd/", "/dev/fd"),
+            ("/dev/fd/2x", "/dev/fd/2x"),
+            ("/dev/fd/2/x", "/dev/fd/2/x"),
+        ] {
+            let closed = match path_arg_target(arg, Some(Path::new("/tmp"))) {
+                PathArgTarget::Paths(_, process) => {
+                    cfg!(unix)
+                        && matches!(process.as_slice(), [path] if path.path == Path::new(expected))
+                }
+                PathArgTarget::RelativeToUnknown => !cfg!(unix),
+                _ => false,
+            };
+            assert!(closed, "expected {arg} to be unknown (fail closed)");
         }
     }
 
