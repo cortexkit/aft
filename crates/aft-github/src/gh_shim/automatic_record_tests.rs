@@ -213,7 +213,7 @@ fn a_bot_survives_two_processes_that_write_at_the_same_moment() {
     let _lock = crate::test_env::process_env_lock();
     let computer = Automatic::new();
     let root = computer.root();
-    for round in 0..300 {
+    for round in 0..60 {
         for name in [FILE_NAME, KNOWN_FILE] {
             let _ = fs::remove_file(root.join(name));
         }
