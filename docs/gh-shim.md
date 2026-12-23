@@ -76,10 +76,13 @@ AFT leaves the shim off and every command runs as usual.
 
 Only a newer list disconnects a bot. Service Connections can be behind for some
 seconds after it starts, so a list older than the last one must come again after
-a minute before it takes a repository out.
+a minute before it takes a repository out. If Service Connections is gone for
+good, its last list stays in force: `github.shim: false` ends it.
 
 Every start of a command asks for changes. Outside a repository with a bot it
 waits at most 250 ms for the answer; a later answer counts for the next command.
+A session without an agent asks only while no answer has come since AFT started,
+or while the list is missing, at most once a minute.
 
 Four limits remain:
 
