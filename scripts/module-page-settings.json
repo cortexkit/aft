@@ -34,7 +34,7 @@
     "applies": "when the coding app next starts"
   },
   "/file_access/outside_project": {
-    "note": "This is about AFT's file tools. The sandbox level decides what shell commands can reach."
+    "note": "In a shell command, AFT sees only the paths that are written in the command. The sandbox level is the real limit for commands."
   },
   "/indexes": {
     "note": "A project's setting can turn an index off, but can't turn on one that you turned off."
@@ -117,7 +117,7 @@
   },
   "/sandbox/read_deny": {
     "values": "a list of full paths",
-    "note": "Without CortexKit, a project's settings can add paths, but can't remove yours."
+    "note": "AFT's file tools refuse these paths, too, even when the sandbox is off. No approval opens them. Without CortexKit, a project's settings can add paths, but can't remove yours."
   },
   "/sandbox/close_cortexkit_data": {
     "description": "When on, file tools refuse every path in the CortexKit data folder. A session can still read its own command output, worker checkouts and the staging folder.",

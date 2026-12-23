@@ -250,7 +250,7 @@ class Generator:
         grouped: dict[str, list[str]] = {}
         for name, node in visible:
             grouped.setdefault(node.get("x-ck-section") or node["title"], []).append(code(f"/{name}"))
-        lines = ["The Settings page in the CortexKit apps shows these settings in the same order:", ""]
+        lines = ["The Settings page in the Alfonso apps shows these settings in the same order:", ""]
         return "\n".join(lines + [f"- **{title}:** {', '.join(keys)}" for title, keys in grouped.items()])
 
     def safety_levels(self) -> str:

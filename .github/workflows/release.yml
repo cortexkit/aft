@@ -1871,8 +1871,9 @@ jobs:
           cat checksums.sha256
 
       # The ZIPs, AFT's documentation page, their checksums and
-      # release-manifest.json. No other step may make them: a rehearsal checks
-      # this artifact, so it is what gets published.
+      # release-manifest.json. No other step may make them: a manual or nightly
+      # run of this workflow builds the same artifact for testing, so what was
+      # tested is what gets published.
       - name: Download installer assets
         uses: actions/download-artifact@v4
         with:

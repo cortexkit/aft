@@ -61,7 +61,7 @@ When an agent needs your approval, a card appears in the Alfonso apps on your de
 | Question | What your answer covers |
 | --- | --- |
 | Read or change files outside the project | This one call, or the shown file or folder until that agent's session ends. |
-| Run a command that needs your approval, for example because it works outside the project | This one command. |
+| Run a command that works outside the project, or that AFT can't check | This one command. |
 | Run a command outside the sandbox | This one command. On macOS and Linux, the card can also offer **Always allow these programs for this project**. |
 | Use a saved secret | The use that the card describes. |
 | Let a Fonso on another of your computers work in a folder here | What the card shows. |
@@ -220,8 +220,9 @@ AFT runs in your user account, so AFT itself can open every file that you can op
 
 - **File tools** work in the project and in the temporary folder. For any other place, AFT asks you. A Fonso can read the other checkouts of its own Git project without a question. Workers can't.
 - **Saved logins are closed.** File tools and sandboxed commands can't open the usual places for passwords and keys. Examples are SSH and GPG keys, and the logins of the GitHub, cloud, Docker, npm, Python, Kubernetes and Cargo tools.
-- **The CortexKit settings folder is open.** Agents may read and suggest settings. Never keep a secret there; use Credential Vault.
-- **Secrets inside a project are not protected.** An agent can read a file such as `.env` in its own project. To close such a file for commands, add it to `/sandbox/read_deny`.
+- **CortexKit's own data is closed to file tools** where modules keep it. To close the whole CortexKit data folder, turn on `/sandbox/close_cortexkit_data`.
+- **The CortexKit settings folder is open.** Agents may read and change settings there. If you turned on approval for settings, a change waits for you. Never keep a secret there; use Credential Vault.
+- **Secrets inside a project are not protected.** An agent can read a file such as `.env` in its own project. To close such a file, add it to `/sandbox/read_deny`. File tools then always refuse it. Commands can't read it either, except at the level Off.
 - **Apps that you connect with MCP Gateway get less.** They stay inside the project, have no GitHub tools and no build server, and can never leave the sandbox. They can run a command only if the app itself can ask you and you agree.
 
 ### The command sandbox
@@ -242,9 +243,9 @@ On Linux with bubblewrap, a small program that hides files from a command:
 | Level | What it does | What it leaves open |
 | --- | --- | --- |
 | `off` | No fence. | Everything that you can do yourself. |
-| `credentials` | Closes your saved logins and the paths in `/sandbox/read_deny`. | All other files, for reading and changing. |
-| `standard` | Also closes CortexKit's own data and agent sockets, and protects your settings and other checkouts from changes. | Other files. A protected settings file that doesn't exist yet can be created in the project. |
-| `strict` | Commands can write only in the project, in folders that you added, in temporary folders and in the caches of build tools. Needs Linux 6.2 or newer; without it, AFT refuses the command. | Some connections to other programs on the computer. |
+| `credentials` | Closes your saved logins, your SSH agent and the paths in `/sandbox/read_deny`. | All other files, for reading and changing. |
+| `standard` | Also closes CortexKit's own data. Protects your shell start-up files, your Git settings, the `Work` folder in your home folder and other checkouts that AFT knows from changes. | Other files. A protected settings file that doesn't exist yet can be created in the project. |
+| `strict` | Commands can write only in the project, in folders that you added, in temporary folders and in the caches of build tools. They can read little more than that and the system's own files. Needs Linux 6.2 or newer; without it, AFT refuses the command. | Some connections to other programs on the computer. |
 
 On Linux without bubblewrap:
 
@@ -297,7 +298,7 @@ This keeps an agent from posting as you by accident. It isn't a wall:
 - It doesn't cover `git push`, or other programs that talk to GitHub.
 - For workers, the ban on writing is strongest at `standard` and `strict` on macOS and on Linux with bubblewrap. At other levels and on Windows, a worker that tries can get around it.
 
-With `/github/shim` off, a Fonso uses `gh` with your own login.
+With `/github/shim` off, a Fonso uses `gh` with your own login. A worker's `gh` doesn't get your login at `standard` and `strict`.
 
 ### Secrets
 
@@ -353,7 +354,7 @@ The lines under each setting mean:
 
 [//]: # (settings:begin)
 
-The Settings page in the CortexKit apps shows these settings in the same order:
+The Settings page in the Alfonso apps shows these settings in the same order:
 
 - **File access:** `/file_access`
 - **Command sandbox:** `/sandbox`
@@ -397,7 +398,7 @@ A CortexKit safety level sets these AFT settings:
 
 ### `/file_access/outside_project`
 
-**Access outside the project.** Choose whether AFT tools may use files outside the project, ask you first, or refuse. A saved approval can still allow access, and other safety checks still apply. This is about AFT's file tools. The sandbox level decides what shell commands can reach.
+**Access outside the project.** Choose whether AFT tools may use files outside the project, ask you first, or refuse. A saved approval can still allow access, and other safety checks still apply. In a shell command, AFT sees only the paths that are written in the command. The sandbox level is the real limit for commands.
 
 - **Values:** `allow`, `ask` (Ask me), `refuse`
 - **Default:** `ask`
@@ -442,7 +443,7 @@ A CortexKit safety level sets these AFT settings:
 
 ### `/sandbox/read_deny`
 
-**Extra blocked paths.** List more absolute paths that sandboxed commands may not read. Without CortexKit, a project's settings can add paths, but can't remove yours.
+**Extra blocked paths.** List more absolute paths that sandboxed commands may not read. AFT's file tools refuse these paths, too, even when the sandbox is off. No approval opens them. Without CortexKit, a project's settings can add paths, but can't remove yours.
 
 - **Values:** a list of full paths
 - **Default:** empty
@@ -1936,7 +1937,7 @@ Look closer:
 Clean up:
 
 - `npx @cortexkit/aft@latest backups purge --path <file or folder>` shows which copies for undo would be deleted. Add `--yes` to delete them.
-- `npx @cortexkit/aft@latest cache clean-old` deletes the old indexes after you moved the cache to another disk with `/storage/cache_dir`. Stop CortexKit first. It lists the folders and asks.
+- `npx @cortexkit/aft@latest cache clean-old` deletes the old indexes after you moved the cache to another disk with `/storage/cache_dir`. Stop CortexKit first with `ck stack stop`, and start it again afterwards with `ck stack start`. The command lists the folders and asks.
 - `npx @cortexkit/aft@latest doctor --clear` lets you choose which downloads to delete.
 
 ## Troubleshooting
@@ -1947,7 +1948,7 @@ Clean up:
 | --- | --- |
 | Free disk space is low. | Free some space. When the disk is full, AFT stops updating its indexes. |
 | AFT couldn't check the free disk space. | Nothing, unless AFT has other problems. |
-| AFT can't read its data format file, so it can't start. | Check that your account can open the file that doctor names. If it can, restore AFT from **Backup & Restore** in the Alfonso desktop app. |
+| AFT can't read its data format file, so it can't start. | Check that your account can open the file that doctor names. If it can, send a report with `ck doctor --issue`. |
 | AFT's data needs a newer AFT. | Run `ck upgrade`. |
 | AFT can't read its settings file. | Open the file at the line that doctor names, and correct it. |
 | The settings file uses old setting names. | Run `ck doctor --fix`. It saves a copy of the file, changes old names to the new ones, and removes settings that no longer exist. |
