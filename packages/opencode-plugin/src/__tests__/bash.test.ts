@@ -2521,6 +2521,27 @@ describe("bash_status tool", () => {
     expect(result).not.toContain("don't report a result");
   });
 
+  test("a primary's pattern watch says whether a build-server job has started", async () => {
+    for (const [remote_not_started, state] of [
+      [true, "hasn't started yet"],
+      [undefined, "is still running"],
+    ] as const) {
+      _resetSubagentCacheForTest();
+      const { watchTool } = makeCtx(() => ({
+        success: true,
+        status: "running",
+        remote_not_started,
+      }));
+      const result = await watchTool.execute(
+        { taskId: "bash-queued", pattern: "never", timeoutMs: 1 },
+        createMockSdkContext({ sessionID: "ses_watch_queued" }),
+      );
+      expect(result).toContain(
+        `; timeout reached without match. The command ${state}; this is not a failure. Watch again`,
+      );
+    }
+  });
+
   test("bash_watch without timeoutMs waits up to the worker wait limit for a worker and 30000 for a primary", async () => {
     const effectiveFor = async (
       subagent: boolean,

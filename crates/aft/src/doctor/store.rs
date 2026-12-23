@@ -24,7 +24,9 @@ pub(super) fn finding(module: &PinnedDir) -> Option<Finding> {
     }
     let (required, supported) = match reader_floor::parse(&path, &bytes) {
         Ok(floor) => {
-            let refusals = floor.refusals(&path);
+            // Startup lowers an entry that asks for more than the database
+            // itself, so such an entry is no problem to report.
+            let refusals = reader_floor::standing_refusals(module.path(), &floor);
             let refusal = refusals
                 .iter()
                 .find(|refusal| refusal.store == PersistedStore::AftDb)
@@ -95,6 +97,8 @@ mod tests {
         let db = PersistedStore::AftDb.supported();
         let search = PersistedStore::SearchIndex.supported();
         let required = u64::MAX;
+        // An empty file has no schema number that could overrule the floor.
+        std::fs::write(home.path().join("aft.db"), b"").unwrap();
         for (db_floor, supported) in [(required, db), (u64::from(db), search)] {
             std::fs::write(
                 &path,
@@ -110,7 +114,33 @@ mod tests {
             assert_eq!(finding.severity(), Severity::Error);
             assert_eq!(finding.summary(), format!("AFT's data needs a newer AFT (data format {required}; this AFT reads up to {supported}). Run `ck upgrade` to install the newest release."));
         }
-        assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn doctor_floor_accepts_a_database_restored_by_an_upgrade_undo() {
+        let home = tempfile::tempdir().unwrap();
+        let path = reader_floor::floor_path(home.path());
+        let module = PinnedDir::open(home.path()).unwrap();
+        let supported = PersistedStore::AftDb.supported();
+        let contents = serde_json::json!({
+            "floor_schema": FLOOR_SCHEMA,
+            "stores": {"aft.db": supported + 1},
+        })
+        .to_string();
+        std::fs::write(&path, &contents).unwrap();
+        assert!(finding(&module).is_none(), "no database");
+        let conn = aft_db::db::open(&home.path().join("aft.db")).unwrap();
+        drop(conn);
+        assert!(finding(&module).is_none(), "restored database");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), contents);
+
+        let conn = aft_db::db::open(&home.path().join("aft.db")).unwrap();
+        conn.execute("UPDATE schema_version SET version = version + 1", [])
+            .unwrap();
+        drop(conn);
+        let finding = finding(&module).unwrap();
+        assert_eq!(finding.id().as_str(), "store.newer_than_program");
     }
 
     #[test]

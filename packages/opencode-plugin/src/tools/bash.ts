@@ -33,11 +33,9 @@ import {
 } from "@cortexkit/aft-bridge";
 import type { ToolContext, ToolDefinition } from "@opencode-ai/plugin";
 import { tool } from "@opencode-ai/plugin";
-
 import { trackBgTask } from "../bg-notifications.js";
 import { remoteRunsOffered, resolveBashConfig, toolEnabled } from "../config.js";
 import { flushLog, sessionLog } from "../logger.js";
-import { normalizeToolArgSchemas } from "../normalize-schemas.js";
 import { v1BashRestrictions } from "../permissions/bash-policy.js";
 import { tagUnreadableCommand } from "../permissions/unreadable.js";
 import { unreadableShellPatterns } from "../permissions/unreadable-text.js";
@@ -482,13 +480,11 @@ export function createBashTool(
         .replaceAll(`\n\n${BASH_RUNON_GUIDANCE}`, "");
     },
     get args() {
-      return normalizeToolArgSchemas({
-        args: {
-          ...args,
-          ...(remoteRuns() ? runonArg : {}),
-          ...(localSecrets() ? sudoArg : {}),
-        } as ToolDefinition["args"],
-      }).args;
+      return {
+        ...args,
+        ...(remoteRuns() ? runonArg : {}),
+        ...(localSecrets() ? sudoArg : {}),
+      } as ToolDefinition["args"];
     },
     execute: async (args, context) => {
       if (args.escape_sandbox !== undefined) {

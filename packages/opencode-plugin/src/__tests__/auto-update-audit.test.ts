@@ -19,7 +19,6 @@ const logMock = mock(() => {});
 const warnMock = mock(() => {});
 
 const checkerMocks = {
-  extractChannel: mock(() => "latest"),
   findPluginEntry: mock(() => null as null | Record<string, unknown>),
   getCachedVersion: mock((_entry?: string) => "0.1.0" as string | null),
   getCurrentRuntimePackageJsonPath: mock(() => null as string | null),
@@ -88,8 +87,6 @@ beforeEach(() => {
   cleanupTempRoots();
   logMock.mockClear();
   warnMock.mockClear();
-  checkerMocks.extractChannel.mockReset();
-  checkerMocks.extractChannel.mockImplementation(() => "latest");
   checkerMocks.findPluginEntry.mockReset();
   checkerMocks.findPluginEntry.mockImplementation(() => null);
   checkerMocks.getCachedVersion.mockReset();

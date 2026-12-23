@@ -12,6 +12,16 @@ type PollHook = Box<dyn FnMut(Duration, bool) -> bool>;
 
 thread_local! {
     static HOOK: RefCell<Option<PollHook>> = const { RefCell::new(None) };
+    static SCANS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Counts the looks on this thread that read the captures.
+pub(super) fn count_scan() {
+    SCANS.with(|scans| scans.set(scans.get() + 1));
+}
+
+pub(super) fn scans() -> usize {
+    SCANS.with(Cell::get)
 }
 
 pub(super) fn before_park(pause: Duration, requested: bool) -> bool {
@@ -23,7 +33,7 @@ pub(super) fn before_park(pause: Duration, requested: bool) -> bool {
     requested || skip_park
 }
 
-struct HookGuard;
+pub(super) struct HookGuard;
 
 impl Drop for HookGuard {
     fn drop(&mut self) {
@@ -31,7 +41,7 @@ impl Drop for HookGuard {
     }
 }
 
-fn on_park(hook: impl FnMut(Duration, bool) -> bool + 'static) -> HookGuard {
+pub(super) fn on_park(hook: impl FnMut(Duration, bool) -> bool + 'static) -> HookGuard {
     HOOK.with(|slot| assert!(slot.borrow_mut().replace(Box::new(hook)).is_none()));
     HookGuard
 }

@@ -188,15 +188,8 @@ pub(crate) fn prepare_local(
     plan.enable_local_secret_proxy(runtime.lock().unwrap().proxy.address().port(), &bundle)
         .map_err(|_| PROXY_UNAVAILABLE.to_owned())?;
     runtime.lock().unwrap().ssh = Some(
-        ssh::Runtime::prepare(
-            plan,
-            &call,
-            env,
-            workdir,
-            #[cfg(windows)]
-            &task.paths,
-        )
-        .map_err(|_| PROXY_UNAVAILABLE.to_owned())?,
+        ssh::Runtime::prepare(plan, &call, env, workdir, &task.paths)
+            .map_err(|_| PROXY_UNAVAILABLE.to_owned())?,
     );
     #[cfg(unix)]
     plan.prepared_task()
@@ -544,6 +537,12 @@ impl Runtime {
         if self.is_local() {
             command.env_remove("GIT_ASKPASS").env_remove("SSH_ASKPASS");
         }
+    }
+
+    /// `path` with this call's ssh starter first, or `None` if the call has none.
+    #[cfg(unix)]
+    pub(crate) fn path_with_starter(&self, path: &std::ffi::OsStr) -> Option<std::ffi::OsString> {
+        self.ssh.as_ref()?.path_with_starter(path)
     }
 
     pub(crate) fn stop(&mut self) {

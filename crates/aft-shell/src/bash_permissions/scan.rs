@@ -4736,10 +4736,13 @@ fn within(path: &Path, root: &Path) -> bool {
 pub(super) fn push_ask(
     asks: &mut Vec<PermissionAsk>,
     seen: &mut HashSet<String>,
-    ask: PermissionAsk,
+    mut ask: PermissionAsk,
 ) {
-    let key = format!("{:?}:{:?}:{:?}", ask.kind, ask.patterns, ask.always);
-    if seen.insert(key) {
+    ask.keep_process_folders_unsaved();
+    if seen.insert(format!(
+        "{:?}:{:?}:{:?}",
+        ask.kind, ask.patterns, ask.always
+    )) {
         asks.push(ask);
     } else if let Some(existing) = asks.iter_mut().find(|existing| {
         existing.kind == ask.kind

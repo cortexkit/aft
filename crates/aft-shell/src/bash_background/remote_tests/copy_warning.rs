@@ -78,10 +78,14 @@ async fn assert_no_copy_warning_for_refusal(script: Script, reason: &str) {
 }
 
 async fn run_late_local_command(registry: &BgTaskRegistry, root: &Path) {
+    run_local_command(registry, root, "eval 'printf late-local-command'").await;
+}
+
+async fn run_local_command(registry: &BgTaskRegistry, root: &Path, command: &str) {
     let local = registry
         .spawn_with_shell_in_slot(
             SpawnPlan::Unsandboxed,
-            "eval 'printf late-local-command'",
+            command,
             BashShell::Bash,
             resolve_posix_shell(),
             "session".into(),
@@ -244,4 +248,49 @@ fn runon_capture_time_is_saved_from_the_first_record_that_has_it() {
             "{stage}"
         );
     }
+}
+
+/// A progress record without the copy time doesn't say that the copy is done, so
+/// edits still count until the record that has the time.
+#[tokio::test]
+async fn runon_capture_counts_edits_until_the_record_with_the_copy_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let (registry, task_id, _) =
+        persist_accepted_with_snapshot(&root, root.join("unused"), "cargo test");
+    let task = registry.task(&task_id).unwrap();
+    {
+        let mut state = task.state.lock().unwrap();
+        let remote = state.metadata.remote.as_mut().unwrap();
+        remote.explicit_runon = true;
+        remote.accepted = false;
+    }
+    let mut sink = TaskSink::new(&registry, task.clone()).unwrap();
+    let mut consumer = exec::StreamConsumer::new();
+    let copy = runon_capture::Submission::new(task.clone(), &root)
+        .before_send()
+        .await
+        .unwrap();
+    consumer.observe_copy_for_test(copy);
+
+    consumer
+        .consume_bytes(&progress_frame(None), &mut sink)
+        .unwrap();
+    run_local_command(&registry, &root, "printf during > tracked.txt").await;
+    consumer
+        .consume_bytes(&progress_frame(Some(unix_millis())), &mut sink)
+        .unwrap();
+    run_local_command(&registry, &root, "printf after > tracked.txt").await;
+    consumer
+        .consume(StreamRecord::Accepted(Accepted::new(id(), 1)), &mut sink)
+        .unwrap();
+
+    assert_eq!(
+        fs::read_to_string(root.join("tracked.txt")).unwrap(),
+        "after",
+        "both commands changed the file"
+    );
+    let metadata = task.state.lock().unwrap().metadata.clone();
+    let note = completion_preview::rendered_execution_note(&metadata).unwrap();
+    assert_eq!(note.lines().last(), Some("Copied while another command in this checkout was still running (`printf during > tracked.txt`); its changes may be missing from the job."));
 }

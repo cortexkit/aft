@@ -53,6 +53,7 @@ pub struct ReplacementGroup {
 }
 
 /// Detect a replacement group starting at `start` in the edit list.
+// Ported from oh-my-pi's findReplacementGroup (MIT, licenses/oh-my-pi.txt).
 pub fn find_replacement_group(edits: &[LineEdit], start: usize) -> Option<ReplacementGroup> {
     let LineEdit::Insert {
         anchor,

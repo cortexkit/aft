@@ -20,6 +20,9 @@ use crate::{
     sandbox_profile::{resolved_env_deny_paths, SandboxProfile},
 };
 
+#[cfg(target_os = "linux")]
+pub(super) mod system_ssh_config;
+
 pub(super) fn configured_shell_read_denies(
     ctx: &dyn SandboxHost,
     home: &Path,
@@ -102,6 +105,7 @@ pub(super) fn permissive(
         }
     };
     mounts.login_session = Some(LoginSession::from_env());
+    mounts.user_owned_files = system_ssh_config::included_files();
     profile.linux_mounts = Some(mounts);
     Ok(())
 }
@@ -132,6 +136,7 @@ pub(super) fn strict(
         credential_masks: configured_shell_read_denies(ctx, env_home)?,
         read_only,
         login_session: Some(LoginSession::from_env()),
+        user_owned_files: system_ssh_config::included_files(),
         ..Default::default()
     });
     Ok(())

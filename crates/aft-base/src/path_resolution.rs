@@ -5,33 +5,33 @@ use std::path::{Component, Path, PathBuf};
 /// Inspect each existing path component. For code files, stop at `/dev` or
 /// `/proc` before a descriptor link can consult the scanner's own process.
 /// Preserve missing components, but fail on other errors and link loops.
-pub(super) fn resolve(path: &Path, reject_streams: bool) -> Option<PathBuf> {
+pub fn resolve(path: &Path, reject_streams: bool) -> Option<PathBuf> {
     resolve_with(path, reject_streams.then_some(None))
 }
 
 /// [`resolve`] for a code file of a scan whose project folder is `project`
 /// (`None` when the code runs outside it), refusing the shell's streams.
-pub(super) fn resolve_code_file(path: &Path, project: Option<&Path>) -> Option<PathBuf> {
+pub fn resolve_code_file(path: &Path, project: Option<&Path>) -> Option<PathBuf> {
     resolve_with(path, Some(project))
 }
 
 /// A link a command in the line creates: where it will be (a physical path)
 /// and the path it leads to, read from the link's folder when relative;
 /// `None` when the scan can't tell.
-pub(super) type CreatedLink = (PathBuf, Option<PathBuf>);
+pub type CreatedLink = (PathBuf, Option<PathBuf>);
 
 /// A folder below which a command may create symlinks the scan can't see,
 /// and whether the folder itself may become one (a copied or moved symlink
 /// lands at that very path).
-pub(super) type Region = (PathBuf, bool);
+pub type Region = (PathBuf, bool);
 
 /// Whether the system looks file names up in any letter case: macOS (APFS
 /// and HFS+ by default) and Windows do.
-pub(super) const FOLD_CASE: bool = cfg!(any(target_os = "macos", windows));
+pub const FOLD_CASE: bool = cfg!(any(target_os = "macos", windows));
 
 /// Whether `path` is `root` or below it, comparing names in any letter case
 /// when `fold_case` is set.
-pub(super) fn path_starts_with(path: &Path, root: &Path, fold_case: bool) -> bool {
+pub fn path_starts_with(path: &Path, root: &Path, fold_case: bool) -> bool {
     if !fold_case {
         return path.starts_with(root);
     }
@@ -44,12 +44,12 @@ pub(super) fn path_starts_with(path: &Path, root: &Path, fold_case: bool) -> boo
 }
 
 /// [`path_starts_with`] with the host's letter-case rule, both ways.
-pub(super) fn same_path(a: &Path, b: &Path) -> bool {
+pub fn same_path(a: &Path, b: &Path) -> bool {
     path_starts_with(a, b, FOLD_CASE) && path_starts_with(b, a, FOLD_CASE)
 }
 
 /// How a path resolves once the line's own links exist.
-pub(super) enum Created {
+pub enum Created {
     Resolved(PathBuf),
     /// The path leads through a link whose target the scan can't tell.
     Unknown,
@@ -62,11 +62,7 @@ pub(super) enum Created {
 /// path that reaches anything below one of the `regions` folders (or the
 /// folder itself, when it may become a link), where links the scan can't
 /// see may appear, is unknown.
-pub(super) fn resolve_with_created(
-    path: &Path,
-    created: &[CreatedLink],
-    regions: &[Region],
-) -> Created {
+pub fn resolve_with_created(path: &Path, created: &[CreatedLink], regions: &[Region]) -> Created {
     let mut unknown = false;
     match resolve_walk(path, None, created, regions, &mut unknown) {
         Some(resolved) => Created::Resolved(resolved),
@@ -81,7 +77,7 @@ pub(super) fn resolve_with_created(
 /// command sees its own working folder, root and descriptors there, while
 /// resolving the path here would read the scanner's, so such a path has no
 /// place the scan can name.
-pub(super) fn reaches_own_process(path: &Path) -> bool {
+pub fn reaches_own_process(path: &Path) -> bool {
     let mut stopped = false;
     resolve_walk(path, None, &[], &[], &mut stopped).is_none() && stopped
 }
@@ -222,8 +218,8 @@ fn is_stream(path: &Path, project: Option<&Path>) -> bool {
 }
 
 /// [`stream_path_in`] for a path with no project folder to measure from.
-#[cfg(test)]
-pub(super) fn stream_path(path: &Path, windows: bool, fold_case: bool) -> bool {
+#[cfg(any(test, feature = "test-support"))]
+pub fn stream_path(path: &Path, windows: bool, fold_case: bool) -> bool {
     stream_path_in(path, None, windows, fold_case)
 }
 
@@ -231,12 +227,7 @@ pub(super) fn stream_path(path: &Path, windows: bool, fold_case: bool) -> bool {
 /// `windows` reads the path as Windows does, with both `/` and `\` as
 /// separators. `fold_case` matches the folder names in any letter case, as
 /// macOS and Windows look them up.
-pub(super) fn stream_path_in(
-    path: &Path,
-    project: Option<&Path>,
-    windows: bool,
-    fold_case: bool,
-) -> bool {
+pub fn stream_path_in(path: &Path, project: Option<&Path>, windows: bool, fold_case: bool) -> bool {
     let stream_name = |name: &OsStr| {
         name == "dev"
             || name == "proc"
@@ -277,4 +268,59 @@ pub(super) fn stream_path_in(
             _ => None,
         })
         .is_some_and(stream_name)
+}
+
+/// Whether `path` is a different folder for every process, so a permission
+/// for it may cover one call but must never be saved: saving resolves the
+/// path in AFT's own process, which finds another folder there than the
+/// command did, and a number under `/proc` is given to a new process once the
+/// old one ends. Windows has no such folders, so `C:\proc\1` is an ordinary
+/// one there. Reads the links on the way, but nothing in the process folder.
+pub fn differs_per_process(path: &Path) -> bool {
+    !cfg!(windows) && reaches_own_process(path)
+}
+
+/// [`differs_per_process`] for a path whose links are already resolved. It
+/// never touches the disk.
+pub fn resolved_differs_per_process(path: &Path) -> bool {
+    !cfg!(windows) && own_process_folder(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_folders_of_a_process_differ_per_process() {
+        let differs = !cfg!(windows);
+        for path in [
+            "/proc/self/cwd",
+            "/proc/thread-self/root/etc",
+            "/proc/4194305/cwd",
+            "/proc/./self",
+            "/dev/fd/3",
+        ] {
+            assert_eq!(differs_per_process(Path::new(path)), differs, "{path}");
+            assert_eq!(resolved_differs_per_process(Path::new(path)), differs);
+        }
+        for path in ["/proc", "/proc/sys/kernel", "/dev/null", "/usr/proc/self"] {
+            assert!(!differs_per_process(Path::new(path)), "{path}");
+            assert!(!resolved_differs_per_process(Path::new(path)), "{path}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_into_a_process_folder_differs_per_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = |target: &str, name: &str| {
+            let link = dir.path().join(name);
+            std::os::unix::fs::symlink(target, &link).unwrap();
+            link
+        };
+        let me = link("/proc/self", "me");
+        assert!(differs_per_process(&me.join("cwd")));
+        assert!(differs_per_process(&link("me/cwd", "work")));
+        assert!(!differs_per_process(&link("/usr", "usr").join("lib")));
+    }
 }

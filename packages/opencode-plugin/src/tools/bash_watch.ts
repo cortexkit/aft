@@ -411,11 +411,13 @@ function formatWatchResultText(
     const completionOnlyTimeout =
       waited.reason === "timeout" && !hasPattern && !isTerminalStatus(data.status);
     // Only a primary's watch is bounded by the configured cap.
+    const notStarted = data.remote_not_started === true;
     const waitedText = formatWatchWaited(
       waited.elapsed_ms,
       waited.limit_ms,
       role === "primary" ? syncWaitCap : undefined,
       completionOnlyTimeout,
+      notStarted,
     );
     if (waited.reason === "matched") {
       const stream = waited.match_stream ? ` in ${waited.match_stream}` : "";
@@ -438,9 +440,10 @@ function formatWatchResultText(
         ranMs: typeof data.duration_ms === "number" ? data.duration_ms : undefined,
         output: data.output_preview as string | undefined,
         completionOnly: completionOnlyTimeout,
+        notStarted,
       })}`;
     } else if (waited.reason === "timeout") {
-      text += `\n${waitedText}; timeout reached without match. ${watchTimeoutSteer()}`;
+      text += `\n${waitedText}; timeout reached without match. ${watchTimeoutSteer(notStarted)}`;
     } else if (waited.reason === "unavailable") {
       text += `\n${waitedText}; ${watchUnavailableSteer(role)}`;
     } else if (waited.reason === "aborted") {

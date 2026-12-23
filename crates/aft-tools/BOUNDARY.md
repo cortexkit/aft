@@ -31,7 +31,8 @@ The daemon may call the tools; the tools do not depend on the daemon. This inven
 | `commands::bash_orchestrate::worker_wait_max_ms` | function | Public API | Tools and daemon resolve the same worker wait limit, including the test override. |
 | `commands::bash_kill_scope` | module | Public API | Names the existing scope-stop operation and shared recovered-task implementation. |
 | `commands::bash_kill_scope::BASH_KILL_SCOPE_OPERATION` | const | Public API | The daemon dispatches the operation and the tools' tests pin its reply name. |
-| `commands::bash_kill_scope::handle_bash_kill_scope_with_saved_tasks` | function | Public API | The tools and daemon apply the same scope ownership checks to live and saved tasks. |
+| `commands::bash_kill_scope::handle_bash_kill_scope_timed` | function | Public API | The tools and daemon apply the same scope ownership checks to live and saved tasks. |
+| `commands::bash_kill_scope::KillScopeSteps` | struct | Public API | The daemon starts the clock of a stop call when it arrives and the tools log its steps. |
 | `commands::bash_status::format_unknown_task_message` | function | Public API | Status and the daemon drain reply must give the same missing-task explanation. |
 | `commands::bash_status::handle_with_observation_only` | function | Public API | The tools support the normal status call and the daemon supplies the route's observation policy. |
 | `commands::bash_watch::DEFAULT_PRIMARY_WATCH_TIMEOUT_MS` | const | Public API | Both the handler and daemon plan primary-session watch waits. |
@@ -47,7 +48,9 @@ The daemon may call the tools; the tools do not depend on the daemon. This inven
 | `commands::bash_watch::restart::WatchWait::checkpoint` | method | Public API | Restart persistence and recovery fixtures use the same checkpoint representation. |
 | `commands::bash_watch::restart::WatchRow` | struct (fields exposed) | Public API | The tool and the daemon settle a held watch by its ledger row; the daemon builds it from saved rows. |
 | `commands::bash_watch::restart::reserve_watch_hold` | function | Public API | Atomically reserves the tool-owned wait before the daemon persists it. |
-| `commands::bash_watch::restart::clear_watch_hold` | function | Public API | Releases the tool-owned reservation after the daemon fails to persist the hold. |
+| `commands::bash_watch::restart::clear_watch_hold` | function | Public API | Releases the tool-owned reservation after the daemon fails to persist the hold, unless the route has ended. |
+| `commands::bash_watch::restart::running_watch_row` | function | Public API | The daemon retries a failed hold only while the call still has the same unfinished row. |
+| `commands::bash_watch::restart::watch_route_ended` | function | Public API | The daemon learns without a lock whether a watch outlives its route or still owes its reply. |
 | `commands::bash_watch::restart::recover_watch_hold` | function | Public API | Restores the wait, timing and ledger row in one operation under the original lock. |
 | `commands::bash_watch::restart::persist_watch_hold` | function | Public API | Serializes daemon hold persistence against terminal settlement without exposing the lock. |
 | `commands::bash_watch::restart::watch_is_held` | function | Public API | The handler skips a held wait and the daemon test verifies a failed reservation leaves it live. |

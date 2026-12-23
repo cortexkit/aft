@@ -1,0 +1,4 @@
+This package's own source contains no code from other projects.
+
+The files in dist contain copies of npm packages. The build lists those packages
+and their licenses in dist/THIRD-PARTY-NOTICES.txt.

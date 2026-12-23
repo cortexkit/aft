@@ -1,0 +1,9 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "note": "The GitHub vocabulary may name one fallback kind for repository reads that no other kind covers, and a read that fits nothing is refused by its path; no ranking or routing change."
+}

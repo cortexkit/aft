@@ -132,6 +132,18 @@ fn handle_with_preflight(
             );
         }
     };
+    // Refuse before permissions, the sudo route or a sandbox escape can start
+    // anything, for every kind of session: agents share one user account, so
+    // a `pkill` that matches too much ends other agents' programs. An explicit
+    // `runon` job has its own machine and never falls back to this one.
+    if params.runon.is_none() && !params.shell.is_powershell() && req.command != "powershell" {
+        use crate::bash_permissions::unsafe_kill;
+        if let Some(message) = unsafe_kill::Platform::host()
+            .and_then(|platform| unsafe_kill::refusal(&params.command, platform))
+        {
+            return Response::error(&req.id, "unsafe_kill_refused", message);
+        }
+    }
     let _shell_call = crate::bash_background::shell_metadata::enter(
         crate::bash_background::shell_metadata::ShellCall {
             description: params.description.clone(),
@@ -4898,4 +4910,8 @@ exec "$@"
     #[cfg(unix)]
     #[path = "bash_cd_tests.rs"]
     mod bash_cd_tests;
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[path = "bash_unsafe_kill_tests.rs"]
+    mod bash_unsafe_kill_tests;
 }
