@@ -15,6 +15,7 @@ fn folder_ask(path: PathBuf) -> PermissionAsk {
         always: vec![pattern],
         reason: None,
         unreadable: false,
+        directories: None,
         copy_budget_only: false,
         targets: vec![AccessGrant {
             path,
