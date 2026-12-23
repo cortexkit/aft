@@ -9,6 +9,9 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use super::helpers::{user_config, AftProcess};
+#[cfg(target_os = "linux")]
+#[path = "../helpers/launch_report.rs"]
+mod launch_report;
 
 fn quote(path: &Path) -> String {
     format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
@@ -23,6 +26,17 @@ fn landlock_available() -> bool {
             .output()
             .is_ok_and(|output| output.status.success())
     })
+}
+
+/// Each different report line is in AFT's log once.
+#[cfg(target_os = "linux")]
+fn assert_logged_once(aft: &AftProcess) {
+    let report = launch_report::logged(aft.cache_dir());
+    let mut lines: Vec<_> = report.lines().collect();
+    let all = lines.len();
+    lines.sort_unstable();
+    lines.dedup();
+    assert_eq!(lines.len(), all, "a report line was logged twice: {report}");
 }
 
 macro_rules! skip_if_landlock_absent {
@@ -597,15 +611,9 @@ fn native_sandbox_enforces_writes_temp_cache_and_reports_scanner_findings() {
         std::fs::read_to_string(&project_file).unwrap(),
         "project-ok"
     );
-    #[cfg(target_os = "linux")]
-    assert_eq!(
-        project_write["output"]
-            .as_str()
-            .unwrap_or_default()
-            .matches("sandbox-launch: unenforced=")
-            .count(),
-        1,
-        "Linux enforcement warning must appear once in stderr capture: {project_write:?}"
+    assert!(
+        !project_write.to_string().contains("sandbox-launch:"),
+        "the sandbox report reached the command's output: {project_write:?}"
     );
 
     let explicitly_allowed_file = extra_write.join("allowed.txt");
@@ -695,6 +703,9 @@ fn native_sandbox_enforces_writes_temp_cache_and_reports_scanner_findings() {
             .is_some_and(|report| !report.is_empty()),
         "scanner findings must be retained in task metadata: {scanner_status:?}"
     );
+
+    #[cfg(target_os = "linux")]
+    assert_logged_once(&aft);
 
     let disabled = configure_native(&mut aft, &project, &storage, false);
     assert_eq!(
@@ -1389,23 +1400,22 @@ fn native_sandbox_pty_denies_outside_write_and_renders_screen() {
         "PTY screen should render after the denied write: {terminal:?}"
     );
 
-    #[cfg(target_os = "linux")]
-    {
-        let output = terminal["pty_screen"].as_str().unwrap_or_default();
-        assert_eq!(
-            output.matches("sandbox-launch: unenforced=").count(),
-            1,
-            "Linux enforcement warning must be captured once: {terminal:?}"
+    let raw = status(&mut aft, task_id, Some("raw"));
+    for reply in [&terminal, &raw] {
+        assert!(
+            !reply.to_string().contains("sandbox-launch:"),
+            "the sandbox report reached the terminal: {reply:?}"
         );
     }
+    #[cfg(target_os = "linux")]
+    assert_logged_once(&aft);
 
     assert!(aft.shutdown().success());
 }
 
 /// A gated PTY launch (here gated by a memory cap) started through the native
 /// sandbox launcher still receives its start-gate token, starts on it, and
-/// keeps both the token and its terminal echo out of every output surface. On
-/// Linux the launcher's own warning line comes before the echo and must stay.
+/// keeps both the token and its terminal echo out of every output surface.
 #[test]
 fn native_sandbox_gated_pty_starts_on_its_token_and_hides_it() {
     use aft::bash_background::persistence::{resolve_task_layout, session_tasks_dir};
@@ -1480,14 +1490,10 @@ fn native_sandbox_gated_pty_starts_on_its_token_and_hides_it() {
     let command_line = capture.find("gate-variable:unset").unwrap_or_else(|| {
         panic!("the command did not run, or inherited the gate token: {capture:?}")
     });
-    // On Linux the launcher reports unenforceable rules on the terminal before
-    // the gate's echo; that line must survive the echo filter.
-    #[cfg(target_os = "linux")]
     assert!(
-        capture[..command_line].contains("sandbox-launch: "),
-        "the launcher's line before the echo was dropped: {capture:?}"
+        capture[..command_line].trim().is_empty(),
+        "something precedes the command's output: {capture:?}"
     );
-    let _ = command_line;
     // The token is 32 lowercase hex characters; no output surface may show it.
     let is_token = |word: &str| {
         word.len() == 32

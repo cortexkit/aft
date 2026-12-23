@@ -6,13 +6,15 @@ use serde_json::{json, Value};
 use std::fs;
 
 pub(super) fn completed_shell_output(jail: &Jail, session: &str, reply: &Value) -> String {
-    // The launcher lists every unenforced path on one line. The agent's preview
-    // can cut that line, including the suffix that identifies direct Landlock.
+    // The agent's preview can cut the output, so read the captured files. What
+    // the sandbox doesn't enforce is only in AFT's log.
     jail.assert_bash_completed(session, reply);
     let paths = jail.task_paths(session, &bash_task_id(reply));
     let stdout = fs::read_to_string(&paths.stdout).unwrap();
     let stderr = fs::read_to_string(&paths.stderr).unwrap();
-    format!("{stdout}\n{stderr}")
+    let output = format!("{stdout}\n{stderr}");
+    assert!(!output.contains("sandbox-launch:"), "{output}");
+    format!("{}\n{output}", jail.launch_reports())
 }
 
 pub(super) async fn bash_with_launcher_report(jail: &mut Jail, command: &str) -> String {

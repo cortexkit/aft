@@ -26,6 +26,8 @@ const MAX_UNCLAIMED: usize = 16;
 /// leaves its file empty, so an empty file alone doesn't say it is done.
 const UNCLAIMED_LIFETIME: Duration = Duration::from_secs(30);
 
+static UNCLAIMED: Mutex<VecDeque<(Instant, LaunchReport)>> = Mutex::new(VecDeque::new());
+
 /// One launch's report. Dropping it writes the report to AFT's log.
 #[derive(Debug)]
 pub struct LaunchReport {
@@ -71,7 +73,6 @@ impl LaunchReport {
     /// Keep the report of a tool whose caller has no place for it. It is logged
     /// at the next launch after the launcher wrote it.
     pub(crate) fn log_later(self) {
-        static UNCLAIMED: Mutex<VecDeque<(Instant, LaunchReport)>> = Mutex::new(VecDeque::new());
         let mut done = Vec::new();
         {
             let mut unclaimed = UNCLAIMED.lock().unwrap_or_else(PoisonError::into_inner);
@@ -126,6 +127,8 @@ impl Drop for LaunchReport {
         if self.file.metadata().is_ok_and(|file| file.nlink() > 0) {
             let _ = std::fs::remove_file(&self.path);
         }
+        #[cfg(any(test, feature = "test-support"))]
+        for_tests::record(self);
         for line in self.text().lines() {
             let line = line.replace(char::is_control, " ");
             let new = LOGGED
@@ -138,6 +141,65 @@ impl Drop for LaunchReport {
         }
     }
 }
+
+/// The log has each different line once, so a test that needs the report of one
+/// launch asks here.
+#[cfg(any(test, feature = "test-support"))]
+mod for_tests {
+    use super::*;
+
+    static REPORTS: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
+
+    pub(super) fn record(report: &LaunchReport) {
+        let folder = report.path.parent().unwrap_or(Path::new("")).to_owned();
+        REPORTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((folder, report.text()));
+    }
+
+    /// What the launcher reported about the launches with this temporary
+    /// folder, or about all launches of this process. Waits until AFT has let
+    /// go of the first report.
+    pub(crate) fn reported(folder: Option<&Path>) -> String {
+        let matches = |reported: Option<&Path>| folder.is_none() || reported == folder;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let mut unclaimed = Vec::new();
+            UNCLAIMED
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .retain_mut(|(_, report)| {
+                    let wanted = matches(report.path.parent());
+                    if wanted {
+                        unclaimed.push(LaunchReport {
+                            path: report.path.clone(),
+                            file: report.file.try_clone().unwrap(),
+                        });
+                    }
+                    !wanted
+                });
+            drop(unclaimed);
+            let texts: Vec<String> = REPORTS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .filter(|(reported, _)| matches(Some(reported)))
+                .map(|(_, text)| text.clone())
+                .collect();
+            if !texts.is_empty() {
+                return texts.concat();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no sandbox launch used {folder:?}"
+            );
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+}
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) use for_tests::reported;
 
 /// The lines logged most recently, as hashes.
 struct RecentLines(VecDeque<blake3::Hash>);

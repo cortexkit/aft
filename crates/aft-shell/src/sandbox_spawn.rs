@@ -4870,7 +4870,7 @@ fn native_launcher_path(ctx: &dyn SandboxHost) -> std::io::Result<PathBuf> {
 pub(crate) mod launcher_fixture;
 
 #[cfg(all(unix, any(test, feature = "test-hooks", feature = "test-support")))]
-pub use launcher_fixture::install_sandbox_launcher_for_test;
+pub use launcher_fixture::*;
 
 #[cfg(any(feature = "test-support", all(test, unix)))]
 pub(crate) fn with_spawn_plan_for_test<R>(plan: SpawnPlan, run: impl FnOnce() -> R) -> R {
@@ -9799,10 +9799,15 @@ pub(crate) mod bwrap_composition_fixture {
             SpawnPlan::launcher_for_test(profile, self.launcher.clone())
         }
 
-        pub(crate) fn assert_report(text: &str) {
-            for expected in ["credential-blocked", "profile=standard backend=bwrap"] {
-                assert!(text.contains(expected), "missing {expected}: {text}");
-            }
+        /// The command ran in bubblewrap, and its output says nothing about it.
+        pub(crate) fn assert_report(&self, output: &str) {
+            assert!(output.contains("credential-blocked"), "{output}");
+            assert!(!output.contains("sandbox-launch:"), "{output}");
+            let report = launch_reports_for_test(Some(&self.scratch));
+            assert!(
+                report.contains("profile=standard backend=bwrap"),
+                "{report}"
+            );
         }
     }
 }

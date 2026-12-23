@@ -8,7 +8,9 @@ use aft_engine::sandbox_spawn::{
     resolve_sandbox_spawn, with_worker_jail, AuthenticatedPrincipal, RequestedSandboxTier,
     SandboxTaskKind, SpawnPlan,
 };
-use aft_engine::test_bridge::bash_remote::sandbox_spawn::install_sandbox_launcher_for_test;
+use aft_engine::test_bridge::bash_remote::sandbox_spawn::{
+    install_sandbox_launcher_for_test, launch_reports_for_test,
+};
 use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -147,7 +149,7 @@ impl Shell {
     }
 
     /// Run `script` to its end, whatever its exit code, and return the task's
-    /// final state with everything it printed.
+    /// final state with everything it printed, after the sandbox report.
     pub(super) fn finish_task(
         &self,
         mode: SandboxMode,
@@ -208,6 +210,10 @@ impl Shell {
                     self.worker
                 ),
             }
+            let temp_dir = match &plan {
+                SpawnPlan::Launcher { profile, .. } => Some(profile.temp_dir.clone()),
+                _ => None,
+            };
             let mut script = script.to_owned();
             let call = check_call_socket.then(|| {
                 let SpawnPlan::Launcher { profile, .. } = &plan else {
@@ -264,6 +270,14 @@ impl Shell {
                 .unwrap()
                 .unwrap_or_default();
             let transcript = format!("{stdout}\n{stderr}");
+            let refused = snapshot.sandbox_unavailable;
+            assert!(
+                refused || !transcript.contains("sandbox-launch:"),
+                "the report reached the command's output: {transcript}"
+            );
+            let report =
+                temp_dir.map_or_else(String::new, |dir| launch_reports_for_test(Some(&dir)));
+            let transcript = format!("{report}{transcript}");
             let role = if self.worker { "worker" } else { "head" };
             for line in transcript.lines() {
                 if line.starts_with("PROBE ") || line.starts_with("sandbox-launch:") {

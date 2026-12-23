@@ -2118,3 +2118,140 @@ fn login_session_values_plan_the_mounts_without_reaching_the_command() {
         );
     }
 }
+
+fn report_test_profile(root: &Path, mode: aft::config::SandboxMode) -> SandboxProfile {
+    #[cfg(target_os = "linux")]
+    let read_allow = linux_system_read_allow();
+    #[cfg(target_os = "macos")]
+    let read_allow = Vec::new();
+    let mut profile = SandboxProfile::build(
+        vec![root.to_path_buf()],
+        Vec::new(),
+        Vec::new(),
+        read_allow,
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        root.to_path_buf(),
+    )
+    .unwrap();
+    profile.mode = mode;
+    profile
+}
+
+/// Launch with a report file that this test opened first, as AFT does.
+fn launch_with_report(root: &Path, profile: &SandboxProfile, command: &[&str]) -> (Output, String) {
+    let path = root.join("launch-report");
+    let mut held = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .unwrap();
+    let output = Command::new(aft_binary::source_binary())
+        .args(["sandbox-launch", "--profile-json"])
+        .arg(serde_json::to_string(profile).unwrap())
+        .arg("--report-file")
+        .arg(&path)
+        .arg("--")
+        .args(command)
+        .output()
+        .unwrap();
+    assert!(!path.exists(), "the launcher left the report's name behind");
+    let mut report = String::new();
+    held.read_to_string(&mut report).unwrap();
+    (output, report)
+}
+
+#[test]
+fn the_report_file_gets_the_report_and_the_command_never_sees_it() {
+    use aft::config::SandboxMode;
+    skip_if_landlock_absent!();
+    // Looks for the report as an own descriptor, and as one of another process.
+    let search = r#"
+import glob, os
+found = []
+for fd in range(3, 1024):
+    try:
+        os.fstat(fd)
+        found.append(fd)
+    except OSError:
+        pass
+for link in glob.glob("/proc/[0-9]*/fd/*"):
+    try:
+        if "launch-report" in os.readlink(link):
+            os.close(os.open(link, os.O_RDWR))
+            found.append(link)
+    except OSError:
+        pass
+print("FOUND", found)
+"#;
+    let mut modes = vec![SandboxMode::Off, SandboxMode::Credentials];
+    if cfg!(target_os = "linux") {
+        modes.extend([SandboxMode::Standard, SandboxMode::Strict]);
+    }
+    for mode in modes {
+        for mounts in [false, true] {
+            if mounts && !cfg!(target_os = "linux") {
+                continue;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let root = root.path().canonicalize().unwrap();
+            let mut profile = report_test_profile(&root, mode);
+            if matches!(mode, SandboxMode::Off | SandboxMode::Credentials) {
+                profile.worker_jail = true;
+                profile.worker_gh_fence = Some(aft::sandbox_profile::WorkerGhFence::Unenforced);
+            }
+            if mounts {
+                profile.linux_mounts = Some(Default::default());
+            }
+            let label = format!("{mode} mounts={mounts}");
+            let (output, report) =
+                launch_with_report(&root, &profile, &["/usr/bin/python3", "-B", "-c", search]);
+            assert!(output.status.success(), "{label}: {output:?}");
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout),
+                "FOUND []\n",
+                "{label}"
+            );
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(!stderr.contains("sandbox-launch"), "{label}: {stderr}");
+            assert!(
+                report.starts_with("sandbox-launch: ") && report.contains("unenforced=["),
+                "{label}: {report:?}"
+            );
+            eprintln!("{label}: {report}");
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_refused_launch_prints_its_report_next_to_the_refusal() {
+    skip_if_landlock_absent!();
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    // The marker must be unreadable in a worker's sandbox, but this one is in a
+    // folder that the command may read.
+    let canary = root.join("canary");
+    fs::write(&canary, "marker").unwrap();
+    let mut profile = report_test_profile(&root, aft::config::SandboxMode::Strict);
+    profile.worker_jail = true;
+    profile.worker_gh_fence = Some(aft::sandbox_profile::WorkerGhFence::Canary {
+        paths: vec![canary],
+    });
+    let (output, report) = launch_with_report(&root, &profile, &["/bin/echo", "started"]);
+    assert_eq!(output.status.code(), Some(78), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert_eq!(report, "");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let position = |text: &str| {
+        stderr
+            .find(text)
+            .unwrap_or_else(|| panic!("missing {text}: {stderr}"))
+    };
+    assert!(
+        position("sandbox-launch: unenforced=[") < position("sandbox_unavailable:"),
+        "{stderr}"
+    );
+}
