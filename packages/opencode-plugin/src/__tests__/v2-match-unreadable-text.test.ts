@@ -158,7 +158,6 @@ describe("OpenCode 2 with bash.match_unreadable_text", () => {
     "cd sub && $(git tag) $(echo 1)",
     "timeout 30 $(git tag)",
     "git\\\ntag probe $(echo 1)",
-    "git\\\r\ntag probe $(echo 1)",
     "git -c 'user.name=x y' tag probe $(echo 1)",
     "git -C 'my dir' tag probe $(echo 1)",
     'git --git-dir="a b" tag probe $(echo 1)',
@@ -204,9 +203,9 @@ describe("OpenCode 2 with bash.match_unreadable_text", () => {
   });
 
   test("refuses the exact program of a here-document", async () => {
-    const { exit, prompts, ran } = await runShell("bash <<'EOF'\ngit status\nEOF", unreadable, [
+    const { exit, prompts, ran } = await runShell("foo <<'EOF'\ngit status\nEOF", unreadable, [
       ALLOW_ALL,
-      { action: "shell", resource: "bash", effect: "deny" },
+      { action: "shell", resource: "foo", effect: "deny" },
     ]);
     expect(ran).toBe(0);
     expect(exit._tag).toBe("Failure");
@@ -353,16 +352,20 @@ describe("OpenCode 2 with bash.match_unreadable_text", () => {
 
     test("have their own request before the shell request", async () => {
       const { exit, calls, ran } = await runShell(command, outside, [ALLOW_ALL]);
-      expect(calls).toMatchObject([
-        {
-          action: "external_directory",
-          resources: outside.directories,
-          save: outside.directories,
-        },
-        { action: "shell", save: [] },
-      ]);
+      expect(calls.map(({ action }) => action)).toEqual(["external_directory", "shell"]);
+      expect(calls[0]?.resources).toEqual(outside.directories);
+      expect(calls[1]?.save).toEqual([]);
       expect(ran).toBe(1);
       expect(exit._tag).toBe("Success");
+    });
+
+    test.each([
+      ["/srv/other", ["/srv/other"]],
+      ["nothing", undefined],
+    ])("offer to save only what the module names: %s", async (_label, savable) => {
+      const process = { ...outside, savable_directories: savable };
+      const { calls } = await runShell(command, process, [ALLOW_ALL]);
+      expect(calls[0]?.save).toEqual(savable ?? []);
     });
 
     test("a refused folder stops the command", async () => {
@@ -419,6 +422,20 @@ describe("OpenCode 2 with bash.match_unreadable_text", () => {
     const { directories: _, ...notBash } = unreadable;
     const on = await runShell(UNREADABLE, notBash, ALLOW_ALL_BUT_TAG);
     const off = await runShell(UNREADABLE, notBash, ALLOW_ALL_BUT_TAG, { matchText: false });
+    expect(on.calls).toMatchObject([{ action: "shell", resources: ["*"] }]);
+    expect(on.prompts).toHaveLength(1);
+    expect(JSON.stringify(on.calls)).toBe(JSON.stringify(off.calls));
+  });
+
+  test.each([
+    "bash <<'E'\nrm -rf /srv/other\nE",
+    "eval 'rm -rf /srv/other'",
+    "it's; echo \"$x",
+    "git\\\r\ntag probe $(echo 1)",
+  ])("a line with a part that AFT did not read keeps the request of the scanner: %s", async (command) => {
+    const outside = { ...unreadable, directories: ["/srv/known"] };
+    const on = await runShell(command, outside, ALLOW_ALL_BUT_TAG);
+    const off = await runShell(command, outside, ALLOW_ALL_BUT_TAG, { matchText: false });
     expect(on.calls).toMatchObject([{ action: "shell", resources: ["*"] }]);
     expect(on.prompts).toHaveLength(1);
     expect(JSON.stringify(on.calls)).toBe(JSON.stringify(off.calls));

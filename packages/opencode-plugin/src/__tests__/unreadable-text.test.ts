@@ -4,6 +4,12 @@ import { expect, test } from "bun:test";
 import { hostWildcardMatches } from "@cortexkit/aft-bridge";
 import { commandWords, unreadableShellPatterns } from "../permissions/unreadable-text.js";
 
+/** A text matches the rule, or there is no text, so the question of the scanner stays. */
+function stops(command: string, rule: string): boolean {
+  const patterns = unreadableShellPatterns(command);
+  return !patterns.length || patterns.some((pattern) => hostWildcardMatches(pattern, rule));
+}
+
 test.each(["for", "select"])("%s list items are not programs", (keyword: string) => {
   const command = `${keyword} d in ~/a ~/.config/opencode ~/w; do ls $d; done $(echo 1)`;
   const patterns = unreadableShellPatterns(command);
@@ -135,27 +141,24 @@ test.each([
   expect(patterns).toContain("git tag");
 });
 
-test.each([
-  "\n",
-  "\r\n",
-])("continuations generate joined and spaced Git forms: %j", (eol: string) => {
-  const patterns = unreadableShellPatterns(`git\\${eol}tag probe`);
+test("continuations generate joined and spaced Git forms", () => {
+  const patterns = unreadableShellPatterns("git\\\ntag probe");
   expect(patterns).toContain("gittag probe");
   expect(patterns).toContain("git tag probe");
 });
 
 test.each(["<<", "<<-", "<<<"])("here-document operator adds a bare program: %s", (op: string) => {
-  const command = `/bin/bash ${op}'EOF'`;
+  const command = `/bin/foo ${op}'EOF'\nEOF`;
   const patterns = unreadableShellPatterns(command);
-  expect(patterns).toContain(command);
-  expect(patterns).toContain("bash");
+  expect(patterns).toContain(command.split("\n", 1)[0]);
+  expect(patterns).toContain("foo");
 });
 
 const OPENCODE = "~/tools/bin/opencode";
 
 test.each([
-  ["a script value", `fish -n -c 'bash ./run.sh fixed ${OPENCODE}'`],
-  ["a script value with a later word", `fish -n -c 'bash ./run.sh ${OPENCODE} --verbose'`],
+  ["a script value", `bash -n -c 'bash ./run.sh fixed ${OPENCODE}'`],
+  ["a script value with a later word", `bash -n -c 'bash ./run.sh ${OPENCODE} --verbose'`],
   [
     "each command of a nested script value",
     `bash ./wrap.sh --wait 9 -- nice -n 10 bash -c 'python3 t.py ${OPENCODE} a > a.out 2>&1; x=$?; python3 t.py ${OPENCODE} b'`,
@@ -183,7 +186,7 @@ test.each([
   ["an operand after two hyphens", 'rm -rf -- "$W/x" ~/bin/opencode'],
   ["a text argument", "gh issue comment 1 --body 'see ~/bin/opencode now'"],
   ["text of a here-document", "cat > x.md <<'EOF'\nIt's here:\nsee ~/bin/opencode now\nEOF"],
-  ["a folder before a here-document", "cd ~/x/opencode && bash -s <<'EOF'\nfoo\nEOF"],
+  ["a folder before a here-document", "cd ~/x/opencode && $run <<'EOF'\nfoo\nEOF"],
 ])("a path argument is not a program: %s", (_label: string, command: string) => {
   const patterns = unreadableShellPatterns(command);
   const lines = command.split("\n").map((line) => expect.stringContaining(line));
@@ -220,9 +223,7 @@ test.each([
   "bash <<'EOF'\nGIT\nEOF",
 ])("a program keeps its name when it can run: %s", (shape: string) => {
   const command = shape.replace("GIT", "/usr/bin/git tag probe");
-  expect(
-    unreadableShellPatterns(command).some((pattern) => hostWildcardMatches(pattern, "git tag *")),
-  ).toBe(true);
+  expect(stops(command, "git tag *")).toBe(true);
 });
 
 test("one text that is a program and an argument keeps its program name", () => {
@@ -259,9 +260,10 @@ test.each([
   'git 2>"a b" stash $x',
   `it's; git >"$(date) x" stash`,
 ])("a substitution in a Git option does not hide the subcommand: %s", (command: string) => {
-  const patterns = unreadableShellPatterns(command);
-  expect(patterns.some((pattern) => hostWildcardMatches(pattern, "git stash *"))).toBe(true);
-  expect(patterns.some((pattern) => hostWildcardMatches(pattern, "git tag *"))).toBe(false);
+  expect(stops(command, "git stash *")).toBe(true);
+  expect(
+    unreadableShellPatterns(command).some((pattern) => hostWildcardMatches(pattern, "git tag *")),
+  ).toBe(false);
 });
 
 test("a search for a Git option is not a Git command", () => {
@@ -287,9 +289,7 @@ test.each([
   ["the value of trap", "trap 'foo; GIT' EXIT"],
 ])("quoting does not turn a program into an argument: %s", (_label: string, shape: string) => {
   const command = shape.replace("GIT", "/usr/bin/git tag probe");
-  expect(
-    unreadableShellPatterns(command).some((pattern) => hostWildcardMatches(pattern, "git tag *")),
-  ).toBe(true);
+  expect(stops(command, "git tag *")).toBe(true);
 });
 
 test.each([
@@ -299,6 +299,12 @@ test.each([
   "X=1 git stash <<<x; ls",
   "X=1 git stash<>/dev/null",
   "X=1 git stash>|log",
+  '"git" stash; echo "${x:-"a"}"',
+  "git {fd}>/dev/null stash; ls $x",
+  "git {fd}>>log stash; ls $x",
+  "\"git\" stash; echo ${x:-'a b'}",
+  '"git" stash; echo "${x%%(*}"',
+  '"git" stash; echo "${x:-a\\}b}"',
 ])("a quote or a redirect does not hide the command: %s", (command: string) => {
   const patterns = unreadableShellPatterns(command);
   expect(patterns.some((pattern) => hostWildcardMatches(pattern, "git stash"))).toBe(true);
@@ -329,87 +335,146 @@ test.each([
   'X=1 git -C "$(pwd)" stash; ls',
   "it's; git stash; ls",
 ])("a command without arguments matches its rule before a separator: %s", (command: string) => {
-  const patterns = unreadableShellPatterns(command);
-  expect(patterns.some((pattern) => hostWildcardMatches(pattern, "git stash *"))).toBe(true);
+  expect(stops(command, "git stash *")).toBe(true);
 });
 
 test.each([
-  ["eval", "eval 'GIT; git log'"],
-  ["eval with an escaped line end", "eval $'cd sub\\nGIT'"],
-  ["eval with an escape for each character", "eval $'cd sub\\x0a\\147it st\\u0061sh'"],
-  ["eval with a control character", "eval $':\\cJGIT'"],
-  ["eval with a long Unicode escape", "eval $'ls\\U0000000aGIT'"],
-  ["eval with a hexadecimal escape in braces", "eval $'ls\\x{a}GIT'"],
-  ["eval with an octal escape above one byte", "eval $'ls\\412GIT'"],
-  ["eval with a text that NUL ends", "eval $'GIT\\0x'"],
-  ["eval with an escape that Bash keeps", "eval $'ls \\# ; GIT'"],
-  ["echo that stops its output", "echo -e 'GIT\\cx' | sh"],
-  ["echo without a line end", "echo -e 'GIT\\c' | sh"],
-  ["trap", "trap 'GIT; ls' EXIT"],
+  ["a script value", "run-it 'GIT; git log'"],
+  ["a script value with an escaped line end", "run-it $'cd sub\\nGIT'"],
+  ["a script value with an escape for each character", "run-it $'cd sub\\x0a\\147it st\\u0061sh'"],
+  ["a script value with a control character", "run-it $':\\cJGIT'"],
+  ["a script value with a long Unicode escape", "run-it $'ls\\U0000000aGIT'"],
+  ["a script value with a hexadecimal escape in braces", "run-it $'ls\\x{a}GIT'"],
+  ["a script value with an octal escape above one byte", "run-it $'ls\\412GIT'"],
+  ["a script value with a text that NUL ends", "run-it $'GIT\\0x'"],
+  ["a script value with an escape that Bash keeps", "run-it $'ls \\# ; GIT'"],
+  ["echo that stops its output", "echo -e 'GIT\\cx' | $sh"],
+  ["echo without a line end", "echo -e 'GIT\\c' | $sh"],
   ["a remote shell", "ssh h 'GIT; ls'"],
   ["a program that AFT does not know", "run-it 'GIT; ls'"],
-  ["echo to a shell", "echo 'GIT; git log' | sh"],
-  ["echo with escapes to a shell", "echo -e 'cd sub\\nGIT\\n' | sh"],
-  ["echo with an ANSI value to a shell", "echo $'cd sub\\nGIT' | sh"],
-  ["printf to a shell", "printf 'GIT\\n' | sh"],
-  ["printf with an octal escape", "printf 'ls\\012GIT\\012' | sh"],
-  ["printf with a path", "printf 'ls\\n/usr/bin/GIT\\n' | sh"],
-  ["a script value with an escape", "bash -c $'cd sub\\nGIT' $x"],
-  ["a script value in a script value", "bash -c \"eval 'GIT; ls'\" $x"],
-  ["a here-string", "bash <<<'GIT'"],
-  ["a here-string with two commands", "bash <<< 'cd sub; GIT; ls'"],
-  ["a here-string with an escape", "bash <<<$'cd sub\\nGIT'"],
-  ["a quoted value after a redirect", "X=1 eval >log 'GIT; ls'"],
-  ["a here-string in a script value", `eval 'bash <<<"GIT;ls p"; ls'`],
-  ["printf after a redirect", "2>a printf 'ls\\nGIT\\n' | sh"],
-  ["a script value after a pattern with a hash", "[[ a =~ ^a|#b ]]; bash <<<'GIT'"],
-  ["a script value after a pattern with a space", "[[ $x =~ (a #b) ]]; eval 'GIT; ls'"],
-  ["a script value after a pattern in if", "if [[ a =~ a|#b ]]; then eval 'GIT; ls'; fi"],
-  ["a script value in a file that a shell reads", "cat > a.md <<E\neval 'GIT; ls'\nE\nsh a.md"],
-  ["a script value in an assignment", "! V=$(eval 'GIT; ls')"],
-  ["a script value with escapes in backticks", "ls `bash -c \"eval \\$'ls\\\\nGIT'\"`"],
-  ["three levels of escapes", "eval $'ls\\neval $\\'ls\\\\nbash <<<\\\\\\'GIT\\\\\\'\\''"],
-  ["a script value after find -exec", "find . -exec bash -c $'ls\\nGIT' $x \\;"],
-  [
-    "a script value in a body for a function",
-    "python3() { sh; }; python3 - <<'E'\neval 'GIT; ls'\nE",
-  ],
-  ["a script value in a part that is not clear", "foo $(case a in a) eval 'GIT; ls';; esac)"],
-  [
-    "a Git option in a script that printf writes",
-    'printf \'ls\\nbash -c "git -C \\\\"$(pwd)\\\\" stash" $x\\n\' | sh',
-  ],
-  ["a body that ends with its substitution", "foo $(sh <<E\neval $'ls\\nGIT'\nE) # it's"],
-  [
-    "a script value after a quote in a comment",
-    "foo $(# it's\ncase a in a) eval 'GIT; ls';; esac)",
-  ],
-  ["a comment that printf ends", "printf 'ls # c\\n/usr/bin/GIT\\n' | sh"],
-  ["a script value in a body without an end", "sh <<E\neval $'ls\\nGIT'\nE # c"],
-  ["a quote with an escape in backticks", 'ls `bash -c "git >\\"\\$(echo a) b\\" stash"`'],
-  ["a quote with an escape in quoted backticks", 'ls "`eval \\"GIT; ls\\"`"'],
-  ["a function in a decoded script", "eval $'ls() { \"$@\"; }\\nls GIT;ls p'"],
-  ["a script value in a body", "python3 - <<E\n# $(bash <<<'GIT')\nE"],
-  ["a script value in backticks in a body", "cat > a.py <<E\n'`eval 'GIT; ls'`'\nE"],
-  ["a script value for a function", "ls() { \"$@\"; }; ls eval 'GIT; ls'"],
-  ["a command for a function", 'ls() { "$@"; }; ls GIT;ls p'],
-  [
-    "a command for a function that eval makes",
-    'a=ls; b=\'() { eval "$@"; }\'; eval "$a$b"\nls GIT;ls p',
-  ],
-  ["a Git option for a function", 'ls() { "$@"; }; ls git -C "$(pwd)" stash'],
+  ["echo to a shell", "echo 'GIT; git log' | $sh"],
+  ["echo with escapes to a shell", "echo -e 'cd sub\\nGIT\\n' | $sh"],
+  ["echo with an ANSI value to a shell", "echo $'cd sub\\nGIT' | $sh"],
+  ["printf to a shell", "printf 'GIT\\n' | $sh"],
+  ["printf with an octal escape", "printf 'ls\\012GIT\\012' | $sh"],
+  ["printf with a path", "printf 'ls\\n/usr/bin/GIT\\n' | $sh"],
+  ["a script value in a script value", "bash -c \"run-it 'GIT; ls'\" $x"],
+  ["a here-string", "$sh <<<'GIT'"],
+  ["a here-string with two commands", "$sh <<< 'cd sub; GIT; ls'"],
+  ["a here-string with an escape", "$sh <<<$'cd sub\\nGIT'"],
+  ["a quoted value after a redirect", "X=1 run-it >log 'GIT; ls'"],
+  ["a here-string in a script value", `run-it '$sh <<<"GIT;ls p"; ls'`],
+  ["printf after a redirect", "2>a printf 'ls\\nGIT\\n' | $sh"],
+  ["a script value after a pattern with a hash", "[[ a =~ ^a|#b ]]; $sh <<<'GIT'"],
+  ["a script value after a pattern with a space", "[[ $x =~ (a #b) ]]; run-it 'GIT; ls'"],
+  ["a script value after a pattern in if", "if [[ a =~ a|#b ]]; then run-it 'GIT; ls'; fi"],
+  ["a script value in a file that a shell reads", "cat > a.md <<E\nrun-it 'GIT; ls'\nE\nsh a.md"],
+  ["a script value in an assignment", "! V=$(run-it 'GIT; ls')"],
+  ["three levels of escapes", "run-it $'ls\\nrun-it $\\'ls\\\\n$sh <<<\\\\\\'GIT\\\\\\'\\''"],
+  ["a script value after find -exec", "find . -exec bash -c 'ls; GIT' _ {} \\;"],
+  ["a body that ends with its substitution", "foo $($sh <<E\nrun-it $'ls\\nGIT'\nE) # it's"],
+  ["a comment that printf ends", "printf 'ls # c\\n/usr/bin/GIT\\n' | $sh"],
+  ["a script value in a body without an end", "$sh <<E\nrun-it $'ls\\nGIT'\nE # c"],
+  ["a quote with an escape in quoted backticks", 'ls "`run-it \\"GIT; ls\\"`"'],
   ["a split string of env", "env -S'GIT' $x"],
   ["a long split string of env", "env --split-string='GIT -q' $x"],
   ["a Git alias", "git -c alias.x='!GIT' x"],
   ["a Git alias with two commands", "git -c 'alias.x=!cd sub; GIT; ls' x"],
   ["a Git alias from git config", "git config alias.x '!GIT' $x"],
 ])("a quoted script is read as a command line: %s", (_label: string, shape: string) => {
-  const patterns = unreadableShellPatterns(shape.replace("GIT", "git stash"));
-  expect(patterns.some((pattern) => hostWildcardMatches(pattern, "git stash *"))).toBe(true);
+  // The inner shell joins the continued line.
+  for (const git of ["git stash", "git \\\n  stash"]) {
+    const patterns = unreadableShellPatterns(shape.replace("GIT", git));
+    expect(patterns.some((pattern) => hostWildcardMatches(pattern, "git stash *"))).toBe(true);
+  }
+});
+
+test.each([
+  "eval 'GIT; git log'",
+  "eval rm -rf /srv/other $x",
+  "X=1 eval >log 'GIT; ls'",
+  "trap 'GIT; ls' EXIT; $x",
+  "bash <<<'GIT; $x'",
+  "bash <<'E'\nrm -rf /srv/other; $x\nE",
+  "timeout 9 bash -s a <<'E'\nGIT; $x\nE",
+  "echo 'GIT; ls' | sh; $x",
+  "curl $url | bash -x",
+  "bash <(echo 'rm -rf /srv/other'); $x",
+  "bash /dev/stdin <<<'GIT; $x'",
+  "nice2 bash <<<'GIT; $x'",
+  'bash -c "cd $W && GIT"',
+  "fish -c 'GIT; $x'",
+  "bash -c 'eval \"GIT\"; $x'",
+  "ls $(bash <<<'GIT')",
+  "builtin eval 'GIT; $x'",
+  "coproc eval 'GIT; $x'",
+  ". /dev/stdin <<<'GIT; $x'",
+  "source <(echo 'GIT; $x')",
+  "rbash <<<'GIT; $x'",
+  'find . -exec sh -c "GIT; ls $x" \\;',
+  "bash -c $'cd sub\\nGIT' $x",
+  "python3() { sh; }; python3 - <<'E'\nGIT; ls\nE",
+  'a=ls; b=\'() { eval "$@"; }\'; eval "$a$b"\nls GIT;ls p',
+  'ls `bash -c "git >\\"\\$(echo a) b\\" stash"`',
+  "ls() { \"$@\"; }; ls run-it 'GIT; ls'",
+  'ls() { "$@"; }; ls GIT;ls p',
+  'ls() { "$@"; }; ls git -C "$(pwd)" stash',
+  "run-it $'ls() { \"$@\"; }\\nls GIT;ls p'",
+  "alias ls=eval\nls GIT",
+])("a script that the module does not read, or a changed program, keeps the question: %s", (shape: string) => {
+  expect(unreadableShellPatterns(shape.replace("GIT", "git stash"))).toEqual([]);
+});
+
+test.each([
+  "it's; git stash; ls",
+  'bash -c "it\'s"; $x',
+  'foo $(case a in a) git -C "$(pwd)" stash;; esac)',
+  "cat <<$'E'\nx\nE\ngit stash",
+  "git\\\r\nstash",
+])("a text with unclear quotes keeps the question: %s", (command: string) => {
+  expect(unreadableShellPatterns(command)).toEqual([]);
+});
+
+test.each([
+  "X=1 bash ./run.sh a",
+  "X=1 bash -c 'ls a'",
+  "trap - EXIT; $x",
+  "command -v bash; $x",
+  ". ./lib.sh; ls $x",
+  "find . -exec sh -c 'ls $1' _ {} \\;",
+  'X=1 git commit -m "it\'s"',
+])("a line without such a script or text gives its texts: %s", (command: string) => {
+  expect(unreadableShellPatterns(command)).not.toEqual([]);
+});
+
+test.each([
+  [4_500, 38],
+  [9_000, 76],
+])("a value with %i escaped quotes does not make the reader slow", (length, count) => {
+  const items = Array.from({ length: count * 3 }, (_, id) => ({ id, title: "Fix the build" }));
+  const data = JSON.stringify(items).replaceAll('"', '\\"').slice(0, length);
+  const command = `curl -s "${'${API_URL:-"http://localhost:8080"}'}/items" -d "${data}`;
+  for (const line of [command, `${command.replace(/\\?"?[^"]*$/, "")}"`, `${command}'"`]) {
+    const start = performance.now();
+    unreadableShellPatterns(line);
+    expect(performance.now() - start).toBeLessThan(200);
+  }
+});
+
+test("the work of the reader has a limit", () => {
+  let command = "ls a b";
+  for (let level = 0; level < 9; level++) {
+    const quoted = command.replace(/['\\]/g, (char) => (char === "'" ? "'\\''" : "\\\\"));
+    command = `run-it '${quoted}' ${`'${"a ".repeat(500)}' `.repeat(5)}`;
+    if (command.length > 400_000) break;
+  }
+  const start = performance.now();
+  expect(unreadableShellPatterns(command)).toEqual([]);
+  expect(performance.now() - start).toBeLessThan(1000);
 });
 
 test("a here-string of one word is a command", () => {
-  const patterns = unreadableShellPatterns("bash <<<'gitk'");
+  const patterns = unreadableShellPatterns("$sh <<<'gitk'");
   expect(patterns.some((pattern) => hostWildcardMatches(pattern, "gitk *"))).toBe(true);
 });
 
@@ -541,6 +606,7 @@ test.each([
   ["a computed variable name", "cat > a.md <<'E'\nGIT\nE\nexport ${P}TH=.; ls a.md"],
   ["a link in a program folder", "cat > a.md <<'E'\nGIT\nE\nln -sf $PWD/a.md ~/.local/bin/ls; ls"],
   ["a copy in a program folder", "cat > a.md <<'E'\nGIT\nE\ncd ~/bin; cp $OLDPWD/a.md ls; ls"],
+  ["a script of bun from package.json", "cat > a.md <<'E'\nGIT\nE\nbun run x"],
   ["a program for a rebase", "cat > a.md <<'E'\nGIT\nE\ngit rebase --exec ./a.md x"],
   ["a program for a merge strategy", "cat > a.md <<'E'\nGIT\nE\ngit merge -s x other"],
   [
@@ -605,8 +671,7 @@ test.each([
   ["a process substitution in a file program", "diff <(GIT) b"],
 ])("a text rule does not hide a program: %s", (_label: string, shape: string) => {
   for (const git of ["git tag probe", "/usr/bin/git tag probe"]) {
-    const patterns = unreadableShellPatterns(`${shape.replace("GIT", git)}`);
-    expect(patterns.some((pattern) => hostWildcardMatches(pattern, "git tag *"))).toBe(true);
+    expect(stops(`${shape.replace("GIT", git)}`, "git tag *")).toBe(true);
   }
 });
 
@@ -633,8 +698,7 @@ test.each([
   ["a function for the interpreter", "python3() { sh; }; python3 - <<'E'\ngit tag probe\nE"],
   ["a local program with the name of a file program", "./ls git tag probe"],
 ])("a word that can be a program stays a typed text: %s", (_label: string, command: string) => {
-  const patterns = unreadableShellPatterns(command);
-  expect(patterns.some((pattern) => hostWildcardMatches(pattern, "git tag *"))).toBe(true);
+  expect(stops(command, "git tag *")).toBe(true);
 });
 
 test.each([

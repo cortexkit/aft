@@ -290,7 +290,7 @@ async function withPermissionLoop(
             runtime.ask({
               permission: "external_directory",
               patterns: ask.directories,
-              always: ask.directories,
+              always: ask.savable_directories ?? [],
               metadata: {},
             }),
           );
