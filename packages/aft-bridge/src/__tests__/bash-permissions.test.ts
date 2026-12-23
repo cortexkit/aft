@@ -383,3 +383,24 @@ test.each([
     `Permission denied for this shell command: the host denied ${denied} (Permission denied: ${permission}). The parts are checked together, so one denied part denies the whole command; run the allowed parts in a separate call.`,
   );
 });
+
+test("permission loop shortens a long denied text", async () => {
+  const text = `git tag ${"\u{1F600}a ".repeat(4000)}`;
+  const cause = Object.assign(new Error("Permission denied: shell"), {
+    _tag: "Permission.BlockedError",
+    permission: "shell",
+    resources: [text, "*"],
+    rules: [{ action: "shell", resource: "git tag *", effect: "deny" }],
+  });
+  const error = await withBashPermissionLoop({
+    request: async () => ({
+      ...required,
+      asks: [{ kind: "bash", patterns: ["*"], always: [], unreadable: true }],
+    }),
+    approve: async () => {
+      throw cause;
+    },
+  }).catch((error) => error);
+  const shown = /the host denied `([^`]*)` \(deny rule `git tag \*`\)/.exec(error.message)?.[1];
+  expect(shown).toBe(`${Array.from(text).slice(0, 200).join("")}…`);
+});

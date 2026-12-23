@@ -16,6 +16,8 @@ export interface BashPermissionAsk {
    * line. Absent when the scanner did not read the line as Bash.
    */
   directories?: string[];
+  /** The part of `directories` that a rule can name. In a process folder, each process finds another folder. */
+  savable_directories?: string[];
 }
 
 export const BASH_PERMISSION_NOT_SETTLED =
@@ -158,6 +160,15 @@ function hostDeniedParts(
   );
 }
 
+const SHOWN_CHARACTERS = 200;
+
+function quotedPart(text: string): string {
+  // `Array.from` keeps a character of two code units together.
+  const characters = Array.from(text.slice(0, 2 * SHOWN_CHARACTERS + 1));
+  const isLong = characters.length > SHOWN_CHARACTERS;
+  return `\`${isLong ? `${characters.slice(0, SHOWN_CHARACTERS).join("")}…` : text}\``;
+}
+
 /**
  * The host can get other texts than the `*` of an unreadable ask. Name the
  * first denied text and its rule, so that the agent can correct its command.
@@ -165,12 +176,11 @@ function hostDeniedParts(
  */
 function deniedText(blocked: BlockedRequest, platform: NodeJS.Platform): string | undefined {
   if (blocked.permission !== "shell") {
-    const resources = blocked.resources.map((resource) => `\`${resource}\``);
-    return `\`${blocked.permission}\` for ${resources.join(", ")}`;
+    return `\`${blocked.permission}\` for ${blocked.resources.map(quotedPart).join(", ")}`;
   }
   for (const text of blocked.resources) {
     const rule = denyRule(blocked, text, platform);
-    if (rule) return `\`${text}\` (deny rule \`${rule.resource}\`)`;
+    if (rule) return `${quotedPart(text)} (deny rule \`${rule.resource}\`)`;
   }
   return undefined;
 }
