@@ -12,7 +12,12 @@
 //! only as body bytes arrive. Limits refuse new work rather than weaken scrub.
 //! On an approved target, a header placeholder whose label was not granted at
 //! launch refuses by label and host without fetching material. It is not added
-//! to the command's substitution set. Other destinations remain literal.
+//! to the command's substitution set.
+//! If the vault has no key for a granted label, a placeholder in a header or
+//! the request target refuses the request. One that stands only in an inspected
+//! JSON body goes out as plain text. Both are named in the command's result.
+//! Requests to other ports than 443 never pass here: tunnels are passed on
+//! unread, and plain HTTP is refused.
 //!
 //! # Memory boundary
 //!
