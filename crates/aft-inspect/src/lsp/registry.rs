@@ -3398,6 +3398,55 @@ mod tests {
         );
     }
 
+    /// `docs/config.md` promises a complete table of the built-in servers.
+    #[test]
+    fn config_docs_list_every_builtin_server() {
+        let docs = include_str!("../../../../docs/config.md");
+        let rows: Vec<Vec<&str>> = docs
+            .lines()
+            .skip_while(|line| !line.starts_with("| Id | Server |"))
+            .skip(2)
+            .take_while(|line| line.starts_with('|'))
+            .map(|line| line.trim_matches('|').split('|').map(str::trim).collect())
+            .collect();
+        let row = |id: &str, extensions: String| vec![format!("`{id}`"), extensions];
+        let documented: Vec<Vec<String>> = rows
+            .iter()
+            .map(|cells| vec![cells[0].to_string(), cells[2].to_string()])
+            .collect();
+        let mut expected = Vec::new();
+        for server in builtin_servers() {
+            let extensions = server
+                .extensions
+                .iter()
+                .map(|extension| format!(".{extension}"))
+                .collect::<Vec<_>>();
+            expected.push(row(
+                server.kind.id_str(),
+                format!("`{}`", extensions.join(" ")),
+            ));
+            if server.kind.is_typescript() {
+                // Swapped in for `typescript` per file, so it has no definition.
+                let native = ServerKind::TypeScriptNative("7.0.0".into());
+                expected.push(row(native.id_str(), "the same as `typescript`".into()));
+            }
+            let id = format!("`{}`", server.kind.id_str());
+            let binary = rows
+                .iter()
+                .find(|cells| cells[0] == id)
+                .map_or("", |cells| cells[3]);
+            assert!(
+                binary.contains(&server.binary),
+                "docs/config.md names no `{}` binary for {id}",
+                server.binary
+            );
+        }
+        assert_eq!(
+            documented, expected,
+            "update the built-in servers table in docs/config.md"
+        );
+    }
+
     #[test]
     fn rust_initialization_disables_checks_and_locks_cargo() {
         let rust = super::resolved_servers(&Config::default())

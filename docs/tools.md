@@ -59,7 +59,6 @@ registered there.
 | `apply_patch` | `*** Begin Patch` multi-file patch format | `patchText` |
 | `ast_grep_search` | AST pattern search with meta-variables | `pattern`, `lang`, `paths[]`, `globs[]` |
 | `ast_grep_replace` | AST pattern replace (applies by default) | `pattern`, `rewrite`, `lang`, `dryRun` |
-| `lsp_diagnostics` | Errors/warnings from language server | `path`, `directory`, `severity`, `waitMs` |
 | `grep` | Trigram-indexed regex search with compressed output | `pattern`, `path`, `include`, `exclude` |
 | `glob` | Indexed file discovery with compressed output | `pattern`, `path` |
 
@@ -305,8 +304,8 @@ type checkers, even though their successful writes are kept.
 
 ### bash
 
-Execute shell commands through AFT's unified bash handler. AFT registers `bash` in the
-recommended tool surface; experimental flags gate advanced behavior, not the tool itself.
+Execute shell commands through AFT's unified bash handler. AFT registers `bash`
+unless `disabled_tools` lists it; the settings under `bash` control its features.
 
 **Schema:**
 
@@ -323,7 +322,7 @@ recommended tool surface; experimental flags gate advanced behavior, not the too
 | `escape_sandbox` | string | Ask to run this exact command outside the sandbox. It runs without asking when every program it starts is on this project's allowed list; otherwise the person approves it on their devices. Give a one-line reason (160 characters maximum). Not with runon. |
 | `runon` | string | Run on a remote build server: `linux` (2 vCPUs), or `linux,Nc` for N vCPUs such as `linux,8c`; add ",net" for outbound internet (offline by default). `windows` runs the command in Git Bash on a Windows build machine (no vCPU or network options). `macos` sends the command to a macOS machine for builds and tests that need macOS (no vCPU or network options). |
 
-Runner heads and daemon-stamped workers are offered `escape_sandbox` on macOS and Linux when their shell uses a sandbox. The tool list reflects the sandbox level when the session fetches it; a call is still refused if the sandbox has since been turned off. The plugins register their schema using the head's sandbox level; plugin-hosted subagents cannot file approval cards.
+Runner heads and daemon-stamped workers are offered `escape_sandbox` on macOS, Linux and Windows when their shell uses a sandbox. The tool list reflects the sandbox level when the session fetches it; a call is still refused if the sandbox has since been turned off. The plugins offer it only on macOS and Linux and register their schema using the head's sandbox level; plugin-hosted subagents cannot file approval cards.
 
 On macOS and Linux, `bash` refuses `pkill`, `killall` and `kill` commands that would end far more programs than meant, before anything runs, with code `unsafe_kill_refused`: a pattern with fewer than three literal characters, every program of the user, or, on macOS, a `pkill` option after the first pattern. The check applies to every session and to `escape_sandbox`, but not to `runon` jobs or PowerShell.
 
@@ -346,7 +345,7 @@ name (never its arguments, which can hold credentials; a null list comes with
 `live_descendants_unavailable`, the reason AFT could not check), so bound `sudo` commands yourself:
 `sudo -n timeout -k 1 <secs> <cmd>` shorter than AFT's limit, or
 `sudo -n bash -c "trap 'kill -KILL 0' TERM; <cmd> & wait"`. A bare foreground
-`bash({ command })` is polled for a short internal wait window (~5s); if the command hasn't
+`bash({ command })` is polled for a wait window (`bash.foreground_wait_window_ms`, default 15 seconds); if the command hasn't
 finished it auto-promotes to a background task and returns a `taskId` while the command keeps
 running under the 30-minute (or explicit `timeout`) kill cap. `bash({ timeout: 2000 })` polls
 briefly then hard-kills at 2s. `background: true` skips polling entirely.
@@ -459,7 +458,7 @@ implying nothing changed. The Git state, untracked-file and ignored-write report
 absent: the build server never fills them (its Git folder is read-only, and every changed file is
 already in the changed-file list).
 
-**Rewriter** — when `experimental.bash.rewrite: true`, common shell command shapes route to AFT
+**Rewriter** — when `bash.rewrite` is on (the default), common shell command shapes route to AFT
 tools instead of spawning bash:
 
 | Pattern | Routes to | Example |
@@ -539,8 +538,8 @@ a single filter's resolved content with `--show <name>`.
 The call returns `taskId`; inspect a snapshot with `bash_status({ "taskId": "..." })`; kill with
 `bash_kill({ "taskId": "..." })`. Completed-but-unread tasks surface in `bg_completions: [...]` on
 the next foreground tool call, and a completion reminder is delivered automatically (no polling
-needed). Output is buffered in memory up to 1MB and spills beyond that to AFT's bash-output cache
-(default `~/.cache/aft/bash-output/<taskId>.log`, or the harness storage directory when configured).
+needed). Output is written to files while the command runs, in the harness's `bash-tasks` folder inside
+AFT's storage directory (by default `~/.local/share/cortexkit/aft`).
 
 AFT saves background task records and pending notices on disk.
 On Linux, daemon tasks in user scopes can continue to run through an AFT module restart.
@@ -684,59 +683,6 @@ Groovy replacements use the same `lang: "groovy"` path rules as `ast_grep_search
 
 Meta-variables captured in `pattern` are available in `rewrite`. Returns unified diffs per file
 in dry-run mode, or writes changes with backups when applied.
-
----
-
-### lsp_diagnostics
-
-On-demand LSP file/scope check. Lazily spawns the relevant language server, opens the document, prefers
-LSP 3.17 pull diagnostics where supported (rust-analyzer, gopls, ty), and falls back to push + waitMs
-for servers that don't support pull (bash-language-server, yaml-language-server, typescript-language-server).
-
-**Not** a project-wide type checker — for full coverage run `tsc --noEmit`, `cargo check`,
-`pyright src/`, etc. AFT's LSP is for fast feedback during edits.
-
-**Built-in servers (6 + 1 experimental):** TypeScript (`.ts`/`.tsx`/`.js`/`.jsx`), Pyright (Python),
-rust-analyzer (Rust), gopls (Go), bash-language-server (`.sh`/`.bash`/`.zsh`),
-yaml-language-server (`.yaml`/`.yml`), and ty (Python, gated by `experimental.lsp_ty`).
-
-User-defined servers go in `lsp.servers` (see Configuration). Disable any built-in via `lsp.disabled`.
-
-```json
-// Check a single file (pull where supported, push fallback otherwise)
-{ "path": "src/api.ts", "severity": "error" }
-
-// Check files under a directory (workspace pull from active servers + 200-file walk for unchecked listing)
-{ "directory": "src/", "severity": "all" }
-
-// Wait up to 2s for push diagnostics on push-only servers (bash, yaml, typescript)
-{ "path": "deploy.sh", "waitMs": 2000 }
-```
-
-Response shape:
-
-```jsonc
-{
-  "diagnostics": [{ "file", "line", "column", "end_line", "end_column", "severity", "message", "code" }],
-  "total": 2,
-  "files_with_errors": 1,
-  "complete": true,                 // true = trustable absence of diagnostics; false = partial result
-  "lsp_servers_used": [             // per-server status; empty array means nothing was checked
-    { "id": "rust-analyzer", "status": "pull_ok" },
-    { "id": "bash-language-server", "status": "binary_not_installed" }
-  ],
-  "unchecked_files": []              // directory mode only — files we couldn't get info for
-}
-```
-
-**Reading honestly:** `total: 0` with empty `lsp_servers_used` means **nothing was checked** —
-install the relevant LSP server (see warnings on plugin startup). `total: 0` with `pull_ok` /
-`push_only` means the file is genuinely clean.
-
-When the response looks unhelpful and you can't tell which case applies, run
-`npx @cortexkit/aft@latest doctor lsp <file>` for a per-file triage that names the binary
-resolution path, workspace root markers, and spawn outcome for every server registered for
-that extension.
 
 ---
 
@@ -1101,9 +1047,10 @@ needs a covering grant. Untrusted MCP callers cannot search outside the session'
 #### Embedding backends
 
 Set the embedding backend under the `semantic` block in your
-**user-level** AFT config (`~/.config/cortexkit/aft.jsonc`).
+**user-level** AFT config (`~/.config/cortexkit/aft.jsonc`; on Windows
+`%APPDATA%\cortexkit\aft.jsonc`).
 
-> **Trust boundary:** `backend`, `base_url`, `api_key`, and `api_key_env` are user-only. Project-level
+> **Trust boundary:** `backend`, `base_url`, and `api_key` are user-only. Project-level
 > `aft.jsonc` files cannot inject these — a hostile repository cannot point your embeddings
 > at an attacker-controlled endpoint or steal your API keys. Project config can still tune
 > `model`, `timeout_ms`, and `max_batch_size`.
@@ -1137,7 +1084,7 @@ OpenAI, Together, Voyage, Anyscale, Fireworks, vLLM, LM Studio, etc.
 
 On the CortexKit stack, store the key in the vault and grant AFT read access to that credential.
 AFT reads ahead and refreshes the key every five minutes; if it has no usable key, search falls
-back to word matches. Use `"api_key_env": "OPENAI_API_KEY"` instead in standalone OpenCode or Pi,
+back to word matches. Use `"api_key": "{env:OPENAI_API_KEY}"` instead in standalone OpenCode or Pi,
 where the vault is not available. Do not paste a literal key into `api_key`.
 
 **3. `ollama`** — self-hosted Ollama at its `/api/embeddings` endpoint. No API key required.
@@ -1295,7 +1242,7 @@ several packages: TypeScript packages that see the same installed TypeScript ver
 server, and Bash and YAML use the outermost root marker in the project. Rust uses the owning Cargo
 workspace.
 
-Registered on the `recommended` and `all` tiers; disable via `inspect.enabled: false` in config.
+Registered unless `disabled_tools` lists it. With `inspect.enabled: false`, it reports that it is off.
 
 ---
 

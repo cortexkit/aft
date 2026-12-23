@@ -5,16 +5,22 @@ Both files are JSONC (comments allowed). One location serves every harness:
 
 | Scope | Path |
 |---|---|
-| User | `~/.config/cortexkit/aft.jsonc` |
+| User | `~/.config/cortexkit/aft.jsonc`; on Windows `%APPDATA%\cortexkit\aft.jsonc` |
 | Project | `<project>/.cortexkit/aft.jsonc` |
 
-Agents may read and edit the entire CortexKit settings folder, `~/.config/cortexkit`
-or `$XDG_CONFIG_HOME/cortexkit`, including any key or token files still there.
+Where this page names `~/.config/cortexkit`, Windows uses `%APPDATA%\cortexkit`. On every
+system, a set `XDG_CONFIG_HOME` moves the folder to `$XDG_CONFIG_HOME/cortexkit`.
+
+Agents may read and edit the entire CortexKit settings folder, including any key or token files still there.
 Secrets belong in the vault, not in the settings folder. When Subconscious's settings
-protection is on, edits become proposals for the user to approve. CortexKit's private data
-and state folders (`~/.local/share/cortexkit`, `~/.local/state/cortexkit`, and their
-`XDG_DATA_HOME` and `XDG_STATE_HOME` equivalents), AFT's storage directory, and the
-daemon connection file remain blocked.
+protection is on, edits become proposals for the user to approve. CortexKit's state
+folder (`~/.local/state/cortexkit` or its `XDG_STATE_HOME` equivalent), AFT's storage
+directory, and the daemon connection file remain blocked. In CortexKit's data folder
+(`~/.local/share/cortexkit` or its `XDG_DATA_HOME` equivalent), file tools never open
+databases, files with credential names, or the `run` and `signing` folders, and never write
+message-bus data. Other files there follow the normal rules for paths outside the project.
+`sandbox.close_cortexkit_data` closes the rest of the data folder (see
+[Native command sandbox](#native-command-sandbox)).
 
 When Subconscious advertises `config.gate`, AFT declares its settings schema
 so the desktop app can display and edit them. AFT uses the user settings that
@@ -104,8 +110,10 @@ location automatically and leaves a `.MOVED_READPLEASE` marker behind.
 ## Harness-specific overrides
 
 Use the top-level `harnesses` object when the same machine runs more than one AFT host. Each
-entry may set any normal config field except `harnesses`; nested `harnesses` objects are ignored
-with a warning. Unknown harness names are ignored so a shared config remains forward-compatible.
+entry may set any normal config field except `harnesses` when AFT or a plugin reads the file
+itself. When Subconscious supplies the settings, an entry may set only settings that apply per
+session or call: for example, `lsp` accepts only `diagnostics_on_edit`, and `sandbox` only
+`read_deny` and `write_allow`. Nested `harnesses` objects are ignored with a warning. Unknown harness names are ignored so a shared config remains forward-compatible.
 
 For the active harness, AFT resolves settings in this exact order:
 
@@ -473,10 +481,8 @@ Omit an optional setting instead of using `null`.
   // suppressing security updates.
   "auto_update": true,
 
-  //   typescript-language-server, pyright-langserver, rust-analyzer, gopls,
-  //   bash-language-server, yaml-language-server
-  //
-  // Add your own with `lsp.servers`. Disable any with `lsp.disabled`.
+  // The table under "Built-in servers" below lists every built-in language
+  // server. Add your own with `lsp.servers`. Disable any with `lsp.disabled`.
   "lsp": {
     "servers": {
       "tinymist": {
@@ -490,16 +496,11 @@ Omit an optional setting instead of using `null`.
         "initialization_options": "{\"formatterMode\":\"typstyle\"}" // optional JSON text
       }
     },
-    // Disable any registered server by id. IDs are case-insensitive. Built-in
-    // ids: typescript, python, rust, go, bash, yaml, ty. Custom servers use
+    // Disable any registered server by id. IDs are case-insensitive. The
+    // table under "Built-in servers" lists the built-in ids. Custom servers use
     // the key under `lsp.servers` (e.g. `tinymist`).
     "disabled": ["python"],
-    "python": "ty",  // "auto" (default) | "pyright" | "ty"
-
-    // LRU cap for the in-memory diagnostic cache.
-    // Bigger = more files retained across the session.
-    // Default: 5000. Set to 0 to disable cap (live dangerously on huge monorepos).
-    "diagnostic_cache_size": 5000
+    "python": "ty"  // "auto" (default) | "pyright" | "ty"
   },
 
   // Bash runtime configuration (graduated from experimental.bash.* in v0.27.2).
@@ -523,20 +524,20 @@ Omit an optional setting instead of using `null`.
 
     // Rewrite common shell commands (cat / grep / find / sed / ls / rg / cat >>)
     // to AFT tools. Adds a footer hint nudging the agent to call the AFT tool
-    // directly next time. Default false.
-    "rewrite": false,
+    // directly next time. Default true.
+    "rewrite": true,
 
     // Compress bash output via the five-tier compressor pipeline (specific Rust
     // compressors → output-shape sniffers → package-manager compressors → TOML
     // filters → generic ANSI-strip + dedup). Pass `compressed: false` on a single
-    // bash call to opt out for that call. Default false.
-    "compress": false,
+    // bash call to opt out for that call. Default true.
+    "compress": true,
 
     // Enable background bash via `bash({ background: true })` and PTY via
     // `bash({ pty: true })`. Completed-but-unread tasks surface on the next
     // foreground tool call as `bg_completions` and via an automatic reminder.
-    // Default false.
-    "background": false,
+    // Default true.
+    "background": true,
 
     // Allow subagents to run background bash. When false, `background: true`
     // is converted to a foreground call that blocks until the command
@@ -551,8 +552,8 @@ Omit an optional setting instead of using `null`.
     "subagent_background": true,
 
     // How long a foreground bash call blocks before auto-promoting the task
-    // to the background. Minimum 5000; lower values are clamped up. Default 8000.
-    "foreground_wait_window_ms": 8000,
+    // to the background. Minimum 5000; lower values are clamped up. Default 15000.
+    "foreground_wait_window_ms": 15000,
 
     // Pi-only fallback for older Pi versions that cannot report whether its
     // optional default PowerShell tool is enabled. OpenCode never registers it.
@@ -597,7 +598,7 @@ Omit an optional setting instead of using `null`.
     "linux_scope_max_runtime_secs": 86400
   },
 
-  // aft_inspect codebase-health scanner (recommended/all tiers).
+  // aft_inspect codebase-health scanner.
   "inspect": {
     "enabled": true,              // runtime switch; false makes aft_inspect report inspect_disabled
     // Blocking LSP diagnostics deadline. Default 120000; values clamp to
@@ -869,7 +870,7 @@ The setting is honored only in user config; a project config can't select a prov
 
 `remote_exec.enabled` is the single user switch for whole-line `runon` and defaults to false. The retired `bash.runon_enabled` key is translated with a notice: an explicit false keeps remote runs off by setting `remote_exec.enabled: false`, and true leaves that setting unchanged; then the old key is removed. An absent old key already uses the current one-switch configuration. AFT rewrites the user file with its existing comment-preserving migration and backup, including each first-level harness block independently. Project files are not rewritten; their retired key is dropped with a notice.
 
-`remote_exec.enabled: true` in your user config offers bash's `runon` argument to OpenCode and Pi sessions running in subc mode on macOS or Linux: a call with `runon: "linux"` runs its whole command line on the remote Linux build server instead of this machine (see [bash](tools.md#bash)). Standalone NDJSON sessions never register the parameter, even with this setting enabled. Remote-build guidance is shown only alongside an available parameter; default catalogs show neither. Provider availability is checked at call time, and a missing provider is refused by name without a local run. Nothing runs remotely unless a call asks for it. `remote_exec.default_demand` names the runner demand a `runon` call without specifics runs under; it never makes a call remote by itself.
+`remote_exec.enabled: true` in your user config offers bash's `runon` argument to OpenCode and Pi sessions running in subc mode on macOS or Linux: a call with `runon: "linux"` runs its whole command line on the remote Linux build server instead of this machine; `windows` and `macos` name the other build machines (see [bash](tools.md#bash)). Standalone NDJSON sessions never register the parameter, even with this setting enabled. Remote-build guidance is shown only alongside an available parameter; default catalogs show neither. Provider availability is checked at call time, and a missing provider is refused by name without a local run. Nothing runs remotely unless a call asks for it. `remote_exec.default_demand` names the runner demand a `runon` call without specifics runs under; it never makes a call remote by itself.
 
 `remote_exec.enabled` and `remote_exec.default_demand` are user-only. A project config may set `remote_exec.enabled: false` to turn remote runs off for that project, and then a `runon` call there is refused with `remote runs are off for this project`; a project value of `true`, or any `default_demand`, is ignored with a warning. The enabled switch is live; plugins refresh their tool registration when it changes. Broca workers additionally need their persisted plan's `remote_exec.enabled` to be true. Turning whole-line `runon` off does not stop deployed worker plans' enabled `commands` prefix routing.
 
@@ -891,7 +892,7 @@ Head agents can use AFT's read-only tools in the main checkout and linked worktr
 }
 ```
 
-These are the defaults. Sessions authenticated as Alfonso workers use `worker`; heads, standalone invocations and other trusted sessions without that worker identity use `head`. Untrusted binds, including `mcp:*` and unverified principals, always use `strict`, even when both configured roles are `off`. A project may only harden a role (`off` < `credentials` < `standard` < `strict`), never loosen the user's choice. If a project sets only one role, the other stays unchanged. Project `read_deny` entries accumulate. The user-only `write_allow` adds grants to `strict` only; it does not carve out exceptions to fixed denies. Live changes apply to new commands; running tasks keep their original profile.
+These are the defaults. Sessions authenticated as Alfonso workers use `worker`; heads, standalone invocations and other trusted sessions without that worker identity use `head`. Untrusted binds, including `mcp:*` and unverified principals, always use `strict`, even when both configured roles are `off`. A project may only harden a role (`off` < `credentials` < `standard` < `strict`), never loosen the user's choice. If a project sets only one role, the other stays unchanged. Project `read_deny` entries accumulate when AFT reads the project file itself, as in standalone mode; when Subconscious supplies the settings, it takes `read_deny` only from the user's settings. The user-only `write_allow` adds grants to `strict` only; it does not carve out exceptions to fixed denies. Live changes apply to new commands; running tasks keep their original profile.
 
 `sandbox.close_cortexkit_data` defaults to `false`. Turn it on to restore the AFT 0.68.0 file-tool refusal for the whole CortexKit data folder, including files directly in it (`~/.local/share/cortexkit` or `$XDG_DATA_HOME/cortexkit`). A session can still read its own command output and saved tool output. Worker checkouts under `alfonso/worktrees` and the `staging` folder keep their usual access rules. A project can turn the setting on but cannot override a user's `true`. Live changes apply to new file-tool calls; this setting does not change the shell sandbox.
 
@@ -922,7 +923,7 @@ On macOS, `credentials`, `standard` and `strict` protect the credential files li
 
 ### Sandbox escape
 
-On macOS and Linux, a trusted local session with a command sandbox can use `bash`'s `escape_sandbox` argument to request that an exact command run outside the sandbox. AFT still checks the shell's ordinary permission asks first. If there is no matching saved approval, the person can approve the command once or decline it on a CortexKit approval card.
+On macOS, Linux and Windows, a trusted local session with a command sandbox can use `bash`'s `escape_sandbox` argument to request that an exact command run outside the sandbox. AFT still checks the shell's ordinary permission asks first. If there is no matching saved approval, the person can approve the command once or decline it on a CortexKit approval card. The OpenCode and Pi plugins offer the argument only on macOS and Linux.
 
 When the card offers **Always allow these programs for this project**, that choice saves the resolved executable paths for the project and any registered worktrees selected on the card. A later escape in one of those sessions runs without a card only when AFT can verify every program in the command and all are still covered. Newly added or detached worktrees are not covered. The list is shared by the project's heads and workers; there is no setting for adding programs. Untrusted sessions, remote runs (`runon`), and sessions without a sandbox do not use the list.
 
@@ -1201,25 +1202,57 @@ harness blocks. `npx @cortexkit/aft doctor --fix`, and the automatic rewrite of
 the user file, move the old idle value to `lsp.idle_minutes`, clamped to the new
 range (an existing canonical value wins), and drop the two inert inspect keys.
 
-AFT runs language servers in-process for post-edit diagnostics and on-demand `lsp_diagnostics`
-calls. Servers are spawned lazily — only when a file matching their extensions is touched, and
+AFT runs language servers in-process for post-edit diagnostics and for
+`aft_inspect`. Servers are spawned lazily — only when a file matching their extensions is touched, and
 only if their binary can be resolved from project `node_modules/.bin`, AFT's managed cache, or
 `PATH`. Python-family servers additionally check the selected nested workspace's `.venv` or
 `venv` first.
 
 AFT sets `GIT_OPTIONAL_LOCKS=0` for every language server so Git status calls by server descendants skip optional index locks; mandatory Git write locks are unaffected.
 
-**Built-in servers** (auto-registered, no config needed):
+**Built-in servers** (auto-registered, no config needed). `lsp.disabled` and `lsp.servers`
+use the ids:
 
-| Server | Languages | Binary |
-|---|---|---|
-| TypeScript Language Server | `.ts .tsx .js .jsx .mjs .cjs` | `typescript-language-server` |
-| Pyright | `.py .pyi` | `pyright-langserver` |
-| rust-analyzer | `.rs` | `rust-analyzer` |
-| gopls | `.go` | `gopls` |
-| bash-language-server | `.sh .bash .zsh` | `bash-language-server` |
-| yaml-language-server | `.yaml .yml` | `yaml-language-server` |
-| Dockerfile Language Server | `.dockerfile` | `docker-language-server start --stdio` (preferred); `docker-langserver --stdio` fallback |
+| Id | Server | Languages | Binary |
+|---|---|---|---|
+| `typescript` | TypeScript Language Server | `.ts .tsx .js .jsx .mjs .cjs` | `typescript-language-server` |
+| `typescript-native` | TypeScript 7 and later (see below) | the same as `typescript` | `tsc --lsp --stdio` |
+| `python` | Pyright | `.py .pyi` | `pyright-langserver` |
+| `rust` | rust-analyzer | `.rs` | `rust-analyzer` |
+| `go` | gopls | `.go` | `gopls` |
+| `bash` | bash-language-server | `.sh .bash .zsh` | `bash-language-server` |
+| `yaml` | yaml-language-server | `.yaml .yml` | `yaml-language-server` |
+| `ty` | ty (off by default, see below) | `.py .pyi` | `ty` |
+| `clojure-lsp` | clojure-lsp | `.clj .cljs .cljc .edn` | `clojure-lsp` |
+| `dart` | Dart Language Server | `.dart` | `dart` |
+| `elixir-ls` | elixir-ls | `.ex .exs` | `elixir-ls` |
+| `fsharp` | FSAutoComplete | `.fs .fsi .fsx .fsscript` | `fsautocomplete` |
+| `gleam` | Gleam Language Server | `.gleam` | `gleam` |
+| `haskell-language-server` | haskell-language-server | `.hs .lhs` | `haskell-language-server-wrapper` |
+| `jdtls` | Eclipse JDT Language Server | `.java` | `jdtls` |
+| `julials` | Julia Language Server | `.jl` | `julia` |
+| `nixd` | nixd | `.nix` | `nixd` |
+| `ocaml-lsp` | ocaml-lsp | `.ml .mli` | `ocamllsp` |
+| `php-intelephense` | Intelephense | `.php` | `intelephense` |
+| `ruby-lsp` | ruby-lsp | `.rb .rake .gemspec .ru` | `ruby-lsp` |
+| `sourcekit-lsp` | SourceKit-LSP | `.swift` | `sourcekit-lsp` |
+| `csharp` | Roslyn Language Server | `.cs .csx` | `roslyn-language-server` |
+| `razor` | rzls | `.razor .cshtml` | `rzls` |
+| `slang-server` | slang-server | `.sv .svh .v .vh` | `slang-server` |
+| `clangd` | clangd | `.c .cpp .cc .cxx .c++ .h .hpp .hh .hxx .h++` | `clangd` |
+| `lua-ls` | lua-language-server | `.lua` | `lua-language-server` |
+| `zls` | zls | `.zig .zon` | `zls` |
+| `tinymist` | tinymist | `.typ .typc` | `tinymist` |
+| `kotlin-ls` | kotlin-language-server | `.kt .kts` | `kotlin-language-server` |
+| `texlab` | texlab | `.tex .bib` | `texlab` |
+| `oxlint` | oxlint | `.ts .tsx .js .jsx .mjs .cjs .mts .cts .vue .astro .svelte` | `oxlint` |
+| `terraform` | terraform-ls | `.tf .tfvars` | `terraform-ls` |
+| `vue` | Vue Language Server | `.vue` | `vue-language-server` |
+| `astro` | Astro Language Server | `.astro` | `astro-ls` |
+| `prisma` | Prisma Language Server | `.prisma` | `prisma` |
+| `biome` | Biome | `.ts .tsx .js .jsx .mjs .cjs .mts .cts .json .jsonc` | `biome` |
+| `svelte` | Svelte Language Server | `.svelte` | `svelteserver` |
+| `dockerfile` | Dockerfile Language Server | `.dockerfile` | `docker-language-server start --stdio` (preferred); `docker-langserver --stdio` fallback |
 
 Docker's `docker-language-server` is preferred when available and runs with `start --stdio`.
 The npm `docker-langserver` server remains a fallback; AFT can auto-install
@@ -1256,9 +1289,8 @@ configuration above shows registering `tinymist` for Typst files. Required field
 `extensions` (array, leading `.` is stripped), `binary` (PATH lookup name). Optional:
 `args`, `root_markers` (defaults to `[".git"]`), `disabled`.
 
-**Disabling a built-in:** add the server's id to `lsp.disabled`. Built-in ids are
-`typescript`, `typescript-native` (TypeScript 7+), `python` (Pyright), `rust` (rust-analyzer), `go` (gopls), `bash`,
-`yaml`, and `ty`. Custom servers use the key you registered them under in
+**Disabling a built-in:** add the server's id to `lsp.disabled`. The table of
+built-in servers above lists the ids. Custom servers use the key you registered them under in
 `lsp.servers`. IDs are case-insensitive.
 
 **Custom server fields:**
