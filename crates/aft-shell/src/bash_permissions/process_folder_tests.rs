@@ -318,6 +318,13 @@ fn a_pattern_asks_for_each_place_it_matches() {
         ],
         scan,
     );
+    // The name of a folder behind a link is not a pattern.
+    std::fs::create_dir(project.join("we[ird]")).unwrap();
+    std::os::unix::fs::symlink("we[ird]", project.join("w")).unwrap();
+    std::os::unix::fs::symlink("/etc/hostname", project.join("we[ird]/host")).unwrap();
+    let asks = scan("cat w/h*");
+    let found: Vec<_> = targets(&asks).map(|target| target.path.as_path()).collect();
+    assert_eq!(found, [Path::new("/etc/hostname")], "{asks:?}");
     // The scope is not wider than the matches.
     let asks = scan("cat m*/environ");
     assert_eq!(targets(&asks).count(), 1, "{asks:?}");

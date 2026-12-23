@@ -267,16 +267,16 @@ pub(super) fn resolve(path: &Path) -> Resolved {
 }
 
 /// The per-process folder that `path` leads into once the line's links
-/// exist. Regions don't count: a link the scan can't see can hide such a
+/// exist, and the part of the path that is left there. Regions don't count: a link the scan can't see can hide such a
 /// folder, but the path may still lead there.
-pub(super) fn process_folder(path: &Path) -> Option<PathBuf> {
+pub(super) fn process_place(path: &Path) -> Option<(PathBuf, PathBuf)> {
     let links = STATE.with(|state| {
         let state = state.borrow();
         state
             .as_ref()
             .map_or_else(Vec::new, |state| applicable(state).0)
     });
-    super::path_resolution::process_folder(path, &links)
+    super::path_resolution::process_place(path, &links)
 }
 
 /// Notes the links the command `head args…` makes when run in `cwd`.

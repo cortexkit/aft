@@ -243,8 +243,11 @@ fn report(
     };
     match target {
         PathArgTarget::Path(path) => record(&path),
-        PathArgTarget::Paths(paths) => paths.iter().try_for_each(|path| record(path)),
-        PathArgTarget::Process(_) | PathArgTarget::RelativeToUnknown => Err(Unknown::Folder),
+        PathArgTarget::Paths(paths, process) => {
+            paths.iter().try_for_each(|path| record(path))?;
+            process.is_empty().then_some(()).ok_or(Unknown::Folder)
+        }
+        PathArgTarget::RelativeToUnknown => Err(Unknown::Folder),
         PathArgTarget::Dynamic => Err(Unknown::Tree),
         PathArgTarget::None => Ok(()),
     }

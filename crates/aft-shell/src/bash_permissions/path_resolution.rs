@@ -82,23 +82,24 @@ pub(super) fn resolve_with_created(
 /// resolving the path here would read the scanner's, so such a path has no
 /// place the scan can name.
 pub(super) fn reaches_own_process(path: &Path) -> bool {
-    process_folder(path, &[]).is_some()
+    process_place(path, &[]).is_some()
 }
 
 /// The per-process folder (see [`reaches_own_process`]) where the walk of
-/// `path` stops when the `created` links exist as well.
-pub(super) fn process_folder(path: &Path, created: &[CreatedLink]) -> Option<PathBuf> {
+/// `path` stops when the `created` links exist as well, and the part of the
+/// path, with the links before it followed, that is left there.
+pub(super) fn process_place(path: &Path, created: &[CreatedLink]) -> Option<(PathBuf, PathBuf)> {
     let mut stop = Stop::Failed;
     resolve_walk(path, None, created, &[], &mut stop);
     match stop {
-        Stop::Process(folder) => Some(folder),
+        Stop::Process(folder, rest) => Some((folder, rest)),
         Stop::Failed | Stop::Unknown => None,
     }
 }
 
 /// Whether the physical path `path` is one of the per-process folders
 /// [`reaches_own_process`] lists, or below one.
-fn own_process_folder(path: &Path) -> bool {
+pub(super) fn own_process_folder(path: &Path) -> bool {
     let mut names = path.components().filter_map(|component| match component {
         Component::Normal(name) => Some(name),
         _ => None,
@@ -127,8 +128,8 @@ enum Stop {
     /// At a created link with no known target, or below a region.
     Unknown,
     /// At this per-process folder (see [`reaches_own_process`]), which the
-    /// walk never follows.
-    Process(PathBuf),
+    /// walk never follows, with this part of the path left.
+    Process(PathBuf, PathBuf),
 }
 
 /// `streams` is `None` when stream folders are allowed, and otherwise holds
@@ -160,7 +161,16 @@ fn resolve_walk(
         stop: &'a mut Stop,
     }
     fn walk(path: &Path, resolved: &mut PathBuf, state: &mut Walk<'_>) -> Option<()> {
-        for component in path.components() {
+        // The names after a link are left as well when its target stops.
+        let follow = |target: &Path, resolved: &mut PathBuf, state: &mut Walk<'_>, rest: &Path| {
+            let followed = walk(target, resolved, state);
+            if let (None, Stop::Process(_, left)) = (followed, &mut *state.stop) {
+                left.extend(rest);
+            }
+            followed
+        };
+        let mut components = path.components();
+        while let Some(component) = components.next() {
             match component {
                 Component::CurDir => continue,
                 Component::ParentDir => {
@@ -174,7 +184,8 @@ fn resolve_walk(
                 Component::Normal(name) => resolved.push(name),
             }
             if own_process_folder(resolved) {
-                *state.stop = Stop::Process(resolved.clone());
+                let rest = components.as_path().to_owned();
+                *state.stop = Stop::Process(resolved.clone(), rest);
                 return None;
             }
             if let Some(project) = state.streams {
@@ -205,7 +216,7 @@ fn resolve_walk(
                 };
                 state.links = state.links.checked_sub(1)?;
                 resolved.pop();
-                walk(target, resolved, state)?;
+                follow(target, resolved, state, components.as_path())?;
                 continue;
             }
             #[cfg(test)]
@@ -215,7 +226,7 @@ fn resolve_walk(
                     state.links = state.links.checked_sub(1)?;
                     let target = std::fs::read_link(&resolved).ok()?;
                     resolved.pop();
-                    walk(&target, resolved, state)?;
+                    follow(&target, resolved, state, components.as_path())?;
                 }
                 Ok(_) => {}
                 Err(error) if error.kind() == ErrorKind::NotFound => {}

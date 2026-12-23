@@ -8,7 +8,7 @@ use super::super::{
 };
 use super::{
     basename, command_parts, expanded_text, joined_path, literal_path_target, path_arg_target,
-    path_args, program_name, resolve_physical, ExecutableNames, Part, PathArgTarget,
+    path_args, program_name, resolve_physical, ExecutableNames, Part, PathArgTarget, ProcessPath,
 };
 
 /// A word a file command reads as a path.
@@ -38,7 +38,10 @@ impl PathWord<'_> {
             Self::Raw(raw) => path_arg_target(raw, cwd),
             Self::Literal(text) => literal_path_target(text, cwd),
             Self::Folder(text) => match literal_path_target(text, cwd) {
-                PathArgTarget::Process(path) => PathArgTarget::Process(path.whole()),
+                PathArgTarget::Paths(paths, process) => PathArgTarget::Paths(
+                    paths,
+                    process.into_iter().map(ProcessPath::whole).collect(),
+                ),
                 target => target,
             },
             Self::Unknown => PathArgTarget::RelativeToUnknown,
@@ -197,9 +200,7 @@ pub(super) fn file_operands<'a>(
 pub(super) fn copy_path(word: &str, cwd: Option<&Path>) -> Result<Option<PathBuf>, ()> {
     match path_arg_target(word, cwd) {
         PathArgTarget::Path(path) => Ok(Some(path)),
-        PathArgTarget::Paths(_) | PathArgTarget::Process(_) | PathArgTarget::RelativeToUnknown => {
-            Err(())
-        }
+        PathArgTarget::Paths(..) | PathArgTarget::RelativeToUnknown => Err(()),
         PathArgTarget::Dynamic | PathArgTarget::None => Ok(None),
     }
 }

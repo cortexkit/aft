@@ -9,10 +9,10 @@ use super::super::{
 use super::{
     basename, collect_redirect_targets_with, external_target, file_operands, literal_path_target,
     node_text, permission_tree, program_name, redirect_operation, same_external_target,
-    ExecutableNames, Part, PathArgTarget, ReadExemption, RedirectTarget, CWD_COMMANDS,
+    ExecutableNames, Part, PathArgTarget, ProcessPath, ReadExemption, RedirectTarget, CWD_COMMANDS,
     FILE_COMMANDS, LINK_MAKERS,
 };
-use crate::access_policy::{AccessGrant, AccessOperation};
+use crate::access_policy::{AccessGrant, AccessOperation, GrantKind};
 use crate::bash_parse::decode_literal_word;
 use std::path::Path;
 use tree_sitter::Node;
@@ -61,11 +61,18 @@ impl Recovery<'_> {
         };
         let mut targets: Vec<AccessGrant> = Vec::new();
         let mut report = |target, operation, exemption| {
-            let PathArgTarget::Path(path) = target else {
-                return;
+            let grant = match target {
+                PathArgTarget::Path(path) => {
+                    external_target(self.project_root, &path, operation, exemption)
+                }
+                // A literal word names one place.
+                PathArgTarget::Paths(_, process) => process
+                    .into_iter()
+                    .next()
+                    .map(|place| place.grant(operation, GrantKind::File)),
+                _ => None,
             };
-            let Some(grant) = external_target(self.project_root, &path, operation, exemption)
-            else {
+            let Some(grant) = grant else {
                 return;
             };
             if let Some(prior) = targets
@@ -235,7 +242,11 @@ impl Recovery<'_> {
                     for target in
                         self.delegated_targets(script, syntax, depth + 1, trust_directory_vars)
                     {
-                        report(PathArgTarget::Path(target.path), target.operation, None);
+                        let place = match ProcessPath::granted(&target) {
+                            Some(place) => PathArgTarget::process(place),
+                            None => PathArgTarget::Path(target.path),
+                        };
+                        report(place, target.operation, None);
                     }
                 }
             }
@@ -246,19 +257,21 @@ impl Recovery<'_> {
             .filter(|&node| node.kind() == "file_redirect" && !has_locale_quote(node))
         {
             collect_redirect_targets_with(source, node, &literal_word_target, &mut |target| {
-                if let RedirectTarget::Path {
-                    path,
-                    input_only,
-                    descriptor,
-                } = target
-                {
-                    let reads_only = input_only && !descriptor_aliases::reopens(descriptor);
-                    report(
-                        PathArgTarget::Path(path),
-                        redirect_operation(reads_only),
-                        self.read_exemption,
-                    );
-                }
+                let (place, input_only, descriptor) = match target {
+                    RedirectTarget::Path {
+                        path,
+                        input_only,
+                        descriptor,
+                    } => (PathArgTarget::Path(path), input_only, descriptor),
+                    RedirectTarget::Process {
+                        path,
+                        input_only,
+                        descriptor,
+                    } => (PathArgTarget::process(path), input_only, descriptor),
+                    _ => return,
+                };
+                let reads_only = input_only && !descriptor_aliases::reopens(descriptor);
+                report(place, redirect_operation(reads_only), self.read_exemption);
             });
         }
         targets

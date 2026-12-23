@@ -26,8 +26,8 @@ pub(super) fn targets(
     let mut resolve =
         |word: Option<&str>, base: Option<&Path>| match literal_path_target(word?, base) {
             PathArgTarget::Path(path) => Some(path),
-            PathArgTarget::Process(path) => {
-                process.push(path);
+            PathArgTarget::Paths(_, places) => {
+                process.extend(places);
                 None
             }
             _ => None,

@@ -1099,9 +1099,14 @@ fn scan_at_depth(
                     continue;
                 }
                 let (path, cwd) = file.written(code_cwd);
-                if let PathArgTarget::Process(path) = literal_path_target(path, cwd) {
-                    unknown_cwd = true;
-                    path.push(&mut asks, &mut seen, AccessOperation::Read, GrantKind::File);
+                if let PathArgTarget::Paths(_, process) = literal_path_target(path, cwd) {
+                    unknown_cwd |= ProcessPath::push_all(
+                        process,
+                        &mut asks,
+                        &mut seen,
+                        AccessOperation::Read,
+                        GrantKind::File,
+                    );
                 }
             }
             if head == "git" && !function_call {
@@ -1160,12 +1165,10 @@ fn scan_at_depth(
                                 };
                                 match literal_path_target(&read, cwd) {
                                     PathArgTarget::Path(path) => report(&path),
-                                    PathArgTarget::Paths(paths) => {
-                                        paths.iter().for_each(|path| report(path))
-                                    }
-                                    PathArgTarget::Process(path) => {
-                                        unknown_cwd = true;
-                                        path.push(
+                                    PathArgTarget::Paths(paths, process) => {
+                                        paths.iter().for_each(|path| report(path));
+                                        unknown_cwd |= ProcessPath::push_all(
+                                            process,
                                             &mut asks,
                                             &mut seen,
                                             AccessOperation::Write,
@@ -1202,12 +1205,11 @@ fn scan_at_depth(
                         };
                         match word.target(cwd) {
                             PathArgTarget::Path(path) => report(&path),
-                            PathArgTarget::Paths(paths) => {
-                                paths.iter().for_each(|path| report(path))
-                            }
-                            PathArgTarget::Process(path) => {
-                                unknown_cwd = true;
-                                path.push(&mut asks, &mut seen, operation, kind);
+                            PathArgTarget::Paths(paths, process) => {
+                                paths.iter().for_each(|path| report(path));
+                                unknown_cwd |= ProcessPath::push_all(
+                                    process, &mut asks, &mut seen, operation, kind,
+                                );
                             }
                             PathArgTarget::RelativeToUnknown => unknown_cwd = true,
                             // A path the scan can't spell out may be
@@ -1265,13 +1267,11 @@ fn scan_at_depth(
                         };
                         match super::folder_options::target(&folder, cwd) {
                             PathArgTarget::Path(path) => report(&path),
-                            PathArgTarget::Paths(paths) => {
+                            PathArgTarget::Paths(paths, process) => {
                                 paths.iter().for_each(|path| report(path));
-                            }
-                            // The options don't tell a file from a folder.
-                            PathArgTarget::Process(path) => {
-                                unknown_cwd = true;
-                                path.push(
+                                // The options don't tell a file from a folder.
+                                unknown_cwd |= ProcessPath::push_all(
+                                    process,
                                     &mut asks,
                                     &mut seen,
                                     AccessOperation::Write,
@@ -1549,7 +1549,9 @@ fn scan_at_depth(
                         PathArgTarget::Path(path) => Some(path),
                         // The nested scan asks for a per-process folder, as
                         // it knows whether the code can write there.
-                        PathArgTarget::Process(path) => Some(path.path),
+                        PathArgTarget::Paths(_, process) => {
+                            process.into_iter().next().map(|path| path.path)
+                        }
                         _ => None,
                     }
                 }
@@ -3323,14 +3325,19 @@ enum RedirectTarget {
 
 pub(super) enum PathArgTarget {
     Path(PathBuf),
-    /// A pattern's fixed part and the matches that lead through a symlink.
-    Paths(Vec<PathBuf>),
-    /// A place through a per-process folder. The line also asks for the
-    /// exact command.
-    Process(ProcessPath),
+    /// A pattern's fixed part and the matches that lead through a symlink,
+    /// and the places through a per-process folder that a word names. A line
+    /// with one of those also asks for the exact command.
+    Paths(Vec<PathBuf>, Vec<ProcessPath>),
     RelativeToUnknown,
     Dynamic,
     None,
+}
+
+impl PathArgTarget {
+    fn process(path: ProcessPath) -> Self {
+        Self::Paths(Vec::new(), vec![path])
+    }
 }
 
 /// Report one redirect target as an external-directory ask, or note that its
@@ -3563,7 +3570,7 @@ fn collect_redirect_targets_with(
                         input_only,
                         descriptor,
                     }),
-                    PathArgTarget::Paths(paths) => {
+                    PathArgTarget::Paths(paths, process) => {
                         for path in paths {
                             on_target(RedirectTarget::Path {
                                 path,
@@ -3571,12 +3578,14 @@ fn collect_redirect_targets_with(
                                 descriptor,
                             })
                         }
+                        for path in process {
+                            on_target(RedirectTarget::Process {
+                                path,
+                                input_only,
+                                descriptor,
+                            })
+                        }
                     }
-                    PathArgTarget::Process(path) => on_target(RedirectTarget::Process {
-                        path,
-                        input_only,
-                        descriptor,
-                    }),
                     PathArgTarget::RelativeToUnknown => {
                         on_target(RedirectTarget::RelativeToUnknown);
                     }
@@ -3953,9 +3962,8 @@ fn cd_pwd(
 }
 
 /// The directory, as `$PWD` spells it, that `cd` enters for `joined` (see
-/// [`cd_pwd`]), or `joined` itself when it leads through a per-process
-/// folder; `None` when the scan can't tell. When the folded path
-/// can't be entered (it doesn't exist, or the line removed, renamed or
+/// [`cd_pwd`]), also when that leads through a per-process folder; `None`
+/// when the scan can't tell. When the folded path can't be entered (it doesn't exist, or the line removed, renamed or
 /// locked it first), bash passes the operand to `chdir` unchanged, which
 /// follows links as the kernel does. So where the two readings differ,
 /// the folded one counts only when that folder exists now and `settled`
@@ -3965,8 +3973,14 @@ fn cd_destination(
     physical: bool,
     settled: super::created_links::Settled<'_>,
 ) -> Option<PathBuf> {
-    if resolve_physical(&joined).is_none() && ProcessPath::of(&joined).is_some() {
-        return Some(joined);
+    if ProcessPath::of(&joined).is_some() {
+        let folded = super::normalize_path(&joined);
+        let entered = !physical
+            && match resolve_physical(&folded) {
+                Some(place) => folded.is_dir() && settled(&[&folded, &place]),
+                None => ProcessPath::of(&folded).is_some(),
+            };
+        return Some(if entered { folded } else { joined });
     }
     let pwd = cd_pwd(&joined, physical, resolve_physical)?;
     if physical {
@@ -4086,8 +4100,7 @@ fn chmod_mode(word: &str) -> bool {
 fn arg_path(arg: &str, cwd: Option<&Path>) -> Option<PathBuf> {
     match path_arg_target(arg, cwd) {
         PathArgTarget::Path(path) => Some(path),
-        PathArgTarget::Paths(_)
-        | PathArgTarget::Process(_)
+        PathArgTarget::Paths(..)
         | PathArgTarget::RelativeToUnknown
         | PathArgTarget::Dynamic
         | PathArgTarget::None => None,
@@ -4267,60 +4280,54 @@ fn path_text_target(text: &str, cwd: Option<&Path>, pattern: bool) -> PathArgTar
     if super::msys_path::leaves_root(&joined) {
         return PathArgTarget::RelativeToUnknown;
     }
-    if has_glob {
-        let start = fixed.rfind('/').map_or(0, |slash| slash + 1);
-        let Some(folder) = joined_path(&fixed[..start], cwd) else {
-            return PathArgTarget::None;
-        };
-        if let Some(path) = ProcessPath::of(&folder) {
-            return PathArgTarget::Process(path.whole());
-        }
-        // A pattern that can match a per-process folder, or whose fixed
-        // start is one or a link to one, is not listed.
-        let name = text[start..].split('/').next().unwrap_or_default();
-        let probe = super::glob_matches::process_probe(&folder, name);
-        let process = [&probe, &joined]
-            .into_iter()
-            .find_map(|path| ProcessPath::around(path));
-        if let Some(path) = process {
-            return PathArgTarget::Process(path);
-        }
-    }
-    let Some(prefix) = resolve_physical(&joined) else {
-        return ProcessPath::of(&joined)
-            .map_or(PathArgTarget::RelativeToUnknown, PathArgTarget::Process);
+    let through = |path: &Path| {
+        ProcessPath::of(path).map_or(PathArgTarget::RelativeToUnknown, PathArgTarget::process)
     };
+    let resolved = resolve_physical(&joined);
     if !has_glob {
-        return PathArgTarget::Path(prefix);
+        return resolved.map_or_else(|| through(&joined), PathArgTarget::Path);
+    }
+    // The folder whose names the pattern matches first. Its final `/` stands
+    // for everything in it.
+    let start = fixed.rfind('/').map_or(0, |slash| slash + 1);
+    let Some(folder) = joined_path(&fixed[..start], cwd) else {
+        return PathArgTarget::None;
+    };
+    let Some(folder) = resolve_physical(&folder) else {
+        return through(&folder);
+    };
+    let name = text[start..].split('/').next().unwrap_or_default();
+    if let Some(path) = ProcessPath::in_proc(&folder, name) {
+        return PathArgTarget::process(path);
     }
     // The pattern's matches can't be listed while a link the line creates
-    // may be among them.
-    if super::created_links::active() {
-        return PathArgTarget::RelativeToUnknown;
+    // may be among them. The fixed start of a name, such as `lnk*`, can
+    // itself be a link into a process folder, but no other unknown place.
+    if super::created_links::active() || (resolved.is_none() && ProcessPath::of(&joined).is_none())
+    {
+        return through(&joined);
     }
     // A match that is a symlink leads wherever the link points, so check
     // the names the pattern matches now as well as its fixed part.
-    let Some(pattern) = joined_path(text, cwd) else {
-        return PathArgTarget::None;
-    };
-    let Some(matches) = super::glob_matches::linked_matches(&pattern) else {
+    let matches = super::glob_matches::linked_matches(&folder, &text[start..]);
+    let Some((matches, mut process)) = matches else {
         return PathArgTarget::RelativeToUnknown;
     };
-    let mut paths = vec![prefix];
+    let mut paths = Vec::from_iter(resolved);
     let mut unknown = false;
     for path in matches {
         if let Some(resolved) = resolve_physical(&path) {
             paths.push(resolved);
-        } else if let Some(path) = ProcessPath::around(&path) {
-            return PathArgTarget::Process(path);
+        } else if let Some(path) = ProcessPath::of(&path) {
+            process.push(path);
         } else {
             unknown = true;
         }
     }
-    if unknown {
+    if process.is_empty() && (unknown || paths.is_empty()) {
         return PathArgTarget::RelativeToUnknown;
     }
-    PathArgTarget::Paths(paths)
+    PathArgTarget::Paths(paths, process)
 }
 
 /// `text` as an absolute path, read from `cwd`; `None` when it is relative
@@ -6184,7 +6191,10 @@ mod tests {
             ("/dev/fd/2/x", "/dev/fd/2/x"),
         ] {
             let closed = match path_arg_target(arg, Some(Path::new("/tmp"))) {
-                PathArgTarget::Process(path) => cfg!(unix) && path.path == Path::new(expected),
+                PathArgTarget::Paths(_, process) => {
+                    cfg!(unix)
+                        && matches!(process.as_slice(), [path] if path.path == Path::new(expected))
+                }
                 PathArgTarget::RelativeToUnknown => !cfg!(unix),
                 _ => false,
             };
