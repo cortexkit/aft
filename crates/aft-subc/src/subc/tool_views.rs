@@ -168,6 +168,7 @@ pub(crate) static SHIPPED: LazyLock<BTreeMap<String, Shipped>> = LazyLock::new(|
         }
         // Clients may have cached the argument-help revision without the warning.
         current::append_bash_shortened_notice(entry);
+        current::append_edit_unavailable_diff(entry);
     }
     shipped
 });
@@ -557,7 +558,7 @@ mod tests {
         }
     }
 
-    fn assert_bash_page_revision(new: &ViewManifest, old: &ViewManifest) {
+    fn assert_page_revision(new: &ViewManifest, old: &ViewManifest) {
         assert_eq!(new.template_revision, old.template_revision + 1);
         assert_eq!(new.record_schema, old.record_schema);
         let mut expected = old.template.clone();
@@ -577,7 +578,22 @@ mod tests {
             let mut history = entry.history.as_slice();
             if entry.tool.name == "bash" {
                 let (shortened, previous) = history.split_last().unwrap();
-                assert_bash_page_revision(shortened, previous.last().unwrap());
+                assert_page_revision(shortened, previous.last().unwrap());
+                history = previous;
+            }
+            if entry.tool.name == "edit" {
+                let (unavailable, previous) = history.split_last().unwrap();
+                let kept = previous.last().unwrap();
+                assert_page_revision(unavailable, kept);
+                assert_eq!(kept.template_revision, 11);
+                // The line about the missing diff is the only change.
+                assert_eq!(
+                    unavailable.template["page"]["source"],
+                    kept.template["page"]["source"].as_str().unwrap().replace(
+                        "The full diff is no longer kept. This shows the changes the agent asked for.",
+                        "The full diff isn't available. This shows the changes the Fonso asked for.",
+                    )
+                );
                 history = previous;
             }
             if current_bash_pins.contains_key(pin) {
@@ -590,7 +606,7 @@ mod tests {
             }
             if entry.tool.name == "bash" {
                 let (retained, previous) = history.split_last().unwrap();
-                assert_bash_page_revision(retained, previous.last().unwrap());
+                assert_page_revision(retained, previous.last().unwrap());
                 history = previous;
             }
             let (spaced, history) = history.split_last().unwrap();

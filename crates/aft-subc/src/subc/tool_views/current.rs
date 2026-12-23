@@ -200,10 +200,22 @@ pub(super) fn separate_declarations(source: &str) -> String {
 pub(super) fn use_hashline_edit_templates(manifest: &mut ViewManifest) {
     manifest.template["row"]["source"] = json!(include_str!("hashline-edit.row.ui"));
     manifest.template["page"]["source"] = json!(include_str!("hashline-edit.page.ui"));
-    // The edit view's latest revision plus one was the first hashline page,
-    // which drew every file's hunks in one diff. Drawing each file's hunks
-    // under its own name is one revision past that.
-    manifest.template_revision += 2;
+    // Apps hold these templates as revision 13, so the number stays fixed when
+    // the plain edit page, which this manifest starts from, gains a revision.
+    // Raise it whenever a hashline template changes.
+    manifest.template_revision = 13;
+}
+
+/// Adds the revision that says an edit's diff isn't available, without claiming
+/// that one was kept earlier. Only the edit page draws this line.
+pub(super) fn append_edit_unavailable_diff(entry: &mut Shipped) {
+    if entry.tool.name != "edit" {
+        return;
+    }
+    let mut manifest = entry.history.last().expect("served edit view").clone();
+    manifest.template["page"]["source"] = json!(include_str!("edit-unavailable-diff.page.ui"));
+    manifest.template_revision += 1;
+    entry.history.push(manifest);
 }
 
 pub(super) fn append_bash_detail_output(entry: &mut Shipped) {
