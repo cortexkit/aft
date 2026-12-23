@@ -258,6 +258,10 @@ fn unreadable_paths_do_not_place_rsync_receiver_options_on_a_potentially_remote_
         let targets = recovered(&command, project.path());
         assert_eq!(targets[0].path, Path::new("/usr/aft-tmp"), "{command}");
     }
+    // An assignment of another name leaves HOME as it is.
+    let command = r#"X=1 env A=b bash -c 'rsync --temp-dir /usr/aft-tmp f "$HOME/dest/"'"#;
+    let targets = recovered(command, project.path());
+    assert_eq!(targets[0].path, Path::new("/usr/aft-tmp"), "{command}");
 }
 
 #[test]
@@ -271,6 +275,9 @@ fn unreadable_rsync_receiver_is_unknown_after_shell_directory_changes() {
         r#"cd "$dir"; rsync --temp-dir /usr/aft-tmp f "$PWD/dest/""#,
         r#"builtin cd "$dir"; rsync --temp-dir /usr/aft-tmp f "$PWD/dest/""#,
         r#"export HOME=host:; bash -c 'rsync --temp-dir /usr/aft-tmp f "$HOME/dest/"'"#,
+        r#"env HOME=host: bash -c 'rsync --temp-dir /usr/aft-tmp f "$HOME/dest/"'"#,
+        r#"X=1 env PWD=host: sh -c 'rsync --temp-dir /usr/aft-tmp f "$PWD/dest/"'"#,
+        r#"X=1 sudo HOME="$h" timeout 5 bash -c 'rsync --temp-dir /usr/aft-tmp f "$HOME/dest/"'"#,
     ];
     let unexpected: Vec<_> = cases
         .into_iter()
