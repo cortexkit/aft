@@ -286,6 +286,11 @@ pub fn dispatch_with_setting(
     if settings.sandbox.escape != SandboxEscape::Allow {
         return first;
     }
+    // The setting answers whether a command may leave the sandbox, not whether
+    // it may touch a folder outside the project. Only the card answers both.
+    if first.data[aft_engine::sandbox_spawn::sandbox_escape::CARD_COVERS_OUTSIDE] == true {
+        return first;
+    }
     if let Some(refusal) = preflight(&identity, &request.id, &request.params, || {
         settings.sandbox.head_enabled()
     }) {
