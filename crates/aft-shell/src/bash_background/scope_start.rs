@@ -23,6 +23,10 @@ use std::{
 /// The variables that tell a client where the user's systemd manager listens.
 pub(super) const SESSION_KEYS: [&str; 2] = ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"];
 
+/// `systemd-run` sets this variable for the command it starts, whatever its own
+/// environment holds, so an isolated environment always has to be restored.
+const INVOCATION_KEY: &str = "INVOCATION_ID";
+
 /// Room for the launcher's own error in the log.
 const MAX_LOGGED_OUTPUT: usize = 4096;
 
@@ -32,9 +36,10 @@ struct SessionVariable {
     command: Option<OsString>,
 }
 
-/// The session variables whose value in the command's isolated environment
-/// differs from the daemon's. Empty for a command that inherits the daemon's
-/// environment.
+/// The variables of the command's isolated environment that a start through
+/// `systemd-run` would change: the session variables whose value differs from
+/// the daemon's, and [`INVOCATION_KEY`]. Empty for a command that inherits the
+/// daemon's environment.
 #[derive(Default)]
 pub(super) struct ManagerSession(Vec<SessionVariable>);
 
@@ -46,12 +51,15 @@ impl ManagerSession {
         Self(
             SESSION_KEYS
                 .into_iter()
+                .chain([INVOCATION_KEY])
                 .map(|name| SessionVariable {
                     name,
                     daemon: std::env::var_os(name),
                     command: command.get(OsStr::new(name)).cloned(),
                 })
-                .filter(|variable| variable.daemon != variable.command)
+                .filter(|variable| {
+                    variable.name == INVOCATION_KEY || variable.daemon != variable.command
+                })
                 .collect(),
         )
     }

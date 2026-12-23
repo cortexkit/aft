@@ -10,7 +10,8 @@ const DAEMON_RUNTIME_DIR: &str = "/daemon/run";
 const DAEMON_BUS: &str = "unix:path=/daemon/run/bus";
 
 /// Stands in for `systemd-run`: it notes the session variables it was given,
-/// then refuses if a file named `refuse` lies next to it, or runs the command.
+/// then refuses if a file named `refuse` lies next to it, or runs the command
+/// with an `INVOCATION_ID`, as the real one does.
 fn fake_launcher(root: &Path) -> PathBuf {
     let launcher = root.join("systemd-run");
     let script = format!(
@@ -22,7 +23,7 @@ printf '%s\n' "${{XDG_RUNTIME_DIR-unset}}" "${{DBUS_SESSION_BUS_ADDRESS-unset}}"
 if [ -e "${{0%/*}}/refuse" ]; then echo '{BUS_ERROR}' >&2; exit 1; fi
 while [ "$1" != -- ]; do shift; done
 shift
-exec "$@"
+INVOCATION_ID=0123456789abcdef exec "$@"
 "#
     );
     crate::executable_cache::write_executable(&launcher, script.as_bytes()).unwrap();
