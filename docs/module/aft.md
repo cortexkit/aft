@@ -220,7 +220,7 @@ AFT runs in your user account, so AFT itself can open every file that you can op
 
 - **File tools** work in the project and in the temporary folder. For any other place, AFT asks you. A Fonso can read the other checkouts of its own Git project without a question. Workers can't.
 - **Saved logins are closed.** File tools and sandboxed commands can't open the usual places for passwords and keys. Examples are SSH and GPG keys, and the logins of the GitHub, cloud, Docker, npm, Python, Kubernetes and Cargo tools.
-- **CortexKit's own data is closed to file tools** where modules keep it. To close the whole CortexKit data folder, turn on `/sandbox/close_cortexkit_data`.
+- **The most sensitive CortexKit data is closed to file tools:** databases, keys, connection files, saved state and AFT's own storage. Agents can't change the Message Bus's files. For other files of a module, AFT asks you, as for any place outside the project. To close the whole CortexKit data folder, turn on `/sandbox/close_cortexkit_data`.
 - **The CortexKit settings folder is open.** Agents may read and change settings there. If you turned on approval for settings, a change waits for you. Never keep a secret there; use Credential Vault.
 - **Secrets inside a project are not protected.** An agent can read a file such as `.env` in its own project. To close such a file, add it to `/sandbox/read_deny`. File tools then always refuse it. Commands can't read it either, except at the level Off.
 - **Apps that you connect with MCP Gateway get less.** They stay inside the project, have no GitHub tools and no build server, and can never leave the sandbox. They can run a command only if the app itself can ask you and you agree.
