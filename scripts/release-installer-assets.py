@@ -17,11 +17,12 @@ from zipfile import BadZipFile, ZipFile
 BINARIES = ("ck-aft",)
 TARGETS = ("darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64", "windows-arm64", "windows-x64")
 NOTICE = "THIRD-PARTY-NOTICES.md"
-# The oldest public CortexKit core release whose daemon accepts this build.
-# AFT's settings declaration carries safety marks that older daemons refuse;
-# core 0.25.12 is the first public core release whose daemon accepts them
-# (issue #2031).
-REQUIRES_CORE = "0.25.12"
+# The oldest CortexKit core whose daemon runs this build as it should.
+# Daemons before 0.25.12 refuse the safety marks in AFT's settings declaration
+# (issue #2031). Before 0.25.19, a daemon on a new computer doesn't recognise
+# AFT as CortexKit's own, so AFT gets none of the vault permissions in its
+# manifest: no bots and no saved keys.
+REQUIRES_CORE = "0.25.19"
 # What `ck upgrade --undo` needs to know about AFT's data. Stores are databases
 # that it copies before an upgrade and puts back; the key is the file's path in
 # AFT's data folder. Formats are files that it leaves as they are, so it must
