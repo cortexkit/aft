@@ -59,6 +59,11 @@ fn unbound_text(why: &str, repository: &str) -> String {
     format!("gh-shim: gh_shim_unbound_target: `issue comment` targets {repository}, {why}; bot speech is not possible there, and upstream gh would run it under the operator's own login. The operator can approve it: re-run with GH_SHIM_BYPASS=operator, and the shim records an operator-attributed audit line.")
 }
 
+#[cfg(unix)]
+fn unread_text(command: &str, repository: &str) -> String {
+    format!("gh-shim: gh_shim_unbound_target: AFT could not read from Service Connections which bot belongs to {repository}, so `{command}` is refused, also with GH_SHIM_BYPASS=operator. Start the command again, and tell the operator if it repeats.")
+}
+
 #[test]
 fn the_live_owners_replace_only_the_resolved_list_never_a_stored_one() {
     let _lock = crate::test_env::process_env_lock();
@@ -165,14 +170,12 @@ fn without_a_usable_list_every_bot_write_is_refused_and_none_runs_as_the_operato
         br#"{"format_version":1,"repositories":{"cortexkit/aft":"alfonso-aft"}}"#,
         &oversized,
     ];
-    let reason =
-        "whose bot is unknown (AFT could not read the list of bots from Service Connections)";
     for bytes in damaged {
         fs::write(&path, bytes).unwrap();
         for repository in [SIGNED_REPO, LIVE_REPO] {
             assert_eq!(
                 refusals(&comment_on(repository)),
-                [unbound_text(reason, repository)]
+                [unread_text("issue comment", repository)]
             );
             let _provisioned = Env::set(PROVISIONED_ENV, Some(OsStr::new("1")));
             assert_eq!(
@@ -469,4 +472,309 @@ fn a_bot_connected_after_a_refused_probe_counts_at_once() {
     let unreachable =
         RungDetermination::r2(now, R2Reason::DaemonUnreachable, None, &provenance).record;
     assert!(holds(&unreachable), "other causes keep their cache");
+}
+
+/// Point the shim at a connection file, so that discovery starts.
+#[cfg(unix)]
+fn configure_connection(paths: &StatePaths) {
+    let connection = paths.root.join("connection.json");
+    fs::write(&connection, "{}").unwrap();
+    let config = crate::subc_config::cortexkit_user_config_path().unwrap();
+    let text = json!({"github":{"shim":true},"subc":{"connection_file":connection}});
+    fs::write(config, text.to_string()).unwrap();
+}
+
+/// Record a working route for `repository`, as a bot write a moment ago does.
+#[cfg(unix)]
+fn record_route(paths: &StatePaths, repository: &str) {
+    let provenance = RungRecordProvenance {
+        image_path: "/aft".into(),
+        version: "test".into(),
+        repo_key: repository.into(),
+    };
+    let route = RungDetermination::r3(unix_seconds(), 1, &provenance).under(&view(paths));
+    write_rung_record_silently(paths, &route.record);
+}
+
+/// Run a command and say whether it reached the real `gh`.
+#[cfg(unix)]
+fn reaches_gh(args: &[&str]) -> (i32, bool) {
+    let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+    let native = Cell::new(false);
+    let status = run_with(
+        &args,
+        |_| {
+            native.set(true);
+            0
+        },
+        |_, _, _, _| Ok(None),
+    );
+    (status, native.get())
+}
+
+#[cfg(unix)]
+const REFUSED: (i32, bool) = (REFUSAL_EXIT_STATUS, false);
+
+#[cfg(unix)]
+#[test]
+fn a_recorded_route_ends_with_the_owners_it_was_checked_under() {
+    let _lock = crate::test_env::process_env_lock();
+    let fixture = RunWithFixture::new(&super::super::tests::fixture_manifest());
+    let paths = &fixture.paths;
+    configure_connection(paths);
+    let _late = rung_cache::ExpiredDiscovery::new();
+    let delete = ["release", "delete", "v1", "--yes", "--repo", SIGNED_REPO];
+    let rung = || {
+        let args = delete.map(OsString::from);
+        let target = TargetRepository::from_invocation(&args);
+        determine_rung(paths, &target, &paths.root, unix_seconds())
+            .record
+            .rung
+    };
+    // The signed list keeps its record, as before.
+    record_route(paths, SIGNED_REPO);
+    assert_eq!(rung(), Rung::R3);
+    assert_eq!(reaches_gh(&delete), REFUSED);
+
+    let bound = || list(6, &[(SIGNED_REPO, AGENT), (LIVE_REPO, AGENT)]);
+    publish(paths, Ok(bound()));
+    assert_ne!(rung(), Rung::R3, "recorded while the signed list decided");
+    for after in [
+        Some(list(7, &[(LIVE_REPO, AGENT)])),
+        Some(list(7, &[(SIGNED_REPO, "agent-new"), (LIVE_REPO, AGENT)])),
+        // Taking a permission away does not move the generation.
+        Some(list(6, &[(LIVE_REPO, AGENT)])),
+        None,
+    ] {
+        publish(paths, Ok(bound()));
+        record_route(paths, SIGNED_REPO);
+        assert_eq!(rung(), Rung::R3);
+        match after {
+            Some(list) => publish(paths, Ok(list)),
+            None => fs::write(paths.root.join(FILE_NAME), r#"{"format_version":1}"#).unwrap(),
+        }
+        assert_ne!(rung(), Rung::R3);
+        assert_eq!(reaches_gh(&delete), REFUSED);
+    }
+    record_route(paths, SIGNED_REPO);
+    assert_ne!(rung(), Rung::R3, "an unread list vouches for no record");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_destructive_command_without_a_bot_never_reaches_the_operators_login() {
+    let _lock = crate::test_env::process_env_lock();
+    let fixture = RunWithFixture::new(&super::super::tests::fixture_manifest());
+    let paths = &fixture.paths;
+    configure_connection(paths);
+    let _late = rung_cache::ExpiredDiscovery::new();
+    for live in [false, true] {
+        if live {
+            publish(paths, Ok(list(7, &[("o/other", AGENT)])));
+        }
+        // A shell can write this record, so it may claim a route for a
+        // repository that has no bot under the owners in force.
+        record_route(paths, LIVE_REPO);
+        for command in [
+            &["release", "delete", "v1", "--yes"][..],
+            &["release", "delete-asset", "v1", "tool.zip", "--yes"],
+        ] {
+            let args = [command, &["--repo", LIVE_REPO]].concat();
+            for bypass in [None, Some(OsStr::new("operator"))] {
+                let _bypass = Env::set("GH_SHIM_BYPASS", bypass);
+                let (_capture, lines) = capture_refusals_for_test();
+                assert_eq!(reaches_gh(&args), REFUSED, "live: {live}, {args:?}");
+                assert_eq!(
+                    *lines.lock().unwrap(),
+                    ["gh-shim: gh_shim_destructive_flag: destructive GitHub operations are not available through the shim"]
+                );
+            }
+        }
+        let read = ["release", "list", "--repo", LIVE_REPO];
+        assert_eq!(reaches_gh(&read), (0, true), "a read still runs");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unread_list_refuses_what_a_bot_might_own_even_with_the_bypass() {
+    let _lock = crate::test_env::process_env_lock();
+    let fixture = RunWithFixture::new(&super::super::v23_tests::manifest());
+    let paths = &fixture.paths;
+    let _bypass = Env::set("GH_SHIM_BYPASS", Some(OsStr::new("operator")));
+    let repo = LIVE_REPO;
+    let speech = ["issue", "comment", "7", "--repo", repo, "--body", "body"];
+    let unowned_runs_as_operator = || {
+        let audited = fs::read_to_string(&paths.bypass_audit).unwrap_or_default();
+        assert_eq!(reaches_gh(&speech), (0, true));
+        assert!(fs::read_to_string(&paths.bypass_audit).unwrap().len() > audited.len());
+    };
+    unowned_runs_as_operator();
+    publish(paths, Ok(list(6, &[("o/other", AGENT)])));
+    unowned_runs_as_operator();
+
+    let comments = format!("repos/{repo}/issues/7/comments");
+    let mutation = "query=mutation { addComment(input: {subjectId: \"I_1\", body: \"x\"}) { clientMutationId } }";
+    let refused: [(&[&str], &str); 9] = [
+        (&speech, "issue comment"),
+        (
+            &["pr", "comment", "7", "--repo", repo, "--body", "x"],
+            "pr comment",
+        ),
+        (
+            &["issue", "edit", "7", "--repo", repo, "--title", "x"],
+            "issue edit",
+        ),
+        (
+            &[
+                "issue",
+                "edit",
+                "7",
+                "--repo",
+                repo,
+                "--add-label",
+                "x",
+                "--title",
+                "x",
+            ],
+            "issue edit",
+        ),
+        (
+            &[
+                "issue",
+                "comment",
+                "7",
+                "--repo",
+                repo,
+                "--delete-last",
+                "--yes",
+            ],
+            "issue comment",
+        ),
+        (&["api", &comments, "-f", "body=x"], ""),
+        (&["api", "graphql", "-f", mutation], ""),
+        (
+            &["api", "repositories/1/issues/7/comments", "-f", "body=x"],
+            "",
+        ),
+        (
+            &[
+                "api",
+                "user/../repositories/1/issues/7/comments",
+                "-f",
+                "body=x",
+            ],
+            "",
+        ),
+    ];
+    let runs: [&[&str]; 8] = [
+        &["issue", "edit", "7", "--repo", repo, "--add-label", "x"],
+        &["pr", "edit", "7", "--repo", repo, "--remove-label", "x"],
+        &["pr", "merge", "7", "--repo", repo, "--squash"],
+        &["pr", "merge", "7", "--repo", repo, "--auto"],
+        &["repo", "create", "o/new", "--private"],
+        &["gist", "create", "notes.md"],
+        &["api", "-X", "PATCH", "user", "-f", "bio=x"],
+        &["issue", "list", "--repo", repo],
+    ];
+    publish_unread(paths);
+    let audited = fs::read_to_string(&paths.bypass_audit).unwrap();
+    for provisioned in [None, Some(OsStr::new("1"))] {
+        let _provisioned = Env::set(PROVISIONED_ENV, provisioned);
+        for (args, command) in refused {
+            let (_capture, lines) = capture_refusals_for_test();
+            assert_eq!(reaches_gh(args), REFUSED, "{args:?}");
+            let lines = lines.lock().unwrap();
+            if command.is_empty() {
+                assert!(
+                    lines[0].contains("AFT could not read from Service Connections which bot"),
+                    "{lines:?}"
+                );
+            } else {
+                assert_eq!(*lines, [unread_text(command, repo)]);
+            }
+        }
+    }
+    assert_eq!(
+        fs::read_to_string(&paths.bypass_audit).unwrap(),
+        audited,
+        "a refused write is no bypass"
+    );
+    for args in runs {
+        assert_eq!(reaches_gh(args), (0, true), "{args:?}");
+    }
+}
+
+#[cfg(unix)]
+fn publish_unread(paths: &StatePaths) {
+    fs::write(paths.root.join(FILE_NAME), r#"{"format_version":1}"#).unwrap();
+}
+
+#[test]
+fn a_list_in_flight_when_the_capability_goes_away_does_not_turn_live_mode_on() {
+    let temp = tempfile::tempdir().unwrap();
+    let owners = for_root(temp.path());
+    assert!(owners.described(owners.describe_started(), true));
+    let started = owners.read_started();
+    assert!(!owners.described(owners.describe_started(), false));
+    owners.list_read(started, Ok(list(6, &[(LIVE_REPO, AGENT)])));
+    assert_eq!(owners.view(), OwnerView::SignedList);
+    assert!(!temp.path().join(FILE_NAME).exists());
+}
+
+#[test]
+fn a_file_the_daemon_never_wrote_is_removed_while_the_signed_list_decides() {
+    let temp = tempfile::tempdir().unwrap();
+    let owners = for_root(temp.path());
+    let path = temp.path().join(FILE_NAME);
+    fs::write(
+        &path,
+        r#"{"format_version":1,"generation":1,"repositories":{}}"#,
+    )
+    .unwrap();
+    owners.restore_file();
+    assert!(!path.exists());
+}
+
+#[test]
+fn a_settled_difference_is_asked_about_again_after_five_minutes() {
+    let temp = tempfile::tempdir().unwrap();
+    let owners = for_root(temp.path());
+    let observed = Observed::from_reply(
+        &json!({"result":{"repo_binding_generation":7,"bindings":[
+            {"repository":LIVE_REPO,"agent_id":AGENT,"app_handle_id":"app"}]}}),
+        AGENT,
+    )
+    .unwrap();
+    owners.described(owners.describe_started(), true);
+    // A disabled bot is absent from the list and present in its agent's rows.
+    // Enabling it again changes neither the generation nor those rows.
+    owners.list_read(owners.read_started(), Ok(list(7, &[("o/other", "b")])));
+    assert!(owners.needs_list(&observed));
+    owners.settle(&observed);
+    let after =
+        |seconds| owners.needs_list_at(&observed, Instant::now() + Duration::from_secs(seconds));
+    assert!(!after(0));
+    assert!(!after(290));
+    assert!(after(300));
+}
+
+#[test]
+fn a_shell_start_asks_again_only_after_a_failure_and_once_a_minute() {
+    let temp = tempfile::tempdir().unwrap();
+    let owners = for_root(temp.path());
+    let now = Instant::now();
+    let after = |seconds| owners.describe_again(now + Duration::from_secs(seconds));
+    assert!(!after(0), "nothing failed");
+    let failed = owners.describe_started();
+    let newer = owners.describe_started();
+    owners.describe_failed(failed);
+    assert!(after(0));
+    assert!(!after(59));
+    assert!(after(60));
+    owners.described(newer, false);
+    assert!(!after(200), "a newer answer settled the mode");
+    owners.describe_failed(owners.describe_started());
+    owners.list_read(owners.read_started(), Ok(list(6, &[(LIVE_REPO, AGENT)])));
+    assert!(!after(300), "live ownership is known");
 }

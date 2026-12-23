@@ -15,9 +15,11 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest as _, Sha256};
 
 use super::{
     canonical_repository_key, resolve_manifest, target_or_checkout_binding, Manifest, R2Reason,
@@ -26,9 +28,12 @@ use super::{
 use crate::gh_shim_relay::facade_reply;
 
 mod texts;
+mod unread;
 pub(super) use texts::{
     auth_status_bound, auth_status_unbound, no_bot_for_ticket, no_possible_bot, not_bot_bound,
+    owner_unread,
 };
+pub(super) use unread::owner_required;
 
 /// Service Connections names this in `role.describe` when its list of bots is
 /// the authority on who owns a repository.
@@ -37,6 +42,12 @@ pub(super) const FILE_NAME: &str = "gh-live-owners.json";
 const FORMAT_VERSION: u64 = 1;
 /// The same limit as the copy of the signed list a worker's shell gets.
 const MAX_FILE_BYTES: u64 = 1_048_576;
+/// How long a difference between the two answers of Service Connections is
+/// taken as settled. Enabling a disabled bot again changes neither the
+/// generation nor its agent's rows, so only asking again finds it.
+const SETTLED_FOR: Duration = Duration::from_secs(5 * 60);
+/// The least time between two descriptions that shell starts ask for.
+const DESCRIBE_AGAIN_AFTER: Duration = Duration::from_secs(60);
 
 /// Where the owners in a resolved [`Manifest`] come from. It is never
 /// serialized: a stored or compared manifest is always the signed one.
@@ -153,6 +164,15 @@ impl OwnerView {
         }
     }
 
+    /// Names the owners in force, for a record that must not outlive them. The
+    /// generation cannot do that: a permission given or taken away changes the
+    /// owners and leaves it alone. `None` while the signed list decides.
+    pub(super) fn fingerprint(&self) -> Option<String> {
+        let owners = self.decision_basis()?;
+        let bytes = serde_json::to_vec(&owners).unwrap_or_default();
+        Some(format!("{:x}", Sha256::digest(bytes)))
+    }
+
     fn encode(&self) -> Option<Vec<u8>> {
         let Self::Live(list) = self else { return None };
         serde_json::to_vec(&FileRecord {
@@ -230,8 +250,10 @@ pub(super) fn view(paths: &StatePaths) -> OwnerView {
 /// this target.
 ///
 /// A record that no bot was bound there would refuse a bot connected a moment
-/// later until the record expires. A new signed list has always waited for
-/// that; an owner from Service Connections counts at once.
+/// later until the record expires. A record made under other owners is already
+/// left out (`rung_cache::for_target`), but this one may also come from another
+/// checkout, and only this one has a bot. The signed list has always waited for
+/// the expiry then; an owner from Service Connections counts at once.
 pub(super) fn cached_rung_holds(
     paths: &StatePaths,
     record: &RungRecord,
@@ -291,14 +313,18 @@ struct State {
     /// that arrives after a newer one cannot change the mode back.
     describes_sent: u64,
     describe_applied: u64,
-    /// Counts the returns to the signed list. A list read that began before
-    /// one must not turn live ownership on again.
+    /// The newest `role.describe` call that brought no usable answer.
+    describe_failed: u64,
+    /// When a shell start last asked for a description again.
+    described_again: Option<Instant>,
+    /// Counts the answers that did not offer the list. A list read that began
+    /// before one must not turn live ownership on.
     withdrawals: u64,
     /// Per agent, the rows that still differed from the current list after a
-    /// re-read. Service Connections keeps a disabled bot in one answer and
-    /// leaves it out of the other, and that must not cost every shell start a
-    /// second call. A new list or other rows end it.
-    settled: HashMap<String, BTreeSet<(String, String)>>,
+    /// re-read, and when that was. Service Connections keeps a disabled bot in
+    /// one answer and leaves it out of the other, and that must not cost every
+    /// shell start a second call. A new list, other rows or `SETTLED_FOR` end it.
+    settled: HashMap<String, (BTreeSet<(String, String)>, Instant)>,
 }
 
 /// The daemon's copy of the owners for one state directory.
@@ -342,6 +368,13 @@ pub fn forget_for_test(root: &Path) {
         .remove(root);
 }
 
+/// Make the newest description of a state directory a failed one.
+#[cfg(any(test, feature = "test-support"))]
+pub fn fail_describe_for_test(root: &Path) {
+    let owners = for_root(root);
+    owners.describe_failed(owners.describe_started());
+}
+
 impl LiveOwners {
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
@@ -370,20 +403,48 @@ impl LiveOwners {
             return false;
         }
         state.describe_applied = number;
-        if !offered && state.view.is_live() {
-            crate::slog_info!(
-                "gh_shim: Service Connections no longer decides who owns a repository; the signed list does"
-            );
-            state.view = OwnerView::SignedList;
+        if !offered {
             state.withdrawals += 1;
-            state.settled.clear();
-            self.publish(&state);
+            if state.view.is_live() {
+                crate::slog_info!(
+                    "gh_shim: Service Connections no longer decides who owns a repository; the signed list does"
+                );
+                state.view = OwnerView::SignedList;
+                state.settled.clear();
+                self.publish(&state);
+            }
         }
         offered
     }
 
+    /// Note a `role.describe` call that brought no usable answer.
+    pub(crate) fn describe_failed(&self, number: u64) {
+        let mut state = self.state();
+        state.describe_failed = state.describe_failed.max(number);
+    }
+
+    /// Whether a shell start should ask for a description again: the newest
+    /// answer was a failure, so whether Service Connections decides ownership
+    /// by now is not known. Live ownership stays as it was last known, so there
+    /// is nothing to find out then. A `true` counts as the attempt.
+    pub(crate) fn describe_again(&self, now: Instant) -> bool {
+        let mut state = self.state();
+        let unknown = !state.view.is_live() && state.describe_failed > state.describe_applied;
+        let waited = state
+            .described_again
+            .is_none_or(|last| now.saturating_duration_since(last) >= DESCRIBE_AGAIN_AFTER);
+        if unknown && waited {
+            state.described_again = Some(now);
+        }
+        unknown && waited
+    }
+
     /// Whether the list must be read again before ownership is decided.
     pub(crate) fn needs_list(&self, observed: &Observed) -> bool {
+        self.needs_list_at(observed, Instant::now())
+    }
+
+    fn needs_list_at(&self, observed: &Observed, now: Instant) -> bool {
         let state = self.state();
         match &state.view {
             OwnerView::SignedList => false,
@@ -391,7 +452,13 @@ impl LiveOwners {
             OwnerView::Live(Some(list)) => {
                 list.generation != observed.generation
                     || (list.rows_of(&observed.agent) != observed.rows
-                        && state.settled.get(&observed.agent) != Some(&observed.rows))
+                        && !state
+                            .settled
+                            .get(&observed.agent)
+                            .is_some_and(|(rows, since)| {
+                                *rows == observed.rows
+                                    && now.saturating_duration_since(*since) < SETTLED_FOR
+                            }))
             }
         }
     }
@@ -402,9 +469,10 @@ impl LiveOwners {
         let differs = matches!(&state.view, OwnerView::Live(Some(list))
             if list.rows_of(&observed.agent) != observed.rows);
         if differs {
-            state
-                .settled
-                .insert(observed.agent.clone(), observed.rows.clone());
+            state.settled.insert(
+                observed.agent.clone(),
+                (observed.rows.clone(), Instant::now()),
+            );
         }
     }
 
@@ -447,12 +515,11 @@ impl LiveOwners {
         self.publish(&state);
     }
 
-    /// Repair a file that was deleted or changed since the daemon wrote it.
+    /// Repair a file that was deleted or changed since the daemon wrote it, and
+    /// remove one that it never wrote. Shells follow any file they find, also
+    /// while the signed list decides.
     pub(crate) fn restore_file(&self) {
-        let state = self.state();
-        if state.view.is_live() {
-            self.publish(&state);
-        }
+        self.publish(&self.state());
     }
 
     /// Make the file say what the memory says. The state lock is held, so files

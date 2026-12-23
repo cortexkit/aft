@@ -2,9 +2,10 @@
 //!
 //! Whether it decides ownership is read from the capabilities in the
 //! `role.describe` answers the relay already gets. The list is read when that
-//! capability appears, when Service Connections comes back
-//! or its catalog entry changes, and when a binding read before a shell start
-//! or a write contradicts the last list. There is no timer.
+//! capability appears, when Service Connections comes back or its catalog entry
+//! changes, and when a binding read before a shell start or a write contradicts
+//! the last list. A shell start also asks for a description again when the last
+//! one failed. There is no timer.
 
 use super::*;
 use crate::gh_shim::live_owners::{LiveOwners, Observed, OwnerList, CAPABILITY};
@@ -35,28 +36,44 @@ fn list_call() -> Value {
     json!({"arguments": {"action": LIST_ACTION}, "name": "github_read"})
 }
 
-/// Apply one successful `role.describe` answer to the mode, and read the list
-/// when it is needed.
+/// Apply one `role.describe` answer to the mode, and read the list when it is
+/// needed. `None` means that no answer came.
 pub(super) async fn described(
     owners: &LiveOwners,
     consumer: &SubcConsumer,
     number: u64,
-    description: &Value,
+    description: Option<&Value>,
     after: AfterDescribe,
 ) {
-    // An error object is an answer from the transport or a starting module. It
+    let deadline = tokio::time::Instant::now() + RELAY_CALL_TIMEOUT;
+    described_within(owners, consumer, number, description, after, deadline).await;
+}
+
+async fn described_within(
+    owners: &LiveOwners,
+    consumer: &SubcConsumer,
+    number: u64,
+    description: Option<&Value>,
+    after: AfterDescribe,
+    deadline: tokio::time::Instant,
+) {
+    // An error comes from the transport, the facade or a starting module. It
     // says nothing about capabilities, so the mode stays as it was last known.
-    if !description.is_object() || !description["error"].is_null() {
+    let Some(description) = description.filter(|answer| !is_error(answer)) else {
+        owners.describe_failed(number);
         return;
-    }
+    };
     let offered = capabilities::advertises(description, CAPABILITY);
     if !owners.described(number, offered) {
         return;
     }
     if after == AfterDescribe::ReadList || !owners.has_list() {
-        let deadline = tokio::time::Instant::now() + RELAY_CALL_TIMEOUT;
         read_list(owners, consumer, deadline, None).await;
     }
+}
+
+fn is_error(answer: &Value) -> bool {
+    !answer.is_object() || answer["isError"] == true || !facade_reply(answer)["error"].is_null()
 }
 
 /// Read the list once. With `observed`, skip the read when another caller
@@ -140,16 +157,15 @@ async fn follow_catalog(
             .is_some_and(|last| last != entry);
         if changed && running {
             let number = owners.describe_started();
-            if let Ok(description) = capabilities::describe(&client).await {
-                described(
-                    &owners,
-                    &client,
-                    number,
-                    &description,
-                    AfterDescribe::ReadList,
-                )
-                .await;
-            }
+            let answer = capabilities::describe(&client, capabilities::CATALOG_WATCH_SESSION).await;
+            described(
+                &owners,
+                &client,
+                number,
+                answer.as_ref().ok(),
+                AfterDescribe::ReadList,
+            )
+            .await;
         }
     }
 }
@@ -218,6 +234,38 @@ impl Drop for CatalogWatch {
 }
 
 impl GhRelay {
+    /// Before a shell starts, ask for a description again when the last one
+    /// failed. Nothing else would ask until Service Connections or the
+    /// connection to it changes. Usually nothing is sent.
+    pub(crate) async fn describe_again(&self, budget: tokio::time::Instant) {
+        let owners = &self.transport.live_owners;
+        let now = tokio::time::Instant::now();
+        let latest = budget - LIST_READ_MARGIN;
+        if latest <= now || !owners.describe_again(std::time::Instant::now()) {
+            return;
+        }
+        let number = owners.describe_started();
+        let answer = tokio::time::timeout_at((now + LIST_READ_TIMEOUT).min(latest), async {
+            let consumer = self.transport.consumer().await.ok()?;
+            let answer = capabilities::describe(&consumer, capabilities::SHELL_START_SESSION).await;
+            Some((consumer, answer.ok()?))
+        })
+        .await;
+        let Ok(Some((consumer, description))) = answer else {
+            owners.describe_failed(number);
+            return;
+        };
+        described_within(
+            owners,
+            &consumer,
+            number,
+            Some(&description),
+            AfterDescribe::ReadList,
+            (tokio::time::Instant::now() + LIST_READ_TIMEOUT).min(latest),
+        )
+        .await;
+    }
+
     /// Bring the owners up to date with a binding reply before a shell starts
     /// or a write is decided. When the two agree, nothing is sent.
     pub(crate) async fn refresh_owners(&self, observed: &Observed, budget: tokio::time::Instant) {

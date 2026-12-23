@@ -83,6 +83,8 @@ struct PlexState {
     nonces: HashMap<String, (Value, Value)>,
     /// Overrides the reply to `github.bindings.list`.
     owner_list: Option<Value>,
+    /// The reply to `role.describe` on a route without a scope.
+    description: Value,
 }
 
 fn refused(code: &str, role: &str) -> Value {
@@ -466,6 +468,7 @@ impl Fixture {
                 fingerprints: HashMap::new(),
                 nonces: HashMap::new(),
                 owner_list: options.owner_list.take(),
+                description: json!({"error":{"code":"unavailable"}}),
             })),
         };
         let sdk = if options.sdk_daemon {
@@ -477,6 +480,10 @@ impl Fixture {
                         if body == &json!({"name":"github_read","arguments":{"action":"github.bindings.list"}}) {
                             assert_eq!(scope, None);
                             return server.owner_list();
+                        }
+                        if body["name"] == "role.describe" {
+                            assert_eq!(scope, None);
+                            return server.state.lock().unwrap().description.clone();
                         }
                         if args["op"]
                             .as_str()

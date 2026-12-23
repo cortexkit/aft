@@ -175,3 +175,33 @@ async fn a_forged_file_sends_nothing_for_another_agents_repository() {
         "the contradiction replaced the forged owner"
     );
 }
+
+#[tokio::test]
+async fn the_first_switch_to_live_ownership_survives_a_failed_description() {
+    let _lock = crate::test_env::process_env_lock();
+    let mut options = live_only(json!({}));
+    options.owner_file = None;
+    options.foreground = true;
+    let fixture = Fixture::new_with_options(false, options).await;
+    let describes = || {
+        let requests = fixture.sdk.as_ref().unwrap().requests();
+        let asked = requests
+            .iter()
+            .filter(|body| body["name"] == "role.describe");
+        asked.count()
+    };
+    assert_eq!(describes(), 0, "a shell start has no reason to ask");
+    // Service Connections was updated and did not answer while it started.
+    aft_engine::gh_shim::live_owners::fail_describe_for_test(&fixture._dir.path().join("shim"));
+    fixture.plex.state.lock().unwrap().description =
+        json!({"capabilities":["plexus:github.bindings-authority/v1"]});
+    for _ in 0..2 {
+        let ticket = call_ticket(&fixture).await;
+        let speech =
+            aft_engine::test_bridge::bash_remote::speech_for_ticket(ticket.value().unwrap())
+                .unwrap();
+        assert!(speech.prepared().denial().is_none());
+        assert_eq!(describes(), 1);
+    }
+    assert_eq!(file(&fixture), owners(4, &[(REPO, AGENT)]));
+}

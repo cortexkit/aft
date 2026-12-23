@@ -70,6 +70,7 @@ mod prefrontal_route;
 pub mod read_contract;
 mod rename_guard;
 mod repo_scope;
+mod rung_cache;
 mod secret_list;
 mod thread_target;
 mod ticket_repository;
@@ -96,6 +97,7 @@ use captured_dispatch::run_captured_protected;
 #[cfg(test)]
 use captured_dispatch::{captured_plan, captured_rung_refusal};
 use repo_scope::{canonical_repository_key, valid_repository_component};
+use rung_cache::{load_rung_record, write_rung_record_silently, RungRecord, RungRecordProvenance};
 
 use prefrontal_route::select_route_holder;
 use thread_target::{governed_thread_target, invalid_thread_target, thread_url_repository};
@@ -1061,10 +1063,7 @@ fn run_with_native(
                 RefusalCode::Unclassified,
                 &unclassified_refusal_text(args, manifest_version),
             ),
-            GovernanceDisposition::Destructive => refuse(
-                RefusalCode::DestructiveFlag,
-                "destructive GitHub operations are not available through the shim",
-            ),
+            GovernanceDisposition::Destructive => refuse_destructive(),
             GovernanceDisposition::Delegate | GovernanceDisposition::Ready => {
                 if let Some(status) = captured_now() {
                     return status;
@@ -1113,7 +1112,18 @@ fn run_with_native(
         if let Some(status) = captured_now() {
             return status;
         }
-        return delegate(args);
+        // The owners can change while the route is checked, and a write that
+        // belonged to a bot must not end up under the operator's login.
+        return if is_unbound_safe(args) {
+            delegate(args)
+        } else if matches!(classification, Classification::Destructive) {
+            refuse_destructive()
+        } else {
+            refuse(
+                RefusalCode::ManifestUnavailable,
+                manifest_guard::POLICY_CHANGED,
+            )
+        };
     };
 
     if let Some(status) = captured_now() {
@@ -1334,11 +1344,15 @@ where
             RefusalCode::Unclassified,
             &unclassified_refusal_text(args, manifest.manifest_version),
         ),
-        Classification::Destructive => refuse(
-            RefusalCode::DestructiveFlag,
-            "destructive GitHub operations are not available through the shim",
-        ),
+        Classification::Destructive => refuse_destructive(),
     }
+}
+
+fn refuse_destructive() -> i32 {
+    refuse(
+        RefusalCode::DestructiveFlag,
+        "destructive GitHub operations are not available through the shim",
+    )
 }
 
 use native_guard::{operator_bypass_requested, refuse_bypass_bot_credentials};
@@ -1498,6 +1512,9 @@ struct UnboundWrite {
     command: String,
     target: WriteTarget,
     owner_source: live_owners::OwnerSource,
+    /// The list of bots is unread, and running this write as the operator would
+    /// be wrong if a bot owns the target (see `live_owners::owner_required`).
+    owner_required: bool,
 }
 
 /// What a write invocation acts on, as far as the shim can tell before it runs.
@@ -1561,6 +1578,7 @@ fn unbound_write(
     }
     Some(UnboundWrite {
         command: write_command(args),
+        owner_required: live_owners::owner_required(args, manifest, &classification, &write_target),
         target: write_target,
         owner_source: manifest.owner_source,
     })
@@ -1569,7 +1587,8 @@ fn unbound_write(
 /// Refuse a write on an unbound target, or run it as the operator under
 /// `GH_SHIM_BYPASS=operator` after the same audit line an administration
 /// bypass writes. The audit line is synced before upstream `gh` is spawned, so
-/// an attempt that dies mid-call is still on record.
+/// an attempt that dies mid-call is still on record. The bypass does not apply
+/// to a write whose owner must be known first.
 fn dispatch_unbound_write<F>(
     args: &[OsString],
     write: &UnboundWrite,
@@ -1581,7 +1600,7 @@ fn dispatch_unbound_write<F>(
 where
     F: FnOnce(&[OsString]) -> i32,
 {
-    if !operator_bypass_requested() {
+    if write.owner_required || !operator_bypass_requested() {
         return refuse(
             RefusalCode::UnboundTarget,
             &unbound_target_refusal_text(write),
@@ -1647,6 +1666,9 @@ where
 /// operator's way to approve it.
 fn unbound_target_refusal_text(write: &UnboundWrite) -> String {
     let command = &write.command;
+    if write.owner_required {
+        return live_owners::owner_unread(command, write.target.audit_repository());
+    }
     let subject = match &write.target {
         WriteTarget::Repository(repository) => format!(
             "`{command}` targets {repository}, {}",
@@ -2416,56 +2438,6 @@ fn read_last_probe(paths: &StatePaths) -> Option<LastProbeReport> {
     serde_json::from_slice(&fs::read(&paths.last_probe).ok()?).ok()
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-struct RungRecord {
-    rung: Rung,
-    as_of_unix_secs: u64,
-    #[serde(default)]
-    inputs: BTreeMap<String, String>,
-    #[serde(default)]
-    manifest_version: Option<u64>,
-    #[serde(default)]
-    recorded_by_image_path: Option<String>,
-    #[serde(default)]
-    recorded_by_version: Option<String>,
-    #[serde(default)]
-    recorded_by_repo_key: Option<String>,
-    #[serde(default)]
-    last_reachable_unix_secs: Option<u64>,
-}
-
-#[derive(Clone, Debug)]
-struct RungRecordProvenance {
-    image_path: String,
-    version: String,
-    repo_key: String,
-}
-
-impl RungRecordProvenance {
-    fn for_target(target: &TargetRepository, cwd: &Path) -> Self {
-        Self {
-            image_path: executing_image().to_string_lossy().into_owned(),
-            version: env!("CARGO_PKG_VERSION").to_string(),
-            repo_key: target
-                .repository_key(cwd)
-                .unwrap_or_else(|| "unresolved (no GitHub origin)".to_string()),
-        }
-    }
-}
-
-impl RungRecord {
-    fn fresh_at(&self, now: u64) -> bool {
-        now.saturating_sub(self.as_of_unix_secs) < DISCOVERY_CACHE_TTL.as_secs()
-    }
-
-    fn recently_reachable(&self, now: u64) -> bool {
-        let reachable_at = self
-            .last_reachable_unix_secs
-            .unwrap_or(self.as_of_unix_secs);
-        now.saturating_sub(reachable_at) < RECENTLY_REACHABLE_WINDOW.as_secs()
-    }
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(usize)]
 enum R1Reason {
@@ -2558,6 +2530,7 @@ impl RungDetermination {
                 recorded_by_version: None,
                 recorded_by_repo_key: None,
                 last_reachable_unix_secs: None,
+                owners: None,
             },
             operator_disabled: reason == R1Reason::DisabledByConfig,
             refusal_detail: None,
@@ -2583,6 +2556,7 @@ impl RungDetermination {
                 recorded_by_version: Some(provenance.version.clone()),
                 recorded_by_repo_key: Some(provenance.repo_key.clone()),
                 last_reachable_unix_secs: None,
+                owners: None,
             },
             operator_disabled: false,
             refusal_detail: None,
@@ -2609,6 +2583,7 @@ impl RungDetermination {
                 recorded_by_version: Some(provenance.version.clone()),
                 recorded_by_repo_key: Some(provenance.repo_key.clone()),
                 last_reachable_unix_secs: Some(now),
+                owners: None,
             },
             operator_disabled: false,
             refusal_detail: None,
@@ -2718,7 +2693,7 @@ fn determine_rung(
     // The budget starts before the config read and connection-file stat. This
     // keeps a slow filesystem from silently extending discovery beyond the
     // per-stage budget.
-    let deadline = std::time::Instant::now() + DISCOVERY_BUDGET;
+    let deadline = rung_cache::discovery_deadline();
     let config_doc = read_user_config_doc();
     determine_rung_for_target(paths, target, cwd, now, deadline, config_doc.as_deref())
 }
@@ -2776,14 +2751,8 @@ fn determine_rung_for_target(
     }
 
     let provenance = RungRecordProvenance::for_target(target, cwd);
-    // The state directory is shared by every repository for this user. A rung
-    // determined for another target (including a missing binding) says nothing
-    // about this target's governance health, even during timeout fallback.
-    // Legacy or unresolved provenance cannot establish a repository match.
-    let cached = load_rung_record(paths).filter(|record| {
-        canonical_repository_key(&provenance.repo_key).is_some()
-            && record.recorded_by_repo_key.as_deref() == Some(provenance.repo_key.as_str())
-    });
+    let owners = live_owners::view(paths);
+    let cached = rung_cache::for_target(paths, &provenance, &owners);
     if std::time::Instant::now() >= deadline {
         let budget_ms = DISCOVERY_BUDGET.as_millis();
         let stage = ProbeStage::Connect;
@@ -2820,7 +2789,8 @@ fn determine_rung_for_target(
     // arm itself is decided in `run` before any probe.
     let Some(manifest) = resolve_manifest(paths, now).into_manifest() else {
         let determination =
-            RungDetermination::r2(now, R2Reason::ManifestUnavailable, None, &provenance);
+            RungDetermination::r2(now, R2Reason::ManifestUnavailable, None, &provenance)
+                .under(&owners);
         write_rung_record_silently(paths, &determination.record);
         return determination;
     };
@@ -2830,7 +2800,8 @@ fn determine_rung_for_target(
             R2Reason::AgentBindingUnavailable,
             Some(manifest.manifest_version),
             &provenance,
-        );
+        )
+        .under(&owners);
         write_rung_record_silently(paths, &determination.record);
         return determination;
     };
@@ -2902,27 +2873,13 @@ fn determine_rung_for_target(
                 determination
             }
         }
-    };
+    }
+    .under(&owners);
 
     if determination.record.rung != Rung::R1 {
         write_rung_record_silently(paths, &determination.record);
     }
     determination
-}
-
-fn load_rung_record(paths: &StatePaths) -> Option<RungRecord> {
-    serde_json::from_slice(&fs::read(&paths.rung).ok()?).ok()
-}
-
-fn write_rung_record_silently(paths: &StatePaths, record: &RungRecord) {
-    let Ok(bytes) = serde_json::to_vec(record) else {
-        return;
-    };
-    let _ = crate::private_storage::open_root(&paths.root);
-    let temporary = paths.root.join("rung-cache.json.tmp");
-    if crate::private_storage::write(&temporary, bytes).is_ok() {
-        let _ = fs::rename(temporary, &paths.rung);
-    }
 }
 
 #[derive(Debug)]
@@ -13244,6 +13201,7 @@ INHERITED FLAGS
                 recorded_by_version: None,
                 recorded_by_repo_key: None,
                 last_reachable_unix_secs: None,
+                owners: None,
             };
             fs::write(&self.paths.rung, serde_json::to_vec(&record).unwrap()).unwrap();
         }
@@ -13705,6 +13663,7 @@ INHERITED FLAGS
                 named: Some("cortexkit/common-auth".to_string()),
             },
             owner_source: Default::default(),
+            owner_required: false,
         };
 
         {

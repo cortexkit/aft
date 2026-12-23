@@ -708,6 +708,9 @@ impl LaunchContext {
                             )
                         })
                         .await?;
+                    if let Some(relay) = self.service.relay() {
+                        relay.describe_again(deadline).await;
+                    }
                     self.service.refresh_owners(&reply, agent, deadline).await;
                     let reply = facade_reply(&reply);
                     match crate::gh_shim::live_owners::for_daemon().view() {
@@ -1075,6 +1078,15 @@ impl Service {
             refusal
         })
     }
+
+    fn relay(&self) -> Option<Arc<crate::gh_shim_relay::GhRelay>> {
+        let runtime = self
+            .runtime
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        runtime.as_ref().and_then(|runtime| runtime.relay.upgrade())
+    }
+
     /// Read the list of owners again when this binding reply contradicts it.
     /// A failed read leaves the last known owners in place.
     pub(crate) async fn refresh_owners(
@@ -1083,14 +1095,7 @@ impl Service {
         agent: &str,
         budget: tokio::time::Instant,
     ) {
-        let relay = {
-            let runtime = self
-                .runtime
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            runtime.as_ref().and_then(|runtime| runtime.relay.upgrade())
-        };
-        if let (Some(relay), Some(observed)) = (relay, Observed::from_reply(reply, agent)) {
+        if let (Some(relay), Some(observed)) = (self.relay(), Observed::from_reply(reply, agent)) {
             relay.refresh_owners(&observed, budget).await;
         }
     }

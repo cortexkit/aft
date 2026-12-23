@@ -207,7 +207,14 @@ async fn an_older_describe_answer_cannot_undo_a_newer_one() {
     let consumer = fixture.relay.transport.consumer().await.unwrap();
     let (old, new) = (owners.describe_started(), owners.describe_started());
     for (number, answer) in [(new, offered()), (old, json!({"capabilities":[]}))] {
-        described(&owners, &consumer, number, &answer, AfterDescribe::ReadList).await;
+        described(
+            &owners,
+            &consumer,
+            number,
+            Some(&answer),
+            AfterDescribe::ReadList,
+        )
+        .await;
     }
     assert_eq!(fixture.owner("o/x").as_deref(), Some("agent-x"));
 
@@ -409,6 +416,16 @@ async fn a_changed_catalog_entry_is_described_and_read_again() {
     .await
     .expect("the new version is asked for its list");
     assert_eq!(describes.load(Ordering::SeqCst), 1);
+    let sessions: Vec<_> = fixture
+        .daemon
+        .opens()
+        .iter()
+        .filter_map(|open| open["identity"]["session"].as_str().map(str::to_string))
+        .collect();
+    assert!(
+        sessions.contains(&capabilities::CATALOG_WATCH_SESSION.to_string()),
+        "{sessions:?}"
+    );
 
     // Another module's entry is not a reason to ask.
     let mut modules = module("2");
@@ -422,4 +439,89 @@ async fn a_changed_catalog_entry_is_described_and_read_again() {
     }
     assert_eq!(describes.load(Ordering::SeqCst), 1);
     assert_eq!(fixture.lists_read(), 1);
+}
+
+#[tokio::test]
+async fn descriptions_asked_for_at_the_same_time_all_arrive() {
+    let provider = Provider::new(offered(), recorded_list());
+    let fixture = Fixture::new(&provider).await;
+    let consumer = fixture.relay.transport.consumer().await.unwrap();
+    let mut failures = Vec::new();
+    for _ in 0..100 {
+        let (probe, watch, start) = tokio::join!(
+            capabilities::describe(&consumer, capabilities::PROBE_SESSION),
+            capabilities::describe(&consumer, capabilities::CATALOG_WATCH_SESSION),
+            capabilities::describe(&consumer, capabilities::SHELL_START_SESSION),
+        );
+        failures.extend([probe, watch, start].into_iter().filter_map(Result::err));
+    }
+    assert_eq!(failures, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_tool_error_is_a_failed_description_and_not_a_lost_capability() {
+    let provider = Provider::new(offered(), recorded_list());
+    let fixture = Fixture::new(&provider).await;
+    fixture.probe().await;
+    let owners = Arc::clone(&fixture.relay.transport.live_owners);
+    let consumer = fixture.relay.transport.consumer().await.unwrap();
+    for answer in [
+        json!({"isError":true,"content":[]}),
+        json!({"isError":true,"content":[{"type":"text","text":"{\"capabilities\":[]}"}]}),
+        json!({"content":[{"type":"text","text":"{\"error\":{\"code\":\"unavailable\"}}"}]}),
+    ] {
+        described(
+            &owners,
+            &consumer,
+            owners.describe_started(),
+            Some(&answer),
+            AfterDescribe::ReadList,
+        )
+        .await;
+        assert_eq!(fixture.owner("o/x").as_deref(), Some("agent-x"), "{answer}");
+    }
+}
+
+#[tokio::test]
+async fn a_shell_start_finds_live_ownership_after_a_failed_description() {
+    let unavailable = json!({"error":{"code":"unavailable"}});
+    let provider = Provider::new(unavailable.clone(), recorded_list());
+    let fixture = Fixture::new(&provider).await;
+    let start = || {
+        fixture
+            .relay
+            .describe_again(tokio::time::Instant::now() + Duration::from_secs(6))
+    };
+    start().await;
+    assert_eq!(fixture.daemon.requests().len(), 0, "nothing failed yet");
+    fixture.probe().await;
+    provider.set(offered(), recorded_list());
+    start().await;
+    assert_eq!(fixture.owner("o/x").as_deref(), Some("agent-x"));
+    let asked = fixture.daemon.requests().len();
+    assert_eq!(asked, 3, "two descriptions and one list");
+    start().await;
+    assert_eq!(fixture.daemon.requests().len(), asked);
+}
+
+#[tokio::test]
+async fn a_silent_description_at_a_shell_start_ends_inside_the_budget() {
+    let root = tempfile::tempdir().unwrap();
+    let daemon = fake_daemon(DaemonScript {
+        silence_describe: true,
+        ..Default::default()
+    })
+    .await;
+    for (budget, most) in [(6_000, 2_500), (400, 390), (100, 90)] {
+        forget_for_test(root.path());
+        let relay = Fixture::connect(&daemon, root.path()).await;
+        let owners = &relay.transport.live_owners;
+        owners.describe_failed(owners.describe_started());
+        let began = std::time::Instant::now();
+        relay
+            .describe_again(tokio::time::Instant::now() + Duration::from_millis(budget))
+            .await;
+        assert!(began.elapsed() < Duration::from_millis(most), "{budget}");
+        assert_eq!(owners.view(), OwnerView::SignedList);
+    }
 }

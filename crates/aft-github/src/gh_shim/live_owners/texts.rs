@@ -68,6 +68,15 @@ pub(in crate::gh_shim) fn not_bot_bound(source: OwnerSource) -> &'static str {
     }
 }
 
+/// The refusal of a write that needs the unread list first. It must not suggest
+/// the operator bypass, which does not apply here.
+pub(in crate::gh_shim) fn owner_unread(command: &str, repository: Option<&str>) -> String {
+    let repository = repository.unwrap_or("the repository this command targets");
+    format!(
+        "AFT could not read from Service Connections which bot belongs to {repository}, so `{command}` is refused, also with GH_SHIM_BYPASS=operator. Start the command again, and tell the operator if it repeats."
+    )
+}
+
 /// Why something that is not a repository can never have a bot.
 pub(in crate::gh_shim) fn no_possible_bot(source: OwnerSource) -> &'static str {
     match source {
