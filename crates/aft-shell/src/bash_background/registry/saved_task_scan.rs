@@ -66,8 +66,36 @@ struct ScanState {
     waiting_calls: usize,
     /// The registries of the latest call, to skip records of tasks they hold.
     live: Vec<BgTaskRegistry>,
-    /// What the last finished pass couldn't read, although it may run.
-    unread: Vec<String>,
+    unread: Unread,
+}
+
+/// What a pass couldn't read, although it may be a running task. A disk that
+/// fails can hide thousands, so only the first is named.
+#[derive(Default)]
+struct Unread {
+    first: Option<String>,
+    others: usize,
+}
+
+impl Unread {
+    fn add(&mut self, what: &str, error: &std::io::Error) {
+        if self.first.is_none() {
+            self.first = Some(format!("{what}: {error}"));
+        } else {
+            self.others += 1;
+        }
+    }
+
+    fn errors(&self) -> Vec<String> {
+        let others = match self.others {
+            0 => String::new(),
+            others => format!(" (and {others} more)"),
+        };
+        self.first
+            .iter()
+            .map(|first| format!("{UNFINISHED_CHECK} {first}{others}"))
+            .collect()
+    }
 }
 
 struct SavedTaskScan {
@@ -187,7 +215,7 @@ impl SavedTaskScan {
         if state.finished < needed {
             vec![UNFINISHED_CHECK.to_string()]
         } else {
-            state.unread.clone()
+            state.unread.errors()
         }
     }
 
@@ -262,16 +290,16 @@ impl SavedTaskScan {
         background: bool,
         live: &[BgTaskRegistry],
         mut folders: HashMap<PathBuf, SessionFolder>,
-    ) -> (HashMap<PathBuf, SessionFolder>, Vec<String>) {
+    ) -> (HashMap<PathBuf, SessionFolder>, Unread) {
         let began = Instant::now();
-        let mut unread = Vec::new();
+        let mut unread = Unread::default();
         let mut damaged = Vec::new();
         let mut read = 0_usize;
         let mut pace = Pace::new(self, background);
         let sessions = match self.session_folders() {
             Ok(sessions) => sessions,
             Err(error) => {
-                unread.push(format!("{UNFINISHED_CHECK} {error}"));
+                unread.add(&self.storage_root.display().to_string(), &error);
                 return (folders, unread);
             }
         };
@@ -296,7 +324,7 @@ impl SavedTaskScan {
                             .then_some(*modified);
                     }
                     Err(error) if read_may_succeed_later(&error) => {
-                        unread.push(format!("{UNFINISHED_CHECK} {}: {error}", path.display()));
+                        unread.add(&path.display().to_string(), &error);
                     }
                     // It stays as it is; looking again needs a change.
                     Err(error) => {
@@ -324,7 +352,7 @@ impl SavedTaskScan {
                 match examined {
                     Examined::Open(error) => {
                         if let Some(error) = error {
-                            unread.push(format!("{UNFINISHED_CHECK} {task_id}: {error}"));
+                            unread.add(&task_id, &error);
                         }
                         folder.open.push(task_id);
                         continue;
