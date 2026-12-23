@@ -91,12 +91,13 @@ async fn a_bot_connected_since_the_last_command_counts_at_the_next_start() {
 async fn a_silent_service_connections_holds_no_command_up() {
     let _lock = crate::test_env::process_env_lock();
     let mut options = customer();
-    options.slow = Duration::from_secs(5);
-    let fixture = Fixture::new_with_options(false, options).await;
+    options.slow = Duration::from_secs(8);
+    // The first start asks who decides; the second finds that question open.
     let began = std::time::Instant::now();
+    let fixture = Fixture::new_with_options(false, options).await;
     let ticket = start_command(&fixture).await;
     let took = began.elapsed();
-    assert!(took < Duration::from_secs(2), "{took:?}");
+    assert!(took < Duration::from_secs(4), "{took:?}");
     assert!(!provisioned(&ticket));
     assert!(!mode::interposed(&unset()), "nothing is known yet");
 }

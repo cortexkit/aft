@@ -45,10 +45,11 @@ impl Shell {
 
     fn run(&self, path: &[&str], args: &[&str]) -> Output {
         let at = |name: &str| self.root.path().join(name);
-        let path = path
-            .iter()
-            .map(|dir| at(dir))
-            .chain(["/usr/bin".into(), "/bin".into()]);
+        // The computer may have its own `gh`, so only the fake one that needs
+        // `cat` gets the system's directories.
+        let system = ["/usr/bin", "/bin"].map(PathBuf::from);
+        let system = system.into_iter().filter(|_| path.contains(&"bin"));
+        let path = path.iter().map(|dir| at(dir)).chain(system);
         let mut child = Command::new("/bin/sh")
             .env_clear()
             .args(["-c", "exec gh \"$@\"", "sh"])
