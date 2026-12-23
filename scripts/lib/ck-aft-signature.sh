@@ -14,9 +14,9 @@
 # AFT needs it to load the ONNX Runtime library downloaded from Microsoft's
 # releases, which is signed without a Team ID and would otherwise be refused.
 #
-# A local daemon build's (a "card"'s) signing identity comes from CK_AFT_SIGN_IDENTITY, else the first
-# valid "Apple Development:" identity in the login keychain. It is never
-# committed.
+# The identity for a daemon staged on a developer's Mac (stage-card.sh) comes
+# from CK_AFT_SIGN_IDENTITY, else the first valid "Apple Development:" identity
+# in the login keychain. It is never committed.
 
 CK_AFT_IDENTIFIER="ck-aft"
 # CortexKit's Apple developer team. It is public: every signature names it.
