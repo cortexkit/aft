@@ -261,6 +261,13 @@ fn decide_command(args: &[OsString], cwd: &Path, bots: &known::Bots) -> Decision
             // The governed path would take `origin`, not this repository.
             return Decision::Refused(live_owners::other_remote(&write_command(args), &gh));
         }
+        // This may be a bot's checkout. What the command writes to is clear, so
+        // the governed path can say why it refuses.
+        target::Checkout::Maybe(_) | target::Checkout::Unreadable
+            if named::needs_no_checkout(args) =>
+        {
+            return Decision::Governed { unread: false };
+        }
         target::Checkout::Maybe(like) => return Decision::unsure(args, Some(&like)),
         target::Checkout::Unreadable => return Decision::unsure(args, None),
         target::Checkout::Of { .. } | target::Checkout::None => {}

@@ -226,6 +226,19 @@ pub(super) fn needs_no_repository(args: &[OsString]) -> bool {
     acts_on_no_repository(&words)
 }
 
+/// Whether the checkout has no say in what the command writes to: it needs no
+/// repository, or it is an API call whose endpoint names one.
+pub(super) fn needs_no_checkout(args: &[OsString]) -> bool {
+    let args: Vec<_> = args.iter().map(|arg| arg.to_string_lossy()).collect();
+    let words: Vec<&str> = args.iter().map(AsRef::as_ref).collect();
+    let named = || {
+        matches!(head(&words), Some(("api", _)))
+            && endpoint_shows_its_target(&words)
+            && api_endpoint(&words).is_some_and(|endpoint| !contains_placeholder(endpoint))
+    };
+    acts_on_no_repository(&words) || named()
+}
+
 fn acts_on_no_repository(words: &[&str]) -> bool {
     match head(words) {
         Some(("api", _)) => {

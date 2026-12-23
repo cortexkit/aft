@@ -272,6 +272,18 @@ fn every_spelling_of_the_bots_repository_is_read_or_refused() {
     // Git can't read this one, so nobody knows whose it is.
     fs::write(dir.path().join(".git/config"), "[broken").unwrap();
     assert_eq!(computer.route(&write, dir.path()), "refused");
+    // Where these write to is clear, so nobody is told to name a repository.
+    let clear = [
+        &["api", "repos/example/other/issues", "-f", "title=x"][..],
+        &["gist", "create", "x"],
+    ];
+    for command in clear {
+        assert_eq!(computer.route(&os(command), dir.path()), "governed");
+    }
+    set_origin(dir.path(), "git@work:example/project.git");
+    for command in clear {
+        assert_eq!(computer.route(&os(command), dir.path()), "governed");
+    }
 }
 
 #[test]

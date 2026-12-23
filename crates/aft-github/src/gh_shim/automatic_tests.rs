@@ -132,12 +132,6 @@ fn without_a_setting_only_a_repository_with_a_bot_is_governed() {
     for command in [
         comment_on(OTHER_REPO),
         merge(OTHER_REPO),
-        os(&[
-            "api",
-            "repos/example/other/issues/7/comments",
-            "-f",
-            "body=x",
-        ]),
         os(&["release", "delete", "v1", "--yes", "--repo", OTHER_REPO]),
         os(&["some-extension", "--repo", OTHER_REPO]),
         os(&["issue", "list", "--repo", OTHER_REPO]),
@@ -145,6 +139,12 @@ fn without_a_setting_only_a_repository_with_a_bot_is_governed() {
     ] {
         assert_eq!(run_command(&command), untouched(), "{command:?}");
     }
+    // An endpoint doesn't take a command out of a checkout, so this one needs a
+    // folder that is none.
+    let nowhere = tempfile::tempdir().unwrap();
+    let endpoint = "repos/example/other/issues/7/comments";
+    let command = os(&["api", endpoint, "-f", "body=x"]);
+    assert_eq!(computer.route(&command, nowhere.path()), "plain");
 }
 
 #[test]
