@@ -744,7 +744,6 @@ mod sqlite_uri_tests {
 #[cfg(test)]
 mod temp_dir_tests {
     use super::*;
-    use std::io::Write as _;
 
     fn entries(path: &Path) -> Vec<PathBuf> {
         fs::read_dir(path)

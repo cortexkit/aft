@@ -1799,6 +1799,7 @@ mod tests {
         let victim_dir = temp.path().join("victim-work");
         std::fs::create_dir(&victim_dir).unwrap();
         std::fs::write(victim_dir.join("keep.txt"), "victim data").unwrap();
+        #[cfg(unix)]
         let legacy_link = temp
             .path()
             .join(format!("aft-checkout-gate-{}-999-work", std::process::id()));
@@ -1850,13 +1851,11 @@ mod tests {
             .unwrap()
             .is_symlink());
 
-        let legacy_name = legacy_dir.file_name().unwrap().to_string_lossy();
+        let legacy_name = legacy_dir.file_name().unwrap().to_str().unwrap();
         let leftover: Vec<_> = std::fs::read_dir(temp.path())
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-            .filter(|name| {
-                name.starts_with("aft-checkout-gate-") && name.as_str() != legacy_name.as_str()
-            })
+            .filter(|name| name.starts_with("aft-checkout-gate-") && name.as_str() != legacy_name)
             .collect();
         assert!(
             leftover.is_empty(),

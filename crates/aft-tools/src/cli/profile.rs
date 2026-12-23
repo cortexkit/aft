@@ -3221,10 +3221,12 @@ mod tests {
         let legacy_txt = temp
             .path()
             .join(format!("aft-profile-424242-{}.txt", std::process::id()));
+        #[cfg(unix)]
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs();
+        #[cfg(unix)]
         let legacy_kept: Vec<PathBuf> = (now.saturating_sub(2)..=now + 5)
             .map(|seconds| {
                 temp.path()
@@ -3325,6 +3327,8 @@ mod tests {
         assert_eq!(fs::read_to_string(&victim).unwrap(), "victim contents");
         #[cfg(unix)]
         assert!(fs::symlink_metadata(&legacy_sample).unwrap().is_symlink());
+        #[cfg(not(unix))]
+        assert_eq!(fs::read_to_string(&legacy_sample).unwrap(), "legacy sample");
         assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 2);
     }
 
@@ -3340,6 +3344,7 @@ mod tests {
         let victim_dir = temp.path().join("victim-dir");
         fs::create_dir(&victim_dir).unwrap();
         fs::write(victim_dir.join("perf.data"), "victim perf data").unwrap();
+        #[cfg(unix)]
         let legacy_link = temp
             .path()
             .join(format!("aft-profile-999-{}", std::process::id()));
