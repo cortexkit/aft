@@ -1851,16 +1851,33 @@ mod tests {
             .unwrap()
             .is_symlink());
 
-        let legacy_name = legacy_dir.file_name().unwrap().to_str().unwrap();
-        let leftover: Vec<_> = std::fs::read_dir(temp.path())
+        let mut remaining: Vec<String> = std::fs::read_dir(temp.path())
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-            .filter(|name| name.starts_with("aft-checkout-gate-") && name.as_str() != legacy_name)
             .collect();
-        assert!(
-            leftover.is_empty(),
-            "unexpected scratch leftovers: {leftover:?}"
+        remaining.sort();
+        let mut expected = vec![
+            legacy_dir
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+            victim_dir
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+        ];
+        #[cfg(unix)]
+        expected.push(
+            legacy_link
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
         );
+        expected.sort();
+        assert_eq!(remaining, expected);
     }
 
     #[test]
