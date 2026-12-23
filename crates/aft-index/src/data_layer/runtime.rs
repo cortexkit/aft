@@ -717,6 +717,8 @@ struct Work {
     /// again (see [`gap_retry`]).
     rescanning: AtomicBool,
     retry: std::sync::Mutex<BuildRetry>,
+    /// When a refresh that was refused as busy is tried again.
+    busy_retry: parking_lot::Mutex<busy_retry::BusyRetry>,
     gap_retry: parking_lot::Mutex<gap_retry::GapRetry>,
     rebind: parking_lot::Mutex<rebind::Rebind>,
     /// A comparison that bounds what the watcher may miss is running.
@@ -1015,6 +1017,13 @@ impl Work {
                 if !matches!(result, Ok(None) | Err(DataError::Cancelled)) {
                     work.notify_status_change();
                 }
+                // Before the flag is free for another refresh, so that an older
+                // result cannot change the retry after a newer one.
+                match &result {
+                    Err(DataError::Busy(_)) => work.retry_busy_refresh(),
+                    Err(DataError::Cancelled) => {}
+                    _ => work.busy_retry.lock().clear(),
+                }
                 if matches!(result, Ok(Some(_))) {
                     let retried_grammar = work.checkout.retry_grammar_gaps().unwrap_or(false);
                     if retried_grammar {
@@ -1066,7 +1075,8 @@ impl Work {
                         return;
                     }
                     // The changes stay pending; the next change or query
-                    // that waits for the call graph tries again.
+                    // that waits for the call graph tries again, or the
+                    // timer of a refresh that was refused as busy.
                     Err(_) => return,
                     Ok(_) => {}
                 }
@@ -1931,6 +1941,7 @@ impl Drop for DataCheckout {
         self.work.forget_cookie();
         self.work.complete_stopped_gap();
         self.work.fold_retry.lock().timer.take();
+        self.work.busy_retry.lock().clear();
         self.work.resolved_publication.lock().timer.take();
         if let Some(quiet) = &self.quiet {
             quiet.stop();
@@ -2137,6 +2148,7 @@ impl DataCheckout {
             publications_started: std::sync::atomic::AtomicUsize::new(0),
             rescanning: AtomicBool::new(false),
             retry: std::sync::Mutex::default(),
+            busy_retry: parking_lot::Mutex::default(),
             gap_retry: parking_lot::Mutex::default(),
             rebind: parking_lot::Mutex::default(),
             comparing_in_background: Arc::new(AtomicBool::new(false)),
@@ -2301,6 +2313,8 @@ impl DataCheckout {
         settle.set_enabled(allowed);
         if !allowed {
             self.work.fold_retry.lock().timer.take();
+            // The quiet window of the next non-worker route starts it again.
+            self.work.busy_retry.lock().clear();
             self.work
                 .retry
                 .lock()
@@ -3240,6 +3254,7 @@ pub fn memory_figure_walks_for_test() -> usize {
 #[doc(hidden)]
 pub mod publication_fixture;
 
+mod busy_retry;
 mod gap_retry;
 mod rebind;
 mod resolved_publication;

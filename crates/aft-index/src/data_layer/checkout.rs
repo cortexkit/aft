@@ -217,7 +217,7 @@ pub enum DataError {
     Scan(String),
     /// The call graph could not be resolved.
     Resolve(String),
-    /// Another process kept the repository's store busy past the wait.
+    /// Another build or process kept the repository's store busy past the wait.
     Busy(String),
     /// A stored record or fragment could not be read back, or reading it
     /// stopped the update; the checkout is built again from its files.
@@ -242,7 +242,7 @@ impl std::fmt::Display for DataError {
             Self::NewerFormat(refusal) => f.write_str(&refusal_message(refusal)),
             Self::Scan(error) => write!(f, "AFT could not scan this checkout: {error}"),
             Self::Resolve(error) => write!(f, "AFT could not build this checkout's call graph: {error}"),
-            Self::Busy(_) => f.write_str("Another AFT process is writing this repository's index; try again shortly."),
+            Self::Busy(_) => f.write_str("Another build is writing this repository's index; try again shortly."),
             Self::Damaged(error) => write!(f, "AFT found damaged index data and rebuilds it from the files: {error}"),
             Self::Cancelled => write!(f, "cancelled"),
             Self::DiskFull | Self::DiskFullWaiting => f.write_str(crate::view_disk_full::MESSAGE),
