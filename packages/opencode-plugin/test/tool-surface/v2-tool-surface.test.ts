@@ -5,7 +5,7 @@ import { type ToolDefinition, tool } from "@opencode-ai/plugin";
 import { Effect } from "effect";
 
 import type { AftConfig } from "../../src/config.js";
-import { normalizeToolArgSchemas } from "../../src/normalize-schemas.js";
+import { withArgumentDescriptions } from "../../src/argument-schemas.js";
 import {
   buildAftToolDefinitions,
   registerAftTools,
@@ -310,7 +310,7 @@ describe("OpenCode V2 tool surface", () => {
   });
 
   test("exposes described V2 arguments through Standard JSON Schema without changing validation", async () => {
-    const definition: ToolDefinition = normalizeToolArgSchemas({
+    const definition: ToolDefinition = withArgumentDescriptions({
       description: "Read a filePath",
       args: {
         filePath: tool.schema
