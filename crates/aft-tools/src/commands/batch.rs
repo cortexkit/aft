@@ -318,7 +318,7 @@ mod audit_regressions {
         let mut paths = Vec::new();
         {
             let mut store = ctx.backup().lock();
-            store.set_storage_dir(storage.path().to_path_buf(), 24);
+            store.set_storage_dir(storage.path().to_path_buf());
             for checkout in ["old-one", "old-two", "current"] {
                 let dir = project.path().join(checkout);
                 std::fs::create_dir(&dir).unwrap();

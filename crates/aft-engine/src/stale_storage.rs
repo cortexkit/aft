@@ -273,7 +273,7 @@ mod tests {
         let file = project.path().join("file");
         fs::write(&file, "content").unwrap();
         let mut store = BackupStore::new();
-        store.set_storage_dir_for_harness(storage.to_path_buf(), Harness::Opencode, 72);
+        store.set_storage_dir_for_harness(storage.to_path_buf(), Harness::Opencode);
         let backups = storage.join("opencode/backups");
         store.set_temp_path_policy_for_tests(false);
         let session_folder = |store: &mut BackupStore, session: &str| {

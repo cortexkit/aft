@@ -164,7 +164,7 @@ fn edit_review_gpt_6_portable_exports_resolve_each_path_once_without_checkpoint_
     let project = root.path().canonicalize().unwrap();
     let file = project.join("file.txt");
     let mut backup = BackupStore::new();
-    backup.set_storage_dir(project.join("backup"), 72);
+    backup.set_storage_dir(project.join("backup"));
     let mut checkpoints = CheckpointStore::unbound_in_for_test(&project.join("storage"));
     for (version, after) in [("one", b"second".as_slice()), ("two", b"third".as_slice())] {
         if !file.exists() {
@@ -226,7 +226,7 @@ fn imported_undo_preserves_destination_commit() {
     });
     let storage = checkout.join("aft-storage");
     let mut store = BackupStore::new();
-    store.set_storage_dir_for_harness(storage.clone(), crate::harness::Harness::Pi, 0);
+    store.set_storage_dir_for_harness(storage.clone(), crate::harness::Harness::Pi);
     store.set_portable_registry(registry.clone());
     store
         .install_portable_undo("session-one", &[(group, vec![path.clone()])])
@@ -234,7 +234,7 @@ fn imported_undo_preserves_destination_commit() {
     // A missing persisted guard must not be hidden by the in-memory entry.
     drop(store);
     let mut store = BackupStore::new();
-    store.set_storage_dir_for_harness(storage, crate::harness::Harness::Pi, 0);
+    store.set_storage_dir_for_harness(storage, crate::harness::Harness::Pi);
     store.set_portable_registry(registry);
     std::fs::write(&path, "destination-only commit").unwrap();
     let before = std::fs::read(&path).unwrap();
@@ -408,7 +408,7 @@ fn native_plain_file_history_and_checkpoint_roundtrip_rebase() {
     let target = destination.join("file.txt");
     std::fs::write(&path, "old content").unwrap();
     let mut backup = BackupStore::new();
-    backup.set_storage_dir_for_harness(source_storage.clone(), Harness::Pi, 0);
+    backup.set_storage_dir_for_harness(source_storage.clone(), Harness::Pi);
     let mut checkpoints = CheckpointStore::new();
     checkpoints.set_storage_dir_for_harness(source_storage, Harness::Pi);
     checkpoints
@@ -438,7 +438,7 @@ fn native_plain_file_history_and_checkpoint_roundtrip_rebase() {
     assert_eq!(projection.len(), 2);
     assert!(drops.0.is_empty());
     let mut imported = BackupStore::new();
-    imported.set_storage_dir_for_harness(dest_storage.clone(), Harness::Pi, 0);
+    imported.set_storage_dir_for_harness(dest_storage.clone(), Harness::Pi);
     imported.set_portable_registry(destination_registry.clone());
     imported
         .install_portable_undo("native-session", &projection)
@@ -453,7 +453,7 @@ fn native_plain_file_history_and_checkpoint_roundtrip_rebase() {
     drop(imported);
     drop(imported_checkpoints);
     let mut imported = BackupStore::new();
-    imported.set_storage_dir_for_harness(dest_storage.clone(), Harness::Pi, 0);
+    imported.set_storage_dir_for_harness(dest_storage.clone(), Harness::Pi);
     imported.set_portable_registry(destination_registry.clone());
     imported.restore_latest("native-session", &target).unwrap();
     assert_eq!(std::fs::read(&target).unwrap(), b"old content");
@@ -816,7 +816,7 @@ fn protocol_roundtrip(reference: &str, corrupt: bool) {
     let target = destination.join("file.txt");
     std::fs::write(&path, "old bytes").unwrap();
     let mut backups = BackupStore::new();
-    backups.set_storage_dir_for_harness(source_storage.clone(), Harness::Pi, 0);
+    backups.set_storage_dir_for_harness(source_storage.clone(), Harness::Pi);
     backups
         .snapshot_with_op("session", &path, "edit", Some("one"))
         .unwrap();
@@ -919,7 +919,7 @@ fn protocol_roundtrip(reference: &str, corrupt: bool) {
         "import and activation must not write project files"
     );
     let mut backups = BackupStore::new();
-    backups.set_storage_dir_for_harness(dest_storage, Harness::Pi, 0);
+    backups.set_storage_dir_for_harness(dest_storage, Harness::Pi);
     backups.set_portable_registry(receiver_registry);
     backups.restore_latest("session", &target).unwrap();
     assert_eq!(std::fs::read(&target).unwrap(), b"old bytes");
@@ -1060,7 +1060,7 @@ fn agent_history_portable_uses_attested_agent_before_alias_registration() {
     std::fs::write(&path, "before").unwrap();
     source_lease.run(&route.native, false, || {
         let mut backup = crate::backup::BackupStore::new();
-        backup.set_storage_dir_for_harness(source.clone(), Harness::Pi, 0);
+        backup.set_storage_dir_for_harness(source.clone(), Harness::Pi);
         backup
             .snapshot_with_op(&route.native.session, &path, "write", Some("one"))
             .unwrap();
@@ -1096,7 +1096,7 @@ fn agent_history_portable_uses_attested_agent_before_alias_registration() {
     )
     .unwrap();
     let mut backup = crate::backup::BackupStore::new();
-    backup.set_storage_dir_for_harness(target, Harness::Pi, 0);
+    backup.set_storage_dir_for_harness(target, Harness::Pi);
     backup.set_portable_registry(registry);
     writer.run(&received_route.native, false, || {
         backup
@@ -1134,11 +1134,11 @@ fn agent_history_portable_import_assigns_distinct_backup_ids() {
         })
         .collect::<Vec<_>>();
     let mut store = crate::backup::BackupStore::new();
-    store.set_storage_dir_for_harness(root.join("storage"), crate::harness::Harness::Pi, 0);
+    store.set_storage_dir_for_harness(root.join("storage"), crate::harness::Harness::Pi);
     store.install_portable_undo("session", &groups).unwrap();
     drop(store);
     let mut store = crate::backup::BackupStore::new();
-    store.set_storage_dir_for_harness(root.join("storage"), crate::harness::Harness::Pi, 0);
+    store.set_storage_dir_for_harness(root.join("storage"), crate::harness::Harness::Pi);
     let history = store.history("session", &path);
     assert_eq!(history.len(), 2);
     assert_ne!(history[0].backup_id, history[1].backup_id);
@@ -1332,7 +1332,7 @@ fn imported_undo_reads_back_through_ordinary_agent_paths() {
     let agent_path = repo.join("file.bin");
     std::fs::write(&agent_path, b"after").unwrap();
     let mut ordinary = BackupStore::new();
-    ordinary.set_storage_dir_for_harness(temp.path().join("ordinary"), Harness::Pi, 0);
+    ordinary.set_storage_dir_for_harness(temp.path().join("ordinary"), Harness::Pi);
     ordinary
         .snapshot_with_op("ordinary", &agent_path, "ordinary", Some("ordinary-op"))
         .unwrap();
@@ -1378,13 +1378,13 @@ fn imported_undo_reads_back_through_ordinary_agent_paths() {
             }],
         };
         let mut imported = BackupStore::new();
-        imported.set_storage_dir_for_harness(storage.clone(), Harness::Pi, 0);
+        imported.set_storage_dir_for_harness(storage.clone(), Harness::Pi);
         imported
             .install_portable_undo("imported", &[(group, vec![projected_path.clone()])])
             .unwrap();
         drop(imported);
         let mut imported = BackupStore::new();
-        imported.set_storage_dir_for_harness(storage, Harness::Pi, 0);
+        imported.set_storage_dir_for_harness(storage, Harness::Pi);
         let history = imported.history("imported", &lookup_path);
         assert_eq!(history.len(), 1, "ordinary history could not find import: agent={lookup_path:?}, projected={projected_path:?}, ordinary_preview={ordinary_preview:?}");
         assert_eq!(history[0].content_bytes().unwrap().as_ref(), b"before");

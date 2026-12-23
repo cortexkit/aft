@@ -101,7 +101,7 @@ impl Project {
         {
             // The project was last configured by a harness none of the chats use.
             let mut backup = ctx.backup().lock();
-            backup.set_storage_dir_for_harness(storage.clone(), Harness::Runner, 72);
+            backup.set_storage_dir_for_harness(storage.clone(), Harness::Runner);
             backup.set_db_pool(db);
         }
         let hello = root.as_path().join("dist/hello.txt");

@@ -104,7 +104,7 @@ fn write_disk_task(storage: &Path, project: &Path, task_id: &str, command: &str)
 
 fn backup_store_with_db(storage: &Path) -> (BackupStore, Arc<aft::db::DbMutex>) {
     let mut store = BackupStore::new();
-    store.set_storage_dir(storage.to_path_buf(), 72);
+    store.set_storage_dir(storage.to_path_buf());
     store.set_db_harness(Harness::Opencode);
     store.set_db_project_key(PROJECT_KEY.to_string());
     let conn = aft::db::open(&storage.join("aft.db")).unwrap();
@@ -115,7 +115,7 @@ fn backup_store_with_db(storage: &Path) -> (BackupStore, Arc<aft::db::DbMutex>) 
 
 fn fresh_backup_store(storage: &Path, conn: Arc<aft::db::DbMutex>) -> BackupStore {
     let mut store = BackupStore::new();
-    store.set_storage_dir(storage.to_path_buf(), 72);
+    store.set_storage_dir(storage.to_path_buf());
     store.set_db_harness(Harness::Opencode);
     store.set_db_project_key(PROJECT_KEY.to_string());
     store.set_db_pool(conn);
@@ -356,7 +356,7 @@ fn db_read_fallback_backup_iter_falls_back_to_disk_when_db_empty() {
     let project = non_temp_dir().unwrap();
     let storage = non_temp_dir().unwrap();
     let mut store = BackupStore::new();
-    store.set_storage_dir(storage.path().to_path_buf(), 72);
+    store.set_storage_dir(storage.path().to_path_buf());
     let file = temp_file(project.path(), "disk-history.txt", "v1");
     store.snapshot(SESSION, &file, "disk first").unwrap();
     fs::write(&file, "v2").unwrap();
@@ -398,7 +398,7 @@ fn db_read_fallback_backup_pop_falls_back_to_disk_when_db_empty() {
     let project = non_temp_dir().unwrap();
     let storage = non_temp_dir().unwrap();
     let mut store = BackupStore::new();
-    store.set_storage_dir(storage.path().to_path_buf(), 72);
+    store.set_storage_dir(storage.path().to_path_buf());
     let file = temp_file(project.path(), "disk-pop.txt", "before");
     store.snapshot(SESSION, &file, "disk only").unwrap();
     fs::write(&file, "after").unwrap();
@@ -463,14 +463,14 @@ fn db_read_fallback_db_unavailable_falls_back_to_disk_for_all_ops() {
     registry.detach();
 
     let mut disk_store = BackupStore::new();
-    disk_store.set_storage_dir(storage.path().to_path_buf(), 72);
+    disk_store.set_storage_dir(storage.path().to_path_buf());
     let file = temp_file(project.path(), "no-db-backup.txt", "before");
     disk_store.snapshot(SESSION, &file, "no db backup").unwrap();
     fs::write(&file, "after").unwrap();
     disk_store.record_post_mutation_states();
 
     let mut fresh = BackupStore::new();
-    fresh.set_storage_dir(storage.path().to_path_buf(), 72);
+    fresh.set_storage_dir(storage.path().to_path_buf());
     assert_eq!(fresh.history(SESSION, &file).len(), 1);
     let (entry, _) = fresh.restore_latest(SESSION, &file).unwrap();
     assert_eq!(entry.description, "no db backup");

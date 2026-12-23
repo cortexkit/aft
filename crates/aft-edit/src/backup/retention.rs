@@ -3,9 +3,9 @@
 //! whose folder is already gone.
 //!
 //! Storage maintenance runs this every minute until a pass over all session
-//! folders is finished, and starts a new pass once an hour. No edit or undo
-//! runs it: moving old layouts and tightening permissions must happen before
-//! history is read or written, but this can wait.
+//! folders is finished, and starts a new pass once an hour. An edit or undo
+//! moves old layouts and tightens permissions itself, because it needs both
+//! before it reads or writes history, but it never runs this sweep.
 
 use super::*;
 use aft_base::folder_pass::{FolderPass, PassTotals, Visit};

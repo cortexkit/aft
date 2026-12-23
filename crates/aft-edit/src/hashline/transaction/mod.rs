@@ -1411,7 +1411,7 @@ mod tests {
 
     fn backup_store(dir: &Path) -> BackupStore {
         let mut store = BackupStore::new();
-        store.set_storage_dir(dir.to_path_buf(), 72);
+        store.set_storage_dir(dir.to_path_buf());
         store
     }
 

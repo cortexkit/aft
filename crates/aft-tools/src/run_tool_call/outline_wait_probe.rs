@@ -87,9 +87,7 @@ fn outline_off_cpu_wait_probe() {
             ..crate::config::Config::default()
         },
     ));
-    ctx.backup()
-        .lock()
-        .set_storage_dir(scratch.join("backups"), 72);
+    ctx.backup().lock().set_storage_dir(scratch.join("backups"));
     let layer = Arc::new(DataLayer::new(256 << 20, 8));
     let family = FamilyId::from_digest(Digest128::of(b"outline off cpu measurement"));
     let checkout = Arc::new(Checkout::bind(layer, &scratch.join("store"), family, &root).unwrap());

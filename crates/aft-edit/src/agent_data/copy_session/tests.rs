@@ -91,7 +91,7 @@ impl Fixture {
 
     fn undo(&self, harness: Harness) -> BackupStore {
         let mut store = BackupStore::new();
-        store.set_storage_dir_for_harness(self.stores.storage_root.clone(), harness, 0);
+        store.set_storage_dir_for_harness(self.stores.storage_root.clone(), harness);
         store.set_portable_registry(self.registry.clone());
         store
     }

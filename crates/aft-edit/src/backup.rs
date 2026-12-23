@@ -1233,20 +1233,15 @@ impl BackupStore {
     ///
     /// Configuration never scans backup sessions. Each `(session, path)` stack
     /// is hydrated under its disk lock when that stack is first read or changed.
-    pub fn set_storage_dir(&mut self, dir: PathBuf, ttl_hours: u32) {
-        self.set_storage_dir_inner(dir, None, ttl_hours);
+    pub fn set_storage_dir(&mut self, dir: PathBuf) {
+        self.set_storage_dir_inner(dir, None);
     }
 
-    pub fn set_storage_dir_for_harness(
-        &mut self,
-        dir: PathBuf,
-        harness: crate::harness::Harness,
-        ttl_hours: u32,
-    ) {
-        self.set_storage_dir_inner(dir, Some(harness.storage_segment()), ttl_hours);
+    pub fn set_storage_dir_for_harness(&mut self, dir: PathBuf, harness: crate::harness::Harness) {
+        self.set_storage_dir_inner(dir, Some(harness.storage_segment()));
     }
 
-    fn set_storage_dir_inner(&mut self, dir: PathBuf, harness: Option<String>, _ttl_hours: u32) {
+    fn set_storage_dir_inner(&mut self, dir: PathBuf, harness: Option<String>) {
         crate::project_content::register_storage_root(&dir);
         if self.storage_dir.as_ref() == Some(&dir) && self.storage_harness == harness {
             return;
@@ -6633,7 +6628,7 @@ mod tests {
         std::fs::write(long.join("aft.db"), "not live SQLite").unwrap();
         for configured in [&long, &short] {
             let mut store = super::BackupStore::new();
-            store.set_storage_dir(configured.clone(), 72);
+            store.set_storage_dir(configured.clone());
             let policy = crate::access_policy::AccessPolicy::from_config(
                 &crate::config::Config::default(),
                 configured,
@@ -6675,7 +6670,7 @@ mod tests {
         let plain = crate::windows_path::normalize_windows_path(&verbatim);
         std::fs::write(storage.join("aft.db"), "not a live SQLite database").unwrap();
         let mut store = super::BackupStore::new();
-        store.set_storage_dir(verbatim.clone(), 72);
+        store.set_storage_dir(verbatim.clone());
         assert_eq!(store.storage_dir.as_ref(), Some(&verbatim));
         let policy = crate::access_policy::AccessPolicy::from_config(
             &crate::config::Config::default(),
@@ -6723,7 +6718,7 @@ mod tests {
         let identity = crate::db::file_identity::identity_of(&path);
         let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
         let mut store = super::BackupStore::new();
-        store.set_storage_dir(storage, 72);
+        store.set_storage_dir(storage);
         for enabled in [true, false] {
             store.set_policy(super::BackupPolicy {
                 enabled,
@@ -6782,7 +6777,7 @@ mod tests {
     fn waiting_for_one_backup_file_does_not_block_another_session() {
         let storage = tempfile::tempdir().unwrap();
         let mut owner = BackupStore::new();
-        owner.set_storage_dir(storage.path().to_path_buf(), 72);
+        owner.set_storage_dir(storage.path().to_path_buf());
         let key = storage.path().join("busy.txt");
         let held = owner.acquire_stack_disk_lock("busy-session", &key).unwrap();
         assert!(held.is_some());
@@ -6796,7 +6791,7 @@ mod tests {
         let waiter_storage = storage.path().to_path_buf();
         let waiter = std::thread::spawn(move || {
             let mut store = BackupStore::new();
-            store.set_storage_dir(waiter_storage, 72);
+            store.set_storage_dir(waiter_storage);
             AFTER_BACKUP_NAMESPACE_ADMISSION.with(|slot| {
                 *slot.borrow_mut() = Some(Box::new(move |_| {
                     admitted_tx.send(()).unwrap();
@@ -6812,7 +6807,7 @@ mod tests {
         let independent_storage = storage.path().to_path_buf();
         let independent = std::thread::spawn(move || {
             let mut store = BackupStore::new();
-            store.set_storage_dir(independent_storage.clone(), 72);
+            store.set_storage_dir(independent_storage.clone());
             let result = store.acquire_stack_disk_lock(
                 "independent-session",
                 &independent_storage.join("other.txt"),
@@ -6853,7 +6848,6 @@ mod tests {
         store.set_storage_dir_for_harness(
             storage.path().to_path_buf(),
             crate::harness::Harness::Opencode,
-            72,
         );
         let report = store.repair_root_backups_if_needed();
         assert_eq!(
@@ -6885,7 +6879,6 @@ mod tests {
         store.set_storage_dir_for_harness(
             storage.path().to_path_buf(),
             crate::harness::Harness::Opencode,
-            72,
         );
         let report = store.repair_root_backups_if_needed();
         assert_eq!(
@@ -6905,7 +6898,7 @@ mod tests {
     fn backup_stack_admission_holds_namespace_repair_exclusion() {
         let storage = tempfile::tempdir().unwrap();
         let mut store = BackupStore::new();
-        store.set_storage_dir(storage.path().to_path_buf(), 72);
+        store.set_storage_dir(storage.path().to_path_buf());
         let observed = std::rc::Rc::new(std::cell::Cell::new(false));
         let hook_observed = observed.clone();
         AFTER_BACKUP_NAMESPACE_ADMISSION.with(|slot| {
@@ -6944,7 +6937,6 @@ mod tests {
         store.set_storage_dir_for_harness(
             storage.path().to_path_buf(),
             crate::harness::Harness::Opencode,
-            72,
         );
         store.repair_root_backups_if_needed();
         assert_eq!(
@@ -6977,7 +6969,6 @@ mod tests {
         store.set_storage_dir_for_harness(
             storage.path().to_path_buf(),
             crate::harness::Harness::Opencode,
-            72,
         );
         store.run_process_maintenance_once();
         assert_eq!(fs::read(source.join("payload")).unwrap(), b"legacy");
@@ -7011,7 +7002,7 @@ mod tests {
         use std::io::Write;
         let storage = tempfile::tempdir().unwrap();
         let mut writer = BackupStore::new();
-        writer.set_storage_dir(storage.path().to_path_buf(), 72);
+        writer.set_storage_dir(storage.path().to_path_buf());
         let session = "legacy-writer";
         let key = storage.path().join("source.txt");
         let lock = writer.acquire_stack_disk_lock(session, &key).unwrap();
@@ -7022,7 +7013,6 @@ mod tests {
         repair.set_storage_dir_for_harness(
             storage.path().to_path_buf(),
             crate::harness::Harness::Opencode,
-            72,
         );
         let harness = storage.path().join("opencode");
         let _volume = crate::walk_boundary::simulated_volumes::simulate(&harness, u64::MAX - 20);
@@ -7044,7 +7034,7 @@ mod tests {
     fn session_marker_does_not_reuse_fixed_temporary() {
         let storage = tempfile::tempdir().unwrap();
         let mut store = BackupStore::new();
-        store.set_storage_dir(storage.path().to_path_buf(), 1);
+        store.set_storage_dir(storage.path().to_path_buf());
         let session_dir = store.session_dir("marker-writer").unwrap();
         fs::create_dir_all(&session_dir).unwrap();
         let fixed = session_dir.join("session.json.tmp");
@@ -7078,7 +7068,7 @@ mod tests {
         let path = project.path().join("user.txt");
         fs::write(&path, "original").unwrap();
         let mut store = BackupStore::new();
-        store.set_storage_dir(storage.path().to_path_buf(), 72);
+        store.set_storage_dir(storage.path().to_path_buf());
         (store, storage, project, path)
     }
 
@@ -7198,7 +7188,7 @@ mod tests {
                 }
             } else {
                 store = BackupStore::new();
-                store.set_storage_dir(storage.path().to_path_buf(), 72);
+                store.set_storage_dir(storage.path().to_path_buf());
             }
             store.history_content_reads.store(0, Ordering::Relaxed);
             let result = store.restore_last_operation("undo-work-count").unwrap();
@@ -7382,7 +7372,7 @@ mod tests {
             }
             drop(store);
             let mut restarted = BackupStore::new();
-            restarted.set_storage_dir(storage.path().to_path_buf(), 72);
+            restarted.set_storage_dir(storage.path().to_path_buf());
             for expected in ["second edit", "first edit", "original"] {
                 undo_saving_unrecognised(&mut restarted, "durability", &path);
                 assert_eq!(fs::read_to_string(&path).unwrap(), expected);
@@ -7593,7 +7583,7 @@ mod tests {
     #[cfg(unix)]
     fn new_kind_store(storage: &Path) -> BackupStore {
         let mut store = BackupStore::new();
-        store.set_storage_dir(storage.to_path_buf(), 72);
+        store.set_storage_dir(storage.to_path_buf());
         store.set_db_harness(Harness::Opencode);
         store.set_db_project_key("project".to_string());
         let conn = crate::db::open(&storage.join("aft.db")).unwrap();
@@ -7783,7 +7773,7 @@ mod tests {
         let storage = tempfile::tempdir().unwrap();
         let file = project.path().join("statement-count.txt");
         let mut store = BackupStore::new();
-        store.set_storage_dir(storage.path().to_path_buf(), 72);
+        store.set_storage_dir(storage.path().to_path_buf());
         store.set_db_harness(Harness::Opencode);
         store.set_db_project_key(DB_MIRROR_PROJECT.to_string());
         store.set_policy(BackupPolicy {
@@ -7900,7 +7890,7 @@ mod tests {
         let storage = tempfile::tempdir().unwrap();
         let file = project.path().join("repair-before-delta.txt");
         let mut disk_only = BackupStore::new();
-        disk_only.set_storage_dir(storage.path().to_path_buf(), 72);
+        disk_only.set_storage_dir(storage.path().to_path_buf());
         fs::write(&file, "v1").unwrap();
         disk_only
             .snapshot(DB_MIRROR_SESSION, &file, "disk first")
@@ -7911,7 +7901,7 @@ mod tests {
             .unwrap();
 
         let mut mirrored = BackupStore::new();
-        mirrored.set_storage_dir(storage.path().to_path_buf(), 72);
+        mirrored.set_storage_dir(storage.path().to_path_buf());
         mirrored.set_db_harness(Harness::Opencode);
         mirrored.set_db_project_key(DB_MIRROR_PROJECT.to_string());
         let conn = Arc::new(crate::db::DbMutex::new(
@@ -8047,7 +8037,7 @@ mod tests {
         let path = temp_file("memory_characterization.txt", "seed");
         let mut store = BackupStore::new();
         let storage = tempfile::tempdir().unwrap();
-        store.set_storage_dir(storage.path().to_path_buf(), 72);
+        store.set_storage_dir(storage.path().to_path_buf());
         for session in 0..SESSIONS {
             for edit in 0..MAX_UNDO_DEPTH {
                 let line = format!("session {session} edit {edit}\n");
@@ -8099,7 +8089,7 @@ mod tests {
         for operation in [false, true] {
             for restart in [false, true] {
                 let mut store = BackupStore::new();
-                store.set_storage_dir(storage.path().join("storage"), 72);
+                store.set_storage_dir(storage.path().join("storage"));
                 fs::write(&path, original).unwrap();
                 store
                     .snapshot_with_op("bytes", &path, "binary", Some("op"))
@@ -8109,7 +8099,7 @@ mod tests {
                 if restart {
                     drop(store);
                     store = BackupStore::new();
-                    store.set_storage_dir(storage.path().join("storage"), 72);
+                    store.set_storage_dir(storage.path().join("storage"));
                 } else {
                     store.release_memory();
                 }
@@ -8519,7 +8509,7 @@ mod tests {
 
         // A different process can append while the failed cleanup is queued.
         let mut writer = BackupStore::new();
-        writer.set_storage_dir(storage.path().to_path_buf(), 24);
+        writer.set_storage_dir(storage.path().to_path_buf());
         writer
             .snapshot_with_op(session, &path, "newer", Some("newer"))
             .unwrap();
@@ -8566,7 +8556,7 @@ mod tests {
     #[test]
     fn backup_discard_retry_stays_in_its_namespace() {
         let (mut store, storage, _project, path) = durability_store();
-        store.set_storage_dir_for_harness(storage.path().to_path_buf(), Harness::Runner, 72);
+        store.set_storage_dir_for_harness(storage.path().to_path_buf(), Harness::Runner);
         with_request_harness("opencode", || {
             store
                 .snapshot_with_op("same-session", &path, "good", Some("good"))
@@ -8852,7 +8842,7 @@ mod tests {
         // mutation would, finish the request, drop.
         {
             let mut store = BackupStore::new();
-            store.set_storage_dir(dir.clone(), 72);
+            store.set_storage_dir(dir.clone());
             store
                 .snapshot(DEFAULT_SESSION_ID, &file_path, "before edit")
                 .unwrap();
@@ -8867,7 +8857,7 @@ mod tests {
         // persisted, so the reloaded store still notices the external change
         // and preserves it instead of overwriting it.
         let mut store2 = BackupStore::new();
-        store2.set_storage_dir(dir.clone(), 72);
+        store2.set_storage_dir(dir.clone());
 
         let mut saved = SavedExternal::default();
         let restored = store2
@@ -9006,7 +8996,7 @@ mod tests {
         // Run 1: edit v0 -> v1 (snapshot captures "v0"), then write v1.
         let first_id = {
             let mut store = BackupStore::new();
-            store.set_storage_dir(dir.clone(), 72);
+            store.set_storage_dir(dir.clone());
             let id = store
                 .snapshot(DEFAULT_SESSION_ID, &file_path, "edit 1")
                 .unwrap()
@@ -9020,7 +9010,7 @@ mod tests {
         // captures "v1"), then write v2.
         let second_id = {
             let mut store = BackupStore::new();
-            store.set_storage_dir(dir.clone(), 72);
+            store.set_storage_dir(dir.clone());
             let id = store
                 .snapshot(DEFAULT_SESSION_ID, &file_path, "edit 2")
                 .unwrap()
@@ -9040,7 +9030,7 @@ mod tests {
         // Both undo levels survive: a fresh store sees 2 entries on disk, and
         // two sequential restores walk v1 then v0.
         let mut store = BackupStore::new();
-        store.set_storage_dir(dir.clone(), 72);
+        store.set_storage_dir(dir.clone());
         assert_eq!(
             store.history(DEFAULT_SESSION_ID, &file_path).len(),
             2,
@@ -9078,7 +9068,7 @@ mod tests {
             // The shared root was configured last by a runner route, while
             // the edit comes from an opencode route.
             let mut shared = BackupStore::new();
-            shared.set_storage_dir_for_harness(storage.path().to_path_buf(), Harness::Runner, 72);
+            shared.set_storage_dir_for_harness(storage.path().to_path_buf(), Harness::Runner);
             with_request_harness("opencode", || {
                 shared.snapshot("session-a", &path, "captures v0").unwrap();
                 fs::write(&path, "v1").unwrap();
@@ -9094,7 +9084,7 @@ mod tests {
 
         // After a restart only the opencode route binds again.
         let mut restarted = BackupStore::new();
-        restarted.set_storage_dir_for_harness(storage.path().to_path_buf(), Harness::Opencode, 72);
+        restarted.set_storage_dir_for_harness(storage.path().to_path_buf(), Harness::Opencode);
         restarted.restore_latest("session-a", &path).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "v0");
     }
@@ -9108,7 +9098,7 @@ mod tests {
 
         {
             let mut store = BackupStore::new();
-            store.set_storage_dir(storage.path().to_path_buf(), 72);
+            store.set_storage_dir(storage.path().to_path_buf());
             assert_eq!(store.disk_io_count_for_tests(), 0);
             store.snapshot("session-a", &path, "captures v0").unwrap();
             fs::write(&path, "v1").unwrap();
@@ -9116,7 +9106,7 @@ mod tests {
         }
 
         let mut fresh = BackupStore::new();
-        fresh.set_storage_dir(storage.path().to_path_buf(), 72);
+        fresh.set_storage_dir(storage.path().to_path_buf());
         assert_eq!(
             fresh.disk_io_count_for_tests(),
             0,
@@ -9142,13 +9132,13 @@ mod tests {
         fs::write(&path, "v0").unwrap();
 
         let mut store = BackupStore::new();
-        store.set_storage_dir_for_harness(storage.path().to_path_buf(), Harness::Opencode, 72);
+        store.set_storage_dir_for_harness(storage.path().to_path_buf(), Harness::Opencode);
         assert_eq!(store.disk_io_count_for_tests(), 0);
         store.snapshot("session-a", &path, "session A").unwrap();
         fs::write(&path, "v1").unwrap();
 
         let io_before_rebind = store.disk_io_count_for_tests();
-        store.set_storage_dir_for_harness(storage.path().to_path_buf(), Harness::Opencode, 72);
+        store.set_storage_dir_for_harness(storage.path().to_path_buf(), Harness::Opencode);
         assert_eq!(store.disk_io_count_for_tests(), io_before_rebind);
         assert_eq!(store.disk_history_count("session-a", &path), 1);
 
@@ -9192,7 +9182,7 @@ mod tests {
 
         // Run migration.
         let mut store = BackupStore::new();
-        store.set_storage_dir(dir.clone(), 72);
+        store.set_storage_dir(dir.clone());
         assert_eq!(store.disk_io_count_for_tests(), 0);
         store.run_process_maintenance_once();
 
@@ -9235,7 +9225,6 @@ mod tests {
         store.set_storage_dir_for_harness(
             storage.path().to_path_buf(),
             crate::harness::Harness::Opencode,
-            72,
         );
         let namespace_lock = backup_namespace_gate(storage.path(), None)
             .unwrap()
@@ -9422,7 +9411,6 @@ mod tests {
         store.set_storage_dir_for_harness(
             storage.path().to_path_buf(),
             crate::harness::Harness::Opencode,
-            72,
         );
         store.run_process_maintenance_once();
 
@@ -9461,7 +9449,6 @@ mod tests {
         store.set_storage_dir_for_harness(
             storage.path().to_path_buf(),
             crate::harness::Harness::Opencode,
-            72,
         );
         store.run_process_maintenance_once();
 
@@ -9509,7 +9496,6 @@ mod tests {
         store.set_storage_dir_for_harness(
             storage.path().to_path_buf(),
             crate::harness::Harness::Opencode,
-            72,
         );
         store.run_process_maintenance_once();
         let default_session_dir =
@@ -9602,7 +9588,6 @@ mod tests {
         store.set_storage_dir_for_harness(
             storage.path().to_path_buf(),
             crate::harness::Harness::Opencode,
-            72,
         );
         store.run_process_maintenance_once();
 
@@ -9666,7 +9651,6 @@ mod tests {
         store.set_storage_dir_for_harness(
             storage.path().to_path_buf(),
             crate::harness::Harness::Opencode,
-            72,
         );
 
         // The namespace lock is held, so repair is deferred. Once it is free,
@@ -9728,11 +9712,7 @@ mod tests {
         )
         .unwrap();
         let mut store = BackupStore::new();
-        store.set_storage_dir_for_harness(
-            storage.to_path_buf(),
-            crate::harness::Harness::Opencode,
-            72,
-        );
+        store.set_storage_dir_for_harness(storage.to_path_buf(), crate::harness::Harness::Opencode);
         (store, project, path, key, root_entry)
     }
 
@@ -10116,7 +10096,7 @@ mod tests {
         .unwrap();
 
         let mut store = BackupStore::new();
-        store.set_storage_dir(dir.clone(), 72);
+        store.set_storage_dir(dir.clone());
 
         assert_eq!(store.disk_history_count(DEFAULT_SESSION_ID, &file_path), 0);
         assert!(store.sessions_with_backups().is_empty());
@@ -10134,13 +10114,13 @@ mod tests {
         let file_path = temp_file("storage_reconfigure.txt", "original");
 
         let mut store = BackupStore::new();
-        store.set_storage_dir(dir_a.clone(), 72);
+        store.set_storage_dir(dir_a.clone());
         store
             .snapshot(DEFAULT_SESSION_ID, &file_path, "stored in a")
             .unwrap();
         assert_eq!(store.disk_history_count(DEFAULT_SESSION_ID, &file_path), 1);
 
-        store.set_storage_dir(dir_b.clone(), 72);
+        store.set_storage_dir(dir_b.clone());
 
         assert_eq!(store.disk_history_count(DEFAULT_SESSION_ID, &file_path), 0);
         assert!(store.tracked_files(DEFAULT_SESSION_ID).is_empty());
@@ -10162,7 +10142,7 @@ mod tests {
             crate::walk_boundary::simulated_volumes::simulate(&harness_dir, u64::MAX - 21);
 
         let mut store = BackupStore::new();
-        store.set_storage_dir_for_harness(storage.path().to_path_buf(), harness, 72);
+        store.set_storage_dir_for_harness(storage.path().to_path_buf(), harness);
         store.repair_root_backups_if_needed();
 
         assert_eq!(
@@ -10649,7 +10629,7 @@ mod tests {
         .unwrap();
 
         let mut store = BackupStore::new();
-        store.set_storage_dir(dir.clone(), 72);
+        store.set_storage_dir(dir.clone());
         assert!(store
             .load_from_disk_if_needed(DEFAULT_SESSION_ID, &key)
             .unwrap());
@@ -10704,7 +10684,7 @@ mod tests {
         fs::write(&meta_path, &meta).unwrap();
 
         let mut store = BackupStore::new();
-        store.set_storage_dir(dir.clone(), 72);
+        store.set_storage_dir(dir.clone());
         let read = store
             .load_from_disk_if_needed(DEFAULT_SESSION_ID, &key)
             .expect_err("newer metadata must be refused on read");
@@ -10819,7 +10799,7 @@ mod tests {
         .unwrap();
 
         let mut store = BackupStore::new();
-        store.set_storage_dir(dir.clone(), 72);
+        store.set_storage_dir(dir.clone());
 
         assert!(store
             .history(
@@ -10872,7 +10852,7 @@ mod tests {
         let path = project.path().join("append_only.txt");
         fs::write(&path, "v0").unwrap();
         let mut store = BackupStore::new();
-        store.set_storage_dir(dir.path().to_path_buf(), 72);
+        store.set_storage_dir(dir.path().to_path_buf());
 
         for i in 0..MAX_UNDO_DEPTH {
             store
@@ -10956,7 +10936,7 @@ mod tests {
         .unwrap();
 
         let mut store = BackupStore::new();
-        store.set_storage_dir(dir.path().to_path_buf(), 72);
+        store.set_storage_dir(dir.path().to_path_buf());
         assert_eq!(
             store.history(DEFAULT_SESSION_ID, &path)[0]
                 .content()
@@ -10992,7 +10972,7 @@ mod tests {
         };
 
         let mut store_a = BackupStore::new();
-        store_a.set_storage_dir(storage.path().to_path_buf(), 72);
+        store_a.set_storage_dir(storage.path().to_path_buf());
         store_a.set_policy(policy);
         store_a
             .snapshot(DEFAULT_SESSION_ID, &path, "a captures v0")
@@ -11000,7 +10980,7 @@ mod tests {
         fs::write(&path, "v1").unwrap();
 
         let mut store_b = BackupStore::new();
-        store_b.set_storage_dir(storage.path().to_path_buf(), 72);
+        store_b.set_storage_dir(storage.path().to_path_buf());
         store_b.set_policy(policy);
         store_b
             .snapshot(DEFAULT_SESSION_ID, &path, "b captures v1")
@@ -11012,7 +10992,7 @@ mod tests {
             .unwrap();
 
         let mut fresh = BackupStore::new();
-        fresh.set_storage_dir(storage.path().to_path_buf(), 72);
+        fresh.set_storage_dir(storage.path().to_path_buf());
         let contents = fresh
             .history(DEFAULT_SESSION_ID, &path)
             .into_iter()
@@ -11030,12 +11010,12 @@ mod tests {
         fs::write(&path, "v0").unwrap();
 
         let mut store_a = BackupStore::new();
-        store_a.set_storage_dir(storage.path().to_path_buf(), 72);
+        store_a.set_storage_dir(storage.path().to_path_buf());
         store_a.snapshot(session, &path, "a captures v0").unwrap();
         fs::write(&path, "v1").unwrap();
 
         let mut store_b = BackupStore::new();
-        store_b.set_storage_dir(storage.path().to_path_buf(), 72);
+        store_b.set_storage_dir(storage.path().to_path_buf());
         // Store A keeps its stack in memory only until it finishes the step, so
         // the step stays unfinished here.
         undo_saving_unrecognised(&mut store_b, session, &path);
@@ -11059,13 +11039,13 @@ mod tests {
         let snapshot_path = project.path().join("stale-snapshot.txt");
         fs::write(&snapshot_path, "snapshot v0").unwrap();
         let mut store_c = BackupStore::new();
-        store_c.set_storage_dir(storage.path().to_path_buf(), 72);
+        store_c.set_storage_dir(storage.path().to_path_buf());
         store_c
             .snapshot(session, &snapshot_path, "c captures v0")
             .unwrap();
         fs::write(&snapshot_path, "snapshot v1").unwrap();
         let mut store_d = BackupStore::new();
-        store_d.set_storage_dir(storage.path().to_path_buf(), 72);
+        store_d.set_storage_dir(storage.path().to_path_buf());
         undo_saving_unrecognised(&mut store_d, session, &snapshot_path);
 
         fs::write(&snapshot_path, "snapshot current").unwrap();
@@ -11073,7 +11053,7 @@ mod tests {
             .snapshot(session, &snapshot_path, "c captures current")
             .unwrap();
         let mut fresh = BackupStore::new();
-        fresh.set_storage_dir(storage.path().to_path_buf(), 72);
+        fresh.set_storage_dir(storage.path().to_path_buf());
         let contents = fresh
             .history(session, &snapshot_path)
             .into_iter()
@@ -11090,7 +11070,7 @@ mod tests {
         let base_path = project.path().join("base.txt");
         fs::write(&base_path, "base before").unwrap();
         let mut base_store = BackupStore::new();
-        base_store.set_storage_dir(storage.path().to_path_buf(), 72);
+        base_store.set_storage_dir(storage.path().to_path_buf());
         base_store
             .snapshot_with_op(session, &base_path, "base op", Some("op-base"))
             .unwrap();
@@ -11105,7 +11085,7 @@ mod tests {
             let churn_path = hook_project.join(format!("churn-{}.txt", *count));
             fs::write(&churn_path, format!("churn before {}", *count)).unwrap();
             let mut churn_store = BackupStore::new();
-            churn_store.set_storage_dir(hook_storage.clone(), 72);
+            churn_store.set_storage_dir(hook_storage.clone());
             let op_id = format!("op-churn-{}", *count);
             churn_store
                 .snapshot_with_op(session, &churn_path, "churn op", Some(&op_id))
@@ -11116,7 +11096,7 @@ mod tests {
         });
 
         let mut restore_store = BackupStore::new();
-        restore_store.set_storage_dir(storage.path().to_path_buf(), 72);
+        restore_store.set_storage_dir(storage.path().to_path_buf());
         let error = restore_store.restore_last_operation(session).unwrap_err();
 
         assert_eq!(error.code(), "io_error");
@@ -11139,7 +11119,7 @@ mod tests {
         fs::write(&path_a, "v0").unwrap();
 
         let mut store_a = BackupStore::new();
-        store_a.set_storage_dir(storage.path().to_path_buf(), 72);
+        store_a.set_storage_dir(storage.path().to_path_buf());
         store_a
             .snapshot_with_op(session_a, &path_a, "old op", Some("op-old-a"))
             .unwrap();
@@ -11149,7 +11129,7 @@ mod tests {
         let hook_path_a = path_a.clone();
         set_restore_before_lock_hook_for_tests(session_a, move |_| {
             let mut hook_store = BackupStore::new();
-            hook_store.set_storage_dir(hook_storage.clone(), 72);
+            hook_store.set_storage_dir(hook_storage.clone());
             hook_store
                 .snapshot_with_op(session_a, &hook_path_a, "new op", Some("op-new-a"))
                 .unwrap();
@@ -11175,7 +11155,7 @@ mod tests {
         fs::write(&path, "v0").unwrap();
 
         let mut store_a = BackupStore::new();
-        store_a.set_storage_dir(storage.path().to_path_buf(), 72);
+        store_a.set_storage_dir(storage.path().to_path_buf());
         store_a
             .snapshot_with_op(session, &path, "old op", Some("op-old"))
             .unwrap();
@@ -11185,7 +11165,7 @@ mod tests {
         let hook_path = path.clone();
         set_restore_before_lock_hook_for_tests(session, move |_| {
             let mut store_b = BackupStore::new();
-            store_b.set_storage_dir(hook_storage.clone(), 72);
+            store_b.set_storage_dir(hook_storage.clone());
             store_b
                 .snapshot_with_op(session, &hook_path, "new op", Some("op-new"))
                 .unwrap();
@@ -11272,7 +11252,7 @@ mod tests {
         let shared = Arc::new(crate::db::DbMutex::new(conn));
 
         let mut single = BackupStore::new();
-        single.set_storage_dir(storage.path().to_path_buf(), 72);
+        single.set_storage_dir(storage.path().to_path_buf());
         single.set_db_harness(Harness::Opencode);
         single.set_db_project_key("project".to_string());
         single.set_db_pool(shared.clone());
@@ -11281,7 +11261,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), "current");
 
         let mut operation = BackupStore::new();
-        operation.set_storage_dir(storage.path().to_path_buf(), 72);
+        operation.set_storage_dir(storage.path().to_path_buf());
         operation.set_db_harness(Harness::Opencode);
         operation.set_db_project_key("project".to_string());
         operation.set_db_pool(shared);
@@ -11312,7 +11292,7 @@ mod tests {
         let path = project.path().join("rollback.txt");
         fs::write(&path, "v0").unwrap();
         let mut store = BackupStore::new();
-        store.set_storage_dir(storage.path().to_path_buf(), 72);
+        store.set_storage_dir(storage.path().to_path_buf());
         store.set_policy(BackupPolicy {
             enabled: true,
             max_depth: 2,
@@ -11415,7 +11395,7 @@ mod tests {
         let path = project.path().join("window.txt");
         fs::write(&path, "v0").unwrap();
         let mut store = BackupStore::new();
-        store.set_storage_dir(storage.path().to_path_buf(), 72);
+        store.set_storage_dir(storage.path().to_path_buf());
         store.set_policy(BackupPolicy {
             enabled: true,
             max_depth: 2,
@@ -11448,7 +11428,7 @@ mod tests {
         let path = project.path().join("policy-prune.txt");
         fs::write(&path, "v0").unwrap();
         let mut store = BackupStore::new();
-        store.set_storage_dir(storage.path().to_path_buf(), 72);
+        store.set_storage_dir(storage.path().to_path_buf());
 
         for i in 0..3 {
             store
@@ -11476,7 +11456,7 @@ mod tests {
                 .unwrap();
         assert_eq!(meta_entry_count(&meta), Some(1));
         let mut fresh = BackupStore::new();
-        fresh.set_storage_dir(storage.path().to_path_buf(), 72);
+        fresh.set_storage_dir(storage.path().to_path_buf());
         assert_eq!(fresh.history(DEFAULT_SESSION_ID, &path).len(), 1);
     }
 
@@ -11525,7 +11505,7 @@ mod tests {
         .unwrap();
 
         let mut store = BackupStore::new();
-        store.set_storage_dir(dir.path().to_path_buf(), 72);
+        store.set_storage_dir(dir.path().to_path_buf());
         let error = store.restore_latest(DEFAULT_SESSION_ID, &path).unwrap_err();
         assert_eq!(error.code(), "io_error");
     }
@@ -11537,7 +11517,7 @@ mod tests {
         let path = project.path().join("orphan.txt");
         fs::write(&path, "v0").unwrap();
         let mut store = BackupStore::new();
-        store.set_storage_dir(dir.path().to_path_buf(), 72);
+        store.set_storage_dir(dir.path().to_path_buf());
         store
             .snapshot(DEFAULT_SESSION_ID, &path, "first")
             .unwrap()
@@ -11688,7 +11668,7 @@ mod tests {
         fs::set_permissions(&public, fs::Permissions::from_mode(0o644)).unwrap();
 
         let mut store = BackupStore::new();
-        store.set_storage_dir(storage.clone(), 72);
+        store.set_storage_dir(storage.clone());
         store
             .snapshot(DEFAULT_SESSION_ID, &secret, "secret")
             .unwrap();
@@ -11752,7 +11732,7 @@ mod tests {
         fs::set_permissions(&path_dir, fs::Permissions::from_mode(0o755)).unwrap();
 
         let mut store = BackupStore::new();
-        store.set_storage_dir(storage.clone(), 72);
+        store.set_storage_dir(storage.clone());
         store.run_process_maintenance_once();
 
         assert_eq!(
@@ -11810,7 +11790,7 @@ mod edit_latency_tests {
         let path = project.path().join("user.txt");
         fs::write(&path, "original").unwrap();
         let mut store = BackupStore::new();
-        store.set_storage_dir(storage.path().to_path_buf(), 72);
+        store.set_storage_dir(storage.path().to_path_buf());
         // The first snapshot also publishes the new store directories.
         store.snapshot("flush-order", &path, "first").unwrap();
         fs::write(&path, "edited").unwrap();
@@ -11866,7 +11846,7 @@ mod edit_latency_tests {
             crate::db::open(&storage.path().join("aft.db")).unwrap(),
         ));
         let mut store = BackupStore::new();
-        store.set_storage_dir(storage.path().to_path_buf(), 72);
+        store.set_storage_dir(storage.path().to_path_buf());
         store.set_db_pool(Arc::clone(&pool));
         store.set_db_harness(Harness::Opencode);
         store.set_db_project_key("project".to_string());
@@ -11931,7 +11911,7 @@ mod edit_latency_tests {
         ));
         let configured = || {
             let mut store = BackupStore::new();
-            store.set_storage_dir(storage.path().to_path_buf(), 72);
+            store.set_storage_dir(storage.path().to_path_buf());
             store.set_db_pool(Arc::clone(&pool));
             store.set_db_harness(Harness::Opencode);
             store.set_db_project_key("project".to_string());
@@ -12004,7 +11984,7 @@ mod edit_latency_tests {
         let db_path = storage.path().join("aft.db");
         let pool = Arc::new(crate::db::DbMutex::new(crate::db::open(&db_path).unwrap()));
         let mut store = BackupStore::new();
-        store.set_storage_dir(storage.path().to_path_buf(), 72);
+        store.set_storage_dir(storage.path().to_path_buf());
         store.set_db_pool(Arc::clone(&pool));
         store.set_db_harness(Harness::Opencode);
         store.set_db_project_key("project".to_string());

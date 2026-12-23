@@ -264,7 +264,7 @@ fn main() {
     let store = Arc::new(Mutex::new(BackupStore::new()));
     {
         let mut store = store.lock().unwrap();
-        store.set_storage_dir_for_harness(storage.clone(), aft::harness::Harness::Opencode, 72);
+        store.set_storage_dir_for_harness(storage.clone(), aft::harness::Harness::Opencode);
         store.set_db_pool(Arc::clone(&pool));
         store.set_db_harness(aft::harness::Harness::Opencode);
         store.set_db_project_key("edit-latency-probe".to_string());

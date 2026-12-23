@@ -33,7 +33,7 @@ fn fixture() -> (tempfile::TempDir, Arc<AppContext>) {
         Box::new(aft::parser::TreeSitterProvider::new()),
         config,
     ));
-    ctx.backup().lock().set_storage_dir(storage, 72);
+    ctx.backup().lock().set_storage_dir(storage);
     std::fs::write(root.path().join("small.rs"), "pub fn small() {}\n").unwrap();
     (root, ctx)
 }

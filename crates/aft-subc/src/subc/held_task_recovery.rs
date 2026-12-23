@@ -430,7 +430,6 @@ fn replay(
         ctx.backup().lock().select_storage_before_configure(
             storage.to_path_buf(),
             harness,
-            ctx.config().checkpoint_ttl_hours,
             db.clone(),
             crate::path_identity::project_scope_key(root.as_path()),
         );
@@ -1146,7 +1145,7 @@ pub(crate) mod tests {
                 .snapshot_for_background_write("held-worker", &file, "returned", "job")
                 .unwrap()
                 .unwrap();
-            store.set_storage_dir_for_harness(storage, crate::harness::Harness::Opencode, 72);
+            store.set_storage_dir_for_harness(storage, crate::harness::Harness::Opencode);
             assert_eq!(store.history("held-worker", &file).len(), 1);
         });
         std::fs::write(project.join("release"), "").unwrap();

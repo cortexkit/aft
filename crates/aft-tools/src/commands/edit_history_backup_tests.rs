@@ -19,7 +19,7 @@ fn backup_memory_history_response_is_byte_identical_after_release_and_restart() 
                 ..Config::default()
             },
         );
-        ctx.backup().lock().set_storage_dir(storage.clone(), 72);
+        ctx.backup().lock().set_storage_dir(storage.clone());
         ctx
     };
     let ctx = make_context();

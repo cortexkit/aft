@@ -369,7 +369,6 @@ mod tests {
         let cfg = Config::default();
         assert!(cfg.project_root.is_none());
         assert_eq!(cfg.validation_depth, 1);
-        assert_eq!(cfg.checkpoint_ttl_hours, 24);
         assert_eq!(cfg.max_symbol_depth, 10);
         assert_eq!(cfg.formatter_timeout_secs, 10);
         assert_eq!(cfg.type_checker_timeout_secs, 30);

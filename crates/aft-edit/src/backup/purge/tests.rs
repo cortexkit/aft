@@ -29,7 +29,7 @@ impl Fixture {
     /// A store configured the way a bound daemon root configures its own.
     fn store(&self) -> BackupStore {
         let mut store = BackupStore::new();
-        store.set_storage_dir_for_harness(self.storage.path().to_path_buf(), Harness::Opencode, 72);
+        store.set_storage_dir_for_harness(self.storage.path().to_path_buf(), Harness::Opencode);
         store.set_db_harness(Harness::Opencode);
         store.set_db_project_key("purge-test-project".to_string());
         store.set_db_pool(Arc::clone(&self.db));

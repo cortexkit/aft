@@ -529,7 +529,7 @@ fn rewrite_append_uses_original_session_for_backups() {
     });
     ctx.backup()
         .lock()
-        .set_storage_dir(storage.path().to_path_buf(), 168);
+        .set_storage_dir(storage.path().to_path_buf());
     let session_id = "bash-rewrite-session";
 
     rewrite_with_session(

@@ -51,7 +51,7 @@ fn db(root: &Path) -> DbMutex {
 
 fn store(root: &Path) -> BackupStore {
     let mut store = BackupStore::new();
-    store.set_storage_dir_for_harness(root.to_owned(), Harness::Pi, 72);
+    store.set_storage_dir_for_harness(root.to_owned(), Harness::Pi);
     store
 }
 

@@ -56,7 +56,7 @@ fn age(store: &BackupStore, session: &str, hours: u64) {
 
 fn open_store(storage: &Path) -> BackupStore {
     let mut store = BackupStore::new();
-    store.set_storage_dir_for_harness(storage.into(), Harness::Opencode, 72);
+    store.set_storage_dir_for_harness(storage.into(), Harness::Opencode);
     store
 }
 
@@ -528,7 +528,7 @@ fn first_operation(undo: bool) {
         writer.record_post_mutation_states();
     }
     let mut store = BackupStore::new();
-    store.set_storage_dir_for_harness(storage.path().into(), Harness::Runner, 72);
+    store.set_storage_dir_for_harness(storage.path().into(), Harness::Runner);
     // Moving old layouts needs the namespace alone, and an undo waits for that.
     with_request_harness("opencode", || store.run_process_maintenance(None)).unwrap();
     let (entered, held) = mpsc::channel();
@@ -571,7 +571,7 @@ fn store_with_rows(
     let edited = project.path().join("edited");
     fs::write(&edited, "before").unwrap();
     let mut store = BackupStore::new();
-    store.set_storage_dir_for_harness(storage.into(), harness.clone(), 72);
+    store.set_storage_dir_for_harness(storage.into(), harness.clone());
     store.set_db_harness(harness.clone());
     store.set_db_project_key("project".into());
     store.set_db_pool(db.clone());
