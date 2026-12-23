@@ -46,8 +46,9 @@ pub(in crate::gh_shim) fn owner_required(
         }
 }
 
-/// Declared commands whose bypass has the same audited meaning with and without
-/// a bot: queueing a merge, and an edit that changes only labels.
+/// Declared commands that the bypass runs under the operator's login, with an
+/// audit line, on every repository: queueing a merge, and an edit that changes
+/// only labels.
 fn runs_as_operator_anywhere(args: &[OsString], manifest: &Manifest, tuple: &str) -> bool {
     let label_target = match tuple {
         "pr enqueue" => return true,
