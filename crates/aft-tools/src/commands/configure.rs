@@ -3287,10 +3287,21 @@ fn handle_configure_inner(
     // A shared pass may have to run again on another worker. Only consume
     // the Git budget on the final pass, never once per admission.
     let (is_worktree_bridge, git_common_dir) = if crate::executor::current_bind_gate_is_shared() {
-        let Some(cached) = ctx.cached_worktree_bridge(&canonical_cache_root) else {
-            return defer_to_exclusive_configure(&req.id).expect("shared bind gate");
-        };
-        cached
+        match ctx.cached_worktree_bridge(&canonical_cache_root) {
+            Some(cached) => cached,
+            // Plain folders have no successful Git probe to cache. Confirm the
+            // same topology without Git, then run the usual equivalence checks.
+            None if !project_root_changed
+                && !root_too_broad
+                && !needs_identity_bind
+                && !ctx.is_worktree_bridge()
+                && ctx.git_common_dir().is_none()
+                && crate::git_probe::repository_absence_confirmed(&canonical_cache_root) =>
+            {
+                (false, None)
+            }
+            None => return defer_to_exclusive_configure(&req.id).expect("shared bind gate"),
+        }
     } else {
         detect_worktree_bridge(ctx, &canonical_cache_root)
     };
