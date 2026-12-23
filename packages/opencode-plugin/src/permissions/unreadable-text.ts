@@ -244,11 +244,14 @@ type CommandWords = {
   gitSubcommands: Set<number>;
   /** The last character of the command of each word. */
   commandEnds: Map<number, number>;
-  /** The scripts as the inner shell gets them. */
-  sources: Source[];
+  /** The line changes what a program name means, so no word is certainly an argument. */
+  redefined: boolean;
+  /** The scripts as the inner shell gets them, each with the command ends of its reading. */
+  sources: Script[];
   /** Quoted values that are scripts only when a program of the line can run them. */
-  values: Array<Pick<CommandWords, "commandEnds" | "doubts"> & { source: Source }>;
+  values: Array<Script & Pick<CommandWords, "doubts">>;
 };
+type Script = { source: Source } & Pick<CommandWords, "commandEnds">;
 
 function redirectWord(redirect: string): Word {
   return { text: ">", chars: [], quoted: false, expands: false, redirect };
@@ -272,11 +275,11 @@ class ShellText {
   /** Comments, and the bodies of here-documents that no shell reads. */
   readonly text = new Set<number>();
   readonly fileText = new Set<number>();
+  /** The bodies that go to text files and interpreters, or that are not clear. */
+  readonly files: Array<{ body: Char[]; receiver?: "file" | "interpreter" }> = [];
   /** The words of the first command. They stay correct when a later part is not clear. */
   private first: Word[] | undefined;
   private onlyFirst = false;
-  private depth = 0;
-  private inBackticks = false;
   private readonly hereDocs: Array<{
     delimiter: string;
     stripTabs: boolean;
@@ -287,17 +290,26 @@ class ShellText {
   constructor(
     private readonly chars: readonly Char[],
     private index = 0,
+    private depth = 0,
   ) {}
 
   read(): void {
-    this.list(undefined);
+    if (this.depth >= MAX_DEPTH) throw new Unclear();
+    this.list(false);
     if (this.hereDocs.length) throw new Unclear();
+  }
+
+  private include(reader: ShellText): void {
+    this.commands.push(...reader.commands);
+    this.files.push(...reader.files);
+    for (const at of reader.text) this.text.add(at);
+    for (const at of reader.fileText) this.fileText.add(at);
   }
 
   readFirst(): Word[] {
     this.onlyFirst = true;
     try {
-      this.list(undefined);
+      this.list(false);
     } catch (error) {
       if (!(error instanceof Unclear)) throw error;
     }
@@ -314,13 +326,14 @@ class ShellText {
     return char;
   }
 
-  /** Commands up to `close`, or up to the end of the text. */
-  private list(close: ")" | "`" | undefined): void {
+  /** Commands up to the end of the text, or up to `)`. */
+  private list(nested: boolean): void {
     let words: Word[] = [];
     let word: Word | undefined;
     let commandsBefore = 0;
     let hasProgram = false;
     let done = false;
+    let inTest = false;
     this.first ??= words;
     const open = () => {
       if (!word) {
@@ -335,6 +348,9 @@ class ShellText {
       open().chars.push(char);
     };
     const endWord = () => {
+      if (word?.text === "[[") {
+        inTest = words.slice(0, -1).every(({ text }) => BEFORE_TEST.test(text));
+      } else if (word?.text === "]]") inTest = false;
       if (word && !ASSIGNMENT.test(word.text)) {
         hasProgram = true;
       } else if (word && hasProgram) {
@@ -346,28 +362,30 @@ class ShellText {
     const endCommand = () => {
       endWord();
       // The `)` of a pattern would close the substitution too early.
-      if (close && words.some((item) => item.text === "case" && !item.quoted)) throw new Unclear();
+      if (nested && words.some((item) => item.text === "case" && !item.quoted)) throw new Unclear();
       if (!words.length) return;
       this.commands.push({ words, placed: true });
       words = [];
       hasProgram = false;
-      done = this.onlyFirst && !close;
+      done = this.onlyFirst && !nested;
     };
 
     while (!done && this.index < this.chars.length) {
       const text = this.look();
-      if (text === close) {
+      if (nested && text === ")") {
         this.index++;
         endCommand();
         return;
       }
-      if (text === "\\") {
+      if (inTest && !word && words.at(-1)?.text === "=~" && !/\s/.test(text)) {
+        this.pattern(push, open());
+      } else if (text === "\\") {
         // `\for` is not a keyword.
         if (this.look(1) !== "\n") open().quoted = true;
         this.escape(push);
       } else if (text === "'" || text === '"') {
         open().quoted = true;
-        this.quoted(push, open(), close);
+        this.quoted(push, open());
       } else if (text === "$" && this.look(1) === '"') {
         this.index++;
       } else if (text === "$" || text === "`") {
@@ -375,7 +393,7 @@ class ShellText {
         if (text === "$" && this.look(1) === "'") {
           open().quoted = true;
           this.ansiQuoted(push);
-        } else this.expansion(push, close);
+        } else this.expansion(push);
       } else if ((text === "<" || text === ">") && this.look(1) === "(") {
         this.index++;
         open().expands = true;
@@ -406,17 +424,28 @@ class ShellText {
         push(this.take());
       }
     }
-    if (close) throw new Unclear();
+    if (nested) throw new Unclear();
     endCommand();
   }
 
+  /** A pattern after `=~`. In it, `#`, `|` and parentheses are plain, also a blank in parentheses. */
+  private pattern(push: (char: Char) => void, word: Word): void {
+    let open = 0;
+    for (let text = this.look(); text; text = this.look()) {
+      if (!open && /[\s;&<>)]/.test(text)) return;
+      if (text === "\\") this.escape(push);
+      else if (text === "'" || text === '"') this.quoted(push, word);
+      else if (text === "$" || text === "`") this.expansion(push);
+      else {
+        open += Number(text === "(") - Number(text === ")");
+        push(this.take());
+      }
+    }
+  }
+
   private comment(): void {
-    // `[[ $x =~ a|#b ]]` has no comment.
-    if (this.look(-1) === "|") throw new Unclear();
     while (this.index < this.chars.length && this.look() !== "\n") {
       const char = this.take();
-      // The backtick ends the substitution, not the comment.
-      if (this.inBackticks && char.text === "`") throw new Unclear();
       this.text.add(char.at);
     }
   }
@@ -425,7 +454,7 @@ class ShellText {
     if (this.depth >= MAX_DEPTH) throw new Unclear();
     this.depth++;
     this.index++;
-    this.list(")");
+    this.list(true);
     this.depth--;
   }
 
@@ -444,7 +473,7 @@ class ShellText {
     if (char.text !== "\n") push(char);
   }
 
-  private quoted(push: (char: Char) => void, word: Word, close: string | undefined): void {
+  private quoted(push: (char: Char) => void, word: Word): void {
     const quote = this.take().text;
     while (this.look() !== quote) {
       const text = this.look();
@@ -452,7 +481,7 @@ class ShellText {
         this.escape(push);
       } else if (quote === '"' && (text === "$" || text === "`")) {
         word.expands = true;
-        this.expansion(push, close);
+        this.expansion(push);
       } else {
         push(this.take());
       }
@@ -471,21 +500,26 @@ class ShellText {
     unescaped(this.chars.slice(from, this.index++)).forEach(push);
   }
 
-  private expansion(push: (char: Char) => void, close: string | undefined): void {
+  private expansion(push: (char: Char) => void): void {
     const start = this.chars[this.index] as Char;
     // An inner shell gets the output. For its reader, that is one more expansion.
     if (start.text === "`" || this.look(1) === "(") push({ text: "$", at: start.at });
     if (start.text === "`") {
-      // An inner backtick has an escape, which this reader does not remove.
-      if (close === "`") throw new Unclear();
       const from = ++this.index;
-      this.inBackticks = true;
-      this.substitution(() => this.list("`"));
-      this.inBackticks = false;
-      const inner = this.chars.slice(from, this.index);
-      const escaped = (char: Char, at: number) =>
-        char.text === "\\" && "\\$`".includes(inner[at + 1]?.text ?? "\\");
-      if (inner.some(escaped)) throw new Unclear();
+      while (this.look() !== "`") {
+        if (this.look() === "\\") this.index++;
+        this.take();
+      }
+      // The outer shell removes these backslashes before the inner shell reads the text.
+      const inner = this.chars
+        .slice(from, this.index++)
+        .filter(
+          ({ text }, at, all) =>
+            text !== "\\" || all[at - 1]?.text === "\\" || !/[\\$`"]/.test(all[at + 1]?.text ?? ""),
+        );
+      const reader = new ShellText(inner, 0, this.depth + 1);
+      reader.read();
+      this.include(reader);
       return;
     }
     if (this.look(1) === "(") {
@@ -497,7 +531,7 @@ class ShellText {
     if (this.look() !== "{") return;
     if (this.depth++ >= MAX_DEPTH) throw new Unclear();
     while (this.look() !== "}") {
-      if (/[$`]/.test(this.look())) this.expansion(push, close);
+      if (/[$`]/.test(this.look())) this.expansion(push);
       else if (/['"\\(]/.test(this.look())) throw new Unclear();
       else push(this.take());
     }
@@ -553,11 +587,26 @@ class ShellText {
     words.push(redirectWord(descriptor + operator.join("")));
   }
 
+  /** The outer shell runs the substitutions of a body, also after `#` or in quotes. */
+  substitutions(): readonly Command[] {
+    while (this.index < this.chars.length) {
+      const text = this.look();
+      if (text === "\\") this.index += 2;
+      else if (text === "$" || text === "`") this.expansion(() => {});
+      else this.index++;
+    }
+    return this.commands;
+  }
+
   private hereDocBodies(): void {
     for (const { delimiter, stripTabs, quoted, words } of this.hereDocs.splice(0)) {
       const lines: Char[][] = [];
       for (;;) {
-        if (this.index >= this.chars.length) throw new Unclear();
+        if (this.index >= this.chars.length) {
+          // The end of the text ends a body too, but not in a substitution.
+          if (this.depth) throw new Unclear();
+          break;
+        }
         const start = this.index;
         while (this.index < this.chars.length && this.look() !== "\n") this.index++;
         const line = this.chars.slice(start, ++this.index);
@@ -566,14 +615,26 @@ class ShellText {
           .join("")
           .replace(/\n$/, "");
         if (text.includes("\r")) throw new Unclear();
-        if ((stripTabs ? text.replace(/^\t+/, "") : text) === delimiter) break;
+        const end = stripTabs ? text.replace(/^\t+/, "") : text;
+        if (end === delimiter) break;
+        // In a substitution, Bash also ends the body at `E)`.
+        if (
+          this.depth &&
+          end.startsWith(`${delimiter})`) &&
+          end.indexOf(")") === end.lastIndexOf(")")
+        ) {
+          this.index = start + text.length - end.length + delimiter.length;
+          break;
+        }
         lines.push(line);
       }
       const body = lines.flat();
       const runs = !quoted && body.some((char, at) => startsSubstitution(char, body[at + 1]));
       const receiver = runs ? undefined : textReceiver(words);
       const loose = runs || !isShell(words);
+      if (runs) this.commands.push(...substitutionsOf(body));
       if (receiver) {
+        this.files.push({ body, receiver });
         for (const { at } of body) {
           this.text.add(at);
           if (receiver === "file") this.fileText.add(at);
@@ -582,12 +643,14 @@ class ShellText {
       }
       // A shell can run the body. A body that is no shell text is read as lines without quotes.
       const inner = readerOf(body);
+      if (!inner) this.files.push({ body });
       const readers = inner
         ? [inner]
         : lines.map((line) => readerOf(line.filter((char) => !/['"\\]/.test(char.text))));
       for (const reader of readers) {
         if (!reader) continue;
         for (const at of reader.fileText) this.fileText.add(at);
+        this.files.push(...reader.files);
         for (const command of reader.commands) {
           this.commands.push(loose ? { ...command, looseBody: true } : command);
         }
@@ -604,18 +667,29 @@ function startsSubstitution(char: Char, next: Char | undefined): boolean {
 }
 
 /** `undefined` when the quoting is not clear. */
-function readerOf(chars: readonly Char[]): ShellText | undefined {
+function whenClear<T>(read: () => T): T | undefined {
   try {
-    const reader = new ShellText(chars);
-    reader.read();
-    return reader;
+    return read();
   } catch (error) {
     if (error instanceof Unclear) return undefined;
     throw error;
   }
 }
 
+function readerOf(chars: readonly Char[]): ShellText | undefined {
+  return whenClear(() => {
+    const reader = new ShellText(chars);
+    reader.read();
+    return reader;
+  });
+}
+
+function substitutionsOf(body: readonly Char[]): readonly Command[] {
+  return whenClear(() => new ShellText(body).substitutions()) ?? [];
+}
+
 const LEADING_KEYWORD = /^(?:then|else|do|if|elif|while|until|!|\{)$/;
+const BEFORE_TEST = /^(?:then|else|do|if|elif|while|until|!|\{|time|-p|coproc)$/;
 const PLAIN_NAME = /^[\w.~+/-]+$/;
 const SHELL = /^(?:ba|da|z|k|fi)?sh$/;
 const SHELL_FLAGS = /^-[enlixuv]+$/;
@@ -774,13 +848,18 @@ function addDoubts(words: readonly Word[], found: CommandWords): void {
   }
 }
 
-function readCommand(allWords: readonly Word[], found: CommandWords, looseBody: boolean): void {
+function readCommand(
+  allWords: readonly Word[],
+  found: CommandWords,
+  looseBody: boolean,
+  placed = true,
+): void {
   // The words after a redirect stay possible programs.
   const end = allWords.findIndex((word) => word.redirect !== undefined);
   const words = end < 0 ? allWords : allWords.slice(0, end);
   const texts = words.map((word) => word.text);
   let { index, certain } = programAt(words);
-  addDoubts(words, found);
+  if (placed && !found.redefined) addDoubts(words, found);
 
   const markArgument = (word: Word) => {
     if (looseBody && /\$\(|[`\n]/.test(word.text)) return;
@@ -791,24 +870,28 @@ function readCommand(allWords: readonly Word[], found: CommandWords, looseBody: 
     if (looseBody) return;
     for (const char of word.chars) found.text.add(char.at);
   };
+  const prints = printsText(words);
   /** A quoted value can be a script or plain text. */
-  const readValues = (values: readonly Word[], prints = false) => {
+  const readValues = (values: readonly Word[]) => {
     for (const value of values) {
-      readValue(scriptChars(value, prints), found, looseBody);
+      readValueScripts(scriptsOf(value, prints), found, looseBody);
     }
   };
   /** The command can start a value that holds a command, and the words after `--`. */
   const markArguments = (from: number) => {
     const divider = texts.indexOf("--", from);
     const values = words.slice(from, divider < 0 ? undefined : divider);
-    const prints = /^(?:echo|printf)$/.test(basename(texts[from - 1] ?? ""));
     for (const value of values) {
-      if (!/[\s;&|()`]/.test(value.text) && !scriptChars(value, prints)) markArgument(value);
+      if (!/[\s;&|()`]/.test(value.text) && !scriptsOf(value, prints).length) markArgument(value);
     }
-    readValues(values, prints);
+    readValues(values);
     if (divider >= 0) readCommand(words.slice(divider + 1), found, looseBody);
   };
 
+  if (!placed || found.redefined) {
+    readValues(words);
+    return;
+  }
   while (certain) {
     const name = texts[index++] ?? "";
     const program = basename(name);
@@ -816,7 +899,7 @@ function readCommand(allWords: readonly Word[], found: CommandWords, looseBody: 
       while (SHELL_FLAGS.test(texts[index] ?? "")) index++;
       const script = words[index + 1];
       if (script && SHELL_SCRIPT_FLAG.test(texts[index] ?? "")) {
-        found.sources.push(sourceOf(script.chars));
+        found.sources.push({ ...found, source: sourceOf(script.chars) });
         readScript(script.chars, found, looseBody);
         // `$1` or `$@` in the script can run the words after it.
         if (!script.text.includes("$")) markArguments(index + 2);
@@ -831,6 +914,7 @@ function readCommand(allWords: readonly Word[], found: CommandWords, looseBody: 
         (arg, at) => at >= index && (arg.expands || /^-(?:exec|ok)/.test(arg.text)),
       );
       words.slice(index, last < 0 ? undefined : last).forEach(markArgument);
+      if (last >= 0) readValues(words.slice(last));
       return;
     } else {
       if (/^(?:for|select)$/.test(program) && texts[index + 1] === "in") index += 2;
@@ -863,18 +947,30 @@ function readCommand(allWords: readonly Word[], found: CommandWords, looseBody: 
 /** `eval >log '...'` and `bash <<<'...'`. The command reads the text of a here-string. */
 function readAfterRedirect(words: readonly Word[], found: CommandWords, looseBody: boolean): void {
   const from = words.findIndex((word) => word.redirect !== undefined);
-  for (const [at, word] of from < 0 ? [] : words.slice(from).entries()) {
-    const input = words[from + at - 1]?.redirect?.endsWith("<<<");
-    readValue(input ? word.chars : scriptChars(word, false), found, looseBody);
+  for (const [at, word] of words.entries()) {
+    if (from < 0 || at <= from) continue;
+    const input = words[at - 1]?.redirect?.endsWith("<<<");
+    const scripts = input ? [word.chars] : scriptsOf(word, printsText(words));
+    readValueScripts(scripts, found, looseBody);
   }
 }
 
-function readValue(
-  chars: readonly Char[] | undefined,
+/** With more than one reading, no word is certainly an argument or a comment. */
+function readValueScripts(
+  scripts: ReadonlyArray<readonly Char[]>,
   found: CommandWords,
   looseBody: boolean,
 ): void {
-  if (!chars) return;
+  for (const script of scripts) {
+    readValue(script, scripts.length > 1 ? withoutMarks(found) : found, looseBody);
+  }
+}
+
+function withoutMarks(found: CommandWords): CommandWords {
+  return { ...found, arguments: new Set(), text: new Set() };
+}
+
+function readValue(chars: readonly Char[], found: CommandWords, looseBody: boolean): void {
   const value = {
     source: sourceOf(chars),
     commandEnds: new Map(),
@@ -900,12 +996,16 @@ const GIT_ALIAS = /^(?:[\w.-]+=)?!/;
 /** The part of a value before a script: a Git alias, or `-S` of `env`. */
 const BEFORE_SCRIPT = /^(?:(?:[\w.-]+=)?!|-\w*S|--split-string=)/;
 
-/** The characters of a quoted value that can be a script. */
-function scriptChars({ quoted, chars, text }: Word, prints: boolean): readonly Char[] | undefined {
-  if (!quoted) return undefined;
+/** The scripts that a quoted value can hold. `echo` can decode its escapes or keep them. */
+function scriptsOf({ quoted, chars, text }: Word, prints: boolean): Array<readonly Char[]> {
+  if (!quoted) return [];
   const script = chars.slice(BEFORE_SCRIPT.exec(text)?.[0].length ?? 0);
-  const printed = prints ? unescaped(script) : script;
-  return printed.some((char) => /\s/.test(char.text)) ? printed : undefined;
+  const texts = prints && text.includes("\\") ? [script, unescaped(script)] : [script];
+  return texts.filter((item) => item.some((char) => /\s/.test(char.text)));
+}
+
+function printsText(words: readonly Word[]): boolean {
+  return words.some((word) => /^(?:echo|printf)$/.test(basename(word.text)));
 }
 
 function sourceOf(chars: readonly Char[]): Source {
@@ -950,13 +1050,29 @@ function findGitSubcommand(allWords: readonly Word[], git: number, found: Comman
   if (subcommand && words[next] !== allWords[git + 1]) found.gitSubcommands.add(subcommand.at);
 }
 
+const QUOTED_PART = /\$'(?:[^'\\]|\\.)*'|'[^']*'|"(?:[^"\\]|\\.)*"/gs;
+
 function readText(chars: readonly Char[], found: CommandWords): void {
   const reader = readerOf(chars);
-  if (!reader) return;
+  if (!reader) {
+    // The text can start each program, and each quoted part can be a script.
+    found.doubts.add("starts a file");
+    const { text } = sourceOf(chars);
+    for (const { index, 0: part } of text.matchAll(QUOTED_PART)) {
+      const ansi = part.startsWith("$");
+      const inner = chars.slice(index + (ansi ? 2 : 1), index + part.length - 1);
+      readValue(ansi ? unescaped(inner) : inner, withoutMarks(found), true);
+    }
+    return;
+  }
   for (const at of reader.text) found.text.add(at);
   for (const at of reader.fileText) found.fileText.add(at);
+  // `while read` can run each line of a file.
+  for (const { body, receiver } of reader.files) {
+    if (receiver !== "interpreter" || found.redefined) readValue(body, found, true);
+  }
   for (const { words, placed, looseBody } of reader.commands) {
-    if (placed) readCommand(words, found, looseBody === true);
+    readCommand(words, found, looseBody === true, placed);
     readAfterRedirect(words, found, looseBody === true);
     addDoubts(withoutRedirects(words), found);
     const end = words.flatMap((word) => word.chars).at(-1)?.at;
@@ -972,7 +1088,7 @@ function readText(chars: readonly Char[], found: CommandWords): void {
 }
 
 /** Reads `command` with shell quoting. A word that it cannot place is in no set. */
-export function commandWords(command: string): CommandWords {
+export function commandWords(command: string, redefined = false): CommandWords {
   const found: CommandWords = {
     arguments: new Set(),
     text: new Set(),
@@ -981,6 +1097,7 @@ export function commandWords(command: string): CommandWords {
     scripts: new Set(),
     gitSubcommands: new Set(),
     commandEnds: new Map(),
+    redefined,
     sources: [],
     values: [],
   };
@@ -993,22 +1110,29 @@ export function commandWords(command: string): CommandWords {
     .map(({ text, at }) => (found.text.has(at) ? " " : text))
     .join("")
     .replace(/\\\n|\$(?=['"])|['"\\]/g, "");
-  const runsText = STARTS_SHELL.test(shellText) || found.doubts.has("starts a file");
+  // `cat > a.md <<E`, then `cat a.md | sh`.
+  const runsText =
+    redefined ||
+    found.doubts.has("starts a file") ||
+    [STARTS_SHELL, RUNS_FILE].some((rule) => rule.test(shellText));
   // `echo 'git stash; ls'` is a text, but `echo 'git stash; ls' | sh` runs it.
-  for (const { source, commandEnds, doubts } of found.values) {
-    for (const [at, end] of commandEnds) found.commandEnds.set(at, runsText ? end : Infinity);
+  for (const value of found.values) {
+    for (const at of value.commandEnds.keys()) {
+      if (!found.commandEnds.has(at)) found.commandEnds.set(at, Infinity);
+    }
     if (!runsText) continue;
-    found.sources.push(source);
-    for (const doubt of doubts) found.doubts.add(doubt);
+    found.sources.push(value);
+    for (const doubt of value.doubts) found.doubts.add(doubt);
   }
   const replacesProgram = PROGRAM_FOLDER.test(shellText) && MAKES_PROGRAM.test(shellText);
-  if (replacesProgram || found.doubts.has("redefines a program") || REDEFINITION.test(shellText)) {
+  const redefines = [shellText, ...found.sources.map(({ source }) => source.text)].some((text) =>
+    REDEFINITION.test(text.replace(/['"\\]/g, "")),
+  );
+  if (replacesProgram || redefines || found.doubts.has("redefines a program")) {
+    if (!redefined) return commandWords(command, true);
     found.text.clear();
   }
-  // `cat > a.md <<E`, then `cat a.md | sh`.
-  if (runsText || RUNS_FILE.test(shellText)) {
-    for (const at of found.fileText) found.text.delete(at);
-  }
+  if (runsText) for (const at of found.fileText) found.text.delete(at);
   // This also finds a Git command after a part that is not clear.
   for (const git of command.matchAll(/(?<![\w.-])git['"]?(?=\s+-|\s*\d?[<>])/g)) {
     if (found.arguments.has(git.index)) continue;
@@ -1204,8 +1328,9 @@ export function unreadableShellPatterns(command: string): string[] {
   const patterns = new Texts();
   const quotedVariants: Source[] = [];
   const bare = (line: Source) => compactSource(edit(line, /\$(?=["'])|['"\\]/g, () => ""));
-  for (const source of words.sources) {
-    for (const line of linesOf(source)) addLineVariants(patterns, bare(line), words);
+  for (const { source, commandEnds } of words.sources) {
+    const inner = { ...words, commandEnds };
+    for (const line of linesOf(source)) addLineVariants(patterns, bare(line), inner);
   }
   for (const line of lines) {
     const normalized = bare(line);
