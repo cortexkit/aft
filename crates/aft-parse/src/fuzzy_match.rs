@@ -1,4 +1,4 @@
-//! Fuzzy string matching for edit_match, inspired by opencode's 4-pass approach.
+//! Fuzzy string matching for edit_match; passes 1-4 are adapted from OpenCode.
 //!
 //! When exact matching fails, progressively relaxes comparison:
 //!   Pass 1: Exact match (str::find / match_indices)
@@ -54,6 +54,7 @@ pub fn find_all_fuzzy(haystack: &str, needle: &str) -> Vec<FuzzyMatch> {
     let haystack_lines: Vec<&str> = haystack.lines().collect();
     let line_byte_offsets = compute_line_offsets(haystack);
 
+    // The comparisons of passes 2-4 are adapted from OpenCode's patch module (MIT, licenses/opencode.txt).
     // Pass 2: rstrip (trim trailing whitespace)
     let rstrip_matches = find_line_matches(
         &haystack_lines,
@@ -1209,6 +1210,7 @@ fn strip_reflow_whitespace(s: &str) -> String {
 }
 
 /// Normalize Unicode punctuation to ASCII equivalents.
+// Ported from OpenCode's patch module (MIT, licenses/opencode.txt).
 fn normalize_unicode(s: &str) -> String {
     s.chars()
         .map(|c| match c {

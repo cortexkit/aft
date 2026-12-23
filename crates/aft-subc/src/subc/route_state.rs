@@ -220,6 +220,7 @@ pub(super) async fn teardown_installed_route(
         cancel.token.cancel();
     }
     metrics.held_bash_calls.clear_progress_for_route(channel);
+    pending_responses.end_route_watches(channel, active_tool_calls, metrics, ledger);
     for resolved in pending_responses.drain_route(channel, executor) {
         pending_responses
             .replies

@@ -86,21 +86,20 @@ pub(crate) fn roots_for(own: Option<PathBuf>, macos: bool) -> Vec<PathBuf> {
 }
 }
 
+/// Folders whose contents are task scratch, wherever a temp folder may be.
+/// Another account's scratch is not listed: its own permissions protect it.
 pub fn managed_roots() -> Vec<PathBuf> {
-    let mut roots = Vec::new();
-    roots.push(std::env::temp_dir().join("aft-w"));
+    let bases = std::iter::once(std::env::temp_dir());
     #[cfg(unix)]
-    roots.extend(
-        [
-            "/tmp/aft-w",
-            "/private/tmp/aft-w",
-            "/var/tmp/aft-w",
-            "/private/var/tmp/aft-w",
-        ]
-        .map(PathBuf::from),
-    );
-    roots
+    let bases =
+        bases.chain(["/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp"].map(PathBuf::from));
+    managed_roots_below(bases)
+}
+
+fn managed_roots_below(bases: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
+    bases
         .into_iter()
+        .flat_map(|base| crate::task_temp_reads::scratch_parents_below(&base))
         .map(|root| super::policy_path(&root))
         .collect()
 }
@@ -273,6 +272,32 @@ pub(crate) fn safe_tree(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Both this account's scratch folder and the one earlier versions shared
+    /// are off limits to other sessions; the shared one only while it is a
+    /// real folder this account owns.
+    #[cfg(unix)]
+    #[test]
+    fn managed_roots_cover_the_previous_folder_only_while_it_is_ours() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = crate::access_policy::policy_path(temp.path());
+        // SAFETY: geteuid has no arguments and cannot fail.
+        let own = base.join(format!("aft-w-{}", unsafe { libc::geteuid() }));
+        let old = base.join("aft-w");
+        let roots = || managed_roots_below([base.clone()]);
+        assert_eq!(roots(), [own.clone()]);
+        std::fs::create_dir(&old).unwrap();
+        assert_eq!(roots(), [own.clone(), old.clone()]);
+        let scratch = old.join("012345abcdef");
+        std::fs::create_dir(&scratch).unwrap();
+        assert_eq!(
+            safe_tree(&scratch, &roots(), false),
+            Err(TempDenial::new(&scratch, TempReason::OtherSessionScratch))
+        );
+        std::fs::remove_dir_all(&old).unwrap();
+        std::os::unix::fs::symlink(&base, &old).unwrap();
+        assert_eq!(roots(), [own]);
+    }
 
     #[test]
     fn temp_denial_message_keeps_entry_outside_canonical_request() {

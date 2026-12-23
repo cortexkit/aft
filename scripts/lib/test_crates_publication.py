@@ -32,10 +32,11 @@ class CratesPublicationTests(unittest.TestCase):
         prerequisites = {"gate", "build-js-packages", "build-macos"} | {
             f"build-{platform}" for platform in
             ("linux-arm64", "linux-x64", "win32-arm64", "win32-x64")
-        } | {"e2e-darwin-arm64", "e2e-win32-x64", "e2e-linux-x64"}
+        } | {"sign-macos", "e2e-darwin-arm64", "e2e-win32-x64", "e2e-linux-x64"}
         for name in ("publish-crates", "github-release", "publish-npm"):
             with self.subTest(job=name):
-                expected = prerequisites | ({"github-release"} if name == "publish-npm" else set())
+                # npm reaches the installer assets through the GitHub release.
+                expected = prerequisites | {"github-release" if name == "publish-npm" else "installer-assets"}
                 self.assertEqual(set(jobs[name]["needs"]), expected)
                 self.assertEqual(jobs[name]["if"], "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')")
                 self.assertNotIn("continue-on-error", jobs[name])
@@ -383,6 +384,95 @@ counter.write_text(str(index + 1))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(cancelled)
         self.assertIn("Release workflow succeeded", result.stdout)
+
+
+class CrateNoticeTests(unittest.TestCase):
+    """The notices that the published crates and, through them, the installer ZIPs carry."""
+
+    MIT = "Permission is hereby granted, free of charge, to any person obtaining a copy"
+    # Crate, license text, copyright lines, and per source file the functions ported from that project.
+    PORTS = (
+        ("aft-edit", "oh-my-pi.txt", ("Copyright (c) 2025 Mario Zechner", "Copyright (c) 2025-2026 Can Bölük"), {
+            "src/hashline/apply/repair.rs": (
+                "repair_replacement_indentation", "repair_boundary_echoes", "find_boundary_echo",
+                "find_one_sided_boundary_echo", "count_duplicate_leading", "count_duplicate_trailing",
+                "leading_indent", "is_indent_deeper", "has_non_whitespace", "is_structural_closer",
+            ),
+            "src/hashline/apply/edits.rs": ("find_replacement_group",),
+        }),
+        ("aft-inspect", "fallow.txt", ("Copyright (c) 2026 Bart Waardenburg",), {
+            "src/inspect/oxc_engine/facts.rs": (
+                "resolve_pending_local_export_specifiers", "extract_declaration_exports", "extract_binding_pattern_names",
+                "visit_import_declaration", "visit_export_named_declaration", "visit_export_default_declaration",
+                "visit_export_all_declaration",
+            ),
+        }),
+        ("aft-parse", "codegraph.txt", ("Copyright (c) 2026 Colby Mchenry",), {
+            "src/callgraph_store/dispatch_type_hints.rs": (
+                "infer_cpp_receiver_type_from_scope", "infer_cpp_receiver_type_from_line", "cpp_type_before_receiver",
+                "normalize_cpp_type_name", "cpp_non_type_token",
+            ),
+        }),
+        ("aft-parse", "opencode.txt", ("Copyright (c) 2025 opencode",), {
+            "src/fuzzy_match.rs": ("normalize_unicode",),
+            "src/line_matcher.rs": ("normalize_unicode", "try_match", "seek_sequence_tiered_checked"),
+        }),
+        ("aft-parse", "ast-grep.txt", ("Copyright (c) 2022 Herrington Darkholme",), {"src/ast_grep_lang.rs": ()}),
+    )
+
+    def packaged(self, crate):
+        return set(subprocess.check_output(
+            ["cargo", "package", "--locked", "--allow-dirty", "-p", crate, "--list"], cwd=ROOT, text=True,
+        ).splitlines())
+
+    def test_every_component_list_is_complete_and_ships_with_its_crate(self):
+        # The rules that the release's notice generator applies to these lists.
+        required = {"name", "version", "license", "source", "text_file"}
+        lists = sorted((ROOT / "crates").glob("*/licenses/components.json"))
+        self.assertTrue({crate for crate, *_ in self.PORTS} <= {path.parent.parent.name for path in lists})
+        for path in lists:
+            crate = path.parent.parent
+            with self.subTest(crate=crate.name):
+                entries = json.loads(path.read_text(encoding="utf-8"))
+                for entry in entries:
+                    self.assertEqual(set(entry), required)
+                    self.assertTrue(all(isinstance(value, str) and value.strip() for value in entry.values()), entry)
+                    self.assertRegex(entry["source"], "^https://")
+                # Each text has an entry, and the generator refuses two entries of one name with different terms.
+                texts = {file.name for file in path.parent.iterdir()} - {path.name}
+                self.assertEqual({entry["text_file"] for entry in entries}, texts)
+                self.assertEqual(len({(entry["name"], entry["version"]) for entry in entries}), len(entries))
+                name = json.loads(subprocess.check_output(
+                    ["cargo", "read-manifest", "--manifest-path", crate / "Cargo.toml"], cwd=ROOT, text=True,
+                ))["name"]
+                self.assertTrue({f"licenses/{file}" for file in (*texts, path.name)} <= self.packaged(name))
+
+    def test_ported_functions_name_their_origin_and_the_notice_has_its_license(self):
+        for crate, text_file, copyright_lines, sources in self.PORTS:
+            root = ROOT / "crates" / crate
+            with self.subTest(crate=crate, text=text_file):
+                text = (root / "licenses" / text_file).read_text(encoding="utf-8")
+                self.assertEqual([line for line in text.splitlines() if line.startswith("Copyright")], list(copyright_lines))
+                self.assertIn(self.MIT, text)
+                [entry] = [
+                    entry for entry in json.loads((root / "licenses/components.json").read_text(encoding="utf-8"))
+                    if entry["text_file"] == text_file
+                ]
+                for source, functions in sources.items():
+                    lines = (root / source).read_text(encoding="utf-8").splitlines()
+                    # The entry names the file, or the folder that holds the ported files.
+                    self.assertTrue(source in entry["name"] or os.path.dirname(source) in entry["name"], entry["name"])
+                    self.assertTrue(any(f"licenses/{text_file}" in line for line in lines), source)
+                    for function in functions:
+                        at = next(i for i, line in enumerate(lines) if f"fn {function}" in line)
+                        comment = lines[at - 1]
+                        self.assertIn("ported from", comment.lower(), f"{source}: {function}")
+                        self.assertIn(f"licenses/{text_file}", comment, f"{source}: {function}")
+
+    def test_published_index_crate_leaves_out_the_compiled_luau_grammar(self):
+        files = self.packaged("aft-index")
+        self.assertIn("src/luau/fixtures/symbols.luau", files)
+        self.assertEqual([file for file in files if file.endswith(".wasm")], [])
 
 
 if __name__ == "__main__":

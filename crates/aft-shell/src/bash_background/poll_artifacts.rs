@@ -107,6 +107,86 @@ impl CaptureStamp {
     }
 }
 
+/// What a running task's captures look like to a wait that scans them for a
+/// pattern. Two equal stamps mean that in between nothing was appended to a
+/// capture and no capture was rewritten or replaced. The size alone could miss
+/// a capture whose front was cut off and which has grown back to its old size.
+#[derive(PartialEq, Eq)]
+pub struct WaitCaptureStamp {
+    #[cfg(unix)]
+    primary: PathStamp,
+    #[cfg(unix)]
+    stderr: Option<PathStamp>,
+}
+
+impl WaitCaptureStamp {
+    /// One `lstat` per capture. `None` when that can't tell whether a capture
+    /// changed: it is missing or isn't a plain file with a single name. On
+    /// Windows a file's identity and change time aren't available this way, so
+    /// a wait there always reads.
+    fn read(paths: &TaskPaths, mode: &BgMode) -> Option<Self> {
+        #[cfg(unix)]
+        {
+            let (primary, stderr) = match mode {
+                BgMode::Pipes => (&paths.stdout, Some(&paths.stderr)),
+                BgMode::Pty => (&paths.pty, None),
+            };
+            Some(Self {
+                primary: PathStamp::read(primary, false)?,
+                stderr: match stderr {
+                    Some(path) => Some(PathStamp::read(path, false)?),
+                    None => None,
+                },
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (paths, mode);
+            None
+        }
+    }
+
+    /// Whether a scan that has read stdout (or the terminal's output) up to
+    /// `primary` and stderr up to `stderr` has seen all of these captures.
+    pub fn read_to_end(&self, primary: u64, stderr: u64) -> bool {
+        #[cfg(unix)]
+        return self.primary.len == primary
+            && self.stderr.as_ref().is_none_or(|file| file.len == stderr);
+        #[cfg(not(unix))]
+        {
+            let _ = (primary, stderr);
+            false
+        }
+    }
+}
+
+impl BgTaskRegistry {
+    /// The stamp of a registered task's captures, or `None` when the caller has
+    /// to read them. It runs on a filesystem helper like
+    /// [`Self::read_artifact_page_until`], so a stalled disk can't hold the
+    /// caller past `deadline`, but takes one helper round trip for both
+    /// captures and opens nothing.
+    pub fn wait_capture_stamp_until(
+        &self,
+        task_id: &str,
+        session_id: &str,
+        mode: &BgMode,
+        deadline: Instant,
+    ) -> std::io::Result<Option<WaitCaptureStamp>> {
+        if cfg!(not(unix)) {
+            return Ok(None);
+        }
+        let Some(task) = self.task_for_session(task_id, session_id) else {
+            return Ok(None);
+        };
+        let dir = task.paths.dir.clone();
+        let mode = mode.clone();
+        crate::bounded_io::run(&dir, Some(deadline), move |_| {
+            Ok(WaitCaptureStamp::read(&task.paths, &mode))
+        })
+    }
+}
+
 impl TaskPollObservations {
     pub(super) fn clear_preview(&self) {
         #[cfg(unix)]

@@ -504,6 +504,7 @@ fn cancelling_pending_navigation_removes_entry_without_reply() {
         root: root.clone(),
         session_id: "navigation-cancel-session".to_string(),
         bare_name: "lsp_hover".to_string(),
+        watch: None,
         ledger_key: None,
         format_context: crate::subc_format::FormatContext::from_tool_call(
             "lsp_hover",
@@ -929,6 +930,7 @@ fn draining_worker_watch_reports_restart_not_record_loss() {
         root,
         session_id: "worker".into(),
         bare_name: "bash_watch".into(),
+        watch: None,
         ledger_key: None,
         format_context: crate::subc_format::FormatContext::from_tool_call(
             "bash_watch",
@@ -979,6 +981,7 @@ async fn deferred_registry_idle_turns_do_not_repoll_and_completion_wakes() {
         root,
         session_id: "session".into(),
         bare_name: "inspect".into(),
+        watch: None,
         ledger_key: None,
         format_context: crate::subc_format::FormatContext::from_tool_call(
             "inspect",
@@ -1110,6 +1113,7 @@ async fn assert_state_based_bash_terminal_uses_timer(case: &str, expected_status
         root,
         session_id: "polled-bash-session".into(),
         bare_name: "bash".into(),
+        watch: None,
         ledger_key: None,
         format_context: crate::subc_format::FormatContext::from_tool_call(
             "bash",
@@ -1315,6 +1319,7 @@ fn external_delete_terminal(custody: bool) {
         root,
         session_id: "test".into(),
         bare_name: "delete".into(),
+        watch: None,
         ledger_key: None,
         format_context: crate::subc_format::FormatContext::default(),
         bind_trust: BindTrust::FirstParty,
@@ -1672,6 +1677,7 @@ fn shutdown_drain_emits_terminal_and_clears_pending_inspect() {
         root: root.clone(),
         session_id: "shutdown-session".to_string(),
         bare_name: "inspect".to_string(),
+        watch: None,
         ledger_key: None,
         format_context: crate::subc_format::FormatContext::from_tool_call(
             "inspect",
@@ -1770,6 +1776,7 @@ fn module_drain_answers_deferred_inspect_and_navigation_with_terminals() {
                 root: root.clone(),
                 session_id: "drain-session".to_string(),
                 bare_name: name.to_string(),
+                watch: None,
                 format_context: crate::subc_format::FormatContext::from_tool_call(
                     name,
                     &json!({}),

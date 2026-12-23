@@ -1,5 +1,7 @@
 use super::*;
 use crate::bash_background::app_launch_block;
+#[cfg(unix)]
+use crate::bash_background::scope_start::CaptureMarks;
 
 impl BgTaskRegistry {
     /// Fence approvals before asynchronous scope cleanup can block or fail.
@@ -245,6 +247,7 @@ impl BgTaskRegistry {
         &self,
         child: &mut Child,
         scope: &super::super::task_scope::ScopeLaunch,
+        captures: &CaptureMarks,
     ) -> Result<bool, String> {
         // Keep the identity gate closed until placement. An open gate can cause a retry to run the payload two times.
         match scope.await_placement(child.id(), Duration::from_secs(1)) {
@@ -267,15 +270,23 @@ impl BgTaskRegistry {
                 }
                 let _ = scope.stop();
                 let _ = child.wait();
-                if exited && gate_held {
-                    static LOGGED: std::sync::Once = std::sync::Once::new();
-                    LOGGED.call_once(|| {
-                        crate::slog_info!("task scope creation failed before payload release; spawning without a scope: {error}");
-                    });
-                    Ok(true)
-                } else {
-                    Err(error)
+                if !gate_held {
+                    // The command may have run, so the captures can be its output.
+                    return Err(error);
                 }
+                // With masking on, AFT's readers write the captures. Cut them
+                // only after the readers have written the launcher's last bytes.
+                #[cfg(target_os = "linux")]
+                if let Some(masks) = self.local_secret_pipe_masks() {
+                    masks.finish_pipe_drain(scope.task_id(), Duration::from_secs(1));
+                }
+                let launcher_output = captures.rewind();
+                if !exited {
+                    crate::slog_warn!("task scope creation failed before payload release: {error}; launcher output: {launcher_output:?}");
+                    return Err(error);
+                }
+                crate::slog_warn!("task scope creation failed before payload release; spawning without a scope: {error}; launcher output: {launcher_output:?}");
+                Ok(true)
             }
         }
     }
@@ -292,6 +303,7 @@ impl BgTaskRegistry {
         scope: &super::super::task_scope::ScopeLaunch,
         pid: u32,
         exited: impl FnOnce() -> bool,
+        launcher_output: impl FnOnce() -> String,
         memory_mib: Option<u64>,
     ) -> Result<Option<super::super::memory_limit::Monitor>, String> {
         match scope.await_placement(pid, Duration::from_secs(1)) {
@@ -308,13 +320,12 @@ impl BgTaskRegistry {
                     "spawn_scope_placement_failed",
                 );
                 let _ = scope.stop();
+                let launcher_output = launcher_output();
                 if !exited {
+                    crate::slog_warn!("task scope creation failed before PTY payload release: {error}; launcher output: {launcher_output:?}");
                     return Err(error);
                 }
-                static LOGGED: std::sync::Once = std::sync::Once::new();
-                LOGGED.call_once(|| {
-                    crate::slog_info!("task scope creation failed before PTY payload release; spawning without a scope: {error}");
-                });
+                crate::slog_warn!("task scope creation failed before PTY payload release; spawning without a scope: {error}; launcher output: {launcher_output:?}");
                 Err(super::super::pty_process::PTY_SCOPE_RETRY.into())
             }
         }

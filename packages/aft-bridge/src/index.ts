@@ -232,6 +232,7 @@ export {
   PI_ONLY_KEYS,
   stripHarnessSpecificConfigKeys,
 } from "./config-keys.js";
+export { keepValidSettings, type SettingsSchema } from "./config-sections.js";
 // --- config tiers ---
 export type { ConfigTier } from "./config-tiers.js";
 export { formatDroppedKeyWarnings, inlineUserConfigTier, readConfigTiers } from "./config-tiers.js";
@@ -390,6 +391,7 @@ export {
 } from "./paths.js";
 // --- platform helpers ---
 export { PLATFORM_ARCH_MAP, PLATFORM_ASSET_MAP } from "./platform.js";
+export { createPluginLog, type LogLevel, type PluginLog } from "./plugin-log.js";
 export type { BridgeToolCallRuntime, PoolOptions } from "./pool.js";
 export { BridgePool, HomeProjectRootError, isHomeDirectoryRoot } from "./pool.js";
 // --- project-root identity (single canonicalizer; mirrors cortexkit-paths) ---
@@ -439,6 +441,7 @@ export {
   indexDiskPauseMessage,
   semanticIndexStatusKind,
 } from "./semantic-status.js";
+export { parseSemver } from "./semver.js";
 export {
   isTestEnvironment,
   resolveAftLogPath,

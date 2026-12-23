@@ -138,6 +138,11 @@ impl Request {
         if args.path.is_empty() {
             return Ok(());
         }
+        // The path is validated after decoding, where an encoded colon looks like
+        // a literal one. Every other caller refuses the encoded form.
+        if args.path.to_ascii_lowercase().contains("%3a") {
+            return Err(invalid("worker path forbids an encoded colon"));
+        }
         let mut parts = Vec::new();
         for part in args.path.split('/') {
             let mut bytes = Vec::new();
@@ -341,7 +346,10 @@ pub(super) fn validate_path(path: &str) -> Result<(), String> {
     if !path.is_empty()
         && (path.starts_with('/')
             || path.contains("//")
-            || path.contains(['\\', '?', '#', ':'])
+            || path.contains(['\\', '?', '#'])
+            // A colon separates a tree from the folder in it (git/trees/<sha>:<folder>).
+            // In the first segment it could only name a URL scheme or a port.
+            || parts[0].contains(':')
             || path.split('/').any(|part| matches!(part, "" | "." | ".."))
             || path.bytes().any(|byte| byte.is_ascii_control())
             || parts.iter().enumerate().any(|(index, part)| {

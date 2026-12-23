@@ -12,6 +12,10 @@ exclude = [
     "!src/data_layer/dead_code/stream/tests.rs",
     # aft-engine's index_runtime_composed_tests calls these drivers via test-support.
     "!src/watcher_backend/activity_tests.rs",
+    # The compiled Luau grammar is another project's work and only the tests read
+    # it: `luau::test_fixture` needs test-support, test-hooks and wasm-grammars
+    # together. Enabling all three on the published crate therefore can't compile.
+    "src/luau/fixtures/*.wasm",
 ]
 autotests = false
 

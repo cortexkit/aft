@@ -1184,6 +1184,10 @@ pub(super) async fn handle_tool_call_with_capabilities(
                 stop_session::key_for_route(&identity),
             )
         });
+    let watch = watch_yield.clone().map(|signal| DeferredWatch {
+        signal,
+        identity: identity.clone(),
+    });
     // Decided before the arguments move into the job: slow-call logging needs
     // to know whether a person is waiting on this call.
     let caller = if manifest::is_native_plumbing_call(&bare_name, &arguments) {
@@ -1952,7 +1956,9 @@ pub(super) async fn handle_tool_call_with_capabilities(
             identity.root.clone(),
             lane,
             request_id.clone(),
-            if reply_custody {
+            // A watch isn't cancelled with its route: a held one keeps waiting,
+            // and any other ends with an answer (see `end_route_watches`).
+            if reply_custody || watch.is_some() {
                 RouteDetachPolicy::ReplyCustody
             } else {
                 RouteDetachPolicy::CancelOnDetach
@@ -2002,6 +2008,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
                         pending,
                         ledger_key,
                         custody_identity: reply_custody.then(|| identity.clone()),
+                        watch,
                         surface_downgraded,
                         phase_trace,
                         held_since: Instant::now(),

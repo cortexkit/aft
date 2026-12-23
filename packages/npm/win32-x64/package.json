@@ -14,7 +14,9 @@
   },
   "files": [
     "bin/aft.exe",
-    "bin/aft-mxc-launch.exe"
+    "bin/aft-mxc-launch.exe",
+    "LICENSE",
+    "THIRD-PARTY-NOTICES.md"
   ],
   "license": "MIT",
   "repository": {

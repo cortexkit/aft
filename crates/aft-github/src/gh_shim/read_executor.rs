@@ -76,8 +76,19 @@ pub(super) fn execute_read_with_clock(
 }
 
 pub(super) fn wire_request(repository: &str, request: &ReadRequest) -> Result<WireRequest, String> {
+    let wire = unchecked_wire_request(repository, request)?;
+    wire.validate()?;
+    Ok(wire)
+}
+
+/// Build the wire form without the contract check. Never send the result
+/// before `validate` has accepted it.
+pub(super) fn unchecked_wire_request(
+    repository: &str,
+    request: &ReadRequest,
+) -> Result<WireRequest, String> {
     let repository = repository.to_string();
-    let wire = match request {
+    Ok(match request {
         ReadRequest::Get { path, accept } => {
             let (endpoint, encoded_query) = path.split_once('?').unwrap_or((path, ""));
             let root = format!("/repos/{repository}");
@@ -141,9 +152,32 @@ pub(super) fn wire_request(repository: &str, request: &ReadRequest) -> Result<Wi
                 length: range.as_ref().map(|range| range.length),
             },
         },
-    };
-    wire.validate()?;
-    Ok(wire)
+    })
+}
+
+/// The refusal of a repository read that no rule covers. GitHub takes branch
+/// names with a plain slash, so when that spelling of the same read would be
+/// accepted, the text says so. It names the path only: the query may hold
+/// search text.
+pub(super) fn uncovered_read_text(repository: &str, args: &GetArgs) -> String {
+    let path = &args.path;
+    if has_encoded_slash(path) {
+        let plain = WireRequest::Get {
+            repository: repository.into(),
+            args: GetArgs {
+                path: path.replace("%2F", "/").replace("%2f", "/"),
+                ..args.clone()
+            },
+        };
+        let accepted = plain.validate().is_ok()
+            && serde_json::to_value(&plain).is_ok_and(|request| {
+                matches!(vocabulary::read_request_digest(&request), Ok(Some(_)))
+            });
+        if accepted {
+            return format!("AFT can't send this GitHub read: write the slash in `{path}` as it is, not as %2F.");
+        }
+    }
+    format!("AFT can't send this GitHub read: `{path}` isn't among the reads that workers may do. Trying again won't help.")
 }
 
 fn malformed(code: &str, reason: impl std::fmt::Display) -> ReadError {
@@ -196,6 +230,94 @@ mod digest_reply_tests {
         };
         assert_eq!(text, "read_dispatch_failed: the GitHub read was not sent, and trying again won't help (action_digest_unsupported)");
     }
+
+    #[test]
+    fn a_read_without_a_matching_rule_is_refused_by_path_and_never_by_query() {
+        let request = wire_request(
+            "org/repo",
+            &ReadRequest::Get {
+                path: "/repos/org/repo/issues/42?labels=private-text".into(),
+                accept: None,
+            },
+        )
+        .unwrap();
+        let refusal = |error: Value| match decode_reply(&request, &json!({"error": error})) {
+            Err(ReadError::Refused(text)) => text,
+            _ => panic!("the relay's refusal must be permanent"),
+        };
+        assert_eq!(
+            refusal(json!({
+                "code": "action_digest_unsupported",
+                "transmission": "not_sent",
+                "reason": "no_matching_read"
+            })),
+            "AFT can't send this GitHub read: `issues/42` isn't among the reads that workers may do. Trying again won't help."
+        );
+        assert_eq!(
+            refusal(json!({
+                "code": "action_digest_unsupported",
+                "transmission": "sent",
+                "reason": "no_matching_read"
+            })),
+            "malformed Plexus github_read reply (code action_digest_unsupported): unexpected transmission"
+        );
+    }
+
+    #[test]
+    fn an_encoded_slash_is_named_only_when_a_plain_one_would_be_accepted() {
+        let long = format!("branches/{}%2Fx", "a".repeat(256));
+        let diff = ["-H", "Accept: application/vnd.github.diff"];
+        let cases: [(&str, &[&str], bool); 8] = [
+            ("branches/feature%2Fx", &[], true),
+            ("branches/feature%2fx", &[], true),
+            ("compare/main...feature%2Fx", &[], true),
+            ("git/ref/heads%2Fx", &[], true),
+            ("contents/..%2Fx", &[], false),
+            ("contents/a%2F%2Fb", &[], false),
+            (&long, &[], false),
+            // A diff is limited to two segments, so a plain slash fails as well.
+            ("compare/main...feature%2Fx", &diff, false),
+        ];
+        for (path, options, plain_slash_works) in cases {
+            let endpoint = format!("/repos/org/repo/{path}?path=private-text");
+            let argv: Vec<OsString> = ["api", endpoint.as_str()]
+                .iter()
+                .chain(options)
+                .map(OsString::from)
+                .collect();
+            // The path check refuses most of these before anything is sent. The
+            // others reach the relay, which finds no rule for them.
+            let text = match plan(&argv, "org/repo") {
+                Err(text) => text,
+                Ok(plan) => {
+                    let request = wire_request("org/repo", &plan.api.unwrap()).unwrap();
+                    let reply = json!({"error": {
+                        "code": "action_digest_unsupported",
+                        "transmission": "not_sent",
+                        "reason": "no_matching_read"
+                    }});
+                    match decode_reply(&request, &reply) {
+                        Err(ReadError::Refused(text)) => text,
+                        _ => panic!("the relay's refusal must be permanent"),
+                    }
+                }
+            };
+            let expected = if plain_slash_works {
+                format!("AFT can't send this GitHub read: write the slash in `{path}` as it is, not as %2F.")
+            } else {
+                format!("AFT can't send this GitHub read: `{path}` isn't among the reads that workers may do. Trying again won't help.")
+            };
+            assert_eq!(text, expected);
+        }
+        let plain = [
+            OsString::from("api"),
+            "/repos/org/repo/contents/../x".into(),
+        ];
+        assert_eq!(
+            plan(&plain, "org/repo").unwrap_err(),
+            "path must be repository-relative; only the empty string names the repository root"
+        );
+    }
 }
 
 pub(super) fn decode_reply(request: &WireRequest, value: &Value) -> Result<ReadReply, ReadError> {
@@ -219,10 +341,21 @@ pub(super) fn decode_reply(request: &WireRequest, value: &Value) -> Result<ReadR
             })
             .and_then(Value::as_str);
         if code == crate::gh_shim_relay::ACTION_DIGEST_UNSUPPORTED {
-            return Err(if transmission == Some("not_sent") {
-                ReadError::Refused(format!("read_dispatch_failed: the GitHub read was not sent, and trying again won't help ({code})"))
-            } else {
+            // An older relay sends no reason; its refusals keep the general text.
+            let uncovered = match request {
+                WireRequest::Get { repository, args }
+                    if error["reason"] == crate::gh_shim_relay::REASON_NO_MATCHING_READ =>
+                {
+                    Some(uncovered_read_text(repository, args))
+                }
+                _ => None,
+            };
+            return Err(if transmission != Some("not_sent") {
                 malformed(code, "unexpected transmission")
+            } else if let Some(text) = uncovered {
+                ReadError::Refused(text)
+            } else {
+                ReadError::Refused(format!("read_dispatch_failed: the GitHub read was not sent, and trying again won't help ({code})"))
             });
         }
         let message = error["message"]
