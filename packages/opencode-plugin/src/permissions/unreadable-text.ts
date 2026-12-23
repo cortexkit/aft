@@ -773,7 +773,9 @@ function textReceiver(allWords: readonly Word[]): "file" | "interpreter" | undef
 /** An operand that stands for the input of the shell. The text of `<(...)` is empty. */
 const SHELL_INPUT = /^(?:$|\/dev\/(?:stdin|fd\/))/;
 /** Shell options with their value in the next word. */
-const SHELL_VALUE_OPTION = /^(?:-[oO]|--(?:rcfile|init-file))$/;
+const SHELL_VALUE_OPTION = /^(?:[-+][oO]|--(?:rcfile|init-file))$/;
+/** With a different option, or after a word that expands, the module does not read the script after `-c`. */
+const READ_SHELL_OPTION = /^(?:-[bcefhlmnprstuvxBC]+|--(?:login|noprofile|norc|restricted))$/;
 
 /**
  * Whether a shell gets a script that the module does not read. It reads only a
@@ -782,25 +784,32 @@ const SHELL_VALUE_OPTION = /^(?:-[oO]|--(?:rcfile|init-file))$/;
 function hidesFolders(words: readonly Word[]): boolean {
   const { index, certain } = programAt(words);
   const name = basename(words[index]?.text ?? "");
-  const first = words[index + 1]?.text ?? "";
-  if (/^(?:eval|builtin|coproc)$/.test(name)) return true;
-  if (name === "trap") return !/^-?$/.test(first);
-  if (/^(?:\.|source)$/.test(name)) return SHELL_INPUT.test(first);
+  const first = words[index + 1]?.text;
+  if (/^(?:eval|coproc)$/.test(name)) return true;
+  if (name === "builtin") return hidesFolders(words.slice(index + 1));
+  if (name === "trap") return !/^-?$/.test(first ?? "");
+  if (/^(?:\.|source)$/.test(name)) return first !== undefined && SHELL_INPUT.test(first);
   // These programs start no shell, such as `command -v bash`.
   if (certain ? RUNS_NO_FILE.test(name) : name === "command") return false;
   const shell = words.findIndex((word, at) => at >= index && SHELL.test(basename(word.text)));
   if (shell < 0) return false;
   let next = shell + 1;
-  for (let text = words[next]?.text; text?.startsWith("-"); text = words[next]?.text) {
-    if (SHELL_SCRIPT_FLAG.test(text)) {
+  for (let text = words[next]?.text; /^[-+]/.test(text ?? ""); text = words[next]?.text) {
+    if (SHELL_SCRIPT_FLAG.test(text ?? "")) {
       // After other programs, the module does not know that this is a shell.
       if (!certain || (shell !== index && name !== "find")) return false;
-      const isRead = /^(?:ba|da)?sh$/.test(basename(words[shell]?.text ?? ""));
-      return !isRead || words[next + 1]?.expands === true;
+      const isRead =
+        /^(?:ba|da)?sh$/.test(basename(words[shell]?.text ?? "")) &&
+        words.slice(shell + 1, next + 1).every(({ text }) => READ_SHELL_OPTION.test(text)) &&
+        !words.slice(0, next + 2).some((item) => item.expands && !ASSIGNMENT.test(item.text));
+      return !isRead;
     }
     if (text === "-s") return true;
-    next += SHELL_VALUE_OPTION.test(text) ? 2 : 1;
+    next += SHELL_VALUE_OPTION.test(text ?? "") ? 2 : 1;
   }
+  // `bash $options -c '...'`, but `bash $file` reads a file.
+  if (words[next]?.expands && words.slice(next).some(({ text }) => SHELL_SCRIPT_FLAG.test(text)))
+    return true;
   return SHELL_INPUT.test(words[next]?.text ?? "");
 }
 
