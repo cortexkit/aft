@@ -799,30 +799,31 @@ fn a_compact_task_stays_well_under_two_kilobytes() {
         tasks.owner_memory().estimated_bytes.unwrap() as f64
     };
     let f = Fixture::new();
-    // Let the first tasks pay for everything that is allocated once, such as
-    // the working memory each thread keeps for counting tokens.
-    for _ in 0..8 {
-        let first = f.finish_and_deliver("echo first");
-        f.compact(&first);
-    }
-    let (live_before, census_before) = (live(), census(&f));
     let ids: Vec<_> = (0..TASKS)
         .map(|_| f.finish_and_deliver("echo a finished command"))
         .collect();
     f.frames.lock().unwrap().clear();
-    f.frames.lock().unwrap().shrink_to_fit();
-    let per_task = |now: f64, before: f64| (now - before) / TASKS as f64;
-    let full = (
-        per_task(live(), live_before),
-        per_task(census(&f), census_before),
-    );
+    let full = (live(), census(&f));
     for id in &ids {
         f.compact(id);
     }
-    let compact = (
-        per_task(live(), live_before),
-        per_task(census(&f), census_before),
-    );
+    // One pass drops what the cleanup queue still holds for these tasks.
+    let retention = Duration::from_secs(24 * 60 * 60);
+    f.registry.cleanup_finished_at(retention, Instant::now());
+    let compact = (live(), census(&f));
+    // What deleting the tasks frees is what they held. Comparing with the time
+    // before they ran would also count caches that are filled only once.
+    f.registry
+        .cleanup_finished_at(retention, Instant::now() + retention * 2);
+    assert!(!f.registry.has_task_records());
+    let deleted = (live(), census(&f));
+    let per_task = |now: (f64, f64)| {
+        (
+            (now.0 - deleted.0) / TASKS as f64,
+            (now.1 - deleted.1) / TASKS as f64,
+        )
+    };
+    let (full, compact) = (per_task(full), per_task(compact));
     println!(
         "bytes per finished task: full {:.0} live, {:.0} census; compact {:.0} live, {:.0} census",
         full.0, full.1, compact.0, compact.1
@@ -830,6 +831,6 @@ fn a_compact_task_stays_well_under_two_kilobytes() {
     assert!(compact.0 < 2048.0, "{} live bytes per task", compact.0);
     assert!(compact.1 < 2048.0, "{} census bytes per task", compact.1);
     // The census explains most of what is really held, in both forms.
-    assert!(compact.1 > compact.0 * 0.4, "{compact:?}");
+    assert!(compact.1 > compact.0 * 0.6, "{compact:?}");
     assert!(full.1 > full.0 * 0.6, "{full:?}");
 }

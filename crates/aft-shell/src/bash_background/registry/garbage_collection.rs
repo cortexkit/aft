@@ -1111,10 +1111,12 @@ impl BgTaskRegistry {
         cutoff: Instant,
         delete_bundle: &impl Fn(&BgTask) -> std::io::Result<()>,
     ) {
+        // Cleanup must not wait for the task map when it may have nothing to
+        // do. A pass that finds it busy leaves the entries to the next pass.
         let expired = self
             .inner
             .tasks
-            .lock()
+            .try_lock()
             .map(|mut tasks| {
                 tasks.expired_compacted(cutoff, super::super::gc_cursor::GC_ENTRY_BUDGET)
             })
