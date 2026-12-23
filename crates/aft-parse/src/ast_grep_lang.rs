@@ -530,7 +530,7 @@ fn pascal_snippet_selector(pattern: &str) -> Result<String, PatternError> {
 
 fn pre_process_pattern_with_expando<'q>(query: &'q str, expando: char) -> Cow<'q, str> {
     if expando == '$' {
-        // TS, JS, Go: $ is valid in identifiers, no preprocessing needed
+        // TS, JS: $ is valid in identifiers, no preprocessing needed
         return Cow::Borrowed(query);
     }
     // Python, Rust, PHP, and other grammars that reject `$` identifiers:
@@ -578,9 +578,10 @@ impl Language for AstGrepLang {
         builder.build(|src| StrDoc::try_new(src, self.clone()))
     }
 
-    /// Some languages (Python, Rust) don't accept `$` as a valid identifier
-    /// character. We replace `$` with the expando char (`µ`) in meta-variable
-    /// positions so tree-sitter can parse the pattern as valid code.
+    /// Some languages (Python, Rust, Go) don't accept `$` as a valid identifier
+    /// character. We replace `$` with the language's expando char in
+    /// meta-variable positions so tree-sitter can parse the pattern as valid
+    /// code.
     fn pre_process_pattern<'q>(&self, query: &'q str) -> Cow<'q, str> {
         if matches!(self, Self::Nix) {
             // The generic converter is text-blind: it rewrites every `$$$`
@@ -596,20 +597,16 @@ impl Language for AstGrepLang {
 
     fn expando_char(&self) -> char {
         match self {
-            // $ is not a valid identifier char in Python, Rust, C-family, Zig, or C#.
-            // Solidity intentionally allows `$` in identifiers
-            // (`identifier: /[a-zA-Z$_][a-zA-Z0-9$_]*/` in tree-sitter-solidity),
-            // so keep the meta-var sigil as `$` — replacing it with `µ`
-            // breaks pattern parsing (µ is not in the Solidity identifier
-            // character set, so `µNAME` is rejected by the grammar and
-            // meta-vars never bind).
+            // A meta variable binds only where the grammar reads the sigil plus
+            // the name as one identifier. `$` can't start one in these grammars,
+            // and `µ`, a letter in Unicode, can.
             Self::Python
             | Self::Rust
+            | Self::Go
             | Self::C
             | Self::Cpp
             | Self::Cuda
             | Self::Metal
-            | Self::Zig
             | Self::CSharp
             | Self::Java
             | Self::Ruby
@@ -620,10 +617,13 @@ impl Language for AstGrepLang {
             | Self::Perl
             | Self::R
             | Self::ObjC => '\u{00B5}', // µ
-            Self::Pascal | Self::Nix => '_',
-            // $ is valid in TS, JS, Go, Solidity, Groovy, and Vue template identifiers.
-            // Groovy also uses $ inside GStrings, so keeping $ avoids rejecting
-            // literal interpolation patterns while still letting $NAME meta-vars bind.
+            // Identifiers are ASCII-only here, without `$`.
+            Self::Pascal | Self::Nix | Self::Zig => '_',
+            // `$` is valid in TS, JS, Solidity, Groovy, and Vue template
+            // identifiers, and starts a variable in SCSS. Solidity's identifiers
+            // are ASCII-only, so `µ` would not parse there. Groovy also uses `$`
+            // inside GStrings: keeping it lets literal interpolation patterns
+            // match themselves.
             _ => '$',
         }
     }
@@ -668,6 +668,92 @@ impl LanguageExt for AstGrepLang {
 mod tests {
     use super::*;
     use ast_grep_core::tree_sitter::LanguageExt;
+
+    /// For each language: source, a pattern with `$X`, and the text that `$X`
+    /// must capture. The match has no wildcard arm, so a new language doesn't
+    /// compile without its own search.
+    fn meta_variable_sample(lang: &AstGrepLang) -> (&'static str, &'static str, &'static str) {
+        match lang {
+            AstGrepLang::TypeScript | AstGrepLang::Tsx | AstGrepLang::JavaScript => {
+                ("function f() { bar(a); }", "bar($X)", "a")
+            }
+            AstGrepLang::Python => ("def f():\n    bar(a)\n", "bar($X)", "a"),
+            AstGrepLang::Rust => ("fn f() { bar(a); }", "bar($X)", "a"),
+            AstGrepLang::Go => ("package p\nfunc f() { bar(a) }\n", "bar($X)", "a"),
+            AstGrepLang::C | AstGrepLang::ObjC => ("void f(void) { bar(a); }", "bar($X);", "a"),
+            AstGrepLang::Cpp | AstGrepLang::Cuda | AstGrepLang::Metal => {
+                ("void f() { bar(a); }", "bar($X)", "a")
+            }
+            AstGrepLang::Zig => ("fn f() void { bar(a); }", "bar($X)", "a"),
+            AstGrepLang::CSharp | AstGrepLang::Java => {
+                ("class C { void F() { bar(a); } }", "bar($X)", "a")
+            }
+            AstGrepLang::Solidity => (
+                "contract C { function f() public { bar(a); } }",
+                "contract $X { $$$ }",
+                "C",
+            ),
+            AstGrepLang::Scss => (".a { color: red; }", "color: $X;", "red"),
+            AstGrepLang::Vue => ("<template><p>a</p></template>", "<p>$X</p>", "a"),
+            AstGrepLang::Json => ("{\"k\": [true]}", "[$X]", "true"),
+            AstGrepLang::Ruby | AstGrepLang::Lua | AstGrepLang::R | AstGrepLang::Groovy => {
+                ("bar(a)", "bar($X)", "a")
+            }
+            AstGrepLang::Kotlin => ("fun f() { bar(a) }", "bar($X)", "a"),
+            AstGrepLang::Swift => ("func f() { bar(a) }", "bar($X)", "a"),
+            AstGrepLang::Php => ("<?php\nbar(A);\n", "bar($X)", "A"),
+            AstGrepLang::Perl => ("bar(1);", "bar($X)", "1"),
+            AstGrepLang::Pascal => ("procedure F;\nbegin\n  bar(a);\nend;", "bar($X)", "a"),
+            AstGrepLang::Nix => ("{ k = f a; }", "f $X", "a"),
+        }
+    }
+
+    #[test]
+    fn a_meta_variable_binds_in_every_language() {
+        for name in [
+            "typescript",
+            "tsx",
+            "javascript",
+            "python",
+            "rust",
+            "go",
+            "c",
+            "cpp",
+            "cuda",
+            "metal",
+            "zig",
+            "csharp",
+            "solidity",
+            "scss",
+            "vue",
+            "json",
+            "java",
+            "ruby",
+            "kotlin",
+            "swift",
+            "php",
+            "lua",
+            "perl",
+            "pascal",
+            "r",
+            "groovy",
+            "objc",
+            "nix",
+        ] {
+            let lang = AstGrepLang::from_str(name).unwrap();
+            let (source, pattern, expected) = meta_variable_sample(&lang);
+            let compiled = lang
+                .compile_pattern(pattern)
+                .unwrap_or_else(|error| panic!("{name}: {pattern} must compile: {error}"));
+            let grep = lang.ast_grep(source);
+            let captured: Vec<String> = grep
+                .root()
+                .find_all(&compiled)
+                .filter_map(|found| Some(found.get_env().get_match("X")?.text().to_string()))
+                .collect();
+            assert_eq!(captured, [expected], "{name}: {pattern}");
+        }
+    }
 
     #[test]
     fn nix_binding_search_tolerates_quotes_nested_in_interpolation() {
