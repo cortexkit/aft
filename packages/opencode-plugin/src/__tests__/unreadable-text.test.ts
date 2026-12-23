@@ -537,6 +537,11 @@ test.each([
   "git {stash,} $x",
   "git $'st\\x61sh' $x",
   "$'\\147it' stash $x",
+  "X=1 bash -c '/usr/bin/gi? stash $x'",
+  "echo 'git {stash,list} $x' | $sh",
+  "cat > a.sh <<'E'\n/usr/bin/gi? stash\nE\nsh a.sh",
+  "cat > a.sh <<'E'\ngit $'st\\x61sh'\nE\nsh a.sh",
+  "find . -exec {git,stash} \\; $x",
 ])("a name that the shell makes keeps the question: %s", (command: string) => {
   expect(unreadableShellPatterns(command)).toEqual([]);
 });

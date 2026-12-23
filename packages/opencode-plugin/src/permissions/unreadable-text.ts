@@ -257,6 +257,8 @@ type CommandWords = {
   gitSubcommands: Set<number>;
   /** The last character of the command of each word. */
   commandEnds: Map<number, number>;
+  /** The reading is in a quoted value, which is often a pattern for a search and not a script. */
+  inValue?: boolean;
   /** The line ends in quoted words. */
   quotedLineEnds: Set<number>;
   /** The first character of each word of such a command, up to the first word with a line end. */
@@ -927,12 +929,20 @@ function addDoubts(words: readonly Word[], found: CommandWords): void {
   }
 }
 
+/** In a quoted value or a body, many texts are not scripts. There, only these names are certainly patterns. */
+const CLEAR_PATTERN = /^(?:\{[\w./-]+(?:,[\w./-]*)+\}|[\w./~-]*\/s?bin\/[^\s/]+)$/;
 /** Whether a pattern or braces give the name of the program or of the Git subcommand. */
-function hasPatternName(words: readonly Word[]): boolean {
+function hasPatternName(words: readonly Word[], inValue: boolean): boolean {
   const { index } = programAt(words);
   const program = words[index];
   if (!program || SHELL_SYNTAX.test(program.text)) return false;
-  if (basename(program.text) !== "git") return isPattern(program);
+  if (basename(program.text) === "find") {
+    return words.some(
+      (word, at) => /^-(?:exec|ok)/.test(words[at - 1]?.text ?? "") && isPattern(word),
+    );
+  }
+  if (basename(program.text) !== "git")
+    return isPattern(program) && (!inValue || CLEAR_PATTERN.test(program.text));
   const operand = words.slice(index + 1).find(({ text }) => !text.startsWith("-"));
   return operand !== undefined && isPattern(operand);
 }
@@ -1067,6 +1077,7 @@ function readValue(chars: readonly Char[], found: CommandWords, looseBody: boole
     source: sourceOf(chars),
     commandEnds: new Map(),
     doubts: new Set() as CommandWords["doubts"],
+    inValue: true,
   };
   readScript(chars, { ...found, ...value }, looseBody);
   found.values.push(value);
@@ -1178,7 +1189,8 @@ function readText(chars: readonly Char[], found: CommandWords): void {
     if (hidesFolders(plain)) found.doubts.add("unread");
     // A quoted script is read with its decoded letters.
     const decoded = plain.some((word) => word.decoded && !/\s/.test(word.text));
-    if (!looseBody && !label && (decoded || hasPatternName(plain))) found.doubts.add("pattern");
+    const inValue = found.inValue === true || looseBody === true;
+    if (!label && (decoded || hasPatternName(plain, inValue))) found.doubts.add("pattern");
     const end = words.flatMap((word) => word.chars).at(-1)?.at;
     const long = words.findIndex((word) => word.text.includes("\n"));
     for (const [at, word] of words.entries()) {
@@ -1233,8 +1245,7 @@ export function commandWords(command: string): CommandWords {
     }
     if (!runsText) continue;
     found.sources.push(value);
-    // A value is often a pattern for a search, not a script.
-    for (const doubt of value.doubts) if (doubt !== "pattern") found.doubts.add(doubt);
+    for (const doubt of value.doubts) found.doubts.add(doubt);
   }
   const replacesProgram = PROGRAM_FOLDER.test(shellText) && MAKES_PROGRAM.test(shellText);
   const defines = [shellText, ...found.sources.map(({ source }) => source.text)].some((text) =>
