@@ -1850,12 +1850,12 @@ mod tests {
             .unwrap()
             .is_symlink());
 
+        let legacy_name = legacy_dir.file_name().unwrap().to_string_lossy();
         let leftover: Vec<_> = std::fs::read_dir(temp.path())
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
             .filter(|name| {
-                name.starts_with("aft-checkout-gate-")
-                    && name != legacy_dir.file_name().unwrap().to_string_lossy()
+                name.starts_with("aft-checkout-gate-") && name.as_str() != legacy_name.as_str()
             })
             .collect();
         assert!(
