@@ -3046,6 +3046,8 @@ fn grants_allow_paths_refuse_folders_that_differ_per_process() {
         PathBuf::from("/proc/self/cwd"),
         PathBuf::from("/dev/fd"),
         me.join("cwd"),
+        // It holds the folders of all processes.
+        PathBuf::from("/proc"),
     ] {
         let raw = json!([{"path":path,"mode":"read"}]);
         for caller in [&head, &worker] {

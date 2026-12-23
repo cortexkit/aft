@@ -8,7 +8,7 @@ use super::super::{
 };
 use super::{
     basename, command_parts, expanded_text, joined_path, literal_path_target, path_arg_target,
-    path_args, program_name, resolve_physical, ExecutableNames, Part, PathArgTarget,
+    path_args, program_name, resolve_physical, ExecutableNames, Part, PathArgTarget, ProcessPath,
 };
 
 /// A word a file command reads as a path.
@@ -18,6 +18,8 @@ pub(super) enum PathWord<'a> {
     Raw(&'a str),
     /// A path after quote removal, taken from an option word.
     Literal(String),
+    /// Like `Literal`, for a path the command uses only as a folder.
+    Folder(String),
     /// A path in an option word the scan can't separate.
     Unknown,
 }
@@ -26,7 +28,7 @@ impl PathWord<'_> {
     pub(super) fn literal_absolute_target(&self) -> PathArgTarget {
         match self {
             Self::Raw(raw) => super::unreadable_paths::literal_word_target(raw),
-            Self::Literal(text) => literal_path_target(text, None),
+            Self::Literal(_) | Self::Folder(_) => self.target(None),
             Self::Unknown => PathArgTarget::None,
         }
     }
@@ -35,6 +37,13 @@ impl PathWord<'_> {
         match self {
             Self::Raw(raw) => path_arg_target(raw, cwd),
             Self::Literal(text) => literal_path_target(text, cwd),
+            Self::Folder(text) => match literal_path_target(text, cwd) {
+                PathArgTarget::Paths(paths, process) => PathArgTarget::Paths(
+                    paths,
+                    process.into_iter().map(ProcessPath::whole).collect(),
+                ),
+                target => target,
+            },
             Self::Unknown => PathArgTarget::RelativeToUnknown,
         }
     }
@@ -147,11 +156,12 @@ pub(super) fn file_operands<'a>(
                         } else {
                             kind
                         };
-                        add(
-                            PathWord::Literal(destination.clone()),
-                            Write,
-                            destination_kind,
-                        );
+                        let word = if reading.folder.is_some() || sources.len() > 1 {
+                            PathWord::Folder
+                        } else {
+                            PathWord::Literal
+                        };
+                        add(word(destination.clone()), Write, destination_kind);
                     } else {
                         unresolved = true;
                         if kind == Subtree {
@@ -167,7 +177,7 @@ pub(super) fn file_operands<'a>(
                 for word in generic() {
                     let unresolved = match &word {
                         PathWord::Raw(raw) => crate::bash_parse::decode_literal_word(raw).is_none(),
-                        PathWord::Literal(_) => false,
+                        PathWord::Literal(_) | PathWord::Folder(_) => false,
                         PathWord::Unknown => true,
                     };
                     if unresolved {
@@ -190,7 +200,7 @@ pub(super) fn file_operands<'a>(
 pub(super) fn copy_path(word: &str, cwd: Option<&Path>) -> Result<Option<PathBuf>, ()> {
     match path_arg_target(word, cwd) {
         PathArgTarget::Path(path) => Ok(Some(path)),
-        PathArgTarget::Paths(_) | PathArgTarget::RelativeToUnknown => Err(()),
+        PathArgTarget::Paths(..) | PathArgTarget::RelativeToUnknown => Err(()),
         PathArgTarget::Dynamic | PathArgTarget::None => Ok(None),
     }
 }
