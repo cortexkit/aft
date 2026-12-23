@@ -200,6 +200,26 @@ fn a_cd_with_parent_steps_asks_for_the_folder_it_enters() {
     );
 }
 
+/// The line removes the folder that the shortened path names, so the `cd`
+/// may go through the link instead.
+#[test]
+fn a_cd_to_a_folder_the_line_removes_asks_for_the_process_folder() {
+    let (_temp, project) = linked_project();
+    std::fs::create_dir(project.join("dd")).unwrap();
+    let scan = |line: &str| super::scan::scan_with_project_root(line, &project, &project);
+    let kept = scan("cd me/../dd && cat f");
+    assert!(!unknown_cwd(&kept), "{kept:?}");
+    assert_asks(
+        &[(
+            "rm -rf dd; cd me/../dd && cat f",
+            "/proc/self",
+            Subtree,
+            Write,
+        )],
+        scan,
+    );
+}
+
 /// Through a symlink, on disk or made by the line, the ask is for the
 /// process folder with the part of the path behind the link.
 #[test]
@@ -328,6 +348,18 @@ fn a_pattern_asks_for_each_place_it_matches() {
     // The scope is not wider than the matches.
     let asks = scan("cat m*/environ");
     assert_eq!(targets(&asks).count(), 1, "{asks:?}");
+}
+
+/// The listing of a pattern is kept for the rest of the line. Its process
+/// folders must come back with it, or the write of the second command is lost.
+#[test]
+fn a_pattern_written_twice_keeps_its_process_folder() {
+    let (_temp, project) = linked_project();
+    let scan = |line: &str| super::scan::scan_with_project_root(line, &project, &project);
+    assert_asks(
+        &[("cat m*/passw*; rm m*/passw*", "/proc/self", Subtree, Write)],
+        scan,
+    );
 }
 
 /// A pattern looks up the names of its fixed part. The folders it finds from
