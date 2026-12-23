@@ -126,6 +126,7 @@ struct KeptFlags {
     descendant_sampling_started: bool,
     root_reclaim_group_unowned: bool,
     remote_launch_ready: bool,
+    #[cfg(unix)]
     runon_launch_published: bool,
     output_rendered: bool,
 }
@@ -173,6 +174,7 @@ impl CompactTask {
                 descendant_sampling_started: state.descendant_sampling_started,
                 root_reclaim_group_unowned: state.root_reclaim_group_unowned,
                 remote_launch_ready: task.remote_launch_ready.load(Ordering::Acquire),
+                #[cfg(unix)]
                 runon_launch_published: task
                     .runon_launch_state
                     .get_mut()
