@@ -37,7 +37,6 @@ import { tool } from "@opencode-ai/plugin";
 import { trackBgTask } from "../bg-notifications.js";
 import { remoteRunsOffered, resolveBashConfig, toolEnabled } from "../config.js";
 import { flushLog, sessionLog } from "../logger.js";
-import { withArgumentDescriptions } from "../argument-schemas.js";
 import { v1BashRestrictions } from "../permissions/bash-policy.js";
 import { tagUnreadableCommand } from "../permissions/unreadable.js";
 import { resolveIsSubagent, resolveSubagentStatus } from "../shared/subagent-detect.js";
@@ -452,13 +451,11 @@ export function createBashTool(
         .replaceAll(`\n\n${BASH_RUNON_GUIDANCE}`, "");
     },
     get args() {
-      return withArgumentDescriptions({
-        args: {
-          ...args,
-          ...(remoteRuns() ? runonArg : {}),
-          ...(localSecrets() ? sudoArg : {}),
-        } as ToolDefinition["args"],
-      }).args;
+      return {
+        ...args,
+        ...(remoteRuns() ? runonArg : {}),
+        ...(localSecrets() ? sudoArg : {}),
+      } as ToolDefinition["args"];
     },
     execute: async (args, context) => {
       if (args.escape_sandbox !== undefined) {

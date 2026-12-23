@@ -5,7 +5,6 @@ import {
   prepareCanonicalPathArguments,
 } from "@cortexkit/aft-bridge";
 import type { ToolDefinition } from "@opencode-ai/plugin";
-import { withArgumentDescriptions } from "./argument-schemas.js";
 
 function bareToolName(toolName: string): string {
   return toolName.startsWith("aft_") ? toolName.slice(4) : toolName;
@@ -71,7 +70,8 @@ function preserveDisplayFilePathAlias(
   }
 }
 
-function prepareToolMap(
+/** Attach raw-argument preparation to each tool, once per executor. */
+export function prepareToolMap(
   tools: Record<string, ToolDefinition>,
   preparation: OpenCodeArgumentPreparation = {},
 ): Record<string, ToolDefinition> {
@@ -89,15 +89,3 @@ function prepareToolMap(
   }
   return tools;
 }
-
-/** Normalize tool definitions and attach raw-argument preparation. */
-export function normalizeToolMap(
-  tools: Record<string, ToolDefinition>,
-  preparation: OpenCodeArgumentPreparation = {},
-): Record<string, ToolDefinition> {
-  for (const def of Object.values(tools)) withArgumentDescriptions(def);
-  return prepareToolMap(tools, preparation);
-}
-
-/** Attach argument preparation without changing emitted schema metadata. */
-export { prepareToolMap };
