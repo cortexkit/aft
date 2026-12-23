@@ -639,8 +639,11 @@ impl LaunchContext {
             denial: None,
             provisioned: false,
         };
-        let registration = self.service.register_accepted_policy_with(WriteWait::Mint);
-        let (snapshot, desired) = match registration {
+        let mut registration = self.service.register_accepted_policy_with(WriteWait::Mint);
+        if matches!(registration, Ok(None)) && self.learn_who_decides(started) {
+            registration = self.service.register_accepted_policy_with(WriteWait::Mint);
+        }
+        let (mut snapshot, desired) = match registration {
             Ok(Some(value)) => value,
             Ok(None) => {
                 if let Ok(Some(old)) = self.service.store.latest_policy() {
@@ -713,7 +716,22 @@ impl LaunchContext {
                     }
                     self.service.refresh_owners(&reply, agent, deadline).await;
                     let reply = facade_reply(&reply);
-                    match crate::gh_shim::live_owners::for_daemon().view() {
+                    let view = crate::gh_shim::live_owners::for_daemon().view();
+                    let mut desired = desired;
+                    if view.is_live() != snapshot.is_built_in() {
+                        // The answers above changed who decides, and with it
+                        // the list this command starts under.
+                        (snapshot, desired) = self
+                            .service
+                            .register_accepted_policy_with(WriteWait::Mint)?
+                            .ok_or_else(|| {
+                                Refusal::new(
+                                    Code::AuthorityUnavailable,
+                                    "current_manifest_unverifiable",
+                                )
+                            })?;
+                    }
+                    match view {
                         OwnerView::SignedList => {
                             parse_bindings(&desired, &reply, agent, &self.seed.session)
                         }
@@ -735,11 +753,41 @@ impl LaunchContext {
         }
         prepared
     }
+
+    /// Ask Service Connections whether it decides who owns a repository, on a
+    /// computer without a signed list. Nothing else connects to it there, so a
+    /// computer would never learn that the built-in list is in force. Only asked
+    /// where the shim is switched on, and at most once a minute while no answer
+    /// comes. Returns whether the built-in list decides now.
+    fn learn_who_decides(&self, started: Instant) -> bool {
+        if !crate::gh_shim::manifest_sync::shim_switched_on()
+            || tokio::runtime::Handle::try_current().is_ok()
+        {
+            return false;
+        }
+        let handle = self
+            .service
+            .runtime
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+            .map(|runtime| runtime.handle.clone());
+        let (Some(handle), Some(relay)) = (handle, self.service.relay()) else {
+            return false;
+        };
+        handle.block_on(async {
+            let deadline = tokio::time::Instant::now()
+                + Duration::from_secs(6).saturating_sub(started.elapsed());
+            relay.describe_first(deadline).await;
+        });
+        crate::gh_shim::live_owners::for_daemon().view().is_live()
+    }
 }
 
 impl Service {
-    /// Observe only a manifest already accepted by the shim. The shim owns its
-    /// JSON records; the daemon independently verifies them before writing aft.db.
+    /// The policy in force: the built-in list, or a manifest already accepted by
+    /// the shim. The shim owns its JSON records of the latter; the daemon
+    /// independently verifies them before writing aft.db.
     pub(crate) fn register_accepted_policy(
         &self,
     ) -> Result<Option<(PolicySnapshot, BTreeMap<String, String>)>, Refusal> {

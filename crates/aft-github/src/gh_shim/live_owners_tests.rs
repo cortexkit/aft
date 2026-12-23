@@ -80,7 +80,7 @@ fn the_live_owners_replace_only_the_resolved_list_never_a_stored_one() {
     };
     let resolved = |paths: &StatePaths| {
         let ManifestResolution::Active(manifest) = resolve_manifest(paths, now) else {
-            panic!("the signed list stays active");
+            panic!("a list is active");
         };
         (manifest.owner_source, manifest.bindings)
     };
@@ -103,12 +103,9 @@ fn the_live_owners_replace_only_the_resolved_list_never_a_stored_one() {
     let (_, captured, _) = capture_speech_policy_at(paths).unwrap().unwrap();
     assert_eq!(captured, signed.1);
 
-    // A damaged list is explained from its last valid copy, with live owners.
+    // A damaged signed list means nothing here: the built-in list decides.
     fs::write(&paths.manifest, "damaged").unwrap();
-    let ManifestResolution::Regressed { manifest, .. } = resolve_manifest(paths, now) else {
-        panic!("a damaged list regresses");
-    };
-    assert_eq!((manifest.owner_source, manifest.bindings), live);
+    assert_eq!(resolved(paths), live);
     forget_for_test(&paths.root);
 }
 

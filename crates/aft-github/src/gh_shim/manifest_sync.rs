@@ -644,6 +644,16 @@ impl Worker {
     }
 }
 
+/// Whether a route or a shell with the shim switched on came to this daemon
+/// connection.
+pub(crate) fn shim_switched_on() -> bool {
+    ATTACHED_WORKER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .upgrade()
+        .is_some_and(|worker| worker.is_active())
+}
+
 #[doc(hidden)]
 pub fn activate_for_launch() {
     let worker = ATTACHED_WORKER

@@ -1353,10 +1353,14 @@ async fn post_captured_inner(
         .policy
         .as_ref()
         .ok_or_else(|| Refusal::new(Code::AuthorityUnavailable, "start_policy_missing"))?;
-    let (current, desired) = service
-        .register_accepted_policy()?
-        .ok_or_else(|| Refusal::new(Code::AuthorityUnavailable, "current_manifest_unverifiable"))?;
-    let policy_generation = service.store.advance_policy(&current)?;
+    let policy_in_force = || {
+        let (current, desired) = service.register_accepted_policy()?.ok_or_else(|| {
+            Refusal::new(Code::AuthorityUnavailable, "current_manifest_unverifiable")
+        })?;
+        let generation = service.store.advance_policy(&current)?;
+        Ok::<_, Refusal>((current, desired, generation))
+    };
+    let (mut current, mut desired, mut policy_generation) = policy_in_force()?;
     let invocation: crate::gh_shim_speech::invocation::Invocation = serde_json::from_value(
         params
             .get("invocation")
@@ -1365,8 +1369,17 @@ async fn post_captured_inner(
     )
     .map_err(|_| invalid("invocation_decode"))?;
     let owners = crate::gh_shim::live_owners::for_daemon();
-    let live = owners.view().is_live();
-    crate::gh_shim::validate_speech_policy_for(start, &current, request, &invocation, !live)?;
+    let check_policy = |current: &crate::gh_shim_speech::model::PolicySnapshot| {
+        let signed_owner = !current.is_built_in();
+        crate::gh_shim::validate_speech_policy_for(
+            start,
+            current,
+            request,
+            &invocation,
+            signed_owner,
+        )
+    };
+    check_policy(&current)?;
     let repo = request
         .get("repository")
         .and_then(Value::as_str)
@@ -1398,12 +1411,16 @@ async fn post_captured_inner(
     service
         .refresh_owners(&reply, launch_agent, probe_deadline)
         .await;
-    let current_bindings = match owners.view() {
+    let view = owners.view();
+    if view.is_live() != current.is_built_in() {
+        // Service Connections took the decision over, or gave it back, during
+        // this write. The other list must allow the write, too.
+        (current, desired, policy_generation) = policy_in_force()?;
+        check_policy(&current)?;
+    }
+    let live = current.is_built_in();
+    let current_bindings = match view {
         crate::gh_shim::live_owners::OwnerView::SignedList => {
-            if live {
-                // Service Connections gave the decision back during this write.
-                crate::gh_shim::validate_speech_policy(start, &current, request, &invocation)?;
-            }
             crate::gh_shim_speech::service::parse_bindings(
                 &desired,
                 &facade_reply(&reply),
@@ -1518,6 +1535,9 @@ async fn post_captured_inner(
             foreground,
         )?;
         let send = || {
+            if owners.view().is_live() != live {
+                return Err(Refusal::new(Code::AuthorityUnavailable, "policy_changed"));
+            }
             for (role, scope) in launch.required_scopes() {
                 let origin = if role == ScopeRole::Head {
                     launch.head_origin.as_ref()

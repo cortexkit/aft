@@ -74,28 +74,32 @@ pub(super) fn manifest_acceptance_lock(
 }
 
 pub(super) fn resolve_manifest(paths: &StatePaths, now: u64) -> ManifestResolution {
-    resolve(paths, load_manifest(paths, now), &live_owners::view(paths))
+    match command_list::in_force(&live_owners::view(paths)) {
+        Some(manifest) => ManifestResolution::Active(manifest),
+        None => resolve(paths, load_manifest(paths, now)),
+    }
 }
 
 pub(super) fn resolve_with_basis(
     paths: &StatePaths,
     now: u64,
 ) -> (ManifestResolution, DecisionBasis) {
-    let mut basis = DecisionBasis::default();
-    let result = accept(paths, now, Some(&mut basis)).map(|verified| verified.manifest);
     let owners = live_owners::view(paths);
-    basis.live_owners = owners.decision_basis();
-    (resolve(paths, result, &owners), basis)
+    let mut basis = DecisionBasis {
+        live_owners: owners.decision_basis(),
+        ..DecisionBasis::default()
+    };
+    if let Some(manifest) = command_list::in_force(&owners) {
+        // The built-in list can't change while this process runs, and a signed
+        // list or its key may change without a meaning for this command.
+        return (ManifestResolution::Active(manifest), basis);
+    }
+    let result = accept(paths, now, Some(&mut basis)).map(|verified| verified.manifest);
+    (resolve(paths, result), basis)
 }
 
-/// The live owners are applied here, after every signature, version and
-/// rollback check and after everything that is stored as the signed list.
-fn resolve(
-    paths: &StatePaths,
-    result: Result<Manifest, ManifestProblem>,
-    owners: &live_owners::OwnerView,
-) -> ManifestResolution {
-    let mut resolution = match result {
+fn resolve(paths: &StatePaths, result: Result<Manifest, ManifestProblem>) -> ManifestResolution {
+    match result {
         Ok(manifest) => ManifestResolution::Active(manifest),
         Err(ManifestProblem::Missing | ManifestProblem::NoTrustRoot) => ManifestResolution::Dormant,
         Err(problem) => match read_last_valid_manifest(paths) {
@@ -105,11 +109,5 @@ fn resolve(
             },
             None => ManifestResolution::Invalid(problem),
         },
-    };
-    if let ManifestResolution::Active(manifest) | ManifestResolution::Regressed { manifest, .. } =
-        &mut resolution
-    {
-        owners.apply(manifest);
     }
-    resolution
 }

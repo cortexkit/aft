@@ -44,6 +44,8 @@ mod api_rules;
 mod bypass_audit;
 mod cache_delete;
 mod captured_dispatch;
+#[doc(hidden)]
+pub mod command_list;
 mod enable_gate;
 mod environment_admin;
 pub(crate) mod governed_state;
@@ -72,6 +74,7 @@ mod rename_guard;
 mod repo_scope;
 mod rung_cache;
 mod secret_list;
+mod speech_policy;
 mod thread_target;
 mod ticket_repository;
 #[doc(hidden)]
@@ -98,6 +101,13 @@ use captured_dispatch::run_captured_protected;
 use captured_dispatch::{captured_plan, captured_rung_refusal};
 use repo_scope::{canonical_repository_key, valid_repository_component};
 use rung_cache::{load_rung_record, write_rung_record_silently, RungRecord, RungRecordProvenance};
+pub(crate) use speech_policy::{
+    capture_speech_policy, speech_start_classification, validate_speech_policy_for,
+};
+#[cfg(test)]
+use speech_policy::{
+    capture_speech_policy_at, validate_speech_policy, verified_speech_manifest_at,
+};
 
 use prefrontal_route::select_route_holder;
 use thread_target::{governed_thread_target, invalid_thread_target, thread_url_repository};
@@ -1059,10 +1069,9 @@ fn run_with_native(
                     .unwrap_or(GOVERNANCE_UNAVAILABLE_TEXT);
                 refuse_governance_unavailable(&paths, &agent_binding, now, refusal_text)
             }
-            GovernanceDisposition::Unclassified { manifest_version } => refuse(
-                RefusalCode::Unclassified,
-                &unclassified_refusal_text(args, manifest_version),
-            ),
+            GovernanceDisposition::Unclassified { text } => {
+                refuse(RefusalCode::Unclassified, &text)
+            }
             GovernanceDisposition::Destructive => refuse_destructive(),
             GovernanceDisposition::Delegate | GovernanceDisposition::Ready => {
                 if let Some(status) = captured_now() {
@@ -1223,8 +1232,7 @@ where
                 return dispatch_operator_row_admin(
                     args,
                     &tuple,
-                    manifest.manifest_version,
-                    &manifest.detectors,
+                    manifest,
                     paths,
                     now,
                     delegate_to_upstream,
@@ -1342,7 +1350,7 @@ where
         }
         Classification::Unclassified => refuse(
             RefusalCode::Unclassified,
-            &unclassified_refusal_text(args, manifest.manifest_version),
+            &command_list::texts::undeclared(args, manifest),
         ),
         Classification::Destructive => refuse_destructive(),
     }
@@ -1365,8 +1373,7 @@ use native_guard::{operator_bypass_requested, refuse_bypass_bot_credentials};
 fn dispatch_operator_row_admin<F>(
     args: &[OsString],
     tuple: &str,
-    manifest_version: u64,
-    detectors: &Detectors,
+    manifest: &Manifest,
     paths: &StatePaths,
     now: u64,
     delegate_to_upstream: F,
@@ -1374,6 +1381,7 @@ fn dispatch_operator_row_admin<F>(
 where
     F: FnOnce(&[OsString]) -> i32,
 {
+    let detectors = &manifest.detectors;
     let row_text = match tuple {
         "pr edit" => LabelTarget::PullRequest.row_text(),
         _ => OPERATOR_LABEL_CREATE_ROW_TEXT,
@@ -1381,9 +1389,7 @@ where
     if !operator_bypass_requested() {
         return refuse(
             RefusalCode::Unclassified,
-            &format!(
-                "verb \"{tuple}\" has no bot-speech route in manifest {manifest_version}; {row_text}"
-            ),
+            &command_list::texts::no_bot_route(tuple, row_text, manifest),
         );
     }
     match tuple {
@@ -1983,8 +1989,14 @@ where
     let mut unavailable = Vec::new();
 
     let manifest_line = match &manifest {
+        ManifestResolution::Active(manifest) if manifest.is_built_in() => {
+            command_list::texts::AUTH_STATUS_LINE.to_string()
+        }
         ManifestResolution::Active(manifest) => {
-            format!("version {}, signature verified", manifest.manifest_version)
+            format!(
+                "Routing manifest: version {}, signature verified",
+                manifest.manifest_version
+            )
         }
         ManifestResolution::Regressed { manifest, problem } => {
             unavailable.push(format!(
@@ -1992,7 +2004,7 @@ where
                 problem.status_label()
             ));
             format!(
-                "failed verification: {} (last valid version {} is cached)",
+                "Routing manifest: failed verification: {} (last valid version {} is cached)",
                 problem.status_label(),
                 manifest.manifest_version
             )
@@ -2002,7 +2014,10 @@ where
                 "Governed writes unavailable: the installed routing manifest failed verification ({})",
                 problem.status_label()
             ));
-            format!("failed verification: {}", problem.status_label())
+            format!(
+                "Routing manifest: failed verification: {}",
+                problem.status_label()
+            )
         }
         ManifestResolution::Dormant => unreachable!("a dormant shim passes auth status through"),
     };
@@ -2045,7 +2060,7 @@ where
         repository.as_deref().unwrap_or("none")
     ));
     text.push_str(&format!("  {identity_line}\n"));
-    text.push_str(&format!("  - Routing manifest: {manifest_line}\n"));
+    text.push_str(&format!("  - {manifest_line}\n"));
     text.push_str(&format!("  - Governed routing: {routing_line}\n"));
     // Reads are classified mechanical and handed to the real `gh` unchanged
     // (see `classify` and `is_unbound_safe`), so they use whatever login the
@@ -2604,7 +2619,7 @@ enum GovernanceDisposition {
     Delegate,
     Ready,
     Unavailable(AgentBinding),
-    Unclassified { manifest_version: u64 },
+    Unclassified { text: String },
     Destructive,
 }
 
@@ -2612,7 +2627,7 @@ fn structural_governance_disposition(
     determination: &RungDetermination,
     classification: &Classification,
     agent_binding: Option<AgentBinding>,
-    manifest_version: u64,
+    undeclared_text: impl FnOnce() -> String,
 ) -> GovernanceDisposition {
     if determination.operator_disabled || matches!(classification, Classification::Mechanical) {
         return GovernanceDisposition::Delegate;
@@ -2628,7 +2643,9 @@ fn structural_governance_disposition(
         Classification::Governed { .. } | Classification::Admin { .. } => {
             GovernanceDisposition::Unavailable(agent_binding)
         }
-        Classification::Unclassified => GovernanceDisposition::Unclassified { manifest_version },
+        Classification::Unclassified => GovernanceDisposition::Unclassified {
+            text: undeclared_text(),
+        },
         Classification::Destructive => GovernanceDisposition::Destructive,
         Classification::Mechanical => GovernanceDisposition::Delegate,
     }
@@ -2676,12 +2693,9 @@ fn non_r3_governance_disposition(
     // unmanifested public repositories keep the R1 fast path for mechanical
     // reads; only a verb that could refuse pays the subprocess latency.
     let agent_binding = governing_binding(&classification, manifest, target, cwd);
-    structural_governance_disposition(
-        determination,
-        &classification,
-        agent_binding,
-        manifest.manifest_version,
-    )
+    structural_governance_disposition(determination, &classification, agent_binding, || {
+        command_list::texts::undeclared(args, manifest)
+    })
 }
 
 fn determine_rung(
@@ -3385,7 +3399,7 @@ struct Manifest {
     bindings: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     worker_reads: Vec<TupleDecl>,
-    /// Who decided `bindings`. Never part of the signed or stored list.
+    /// Who decided `bindings`, and with it which list this is. Never stored.
     #[serde(skip)]
     owner_source: live_owners::OwnerSource,
 }
@@ -4556,131 +4570,6 @@ fn attach_invocation(
     Ok(request)
 }
 
-type CapturedSpeechPolicy = (
-    crate::gh_shim_speech::model::PolicySnapshot,
-    BTreeMap<String, String>,
-    u64,
-);
-
-pub(crate) fn capture_speech_policy(
-) -> Result<Option<CapturedSpeechPolicy>, crate::gh_shim_speech::Refusal> {
-    capture_speech_policy_at(&StatePaths::from_process().for_daemon())
-}
-
-fn capture_speech_policy_at(
-    paths: &StatePaths,
-) -> Result<Option<CapturedSpeechPolicy>, crate::gh_shim_speech::Refusal> {
-    use crate::gh_shim_speech::{Code, Refusal};
-    use sha2::Digest;
-    if !paths.manifest.exists()
-        && !paths.last_valid_manifest.exists()
-        && !paths.version_high_water.exists()
-    {
-        return Ok(None);
-    }
-    let high: VersionHighWater = fs::read(&paths.version_high_water)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .filter(|high: &VersionHighWater| high.newest_accepted_version > 0)
-        .ok_or_else(|| Refusal::new(Code::PolicyDenied, "manifest_rollback"))?;
-    let accepted: LastValidManifest = fs::read(&paths.last_valid_manifest)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .ok_or_else(|| Refusal::new(Code::AuthorityUnavailable, "current_manifest_unverifiable"))?;
-    let bytes = accepted.signed_envelope;
-    let current = fs::read(&paths.manifest)
-        .map_err(|_| Refusal::new(Code::AuthorityUnavailable, "current_manifest_unverifiable"))?;
-    let manifest = verified_speech_manifest_at(&bytes, paths)
-        .map_err(|_| Refusal::new(Code::AuthorityUnavailable, "current_manifest_unverifiable"))?;
-    if manifest.manifest_version != high.newest_accepted_version {
-        return Err(Refusal::new(Code::PolicyDenied, "manifest_rollback"));
-    }
-    if bytes != current
-        || serde_json::to_value(&accepted.manifest).ok() != serde_json::to_value(&manifest).ok()
-    {
-        return Err(Refusal::new(
-            Code::AuthorityUnavailable,
-            "current_manifest_unverifiable",
-        ));
-    }
-    Ok(Some((
-        crate::gh_shim_speech::model::PolicySnapshot {
-            artifact_id: manifest.artifact_id.clone(),
-            version: manifest.manifest_version,
-            digest: sha2::Sha256::digest(&bytes).to_vec(),
-            signed_envelope: bytes,
-        },
-        manifest.bindings,
-        high.newest_accepted_version,
-    )))
-}
-
-fn verified_speech_manifest_at(
-    bytes: &[u8],
-    paths: &StatePaths,
-) -> Result<Manifest, crate::gh_shim_speech::Refusal> {
-    let invalid = |check| {
-        crate::gh_shim_speech::snapshot_invalid(
-            "gh_shim::verified_speech_manifest",
-            check,
-            json!({"envelope_bytes": bytes.len()}),
-        )
-    };
-    let envelope: SignedManifest =
-        serde_json::from_slice(bytes).map_err(|_| invalid("envelope_json"))?;
-    if envelope.artifact_id != MANIFEST_ARTIFACT_ID {
-        return Err(invalid("artifact_id"));
-    }
-    if envelope.envelope_version != ENVELOPE_VERSION {
-        return Err(invalid("envelope_version"));
-    }
-    let pin = trust_root::read(paths).map_err(|_| invalid("envelope_verification"))?;
-    let verified =
-        verify_manifest_envelope(&envelope, &pin).map_err(|_| invalid("envelope_verification"))?;
-    let manifest = verified.manifest;
-    manifest
-        .validate()
-        .map_err(|_| invalid("manifest_validation"))?;
-    if manifest.schema_floor < SCHEMA_FLOOR {
-        return Err(invalid("schema_floor"));
-    }
-    if manifest.issued_at_unix_secs > unix_seconds() + ISSUED_AT_FUTURE_SKEW.as_secs() {
-        return Err(invalid("issued_at_in_future"));
-    }
-    Ok(manifest)
-}
-
-pub(crate) fn speech_start_classification(
-    snapshot: &crate::gh_shim_speech::model::PolicySnapshot,
-    args: &[OsString],
-) -> Result<bool, crate::gh_shim_speech::Refusal> {
-    use sha2::Digest;
-    let paths = StatePaths::from_process();
-    let mut manifest = verified_speech_manifest_at(&snapshot.signed_envelope, &paths)?;
-    live_owners::view(&paths).apply(&mut manifest);
-    if snapshot.version != manifest.manifest_version
-        || snapshot.artifact_id != manifest.artifact_id
-        || snapshot.digest.as_slice() != sha2::Sha256::digest(&snapshot.signed_envelope).as_slice()
-    {
-        return Err(crate::gh_shim_speech::Refusal::new(
-            crate::gh_shim_speech::Code::PolicyDenied,
-            "manifest_rollback",
-        ));
-    }
-    Ok(!matches!(
-        classify(args, &manifest, current_platform()),
-        Classification::Mechanical
-    ) || unbound_write(
-        args,
-        &manifest,
-        current_platform(),
-        &TargetRepository::from_invocation(args),
-        &std::env::current_dir().unwrap_or_default(),
-    )
-    .is_some()
-        || operator_credential_use(args).is_some())
-}
-
 fn mutation_semantics(request: &GovernedRequest) -> Value {
     json!({"action":request.action,"repository":request.repository,"target":request.target,"body":request.body,"edit_last":request.edit_last,"author_scope":request.author_scope})
 }
@@ -4760,94 +4649,6 @@ fn wire_mutation_semantics(request: &Value) -> Option<Value> {
     Some(
         json!({"action":action,"repository":object.get("repository")?,"target":target,"body":body,"edit_last":edit_last,"author_scope":object.get("author_scope").cloned().unwrap_or(Value::Null)}),
     )
-}
-
-pub(crate) fn validate_speech_policy(
-    start: &crate::gh_shim_speech::model::PolicySnapshot,
-    current: &crate::gh_shim_speech::model::PolicySnapshot,
-    request: &Value,
-    invocation: &crate::gh_shim_speech::invocation::Invocation,
-) -> Result<(), crate::gh_shim_speech::Refusal> {
-    validate_speech_policy_for(start, current, request, invocation, true)
-}
-
-/// `signed_owner` is false while Service Connections decides who owns a
-/// repository; the caller then compares the request with the live owner.
-pub(crate) fn validate_speech_policy_for(
-    start: &crate::gh_shim_speech::model::PolicySnapshot,
-    current: &crate::gh_shim_speech::model::PolicySnapshot,
-    request: &Value,
-    invocation: &crate::gh_shim_speech::invocation::Invocation,
-    signed_owner: bool,
-) -> Result<(), crate::gh_shim_speech::Refusal> {
-    use crate::gh_shim_speech::{Code, Refusal};
-    use sha2::Digest;
-    let paths = StatePaths::from_process().for_daemon();
-    invocation.validate()?;
-    let actual = wire_mutation_semantics(request)
-        .ok_or_else(|| Refusal::new(Code::PolicyDenied, "payload_denied"))?;
-    let args: Vec<OsString> = invocation.args.iter().map(OsString::from).collect();
-    let mut previous = None;
-    for snapshot in [start, current] {
-        if snapshot.digest.as_slice() != sha2::Sha256::digest(&snapshot.signed_envelope).as_slice()
-        {
-            return Err(Refusal::new(Code::PolicyDenied, "manifest_rollback"));
-        }
-        let manifest = verified_speech_manifest_at(&snapshot.signed_envelope, &paths)?;
-        if manifest.manifest_version != snapshot.version
-            || manifest.artifact_id != snapshot.artifact_id
-            || current.version < start.version
-        {
-            return Err(Refusal::new(Code::PolicyDenied, "manifest_rollback"));
-        }
-        let Classification::Governed { tuple, canonical } =
-            classify(&args, &manifest, current_platform())
-        else {
-            return Err(Refusal::new(Code::PolicyDenied, "classification_changed"));
-        };
-        if previous.as_ref().is_some_and(|old| old != &tuple) {
-            return Err(Refusal::new(Code::PolicyDenied, "classification_changed"));
-        }
-        previous = Some(tuple.clone());
-        let parsed = crate::gh_shim_speech::invocation::replay(invocation, || {
-            let mut stdin = io::Cursor::new(Vec::<u8>::new());
-            if is_api_tuple(&tuple) {
-                canonicalize_governed_api_from(
-                    &args,
-                    &tuple,
-                    &canonical,
-                    manifest.manifest_version,
-                    &mut stdin,
-                )
-            } else {
-                canonicalize_governed_from(
-                    &args,
-                    &tuple,
-                    &canonical,
-                    manifest.manifest_version,
-                    &mut stdin,
-                )
-            }
-        })?
-        .map_err(|_| Refusal::new(Code::PolicyDenied, "canonicalization_changed"))?;
-        if mutation_semantics(&parsed) != actual {
-            return Err(Refusal::new(Code::PolicyDenied, "canonicalization_changed"));
-        }
-        let repo = parsed
-            .repository
-            .as_deref()
-            .ok_or_else(|| Refusal::new(Code::PolicyDenied, "repository_denied"))?;
-        if signed_owner
-            && manifest.bindings.get(repo).map(String::as_str)
-                != request
-                    .get("metadata")
-                    .and_then(|v| v.get("agent_id"))
-                    .and_then(Value::as_str)
-        {
-            return Err(Refusal::new(Code::IdentityConflict, "binding_changed"));
-        }
-    }
-    Ok(())
 }
 
 /// The normalized GitHub resource changed by a structured governed request.
@@ -6992,11 +6793,19 @@ fn build_self_report(paths: &StatePaths, full_audit: bool) -> SelfReport {
     // and never probes the daemon or catalog, so the status report reflects that
     // disabled determination instead of whatever stale rung/manifest cache exists.
     let disabled = enable_gate::operator_disabled();
+    let built_in = !disabled && live_owners::view(paths).is_live();
     let (cached_manifest, last_rung) = if disabled {
-        (disabled_manifest_report(), disabled_last_rung_report())
+        (
+            manifest_report_without_a_signed_list("disabled"),
+            disabled_last_rung_report(),
+        )
     } else {
         (
-            cached_manifest_report_at(paths, unix_seconds()),
+            if built_in {
+                manifest_report_without_a_signed_list(command_list::texts::STATUS_STATE)
+            } else {
+                cached_manifest_report_at(paths, unix_seconds())
+            },
             last_rung_report(paths),
         )
     };
@@ -7006,7 +6815,7 @@ fn build_self_report(paths: &StatePaths, full_audit: bool) -> SelfReport {
         read_last_probe(paths)
     };
     let last_read_lookup =
-        if !disabled && cached_manifest.version.is_some_and(|version| version >= 20) {
+        if built_in || cached_manifest.version.is_some_and(|version| version >= 20) {
             worker_reads::last_lookup(paths)
         } else {
             None
@@ -7050,17 +6859,16 @@ fn retained_manifest_count(paths: &StatePaths) -> usize {
         .unwrap_or(0)
 }
 
-/// Self-report for the disabled-by-config state: the shim is a hard passthrough
-/// and never consults the manifest, so the cached-manifest slot reports that
-/// disabled state rather than a stale on-disk manifest.
-fn disabled_manifest_report() -> CachedManifestReport {
+/// Self-report while no signed list matters: the shim is switched off, or the
+/// built-in list decides. The slot names that state instead of a stale file.
+fn manifest_report_without_a_signed_list(state: &'static str) -> CachedManifestReport {
     CachedManifestReport {
         version: None,
         issued_at_unix_secs: None,
         verified_by_key_id: None,
         pinned_trust_root_key_id: None,
         version_error: None,
-        state: Some("disabled"),
+        state: Some(state),
         state_error: None,
         diagnostics: Vec::new(),
         diagnostic_guidance: None,

@@ -2,8 +2,9 @@
 //!
 //! The signed command list names an owner per repository, but nobody signs a
 //! new list when a bot is connected or moved. When Service Connections offers
-//! [`CAPABILITY`], its list is therefore the only source of ownership, and the
-//! signed list keeps deciding only which commands exist and in which class.
+//! [`CAPABILITY`], its list is therefore the only source of ownership. The
+//! commands and their classes come from the list built into AFT then, and the
+//! signed list has no effect.
 //!
 //! The daemon keeps the list in memory and writes it to [`FILE_NAME`] beside
 //! the shim's other state, for the short-lived shim processes and for its own
@@ -50,7 +51,7 @@ const SETTLED_FOR: Duration = Duration::from_secs(5 * 60);
 const DESCRIBE_AGAIN_AFTER: Duration = Duration::from_secs(60);
 
 /// Where the owners in a resolved [`Manifest`] come from. It is never
-/// serialized: a stored or compared manifest is always the signed one.
+/// serialized.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) enum OwnerSource {
     #[default]
@@ -139,8 +140,7 @@ impl OwnerView {
         matches!(self, Self::Live(_))
     }
 
-    /// Put the live owners into a manifest that already passed every check of
-    /// the signed list.
+    /// Put the live owners into a list of commands.
     pub(super) fn apply(&self, manifest: &mut Manifest) {
         match self {
             Self::SignedList => {}
@@ -253,7 +253,8 @@ pub(super) fn view(paths: &StatePaths) -> OwnerView {
 /// later until the record expires. A record made under other owners is already
 /// left out (`rung_cache::for_target`), but this one may also come from another
 /// checkout, and only this one has a bot. The signed list has always waited for
-/// the expiry then; an owner from Service Connections counts at once.
+/// the expiry then; an owner from Service Connections counts at once. So does
+/// the built-in list, which an older AFT without a signed list did not have.
 pub(super) fn cached_rung_holds(
     paths: &StatePaths,
     record: &RungRecord,
@@ -263,7 +264,10 @@ pub(super) fn cached_rung_holds(
 ) -> bool {
     let unbound = record
         .inputs
-        .contains_key(R2Reason::AgentBindingUnavailable.diagnostic());
+        .contains_key(R2Reason::AgentBindingUnavailable.diagnostic())
+        || record
+            .inputs
+            .contains_key(R2Reason::ManifestUnavailable.diagnostic());
     if record.rung != Rung::R3 && !(unbound && view(paths).is_live()) {
         return true;
     }
@@ -433,8 +437,20 @@ impl LiveOwners {
     /// by now is not known. Live ownership stays as it was last known, so there
     /// is nothing to find out then. A `true` counts as the attempt.
     pub(crate) fn describe_again(&self, now: Instant) -> bool {
+        self.describe_due(now, false)
+    }
+
+    /// The same when nothing else asks: without a signed list, a shell start is
+    /// the first to need an answer, so none at all counts as unknown, too.
+    pub(crate) fn describe_first(&self, now: Instant) -> bool {
+        self.describe_due(now, true)
+    }
+
+    fn describe_due(&self, now: Instant, first: bool) -> bool {
         let mut state = self.state();
-        let unknown = !state.view.is_live() && state.describe_failed > state.describe_applied;
+        let unknown = !state.view.is_live()
+            && (state.describe_failed > state.describe_applied
+                || (first && state.describe_applied == 0));
         let waited = state
             .described_again
             .is_none_or(|last| now.saturating_duration_since(last) >= DESCRIBE_AGAIN_AFTER);

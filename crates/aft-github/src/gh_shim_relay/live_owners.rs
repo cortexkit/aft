@@ -238,10 +238,24 @@ impl GhRelay {
     /// failed. Nothing else would ask until Service Connections or the
     /// connection to it changes. Usually nothing is sent.
     pub(crate) async fn describe_again(&self, budget: tokio::time::Instant) {
+        self.describe_if(budget, LiveOwners::describe_again).await;
+    }
+
+    /// The same where nothing else has asked yet, because no signed list made
+    /// AFT connect to Service Connections.
+    pub(crate) async fn describe_first(&self, budget: tokio::time::Instant) {
+        self.describe_if(budget, LiveOwners::describe_first).await;
+    }
+
+    async fn describe_if(
+        &self,
+        budget: tokio::time::Instant,
+        due: impl FnOnce(&LiveOwners, std::time::Instant) -> bool,
+    ) {
         let owners = &self.transport.live_owners;
         let now = tokio::time::Instant::now();
         let latest = budget - LIST_READ_MARGIN;
-        if latest <= now || !owners.describe_again(std::time::Instant::now()) {
+        if latest <= now || !due(owners, std::time::Instant::now()) {
             return;
         }
         let number = owners.describe_started();
