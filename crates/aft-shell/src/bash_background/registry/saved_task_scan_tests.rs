@@ -198,9 +198,9 @@ fn saved_task_scan_drops_a_task_that_finished_after_it_was_listed() {
     fs::write(&paths.json, serde_json::to_vec(&finished).unwrap()).unwrap();
     fs::remove_dir_all(&removed.dir).unwrap();
     assert_eq!(stop(dir.path(), &wanted, &[]), (vec![], vec![]));
-    let read = records_read(dir.path());
-    assert_eq!(stop(dir.path(), &wanted, &[]), (vec![], vec![]));
-    assert_eq!(records_read(dir.path()), read, "it left the list");
+    let scan = SavedTaskScan::for_storage(dir.path());
+    let listed: usize = scan.state().unfinished.values().map(HashMap::len).sum();
+    assert_eq!(listed, 0, "finished and deleted tasks leave the list");
 }
 
 #[test]
@@ -287,9 +287,10 @@ fn saved_task_scan_is_shared_by_calls_that_wait_together() {
         }
     });
     assert_eq!(records_read(dir.path()), 40);
+    let state = scan.state();
     assert_eq!(
-        scan.state().started,
-        2,
+        (state.started, state.wanted),
+        (2, 2),
         "both calls share the scan and one pass for what appeared meanwhile"
     );
 }
