@@ -1156,8 +1156,6 @@ mod tests {
         }
     }
 
-    /// Ceiling entries follow Git: relative entries are ignored, entries are
-    /// resolved through symlinks, and entries after an empty one are literal.
     #[cfg(unix)]
     #[test]
     fn a_child_that_never_answers_is_ended_at_the_limit() {
@@ -1189,6 +1187,8 @@ mod tests {
         }
     }
 
+    /// Ceiling entries follow Git: relative entries are ignored, entries are
+    /// resolved through symlinks, and entries after an empty one are literal.
     #[cfg(unix)]
     #[test]
     fn ceiling_entries_follow_git_parsing_rules() {

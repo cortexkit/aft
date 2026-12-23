@@ -408,8 +408,10 @@ async fn configure_sends_an_owed_runner_cancel_without_binding_its_project() {
     let configured = configure.await.unwrap();
     assert!(configured.success, "{configured:?}");
     wait_for("the sent cancel must be saved", || {
+        // The pass saves the record first and removes the index entry after.
         let remote = read_task(&json).ok()?.remote?;
-        (!remote.cancel_pending).then_some(())
+        let indexed = dir.path().join("bash-owed-cancels").join(&task_id).exists();
+        (!remote.cancel_pending && !indexed).then_some(())
     })
     .await;
     assert_owed_cancel_sent_once(&daemon, job_id, &json);
