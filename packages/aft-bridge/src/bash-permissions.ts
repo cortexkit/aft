@@ -96,13 +96,14 @@ function isHostPermissionRule(rule: unknown): rule is HostPermissionRule {
   );
 }
 
-function hostDeniedParts(
-  error: unknown,
-  parts: readonly string[],
-  platform: NodeJS.Platform,
-): Set<string> {
-  const denied = new Set<string>();
-  if (typeof error !== "object" || error === null || !("_tag" in error)) return denied;
+interface BlockedRequest {
+  permission: string;
+  resources: string[];
+  rules: HostPermissionRule[];
+}
+
+function blockedRequest(error: unknown): BlockedRequest | undefined {
+  if (typeof error !== "object" || error === null || !("_tag" in error)) return undefined;
   const blocked = error._tag === "Tool.Error" && "error" in error ? error.error : error;
   if (
     typeof blocked !== "object" ||
@@ -110,33 +111,60 @@ function hostDeniedParts(
     !("_tag" in blocked) ||
     blocked._tag !== "Permission.BlockedError" ||
     !("permission" in blocked) ||
-    blocked.permission !== "shell" ||
+    typeof blocked.permission !== "string" ||
     !("resources" in blocked) ||
     !Array.isArray(blocked.resources) ||
     !("rules" in blocked) ||
     !Array.isArray(blocked.rules) ||
     !blocked.rules.every(isHostPermissionRule)
   ) {
-    return denied;
+    return undefined;
   }
-  for (const part of parts) {
-    if (!blocked.resources.includes(part)) continue;
-    // OpenCode's last matching rule wins: @opencode/core 2.1.0,
-    // dist/chunks/shell-envzrdm3.js:117-122 (src/permission.ts).
-    for (let index = blocked.rules.length - 1; index >= 0; index--) {
-      const rule = blocked.rules[index];
-      if (
-        !rule ||
-        !hostWildcardMatches(blocked.permission, rule.action, platform) ||
-        !hostWildcardMatches(part, rule.resource, platform)
-      ) {
-        continue;
-      }
-      if (rule.effect === "deny") denied.add(part);
-      break;
+  return blocked as BlockedRequest;
+}
+
+/** The deny rule that decides for `resource`. */
+function denyRule(
+  blocked: BlockedRequest,
+  resource: string,
+  platform: NodeJS.Platform,
+): HostPermissionRule | undefined {
+  // OpenCode's last matching rule wins: @opencode/core 2.1.0,
+  // dist/chunks/shell-envzrdm3.js:117-122 (src/permission.ts).
+  for (let index = blocked.rules.length - 1; index >= 0; index--) {
+    const rule = blocked.rules[index];
+    if (
+      rule &&
+      hostWildcardMatches(blocked.permission, rule.action, platform) &&
+      hostWildcardMatches(resource, rule.resource, platform)
+    ) {
+      return rule.effect === "deny" ? rule : undefined;
     }
   }
-  return denied;
+  return undefined;
+}
+
+function hostDeniedParts(
+  blocked: BlockedRequest | undefined,
+  parts: readonly string[],
+  platform: NodeJS.Platform,
+): Set<string> {
+  if (blocked?.permission !== "shell") return new Set();
+  return new Set(
+    parts.filter((part) => blocked.resources.includes(part) && denyRule(blocked, part, platform)),
+  );
+}
+
+/**
+ * The host can get other texts than the `*` of an unreadable ask. Name the
+ * first denied text and its rule, so that the agent can correct its command.
+ */
+function deniedText(blocked: BlockedRequest, platform: NodeJS.Platform): string | undefined {
+  for (const text of blocked.resources) {
+    const rule = denyRule(blocked, text, platform);
+    if (rule) return `\`${text}\` (deny rule \`${rule.resource}\`)`;
+  }
+  return undefined;
 }
 
 /** Hosts provide approval UI; this helper passes approved grants to retries and limits rounds. */
@@ -183,12 +211,19 @@ export async function withBashPermissionLoop(options: {
       await options.approve(pendingAsks);
     } catch (error) {
       const parts = pendingAsks.flatMap(permissionAskParts);
-      const denied = hostDeniedParts(error, parts, options.platform ?? process.platform);
+      const platform = options.platform ?? process.platform;
+      const blocked = blockedRequest(error);
+      const denied = hostDeniedParts(blocked, parts, platform);
+      const text =
+        blocked && !denied.size && pendingAsks.some((ask) => ask.unreadable)
+          ? deniedText(blocked, platform)
+          : undefined;
       const quotedParts = (parts: readonly string[]) =>
         parts.map((part) => `\`${part}\``).join(", ");
       const notDenied = parts.filter((part) => !denied.has(part));
-      let message = denied.size ? BASH_PERMISSION_DENIED_KNOWN : BASH_PERMISSION_DENIED;
-      if (denied.size && notDenied.length === 0) {
+      const known = denied.size > 0 || text !== undefined;
+      let message = known ? BASH_PERMISSION_DENIED_KNOWN : BASH_PERMISSION_DENIED;
+      if (text !== undefined || (denied.size && notDenied.length === 0)) {
         message = message.replace(" These parts were not denied: {not denied parts}.", "");
       }
       // The host's reason sits in parentheses, so drop its own final period.
@@ -197,7 +232,7 @@ export async function withBashPermissionLoop(options: {
         error instanceof Error && error.message ? error.message.trim().replace(/\.$/, "") : "";
       if (!reason) message = message.replace(" ({host reason})", "");
       const replacements: Record<string, string> = {
-        "{parts}": quotedParts(denied.size ? [...denied] : parts),
+        "{parts}": text ?? quotedParts(denied.size ? [...denied] : parts),
         "{not denied parts}": quotedParts(notDenied),
         "{host reason}": reason,
       };
