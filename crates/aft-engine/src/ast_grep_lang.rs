@@ -221,7 +221,6 @@ helper();
         assert_eq!(AstGrepLang::Rust.expando_char(), '\u{00B5}');
         assert_eq!(AstGrepLang::C.expando_char(), '\u{00B5}');
         assert_eq!(AstGrepLang::Cpp.expando_char(), '\u{00B5}');
-        assert_eq!(AstGrepLang::Zig.expando_char(), '\u{00B5}');
         assert_eq!(AstGrepLang::CSharp.expando_char(), '\u{00B5}');
         assert_eq!(AstGrepLang::Java.expando_char(), '\u{00B5}');
         assert_eq!(AstGrepLang::Ruby.expando_char(), '\u{00B5}');
@@ -233,9 +232,10 @@ helper();
         assert_eq!(AstGrepLang::R.expando_char(), '\u{00B5}');
         assert_eq!(AstGrepLang::ObjC.expando_char(), '\u{00B5}');
         assert_eq!(AstGrepLang::Pascal.expando_char(), '_');
+        assert_eq!(AstGrepLang::Zig.expando_char(), '_');
         assert_eq!(AstGrepLang::TypeScript.expando_char(), '$');
         assert_eq!(AstGrepLang::JavaScript.expando_char(), '$');
-        assert_eq!(AstGrepLang::Go.expando_char(), '$');
+        assert_eq!(AstGrepLang::Go.expando_char(), '\u{00B5}');
     }
 
     #[test]
