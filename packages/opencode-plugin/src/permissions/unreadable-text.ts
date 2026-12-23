@@ -261,6 +261,8 @@ type CommandWords = {
   commandEnds: Map<number, number>;
   /** The reading is in a quoted value, which is often a pattern for a search and not a script. */
   inValue?: boolean;
+  /** The words after a program that can start them, such as a launcher that this reader does not know. */
+  launched: Set<number>;
   /** The line ends in words. */
   lineEnds: Set<number>;
   /** The first character of each word of such a command, up to the first word with a line end. */
@@ -382,7 +384,7 @@ class ShellText {
         }
       }
       if (word?.text === "[[") {
-        inTest = words.slice(0, -1).every(({ text }) => BEFORE_TEST.test(text));
+        inTest = words.length < 2 || BEFORE_TEST.test(words.at(-2)?.text ?? "");
       } else if (word?.text === "]]") inTest = false;
       if (word && !ASSIGNMENT.test(word.text)) {
         hasProgram = true;
@@ -439,8 +441,11 @@ class ShellText {
         hasProgram = true;
         this.redirect(words, descriptor);
       } else if (text === "(") {
+        const isArray = word?.text.endsWith("=");
         endCommand();
-        this.nested();
+        if (!this.arithmetic()) this.nested();
+        // After an array, `#` belongs to the word.
+        if (isArray && this.look() === "#") throw new Unclear();
       } else if (text === "\n") {
         this.index++;
         endCommand();
@@ -453,6 +458,8 @@ class ShellText {
         this.index++;
         endWord();
       } else if (text === "#" && !word) {
+        // In a pattern, `#` can be plain.
+        if (inTest) throw new Unclear();
         this.comment();
       } else {
         push(this.take());
@@ -543,6 +550,8 @@ class ShellText {
 
   private expansion(push: (char: Char) => void, inQuotes = false): void {
     const start = this.chars[this.index] as Char;
+    // An old form of `$((...))`, where `<<` starts no here-document.
+    if (start.text === "$" && this.look(1) === "[") throw new Unclear();
     // An inner shell gets the output. For its reader, that is one more expansion.
     if (start.text === "`" || this.look(1) === "(") push({ text: "$", at: start.at });
     if (start.text === "`") {
@@ -620,7 +629,7 @@ class ShellText {
       while (this.index < this.chars.length && (quote || !/[\s;&|()<>]/.test(this.look()))) {
         const text = this.take().text;
         // `<<$'E'` ends at `E`, and `<<$E` ends at `$E`.
-        if (/[$`\n]/.test(text)) throw new Unclear();
+        if (/[$`\n]/.test(text) || (text === "\\" && this.look() === "\n")) throw new Unclear();
         if (/['"\\]/.test(text)) quoted = true;
         if (text === quote) quote = "";
         else if (!quote && (text === "'" || text === '"')) quote = text;
@@ -652,6 +661,7 @@ class ShellText {
     for (const { delimiter, stripTabs, quoted, words } of this.hereDocs.splice(0)) {
       spend(words.length * READ_COST);
       const lines: Char[][] = [];
+      let continued = false;
       for (;;) {
         if (this.index >= this.chars.length) {
           // The end of the text ends a body too, but not in a substitution.
@@ -667,7 +677,8 @@ class ShellText {
           .replace(/\n$/, "");
         if (text.includes("\r")) throw new Unclear();
         const end = stripTabs ? text.replace(/^\t+/, "") : text;
-        if (end === delimiter) break;
+        if (end === delimiter && !continued) break;
+        continued = !quoted && /(?:^|[^\\])(?:\\\\)*\\$/.test(text);
         // In a substitution, Bash also ends the body at `E)`.
         if (
           this.depth &&
@@ -776,7 +787,7 @@ const MAKES_PROGRAM = /(?<![\w.-])(?:ln|cp|mv|install|chmod)(?![\w./-])/;
 // Each search stops at the next `alias` or `eval`, so many of them do not take much time.
 const EVAL = String.raw`(?<![\w./-])eval\s`;
 const REDEFINITION = new RegExp(
-  String.raw`\balias\s(?:(?!\balias\s)[^\n])*=|${EVAL}(?:(?!${EVAL})[^\n;&|])*[$\`]|\bfunction\s+(?:${KNOWN_NAME})(?![\w.-])|(?<![\w.-])(?:${KNOWN_NAME})\s*\(\s*\)`,
+  String.raw`\bBASH_ALIASES\b|\balias\s(?:(?!\balias\s)[^\n])*=|${EVAL}(?:(?!${EVAL})[^\n;&|])*[$\`]|\bfunction\s+(?:${KNOWN_NAME})(?![\w.-])|(?<![\w.-])(?:${KNOWN_NAME})\s*\(\s*\)`,
 );
 
 /** The index of the program after keywords, assignments and wrappers, or of the word where it is not certain. */
@@ -847,6 +858,13 @@ function hidesFolders(words: readonly Word[]): boolean {
   const name = basename(texts[index] ?? "");
   const first = texts[index + 1];
   if (/^(?:eval|coproc)$/.test(name)) return true;
+  // One word after `-S`, or an alias of Git without `!`, continues with the next words.
+  const splits = texts.findIndex((text) => /^(?:-\w*S|--split)/.test(text));
+  if (name === "env" && splits >= 0) {
+    const value = texts[splits]?.replace(/^(?:-\w*S|--split-string=?)/, "") || texts[splits + 1];
+    if (!/\s/.test(value ?? "")) return true;
+  }
+  if (name === "git" && texts.some((text) => /^alias\.[^=]*=(?!!)/.test(text))) return true;
   if (name === "trap") return !/^-?$/.test(first ?? "");
   if (/^(?:\.|source)$/.test(name)) return first !== undefined && SHELL_INPUT.test(first);
   // These programs start no shell, such as `command -v bash`.
@@ -1200,6 +1218,14 @@ function readText(chars: readonly Char[], found: CommandWords): void {
     const plain = withoutRedirects(words);
     addDoubts(plain, found);
     if (hidesFolders(plain)) found.doubts.add("unread");
+    const { index } = programAt(plain);
+    const program = plain[index];
+    const name = basename(program?.text ?? "");
+    if (name && !OPERANDS_ONLY.test(name) && !runsNoFile(name, plain.slice(index + 1))) {
+      for (const { chars: letters } of plain.slice(index + 1)) {
+        if (letters[0]) found.launched.add(letters[0].at);
+      }
+    }
     // A quoted script is read with its decoded letters.
     const decoded = plain.some((word) => word.decoded && !/\s/.test(word.text));
     const inValue = found.inValue === true || looseBody === true;
@@ -1233,6 +1259,7 @@ export function commandWords(command: string): CommandWords {
     scripts: new Set(),
     gitSubcommands: new Set(),
     commandEnds: new Map(),
+    launched: new Set(),
     lineEnds: new Set(),
     beforeLineEnds: new Set(),
     sources: [],
@@ -1279,6 +1306,10 @@ function readLine(command: string, found: CommandWords): void {
   const unseen = found.doubts.has("redefines a program") || /\b(?:eval|source)\b/.test(shellText);
   if (replacesProgram || unseen) found.text.clear();
   if (runsText) for (const at of found.fileText) found.text.delete(at);
+  // A script in this file is a value in JSON.
+  if (runsText && found.fileText.size && /\bpackage\.json\b/.test(shellText)) {
+    found.doubts.add("unread");
+  }
 }
 
 const TOKEN = /[^ ;&|()`]+/g;
@@ -1446,6 +1477,10 @@ function addLineVariants(
     if (programPosition || gitSubcommand) {
       const command = firstCommand(source, token.index, words.commandEnds.get(offset));
       if (command !== texts[0]) texts.push(command);
+    } else if (words.launched.has(offset)) {
+      // An unknown program can start this word, and `git stash;` does not match either.
+      const command = firstCommand(source, token.index, words.commandEnds.get(offset));
+      if (/^[;&|]/.test(normalized.slice(token.index + command.length))) texts.push(command);
     }
     if (gitSubcommand) texts.push(...texts.map((text) => `git ${text}`));
     for (const text of texts) {

@@ -841,7 +841,6 @@ Some other commands can also start `git stash` without a question, for example:
 
 - a program in a variable that a different program reads: `EDITOR='git stash' git commit $x`
 - a program with its folder after a program that AFT does not know: `strace /usr/bin/git stash $x`. The text keeps `/usr/bin/git`, so a rule for `git stash *` does not match it.
-- a program without its folder after a program that AFT does not know, when a `;` touches the command: `strace git stash; ls $x`, or a function such as `run git stash; run ls`
 - a script that touches its option: `git rebase --exec='git stash' $x`
 - words that another program puts together: `echo stash | xargs git $x`
 

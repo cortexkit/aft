@@ -317,8 +317,6 @@ describe("OpenCode 2 with bash.match_unreadable_text", () => {
   test.each([
     "EDITOR='git stash' git commit $x",
     "strace /usr/bin/git stash $x",
-    "strace git stash; ls $x",
-    'run() { "$@"; }; run git stash; run ls',
     "git rebase --exec='git stash' $x",
     "echo stash | xargs git $x",
     "x=stash; git $x",

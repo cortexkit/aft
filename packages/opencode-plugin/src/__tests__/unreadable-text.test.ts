@@ -537,6 +537,40 @@ test.each([
   expect(unreadableShellPatterns(command)).toEqual([]);
 });
 
+test.each([
+  ["a hash after an array", "a=(1 2)#b; git stash $x"],
+  ["a pattern test in a function", "function f { [[ $x =~ ^a|#b ]]; git stash; }; f"],
+  ["a pattern test with a blank", "[[ $x =~ a |#b ]]; git stash"],
+  ["a shift in a calculation", "((node<<=1))\ngit stash $x"],
+  ["a shift in an old calculation", "python3 a.py $[1<<2]\ngit stash $x"],
+  ["a continued line after a delimiter", "cat <<E\\\n > a.md\nx\nE\ngit stash $x"],
+  ["a continued line in a body", "cat > a.md <<E\nfoo\\\nE\ncat > b.md <<'F'\nE\ngit stash $x\nF"],
+  ["a program after an unknown launcher", "prlimit git stash; ls $x"],
+  ["a function that starts its words", 'run() { "$@"; }; run git stash; run ls'],
+  ["a program after a builtin", "builtin command git stash; ls $x"],
+  [
+    "an alias in the array of the shell",
+    "shopt -s expand_aliases\nBASH_ALIASES[g]='git stash'\ng $x",
+  ],
+  ["an alias of Git without a shell", "git -c alias.x=stash x $y"],
+  ["a split string of env", "env -S'git' stash; ls $x"],
+  [
+    "a script in a written package.json",
+    'cat > package.json <<\'E\'\n{"scripts":{"x":"git stash list"}}\nE\nnpm run x; ls $x',
+  ],
+])("a command is found after %s", (_label: string, command: string) => {
+  expect(stops(command, "git stash *")).toBe(true);
+});
+
+test.each([
+  ["a comment", "[[ $x == a ]] # git stash"],
+  ["a comment after a subshell", "(ls $x) # git stash"],
+  ["an operand of a known program", "X=1 rg git stash; ls"],
+  ["a name in an archive", "X=1 tar -xf a.tar -- git stash; ls"],
+])("a text is still no command: %s", (_label: string, command: string) => {
+  expect(stops(command, "git stash *")).toBe(false);
+});
+
 test("a script gives the text of a command with a quoted line end up to its end", () => {
   const command = `$x; bash -c 'git commit -m "a\nb" --no-verify; ls'`;
   const patterns = unreadableShellPatterns(command);
