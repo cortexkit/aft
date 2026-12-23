@@ -734,7 +734,8 @@ fn state_is_settled(state: &BgTaskState) -> bool {
         && !state.descendant_sample_pending
         && state.io_handles.is_none()
         && runtime_released
-        // How much the disk cap cut is known only to the render that cut it.
+        // How many bytes the disk cap removed from the output is not saved; only
+        // the output rendered when they were removed says so.
         && state
             .terminal_output_cache
             .as_ref()
