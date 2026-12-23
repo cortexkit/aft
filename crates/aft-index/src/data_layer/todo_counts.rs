@@ -156,6 +156,7 @@ impl TodoCountMemo {
     pub(super) const MAX_ENTRIES: usize = 16_384;
     pub(super) const MAX_PATH_BYTES: usize = 1_048_576;
 
+    #[cfg(any(test, all(feature = "test-support", target_os = "linux")))]
     pub(super) fn len(&self) -> usize {
         self.entries.len()
     }
