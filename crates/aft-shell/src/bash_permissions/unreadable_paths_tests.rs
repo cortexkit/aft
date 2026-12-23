@@ -497,6 +497,32 @@ fn unreadable_ask_names_the_outside_folders_it_knows() {
 
 #[cfg(unix)]
 #[test]
+fn a_line_that_was_not_read_gives_no_folders_if_it_can_name_one() {
+    let project = tempfile::tempdir().unwrap();
+    let inside = format!("cat '{}/a'; echo 'unclosed", project.path().display());
+    for (command, listed) in [
+        ("cat /usr/aft-other; echo 'unclosed", false),
+        ("cat ~aft-no-user/a; echo 'unclosed", false),
+        ("cat \"/usr/aft-other\"; echo 'unclosed", false),
+        ("cat /tmp/../usr/aft-other; echo 'unclosed", false),
+        ("cat $'\\x2fusr/aft-other'; echo 'unclosed", false),
+        ("a=/usr/aft-other; cat $a; echo 'unclosed", false),
+        ("POSIXLY_CORRECT=1; cat /usr/aft-other; $X", false),
+        ("X=1 bash -c \"cat /usr/aft-other; echo 'unclosed\"", false),
+        // These lines have no outside path that could be lost.
+        ("echo 'unclosed", true),
+        ("cat a/usr/b >/dev/null; echo 'unclosed", true),
+        ("cat /tmp/aft-other; echo 'unclosed", true),
+        (inside.as_str(), true),
+    ] {
+        let known = known_directories(command, project.path(), project.path());
+        let expected = listed.then(super::Directories::default);
+        assert_eq!(known, expected, "{command}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn unreadable_ask_names_an_outside_working_folder_once() {
     let project = tempfile::tempdir().unwrap();
     let outside = Path::new("/usr").canonicalize().unwrap();

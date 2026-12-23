@@ -511,12 +511,15 @@ fn scan_with_cdpath(
             },
         )
     });
-    name_directories(asks, &project_root, &cwd)
+    name_directories(command, asks, &project_root, &cwd)
 }
 
 /// Add the starting folder to the targets of each unreadable ask, and name the
 /// folders of these targets. A folder that has its own ask is not added again.
+/// An ask without the field stands for a text that was not read. It gets no
+/// list if the text can name an outside path, because the list would not have it.
 fn name_directories(
+    command: &str,
     mut asks: Vec<PermissionAsk>,
     project_root: &Path,
     cwd: &Path,
@@ -538,6 +541,9 @@ fn name_directories(
                 .retain(|target| !same_external_target(target, start));
             ask.targets.insert(0, start.clone());
         }
+        if ask.directories.is_none() && may_name_outside_path(command, project_root) {
+            continue;
+        }
         let mut known = Directories::default();
         for target in &ask.targets {
             let pattern = external_pattern(target);
@@ -554,6 +560,42 @@ fn name_directories(
         ask.directories = Some(known);
     }
     asks
+}
+
+/// Whether a text that was not read can have an absolute path outside the
+/// project. Quotes are only removed, so each doubt counts as such a path.
+fn may_name_outside_path(command: &str, project_root: &Path) -> bool {
+    const BEFORE_PATH: &str = "=:<>(){},;&|`";
+    // An escape can hide the start of a path.
+    if command.contains("$'\\") || (cfg!(windows) && command.contains(":\\")) {
+        return true;
+    }
+    let text = command.replace("\\\n", "").replace(['\'', '"', '\\'], "");
+    let ends_word = |ch: char| ch.is_whitespace() || BEFORE_PATH.contains(ch);
+    let mut before = ' ';
+    text.char_indices().any(|(at, ch)| {
+        let starts_path = matches!(ch, '/' | '~') && ends_word(before);
+        before = ch;
+        if !starts_path {
+            return false;
+        }
+        let word = text[at..].split(ends_word).next().unwrap_or_default();
+        let Some(word) = expand_tilde_prefix(word) else {
+            return true;
+        };
+        let path = aft_base::git_root_resolution::expand_tilde(&word);
+        // A quoted blank can stand before a later `..`, so the word is not enough.
+        if text.contains("/..") {
+            return true;
+        }
+        match literal_path_target(&path.to_string_lossy(), None) {
+            PathArgTarget::None => false,
+            PathArgTarget::Path(path) => {
+                external_target(project_root, &path, AccessOperation::Write, None).is_some()
+            }
+            _ => true,
+        }
+    })
 }
 
 /// `path_syntax` is the shell whose builtin names run without a `PATH`
@@ -604,7 +646,7 @@ fn scan_at_depth(
     let recover_permission_ask = || {
         let mut ask = parse_failed_ask(true);
         if let Some(project_root) = local_project {
-            ask.targets = unreadable_paths::Recovery {
+            let (targets, complete) = unreadable_paths::Recovery {
                 project_root,
                 read_exemption,
                 names,
@@ -619,6 +661,8 @@ fn scan_at_depth(
                 depth,
                 trust_directory_vars,
             );
+            ask.targets = targets;
+            ask.directories = complete.then(Directories::default);
         }
         ask
     };
@@ -673,6 +717,7 @@ fn scan_at_depth(
     // outside-project policy or a command deny rule can still check.
     let mut unreadable = false;
     let mut unreadable_targets = Vec::new();
+    let mut unread_script = false;
     let nested_directory_vars = std::cell::OnceCell::new();
     let mut copy_budget_exhausted = false;
     // An outside working folder is a read only when every command in the
@@ -793,7 +838,9 @@ fn scan_at_depth(
                 });
             }
         }
-        asks.push(parse_failed_ask(unreadable));
+        let mut ask = parse_failed_ask(unreadable);
+        ask.directories = unreadable.then(Directories::default);
+        asks.push(ask);
         return asks;
     }
 
@@ -1572,6 +1619,7 @@ fn scan_at_depth(
                     copy_budget_exhausted = true;
                 } else if ask.unreadable {
                     unreadable = true;
+                    unread_script |= ask.directories.is_none() && !script.remote;
                     unreadable_targets.extend(ask.targets);
                 } else {
                     push_ask(&mut asks, &mut seen, ask);
@@ -1652,6 +1700,7 @@ fn scan_at_depth(
         let mut ask = parse_failed_ask(true);
         ask.copy_budget_only = !unreadable;
         ask.targets = unreadable_targets;
+        ask.directories = (!unread_script).then(Directories::default);
         asks.push(ask);
     }
     asks
@@ -4697,6 +4746,14 @@ pub(super) fn push_ask(
             && existing.patterns == ask.patterns
             && existing.always == ask.always
     }) {
+        if ask.unreadable {
+            // One reading without a list makes the list of the other incomplete.
+            existing.directories = if existing.unreadable {
+                existing.directories.take().and(ask.directories)
+            } else {
+                ask.directories
+            };
+        }
         existing.unreadable |= ask.unreadable;
         existing.copy_budget_only &= ask.copy_budget_only;
         // A single displayed folder ask may represent several files. Keep all

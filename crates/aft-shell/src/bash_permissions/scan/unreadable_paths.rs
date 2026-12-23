@@ -24,6 +24,8 @@ pub(super) struct Recovery<'a> {
 }
 
 impl Recovery<'_> {
+    /// The targets, and whether every command was read. Without that, a
+    /// target can be missing.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn known_targets<'tree>(
         &self,
@@ -35,7 +37,7 @@ impl Recovery<'_> {
         input_tail: bool,
         depth: usize,
         trust_directory_vars: bool,
-    ) -> Vec<AccessGrant> {
+    ) -> (Vec<AccessGrant>, bool) {
         let nodes = heredoc::preorder(root);
         if nodes
             .iter()
@@ -43,7 +45,7 @@ impl Recovery<'_> {
             .filter_map(|node| node.child_by_field_name("name"))
             .any(|name| node_text(source, name) == "POSIXLY_CORRECT")
         {
-            return Vec::new();
+            return (Vec::new(), false);
         }
         let trust_directory_vars =
             trust_directory_vars && directory_vars_unchanged(nodes.iter().copied(), source);
@@ -59,6 +61,7 @@ impl Recovery<'_> {
                 .get(locale_quotes.partition_point(|&start| start < node.start_byte()))
                 .is_some_and(|&start| start < node.end_byte())
         };
+        let mut complete = true;
         let mut targets: Vec<AccessGrant> = Vec::new();
         let mut report = |target, operation, exemption| {
             let PathArgTarget::Path(path) = target else {
@@ -86,7 +89,7 @@ impl Recovery<'_> {
             // A redirect and the words after it can look like separate arguments
             // in the tree even when Bash would read them as one word.
             let Some(mut args) = redirect_args::arguments(command, source) else {
-                return Vec::new();
+                return (Vec::new(), false);
             };
             let Some(head_node) = command.child_by_field_name("name") else {
                 continue;
@@ -94,7 +97,7 @@ impl Recovery<'_> {
             if has_locale_quote(head_node) {
                 // A translated command name could name a shell builtin that
                 // changes how the rest of the line is parsed.
-                return Vec::new();
+                return (Vec::new(), false);
             }
             let Some(head) = decode_literal_word(node_text(source, head_node)) else {
                 continue;
@@ -104,9 +107,10 @@ impl Recovery<'_> {
                 has_locale_quote(command) || args.iter().copied().any(has_locale_quote);
             let words: Vec<_> = args.iter().map(|&node| node_text(source, node)).collect();
             if aliases_may_expand(syntax, &head, &words, translated) {
-                return Vec::new();
+                return (Vec::new(), false);
             }
             if translated {
+                complete = false;
                 continue;
             }
             let in_function = std::iter::successors(command.parent(), Node::parent)
@@ -234,9 +238,10 @@ impl Recovery<'_> {
                     }
                     let trust_directory_vars =
                         trust_directory_vars && !script.changes_directory_vars;
-                    for target in
-                        self.delegated_targets(script, syntax, depth + 1, trust_directory_vars)
-                    {
+                    let (known, script_complete) =
+                        self.delegated_targets(script, syntax, depth + 1, trust_directory_vars);
+                    complete &= script_complete;
+                    for target in known {
                         report(PathArgTarget::Path(target.path), target.operation, None);
                     }
                 }
@@ -263,7 +268,7 @@ impl Recovery<'_> {
                 }
             });
         }
-        targets
+        (targets, complete)
     }
 
     fn delegated_targets(
@@ -272,21 +277,21 @@ impl Recovery<'_> {
         syntax: ShellSyntax,
         depth: usize,
         trust_directory_vars: bool,
-    ) -> Vec<AccessGrant> {
+    ) -> (Vec<AccessGrant>, bool) {
         if depth > indirect::MAX_DEPTH {
-            return Vec::new();
+            return (Vec::new(), false);
         }
         let Some((tree, repaired)) = permission_tree(&script.code) else {
-            return Vec::new();
+            return (Vec::new(), false);
         };
         let source = repaired.as_deref().unwrap_or(&script.code);
         let root = tree.root_node();
         let syntax = script.syntax.unwrap_or(syntax);
         if !readability::trusted_boundaries(root, source, syntax) {
-            return Vec::new();
+            return (Vec::new(), false);
         }
         let Some((commands, heredoc_args)) = heredoc_args::permission_commands(root) else {
-            return Vec::new();
+            return (Vec::new(), false);
         };
         self.known_targets(
             root,
