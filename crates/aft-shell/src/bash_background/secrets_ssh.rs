@@ -135,7 +135,7 @@ impl Runtime {
                     })
             });
         #[cfg(all(windows, any(test, feature = "test-support")))]
-        let sources = super::windows_test_support::current()
+        let sources = super::test_sources::current()
             .and_then(|setup| {
                 let (context, db) = GIT_CONTEXT.with(|slot| slot.borrow().clone())?;
                 Sources::new(

@@ -3,6 +3,7 @@
 use super::diagnostics::{Reason, Refusal as ProxyRefusal};
 use super::git::{Operation, OperationKey};
 use super::{Body, GitPeer, State};
+use crate::local_secret::card_log::CardEnd;
 use crate::local_secret::git_proxy::{basic, classify};
 use crate::local_secret::refusal::{Program, Refusal};
 use http_body_util::BodyExt;
@@ -146,8 +147,10 @@ pub(super) async fn forward(
                 };
                 match approval {
                     Ok(Some(approved)) => {
-                        let upstream =
-                            super::request::connect_upstream(authority, state, false).await?;
+                        let log = approved.card_log();
+                        let upstream = super::request::connect_upstream(authority, state, false)
+                            .await
+                            .inspect_err(|_| log.ended(CardEnd::UpstreamUnreachable))?;
                         let mut retry = Request::new(super::full(bytes::Bytes::new()));
                         *retry.method_mut() = method;
                         *retry.uri_mut() = uri;
@@ -155,7 +158,11 @@ pub(super) async fn forward(
                         let reply = approved
                             .deliver(|credential| {
                                 let _material = state.material_gate.lock();
-                                if !local.recheck(peer) || state.stopped.load(Ordering::Acquire) {
+                                let stopped = state.stopped.load(Ordering::Acquire);
+                                if stopped {
+                                    log.ended(CardEnd::CommandEnded);
+                                }
+                                if stopped || !local.recheck(peer) {
                                     return Err(Refusal::SecretCallerUnverified {
                                         program: Program::Git,
                                     });
@@ -180,6 +187,7 @@ pub(super) async fn forward(
                             .await;
                         match reply {
                             Ok(Ok(reply)) => {
+                                log.delivered();
                                 // Keep the original challenge until dispatch succeeds;
                                 // denial or no answer must preserve its status/body.
                                 response = reply
@@ -192,7 +200,9 @@ pub(super) async fn forward(
                                     operations.as_mut().unwrap().remove(index);
                                 }
                             }
-                            Ok(Err(error)) | Err(error) => local.refused(error),
+                            Ok(Err(error)) | Err(error) => {
+                                local.refused(log.refused(CardEnd::of_handoff(&error), error))
+                            }
                         }
                     }
                     Ok(None) => {}

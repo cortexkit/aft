@@ -180,7 +180,12 @@ impl Consent for Cards {
             Ok(id)
         })
     }
-    fn read<'a>(&'a self, id: &'a str, _: bool) -> ApprovalFuture<'a, Value> {
+    fn read<'a>(
+        &'a self,
+        id: &'a str,
+        _: bool,
+        _: &'a crate::local_secret::card_log::CardLog,
+    ) -> ApprovalFuture<'a, Value> {
         Box::pin(async move {
             let index = id.strip_prefix("el_").unwrap().parse::<usize>().unwrap() - 1;
             Ok(self.answers.lock().unwrap()[index].clone())
@@ -209,6 +214,7 @@ fn fixture(agent_keys: Vec<ssh_key::PrivateKey>, enrolled: Vec<(SshTarget, Vault
         stamp: stamp.clone(),
         project_root: root.path().to_owned(),
         session: "ssh-test".into(),
+        task_id: Some("bash-ssh".into()),
         argv: vec!["git".into(), "push".into()],
         workdir: root.path().display().to_string(),
         purpose: "must not appear on ssh cards".into(),
@@ -404,6 +410,79 @@ async fn wrong_passphrase_and_replacement_after_listing_deliver_nothing() {
         assert_eq!(result, Err(Refusal::SecretNotDelivered));
         assert!(!signed);
         assert_eq!(f.cards.requests.lock().unwrap().len(), 1);
+    }
+}
+
+/// Signs once with an encrypted key file, handing the signature to `deliver`.
+/// Returns AFT's log lines.
+fn file_key_log(
+    passphrase: &[u8],
+    mut deliver: impl FnMut() -> Result<()> + Send,
+) -> (Result<()>, Vec<String>) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (result, lines) = crate::logging::capture_log_lines(|| {
+        runtime.block_on(async {
+            let f = fixture(Vec::new(), Vec::new());
+            let private = key();
+            let public = public(&private);
+            let mut login = login(f.root.path(), "host.test");
+            let path = f.root.path().join("id_ed25519");
+            encrypted(&path, &private);
+            login.identity_files.push(path);
+            *f.cards.passphrase.lock().unwrap() = passphrase.to_vec();
+            f.sources.identities(&login).await.unwrap();
+            let data = payload(&login, &public);
+            f.sources
+                .sign(&login, &public, &data, 0, &mut |_| deliver())
+                .await
+        })
+    });
+    for line in &lines {
+        for secret in ["passphrase", "id_ed25519", "host.test", "alice"] {
+            assert!(!line.contains(secret), "{line}");
+        }
+    }
+    let cards = lines
+        .into_iter()
+        .filter(|line| line.contains("approval card"))
+        .collect();
+    (result, cards)
+}
+
+#[test]
+fn a_typed_passphrase_stays_in_the_card_log_until_ssh_has_its_signature() {
+    let correct = b"correct passphrase".as_slice();
+    let unverified = Refusal::SecretCallerUnverified {
+        program: Program::Ssh,
+    };
+    assert_eq!(file_key_log(correct, || Ok(())), (Ok(()), Vec::new()));
+    for (passphrase, delivery, refusal, reason) in [
+        (
+            b"wrong passphrase".as_slice(),
+            Ok(()),
+            Refusal::SecretNotDelivered,
+            "source_failed",
+        ),
+        (correct, Err(unverified), unverified, "process_unverified"),
+        (
+            correct,
+            Err(Refusal::SecretNotDelivered),
+            Refusal::SecretNotDelivered,
+            "handoff_failed",
+        ),
+    ] {
+        let (result, cards) = file_key_log(passphrase, || delivery);
+        assert_eq!(result, Err(refusal));
+        assert_eq!(
+            cards,
+            [format!(
+                "INFO approval card gave nothing: reason={reason} code={} kind=ssh request_id=el_1 task_id=bash-ssh",
+                refusal.code()
+            )]
+        );
     }
 }
 

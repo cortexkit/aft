@@ -429,6 +429,10 @@ pub struct PersistedTask {
     /// get. The proxy that counted them stops with the command.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub saved_key_lines: Vec<String>,
+    /// AFT's lines about approvals after which ssh or Git got nothing. The ssh
+    /// agent and Git proxy that wrote them stop with the command.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub approval_lines: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub output_withheld: bool,
     pub schema_version: u32,
@@ -801,6 +805,7 @@ impl PersistedTask {
             app_launch_denied: false,
             app_launch_blocked: false,
             saved_key_lines: Vec::new(),
+            approval_lines: Vec::new(),
             sandbox_temp_dir: None,
             sandbox_temp_delete_at: None,
             status_reason: None,
@@ -1006,6 +1011,7 @@ impl From<BashTaskRow> for PersistedTask {
             app_launch_denied: false,
             app_launch_blocked: false,
             saved_key_lines: Vec::new(),
+            approval_lines: Vec::new(),
             sandbox_temp_dir: None,
             sandbox_temp_delete_at: None,
             status_reason: None,

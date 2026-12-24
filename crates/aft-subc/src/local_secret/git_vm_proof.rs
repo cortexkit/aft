@@ -535,6 +535,7 @@ async fn real_git_https_clone_and_push_proof() {
         stamp: scope.stamp().clone(),
         project_root: root_path.to_owned(),
         session: "git-vm-proof".into(),
+        task_id: None,
         argv: Vec::new(),
         workdir: root_path.display().to_string(),
         purpose: String::new(),
@@ -549,6 +550,8 @@ async fn real_git_https_clone_and_push_proof() {
         choice: "hour",
     });
     let helper = Arc::new(Helper {
+        password: StdMutex::new(K1.to_vec()),
+        before_fill: StdMutex::new(None),
         configured: true,
         empty: false,
         calls: AtomicUsize::new(0),

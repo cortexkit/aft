@@ -203,6 +203,8 @@ impl Listener {
             logs: Arc::new(Mutex::new(Vec::new())),
         });
         let worker = shared.clone();
+        #[cfg(all(not(test), feature = "test-support"))]
+        let follow_capture = aft_base::logging::capture_follower();
         #[cfg(windows)]
         let (worker_endpoint, worker_capability) = (endpoint.clone(), capability.clone());
         drop(_entered);
@@ -223,6 +225,8 @@ impl Listener {
                 crate::logging::capture_log_lines_into(worker.logs.clone(), || {
                     runtime.block_on(serve)
                 });
+                #[cfg(all(not(test), feature = "test-support"))]
+                follow_capture();
                 #[cfg(not(test))]
                 runtime.block_on(serve);
                 worker.revoke();

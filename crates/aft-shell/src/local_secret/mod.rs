@@ -19,5 +19,5 @@ pub use aft_db::local_secret::{cards, rules};
 #[cfg(windows)]
 pub use aft_net::local_secret::windows_job;
 pub use aft_net::local_secret::{
-    authorization, caller, env_names, refusal, sealed_text, setting, statement,
+    authorization, caller, card_log, env_names, refusal, sealed_text, setting, statement,
 };

@@ -656,9 +656,11 @@ impl BgTaskRegistry {
         if snapshot.info.status.is_terminal() {
             snapshot.changed_files = self.changed_files_report(&task.task_id);
         }
-        let mut saved_key_lines = Vec::new();
+        // Read these before the saved ones: a proxy leaves the registry only after
+        // its lines were saved, so one of the two reads always finds them.
+        let mut secret_lines = self.live_secret_lines(&task.task_id).unwrap_or_default();
         if let Ok(state) = task.lock_state() {
-            saved_key_lines.clone_from(&state.metadata.saved_key_lines);
+            secret_lines.add_saved(&state.metadata);
             if let Some(note) = rendered_execution_note(&state.metadata) {
                 snapshot.output_preview = format!("{note}\n{}", snapshot.output_preview);
             }
@@ -671,18 +673,24 @@ impl BgTaskRegistry {
             .ok()
             .and_then(|proxies| proxies.get(&task.task_id).cloned())
         {
-            for line in runtime
+            let runtime = runtime
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .approval_status()
-            {
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Progress of a command with secret placeholders. The lines of ssh and
+            // Git are results and stay with the task.
+            let progress = if runtime.is_local() {
+                Vec::new()
+            } else {
+                runtime.approval_status()
+            };
+            for line in progress {
                 if !snapshot.output_preview.is_empty() {
                     snapshot.output_preview.push('\n');
                 }
                 snapshot.output_preview.push_str(&line);
             }
         }
-        self.append_saved_key_lines(&mut snapshot, &saved_key_lines);
+        secret_lines.append(&mut snapshot);
         snapshot
     }
 

@@ -565,7 +565,10 @@ impl SecretProxy {
         let address = listener
             .local_addr()
             .map_err(|_| ProxyError::Initialization)?;
-        let runtime = tokio::runtime::Builder::new_multi_thread()
+        let mut runtime = tokio::runtime::Builder::new_multi_thread();
+        #[cfg(any(test, feature = "test-support"))]
+        runtime.on_thread_start(aft_base::logging::capture_follower());
+        let runtime = runtime
             .worker_threads(2)
             .enable_all()
             .build()
