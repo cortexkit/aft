@@ -23,6 +23,15 @@ fn refusal(reply: &Value) -> &str {
     reply["errorCode"].as_str().unwrap_or_else(|| code(reply))
 }
 
+/// The cards filed so far. A retry of the same call sends its card again under
+/// the same key, and the person still sees one.
+fn cards(f: &Fixture) -> Vec<Value> {
+    let mut seen = std::collections::HashSet::new();
+    let mut cards = f.fake.calls("consent.request");
+    cards.retain(|card| seen.insert(card["call_key"].as_str().unwrap().to_owned()));
+    cards
+}
+
 fn set_outside(f: &Fixture, setting: OutsideProject) {
     f.ctx
         .update_config(|config| config.file_access.outside_project = setting);
@@ -54,7 +63,7 @@ async fn open_head_session_gets_the_card_as_soon_as_the_setting_is_ask() {
     set_outside(&f, OutsideProject::Refuse);
     let refused = f.read(&f.head, &target, 4).await;
     assert_eq!(refusal(&refused), "path_outside_root", "{refused}");
-    assert_eq!(f.fake.calls("consent.request").len(), 1);
+    assert_eq!(cards(&f).len(), 1);
 }
 
 /// Nobody can answer for these calls. They must end at once with the refusal
@@ -157,10 +166,10 @@ async fn folder_answer_on_the_heads_card_lets_it_hand_the_folder_over() {
             &f.ctx,
         )
     };
-    let answered_cards = |cards: usize| {
-        let requests = f.fake.calls("consent.request");
-        let card = requests.last().unwrap().clone();
-        assert_eq!(requests.len(), cards);
+    let answered_cards = |count: usize| {
+        let filed = cards(&f);
+        let card = filed.last().unwrap().clone();
+        assert_eq!(filed.len(), count);
         f.fake.answer(
             card["call_key"].as_str().unwrap(),
             json!({"state":"settled","outcome":"allow_scope","answered_by":"user"}),
@@ -171,7 +180,7 @@ async fn folder_answer_on_the_heads_card_lets_it_hand_the_folder_over() {
     for (index, mode) in ["read", "write"].into_iter().enumerate() {
         let folder = base.join(format!("folder-{mode}"));
         std::fs::create_dir_all(folder.join("below")).unwrap();
-        let mut cards = index * 2;
+        let mut count = index * 2;
         // The card for a file offers the folder that holds it, not one above:
         // a file further down opens only its own subfolder.
         for (file, launches) in [
@@ -190,8 +199,8 @@ async fn folder_answer_on_the_heads_card_lets_it_hand_the_folder_over() {
                 .checkout_tool(&f.head, tool, arguments.clone(), corr, scope_dispatch)
                 .await;
             assert_eq!(code(&pending), "access_pending", "{pending}");
-            cards += 1;
-            let card = answered_cards(cards);
+            count += 1;
+            let card = answered_cards(count);
             assert_eq!(card["pattern"], folder_pattern(file.parent().unwrap()));
             assert_eq!(card["operation"], mode);
             let mut reply = f

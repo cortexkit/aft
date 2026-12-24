@@ -45,7 +45,15 @@ impl WireRestore {
     }
 
     async fn with_future_target(future: bool) -> Self {
-        let (dir, ctx, head, _) = allow_fixture();
+        let (dir, ctx, head, _) = default_fixture();
+        // The head may hand over any folder. Its stored mode says so, because
+        // the bind of the worker's route loads the settings afresh.
+        store::set_mode(
+            &ctx.db().unwrap().lock().unwrap(),
+            &scope_key(&head),
+            aft_engine::access_policy::ApprovalMode::FullAccess,
+        )
+        .unwrap();
         ctx.update_config(|config| config.experimental_bash_background = true);
         let worker = identity(&head.project_root, "worker", "worker", Some("head"));
         register(&worker, &ctx).unwrap();
