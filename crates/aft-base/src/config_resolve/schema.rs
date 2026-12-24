@@ -64,6 +64,16 @@ pub fn editor_schema() -> Value {
     ] {
         bash["properties"][key]["default"] = default;
     }
+    let semantic = &mut fields.get_mut("semantic").expect("semantic schema")["properties"];
+    let defaults = crate::config::SemanticBackendConfig::default();
+    for (key, default) in [
+        ("timeout_ms", json!(defaults.timeout_ms)),
+        ("query_timeout_ms", json!(defaults.query_timeout_ms)),
+        ("max_batch_size", json!(defaults.max_batch_size)),
+        ("max_files", json!(defaults.max_files)),
+    ] {
+        semantic[key]["default"] = default;
+    }
     fields.get_mut("lsp").expect("lsp schema")["properties"]["idle_shutdown"]["default"] =
         json!(true);
     fields.get_mut("secrets").expect("secrets schema")["properties"]["local"]["properties"]

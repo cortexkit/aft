@@ -890,13 +890,15 @@
           "description": "Set the starting time limit, in milliseconds, for each embedding request; AFT raises it for large or slow batches.",
           "type": "integer",
           "format": "uint64",
-          "minimum": 0
+          "minimum": 0,
+          "default": 25000
         },
         "query_timeout_ms": {
           "description": "Wait up to this many milliseconds for the embedding of a search query.",
           "type": "integer",
           "format": "uint64",
-          "minimum": 0
+          "minimum": 0,
+          "default": 3000
         },
         "query_instruction": {
           "description": "Choose the instruction that AFT sends to the embedding model with each search query.",
@@ -906,7 +908,8 @@
           "description": "Set the most items that AFT sends to the embedding provider in one batch.",
           "type": "integer",
           "format": "uint",
-          "minimum": 0
+          "minimum": 0,
+          "default": 64
         },
         "max_input_tokens": {
           "description": "Set the most tokens a remote embedding provider gets per item; a change rebuilds the index.",
@@ -918,7 +921,8 @@
           "description": "Set the most project files that meaning search indexes.",
           "type": "integer",
           "format": "uint",
-          "minimum": 0
+          "minimum": 0,
+          "default": 20000
         }
       }
     },
@@ -1867,13 +1871,15 @@
                 "description": "Set the starting time limit, in milliseconds, for each embedding request; AFT raises it for large or slow batches.",
                 "type": "integer",
                 "format": "uint64",
-                "minimum": 0
+                "minimum": 0,
+                "default": 25000
               },
               "query_timeout_ms": {
                 "description": "Wait up to this many milliseconds for the embedding of a search query.",
                 "type": "integer",
                 "format": "uint64",
-                "minimum": 0
+                "minimum": 0,
+                "default": 3000
               },
               "query_instruction": {
                 "description": "Choose the instruction that AFT sends to the embedding model with each search query.",
@@ -1883,7 +1889,8 @@
                 "description": "Set the most items that AFT sends to the embedding provider in one batch.",
                 "type": "integer",
                 "format": "uint",
-                "minimum": 0
+                "minimum": 0,
+                "default": 64
               },
               "max_input_tokens": {
                 "description": "Set the most tokens a remote embedding provider gets per item; a change rebuilds the index.",
@@ -1895,7 +1902,8 @@
                 "description": "Set the most project files that meaning search indexes.",
                 "type": "integer",
                 "format": "uint",
-                "minimum": 0
+                "minimum": 0,
+                "default": 20000
               }
             }
           },

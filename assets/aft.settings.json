@@ -1660,6 +1660,17 @@
           "default": true,
           "x-ck-hidden": true
         },
+        "match_unreadable_text": {
+          "description": "In OpenCode 2, check a shell command that AFT cannot read against your permission rules by its text instead of always asking you.",
+          "type": "boolean",
+          "title": "Check unreadable commands by text",
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-apply": "live",
+          "default": false,
+          "x-ck-hidden": true
+        },
         "db_schema_hints": {
           "description": "Add a database schema hint when a command fails on a missing SQLite table or column.",
           "type": "boolean",
@@ -3484,6 +3495,16 @@
                     "user",
                     "workspace",
                     "project"
+                  ],
+                  "x-ck-apply": "live",
+                  "x-ck-required": false
+                },
+                "match_unreadable_text": {
+                  "description": "In OpenCode 2, check a shell command that AFT cannot read against your permission rules by its text instead of always asking you.",
+                  "type": "boolean",
+                  "title": "Check unreadable commands by text",
+                  "x-ck-layers": [
+                    "user"
                   ],
                   "x-ck-apply": "live",
                   "x-ck-required": false
