@@ -714,7 +714,7 @@ async fn pending_label_does_not_block_an_immediate_vault_answer_for_another_targ
     .await
     .expect("a pending card must not lock another vault lookup")
     .unwrap();
-    assert!(matches!(answer, crate::secret::UseAnswer::NotFound));
+    assert!(matches!(answer, crate::secret::UseAnswer::NotFound(_)));
     assert_eq!(
         daemon.state.lock().unwrap().calls,
         2,

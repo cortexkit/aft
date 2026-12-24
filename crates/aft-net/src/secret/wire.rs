@@ -272,7 +272,7 @@ impl fmt::Debug for ApprovalRequest {
     }
 }
 
-/// A refusal the vault gave as a result error, `{code, class}`.
+/// A refusal the vault gave as a result error, `{code, class, reason?}`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VaultError {
     /// The contract's code: `not_found`, `limit_exceeded`, `secret_setup_incomplete`,
@@ -280,6 +280,39 @@ pub struct VaultError {
     pub code: String,
     /// `permanent`, `transient` or `context_overflow`, when the code has a class.
     pub class: Option<String>,
+    /// Why the answer is `not_found`, when the vault says so.
+    pub reason: Option<NotFoundReason>,
+}
+
+/// Why the vault has no key for one use. Only the callers that show a refusal to
+/// an agent get a reason, and an older vault gives none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotFoundReason {
+    /// No saved key has this name, or none that this caller could use.
+    UnknownName,
+    /// The key is saved for this caller, but not for this site.
+    OtherDestination,
+    /// The call belongs to no Fonso (the name that people see for an agent), so
+    /// there is nobody whose use of the key a person could approve.
+    NoFonso,
+}
+
+impl NotFoundReason {
+    /// Read the vault's word. An unknown word is no reason, never an error.
+    pub(super) fn from_wire(word: &str) -> Option<Self> {
+        [Self::UnknownName, Self::OtherDestination, Self::NoFonso]
+            .into_iter()
+            .find(|reason| reason.code() == word)
+    }
+
+    /// The vault's word for this reason, also used in AFT's log.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::UnknownName => "unknown_name",
+            Self::OtherDestination => "other_destination",
+            Self::NoFonso => "no_fonso",
+        }
+    }
 }
 
 impl VaultError {
@@ -309,8 +342,8 @@ pub enum SecretUseAnswer {
     Rejected(VaultTransportError),
 }
 
-/// Refusals in the sender contract's ordered checks. A `not_found` never
-/// distinguishes caller admission, scope mapping, record, kind, or target.
+/// Refusals in the sender contract's ordered checks. A `not_found` can carry a
+/// [`NotFoundReason`], which this classification leaves out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SecretUseRefusal {
     NotFound,
@@ -560,6 +593,8 @@ struct ResultErrorBody {
     code: String,
     #[serde(default)]
     class: Option<String>,
+    #[serde(default)]
+    reason: Option<Value>,
 }
 
 /// A transport error frame `{"code":…,"message":…}` with no class (§1a).
@@ -589,6 +624,12 @@ pub fn parse_answer(body: &Value) -> Result<SecretUseAnswer, ReplyError> {
             return Ok(SecretUseAnswer::Refused(VaultError {
                 code: error.error.code,
                 class: error.error.class,
+                reason: error
+                    .error
+                    .reason
+                    .as_ref()
+                    .and_then(Value::as_str)
+                    .and_then(NotFoundReason::from_wire),
             }));
         }
         return parse_reply(result).map(SecretUseAnswer::Reply);

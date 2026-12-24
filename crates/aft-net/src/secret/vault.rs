@@ -7,8 +7,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use secret_rules::audit::AuditRecordV1;
 
 use super::wire::{
-    self, ApiKeyTarget, ApprovalRequest, ReleasedApiKey, SecretUseAnswer, SecretUseReply,
-    SecretUseRequest,
+    self, ApiKeyTarget, ApprovalRequest, NotFoundReason, ReleasedApiKey, SecretUseAnswer,
+    SecretUseReply, SecretUseRequest,
 };
 
 /// Key bytes for one request or fetch hop.
@@ -74,8 +74,10 @@ pub enum UseAnswer {
     Released(ReleasedApiKey),
     /// The vault is waiting for the user's answer.
     ApprovalRequired(ApprovalRequest),
-    /// Uniform refusal: forwarding the literal placeholder reveals no key.
-    NotFound,
+    /// The vault has no key for this use. Forwarding the literal placeholder
+    /// reveals no key. A vault that gives no reason, or one that AFT doesn't
+    /// know, leaves it out here.
+    NotFound(Option<NotFoundReason>),
     /// Transport, grammar, setup, and store failures never permit substitution.
     Unavailable,
 }
@@ -283,7 +285,9 @@ impl SecretVault for SubcSecretVault {
             Ok(SecretUseAnswer::Reply(SecretUseReply::ApprovalRequired(request))) => {
                 UseAnswer::ApprovalRequired(request)
             }
-            Ok(SecretUseAnswer::Refused(error)) if error.code == "not_found" => UseAnswer::NotFound,
+            Ok(SecretUseAnswer::Refused(error)) if error.code == "not_found" => {
+                UseAnswer::NotFound(error.reason)
+            }
             _ => UseAnswer::Unavailable,
         }
     }

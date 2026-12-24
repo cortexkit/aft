@@ -69,9 +69,8 @@ pub(super) async fn forward(
             &error.label
         };
         if !error.unfilled.is_empty() {
-            let cause = unfilled_cause(&state, &authority);
-            for label in &error.unfilled {
-                state.key_unfilled(label, &authority.host, cause, false);
+            for (label, cause) in &error.unfilled {
+                state.key_unfilled(label, &authority.host, *cause, false);
             }
         } else if let Some(outcome) = error.outcome {
             log_approval_refusal(
@@ -327,7 +326,7 @@ async fn prepare_and_send(
                     )
                     .await
             } else {
-                Ok(crate::secret::UseAnswer::NotFound)
+                Ok(crate::secret::UseAnswer::NotFound(None))
             };
             (label, answer)
         });
@@ -363,8 +362,13 @@ async fn prepare_and_send(
                 if refusing.load(Ordering::Acquire) => continue,
         };
         unsettled.retain(|name| name != label);
-        if matches!(answer, Ok(crate::secret::UseAnswer::NotFound)) {
-            unfilled.push(label.clone());
+        if let Ok(crate::secret::UseAnswer::NotFound(reason)) = answer {
+            let cause = if state.is_https_port(authority.port) {
+                Cause::NoKey(reason)
+            } else {
+                Cause::Port(authority.port)
+            };
+            unfilled.push((label.clone(), cause));
             if named_in_head(&target, &parts.headers, label) {
                 refusing.store(true, Ordering::Release);
             }
@@ -480,12 +484,9 @@ async fn prepare_and_send(
         }
     }
     if refusing.load(Ordering::Acquire) {
-        unfilled.sort_by_key(|label| labels.iter().position(|known| known == label));
-        let reason = match unfilled_cause(state, authority) {
-            Cause::NoKey => Reason::KeyNotFilled,
-            Cause::Port(_) => Reason::HttpsPortOnly,
-        };
-        let mut refusal = Refusal::for_label(reason, &unfilled[0]);
+        unfilled.sort_by_key(|(label, _)| labels.iter().position(|known| known == label));
+        let (label, cause) = &unfilled[0];
+        let mut refusal = Refusal::for_label(cause.reason(), label);
         refusal.unfilled = unfilled;
         return Err(refusal);
     }
@@ -656,21 +657,12 @@ async fn prepare_and_send(
             state.key_filled(&rule.label, &authority.host);
         }
     }
-    let cause = unfilled_cause(state, authority);
-    for label in &unfilled {
-        state.key_unfilled(label, &authority.host, cause, true);
+    for (label, cause) in &unfilled {
+        state.key_unfilled(label, &authority.host, *cause, true);
     }
     super::response::forward(response, state.clone(), client_upgrade, lease)
         .await
         .map_err(|_| Refusal::new(Reason::ResponseInvalid))
-}
-
-fn unfilled_cause(state: &State, authority: &ConnectAuthority) -> Cause {
-    if state.is_https_port(authority.port) {
-        Cause::NoKey
-    } else {
-        Cause::Port(authority.port)
-    }
 }
 
 fn not_approved(

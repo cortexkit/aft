@@ -517,7 +517,7 @@ fn the_secret_use_client_reports_an_approval_as_pending() {
 
 #[test]
 fn the_secret_use_client_preserves_uniform_not_found_for_literal_forwarding() {
-    struct NotFound;
+    struct NotFound(&'static str);
     impl SecretUseTransport for NotFound {
         fn secret_local_use(
             &self,
@@ -530,29 +530,40 @@ fn the_secret_use_client_preserves_uniform_not_found_for_literal_forwarding() {
             }
         }
         fn secret_use(&self, _params: Value) -> Result<zeroize::Zeroizing<Vec<u8>>, String> {
+            let error = if self.0.is_empty() {
+                json!({"class":"permanent","code":"not_found"})
+            } else {
+                json!({"class":"permanent","code":"not_found","reason":self.0})
+            };
             Ok(zeroize::Zeroizing::new(
-                serde_json::to_vec(
-                    &json!({"result":{"error":{"code":"not_found","class":"permanent"}}}),
-                )
-                .unwrap(),
+                serde_json::to_vec(&json!({"result":{"error":error}})).unwrap(),
             ))
         }
     }
-    let vault = SubcSecretVault::new(std::sync::Arc::new(NotFound));
-    let scope = SecretScope::from_stamp(&golden_stamp());
-    assert!(matches!(
-        vault.use_secret(
+    for (word, reason) in [
+        ("", None),
+        ("later", None),
+        ("unknown_name", Some(NotFoundReason::UnknownName)),
+        ("other_destination", Some(NotFoundReason::OtherDestination)),
+        ("no_fonso", Some(NotFoundReason::NoFonso)),
+    ] {
+        let vault = SubcSecretVault::new(std::sync::Arc::new(NotFound(word)));
+        let scope = SecretScope::from_stamp(&golden_stamp());
+        let answer = vault.use_secret(
             &scope,
             "key",
             &ApiKeyTarget {
                 scheme: "https".into(),
                 host: "x.test".into(),
                 port: Some(443),
-                path: "/repos/a".into()
-            }
-        ),
-        UseAnswer::NotFound
-    ));
+                path: "/repos/a".into(),
+            },
+        );
+        assert!(
+            matches!(answer, UseAnswer::NotFound(got) if got == reason),
+            "{word:?}: {answer:?}"
+        );
+    }
 }
 
 #[test]

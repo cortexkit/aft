@@ -35,6 +35,7 @@ struct Vault {
     denied: AtomicBool,
     rotate: AtomicBool,
     refused_label: Mutex<Option<String>>,
+    not_found: Mutex<Option<crate::secret::NotFoundReason>>,
     special: AtomicBool,
     audits: Mutex<Vec<secret_rules::audit::AuditRecordV1>>,
     block_material: AtomicBool,
@@ -51,6 +52,7 @@ impl Vault {
             denied: AtomicBool::new(false),
             rotate: AtomicBool::new(false),
             refused_label: Mutex::new(None),
+            not_found: Mutex::new(None),
             special: AtomicBool::new(false),
             audits: Mutex::new(Vec::new()),
             block_material: AtomicBool::new(false),
@@ -66,13 +68,13 @@ impl SecretVault for Vault {
         assert_eq!(scope.reference(), "head");
         let count = self.calls.fetch_add(1, Ordering::SeqCst);
         let Some(rule) = self.rules.lock().get(label).cloned() else {
-            return UseAnswer::NotFound;
+            return UseAnswer::NotFound(*self.not_found.lock());
         };
         if rule.host != target.host
             || !(target.path == rule.path_prefix
                 || target.path.starts_with(&format!("{}/", rule.path_prefix)))
         {
-            return UseAnswer::NotFound;
+            return UseAnswer::NotFound(*self.not_found.lock());
         }
         let location = crate::secret::vault::fake::location_text(&rule.location);
         if self.block_material.load(Ordering::Acquire) {

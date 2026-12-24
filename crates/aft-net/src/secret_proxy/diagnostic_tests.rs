@@ -1,4 +1,5 @@
 use super::*;
+use crate::secret::NotFoundReason;
 use crate::secret_proxy::diagnostics::{log_refusal, refusal_line, Reason};
 
 const PRIVATE_HEADER: &str = "private-header-value-do-not-log";
@@ -34,7 +35,10 @@ fn refusal_lines_match_the_exact_user_facing_copy() {
         (Reason::ApprovalWithdrawn, "The approval request was withdrawn."),
         (Reason::ApprovalNotGranted, "The approval was not granted."),
         (Reason::ApprovalPendingAtDeadline, "No answer to the approval arrived in time."),
-        (Reason::KeyNotFilled, "The vault has no key with this name that you may use there."),
+        (Reason::KeyNotFilled(None), "The vault has no key with this name that you may use there."),
+        (Reason::KeyNotFilled(Some(NotFoundReason::UnknownName)), "The vault has no key with this name for you."),
+        (Reason::KeyNotFilled(Some(NotFoundReason::OtherDestination)), "The key isn't allowed for this site."),
+        (Reason::KeyNotFilled(Some(NotFoundReason::NoFonso)), "This command belongs to no Fonso, so nobody can be asked."),
         (Reason::HttpsPortOnly, "AFT fills keys in only on HTTPS port 443."),
     ];
     for (reason, explanation) in cases {

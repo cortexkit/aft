@@ -1152,16 +1152,15 @@ fn secret_fetch_refused(reason: &str, url: &str) -> UrlFetchError {
 /// Refuse a hop whose URL names keys that weren't filled in, with the line that
 /// the proxy gives for the same request, and log each key.
 fn unfilled_refusal<'a>(
-    labels: impl IntoIterator<Item = &'a String>,
+    labels: impl IntoIterator<Item = (&'a String, Cause)>,
     host: &str,
-    cause: Cause,
     held: &HeldKeys,
 ) -> UrlFetchError {
     // A name or a redirect's host can spell a key that this call holds.
     let host = held.sanitize_detail(host);
     let lines: Vec<_> = labels
         .into_iter()
-        .map(|label| {
+        .map(|(label, cause)| {
             let label = held.sanitize_detail(label);
             aft_base::slog_warn!(
                 "{}",
@@ -1735,7 +1734,9 @@ fn secret_hop(
             });
             let site = current.host_str().zip(current.port_or_known_default());
             return Err(match site.filter(|_| current.scheme() != "https") {
-                Some((host, port)) => unfilled_refusal(missing, host, Cause::Port(port), held),
+                Some((host, port)) => {
+                    unfilled_refusal(missing.map(|label| (label, Cause::Port(port))), host, held)
+                }
                 None => secret_fetch_refused("malformed_host", logical),
             });
         }
@@ -1768,7 +1769,8 @@ fn secret_hop(
     if !https_port && !eligible.is_empty() {
         let _ = refused(held, "port");
         let cause = Cause::Port(authority.port);
-        return Err(unfilled_refusal(&eligible, &authority.host, cause, held));
+        let missing = eligible.iter().map(|label| (label, cause));
+        return Err(unfilled_refusal(missing, &authority.host, held));
     }
     let answers = crate::secret::fetch::use_current_secret_labels(
         secrets.vault.clone(),
@@ -1777,20 +1779,19 @@ fn secret_hop(
         &target,
         &secrets.cancellation,
     );
-    let missing: Vec<&String> = eligible
+    let missing: Vec<(&String, Cause)> = eligible
         .iter()
         .zip(&answers)
-        .filter(|(_, answer)| {
-            matches!(
-                answer,
-                crate::secret::fetch::FetchDecision::Proceed(crate::secret::UseAnswer::NotFound)
-            )
+        .filter_map(|(label, answer)| match answer {
+            crate::secret::fetch::FetchDecision::Proceed(crate::secret::UseAnswer::NotFound(
+                reason,
+            )) => Some((label, Cause::NoKey(*reason))),
+            _ => None,
         })
-        .map(|(label, _)| label)
         .collect();
     if !missing.is_empty() {
         let _ = refused(held, "not_filled");
-        return Err(unfilled_refusal(missing, &authority.host, Cause::NoKey, held));
+        return Err(unfilled_refusal(missing, &authority.host, held));
     }
     for (label, answer) in eligible.iter().zip(answers) {
         let answer = match answer {

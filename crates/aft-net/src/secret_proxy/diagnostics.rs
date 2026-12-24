@@ -38,7 +38,7 @@ pub(super) enum Reason {
     ApprovalWithdrawn,
     ApprovalNotGranted,
     ApprovalPendingAtDeadline,
-    KeyNotFilled,
+    KeyNotFilled(Option<crate::secret::NotFoundReason>),
     HttpsPortOnly,
 }
 
@@ -77,13 +77,14 @@ impl Reason {
             Self::ApprovalWithdrawn => "approval_withdrawn",
             Self::ApprovalNotGranted => "approval_not_granted",
             Self::ApprovalPendingAtDeadline => "approval_pending_at_deadline",
-            Self::KeyNotFilled => "key_not_filled",
+            Self::KeyNotFilled(_) => "key_not_filled",
             Self::HttpsPortOnly => "https_port_only",
         }
     }
 }
 
 pub(super) fn refusal_line(reason: Reason, label: &str, host: &str) -> String {
+    let sentence;
     let explanation = match reason {
         Reason::RequestLimit | Reason::ConnectionLimit => "Too many requests at once. Try again shortly.",
         Reason::Stopped => "The proxy for this command has stopped.",
@@ -114,10 +115,18 @@ pub(super) fn refusal_line(reason: Reason, label: &str, host: &str) -> String {
         Reason::ApprovalWithdrawn => "The approval request was withdrawn.",
         Reason::ApprovalNotGranted => "The approval was not granted.",
         Reason::ApprovalPendingAtDeadline => "No answer to the approval arrived in time.",
-        Reason::KeyNotFilled => "The vault has no key with this name that you may use there.",
+        Reason::KeyNotFilled(reason) => {
+            sentence = sentence_start(super::unfilled::no_key_sentence(reason));
+            &sentence
+        }
         Reason::HttpsPortOnly => "AFT fills keys in only on HTTPS port 443.",
     };
     format!("AFT's secret proxy refused the request: {label} ({host}). {explanation}")
+}
+
+fn sentence_start(text: &str) -> String {
+    let (first, rest) = text.split_at(text.chars().next().map_or(0, char::len_utf8));
+    first.to_uppercase() + rest
 }
 
 pub(super) fn scrubbed_refusal_body(
@@ -137,7 +146,7 @@ pub(super) struct Refusal {
     pub(super) approval: Option<crate::secret::requests::ApprovalMetadata>,
     pub(super) outcome: Option<&'static str>,
     /// Every key of the request that wasn't filled in, when that is the reason.
-    pub(super) unfilled: Vec<String>,
+    pub(super) unfilled: Vec<(String, super::unfilled::Cause)>,
 }
 
 impl Refusal {
