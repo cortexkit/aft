@@ -66,7 +66,9 @@ impl State {
         let reason = match fault {
             VaultFault::Refused { code, .. } if code == UNKNOWN_METHOD => "vault_too_old",
             VaultFault::NoRoute | VaultFault::Transport => "vault_unreachable",
-            VaultFault::Refused { .. } | VaultFault::UnreadableReply => "vault_refused",
+            VaultFault::Refused { .. } | VaultFault::UnreadableReply | VaultFault::NoCardSaved => {
+                "vault_refused"
+            }
         };
         let line = format!(
             "secret proxy reads port 443 only reason={reason} code={}",
