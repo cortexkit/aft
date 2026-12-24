@@ -41,6 +41,7 @@ pub struct Seen {
     shared: HashSet<usize>,
     contended: usize,
     map_set_entries: Option<usize>,
+    without_process_shared: bool,
 }
 
 impl Seen {
@@ -57,6 +58,20 @@ impl Seen {
             map_set_entries: Some(0),
             ..Self::default()
         }
+    }
+
+    /// This walk leaves out what the process lists and counts once for all
+    /// its holders, as the memory census wants of a walk over one holder.
+    #[must_use]
+    pub fn leaving_out_process_shared(mut self) -> Self {
+        self.without_process_shared = true;
+        self
+    }
+
+    /// Whether to leave out a value that the process counts once.
+    #[must_use]
+    pub fn leaves_out_process_shared(&self) -> bool {
+        self.without_process_shared
     }
 
     #[must_use]

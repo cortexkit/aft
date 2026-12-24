@@ -63,7 +63,12 @@ fn render_memory_census_with_relief(
 ) -> Value {
     let process = &snapshot.process;
     let dead_code_snapshots = crate::inspect::InspectManager::dead_code_snapshot_census();
-    let (owners, owners_attributed_bytes) = owners::process_owners();
+    // Only macOS's allocator says how many blocks are in use.
+    #[cfg(target_os = "macos")]
+    let blocks_in_use = process.allocator.blocks_in_use;
+    #[cfg(not(target_os = "macos"))]
+    let blocks_in_use = None;
+    let (owners, owners_attributed_bytes) = owners::process_owners(blocks_in_use);
     // Process-wide owners have no root row, so the snapshot's total misses
     // them; they are named here, so they are not unattributed.
     let total_attributed_bytes = process

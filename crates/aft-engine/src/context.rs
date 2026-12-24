@@ -716,7 +716,7 @@ struct IndexMemoryWalk<S> {
 struct HealthMemoryWalks {
     semantic: Option<IndexMemoryWalk<Option<[u64; 9]>>>,
     trigram: Option<IndexMemoryWalk<Option<[u64; 11]>>>,
-    symbols: Option<IndexMemoryWalk<[u64; 5]>>,
+    symbols: Option<IndexMemoryWalk<[u64; 4]>>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -8670,7 +8670,7 @@ impl AppContext {
     }
 
     /// Shape counters of the symbol cache; `None` means it is locked.
-    fn symbol_memory_shape(&self) -> Option<[u64; 5]> {
+    fn symbol_memory_shape(&self) -> Option<[u64; 4]> {
         Some(self.symbol_cache.try_read().ok()?.memory_shape())
     }
 
