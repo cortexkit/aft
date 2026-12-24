@@ -2,11 +2,13 @@
 //! before it takes effect ("settings approval"), and what AFT does differently
 //! while that is so.
 //!
-//! The CortexKit service holds a change of a settings file back until the
-//! person has approved it. The person is asked about the change itself, so a
-//! file tool doesn't ask for permission to write there as well: see
-//! [`ToolCall`]. And AFT leaves the user's settings file alone instead of
-//! moving old names in it to their current ones: see [`keeps_user_file`].
+//! The CortexKit service holds a change of a module's settings file back until
+//! the person has approved it. The person is asked about the change itself, so
+//! a file tool doesn't ask for permission to write there as well: see
+//! [`ToolCall`]. Other files in the settings folder count as soon as they are
+//! written and keep the permission. And AFT leaves the user's settings file
+//! alone instead of moving old names in it to their current ones: see
+//! [`keeps_user_file`].
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -20,9 +22,10 @@ pub trait SettingsApproval: Send + Sync {
     /// What the service last announced. False while nothing is known.
     fn announced_on(&self) -> bool;
 
-    /// Ask the service now. Blocks for at most a second. Only an answer that
-    /// says "on" is true: no answer, a refusal or an older service is false.
-    fn confirm_on(&self) -> bool;
+    /// Ask the service now whether approval is on and it holds back a change
+    /// of `file`, a file name in the settings folder. Blocks for at most a
+    /// second. No answer, a refusal or an answer that doesn't say so is false.
+    fn holds_back(&self, file: &str) -> bool;
 }
 
 /// What the running tool may do with a settings file it needs no permission
@@ -68,7 +71,7 @@ fn admitted_files() -> MutexGuard<'static, HashMap<PathBuf, Vec<Arc<Admitted>>>>
 }
 
 /// While this is held, file tools on this thread need no permission for a
-/// settings file directly in `folder`, as long as settings approval is on.
+/// settings file directly in `folder` if the service holds its changes back.
 /// Install it only around a call that could ask the person for a permission.
 #[must_use]
 pub struct ToolCall {
@@ -143,7 +146,7 @@ pub fn admit(path: &Path) -> bool {
     }) else {
         return false;
     };
-    if !approval.announced_on() || !is_settings_file(path, &folder) || !approval.confirm_on() {
+    if !held_back(&*approval, path, &folder) {
         return false;
     }
     let admitted = Arc::new(Admitted {
@@ -168,38 +171,46 @@ pub fn admit(path: &Path) -> bool {
     true
 }
 
-/// Whether `path` is a file directly in the settings folder whose name ends in
-/// `.jsonc`, or could be created as one. A link is not, and neither is a file
-/// with a second name, because its content may belong somewhere else.
-fn is_settings_file(path: &Path, folder: &Path) -> bool {
-    let plain_name = path
-        .file_name()
-        .and_then(OsStr::to_str)
-        .is_some_and(|name| {
-            // On Windows a colon names a stream inside another file.
-            Path::new(name).extension() == Some(OsStr::new("jsonc")) && !name.contains(':')
-        });
-    if !plain_name {
-        return false;
+/// Whether a change of `path` waits for the person's approval, asked anew.
+fn held_back(approval: &dyn SettingsApproval, path: &Path, folder: &Path) -> bool {
+    approval.announced_on()
+        && settings_file_name(path, folder).is_some_and(|name| approval.holds_back(&name))
+}
+
+/// The name of `path` as the disk has it, if it is a file directly in the
+/// settings folder whose name ends in `.jsonc`, or could be created as one. A
+/// link is not, and neither is a file with a second name, because its content
+/// may belong somewhere else.
+///
+/// AFT's own file is left out although the service holds it back too: AFT in
+/// the OpenCode and Pi plugins also runs without the service and then reads
+/// `aft.jsonc` itself, so a change counts there without any approval.
+fn settings_file_name(path: &Path, folder: &Path) -> Option<String> {
+    // Where the disk ignores letter case, `Foo.jsonc` opens `foo.jsonc`. The
+    // service spells a module in one way, so use the name of the real file.
+    let real = path.canonicalize();
+    let name = real.as_deref().unwrap_or(path).file_name()?.to_str()?;
+    // On Windows a colon names a stream inside another file.
+    if Path::new(name).extension() != Some(OsStr::new("jsonc"))
+        || name.contains(':')
+        || name.eq_ignore_ascii_case("aft.jsonc")
+    {
+        return None;
     }
     // Both are resolved again on every call, so a folder that was replaced by
     // a link in the meantime no longer matches.
-    let Some((parent, folder)) = path.parent().and_then(|parent| {
-        let resolve = |path: &Path| {
-            let resolved = path.canonicalize().ok()?;
-            Some(crate::path_identity::normalize_path(&resolved))
-        };
-        Some((resolve(parent)?, resolve(folder)?))
-    }) else {
-        return false;
+    let resolve = |path: &Path| {
+        let resolved = path.canonicalize().ok()?;
+        Some(crate::path_identity::normalize_path(&resolved))
     };
-    if !crate::policy_path::same_permission_path(&parent, &folder) {
-        return false;
+    if !crate::policy_path::same_permission_path(&resolve(path.parent()?)?, &resolve(folder)?) {
+        return None;
     }
-    match crate::file_identity::symlink_metadata_with_link_count(path) {
+    let plain = match crate::file_identity::symlink_metadata_with_link_count(path) {
         Ok((metadata, links)) => metadata.is_file() && links == 1,
         Err(error) => error.kind() == io::ErrorKind::NotFound,
-    }
+    };
+    plain.then(|| name.to_owned())
 }
 
 /// The running calls that may write `path` without a permission.
@@ -241,18 +252,15 @@ fn refused(path: &Path) -> io::Error {
 /// Call this right before the new content of `path` takes effect, after
 /// everything else that can fail or take time. For a settings file that a
 /// running call writes without a permission, it asks the service once more
-/// whether settings approval is on, and fails otherwise. It does nothing for
-/// any other file.
+/// whether it holds a change of this file back, and fails otherwise. It does
+/// nothing for any other file.
 ///
 /// The person can still switch approval off between the service's answer and
 /// the rename or write that follows: the service's state and the file can't be
 /// changed in one step. Only the caller's position keeps that gap small.
 pub fn before_write(path: &Path) -> io::Result<()> {
     for admitted in entries_for(path) {
-        if !admitted.approval.announced_on()
-            || !is_settings_file(&admitted.path, &admitted.folder)
-            || !admitted.approval.confirm_on()
-        {
+        if !held_back(&*admitted.approval, &admitted.path, &admitted.folder) {
             return Err(refused(path));
         }
         if !admitted.path.exists() {
@@ -374,6 +382,8 @@ pub struct FixedApproval {
     pub announced: AtomicBool,
     /// The answer to a question. Off also stands for no answer.
     pub answer: AtomicBool,
+    /// The files that the service holds back; `None` for all of them.
+    pub files: Option<Vec<&'static str>>,
     pub asked: std::sync::atomic::AtomicUsize,
 }
 
@@ -383,7 +393,17 @@ impl FixedApproval {
         Arc::new(Self {
             announced: AtomicBool::new(announced),
             answer: AtomicBool::new(answer),
-            asked: Default::default(),
+            ..Self::default()
+        })
+    }
+
+    /// Approval is on, and the service holds back only these files.
+    pub fn holding(files: &[&'static str]) -> Arc<Self> {
+        Arc::new(Self {
+            announced: AtomicBool::new(true),
+            answer: AtomicBool::new(true),
+            files: Some(files.to_vec()),
+            ..Self::default()
         })
     }
 }
@@ -394,9 +414,13 @@ impl SettingsApproval for FixedApproval {
         self.announced.load(Ordering::Acquire)
     }
 
-    fn confirm_on(&self) -> bool {
+    fn holds_back(&self, file: &str) -> bool {
         self.asked.fetch_add(1, Ordering::AcqRel);
         self.answer.load(Ordering::Acquire)
+            && self
+                .files
+                .as_ref()
+                .is_none_or(|files| files.contains(&file))
     }
 }
 

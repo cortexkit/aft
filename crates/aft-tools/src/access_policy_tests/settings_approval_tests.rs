@@ -30,7 +30,7 @@ impl SettingsApproval for OnFor {
         true
     }
 
-    fn confirm_on(&self) -> bool {
+    fn holds_back(&self, _file: &str) -> bool {
         let left = self.0.load(Ordering::SeqCst);
         self.0.store(left.saturating_sub(1), Ordering::SeqCst);
         left > 0
@@ -138,7 +138,7 @@ fn read(path: &Path) -> String {
 fn settings_file_needs_no_card_while_settings_approval_is_on() {
     let f = Fixture::new();
     let on = FixedApproval::new(true, true);
-    let file = f.settings.join("aft.jsonc");
+    let file = f.settings.join("sample.jsonc");
 
     assert_done(&f.write(&on, &file, "{\n  // Mine.\n  \"a\": 1\n}\n"));
     assert_done(&f.call(
@@ -148,7 +148,7 @@ fn settings_file_needs_no_card_while_settings_approval_is_on() {
     ));
     assert_eq!(read(&file), "{\n  // Mine.\n  \"a\": 2\n}\n");
     let patch = format!(
-        "*** Begin Patch\n*** Update File: {0}/aft.jsonc\n@@\n-  \"a\": 2\n+  \"a\": 3\n*** Add File: {0}/new.jsonc\n+{{}}\n*** End Patch",
+        "*** Begin Patch\n*** Update File: {0}/sample.jsonc\n@@\n-  \"a\": 2\n+  \"a\": 3\n*** Add File: {0}/new.jsonc\n+{{}}\n*** End Patch",
         f.settings.display()
     );
     assert_done(&f.call(&on, "apply_patch", json!({"patch_text": patch})));
@@ -165,7 +165,7 @@ fn settings_file_needs_no_card_while_settings_approval_is_on() {
 #[test]
 fn settings_file_needs_the_card_unless_the_service_says_that_approval_is_on() {
     let f = Fixture::new();
-    let file = f.settings.join("aft.jsonc");
+    let file = f.settings.join("sample.jsonc");
     std::fs::write(&file, "{}\n").unwrap();
     // Off, a service that doesn't answer or doesn't know the question, and an
     // answer without the announcement.
@@ -193,7 +193,7 @@ fn settings_file_needs_the_card_unless_the_service_says_that_approval_is_on() {
 fn settings_approval_switched_off_between_two_writes_brings_the_card_back() {
     let f = Fixture::new();
     let approval = FixedApproval::new(true, true);
-    let file = f.settings.join("aft.jsonc");
+    let file = f.settings.join("sample.jsonc");
     assert_done(&f.write(&approval, &file, "{\"a\": 1}\n"));
     // The answer changes before the announcement arrives.
     approval.answer.store(false, Ordering::SeqCst);
@@ -205,7 +205,7 @@ fn settings_approval_switched_off_between_two_writes_brings_the_card_back() {
 #[test]
 fn settings_approval_switched_off_during_a_write_leaves_the_file_unchanged() {
     let f = Fixture::new();
-    let file = f.settings.join("aft.jsonc");
+    let file = f.settings.join("sample.jsonc");
     std::fs::write(&file, "{\"a\": 1}\n").unwrap();
     let new = f.settings.join("new.jsonc");
     for (command, params) in [
@@ -244,6 +244,19 @@ fn settings_approval_switched_off_during_a_write_leaves_the_file_unchanged() {
 }
 
 #[test]
+fn settings_files_that_nobody_holds_back_keep_the_card_while_approval_is_on() {
+    let f = Fixture::new();
+    let on = FixedApproval::holding(&["sample.jsonc", "aft.jsonc"]);
+    assert_done(&f.write(&on, &f.settings.join("sample.jsonc"), "{}\n"));
+    // The settings of a plugin that is no module, and AFT's own.
+    for name in ["other.jsonc", "aft.jsonc"] {
+        let file = f.settings.join(name);
+        assert_card(&f.write(&on, &file, "{}\n"), &file);
+        assert!(!file.exists(), "{name}");
+    }
+}
+
+#[test]
 fn other_places_and_names_keep_the_card_while_settings_approval_is_on() {
     let f = Fixture::new();
     let on = FixedApproval::new(true, true);
@@ -253,8 +266,8 @@ fn other_places_and_names_keep_the_card_while_settings_approval_is_on() {
     std::fs::hard_link(&elsewhere, &shared).unwrap();
     for path in [
         f.settings.join("notes.json"),
-        f.settings.join("aft.jsonc.txt"),
-        f.settings.join("nested/aft.jsonc"),
+        f.settings.join("sample.jsonc.txt"),
+        f.settings.join("nested/sample.jsonc"),
         shared,
         elsewhere.clone(),
     ] {
@@ -274,7 +287,7 @@ fn other_places_and_names_keep_the_card_while_settings_approval_is_on() {
 fn deleting_or_moving_a_settings_file_keeps_the_card_while_approval_is_on() {
     let f = Fixture::new();
     let on = FixedApproval::new(true, true);
-    let file = f.settings.join("aft.jsonc");
+    let file = f.settings.join("sample.jsonc");
     std::fs::write(&file, "{}\n").unwrap();
     assert_card(&f.call(&on, "delete_file", json!({"file": file})), &file);
     let name = file.display();
@@ -297,7 +310,7 @@ fn deleting_or_moving_a_settings_file_keeps_the_card_while_approval_is_on() {
 fn undo_of_a_settings_edit_needs_no_card_while_settings_approval_is_on() {
     let f = Fixture::new();
     let on = FixedApproval::new(true, true);
-    let file = f.settings.join("aft.jsonc");
+    let file = f.settings.join("sample.jsonc");
     assert_done(&f.write(&on, &file, "{\"a\": 1}\n"));
     assert_done(&f.write(&on, &file, "{\"a\": 2}\n"));
     assert_done(&f.call(&on, "undo", json!({"file": file})));

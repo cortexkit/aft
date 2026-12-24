@@ -28,7 +28,7 @@ impl Folder {
 fn settings_approval_admits_only_plain_jsonc_files_directly_in_the_folder() {
     let folder = Folder::new();
     let settings = &folder.settings;
-    std::fs::write(settings.join("aft.jsonc"), "{}").unwrap();
+    std::fs::write(settings.join("sample.jsonc"), "{}").unwrap();
     std::fs::create_dir(settings.join("folder.jsonc")).unwrap();
     std::fs::write(folder.root.join("elsewhere.jsonc"), "{}").unwrap();
     std::fs::write(settings.join("two-names.jsonc"), "{}").unwrap();
@@ -39,17 +39,17 @@ fn settings_approval_admits_only_plain_jsonc_files_directly_in_the_folder() {
     .unwrap();
 
     let approval = FixedApproval::new(true, true);
-    assert!(!admit(&settings.join("aft.jsonc")), "no tool call runs");
+    assert!(!admit(&settings.join("sample.jsonc")), "no tool call runs");
     let _call = folder.call(&approval, Tool::Write);
-    assert!(admit(&settings.join("aft.jsonc")));
+    assert!(admit(&settings.join("sample.jsonc")));
     assert!(admit(&settings.join("new.jsonc")));
     for refused in [
         settings.join("notes.json"),
-        settings.join("aft.jsonc.bak"),
+        settings.join("sample.jsonc.bak"),
         settings.join(".jsonc"),
-        settings.join("nested/aft.jsonc"),
+        settings.join("nested/sample.jsonc"),
         settings.join("folder.jsonc"),
-        settings.join("missing/aft.jsonc"),
+        settings.join("missing/sample.jsonc"),
         settings.join("two-names.jsonc"),
         folder.root.join("elsewhere.jsonc"),
         settings.clone(),
@@ -73,7 +73,7 @@ fn settings_approval_admits_no_link_and_no_file_replaced_by_one() {
     assert!(!admit(&link));
     assert!(!admit(&target));
 
-    let file = folder.settings.join("aft.jsonc");
+    let file = folder.settings.join("sample.jsonc");
     std::fs::write(&file, "{}").unwrap();
     assert!(admit(&file));
     before_write(&file).unwrap();
@@ -90,13 +90,13 @@ fn settings_approval_admits_no_link_and_no_file_replaced_by_one() {
     std::fs::rename(&folder.settings, folder.root.join("moved")).unwrap();
     symlink(folder.root.join("moved/nested"), &folder.settings).unwrap();
     before_write(&file).unwrap();
-    assert!(!admit(&folder.root.join("moved/aft.jsonc")));
+    assert!(!admit(&folder.root.join("moved/sample.jsonc")));
 }
 
 #[test]
 fn settings_approval_needs_the_announcement_and_the_answer() {
     let folder = Folder::new();
-    let file = folder.settings.join("aft.jsonc");
+    let file = folder.settings.join("sample.jsonc");
     for (announced, answer) in [(false, true), (true, false), (false, false)] {
         let approval = FixedApproval::new(announced, answer);
         let _call = folder.call(&approval, Tool::Write);
@@ -111,9 +111,47 @@ fn settings_approval_needs_the_announcement_and_the_answer() {
 }
 
 #[test]
+fn settings_approval_admits_only_files_that_the_service_holds_back() {
+    let folder = Folder::new();
+    let approval = FixedApproval::holding(&["sample.jsonc", "aft.jsonc"]);
+    let _call = folder.call(&approval, Tool::Write);
+    assert!(admit(&folder.settings.join("sample.jsonc")));
+    assert!(!admit(&folder.settings.join("other.jsonc")));
+    assert_eq!(approval.asked.load(Ordering::SeqCst), 2);
+
+    // AFT's own file keeps the permission, whatever the service answers.
+    for name in ["aft.jsonc", "AFT.jsonc"] {
+        assert!(!admit(&folder.settings.join(name)), "{name}");
+    }
+    assert_eq!(approval.asked.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn settings_approval_asks_about_the_name_that_the_file_has_on_disk() {
+    let folder = Folder::new();
+    let real = folder.settings.join("sample.jsonc");
+    let other = folder.settings.join("Sample.jsonc");
+    let lower = FixedApproval::holding(&["sample.jsonc"]);
+    let upper = FixedApproval::holding(&["Sample.jsonc"]);
+    {
+        let _call = folder.call(&lower, Tool::Write);
+        assert!(!admit(&other), "it would be created with this spelling");
+    }
+    std::fs::write(&real, "{}").unwrap();
+    // Only where letter case doesn't count is this the same file.
+    let same_file = other.exists();
+    let _call = folder.call(&upper, Tool::Write);
+    assert_eq!(admit(&other), !same_file);
+    assert!(!admit(&real));
+    drop(_call);
+    let _call = folder.call(&lower, Tool::Write);
+    assert_eq!(admit(&other), same_file);
+}
+
+#[test]
 fn settings_approval_is_asked_again_before_each_write_on_any_thread() {
     let folder = Folder::new();
-    let file = folder.settings.join("aft.jsonc");
+    let file = folder.settings.join("sample.jsonc");
     let approval = FixedApproval::new(true, true);
     let call = folder.call(&approval, Tool::Write);
     assert!(admit(&file));

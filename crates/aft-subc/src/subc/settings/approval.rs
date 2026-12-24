@@ -1,6 +1,7 @@
 //! Whether settings approval is on, as the service tells it on AFT's own
 //! connection: a `config.watch` stream announces every change, and
-//! `config.program_check` answers a question right before a file is written.
+//! `config.modules` answers right before a file is written which files wait
+//! for the person's approval.
 
 use super::*;
 use aft_base::settings_approval::{self, SettingsApproval};
@@ -13,7 +14,7 @@ const ANSWER_TIMEOUT: Duration = Duration::from_secs(1);
 const REOPEN_MIN: Duration = Duration::from_secs(1);
 const REOPEN_MAX: Duration = Duration::from_secs(60);
 const WATCH: &str = "config.watch";
-const CHECK: &str = "config.program_check";
+const MODULES: &str = "config.modules";
 
 struct ServiceApproval {
     announced_on: AtomicBool,
@@ -22,12 +23,40 @@ struct ServiceApproval {
     runtime: tokio::runtime::Handle,
 }
 
-/// The part of the reply that AFT needs. `subc-control` 0.49 has no type for
-/// this request.
+/// The part of the `config.modules` reply that AFT needs. A member that an
+/// older service leaves out counts as "not held back".
 #[derive(serde::Deserialize)]
-struct CheckReply {
+struct ModulesReply {
     op: String,
+    #[serde(default)]
     stamped: bool,
+    #[serde(default)]
+    modules: Vec<ModuleRow>,
+}
+
+#[derive(serde::Deserialize)]
+struct ModuleRow {
+    module_id: String,
+    /// The service supplies the module's settings, so a change of its file
+    /// waits until it is approved.
+    #[serde(default)]
+    gated: bool,
+    /// Present in a row about a project's settings, not about the user's file.
+    project_id: Option<String>,
+}
+
+impl ModulesReply {
+    fn holds_back(&self, file: &str) -> bool {
+        self.op == MODULES
+            && self.stamped
+            // The service's own two files wait like a module's.
+            && (matches!(file, "subc.jsonc" | "daemon.jsonc")
+                || self.modules.iter().any(|row| {
+                    row.gated
+                        && row.project_id.is_none()
+                        && file.strip_suffix(".jsonc") == Some(row.module_id.as_str())
+                }))
+    }
 }
 
 impl SettingsApproval for ServiceApproval {
@@ -35,21 +64,21 @@ impl SettingsApproval for ServiceApproval {
         self.announced_on.load(Ordering::Acquire)
     }
 
-    fn confirm_on(&self) -> bool {
+    fn holds_back(&self, file: &str) -> bool {
         let Some(control) = self.control.upgrade() else {
             return false;
         };
-        // An empty list only asks whether approval is on; no program is read.
-        let question = json!({"op": CHECK, "modules": []});
+        let file = file.to_owned();
         let (answer, answered) = std::sync::mpsc::sync_channel(1);
         self.runtime.spawn(async move {
+            let question = json!({"op": MODULES});
             let reply = tokio::time::timeout(
                 ANSWER_TIMEOUT,
-                control.config_request::<_, CheckReply>(&question),
+                control.config_request::<_, ModulesReply>(&question),
             )
             .await;
-            let on = matches!(reply, Ok(Ok(reply)) if reply.op == CHECK && reply.stamped);
-            let _ = answer.send(on);
+            let held = matches!(reply, Ok(Ok(reply)) if reply.holds_back(&file));
+            let _ = answer.send(held);
         });
         // A tool runs on a thread of its own, so waiting here holds up neither
         // the connection nor other calls.
