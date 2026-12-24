@@ -85,7 +85,7 @@ pub const REVIEW_EVENTS: [&str; 3] = ["COMMENT", "APPROVE", "REQUEST_CHANGES"];
 /// contract test below demands an accepted vector for each one, mirroring
 /// Plexus's own missing-kind check, so a new Plexus kind fails here until the
 /// judge learns its shape.
-pub const REQUEST_KINDS: [&str; 26] = [
+pub const REQUEST_KINDS: [&str; 27] = [
     "comment",
     "comment_edit_last",
     "comment_edit",
@@ -108,6 +108,7 @@ pub const REQUEST_KINDS: [&str; 26] = [
     "stack_add",
     "stack_unstack",
     "github.actions.run.cancel",
+    "github.actions.run.force_cancel",
     "github.actions.run.rerun",
     "github.actions.run.rerun_failed",
     "github.actions.job.rerun",
@@ -348,7 +349,9 @@ fn nested_shape(kind: &str) -> (&'static [&'static str], &'static [&'static str]
         "stack_create" => (&[], &["pull_requests"]),
         "stack_add" => (&["stack_number"], &["pull_requests"]),
         "stack_unstack" => (&["stack_number"], &[]),
-        "github.actions.run.cancel" => (&["run_id"], &["force"]),
+        "github.actions.run.cancel" | "github.actions.run.force_cancel" => {
+            (&["run_id"], &["force"])
+        }
         "github.actions.run.rerun"
         | "github.actions.run.rerun_failed"
         | "github.actions.job.rerun" => (&["run_id", "job_id"], &["failed", "debug"]),

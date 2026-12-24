@@ -15,6 +15,11 @@ pub(super) fn from_request(request: &Value) -> Option<&'static str> {
         (Some("pr edit"), _, _) => "pr_edit",
         (Some("pr enqueue"), _, _) => "pr_enqueue",
         (Some("pr dequeue"), _, _) => "pr_dequeue",
+        (Some("run cancel"), _, _)
+            if request.pointer("/body/force") == Some(&Value::Bool(true)) =>
+        {
+            "github.actions.run.force_cancel"
+        }
         (Some("run cancel"), _, _) => "github.actions.run.cancel",
         (Some("run rerun"), _, _) if request.pointer("/target/job_id").is_some() => {
             "github.actions.job.rerun"

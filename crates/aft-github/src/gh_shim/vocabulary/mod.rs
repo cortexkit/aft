@@ -50,7 +50,7 @@ impl Vocabulary {
             serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
         let allows_fallback = match document.kind.as_str() {
             "github-vocabulary/v1.1" => false,
-            "github-vocabulary/v1.3" | "github-vocabulary/v1.4" => true,
+            "github-vocabulary/v1.3" | "github-vocabulary/v1.4" | "github-vocabulary/v1.5" => true,
             _ => return Err("unexpected GitHub vocabulary format".into()),
         };
         check_fallback(&document.kinds, allows_fallback)?;

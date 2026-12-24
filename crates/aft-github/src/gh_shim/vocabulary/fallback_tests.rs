@@ -179,11 +179,16 @@ fn every_read_and_write_that_had_a_digest_before_the_fallback_keeps_it() {
     }
     let mut writes = 0;
     for vector in load_vectors() {
+        // Writes on test runs came later than the vocabulary before the fallback.
+        let new = write_action::from_request(&vector.request)
+            .is_some_and(|id| id.starts_with("github.actions."));
         let digest = before.write_digest(&vector.request);
+        if new {
+            assert_eq!(digest, None, "{}", vector.name);
+            continue;
+        }
         assert_eq!(write_digest(&vector.request), digest, "{}", vector.name);
-        let defined = write_action::from_request(&vector.request)
-            .is_some_and(|id| !super::tests::WITHOUT_DEFINITION.contains(&id));
-        if vector.expect == ContractExpect::Accepted && defined {
+        if vector.expect == ContractExpect::Accepted {
             assert!(digest.is_some(), "{}", vector.name);
             writes += 1;
         }
@@ -347,7 +352,7 @@ fn formats_with_and_without_a_fallback_are_told_apart() {
     for format in [
         "github-vocabulary/v1.2",
         "github-vocabulary/v1.30",
-        "github-vocabulary/v1.5",
+        "github-vocabulary/v1.6",
     ] {
         without["kind"] = json!(format);
         assert_eq!(
