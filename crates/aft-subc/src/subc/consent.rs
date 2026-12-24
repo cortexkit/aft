@@ -1682,6 +1682,9 @@ where
     if let Some(plan) = sudo::plan(&first.0) {
         return sudo::run(&call, plan, &mut rerun).await;
     }
+    let Some(grant) = requested_permission(&call, &first.0) else {
+        return Some((first.0, Some(first.1)));
+    };
     if !matches!(
         access_grants::ask_route(&call.identity),
         AskRoute::Consent { .. }
@@ -1695,9 +1698,6 @@ where
             None,
         ));
     }
-    let Some(grant) = requested_permission(&call, &first.0) else {
-        return Some((first.0, Some(first.1)));
-    };
     if call.identity.run_owner.is_some() && run_permission_budget(&call).is_none() {
         return Some((
             unavailable_answer(&call, &grant, "no consent transport is connected"),

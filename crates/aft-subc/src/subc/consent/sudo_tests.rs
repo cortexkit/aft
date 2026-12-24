@@ -230,7 +230,7 @@ impl Fixture {
         let executor = Arc::new(Executor::new());
         executor.register_actor(root.clone(), ctx.clone());
         let stamp: ScopeStamp = serde_json::from_value(json!({
-            "owner":{"kind":"reserved", "module_id":"prefrontal-core"}, "kind":"head",
+            "owner":{"kind":"reserved", "module_id":aft_base::prefrontal::MODULE_ID}, "kind":"head",
             "ref":session, "scope_epoch":1, "owner_authorized":true,
             "attributes":{"agent_id":session},
         }))
@@ -638,6 +638,15 @@ async fn what_the_person_approved_is_checked_again_right_before_the_start() {
     f.person.wait_withdrawn().await;
     assert!(f.starts().is_empty());
     assert_eq!(unused_approvals(&f.identity.session), 0);
+}
+
+#[tokio::test]
+async fn a_sudo_command_on_a_route_without_an_agent_keeps_its_refusal() {
+    let mut f = Fixture::new("plugin");
+    Arc::get_mut(&mut f.identity.0).unwrap().scope = None;
+    let reply = f.submit(Fixture::arguments()).reply().await;
+    assert_eq!(reply.data["code"], "sudo_not_available_here", "{reply:?}");
+    assert_eq!(f.person.filed_count(), 0);
 }
 
 #[tokio::test]
