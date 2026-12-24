@@ -504,6 +504,11 @@ export function unmarkExplicitControl(sessionID: string | undefined, taskId: str
   stateFor(sessionID).explicitControlTasks.delete(taskId);
 }
 
+/** True when a tool reply gave the agent this result, or a watch in progress is about to. */
+export function bgCompletionConsumed(sessionID: string, taskId: string): boolean {
+  return sessionBgStates.get(sessionID)?.consumedTaskIds.has(taskId) === true;
+}
+
 /** Keep a silent worker completion for its next tool result, not a new turn. */
 export function holdBgCompletion(
   sessionID: string,
