@@ -372,6 +372,22 @@ pub fn current_ask_route() -> AskRoute {
         .unwrap_or_default()
 }
 
+/// Whether the call comes from a trusted plugin over its own connection. Only
+/// such a call may carry fields that the plugin adds and an agent doesn't see.
+pub fn called_by_plugin() -> bool {
+    ASK_ROUTE.with(|slot| matches!(slot.borrow().as_ref(), Some(AskRoute::Plugin { .. })))
+}
+
+/// The route of a trusted plugin's call, for tests of what only a plugin may do.
+#[cfg(any(test, feature = "test-support"))]
+pub fn plugin_call_for_test() -> AskRouteGuard {
+    let connection = std::sync::Arc::new(());
+    ask_route_guard(Some(AskRoute::Plugin {
+        scope: plugin::Scope::new(&connection, "plugin-call"),
+        once: Vec::new(),
+    }))
+}
+
 fn route_requires_ask_refusal() -> bool {
     ASK_ROUTE.with(|slot| {
         matches!(
@@ -1023,6 +1039,26 @@ impl AccessPolicy {
             )
         });
         (!needs_file).then_some(decision)
+    }
+
+    /// Let this thread touch only the network shares that this policy allows
+    /// without a question, for a check that runs outside a tool call. `None`
+    /// on a system without such paths.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn allow_network_shares(&self) -> Option<crate::read_fence::NetworkShareGuard> {
+        use aft_base::network_share::{rule_applies, Allowance};
+
+        rule_applies().then(|| {
+            let everywhere = self.mode == ApprovalMode::FullAccess
+                || (self.outside == AccessDecision::Allow && self.scope_grants_denial.is_none());
+            let folders = self.roots.iter().cloned();
+            let folders = folders.chain(self.grants.iter().map(|grant| grant.path.clone()));
+            let home = std::iter::once(aft_base::read_deny::home_folder());
+            crate::read_fence::allow_network_shares(
+                Allowance::with_current(folders.chain(home)).everywhere(everywhere),
+            )
+        })
     }
 
     /// The decision for `path`, a network folder that nothing may look at

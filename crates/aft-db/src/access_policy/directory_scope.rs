@@ -18,7 +18,7 @@ use std::{
 /// A network folder that nobody allowed yet gets no look at all, so only the
 /// asked path is offered there.
 pub fn directory_scope(grant: &AccessGrant) -> AccessGrant {
-    if aft_base::network_share::not_known_allowed(&grant.path) {
+    if aft_base::network_share::outside_allowance(&grant.path) {
         return grant.clone();
     }
     #[cfg(any(test, feature = "test-support"))]
@@ -34,7 +34,7 @@ pub fn worker_read_scope(grant: &AccessGrant) -> AccessGrant {
     let folder = directory_scope(grant);
     if grant.operation != AccessOperation::Read
         || grant.kind != GrantKind::File
-        || aft_base::network_share::not_known_allowed(&grant.path)
+        || aft_base::network_share::outside_allowance(&grant.path)
     {
         return folder;
     }

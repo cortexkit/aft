@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use aft_base::network_share::{
-    as_written, may_name_share, network_share_of, outside_allowance, rule_applies, Allowance,
+    as_written, network_share_of, outside_share, rule_applies, Allowance,
 };
 
 use super::confinement::{allow_network_shares, read_deny::home_folder, NetworkShareGuard};
@@ -15,24 +15,32 @@ use crate::access_policy::{
 use crate::bash_permissions::PermissionAsk;
 use crate::protocol::Response;
 
+/// Let AFT's own work use the shares on which the folders of `config` lie, also
+/// on threads that work for no call.
+pub(super) fn use_folders_of(config: &crate::config::Config) {
+    aft_base::network_share::use_own_folders(
+        [&config.project_root, &config.storage_dir, &config.cache_dir]
+            .into_iter()
+            .flatten()
+            .map(PathBuf::as_path),
+    );
+}
+
 impl AppContext {
     /// The network shares that a tool call may touch, installed while the
-    /// call runs. `None` when its arguments name none. A shell tool decides
-    /// for itself with [`Self::shell_network_share_scope`], because quotes can
-    /// hide a path from this look at the arguments.
+    /// call runs. Every call gets this, whatever its arguments look like: a
+    /// path can be encoded, and then only its later form names a share.
     #[doc(hidden)]
     #[must_use]
-    pub fn network_share_guard(
-        &self,
-        req_id: &str,
-        arguments: &serde_json::Value,
-    ) -> Option<NetworkShareGuard> {
-        if !rule_applies() || !may_name_share(arguments) {
-            return None;
-        }
-        // A call whose permissions can't be read reports that when it checks
-        // its path. Until then it gets no share.
-        self.network_share_scope(req_id).ok().flatten()
+    pub fn network_share_guard(&self, req_id: &str) -> Option<NetworkShareGuard> {
+        rule_applies().then(|| {
+            // A call whose permissions can't be read reports that when it
+            // checks its path. Until then it gets no share.
+            self.network_share_scope(req_id)
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| allow_network_shares(Allowance::with_current([])))
+        })
     }
 
     /// Let the call on this thread touch the network shares it is allowed to
@@ -128,7 +136,8 @@ impl AppContext {
     /// Decide by the text of `path` alone whether a file tool may look at it.
     /// A path on a share that the call may not touch goes to the same
     /// question, or gets the same refusal, as any path outside the project.
-    /// The path checks run while the returned guard is held.
+    /// A path that runs through a link to such a share is judged like the place
+    /// the link names. The path checks run while the returned guard is held.
     pub(super) fn admit_network_share(
         &self,
         req_id: &str,
@@ -138,14 +147,14 @@ impl AppContext {
         allow_approval: bool,
     ) -> Result<Option<NetworkShareGuard>, Response> {
         let rooted = self.resolve_relative_path(path);
-        if network_share_of(&rooted).is_none() {
+        if network_share_of(&rooted).is_none() && outside_share(&rooted).is_none() {
             return Ok(None);
         }
         let scope = self.network_share_scope(req_id)?;
-        if !outside_allowance(&rooted) {
+        let Some(named) = outside_share(&rooted) else {
             return Ok(scope);
-        }
-        let identity = as_written(&rooted);
+        };
+        let identity = as_written(&named);
         if self.request_force_restrict(req_id) {
             return Err(self.outside_project_refusal(req_id, path));
         }
@@ -181,6 +190,16 @@ impl AppContext {
         let allowance = Allowance::with_current([identity]);
         drop(scope);
         Ok(Some(allow_network_shares(allowance)))
+    }
+
+    /// [`Self::admit_network_share`] for a file that a tool wants to write.
+    pub(super) fn admit_write_on_network_share(
+        &self,
+        req_id: &str,
+        path: &Path,
+    ) -> Result<Option<NetworkShareGuard>, Response> {
+        let purpose = ReadPathPurpose::File;
+        self.admit_network_share(req_id, path, AccessOperation::Write, purpose, true)
     }
 
     /// Put the question for `identity` to the host, or go on where the route
@@ -222,6 +241,14 @@ impl AppContext {
                 return Err(self.outside_project_refusal(req_id, &target.path));
             }
         }
+        // No answer can allow a path whose server the text doesn't tell.
+        let unclear = asks
+            .iter()
+            .flat_map(|ask| &ask.targets)
+            .find(|target| network_share_of(&target.path).is_some_and(|it| it.is_unclear()));
+        if let Some(target) = unclear {
+            return Err(path_access::denied_path(req_id, &target.path));
+        }
         self.filter_bash_outside_asks(req_id, asks, local_shell)
     }
 
@@ -242,9 +269,9 @@ impl AppContext {
 
     /// Whether `path` is on a network share that the call may not touch.
     pub(super) fn on_unapproved_share(&self, req_id: &str, path: &Path) -> bool {
-        network_share_of(path).is_some()
+        outside_share(path).is_some()
             && self
                 .network_share_scope(req_id)
-                .map_or(true, |_scope| outside_allowance(path))
+                .map_or(true, |_scope| outside_share(path).is_some())
     }
 }

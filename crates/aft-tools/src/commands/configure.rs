@@ -2531,6 +2531,7 @@ fn handle_configure_inner(
         }
     }
 
+    aft_base::network_share::use_own_folders([root_path.as_path()]);
     ctx.begin_configure_ack_phase("canonicalize");
     let canonical_root = std::fs::canonicalize(&root_path);
     if !bind_git::replay_target_matches(canonical_root.as_deref().ok()) {

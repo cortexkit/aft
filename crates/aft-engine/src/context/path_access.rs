@@ -158,7 +158,7 @@ fn refuse_unknown_place(req_id: &str, path: &Path) -> Result<(), Response> {
     Ok(())
 }
 
-fn denied_path(req_id: &str, path: &Path) -> Response {
+pub(super) fn denied_path(req_id: &str, path: &Path) -> Response {
     Response::error(
         req_id,
         "path_access_denied",
@@ -174,6 +174,9 @@ pub(super) fn refuse_by_name(
     path: &Path,
 ) -> Result<(), Response> {
     super::reject_github_address(req_id, path)?;
+    if aft_base::network_share::network_share_of(path).is_some_and(|share| share.is_unclear()) {
+        return Err(denied_path(req_id, path));
+    }
     if unknown_windows_place(ctx, path) {
         return refuse_unknown_place(req_id, path);
     }

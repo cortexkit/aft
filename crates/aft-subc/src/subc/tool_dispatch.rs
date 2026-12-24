@@ -1767,6 +1767,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
             // preflight and the deferred worker share one snapshot.
             let _config_pin = ctx.pin_config();
             let _read_deny = ctx.read_deny_guard();
+            let _shares = ctx.network_share_guard(&request_id_for_force);
             // A search is the only call of a confined session that is deferred.
             // It gets the same path checks as a call that is not.
             let admission = if bare_name_for_run == "search" {

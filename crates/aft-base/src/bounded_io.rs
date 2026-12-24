@@ -2656,6 +2656,9 @@ fn open_content_file_opened(
     _observed_file: bool,
     at: Option<Instant>,
 ) -> io::Result<(std::fs::File, u64)> {
+    if crate::network_share::withheld(path) {
+        return Err(crate::network_share::withheld_error());
+    }
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]

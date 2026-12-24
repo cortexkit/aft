@@ -936,6 +936,8 @@ pub(super) fn with_call_policy<R>(
     args: Value,
     run: impl FnOnce(Value) -> R,
 ) -> Result<R, Response> {
+    // The checks before the tool look paths up as well.
+    let _shares = ctx.network_share_guard(id);
     if name == "bash" && args.get("sudo").is_some() {
         let enabled = local_secrets_for_catalog(ctx, identity, "worker")
             .map_err(|error| Response::error(id, &error.code, error.message))?;

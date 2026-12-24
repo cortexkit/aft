@@ -2547,6 +2547,7 @@ impl AppContext {
         let config = app.isolate_test_config(config);
         let mut config = config;
         config.attach_provider_vault(app.provider_vault.get());
+        network_share::use_folders_of(&config);
         if (config.cache_dir.is_some()
             || config.cache_config_unknown.is_some()
             || config.cache_unavailable.is_some())
@@ -5111,6 +5112,7 @@ impl AppContext {
                     leases.push(Arc::clone(lease));
                 }
             }
+            network_share::use_folders_of(&next);
             let next = Arc::new(next);
             // Compare the configured spelling, not a normalized equivalent:
             // that spelling is the memo key for containment-root resolution.
@@ -7882,13 +7884,7 @@ impl AppContext {
             None,
             true,
         )?;
-        let _share = self.admit_network_share(
-            req_id,
-            path,
-            crate::access_policy::AccessOperation::Write,
-            ReadPathPurpose::File,
-            true,
-        )?;
+        let _share = self.admit_write_on_network_share(req_id, path)?;
         let Some(PathRestrictionContext {
             raw_root,
             resolved_root,

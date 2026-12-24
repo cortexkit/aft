@@ -67,6 +67,7 @@ mod tests {
             r"\??\UNC\server\share",
             r"\\?\GLOBALROOT\Device\Mup\server\share",
             r"\\.\pipe\name",
+            r"\\.\UNC.\server\share\file",
             r"\\server@SSL\DavWWWRoot\file",
         ] {
             assert!(

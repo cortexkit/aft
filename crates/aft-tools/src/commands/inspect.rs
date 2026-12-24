@@ -509,6 +509,7 @@ pub use test_support::handle_inspect_with_hang_budget_for_test;
 
 pub fn handle_inspect_tool_call(req: &RawRequest, ctx: &AppContext) -> Response {
     let _read_deny = ctx.read_deny_guard();
+    let _shares = ctx.network_share_guard(&req.id);
     let mut response = handle_inspect_tool_call_with_deadline(req, ctx, || {
         InspectRequestDeadline::for_request(req, &ctx.config())
     });
@@ -1305,6 +1306,7 @@ pub(crate) fn handle_inspect_deferred_with_clock(
     now: impl Fn() -> Instant + Send + 'static,
 ) -> DispatchOutcome {
     let _read_deny = ctx.read_deny_guard();
+    let _shares = ctx.network_share_guard(&req.id);
     let read_deny = crate::context::confinement::read_deny::current();
     let watcher_pending = crate::response_finalize::watcher_query_pending(&ctx, "inspect");
     let request_id = req.id.clone();

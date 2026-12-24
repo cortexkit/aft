@@ -9,7 +9,10 @@
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
+
+mod links;
+pub mod look;
 
 /// The server and the share a path starts with, in lower case.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -39,6 +42,19 @@ impl NetworkShare {
             )
     }
 
+    /// Stands for a path whose server can't be told, because Windows doesn't
+    /// shorten the `..` in it. Nobody can allow it.
+    fn unclear() -> Self {
+        Self {
+            server: ".".into(),
+            share: "..".into(),
+        }
+    }
+
+    pub fn is_unclear(&self) -> bool {
+        *self == Self::unclear()
+    }
+
     fn is_part_of(&self, allowed: &NetworkShare) -> bool {
         self.server == allowed.server && (allowed.is_whole_server() || self.share == allowed.share)
     }
@@ -66,16 +82,18 @@ pub fn share_in_text(text: &str) -> Option<NetworkShare> {
 pub enum Place {
     /// A local drive, or a path that is relative to one.
     Local,
-    Share(NetworkShare),
-    /// Another Windows device, in lower case, such as `pipe` in
-    /// `\\.\pipe\name`. AFT doesn't know whether it leads to a server.
+    /// Another device of this computer, in lower case, such as `pipe` in
+    /// `\\.\pipe\name`.
     Device(String),
+    Share(NetworkShare),
 }
 
 /// The one rule for what a network path is, on every system. It knows
-/// `\\server\share`, the verbatim and device spellings (`\\?\UNC\...`,
-/// `\\.\UNC\...`, `\??\UNC\...`) and either slash. The names under which
-/// Windows serves the files of its own Linux systems are local.
+/// `\\server\share` with either slash. Behind `\\?\`, `\\.\` or `\??\` only a
+/// few names are known to stay on this computer; every other one counts as a
+/// network path, because Windows has many names for its network folder there.
+/// The names under which Windows serves the files of its own Linux systems are
+/// local.
 pub fn place_in_text(text: &str) -> Place {
     let is_separator = |c: char| matches!(c, '/' | '\\');
     let Some(rest) = text.strip_prefix(is_separator) else {
@@ -94,7 +112,10 @@ pub fn place_in_text(text: &str) -> Place {
         .filter(|name| !name.is_empty())
         .peekable();
     if device || names.next_if(|name| matches!(*name, "?" | ".")).is_some() {
-        return place_behind_device(names);
+        // Windows takes the text behind these two exactly as it is, and
+        // shortens any other spelling first.
+        let exact = text.starts_with(r"\\?\") || text.starts_with(r"\??\");
+        return place_behind_device(names.collect(), exact);
     }
     let Some(server) = names.next() else {
         return Place::Local;
@@ -117,8 +138,19 @@ fn place_on_server(server: &str, share: &str) -> Place {
 }
 
 /// The place named by a path into the system's device folder, whose names
-/// after `\\?\` or `\\.\` are `names`.
-fn place_behind_device<'a>(names: impl Iterator<Item = &'a str>) -> Place {
+/// after `\\?\` or `\\.\` are `names`. With `exact`, Windows doesn't shorten
+/// `..` in them.
+fn place_behind_device(names: Vec<&str>, exact: bool) -> Place {
+    let is = |name: &str, other: &str| name.eq_ignore_ascii_case(other);
+    let is_drive =
+        |name: &str| matches!(name.as_bytes(), [letter, b':'] if letter.is_ascii_alphabetic());
+    if exact && names.contains(&"..") {
+        // Only a drive has no other server to climb to.
+        return match names.first() {
+            Some(name) if is_drive(name) => Place::Local,
+            _ => Place::Share(NetworkShare::unclear()),
+        };
+    }
     let mut path = Vec::new();
     for name in names {
         match name {
@@ -129,33 +161,52 @@ fn place_behind_device<'a>(names: impl Iterator<Item = &'a str>) -> Place {
             name => path.push(name),
         }
     }
-    let mut names = path.into_iter().skip_while(|name| {
-        // Other names of the device folder itself, or of a folder in it.
-        [
-            "global",
-            "globalroot",
-            "global??",
-            "??",
-            "dosdevices",
-            "device",
-        ]
-        .iter()
-        .any(|folder| name.eq_ignore_ascii_case(folder))
-    });
-    let device = names.next().unwrap_or_default();
-    if matches!(device.as_bytes(), [letter, b':'] if letter.is_ascii_alphabetic()) {
-        return Place::Local;
+    let starts = |name: &str, start: &str| {
+        name.get(..start.len())
+            .is_some_and(|found| is(found, start))
+    };
+    match path[..] {
+        [] => return Place::Local,
+        [drive, ..] if is_drive(drive) => return Place::Local,
+        [volume, ..] if starts(volume, "volume{") && volume.ends_with('}') => {
+            return Place::Device(volume.to_lowercase());
+        }
+        [pipe, ..] if is(pipe, "pipe") => return Place::Device("pipe".into()),
+        [root, device, volume, ..]
+            if is(root, "globalroot")
+                && is(device, "device")
+                && starts(volume, "harddiskvolume") =>
+        {
+            return Place::Device(volume.to_lowercase());
+        }
+        _ => {}
     }
-    if !["unc", "mup", "lanmanredirector", "webdavredirector"]
+    // The usual names of the network folder tell the server and the share.
+    let folders = [
+        "global",
+        "globalroot",
+        "global??",
+        "??",
+        "dosdevices",
+        "device",
+    ];
+    let network = ["unc", "mup", "lanmanredirector", "webdavredirector"];
+    let mut names = path
         .iter()
-        .any(|network| device.eq_ignore_ascii_case(network))
+        .skip_while(|name| folders.iter().any(|folder| is(name, folder)));
+    if names
+        .next()
+        .is_some_and(|name| network.iter().any(|folder| is(name, folder)))
     {
-        return Place::Device(device.to_lowercase());
+        // A redirector's path may name the connected drive first: `;Z:0000`.
+        let mut names = names.filter(|name| !name.starts_with(';'));
+        let server = names.next().copied().unwrap_or_default();
+        return place_on_server(server, names.next().copied().unwrap_or_default());
     }
-    // A redirector's path may name the connected drive first: `;Z:0000`.
-    let mut names = names.filter(|name| !name.starts_with(';'));
-    let server = names.next().unwrap_or_default();
-    place_on_server(server, names.next().unwrap_or_default())
+    Place::Share(NetworkShare {
+        server: ".".into(),
+        share: path.join("\\").to_lowercase(),
+    })
 }
 
 /// `path`, as somebody wrote it, in the spelling that permission questions
@@ -178,23 +229,6 @@ pub fn as_written(path: &Path) -> PathBuf {
         return restored;
     }
     path.to_path_buf()
-}
-
-/// Whether an argument of a call may name a share: some text in `value` holds
-/// two separators in a row.
-pub fn may_name_share(value: &serde_json::Value) -> bool {
-    let names = |text: &str| {
-        text.as_bytes()
-            .windows(2)
-            .any(|pair| pair.iter().all(|c| matches!(c, b'/' | b'\\')))
-            || text.contains(r"\??\")
-    };
-    match value {
-        serde_json::Value::String(text) => names(text),
-        serde_json::Value::Array(items) => items.iter().any(may_name_share),
-        serde_json::Value::Object(items) => items.values().any(may_name_share),
-        _ => false,
-    }
 }
 
 /// The shares one call may touch.
@@ -258,10 +292,14 @@ impl Allowance {
     }
 
     fn holds(&self, share: &NetworkShare) -> bool {
-        self.0.everywhere
-            || self.0.folders.iter().any(|folder| {
-                share_of_folder(folder).is_some_and(|allowed| share.is_part_of(&allowed))
-            })
+        self.0.everywhere || self.holds_folder_on(share)
+    }
+
+    fn holds_folder_on(&self, share: &NetworkShare) -> bool {
+        self.0
+            .folders
+            .iter()
+            .any(|folder| share_of_folder(folder).is_some_and(|allowed| share.is_part_of(&allowed)))
     }
 }
 
@@ -291,28 +329,90 @@ pub fn current() -> Option<Allowance> {
     CURRENT.with(|slot| slot.borrow().clone())
 }
 
+/// The shares on which AFT itself works: those of the open projects and of its
+/// own folders. They hold for threads that work for no call.
+static OWN_SHARES: RwLock<Vec<NetworkShare>> = RwLock::new(Vec::new());
+
+/// Let the threads that work for no call use the shares on which `folders`
+/// lie. A tool call still gets only the shares of its own project.
+pub fn use_own_folders<'a>(folders: impl IntoIterator<Item = &'a Path>) {
+    if !cfg!(any(windows, test, feature = "test-support")) {
+        return;
+    }
+    for share in folders.into_iter().filter_map(share_of_folder) {
+        let known = |shares: &[NetworkShare]| shares.contains(&share);
+        if !known(&OWN_SHARES.read().unwrap_or_else(|e| e.into_inner())) {
+            let mut shares = OWN_SHARES.write().unwrap_or_else(|e| e.into_inner());
+            if !known(&shares) {
+                shares.push(share);
+            }
+        }
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+static RULE_ON_EVERY_SYSTEM: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Applies the Windows rule in this whole process from now on, also on threads
+/// without an allowance, as on Windows itself.
+#[cfg(any(test, feature = "test-support"))]
+pub fn apply_rule_on_every_system() {
+    RULE_ON_EVERY_SYSTEM.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
 /// Whether a path can name a network share here: on Windows, or where a test
 /// applies its rule.
 pub fn rule_applies() -> bool {
     #[cfg(any(test, feature = "test-support"))]
-    if current().is_some_and(|allowance| allowance.0.test.is_some()) {
+    if RULE_ON_EVERY_SYSTEM.load(std::sync::atomic::Ordering::SeqCst)
+        || current().is_some_and(|allowance| allowance.0.test.is_some())
+    {
         return true;
     }
     cfg!(windows)
 }
 
-/// Whether `path` is on a share that nobody is known to have allowed. Without
-/// an allowance on this thread that is every share.
-pub fn not_known_allowed(path: &Path) -> bool {
-    network_share_of(path)
-        .is_some_and(|share| !current().is_some_and(|allowance| allowance.holds(&share)))
+/// Whether the text of `path` names a share that may not be touched here.
+/// Without an allowance on this thread, only AFT's own shares may be.
+fn names_other_share(path: &Path) -> bool {
+    let Some(share) = network_share_of(path) else {
+        return false;
+    };
+    share.is_unclear()
+        || match current() {
+            Some(allowance) => !allowance.holds(&share),
+            None => !is_own(&share),
+        }
 }
 
-/// Whether `path` is on a share that the current call may not touch. Always
-/// false for a thread without an allowance: it works for no call that names a
-/// share, only for the project and for AFT itself.
+fn is_own(share: &NetworkShare) -> bool {
+    let home = crate::read_deny::home_folder();
+    share_of_folder(&home).is_some_and(|own| share.is_part_of(&own))
+        || OWN_SHARES
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|own| share.is_part_of(own))
+}
+
+/// Whether a look at `path` would reach a share that the current call, or
+/// AFT's own work on a thread without a call, may not touch.
 pub fn outside_allowance(path: &Path) -> bool {
-    current().is_some() && not_known_allowed(path)
+    outside_share(path).is_some()
+}
+
+/// The path on a share outside the allowance that a look at `path` would
+/// reach: `path` itself, or the place to which a link on its way leads. The
+/// links are read one by one, so nothing follows them to that share.
+pub fn outside_share(path: &Path) -> Option<PathBuf> {
+    if !rule_applies() {
+        return None;
+    }
+    if names_other_share(path) {
+        return Some(path.to_path_buf());
+    }
+    links::leads_outside(path, names_other_share)
 }
 
 /// [`outside_allowance`] for code that is about to look at `path` on disk.
@@ -332,6 +432,35 @@ pub fn withheld(path: &Path) -> bool {
     true
 }
 
+/// Whether the text of `path` names a share that a project file must not lead
+/// to: the person never chose it, neither for AFT nor for this call. The
+/// setting that lets the agent use every folder doesn't choose one, because
+/// anybody can write a file in a repository.
+fn names_unchosen_share(path: &Path) -> bool {
+    let Some(share) = network_share_of(path) else {
+        return false;
+    };
+    share.is_unclear()
+        || !(is_own(&share) || current().is_some_and(|allowance| allowance.holds_folder_on(&share)))
+}
+
+/// Whether `path`, which AFT got from a project and not from a person, may be
+/// looked at: neither it nor a link on its way leads to a share that nobody
+/// chose.
+pub fn project_may_name(path: &Path) -> bool {
+    !rule_applies()
+        || !names_unchosen_share(path) && links::leads_outside(path, names_unchosen_share).is_none()
+}
+
+/// `written`, a path from the content of a project file, joined to `folder`.
+/// `None` when that leads to a share that nobody chose: whoever wrote the file
+/// must not pick a server.
+pub fn join_from_file(folder: &Path, written: impl AsRef<Path>) -> Option<PathBuf> {
+    let written = written.as_ref();
+    let joined = folder.join(written);
+    (!names_unchosen_share(written) && project_may_name(&joined)).then_some(joined)
+}
+
 /// The error in place of a look at a [`withheld`] path.
 pub fn withheld_error() -> std::io::Error {
     std::io::Error::new(
@@ -349,6 +478,120 @@ mod tests {
             server: server.into(),
             share: share.into(),
         })
+    }
+
+    #[test]
+    fn the_samples_shared_with_the_plugins_are_told_apart() {
+        let samples = include_str!("../../../test-vectors/network-share/samples.json");
+        let samples: serde_json::Value = serde_json::from_str(samples).unwrap();
+        for (kind, network) in [("network", true), ("local", false)] {
+            for text in samples[kind].as_array().unwrap() {
+                let text = text.as_str().unwrap();
+                assert_eq!(share_in_text(text).is_some(), network, "{text}");
+            }
+        }
+    }
+
+    /// Windows keeps the `..` behind these prefixes, so the first server is
+    /// the one it would sign in at, whatever the text seems to lead to.
+    #[test]
+    fn nobody_can_allow_a_path_that_climbs_behind_an_exact_prefix() {
+        let home = Allowance::for_test([PathBuf::from("//corp/home")]);
+        set_current(Some(home.clone()));
+        let everywhere = Allowance::with_current([]).everywhere(true);
+        for allowance in [home, everywhere] {
+            set_current(Some(allowance));
+            for path in [
+                r"\\?\UNC\server\x\..\..\corp\home\f",
+                r"\??\UNC\server\x\..\..\corp\home\f",
+                r"\\?\UNC\server\..\corp\home\f",
+            ] {
+                assert!(outside_allowance(Path::new(path)), "{path}");
+            }
+            // Windows shortens these itself, so they stay on the allowed share.
+            for path in ["//?/UNC/server/x/../../corp/home/f", r"\\corp\home\a\..\f"] {
+                assert!(!outside_allowance(Path::new(path)), "{path}");
+            }
+        }
+        set_current(None);
+    }
+
+    /// A thread that works for no call uses only AFT's own folders.
+    #[test]
+    fn without_an_allowance_a_share_is_refused() {
+        std::thread::spawn(|| {
+            apply_rule_on_every_system();
+            assert!(outside_allowance(Path::new("//unknown/share/a")));
+            use_own_folders([Path::new("//own/share/project")]);
+            assert!(!outside_allowance(Path::new("//own/share/cache")));
+            assert!(outside_allowance(Path::new("//own/other")));
+            // A call gets only what it was given.
+            set_current(Some(Allowance::with_current([])));
+            assert!(outside_allowance(Path::new("//own/share/cache")));
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn a_path_from_a_file_stays_off_other_shares() {
+        set_current(Some(Allowance::for_test([PathBuf::from("//own/share")])));
+        let project = Path::new("//own/share/project");
+        for written in ["a", "../b", "//own/share/c", "/usr/lib/x"] {
+            assert_eq!(
+                join_from_file(project, written),
+                Some(project.join(written))
+            );
+        }
+        for written in ["//server/share/a", r"\\server\share\a", "//own/other/a"] {
+            assert_eq!(join_from_file(project, written), None, "{written}");
+        }
+        // Full access lets the agent name any folder, but not a file's author.
+        set_current(Some(Allowance::with_current([]).everywhere(true)));
+        assert!(!outside_allowance(Path::new("//server/share/a")));
+        assert_eq!(join_from_file(project, "//server/share/a"), None);
+        set_current(None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_share_is_told_by_its_text() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("src")).unwrap();
+        symlink("//server/share/docs", root.join("docs")).unwrap();
+        symlink("../docs", root.join("src/again")).unwrap();
+        symlink("src", root.join("inside")).unwrap();
+        symlink("loop", root.join("loop")).unwrap();
+        // Windows follows up to 63 links.
+        symlink("//server/share/docs", root.join("chain0")).unwrap();
+        for link in 1..63 {
+            let next = format!("chain{}", link - 1);
+            symlink(next, root.join(format!("chain{link}"))).unwrap();
+        }
+        set_current(Some(Allowance::for_test([])));
+        for (path, reached) in [
+            ("docs", Some("//server/share/docs")),
+            ("docs/a.md", Some("//server/share/docs/a.md")),
+            ("src/again/b/c", Some("//server/share/docs/b/c")),
+            ("inside/again/d", Some("//server/share/docs/d")),
+            ("docs/../src", Some("//server/share/docs/../src")),
+            ("src/../docs/x", Some("//server/share/docs/x")),
+            ("inside/a.rs", None),
+            ("missing/docs", None),
+            ("loop/a", None),
+            ("chain62/a", Some("//server/share/docs/a")),
+        ] {
+            let found = outside_share(&root.join(path));
+            assert_eq!(found, reached.map(PathBuf::from), "{path}");
+        }
+        set_current(Some(Allowance::with_current([PathBuf::from(
+            "//server/share",
+        )])));
+        assert_eq!(outside_share(&root.join("docs/a.md")), None);
+        set_current(None);
     }
 
     #[test]
@@ -459,11 +702,5 @@ mod tests {
         assert!(withheld(Path::new("//third/share")));
         assert_eq!(allowance.take_touched(), [PathBuf::from("//third/share")]);
         set_current(None);
-        // A thread without a call works for the project or for AFT itself.
-        assert!(!withheld(Path::new(r"\\third\share")));
-        assert_eq!(
-            not_known_allowed(Path::new(r"\\third\share")),
-            cfg!(windows)
-        );
     }
 }
