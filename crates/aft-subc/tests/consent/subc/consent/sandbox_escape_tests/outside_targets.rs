@@ -13,12 +13,22 @@ const CARD: &str = aft_engine::sandbox_spawn::sandbox_escape::REQUIRED_CODE;
 
 /// Files in the home folder that a wildcard can match. Only missing ones are
 /// made, and those are removed again with the folders made for them.
-#[derive(Default)]
-struct HomeFiles(Vec<PathBuf>);
+struct HomeFiles {
+    made: Vec<PathBuf>,
+    /// The test runner starts tests in several processes, and they share the home
+    /// folder: one would remove files that another still needs.
+    _alone: std::fs::File,
+}
 
 impl HomeFiles {
     fn with(names: &[&str]) -> Self {
-        let mut made = Self::default();
+        let alone =
+            std::fs::File::create(std::env::temp_dir().join("aft-home-files.lock")).unwrap();
+        alone.lock().unwrap();
+        let mut home = Self {
+            made: Vec::new(),
+            _alone: alone,
+        };
         for name in names {
             let path = test_home().join(name);
             if path.symlink_metadata().is_ok() {
@@ -32,18 +42,18 @@ impl HomeFiles {
                 .collect();
             for folder in missing.into_iter().rev() {
                 std::fs::create_dir(&folder).unwrap();
-                made.0.push(folder);
+                home.made.push(folder);
             }
             std::fs::write(&path, "login fixture").unwrap();
-            made.0.push(path);
+            home.made.push(path);
         }
-        made
+        home
     }
 }
 
 impl Drop for HomeFiles {
     fn drop(&mut self) {
-        for path in self.0.iter().rev() {
+        for path in self.made.iter().rev() {
             let _ = std::fs::remove_file(path).or_else(|_| std::fs::remove_dir(path));
         }
     }
