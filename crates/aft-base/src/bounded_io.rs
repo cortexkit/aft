@@ -155,6 +155,9 @@ pub struct Budget {
         Arc<Mutex<std::collections::BTreeMap<PathBuf, std::collections::BTreeSet<PathBuf>>>>,
     walk_names: Arc<Mutex<HashMap<PathBuf, PathBuf>>>,
     walk_root: Option<PathBuf>,
+    /// The request's own agent workspace. Parallel readers enter the budget on
+    /// threads that know nothing else about the request.
+    own_workspace: Option<crate::cortexkit_data::AgentWorkspace>,
     /// Set once the end of the budget has been kept back for the reply.
     reply_margin_kept: bool,
     #[cfg(any(test, feature = "test-support"))]
@@ -214,6 +217,7 @@ impl Budget {
             walk_permissions: Arc::default(),
             walk_names: Arc::default(),
             walk_root: None,
+            own_workspace: crate::project_content::own_agent_workspace(),
             reply_margin_kept: false,
             #[cfg(any(test, feature = "test-support"))]
             measurements: Arc::new(Measurements::default()),
@@ -955,10 +959,17 @@ fn enter_carry(path: &Path, carry: Option<Carry>) -> io::Result<Option<Box<dyn A
         })
         .transpose()
 }
-pub struct Scope(Option<Budget>);
+pub struct Scope {
+    budget: Option<Budget>,
+    /// The thread's earlier workspace, when the budget brought one along.
+    workspace: Option<Option<crate::cortexkit_data::AgentWorkspace>>,
+}
 impl Drop for Scope {
     fn drop(&mut self) {
-        CURRENT.with(|current| *current.borrow_mut() = self.0.take());
+        CURRENT.with(|current| *current.borrow_mut() = self.budget.take());
+        if let Some(earlier) = self.workspace.take() {
+            crate::project_content::replace_own_agent_workspace(earlier);
+        }
     }
 }
 pub fn current() -> Option<Budget> {
@@ -967,7 +978,9 @@ pub fn current() -> Option<Budget> {
 
 /// Carry the request's skip collector even when native search has no I/O budget.
 pub fn capture() -> Option<Budget> {
-    CURRENT.with(|current| current.borrow().clone())
+    let mut budget = CURRENT.with(|current| current.borrow().clone())?;
+    budget.own_workspace = crate::project_content::own_agent_workspace();
+    Some(budget)
 }
 
 test_support_visibility! {
@@ -992,7 +1005,7 @@ pub fn enter_if_absent(duration: Duration) -> Scope {
         budget.excludes_grammar_preparation = true;
         budget
     });
-    Scope(CURRENT.with(|current| current.replace(Some(budget))))
+    enter(Some(budget))
 }
 
 /// A source read should spend its default filesystem budget on the source, not
@@ -1119,7 +1132,14 @@ pub fn with_private_read_diagnostics<T>(work: impl FnOnce() -> T) -> T {
     with_budget(budget, work)
 }
 pub fn enter(budget: Option<Budget>) -> Scope {
-    Scope(CURRENT.with(|current| current.replace(budget)))
+    let workspace = budget
+        .as_ref()
+        .and_then(|budget| budget.own_workspace.clone())
+        .map(|own| crate::project_content::replace_own_agent_workspace(Some(own)));
+    Scope {
+        budget: CURRENT.with(|current| current.replace(budget)),
+        workspace,
+    }
 }
 /// Keep the last `margin` of the current request's budget for its reply:
 /// move the filesystem deadline `margin` earlier for the rest of the

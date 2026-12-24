@@ -438,6 +438,9 @@ fn watcher_path_has_infra_component(path: &Path) -> bool {
 #[doc(hidden)]
 pub fn watcher_path_is_infra_skip_under(root: &Path, path: &Path) -> bool {
     let absolute = root.join(path);
+    // This project's index serves its own sessions, whatever thread reports
+    // the change.
+    let _own = crate::project_content::work_for_project(root);
     // Only component matching is root-relative. Filesystem type checks must
     // use the project path, never a relative path interpreted against daemon cwd.
     crate::project_content::is_excluded_event(&absolute)

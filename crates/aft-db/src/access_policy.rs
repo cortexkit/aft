@@ -6,7 +6,7 @@ pub use directory_scope::directory_scope;
 pub mod environment;
 pub mod project_controls;
 
-use aft_base::cortexkit_data::{self, Floor as DataFloor};
+use aft_base::cortexkit_data::{self, AgentWorkspace, Floor as DataFloor};
 
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
@@ -645,6 +645,11 @@ pub struct AccessPolicy {
     /// review a worker's files without applying data-folder filename rules
     /// to repository fixtures.
     pub private_store_carveouts: Vec<PathBuf>,
+    /// The agent's working folder that this session's project is or lies in.
+    /// It leaves the private-store floor like a checkout, but for this session
+    /// only. It is no checkout pool, so it never takes part in deciding which
+    /// worker owns a checkout.
+    own_workspace: Option<AgentWorkspace>,
     /// Standalone scratch allowances; never override floors or hard restriction.
     pub standalone_temp_roots: Vec<PathBuf>,
     pub standalone_temp_guard_roots: Vec<PathBuf>,
@@ -806,16 +811,15 @@ impl AccessPolicy {
                 .filter(|floor| matches!(floor.rule, FloorRule::CortexkitModuleData))
                 .map(|floor| floor.path.clone()),
         );
-        let mut private_store_carveouts = vec![home
-            .join(cortexkit_data::HOME_DATA_DIR)
-            .join(cortexkit_data::WORKTREES)];
-        if let Some(path) = crate::environment::non_empty_os_var("XDG_DATA_HOME") {
-            let path = PathBuf::from(path);
-            if path.is_absolute() {
-                private_store_carveouts
-                    .push(path.join("cortexkit").join(cortexkit_data::WORKTREES));
-            }
-        }
+        let private_store_carveouts = cortexkit_data::data_roots(home)
+            .into_iter()
+            .map(|data| policy_path(&data.join(cortexkit_data::WORKTREES)))
+            .collect();
+        // The roots hold the session's project alone, already resolved.
+        let own_workspace = roots.first().and_then(|resolved| {
+            let configured = config.project_root.as_deref().unwrap_or(resolved);
+            AgentWorkspace::of_project(configured, || resolved.clone(), home)
+        });
         let mut read_allow = roots.clone();
         let managed_paths = environment::managed_read_paths(config, storage);
         read_allow.extend(
@@ -858,10 +862,8 @@ impl AccessPolicy {
                 .iter()
                 .map(|path| expand_home(path, home))
                 .collect(),
-            private_store_carveouts: private_store_carveouts
-                .into_iter()
-                .map(|path| policy_path(&path))
-                .collect(),
+            private_store_carveouts,
+            own_workspace,
         }
     }
 
@@ -1260,11 +1262,8 @@ impl AccessPolicy {
                 rule: FloorRule::AftStorage,
             });
         }
-        let in_worktree = self
-            .private_store_carveouts
-            .iter()
-            .any(|carveout| path.starts_with(carveout));
-        if view != FloorView::Shell && !in_worktree {
+        let project_code = self.is_project_code(path);
+        if view != FloorView::Shell && !project_code {
             if !(operation == AccessOperation::Read && owned_artifact) {
                 if let Some(floor) = self.closed_cortexkit_data_floor(path, contains) {
                     return Some(floor);
@@ -1280,7 +1279,7 @@ impl AccessPolicy {
         };
         if !exceptions.iter().any(|root| path.starts_with(root))
             && !(operation == AccessOperation::Read && owned_artifact)
-            && !in_worktree
+            && !project_code
         {
             return self.private_stores.deny.iter().find_map(|floor| {
                 if !contains(path, floor) {
@@ -1308,13 +1307,27 @@ impl AccessPolicy {
         None
     }
 
+    /// Whether `path`, a resolved location in a private store, holds project
+    /// code: a worker's checkout, or this session's own agent workspace.
+    fn is_project_code(&self, path: &Path) -> bool {
+        self.private_store_carveouts
+            .iter()
+            .any(|carveout| path.starts_with(carveout))
+            || self
+                .own_workspace
+                .as_ref()
+                .is_some_and(|own| own.holds(path))
+    }
+
+    /// The resolved working folder of the agent whose project this session
+    /// works in, when that agent has no project folder of its own.
+    pub fn own_workspace(&self) -> Option<&Path> {
+        self.own_workspace.as_ref().map(AgentWorkspace::folder)
+    }
+
     /// Check an entry in the delete manifest by location, without following its final link.
     pub fn cortexkit_tree_entry_denial(&self, path: &Path) -> Option<String> {
-        if self
-            .private_store_carveouts
-            .iter()
-            .any(|root| path.starts_with(root))
-        {
+        if self.is_project_code(path) {
             return None;
         }
         let floor = self
@@ -2857,3 +2870,7 @@ mod tests {
 #[cfg(test)]
 #[path = "access_policy_worker_rust_tests.rs"]
 mod worker_rust_tests;
+
+#[cfg(test)]
+#[path = "access_policy_workspace_tests.rs"]
+mod workspace_tests;

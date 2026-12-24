@@ -190,6 +190,10 @@ fn mxc_policy_worker_checkout_is_granted_in_fixture_and_alfonso_layouts() {
     for (private_store, checkout) in [
         (storage.clone(), storage.join("checkout")),
         (data.clone(), data.join(WORKTREES).join("checkout")),
+        (
+            data.clone(),
+            data.join("prefrontal").join("agents/agent-1/workspace"),
+        ),
     ] {
         std::fs::create_dir_all(&checkout).unwrap();
         let checkout = checkout.canonicalize().unwrap();
