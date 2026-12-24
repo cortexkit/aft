@@ -116,7 +116,7 @@ impl World {
 }
 
 fn sample(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+    Path::new(crate::test_support::manifest_dir())
         .join("../../test-vectors/shell-scan/v1")
         .join(name)
 }

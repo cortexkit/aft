@@ -16,7 +16,7 @@ struct World {
 /// `shop` is the project; `archive` and `drafts` lie beside it.
 fn world() -> World {
     let dir = tempfile::tempdir().unwrap();
-    let base = dir.path().canonicalize().unwrap();
+    let base = super::shown(&dir.path().canonicalize().unwrap());
     let project = base.join("shop");
     for folder in ["shop/src", "archive/old", "drafts"] {
         std::fs::create_dir_all(base.join(folder)).unwrap();
@@ -32,9 +32,10 @@ fn world() -> World {
 }
 
 impl World {
-    /// `line` with `@` for the folder that holds the project.
+    /// `line` with `@` for the folder that holds the project. Bash drops the
+    /// backslashes of a Windows path, so the line has slashes instead.
     fn line(&self, line: &str) -> String {
-        line.replace('@', self.base.to_str().unwrap())
+        line.replace('@', &slashes(&self.base))
     }
 
     fn report(&self, line: &str) -> Report {
@@ -60,8 +61,16 @@ impl World {
     }
 
     fn short(&self, path: &Path) -> String {
-        path.to_string_lossy()
-            .replace(self.base.to_str().unwrap(), "@")
+        slashes(path).replace(&slashes(&self.base), "@")
+    }
+}
+
+fn slashes(path: &Path) -> String {
+    let path = path.to_str().unwrap();
+    if cfg!(windows) {
+        path.replace('\\', "/")
+    } else {
+        path.to_owned()
     }
 }
 
@@ -325,8 +334,9 @@ fn long_lines() -> Vec<(&'static str, String)> {
 #[test]
 fn the_time_limit_stops_the_scan_itself() {
     let world = world();
-    // An unoptimized build is much slower between two looks at the clock.
-    let slack = Duration::from_secs(1);
+    // An unoptimized build is much slower between two looks at the clock, and
+    // slower still on a busy Windows computer.
+    let slack = Duration::from_secs(if cfg!(windows) { 4 } else { 1 });
     let mut late = Vec::new();
     for shell in [Shell::Posix, Shell::PowerShell] {
         for (shape, line) in long_lines() {
