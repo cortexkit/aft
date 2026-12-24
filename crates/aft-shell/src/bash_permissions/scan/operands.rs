@@ -168,15 +168,21 @@ pub(super) fn file_operands<'a>(
                         if head == "cp"
                             && super::capturing_omitted_targets()
                             && !reading.has(&["-T", "--no-target-directory"])
-                            && is_folder(destination, cwd)
                         {
-                            for source in sources.iter().flatten() {
-                                if let Some(name) =
-                                    copied_links::copied_name(source, reading.has(&["--parents"]))
-                                {
-                                    let place = format!("{destination}/{name}");
-                                    add(PathWord::Literal(place), Write, File);
+                            if is_folder(destination, cwd) {
+                                for source in sources.iter().flatten() {
+                                    if let Some(name) = copied_links::copied_name(
+                                        source,
+                                        reading.has(&["--parents"]),
+                                    ) {
+                                        let place = format!("{destination}/{name}");
+                                        add(PathWord::Literal(place), Write, File);
+                                    }
                                 }
+                            } else if created_links::holds_links(destination, cwd) {
+                                // The line moves or copies a folder here
+                                // first, with links the scan can't list.
+                                add(PathWord::Unknown, Write, File);
                             }
                         }
                     } else {

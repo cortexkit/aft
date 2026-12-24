@@ -13,7 +13,7 @@ use tree_sitter::Node;
 
 /// Bash builtins that can give a variable a value or run code the scan may
 /// not see in this shell, so `HOME` may no longer hold its starting value.
-const MAY_CHANGE_HOME: &[&str] = &[
+pub(super) const MAY_CHANGE_HOME: &[&str] = &[
     ".",
     "alias",
     "bind",
@@ -48,7 +48,7 @@ const MAY_CHANGE_HOME: &[&str] = &[
 /// commands it holds. In a line with any other syntax (an assignment, a
 /// function, arithmetic, a substitution, a compound command) `HOME` may
 /// change, so its `~/` words stay as written.
-const PLAIN_SYNTAX: &[&str] = &[
+pub(super) const PLAIN_SYNTAX: &[&str] = &[
     "program",
     "list",
     "pipeline",
@@ -71,7 +71,8 @@ const PLAIN_SYNTAX: &[&str] = &[
 
 /// Whether a copy program's `~/` words may be spelled out. `rsync` and `scp`
 /// need every word as a literal earlier, to find options that run a program,
-/// so a `~/` word leaves those lines unreadable.
+/// so a `~/` word left here makes those lines unreadable. (`expanded_line`
+/// spells out the ones of `rsync` before the scan where it can.)
 pub(super) fn is_copy_program(head: &str) -> bool {
     matches!(head, "cp" | "zip")
 }
@@ -159,6 +160,10 @@ mod tests {
             "zip r.zip ~/aft-fixture/key",
             "zip -r r.zip ~/aft-fixture",
             "cd . && cp x ~/aft-fixture/copy; echo done > log",
+            // The line is written out for these (see `expanded_line`).
+            "rsync -a x ~/aft-fixture/",
+            "rsync -a ~/aft-fixture/ x",
+            "mv x ~/aft-fixture/",
         ] {
             let (asks, targets) = escape_scan(command);
             let full = command.replace("~/", &format!("{home}/"));
@@ -193,19 +198,10 @@ mod tests {
     fn a_home_word_that_may_mean_something_else_stays_unreadable() {
         for command in [
             // Another spelling of the word.
-            "cp x ~",
-            "cp x ~/",
-            "rsync -a ~/ x",
-            "rsync -a x ~/aft-fixture/",
             "scp -r ~/aft-fixture x",
             "cp x ~root/copy",
             "cp x ~+/copy",
-            "cp x ~/*",
-            "cp x ~/{a,b}",
             "cp x ~/$NAME",
-            "cp x ~/'a b'",
-            "cp x ~/a\\ b",
-            "cp x $HOME/copy",
             "cp --target-directory=~/copy x",
             // The line may give HOME another value.
             "HOME=/other; cp x ~/copy",

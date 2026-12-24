@@ -156,11 +156,7 @@ async fn sandbox_escape_outside_folder_keeps_every_floor_before_the_card() {
         ("cp -r ~/.ssh x".into(), "path_access_denied"),
         ("cp x ~/.ssh/config".into(), "path_access_denied"),
         ("rsync -a ~/.ssh/ x".into(), "path_access_denied"),
-        // The scan doesn't read a bare `~/`, so it can't clear the folder.
-        (
-            "rsync -a ~/ x".into(),
-            crate::protocol::ERROR_PERMISSION_REQUIRED,
-        ),
+        ("rsync -a ~/ x".into(), "path_access_denied"),
         (
             "zip r.zip ~/.gnupg/pubring.kbx".into(),
             "path_access_denied",
