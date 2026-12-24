@@ -715,7 +715,7 @@ pub fn read(path: impl AsRef<Path>) -> std::io::Result<Vec<u8>> {
 }
 
 /// [`read`] a file of the project at `root` for that project's own index.
-pub fn read_member(root: &Path, relative: impl AsRef<Path>) -> std::io::Result<Vec<u8>> {
+pub fn read_for(root: &Path, relative: impl AsRef<Path>) -> std::io::Result<Vec<u8>> {
     let _own = work_for_project(root);
     read(root.join(relative))
 }
