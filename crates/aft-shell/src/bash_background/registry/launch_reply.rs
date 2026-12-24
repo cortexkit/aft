@@ -122,6 +122,13 @@ impl NoticeAcknowledgment for FailureReceipt {
 fn commit(hold: &InlineWatch) {
     let task = &hold.task;
     let _identity = super::super::task_identity_scope(task.launching_identity.clone());
+    // The call that got this reply also hands its task to the background, on
+    // another thread. Set the mark before acknowledging: a promotion that runs
+    // later then keeps the result delivered, and one that ran earlier reopened
+    // the notice, which the acknowledgement below closes.
+    if let Ok(mut state) = task.lock_state() {
+        state.launch_failure_written = state.metadata.is_terminal();
+    }
     hold.registry
         .ack_terminal_result_for_session(&task.task_id, &task.session_id);
 }

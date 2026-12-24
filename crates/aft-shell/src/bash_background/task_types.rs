@@ -257,6 +257,12 @@ pub struct BgTaskState {
     /// clear (see `finish_terminal_transition`) instead of sending a notice
     /// built before any check.
     pub(crate) descendant_sample_pending: bool,
+    /// The launch reply that carried this task's failure was written, so the
+    /// caller has the result. The saved `completion_delivered` cannot say that:
+    /// a foreground task has it set from the start. In memory only, because
+    /// only a promotion running after that reply reads it, and no promotion of
+    /// the same call outlives the process.
+    pub(super) launch_failure_written: bool,
     /// Reclamation found no saved process identity still in the terminal
     /// task's group. A stale descendant list, or a reused group number, must
     /// not retain the deleted root. Rechecked after a registry restart.

@@ -1,0 +1,1 @@
+- Type errors and code navigation work again in projects that use TypeScript 7.1.2.

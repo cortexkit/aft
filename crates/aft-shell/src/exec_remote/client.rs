@@ -20,6 +20,11 @@ pub(crate) const WINDOWS_CAPABILITY: &str = "exec-remote-windows/v1";
 
 pub const CAPABILITY: &str = "exec-remote/v1";
 
+/// How many records of a job wait for AFT before the client drops the stream
+/// and AFT has to follow the job again. A save on a slow disk can take longer
+/// than a busy job needs for a hundred records.
+pub(super) const EVENT_BUFFER: usize = 1_024;
+
 // Agent-visible text, approved by Ufuk; change it only with his approval.
 const MEMORY_UNSUPPORTED_REFUSAL: &str =
     "This build server can't take a memory size yet; run the job without one.";
@@ -585,7 +590,10 @@ impl ExecRemoteClient {
             if let Some(diagnostics) = diagnostics.as_mut() {
                 diagnostics.timings.enter("send");
             }
-            let mut options = SubscribeOptions::default();
+            let mut options = SubscribeOptions {
+                event_buffer: EVENT_BUFFER,
+                ..SubscribeOptions::default()
+            };
             let now = Deadline::now();
             let deadline = if let Some((deadline, _)) = &retry {
                 options.route_open_timeout = deadline.saturating_duration_since(now);
