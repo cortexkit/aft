@@ -12,7 +12,7 @@
 use std::collections::BTreeSet;
 
 use super::escape_arguments::{expand_short_names, resolve_bash_path};
-use super::{AccessGrant, AccessOperation, GrantKind, Path};
+use super::{scan_limit, AccessGrant, AccessOperation, GrantKind, Path};
 
 /// Stands in for a home-folder spelling while the text is split, so that the
 /// braces and colon inside `${HOME}` or `$env:USERPROFILE` are not split.
@@ -34,7 +34,22 @@ const HOME_SPELLINGS: &[&str] = &[
 /// a single file or folder: a word part that names a folder holding a
 /// protected path is not refused, so that text such as `a / b` in a code
 /// string does not stand for the filesystem root.
+///
+/// When reading `text` takes too long, any path may be in it: the answer is
+/// then the whole disk.
 pub fn written_path_targets(text: &str, cwd: Option<&Path>) -> Vec<AccessGrant> {
+    let (targets, stopped) = scan_limit::within(text, || find_targets(text, cwd));
+    if stopped {
+        return vec![AccessGrant {
+            path: std::path::MAIN_SEPARATOR_STR.into(),
+            operation: AccessOperation::Read,
+            kind: GrantKind::Subtree,
+        }];
+    }
+    targets
+}
+
+fn find_targets(text: &str, cwd: Option<&Path>) -> Vec<AccessGrant> {
     let home = std::env::home_dir().filter(|home| home.is_absolute());
     let mut targets = Vec::new();
     for written in written_paths(text, home.as_deref().and_then(Path::to_str)) {
@@ -187,6 +202,9 @@ fn readings(piece: &str, found: &mut BTreeSet<String>) {
     };
     add(piece);
     for (at, _) in piece.match_indices(':') {
+        if scan_limit::expired() {
+            return;
+        }
         // `get` refuses a start inside a multi-byte character.
         let Some((scheme_start, scheme)) = at
             .checked_sub(4)

@@ -3,7 +3,9 @@ use crate::bash_parse::decode_literal_word;
 use tree_sitter::Node;
 
 pub(super) fn children(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
-    (0..node.child_count()).filter_map(move |index| node.child(index as u32))
+    (0..node.child_count())
+        .take_while(|_| !super::super::scan_limit::expired())
+        .filter_map(move |index| node.child(index as u32))
 }
 
 pub(super) fn fields<'tree>(node: Node<'tree>, field: &str) -> Vec<Node<'tree>> {

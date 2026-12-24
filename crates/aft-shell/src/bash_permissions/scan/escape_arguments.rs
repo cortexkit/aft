@@ -536,7 +536,7 @@ fn may_run_before(
 
 fn inside(node: Node<'_>, kinds: &[&str]) -> bool {
     let mut ancestor = node.parent();
-    while let Some(node) = ancestor {
+    while let Some(node) = ancestor.filter(|_| !super::scan_limit::expired()) {
         if kinds.contains(&node.kind()) {
             return true;
         }
