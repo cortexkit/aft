@@ -450,7 +450,7 @@ fn config_settings_visible_stack_settings_have_levels() {
     walk(schema.normalized(), "", &mut counts);
     // The page excludes secrets, secrets.local, secrets.local.enabled, approvals
     // and approvals.card_check.
-    assert_eq!(counts, [15, 76, 30]);
+    assert_eq!(counts, [15, 77, 30]);
 
     for (path, expected) in [
         ("indexes", "simple"),
@@ -967,6 +967,27 @@ fn project_filters_declaration_is_advanced_live_and_user_only() {
             "{value}"
         );
     }
+}
+
+#[test]
+fn command_priority_declaration_is_live_and_user_only() {
+    let schema = validated();
+    let setting = &schema.normalized()["properties"]["bash"]["properties"]["priority"];
+    assert_eq!(setting["title"], "Priority of commands");
+    assert_eq!(setting["default"], "low");
+    assert_eq!(setting["x-ck-apply"], "live");
+    assert_eq!(setting["x-ck-layers"], json!(["user"]));
+    let context = ValidationContext::default();
+    for priority in ["low", "normal"] {
+        let value = json!({"bash": {"priority": priority}});
+        assert!(schema.validate_layer(Layer::User, &value, &context).is_ok());
+        for layer in [Layer::Workspace, Layer::Project] {
+            assert!(schema.validate_layer(layer, &value, &context).is_err());
+        }
+    }
+    let unknown = json!({"bash": {"priority": "high"}});
+    let result = schema.validate_layer(Layer::User, &unknown, &context);
+    assert!(result.is_err());
 }
 
 #[test]
@@ -1582,6 +1603,10 @@ fn config_settings_page_descriptions_and_choice_names() {
                 ("always", "Always"),
                 ("trusted_only", "Trusted projects only"),
             ][..],
+        ),
+        (
+            "bash.priority",
+            &[("low", "Give way to your apps"), ("normal", "Normal")][..],
         ),
         (
             "shell.env_provider.kind",

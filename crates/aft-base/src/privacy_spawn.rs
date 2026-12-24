@@ -26,9 +26,34 @@ pub fn install(
 ) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     if enabled {
-        return macos::install(command, environment_cleared, false);
+        return macos::install(command, environment_cleared, false, true, false);
     }
     let _ = (command, enabled, environment_cleared);
+    Ok(())
+}
+
+/// Finish an agent command that std forks: apply the privacy boundary if
+/// `disclaim` is set and the lower priority if `give_way` is. Call it after
+/// every other hook, because on macOS it starts the program.
+#[cfg(unix)]
+pub fn install_for_command(
+    command: &mut Command,
+    disclaim: bool,
+    give_way: bool,
+    environment_cleared: bool,
+) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    if disclaim || give_way {
+        let installed = macos::install(command, environment_cleared, false, disclaim, give_way);
+        // Without the privacy boundary the command must not run; without the
+        // lower priority it may.
+        return if disclaim { installed } else { Ok(()) };
+    }
+    #[cfg(not(target_os = "macos"))]
+    if give_way {
+        crate::give_way::lower_after_fork(command);
+    }
+    let _ = (command, disclaim, give_way, environment_cleared);
     Ok(())
 }
 
@@ -72,11 +97,14 @@ pub fn note_session(session: &str) {
 
 /// portable-pty does not expose spawn attributes or pre-exec hooks. Keep its
 /// master (resize/read/write) and use a Rust child with the same terminal setup
-/// for the opt-in path. SETEXEC keeps the session leader's PID and terminal.
+/// for commands that disclaim privacy or give way. SETEXEC keeps the session
+/// leader's PID and terminal.
 #[cfg(target_os = "macos")]
 pub fn spawn_pty(
     builder: portable_pty::CommandBuilder,
     master: &dyn portable_pty::MasterPty,
+    disclaim: bool,
+    give_way: bool,
 ) -> Result<Box<dyn portable_pty::Child + Send + Sync>, String> {
     use std::collections::BTreeSet;
     use std::os::unix::fs::OpenOptionsExt;
@@ -144,7 +172,7 @@ pub fn spawn_pty(
             Ok(())
         });
     }
-    macos::install(&mut command, true, true)?;
+    macos::install(&mut command, true, true, disclaim, give_way)?;
     let spawn_program = std::path::Path::new(command.get_program()).to_path_buf();
     let spawn_workdir = command
         .get_current_dir()
@@ -212,7 +240,7 @@ mod macos {
 
     struct Attributes(libc::posix_spawnattr_t);
     impl Attributes {
-        fn new(close_extra: bool) -> Result<Self, String> {
+        fn new(close_extra: bool, disclaim: bool, give_way: bool) -> Result<Self, String> {
             let mut attr = std::ptr::null_mut();
             check(unsafe { libc::posix_spawnattr_init(&mut attr) })?;
             let mut attrs = Self(attr);
@@ -224,8 +252,13 @@ mod macos {
                 };
             check(unsafe { libc::posix_spawnattr_setflags(&mut attrs.0, flags as i16) })?;
             // Resolve and apply in the parent: refusal must precede even fork.
-            let disclaim = resolve()?;
-            check(unsafe { disclaim(&mut attrs.0, 1) })?;
+            if disclaim {
+                let disclaim = resolve()?;
+                check(unsafe { disclaim(&mut attrs.0, 1) })?;
+            }
+            if give_way {
+                crate::give_way::cap_spawn(&mut attrs.0);
+            }
             Ok(attrs)
         }
     }
@@ -314,8 +347,10 @@ mod macos {
         command: &mut Command,
         cleared: bool,
         close_extra: bool,
+        disclaim: bool,
+        give_way: bool,
     ) -> Result<(), String> {
-        let attrs = Attributes::new(close_extra)?;
+        let attrs = Attributes::new(close_extra, disclaim, give_way)?;
         let actions = if close_extra {
             Some(Actions::stdio_only()?)
         } else {
@@ -458,6 +493,7 @@ mod tests {
                 &command,
                 true,
                 true,
+                false,
                 &crate::posix_spawn::PipeIo {
                     gated_stdin: false,
                     stdout: &output,

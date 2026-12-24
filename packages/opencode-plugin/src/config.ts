@@ -414,6 +414,8 @@ const BashFeaturesSchema = z.object({
     })
     .optional(),
   memory_limit_mib: z.number().int().min(1).max(4_294_967_295).optional(),
+  /** User-only CPU priority of local commands. `low`, the default, gives way to the person's apps. */
+  priority: z.enum(["low", "normal"]).optional(),
   /** Linux daemon scopes are on by default. Projects cannot change this containment. */
   linux_scope: z.boolean().optional(),
   /** User-only scope ceiling without an explicit timeout, in seconds. Default 86400. */
@@ -2182,6 +2184,7 @@ function getStrippedTopLevelKeys(override: AftConfig, base: AftConfig): string[]
   if (typeof override.bash === "object") {
     for (const key of [
       "match_unreadable_text",
+      "priority",
       "linux_scope",
       "linux_scope_max_runtime_secs",
     ] as const) {
@@ -2278,6 +2281,7 @@ function mergeConfigs(base: AftConfig, override: AftConfig): AftConfig {
     if (projectBash.changed_files !== "off") delete projectBash.changed_files;
     delete projectBash.runon_env;
     delete projectBash.match_unreadable_text;
+    delete projectBash.priority;
     delete projectBash.linux_scope;
     delete projectBash.linux_scope_max_runtime_secs;
     delete projectBash.env;

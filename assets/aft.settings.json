@@ -1705,6 +1705,27 @@
           "x-ck-apply": "live",
           "x-ck-level": "expert"
         },
+        "priority": {
+          "description": "Builds, tests and other commands of your Fonsos run at a lower priority, so your own apps stay quick. They're as fast as before while the computer is free. Choose Normal on a computer that only builds.",
+          "type": "string",
+          "default": "low",
+          "title": "Priority of commands",
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-apply": "live",
+          "oneOf": [
+            {
+              "const": "low",
+              "title": "Give way to your apps"
+            },
+            {
+              "const": "normal",
+              "title": "Normal"
+            }
+          ],
+          "x-ck-level": "advanced"
+        },
         "linux_scope": {
           "description": "On Linux, group each shell command's processes so AFT can limit and stop them together.",
           "type": "boolean",
@@ -3511,6 +3532,20 @@
                     "project"
                   ],
                   "x-ck-apply": "live"
+                },
+                "priority": {
+                  "description": "Builds, tests and other commands of your Fonsos run at a lower priority, so your own apps stay quick. They're as fast as before while the computer is free. Choose Normal on a computer that only builds.",
+                  "type": "string",
+                  "enum": [
+                    "low",
+                    "normal"
+                  ],
+                  "title": "Priority of commands",
+                  "x-ck-layers": [
+                    "user"
+                  ],
+                  "x-ck-apply": "live",
+                  "x-ck-required": false
                 },
                 "linux_scope": {
                   "description": "On Linux, group each shell command's processes so AFT can limit and stop them together.",

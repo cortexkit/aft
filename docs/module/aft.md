@@ -645,6 +645,15 @@ A CortexKit safety level sets these AFT settings:
 - **Set in:** user or project settings
 - **Applies:** at once
 
+### `/bash/priority`
+
+**Priority of commands.** Builds, tests and other commands of your Fonsos run at a lower priority, so your own apps stay quick. They're as fast as before while the computer is free. Choose Normal on a computer that only builds.
+
+- **Values:** `low` (Give way to your apps), `normal`
+- **Default:** `low`
+- **Set in:** your user settings only
+- **Applies:** at once
+
 ### `/bash/linux_scope`
 
 **Linux command scopes.** On Linux, group each shell command's processes so AFT can limit and stop them together. It needs systemd. Commands in a sandbox and interactive commands don't use it. Commands in such a group can keep running while AFT restarts.
@@ -1834,6 +1843,10 @@ As `/bash/watch_sync_max_ms`, for one coding app only.
 ### `/harnesses/bash/worker_wait_max_ms`
 
 As `/bash/worker_wait_max_ms`, for one coding app only.
+
+### `/harnesses/bash/priority`
+
+As `/bash/priority`, for one coding app only.
 
 ### `/harnesses/bash/linux_scope`
 

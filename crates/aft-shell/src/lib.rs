@@ -50,7 +50,7 @@ use aft_base::test_gate;
 use aft_base::windows_command;
 use aft_base::{
     agent_commands, alloc_trace, atomic_replace, bash_env, bounded_io, config, cross_volume,
-    effective_path, environment, file_identity, gh_shim_paths, git_revision, harness,
+    effective_path, environment, file_identity, gh_shim_paths, git_revision, give_way, harness,
     host_tool_names, list_envelope, lock_diagnostics, log_ctx, log_redact, memory, pinned_dir,
     pinned_executable, policy_path, privacy_spawn, private_storage, process_identity,
     process_spawn, project_content, protocol, shell_format, storage_path, system_temp,

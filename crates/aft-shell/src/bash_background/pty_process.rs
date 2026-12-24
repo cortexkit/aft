@@ -516,7 +516,15 @@ fn try_spawn_pty(
         .map_err(|error| format!("open PTY failed: {error}"))?;
     #[cfg(target_os = "macos")]
     let child = if crate::privacy_spawn::requested(env) {
-        crate::privacy_spawn::spawn_pty(command, pair.master.as_ref())?
+        let give_way = crate::give_way::requested(env);
+        crate::privacy_spawn::spawn_pty(command, pair.master.as_ref(), true, give_way)?
+    } else if let Some(child) = crate::give_way::requested(env)
+        .then(|| {
+            crate::privacy_spawn::spawn_pty(command.clone(), pair.master.as_ref(), false, true)
+        })
+        .and_then(Result::ok)
+    {
+        child
     } else {
         crate::process_spawn::spawn_pty(pair.slave.as_ref(), command).map_err(|error| {
             crate::process_spawn::format_spawn_failure(
@@ -528,7 +536,22 @@ fn try_spawn_pty(
         })?
     };
     #[cfg(not(target_os = "macos"))]
-    let child = crate::process_spawn::spawn_pty(pair.slave.as_ref(), command).map_err(|error| {
+    let slave = pair.slave;
+    #[cfg(not(target_os = "macos"))]
+    let start = move || {
+        let child = crate::process_spawn::spawn_pty(slave.as_ref(), command);
+        (child, slave)
+    };
+    #[cfg(target_os = "linux")]
+    let (child, _slave) = if crate::give_way::requested(env) {
+        crate::give_way::create_lowered(start)
+    } else {
+        start()
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let (child, _slave) = start();
+    #[cfg(not(target_os = "macos"))]
+    let child = child.map_err(|error| {
         crate::process_spawn::format_spawn_failure(
             "spawn PTY command failed",
             &spawn_program,
@@ -536,6 +559,22 @@ fn try_spawn_pty(
             error,
         )
     })?;
+    // The PTY library offers no choice of creation flags on Windows, and Linux
+    // can weigh a session only once it exists.
+    #[cfg(windows)]
+    if let Some(process) = child
+        .as_raw_handle()
+        .filter(|_| crate::give_way::requested(env))
+    {
+        crate::give_way::lower_process(process);
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(leader) = child
+        .process_id()
+        .filter(|_| crate::give_way::requested(env))
+    {
+        crate::give_way::lower_session(leader);
+    }
     if crate::privacy_spawn::requested(env) {
         crate::privacy_spawn::note_session(session_id);
     }
@@ -576,7 +615,10 @@ fn try_spawn_pty(
                 .unwrap_or_default()
         };
         match registry.place_pty_task_scope(scope, pid, exited, launcher_output, memory_mib) {
-            Ok(monitor) => *memory_monitor = monitor,
+            Ok(monitor) => {
+                registry.weigh_task_scopes(task_id, env);
+                *memory_monitor = monitor;
+            }
             Err(error) => {
                 if reaped.get() {
                     // Its pid is free now: the cleanup guard must not signal it.

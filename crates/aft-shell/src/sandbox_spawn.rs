@@ -4903,13 +4903,10 @@ pub(crate) fn spawn_detached_for_plan(
     environment: &HashMap<String, String>,
     io: &crate::posix_spawn::PipeIo<'_>,
 ) -> std::io::Result<crate::posix_spawn::Child> {
-    command.env_remove(crate::privacy_spawn::CONTROL_ENV);
-    if let Some(result) = crate::posix_spawn::try_spawn(
-        command,
-        isolated_environment_for_plan(plan, environment).is_some(),
-        crate::privacy_spawn::requested(environment),
-        io,
-    ) {
+    let isolated = isolated_environment_for_plan(plan, environment).is_some();
+    let disclaim = crate::privacy_spawn::requested(environment);
+    let give_way = crate::give_way::requested(environment);
+    if let Some(result) = crate::posix_spawn::try_spawn(command, isolated, disclaim, give_way, io) {
         return result;
     }
     // Old libcs cannot express the session/fd contract through file actions.
@@ -4924,7 +4921,8 @@ pub(crate) fn spawn_detached_for_plan(
         })
         .stdout(io.stdout.try_clone()?)
         .stderr(io.stderr.try_clone()?);
-    disclaim_command_for_plan(plan, command, environment).map_err(std::io::Error::other)?;
+    crate::privacy_spawn::install_for_command(command, disclaim, give_way, isolated)
+        .map_err(std::io::Error::other)?;
     command.spawn_locked().map(Into::into)
 }
 
@@ -5091,7 +5089,7 @@ pub(crate) fn completion_secrets(
     environment.retain(|key, _| {
         !key.to_str().is_some_and(|key| {
             crate::agent_child_env::is_subc_credential_env_key(key)
-                || key == crate::privacy_spawn::CONTROL_ENV
+                || crate::agent_child_env::is_launch_control(key)
         })
     });
     let has_non_ticket_secrets = !crate::log_redact::SecretValues::from_environment(
@@ -5151,7 +5149,7 @@ pub(crate) fn sandboxed_child_environment(
         // itself; the Landlock fallback can't and reports that.
         if crate::bash_env::is_preexec_hijack_env_key(key.as_str())
             || key == crate::bash_background::registry::LINUX_SCOPE_ENV
-            || key == crate::privacy_spawn::CONTROL_ENV
+            || crate::agent_child_env::is_launch_control(key)
             || crate::agent_child_env::is_subc_credential_env_key(key)
             || key == crate::gh_shim_paths::GH_SHIM_TICKET_ENV
             || key == crate::gh_shim_worker_broker::SOCKET_ENV
@@ -5230,7 +5228,6 @@ pub(crate) fn apply_sandbox_environment(
 }
 
 /// Install after all environment/session/fd adapters and before spawning.
-
 #[cfg(unix)]
 pub(crate) fn disclaim_command_for_plan(
     plan: &SpawnPlan,

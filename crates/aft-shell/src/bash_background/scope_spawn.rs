@@ -81,7 +81,8 @@ pub(super) fn spawn_detached_child(
         };
         if crate::local_secret::sudo::pending() {
             crate::local_secret::sudo::name_task(&paths.task_id);
-            return crate::local_secret::sudo::spawn(command, workdir, stdout, stderr)
+            let give_way = crate::give_way::requested(env);
+            return crate::local_secret::sudo::spawn(command, workdir, stdout, stderr, give_way)
                 .map_err(|refusal| {
                     crate::local_secret::sudo::record_spawn_refusal(refusal);
                     format!("{}: {}", refusal.code(), refusal.render())
@@ -190,12 +191,15 @@ pub(super) fn spawn_detached_child(
                 return Err(crate::sandbox_spawn::sandbox_escape::UNAVAILABLE.to_owned());
             }
             SpawnPlan::WindowsHost(_) => {
-                return crate::sandbox_spawn::windows_host::spawn_supervisor(io_handles)
-                    .map(Into::into)
-                    .map_err(|error| {
-                        crate::slog_warn!("could not start approved host supervisor: {error}");
-                        crate::sandbox_spawn::sandbox_escape::UNAVAILABLE.to_owned()
-                    });
+                return crate::sandbox_spawn::windows_host::spawn_supervisor(
+                    io_handles,
+                    crate::give_way::creation_flags(env),
+                )
+                .map(Into::into)
+                .map_err(|error| {
+                    crate::slog_warn!("could not start approved host supervisor: {error}");
+                    crate::sandbox_spawn::sandbox_escape::UNAVAILABLE.to_owned()
+                });
             }
             SpawnPlan::Refused { code, .. } => return Err((*code).to_string()),
             SpawnPlan::Launcher {
@@ -244,6 +248,7 @@ pub(super) fn spawn_detached_child(
         use windows_sys::Win32::System::Threading::CREATE_SUSPENDED;
         let without_breakaway = FLAG_CREATE_NO_WINDOW
             | FLAG_CREATE_NEW_PROCESS_GROUP
+            | crate::give_way::creation_flags(env)
             | if suspend { CREATE_SUSPENDED } else { 0 };
         let with_breakaway = without_breakaway | FLAG_CREATE_BREAKAWAY_FROM_JOB;
         use crate::windows_shell::{CandidateFailure, PipedAttemptError};

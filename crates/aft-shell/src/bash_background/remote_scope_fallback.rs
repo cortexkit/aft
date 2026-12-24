@@ -199,6 +199,8 @@ impl BgTaskRegistry {
                         state.io_handles.as_mut().ok_or("task handles absent")?,
                     );
                 }
+                #[cfg(target_os = "linux")]
+                self.weigh_task_scopes(&task.task_id, &local.env);
             }
             Ok(child)
         });

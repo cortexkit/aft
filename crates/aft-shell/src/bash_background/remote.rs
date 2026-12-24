@@ -2326,6 +2326,7 @@ impl BgTaskRegistry {
             linux_scope,
             memory_limit_mib,
             linux_scope_max_runtime_secs,
+            crate::give_way::requested(&env),
         )?;
         metadata.remote.as_mut().unwrap().fallback_digest = Some(digest);
         timings.enter("task_registration");
@@ -2387,6 +2388,8 @@ impl BgTaskRegistry {
                             .is_some_and(|name| configured_env_names.iter().any(|n| n == name))
                     })
                     .chain(env.clone().into_iter().map(|(k, v)| (k.into(), v.into())))
+                    // Kept in `env` for a local fallback; it is no variable of the command.
+                    .filter(|(key, _)| key != crate::give_way::CONTROL_ENV)
                     .collect()
             } else {
                 crate::sandbox_spawn::approved_environment_for_plan(&plan, &env)
