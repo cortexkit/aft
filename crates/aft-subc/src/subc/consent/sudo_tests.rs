@@ -181,6 +181,8 @@ struct Fixture {
     lost: tokio::sync::watch::Sender<bool>,
     connection: PersistentCancelSignal,
     drain: drain::ModuleDrainWindow,
+    /// Milliseconds added to the clock that limits a submitted call's startup.
+    startup_clock: &'static AtomicU64,
     _fakes: fakes::Installed,
 }
 
@@ -235,6 +237,7 @@ impl Fixture {
             "attributes":{"agent_id":session},
         }))
         .unwrap();
+        crate::local_secret::authorization::isolate_from_runtime_end(&stamp);
         let mut identity = route_identity(&root, &session);
         let data = Arc::get_mut(&mut identity.0).unwrap();
         data.scope = Some(stamp.clone());
@@ -279,6 +282,7 @@ impl Fixture {
             lost,
             connection: PersistentCancelSignal::new(),
             drain: Default::default(),
+            startup_clock: Box::leak(Box::default()),
             _fakes: installed,
         }
     }
@@ -337,7 +341,8 @@ impl Fixture {
             false,
             false,
             crate::subc::remote_policy::RemoteSource::None,
-            Instant::now(),
+            crate::blocking_wait::ReplyBudget::new(Instant::now(), None)
+                .with_suspend_clock(self.startup_clock),
         );
         Call {
             replies,
@@ -391,15 +396,19 @@ fn started_once() -> Vec<String> {
     vec![format!("{PASSWORD} -S -k -- touch marker")]
 }
 
-/// Move the tokio clock by a minute while the card is open. The clock runs
-/// again before the answer: with it paused, tokio would skip to the command's
-/// startup deadline whenever the test itself has nothing to do.
-async fn a_minute_passes() {
+/// Move the tokio clock and the startup clock by a minute while the card is
+/// open. The tokio clock runs again before the answer: with it paused, tokio
+/// would skip to the approved command's startup deadline whenever the test
+/// itself has nothing to do.
+async fn a_minute_passes(f: &Fixture) {
     tokio::time::pause();
     for _ in 0..12 {
+        f.startup_clock.fetch_add(5_000, Ordering::SeqCst);
         tokio::time::advance(Duration::from_secs(5)).await;
     }
     tokio::time::resume();
+    // Let whatever became due answer the call.
+    tokio::time::sleep(SIGNAL_POLL * 2).await;
 }
 
 #[tokio::test]
@@ -407,7 +416,7 @@ async fn an_answer_after_a_minute_starts_the_command_once() {
     let f = Fixture::new("minute");
     let mut call = f.ask().await;
     assert!(f.starts().is_empty());
-    a_minute_passes().await;
+    a_minute_passes(&f).await;
     assert!(call.replies.try_recv().is_err(), "the call still waits");
     assert!(f.person.approve());
     let reply = call.reply().await;
@@ -435,7 +444,7 @@ async fn a_vault_card_waits_the_same_way_and_the_command_gets_the_stored_passwor
         f.person.state(|card| card.params["kind"].clone()),
         "secret_use"
     );
-    a_minute_passes().await;
+    a_minute_passes(&f).await;
     assert!(call.replies.try_recv().is_err(), "the call still waits");
     assert!(f.person.approve());
     let reply = call.reply().await;
