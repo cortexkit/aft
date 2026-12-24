@@ -76,6 +76,9 @@ pub(super) fn parse_checked(command: &str) -> Option<Tree> {
     let mut lookups = Vec::new();
     loop {
         let tree = parse_uncut(command, &copy)?;
+        if super::scan_limit::expired() {
+            return None;
+        }
         let nodes = preorder(tree.root_node());
         let cuts: Vec<_> = nodes
             .iter()
@@ -83,7 +86,7 @@ pub(super) fn parse_checked(command: &str) -> Option<Tree> {
             .map(|node| node.start_byte())
             .collect();
         // With a heredoc on the line, a newline can also start its body.
-        let joins: Vec<_> = if command.contains("<<") {
+        let joins: Vec<_> = if command.contains("<<") || !copy.contains('\n') {
             Vec::new()
         } else {
             nodes
