@@ -276,11 +276,11 @@ pub struct StatusBarCountValues {
     pub todos: Option<usize>,
     pub diagnostics: Option<&'static str>,
     /// Why `diagnostics` is `"pending"`: `applicability_walk_running` while
-    /// the background walk that decides which language servers apply to the
-    /// project has not finished, `applicability_unknown` when no such walk has
-    /// recorded a result (it failed or never ran), and
-    /// `producer_reports_pending` when an applicable server has not provided a
-    /// current report needed for the counts. `None` otherwise.
+    /// the project walk checks which language servers apply, `applicability_unknown`
+    /// when the walk failed or never ran, `producer_reports_pending` when an
+    /// applicable server has not provided a current report, or `lsp_manager_busy`
+    /// when a passive read skipped diagnostics because the manager was busy.
+    /// `None` otherwise.
     pub diagnostics_reason: Option<&'static str>,
     pub diagnostics_gaps: Vec<serde_json::Value>,
 }
@@ -7874,7 +7874,7 @@ impl AppContext {
     ) -> Result<(PathBuf, PathBuf), crate::protocol::Response> {
         // Only mutations validate write locations (see `MutationScope`).
         let _io = crate::bounded_io::enter_mutation();
-        reject_github_address(req_id, path)?;
+        path_access::refuse_by_name(self, req_id, path)?;
         self.check_unrestored_path(
             req_id,
             &crate::path_identity::normalize_path(&self.resolve_relative_path(path)),
@@ -8065,7 +8065,7 @@ impl AppContext {
         allow_approval: bool,
     ) -> Result<std::path::PathBuf, crate::protocol::Response> {
         let _io = crate::bounded_io::enter_if_absent(crate::bounded_io::IO_BUDGET);
-        reject_github_address(req_id, path)?;
+        path_access::refuse_by_name(self, req_id, path)?;
         self.check_unrestored_path(
             req_id,
             &crate::path_identity::normalize_path(&self.resolve_relative_path(path)),

@@ -134,6 +134,14 @@ fn local_share_or_device(path: &str, computer: Option<&str>) -> bool {
     if matches!(server, "." | "?") {
         return true;
     }
+    // Windows serves the files of its Linux systems under these names. They
+    // are another system's files, even on a computer called "WSL".
+    if ["wsl$", "wsl.localhost"]
+        .iter()
+        .any(|wsl| server.eq_ignore_ascii_case(wsl))
+    {
+        return false;
+    }
     // `server@SSL@port` names the same server for a WebDAV share.
     let server = server.split('@').next().unwrap_or_default();
     let server = server.trim_end_matches('.').to_ascii_lowercase();
@@ -190,6 +198,14 @@ mod tests {
         ] {
             assert!(!local_share_or_device(path, Some("MY-PC")), "{path}");
         }
+        for path in [
+            r"\\wsl.localhost\Ubuntu\home\me",
+            r"\\wsl$\Ubuntu\home\me",
+            r"\\?\UNC\WSL.LOCALHOST\Ubuntu\home\me",
+        ] {
+            assert!(!local_share_or_device(path, Some("WSL")), "{path}");
+        }
+        assert!(local_share_or_device(r"\\wsl\share\x", Some("WSL")));
         assert!(local_share_or_device(
             r"\\a-computer-with-a-long-name\c$\x",
             Some("A-COMPUTER-WITH")

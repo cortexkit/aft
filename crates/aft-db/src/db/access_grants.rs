@@ -469,6 +469,7 @@ pub fn insert_resolved_with_source(
         return Err(rusqlite::Error::InvalidQuery);
     }
     super::grant_ids::write(conn, |conn| {
+        let path = stored_spelling(conn, key, &grant.path)?;
         conn.execute("INSERT INTO access_grants(owner,scope_ref,epoch,path,kind,mode,grant_id,granted_at_ms,card_ref,source)
         SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10 WHERE EXISTS (SELECT 1 FROM access_scopes WHERE owner=?1 AND scope_ref=?2 AND epoch=?3 AND ended=0)
         ON CONFLICT(owner,scope_ref,epoch,path,kind) DO UPDATE SET
@@ -477,10 +478,31 @@ pub fn insert_resolved_with_source(
           source=CASE WHEN excluded.mode='write' AND access_grants.mode<>'write' THEN excluded.source ELSE access_grants.source END,
          grant_id=coalesce(access_grants.grant_id,excluded.grant_id),
          mode=CASE WHEN excluded.mode='write' THEN 'write' ELSE access_grants.mode END",
-        params![key.owner,key.scope_ref,key.epoch.to_string(),grant.path.to_string_lossy(),match grant.kind {GrantKind::File=>"file",GrantKind::Subtree=>"subtree"},match grant.operation {AccessOperation::Read=>"read",AccessOperation::Write=>"write"},super::grant_ids::local(conn)?,super::access_grant_rows::now_ms(),card_ref,source.map(|source| source.as_str())])
+        params![key.owner,key.scope_ref,key.epoch.to_string(),path,match grant.kind {GrantKind::File=>"file",GrantKind::Subtree=>"subtree"},match grant.operation {AccessOperation::Read=>"read",AccessOperation::Write=>"write"},super::grant_ids::local(conn)?,super::access_grant_rows::now_ms(),card_ref,source.map(|source| source.as_str())])
     })?;
     aft_base::scope_watch_events::changed(aft_base::scope_watch_events::Source::Grants);
     Ok(())
+}
+
+/// `path` as the scope's saved grants spell it. On Windows two spellings that
+/// differ only in letter case are one folder, so they must share one row.
+fn stored_spelling(conn: &Connection, key: &ScopeKey, path: &Path) -> rusqlite::Result<String> {
+    #[cfg(windows)]
+    {
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT path FROM access_grants WHERE owner=?1 AND scope_ref=?2 AND epoch=?3",
+        )?;
+        let mut rows = stmt.query(params![key.owner, key.scope_ref, key.epoch.to_string()])?;
+        while let Some(row) = rows.next()? {
+            let saved: String = row.get(0)?;
+            if crate::policy_path::same_permission_path(Path::new(&saved), path) {
+                return Ok(saved);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (conn, key);
+    Ok(path.to_string_lossy().into_owned())
 }
 
 pub fn revoke(conn: &Connection, key: &ScopeKey, path: &Path) -> rusqlite::Result<usize> {
@@ -490,7 +512,7 @@ pub fn revoke(conn: &Connection, key: &ScopeKey, path: &Path) -> rusqlite::Resul
             key.owner,
             key.scope_ref,
             key.epoch.to_string(),
-            path.to_string_lossy()
+            stored_spelling(conn, key, path)?
         ],
     )?;
     if deleted > 0 {
@@ -509,7 +531,7 @@ pub fn holds(conn: &Connection, key: &ScopeKey, path: &Path) -> rusqlite::Result
             key.owner,
             key.scope_ref,
             key.epoch.to_string(),
-            path.to_string_lossy()
+            stored_spelling(conn, key, path)?
         ],
         |row| row.get(0),
     )

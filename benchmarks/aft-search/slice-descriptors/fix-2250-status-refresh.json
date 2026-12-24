@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "OpenCode 2 shares passive status reads between the footer and sidebar. Status collection and legacy status argument handling do not change search requests or ranking."
+}

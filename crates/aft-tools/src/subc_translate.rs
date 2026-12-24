@@ -1434,10 +1434,18 @@ pub(crate) fn translate_normalized_arguments(
     match bare_name {
         "bash" => translate_bash(agent_args, project_root),
         "powershell" => translate_powershell(agent_args, project_root),
-        "status" => Ok(Translated {
-            command: "status".into(),
-            args: Map::new(),
-        }),
+        "status" => {
+            // Legacy plugin reads opt in through the existing arguments object.
+            // The route owns the session; never forward arbitrary native options.
+            let mut args = Map::new();
+            if agent_args.get("passive").and_then(Value::as_bool) == Some(true) {
+                args.insert("passive".into(), Value::Bool(true));
+            }
+            Ok(Translated {
+                command: "status".into(),
+                args,
+            })
+        }
         "read" => translate_read(agent_args, project_root),
         "write" => translate_write(agent_args, project_root, ctx),
         "edit" => translate_edit(agent_args, project_root, ctx, edit_target_is_glob),

@@ -1,4 +1,4 @@
-use super::AppContext;
+use super::{AppContext, StatusBarCountValues};
 
 /// Last-known TODO count. Diagnostics are sampled separately, and `None`
 /// means no scan has produced a count yet, not that there are zero TODOs.
@@ -25,6 +25,22 @@ impl StatusBarTodos {
 }
 
 impl AppContext {
+    /// A busy diagnostics manager does not invalidate independent TODO counts.
+    pub(crate) fn status_bar_values_without_diagnostics(&self) -> StatusBarCountValues {
+        let todos = self
+            .status_bar_todos
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .todos;
+        StatusBarCountValues {
+            todos,
+            diagnostics: Some("pending"),
+            diagnostics_reason: Some("lsp_manager_busy"),
+            ..Default::default()
+        }
+        .mask_disabled(&self.config().inspect)
+    }
+
     /// Publish the verified count computed by inspect. `None` preserves the
     /// last known count when there is no verified aggregate.
     pub fn update_status_bar_todos(&self, todos: Option<usize>) {

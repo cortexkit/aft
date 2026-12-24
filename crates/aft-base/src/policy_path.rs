@@ -348,6 +348,70 @@ mod tests {
         assert_eq!(policy_path(&missing), ancestor.join("missing").join("leaf"));
     }
 
+    #[test]
+    fn saved_permissions_compare_whole_names_and_ignore_case_only_on_windows() {
+        let folder = Path::new(if cfg!(windows) { r"C:\Work" } else { "/Work" });
+        assert!(permission_reaches(folder, folder));
+        assert!(permission_reaches(&folder.join("a/b"), folder));
+        assert!(same_permission_path(folder, folder));
+        assert!(!same_permission_path(&folder.join("a"), folder));
+        let beside = folder.with_file_name("Work2");
+        assert!(!permission_reaches(&beside, folder));
+        assert!(!permission_reaches(folder, &folder.join("a")));
+
+        let other_case = folder.with_file_name("wORK").join("A");
+        assert_eq!(permission_reaches(&other_case, folder), cfg!(windows));
+        assert_eq!(
+            same_permission_path(&other_case, &folder.join("a")),
+            cfg!(windows)
+        );
+        assert!(!permission_reaches(&folder.with_file_name("wORK2"), folder));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn protected_names_match_every_name_that_opens_the_file() {
+        let key = Path::new(r"C:\Users\zoe\.ssh\Key.txt");
+        for path in [
+            r"C:\Users\zoe\.ssh\key.TXT",
+            r"C:\Users\zoe\.ssh\Key.txt::$DATA",
+            r"C:\Users\zoe\.ssh\Key.txt:notes",
+            r"C:\Users\zoe\.ssh\Key.txt. .",
+            r"C:\Users\zoe\.ssh.\Key.txt",
+        ] {
+            assert!(contains_resolved(Path::new(path), key), "{path}");
+        }
+        for path in [
+            r"C:\Users\zoe\.ssh\Key.txt2",
+            r"C:\Users\zoe\.ssh\Key",
+            r"C:\Users\zoe\ssh\Key.txt",
+        ] {
+            assert!(!contains_resolved(Path::new(path), key), "{path}");
+        }
+        // A saved permission reaches only the name it was given for.
+        assert!(!same_permission_path(
+            Path::new(r"C:\Users\zoe\.ssh\Key.txt:notes"),
+            key
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn saved_permissions_compare_shares_and_letters_beyond_ascii() {
+        let share = Path::new(r"\\server\share\Übung");
+        assert!(permission_reaches(
+            Path::new(r"\\SERVER\Share\übung\a.txt"),
+            share
+        ));
+        for other in [
+            r"\\server\share2\Übung\a.txt",
+            r"\\server2\share\Übung\a.txt",
+            r"C:\share\Übung\a.txt",
+        ] {
+            assert!(!permission_reaches(Path::new(other), share), "{other}");
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn read_resolution_records_each_link_before_following_it() {
@@ -400,6 +464,47 @@ pub fn contains_resolved(path: &Path, prefix: &Path) -> bool {
 
 #[cfg(windows)]
 pub fn contains_resolved(path: &Path, prefix: &Path) -> bool {
+    let path = crate::path_identity::normalize_path(path);
+    let prefix = crate::path_identity::normalize_path(prefix);
+    let mut components = path.components();
+    prefix.components().all(|expected| {
+        let Some(actual) = components.next() else {
+            return false;
+        };
+        // An unclear answer matches a protected name: this comparison only
+        // ever refuses access.
+        same_name_ignoring_case(&opened_name(actual), expected.as_os_str()).unwrap_or(true)
+    })
+}
+
+/// The name of the file that Windows opens for one path component: without a
+/// data stream (`key.txt::$DATA` is `key.txt`) and without the dots and spaces
+/// it drops at the end.
+#[cfg(windows)]
+fn opened_name(component: Component<'_>) -> std::borrow::Cow<'_, std::ffi::OsStr> {
+    use std::borrow::Cow;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    let Component::Normal(name) = component else {
+        return Cow::Borrowed(component.as_os_str());
+    };
+    let wide = name.encode_wide().collect::<Vec<_>>();
+    let stream = wide.iter().position(|unit| *unit == u16::from(b':'));
+    let end = stream.unwrap_or(wide.len());
+    let kept = wide[..end]
+        .iter()
+        .rposition(|unit| ![u16::from(b'.'), u16::from(b' ')].contains(unit))
+        .map_or(0, |last| last + 1);
+    if kept == wide.len() {
+        Cow::Borrowed(name)
+    } else {
+        Cow::Owned(std::ffi::OsString::from_wide(&wide[..kept]))
+    }
+}
+
+/// Whether Windows takes two path components for the same name, or `None`
+/// when it can't tell.
+#[cfg(windows)]
+fn same_name_ignoring_case(left: &std::ffi::OsStr, right: &std::ffi::OsStr) -> Option<bool> {
     use std::os::windows::ffi::OsStrExt;
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -412,29 +517,49 @@ pub fn contains_resolved(path: &Path, prefix: &Path) -> bool {
             ignore_case: i32,
         ) -> i32;
     }
-    let path = crate::path_identity::normalize_path(path);
-    let prefix = crate::path_identity::normalize_path(prefix);
-    let mut components = path.components();
-    prefix.components().all(|expected| {
-        let Some(actual) = components.next() else {
-            return false;
-        };
-        let left = actual.as_os_str().encode_wide().collect::<Vec<_>>();
-        let right = expected.as_os_str().encode_wide().collect::<Vec<_>>();
-        let (Ok(left_len), Ok(right_len)) = (i32::try_from(left.len()), i32::try_from(right.len()))
-        else {
-            return false;
-        };
-        // Both UTF-16 buffers stay alive for the call, and the lengths are checked.
-        // CompareStringOrdinal returns CSTR_EQUAL (2); errors conservatively
-        // match a protected name. This comparator never grants access.
-        unsafe {
-            matches!(
-                compare_string_ordinal(left.as_ptr(), left_len, right.as_ptr(), right_len, 1),
-                0 | 2
-            )
-        }
-    })
+    if left == right {
+        return Some(true);
+    }
+    let left = left.encode_wide().collect::<Vec<_>>();
+    let right = right.encode_wide().collect::<Vec<_>>();
+    let (Ok(left_len), Ok(right_len)) = (i32::try_from(left.len()), i32::try_from(right.len()))
+    else {
+        return Some(false);
+    };
+    // Both UTF-16 buffers stay alive for the call, and the lengths are checked.
+    match unsafe { compare_string_ordinal(left.as_ptr(), left_len, right.as_ptr(), right_len, 1) } {
+        0 => None,
+        order => Some(order == 2),
+    }
+}
+
+/// Whether a saved permission for the folder `folder` reaches `path`. Both are
+/// policy paths. Letter case doesn't count on Windows, where a name that
+/// doesn't exist yet, or a folder renamed since, can be spelled differently
+/// from the saved one. An unclear answer reaches nothing.
+pub fn permission_reaches(path: &Path, folder: &Path) -> bool {
+    #[cfg(windows)]
+    if !path.starts_with(folder) {
+        let mut components = path.components();
+        return folder.components().all(|expected| {
+            components.next().is_some_and(|actual| {
+                same_name_ignoring_case(actual.as_os_str(), expected.as_os_str()) == Some(true)
+            })
+        });
+    }
+    path.starts_with(folder)
+}
+
+/// Whether two policy paths name the same place for a saved permission, by
+/// the rules of [`permission_reaches`].
+pub fn same_permission_path(left: &Path, right: &Path) -> bool {
+    #[cfg(windows)]
+    return permission_reaches(left, right)
+        && left.components().count() == right.components().count();
+    #[cfg(not(windows))]
+    {
+        left == right
+    }
 }
 
 #[cfg(target_os = "macos")]

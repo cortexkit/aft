@@ -33,6 +33,7 @@ import { testRender } from "@opentui/solid";
 import { Effect, Exit, Scope } from "effect";
 import { z } from "zod";
 import { makeServerEffect } from "../../entry/server-runtime.mjs";
+import type { AftGetStatusInput } from "../../rpc/contract.js";
 import { __resetRegisteredRpcLocationsForTest } from "../../rpc/register.js";
 import { setupV2Tui } from "../../tui/v2.tsx";
 
@@ -53,7 +54,7 @@ type LocationBus = {
   serverContext: Record<string, unknown>;
   tuiClientRpc: {
     getStatus(
-      input: { sessionID?: string },
+      input: AftGetStatusInput,
       options?: { location?: unknown; signal?: AbortSignal },
     ): Promise<Record<string, unknown>>;
     events: {
@@ -79,7 +80,7 @@ type LocationBus = {
  */
 function createLocationHost(directory: string, id: string): LocationBus {
   let activeGetStatus:
-    | ((input: { sessionID?: string }) => Effect.Effect<Record<string, unknown>, unknown>)
+    | ((input: AftGetStatusInput) => Effect.Effect<Record<string, unknown>, unknown>)
     | null = null;
   let registrations = 0;
   let disposals = 0;
@@ -185,7 +186,7 @@ function createLocationHost(directory: string, id: string): LocationBus {
       register(
         definition: { id: string },
         handlers: {
-          getStatus(input: { sessionID?: string }): Effect.Effect<Record<string, unknown>, unknown>;
+          getStatus(input: AftGetStatusInput): Effect.Effect<Record<string, unknown>, unknown>;
         },
       ) {
         return Effect.sync(() => {
@@ -216,7 +217,7 @@ function createLocationHost(directory: string, id: string): LocationBus {
 
   const tuiClientRpc = {
     async getStatus(
-      input: { sessionID?: string },
+      input: AftGetStatusInput,
       options?: { location?: unknown; signal?: AbortSignal },
     ): Promise<Record<string, unknown>> {
       getStatusCalls += 1;
@@ -258,7 +259,7 @@ function createLocationHost(directory: string, id: string): LocationBus {
   };
 }
 
-function makeSnapshot(sessionID: string, errors: number, warnings = 0, todos = 0) {
+function makeSnapshot(sessionID: string | undefined, errors: number, warnings = 0, todos = 0) {
   return {
     success: true,
     version: "0.74.0",
@@ -272,7 +273,7 @@ function makeSnapshot(sessionID: string, errors: number, warnings = 0, todos = 0
     semantic_index: { status: "ready", refreshing_count: 0, entries: 10, dimension: 384 },
     disk: { storage_dir: "/cache", trigram_disk_bytes: 1, semantic_disk_bytes: 2 },
     lsp_servers: 0,
-    session: { id: sessionID },
+    ...(sessionID ? { session: { id: sessionID } } : {}),
     status_bar: { errors, warnings, todos },
     message: "",
   };
@@ -280,7 +281,7 @@ function makeSnapshot(sessionID: string, errors: number, warnings = 0, todos = 0
 
 type FakeBridge = AftProjectTransport & {
   setErrors(next: number): void;
-  publish(snapshot: Record<string, unknown>): void;
+  publishErrors(next: number): void;
   subscribeStatus(listener: (snapshot: Record<string, unknown>) => void): () => void;
 };
 
@@ -337,7 +338,11 @@ function createSharedPoolHarness(roots: Record<string, number>): SharedPoolHarne
         errors = next;
         cached = null;
       },
-      publish(snapshot) {
+      publishErrors(next) {
+        // BinaryBridge replaces its cache with the sessionless broadcast
+        // before notifying readers. A fresh status read sees the new counts.
+        errors = next;
+        const snapshot = makeSnapshot(undefined, errors);
         cached = snapshot;
         for (const listener of listeners) listener(snapshot);
       },
@@ -642,7 +647,7 @@ try {
       const leaseNewA = leasesByDir.get(dirA)?.[1];
       if (!leaseNewA) throw new Error("Expected replacement lease for Location A");
       await leaseNewA.getBridge(dirA).toolCall("ses_a", "aft_outline", {});
-      harness.bridgeFor(dirB).publish(makeSnapshot("ses_b", 22));
+      harness.bridgeFor(dirB).publishErrors(22);
 
       pushFrame("recovered-a", await footerA.waitForLine("AFT E11 W0 | T0"));
       pushFrame("updated-b", await footerB.waitForLine("AFT E22 W0 | T0"));
@@ -720,7 +725,7 @@ try {
       // `AFT config error` with no manual status read.
       pushFrame("config-error-a", await footerA.waitForLine("AFT config error"));
       // Location B remains live and still reacts to status pushes.
-      harness.bridgeFor(dirB).publish(makeSnapshot("ses_b", 44));
+      harness.bridgeFor(dirB).publishErrors(44);
       pushFrame("still-live-b", await footerB.waitForLine("AFT E44 W0 | T0"));
     } finally {
       footerA.destroy();
@@ -776,7 +781,7 @@ try {
       pushFrame("recovered-warm-a", await footerA.waitForLine("AFT E7 W0 | T0"));
 
       // Location B remains live across Location A's recovery reload.
-      harness.bridgeFor(dirB).publish(makeSnapshot("ses_b", 88));
+      harness.bridgeFor(dirB).publishErrors(88);
       pushFrame("still-live-b", await footerB.waitForLine("AFT E88 W0 | T0"));
     } finally {
       footerA.destroy();

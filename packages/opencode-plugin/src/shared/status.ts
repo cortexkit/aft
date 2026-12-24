@@ -152,7 +152,7 @@ export interface AftStatusSnapshot {
     trigram_disk_bytes: number;
     semantic_disk_bytes: number;
   };
-  lsp_servers: number;
+  lsp_servers: number | null;
   runtime: {
     live_watchers: number;
     live_actor_roots: number;
@@ -168,7 +168,8 @@ export interface AftStatusSnapshot {
   /** Current session's own slice of undo/checkpoint state. */
   session: {
     id: string;
-    tracked_files: number;
+    /** Passive reads do not enumerate the undo directory. */
+    tracked_files: number | null;
     checkpoints: number | null;
   };
   /** Compression aggregate passthrough; rendering is added separately. */
@@ -244,23 +245,36 @@ function readCompressionAggregate(value: unknown): StatusCompressionAggregate {
 function readCompression(value: unknown): StatusCompression | undefined {
   if (typeof value !== "object" || value === null) return undefined;
   const compression = asRecord(value);
+  // No previously validated totals were available while the database was busy.
+  if (compression.project === null && compression.session === null) return undefined;
   return {
     project: readCompressionAggregate(compression.project),
     session: readCompressionAggregate(compression.session),
   };
 }
 
-function readStatusBar(value: unknown): StatusBar | undefined {
+function readStatusBar(value: unknown, previous?: StatusBar): StatusBar | undefined {
   if (typeof value !== "object" || value === null) return undefined;
   const bar = asRecord(value);
   const disabled = Array.isArray(bar.disabled_categories)
     ? bar.disabled_categories.filter((key): key is string => typeof key === "string")
     : [];
-  const errors = readOptionalNumber(bar.errors);
-  const warnings = readOptionalNumber(bar.warnings);
-  const todos = readOptionalNumber(bar.todos);
   const noLanguageServer = bar.diagnostics === "no_language_server";
   const producerMissing = bar.diagnostics === "producer_missing";
+  // Only lock contention skips an otherwise valid sample. Other unknown or
+  // disabled states must still clear the displayed diagnostics.
+  const fallback =
+    bar.diagnostics_reason === "lsp_manager_busy" &&
+    !noLanguageServer &&
+    !producerMissing &&
+    !disabled.includes("diagnostics") &&
+    !previous?.diagnostics &&
+    !previous?.disabled_categories?.includes("diagnostics")
+      ? previous
+      : undefined;
+  const errors = readOptionalNumber(bar.errors) ?? fallback?.errors ?? null;
+  const warnings = readOptionalNumber(bar.warnings) ?? fallback?.warnings ?? null;
+  const todos = readOptionalNumber(bar.todos);
   const diagnosticsGaps = Array.isArray(bar.diagnostics_gaps)
     ? bar.diagnostics_gaps
         .map(asRecord)
@@ -346,7 +360,11 @@ export function formatBytes(bytes: number): string {
   return `${value.toFixed(decimals)} ${units[unitIndex]}`;
 }
 
-export function coerceAftStatus(response: Record<string, unknown>): AftStatusSnapshot {
+/** Only a passive reader for the same Location and session may supply `previous`. */
+export function coerceAftStatus(
+  response: Record<string, unknown>,
+  previous?: AftStatusSnapshot | null,
+): AftStatusSnapshot {
   const features = asRecord(response.features);
   const outsideProject = asRecord(features.file_access).outside_project;
   const searchIndex = asRecord(response.search_index);
@@ -430,7 +448,7 @@ export function coerceAftStatus(response: Record<string, unknown>): AftStatusSna
       trigram_disk_bytes: readNumber(disk.trigram_disk_bytes),
       semantic_disk_bytes: readNumber(disk.semantic_disk_bytes),
     },
-    lsp_servers: readNumber(response.lsp_servers),
+    lsp_servers: readOptionalNumber(response.lsp_servers),
     runtime: {
       live_watchers: readNumber(runtime.live_watchers),
       live_actor_roots: readNumber(runtime.live_actor_roots),
@@ -444,12 +462,15 @@ export function coerceAftStatus(response: Record<string, unknown>): AftStatusSna
     checkpoints_total: readOptionalNumber(response.checkpoints_total),
     session: {
       id: readString(session.id, "__default__"),
-      tracked_files: readNumber(session.tracked_files),
+      tracked_files: readOptionalNumber(session.tracked_files),
       checkpoints: readOptionalNumber(session.checkpoints),
     },
     compression: readCompression(response.compression),
     status_bar: readStatusBar(response.status_bar),
-    status_bar_values: readStatusBar(response.status_bar_values),
+    status_bar_values: readStatusBar(
+      response.status_bar_values,
+      previous?.status_bar ?? previous?.status_bar_values,
+    ),
     message: readString(response.message, ""),
     ...(typeof response.config_error === "string" && response.config_error.length > 0
       ? { config_error: response.config_error }

@@ -25,6 +25,17 @@ describe("AFT V2 RPC contract", () => {
     expect(() => decode({})).toThrow();
   });
 
+  test("only getStatus accepts an opt-in passive read", () => {
+    const decode = Schema.decodeUnknownSync(AftRpc.methods.getStatus.input);
+    expect(decode({})).toEqual({});
+    const input = { sessionID: "ses_tui", passive: true };
+    expect(decode(input)).toEqual(input);
+    expect(() => decode({ passive: "true" })).toThrow();
+    expect(Schema.decodeUnknownSync(AftRpc.events.statusInvalidated.schema)(input)).toEqual({
+      sessionID: "ses_tui",
+    });
+  });
+
   test("validates session-scoped notifications and index progress", () => {
     const decodeSession = Schema.decodeUnknownSync(AftRpc.events.statusInvalidated.schema);
     const decodeDialog = Schema.decodeUnknownSync(AftRpc.events.showStatusDialog.schema);

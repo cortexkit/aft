@@ -12010,6 +12010,32 @@ pub(in crate::subc) mod route_tests {
     }
 
     #[tokio::test]
+    async fn legacy_status_only_forwards_passive_opt_in_and_keeps_the_bound_session() {
+        let _guard = EXCHANGE_LOCK.lock().await;
+        for (passive, expected) in [
+            (json!(true), json!({"passive": true})),
+            (json!(false), json!({})),
+            (json!("true"), json!({})),
+        ] {
+            LAST_DISPATCH.lock().unwrap().take();
+            let body = json!({
+                "name": "status", "preset": "head",
+                "arguments": {
+                    "passive": passive,
+                    "session_id": "other",
+                    "removal_storage_dir": "ignored",
+                }
+            });
+            let reply = exchange_with_scope(body, RouteRole::Legacy, "bound", vec![], None).await;
+            assert_eq!(reply.header.ty, FrameType::Response);
+            assert_eq!(
+                LAST_DISPATCH.lock().unwrap().take(),
+                Some(json!({"command": "status", "session_id": "bound", "params": expected}))
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn legacy_provider_calls_are_unsupported_without_actions() {
         let _guard = EXCHANGE_LOCK.lock().await;
         ACTIONS.store(0, Ordering::SeqCst);

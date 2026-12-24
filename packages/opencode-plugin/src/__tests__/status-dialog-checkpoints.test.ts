@@ -25,8 +25,10 @@ async function renderStatusFrame(extraEnv: Record<string, string> = {}): Promise
   return frame;
 }
 
-test("TUI renders unknown current and project checkpoint counts", async () => {
+test("TUI renders unknown history and LSP counts without inventing zeros", async () => {
   const frame = await renderStatusFrame();
+  expect(frame).toMatch(/LSP servers\s+—/);
+  expect(frame).toMatch(/Tracked files\s+—/);
   expect(frame).toMatch(/Checkpoints\s+—/);
   expect(frame).toMatch(/All-session checkpoints\s+—/);
 }, 30_000);

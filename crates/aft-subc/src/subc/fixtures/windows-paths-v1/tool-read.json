@@ -1,0 +1,418 @@
+{
+  "local_desktop": {
+    "answer": {
+      "method": "consent.answer",
+      "params": {
+        "choiceId": "allow_once",
+        "elicitationId": "acc_1"
+      },
+      "reply": {
+        "result": {
+          "alreadyAnswered": false,
+          "elicitation": {
+            "answeredAtMs": 11000,
+            "answeredBy": "user",
+            "answeredChoiceId": "allow_once",
+            "argsHash": "example-hash",
+            "asker": {
+              "agent_id": "agent-alf",
+              "scope_epoch": 7,
+              "scope_ref": "sc_head_alf"
+            },
+            "callKey": "windows-read",
+            "createdAtMs": 10000,
+            "default": "deny",
+            "elicitationId": "acc_1",
+            "facts": [
+              {
+                "label": "Action",
+                "value": "Reads files"
+              },
+              {
+                "label": "Paths",
+                "value": "C:\\Users\\zoe\\report.txt"
+              },
+              {
+                "label": "Reason",
+                "value": "Bring the garden report up to date."
+              }
+            ],
+            "kind": "tool_permission",
+            "operation": "read",
+            "options": [
+              {
+                "effect": "grant",
+                "id": "allow_once",
+                "label": "Allow once"
+              },
+              {
+                "effect": "grant",
+                "id": "allow_scope",
+                "label": "Allow for this task"
+              },
+              {
+                "effect": "decline",
+                "id": "deny",
+                "label": "Don't allow"
+              }
+            ],
+            "outcome": "allow_once",
+            "paths": [
+              "C:\\Users\\zoe\\report.txt"
+            ],
+            "pattern": "C:\\Users\\zoe\\report.txt",
+            "prompt": "ALF wants to read 1 path: C:\\Users\\zoe\\report.txt",
+            "reason": "Bring the garden report up to date.",
+            "requesterLabel": "reserved:aft",
+            "requesterName": "Agent Foundational Toolkit",
+            "state": "answered",
+            "subject": {
+              "agentId": "agent-alf",
+              "headAgentId": "agent-alf",
+              "label": "ALF"
+            },
+            "title": "Fonso permission",
+            "tool": "read"
+          },
+          "ok": true
+        }
+      },
+      "route": "local_desktop"
+    },
+    "file": {
+      "method": "consent.request",
+      "params": {
+        "args_hash": "example-hash",
+        "call_key": "windows-read",
+        "kind": "tool_permission",
+        "operation": "read",
+        "paths": [
+          "C:\\Users\\zoe\\report.txt"
+        ],
+        "pattern": "C:\\Users\\zoe\\report.txt",
+        "reason": "Bring the garden report up to date.",
+        "tool": "read"
+      },
+      "reply": {
+        "result": {
+          "elicitation_id": "acc_1"
+        }
+      },
+      "route": "requester"
+    },
+    "get": {
+      "method": "consent.get",
+      "params": {
+        "elicitationId": "acc_1"
+      },
+      "reply": {
+        "result": {
+          "argsHash": "example-hash",
+          "asker": {
+            "agent_id": "agent-alf",
+            "scope_epoch": 7,
+            "scope_ref": "sc_head_alf"
+          },
+          "callKey": "windows-read",
+          "createdAtMs": 10000,
+          "default": "deny",
+          "elicitationId": "acc_1",
+          "facts": [
+            {
+              "label": "Action",
+              "value": "Reads files"
+            },
+            {
+              "label": "Paths",
+              "value": "C:\\Users\\zoe\\report.txt"
+            },
+            {
+              "label": "Reason",
+              "value": "Bring the garden report up to date."
+            }
+          ],
+          "kind": "tool_permission",
+          "operation": "read",
+          "options": [
+            {
+              "effect": "grant",
+              "id": "allow_once",
+              "label": "Allow once"
+            },
+            {
+              "effect": "grant",
+              "id": "allow_scope",
+              "label": "Allow for this task"
+            },
+            {
+              "effect": "decline",
+              "id": "deny",
+              "label": "Don't allow"
+            }
+          ],
+          "paths": [
+            "C:\\Users\\zoe\\report.txt"
+          ],
+          "pattern": "C:\\Users\\zoe\\report.txt",
+          "prompt": "ALF wants to read 1 path: C:\\Users\\zoe\\report.txt",
+          "reason": "Bring the garden report up to date.",
+          "requesterLabel": "reserved:aft",
+          "requesterName": "Agent Foundational Toolkit",
+          "state": "pending",
+          "subject": {
+            "agentId": "agent-alf",
+            "headAgentId": "agent-alf",
+            "label": "ALF"
+          },
+          "title": "Fonso permission",
+          "tool": "read"
+        }
+      },
+      "route": "local_desktop"
+    },
+    "requester_get": {
+      "method": "consent.get",
+      "params": {
+        "elicitation_id": "acc_1"
+      },
+      "reply": {
+        "result": {
+          "answered_at_ms": 11000,
+          "answered_by": "user",
+          "answered_uptime_ms": 0,
+          "args_hash": "example-hash",
+          "asker": {
+            "agent_id": "agent-alf",
+            "scope_epoch": 7,
+            "scope_ref": "sc_head_alf"
+          },
+          "call_key": "windows-read",
+          "created_at_ms": 10000,
+          "default": "deny",
+          "elicitation_id": "acc_1",
+          "kind": "tool_permission",
+          "operation": "read",
+          "options": [],
+          "outcome": "allow_once",
+          "paths": [
+            "C:\\Users\\zoe\\report.txt"
+          ],
+          "pattern": "C:\\Users\\zoe\\report.txt",
+          "reason": "Bring the garden report up to date.",
+          "requester_label": "reserved:aft",
+          "state": "settled",
+          "tool": "read"
+        }
+      },
+      "route": "requester"
+    }
+  },
+  "phone": {
+    "answer": {
+      "method": "consent.answer",
+      "params": {
+        "choiceId": "allow_once",
+        "elicitationId": "acc_1"
+      },
+      "reply": {
+        "result": {
+          "alreadyAnswered": false,
+          "elicitation": {
+            "answeredAtMs": 11000,
+            "answeredBy": "user",
+            "answeredChoiceId": "allow_once",
+            "argsHash": "example-hash",
+            "asker": {
+              "agent_id": "agent-alf",
+              "scope_epoch": 7,
+              "scope_ref": "sc_head_alf"
+            },
+            "callKey": "windows-read",
+            "createdAtMs": 10000,
+            "default": "deny",
+            "elicitationId": "acc_1",
+            "facts": [
+              {
+                "label": "Action",
+                "value": "Reads files"
+              },
+              {
+                "label": "Paths",
+                "value": "C:\\Users\\zoe\\report.txt"
+              },
+              {
+                "label": "Reason",
+                "value": "Bring the garden report up to date."
+              }
+            ],
+            "kind": "tool_permission",
+            "operation": "read",
+            "options": [
+              {
+                "effect": "grant",
+                "id": "allow_once",
+                "label": "Allow once"
+              },
+              {
+                "effect": "grant",
+                "id": "allow_scope",
+                "label": "Allow for this task"
+              },
+              {
+                "effect": "decline",
+                "id": "deny",
+                "label": "Don't allow"
+              }
+            ],
+            "outcome": "allow_once",
+            "paths": [
+              "C:\\Users\\zoe\\report.txt"
+            ],
+            "pattern": "C:\\Users\\zoe\\report.txt",
+            "prompt": "ALF wants to read 1 path: C:\\Users\\zoe\\report.txt",
+            "reason": "Bring the garden report up to date.",
+            "requesterLabel": "reserved:aft",
+            "requesterName": "Agent Foundational Toolkit",
+            "state": "answered",
+            "subject": {
+              "agentId": "agent-alf",
+              "headAgentId": "agent-alf",
+              "label": "ALF"
+            },
+            "title": "Fonso permission",
+            "tool": "read"
+          },
+          "ok": true
+        }
+      },
+      "route": "phone"
+    },
+    "file": {
+      "method": "consent.request",
+      "params": {
+        "args_hash": "example-hash",
+        "call_key": "windows-read",
+        "kind": "tool_permission",
+        "operation": "read",
+        "paths": [
+          "C:\\Users\\zoe\\report.txt"
+        ],
+        "pattern": "C:\\Users\\zoe\\report.txt",
+        "reason": "Bring the garden report up to date.",
+        "tool": "read"
+      },
+      "reply": {
+        "result": {
+          "elicitation_id": "acc_1"
+        }
+      },
+      "route": "requester"
+    },
+    "get": {
+      "method": "consent.get",
+      "params": {
+        "elicitationId": "acc_1"
+      },
+      "reply": {
+        "result": {
+          "argsHash": "example-hash",
+          "asker": {
+            "agent_id": "agent-alf",
+            "scope_epoch": 7,
+            "scope_ref": "sc_head_alf"
+          },
+          "callKey": "windows-read",
+          "createdAtMs": 10000,
+          "default": "deny",
+          "elicitationId": "acc_1",
+          "facts": [
+            {
+              "label": "Action",
+              "value": "Reads files"
+            },
+            {
+              "label": "Paths",
+              "value": "C:\\Users\\zoe\\report.txt"
+            },
+            {
+              "label": "Reason",
+              "value": "Bring the garden report up to date."
+            }
+          ],
+          "kind": "tool_permission",
+          "operation": "read",
+          "options": [
+            {
+              "effect": "grant",
+              "id": "allow_once",
+              "label": "Allow once"
+            },
+            {
+              "effect": "grant",
+              "id": "allow_scope",
+              "label": "Allow for this task"
+            },
+            {
+              "effect": "decline",
+              "id": "deny",
+              "label": "Don't allow"
+            }
+          ],
+          "paths": [
+            "C:\\Users\\zoe\\report.txt"
+          ],
+          "pattern": "C:\\Users\\zoe\\report.txt",
+          "prompt": "ALF wants to read 1 path: C:\\Users\\zoe\\report.txt",
+          "reason": "Bring the garden report up to date.",
+          "requesterLabel": "reserved:aft",
+          "requesterName": "Agent Foundational Toolkit",
+          "state": "pending",
+          "subject": {
+            "agentId": "agent-alf",
+            "headAgentId": "agent-alf",
+            "label": "ALF"
+          },
+          "title": "Fonso permission",
+          "tool": "read"
+        }
+      },
+      "route": "phone"
+    },
+    "requester_get": {
+      "method": "consent.get",
+      "params": {
+        "elicitation_id": "acc_1"
+      },
+      "reply": {
+        "result": {
+          "answered_at_ms": 11000,
+          "answered_by": "user",
+          "answered_uptime_ms": 0,
+          "args_hash": "example-hash",
+          "asker": {
+            "agent_id": "agent-alf",
+            "scope_epoch": 7,
+            "scope_ref": "sc_head_alf"
+          },
+          "call_key": "windows-read",
+          "created_at_ms": 10000,
+          "default": "deny",
+          "elicitation_id": "acc_1",
+          "kind": "tool_permission",
+          "operation": "read",
+          "options": [],
+          "outcome": "allow_once",
+          "paths": [
+            "C:\\Users\\zoe\\report.txt"
+          ],
+          "pattern": "C:\\Users\\zoe\\report.txt",
+          "reason": "Bring the garden report up to date.",
+          "requester_label": "reserved:aft",
+          "state": "settled",
+          "tool": "read"
+        }
+      },
+      "route": "requester"
+    }
+  }
+}

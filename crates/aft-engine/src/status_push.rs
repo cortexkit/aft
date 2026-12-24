@@ -758,7 +758,11 @@ mod tests {
     #[test]
     fn status_push_narrow_builder_matches_full_snapshot_projection() {
         let fixture = busy_root();
-        let expected = project(&fixture.ctx, fixture.ctx.build_status_snapshot());
+        let mut expected = project(&fixture.ctx, fixture.ctx.build_status_snapshot());
+        // Push skips backup discovery for a field the broadcast strips.
+        if expected["features"]["backup"] == true {
+            expected["session"]["tracked_files"] = Value::Null;
+        }
         let pushed = fixture.ctx.try_build_status_push_snapshot().unwrap();
         assert_eq!(pushed, expected);
     }

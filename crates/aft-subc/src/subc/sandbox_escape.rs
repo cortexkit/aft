@@ -86,10 +86,13 @@ impl CardFields {
         }
         aft_engine::sandbox_spawn::sandbox_escape::validate_fields(&self.command, &self.reason)
             .map_or(Ok(()), |refusal| Err(refusal.message))?;
-        if !Path::new(&self.cwd).is_absolute() || self.cwd.contains('\0') {
+        // The folder and the shell are in the spelling Approvals accepts, not
+        // merely in one that this system would open.
+        let agreed = |path: &str| consent_path_text(Path::new(path)).as_deref() == Some(path);
+        if !agreed(&self.cwd) {
             return Err("cwd must be an absolute path without NUL");
         }
-        if !Path::new(&self.shell).is_absolute() || self.shell.contains('\0') {
+        if !agreed(&self.shell) {
             return Err("shell must be an absolute path without NUL");
         }
         if aft_engine::sandbox_spawn::sandbox_escape::escaped_level_name(self.escapes_level)
@@ -300,7 +303,10 @@ pub fn dispatch_with_setting(
     else {
         return first;
     };
-    if !plan.grant_id.starts_with("esc_") || !consent_path_representable(&plan.cwd) {
+    if !plan.grant_id.starts_with("esc_")
+        || consent_path_text(&plan.cwd).is_none()
+        || consent_path_text(&plan.shell).is_none()
+    {
         return first;
     }
     if !can_start() {
@@ -474,8 +480,8 @@ fn fields(call_key: &str, permission: &Permission) -> CardFields {
     CardFields {
         call_key: call_key.into(),
         command: command.clone(),
-        cwd: cwd.to_string_lossy().into_owned(),
-        shell: shell.to_string_lossy().into_owned(),
+        cwd: path_field(cwd),
+        shell: path_field(shell),
         escapes_level: serde_json::from_value(json!(escapes_level)).expect("valid sandbox level"),
         background: *background,
         reason: reason.clone(),
@@ -1005,8 +1011,8 @@ fn escape_record(
                 .or_else(|| stamp.attributes.on_behalf_of_agent.clone())
         }),
         command: command.into(),
-        cwd: cwd.to_string_lossy().into_owned(),
-        shell: shell.to_string_lossy().into_owned(),
+        cwd: path_field(cwd),
+        shell: path_field(shell),
         escapes_level: escapes_level.into(),
         background,
     }

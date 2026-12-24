@@ -57,7 +57,6 @@ async fn consent_scope_outline_settlement_precedes_cleanup_and_zoom_via_symlink(
     assert!(text(&reply).contains("retained"), "{reply}");
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn consent_scope_read_admits_sibling_read_without_asking() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
@@ -71,7 +70,6 @@ async fn consent_scope_read_admits_sibling_read_without_asking() {
     assert_eq!(f.fake.calls("consent.request").len(), count);
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn consent_scope_read_admits_grep_without_asking() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
@@ -90,7 +88,6 @@ async fn consent_scope_read_admits_grep_without_asking() {
     assert_eq!(f.fake.calls("consent.request").len(), count);
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn consent_scope_read_does_not_admit_write() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
@@ -111,7 +108,6 @@ async fn consent_scope_read_does_not_admit_write() {
     );
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn consent_scope_write_folder_admits_subfolders_and_refuses_sibling_and_symlink_escape() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
@@ -127,7 +123,7 @@ async fn consent_scope_write_folder_admits_subfolders_and_refuses_sibling_and_sy
     assert_eq!(request["paths"], json!([target]));
     assert_eq!(
         request["pattern"],
-        json!(format!("{}/**", f.head_root.display()))
+        json!(folder_pattern(&f.head_root))
     );
     assert_eq!(request["reason"], "Allow scope: read/write access for all AFT file tools within the displayed directory tree. Protected paths remain denied.");
     assert_eq!(request["head_policy"], "allow");
@@ -150,7 +146,7 @@ async fn consent_scope_write_folder_admits_subfolders_and_refuses_sibling_and_sy
     );
     let asked = f.fake.calls("consent.request").len();
 
-    let nested = f.head_root.join("sub/deeper");
+    let nested = f.head_root.join("sub").join("deeper");
     std::fs::create_dir_all(&nested).unwrap();
     let reply = f
         .tool(
@@ -181,7 +177,7 @@ async fn consent_scope_write_folder_admits_subfolders_and_refuses_sibling_and_sy
     // A link inside the granted folder resolves to its target, which is
     // judged on its own: neither a linked directory nor a linked file
     // outside the folder is covered.
-    std::os::unix::fs::symlink(&sibling, f.head_root.join("escape")).unwrap();
+    link_folder(&sibling, &f.head_root.join("escape"));
     let reply = f
         .tool(
             "write",
@@ -191,23 +187,26 @@ async fn consent_scope_write_folder_admits_subfolders_and_refuses_sibling_and_sy
         .await;
     assert_eq!(code(&reply), "access_pending", "{reply}");
     assert!(!sibling.join("through.txt").exists());
-    let elsewhere = f.dir.path().join("elsewhere.txt");
-    std::os::unix::fs::symlink(&elsewhere, f.head_root.join("link.txt")).unwrap();
-    let reply = f
-        .tool(
-            "write",
-            json!({"path": f.head_root.join("link.txt"), "content": "escaped\n"}),
-            306,
-        )
-        .await;
-    assert_eq!(code(&reply), "access_pending", "{reply}");
-    assert_eq!(
-        std::fs::read_to_string(&elsewhere).unwrap(),
-        "unheld contents\n"
-    );
+    // Making a link to a file needs a special right on Windows.
+    #[cfg(unix)]
+    {
+        let elsewhere = f.dir.path().join("elsewhere.txt");
+        std::os::unix::fs::symlink(&elsewhere, f.head_root.join("link.txt")).unwrap();
+        let reply = f
+            .tool(
+                "write",
+                json!({"path": f.head_root.join("link.txt"), "content": "escaped\n"}),
+                306,
+            )
+            .await;
+        assert_eq!(code(&reply), "access_pending", "{reply}");
+        assert_eq!(
+            std::fs::read_to_string(&elsewhere).unwrap(),
+            "unheld contents\n"
+        );
+    }
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn consent_scope_read_does_not_admit_parent() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
@@ -217,7 +216,6 @@ async fn consent_scope_read_does_not_admit_parent() {
     assert_eq!(code(&reply), "access_pending", "{reply}");
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn consent_scope_read_preserves_floor_denial() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
@@ -234,7 +232,6 @@ async fn consent_scope_read_preserves_floor_denial() {
     assert_eq!(f.fake.calls("consent.request").len(), count);
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn consent_scope_card_matches_stored_directory() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
@@ -243,7 +240,7 @@ async fn consent_scope_card_matches_stored_directory() {
     let request = &f.fake.calls("consent.request")[0];
     assert_eq!(
         request["pattern"],
-        json!(format!("{}/**", f.head_root.display()))
+        json!(folder_pattern(&f.head_root))
     );
     assert_eq!(request["paths"], json!([f.head_root.join("shared.txt")]));
     assert_eq!(request["tool"], "read");
@@ -259,7 +256,6 @@ async fn consent_scope_card_matches_stored_directory() {
     );
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn worker_read_repository_scope_covers_manifest_tests_and_open_asks() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
@@ -267,9 +263,9 @@ async fn worker_read_repository_scope_covers_manifest_tests_and_open_asks() {
     std::fs::create_dir(f.head_root.join(".git")).unwrap();
     std::fs::create_dir(f.head_root.join("src")).unwrap();
     std::fs::create_dir(f.head_root.join("tests")).unwrap();
-    let source = f.head_root.join("src/lib.rs");
+    let source = f.head_root.join("src").join("lib.rs");
     let manifest = f.head_root.join("Cargo.toml");
-    let test = f.head_root.join("tests/x.rs");
+    let test = f.head_root.join("tests").join("x.rs");
     for (path, contents) in [
         (&source, "source contents"),
         (&manifest, "manifest contents"),
@@ -297,7 +293,7 @@ async fn worker_read_repository_scope_covers_manifest_tests_and_open_asks() {
         .unwrap();
     assert_eq!(
         source_card["pattern"],
-        format!("{}/**", f.head_root.display())
+        folder_pattern(&f.head_root)
     );
     assert_eq!(source_card["paths"], json!([source]));
     assert_read_tree_scope_label(source_card["reason"].as_str().unwrap(), &f.head_root);
@@ -344,7 +340,6 @@ async fn worker_read_repository_scope_covers_manifest_tests_and_open_asks() {
     assert_eq!(f.fake.calls("consent.request").len(), request_count);
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn worker_read_repository_scope_leaves_write_asks_at_the_folder() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
@@ -363,11 +358,11 @@ async fn worker_read_repository_scope_leaves_write_asks_at_the_folder() {
         .await;
     assert_eq!(code(&reply), "access_pending", "{reply}");
     let request = &f.fake.calls("consent.request")[0];
-    assert_eq!(request["pattern"], format!("{}/**", parent.display()));
+    assert_eq!(request["pattern"], folder_pattern(&parent));
     assert_eq!(request["reason"], WRITE_TREE_SCOPE_REASON);
     let (mut prep, _) = open_prepared(f.asks().pop().unwrap()).unwrap();
     assert_eq!(advertised_scope(&prep).unwrap().path, parent);
-    prep.request["pattern"] = json!(format!("{}/**", f.head_root.display()));
+    prep.request["pattern"] = json!(folder_pattern(&f.head_root));
     assert_eq!(
         advertised_scope(&prep),
         None,
@@ -480,7 +475,6 @@ fn worker_read_repository_scope_still_denies_protected_and_configured_paths() {
     );
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn worker_read_repository_scope_does_not_widen_existing_folder_cards_or_grants() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
@@ -495,7 +489,7 @@ async fn worker_read_repository_scope_does_not_widen_existing_folder_cards_or_gr
         "access_pending"
     );
     let request = f.fake.calls("consent.request")[0].clone();
-    assert_eq!(request["pattern"], format!("{}/**", parent.display()));
+    assert_eq!(request["pattern"], folder_pattern(&parent));
     // Discovering a repository later must not change an already displayed card.
     std::fs::create_dir(f.head_root.join(".git")).unwrap();
     f.fake.answer(
@@ -527,7 +521,6 @@ async fn worker_read_repository_scope_does_not_widen_existing_folder_cards_or_gr
     );
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn consent_scope_old_pending_file_is_not_widened() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
@@ -572,7 +565,6 @@ async fn consent_scope_old_pending_file_is_not_widened() {
     );
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn consent_scope_persisted_non_parent_pattern_is_refused() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
@@ -591,7 +583,7 @@ async fn consent_scope_persisted_non_parent_pattern_is_refused() {
         } else {
             f.head_root.join("unrelated")
         };
-        request["pattern"] = json!(format!("{}/**", directory.display()));
+        request["pattern"] = json!(folder_pattern(&directory));
         {
             let db = f.ctx.db().unwrap();
             asks::open(
@@ -617,7 +609,6 @@ async fn consent_scope_persisted_non_parent_pattern_is_refused() {
     }
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn consent_scope_head_file_grant_allows_once_without_delegating_directory() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
@@ -657,7 +648,6 @@ async fn consent_scope_head_file_grant_allows_once_without_delegating_directory(
     assert!(f.worker_grants().is_empty());
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn consent_scope_head_file_only_scope_answer_stores_only_the_file() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
@@ -734,7 +724,6 @@ async fn consent_scope_head_file_only_scope_answer_stores_only_the_file() {
     );
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn consent_scope_head_directory_still_delegates_directory() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
@@ -746,7 +735,7 @@ async fn consent_scope_head_directory_still_delegates_directory() {
         "access_pending"
     );
     let request = &f.fake.calls("consent.request")[0];
-    assert_eq!(request["pattern"], format!("{}/**", f.head_root.display()));
+    assert_eq!(request["pattern"], folder_pattern(&f.head_root));
     assert_eq!(request["head_policy"], "allow");
     f.fake.answer(
         request["call_key"].as_str().unwrap(),
@@ -779,7 +768,6 @@ async fn consent_scope_head_directory_still_delegates_directory() {
     assert_eq!(source, "head_policy");
 }
 
-#[cfg(unix)]
 fn scope_probe_call(f: &Fixture, target: &Path) -> HeldCall {
     HeldCall {
         reply_deadline: Instant::now() + Duration::from_secs(5),
@@ -984,7 +972,7 @@ async fn consent_scope_held_probe_at_settlement_keeps_advertised_tree_and_siblin
         "access_pending"
     );
     let request = &f.fake.calls("consent.request")[0];
-    assert_eq!(request["pattern"], format!("{}/**", f.head_root.display()));
+    assert_eq!(request["pattern"], folder_pattern(&f.head_root));
     assert_read_tree_scope_label(request["reason"].as_str().unwrap(), &f.head_root);
     assert_eq!(request["head_policy"], "allow");
     // A head may answer after the directory memo expires, while another
@@ -1017,11 +1005,6 @@ async fn consent_scope_held_probe_at_settlement_keeps_advertised_tree_and_siblin
     assert_eq!(f.fake.calls("consent.request").len(), count);
 }
 
-// Cingulate accepts only `/`-rooted paths, and native Windows drive or UNC
-// paths are refused before any card is prepared (see
-// consent_native_windows_drive_path_is_denied_without_sending_a_request), so a
-// card built from a Windows fixture path is unreachable and never decodes.
-#[cfg(unix)]
 #[tokio::test]
 async fn consent_scope_write_cards_keep_the_original_capability() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
@@ -1033,7 +1016,7 @@ async fn consent_scope_write_cards_keep_the_original_capability() {
          f.head_root.join("shared.txt").to_string_lossy().into_owned()),
         (GrantKind::Subtree, f.head_root.clone(),
          "Allow scope: read/write access for all AFT file tools within the displayed directory tree. Protected paths remain denied.",
-         format!("{}/**", f.head_root.display())),
+         folder_pattern(&f.head_root)),
     ] {
         let grant = AccessGrant { path: path.clone(), kind, operation: AccessOperation::Write };
         let Prep::Ask(prep) = prepare(&db, &f.ctx, &f.worker, "write", &json!({"path":path}), &grant, &grant, None).unwrap() else {
@@ -1047,7 +1030,6 @@ async fn consent_scope_write_cards_keep_the_original_capability() {
     }
 }
 
-#[cfg(unix)]
 #[test]
 fn consent_scope_home_file_stays_file_only() {
     // The root-alias scan limiter is process-wide; serialize with every
@@ -1074,7 +1056,6 @@ fn consent_scope_root_file_stays_file_only() {
     assert_file_only_read_scope(PathBuf::from("/x"));
 }
 
-#[cfg(unix)]
 fn assert_file_only_read_scope(path: PathBuf) {
     let original = AccessGrant {
         path,
@@ -1388,7 +1369,7 @@ fn consent_scope_four_concurrent_cards_share_directory_probe() {
         };
         assert_eq!(
             prep.request["pattern"],
-            json!(format!("{}/**", f.head_root.display()))
+            json!(folder_pattern(&f.head_root))
         );
         assert_read_tree_scope_label(prep.request["reason"].as_str().unwrap(), &f.head_root);
     }
