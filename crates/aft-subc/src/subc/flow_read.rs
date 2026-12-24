@@ -338,8 +338,8 @@ async fn dispatch_with_wait(
             // A runner can close the head's route when it has the tool list, and
             // opens the next one only for a tool call. This route then stands
             // for it: core stamped it with the head's own live scope, and the
-            // rights come from that scope's stored policy. Grants that only a
-            // session host may use don't count, since Basal carries the route.
+            // rights come from that scope's stored policy. The read never
+            // leaves the head's project in either case.
             Err(_) if is_head_read_route(&identity) && in_stamped_folder(&identity) => {
                 identity.clone()
             }
