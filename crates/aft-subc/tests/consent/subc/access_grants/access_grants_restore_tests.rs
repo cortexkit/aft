@@ -58,6 +58,23 @@ impl WireRestore {
         let healthy = dir.path().join("healthy-launch");
         std::fs::create_dir_all(&healthy).unwrap();
         std::fs::write(healthy.join("probe.txt"), "independent content").unwrap();
+        // The head holds both folders by a permission of its own. The setting
+        // `allow` would not last: the worker's bind loads the settings afresh.
+        for (path, operation) in [
+            (policy_path(&healthy), AccessOperation::Read),
+            (target.clone(), AccessOperation::Write),
+        ] {
+            store::insert(
+                &ctx.db().unwrap().lock().unwrap(),
+                &scope_key(&head),
+                &AccessGrant {
+                    path,
+                    kind: GrantKind::Subtree,
+                    operation,
+                },
+            )
+            .unwrap();
+        }
         remote_policy::catalog(
             catalog_request(json!([
                 {"path":healthy,"mode":"read"},
@@ -327,7 +344,7 @@ async fn grants_restore_cannot_extend_caller_start_deadline() {
 
 #[test]
 fn grants_legacy_missing_target_remains_retryable() {
-    let (_dir, ctx, head, worker) = default_fixture();
+    let (_dir, ctx, head, worker) = allow_fixture();
     let target = head.project_root.join("legacy-target");
     std::fs::create_dir(&target).unwrap();
     remote_policy::catalog(
@@ -372,7 +389,7 @@ fn grants_atomically_replaced_file_keeps_launch_path_authority() {
     use std::os::unix::fs::MetadataExt;
 
     for old_identity_field in [false, true] {
-        let (_dir, ctx, head, worker) = default_fixture();
+        let (_dir, ctx, head, worker) = allow_fixture();
         let target = head.project_root.join("atomically-saved.txt");
         std::fs::write(&target, "original content").unwrap();
         let original = std::fs::metadata(&target).unwrap();
@@ -652,7 +669,7 @@ async fn grants_deleted_target_is_not_reprobed_or_regranted() {
 
 #[test]
 fn grants_saved_target_with_non_directory_parent_is_terminal() {
-    let (_dir, ctx, head, worker) = default_fixture();
+    let (_dir, ctx, head, worker) = allow_fixture();
     let parent = head.project_root.join("grant-parent");
     let target = parent.join("child");
     std::fs::create_dir_all(&target).unwrap();
@@ -753,7 +770,7 @@ fn grants_stalled_restore_worker_exits_before_path_recovers() {
     if !in_isolated_process("grants_stalled_restore_worker_exits_before_path_recovers") {
         return;
     }
-    let (_dir, ctx, head, worker) = default_fixture();
+    let (_dir, ctx, head, worker) = allow_fixture();
     let target = head.project_root.join("saved-launch");
     std::fs::create_dir_all(&target).unwrap();
     std::fs::create_dir_all(head.project_root.join("healthy-launch")).unwrap();

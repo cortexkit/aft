@@ -76,7 +76,9 @@ impl App {
 
 impl AppContext {
     /// Project folders published for this origin and session, even when no
-    /// separate index is held. This does not grant read access to any path.
+    /// separate index is held. The list alone grants nothing: the access policy
+    /// opens these folders to the file tools of the session's main agent only,
+    /// for reading, after it has checked each directory again.
     #[doc(hidden)]
     pub fn approved_project_folders(&self, session: &str) -> Vec<PathBuf> {
         self.approved_project_folder_identities(session)

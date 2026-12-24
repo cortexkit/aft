@@ -3,6 +3,7 @@
 //! its own session treats that folder as project code.
 
 use super::*;
+use crate::db::access_grants::ScopeRole;
 
 const OPERATIONS: [AccessOperation; 2] = [AccessOperation::Read, AccessOperation::Write];
 const PROTECTED_NAMES: [&str; 4] = ["design-tokens.css", "notes.db", "x.key", "sub/secrets.txt"];
@@ -255,7 +256,11 @@ fn agent_workspace_changes_nothing_for_worker_checkouts() {
     let checkout = policy_path(&pool.join("own"));
     let sibling = policy_path(&pool.join("sibling"));
     let mut worker = folders.policy(&checkout, false);
-    worker.install_scope_grants_from(Vec::new(), true, &WorkerRustSources::new(|_, _| None));
+    worker.install_scope_grants_from(
+        Vec::new(),
+        ScopeRole::Worker,
+        &WorkerRustSources::new(|_, _| None),
+    );
     assert_eq!(
         worker.outside_worker_checkout(&sibling.join("file.rs")),
         Some((checkout.as_path(), sibling.clone()))
@@ -273,7 +278,11 @@ fn agent_workspace_changes_nothing_for_worker_checkouts() {
     // A worker of the agent itself gets the agent's folder as its project. It
     // is no checkout of the pool, before and after.
     let mut own = folders.policy(&folders.own, false);
-    own.install_scope_grants_from(Vec::new(), true, &WorkerRustSources::new(|_, _| None));
+    own.install_scope_grants_from(
+        Vec::new(),
+        ScopeRole::Worker,
+        &WorkerRustSources::new(|_, _| None),
+    );
     assert_eq!(own.outside_worker_checkout(&sibling.join("file.rs")), None);
     assert_eq!(
         own.decide_resolved(AccessOperation::Read, &folders.own.join("x.key"), false),

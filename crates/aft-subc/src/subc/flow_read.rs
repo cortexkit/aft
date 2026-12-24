@@ -653,7 +653,7 @@ fn parent_policy_snapshot(
 ) -> Result<access_grants::PolicySnapshot, Refusal> {
     let db = ctx.db().ok_or(Refusal::IoError)?;
     let conn = lock_by(&db, deadline)?;
-    access_grants::policy_snapshot(&conn, key, ctx.grant_revoke_gate().hold_person(), None)
+    access_grants::policy_snapshot(&conn, key, ctx, ctx.grant_revoke_gate().hold_person(), None)
         .map_err(|_| Refusal::IoError)?
         .ok_or(Refusal::AccessDenied)
 }

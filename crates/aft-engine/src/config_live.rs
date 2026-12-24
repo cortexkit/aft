@@ -477,6 +477,44 @@ fn tier_for(source: &TierSource) -> Option<ConfigTier> {
     })
 }
 
+impl AppContext {
+    /// The person's current `file_access.outside_project` for a session on
+    /// `harness`. A policy built for another session than the calling one,
+    /// such as the head of a worker, must not use the configuration stored
+    /// when that session was bound: the setting may have changed since. Only
+    /// the person's own settings hold it, so a context can answer for any
+    /// session. The harness matters because each can have its own value.
+    #[doc(hidden)]
+    pub fn current_outside_project(
+        &self,
+        harness: Option<&crate::harness::Harness>,
+    ) -> crate::config::OutsideProject {
+        let published = self.config_unpinned();
+        let current = published.file_access.outside_project;
+        if published.harness.as_ref() == harness {
+            return current;
+        }
+        let Some(sources) = self.config_live().sources() else {
+            return current;
+        };
+        let user = match &sources.approved_user {
+            Some(approved) => Some(approved.snapshot()),
+            None => tier_for(&sources.user),
+        };
+        let connection = self.app().subc_connection_file();
+        let resolved = crate::config_resolve::resolve_config_for_mode(
+            user.as_slice(),
+            harness,
+            ConfigMode::from_daemon_connection(connection.as_deref()),
+        );
+        if resolved.errors.is_empty() {
+            resolved.config.file_access.outside_project
+        } else {
+            current
+        }
+    }
+}
+
 /// Re-read the config files for `ctx` and apply the live keys that changed.
 pub fn reload_config_now(ctx: &AppContext) -> ReloadOutcome {
     let _reload = ctx.config_live().reload_lock.lock();

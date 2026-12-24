@@ -1,7 +1,7 @@
 //! Scope-bound capabilities and durable launch parameters on the owning aft.db handle.
 //! Rollback to schema 15 requires stopping AFT, dropping access_scopes, access_grants, access_launch_params, and access_materialized, then setting schema_version.version to 15; this discards grants and launch state.
 use crate::access_policy::{AccessGrant, AccessOperation, GrantKind};
-use crate::config::Config;
+use crate::config::{Config, OutsideProject};
 use crate::db::remote_exec::PolicyKey;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
@@ -86,6 +86,32 @@ fn register_agent_kind(
     Ok(())
 }
 
+/// Who makes the calls of a live scope, as the daemon attested when it was
+/// registered.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ScopeRole {
+    /// A main agent, or a run of its own that names no parent.
+    Head,
+    Worker,
+    /// A session without an attested role, or a run of another scope. It gets
+    /// no built-in capability.
+    #[default]
+    Other,
+}
+
+pub fn scope_role(conn: &Connection, key: &ScopeKey) -> rusqlite::Result<ScopeRole> {
+    let kind: Option<String> = conn.query_row(
+        "SELECT a.kind FROM access_scope_agents a JOIN access_scopes s ON s.owner=a.owner AND s.scope_ref=a.scope_ref AND s.epoch=a.epoch AND s.ended=0 WHERE a.owner=?1 AND a.scope_ref=?2 AND a.epoch=?3",
+        params![key.owner,key.scope_ref,key.epoch.to_string()], |row| row.get(0),
+    ).optional()?;
+    Ok(match kind.as_deref() {
+        Some("head") => ScopeRole::Head,
+        Some("run") if parent(conn, key)?.is_none() => ScopeRole::Head,
+        Some("worker") => ScopeRole::Worker,
+        _ => ScopeRole::Other,
+    })
+}
+
 /// Only a live daemon-attested worker receives built-in worker capabilities.
 pub fn is_worker(conn: &Connection, key: &ScopeKey) -> rusqlite::Result<bool> {
     conn.query_row("SELECT EXISTS(SELECT 1 FROM access_scope_agents a JOIN access_scopes s ON s.owner=a.owner AND s.scope_ref=a.scope_ref AND s.epoch=a.epoch WHERE a.owner=?1 AND a.scope_ref=?2 AND a.epoch=?3 AND a.kind='worker' AND s.ended=0)", params![key.owner,key.scope_ref,key.epoch.to_string()], |row| row.get(0))
@@ -116,25 +142,21 @@ pub fn set_mode(
     Ok(())
 }
 
-/// For attested heads, absent stored settings allow outside-root access for now
-/// (the deny floor still wins). Workers and standalone scopes still ask. Only
-/// explicitly stored parent settings are inherited, never the head's fallback.
+/// The approval mode of a live scope. A mode stored for the scope, or for one
+/// it descends from, counts. Without one, an attested head and a run of its
+/// own follow the person's setting `outside` (see [`unstored_head_mode`]);
+/// every other scope asks. A worker therefore never inherits what the setting
+/// gives its head, only a mode that was stored for it.
 /// Bound ancestry traversal also fails closed on corrupt cyclic rows.
 pub fn mode(
     conn: &Connection,
     key: &ScopeKey,
+    outside: OutsideProject,
 ) -> rusqlite::Result<crate::access_policy::ApprovalMode> {
     use crate::access_policy::ApprovalMode;
-    let kind: Option<String> = conn.query_row(
-        "SELECT a.kind FROM access_scope_agents a JOIN access_scopes s ON s.owner=a.owner AND s.scope_ref=a.scope_ref AND s.epoch=a.epoch AND s.ended=0 WHERE a.owner=?1 AND a.scope_ref=?2 AND a.epoch=?3",
-        params![key.owner,key.scope_ref,key.epoch.to_string()], |row| row.get(0),
-    ).optional()?;
-    let fallback = if kind.as_deref() == Some("head")
-        || (kind.as_deref() == Some("run") && parent(conn, key)?.is_none())
-    {
-        ApprovalMode::FullAccess
-    } else {
-        ApprovalMode::Ask
+    let fallback = match scope_role(conn, key)? {
+        ScopeRole::Head => unstored_head_mode(outside),
+        ScopeRole::Worker | ScopeRole::Other => ApprovalMode::Ask,
     };
     let mut scope = key.clone();
     for _ in 0..16 {
@@ -155,6 +177,18 @@ pub fn mode(
         scope = next;
     }
     Err(rusqlite::Error::InvalidQuery)
+}
+
+/// What `file_access.outside_project` gives a main agent without a mode of its
+/// own. `allow` is full access: the head can also hand folders outside its
+/// project to its workers. Under `ask` and `refuse` the policy's outside rule
+/// decides, which asks or refuses.
+fn unstored_head_mode(outside: OutsideProject) -> crate::access_policy::ApprovalMode {
+    use crate::access_policy::ApprovalMode;
+    match outside {
+        OutsideProject::Allow => ApprovalMode::FullAccess,
+        OutsideProject::Ask | OutsideProject::Refuse => ApprovalMode::Ask,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -1081,7 +1115,11 @@ mod tests {
         );
         assert!(is_head(&conn, &new("head")).unwrap());
         assert!(is_worker(&conn, &new("worker")).unwrap());
-        assert_eq!(mode(&conn, &new("worker")).unwrap(), ApprovalMode::Ask);
+        // Under `allow`, only the head's stored mode makes the worker ask.
+        assert_eq!(
+            mode(&conn, &new("worker"), OutsideProject::Allow).unwrap(),
+            ApprovalMode::Ask
+        );
         assert!(authorized(&conn, &new("head"), &new("worker")).unwrap());
         assert!(authorized(&conn, &new("head"), &unrelated).unwrap());
         assert!(!authorized(&conn, &old("head"), &new("worker")).unwrap());

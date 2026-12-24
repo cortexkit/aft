@@ -912,7 +912,7 @@ mod tests {
             "{:?} {:?} {:?} {}",
             parent(conn, scope).unwrap(),
             list(conn, scope).unwrap(),
-            mode(conn, scope).unwrap(),
+            mode(conn, scope, Default::default()).unwrap(),
             is_worker(conn, scope).unwrap()
         ))
     }
