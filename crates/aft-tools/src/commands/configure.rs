@@ -1133,6 +1133,8 @@ fn validate_storage_dir(raw: &str) -> Result<PathBuf, String> {
     Ok(normalized)
 }
 
+#[path = "configure/superseded_replay.rs"]
+mod superseded_replay;
 #[path = "configure/worktree.rs"]
 mod worktree;
 #[cfg(test)]
@@ -3173,6 +3175,7 @@ fn handle_configure_inner(
         next_config.semantic.local_cache_dir = prepared.semantic.local_cache_dir.clone();
         prepared_cache_warning(prepared, &resolved_storage_dir)
     } else {
+        next_config.cache_lease = previous_config.cache_lease.clone();
         crate::root_cache::prepare_cache_root(&mut next_config)
     };
     if let Some(warning) = warning {
@@ -4955,7 +4958,17 @@ fn run_configure_maintenance_unit_inner(
     let job = &continuation.job;
     match continuation.stage {
         ConfigureMaintenanceStage::Admission => {
+            let session_only = job.run_bash_replay
+                && !job.configure_database_runtime
+                && !job.format_tool_cache_clear_needed
+                && !job.refresh_project_runtime
+                && !job.sync_bash_compress_flag
+                && !job.reset_filter_registry
+                && !job.clear_failed_spawns;
             if ctx.configure_generation() != job.generation {
+                if session_only && superseded_replay::requeue(ctx, job) {
+                    return ConfigureMaintenanceUnitResult::Complete;
+                }
                 slog_info!(
                     "dropping stale configure maintenance for generation {} (current {})",
                     job.generation,
@@ -4969,13 +4982,6 @@ fn run_configure_maintenance_unit_inner(
                 return ConfigureMaintenanceUnitResult::Complete;
             }
 
-            let session_only = job.run_bash_replay
-                && !job.configure_database_runtime
-                && !job.format_tool_cache_clear_needed
-                && !job.refresh_project_runtime
-                && !job.sync_bash_compress_flag
-                && !job.reset_filter_registry
-                && !job.clear_failed_spawns;
             if session_only {
                 if ctx
                     .database_runtime_refusal("configure-session-replay", "bash_drain_completions")
@@ -7076,6 +7082,26 @@ mod tests {
                 },
             );
         });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unchanged_rebind_keeps_a_held_cache_when_its_lock_file_is_busy() {
+        let (_temp, _, ctx, request) = cache_retry_fixture();
+        let first = handle_configure_for_test(&request, &ctx);
+        assert!(first.success, "{first:?}");
+        let generation = ctx.configure_generation();
+        let in_force = ctx.config();
+
+        let rebind = aft_engine::test_bridge::bash_remote::with_openat_file_hook(
+            Box::new(force_cache_coordination_busy),
+            || handle_configure_for_test(&request, &ctx),
+        );
+        assert!(rebind.success, "{rebind:?}");
+        assert!(ctx.cache_unavailable_reason().is_none());
+        assert_eq!(ctx.configure_generation(), generation);
+        assert!(Arc::ptr_eq(&in_force, &ctx.config()));
+        assert!(!ctx.provisional_identity_retry().is_armed());
     }
 
     #[cfg(unix)]

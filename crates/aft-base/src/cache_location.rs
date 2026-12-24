@@ -1467,6 +1467,22 @@ fn prepare_cache_root_with_floor_hooks(
                 .prepare_artifact_root)(&storage, &root);
             None
         }
+        // The lock file was busy, but this configuration already holds the use
+        // lock on that very folder. That hold keeps cleanup out, so nothing
+        // about the cache changed: a bind of an unchanged project must not
+        // turn its caches off, nor need the project for itself to do so.
+        Err(error)
+            if error.kind() == io::ErrorKind::WouldBlock
+                && config.cache_unavailable.is_none()
+                && config.cache_lease.as_ref().is_some_and(|lease| {
+                    real_directory(&root).is_ok_and(|now| now == lease.root_identity)
+                }) =>
+        {
+            config.cache_epoch = requested.as_ref().map_or(0, |_| status(&root).1);
+            config.semantic.local_cache_dir =
+                requested.as_ref().map(|_| root.join("semantic/models"));
+            None
+        }
         Err(error) => {
             config.cache_lease = None;
             config.cache_unavailable = Some(error.to_string());

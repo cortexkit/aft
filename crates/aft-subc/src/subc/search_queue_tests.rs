@@ -22,6 +22,7 @@ fn queue(actor: &mut ActorState<AppContext>, lane: Lane, id: String, queued_at: 
             force_exclusive: false,
             not_before: None,
             exclusive_attempts: 0,
+            passed_since: None,
             provider_generation: None,
         },
     );
