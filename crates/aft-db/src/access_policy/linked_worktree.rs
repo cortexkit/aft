@@ -228,3 +228,28 @@ pub fn verified_linked_main_root(worktree: &Path, common: &Path) -> Option<PathB
     }
     Some(aft_base::path_identity::normalize_path(common.parent()?))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::access_policy::capture_ask_route;
+
+    #[test]
+    fn a_thread_that_carries_on_a_heads_call_keeps_its_session_and_no_more() {
+        let on_its_own_thread = || {
+            let captured = capture_ask_route();
+            std::thread::spawn(move || {
+                let before = head_session();
+                let _call = captured.install();
+                (before, head_session())
+            })
+            .join()
+            .unwrap()
+        };
+        let _head = head_scope_guard(Some("head"));
+        assert_eq!(on_its_own_thread(), (None, Some("head".into())));
+        let _not_head = head_scope_guard(None);
+        let _nested = head_scope_guard(Some("head"));
+        assert_eq!(on_its_own_thread(), (None, None));
+    }
+}

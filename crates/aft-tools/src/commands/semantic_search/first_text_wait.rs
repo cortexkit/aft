@@ -23,6 +23,13 @@ pub fn handle_first_index_search_deferred(
     wait_fields: Option<Arc<std::sync::Mutex<Option<String>>>>,
 ) -> crate::response_finalize::DispatchOutcome {
     use crate::response_finalize::{DispatchOutcome, PendingResponse};
+    // A main agent's question must be answered before the search leaves for its
+    // own thread: a deferred answer is sent as it is and never becomes a card.
+    if crate::access_policy::linked_worktree::head_session().is_some() {
+        if let Some(response) = super::folder_scope::access_request(req, &ctx) {
+            return DispatchOutcome::Immediate(response);
+        }
+    }
     let request = req.clone();
     let cancellation = crate::executor::current_job_cancellation()
         .unwrap_or_else(crate::executor::JobCancellation::new);
@@ -237,6 +244,54 @@ mod tests {
             );
             assert_eq!(reply.success, !refused, "{reply:?}");
         }
+    }
+
+    #[test]
+    fn a_heads_first_search_asks_for_a_folder_before_it_is_deferred() {
+        use crate::access_policy::{
+            ask_route_guard, linked_worktree::head_scope_guard, temp, AskRoute, ACCESS_ASK_REQUIRED,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        // The folders below lie in the temporary folder, which a head may use.
+        let _temp = temp::override_roots_for_test(Vec::new());
+        let base = dir.path().canonicalize().unwrap();
+        let (root, outside) = (base.join("root"), base.join("outside"));
+        for folder in [&root, &outside] {
+            std::fs::create_dir(folder).unwrap();
+            std::fs::write(folder.join("lib.rs"), "fn needle() {}\n").unwrap();
+        }
+        let ctx = Arc::new(crate::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            crate::config::Config {
+                project_root: Some(root.clone()),
+                storage_dir: Some(base.join("storage")),
+                ..Default::default()
+            },
+        ));
+        let _route = ask_route_guard(Some(AskRoute::Consent {
+            once: Vec::new(),
+            launch: None,
+        }));
+        let _head = head_scope_guard(Some("head"));
+        let search = |path: &std::path::Path| {
+            let req: RawRequest = serde_json::from_value(serde_json::json!({
+                "id": "head-first-search", "command": "semantic_search",
+                "query": "needle", "path": path,
+            }))
+            .unwrap();
+            handle_first_index_search_deferred(
+                &req,
+                Arc::clone(&ctx),
+                false,
+                Instant::now() + Duration::from_secs(60),
+                None,
+            )
+        };
+        let DispatchOutcome::Immediate(asked) = search(&outside) else {
+            panic!("a deferred answer can't become a card");
+        };
+        assert_eq!(asked.data["code"], ACCESS_ASK_REQUIRED, "{asked:?}");
+        assert!(matches!(search(&root), DispatchOutcome::Deferred(_)));
     }
 }
 

@@ -46,14 +46,6 @@ impl WireRestore {
 
     async fn with_future_target(future: bool) -> Self {
         let (dir, ctx, head, _) = default_fixture();
-        // The head may hand over any folder. Its stored mode says so, because
-        // the bind of the worker's route loads the settings afresh.
-        store::set_mode(
-            &ctx.db().unwrap().lock().unwrap(),
-            &scope_key(&head),
-            aft_engine::access_policy::ApprovalMode::FullAccess,
-        )
-        .unwrap();
         ctx.update_config(|config| config.experimental_bash_background = true);
         let worker = identity(&head.project_root, "worker", "worker", Some("head"));
         register(&worker, &ctx).unwrap();
@@ -66,6 +58,23 @@ impl WireRestore {
         let healthy = dir.path().join("healthy-launch");
         std::fs::create_dir_all(&healthy).unwrap();
         std::fs::write(healthy.join("probe.txt"), "independent content").unwrap();
+        // The head holds both folders by a permission of its own. The setting
+        // `allow` would not last: the worker's bind loads the settings afresh.
+        for (path, operation) in [
+            (policy_path(&healthy), AccessOperation::Read),
+            (target.clone(), AccessOperation::Write),
+        ] {
+            store::insert(
+                &ctx.db().unwrap().lock().unwrap(),
+                &scope_key(&head),
+                &AccessGrant {
+                    path,
+                    kind: GrantKind::Subtree,
+                    operation,
+                },
+            )
+            .unwrap();
+        }
         remote_policy::catalog(
             catalog_request(json!([
                 {"path":healthy,"mode":"read"},
