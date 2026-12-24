@@ -126,6 +126,8 @@ fn a_start_in_the_home_folder_is_known() {
     assert_eq!(report.outside, []);
 }
 
+// Git Bash has a `/proc` of its own, which is no folder on the disk.
+#[cfg(unix)]
 #[test]
 fn a_process_folder_is_the_folder_of_all_processes() {
     let world = world();
