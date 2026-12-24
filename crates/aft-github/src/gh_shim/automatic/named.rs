@@ -373,9 +373,8 @@ pub(super) fn last_two(path: &str) -> Option<String> {
     repository_path_key(&path[start..])
 }
 
-/// The value of the last `-R` or `--repo`, which is the one that counts even if
-/// it is empty, and
-/// whether it surely is that flag and not the value of another one.
+/// The value of the last `-R` or `--repo`, and whether it surely is that flag
+/// and not the value of another one. The last one counts even if it is empty.
 fn explicit<'a>(words: &[&'a str]) -> Option<(&'a str, bool)> {
     let mut found = None;
     let mut index = 0;
