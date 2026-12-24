@@ -1,25 +1,41 @@
-//! Cancelling a workflow run and starting a workflow as the bot.
+//! Cancelling and rerunning a workflow run and starting a workflow as the bot.
 //!
 //! Service Connections closed these request shapes: a request with a field it
 //! doesn't list is refused as a whole. The readers here therefore refuse what
-//! a request cannot carry, before anything is sent. A forced cancel is one of
-//! those. It must not become a plain cancel, because GitHub offers it for runs
-//! that ignore a plain one.
+//! a request cannot carry, before anything is sent.
+//!
+//! A bot may not rerun a run whose code comes from a fork. The shim can't tell
+//! without reading GitHub as the person, so Service Connections checks it right
+//! before it sends, and answers `run_from_a_fork`.
 
 use super::v22_rows::{api_args, api_payload_items, resolve_request_repository, PayloadItem};
 use super::*;
 
 pub(super) const CANCEL: &str = "run cancel";
+pub(super) const RERUN: &str = "run rerun";
 pub(super) const DISPATCH: &str = "workflow run";
 /// The commands here, by the name they have in a list and in a request.
-pub(super) const TUPLES: &[&str] = &[CANCEL, DISPATCH];
+pub(super) const TUPLES: &[&str] = &[CANCEL, RERUN, DISPATCH];
 /// The first version of the signed list that may give these commands to a bot.
 /// Earlier lists have them as administration, and that stays valid.
 pub(super) const VERSION: u64 = 33;
 pub(super) const CANCEL_GLOB: &str = "/repos/*/*/actions/runs/*/cancel";
+pub(super) const FORCE_CANCEL_GLOB: &str = "/repos/*/*/actions/runs/*/force-cancel";
+pub(super) const RERUN_GLOB: &str = "/repos/*/*/actions/runs/*/rerun";
+pub(super) const RERUN_FAILED_GLOB: &str = "/repos/*/*/actions/runs/*/rerun-failed-jobs";
+pub(super) const RERUN_JOB_GLOB: &str = "/repos/*/*/actions/jobs/*/rerun";
 pub(super) const DISPATCH_GLOB: &str = "/repos/*/*/actions/workflows/*/dispatches";
+pub(super) const GLOBS: &[&str] = &[
+    CANCEL_GLOB,
+    FORCE_CANCEL_GLOB,
+    RERUN_GLOB,
+    RERUN_FAILED_GLOB,
+    RERUN_JOB_GLOB,
+    DISPATCH_GLOB,
+];
 
-const FORCE_FLAG: &str = "--force";
+/// The field of the raw rerun endpoints that `--debug` sets.
+const DEBUG_FIELD: &str = "enable_debug_logging";
 const RUN_SEGMENT: &str = "actions/runs";
 /// The limits of Service Connections.
 const MAX_NAME_BYTES: usize = 255;
@@ -27,13 +43,13 @@ const MAX_INPUTS: usize = 25;
 const MAX_INPUT_BYTES: usize = 65_535;
 const INPUT_LIMIT: &str =
     "a workflow takes at most 25 inputs, with at most 65,535 bytes of names and values together";
-const API_TARGETS: &str = "only /repos/<owner>/<repo>/actions/runs/<id>/cancel and .../actions/workflows/<file or id>/dispatches are declared workflow writes";
+const API_TARGETS: &str = "only /repos/<owner>/<repo>/actions/runs/<id>/cancel, .../force-cancel, .../rerun and .../rerun-failed-jobs, .../actions/jobs/<id>/rerun and .../actions/workflows/<file or id>/dispatches are declared workflow writes";
 
 /// Whether this is the tuple of one of the raw endpoints (see `api_tuple`).
 pub(super) fn is_api(tuple: &str) -> bool {
     tuple
         .strip_prefix("api:POST:")
-        .is_some_and(|glob| matches!(glob, CANCEL_GLOB | DISPATCH_GLOB))
+        .is_some_and(|glob| GLOBS.contains(&glob))
 }
 
 /// The command that the operator bypass runs as the person, with an audit line,
@@ -47,12 +63,17 @@ pub(super) fn operator_twin(tuple: &str) -> Option<&str> {
 
 /// Actions whose request must not have a body when there is nothing in it.
 pub(super) fn omits_empty_body(action: &str) -> bool {
-    matches!(action, "pr dequeue" | CANCEL)
+    matches!(action, "pr dequeue" | CANCEL | RERUN)
 }
 
 pub(super) fn shape(action: &str) -> Canonicalization {
     let (form, target, body): (_, &[&str], &[&str]) = match action {
-        CANCEL => ("target-only", &["run_id"], &[]),
+        CANCEL => ("target-and-fields", &["run_id"], &["force"]),
+        RERUN => (
+            "target-and-fields",
+            &["run_id", "job_id"],
+            &["failed", "debug"],
+        ),
         _ => ("target-and-fields", &["workflow"], &["ref", "inputs"]),
     };
     let strings = |values: &[&str]| values.iter().map(|value| value.to_string()).collect();
@@ -71,7 +92,16 @@ fn undeclared_flag(flag: &str) -> CanonicalizeError {
     refused(format!("undeclared flag {flag}"))
 }
 
-/// Read `gh run cancel` or `gh workflow run` into the governed request.
+/// The command of a raw endpoint.
+pub(super) fn action_of(glob: &str) -> &'static str {
+    match glob {
+        CANCEL_GLOB | FORCE_CANCEL_GLOB => CANCEL,
+        DISPATCH_GLOB => DISPATCH,
+        _ => RERUN,
+    }
+}
+
+/// Read one of the commands into the governed request.
 pub(super) fn canonicalize<R: Read>(
     args: &[OsString],
     tuple: &str,
@@ -101,6 +131,7 @@ pub(super) fn canonicalize<R: Read>(
     };
     let (target, body, url) = match tuple {
         CANCEL => read_cancel(&mut read)?,
+        RERUN => read_rerun(&mut read)?,
         _ => read_dispatch(&mut read, stdin)?,
     };
     if let (Some(explicit), Some(from_url)) = (&explicit, &url) {
@@ -212,19 +243,72 @@ fn switch(arg: &str, flag: &str) -> Option<bool> {
 type Fields = (Map<String, Value>, Map<String, Value>, Option<String>);
 
 fn read_cancel(args: &mut Arguments<'_>) -> Result<Fields, CanonicalizeError> {
+    let mut force = false;
     while let Some(arg) = args.next_flag()? {
-        // The contract has no field for a forced cancel. Once it has one, this
-        // flag and the endpoint `force-cancel` are the two places to extend.
-        if switch(arg, FORCE_FLAG) != Some(false) {
+        force = switch(arg, "--force").ok_or_else(|| undeclared_flag(arg))?;
+    }
+    let (url, id) = run(args.target()?)?;
+    let target = Map::from_iter([("run_id".into(), json!(id))]);
+    Ok((target, switches([("force", force)]), url))
+}
+
+fn read_rerun(args: &mut Arguments<'_>) -> Result<Fields, CanonicalizeError> {
+    let mut failed = None;
+    let mut debug = false;
+    let mut job = None;
+    while let Some(arg) = args.next_flag()? {
+        if let Some(on) = switch(arg, "--failed") {
+            failed = on.then_some(arg);
+        } else if let Some(on) = switch(arg, "--debug").or_else(|| switch(arg, "-d")) {
+            debug = on;
+        } else if let Some(value) = args.value(arg, "--job", "-j")? {
+            let id = positive_id(value)
+                .ok_or_else(|| refused(format!("--job {value:?}: not the number of a job")))?;
+            if job.replace(id).is_some() {
+                return Err(refused("--job may be provided only once"));
+            }
+        } else {
             return Err(undeclared_flag(arg));
         }
     }
-    let target = args.target()?;
-    let (url, id) = governed_thread_target(target, RUN_SEGMENT)
+    // With a job, `gh` ignores the run beside it. A run URL still names the
+    // repository.
+    let (url, target) = match job {
+        Some(job) => {
+            // A job runs again as a whole, so there is nothing to select in it.
+            if let Some(flag) = failed {
+                return Err(undeclared_flag(flag));
+            }
+            let url = if args.positional.is_empty() {
+                None
+            } else {
+                run(args.target()?)?.0
+            };
+            (url, ("job_id".into(), json!(job)))
+        }
+        None => {
+            let (url, id) = run(args.target()?)?;
+            (url, ("run_id".into(), json!(id)))
+        }
+    };
+    let body = switches([("failed", failed.is_some()), ("debug", debug)]);
+    Ok((Map::from_iter([target]), body, url))
+}
+
+/// A run by its number or its URL, with the repository of the URL.
+fn run(target: &str) -> Result<(Option<String>, i64), CanonicalizeError> {
+    governed_thread_target(target, RUN_SEGMENT)
         .and_then(|(url, digits)| Some((url, positive_id(digits)?)))
-        .ok_or_else(|| invalid_thread_target(target, RUN_SEGMENT))?;
-    let target = Map::from_iter([("run_id".into(), json!(id))]);
-    Ok((target, Map::new(), url))
+        .ok_or_else(|| invalid_thread_target(target, RUN_SEGMENT))
+}
+
+/// The fields that are switched on. A switch that is off is left out, as an
+/// ordinary request has no body.
+fn switches<const N: usize>(all: [(&str, bool); N]) -> Map<String, Value> {
+    all.into_iter()
+        .filter(|(_, on)| *on)
+        .map(|(name, _)| (name.into(), true.into()))
+        .collect()
 }
 
 fn read_dispatch<R: Read>(
@@ -382,22 +466,66 @@ pub(super) fn canonicalize_api<R: Read>(
     };
     let repository =
         canonical_repository_key(&format!("{owner}/{name}")).ok_or_else(|| refused(API_TARGETS))?;
-    let (action, target, body) = if tuple.ends_with(CANCEL_GLOB) {
+    let glob = tuple.trim_start_matches("api:POST:");
+    let action = action_of(glob);
+    let (target, body) = if action != DISPATCH {
         let id = positive_id(id).ok_or_else(|| refused(API_TARGETS))?;
-        let row = "the governed run cancel";
-        if !api_payload_items(args, row, stdin)?.is_empty() {
-            return Err(refused(format!("{row} takes no payload")));
-        }
-        let target = Map::from_iter([("run_id".into(), json!(id))]);
-        (CANCEL, target, Map::new())
+        let field = if glob == RERUN_JOB_GLOB {
+            "job_id"
+        } else {
+            "run_id"
+        };
+        let body = if action == CANCEL {
+            let row = "the governed run cancel";
+            if !api_payload_items(args, row, stdin)?.is_empty() {
+                return Err(refused(format!("{row} takes no payload")));
+            }
+            switches([("force", glob == FORCE_CANCEL_GLOB)])
+        } else {
+            let debug = read_debug_payload(args, stdin)?;
+            switches([("failed", glob == RERUN_FAILED_GLOB), ("debug", debug)])
+        };
+        (Map::from_iter([(field.into(), json!(id))]), body)
     } else {
         let decoded =
             aft_base::percent_decode::percent_decode(id).ok_or_else(|| refused(API_TARGETS))?;
         let target = Map::from_iter([("workflow".into(), workflow(&decoded)?)]);
-        (DISPATCH, target, read_dispatch_payload(args, stdin)?)
+        (target, read_dispatch_payload(args, stdin)?)
     };
     let repository = Some(repository);
     Ok(request(action, target, body, repository, manifest_version))
+}
+
+/// The payload of a raw rerun: nothing, or the switch for debug logging.
+fn read_debug_payload<R: Read>(
+    args: &[OsString],
+    stdin: &mut R,
+) -> Result<bool, CanonicalizeError> {
+    let row = "the governed rerun";
+    let mut fields = Vec::new();
+    for item in api_payload_items(args, row, stdin)? {
+        match item {
+            PayloadItem::Field { name, value } => fields.push((name, value)),
+            PayloadItem::Document(Value::Object(object)) => fields.extend(object),
+            PayloadItem::Document(_) => {
+                return Err(refused(format!("{row} payload must be a JSON object")))
+            }
+        }
+    }
+    let mut debug = false;
+    for (name, value) in fields {
+        if name != DEBUG_FIELD {
+            return Err(refused(format!(
+                "{name} is not declared; {row} admits only {DEBUG_FIELD}"
+            )));
+        }
+        debug = value.as_bool().ok_or_else(|| {
+            refused(format!(
+                "{row} needs {DEBUG_FIELD} as true or false; use --field, not --raw-field"
+            ))
+        })?;
+    }
+    Ok(debug)
 }
 
 /// The payload of a raw dispatch: `ref`, and `inputs` as an object behind
@@ -450,18 +578,39 @@ fn read_dispatch_payload<R: Read>(
 }
 
 /// What `gh` 2.106.0 prints on standard output when GitHub accepts the request
-/// (pkg/cmd/run/cancel and pkg/cmd/workflow/run). Outside a terminal a started
-/// workflow prints the URL of its run, or nothing when GitHub named none.
+/// (pkg/cmd/run/cancel, pkg/cmd/run/rerun and pkg/cmd/workflow/run). Outside a
+/// terminal a rerun prints nothing, and a started workflow the URL of its run,
+/// or nothing when GitHub named none.
 pub(super) fn confirmation(result: &Value, request: &Value, terminal: bool) -> Option<String> {
     if result["accepted"] != true {
         return None;
     }
     let target = &request["target"];
+    let on = |field: &str| request["body"][field] == true;
     match request["action"].as_str()? {
         CANCEL => Some(format!(
-            "✓ Request to cancel workflow {} submitted.\n",
+            "✓ Request to {}cancel workflow {} submitted.\n",
+            if on("force") { "force " } else { "" },
             target["run_id"]
         )),
+        RERUN if !terminal => Some(String::new()),
+        RERUN => {
+            // `gh` also names the run of a job. It reads that from GitHub, and
+            // the reply doesn't have it.
+            let what = match target.get("job_id") {
+                Some(job) => format!("job {job}"),
+                None => format!("run {}", target["run_id"]),
+            };
+            Some(format!(
+                "✓ Requested rerun {}of {what}{}\n",
+                if on("failed") { "(failed jobs) " } else { "" },
+                if on("debug") {
+                    " with debug logging enabled"
+                } else {
+                    ""
+                },
+            ))
+        }
         DISPATCH => {
             let url = result["html_url"].as_str().map(|url| format!("{url}\n"));
             let url = url.unwrap_or_default();

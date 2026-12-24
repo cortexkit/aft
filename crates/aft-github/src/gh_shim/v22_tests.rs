@@ -1232,6 +1232,15 @@ fn plexus_contract_accepts_every_governed_wire_request_the_shim_builds() {
     let built_in = command_list::from_snapshot(&command_list::snapshot()).unwrap();
     for (raw, kind) in [
         (vec!["run", "cancel", "123"], "github.actions.run.cancel"),
+        (vec!["run", "rerun", "123"], "github.actions.run.rerun"),
+        (
+            vec!["run", "rerun", "123", "--failed"],
+            "github.actions.run.rerun_failed",
+        ),
+        (
+            vec!["run", "rerun", "--job", "456"],
+            "github.actions.job.rerun",
+        ),
         (
             vec!["workflow", "run", "ci.yml", "--ref", "main"],
             "github.actions.workflow.dispatch",
@@ -1258,8 +1267,6 @@ fn plexus_contract_accepts_every_governed_wire_request_the_shim_builds() {
     kinds.dedup();
     let mut expected: Vec<String> = plexus_contract_judge::REQUEST_KINDS
         .iter()
-        // `gh run rerun` is still the person's command.
-        .filter(|kind| !kind.contains(".rerun"))
         .map(|kind| kind.to_string())
         .collect();
     expected.sort();

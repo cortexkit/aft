@@ -212,7 +212,8 @@ identifier and refuse zero there.
 What `map` does not decide is not here: the facade looks up the binding for
 `repository` before calling `map`, so an unbound repository refuses earlier
 (`repository_unbound`), and the request nonce is checked outside the request
-body.
+body. An accepted `run rerun` can still be refused with `run_from_a_fork` once
+the facade has read the run; `bot-request-runs-v1/` has those replies.
 
 **A new request kind must add vectors.** The test derives the kind list from
 `effects::REQUEST_KINDS` and fails while any kind lacks an accepted vector; a

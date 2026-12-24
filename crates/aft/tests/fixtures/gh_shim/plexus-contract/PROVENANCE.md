@@ -21,11 +21,11 @@ Copied byte-for-byte from the Plexus repository (`cortexkit/plexus`),
 - `bot-request-runs-v1/` (`README.md`, `SHA256SUMS` and `samples.json`):
   the same handover of 2026-12-24. Requests on workflow runs with GitHub's
   answers and Service Connections' replies.
-- `requests-contract/` (201 vectors): base import of 159 vectors from commit
+- `requests-contract/` (203 vectors): base import of 159 vectors from commit
   `3a702b4dc39eca2013407c8bed82b2adc5bc968b` (2026-10-29,
   "mason: add owned bot pull request merge queue operations"), with four
   numeric-refusal vectors replaced and three added from commit `d99c317f`,
-  and 39 vectors for `run cancel`, `run rerun` and `workflow run` added from
+  and 41 vectors for `run cancel`, `run rerun` and `workflow run` added from
   the handover of 2026-12-24.
 
 The reply vectors replace the earlier contract import from Plexus
@@ -50,7 +50,7 @@ The hashes below cover the exact Git blob bytes at the pinned Plexus commit;
 
 | Path | SHA-256 |
 | --- | --- |
-| `README.md` | `93b12a29f4fe21c8806405355476fdec10426f8d1a1205384dda65f5c023c42b` |
+| `README.md` | `4d04b43ea992754f9a3a01d9a232468262bb3d2a9fdd9497ad3eb45f3a0f9823` |
 | `replies-contract/comment-edit-pre-read-unknown.json` | `f46647cf863fdeb0919f38df2e530df1ac1860a5b88462defbc19aad038a8331` |
 | `bot-request-replies-v1/issue-create-approval-expired.json` | `8d066f5cc8e9bd821710a27cd6b2f6ea5fe7a5251afd807169eb7c0e568cc17e` |
 | `bot-request-replies-v1/issue-create-pending-approval.json` | `29c79b3b7757491d268d7390a4b099b5a80e951da24d65818b45c832ddc42b68` |
@@ -82,9 +82,9 @@ The hashes below cover the exact Git blob bytes at the pinned Plexus commit;
 | `replies-contract/stack-unstack-pr-not-own.json` | `3ac6c70c153772efeeec861640ad85689e84176b08a037806b8595fc5ff502d5` |
 | `replies-contract/stack-unstack-stack-read-incomplete.json` | `bf81bb341d8fa14d83140bccb98e1877635a787da8f51d6665fc255f52c88bee` |
 | `replies-contract/unresolve-thread-repository-mismatch.json` | `fa00db99df7a386d17e23ffabe5cc7f563137c51b3adcdd0b02fc77028578e46` |
-| `bot-request-runs-v1/README.md` | `797532fcf9ff5b4b02bc2e9835bb3f52981546349bd70fc0bdc9e52b7c90e95d` |
-| `bot-request-runs-v1/SHA256SUMS` | `eec68ecb54a990e000dd5d21217ed4608d15217dcdc1183a189825259f168f90` |
-| `bot-request-runs-v1/samples.json` | `546dec142d4fecdbe7fefcc9a75b6a23f0df98d6fee8829a3d444b6a779a9223` |
+| `bot-request-runs-v1/README.md` | `25a241083fc4524c5ca1dd082fa5f67f4bd67df15589a4e618537efabfde27e0` |
+| `bot-request-runs-v1/SHA256SUMS` | `17cdacf778cefdd9bf242996e2acdd8c7648d6a394094699114c45cb7e110688` |
+| `bot-request-runs-v1/samples.json` | `e0825b902d491fc81652bf9e0b9c80def69195c9370c63b49506f8c2eb5d2ea9` |
 | `requests-contract/accepted-close-issue.json` | `84724715a3bcbad824af0fb9efd60216cedef4986b6b89f8020b5e51c14fba62` |
 | `requests-contract/accepted-close-pr.json` | `b21a42f6b45f435ef533f39b23634dbb80791c53224a4d6050762ddc7b3ea95a` |
 | `requests-contract/accepted-comment-edit-last-issue.json` | `e21be35c07cfe8410aff80ccd68e68701c09e58ae4360821dff76c302190fc43` |
@@ -108,6 +108,7 @@ The hashes below cover the exact Git blob bytes at the pinned Plexus commit;
 | `requests-contract/accepted-reopen-pr.json` | `385b528139a80ac0e3e0c80a004e80bcfda6948343b7efcf61ef94bd4d44f742` |
 | `requests-contract/accepted-resolve-thread.json` | `6914e9e5ade17d7f606e7ab75c4db3a0a795e2fe83671b1d017cda7a35bb8217` |
 | `requests-contract/accepted-review-reply.json` | `e5e3c74ad65de918ec6d5397ef8334c8831e006ee52845330ac3876d0cc80008` |
+| `requests-contract/accepted-run-cancel-force.json` | `a900acebb351a1951ddb4871b8024baea261b79977f04816733a9e1c0a8db889` |
 | `requests-contract/accepted-run-cancel.json` | `3c13ea33623a49d1d69d36a731b7425e96a66b1ed2d4b80219b8e40d12e74e43` |
 | `requests-contract/accepted-run-rerun-debug.json` | `3aadf989a3c5c9f3c39cdac931f6a3c1d5206e5db9ee4d5277bb2f5e28464861` |
 | `requests-contract/accepted-run-rerun-failed.json` | `a41f9ee6948379999b35654000c42a9523b149abdd90d7b3986157a00db5073e` |
@@ -125,7 +126,7 @@ The hashes below cover the exact Git blob bytes at the pinned Plexus commit;
 | `requests-contract/refused-any-kind-repo.json` | `8e39578f5c2100ce570a3c5d01528e96c023022c0b5eceae7251b66534cbab59` |
 | `requests-contract/refused-any-kind-repositories.json` | `16dfcfd9322adc38e7bebf82fb74c9807db1eadb8ef61ba1fc279e16ff25be2b` |
 | `requests-contract/refused-any-kind-target-repository.json` | `51187f4f89e86f4c5c2ef893688a2bf66243e3c1611174f3a2567bec96be802d` |
-| `requests-contract/refused-body-field-run-cancel.json` | `1cf2cfb906f349a5f9bee02c74824b29677ac99dd0564acf42b13fa42ba1411c` |
+| `requests-contract/refused-body-field-run-cancel.json` | `2e6ce2b7d3bdecd5e22e2d86241d814f29df1e087fb244fdd214572e072a5caa` |
 | `requests-contract/refused-body-field-run-rerun.json` | `105d040e20a6447b3e03b1e8989da122532abbb5192794d7485309a07ebc9d55` |
 | `requests-contract/refused-body-field-workflow-run.json` | `08cd59c1fd7e3b29a049dae25f2d7961e8c87cbb8c180e1458d2309752554049` |
 | `requests-contract/refused-body-pr-dequeue.json` | `68816b8f60c8cb5d8aab2d729c68578ab8809dcd8432528e96da734752e077eb` |
@@ -142,6 +143,7 @@ The hashes below cover the exact Git blob bytes at the pinned Plexus commit;
 | `requests-contract/refused-debug-type-run-rerun.json` | `e04b78a85a207a730f1b736d7984ffeaad6f4466e295931ea70b51fd1551b6a7` |
 | `requests-contract/refused-failed-job-run-rerun.json` | `8facc8da29a973bad7a6b9a5a38b3d2e46a5184eeabbc6e0e878230063cdc059` |
 | `requests-contract/refused-failed-type-run-rerun.json` | `a1ebbb0c9526a4f8db7ba836f82bdeb5734cb1bff20627e28b3b931ccd4ee9f0` |
+| `requests-contract/refused-force-type-run-cancel.json` | `7b077e9aafc7797c964cc55b676acce2b1cc7acfaf7c33daea03addf81630134` |
 | `requests-contract/refused-inputs-count-workflow-run.json` | `440bec6bd22f181916ed1524424a9a9ba862ec33a8dc3e712e5fdf941269f1ec` |
 | `requests-contract/refused-inputs-type-workflow-run.json` | `42e402e6d363b45bed3063a80c7248fed8c571a9dd6810355ac86ad2406822de` |
 | `requests-contract/refused-inputs-value-type-workflow-run.json` | `895d563e354987a6859e134fc905da46e846d0b1d8d13726db7b9df152968b77` |

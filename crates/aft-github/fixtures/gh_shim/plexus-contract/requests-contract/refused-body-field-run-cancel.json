@@ -1,12 +1,12 @@
 {
   "expect": {
-    "refused": "request_field_forbidden{field: force}"
+    "refused": "request_field_forbidden{field: failed}"
   },
   "name": "refused-body-field-run-cancel",
   "request": {
     "action": "run cancel",
     "body": {
-      "force": true
+      "failed": true
     },
     "gh_route_schema": 1,
     "manifest_version": 23,

@@ -84,7 +84,7 @@ fn the_classifier_admits_every_listed_command_in_its_class() {
             count(Tier::Admin),
             count(Tier::Mechanical)
         ),
-        (19, 19, 12)
+        (20, 18, 12)
     );
     assert_eq!(
         (
@@ -92,7 +92,7 @@ fn the_classifier_admits_every_listed_command_in_its_class() {
             list.canonicalization.len(),
             list.worker_reads.len()
         ),
-        (23, 19, 18)
+        (27, 20, 18)
     );
     for platform in ["macos", "linux", "windows"] {
         for (tier, rows) in &list.tiers {

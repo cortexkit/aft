@@ -4,8 +4,8 @@ use super::*;
 
 /// True for the API rules that may be governed rather than admin: the v14
 /// own-comment PATCH; from v22 the review-comment reply POST, the pull request
-/// PATCH (title and body) and the three stack writes; and from v33 cancelling a
-/// workflow run and starting a workflow. Every other governed API rule stays
+/// PATCH (title and body) and the three stack writes; and from v33 cancelling
+/// and rerunning a workflow run and starting a workflow. Every other governed API rule stays
 /// undeclared, so a signed rule alone cannot widen raw API writes into bot
 /// speech.
 pub(super) fn is_reviewed_governed_api_rule(manifest_version: u64, rule: &ApiRule) -> bool {
@@ -53,8 +53,9 @@ pub(super) fn governed_api_canonicalization(rule: &ApiRule) -> Canonicalization 
             target_fields: strings(&["stack_number"]),
             body_fields: Vec::new(),
         },
-        actions_runs::CANCEL_GLOB => actions_runs::shape(actions_runs::CANCEL),
-        actions_runs::DISPATCH_GLOB => actions_runs::shape(actions_runs::DISPATCH),
+        glob if actions_runs::GLOBS.contains(&glob) => {
+            actions_runs::shape(actions_runs::action_of(glob))
+        }
         _ => own_comment_patch_canonicalization(),
     }
 }

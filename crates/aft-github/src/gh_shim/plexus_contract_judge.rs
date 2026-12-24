@@ -13,7 +13,7 @@
 //!
 //! 1. Every refusal rule below is evidenced by at least one vendored refused
 //!    vector, and `contract_vectors_judge_to_their_pinned_outcomes` runs all
-//!    201 vendored request vectors through `judge` and demands the exact
+//!    203 vendored request vectors through `judge` and demands the exact
 //!    pinned outcome. A rule that drifts from Plexus fails that test.
 //! 2. Where the files determine a rule's data, the test recomputes it from the
 //!    files: the closed-shape field lists must equal the key sets of the
@@ -348,7 +348,7 @@ fn nested_shape(kind: &str) -> (&'static [&'static str], &'static [&'static str]
         "stack_create" => (&[], &["pull_requests"]),
         "stack_add" => (&["stack_number"], &["pull_requests"]),
         "stack_unstack" => (&["stack_number"], &[]),
-        "github.actions.run.cancel" => (&["run_id"], &[]),
+        "github.actions.run.cancel" => (&["run_id"], &["force"]),
         "github.actions.run.rerun"
         | "github.actions.run.rerun_failed"
         | "github.actions.job.rerun" => (&["run_id", "job_id"], &["failed", "debug"]),
@@ -916,7 +916,7 @@ fn discriminant(request: &Value) -> (Option<String>, Option<String>, bool) {
 }
 
 /// Every vendored request vector through the stand-in judge, demanding the
-/// exact pinned outcome for all 201: every accepted request accepted, every
+/// exact pinned outcome for all 203: every accepted request accepted, every
 /// refused request refused with its exact code (the field name is part of the code).
 /// This pins the stand-in to Plexus's exact decisions: when the shim's
 /// pre-signing round trip ran against a stand-in that accepted the
@@ -929,8 +929,8 @@ fn contract_vectors_judge_to_their_pinned_outcomes() {
     let vectors = load_vectors();
     assert_eq!(
         vectors.len(),
-        201,
-        "the vendored contract holds 201 request vectors"
+        203,
+        "the vendored contract holds 203 request vectors"
     );
     let mut accepted_kinds = BTreeSet::new();
     for vector in &vectors {

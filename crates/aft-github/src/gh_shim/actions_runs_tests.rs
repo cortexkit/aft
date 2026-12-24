@@ -204,6 +204,139 @@ fn command_lines_give_exactly_the_accepted_sample_requests() {
             ],
             "",
         ),
+        ("run-rerun", &["run", "rerun", "123", "-R", "org/repo"], ""),
+        (
+            "run-rerun",
+            &[
+                "run",
+                "rerun",
+                "https://github.com/org/repo/actions/runs/123/job/456",
+                "--failed=false",
+            ],
+            "",
+        ),
+        (
+            "run-rerun",
+            &["api", "-X", "POST", "repos/org/repo/actions/runs/123/rerun"],
+            "",
+        ),
+        (
+            "run-rerun",
+            &[
+                "api",
+                "repos/org/repo/actions/runs/123/rerun",
+                "-F",
+                "enable_debug_logging=false",
+            ],
+            "",
+        ),
+        (
+            "run-rerun-debug",
+            &["run", "rerun", "123", "--debug", "-R", "org/repo"],
+            "",
+        ),
+        (
+            "run-rerun-debug",
+            &["run", "rerun", "-d", "123", "-R", "org/repo"],
+            "",
+        ),
+        (
+            "run-rerun-debug",
+            &[
+                "api",
+                "repos/org/repo/actions/runs/123/rerun",
+                "-F",
+                "enable_debug_logging=true",
+            ],
+            "",
+        ),
+        (
+            "run-rerun-failed",
+            &["run", "rerun", "123", "--failed", "-R", "org/repo"],
+            "",
+        ),
+        (
+            "run-rerun-failed",
+            &[
+                "api",
+                "-X",
+                "POST",
+                "repos/org/repo/actions/runs/123/rerun-failed-jobs",
+            ],
+            "",
+        ),
+        (
+            "run-rerun-failed-debug",
+            &[
+                "run", "rerun", "123", "--failed", "--debug", "-R", "org/repo",
+            ],
+            "",
+        ),
+        (
+            "run-rerun-failed-debug",
+            &[
+                "api",
+                "repos/org/repo/actions/runs/123/rerun-failed-jobs",
+                "-F",
+                "enable_debug_logging=true",
+            ],
+            "",
+        ),
+        (
+            "run-rerun-job",
+            &["run", "rerun", "--job", "456", "-R", "org/repo"],
+            "",
+        ),
+        (
+            "run-rerun-job",
+            &["run", "rerun", "123", "--job=456", "-R", "org/repo"],
+            "",
+        ),
+        (
+            "run-rerun-job",
+            &[
+                "run",
+                "rerun",
+                "https://github.com/org/repo/actions/runs/123",
+                "-j456",
+            ],
+            "",
+        ),
+        (
+            "run-rerun-job",
+            &["api", "-X", "POST", "repos/org/repo/actions/jobs/456/rerun"],
+            "",
+        ),
+        (
+            "run-rerun-job-debug",
+            &["run", "rerun", "-j", "456", "-d", "-R", "org/repo"],
+            "",
+        ),
+        (
+            "run-rerun-job-debug",
+            &[
+                "api",
+                "repos/org/repo/actions/jobs/456/rerun",
+                "-F",
+                "enable_debug_logging=true",
+            ],
+            "",
+        ),
+        (
+            "run-cancel-force",
+            &["run", "cancel", "123", "--force", "-R", "org/repo"],
+            "",
+        ),
+        (
+            "run-cancel-force",
+            &[
+                "api",
+                "-X",
+                "POST",
+                "repos/org/repo/actions/runs/123/force-cancel",
+            ],
+            "",
+        ),
     ];
     let samples = samples();
     for (name, raw, stdin) in rows {
@@ -275,14 +408,6 @@ fn forms_that_service_connections_refuses_are_never_sent() {
             "undeclared flag --job".into(),
         ),
         (
-            vec!["run", "cancel", "123", "--force"],
-            "undeclared flag --force".into(),
-        ),
-        (
-            vec!["run", "cancel", "123", "--force=true"],
-            "undeclared flag --force=true".into(),
-        ),
-        (
             vec!["run", "cancel", "123", "--force=perhaps"],
             "undeclared flag --force=perhaps".into(),
         ),
@@ -310,6 +435,38 @@ fn forms_that_service_connections_refuses_are_never_sent() {
         (
             vec!["api", "-X", "POST", "repos/org/repo/actions/runs/0/cancel"],
             API_TARGETS.into(),
+        ),
+        (vec!["run", "rerun"], positional.into()),
+        (vec!["run", "rerun", "--failed"], positional.into()),
+        (vec!["run", "rerun", "0"], no_run("0")),
+        (
+            vec!["run", "rerun", "--job", "build"],
+            "--job \"build\": not the number of a job".into(),
+        ),
+        (
+            vec!["run", "rerun", "-j", "1", "-j", "2"],
+            "--job may be provided only once".into(),
+        ),
+        (
+            vec!["run", "rerun", "--job", "456", "--failed"],
+            "undeclared flag --failed".into(),
+        ),
+        (
+            vec!["run", "rerun", "123", "--attempt", "2"],
+            "undeclared flag --attempt".into(),
+        ),
+        (
+            vec!["api", "repos/org/repo/actions/runs/123/rerun", "-F", "attempt=2"],
+            "attempt is not declared; the governed rerun admits only enable_debug_logging".into(),
+        ),
+        (
+            vec![
+                "api",
+                "repos/org/repo/actions/runs/123/rerun",
+                "-f",
+                "enable_debug_logging=true",
+            ],
+            "the governed rerun needs enable_debug_logging as true or false; use --field, not --raw-field".into(),
         ),
         (vec!["workflow", "run"], positional.into()),
         (vec!["workflow", "run", "--ref", "main"], positional.into()),
@@ -388,13 +545,11 @@ fn forms_that_service_connections_refuses_are_never_sent() {
     );
 }
 
-/// The endpoint of a forced cancel is in no list, and no other endpoint passes
-/// for one of the two that are.
+/// No other endpoint passes for one of those in the list.
 #[test]
-fn only_the_two_endpoints_are_the_bots() {
+fn only_the_listed_endpoints_are_the_bots() {
     let manifest = built_in();
     for (method, path) in [
-        ("POST", "repos/org/repo/actions/runs/123/force-cancel"),
         ("POST", "repos/org/repo/actions/runs/123/x/cancel"),
         ("POST", "repos/org/repo/actions/jobs/123/cancel"),
         (
@@ -403,7 +558,8 @@ fn only_the_two_endpoints_are_the_bots() {
         ),
         ("PUT", "repos/org/repo/actions/runs/123/cancel"),
         ("POST", "repos/org/repo/dispatches"),
-        ("POST", "repos/org/repo/actions/runs/123/rerun"),
+        ("POST", "repos/org/repo/actions/runs/123/rerun.json"),
+        ("POST", "repos/org/repo/actions/runs/123/attempts/2/rerun"),
     ] {
         let argv = args(&["api", "-X", method, path]);
         for platform in PLATFORMS {
@@ -473,25 +629,26 @@ fn the_accepted_vectors_can_be_written_as_command_lines() {
                 .as_str()
                 .map_or_else(|| value.to_string(), str::to_string)
         };
-        let raw: Vec<String> = if request["action"] == CANCEL {
-            vec![
-                "run".into(),
-                "cancel".into(),
-                target(&request["target"]["run_id"]),
-            ]
-        } else {
-            let mut raw: Vec<String> = vec![
-                "workflow".into(),
-                "run".into(),
+        let action = request["action"].as_str().unwrap();
+        let mut raw: Vec<String> = action.split(' ').map(str::to_string).collect();
+        if action == DISPATCH {
+            raw.extend([
                 target(&request["target"]["workflow"]),
                 "--ref".into(),
                 target(&request["body"]["ref"]),
-            ];
+            ]);
             for (name, value) in request["body"]["inputs"].as_object().into_iter().flatten() {
                 raw.extend(["-f".into(), format!("{name}={}", target(value))]);
             }
-            raw
-        };
+        } else {
+            match request["target"].get("job_id") {
+                Some(job) => raw.push(format!("--job={job}")),
+                None => raw.push(target(&request["target"]["run_id"])),
+            }
+            for name in request["body"].as_object().into_iter().flatten() {
+                raw.push(format!("--{}", name.0));
+            }
+        }
         let mut raw: Vec<&str> = raw.iter().map(String::as_str).collect();
         raw.extend(["-R", "org/repo"]);
         assert_eq!(
@@ -502,7 +659,7 @@ fn the_accepted_vectors_can_be_written_as_command_lines() {
         );
         assert!(judge(request).is_ok());
     }
-    assert_eq!(seen, 3);
+    assert_eq!(seen, 8);
 }
 
 /// Earlier signed lists have these commands as administration. That stays, and
@@ -565,6 +722,7 @@ fn the_operator_bypass_keeps_running_the_commands_as_the_person() {
     for (raw, command) in [
         (vec!["run", "cancel", "123"], CANCEL),
         (vec!["run", "cancel", "123", "--force"], CANCEL),
+        (vec!["run", "rerun", "123", "--failed"], RERUN),
         (vec!["workflow", "run", "Release build"], DISPATCH),
     ] {
         let directory = tempfile::tempdir().unwrap();
@@ -576,6 +734,7 @@ fn the_operator_bypass_keeps_running_the_commands_as_the_person() {
     }
     for path in [
         "repos/cortexkit/aft/actions/runs/123/cancel",
+        "repos/cortexkit/aft/actions/jobs/456/rerun",
         "repos/cortexkit/aft/actions/workflows/ci.yml/dispatches",
     ] {
         let directory = tempfile::tempdir().unwrap();
@@ -619,6 +778,36 @@ fn success_prints_what_gh_prints() {
         let other = json!({"action": "pr edit"});
         assert_eq!(confirmation(&accepted, &other, terminal), None);
     }
+    for (request, line) in [
+        (
+            json!({"action": "run rerun", "target": {"run_id": 123}}),
+            "✓ Requested rerun of run 123\n",
+        ),
+        (
+            json!({
+                "action": "run rerun",
+                "target": {"run_id": 123},
+                "body": {"failed": true, "debug": true},
+            }),
+            "✓ Requested rerun (failed jobs) of run 123 with debug logging enabled\n",
+        ),
+        (
+            json!({"action": "run rerun", "target": {"job_id": 456}}),
+            "✓ Requested rerun of job 456\n",
+        ),
+    ] {
+        assert_eq!(confirmation(&accepted, &request, true).unwrap(), line);
+        assert_eq!(confirmation(&accepted, &request, false).unwrap(), "");
+    }
+    let forced = json!({
+        "action": "run cancel",
+        "target": {"run_id": 123},
+        "body": {"force": true},
+    });
+    assert_eq!(
+        confirmation(&accepted, &forced, false).unwrap(),
+        "✓ Request to force cancel workflow 123 submitted.\n"
+    );
     assert_eq!(confirmation(&accepted, &file, false).unwrap(), "");
     assert_eq!(
         confirmation(&started, &file, false).unwrap(),

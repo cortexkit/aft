@@ -925,6 +925,7 @@ fn approved_refusal_table_wording_is_pinned_byte_for_byte() {
         ("Plexus", "request_field_forbidden", "The request contains a forbidden field.", UNSENT_AGENT),
         ("Plexus", "request_kind_unmapped", "This request action or shape is not supported.", UNSENT_AGENT),
         ("Plexus", "route_not_bound", "The route is not bound to GitHub.", UNSENT_OPERATOR),
+        ("Plexus", "run_from_a_fork", "This run's code comes from a fork, so a bot can't repeat it. A person has to repeat it on GitHub.", " GitHub received only reads; nothing was written."),
         ("Plexus", "run_scope_not_child", "The run scope is not a live child of the route scope.", MAYBE_AGENT),
         ("Plexus", "scope_ended", "The agent's route scope has ended.", MAYBE_OPERATOR),
         ("Plexus", "delegation_withdrawn", "Permission to act as this agent was withdrawn.", MAYBE_OPERATOR),
@@ -2286,6 +2287,8 @@ fn route_run_command(raw: &[&str], reply: &Value) -> (RouteOutcome, Vec<Value>) 
     (outcome, harness.daemon.bot_requests())
 }
 
+const UNSUPPORTED_REQUEST: &str = "Plexus refused the bot write: action_digest_unsupported. This request action or shape is not supported. Nothing reached GitHub. An operator must fix the setup, grants, or policy.";
+
 /// The command line of a recorded request on a workflow run.
 fn run_command_line(request: &Value) -> Vec<String> {
     let text = |value: &Value| {
@@ -2296,7 +2299,15 @@ fn run_command_line(request: &Value) -> Vec<String> {
     let action = request["action"].as_str().unwrap();
     let mut raw: Vec<String> = action.split(' ').map(str::to_string).collect();
     match action {
-        "run cancel" => raw.push(text(&request["target"]["run_id"])),
+        "run cancel" | "run rerun" => {
+            match request["target"].get("job_id") {
+                Some(job) => raw.push(format!("--job={job}")),
+                None => raw.push(text(&request["target"]["run_id"])),
+            }
+            for (name, _) in request["body"].as_object().into_iter().flatten() {
+                raw.push(format!("--{name}"));
+            }
+        }
         "workflow run" => {
             raw.push(text(&request["target"]["workflow"]));
             raw.extend(["--ref".into(), text(&request["body"]["ref"])]);
@@ -2324,15 +2335,16 @@ fn recorded_answers_on_workflow_runs_become_the_output() {
         let request = &sample["request"];
         let result = &sample["reply"]["result"];
         let code = result["refusal_code"].as_str().unwrap_or_default();
-        // The shim refuses malformed requests itself (see `actions_runs`), and
-        // `gh run rerun` is still the person's command.
-        if code.starts_with("request_field_forbidden") || request["action"] == "run rerun" {
+        // The shim refuses malformed requests itself (see `actions_runs`).
+        if code.starts_with("request_field_forbidden") {
             continue;
         }
         let raw = run_command_line(request);
         let raw: Vec<&str> = raw.iter().map(String::as_str).collect();
         let (outcome, sent) = route_run_command(&raw, &sample["reply"]);
-        assert_eq!(sent.len(), 1, "{name}: sent again");
+        // Only a read that failed before the write is tried once more.
+        let attempts = 1 + usize::from(name == "run-rerun-read-failed");
+        assert_eq!(sent.len(), attempts, "{name}");
         for field in ["action", "repository", "target", "body"] {
             assert_eq!(
                 sent[0]["params"]["request"].get(field),
@@ -2344,7 +2356,15 @@ fn recorded_answers_on_workflow_runs_become_the_output() {
             RouteOutcome::Result(text) => {
                 match request["action"].as_str().unwrap() {
                     "run cancel" => {
-                        assert_eq!(text, "✓ Request to cancel workflow 123 submitted.\n")
+                        let force = if name == "run-cancel-force" {
+                            "force "
+                        } else {
+                            ""
+                        };
+                        assert_eq!(
+                            text,
+                            format!("✓ Request to {force}cancel workflow 123 submitted.\n")
+                        );
                     }
                     _ => {
                         let url = result["result"]["html_url"].as_str().unwrap_or_default();
@@ -2356,7 +2376,11 @@ fn recorded_answers_on_workflow_runs_become_the_output() {
             RouteOutcome::RelayRefusal { code: shown, text } => {
                 assert_eq!(shown, code, "{name}");
                 let expected = if code == "action_digest_unsupported" {
-                    "Plexus refused the bot write: action_digest_unsupported. This request action or shape is not supported. Nothing reached GitHub. An operator must fix the setup, grants, or policy.".to_string()
+                    UNSUPPORTED_REQUEST.to_string()
+                } else if code == "run_from_a_fork" {
+                    "Plexus refused the bot write: run_from_a_fork. This run's code comes from a fork, so a bot can't repeat it. A person has to repeat it on GitHub. Nothing reached GitHub.".to_string()
+                } else if name == "run-rerun-read-failed" {
+                    format!("Plexus refused the bot write: {code}. The GitHub read did not finish. Nothing reached GitHub. Rerunning the command is safe.")
                 } else {
                     format!("Plexus refused the bot write: {code}. GitHub rejected the request. GitHub received a request. The agent must change the request. Check GitHub before rerunning; a rerun may repeat the steps that were sent.")
                 };
@@ -2373,8 +2397,71 @@ fn recorded_answers_on_workflow_runs_become_the_output() {
     }
     assert_eq!(
         kinds.into_iter().collect::<Vec<_>>(),
-        [("done", 3), ("refused", 8), ("unknown", 1)]
+        [("done", 10), ("refused", 16), ("unknown", 1)]
     );
+}
+
+/// Until Service Connections and the vault have rules for these requests, each
+/// command ends in one refusal. It is not sent again and never runs under the
+/// person's login.
+#[test]
+fn commands_that_service_connections_does_not_know_yet_end_in_one_refusal() {
+    let samples: Value = serde_json::from_str(include_str!(
+        "../fixtures/test-vectors/plexus-bot-request-runs-v1/samples.json"
+    ))
+    .unwrap();
+    let samples = samples["samples"].as_array().unwrap();
+    let unknown = samples
+        .iter()
+        .find(|sample| sample["name"] == "not-supported-yet")
+        .unwrap();
+    let accepted = samples
+        .iter()
+        .filter(|sample| sample["reply"]["result"]["status"] == "completed");
+    let mut commands = 0;
+    for sample in accepted {
+        commands += 1;
+        let live = crate::gh_shim_ticket::ScopedTicket::issue("ses-unknown", "call-unknown", "/p");
+        let answer = json!({"op": BOT_REQUEST_OPERATION, "status": "ok", "data": unknown["reply"]});
+        let harness = harness(ticket_gated(vec![answer; 3]));
+        let list = super::super::command_list::snapshot();
+        let manifest = super::super::command_list::from_snapshot(&list).unwrap();
+        let args: Vec<OsString> = run_command_line(&sample["request"])
+            .into_iter()
+            .map(OsString::from)
+            .collect();
+        let (_capture, lines) = super::super::capture_refusals_for_test();
+        let status = dispatch_r3_with_relay_at(
+            &args,
+            classify(&args, &manifest, "linux"),
+            &manifest,
+            &harness.paths,
+            &super::super::v22_tests::rung(),
+            &AgentBinding {
+                repo: "org/repo".into(),
+                agent_id: "alfonso-aft".into(),
+            },
+            TEST_NOW,
+            |_| panic!("{args:?} reached the real gh"),
+            &RelayContext {
+                worker_broker: None,
+                connection_file: Some(harness.connection_file.clone()),
+                ticket: live.value().map(str::to_string),
+                transient_delays: [Duration::from_millis(1); 2],
+                relay_budget: Duration::from_secs(5),
+            },
+            &harness._temp.path().join("storage"),
+        );
+        assert_eq!(status, REFUSAL_EXIT_STATUS, "{args:?}");
+        assert_eq!(nonces(&harness).len(), 1, "{args:?}");
+        assert_eq!(
+            *lines.lock().unwrap(),
+            [format!(
+                "gh-shim: gh_shim_seam_refusal: {UNSUPPORTED_REQUEST}"
+            )]
+        );
+    }
+    assert_eq!(commands, 10);
 }
 
 /// A later Service Connections may name a reason this shim has never seen. It

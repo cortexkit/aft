@@ -39,6 +39,60 @@
       "github": [
         {
           "request_body": {},
+          "request_line": "POST /repos/org/repo/actions/runs/123/force-cancel HTTP/1.1",
+          "response": {},
+          "status": 202
+        }
+      ],
+      "name": "run-cancel-force",
+      "reply": {
+        "repo_binding_generation": 1,
+        "result": {
+          "result": {
+            "accepted": true
+          },
+          "status": "completed"
+        }
+      },
+      "request": {
+        "action": "run cancel",
+        "body": {
+          "force": true
+        },
+        "gh_route_schema": 1,
+        "manifest_version": 23,
+        "metadata": {
+          "agent_id": "alfonso-aft",
+          "pid": 4242
+        },
+        "operation": "gh.route",
+        "repository": "org/repo",
+        "rung_as_of_unix_secs": 1793066213,
+        "target": {
+          "run_id": 123
+        }
+      }
+    },
+    {
+      "github": [
+        {
+          "request_body": null,
+          "request_line": "GET /repos/org/repo/actions/runs/123 HTTP/1.1",
+          "response": {
+            "head_repository": {
+              "full_name": "org/repo"
+            },
+            "id": 123,
+            "name": "CI",
+            "repository": {
+              "full_name": "org/repo"
+            },
+            "status": "completed"
+          },
+          "status": 200
+        },
+        {
+          "request_body": {},
           "request_line": "POST /repos/org/repo/actions/runs/123/rerun HTTP/1.1",
           "response": {},
           "status": 201
@@ -72,6 +126,22 @@
     },
     {
       "github": [
+        {
+          "request_body": null,
+          "request_line": "GET /repos/org/repo/actions/runs/123 HTTP/1.1",
+          "response": {
+            "head_repository": {
+              "full_name": "org/repo"
+            },
+            "id": 123,
+            "name": "CI",
+            "repository": {
+              "full_name": "org/repo"
+            },
+            "status": "completed"
+          },
+          "status": 200
+        },
         {
           "request_body": {
             "enable_debug_logging": true
@@ -113,6 +183,22 @@
     {
       "github": [
         {
+          "request_body": null,
+          "request_line": "GET /repos/org/repo/actions/runs/123 HTTP/1.1",
+          "response": {
+            "head_repository": {
+              "full_name": "org/repo"
+            },
+            "id": 123,
+            "name": "CI",
+            "repository": {
+              "full_name": "org/repo"
+            },
+            "status": "completed"
+          },
+          "status": 200
+        },
+        {
           "request_body": {},
           "request_line": "POST /repos/org/repo/actions/runs/123/rerun-failed-jobs HTTP/1.1",
           "response": {},
@@ -150,6 +236,22 @@
     },
     {
       "github": [
+        {
+          "request_body": null,
+          "request_line": "GET /repos/org/repo/actions/runs/123 HTTP/1.1",
+          "response": {
+            "head_repository": {
+              "full_name": "org/repo"
+            },
+            "id": 123,
+            "name": "CI",
+            "repository": {
+              "full_name": "org/repo"
+            },
+            "status": "completed"
+          },
+          "status": 200
+        },
         {
           "request_body": {
             "enable_debug_logging": true
@@ -192,6 +294,33 @@
     {
       "github": [
         {
+          "request_body": null,
+          "request_line": "GET /repos/org/repo/actions/jobs/456 HTTP/1.1",
+          "response": {
+            "id": 456,
+            "name": "test",
+            "run_id": 123,
+            "status": "completed"
+          },
+          "status": 200
+        },
+        {
+          "request_body": null,
+          "request_line": "GET /repos/org/repo/actions/runs/123 HTTP/1.1",
+          "response": {
+            "head_repository": {
+              "full_name": "org/repo"
+            },
+            "id": 123,
+            "name": "CI",
+            "repository": {
+              "full_name": "org/repo"
+            },
+            "status": "completed"
+          },
+          "status": 200
+        },
+        {
           "request_body": {},
           "request_line": "POST /repos/org/repo/actions/jobs/456/rerun HTTP/1.1",
           "response": {},
@@ -226,6 +355,33 @@
     },
     {
       "github": [
+        {
+          "request_body": null,
+          "request_line": "GET /repos/org/repo/actions/jobs/456 HTTP/1.1",
+          "response": {
+            "id": 456,
+            "name": "test",
+            "run_id": 123,
+            "status": "completed"
+          },
+          "status": 200
+        },
+        {
+          "request_body": null,
+          "request_line": "GET /repos/org/repo/actions/runs/123 HTTP/1.1",
+          "response": {
+            "head_repository": {
+              "full_name": "org/repo"
+            },
+            "id": 123,
+            "name": "CI",
+            "repository": {
+              "full_name": "org/repo"
+            },
+            "status": "completed"
+          },
+          "status": 200
+        },
         {
           "request_body": {
             "enable_debug_logging": true
@@ -397,6 +553,46 @@
       "github": [
         {
           "request_body": {},
+          "request_line": "POST /repos/org/repo/actions/runs/123/force-cancel HTTP/1.1",
+          "response": {
+            "message": "Cannot cancel a workflow run that is completed.",
+            "status": "409"
+          },
+          "status": 409
+        }
+      ],
+      "name": "github-run-already-completed-force",
+      "reply": {
+        "repo_binding_generation": 1,
+        "result": {
+          "refusal_code": "vendor_rejected{status: 409, errors: [{\"code\":\"custom\",\"reason\":\"run_already_completed\",\"resource\":\"WorkflowRun\"}]}",
+          "retry_same_nonce": false,
+          "status": "refused"
+        }
+      },
+      "request": {
+        "action": "run cancel",
+        "body": {
+          "force": true
+        },
+        "gh_route_schema": 1,
+        "manifest_version": 23,
+        "metadata": {
+          "agent_id": "alfonso-aft",
+          "pid": 4242
+        },
+        "operation": "gh.route",
+        "repository": "org/repo",
+        "rung_as_of_unix_secs": 1793066213,
+        "target": {
+          "run_id": 123
+        }
+      }
+    },
+    {
+      "github": [
+        {
+          "request_body": {},
           "request_line": "POST /repos/org/repo/actions/runs/123/cancel HTTP/1.1",
           "response": {
             "message": "Cannot cancel a workflow run that has not been queued yet.",
@@ -432,6 +628,22 @@
     },
     {
       "github": [
+        {
+          "request_body": null,
+          "request_line": "GET /repos/org/repo/actions/runs/123 HTTP/1.1",
+          "response": {
+            "head_repository": {
+              "full_name": "org/repo"
+            },
+            "id": 123,
+            "name": "CI",
+            "repository": {
+              "full_name": "org/repo"
+            },
+            "status": "completed"
+          },
+          "status": 200
+        },
         {
           "request_body": {},
           "request_line": "POST /repos/org/repo/actions/runs/123/rerun HTTP/1.1",
@@ -469,6 +681,22 @@
     },
     {
       "github": [
+        {
+          "request_body": null,
+          "request_line": "GET /repos/org/repo/actions/runs/123 HTTP/1.1",
+          "response": {
+            "head_repository": {
+              "full_name": "org/repo"
+            },
+            "id": 123,
+            "name": "CI",
+            "repository": {
+              "full_name": "org/repo"
+            },
+            "status": "completed"
+          },
+          "status": 200
+        },
         {
           "request_body": {},
           "request_line": "POST /repos/org/repo/actions/runs/123/rerun-failed-jobs HTTP/1.1",
@@ -737,6 +965,256 @@
       }
     },
     {
+      "github": [
+        {
+          "request_body": null,
+          "request_line": "GET /repos/org/repo/actions/runs/123 HTTP/1.1",
+          "response": {
+            "head_repository": {
+              "fork": true,
+              "full_name": "contributor/repo"
+            },
+            "id": 123,
+            "name": "CI",
+            "repository": {
+              "full_name": "org/repo"
+            },
+            "status": "completed"
+          },
+          "status": 200
+        }
+      ],
+      "name": "run-rerun-from-fork",
+      "reply": {
+        "repo_binding_generation": 1,
+        "result": {
+          "code": "run_from_a_fork",
+          "detail": {
+            "message": "This run's code comes from a fork, so a bot can't repeat it. A person has to repeat it on GitHub."
+          },
+          "refusal_code": "run_from_a_fork",
+          "retry_same_nonce": false,
+          "retryable": false,
+          "status": "refused",
+          "transmission": "not_sent"
+        }
+      },
+      "request": {
+        "action": "run rerun",
+        "gh_route_schema": 1,
+        "manifest_version": 23,
+        "metadata": {
+          "agent_id": "alfonso-aft",
+          "pid": 4242
+        },
+        "operation": "gh.route",
+        "repository": "org/repo",
+        "rung_as_of_unix_secs": 1793066213,
+        "target": {
+          "run_id": 123
+        }
+      }
+    },
+    {
+      "github": [
+        {
+          "request_body": null,
+          "request_line": "GET /repos/org/repo/actions/runs/123 HTTP/1.1",
+          "response": {
+            "head_repository": {
+              "fork": true,
+              "full_name": "contributor/repo"
+            },
+            "id": 123,
+            "name": "CI",
+            "repository": {
+              "full_name": "org/repo"
+            },
+            "status": "completed"
+          },
+          "status": 200
+        }
+      ],
+      "name": "run-rerun-failed-from-fork",
+      "reply": {
+        "repo_binding_generation": 1,
+        "result": {
+          "code": "run_from_a_fork",
+          "detail": {
+            "message": "This run's code comes from a fork, so a bot can't repeat it. A person has to repeat it on GitHub."
+          },
+          "refusal_code": "run_from_a_fork",
+          "retry_same_nonce": false,
+          "retryable": false,
+          "status": "refused",
+          "transmission": "not_sent"
+        }
+      },
+      "request": {
+        "action": "run rerun",
+        "body": {
+          "failed": true
+        },
+        "gh_route_schema": 1,
+        "manifest_version": 23,
+        "metadata": {
+          "agent_id": "alfonso-aft",
+          "pid": 4242
+        },
+        "operation": "gh.route",
+        "repository": "org/repo",
+        "rung_as_of_unix_secs": 1793066213,
+        "target": {
+          "run_id": 123
+        }
+      }
+    },
+    {
+      "github": [
+        {
+          "request_body": null,
+          "request_line": "GET /repos/org/repo/actions/jobs/456 HTTP/1.1",
+          "response": {
+            "id": 456,
+            "name": "test",
+            "run_id": 123,
+            "status": "completed"
+          },
+          "status": 200
+        },
+        {
+          "request_body": null,
+          "request_line": "GET /repos/org/repo/actions/runs/123 HTTP/1.1",
+          "response": {
+            "head_repository": {
+              "fork": true,
+              "full_name": "contributor/repo"
+            },
+            "id": 123,
+            "name": "CI",
+            "repository": {
+              "full_name": "org/repo"
+            },
+            "status": "completed"
+          },
+          "status": 200
+        }
+      ],
+      "name": "run-rerun-job-from-fork",
+      "reply": {
+        "repo_binding_generation": 1,
+        "result": {
+          "code": "run_from_a_fork",
+          "detail": {
+            "message": "This run's code comes from a fork, so a bot can't repeat it. A person has to repeat it on GitHub."
+          },
+          "refusal_code": "run_from_a_fork",
+          "retry_same_nonce": false,
+          "retryable": false,
+          "status": "refused",
+          "transmission": "not_sent"
+        }
+      },
+      "request": {
+        "action": "run rerun",
+        "gh_route_schema": 1,
+        "manifest_version": 23,
+        "metadata": {
+          "agent_id": "alfonso-aft",
+          "pid": 4242
+        },
+        "operation": "gh.route",
+        "repository": "org/repo",
+        "rung_as_of_unix_secs": 1793066213,
+        "target": {
+          "job_id": 456
+        }
+      }
+    },
+    {
+      "github": [
+        {
+          "request_body": null,
+          "request_line": "GET /repos/org/repo/actions/runs/123 HTTP/1.1",
+          "response": {
+            "head_repository": null,
+            "id": 123,
+            "name": "CI",
+            "repository": {
+              "full_name": "org/repo"
+            },
+            "status": "completed"
+          },
+          "status": 200
+        }
+      ],
+      "name": "run-rerun-fork-deleted",
+      "reply": {
+        "repo_binding_generation": 1,
+        "result": {
+          "code": "run_from_a_fork",
+          "detail": {
+            "message": "This run's code comes from a fork, so a bot can't repeat it. A person has to repeat it on GitHub."
+          },
+          "refusal_code": "run_from_a_fork",
+          "retry_same_nonce": false,
+          "retryable": false,
+          "status": "refused",
+          "transmission": "not_sent"
+        }
+      },
+      "request": {
+        "action": "run rerun",
+        "gh_route_schema": 1,
+        "manifest_version": 23,
+        "metadata": {
+          "agent_id": "alfonso-aft",
+          "pid": 4242
+        },
+        "operation": "gh.route",
+        "repository": "org/repo",
+        "rung_as_of_unix_secs": 1793066213,
+        "target": {
+          "run_id": 123
+        }
+      }
+    },
+    {
+      "github": [
+        {
+          "request_body": null,
+          "request_line": "GET /repos/org/repo/actions/runs/123 HTTP/1.1",
+          "response": null,
+          "status": 500
+        }
+      ],
+      "name": "run-rerun-read-failed",
+      "reply": {
+        "repo_binding_generation": 1,
+        "result": {
+          "refusal_code": "pre_dispatch_read_incomplete{reason: transport_unknown}",
+          "retry_same_nonce": true,
+          "status": "refused",
+          "transmission": "not_sent"
+        }
+      },
+      "request": {
+        "action": "run rerun",
+        "gh_route_schema": 1,
+        "manifest_version": 23,
+        "metadata": {
+          "agent_id": "alfonso-aft",
+          "pid": 4242
+        },
+        "operation": "gh.route",
+        "repository": "org/repo",
+        "rung_as_of_unix_secs": 1793066213,
+        "target": {
+          "run_id": 123
+        }
+      }
+    },
+    {
       "github": [],
       "name": "unknown-top-level-field",
       "reply": {
@@ -779,6 +1257,36 @@
         "action": "run cancel",
         "body": {
           "failed": false
+        },
+        "gh_route_schema": 1,
+        "manifest_version": 23,
+        "metadata": {
+          "agent_id": "alfonso-aft",
+          "pid": 4242
+        },
+        "operation": "gh.route",
+        "repository": "org/repo",
+        "rung_as_of_unix_secs": 1793066213,
+        "target": {
+          "run_id": 123
+        }
+      }
+    },
+    {
+      "github": [],
+      "name": "run-cancel-force-not-boolean",
+      "reply": {
+        "repo_binding_generation": 1,
+        "result": {
+          "refusal_code": "request_field_forbidden{field: force}",
+          "retry_same_nonce": true,
+          "status": "refused"
+        }
+      },
+      "request": {
+        "action": "run cancel",
+        "body": {
+          "force": "true"
         },
         "gh_route_schema": 1,
         "manifest_version": 23,

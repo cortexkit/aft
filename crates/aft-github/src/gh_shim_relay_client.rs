@@ -263,6 +263,8 @@ enum GithubReach {
 enum RefusalActor {
     Agent,
     Operator,
+    /// The refusal itself says what a person has to do on GitHub.
+    Person,
     Nobody,
 }
 
@@ -326,6 +328,7 @@ const REFUSAL_EXPLANATIONS: &[(&str, &str, &str, GithubReach, RefusalActor)] = &
     ("request_field_forbidden", "", "The request contains a forbidden field.", GithubReach::Never, RefusalActor::Agent),
     ("request_kind_unmapped", "", "This request action or shape is not supported.", GithubReach::Never, RefusalActor::Agent),
     ("route_not_bound", "", "The route is not bound to GitHub.", GithubReach::Never, RefusalActor::Operator),
+    ("run_from_a_fork", "", "This run's code comes from a fork, so a bot can't repeat it. A person has to repeat it on GitHub.", GithubReach::ReadsOnly, RefusalActor::Person),
     ("run_scope_not_child", "", "The run scope is not a live child of the route scope.", GithubReach::Maybe, RefusalActor::Agent),
     ("scope_ended", "", "The agent's route scope has ended.", GithubReach::Maybe, RefusalActor::Operator),
     ("delegation_withdrawn", "", "Permission to act as this agent was withdrawn.", GithubReach::Maybe, RefusalActor::Operator),
@@ -459,7 +462,7 @@ fn refusal_text(origin: &str, code: &str, facts: &RefusalFacts, budget_ms: Optio
         text.push_str(match actor {
             RefusalActor::Agent => " The agent must change the request.",
             RefusalActor::Operator => " An operator must fix the setup, grants, or policy.",
-            RefusalActor::Nobody => "",
+            RefusalActor::Person | RefusalActor::Nobody => "",
         });
     }
     if let Some(budget_ms) = budget_ms {
@@ -470,7 +473,7 @@ fn refusal_text(origin: &str, code: &str, facts: &RefusalFacts, budget_ms: Optio
     text.push_str(match (reach, actor) {
         (Some(GithubReach::ReadsOnly), _) => "",
         (Some(GithubReach::Never), Some(RefusalActor::Nobody)) => " Rerunning the command is safe.",
-        (Some(GithubReach::Never), Some(RefusalActor::Agent | RefusalActor::Operator)) => "",
+        (Some(GithubReach::Never), Some(_)) => "",
         (Some(GithubReach::Maybe | GithubReach::Yes), _) => {
             " Check GitHub before rerunning; a rerun may repeat the steps that were sent."
         }
