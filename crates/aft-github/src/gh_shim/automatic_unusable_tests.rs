@@ -14,11 +14,10 @@ const OTHER_REASON: &str =
 
 macro_rules! samples {
     ($($name:literal),*) => {
-        [$(($name, include_str!(concat!("../../fixtures/gh_shim/github-bindings-unusable-v1-pretag/", $name)))),*]
+        [$(($name, include_str!(concat!("fixtures/github-bindings-unusable-v1-pretag/", $name)))),*]
     };
 }
-const SUMS: &str =
-    include_str!("../../fixtures/gh_shim/github-bindings-unusable-v1-pretag/SHA256SUMS");
+const SUMS: &str = include_str!("fixtures/github-bindings-unusable-v1-pretag/SHA256SUMS");
 const SAMPLES: [(&str, &str); 7] = samples!(
     "agent-after.reply.json",
     "agent-before.reply.json",
