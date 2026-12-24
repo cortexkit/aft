@@ -633,7 +633,7 @@ fn linux_support_status(
         unenforced.push("signal_scope");
     }
     let landlock_abi = applied.as_ref().map_or_else(
-        || landlock_backend::abi_label(landlock::ABI::Unsupported),
+        || "unsupported".to_owned(),
         |applied| landlock_backend::abi_label(applied.effective_abi),
     );
     let partially_enforced = applied

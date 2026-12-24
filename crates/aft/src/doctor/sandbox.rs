@@ -159,7 +159,7 @@ fn describe(problem: Problem, system: System) -> Vec<Finding> {
 /// Ask the sandbox launcher itself, in a process of its own. The quick doctor
 /// check has 10 seconds for everything.
 #[cfg(target_os = "linux")]
-fn probe() -> Option<Problem> {
+fn probe() -> Option<Probe> {
     const LIMIT: std::time::Duration = std::time::Duration::from_secs(4);
     let mut command = std::process::Command::new(std::env::current_exe().ok()?);
     command.args(["sandbox-launch", "--support"]);
