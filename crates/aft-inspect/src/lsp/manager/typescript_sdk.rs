@@ -63,7 +63,7 @@ pub(super) fn typescript_runtime_options(
                 .iter()
                 .filter_map(|bin| bin.parent())
                 .map(|modules| modules.join("typescript").join("lib"))
-                .find(|lib| lib.join("tsserver.js").is_file())
+                .find(|lib| aft_base::network_share::look::is_file(&lib.join("tsserver.js")))
             else {
                 // typescript-language-server can still find a global or
                 // bundled SDK that AFT does not resolve, so let it try.

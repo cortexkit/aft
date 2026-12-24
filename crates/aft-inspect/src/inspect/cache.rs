@@ -1,3 +1,4 @@
+use aft_base::network_share::look;
 use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
@@ -1986,14 +1987,14 @@ fn resolve_inspect_target(
     for _ in 0..5 {
         if let Some(generation) = read_inspect_pointer(inspect_dir, project_key) {
             let path = inspect_dir.join(&generation);
-            if path.is_file() {
+            if look::is_file(&path) {
                 return Some((path, Some(generation)));
             }
             std::thread::sleep(Duration::from_millis(5));
             continue;
         }
         let legacy = inspect_legacy_sqlite_path(inspect_dir, project_key);
-        return legacy.is_file().then_some((legacy, None));
+        return look::is_file(&legacy).then_some((legacy, None));
     }
     None
 }
@@ -2015,7 +2016,7 @@ fn inspect_legacy_sqlite_path(inspect_dir: &Path, project_key: &str) -> PathBuf 
 }
 
 fn read_inspect_pointer(inspect_dir: &Path, project_key: &str) -> Option<String> {
-    let text = std::fs::read_to_string(inspect_pointer_path(inspect_dir, project_key)).ok()?;
+    let text = look::read_to_string(inspect_pointer_path(inspect_dir, project_key)).ok()?;
     let name = text.trim();
     (!name.is_empty()).then(|| name.to_string())
 }
@@ -2048,7 +2049,7 @@ fn publish_inspect_pointer(
 }
 
 fn gc_old_inspect_generations(inspect_dir: &Path, project_key: &str, current: &str) {
-    let Ok(entries) = std::fs::read_dir(inspect_dir) else {
+    let Ok(entries) = look::read_dir(inspect_dir) else {
         return;
     };
     let prefix = format!("{project_key}.g");
@@ -2441,7 +2442,7 @@ fn visit_resolver_config_fingerprint_entries(
     mut visit: impl FnMut(&str, blake3::Hash),
 ) -> std::io::Result<()> {
     let manifest_root =
-        fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
+        look::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
     for config in collect_resolver_config_dependency_files(project_root) {
         let relative_path = config
             .strip_prefix(&manifest_root)
@@ -2528,7 +2529,7 @@ fn walk_resolver_config_files(project_root: &Path) -> BTreeSet<PathBuf> {
     .filter_entry(move |entry| {
         #[cfg(any(test, feature = "test-support"))]
         super::walk_profile::entry();
-        if crate::search_index::is_nested_worktree_entry(entry, &worktrees) {
+        if crate::project_walk::walk_leaves_out(entry, &worktrees) {
             return false;
         }
         let name = entry.file_name().to_string_lossy();
@@ -2620,7 +2621,8 @@ fn resolve_resolver_config_extends(
     let config_dir = config.parent().unwrap_or(project_root);
     let spec_path = Path::new(spec);
     if spec_path.is_absolute() || spec.starts_with('.') {
-        return resolver_config_extends_target(&config_dir.join(spec_path))
+        return aft_base::network_share::join_from_file(config_dir, spec_path)
+            .and_then(|target| resolver_config_extends_target(&target))
             .map(ResolverConfigDependency::resolver_config)
             .into_iter()
             .collect();
@@ -2634,13 +2636,13 @@ fn node_modules_resolver_config_dependencies(
     project_root: &Path,
     spec: &str,
 ) -> Vec<ResolverConfigDependency> {
-    let boundary = fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
-    let config_dir = fs::canonicalize(config_dir).unwrap_or_else(|_| config_dir.to_path_buf());
+    let boundary = look::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
+    let config_dir = look::canonicalize(config_dir).unwrap_or_else(|_| config_dir.to_path_buf());
     let enforce_project_boundary = config_dir.starts_with(&boundary);
     let is_bare_package = is_bare_package_extends_spec(spec);
     let mut dependencies = Vec::new();
     for ancestor in config_dir.ancestors() {
-        let ancestor = fs::canonicalize(ancestor).unwrap_or_else(|_| ancestor.to_path_buf());
+        let ancestor = look::canonicalize(ancestor).unwrap_or_else(|_| ancestor.to_path_buf());
         if enforce_project_boundary && !ancestor.starts_with(&boundary) {
             break;
         }
@@ -2692,7 +2694,8 @@ fn package_json_resolver_config_dependencies(
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .unwrap_or("tsconfig.json");
-    if let Some(target) = resolver_config_extends_target(&package_root.join(selected_config)) {
+    let selected = aft_base::network_share::join_from_file(&package_root, selected_config);
+    if let Some(target) = selected.and_then(|base| resolver_config_extends_target(&base)) {
         dependencies.push(ResolverConfigDependency::resolver_config(target));
     }
 
@@ -2727,10 +2730,10 @@ fn resolver_config_extends_candidates(base: &Path) -> Vec<PathBuf> {
 }
 
 fn canonical_file_path(path: PathBuf) -> Option<PathBuf> {
-    if !path.is_file() {
+    if !look::is_file(&path) {
         return None;
     }
-    Some(fs::canonicalize(&path).unwrap_or(path))
+    Some(look::canonicalize(&path).unwrap_or(path))
 }
 
 fn update_manifest_fingerprint_hash(
@@ -2766,7 +2769,7 @@ fn relative_string(project_root: &Path, path: &Path) -> String {
     }
 
     if let (Ok(canonical_root), Ok(canonical_path)) =
-        (fs::canonicalize(project_root), fs::canonicalize(path))
+        (look::canonicalize(project_root), look::canonicalize(path))
     {
         if let Ok(relative) = canonical_path.strip_prefix(canonical_root) {
             return relative.to_string_lossy().to_string();

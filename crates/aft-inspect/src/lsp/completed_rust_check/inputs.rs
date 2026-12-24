@@ -1,4 +1,5 @@
 //! Resolve compiler inputs only when the source proves every concrete path.
+use aft_base::network_share::look;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -156,7 +157,7 @@ fn include_path(
         }
     }
     let path = canonical(&joined)?;
-    if !path.starts_with(root) || !path.is_file() {
+    if !path.starts_with(root) || !look::is_file(&path) {
         return None;
     }
     resolved.insert(joined, path.clone());
@@ -631,7 +632,7 @@ impl SourceInputs {
                 continue;
             }
             let bytes = bytes.or_else(|| super::read_bounded(&path, deadline))?;
-            let observed = super::stamp(&std::fs::metadata(&path).ok()?)?;
+            let observed = super::stamp(&look::metadata(&path).ok()?)?;
             let expected = files.get(&path)?;
             if (observed.size, observed.modified, observed.changed)
                 != (expected.size, expected.modified, expected.changed)

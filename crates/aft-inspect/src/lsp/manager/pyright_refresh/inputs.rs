@@ -1,3 +1,4 @@
+use aft_base::network_share::look;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -100,12 +101,12 @@ impl Walk<'_> {
 
     fn config_roots(&mut self, root: &Path, roots: &mut Vec<PathBuf>) -> Option<()> {
         let json = root.join("pyrightconfig.json");
-        let mut path = if json.exists() {
+        let mut path = if look::exists(&json) {
             json
         } else {
             root.join("pyproject.toml")
         };
-        if !path.exists() {
+        if !look::exists(&path) {
             return Some(());
         }
         let mut seen = HashSet::new();
@@ -117,7 +118,7 @@ impl Walk<'_> {
             if !self.within_boundary(&identity) || !seen.insert(identity) {
                 return None;
             }
-            let metadata = fs::metadata(&path).ok()?;
+            let metadata = look::metadata(&path).ok()?;
             if !metadata.is_file() || metadata.len() > 1024 * 1024 {
                 return None;
             }
@@ -164,7 +165,7 @@ impl Walk<'_> {
         if !root.starts_with(self.boundary) {
             return None;
         }
-        match fs::metadata(&root) {
+        match look::metadata(&root) {
             Ok(metadata) if metadata.is_file() => return self.record(root, metadata),
             Ok(metadata) if metadata.is_dir() => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(()),
@@ -179,7 +180,7 @@ impl Walk<'_> {
             if !self.within_boundary(&dir) {
                 return None;
             }
-            for entry in fs::read_dir(dir).ok()? {
+            for entry in look::read_dir(dir).ok()? {
                 self.charge()?;
                 let entry = entry.ok()?;
                 let path = entry.path();
@@ -194,7 +195,7 @@ impl Walk<'_> {
                     || matches!(name.to_str(), Some("py.typed" | "pyvenv.cfg"));
                 if kind.is_symlink() {
                     // A directory link can add an import tree outside the walk.
-                    if is_source || fs::metadata(&path).ok()?.is_dir() {
+                    if is_source || look::metadata(&path).ok()?.is_dir() {
                         return None;
                     }
                 } else if kind.is_dir() {

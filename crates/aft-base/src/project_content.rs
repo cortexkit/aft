@@ -678,6 +678,13 @@ fn admit(path: &Path, file_type: Option<&std::fs::FileType>) -> std::io::Result<
     if file_type.is_some_and(|kind| !kind.is_file() && !kind.is_symlink()) {
         return Ok(false);
     }
+    // A link in a repository can lead to any server. A walk doesn't go through
+    // links, so an ordinary file from one needs no check.
+    if file_type.is_none_or(std::fs::FileType::is_symlink)
+        && crate::network_share::outside_allowance(path)
+    {
+        return Err(excluded_error());
+    }
     let metadata = crate::live_db_files::candidate_metadata(path).ok();
     if file_type.is_none()
         && has_sqlite_suffix(path)

@@ -1705,7 +1705,9 @@ fn build_outline_gitignore(
     root: &Path,
     ignore_file: &Path,
 ) -> Option<Arc<ignore::gitignore::Gitignore>> {
-    if crate::project_content::is_in_closed_cortexkit_data(ignore_file) || !ignore_file.is_file() {
+    if crate::project_content::is_in_closed_cortexkit_data(ignore_file)
+        || !aft_base::network_share::look::is_file(ignore_file)
+    {
         return None;
     }
     if crate::project_content::storage_root_for_path(
@@ -3725,7 +3727,8 @@ fn discover_outline_files_unbounded(
 fn outline_target_walk_builder(directory: &Path) -> ignore::WalkBuilder {
     let mut builder = ignore::WalkBuilder::new(directory);
     let read_ignores = !crate::context::confinement::active()
-        && !crate::project_content::has_closed_cortexkit_ancestor(directory);
+        && !crate::project_content::has_closed_cortexkit_ancestor(directory)
+        && aft_base::project_walk::may_read_ignore_files(directory);
     // One ignore-aware walker loads the target's nested rules without reopening
     // each ancestor ignore file for every directory.
     builder
@@ -3810,7 +3813,9 @@ where
                     None => !crate::context::confinement::read_deny::leaves_out(entry.path()),
                 };
             }
-            if should_skip_directory(entry.path()) {
+            if should_skip_directory(entry.path())
+                || aft_base::project_walk::has_linked_ignore_file(entry)
+            {
                 return false;
             }
             if confined.is_none()

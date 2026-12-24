@@ -11,6 +11,7 @@ mod graph;
 mod resolver;
 pub mod types;
 
+use aft_base::network_share::look;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -296,7 +297,7 @@ pub(crate) fn collect_facts_with_cache(
 ) -> CollectedFacts {
     // De-verbatim the canonical root (Windows \\?\ form) so strip_prefix
     // against normalize_path-built module paths keeps working.
-    let project_root = fs::canonicalize(project_root)
+    let project_root = look::canonicalize(project_root)
         .map(|canonical| normalize_path(&canonical))
         .unwrap_or_else(|_| normalize_path(project_root));
     let force_reparse_files = normalize_option_paths(&options.force_reparse_files);
@@ -316,7 +317,7 @@ pub(crate) fn collect_facts_with_cache(
             }
             continue;
         }
-        let read = fs::metadata(path)
+        let read = look::metadata(path)
             .map_err(|error| format!("read: {error}"))
             .and_then(|metadata| {
                 let read = cache.facts_for_file(

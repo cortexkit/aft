@@ -1,3 +1,4 @@
+use aft_base::network_share::look;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -166,7 +167,7 @@ fn probe_project_virtualenv(root: &Path, binary: &str) -> Option<PathBuf> {
 
 /// Check `dir/<binary>` and (on Windows) `dir/<binary>.cmd|.exe|.bat`.
 fn probe_dir(dir: &Path, binary: &str) -> Option<PathBuf> {
-    if !dir.is_dir() {
+    if !look::is_dir(&dir) {
         return None;
     }
 
@@ -177,14 +178,14 @@ fn probe_dir(dir: &Path, binary: &str) -> Option<PathBuf> {
         // wrappers before falling back to the direct path.
         for ext in ["cmd", "exe", "bat"] {
             let candidate = dir.join(format!("{binary}.{ext}"));
-            if candidate.is_file() {
+            if look::is_file(&candidate) {
                 return Some(candidate);
             }
         }
     }
 
     let direct = dir.join(binary);
-    if direct.is_file() {
+    if look::is_file(&direct) {
         return Some(direct);
     }
 
@@ -512,7 +513,7 @@ impl ServerDef {
             .any(|marker| {
                 let path = dir.join(marker);
                 super::applicability_cache::observe_path(&path);
-                path.exists()
+                look::exists(&path)
             })
     }
 
@@ -531,7 +532,7 @@ impl ServerDef {
                 self.priority_root_markers.iter().any(|marker| {
                     let path = dir.join(marker);
                     super::applicability_cache::observe_path(&path);
-                    if !path.is_file() {
+                    if !look::is_file(&path) {
                         return false;
                     }
                     if marker == "pyproject.toml" {
@@ -1416,13 +1417,13 @@ fn find_biome_config(root: &Path) -> Option<PathBuf> {
     root.ancestors()
         .take_while(|dir| {
             let inside = !reached_repository_root;
-            reached_repository_root = dir.join(".git").exists();
+            reached_repository_root = look::exists(&dir.join(".git"));
             inside
         })
         .flat_map(|dir| ["biome.json", "biome.jsonc"].map(|name| dir.join(name)))
         .find(|candidate| {
             super::applicability_cache::observe_path(candidate);
-            candidate.is_file()
+            look::is_file(&candidate)
         })
 }
 
@@ -1487,7 +1488,7 @@ impl BiomeSelectionMemo {
             .directories
             .entry(parent.to_path_buf())
             .or_insert_with(|| {
-                let entries = std::fs::read_dir(parent).ok()?;
+                let entries = look::read_dir(parent).ok()?;
                 let mut files = HashSet::new();
                 for entry in entries {
                     let entry = entry.ok()?;
@@ -1537,7 +1538,7 @@ impl BiomeSelectionMemo {
         mode: RootPathMode,
     ) -> Option<PathBuf> {
         let resolved = mode.resolve(path);
-        let start = if resolved.is_dir() {
+        let start = if look::is_dir(&resolved) {
             resolved
         } else {
             match resolved.parent() {
@@ -1575,13 +1576,13 @@ impl BiomeSelectionMemo {
             #[cfg(any(test, feature = "test-support"))]
             BIOME_CONFIG_DIRECTORY_PROBES.with(|probes| probes.set(probes.get() + 1));
             visited.push(dir.to_path_buf());
-            let repository_root = dir.join(".git").exists();
+            let repository_root = look::exists(&dir.join(".git"));
             found = ["biome.json", "biome.jsonc"]
                 .map(|name| dir.join(name))
                 .into_iter()
                 .find(|candidate| {
                     super::applicability_cache::observe_path(candidate);
-                    candidate.is_file()
+                    look::is_file(&candidate)
                 });
             if found.is_some() || repository_root {
                 break;
@@ -1624,7 +1625,7 @@ fn biome_includes(config_path: &Path) -> Option<Arc<BiomeIncludes>> {
         HashMap<PathBuf, (Option<BiomeConfigStamp>, Option<Arc<BiomeIncludes>>)>,
     >;
     static MEMO: OnceLock<Memo> = OnceLock::new();
-    let stamp = std::fs::metadata(config_path)
+    let stamp = look::metadata(config_path)
         .ok()
         .map(|metadata| BiomeConfigStamp::of(config_path, &metadata));
     let memo = MEMO.get_or_init(Default::default);
@@ -1635,7 +1636,7 @@ fn biome_includes(config_path: &Path) -> Option<Arc<BiomeIncludes>> {
             }
         }
     }
-    let parsed = std::fs::read_to_string(config_path)
+    let parsed = look::read_to_string(config_path)
         .ok()
         .and_then(|source| {
             #[cfg(test)]
@@ -1710,7 +1711,7 @@ impl BiomeConfigStamp {
             #[cfg(unix)]
             changed: (metadata.ctime(), metadata.ctime_nsec()),
             #[cfg(not(unix))]
-            content: std::fs::read(path).ok().map(|bytes| {
+            content: look::read(path).ok().map(|bytes| {
                 use std::hash::{Hash, Hasher};
                 let mut hasher = std::collections::hash_map::DefaultHasher::new();
                 bytes.hash(&mut hasher);
