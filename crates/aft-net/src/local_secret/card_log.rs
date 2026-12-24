@@ -24,7 +24,7 @@ pub enum CardEnd {
     AnswerNotReleased,
     /// The typed text couldn't be decrypted, or can't be used as this secret.
     TypedTextUnusable,
-    /// The Fonso or worker that asked has ended or was replaced.
+    /// The authorization scope that the card was asked for has ended.
     ScopeEnded,
     /// The connection to the approval service was lost, or AFT is stopping.
     RouteClosed,
