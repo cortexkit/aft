@@ -214,10 +214,10 @@ forced project-root restriction, no bash-state observation, and bash only after
 a host grant. See [docs/config.md](docs/config.md).
 
 **`gh` shim and GitHub reads.** `aft-github` owns the shim that the binary runs
-as `gh` or `aft gh-shim`. Governed commands use a signed routing manifest;
-other commands pass through to the real `gh`. When Service Connections offers its
-list of bots, that list decides which bot owns a repository. The shim exits 86 if governance
-cannot be established. Bot writes use a per-command relay ticket bound to the
+as `gh` or `aft gh-shim`. The list of commands for bots is built into AFT, and
+Service Connections says which bot owns a repository. Reads pass through to the
+real `gh`. A write whose owner can't be established is refused with exit 86; it
+never runs under the person's login instead. Bot writes use a per-command relay ticket bound to the
 launching session, not daemon credentials in the child. With `github.read`, the
 read and navigation tools fetch issues and pull requests, number discussion
 entries, and disclose when they fall back to the last good SQLite render. See
