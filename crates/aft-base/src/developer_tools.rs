@@ -312,10 +312,16 @@ fn process_detector() -> &'static Detector {
     DETECTOR.get_or_init(Detector::from_process)
 }
 
-/// The once-per-process git decision. Logs once when git is turned off.
+/// The git decision for the current search path. Logs once for each path when
+/// git is turned off.
 pub fn git_availability() -> &'static GitAvailability {
-    static GIT: OnceLock<GitAvailability> = OnceLock::new();
-    GIT.get_or_init(|| {
+    static GIT: Mutex<Option<(u64, &'static GitAvailability)>> = Mutex::new(None);
+    let path = crate::effective_path::generation();
+    let mut decided = GIT.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some((_, availability)) = decided.filter(|(decided, _)| *decided == path) {
+        return availability;
+    }
+    let availability = {
         let availability =
             process_detector().git_availability(crate::effective_path::effective_path());
         if let GitAvailability::MissingDeveloperTools { launcher } = &availability {
@@ -326,8 +332,11 @@ pub fn git_availability() -> &'static GitAvailability {
                 launcher.display()
             );
         }
-        availability
-    })
+        // The path changes only when the person edits it.
+        &*Box::leak(Box::new(availability))
+    };
+    *decided = Some((path, availability));
+    availability
 }
 
 /// Whether engine code may spawn `git`. A disabled tool cannot determine whether

@@ -161,6 +161,8 @@ On macOS, AFT flushes its own files and directories with plain `fsync()` by defa
 
 AFT caches the login-shell PATH probe in `<storage_dir>/effective-path.json`. The cache records the shell startup files and is invalidated when one is created, removed, or changes size or modification time. A cached timeout stores a null PATH, so a blocked shell profile delays only the first launch after its startup files change; AFT refreshes the cache in a detached helper for a later launch.
 
+While AFT runs, it reads the search path again after a change to a start file, so a program that you install later is found without a restart. Before a command starts, but at most once in 10 seconds, AFT compares the time and size of the start files with what they were at the last read: `/etc/paths`, `/etc/paths.d`, `/etc/profile`, `/etc/environment`, and the usual files of zsh, bash or fish in the home folder, `ZDOTDIR` and `XDG_CONFIG_HOME`. On Windows, it compares the user's and the computer's `Path` in the registry. The comparison and the new read run in the background; a command never waits for them and still uses the old path. If the read fails or takes too long, the old path stays. The log gets one line for each change, without the path itself. Running language servers and commands keep the path that they were started with.
+
 ### Rebuildable cache root (`storage.cache_dir`)
 
 Set this **at the top level of the user config only** to keep large, rebuildable artifacts on a separate local volume, for example a no-backup APFS volume:

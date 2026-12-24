@@ -1186,13 +1186,13 @@ pub fn powershell_missing_message(shell_tool: &str) -> String {
 ///
 /// Tool admission asks on every call, on the subc runtime thread, and the
 /// lookup stats each `PATH` directory. So the answer is kept for as long as
-/// this process's `PATH` is unchanged; a changed `PATH` (for example after
-/// startup fills it from the login shell) looks again.
+/// the search path is unchanged; a changed one (for example after startup
+/// fills it from the login shell) looks again.
 #[doc(hidden)]
 pub fn powershell_available() -> bool {
     static LAST: std::sync::Mutex<Option<(Option<std::ffi::OsString>, bool)>> =
         std::sync::Mutex::new(None);
-    let path = std::env::var_os("PATH");
+    let path = crate::effective_path::search_path();
     let mut last = LAST
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1201,7 +1201,9 @@ pub fn powershell_available() -> bool {
             return *available;
         }
     }
-    let available = resolve_powershell_path_with(|candidate| which::which(candidate).ok()).is_ok();
+    let available =
+        resolve_powershell_path_with(|candidate| crate::effective_path::which(candidate).ok())
+            .is_ok();
     *last = Some((path, available));
     available
 }
@@ -1209,7 +1211,9 @@ pub fn powershell_available() -> bool {
 #[doc(hidden)]
 pub fn resolve_shell_path(pty: bool, shell: BashShell) -> Result<PathBuf, String> {
     if shell.is_powershell() {
-        return resolve_powershell_path_with(|candidate| which::which(candidate).ok());
+        return resolve_powershell_path_with(|candidate| {
+            crate::effective_path::which(candidate).ok()
+        });
     }
 
     #[cfg(unix)]

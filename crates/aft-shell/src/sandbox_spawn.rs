@@ -3030,7 +3030,7 @@ fn git_policy_environment(_project_root: &Path) -> Vec<(OsString, OsString)> {
     {
         return environment;
     }
-    let mut environment = std::env::vars_os()
+    let mut environment = crate::effective_path::environment()
         .filter(|(key, _)| {
             let key = key.to_string_lossy();
             key.starts_with("GIT_") || matches!(key.as_ref(), "HOME" | "XDG_CONFIG_HOME" | "PATH")

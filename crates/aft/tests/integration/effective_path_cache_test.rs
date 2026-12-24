@@ -534,3 +534,125 @@ fn cache_hit_starts_a_detached_refresh_helper_in_production() {
     // merged PATH. The shell adds the deleted directory independently of that PATH.
     assert_eq!(updated["path"].as_str(), launch_path.to_str());
 }
+
+/// A program installed while AFT runs is found once the person's start file
+/// names its folder: by the next commands, and by a formatter lookup that had
+/// remembered "not installed".
+#[test]
+fn a_changed_start_file_reaches_commands_and_formatters_of_a_running_aft() {
+    use std::io::{BufRead, BufReader};
+
+    let fixture = tempfile::tempdir().unwrap();
+    let home = fixture.path().join("home");
+    let project = fixture.path().join("project");
+    let tools = fixture.path().join("installed-later");
+    let shell = fixture.path().join("bash");
+    let log = fixture.path().join("stderr.log");
+    for folder in [&home, &project, &tools] {
+        fs::create_dir_all(folder).unwrap();
+    }
+    fs::write(home.join(".bashrc"), "PATH=\"$PATH:/first/tools\"\n").unwrap();
+    write_executable(&shell, "#!/bin/sh\n. \"$HOME/.bashrc\"\neval \"$2\"\n");
+    let mut child = Command::new(aft_binary())
+        .env("AFT_CACHE_DIR", fixture.path().join("storage"))
+        .env("AFT_TEST_RAW_PATH", "0")
+        .env("AFT_DISABLE_WELL_KNOWN_LOOKUP", "1")
+        .env("AFT_TEST_LOGIN_SHELL_CANDIDATES", &shell)
+        .env("AFT_TEST_DISABLE_FILE_WATCHER", "1")
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", fixture.path().join("config"))
+        .env("XDG_STATE_HOME", fixture.path().join("state"))
+        .env("PATH", "/usr/bin:/bin")
+        .env("RUST_LOG", "info")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(fs::File::create(&log).unwrap())
+        .spawn()
+        .expect("spawn aft binary");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut next = 0;
+    let mut send = |mut request: Value| -> Value {
+        next += 1;
+        let id = next.to_string();
+        request["id"] = json!(id);
+        stdin.write_all(format!("{request}\n").as_bytes()).unwrap();
+        loop {
+            let mut line = String::new();
+            assert_ne!(stdout.read_line(&mut line).unwrap(), 0, "aft ended");
+            let reply: Value = serde_json::from_str(&line).unwrap();
+            if reply["id"] == json!(id) {
+                return reply;
+            }
+        }
+    };
+    let configured = send(json!({
+        "command": "configure", "harness": "opencode", "project_root": project,
+        "config": crate::helpers::user_config(json!({
+            "indexes": {"trigram": false},
+            "format_on_edit": true,
+            "formatter": {"python": "ruff"},
+        })),
+    }));
+    assert_eq!(configured["success"], true, "{configured}");
+    let source = project.join("main.py");
+    let printed = project.join("path.txt");
+    let command = format!("printf %s \"$PATH\" > '{}'", printed.display());
+    let mut write = |send: &mut dyn FnMut(Value) -> Value| {
+        send(json!({"command": "write", "file": source, "content": "x = 1\n"}))
+    };
+
+    let before = write(&mut send);
+    assert_eq!(
+        before["format_skipped_reason"], "formatter_not_installed",
+        "{before}"
+    );
+    let remembered = Instant::now();
+    write_executable(
+        &tools.join("ruff"),
+        "#!/bin/sh\ncase \"$1\" in --version) echo 'ruff 0.9.0';; *) cat;; esac\n",
+    );
+    fs::write(
+        home.join(".bashrc"),
+        format!("PATH=\"$PATH:{}\"\n", tools.display()),
+    )
+    .unwrap();
+
+    // Lookups are remembered for a minute; the new path must win before that.
+    let deadline = remembered + Duration::from_secs(50);
+    let folders = loop {
+        send(json!({"command": "bash", "params": {"command": command}}));
+        let path = fs::read_to_string(&printed).unwrap_or_default();
+        let folders: Vec<PathBuf> = std::env::split_paths(&path).collect();
+        if folders.contains(&tools) {
+            break folders;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{path}\n{}",
+            fs::read_to_string(&log).unwrap()
+        );
+        thread::sleep(Duration::from_millis(250));
+    };
+    assert!(
+        !folders.contains(&PathBuf::from("/first/tools")),
+        "{folders:?}"
+    );
+    let after = write(&mut send);
+    assert_ne!(
+        after["format_skipped_reason"], "formatter_not_installed",
+        "{after}"
+    );
+    assert!(remembered.elapsed() < Duration::from_secs(60));
+
+    drop(send);
+    drop(stdin);
+    let _ = wait_with_liveness_ceiling(child, LIVENESS_CEILING);
+    let log = fs::read_to_string(&log).unwrap();
+    let lines: Vec<_> = log
+        .lines()
+        .filter(|line| line.contains("search path read again"))
+        .collect();
+    assert_eq!(lines.len(), 1, "{log}");
+    assert!(!lines[0].contains(tools.to_str().unwrap()), "{lines:?}");
+}
