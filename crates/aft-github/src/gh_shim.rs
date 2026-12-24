@@ -1298,14 +1298,13 @@ where
                     delegate_to_upstream,
                 );
             }
-            // A review-thread mutation has no operator row: it is only ever
-            // the bot's speech. Asking for the operator bypass from a shell
-            // that holds bot credentials is refused like every other bypass
-            // there, before anything is sent.
-            if operator_bypass_requested() && is_review_thread_tuple(&tuple) {
-                if let Some(status) = refuse_bypass_bot_credentials(&manifest.detectors) {
-                    return status;
-                }
+            // An exact review-thread mutation under the operator bypass runs
+            // on the operator's own gh, audited, like `pr enqueue` above.
+            let mut upstream = Some(delegate_to_upstream);
+            if let Some(status) =
+                v22_rows::review_thread_bypass(args, &manifest, paths, now, &mut upstream)
+            {
+                return status;
             }
             // The classification already proves the manifest declares this
             // tuple at a version that reviewed it; the label row adds its own
@@ -1325,7 +1324,7 @@ where
                     &manifest.detectors,
                     paths,
                     now,
-                    delegate_to_upstream,
+                    upstream.take().unwrap(),
                 );
             }
             if !vocabulary::available() {

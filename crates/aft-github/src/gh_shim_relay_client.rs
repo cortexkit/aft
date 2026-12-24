@@ -423,6 +423,14 @@ fn refusal_text(origin: &str, code: &str, facts: &RefusalFacts, budget_ms: Optio
     } else {
         text.push_str("This shim does not recognize the refusal code.");
     }
+    if origin == "Plexus" && prefix == "review_thread_not_own" {
+        // The same way out `admin_refusal_text` names, in its words: the
+        // operator bypass runs upstream gh under the operator's login and
+        // writes an operator-attributed audit line first.
+        text.push_str(
+            " Re-run with GH_SHIM_BYPASS=operator; the shim records an operator-attributed audit line.",
+        );
+    }
     let reach = if !facts.legs_sent.is_empty() {
         Some(GithubReach::Yes)
     } else if facts.not_sent {

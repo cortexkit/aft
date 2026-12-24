@@ -241,8 +241,72 @@ gh-shim: gh_shim_bypass_bot_credentials: GH_CONFIG_DIR points to bot credentials
 ```
 
 This applies to every administration row and the audited unbound-write,
-credential and label-only bypasses below. Workers still cannot write to GitHub,
-even with the bypass set.
+credential, label-only and review-thread bypasses. Workers still cannot write
+to GitHub, even with the bypass set.
+
+## Review-thread mutations
+
+An inline `gh api graphql` document is bot speech only when it is exactly one
+`mutation` operation selecting exactly one `resolveReviewThread` or
+`unresolveReviewThread` field: no alias, fragment spread, directive or second
+field, an `input` carrying only `threadId`, and `threadId` given either as a
+node-id string literal or as the one variable the operation declares and one
+`-f name=value` passes. Admitted argv is `graphql` (or `/graphql`), an optional
+`-X POST`/`--method POST`, those fields (plus output filters, which only the
+bot route refuses), and at most one `--repo`/`-R` after `api graphql`. The list
+in force must also declare `graphql resolvereviewthread` or `graphql
+unresolvereviewthread` as governed on this system (v22 and later on a signed
+list; both are in the built-in list).
+
+On this admitted shape, bot speech is unchanged without the bypass. The shim
+sends only `thread_id` and the repository to the route holder; Plexus checks
+that the thread belongs to that repository and that the pull request was
+opened by the calling bot. On a contributor's pull request Plexus refuses
+with `review_thread_not_own`, and the refusal names the operator way out:
+
+```text
+gh-shim: gh_shim_seam_refusal: Plexus refused the bot write: review_thread_not_own. 'resolveReviewThread' works only on pull requests this repository's bot opened (app-fixture[bot]); #7 was opened by octocat. Reply to the finding as the bot, then resolve the thread as the operator. Re-run with GH_SHIM_BYPASS=operator; the shim records an operator-attributed audit line. Nothing reached GitHub. The agent must change the request.
+```
+
+**With `GH_SHIM_BYPASS=operator`.** This exact single-mutation form runs on
+your own `gh` under your login through `dispatch_audited_bypass`, the same
+audited bypass `pr enqueue` uses on a bot-bound repository. The shim appends
+and syncs `{as_of_unix_secs, tuple, repository}` to `operator-bypass.jsonl`
+before upstream `gh` starts, with `tuple` set to `"graphql resolvereviewthread"`
+or `"graphql unresolvereviewthread"` and `repository` resolved from
+`--repo`/`-R`, then `GH_REPO`, then the checkout's `origin` (`null` when none
+is found). It sends nothing to the bot relay, so the pull request's author
+does not matter. Upstream `gh` handles its own output flags (such as `--jq`)
+on this path. Because upstream `gh api` has no `--repo` flag, on this
+governed-path bypass `--repo`/`-R` is used to resolve `repository` and is
+left out of the argv given to real `gh`.
+
+The same bypass works while the built-in list decides (no signed command list),
+including in automatic mode (`github.shim` unset): when the target repository
+is known in Service Connections to have a bot — named by `--repo` or `GH_REPO`,
+or the checkout's own repository — the shim governs the call and the bypass
+runs it under your login with the same audit line. In automatic mode on a
+repository with no bot, the shim leaves `gh` to run directly under your own
+login, as for other writes there. While the list of bots from Service
+Connections is unread, an admitted review-thread mutation counts like `pr
+enqueue` among commands that run as the operator everywhere, so the
+unread-owner guard does not refuse it.
+
+**Anything else keeps today's rule.** A document outside the admitted shape
+(a second field or operation, a fragment, alias or directive, an extra input
+field or variable, a `threadId` that is not a node id, or a `query` read from a
+file with `-F`) never takes this review-thread path. Directly on the governed
+dispatch it is unclassified (`gh_shim_unclassified`, and the refusal says
+`GH_SHIM_BYPASS` does not apply to undeclared invocations). Through the full
+command entry point it falls under the unbound-write rules below, because a
+GraphQL document outside the admitted form is read as an endpoint outside
+`/repos/<owner>/<repo>`: without the bypass it refuses as `gh_shim_unbound_target`
+(which already names the operator bypass), and with the bypass it runs through
+the existing unbound audited bypass recorded as `api:POST:/graphql`, exactly
+as before. A list that does not declare the row (such as a signed manifest
+older than v22) likewise keeps its existing rule. Workers can never use this
+bypass, and a shell holding bot credentials is refused before audit or
+execution as described above.
 
 ## Commands on repositories no bot is bound to
 
@@ -343,7 +407,10 @@ owner/name`), a `/repos/<owner>/<name>` endpoint, `GH_REPO`, then the working
 directory's `origin`. When that target is bound, the governed path applies
 unchanged, and the bypass there still reaches only manifest-declared
 administration. A command that is not bot speech, run from inside a bound
-checkout, also stays on the governed path whatever it names, as before.
+checkout, also stays on the governed path whatever it names, as before. On a
+bound target the bypass reaches manifest-declared administration and the
+operator-bypass exceptions named above (`pr merge`/`pr enqueue`, label-only
+edits and review-thread mutations).
 
 **Account writes** never have a binding, so they need the bypass even from a
 bound checkout: `repo create` (a new repository cannot be bound yet),
@@ -435,6 +502,8 @@ built-in list has every row, except those refused as destructive.
 | **`issue edit`, label flags only, under `GH_SHIM_BYPASS=operator`** | **ADMINISTRATION (operator label row)** | **v14** |
 | **`pr edit`, label flags only, under `GH_SHIM_BYPASS=operator`** | **ADMINISTRATION (operator label row)** | **v14** |
 | **`label create`, under `GH_SHIM_BYPASS=operator`** | **ADMINISTRATION (operator label row)** | **v14** |
+| `graphql resolvereviewthread`, `graphql unresolvereviewthread` (single-mutation `gh api graphql` form) | SPEECH-AS-BOT | v22 |
+| **`graphql resolvereviewthread`, `graphql unresolvereviewthread` under `GH_SHIM_BYPASS=operator`** (same single-mutation form) | **ADMINISTRATION (audited operator bypass of a bot-speech row)** | **v22** |
 | `release delete`, `release delete-asset`, and any `release` verb with a `--delete-*` flag | refused as destructive | — |
 
 `run cancel` uses the same operator gate as `run rerun`: without
