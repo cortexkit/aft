@@ -503,6 +503,7 @@ impl BgTaskRegistry {
                 child_exit_observed: false,
                 descendant_sampling_started: false,
                 descendant_sample_pending: false,
+                launch_failure_written: false,
                 root_reclaim_group_unowned: false,
                 kill_in_flight: false,
                 buffer: BgBuffer::registered(&paths, BgMode::Pipes),
