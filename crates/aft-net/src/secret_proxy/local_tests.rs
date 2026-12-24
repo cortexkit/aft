@@ -34,6 +34,7 @@ fn config() -> ProxyConfig {
         lifetime_scope: scope,
         scanned_labels: Vec::new(),
         consent_context: None,
+        forbidden_loopback_ports: Vec::new(),
         test_https_port: None,
         approval_clock: None,
         origin: "local-proxy-test".into(),

@@ -211,6 +211,7 @@ impl Fixture {
             lifetime_scope: scope,
             scanned_labels: Vec::new(),
             consent_context: None,
+            forbidden_loopback_ports: Vec::new(),
             test_https_port: Some(server.address.port()),
             approval_clock: None,
             origin: "git-proxy".into(),

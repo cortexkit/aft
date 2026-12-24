@@ -160,6 +160,7 @@ fn config(vault: Arc<Vault>, port: u16, locations: &[(&str, Location)]) -> Proxy
         lifetime_scope: scope("run"),
         scanned_labels: locations.iter().map(|(l, _)| (*l).to_owned()).collect(),
         consent_context: None,
+        forbidden_loopback_ports: Vec::new(),
         test_https_port: Some(port),
         approval_clock: None,
         origin: "test-task".into(),

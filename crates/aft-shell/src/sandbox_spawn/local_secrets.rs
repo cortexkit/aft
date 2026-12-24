@@ -44,6 +44,16 @@ impl SpawnPlan {
         ) || matches!(self.policy(), Self::Launcher { profile, .. } if profile.mode == SandboxMode::Off)
     }
 
+    /// The ports on this computer that the call's sandbox forbids. Its proxy runs
+    /// outside the sandbox and could otherwise open them for the command.
+    #[cfg(unix)]
+    pub(crate) fn forbidden_loopback_ports(&self) -> Vec<u16> {
+        match self.policy() {
+            Self::Launcher { profile, .. } => profile.loopback_tcp_connect_deny.clone(),
+            _ => Vec::new(),
+        }
+    }
+
     /// Every level except Off closes the credential folders, with `~/.ssh` among them.
     #[cfg(unix)]
     pub(crate) fn local_secret_closes_ssh_folder(&self) -> bool {

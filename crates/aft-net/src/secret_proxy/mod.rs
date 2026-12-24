@@ -112,6 +112,9 @@ pub struct ProxyConfig {
     pub lifetime_scope: SecretScope,
     pub scanned_labels: Vec<String>,
     pub consent_context: Option<(std::path::PathBuf, String)>,
+    /// Ports on this computer that the command's sandbox forbids. The proxy
+    /// runs outside the sandbox, so it has to refuse them itself.
+    pub forbidden_loopback_ports: Vec<u16>,
     #[cfg(any(test, feature = "test-support"))]
     pub test_https_port: Option<u16>,
     #[cfg(any(test, feature = "test-support"))]
@@ -138,6 +141,7 @@ impl ProxyConfig {
             lifetime_scope,
             scanned_labels,
             consent_context,
+            forbidden_loopback_ports: Vec::new(),
             #[cfg(any(test, feature = "test-support"))]
             test_https_port,
             #[cfg(any(test, feature = "test-support"))]
@@ -253,7 +257,25 @@ impl State {
         {
             return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
         }
+        if addresses
+            .iter()
+            .any(|address| self.sandbox_forbids(*address))
+        {
+            return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        }
         Ok(addresses)
+    }
+
+    /// Other loopback services stay open: a command's calls to its own test
+    /// server can go through the proxy too.
+    fn sandbox_forbids(&self, address: SocketAddr) -> bool {
+        // Connecting to the unspecified address reaches this computer as well.
+        let ip = address.ip().to_canonical();
+        (ip.is_loopback() || ip.is_unspecified())
+            && self
+                .config
+                .forbidden_loopback_ports
+                .contains(&address.port())
     }
 
     async fn upstream_socket(&self, authority: &ConnectAuthority) -> std::io::Result<TcpStream> {
@@ -722,6 +744,12 @@ impl SecretProxy {
         }
         self.state.forget_keys();
         self.state.ca_key.lock().take();
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn forbidden_loopback_ports(&self) -> &[u16] {
+        &self.state.config.forbidden_loopback_ports
     }
 
     #[cfg(any(test, feature = "test-support"))]

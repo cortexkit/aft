@@ -1,7 +1,7 @@
 //! What a command must not get out of the proxy: a key in a form that isn't
 //! masked, a path or a service that nobody allowed, or a stalled connection.
 
-use super::ports_tests::{bearer, open, rule, start, vault_with, NAS};
+use super::ports_tests::{bearer, open, rule, start, start_with, vault_with, NAS};
 use super::*;
 
 /// A command whose key belongs to one host, on the port that its rule names.
@@ -119,4 +119,74 @@ async fn a_command_with_a_key_gets_only_whole_pages_in_a_form_that_is_masked() {
         body,
         format!("AFT's secret proxy refused the request: test ({NAS}). The host's reply could not be checked for the secret.")
     );
+}
+
+/// Ask for a tunnel, then send a few bytes through it. The reply ends when the
+/// other side closes the connection.
+fn tunnel(client: &mut Client, authority: &str) -> String {
+    let reply = client.command(json!({"op":"plain","wire":format!(
+        "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Authorization: Basic <login>\r\nConnection: close\r\n\r\nhello"
+    )}));
+    reply["wire"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{authority}: {reply}"))
+        .to_owned()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_port_that_the_sandbox_forbids_on_this_computer_stays_closed() {
+    use std::io::{Read as _, Write as _};
+    let listen = || std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let (forbidden, allowed) = (listen(), listen());
+    forbidden.set_nonblocking(true).unwrap();
+    let port = forbidden.local_addr().unwrap().port();
+    let other = allowed.local_addr().unwrap().port();
+    let service = std::thread::spawn(move || {
+        let (mut socket, _) = allowed.accept().unwrap();
+        socket.read_exact(&mut [0; 5]).unwrap();
+        socket.write_all(b"from the service").unwrap();
+    });
+
+    // The vault also names this port as a target of the command's saved key, so
+    // the proxy reads that tunnel. Its own connection must be refused too.
+    let server = Server::new("plain").await;
+    let vault = Vault::new();
+    *vault.port_targets.lock() = Ok(crate::secret::PortTargets::from_entries(&[
+        json!({"host":"localhost","port":port}),
+    ]));
+    let mut cfg = config(vault, 0, &[("test", Location::Bearer)]);
+    cfg.test_https_port = None;
+    cfg.forbidden_loopback_ports = vec![port];
+    let (_proxy, mut client) = start_with(cfg, &server, &[]);
+
+    for host in [
+        "127.0.0.1",
+        "127.0.0.2",
+        "0.0.0.0",
+        "[::1]",
+        "[::]",
+        "[::ffff:127.0.0.1]",
+    ] {
+        let reply = tunnel(&mut client, &format!("{host}:{port}"));
+        assert!(reply.starts_with("HTTP/1.1 403"), "{host}: {reply}");
+        assert!(
+            reply.ends_with("AFT could not connect to the host."),
+            "{host}: {reply}"
+        );
+    }
+    let authority = format!("localhost:{port}");
+    open(&mut client, &authority, false, false);
+    let reply = client.command(
+        json!({"op":"request","authority":authority,"path":"/approved","headers":bearer()}),
+    );
+    assert_eq!(reply["status"], 403, "{reply}");
+    assert_eq!(
+        forbidden.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
+        "the forbidden service was never contacted"
+    );
+
+    let reply = tunnel(&mut client, &format!("127.0.0.1:{other}"));
+    assert!(reply.ends_with("from the service"), "{reply}");
+    service.join().unwrap();
 }

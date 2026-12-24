@@ -476,6 +476,11 @@ impl Runtime {
         self.proxy.saved_key_lines()
     }
 
+    #[cfg(all(unix, any(test, feature = "test-support")))]
+    pub(crate) fn forbidden_loopback_ports(&self) -> Vec<u16> {
+        self.proxy.forbidden_loopback_ports().to_vec()
+    }
+
     #[cfg(any(test, all(unix, feature = "test-support")))]
     pub(crate) fn address(&self) -> std::net::SocketAddr {
         self.proxy.address()
@@ -673,7 +678,7 @@ pub fn authorize(
     })?;
     let vault = vault();
     let task = preflight.task.as_ref().expect("preflight owns layout");
-    let proxy = start_proxy(ProxyConfig::new(
+    let mut config = ProxyConfig::new(
         vault,
         scopes.authorization.clone(),
         scopes.lifetime.clone(),
@@ -690,8 +695,10 @@ pub fn authorize(
             }
         },
         task.paths.task_id.clone(),
-    ))
-    .map_err(|_| refusal(id, labels, "secrets_unavailable", PROXY_UNAVAILABLE))?;
+    );
+    config.forbidden_loopback_ports = preflight.plan.forbidden_loopback_ports();
+    let proxy = start_proxy(config)
+        .map_err(|_| refusal(id, labels, "secrets_unavailable", PROXY_UNAVAILABLE))?;
     preflight
         .plan
         .enable_secret_proxy(proxy.address().port())
